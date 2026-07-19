@@ -1,0 +1,413 @@
+// Per-operation query shapes (findOne / findMany / count / aggregate /
+// groupBy / create / update / delete).
+import type {
+  CustomKey,
+  CustomSqlKey,
+  Decimal,
+  Numeric,
+  ScalarKey,
+  TsVectorKey,
+} from './core.ts';
+import type {
+  CreatePayload,
+  DeletedFilter,
+  HardDelete,
+  Having,
+  MinMaxFields,
+  OrderBy,
+  OrderByGroupBy,
+  PartitionPruning,
+  SelectOmitInclude,
+  SelectScalarFields,
+  UniqueWhere,
+  UpdatePayload,
+  Where,
+} from './inputs.ts';
+
+// ---------------------- Query -------------------------
+
+// i18n (specs/i18n.md): `lang` exists only on translated models (`HasI18n`,
+// derived from the Models registration's `i18n` entry) and is typed as the
+// client's configured lang union. Never-blocked elsewhere — a dead knob on an
+// untranslated model is rejected, not ignored. Top-level only: nested reads
+// inherit the query's lang (their embeds keep the `false` default).
+export type I18nLang<Lang extends string, HasI18n extends boolean> =
+  HasI18n extends true ? { lang?: Lang } : { lang?: never };
+
+export type QueryCommon<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> = SelectOmitInclude<Model> & I18nLang<Lang, HasI18n>;
+
+// Every where-bearing operation carries PartitionPruning (specs/partitions.md)
+// and DeletedFilter (specs/soft-delete.md): `pruned: true` makes the
+// partition-key columns required in `where`; `withDeleted`/`onlyDeleted`
+// override the default exclusion of soft-deleted rows.
+export type FindOneQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & QueryCommon<Model, Lang, HasI18n>
+  & PartitionPruning<Model>
+  & DeletedFilter<Model>
+  & {
+    where?: Where<Model>;
+    orderBy?: OrderBy<Model>;
+    subscribe?: true;
+  };
+
+// DISTINCT ON needs a real SQL column: filter-only (TsVector) and app/
+// expression-resolved (Custom/CustomSql) keys can't be DISTINCT'd, so they
+// are excluded — the SelectScalarFields stance (specs/full-text-search.md,
+// specs/custom-columns.md).
+type DistinctKey<Model> = Exclude<
+  ScalarKey<Model>,
+  TsVectorKey<Model> | CustomKey<Model> | CustomSqlKey<Model>
+>;
+
+// findMany paginates in exactly one of two modes (specs/pagination.md). Each
+// branch `never`-blocks the other's fields so mixing them fails even under
+// generic-constraint checking, which skips excess-property freshness.
+// `subscribe` (audit 2026-07 §4 point 2) discriminates the return type at the
+// client method, same as findOne/count/aggregate: `true` yields the reactive
+// Paginated/CursorPaginated surface (jump/next/prev), omitted yields a plain
+// awaitable array.
+export type OffsetFindManyQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> = FindOneQuery<Model, Lang, HasI18n> & {
+  page?: number;
+  pageSize?: number;
+  distinct?: DistinctKey<Model>[];
+  cursor?: never;
+  take?: never;
+  skip?: never;
+};
+
+export type CursorFindManyQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & QueryCommon<Model, Lang, HasI18n>
+  & PartitionPruning<Model>
+  & DeletedFilter<Model>
+  & {
+    where?: Where<Model>;
+    // Required: without a stable order a cursor silently skips/repeats rows.
+    orderBy: OrderBy<Model>;
+    subscribe?: true;
+    distinct?: DistinctKey<Model>[];
+    cursor: UniqueWhere<Model>;
+    // Signed, as in Prisma: negative walks backward from the cursor.
+    take: number;
+    skip?: number;
+    page?: never;
+    pageSize?: never;
+  };
+
+export type FindManyQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  | OffsetFindManyQuery<Model, Lang, HasI18n>
+  | CursorFindManyQuery<Model, Lang, HasI18n>;
+
+export type CountQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & PartitionPruning<Model>
+  & DeletedFilter<Model>
+  & I18nLang<Lang, HasI18n>
+  & {
+    where?: Where<Model>;
+    subscribe?: true;
+  };
+
+// The aggregate field pickers + common members, shared by aggregate and
+// groupBy. Kept separate from the PartitionPruning intersection so GroupByQuery
+// can Omit from a plain object type (Omit over a union collapses it).
+type AggregateFields<Model> = {
+  _count?:
+    | (SelectScalarFields<Model> & {
+      _all?: true;
+    })
+    | true;
+  // Decimal joined _avg/_sum (the scalars.md deferral, closed with audit
+  // B-7); results keep the exact string carrier — see AggregateResult.
+  _avg?: SelectScalarFields<Model, Numeric | Decimal>;
+  _sum?: SelectScalarFields<Model, Numeric | Decimal>;
+  // Date joined the pickers (specs/aggregates.md); results are typed from the
+  // column, not blanket `number` — see AggregateResult. UUID is excluded
+  // (MinMaxFields): Postgres has no min(uuid)/max(uuid).
+  _min?: MinMaxFields<Model>;
+  _max?: MinMaxFields<Model>;
+  where?: Where<Model>;
+  orderBy?: OrderBy<Model>;
+  page?: number;
+  pageSize?: number;
+  subscribe?: true;
+};
+
+export type AggregateQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & PartitionPruning<Model>
+  & DeletedFilter<Model>
+  & I18nLang<Lang, HasI18n>
+  // orderBy/page/pageSize are meaningless on aggregate()'s single-row result
+  // (specs/aggregates.md housekeeping note) — GroupByQuery re-adds them below,
+  // where they're meaningful over groups.
+  & Omit<AggregateFields<Model>, 'orderBy' | 'page' | 'pageSize'>;
+
+// `By` defaults wide; the client's groupBy narrows `having` to the query's
+// actual `by` columns via an intersection on the parameter (specs/aggregates.md).
+// `subscribe` (audit 2026-07 §4 point 2) discriminates the return type at the
+// client method, same as findMany: `true` yields the reactive PaginatedResult,
+// omitted yields a plain awaitable array.
+export type GroupByQuery<
+  Model,
+  By extends ScalarKey<Model> = ScalarKey<Model>,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & PartitionPruning<Model>
+  & DeletedFilter<Model>
+  & I18nLang<Lang, HasI18n>
+  & Omit<AggregateFields<Model>, 'orderBy'>
+  & {
+    by: [By, ...By[]]; // non-empty: GROUP BY () is aggregate()'s job
+    having?: Having<Model, By>;
+    orderBy?: OrderByGroupBy<Model>;
+  };
+
+// Mutations split singular vs bulk (specs/mutations.md): singular forms are
+// unique-keyed and resolve the projected row; bulk forms resolve an
+// affected-row count, or stream rows with `stream: true`. Bulk-only fields are
+// never-blocked on the singular forms because generic constraint checking
+// skips excess-property freshness once the required members match.
+
+export type CreateQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> = QueryCommon<Model, Lang, HasI18n> & {
+  data: CreatePayload<Model>;
+  skipDuplicates?: never; // belongs to createMany
+  stream?: never; // bulk-only
+  continueOnError?: never;
+};
+
+// update/upsert/delete carry DeletedFilter too (specs/soft-delete.md):
+// soft-deleted rows are invisible to mutations by default; `withDeleted: true`
+// opts in (upsert's branch choice follows the same visibility).
+// Pruning is bulk-only (specs/mutations.md) — the singular forms tombstone
+// `pruned` so the flag can't silently no-op (specs/partitions.md).
+export type UpdateQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & QueryCommon<Model, Lang, HasI18n>
+  & DeletedFilter<Model>
+  & {
+    where: UniqueWhere<Model>;
+    data: UpdatePayload<Model>;
+    pruned?: never;
+    stream?: never;
+    continueOnError?: never;
+  };
+
+export type UpsertQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & QueryCommon<Model, Lang, HasI18n>
+  & DeletedFilter<Model>
+  & {
+    where: UniqueWhere<Model>;
+    update: UpdatePayload<Model>;
+    create: CreatePayload<Model>;
+    pruned?: never;
+    stream?: never;
+    continueOnError?: never;
+  };
+
+// On tagged models `delete` soft-deletes (SET deletedAt = now()); `force:
+// true` hard-deletes, and `force` + `withDeleted`/`onlyDeleted` spells purge.
+// On untagged models delete is always hard and the flags are never-blocked.
+export type DeleteQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & QueryCommon<Model, Lang, HasI18n>
+  & DeletedFilter<Model>
+  & HardDelete<Model>
+  & {
+    where: UniqueWhere<Model>;
+    // Tombstone for the retired placeholder: without the never-block the old
+    // spelling would pass silently through generic inference (no freshness).
+    soft?: never;
+    pruned?: never;
+    stream?: never;
+    continueOnError?: never;
+  };
+
+// Bulk mutations default to a count; only `stream: true` unlocks a projection,
+// since a count can't be projected (specs/mutations.md).
+export type BulkMutationMode<Model> =
+  | {
+    stream?: never;
+    continueOnError?: never;
+    select?: never;
+    omit?: never;
+    include?: never;
+  }
+  | (SelectOmitInclude<Model> & {
+    stream: true;
+    continueOnError?: boolean; // default false: abort + roll back
+  });
+
+export type CreateManyQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> = BulkMutationMode<Model> & I18nLang<Lang, HasI18n> & {
+  data: CreatePayload<Model>[];
+  skipDuplicates?: boolean;
+};
+
+// `where` is required on bulk update/delete — an all-rows mutation must be an
+// explicit `where: {}`, never an omission.
+export type UpdateManyQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & BulkMutationMode<Model>
+  & PartitionPruning<Model>
+  & DeletedFilter<Model>
+  & I18nLang<Lang, HasI18n>
+  & {
+    where: Where<Model>;
+    data: UpdatePayload<Model>;
+  };
+
+export type DeleteManyQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & BulkMutationMode<Model>
+  & PartitionPruning<Model>
+  & DeletedFilter<Model>
+  & HardDelete<Model>
+  & I18nLang<Lang, HasI18n>
+  & {
+    where: Where<Model>;
+    soft?: never; // retired placeholder — see DeleteQuery
+  };
+
+// Restore (specs/soft-delete.md): the inverse verbs, addressing soft-deleted
+// rows only — no flag needed, the verbs partition the row space, so the
+// visibility flags are tombstoned rather than inherited. `lang` rides along
+// like every other mutation (specs/i18n.md): the projected (restored) row
+// needs it on translated models. The singular form resolves the projected row
+// like update (and tombstones `pruned`, bulk-only per specs/mutations.md);
+// the bulk form counts or streams.
+export type RestoreQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> = QueryCommon<Model, Lang, HasI18n> & {
+  where: UniqueWhere<Model>;
+  withDeleted?: never;
+  onlyDeleted?: never;
+  pruned?: never;
+};
+
+export type RestoreManyQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  & BulkMutationMode<Model>
+  & PartitionPruning<Model>
+  & I18nLang<Lang, HasI18n>
+  & {
+    where: Where<Model>;
+    withDeleted?: never;
+    onlyDeleted?: never;
+  };
+
+// ---------------------- Strict (exact-key) checking ------------------------
+
+// Generic inference through the client applies excess-property freshness
+// erratically — a bogus key alone in `include` is flagged, the same key next
+// to a valid one leaks, top-level and `data` keys always leak — and freshness
+// never covered non-literal arguments at all. Every client method therefore
+// intersects its inferred Q with `Strict<Q, Shape>`: keys of the actual query
+// that the shape doesn't know map to `never`, recursively, so an unknown key
+// fails structurally at the key that carries it. Only keys are policed here —
+// value types stay the constraint's job.
+//
+// Union shapes rely on the house never-block symmetry at the top level
+// (pagination modes, BulkMutationMode), and asymmetric value unions
+// (UniqueWhere branches, the bare-payload | connect BelongsTo update) go
+// through StrictSome: it distributes, and a union of Strict alternatives in a
+// parameter type reads as "exact against at least one constituent".
+
+// `never` would be the natural rejection spelling, but a never-typed property
+// makes the checker reduce the whole intersected object type to `never` while
+// elaborating a fresh literal, and every sibling key then errors alongside
+// the offender. This unsatisfiable marker keeps the failure pinned to the
+// unknown key itself, and its name is the diagnosis in the error message.
+type UnknownQueryKey = { 'unknown query key': never };
+
+// The object-shaped constituents of the shape side, arrays excluded (they are
+// handled element-wise in StrictValue). Distributes over C: a union of Strict
+// alternatives in a parameter type reads as "exact against at least one
+// constituent"; a value matching none is rejected as a whole.
+type StrictSome<V, C> = [C] extends [never] ? unknown
+  : StrictEach<V, C> extends infer S ? [S] extends [never] ? UnknownQueryKey : S
+  : never;
+
+type StrictEach<V, C> = C extends object ? V extends C ? Strict<V, C> : never
+  : never;
+
+// The `[T] extends [V]` fast path skips identical types, so re-passing a
+// wide, already-typed query object costs nothing and cannot recurse into the
+// cyclic model graph. Date is the one class instance query values carry —
+// recursing into its methods would be noise.
+type StrictValue<V, T> = [T] extends [V] ? unknown
+  : [V] extends [Date] ? unknown
+  : V extends readonly unknown[]
+    ? [Extract<T, readonly unknown[]>] extends [never] ? unknown
+    : Extract<T, readonly unknown[]> extends readonly (infer E)[]
+      ? { [I in keyof V]: StrictValue<V[I], E> }
+    : unknown
+  : [V] extends [object]
+    ? StrictSome<V, Exclude<Extract<T, object>, readonly unknown[]>>
+  : unknown;
+
+// NoInfer: the client infers Q from the naked `Q &` member alone. Without it,
+// the homomorphic mapped type is a reverse-inference site, and a union-typed
+// argument (a wide FindOneQuery variable re-passed) yields a second, mangled
+// Q candidate that fails the very shape it came from.
+export type Strict<Sub, Shape> = NoInfer<
+  {
+    [K in keyof Sub]?: K extends keyof Shape
+      ? StrictValue<NonNullable<Sub[K]>, NonNullable<Shape[K]>>
+      : UnknownQueryKey;
+  }
+>;

@@ -1,0 +1,183 @@
+# Cursor-based pagination
+
+Status: **implemented** — `src/types/query.ts`, `src/types/inputs.ts`,
+`src/types/results.ts`, `src/types/client.ts`.
+
+## Overview
+
+The ORM paginates two ways: offset (`page`/`pageSize` on `FindManyQuery`, backed
+by the reactive `PaginatedResult` — `pages`, `count`,
+`jump`/`next`/`prev`/`first`/`last`), and **Prisma-style cursor pagination**,
+anchoring at a known row via its primary key and walking forward/backward from
+it. Offset degrades on large or fast-moving tables (deep `OFFSET` scans, rows
+shifting between pages); cursor mode avoids both. Reference semantics are
+Prisma's `cursor`/`take`/`skip`.
+
+## Goals
+
+- `findMany` accepts `cursor` + `take` (+ optional `skip`) as an alternative to
+  `page`/`pageSize`, with Prisma's semantics.
+- Cursor mode and offset mode are **mutually exclusive at the type level**.
+- Cursor mode returns a dedicated `CursorPaginatedResult`; offset
+  `PaginatedResult` is unchanged.
+- `orderBy` is **required** in cursor mode (stricter than Prisma).
+- `Where<Model, true>` requires the full PK — no `{}`-is-unique hole.
+
+## Non-goals
+
+- No cursor on `aggregate`/`groupBy`/relation includes — cursors need row
+  identity; groups don't. Those stay offset-only.
+- No standalone `take`/`skip` offset mode. One offset spelling
+  (`page`/`pageSize`); `take`/`skip` only valid alongside `cursor`.
+- No opaque/encoded cursor strings (GraphQL-Relay style) — the cursor is the
+  plain PK object.
+
+## Approach
+
+### Query shape (`query.ts`)
+
+`FindManyQuery` is a union of two branches sharing the common fields
+(`select`/`omit`/`include`/`lang`/`where`/`distinct`/`subscribe`). Each branch
+`never`-blocks the other's discriminating fields — the same trick `CreateQuery`
+uses for `skipDuplicates` — so mixing modes fails even under generic-constraint
+checking, where excess-property freshness is skipped. `OffsetFindManyQuery` is
+`FindOneQuery` plus `page`/`pageSize`/`distinct`, with `cursor`/`take`/`skip`
+tombstoned to `never`; `CursorFindManyQuery` is the mirror image:
+
+```ts
+export type CursorFindManyQuery<Model> = QueryCommon<Model> & {
+  where?: Where<Model>;
+  orderBy: OrderBy<Model>; // required: no stable order ⇒ no stable cursor
+  subscribe?: true;
+  distinct?: ScalarKey<Model>[];
+  cursor: UniqueWhere<Model>;
+  take: number; // signed: negative walks backward from the cursor
+  skip?: number;
+  page?: never;
+  pageSize?: never;
+};
+
+export type FindManyQuery<Model> =
+  | OffsetFindManyQuery<Model>
+  | CursorFindManyQuery<Model>;
+```
+
+### The cursor itself (`inputs.ts`)
+
+A deliberately **minimal** shape rather than Prisma's filter-hybrid
+`WhereUniqueInput`: the cursor is exactly the primary key, required and
+plain-valued. Extra conditions belong in `where`.
+
+```ts
+export type UniqueWhere<Model> =
+  & UnwrapModel<PKeyPart<Model>>
+  & { [Key in Exclude<keyof Model, PKeyKey<Model>>]?: never };
+```
+
+- All PK columns required (composite PKs require every column); values plain
+  (`{ id: 42 }`), not operator objects. Non-PK keys are `never`-blocked — a bare
+  `UnwrapModel<PKeyPart<Model>>` lets extra fields through the client's generic
+  inference, which skips excess-property freshness (the `skipDuplicates?: never`
+  caveat).
+- `Where<Model, true>` is `UniqueWhere<Model>`, closing the old
+  `WhereCondition<PKeyPart<Model>>` hole (`{}`, all PK fields optional).
+
+No unique-column tag beyond `PKeyTag` here — "unique" means "primary key".
+`UniqueWhere` is the single widening point; specs/unique.md widens it to cover
+`Unique` columns and compound uniques with no change to this query surface.
+
+### Result surface (`results.ts`, `client.ts`)
+
+`findMany` picks its return type from the query: a query with `cursor` yields
+`CursorPaginatedResult`, otherwise the existing `PaginatedResult`.
+
+```ts
+export interface CursorPaginatedResult<Model, Query, Result>
+  extends Subscription<Query, { data: Result[] }> {
+  readonly hasNext: boolean;
+  readonly hasPrev: boolean;
+  readonly startCursor: UniqueWhere<Model> | null; // PK of first row, null when empty
+  readonly endCursor: UniqueWhere<Model> | null; // PK of last row
+
+  next(): void; // re-query anchored at endCursor
+  prev(): void; // re-query anchored at startCursor, walking backward
+}
+```
+
+Deliberately **no `count`/`pages`/`jump()`/`first()`/`last()`** — cursor
+pagination exists to avoid total counts and random access on large or moving
+data; callers needing a total call `model.count()`. Subscription payload is
+`{ data: Result[] }`, not `{ data, count }`. `patch()` (inherited) still allows
+changing `where`/`orderBy`/`cursor`/`take`/`skip`; `next()`/`prev()` are sugar
+over patching the cursor.
+
+`subscribe` is the outer discriminator, the same `Q['subscribe'] extends true`
+pattern `findOne`/`count`/`aggregate` use: omitted, `findMany` is a plain
+awaitable row array; `subscribe: true` selects the reactive surface, cursor vs.
+offset as above.
+
+### Client-surface examples
+
+```ts
+await client.article.findMany({ page: 2, pageSize: 20 }); // offset, awaited
+client.article.findMany({ page: 2, pageSize: 20, subscribe: true }); // offset, reactive
+
+// cursor, reactive — walk a feed forward
+const page = client.article.findMany({
+  cursor: { id: 42 },
+  take: 20,
+  skip: 1, // exclude the cursor row itself (Prisma idiom; cursor is inclusive)
+  orderBy: { id: 'asc' },
+  subscribe: true,
+});
+page.next(); // anchors at page.endCursor
+// take: -20 walks backward from the anchor
+
+// compile errors:
+client.article.findMany({ cursor: { id: 42 }, take: 20, page: 1, orderBy: { id: 'asc' } }); // mixing modes
+client.article.findMany({ take: 20 }); // take without cursor
+client.article.findMany({ cursor: { id: 42 }, take: 20 }); // missing orderBy
+client.article.findMany({ cursor: {}, take: 20, orderBy: { id: 'asc' } }); // PK required
+client.user.upsert({ where: {}, update: {}, create: /* … */ }); // now rejected
+```
+
+## Decisions
+
+| Decision                       | Choice                                                | Why                                                                                               |
+| ------------------------------ | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Syntax                         | Prisma's `cursor`/`take`/`skip` (signed `take`)       | Stated goal is Prisma parity.                                                                     |
+| Mode mixing                    | Hard exclusion via `never` fields, two-branch union   | `never` survives generic-constraint checking where excess-property checks don't.                  |
+| Result type                    | New `CursorPaginatedResult`, conditional on the query | `pages`/`jump`/`last` are offset concepts; typing them away beats a surface full of conditionals. |
+| Cursor field                   | PK only, required, plain values (`UniqueWhere`)       | Minimal shape over Prisma's `AtLeast` filter-hybrid — extra filters go in `where`.                |
+| `take`/`skip` standalone       | Rejected                                              | Would duplicate `page`/`pageSize`; one offset spelling.                                           |
+| `orderBy` in cursor mode       | Required                                              | No stable order ⇒ silent skip/repeat; cheap to enforce at compile time.                           |
+| Total `count` in cursor result | Omitted                                               | Avoiding count queries is half the point of cursors; `model.count()` remains available.           |
+| Scope                          | `findMany` only                                       | Groups/aggregates have no row identity to anchor.                                                 |
+| `Where<Model, true>`           | Tightened to required plain PK                        | Closes the `{}`-is-unique hole in `upsert`.                                                       |
+
+## Edge cases
+
+- **Cursor row missing** (deleted, or filtered out by `where`): runtime follows
+  Prisma — returns no rows. `startCursor`/`endCursor` are `null` on an empty
+  page.
+- **`skip` semantics**: cursor row included by default; `skip: 1` excludes it
+  (Prisma idiom). `skip > 1` offsets further from the anchor.
+- **Negative `take`** reverses walk direction. `take: 0` is type-legal but
+  meaningless; runtime should reject it.
+- **Non-unique `orderBy`**: types require _an_ `orderBy` but can't prove it's a
+  total order — ties can still skip/duplicate rows; recommend appending the PK
+  as a tiebreaker.
+- **`hasNext`/`hasPrev`** imply the runtime peeks (`take` n+1 or an existence
+  probe).
+- **Composite PKs**: `UniqueWhere` requires every PK column, so compound cursors
+  need no extra machinery. `distinct` + cursor is allowed in both branches, as
+  in Prisma.
+
+## Runtime
+
+- Cursor queries compile to keyset predicates on the PK (`(id) > (42)` style,
+  direction/inclusivity per `take`/`skip`); `hasNext`/`hasPrev` require an extra
+  fetched row or existence probe beyond `take`.
+- Reconciling live `Subscription` updates with an open cursor window (what
+  happens to `endCursor` on mid-stream inserts) is an open runtime-design
+  question.

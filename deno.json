@@ -1,0 +1,23 @@
+{
+  "nodeModulesDir": "manual",
+  "tasks": {
+    "check": "deno check src/mod.ts src/cli/main.ts tests/type-tests.ts",
+    "fmt": "deno fmt",
+    "lint": "deno lint",
+    "test": "deno test --allow-env --allow-net tests/"
+  },
+  "fmt": {
+    "semiColons": true,
+    "singleQuote": true
+  },
+  "lint": {
+    "exclude": ["dist/"]
+  },
+  "exclude": ["dist/", "node_modules/"],
+  "compilerOptions": {
+    "module": "esnext",
+    "strict": true,
+    "noImplicitAny": true,
+    "noImplicitOverride": true
+  }
+}

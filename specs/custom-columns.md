@@ -1,0 +1,333 @@
+# Custom columns — parameterized app resolvers (batched) and SQL expressions
+
+## Overview
+
+`Custom<T>` is a column the database doesn't own — selectable, excluded from
+payloads. This spec defines where its value comes from, how it takes parameters,
+and how it avoids one external call per row, via **two flavors sharing one args
+convention**:
+
+- **`Custom<T, Args>`** — an **app resolver**: async application code the client
+  is configured with. Batched **by construction** — one resolver call per query,
+  rows in / values out — so selecting it for a 500-row page costs one Facebook
+  API call, not 500. Never filterable or orderable: the value doesn't exist in
+  SQL.
+- **`CustomSql<T, Args>`** — a **SQL expression** the client is configured with
+  (a parameterized fragment interpolated into the query). Gets the full surface:
+  opt-in select, `where` through the value type's operator set, and `orderBy` —
+  args required at every site. Realizes the computed distance `postgis.md`
+  defers.
+
+Both are **always opt-in**: never in default reads, so a plain `findMany` never
+implies an external round-trip or a hidden expression evaluation.
+
+## Goals
+
+- **Args on the tag**: `Custom<number, { withUserId: number }>` — the
+  declaration owns the parameter shape; every use site (select, and for
+  CustomSql where/orderBy) requires exactly those args, compile-checked.
+  `Args = never` (default) means argless.
+- **Opt-in selection**: argless columns select with `true`; args-bearing columns
+  select with `{ args }` — `true` alone is rejected, so a required parameter
+  can't be skipped.
+- **The batched resolver contract**: `resolve(rows, args)` returns `Value[]`,
+  positionally aligned (`values[i]` belongs to `rows[i]`). One call per query
+  regardless of row count; per-row computation is `rows.map`.
+- **Select-shaped deps**: a resolver declares what it needs — scalar columns
+  _and relations_ — and the runtime fetches deps even when the caller's select
+  didn't ask for them (never leaked into the caller's result). Rows are typed
+  from deps and always carry the primary key.
+- **Typed client configuration**: `CustomConfig<Models>` — only models with
+  custom columns appear, every declared column must be configured, and
+  value/args types are enforced against the declarations.
+
+## Non-goals
+
+- **No filtering/ordering on app resolvers** — not a restriction but a fact: the
+  value is computed after the query runs. Typed away (`never`-blocked), not
+  runtime-errored. A value that must be filterable must be `CustomSql` (or a
+  real column).
+- **No resolver-on-resolver deps**: `deps` excludes the model's own app-resolver
+  columns — resolution order would become a runtime graph problem. (`CustomSql`
+  keys stay legal in deps: SQL computes them.)
+- **No SQL expression in the type layer**: the fragment lives in client config
+  (`CustomSqlResolver`), not the tag — a type-level SQL string would be
+  unverifiable documentation.
+- **No aggregates over custom columns**: excluded from the
+  `_min`/`_max`/`_avg`/`_sum`/`_count` pickers. For app resolvers the DB never
+  sees the value; argless `CustomSql` aggregation waits for demand.
+- **No per-query ad-hoc computed fields** (Prisma `$extends`-style `addSelect`):
+  every custom column is declared in the model.
+- **No caching/memoization semantics** — a runtime may cache resolver output;
+  the type layer doesn't constrain it.
+
+## Approach
+
+### Tags and taggers (`core.ts`)
+
+```ts
+export type CustomTag<Args = unknown> = { __custom: true; __customArgs: Args };
+export type CustomSqlTag<Args = unknown> = {
+  __customSql: true;
+  __customSqlArgs: Args;
+};
+
+export type Custom<Type, Args = never> = Type & CustomTag<Args>;
+export type CustomSql<Type, Args = never> = Type & CustomSqlTag<Args>;
+
+export type CustomKey<Model> = KeyOfType<Model, CustomTag>;
+export type CustomSqlKey<Model> = KeyOfType<Model, CustomSqlTag>;
+```
+
+Tag defaults are wide (`unknown`) so concrete tags match the bare names in
+membership checks; `Args = never` on the taggers is the argless marker
+(`[Args] extends [never]` is the branch every surface takes). Both tags join
+`Tag`, join `Scalar` via their bare names (object-carried custom values classify
+as scalars, not relations — the Bytes rule), join `UntranslatableTag` (computed
+columns aren't value columns; i18n derivation skips them), and get explicit
+parameterized-tag `Unwrap` branches.
+
+### Selection (`inputs.ts`, `results.ts`)
+
+The `Select` mapped type branches before the `Scalar` check (`NonNullable`
+rescues nullable custom columns):
+
+```ts
+: NonNullable<Model[Key]> extends CustomTag<infer A>
+  ? ([A] extends [never] ? true : { args: A })
+: NonNullable<Model[Key]> extends CustomSqlTag<infer A>
+  ? ([A] extends [never] ? true : { args: A })
+```
+
+`DefaultResult` omits both key families; `SelectScalarFields` excludes them too
+— `omit`-ing a column never in a default result is a dead knob. Selected columns
+resolve through `Unwrap` to their plain carrier in results, like any scalar.
+
+### Filtering and ordering (`inputs.ts`)
+
+App resolvers are `never`-blocked in `WhereCondition` and `OrderByScalar` —
+before the plain-unwrap fallthrough, which would otherwise leak the carrier's
+operators (a `Custom<number>` must not get `NumberOperators`).
+
+`CustomSql` filters through the operator set its **plain value type** implies,
+args intersected in when declared:
+
+```ts
+type CustomSqlOperators<V> = [V] extends [string] ? StringOperators
+  : [V] extends [number] ? NumberOperators<number>
+  : [V] extends [bigint] ? NumberOperators<bigint>
+  : [V] extends [boolean] ? { eq?: boolean; neq?: boolean }
+  : [V] extends [Date] ? DateOperators
+  : never;
+
+type CustomSqlCondition<V, Args> = [Args] extends [never]
+  ? CustomSqlOperators<V>
+  : CustomSqlOperators<V> & { args: Args };
+```
+
+CustomSql carriers are **unbranded on purpose** — a computed expression has no
+column tags of its own; `CustomSql<UUID>` or `CustomSql<Geometry<…>>` is not a
+supported spelling (the dispatcher returns `never`). Ordering follows the same
+split: argless `CustomSql` orders with plain `SortDir | SortInput`; args-bearing
+ones use `{ args, dir }` at the column key (the `distanceFrom` shape).
+
+### The resolver contract (`client.ts`)
+
+```ts
+export type DepsSelect<Model> = Omit<Select<Model>, CustomKey<Model>>;
+
+export type CustomResolver<
+  Model,
+  Value,
+  Args = never,
+  Deps extends DepsSelect<Model> | undefined = undefined,
+> = {
+  deps?: Deps;
+  resolve(
+    rows: (
+      & UnwrapModel<PKeyPart<Model>>
+      & Result<Model, Deps extends Select<Model> ? Deps : undefined>
+    )[],
+    args: Args,
+  ): Promise<Value[]> | Value[];
+};
+
+export type CustomSqlResolver<Args = never> = {
+  sql(sql: Sql, args: Args): unknown; // a postgres.js fragment
+};
+```
+
+Three deliberate moves (rationale in Decisions): rows always intersect the PK
+row (the registry's assignability seam, below); `deps` is `Select`-shaped minus
+the model's own app-resolver keys (nested relations still expose _their_ custom
+columns — a runtime must reject those, top-level-only enforcement); and argless
+resolvers just omit the second parameter (`args: never` is satisfied by a
+shorter signature, no conditional overload needed).
+
+Execution contract for the runtime: run the query; if any selected custom column
+exists, fetch its deps alongside (deduplicated across resolvers, never leaked
+into the caller's result); call each selected column's resolver **once** with
+all rows and the select-site args; `values[i]` merges into `rows[i]`; a length
+mismatch or resolver throw fails the query. Nested relation reads that select
+custom columns batch **per relation level** — one resolver call per parent
+query, not per parent row.
+
+### The registry (`client.ts`)
+
+```ts
+export type CustomConfig<M extends ModelsCombined> = {
+  [/* only models with custom columns; key filtered via `as` */]: ModelCustomConfig<…>;
+};
+// per model:
+{
+  resolvers: { [Col in CustomKey<Model>]: /* deps? + resolve() */ };
+  expressions: { [Col in CustomSqlKey<Model>]: CustomSqlResolver<ArgsOf<Col>> };
+}
+```
+
+Both maps are **total** — every declared column must be configured. The registry
+can't quantify over each entry's `Deps` (TS has no existentials), so `resolve`
+types rows as the one guaranteed shape — **the PK row** — via **method syntax**,
+which `strictFunctionTypes` checks bivariantly: a deps-precise `CustomResolver`
+(rows extending the PK row) assigns cleanly, while `Value`/`Args` stay exactly
+checked. A runtime `createClient` should additionally infer `Deps` per entry so
+inline resolvers get deps-typed rows; the type layer alone types inline rows as
+the PK row (still enough to key an external API call, the common case).
+
+### Model-author syntax and client surface
+
+```ts
+interface User {
+  totalFBFriends: Custom<number>; // argless app resolver
+  mutualFriends: Custom<number, { withUserId: number }>; // parameterized
+}
+
+interface Place {
+  location: Geography<'Point'>;
+  distance: CustomSql<number, { from: GeoArg<4326> }>; // ST_Distance(location, from)
+}
+
+// Selection: argless with `true`, parameterized with { args }
+const users = await client.user.findMany({
+  select: {
+    id: true,
+    totalFBFriends: true,
+    mutualFriends: { args: { withUserId: 7 } },
+  },
+});
+users; // → rows typed { id, totalFBFriends: number, mutualFriends: number }
+
+// Default reads never imply the round-trip
+const all = await client.user.findOne({});
+all!.totalFBFriends; // does not exist
+
+// CustomSql: full surface, args at every site
+await client.place.findMany({
+  select: { id: true, distance: { args: { from: here } } },
+  where: { distance: { args: { from: here }, lt: 5000 } },
+  orderBy: { distance: { args: { from: here }, dir: 'asc' } },
+});
+
+// Configuration
+const config: CustomConfig<Models> = {
+  user: {
+    resolvers: {
+      totalFBFriends: {
+        resolve: async (rows) => {
+          const counts = await fbApi.friendCounts(rows.map((r) => r.id));
+          return rows.map((r) => counts[r.id]); // values[i] ↔ rows[i]
+        },
+      },
+      mutualFriends: {
+        deps: { Friends: { select: { id: true } } },
+        resolve: (rows, args) =>
+          rows.map((r) => mutualCount(r.Friends, args.withUserId)),
+      },
+    },
+  },
+  place: {
+    expressions: {
+      distance: {
+        sql: (sql, args) =>
+          sql`ST_Distance(location, ST_GeomFromGeoJSON(${args.from}))`,
+      },
+    },
+  },
+};
+
+// Compile errors:
+client.user.findOne({ select: { mutualFriends: true } }); // args required
+client.user.findOne({ select: { totalFBFriends: { args: {} } } }); // argless
+client.user.findMany({ where: { totalFBFriends: { gt: 5 } } }); // resolver ∉ SQL
+client.user.findMany({ orderBy: { totalFBFriends: 'desc' } }); // resolver ∉ SQL
+client.place.findMany({ where: { distance: { lt: 5000 } } }); // args required
+client.user.findOne({ omit: { totalFBFriends: true } }); // dead knob
+// registry: a missing resolver, a model without customs, deps naming a
+// resolver column, a resolver returning the wrong value type — all rejected.
+```
+
+## Decisions
+
+| Decision           | Choice                                   | Why                                                                                                              |
+| ------------------ | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Flavors            | Both in one spec: `Custom` + `CustomSql` | Share the args/select machinery, split cleanly on "does the value exist in SQL".                                 |
+| Value source       | Client config, keyed by declaration      | The model owns shape (type, args); the config owns behavior (resolver/fragment); the tag stays runtime-agnostic. |
+| Selection          | Always opt-in, both flavors              | A default read must never imply an external call or hidden expression.                                           |
+| Resolver shape     | Batched-only                             | One signature; O(N) solved by construction; per-row convenience is `rows.map`.                                   |
+| Result alignment   | Positional (`values[i] ↔ rows[i]`)       | The dataloader convention; a PK-keyed Map would demand PK serialization semantics types can't check.             |
+| deps               | Select-shaped, relations included        | A column may need relational data; reusing `Select` means zero new query-shape machinery.                        |
+| deps × resolvers   | Own app-resolver keys excluded           | Resolver-on-resolver turns resolution into a dependency graph; `CustomSql` deps stay legal.                      |
+| Rows baseline      | PK row always present                    | The runtime needs row identity to merge results; a typed guarantee doubles as the registry's assignability seam. |
+| Args spelling      | `{ args }` beside operators / `dir`      | One convention across select, where, and orderBy.                                                                |
+| CustomSql carriers | Plain value types only, unbranded        | Operator dispatch is by value type; branded carriers would need the full family matrix for a corner case.        |
+| Registry           | Total, filtered to models with customs   | An unconfigured column is a guaranteed runtime error; an entry for a customless model is a dead knob.            |
+| Registry rows      | PK row + method-syntax bivariance        | TS has no existentials to correlate each entry's deps with its rows; the PK row is the honest lower bound.       |
+| Aggregates         | Excluded                                 | Post-query values can't aggregate in SQL; argless CustomSql aggregation waits for demand.                        |
+
+## Edge cases
+
+- **Nullable custom columns** (`Nullable<Custom<number>>`): the value type keeps
+  `| null` through `Unwrap`; selection still requires `NonNullable` at the tag
+  check.
+- **Argless `CustomSql` in orderBy** keeps plain `SortDir | SortInput` — no
+  argument, no object shape.
+- **`args` collisions with operator names** can't happen: no operator set has an
+  `args` member.
+- **Custom columns in nested relation selects** work — `Select<Ref>` is the same
+  type at every depth; batching is per relation level.
+- **`_count`/`distinct`/`by` and custom columns**: aggregate pickers and `omit`
+  exclude them (dead knobs); `distinct`/`by` remain unguarded like every
+  non-result knob — grouping by a computed column is a runtime rejection.
+- **Two custom columns selected at once**: independent resolver calls; deps
+  deduplicated by the runtime, not the types.
+- **Resolver throw / length mismatch**: fails the whole query (silently nulling
+  an explicitly selected column would lie). `continueOnError` belongs to bulk
+  mutation streaming, not here.
+- **Subscriptions**: a live query re-runs its resolvers on every re-emit — the
+  runtime should document the cost.
+- **`Revision`-style polymorphic models**: custom columns resolve like any other
+  — deps select what the model declares.
+
+## Interactions
+
+- **`postgis.md`**: `Place.distance` realizes the deferred computed-distance
+  case. (Rank-as-a-value from `full-text-search.md` is the same shape.)
+- **`i18n.md`**: both tags are untranslatable. A resolver's deps may select
+  translated columns; rows then carry the lang-resolved values for the query's
+  `lang`.
+- **`soft-delete.md` / `views.md`**: custom columns ride reads unchanged —
+  soft-delete filtering happens before rows reach a resolver; view models may
+  declare custom columns.
+- **`transactions.md`**: `CustomSql` runs inside the query and rides the
+  transaction connection; app resolvers run outside SQL entirely.
+- **`subscriptions.md`**: must state re-emit semantics for resolver-bearing
+  queries (see edge cases).
+
+## Runtime notes
+
+- Scheduling policy — deps deduplication, resolver concurrency, caching, retry —
+  is entirely a runtime decision.
+- The SQL fragment's correctness (that `expressions.distance.sql` really yields
+  a `number`) is a runtime contract; the type layer pins only arity and args.
+- Codegen for resolver stubs, and any `$extends`-style dynamic column
+  registration, are not modeled.

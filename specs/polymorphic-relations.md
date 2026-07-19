@@ -1,0 +1,226 @@
+# Polymorphic relations — the `BelongsTo` discriminator
+
+## Overview
+
+`Revision.Record: BelongsTo<Article | Video | Comment, …>` (`tests/models.ts`)
+is a polymorphic association: one FK column, three possible targets.
+`Select`/`Include`/`WhereCondition` are mapped types written directly over the
+model type parameter, and `keyof (Article | Video | Comment)` collapses to the
+constituents' _common_ keys — `id`/`createdAt`/`updatedAt`/`Revisions` only.
+Article-only (`slug`), Video-only (`url`), Comment-only fields are unreachable
+through `Record` anywhere, with no way to tell the type system "but I know this
+row is an Article."
+
+This spec adds an **opt-in discriminator pair** to `BelongsTo` and teaches the
+_read_ path (`Result`) to rebuild a fetched row as a genuine discriminated union
+off that pair — so `row.entity === 'Article'` narrows `row.Record` the ordinary
+TypeScript way.
+
+## Goals
+
+- `BelongsTo`'s two new trailing params, `DiscKey`/`DiscMap`, are optional and
+  default to `never` — every existing (monomorphic) `BelongsTo` site is
+  untouched.
+- A fetched row's relation field narrows correctly off the discriminator column:
+  `if (row.entity === 'Article') { row.Record.slug }` type-checks; cross-variant
+  field access (narrowed or not) is rejected.
+- The mechanism is generic — it reads off the tag, not off `Revision`
+  specifically — so a second polymorphic relation would get the same narrowing
+  for free (single-discriminator-per-model, see Non-goals).
+
+## Non-goals
+
+- **Query-authoring narrowing** (`select`/`include`/`where`/`create` reaching a
+  type-specific field _before_ a row exists) — out of scope, see Edge cases.
+  There's no row yet at query-authoring time to narrow against; Prisma has the
+  same limitation over the same relation shape.
+- **Write-side correlation** (forcing `entity` and `Record`'s
+  `connect.where`/`create` target to agree) — out of scope.
+  `CreatePayload`/`UpdatePayload` are untouched; nested `create`/`connect` under
+  `Record` still collapse to the common keys.
+- **More than one discriminated relation per model** — nothing in this codebase
+  needs it; the mechanism assumes at most one.
+
+## Approach
+
+### Tag and tagger (`core.ts`)
+
+`BelongsToTag` has two trailing params, defaulting to `unknown` — the same
+wildcard convention its other four params already use, load-bearing for the same
+reason: partial applications like `BelongsToTag<infer Ref>` must keep matching
+concrete tags regardless of what's in the unfilled slots.
+
+```ts
+export type BelongsToTag<
+  Ref = unknown,
+  RefCal = unknown,
+  ReverseRel = unknown,
+  Self = unknown,
+  SelfCal = unknown,
+  DiscKey = unknown,
+  DiscMap = unknown,
+> = {
+  __belongsTo: true;
+  __belongsToSelf: Self;
+  __belongsToRef: Ref;
+  __belongsToSelfCal: SelfCal;
+  __belongsToRefCal: RefCal;
+  __belongsToReverseRel: ReverseRel;
+  __belongsToDiscKey: DiscKey;
+  __belongsToDiscMap: DiscMap;
+};
+```
+
+The `BelongsTo` tagger is where the "no discriminator" default lives — `never`,
+not `unknown`, so an ordinary relation's tag carries `never` in both slots
+(assignable to the `unknown` wildcard above, so pattern matches on ordinary
+relations are unaffected):
+
+```ts
+export type BelongsTo<
+  Ref,
+  RefCal extends ScalarKey<NonNullable<Ref>>,
+  ReverseRel extends RelationKey<NonNullable<Ref>>,
+  Self,
+  SelfCal extends ScalarKey<Self>,
+  DiscKey extends keyof Self = never,
+  DiscMap extends Partial<Record<PropertyKey, Ref>> = never,
+> =
+  & Ref
+  & BelongsToTag<Ref, RefCal, ReverseRel, Self, SelfCal, DiscKey, DiscMap>;
+```
+
+`Ref` stays the plain union either way — `DiscMap`'s bound
+(`Partial<Record<PropertyKey, Ref>>`) requires every mapped value to be one of
+`Ref`'s members, so a mismatched pairing is rejected at the declaration site.
+
+### Model-author syntax (`tests/models.ts`)
+
+```ts
+interface Revision {
+  id: PKey<Auto<Numeric<number>>>;
+  entity: Enum<RevisionTable>;
+  data: Json<{ comment: string }>;
+  createdAt: Auto<Date>;
+
+  Record: BelongsTo<
+    Article | Video | Comment,
+    'id',
+    'Revisions',
+    Revision,
+    'id',
+    'entity', // DiscKey: the column that picks the variant
+    { Article: Article; Video: Video; Comment: Comment } // DiscMap
+  >;
+}
+```
+
+Every other `BelongsTo` site is unchanged — the two new params are only supplied
+for a genuinely polymorphic relation.
+
+### Read-path correlation (`results.ts`)
+
+`Select`/`Include`/`WhereCondition` are untouched (see Non-goals) — they still
+compute over `Article | Video | Comment` and collapse to the common keys. The
+new logic sits in `Result`, the _fetched-row_ type, which has a specific
+relation key (`Record`) and the model's own discriminator field (`entity`)
+merged into one concrete object already. Three pieces:
+
+- `DiscriminatedRelationKey<Model>` — the relation key on `Model` carrying a
+  real (non-`never`) `DiscMap`, or `never` for every ordinary model.
+- `RelationArg<Model, Key, _Select, _Include>` — the original `select`/
+  `include` argument for `Key` (`true` if unspecified). Needed because by the
+  time `Base[Key]` exists it's already the merged union of every possible
+  member's sub-result, so recovering a per-variant slice means re-resolving from
+  the source argument, not slicing the built union.
+- `ApplyDiscriminatedRelation<Model, Key, Base, Arg>` — for each member of
+  `DiscMap`, rebuilds one branch: other fields untouched, the discriminator
+  field narrowed to that member, `Key` re-resolved against that member's
+  concrete type and `Arg`.
+
+One inference detail determines whether narrowing fires at all:
+**`Extract<Base[DiscKey], Variant>`, not the bare `Variant` map key.**
+`Revision.entity` unwraps to the real TS string enum (`RevisionTable`), not a
+plain string-literal union, and a string enum is assignable _to_ its own literal
+but not _from_ it:
+
+```ts
+const a: 'Article' | 'Video' | 'Comment' = RevisionTable.Article; // ✓ (enum → literal)
+const b: RevisionTable = 'Article'; // ✕ (literal → enum, needs a member)
+```
+
+So building a branch's discriminator field as the bare object-literal key
+(`'Article'`) would leave it a plain string literal that never narrows against
+the real enum member application code compares.
+`Extract<Base[DiscKey],
+Variant>` recovers the real enum member
+(`RevisionTable.Article`) by filtering the discriminator field's own union — the
+direction that works.
+
+```ts
+type CorrelateDiscriminator<Model, Base, _Select, _Include> =
+  DiscriminatedRelationKey<Model> extends infer Key extends keyof Model
+    ? [Key] extends [never] ? Base
+    : ApplyDiscriminatedRelation<
+      Model,
+      Key,
+      Base,
+      RelationArg<Model, Key, _Select, _Include>
+    >
+    : Base;
+```
+
+`Result` runs this once, after the existing `select`/`omit`/`include` merge —
+every other model passes through unchanged (`DiscriminatedRelationKey` resolves
+to `never`).
+
+### Client-surface examples
+
+```ts
+const row = await client.revision.findOne({ include: { Record: true } });
+if (row?.entity === 'Article') row.Record.slug; // narrowed — Article-only field
+if (row?.entity === 'Video') row.Record.url;
+
+// Compile errors:
+if (row?.entity === 'Article') row.Record.url; // ✕ Video's field isn't visible when narrowed to Article
+row?.Record.slug; // ✕ unnarrowed — Record could be any of the three variants
+
+// Unchanged (the deliberate residual, see Non-goals): query-authoring still
+// only reaches the common keys, since there's no row yet to narrow against.
+client.revision.findMany({
+  include: { Record: { select: { id: true, slug: true } } }, // ✕ still common-keys-only
+});
+```
+
+## Decisions
+
+| Decision                                   | Choice                                                         | Why                                                                                                                                                                      |
+| ------------------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Scope of the fix                           | Read/`Result` side only                                        | Discriminated-union narrowing is idiomatic on _values_, not on a _schema being authored_ — matching Prisma's own stance rather than inventing a bigger mechanism.        |
+| Where the pair lives                       | Two new opt-in `BelongsTo` params, default `never`             | Single choke point, zero ripple: every other `BelongsTo` site is byte-for-byte unaffected.                                                                               |
+| Tag defaults vs. tagger defaults           | `unknown` on `BelongsToTag`, `never` on `BelongsTo`            | `unknown` keeps partial-application patterns matching regardless of what a concrete tag carries; `never` is the semantically correct "off" value for an actual relation. |
+| `DiscMap` keying                           | Plain string keys, bound to `Ref`                              | Author-ergonomic; the mismatch-typo protection comes from the bound, not from matching the enum's nominal type directly.                                                 |
+| Recovering the real enum member            | `Extract<Base[DiscKey], Variant>` per branch, not the bare key | A string enum member is assignable to its own literal but not the reverse — the bare literal wouldn't share a nominal type with what application code compares against.  |
+| `Ref` kept as an explicit param            | Yes, alongside `DiscMap` (redundant with its values)           | Avoids restructuring every other `BelongsTo`-consuming site around deriving `Ref` from a map; the redundancy is bounded by `DiscMap`'s own bound.                        |
+| Multiple discriminated relations per model | Not handled (documented assumption)                            | Nothing in this codebase needs it; `DiscriminatedRelationKey` would infer a unioned key rather than compound correctly.                                                  |
+
+## Edge cases
+
+- **Query-authoring still collapses to common keys** — deliberately left open
+  (see Non-goals): nothing to narrow against before a row exists. Closing this
+  needs a per-variant fragment spelling (GraphQL-inline- fragment-style
+  `on: { Article: {...}, Video: {...} }`) — a materially bigger feature, left as
+  a future spec if a real need shows up.
+- **Write-side `entity`/`Record` agreement is still unenforced.** Nothing stops
+  writing `entity: 'Video'` alongside a `Record.connect.where` that resolves to
+  an Article — `CreatePayload`'s `BelongsToTag` branch doesn't consume
+  `DiscKey`/`DiscMap` at all. Same "needs the bigger feature" story.
+- **`omit`-ing the discriminator column**: `CorrelateDiscriminator` finds
+  `DiscKey` no longer in `Base` and returns `Base` unchanged — a query that
+  doesn't fetch the discriminator gets the uncorrelated union back (the only
+  sound option — nothing to narrow on).
+- **Not `include`-ing the relation at all**: same story — `Key` isn't in `Base`,
+  `CorrelateDiscriminator` is a no-op. Relations stay opt-in.
+- **A model with no discriminated relation**: `DiscriminatedRelationKey`
+  resolves to `never`, `CorrelateDiscriminator` returns `Base` unchanged — every
+  model but `Revision` today.

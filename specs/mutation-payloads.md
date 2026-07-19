@@ -1,0 +1,238 @@
+# Mutation payloads — `ScalarList` update ops and JSON path updates
+
+Status: **implemented** — `src/types/operators.ts`, `src/types/inputs.ts`.
+
+## Overview
+
+specs/mutations.md settles the mutation _verbs_ (singular/bulk split, streams,
+counts) and deliberately leaves the _payloads_ untouched. Without this spec, the
+payload story for the two structured column families is replacement-only:
+
+- A `ScalarList<T>` column updates only by whole-array replacement
+  (`tags: ['a']`); no append or remove without reading the row first — a
+  read-modify-write race for what Postgres does atomically with
+  `array_cat`/`array_remove`.
+- A `Json<Shape>` column updates only by whole-shape replacement — a _partial_
+  object is rejected (the shape is required in full), so touching one key means
+  writing all of them. Postgres does single-key writes atomically with
+  `jsonb_set`.
+
+Numbers already have the answer: `UpdatePayload` gives numeric columns
+`X | { increment / decrement / multiply / divide }`. This spec extends that
+established plain-value-or-ops pattern to `ScalarList` and `Json` columns —
+`push`/`remove`/`set` for lists, typed `jsonb_set` patches for JSON — with the
+JSON patch paths **derived from the column's declared `Shape`**, the same
+shape-driven philosophy as `JsonOperators` on the filter side.
+
+## Goals
+
+- `ScalarList<T>` columns accept, besides `T[]` replacement, an ops object:
+  `push` (append, one or many), `remove` (drop all occurrences, one or many),
+  `set` (explicit replacement spelling). Element types are enforced.
+- `Json<Shape>` columns accept, besides whole-`Shape` replacement,
+  `{ patch: [...] }` — an ordered list of `{ path, value }` pairs compiled to
+  chained `jsonb_set` calls, where `path` is a dotted path **computed from
+  `Shape`** (array elements addressed by numeric segment: `.keywords.0`) and
+  `value` is typed against exactly what lives at that path.
+- Ops are **update-only**: `CreatePayload` keeps plain values (nothing to
+  increment, append to, or patch on a row that doesn't exist).
+- Nullable columns keep their `| null` branch alongside the ops object.
+- Everything else in `UpdatePayload` — numeric ops, plain scalars, the whole
+  relation half — is untouched.
+
+## Non-goals
+
+- **No JSON key deletion** (`jsonb #- path` / `- key`): the column's `Shape` is
+  a closed contract, and deleting a key would make the stored value violate it.
+  Shape-driven typing makes deletion unsound by construction, not just
+  unimplemented. (Optional `Shape` keys are the escape: patch them, or replace
+  the whole column.)
+- No list positional ops (`unshift`, insert-at, `pop`) — `push`/`remove` cover
+  the roadmap; positions in a set-like array column are usually incidental.
+- No `jsonb ||` whole-object merge op — partial merge is exactly what `patch`
+  expresses, with better typing.
+- No filter-side changes: `ScalarListOperators`/`JsonOperators` in
+  `operators.ts` stay as they are.
+
+## Approach
+
+### Op types (`operators.ts`)
+
+The update ops live beside their filter cousins — `operators.ts` is the
+field-operator module, and these are field-level operators for the write path:
+
+```ts
+export type ScalarListUpdate<Type extends PGScalar> =
+  | Type[] // replace (existing spelling, unchanged)
+  | {
+    push?: Type | Type[];
+    remove?: Type | Type[];
+    set?: Type[]; // explicit replacement, for symmetry/readability
+  };
+
+// One typed patch: a dotted path into Shape plus the value at that path.
+// Arrays contribute a numeric segment and recurse on the element type.
+export type JsonPatch<T, P extends string = ''> = T extends readonly (infer E)[]
+  ?
+    | { path: `${P}.${number}`; value: E }
+    | JsonPatch<E, `${P}.${number}`>
+  : T extends JsonObject ? {
+      [K in keyof T & string]:
+        | { path: `${P}.${K}`; value: T[K] }
+        | JsonPatch<T[K], `${P}.${K}`>;
+    }[keyof T & string]
+  : never;
+
+export type JsonUpdate<Shape extends JsonPure> =
+  | Shape // whole replacement (existing spelling, still the full shape)
+  | { patch: JsonPatch<Shape>[] }; // ordered, chained jsonb_set
+```
+
+`JsonPatch` distributes `{ path; value }` pairs over the shape the same way
+`JsonObjectFilter.filter` correlates `key`/`condition` — `path` acts as the
+discriminant, so a mismatched pair is rejected, and unknown paths don't exist as
+a type at all.
+
+**`patch` as a Shape key**: `JsonUpdate` discriminates whole-replacement from
+the op form by "has a `patch` key" — ambiguous if a declared `Shape`
+legitimately has one of its own. Rather than leave that to a runtime tie-break
+rule, `Json<T>` (`core.ts`) rejects the shape outright at the type layer:
+
+```ts
+export type Json<T extends JsonPure> = T extends { patch: unknown } ? never
+  : T & JsonTag;
+```
+
+Blunt on purpose: it blocks a top-level `patch` key regardless of arity or the
+key's value type — the same "reject, don't guess" stance as the dead-knob
+tombstones elsewhere in this layer. A model author who wants a JSON field with
+that name has to rename it; the ambiguity can no longer be authored, so there's
+nothing left for a runtime to resolve.
+
+### `UpdatePayload` scalar half (`inputs.ts`)
+
+The scalar half consults the tagged `Model[Key]` per key — the exact maneuver
+`WhereCondition` already performs with `Unwrap<T, Till>` — and only then falls
+through to the existing number/plain branches:
+
+```ts
+{
+  [Key in keyof _ScalarPart]?: Key extends keyof Model ? Unwrap<
+      NonNullable<Model[Key]>,
+      ScalarList<PGScalar>
+    > extends ScalarList<infer Type> ?
+        | ScalarListUpdate<Unwrap<Type>>
+        | Extract<_ScalarPart[Key], null>
+    : Unwrap<
+      NonNullable<Model[Key]>,
+      Json<JsonPure>
+    > extends Json<infer Shape extends JsonPure> ?
+        | JsonUpdate<Shape>
+        | Extract<_ScalarPart[Key], null>
+    : /* existing number-ops / plain-value branches, unchanged */
+    : never;
+}
+```
+
+`NonNullable` + `Extract<_ScalarPart[Key], null>` preserve the nullable
+contract: a nullable list/JSON column still accepts `null` (set the column to
+NULL) alongside the ops object.
+
+The list-element unwrap is the untargeted `Unwrap<Type>`, not
+`Unwrap<Type, PGScalar>` — a `Till` bound would stop at the first
+`PGScalar`-assignable type, which a branded element (`UUID`, `Enum<T>`) already
+is, leaking the brand into `push`/`remove`/`set`. Same fix as the filter-side
+`ScalarListOperators` (specs/scalars.md).
+
+`CreatePayload` is untouched: it already takes plain `T[]`/whole `Shape` values
+through `UnwrapModel`, which is the correct create-side surface.
+
+### Client-surface examples
+
+```ts
+// ScalarList — atomic list surgery, no read-modify-write
+await client.user.update({
+  where: { id: 1 },
+  data: { tags: { push: 'typescript' } },
+});
+await client.user.update({
+  where: { id: 1 },
+  data: { tags: { remove: ['spam', 'test'], push: 'clean' } }, // remove, then push
+});
+
+// Json — typed jsonb_set patches
+await client.user.update({
+  where: { id: 1 },
+  data: {
+    settings: {
+      patch: [
+        { path: '.theme', value: 'dark' },
+        { path: '.notifications', value: false },
+      ], // applied in order
+    },
+  },
+});
+
+// Replacement spellings still work exactly as before
+await client.user.update({
+  where: { id: 1 },
+  data: { tags: ['a'], settings: { theme: 'light', notifications: true } },
+});
+
+// Compile errors:
+client.user.update({ where: { id: 1 }, data: { tags: { push: 1 } } }); // element type enforced
+client.user.update({
+  where: { id: 1 },
+  data: { settings: { patch: [{ path: '.theme', value: 1 }] } }, // value typed against the path
+});
+client.user.update({
+  where: { id: 1 },
+  data: { settings: { patch: [{ path: '.nope', value: 'x' }] } }, // unknown path
+});
+client.user.update({
+  where: { id: 1 },
+  data: { settings: { theme: 'dark' } }, // partial whole-shape still rejected — patch is the partial spelling
+});
+client.user.create({ data: { /* … */ tags: { push: 'a' } } }); // ops are update-only
+```
+
+## Decisions
+
+| Decision                | Choice                                                      | Why                                                                                                                                                       |
+| ----------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Op spelling             | Plain value \| ops object, per column                       | The pattern numeric columns already established (`X \| { increment … }`); no new payload-wide syntax to learn.                                            |
+| Ops placement           | `operators.ts`, beside the filter operators                 | Field-level operators; keeps `inputs.ts` about assembling payloads, not defining op vocabularies.                                                         |
+| List `remove`           | Drops **all** occurrences (`array_remove` semantics)        | Matches the Postgres primitive 1:1; remove-first-occurrence has no native spelling and would imply read-modify-write.                                     |
+| List op mixing          | `remove` + `push` legal in one op; remove applies first     | "Replace these members" is the common real use; fixed order makes it deterministic. `set` with either is legal type-wise but pointless.                   |
+| JSON partial spelling   | `{ patch: [{ path, value }] }`, paths computed from `Shape` | Correlated-pair discrimination is the house JSON style (`JsonObjectFilter.filter`); untyped `` `.${string}` `` paths rejected — the shape is right there. |
+| Patch list, not one     | Always an array, applied in order                           | Multi-key touches are the norm; order resolves overlapping paths (last write wins, chained `jsonb_set`).                                                  |
+| JSON key deletion       | Excluded                                                    | Would violate the declared `Shape` — unsound under shape-driven typing, not just unimplemented.                                                           |
+| Create side             | Plain values only, unchanged                                | Ops describe a delta against an existing value; a create has none.                                                                                        |
+| Nullable columns        | `null` stays a sibling of the ops object                    | Setting a nullable column to NULL is a replacement, not an op; `Extract<…, null>` carries it through the new branches.                                    |
+| `patch`-named Shape key | Rejected outright (`Json<T>` collapses to `never`)          | A Shape's own `patch` key collides with the op-form discriminant. Blocking the name at authoring time beats a runtime guessing rule.                      |
+
+## Edge cases
+
+- **`push` on a NULL list column**: `array_cat(NULL, …)` is NULL in Postgres;
+  the runtime coalesces (`COALESCE(col, '{}')`) before appending, so `push` on
+  NULL yields a one-element list. `remove` on NULL stays NULL.
+- **Patching an optional `Shape` key**: legal — `jsonb_set`'s `create_missing`
+  default inserts it. Paths are shape-derived, so a patch can never address a
+  path whose _parents_ are absent-by-type.
+- **Array-index paths past the end** (`.keywords.99` on a 2-element array):
+  type-legal (`${number}` can't know lengths); `jsonb_set` appends at the end
+  for out-of-range indices — documented runtime semantics, not a type error.
+- **Overlapping patches** (`.a` then `.a.b`): applied in order, later patches
+  see earlier results — the only coherent reading under chained `jsonb_set`.
+- **`remove` then `push` of the same element**: net effect "move to end" — falls
+  out of the fixed order.
+- **Empty ops object** (`tags: {}`): type-legal, a no-op. Same stance as
+  `createMany`'s empty `data: []`.
+- **Bulk forms**: `updateMany` carries the same `UpdatePayload`, so ops apply
+  per matched row — the atomic win (`tags: { push: 'x' }` on a thousand rows is
+  one statement, no reads).
+
+## Out of scope
+
+- Soft-delete interplay — owned by specs/soft-delete.md. (First-class revision
+  capture was cut from the roadmap; "Revision is just a table".)

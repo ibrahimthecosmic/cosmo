@@ -1,0 +1,3204 @@
+// Type-level regression tests for the ORM type layer.
+//
+// This file is never executed — it exists to be type-checked:
+//
+//   flow check playground/type-tests.ts   (or: flow task check)
+//
+// Each assertion either constructs a type that must be accepted, or pins a
+// rejection with `@ts-expect-error` — an unused directive fails the check, so
+// a green run proves both directions. The H1–H4 / "cleanup pass" section names
+// are historical labels from the original type-system audit; each section's
+// comment states what it pins.
+//
+// Two harness caveats learned empirically:
+// - Unknown keys through the generic client methods are policed by
+//   `Strict<Q, Shape>` on the parameter (audit B-9): excess-property
+//   freshness through generic inference was erratic and never covered
+//   non-literal arguments, so exactness is enforced structurally. Key-level
+//   rejections report on the offending property; whole-object mode-mixing
+//   rejections (select ⟂ include, cursor ⟂ page, pruned without its keys)
+//   report at the argument. The `never`-tombstones on the query shapes stay
+//   load-bearing: they keep `keyof` symmetric across union branches, which
+//   Strict's key check relies on.
+// - `@ts-expect-error` must sit directly above the line the error is reported
+//   on (usually the offending property), so rejections are written property-
+//   per-line to stay stable under `deno fmt`.
+
+import type { Models } from './models.ts';
+import type {
+  AggregateQuery,
+  AggregateResult,
+  Auto,
+  Client,
+  CreatePayload,
+  CustomConfig,
+  CustomResolver,
+  CustomSqlResolver,
+  Enum,
+  FindOneQuery,
+  FKey,
+  GeoShape,
+  GroupByQuery,
+  HasOneThrough,
+  I18nTable,
+  Include,
+  Json,
+  JsonOperators,
+  Nullable,
+  Numeric,
+  OffsetFindManyQuery,
+  OrderByScalar,
+  PKey,
+  QueryPromise,
+  RangeValue,
+  RestoreManyQuery,
+  RestoreQuery,
+  Result,
+  ScalarKey,
+  ScalarList,
+  Select,
+  StripModelTags,
+  TransactionClient,
+  TranslatableKey,
+  TsVector,
+  Unique,
+  UniqueWhere,
+  Unwrap,
+  UnwrapModel,
+  UpdatePayload,
+  UUID,
+  Where,
+} from '../src/types/mod.ts';
+
+type Eq<A, B> = [A] extends [B] ? [B] extends [A] ? true : false : false;
+type Expect<T extends true> = T;
+type Has<K extends PropertyKey, T> = K extends keyof T ? true : false;
+
+type User = Models['user']['withRelations'];
+type Article = Models['article']['withRelations'];
+
+declare const client: Client<Models>;
+
+// ---------------- H1 — Unwrap keeps ScalarList element precision ----------
+
+void client.user.findMany({ where: { tags: { eq: ['a'] } } });
+void client.user.findMany({
+  where: {
+    // @ts-expect-error H1: ScalarList<string> rejects number elements
+    tags: { eq: [1, 2, 3] },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error H1: ScalarList<string> rejects boolean elements
+    tags: { eq: [true] },
+  },
+});
+
+// ---------------- H2 — Custom<T> is read-only --------------------------
+
+type _h2a = Expect<Eq<Has<'totalFBFriends', CreatePayload<User>>, false>>;
+type _h2b = Expect<Eq<Has<'totalFBFriends', UpdatePayload<User>>, false>>;
+
+const _h2c: CreatePayload<User> = {
+  name: 'a',
+  email: 'a@b.c',
+  tags: [],
+  settings: { theme: 'dark', notifications: true },
+  // @ts-expect-error H2: Custom columns are rejected on create
+  totalFBFriends: 5,
+};
+
+// ---------------- H3 — $execute is a postgres.js tagged template --------
+
+void client.$execute`SELECT * FROM users WHERE id = ${1}`;
+
+// Housekeeping (2026-07-18): $execute lives on BaseClient, so both
+// transaction clients carry it too — raw SQL can ride a typed transaction.
+declare const tx: TransactionClient<Models>;
+void tx.$execute`SELECT * FROM users WHERE id = ${1}`;
+
+// ---------------- H4 — select ⟂ include / omit --------------------------
+
+void client.user.findOne({ select: { email: true } });
+void client.user.findOne({
+  include: { Profile: true },
+  omit: { email: true },
+});
+// Mode-mixing rejections report at the argument since the Strict overload
+// rework (audit B-9): the object matches no SelectOmitInclude constituent, so
+// the whole call fails rather than one property.
+// @ts-expect-error H4: select is exclusive with include
+void client.user.findOne({
+  select: { email: true },
+  include: { Profile: true },
+});
+// @ts-expect-error H4: select is exclusive with omit
+void client.user.findOne({
+  select: { email: true },
+  omit: { email: true },
+});
+
+// ---------------- JSON operators — shape-driven ------------------------
+
+type Settings = { theme: string; notifications: boolean };
+
+void client.user.findMany({
+  where: {
+    settings: {
+      as: 'object',
+      where: { filter: { key: 'theme', condition: { eq: 'dark' } } },
+    },
+  },
+});
+void client.user.findMany({
+  where: {
+    settings: {
+      // @ts-expect-error JSON: `as` must match the column shape
+      as: 'string',
+    },
+  },
+});
+void client.user.findMany({
+  where: {
+    settings: {
+      as: 'object',
+      // @ts-expect-error JSON: eq must match the column shape
+      where: { eq: { theme: 123, notifications: true } },
+    },
+  },
+});
+
+// ---------------- JSON operators — key/condition correlated -------------
+
+const _j1: JsonOperators<Settings> = {
+  as: 'object',
+  where: { filter: { key: 'theme', condition: { contains: 'dark' } } },
+};
+const _j2: JsonOperators<Settings> = {
+  as: 'object',
+  where: { filter: { key: 'notifications', condition: true } },
+};
+const _j3: JsonOperators<Settings> = {
+  as: 'object',
+  // @ts-expect-error JSON: string key cannot take a boolean condition
+  where: { filter: { key: 'theme', condition: true } },
+};
+const _j4: JsonOperators<Settings> = {
+  as: 'object',
+  // @ts-expect-error JSON: boolean key cannot take string operators
+  where: { filter: { key: 'notifications', condition: { contains: 'x' } } },
+};
+
+// End-to-end through Where<Model>.
+const _j5: Where<User> = {
+  settings: {
+    as: 'object',
+    where: { filter: { key: 'theme', condition: { eq: 'dark' } } },
+  },
+};
+const _j6: Where<User> = {
+  settings: {
+    as: 'object',
+    // @ts-expect-error JSON: key/condition mismatch through Where<Model>
+    where: { filter: { key: 'notifications', condition: { eq: 'dark' } } },
+  },
+};
+
+// ---------------- Cleanup pass — Custom<T> opt-in on reads --------------
+
+type DefaultUser = Result<User>;
+type _r1 = Expect<Eq<Has<'totalFBFriends', DefaultUser>, false>>;
+type _r2 = Expect<Eq<DefaultUser['email'], string>>;
+
+// Opt-in via explicit select.
+type SelectedUser = Result<User, { totalFBFriends: true; email: true }>;
+type _r3 = Expect<Eq<SelectedUser['totalFBFriends'], number>>;
+
+// A relation pulled in with `include: { User: true }` gets the default
+// (Custom-free) shape too.
+type ArticleWithUser = Result<Article, undefined, undefined, { User: true }>;
+type _r4 = Expect<Eq<Has<'totalFBFriends', ArticleWithUser['User']>, false>>;
+type _r5 = Expect<Eq<ArticleWithUser['User']['email'], string>>;
+
+// Nested select on an array relation resolves precisely.
+type UserWithTitles = Result<User, { Articles: { select: { title: true } } }>;
+type _r6 = Expect<Eq<UserWithTitles['Articles'], { title: string }[]>>;
+
+// ---------------- Cleanup pass — pagination lives on findMany -----------
+
+void client.user.findMany({ page: 1, pageSize: 10 });
+void client.user.findOne({
+  // @ts-expect-error page belongs to findMany only
+  page: 1,
+});
+void client.user.findOne({
+  // @ts-expect-error pageSize belongs to findMany only
+  pageSize: 10,
+});
+
+// ---------------- Cleanup pass — create / createMany split --------------
+
+const userPayload = {
+  name: 'a',
+  email: 'a@b.c',
+  tags: ['x'],
+  settings: { theme: 'dark', notifications: true },
+};
+
+void client.user.create({ data: userPayload });
+void client.user.createMany({ data: [userPayload], skipDuplicates: true });
+
+void client.user.create({
+  // @ts-expect-error create no longer accepts an array
+  data: [userPayload],
+});
+void client.user.create({
+  data: userPayload,
+  // @ts-expect-error skipDuplicates lives on createMany
+  skipDuplicates: true,
+});
+// @ts-expect-error createMany requires an array
+void client.user.createMany({ data: userPayload });
+
+// ---------------- Cleanup pass — orderBy JSON path needs a leading dot --
+
+void client.article.findMany({
+  orderBy: { meta: { path: '.description', dir: 'asc' } },
+});
+void client.article.findMany({
+  // @ts-expect-error path must start with '.'
+  orderBy: { meta: { path: 'description', dir: 'asc' } },
+});
+
+// ---------------- Relation payload branches (tag-based matching) --------
+
+// BelongsTo: create/connect and update branches.
+void client.article.create({
+  data: {
+    userId: 1,
+    title: 't',
+    slug: 's',
+    content: 'c',
+    tags: [],
+    meta: { description: 'd', keywords: [] },
+    User: { connect: { where: { email: 'a@b.c' } } },
+  },
+});
+void client.article.update({
+  where: { id: 1 },
+  data: { User: { name: 'renamed' } },
+});
+void client.article.create({
+  data: {
+    userId: 1,
+    title: 't',
+    slug: 's',
+    content: 'c',
+    tags: [],
+    meta: { description: 'd', keywords: [] },
+    // @ts-expect-error unknown column in connect.where
+    User: { connect: { where: { bogus: 1 } } },
+  },
+});
+
+// HasManyThrough: create branch (User.Friends through FriendShip).
+void client.user.create({
+  data: {
+    ...userPayload,
+    Friends: { create: { data: [{ relation: userPayload }] } },
+  },
+});
+
+// HasMany: nested create off a HasMany relation.
+void client.user.create({
+  data: {
+    ...userPayload,
+    Articles: {
+      create: {
+        data: [{
+          title: 't',
+          slug: 's',
+          content: 'c',
+          tags: [],
+          meta: { description: 'd', keywords: [] },
+        }],
+      },
+    },
+  },
+});
+
+// ---------------- Where / update still functional ----------------------
+
+void client.user.update({
+  where: { id: 1 },
+  data: { name: 'x', Articles: { set: [{ id: 1 }] } },
+});
+void client.user.findMany({
+  where: { Articles: { some: { title: { contains: 'a' } } } },
+});
+void client.user.findMany({
+  where: { OR: [{ name: 'a' }, { name: { startsWith: 'b' } }] },
+});
+
+// ---------------- §4 — count takes no pagination -----------------------
+
+void client.user.count({ where: { name: 'a' } });
+void client.user.count({
+  // @ts-expect-error count has no page (pagination is meaningless for a count)
+  page: 1,
+});
+void client.user.count({
+  // @ts-expect-error count has no pageSize
+  pageSize: 10,
+});
+
+// ---------------- Scalar keeps `null` — nullable scalar selection ------
+
+// Regression guard for the `null`-in-`Scalar` invariant (analysis §4): a
+// nullable scalar column must select as `T | null`, NOT recurse as a model.
+// Dropping `null` from `Scalar` regressed exactly this.
+type ProfileM = Models['profile']['withRelations'];
+type SelectedProfile = Result<ProfileM, { age: true }>;
+type _s1 = Expect<Eq<SelectedProfile['age'], number | null>>;
+
+// Housekeeping (2026-07-18): UpdatePayload accepts `null` on a plain nullable
+// scalar — the ScalarList/Json branches already re-added it via Extract, the
+// plain branch dropped it during the `infer X | undefined | null` match.
+void client.profile.update({ where: { id: 1 }, data: { bio: null } });
+void client.profile.update({
+  where: { id: 1 },
+  data: {
+    // @ts-expect-error id is not nullable, and not a scalar list/json either
+    id: null,
+  },
+});
+
+// ---------------- §4 — FKeys optional on create ------------------------
+
+// FK omitted, relation wired through `connect`.
+void client.article.create({
+  data: {
+    title: 't',
+    slug: 's',
+    content: 'c',
+    tags: [],
+    meta: { description: 'd', keywords: [] },
+    User: { connect: { where: { email: 'a@b.c' } } },
+  },
+});
+// FK supplied directly is still accepted (see the BelongsTo section above).
+// Non-FK required scalars stay required.
+void client.article.create({
+  // @ts-expect-error title is a required non-FK scalar
+  data: {
+    userId: 1,
+    slug: 's',
+    content: 'c',
+    tags: [],
+    meta: { description: 'd', keywords: [] },
+  },
+});
+// FK type is still enforced when supplied.
+void client.article.create({
+  data: {
+    // @ts-expect-error userId must be numeric
+    userId: 'x',
+    title: 't',
+    slug: 's',
+    content: 'c',
+    tags: [],
+    meta: { description: 'd', keywords: [] },
+  },
+});
+
+// ---------------- Cursor pagination (specs/pagination.md) ----------------
+
+type FriendShip = Models['friendShip']['withRelations'];
+
+// UniqueWhere's PK branch is the plain, fully-required PK (composite PKs
+// need every column); other keys are never-blocked so extras fail even
+// through the generic-inference freshness gap. (Since specs/unique.md it is
+// a union of selector branches — Extract pins the PK branch.)
+type _cp1 = Expect<
+  Eq<Extract<UniqueWhere<User>, { id: number }>['id'], number>
+>;
+type _cp2 = Expect<
+  Eq<
+    Pick<UniqueWhere<FriendShip>, 'userId' | 'friendId'>,
+    { userId: number; friendId: number }
+  >
+>;
+
+// Cursor mode: accepted shape, and the result is the cursor surface (no
+// offset members), carrying the select through to the rows.
+const cursorPage = client.user.findMany({
+  cursor: { id: 42 },
+  take: 20,
+  skip: 1,
+  orderBy: { id: 'asc' },
+  where: { name: { contains: 'a' } },
+  subscribe: true,
+});
+type _cp3 = Expect<Has<'endCursor', typeof cursorPage>>;
+type _cp4 = Expect<Eq<Has<'pages', typeof cursorPage>, false>>;
+type _cp5 = Expect<
+  Eq<typeof cursorPage['endCursor'], UniqueWhere<User> | null>
+>;
+
+// Negative take walks backward; composite-PK cursors work.
+void client.user.findMany({
+  cursor: { id: 42 },
+  take: -20,
+  orderBy: { id: 'asc' },
+});
+void client.friendShip.findMany({
+  cursor: { userId: 1, friendId: 2 },
+  take: 10,
+  orderBy: { userId: 'asc' },
+});
+void client.friendShip.findMany({
+  // @ts-expect-error composite PK cursor must supply every PK column
+  cursor: { userId: 1 },
+  take: 10,
+  orderBy: { userId: 'asc' },
+});
+
+// Offset mode is unchanged and keeps the offset surface.
+const offsetPage = client.user.findMany({
+  page: 1,
+  pageSize: 10,
+  subscribe: true,
+});
+type _cp6 = Expect<Has<'pages', typeof offsetPage>>;
+type _cp7 = Expect<Eq<Has<'endCursor', typeof offsetPage>, false>>;
+
+// The two modes are mutually exclusive. Reported at the argument since the
+// Strict overload rework (audit B-9): the mix matches neither pagination
+// branch, so the whole call fails rather than the `page` property.
+// @ts-expect-error page cannot combine with cursor
+void client.user.findMany({
+  cursor: { id: 1 },
+  take: 10,
+  orderBy: { id: 'asc' },
+  page: 1,
+});
+// @ts-expect-error take is cursor-mode only
+void client.user.findMany({ take: 10 });
+// @ts-expect-error skip is cursor-mode only
+void client.user.findMany({ skip: 5 });
+
+// Cursor mode requires orderBy and take.
+// @ts-expect-error orderBy is required with cursor
+void client.user.findMany({ cursor: { id: 1 }, take: 10 });
+// @ts-expect-error take is required with cursor
+void client.user.findMany({ cursor: { id: 1 }, orderBy: { id: 'asc' } });
+
+// The cursor is a plain, complete PK — no operators, no extra fields.
+void client.user.findMany({
+  // @ts-expect-error cursor must contain the PK
+  cursor: {},
+  take: 10,
+  orderBy: { id: 'asc' },
+});
+void client.user.findMany({
+  // @ts-expect-error cursor takes a plain value, not operators
+  cursor: { id: { gt: 1 } },
+  take: 10,
+  orderBy: { id: 'asc' },
+});
+void client.user.findMany({
+  // @ts-expect-error non-PK fields don't belong in cursor
+  cursor: { id: 1, name: 'x' },
+  take: 10,
+  orderBy: { id: 'asc' },
+});
+
+// Cursor-mode subscription payload has data but no count.
+const cursorSelected = client.user.findMany({
+  cursor: { id: 1 },
+  take: 5,
+  orderBy: { id: 'asc' },
+  select: { id: true },
+  subscribe: true,
+});
+cursorSelected.on('data', (d) => {
+  type _row = Expect<Eq<typeof d['data'][number], { id: number }>>;
+  // @ts-expect-error no count in cursor-mode subscription payload
+  d.count;
+});
+
+// Nested relation reads stay offset-only.
+void client.user.findMany({
+  include: { Articles: { page: 1, pageSize: 5 } },
+});
+void client.user.findMany({
+  include: {
+    Articles: {
+      // @ts-expect-error cursor is top-level findMany only
+      cursor: { id: 1 },
+    },
+  },
+});
+
+// UniqueWhere (upsert, né updateOrCreate) requires the full PK.
+const createUser = {
+  name: 'x',
+  email: 'y',
+  tags: ['t'],
+  settings: { theme: 'dark', notifications: true },
+};
+void client.user.upsert({
+  where: { id: 1 },
+  update: {},
+  create: createUser,
+});
+void client.user.upsert({
+  // @ts-expect-error empty unique where no longer compiles
+  where: {},
+  update: {},
+  create: createUser,
+});
+
+// ---------------- Views & materialized views (specs/views.md) -----------
+
+type ArticleStatsView = Models['articleStats']['withRelations'];
+
+// Full read surface present on a view.
+void client.articleStats.findOne({ where: { commentCount: { gt: 10 } } });
+void client.articleStats.findMany({ page: 1, pageSize: 10 });
+void client.articleStats.count();
+void client.articleStats.aggregate({ _max: { commentCount: true } });
+void client.articleStats.groupBy({ by: ['title'] });
+
+// Mutations are absent, not never-typed.
+type _vw1 = Expect<Eq<Has<'create', typeof client.articleStats>, false>>;
+type _vw2 = Expect<Eq<Has<'createMany', typeof client.articleStats>, false>>;
+type _vw3 = Expect<Eq<Has<'update', typeof client.articleStats>, false>>;
+type _vw4 = Expect<Eq<Has<'upsert', typeof client.articleStats>, false>>;
+type _vw5 = Expect<Eq<Has<'delete', typeof client.articleStats>, false>>;
+type _vw5a = Expect<
+  Eq<Has<'updateMany', typeof client.articleStats>, false>
+>;
+type _vw5b = Expect<
+  Eq<Has<'deleteMany', typeof client.articleStats>, false>
+>;
+
+// $refresh exists on materialized views only.
+void client.trendingArticle.$refresh();
+void client.trendingArticle.$refresh({ concurrently: true });
+type _vw6 = Expect<Eq<Has<'$refresh', typeof client.articleStats>, false>>;
+type _vw7 = Expect<Eq<Has<'create', typeof client.trendingArticle>, false>>;
+
+// Brand keys never surface as columns. (Selection pinned via direct
+// annotation — generic inference skips excess-property freshness.)
+const _vwSel: Select<StripModelTags<ArticleStatsView>> = {
+  articleId: true,
+  // @ts-expect-error __view is a brand, not a column
+  __view: true,
+};
+const statsPromise = client.articleStats.findOne();
+type StatsRow = NonNullable<Awaited<typeof statsPromise>>;
+type _vw8 = Expect<
+  Eq<keyof StatsRow, 'articleId' | 'title' | 'commentCount'>
+>;
+
+// Cursor pagination works on a view with a tagged PKey…
+void client.articleStats.findMany({
+  cursor: { articleId: 10 },
+  take: 20,
+  orderBy: { articleId: 'asc' },
+});
+// …and a PK-less model has no unique where at all.
+type _vw9 = Expect<Eq<UniqueWhere<{ name: string }>, never>>;
+
+// ---------------- Partitions (specs/partitions.md) ----------------------
+
+// Unannotated cross-partition scans stay legal; tables keep mutations.
+void client.pageView.findMany({ where: { path: '/home' } });
+void client.pageView.findMany({ pruned: false, where: { path: '/home' } });
+void client.pageView.create({
+  data: { occurredAt: new Date(), path: '/home', userId: null },
+});
+
+// pruned: true requires the partition key in where, on every where-bearing op.
+void client.pageView.findMany({
+  pruned: true,
+  where: {
+    occurredAt: { gte: new Date('2026-01-01'), lt: new Date('2026-02-01') },
+    path: '/home',
+  },
+  page: 1,
+  pageSize: 50,
+});
+void client.pageView.deleteMany({
+  pruned: true,
+  where: { occurredAt: { lt: new Date('2025-01-01') } },
+});
+void client.pageView.updateMany({
+  pruned: true,
+  where: { occurredAt: { gte: new Date('2026-01-01') }, path: '/x' },
+  data: { path: '/y' },
+});
+void client.pageView.count({
+  pruned: true,
+  where: { occurredAt: { gte: new Date('2026-01-01') } },
+});
+void client.pageView.aggregate({
+  pruned: true,
+  where: { occurredAt: { gte: new Date('2026-01-01') } },
+  _count: true,
+});
+
+// Reported at the argument since the Strict overload rework (audit B-9): the
+// incomplete where matches neither PartitionPruning branch as a whole.
+// @ts-expect-error partition key occurredAt missing from where
+void client.pageView.findMany({
+  pruned: true,
+  where: { path: '/home' },
+});
+// @ts-expect-error pruned: true requires where
+void client.pageView.findMany({ pruned: true });
+
+// Non-partitioned models reject the flag entirely — even pruned: false.
+void client.user.findMany({
+  // @ts-expect-error user is not partitioned
+  pruned: true,
+  where: { id: 1 },
+});
+void client.user.findMany({
+  // @ts-expect-error pruned is never-blocked on non-partitioned models
+  pruned: false,
+});
+
+// PKey<PartitionKey<Date>> composition: the cursor needs the composite PK,
+// and pruning composes with cursor pagination.
+void client.pageView.findMany({
+  cursor: { id: 1, occurredAt: new Date() },
+  take: 10,
+  orderBy: { occurredAt: 'asc' },
+});
+void client.pageView.findMany({
+  // @ts-expect-error occurredAt is part of the composite PK
+  cursor: { id: 1 },
+  take: 10,
+  orderBy: { occurredAt: 'asc' },
+});
+void client.pageView.findMany({
+  pruned: true,
+  where: { occurredAt: { gte: new Date('2026-01-01') } },
+  cursor: { id: 1, occurredAt: new Date() },
+  take: 10,
+  orderBy: { occurredAt: 'asc' },
+});
+
+// Unwrap strips PartitionKeyTag: occurredAt reads as a plain Date.
+const pageViewPromise = client.pageView.findOne();
+type PageViewRow = NonNullable<Awaited<typeof pageViewPromise>>;
+type _pt1 = Expect<Eq<PageViewRow['occurredAt'], Date>>;
+
+// ---------------- Mutations — singular/bulk split (specs/mutations.md) ---
+
+// Singular forms resolve the projected row directly.
+const createdPromise = client.user.create({
+  data: userPayload,
+  select: { id: true, name: true },
+});
+type CreatedRow = Awaited<typeof createdPromise>;
+type _mu1 = Expect<Eq<keyof CreatedRow, 'id' | 'name'>>;
+
+const updatedPromise = client.user.update({ where: { id: 1 }, data: {} });
+type _mu2 = Expect<Eq<Awaited<typeof updatedPromise>['email'], string>>;
+
+const deletedPromise = client.user.delete({ where: { id: 1 } });
+type _mu3 = Expect<Eq<Awaited<typeof deletedPromise>['id'], number>>;
+
+const upsertPromise = client.user.upsert({
+  where: { id: 1 },
+  update: {},
+  create: createUser,
+});
+type _mu4 = Expect<Eq<Awaited<typeof upsertPromise>['name'], string>>;
+
+// Singular update/delete take one unique selector, plain-valued.
+void client.user.update({
+  // @ts-expect-error non-unique columns are never-blocked in UniqueWhere
+  where: { name: 'x' },
+  data: {},
+});
+// @ts-expect-error delete requires the full PK
+void client.user.delete({ where: {} });
+
+// Bulk forms default to the affected-row count.
+const insertedPromise = client.user.createMany({ data: [userPayload] });
+type _mu5 = Expect<Eq<Awaited<typeof insertedPromise>, number>>;
+
+const touchedPromise = client.user.updateMany({
+  where: { email: { endsWith: '@b.c' } },
+  data: { name: 'x' },
+});
+type _mu6 = Expect<Eq<Awaited<typeof touchedPromise>, number>>;
+
+const removedPromise = client.user.deleteMany({ where: {} });
+type _mu7 = Expect<Eq<Awaited<typeof removedPromise>, number>>;
+
+// `where` is required on bulk update/delete — all-rows must be explicit.
+// @ts-expect-error updateMany requires where
+void client.user.updateMany({ data: { name: 'x' } });
+// @ts-expect-error deleteMany requires where
+void client.user.deleteMany({});
+
+// stream: true flips the return to MutationStream and unlocks projections.
+const createStream = client.user.createMany({
+  data: [userPayload],
+  stream: true,
+  skipDuplicates: true,
+  select: { id: true },
+});
+createStream.on('data', (row, index) => {
+  type _mu8 = Expect<Eq<keyof typeof row, 'id'>>;
+  type _mu9 = Expect<Eq<typeof index, number>>;
+});
+createStream.on('finish', (count, committed) => {
+  type _mu10 = Expect<Eq<typeof count, number>>;
+  type _mu11 = Expect<Eq<typeof committed, boolean>>;
+});
+// @ts-expect-error loading was dropped from the mutation stream
+createStream.on('loading', () => {});
+
+const updateStream = client.user.updateMany({
+  where: {},
+  data: { name: 'x' },
+  stream: true,
+  continueOnError: true,
+});
+type _mu12 = Expect<Eq<Has<'then', typeof updateStream>, false>>;
+type _mu13 = Expect<Eq<Has<'on', typeof updateStream>, true>>;
+
+const deleteStream = client.user.deleteMany({ where: {}, stream: true });
+type _mu14 = Expect<Eq<Has<'on', typeof deleteStream>, true>>;
+
+// Projections and stream flags stay in their lane.
+void client.user.createMany({
+  data: [userPayload],
+  // @ts-expect-error projections require stream: true
+  select: { id: true },
+});
+// @ts-expect-error continueOnError requires stream: true
+void client.user.createMany({
+  data: [userPayload],
+  continueOnError: true,
+});
+void client.user.create({
+  data: userPayload,
+  // @ts-expect-error stream is bulk-only
+  stream: true,
+});
+
+// ---------------- Unique columns (specs/unique.md) ------------------------
+
+const articlePayload = {
+  userId: 1,
+  title: 't',
+  slug: 's',
+  content: 'c',
+  tags: ['x'],
+  meta: { description: 'd', keywords: ['k'] },
+};
+
+// Singular mutations accept any unique selector: a single-column unique, a
+// compound group (flat, every column required), or the PK as before. The
+// compound example lives on Video since Article.title became translated
+// (specs/i18n.md forbids Unique on translated columns).
+type Video = Models['video']['withRelations'];
+const videoPayload = {
+  authorId: 1,
+  title: 't',
+  url: 'https://v',
+  meta: { description: 'd', keywords: ['k'] },
+};
+
+void client.user.update({ where: { email: 'a@b.c' }, data: { name: 'x' } });
+void client.article.delete({ where: { slug: 'hello-world' } });
+void client.video.upsert({
+  where: { authorId: 1, title: 't' },
+  update: { url: 'https://v2' },
+  create: videoPayload,
+});
+
+// Cursor pagination anchors on any unique selector too.
+void client.article.findMany({
+  cursor: { slug: 'hello-world' },
+  take: 10,
+  orderBy: { slug: 'asc' },
+});
+
+// Exactly one selector — pinned via direct annotation (generic inference
+// skips excess-property freshness; the never-blocks do the work).
+const _uq1: UniqueWhere<Article> = { slug: 's' };
+const _uq2: UniqueWhere<Video> = { authorId: 1, title: 't' };
+// @ts-expect-error two selectors cannot mix
+const _uq3: UniqueWhere<Article> = { id: 1, slug: 's' };
+// @ts-expect-error partial compound — every group column is required
+const _uq4: UniqueWhere<Video> = { authorId: 1 };
+// @ts-expect-error empty object is not a unique selector
+const _uq5: UniqueWhere<Article> = {};
+
+// connect is unique-keyed everywhere; to-many connect takes one selector
+// per row.
+void client.article.create({
+  data: {
+    ...articlePayload,
+    User: {
+      connect: {
+        // @ts-expect-error connect requires a unique selector, name is not one
+        where: { name: 'x' },
+      },
+    },
+  },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    Articles: {
+      set: [],
+      connect: { where: [{ slug: 's' }, { id: 2 }] },
+    },
+  },
+});
+// …and the compound selector works in to-many connect too (via Video).
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    Videos: {
+      set: [],
+      connect: { where: [{ authorId: 1, title: 't' }] },
+    },
+  },
+});
+
+// Nullable unique columns select with the null stripped: a NULL never
+// identifies one row.
+interface HandleModel {
+  id: PKey<Numeric<number>>;
+  handle: Nullable<Unique<string>>;
+}
+const _uq6: UniqueWhere<HandleModel> = { handle: 'h' };
+const _uq7: UniqueWhere<HandleModel> = {
+  // @ts-expect-error null never identifies a row
+  handle: null,
+};
+
+// A PK-less model with a unique column regains singular addressing (a model
+// with neither stays never — pinned as _vw9 above).
+type _uq8 = Expect<
+  Eq<UniqueWhere<{ code: Unique<string>; label: string }>['code'], string>
+>;
+
+// Unwrap strips UniqueTag end-to-end: reads, payloads, and general where
+// filters see the plain type (operators stay available on unique columns).
+type _uq9 = Expect<Eq<Result<Article>['slug'], string>>;
+type _uq10 = Expect<Eq<CreatePayload<Article>['slug'], string>>;
+void client.user.findMany({ where: { email: { contains: '@' } } });
+
+// ---------------- Aggregates (specs/aggregates.md) ------------------------
+
+// Relation _count in include: plain, filtered, and alongside real relations.
+const countedPromise = client.article.findOne({
+  where: { id: 1 },
+  include: {
+    Comments: true,
+    _count: {
+      select: {
+        Comments: { where: { parentId: { isNull: true } } },
+        Revisions: true,
+      },
+    },
+  },
+});
+type CountedArticle = NonNullable<Awaited<typeof countedPromise>>;
+type _ag1 = Expect<
+  Eq<CountedArticle['_count'], { Comments: number; Revisions: number }>
+>;
+type _ag2 = Expect<Has<'Comments', CountedArticle>>;
+
+// _count: true shorthand counts every list relation.
+const allCountsPromise = client.user.findOne({ include: { _count: true } });
+type AllCounts = NonNullable<Awaited<typeof allCountsPromise>>['_count'];
+type _ag3 = Expect<Eq<AllCounts['Articles'], number>>;
+type _ag4 = Expect<Eq<AllCounts['Comments'], number>>;
+
+// _count works in select too, and to-one relations are not countable.
+const selCountPromise = client.article.findOne({
+  select: { id: true, _count: { select: { Comments: true } } },
+});
+type _ag5 = Expect<
+  Eq<
+    NonNullable<Awaited<typeof selCountPromise>>,
+    { id: number; _count: { Comments: number } }
+  >
+>;
+void client.article.findOne({
+  include: {
+    _count: {
+      select: {
+        // @ts-expect-error to-one relation (BelongsTo) is not countable
+        User: true,
+      },
+    },
+  },
+});
+
+// aggregate(): Date in _min/_max, column-typed values, nullable results
+// (the set can be empty), and no query-member leakage.
+const aggPromise = client.article.aggregate({
+  _avg: { userId: true },
+  _sum: { userId: true },
+  _max: { createdAt: true },
+  _min: { title: true },
+  _count: true,
+});
+type Agg = Awaited<typeof aggPromise>;
+type _ag6 = Expect<Eq<Agg['_avg']['userId'], number | null>>;
+type _ag7 = Expect<Eq<Agg['_sum']['userId'], number | null>>;
+type _ag8 = Expect<Eq<Agg['_max']['createdAt'], Date | null>>;
+type _ag9 = Expect<Eq<Agg['_min']['title'], string | null>>;
+type _ag10 = Expect<Eq<Agg['_count'], number>>;
+type _ag11 = Expect<Eq<Has<'where', Agg>, false>>;
+void client.article.aggregate({
+  _avg: {
+    // @ts-expect-error _avg needs a Numeric column
+    title: true,
+  },
+});
+
+// Housekeeping (2026-07-18): orderBy/page/pageSize are meaningless on
+// aggregate()'s single-row result — rejected, unlike groupBy() below where
+// pagination is over groups. Direct annotation, not the generic client
+// method: excess-property freshness doesn't apply through inferred `Q`.
+const _ag12: AggregateQuery<Article> = {
+  _count: true,
+  // @ts-expect-error orderBy is meaningless on aggregate()'s one-row result
+  orderBy: { id: 'asc' },
+};
+const _ag13: AggregateQuery<Article> = {
+  _count: true,
+  // @ts-expect-error page is meaningless on aggregate()'s one-row result
+  page: 1,
+};
+const _ag14: AggregateQuery<Article> = {
+  _count: true,
+  // @ts-expect-error pageSize is meaningless on aggregate()'s one-row result
+  pageSize: 10,
+};
+
+// groupBy(): by-columns land in the row, aggregates are non-null (a group
+// always has ≥1 row) unless the column itself is Nullable.
+const commentGroups = client.comment.groupBy({
+  by: ['articleId'],
+  _count: true,
+  _max: { createdAt: true },
+  // Unlike aggregate(), pagination over groups stays legal on groupBy().
+  page: 1,
+  pageSize: 10,
+  subscribe: true,
+});
+commentGroups.on('data', (d) => {
+  type Row = typeof d['data'][number];
+  type _r1 = Expect<Eq<Row['articleId'], number>>;
+  type _r2 = Expect<Eq<Row['_max']['createdAt'], Date>>;
+  type _r3 = Expect<Eq<Row['_count'], number>>;
+});
+const ageGroups = client.profile.groupBy({
+  by: ['age'],
+  _max: { age: true },
+  subscribe: true,
+});
+ageGroups.on('data', (d) => {
+  type Row = typeof d['data'][number];
+  type _r4 = Expect<Eq<Row['age'], number | null>>;
+  type _r5 = Expect<Eq<Row['_max']['age'], number | null>>;
+});
+
+// having: aggregate blocks (column-typed _min/_max) plus by-columns only;
+// logical closers compose; `by` must be non-empty.
+void client.comment.groupBy({
+  by: ['articleId'],
+  _count: true,
+  having: {
+    articleId: { gt: 10 },
+    _count: { _all: { gt: 5 } },
+    _avg: { userId: { gt: 2 } },
+    _max: { createdAt: { gt: new Date('2026-01-01') } },
+    AND: [{ _count: { _all: { lte: 100 } } }],
+  },
+});
+void client.comment.groupBy({
+  by: ['articleId'],
+  having: {
+    // @ts-expect-error content is not in `by` — HAVING allows grouped columns only
+    content: { contains: 'x' },
+  },
+});
+void client.comment.groupBy({
+  // @ts-expect-error empty `by` is rejected — GROUP BY () is aggregate()'s job
+  by: [],
+});
+
+// ---------------- Soft delete (specs/soft-delete.md) ----------------------
+
+// Unwrap strips DeletedAtTag with nullability built in; payloads exclude the
+// column while where/orderBy/select keep it (the auto-filter is a default,
+// not a wall).
+type _sd1 = Expect<Eq<Result<Article>['deletedAt'], Date | null>>;
+type _sd2 = Expect<Eq<Has<'deletedAt', CreatePayload<Article>>, false>>;
+type _sd3 = Expect<Eq<Has<'deletedAt', UpdatePayload<Article>>, false>>;
+void client.article.findMany({
+  where: { deletedAt: { lt: new Date() } },
+  orderBy: { deletedAt: 'desc' },
+  select: { deletedAt: true },
+  onlyDeleted: true,
+});
+
+// Flags exist on every read op of a tagged model, are mutually exclusive,
+// and are never-blocked on untagged models.
+void client.article.findMany({ withDeleted: true });
+void client.article.count({ withDeleted: true });
+void client.article.aggregate({ withDeleted: true, _count: true });
+void client.article.groupBy({ by: ['userId'], onlyDeleted: true });
+void client.article.findMany({
+  withDeleted: true,
+  // @ts-expect-error withDeleted and onlyDeleted are mutually exclusive
+  onlyDeleted: true,
+});
+void client.user.findMany({
+  // @ts-expect-error user is not soft-deletable
+  withDeleted: true,
+});
+void client.user.findOne({
+  // @ts-expect-error onlyDeleted is never-blocked on untagged models
+  onlyDeleted: true,
+});
+
+// Nested relation reads carry the flags too — to-many via the embedded
+// OffsetFindManyQuery, to-one via a direct DeletedFilter intersection.
+void client.user.findOne({ include: { Articles: { onlyDeleted: true } } });
+void client.comment.findOne({ include: { Article: { withDeleted: true } } });
+void client.article.findOne({
+  include: {
+    // @ts-expect-error User (untagged) rejects the flag in nested reads
+    User: { withDeleted: true },
+  },
+});
+
+// delete is soft by default on tagged models; force hard-deletes; force +
+// onlyDeleted spells purge. Untagged models reject force, and the retired
+// `soft` placeholder is tombstoned.
+void client.article.delete({ where: { id: 1 } });
+void client.article.delete({ where: { id: 1 }, force: true });
+void client.article.deleteMany({
+  where: { deletedAt: { lt: new Date('2025-01-01') } },
+  onlyDeleted: true,
+  force: true,
+});
+void client.user.delete({
+  where: { id: 1 },
+  // @ts-expect-error force is never-blocked on untagged models
+  force: true,
+});
+void client.user.delete({
+  where: { id: 1 },
+  // @ts-expect-error soft was replaced by the DeletedAt surface
+  soft: true,
+});
+
+// Updates skip deleted rows by default; withDeleted opts in (upsert too).
+void client.article.updateMany({
+  where: { userId: 7 },
+  withDeleted: true,
+  data: { tags: [] },
+});
+void client.article.upsert({
+  where: { id: 1 },
+  withDeleted: true,
+  update: {},
+  create: articlePayload,
+});
+
+// restore/restoreMany mirror the singular/bulk split and exist only on
+// tagged models (absent, not never-typed, elsewhere — like $refresh).
+const restoredPromise = client.article.restore({
+  where: { slug: 'hello' },
+  select: { id: true, title: true },
+});
+type _sd4 = Expect<Eq<keyof Awaited<typeof restoredPromise>, 'id' | 'title'>>;
+const restoredCount = client.article.restoreMany({ where: { userId: 7 } });
+type _sd5 = Expect<Eq<Awaited<typeof restoredCount>, number>>;
+const restoreStream = client.article.restoreMany({
+  where: {},
+  stream: true,
+  select: { id: true },
+});
+restoreStream.on('data', (row) => {
+  type _sd6 = Expect<Eq<keyof typeof row, 'id'>>;
+});
+type _sd7 = Expect<Eq<Has<'restore', typeof client.user>, false>>;
+type _sd8 = Expect<Eq<Has<'restoreMany', typeof client.user>, false>>;
+type _sd9 = Expect<Eq<Has<'restore', typeof client.articleStats>, false>>;
+
+// ---------------- i18n (specs/i18n.md) ------------------------------------
+
+// A lang-configured client: `lang` is the configured union, compile-checked;
+// the default config leaves it a plain string (see `client` above, whose
+// article queries accept any string lang).
+declare const i18nClient: Client<
+  Models,
+  { langs: 'en' | 'bn' | 'es'; defaultLang: 'en' }
+>;
+
+// Reads: translated columns behave as native columns (select/where/orderBy/
+// aggregate all work), values stay non-null via the fallback chain.
+const bnArticlePromise = i18nClient.article.findOne({
+  where: { id: 1 },
+  lang: 'bn',
+});
+type _i1 = Expect<
+  Eq<NonNullable<Awaited<typeof bnArticlePromise>>['title'], string>
+>;
+void i18nClient.article.findMany({
+  lang: 'bn',
+  where: { title: { startsWith: 'A' } },
+  orderBy: { title: 'asc' },
+});
+void i18nClient.article.count({ lang: 'es' });
+void i18nClient.article.aggregate({ lang: 'es', _min: { title: true } });
+void i18nClient.article.groupBy({ by: ['title'], lang: 'es' });
+void i18nClient.article.findOne({
+  where: { id: 1 },
+  // @ts-expect-error fr is not in the configured lang union
+  lang: 'fr',
+});
+void i18nClient.user.findMany({
+  // @ts-expect-error user has no i18n table — lang is never-blocked
+  lang: 'en',
+});
+void i18nClient.user.findOne({
+  include: {
+    Articles: {
+      // @ts-expect-error lang is top-level only; nested reads inherit it
+      lang: 'bn',
+    },
+  },
+});
+
+// Writes are lang-scoped: create writes one translation row, update upserts
+// the lang's row — translated fields ride the normal payload, still required
+// on create.
+void i18nClient.article.create({
+  lang: 'en',
+  data: articlePayload,
+});
+void i18nClient.article.update({
+  where: { id: 1 },
+  lang: 'bn',
+  data: { title: 'হালো' },
+});
+void i18nClient.article.delete({ where: { id: 1 }, lang: 'en' });
+void i18nClient.article.createMany({ data: [], lang: 'es' });
+void i18nClient.user.create({
+  data: userPayload,
+  // @ts-expect-error untranslated model rejects lang on mutations too
+  lang: 'en',
+});
+type _i2 = Expect<Eq<CreatePayload<Article>['title'], string>>;
+type _i3 = Expect<Eq<Result<Article>['content'], string>>;
+
+// $translations / $deleteTranslation exist only on translated models and
+// speak the configured lang union.
+const articleLangs = await i18nClient.article.$translations({
+  where: { id: 1 },
+});
+type _i4 = Expect<Eq<typeof articleLangs, ('en' | 'bn' | 'es')[]>>;
+const remainingLangs = await i18nClient.article.$deleteTranslation({
+  where: { id: 1 },
+  lang: 'bn',
+});
+type _i5 = Expect<Eq<typeof remainingLangs, ('en' | 'bn' | 'es')[]>>;
+void i18nClient.article.$deleteTranslation({
+  where: { id: 1 },
+  // @ts-expect-error lang must come from the configured union
+  lang: 'de',
+});
+type _i6 = Expect<Eq<Has<'$translations', typeof client.user>, false>>;
+type _i7 = Expect<Eq<Has<'$deleteTranslation', typeof client.user>, false>>;
+
+// I18nTable derives { lang, FK, ...picked columns } with the parent's exact
+// column types — a single source of truth that cannot drift.
+type ArticleI18n = Models['article']['i18n'];
+type _i8 = Expect<
+  Eq<keyof ArticleI18n, 'lang' | 'articleId' | 'title' | 'meta' | 'content'>
+>;
+type UnwrappedI18n = UnwrapModel<ArticleI18n>;
+type _i9 = Expect<Eq<UnwrappedI18n['articleId'], number>>;
+type _i10 = Expect<Eq<UnwrappedI18n['lang'], string>>;
+type _i11 = Expect<Eq<UnwrappedI18n['title'], string>>;
+
+// Table-semantic tags don't transfer — non-translatable columns are rejected.
+// @ts-expect-error slug is Unique — not translatable
+type _BadUnique = I18nTable<Article, 'slug'>;
+// @ts-expect-error id is PKey — not translatable
+type _BadPKey = I18nTable<Article, 'id'>;
+// @ts-expect-error createdAt is Auto — not translatable
+type _BadAuto = I18nTable<Article, 'createdAt'>;
+// @ts-expect-error deletedAt is DeletedAt — not translatable
+type _BadDeleted = I18nTable<Article, 'deletedAt'>;
+
+// Compound-PK parents collapse to never — no FK convention to derive.
+type _i12 = Expect<Eq<I18nTable<FriendShip, never>, never>>;
+
+// ---------------- Scalar families (specs/scalars.md) -----------------------
+
+type Payment = Models['payment']['withRelations'];
+
+// Reads recover the carriers; Unwrap strips the family tags (Auto/Nullable
+// stacking included).
+type PaymentRow = Result<Payment>;
+type _sc1 = Expect<Eq<PaymentRow['id'], string>>;
+type _sc2 = Expect<Eq<PaymentRow['amount'], string>>;
+type _sc3 = Expect<Eq<PaymentRow['fee'], bigint>>;
+type _sc4 = Expect<Eq<PaymentRow['receipt'], Uint8Array | null>>;
+type _sc5 = Expect<Eq<PaymentRow['processingTime'], string>>;
+type _sc6 = Expect<Eq<PaymentRow['settlesAt'], string>>;
+
+// Auto<UUID> on a PKey: omittable on create, plain string in UniqueWhere —
+// and Nullable<Bytes> classifies as a scalar (the Scalar-membership rule),
+// so it lands in payloads, not the relation half. `receipt` is also optional
+// on create (audit 2026-07 §4 point 5) — the `| undefined` is that.
+type _sc7 = Expect<Eq<CreatePayload<Payment>['amount'], string>>;
+type _sc8 = Expect<
+  Eq<CreatePayload<Payment>['receipt'], Uint8Array | null | undefined>
+>;
+type _sc9 = Expect<Eq<UniqueWhere<Payment>['id'], string>>;
+
+const paymentPayload = {
+  amount: '19.99',
+  fee: 25n,
+  receipt: null,
+  processingTime: '2h',
+  settlesAt: '14:30',
+  status: 'pending' as const,
+};
+void client.payment.create({ data: paymentPayload });
+
+// Filters: identity set on UUID/Bytes, comparisons on Decimal (string or
+// number), Interval/Time, bigint via Numeric<bigint>; orderBy stays plain.
+declare const uuidA: string;
+void client.payment.findOne({ where: { id: uuidA } });
+void client.payment.findMany({
+  where: {
+    id: { in: [uuidA] },
+    amount: { gte: 100, lt: '10000.00' },
+    fee: { gt: 10n },
+    receipt: { isNull: false },
+    processingTime: { gt: '1 hour' },
+    settlesAt: { lt: '17:00:00' },
+  },
+  orderBy: { amount: 'desc' },
+});
+void client.payment.update({
+  where: { id: uuidA },
+  data: { receipt: new Uint8Array([0x25]), fee: { increment: 10n } },
+});
+
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error a uuid is a name — no string ops
+    id: { contains: '4f' },
+  },
+});
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error a uuid is a name — no comparisons
+    id: { gt: '4f' },
+  },
+});
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error no string ops on Decimal
+    amount: { contains: '9' },
+  },
+});
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error bytes are not strings
+    receipt: { eq: 'abc' },
+  },
+});
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error Bytes has no plain-value shorthand — operators only
+    receipt: new Uint8Array(),
+  },
+});
+void client.payment.create({
+  data: {
+    ...paymentPayload,
+    // @ts-expect-error Decimal writes are string-only
+    amount: 19.99,
+  },
+});
+
+// bigint (specs/scalars.md): Numeric<bigint> is the spelling — bigint-typed
+// end-to-end, number rejected, _sum keeps the column's width.
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error bigint column rejects number filter values
+    fee: { gt: 10 },
+  },
+});
+void client.payment.update({
+  where: { id: uuidA },
+  data: {
+    // @ts-expect-error increment takes bigint, not number
+    fee: { increment: 10 },
+  },
+});
+const feeSumPromise = client.payment.aggregate({ _sum: { fee: true } });
+type _sc10 = Expect<
+  Eq<Awaited<typeof feeSumPromise>['_sum']['fee'], bigint | null>
+>;
+
+// ---------------- Enums (specs/enums.md) -----------------------------------
+
+type Revision = Models['revision']['withRelations'];
+type RevisionEntity = Models['revision']['unwrapped']['entity'];
+
+// Results and payloads keep the precise member type, never `string`.
+type PaymentStatus = 'pending' | 'settled' | 'failed';
+type _en1 = Expect<Eq<PaymentRow['status'], PaymentStatus>>;
+type _en2 = Expect<Eq<CreatePayload<Payment>['status'], PaymentStatus>>;
+
+// Member shorthand and identity operators — both enum spellings (TS string
+// enum on Revision.entity, literal union on Payment.status).
+declare const revEntity: RevisionEntity;
+void client.revision.findMany({ where: { entity: revEntity } });
+void client.revision.findMany({ where: { entity: { neq: revEntity } } });
+void client.payment.findMany({ where: { status: 'settled' } });
+void client.payment.findMany({
+  // The bracketed non-distributive branch check is what keeps a two-member
+  // `in:` callable on a literal-union enum.
+  where: { status: { in: ['pending', 'failed'] } },
+  orderBy: { status: 'asc' }, // declaration order in Postgres
+});
+
+// The StringOperators leak is closed, and every value position is
+// member-typed.
+void client.revision.findOne({
+  where: {
+    // @ts-expect-error leak closed: no substring ops on enum columns
+    entity: { contains: 'Art' },
+  },
+});
+void client.revision.findOne({
+  where: {
+    // @ts-expect-error leak closed: no pattern ops on enum columns
+    entity: { like: '%ticle' },
+  },
+});
+void client.revision.findOne({
+  where: {
+    // @ts-expect-error members only — plain strings don't reach a TS enum
+    entity: 'Article',
+  },
+});
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error members only, in operators too
+    status: { eq: 'paid' },
+  },
+});
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error wrong enum — RevisionTable members are not statuses
+    status: { eq: revEntity },
+  },
+});
+
+// ---------------- Mutation payloads (specs/mutation-payloads.md) -----------
+
+// ScalarList: atomic push/remove/set beside the untouched whole-array
+// replacement; ops are element-typed.
+void client.user.update({
+  where: { id: 1 },
+  data: { tags: { push: 'typescript' } },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: { tags: { remove: ['spam', 'test'], push: 'clean' } }, // remove first
+});
+void client.user.update({
+  where: { id: 1 },
+  data: { tags: { set: [] } },
+});
+void client.user.update({ where: { id: 1 }, data: { tags: ['a'] } });
+
+// Json: shape-derived jsonb_set patches — ordered multi-patch, array-index
+// paths — beside the untouched whole-shape replacement.
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    settings: {
+      patch: [
+        { path: '.theme', value: 'dark' },
+        { path: '.notifications', value: false },
+      ],
+    },
+  },
+});
+void client.article.update({
+  where: { slug: 'hello-world' },
+  data: { meta: { patch: [{ path: '.keywords.0', value: 'orm' }] } },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: { settings: { theme: 'light', notifications: true } },
+});
+
+// updateMany carries the same payload — ops apply per matched row.
+void client.article.updateMany({
+  where: { userId: 7 },
+  data: { tags: { push: 'bulk' } },
+});
+
+// Housekeeping (2026-07-18): ScalarList element operators unwrap fully, so a
+// branded element (UUID/Enum) takes the plain carrier, not the branded type.
+interface ScalarListBrandProbe {
+  id: number;
+  tags: ScalarList<UUID>;
+  statuses: ScalarList<Enum<'a' | 'b'>>;
+}
+const _slb1: Where<ScalarListBrandProbe> = {
+  tags: { contains: ['11111111-1111-1111-1111-111111111111'] },
+  statuses: { contains: ['a', 'b'] },
+};
+const _slb2: UpdatePayload<ScalarListBrandProbe> = {
+  tags: { push: '11111111-1111-1111-1111-111111111111' },
+  statuses: { set: ['a', 'b'] },
+};
+
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    // @ts-expect-error push is element-typed
+    tags: { push: 1 },
+  },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    // @ts-expect-error unknown list op
+    tags: { append: 'x' },
+  },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    // @ts-expect-error patch value is typed against exactly what lives at the path
+    settings: { patch: [{ path: '.theme', value: 1 }] },
+  },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    // @ts-expect-error unknown paths don't exist as a type at all
+    settings: { patch: [{ path: '.nope', value: 'x' }] },
+  },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    // @ts-expect-error partial whole-shape replacement stays rejected — patch is the partial spelling
+    settings: { theme: 'dark' },
+  },
+});
+void client.user.create({
+  data: {
+    ...userPayload,
+    // @ts-expect-error ops are update-only — a create has no existing value to delta
+    tags: { push: 'a' },
+  },
+});
+
+// ---------------- Transactions (specs/transactions.md) ---------------------
+
+// Query methods return the QueryPromise brand (awaiting reads as before);
+// commands like $refresh stay plain.
+const brandedCount: QueryPromise<number> = client.user.count();
+void brandedCount;
+
+// Callback form with options; the deferrable spelling is pinned to
+// serializable + read-only.
+void client.$transaction(async (tx) => {
+  const from = await tx.user.findOne({ where: { id: 1 } });
+  await tx.user.update({ where: { id: 2 }, data: { name: from!.name } });
+}, { isolationLevel: 'serializable' });
+void client.$transaction((tx) => tx.user.count(), {
+  isolationLevel: 'repeatable read',
+  readOnly: true,
+});
+void client.$transaction((tx) => tx.user.count(), {
+  isolationLevel: 'serializable',
+  readOnly: true,
+  deferrable: true,
+});
+
+// Batch form: tuple-typed element-wise via the variadic capture; empty batch
+// tolerated; options ride along.
+const txBatch = client.$transaction([
+  client.user.count(),
+  client.article.findOne({ select: { slug: true } }),
+]);
+type _tx1 = Expect<
+  Eq<Awaited<typeof txBatch>, [number, { slug: string } | null]>
+>;
+const txEmpty = client.$transaction([]);
+type _tx2 = Expect<Eq<Awaited<typeof txEmpty>, []>>;
+void client.$transaction([client.user.count()], {
+  isolationLevel: 'serializable',
+});
+
+// Manual form: options at BEGIN, savepoint handles, commit/rollback.
+const manualTx = await client.$transaction({
+  isolationLevel: 'repeatable read',
+});
+const savepoint = await manualTx.$savepoint('before_import');
+await savepoint.release();
+await savepoint.rollback();
+await manualTx.$commit();
+type _tx3 = Expect<
+  Eq<
+    Awaited<ReturnType<typeof manualTx['$savepoint']>>['release'],
+    () => Promise<void>
+  >
+>;
+
+// Rejections. (Overload-resolution errors report on the call line — the
+// established harness caveat — so the directives sit on the calls.)
+// @ts-expect-error deferrable needs serializable + readOnly
+void client.$transaction((t) => t.user.count(), { deferrable: true });
+// @ts-expect-error deferrable rejects non-serializable levels
+void client.$transaction((t) => t.user.count(), {
+  isolationLevel: 'read committed',
+  readOnly: true,
+  deferrable: true,
+});
+// @ts-expect-error read uncommitted is not a real Postgres level
+void client.$transaction((t) => t.user.count(), {
+  isolationLevel: 'read uncommitted',
+});
+declare const plainPromise: Promise<number>;
+// @ts-expect-error only undispatched QueryPromises are batchable
+void client.$transaction([plainPromise]);
+// @ts-expect-error streams can't be batched — a MutationStream is not a QueryPromise
+void client.$transaction([
+  client.user.createMany({ data: [userPayload], stream: true }),
+]);
+
+// No nested $transaction on the transaction clients; savepoints are
+// manual-client-only.
+type _tx4 = Expect<Eq<Has<'$transaction', typeof manualTx>, false>>;
+type _tx5 = Expect<Eq<Has<'$savepoint', typeof client.user>, false>>;
+void client.$transaction(async (tx) => {
+  // @ts-expect-error the callback client has no $savepoint — its contract is throw-to-rollback
+  await tx.$savepoint();
+});
+
+// ---------------- PostGIS (specs/postgis.md) -------------------------------
+
+type Place = Models['place']['withRelations'];
+
+// Geo columns classify as scalars (the Scalar-membership rule for object
+// carriers), and Unwrap strips the parameterized tags — Nullable stacking
+// included — down to the GeoJSON shape plus the optional srid.
+type _gp1 = Expect<
+  Eq<
+    ScalarKey<Place>,
+    | 'id'
+    | 'name'
+    | 'location'
+    | 'footprint'
+    | 'distance'
+    | 'nameLength'
+    | 'createdAt'
+  >
+>;
+type _gp2 = Expect<
+  Eq<Unwrap<Place['location']>, GeoShape<'Point'> & { srid?: 4326 }>
+>;
+type _gp3 = Expect<
+  Eq<
+    Unwrap<Place['footprint']>,
+    (GeoShape<'Polygon'> & { srid?: 3857 }) | null
+  >
+>;
+
+// Reads recover the subtype-narrowed carrier; coordinates are typed.
+type PlaceRow = Result<Place>;
+type _gp4 = Expect<
+  Eq<PlaceRow['location'], GeoShape<'Point'> & { srid?: 4326 }>
+>;
+type _gp5 = Expect<
+  Eq<PlaceRow['footprint'], (GeoShape<'Polygon'> & { srid?: 3857 }) | null>
+>;
+declare const placeRow: PlaceRow;
+const _gpCoords: [number, number] | [number, number, number] =
+  placeRow.location.coordinates;
+
+// Writes take plain GeoJSON literals of the column's subtype; the optional
+// srid is literal-checked against the column when spelled (2D and Z both
+// accepted).
+void client.place.create({
+  data: {
+    name: 'Berlin HQ',
+    location: { type: 'Point', coordinates: [13.4, 52.5, 34.1] },
+    footprint: {
+      type: 'Polygon',
+      coordinates: [[[0, 0], [0, 1], [1, 1], [0, 0]]],
+      srid: 3857,
+    },
+  },
+});
+void client.place.create({
+  data: {
+    name: 'x',
+    // @ts-expect-error wrong subtype: location is a Point column
+    location: { type: 'Polygon', coordinates: [[[0, 0]]] },
+    footprint: null,
+  },
+});
+void client.place.create({
+  data: {
+    name: 'x',
+    location: {
+      type: 'Point',
+      coordinates: [1, 2],
+      // @ts-expect-error SRID mismatch: the column is 4326
+      srid: 3857,
+    },
+    footprint: null,
+  },
+});
+
+// Geography speaks its native operator set; arguments are cross-subtype.
+declare const here: GeoShape<'Point'>;
+void client.place.findMany({
+  where: {
+    location: {
+      dWithin: { from: here, distance: 500 }, // meters
+      intersects: { type: 'Polygon', coordinates: [[[0, 0], [0, 1], [0, 0]]] },
+      covers: here,
+      coveredBy: here,
+      bboxIntersects: here,
+      NOT: { dWithin: { from: here, distance: 10 } },
+      OR: [{ intersects: here }],
+    },
+  },
+});
+void client.place.findMany({
+  where: {
+    location: {
+      // @ts-expect-error contains is geometry-only — geography's native set excludes it
+      contains: here,
+    },
+  },
+});
+void client.place.findMany({
+  where: {
+    location: {
+      // @ts-expect-error touches is geometry-only
+      touches: here,
+    },
+  },
+});
+
+// Geometry gets the full roster (cross-subtype: point-in-polygon works), and
+// filter arguments SRID-check against the column.
+void client.place.findMany({
+  where: {
+    footprint: {
+      contains: { type: 'Point', coordinates: [1, 2] },
+      within: here,
+      touches: here,
+      crosses: { type: 'LineString', coordinates: [[0, 0], [1, 1]] },
+      equals: here,
+      dWithin: { from: { ...here, srid: 3857 }, distance: 100 }, // SRID units
+    },
+  },
+});
+void client.place.findMany({
+  where: {
+    footprint: {
+      dWithin: {
+        // @ts-expect-error SRID mismatch: footprint is 3857
+        from: { type: 'Point', coordinates: [1, 2], srid: 4326 },
+        distance: 100,
+      },
+    },
+  },
+});
+void client.place.findMany({
+  where: {
+    // @ts-expect-error no plain-value shorthand on geo columns (the Bytes stance)
+    location: here,
+  },
+});
+void client.place.findMany({
+  where: {
+    location: {
+      // @ts-expect-error no eq — `=` on geometry compares serialized forms; ST_Equals is `equals`
+      eq: here,
+    },
+  },
+});
+
+// orderBy is distance-only on geo columns; plain sorts stay everywhere else.
+void client.place.findMany({
+  where: { location: { dWithin: { from: here, distance: 5000 } } },
+  orderBy: { location: { distanceFrom: here, dir: 'asc' } },
+});
+void client.place.findMany({
+  orderBy: { footprint: { distanceFrom: here, dir: 'desc' } },
+});
+void client.place.findMany({
+  // @ts-expect-error plain asc/desc is a bbox-comparison trap on geo columns
+  orderBy: { location: 'asc' },
+});
+void client.place.findMany({ orderBy: { name: 'asc' } });
+
+// Geo columns are excluded from min/max (no min(geometry) in Postgres).
+void client.place.aggregate({
+  _min: {
+    // @ts-expect-error geometry has no min
+    location: true,
+  },
+});
+
+// ---------------- Ranges (specs/ranges.md) ----------------------------------
+
+type Booking = Models['booking']['withRelations'];
+
+// Range columns classify as scalars (object carrier ⇒ explicit Scalar
+// membership via the bare tag), and Unwrap strips the parameterized tag down
+// to the RangeValue carrier — the flavor pins the element.
+type _rg1 = Expect<
+  Eq<
+    ScalarKey<Booking>,
+    | 'id'
+    | 'period'
+    | 'seats'
+    | 'price'
+    | 'stay'
+    | 'ticketBlock'
+    | 'localWindow'
+    | 'createdAt'
+  >
+>;
+type _rg2 = Expect<Eq<Unwrap<Booking['period']>, RangeValue<Date>>>;
+type _rg3 = Expect<Eq<Unwrap<Booking['price']>, RangeValue<string> | null>>;
+
+// Reads recover the carrier.
+type BookingRow = Result<Booking>;
+type _rg4 = Expect<Eq<BookingRow['seats'], RangeValue<number>>>;
+type _rg5 = Expect<Eq<BookingRow['price'], RangeValue<string> | null>>;
+
+// Writes are plain bounds objects: null bound = unbounded, omitted bounds =
+// '[)', `{ empty: true }` is the empty range.
+void client.booking.create({
+  data: {
+    period: { lower: new Date(), upper: null },
+    seats: { lower: 1, upper: 5, bounds: '[]' },
+    price: { empty: true },
+    stay: { lower: new Date(), upper: new Date() },
+    ticketBlock: { lower: 1000n, upper: 2000n },
+    localWindow: { lower: new Date(), upper: new Date() },
+  },
+});
+const _rgBadBounds: CreatePayload<Booking> = {
+  period: { lower: new Date(), upper: null },
+  // @ts-expect-error '[[' is not a bounds spelling
+  seats: { lower: 1, upper: 2, bounds: '[[' },
+  stay: { empty: true },
+  ticketBlock: { lower: 1000n, upper: 2000n },
+  localWindow: { empty: true },
+};
+// The carrier stays exact on writes: date-ish bounds are Date, not string.
+const _rgBadWrite: UpdatePayload<Booking> = {
+  // @ts-expect-error carrier bounds are Date — the Date | string widening is filter-only
+  period: { lower: '2026-01-01', upper: null },
+};
+
+// Filters: the native roster with per-family filter-element conventions
+// (Date | string on date-ish flavors, string | number on numrange).
+void client.booking.findMany({
+  where: {
+    period: {
+      overlaps: { lower: new Date(), upper: '2026-08-01' },
+      containsElement: new Date(),
+    },
+    seats: {
+      contains: { lower: 1, upper: 10, bounds: '[]' },
+      strictlyLeft: { lower: 100, upper: null },
+      notExtendsRight: { lower: null, upper: 50 },
+      containsElement: 5,
+    },
+    price: { containedBy: { lower: '1.50', upper: 200 }, isNull: true },
+    stay: { adjacent: { empty: true } },
+  },
+});
+// Equality is honest on ranges (canonicalized comparison) — the identity
+// quartet and the closers are all present.
+void client.booking.findMany({
+  where: {
+    seats: {
+      eq: { lower: 1, upper: 4 },
+      in: [{ lower: 1, upper: 4 }, { empty: true }],
+      NOT: { overlaps: { lower: 0, upper: 2 } },
+      OR: [{ isNull: true }, { containsElement: 3 }],
+    },
+  },
+});
+void client.booking.findMany({
+  where: {
+    seats: {
+      // @ts-expect-error int4range bounds are numbers
+      contains: { lower: 'a', upper: 'b' },
+    },
+  },
+});
+void client.booking.findMany({
+  where: {
+    seats: {
+      // @ts-expect-error containsElement takes an element, not a bounds object
+      containsElement: { lower: 1, upper: 2 },
+    },
+  },
+});
+void client.booking.findMany({
+  where: {
+    // @ts-expect-error the empty variant never-blocks the bounds fields
+    period: { eq: { empty: true, lower: new Date() } },
+  },
+});
+void client.booking.findMany({
+  where: {
+    // @ts-expect-error no plain-value shorthand (the Bytes/geo stance)
+    period: { lower: new Date(), upper: null },
+  },
+});
+
+// Plain sorts stay legal: Postgres btree-orders ranges (lower, then upper).
+void client.booking.findMany({ orderBy: { period: 'asc' } });
+
+// Object carrier ⇒ excluded from min/max automatically.
+void client.booking.aggregate({
+  _min: {
+    // @ts-expect-error no min over a range column
+    period: true,
+  },
+});
+
+// ---------------- Full-text search (specs/full-text-search.md) --------------
+// (`Video` is aliased in the unique-columns section above.)
+
+// A search column classifies as a scalar key (so it never enters the relation
+// machinery)…
+type _ft1 = Expect<Eq<Has<'search', Pick<Video, ScalarKey<Video>>>, true>>;
+// …but is filter/order-only: absent from default reads and payloads.
+type _ft2 = Expect<Eq<Has<'search', Result<Article>>, false>>;
+type _ft3 = Expect<Eq<Has<'search', CreatePayload<Article>>, false>>;
+type _ft4 = Expect<Eq<Has<'search', UpdatePayload<Video>>, false>>;
+
+// The one query flavor: websearch semantics, with the house closers.
+void client.video.findMany({
+  where: { search: { query: 'sailing -boats' } },
+});
+void client.video.findMany({
+  where: {
+    search: {
+      query: '"exact phrase"',
+      NOT: { query: 'spam' },
+      OR: [{ query: 'a' }, { isNull: true }],
+    },
+  },
+});
+
+// i18n interaction: on a translated model the search is lang-scoped — the
+// tsvector rides the shadow table per translation row.
+void client.article.findMany({
+  lang: 'bn',
+  where: { search: { query: 'নৌকা' } },
+});
+
+// Rank ordering repeats its query at the column key (the distanceFrom
+// template); plain asc/desc is a serialization-order trap, typed away.
+void client.video.findMany({
+  where: { search: { query: 'sailing' } },
+  orderBy: { search: { rank: 'sailing', dir: 'desc' } },
+});
+void client.video.findMany({
+  // @ts-expect-error tsvector orders by rank only
+  orderBy: { search: 'asc' },
+});
+
+// Never selected, never omitted, never written, never aggregated.
+void client.video.findOne({
+  select: {
+    title: true,
+    // @ts-expect-error search columns are filter/order-only
+    search: true,
+  },
+});
+void client.video.findOne({
+  omit: {
+    // @ts-expect-error search is never in a result — a dead knob, rejected
+    search: true,
+  },
+});
+const _ftBadCreate: CreatePayload<Video> = {
+  authorId: 1,
+  title: 't',
+  url: 'u',
+  meta: { description: '', keywords: [] },
+  // @ts-expect-error search columns are DB-generated
+  search: 'x',
+};
+void client.video.aggregate({
+  _min: {
+    // @ts-expect-error no min over a search column
+    search: true,
+  },
+});
+
+// No string-operator leak; query is text.
+void client.video.findMany({
+  where: {
+    search: {
+      // @ts-expect-error tsvector speaks query, not contains
+      contains: 'sail',
+    },
+  },
+});
+void client.video.findMany({
+  where: {
+    search: {
+      // @ts-expect-error query is text
+      query: 5,
+    },
+  },
+});
+
+// Declaration site: source keys are compile-checked against the model —
+// string/Json-valued columns only — and weights are A–D.
+interface TsProbeModel {
+  id: number;
+  title: string;
+}
+// @ts-expect-error 'nope' is not a source key
+type _ftBadSource = TsVector<TsProbeModel, { nope: 'A' }>;
+// @ts-expect-error id is numeric — not a text/jsonb source
+type _ftBadSourceType = TsVector<TsProbeModel, { id: 'A' }>;
+// @ts-expect-error 'Z' is not a weight
+type _ftBadWeight = TsVector<TsProbeModel, { title: 'Z' }>;
+
+// ---------------- Custom columns (specs/custom-columns.md) ------------------
+
+declare const gHere: GeoShape<'Point'>;
+
+// Argless Custom keeps its `true` spelling; args-bearing flavors take their
+// args at the select site — `true` alone can't skip a required parameter.
+void client.user.findOne({ select: { totalFBFriends: true } });
+void client.user.findOne({
+  select: { id: true, mutualFriends: { args: { withUserId: 7 } } },
+});
+void client.place.findOne({
+  select: { id: true, distance: { args: { from: gHere } } },
+});
+void client.user.findOne({
+  select: {
+    // @ts-expect-error mutualFriends requires args
+    mutualFriends: true,
+  },
+});
+void client.user.findOne({
+  select: {
+    // @ts-expect-error totalFBFriends is argless
+    totalFBFriends: { args: { withUserId: 1 } },
+  },
+});
+void client.place.findOne({
+  select: {
+    // @ts-expect-error args shape mismatch
+    distance: { args: { from: 5 } },
+  },
+});
+
+// Selected custom columns type as their carrier; both flavors stay out of
+// default reads, payloads, omit, and the aggregate pickers.
+type _cc1 = Expect<
+  Eq<
+    Result<
+      User,
+      { mutualFriends: { args: { withUserId: number } }; email: true }
+    >['mutualFriends'],
+    number
+  >
+>;
+type _cc2 = Expect<Eq<Has<'mutualFriends', Result<User>>, false>>;
+type _cc3 = Expect<Eq<Has<'distance', Result<Place>>, false>>;
+type _cc4 = Expect<Eq<Has<'distance', CreatePayload<Place>>, false>>;
+type _cc5 = Expect<Eq<Has<'mutualFriends', UpdatePayload<User>>, false>>;
+void client.user.findOne({
+  omit: {
+    // @ts-expect-error dead knob — custom columns aren't in default reads
+    totalFBFriends: true,
+  },
+});
+void client.place.aggregate({
+  _min: {
+    // @ts-expect-error computed columns aren't aggregable
+    distance: true,
+  },
+});
+
+// App-resolver columns never reach SQL: no where, no orderBy.
+void client.user.findMany({
+  where: {
+    // @ts-expect-error resolver output does not exist in SQL
+    totalFBFriends: { gt: 5 },
+  },
+});
+void client.user.findMany({
+  // @ts-expect-error app-resolver columns don't exist in SQL — no ordering
+  orderBy: { totalFBFriends: 'desc' },
+});
+
+// CustomSql expressions get the full surface: filter through the value
+// type's operator set and order at the column key — args required at every
+// site.
+void client.place.findMany({
+  where: { distance: { args: { from: gHere }, lt: 5000, gte: 100 } },
+  orderBy: { distance: { args: { from: gHere }, dir: 'asc' } },
+});
+void client.place.findMany({
+  where: {
+    // @ts-expect-error args are required on an args-bearing CustomSql
+    distance: { lt: 5000 },
+  },
+});
+void client.place.findMany({
+  // @ts-expect-error args are required at the orderBy site too
+  orderBy: { distance: 'asc' },
+});
+const _ccBadOp: Where<Place> = {
+  distance: {
+    args: { from: gHere },
+    // @ts-expect-error number operators only — the value type is number
+    contains: 'x',
+  },
+};
+
+// The batched resolver contract: rows in / values out, positionally aligned.
+// deps are Select-shaped (relations included); rows are typed from deps and
+// always carry the PK row (the runtime fetches it for row identity).
+const ccMutualFriends: CustomResolver<
+  User,
+  number,
+  { withUserId: number },
+  { Friends: { select: { id: true } } }
+> = {
+  deps: { Friends: { select: { id: true } } },
+  resolve: (rows, args) => {
+    const _uid: number = args.withUserId;
+    return rows.map((r) => {
+      const _pk: number = r.id; // PK row always present
+      const friendIds: number[] = r.Friends.map((f) => f.id);
+      // @ts-expect-error deps didn't select email
+      r.email;
+      return friendIds.length;
+    });
+  },
+};
+const ccTotalFBFriends: CustomResolver<User, number> = {
+  // argless: the args parameter is simply omitted; no deps ⇒ default rows
+  resolve: (rows) => rows.map((r) => r.email.length),
+};
+const _ccBadValue: CustomResolver<User, number> = {
+  // @ts-expect-error resolver must return the column's value type
+  resolve: (rows) => rows.map(() => 'nope'),
+};
+
+// SQL expressions are client config: an args-typed fragment builder.
+const ccDistance: CustomSqlResolver<{ from: GeoShape }> = {
+  sql: (sql, args) => sql`ST_Distance(location, ${JSON.stringify(args.from)})`,
+};
+// Argless CustomSql: the args parameter is simply omitted, like the argless
+// CustomResolver above.
+const ccNameLength: CustomSqlResolver = {
+  sql: (sql) => sql`char_length(name)`,
+};
+
+// The registry: only models with custom columns appear, every declared
+// column must be configured, and deps-precise resolvers assign (the PK-row
+// bivariance seam).
+const ccConfig: CustomConfig<Models> = {
+  user: {
+    resolvers: {
+      totalFBFriends: ccTotalFBFriends,
+      mutualFriends: ccMutualFriends,
+    },
+  },
+  place: { expressions: { distance: ccDistance, nameLength: ccNameLength } },
+};
+void ccConfig;
+const _ccMissing: CustomConfig<Models> = {
+  // @ts-expect-error mutualFriends resolver is missing
+  user: { resolvers: { totalFBFriends: ccTotalFBFriends } },
+  place: { expressions: { distance: ccDistance, nameLength: ccNameLength } },
+};
+const _ccNoCustoms: CustomConfig<Models> = {
+  user: {
+    resolvers: {
+      totalFBFriends: ccTotalFBFriends,
+      mutualFriends: ccMutualFriends,
+    },
+  },
+  place: { expressions: { distance: ccDistance, nameLength: ccNameLength } },
+  // @ts-expect-error booking has no custom columns
+  booking: {},
+};
+
+// deps are Select-shaped minus the model's own app-resolver columns —
+// resolver-on-resolver is not a dependency a runtime can order. (Literal
+// freshness applies here: deps is written inline in config.)
+const _ccBadDeps: CustomConfig<Models>['user']['resolvers']['totalFBFriends'] =
+  {
+    // @ts-expect-error deps cannot select another app-resolver column
+    deps: { mutualFriends: { args: { withUserId: 1 } } },
+    resolve: (rows) => rows.map(() => 0),
+  };
+
+// Computed/derived columns are untranslatable (the i18n derivation skips
+// them): neither a search column nor a custom column can be picked as a
+// translated key.
+type _ccUntrans1 = Expect<
+  Eq<Has<'search', Pick<Article, TranslatableKey<Article>>>, false>
+>;
+type _ccUntrans2 = Expect<
+  Eq<Has<'distance', Pick<Place, TranslatableKey<Place>>>, false>
+>;
+type _ccUntrans3 = Expect<
+  Eq<Has<'totalFBFriends', Pick<User, TranslatableKey<User>>>, false>
+>;
+
+// ---------------- Audit 2026-07 — B-1: nullable to-one keeps `| null` ------
+
+// A nullable to-one relation (`HasOne<Nullable<Ref>>`) must resolve to
+// `Ref | null` in results — the row can be absent at runtime. ResolveRelation
+// used to strip the null via NonNullable and never re-add it, on both the
+// include and select paths.
+type _b1IncProfile = Result<
+  User,
+  undefined,
+  undefined,
+  { Profile: true }
+>['Profile'];
+type _b1a = Expect<Eq<null extends _b1IncProfile ? true : false, true>>;
+
+type _b1SelProfile = Result<User, { Profile: true }>['Profile'];
+type _b1b = Expect<Eq<null extends _b1SelProfile ? true : false, true>>;
+
+// The nested-query recursion (SubResult) keeps it too.
+type _b1Nested = Result<
+  User,
+  undefined,
+  undefined,
+  { Profile: { select: { bio: true } } }
+>['Profile'];
+type _b1c = Expect<Eq<_b1Nested, { bio: string | null } | null>>;
+
+// Non-nullable to-one (BelongsTo<User>) gains no spurious null, and list
+// relations stay plain arrays.
+type _b1IncUser = Result<
+  ProfileM,
+  undefined,
+  undefined,
+  { User: true }
+>['User'];
+type _b1d = Expect<Eq<null extends _b1IncUser ? true : false, false>>;
+
+type _b1Articles = Result<
+  User,
+  undefined,
+  undefined,
+  { Articles: true }
+>['Articles'];
+type _b1e = Expect<Eq<null extends _b1Articles ? true : false, false>>;
+type _b1f = Expect<Eq<_b1Articles extends unknown[] ? true : false, true>>;
+
+// ---------------- Audit 2026-07 — B-2: length/JSON-number take plain number
+
+// StringOperators.length, ScalarListOperators.length, and JsonFilter's
+// 'number' branch used to demand the branded `Numeric<number>` (only ever
+// produced by the `Numeric<>` tagger) in value position, so every natural
+// spelling failed. WhereCondition's own numeric branch (inputs.ts) has always
+// used plain `number` — these three now match it.
+void client.user.findMany({ where: { name: { length: { gt: 3 } } } });
+void client.user.findMany({ where: { tags: { length: { gt: 3 } } } });
+
+type CountedSettings = { count: number };
+const _b2j1: JsonOperators<CountedSettings> = {
+  as: 'object',
+  where: { filter: { key: 'count', condition: { gt: 3 } } },
+};
+const _b2j2: JsonOperators<number[]> = {
+  as: 'array',
+  where: { length: { gt: 3 } },
+};
+
+// Neighboring case unaffected: length still rejects non-numeric values.
+void client.user.findMany({
+  where: {
+    name: {
+      length: {
+        // @ts-expect-error B-2: length.gt stays numeric-only
+        gt: 'x',
+      },
+    },
+  },
+});
+
+// ---------------- Audit 2026-07 — B-3: nested to-many `set` is optional and UniqueWhere-shaped
+
+// HasMany.set / HasManyThrough.set used to be *required*
+// `UpdatePayload<PKeyPart<Ref>>[]` — admitting `{}` and numeric-op objects
+// like `{ id: { increment: 5 } }` as "identifiers", and forcing every nested
+// to-many update to spell `set` even for a pure disconnect/update/connect.
+// Both branches now take `set?: UniqueWhere<Ref>[]`, matching the existing
+// `connect.where` shape on the same relations — through relations carry no
+// per-row `join` data in `set` either, consistent with `connect.where`.
+
+// set is optional: a pure nested update/disconnect needs no `set`.
+const _b3a: UpdatePayload<User> = {
+  Articles: { update: { where: { id: 1 }, data: { title: 'x' } } },
+};
+const _b3b: UpdatePayload<User> = {
+  Friends: { disconnect: { id: 5 } },
+};
+
+// set takes a real identity list, including the empty (disconnect-all) case.
+const _b3c: UpdatePayload<User> = {
+  Articles: { set: [{ id: 1 }, { id: 2 }] },
+};
+const _b3d: UpdatePayload<User> = {
+  Articles: { set: [] },
+};
+const _b3e: UpdatePayload<User> = {
+  Friends: { set: [{ id: 1 }, { id: 2 }] },
+};
+
+// Neighboring case unaffected: set entries reject non-identity shapes.
+const _b3f: UpdatePayload<User> = {
+  Articles: {
+    set: [
+      // @ts-expect-error B-3: set entries are UniqueWhere<Ref>, not {}
+      {},
+    ],
+  },
+};
+const _b3g: UpdatePayload<User> = {
+  Articles: {
+    set: [
+      {
+        // @ts-expect-error B-3: id is a plain unique value, not a numeric-op object
+        id: { increment: 5 },
+      },
+    ],
+  },
+};
+
+// ---------------- Audit 2026-07 — B-4: HasManyThrough nested `create` (in update) takes CreatePayload
+
+// The `create` op under a HasManyThrough relation's UpdatePayload branch
+// used to type `data[].relation`/`data[].join` as UpdatePayload, so required
+// non-auto columns (User.name/email) were optional — a "create" missing NOT
+// NULL columns compiled. Both now take CreatePayload, matching the sibling
+// `connect.create` branch on the same relation.
+
+// accepted: a full CreatePayload (name/email present) compiles.
+const _b4a: UpdatePayload<User> = {
+  Friends: { create: { data: [{ relation: userPayload }] } },
+};
+
+// rejected: name/email omitted must fail under create semantics.
+const _b4b: UpdatePayload<User> = {
+  Friends: {
+    create: {
+      data: [{
+        // @ts-expect-error B-4: relation is CreatePayload — name/email are required
+        relation: { tags: [], settings: { theme: 't', notifications: true } },
+      }],
+    },
+  },
+};
+
+// neighboring case unaffected: the sibling `update` op's data.relation stays
+// UpdatePayload (partial), and its own nested `create` stays CreatePayload.
+const _b4c: UpdatePayload<User> = {
+  Friends: {
+    update: {
+      where: { id: 1 },
+      data: { relation: { name: 'renamed' } },
+      create: [userPayload],
+    },
+  },
+};
+
+// ---------------- Audit 2026-07 — B-5: nullable Json/ScalarList orderBy
+
+// No model has a nullable Json/ScalarList column, so the bug needs a
+// synthetic probe shape to exercise `OrderByScalar` directly.
+interface B5Probe {
+  id: number;
+  jsonCol: Json<{ a: string }>;
+  jsonColNullable: Nullable<Json<{ a: string }>>;
+  listCol: ScalarList<string>;
+  listColNullable: Nullable<ScalarList<string>>;
+}
+type B5Order = OrderByScalar<B5Probe>;
+
+// non-nullable Json: path ordering compiles, plain asc is rejected (unaffected sibling).
+const _b5a: B5Order = { jsonCol: { path: '.a', dir: 'asc' } };
+const _b5b: B5Order = {
+  // @ts-expect-error B-5: non-nullable Json column orders by path, not plain asc
+  jsonCol: 'asc',
+};
+
+// nullable Json: was inverted (path rejected, plain asc accepted) — now fixed.
+const _b5c: B5Order = { jsonColNullable: { path: '.a', dir: 'asc' } };
+const _b5d: B5Order = {
+  // @ts-expect-error B-5: nullable Json column must order by path too, not plain asc
+  jsonColNullable: 'asc',
+};
+
+// ScalarList: non-nullable and nullable both order by plain asc (latent gap,
+// previously masked because the buggy branch and the default fallback both
+// resolved to `SortDir | SortInput`; now resolved for the right reason).
+const _b5e: B5Order = { listCol: 'asc' };
+const _b5f: B5Order = { listColNullable: 'asc' };
+const _b5g: B5Order = {
+  // @ts-expect-error B-5: a ScalarList column is not a Json column — no path shape
+  listColNullable: { path: '.a', dir: 'asc' },
+};
+
+// ---------------- Audit 2026-07 — B-6: dead knobs rejected, not ignored ----
+
+// (a) pruning is bulk-only (specs/mutations.md): the singular mutation forms
+// tombstone `pruned`, and the never-block fires even through generic
+// inference (no freshness needed).
+void client.user.update({
+  where: { id: 1 },
+  data: { name: 'x' },
+  // @ts-expect-error B-6: pruned is bulk-only — tombstoned on singular update
+  pruned: true,
+});
+void client.user.delete({
+  where: { id: 1 },
+  // @ts-expect-error B-6: pruned is bulk-only — tombstoned on singular delete
+  pruned: true,
+});
+void client.user.upsert({
+  where: { id: 1 },
+  update: {},
+  create: userPayload,
+  // @ts-expect-error B-6: pruned is bulk-only — tombstoned on singular upsert
+  pruned: true,
+});
+// the bulk forms on the partitioned model keep the flag (with the pruned
+// where shape).
+void client.pageView.updateMany({
+  where: { occurredAt: { gt: new Date() } },
+  data: { path: '/x' },
+  pruned: true,
+});
+void client.pageView.deleteMany({
+  where: { occurredAt: { gt: new Date() } },
+  pruned: true,
+});
+
+// (b) restore addresses soft-deleted rows only — the visibility flags are
+// meaningless there and tombstoned on both verbs; singular restore
+// tombstones `pruned` like the other singular forms (restoreMany keeps
+// PartitionPruning, being a bulk form).
+void client.article.restore({
+  where: { id: 1 },
+  // @ts-expect-error B-6: restore sees deleted rows only — withDeleted tombstoned
+  withDeleted: true,
+});
+void client.article.restore({
+  where: { id: 1 },
+  // @ts-expect-error B-6: onlyDeleted tombstoned on restore
+  onlyDeleted: true,
+});
+void client.article.restore({
+  where: { id: 1 },
+  // @ts-expect-error B-6: pruned tombstoned on singular restore
+  pruned: true,
+});
+void client.article.restoreMany({
+  where: {},
+  // @ts-expect-error B-6: withDeleted tombstoned on restoreMany too
+  withDeleted: true,
+});
+
+// (c) restore gained the real i18n surface (was a silent dead knob): lang is
+// the configured union on translated models, never-blocked otherwise.
+void i18nClient.article.restore({
+  where: { id: 1 },
+  lang: 'bn',
+  select: { id: true, title: true },
+});
+void i18nClient.article.restoreMany({ where: {}, lang: 'es' });
+void i18nClient.article.restore({
+  where: { id: 1 },
+  // @ts-expect-error B-6: fr is not in the configured lang union
+  lang: 'fr',
+});
+const _b6a: RestoreQuery<Article> = {
+  where: { id: 1 },
+  // @ts-expect-error B-6: lang is never-blocked without an i18n registration
+  lang: 'en',
+};
+const _b6b: RestoreManyQuery<Article> = {
+  where: {},
+  // @ts-expect-error B-6: same never-block on restoreMany
+  lang: 'en',
+};
+
+// (d) subscribe is top-level only: the nested to-many embed tombstones the
+// knob it used to inherit from FindOneQuery.
+void client.user.findOne({
+  where: { id: 1 },
+  include: {
+    Articles: {
+      // @ts-expect-error B-6: subscribe is top-level only — tombstoned on nested reads
+      subscribe: true,
+    },
+  },
+});
+void client.user.findOne({
+  where: { id: 1 },
+  select: {
+    Articles: {
+      // @ts-expect-error B-6: same tombstone through the select path
+      subscribe: true,
+    },
+  },
+});
+// top-level subscribe and the rest of the nested read surface are unaffected.
+void client.user.findOne({ where: { id: 1 }, subscribe: true });
+void client.user.findOne({
+  where: { id: 1 },
+  include: { Articles: { page: 1, pageSize: 10, withDeleted: true } },
+});
+
+// (e) distinct takes real SQL columns only — filter-only (TsVector) and
+// app/expression-resolved (Custom/CustomSql) keys are excluded.
+void client.user.findMany({ distinct: ['name', 'email'] });
+void client.article.findMany({
+  // @ts-expect-error B-6: TsVector keys can't be DISTINCT'd
+  distinct: ['search'],
+});
+void client.place.findMany({
+  // @ts-expect-error B-6: CustomSql keys can't be DISTINCT'd
+  distinct: ['distance'],
+});
+void client.user.findMany({
+  // @ts-expect-error B-6: Custom (app-resolved) keys can't be DISTINCT'd
+  distinct: ['totalFBFriends'],
+});
+
+// ---------------- Audit 2026-07 — B-7: smaller verified bugs ---------------
+
+// (a) bare `Numeric` (the number | bigint default) used to fall through to
+// the relation branch in WhereCondition; it now filters as a number.
+interface B7Bare {
+  id: PKey<Auto<Numeric<number>>>;
+  n: Numeric;
+}
+const _b7a1: Where<B7Bare> = { n: { gt: 5 } };
+const _b7a2: Where<B7Bare> = { n: 5n }; // shorthand, both widths
+const _b7a3: Where<B7Bare> = {
+  n: {
+    // @ts-expect-error B-7: numeric operators take numbers, not strings
+    gt: 'x',
+  },
+};
+
+// (b) boolean columns get operators (identity + isNull — nullable booleans
+// could not express IS NULL at all); the plain shorthand survives.
+interface B7Flag {
+  id: PKey<Auto<Numeric<number>>>;
+  flag: Nullable<boolean>;
+}
+const _b7b1: Where<B7Flag> = { flag: { isNull: true } };
+const _b7b2: Where<B7Flag> = { flag: { neq: true, OR: { eq: false } } };
+const _b7b3: Where<B7Flag> = { flag: true };
+const _b7b4: Where<B7Flag> = {
+  flag: {
+    // @ts-expect-error B-7: no string ops on a boolean column
+    contains: 'x',
+  },
+};
+
+// (c) the filtered relation `_count` entry carries the counted relation's
+// DeletedFilter (specs/soft-delete.md); untagged relations tombstone it.
+const _b7c1: Select<User> = {
+  _count: { select: { Articles: { where: { slug: 's' }, onlyDeleted: true } } },
+};
+const _b7c2: Select<User> = {
+  _count: {
+    select: {
+      Comments: {
+        where: { content: 'x' },
+        // @ts-expect-error B-7: Comment is not soft-deletable — flag tombstoned
+        withDeleted: true,
+      },
+    },
+  },
+};
+
+// (d) aggregate key selection: Decimal joined _avg/_sum (results keep the
+// exact string carrier); UUID left _min/_max (Postgres has no min(uuid) —
+// interval/time stay, Postgres defines min/max for both).
+void client.payment.aggregate({
+  _avg: { amount: true },
+  _sum: { amount: true, fee: true },
+  _min: { processingTime: true, settlesAt: true },
+});
+const _b7d1: AggregateQuery<Payment> = {
+  _min: {
+    // @ts-expect-error B-7: Postgres has no min(uuid)
+    id: true,
+  },
+};
+const _b7d2: AggregateQuery<Payment> = {
+  _max: {
+    // @ts-expect-error B-7: no max(uuid) either
+    id: true,
+  },
+};
+type B7Agg = AggregateResult<
+  Payment,
+  { _avg: { amount: true }; _sum: { amount: true; fee: true } }
+>;
+type _b7d3 = Expect<Eq<B7Agg['_avg']['amount'], string | null>>;
+type _b7d4 = Expect<Eq<B7Agg['_sum']['amount'], string | null>>;
+type _b7d5 = Expect<Eq<B7Agg['_sum']['fee'], bigint | null>>;
+// having follows: Decimal avg/sum compare Decimal-style; uuid keys are out.
+void client.payment.groupBy({
+  by: ['status'],
+  having: { _avg: { amount: { gt: '100.5' } }, _sum: { amount: { lt: 10 } } },
+});
+const _b7d6: GroupByQuery<Payment> = {
+  by: ['status'],
+  having: {
+    _min: {
+      // @ts-expect-error B-7: uuid keys are out of having _min/_max too
+      id: { eq: 'x' },
+    },
+  },
+};
+
+// (e) BelongsTo nested update gained `connect` (with optional connect-or-
+// create), mirroring CreatePayload; the direct field-update spelling stays.
+void client.comment.update({
+  where: { id: 1 },
+  data: { Article: { connect: { where: { slug: 's' } } } },
+});
+void client.comment.update({
+  where: { id: 1 },
+  data: {
+    Article: {
+      connect: {
+        where: { slug: 's' },
+        create: {
+          userId: 1,
+          title: 't',
+          slug: 's',
+          content: 'c',
+          tags: [],
+          meta: { description: 'd', keywords: [] },
+        },
+      },
+    },
+  },
+});
+void client.article.update({
+  where: { id: 1 },
+  data: { User: { name: 'renamed' } }, // direct spelling unchanged
+});
+type CommentM = Models['comment']['withRelations'];
+const _b7e1: UpdatePayload<CommentM> = {
+  // @ts-expect-error B-7: connect.where must be a unique selector
+  Article: { connect: { where: { title: 'x' } } },
+};
+
+// (f) groupBy aggregate orderBy pickers align with the aggregate field
+// pickers: _min/_max order by any comparable (non-uuid) column, _count
+// gains _all, _avg/_sum cover Decimal.
+void client.article.groupBy({
+  by: ['userId'],
+  _max: { createdAt: true },
+  orderBy: { _max: { createdAt: 'desc' } },
+});
+void client.article.groupBy({
+  by: ['userId'],
+  _count: true,
+  orderBy: { _count: { _all: 'desc' } },
+});
+void client.payment.groupBy({
+  by: ['status'],
+  _avg: { amount: true },
+  orderBy: { _avg: { amount: 'asc' } },
+});
+const _b7f1: GroupByQuery<Payment> = {
+  by: ['status'],
+  orderBy: {
+    _min: {
+      // @ts-expect-error B-7: uuid is not min/max-orderable either
+      id: 'asc',
+    },
+  },
+};
+
+// (g) aggregate/groupBy `subscribe` is `?: true` like every other subscribe
+// knob — `subscribe: false` was legal-but-dead.
+void client.payment.aggregate({ _count: true, subscribe: true });
+const _b7g1: AggregateQuery<Payment> = {
+  _count: true,
+  // @ts-expect-error B-7: subscribe is true-only — false was legal-but-dead
+  subscribe: false,
+};
+
+// (h) top-level AND/OR (and JsonOperators' and having's) accept
+// single-or-array, matching the field-level operator closers.
+void client.user.findMany({
+  where: { AND: { name: 'x' }, OR: [{ name: 'y' }] },
+});
+void client.user.findMany({
+  where: {
+    settings: { as: 'object', OR: { as: 'object' }, AND: [{ as: 'object' }] },
+  },
+});
+void client.payment.groupBy({
+  by: ['status'],
+  having: { AND: { _count: { _all: { gt: 1 } } } },
+});
+
+// (i) HasOneThrough update connect.create is optional like every other
+// connect's create. No model exercises the tag (§3 gap) — synthetic trio.
+interface B7Acct {
+  id: PKey<Numeric<number>>;
+  iban: string;
+  Owner: HasOneThrough<B7Owner, 'id', 'Acct', B7Link, 'ownerId'>;
+}
+interface B7Link {
+  ownerId: PKey<FKey<Numeric<number>>>;
+  acctId: PKey<FKey<Numeric<number>>>;
+}
+interface B7Owner {
+  id: PKey<Auto<Numeric<number>>>;
+  name: string;
+  Acct: HasOneThrough<B7Acct, 'id', 'Owner', B7Link, 'acctId'>;
+}
+const _b7i1: UpdatePayload<B7Owner> = {
+  Acct: { connect: { where: { id: 1 } } }, // create now optional
+};
+const _b7i2: UpdatePayload<B7Owner> = {
+  Acct: {
+    connect: { where: { id: 1 }, create: { relation: { id: 2, iban: 'x' } } },
+  },
+};
+const _b7i3: UpdatePayload<B7Owner> = {
+  // @ts-expect-error B-7: connect still requires `where`
+  Acct: { connect: {} },
+};
+
+// ---------------- Audit 2026-07 — B-8: HasOneThrough plain `create` had no join slot
+
+// Closing the §3 coverage gap (HasOneThrough had no real model anywhere)
+// surfaced a new bug: unlike HasManyThrough's top-level `create` (data[].join)
+// and HasOneThrough's own `connect.create` (join, fixed by B-7), HasOneThrough's
+// plain top-level `create` had no `join` field at all — through-table data was
+// simply unspellable outside connect.create. Fixed in both CreatePayload and
+// UpdatePayload's HasOneThroughTag branches (inputs.ts): the flat
+// `create?: Ref-shaped` became `create?: { relation; join? }`, matching both
+// sibling shapes. Article.Editor/Assignment (models.ts) is the first model to
+// exercise HasOneThrough at all.
+
+const editorRelation = {
+  name: 'e',
+  email: 'e@b.c',
+  tags: [] as string[],
+  settings: { theme: 'dark', notifications: true },
+};
+const articleBase = {
+  userId: 1,
+  title: 't',
+  slug: 's',
+  content: 'c',
+  tags: [] as string[],
+  meta: { description: 'd', keywords: [] as string[] },
+};
+
+// Plain create now takes the relation/join wrapper; join stays optional.
+void client.article.create({
+  data: {
+    ...articleBase,
+    Editor: { create: { relation: editorRelation, join: { note: 'x' } } },
+  },
+});
+void client.article.create({
+  data: { ...articleBase, Editor: { create: { relation: editorRelation } } },
+});
+const _b8BadShape: CreatePayload<Article> = {
+  ...articleBase,
+  Editor: {
+    // @ts-expect-error B-8: the old flat Ref-shaped create is gone
+    create: editorRelation,
+  },
+};
+
+// Same fix on the update side.
+void client.article.update({
+  where: { id: 1 },
+  data: {
+    Editor: { create: { relation: editorRelation, join: { note: 'y' } } },
+  },
+});
+const _b8BadJoinKey: UpdatePayload<Article> = {
+  Editor: {
+    create: {
+      relation: editorRelation,
+      // @ts-expect-error B-8: editorId is the omitted FK, not a spellable join field
+      join: { editorId: 5 },
+    },
+  },
+};
+
+// connect.create (already fixed by B-7) and the HasManyThrough sibling
+// (Friends) are unaffected by this fix.
+void client.article.create({
+  data: {
+    ...articleBase,
+    Editor: {
+      connect: {
+        where: { id: 1 },
+        create: { relation: editorRelation, join: { note: 'z' } },
+      },
+    },
+  },
+});
+void client.user.create({
+  data: {
+    ...userPayload,
+    Friends: { create: { data: [{ relation: userPayload }] } },
+  },
+});
+
+// ---------------- Audit 2026-07 — Coverage: HasOneThrough read paths (§3) --
+
+// Unwrap collapses HasOneThroughTag to Ref like any to-one relation (core.ts)
+// — read paths need no special-casing; the write-side gap this pass surfaced
+// is B-8 above.
+
+// Nullable Ref (Nullable<User>, like User.Profile's HasOne) generalizes B-1's
+// fix: include/select keep `| null` on a relation reached through a join
+// table, not just through a direct FK.
+type ArticleWithEditor = Result<
+  Article,
+  undefined,
+  undefined,
+  { Editor: true }
+>['Editor'];
+type _cvHot1 = Expect<Eq<null extends ArticleWithEditor ? true : false, true>>;
+type _cvHot2 = Expect<
+  Eq<Has<'totalFBFriends', NonNullable<ArticleWithEditor>>, false>
+>;
+
+type ArticleSelectEditor = Result<
+  Article,
+  { Editor: { select: { name: true } } }
+>['Editor'];
+type _cvHot3 = Expect<
+  Eq<ArticleSelectEditor, { name: string } | null>
+>;
+
+// Ordinary to-one read surface: select/include/where/orderBy all just work.
+void client.article.findOne({ include: { Editor: true } });
+void client.article.findOne({
+  select: { id: true, Editor: { select: { name: true } } },
+});
+void client.article.findMany({ where: { Editor: { name: 'e' } } });
+void client.article.findMany({ where: { Editor: null } }); // no assignment yet
+void client.article.findMany({ orderBy: { Editor: { name: 'asc' } } });
+
+// ---------------- Audit 2026-07 — Coverage: Int8Range / TsRange (§3) -------
+
+// 2 of 6 range flavors with no model or test before this pass —
+// Booking.ticketBlock/localWindow (models.ts) closes it. Int8Range is the
+// only bigint-element range; TsRange shares Date's element/filter convention
+// with TstzRange/DateRange but hadn't itself gone through the RangeTag/
+// WhereCondition match.
+type _cvRg1 = Expect<Eq<Unwrap<Booking['ticketBlock']>, RangeValue<bigint>>>;
+type _cvRg2 = Expect<Eq<Unwrap<Booking['localWindow']>, RangeValue<Date>>>;
+
+void client.booking.findMany({
+  where: {
+    ticketBlock: {
+      overlaps: { lower: 1000n, upper: 2000n },
+      containsElement: 1500n,
+    },
+    localWindow: { contains: { lower: new Date(), upper: new Date() } },
+  },
+});
+void client.booking.findMany({
+  where: {
+    ticketBlock: {
+      // @ts-expect-error int8range bounds are bigint, not number
+      containsElement: 5,
+    },
+  },
+});
+void client.booking.aggregate({
+  _min: {
+    // @ts-expect-error no min over a range column (object carrier, excluded automatically)
+    ticketBlock: true,
+  },
+});
+
+// ---------------- Audit 2026-07 — Coverage: args-less CustomSql (§3) -------
+
+// The only CustomSql column (Place.distance) was args-bearing —
+// Place.nameLength (models.ts) is the first argless instance.
+
+void client.place.findOne({ select: { id: true, nameLength: true } });
+void client.place.findOne({
+  select: {
+    // @ts-expect-error argless CustomSql rejects an args object, like Custom
+    nameLength: { args: {} },
+  },
+});
+void client.place.findMany({ where: { nameLength: { gt: 3 } } });
+const _cvCsBadArgs: Where<Place> = {
+  // @ts-expect-error argless CustomSql's filter has no args key either
+  nameLength: { args: {}, gt: 3 },
+};
+// Plain SortDir, unlike args-bearing distance's `{ args, dir }`.
+void client.place.findMany({ orderBy: { nameLength: 'asc' } });
+type _cvCs1 = Expect<Eq<Has<'nameLength', Result<Place>>, false>>;
+type _cvCs2 = Expect<Eq<Has<'nameLength', CreatePayload<Place>>, false>>;
+void client.place.aggregate({
+  _min: {
+    // @ts-expect-error computed columns aren't aggregable, same as distance
+    nameLength: true,
+  },
+});
+
+// ---------------- Audit 2026-07 — §4 point 3: polymorphic BelongsTo --------
+// discriminator (fixed). `Revision.Record` (models.ts) now carries a
+// DiscKey/DiscMap pair ('entity' / {Article,Video,Comment}); `Result`
+// (results.ts) rebuilds a *fetched* row as a genuine discriminated union, so
+// narrowing on `entity` narrows `Record` the ordinary TypeScript way —
+// closing "no discriminator contract" for reads (specs/polymorphic-relations.md). Query-authoring (select/include/where/
+// create) still only reaches the common Article∩Video∩Comment keys through
+// Record — there's no row yet to narrow against when a query is authored,
+// so that collapse is unchanged and intentional, not a regression.
+
+type RevisionRecordRow = Result<
+  Revision,
+  undefined,
+  undefined,
+  { Record: true }
+>;
+declare const revRow: RevisionRecordRow;
+
+if (revRow.entity === 'Article') {
+  revRow.Record.slug;
+  revRow.Record.id;
+  // Article also declares `content` (its i18n-virtual column) — not a
+  // cross-variant leak, so no @ts-expect-error belongs here.
+  revRow.Record.content;
+  // @ts-expect-error narrowed to Article — Video's field isn't visible
+  revRow.Record.url;
+}
+if (revRow.entity === 'Video') {
+  revRow.Record.url;
+  // @ts-expect-error narrowed to Video — Article's field isn't visible
+  revRow.Record.slug;
+}
+if (revRow.entity === 'Comment') {
+  revRow.Record.content;
+  // @ts-expect-error narrowed to Comment — Article's field isn't visible
+  revRow.Record.slug;
+}
+// Unnarrowed access to a variant-specific field is still rejected — the row
+// is a real discriminated union, not a widened "anything goes" object.
+// @ts-expect-error unnarrowed — Record could be any of the three variants
+revRow.Record.slug;
+
+// A nested `select` still narrows correctly, and the row's other (common)
+// fields are untouched by the correlation.
+type RevisionRecordIdOnly = Result<
+  Revision,
+  undefined,
+  undefined,
+  { Record: { select: { id: true } } }
+>;
+declare const revIdRow: RevisionRecordIdOnly;
+if (revIdRow.entity === 'Article') {
+  revIdRow.Record.id;
+}
+revIdRow.data;
+revIdRow.createdAt;
+
+// No `include` at all: `Record` is still opt-in exactly as before — the
+// discriminator correlation is a no-op when the relation wasn't fetched.
+type RevisionDefaultRow = Result<Revision>;
+declare const revDefaultRow: RevisionDefaultRow;
+revDefaultRow.entity;
+// @ts-expect-error relations are opt-in; no include means no Record
+revDefaultRow.Record;
+
+// Regression: an ordinary (non-polymorphic) BelongsTo is untouched by the
+// opt-in — Article.User still resolves as a plain object, not a
+// discriminated union (Article has no discriminated relation of its own).
+type ArticleUserRow = Result<Article, undefined, undefined, { User: true }>;
+declare const articleUserRow: ArticleUserRow;
+articleUserRow.User.name;
+
+// The residual: query-authoring over the polymorphic relation is still
+// common-keys-only (deliberate, per specs/polymorphic-relations.md — not a
+// regression, since there's no row yet at query-authoring time). Property
+// access on a pre-typed value, not an object-literal assignment: excess-
+// property freshness is lenient against a union target like `Include<...>
+// ['Record']` (`true | ...`), so only a direct property-access check
+// reliably exercises the rejection (same caveat as generic client calls).
+type RevisionRecordInclude = Exclude<
+  NonNullable<Include<Revision>['Record']>,
+  true
+>;
+declare const _cvPolyInclude: RevisionRecordInclude;
+if (_cvPolyInclude.select) {
+  _cvPolyInclude.select.id;
+  // @ts-expect-error still no row to narrow against at query-authoring time
+  _cvPolyInclude.select.slug;
+}
+
+// ---------------- Audit 2026-07 — §4 point 4: JsonUpdate's `patch` key ----
+// A Json Shape that declares its own top-level `patch` key would collide
+// with JsonUpdate's op-form discriminant (operators.ts) — rejected outright
+// rather than left as a runtime guessing game (specs/mutation-payloads.md
+// Edge cases).
+
+// Rejected: `patch` as a top-level Shape key, regardless of arity or the
+// value's type — `Json<T>` collapses the whole column type to `never`, so
+// even a property that Shape genuinely declared is now unreachable. A bare
+// alias to `never` doesn't error on its own; property access on a
+// pre-typed value does (same maneuver as the query-authoring pin above).
+declare const _jsonPatchKeyRejected: Json<{ patch: string[] }>;
+// @ts-expect-error Shape's own `patch` key collides with JsonUpdate's op form
+_jsonPatchKeyRejected.patch;
+
+declare const _jsonPatchKeyRejectedMultiKey: Json<
+  { patch: string; foo: number }
+>;
+// @ts-expect-error same rejection, multi-key Shape — `patch` alone is enough
+_jsonPatchKeyRejectedMultiKey.foo;
+
+// Unaffected sibling: an ordinary Shape with no `patch` key is untouched.
+type _JsonNoPatchKeyFine = Json<{ theme: string; notifications: boolean }>;
+declare const _jsonFine: _JsonNoPatchKeyFine;
+_jsonFine.theme;
+_jsonFine.notifications;
+
+// ---------------- Audit 2026-07 — B-9: Strict exact-key query checking ----
+// Generic inference applied excess-property freshness erratically: a bogus
+// include key alone was flagged, the same key next to a valid one leaked,
+// and top-level / select / embed-knob / mutation-data keys always leaked.
+// Every client method now intersects its inferred Q with `Strict<Q, Shape>`
+// (query.ts), so unknown keys fail structurally — for non-literal arguments
+// too, which freshness never covered. The optional-query reads became
+// no-arg + required-arg overload pairs (client.ts) because an optional
+// `query?:` parameter made inference decompose union-typed arguments and
+// collapse Q to the first constituent.
+
+// Rejected: top-level unknown key.
+void client.article.findOne({
+  where: {},
+  // @ts-expect-error B-9: bogus is not a FindOneQuery key
+  bogus: 1,
+});
+
+// Rejected: unknown include key beside a valid one — the motivating leak
+// (test.ts's former `Whatever: true` example).
+void client.article.findOne({
+  where: {},
+  include: {
+    User: true,
+    // @ts-expect-error B-9: Whatever is not a relation of Article
+    Whatever: true,
+  },
+});
+
+// Rejected: unknown knob on a nested to-many embed.
+void client.article.findOne({
+  include: {
+    Comments: {
+      where: {},
+      // @ts-expect-error B-9: bogus is not a nested-read knob
+      bogus: true,
+    },
+  },
+});
+
+// Rejected: unknown select key beside a valid one.
+void client.article.findOne({
+  select: {
+    id: true,
+    // @ts-expect-error B-9: Whatever is not a column of Article
+    Whatever: true,
+  },
+});
+
+// Rejected: unknown key in mutation data.
+void client.article.update({
+  where: { id: 1 },
+  data: {
+    title: 'x',
+    // @ts-expect-error B-9: bogus is not a writable column
+    bogus: 'y',
+  },
+});
+
+// Accepted: wide, pre-typed query objects re-pass unchanged — the overload
+// rework's reason for being. Both are union types (SelectOmitInclude ×
+// DeletedFilter), which the old optional parameter falsely rejected.
+declare const b9WideFindOne: FindOneQuery<Article, string, true>;
+declare const b9WideFindMany: OffsetFindManyQuery<Article, string, true>;
+void client.article.findOne(b9WideFindOne);
+void client.article.findMany(b9WideFindMany);
+
+// Accepted: bare no-arg reads keep the default-selection result surface.
+// findMany's no-arg form is awaitable (audit 2026-07 §4 point 2) — no
+// `subscribe` means no reactive Paginated surface.
+const b9NoArg = client.article.findMany();
+type _b9NoArgAwaitable = Expect<Eq<Has<'pages', typeof b9NoArg>, false>>;
+
+// Accepted control: the valid spelling of everything rejected above.
+void client.article.findOne({
+  where: {},
+  include: {
+    User: true,
+    Comments: { where: {}, page: 1, select: { id: true } },
+    _count: true,
+  },
+});
+void client.article.update({
+  where: { id: 1 },
+  data: { title: 'x', User: { connect: { where: { id: 7 } } } },
+});
+
+// ---------------- Audit 2026-07 — §4 point 5: nullable scalars are ---------
+// ---------------- optional on create (Prisma-parity, decided) --------------
+
+// Accepted: Profile.age/bio/image are all Nullable<T> and non-FK/non-Auto —
+// every one of them is now omittable, defaulting to implicit NULL.
+const _n1: CreatePayload<ProfileM> = {};
+void client.profile.create({
+  data: { User: { connect: { where: { id: 1 } } } },
+});
+
+// Accepted: explicit null is still a valid spelling alongside omission.
+const _n2: CreatePayload<ProfileM> = { age: null, bio: null, image: null };
+
+// Rejected control: a non-nullable required scalar (Article.title) still
+// can't be omitted — the optionality is specific to Nullable columns, not a
+// blanket relaxation of CreatePayload.
+// @ts-expect-error title is non-nullable and stays required
+const _n3: CreatePayload<Article> = { slug: 'still-required' };
+
+// ---------------- Audit 2026-07 — §4 point 2: findMany/groupBy are ---------
+// ---------------- awaitable; `subscribe` discriminates (decided) -----------
+
+// Without `subscribe`, findMany resolves a plain row array — no `then`-less
+// PaginatedResult trap. Same discriminator findOne/count/aggregate already
+// use; no new client method needed.
+async function _findManyAwaitable() {
+  const rows = await client.user.findMany({ where: { name: 'x' } });
+  const _row0: string = rows[0].name;
+  const all = await client.user.findMany();
+  const _email: string = all[0].email;
+  return { _row0, _email };
+}
+
+// `subscribe: true` still yields the reactive surface — offset mode.
+const _p2Offset = client.user.findMany({
+  page: 1,
+  pageSize: 10,
+  subscribe: true,
+});
+_p2Offset.jump(2);
+type _p2OffsetIsPaginated = Expect<
+  Eq<Has<'pages', typeof _p2Offset>, true>
+>;
+
+// …and cursor mode.
+const _p2Cursor = client.user.findMany({
+  cursor: { id: 1 },
+  take: 10,
+  orderBy: { id: 'asc' },
+  subscribe: true,
+});
+_p2Cursor.next();
+type _p2CursorIsCursorPaginated = Expect<
+  Eq<Has<'endCursor', typeof _p2Cursor>, true>
+>;
+
+// groupBy gets the same treatment: awaitable by default…
+async function _groupByAwaitable() {
+  const groups = await client.user.groupBy({ by: ['name'] });
+  const _name: string = groups[0].name;
+  return _name;
+}
+
+// …`subscribe: true` restores the reactive PaginatedResult.
+const _p2Groups = client.user.groupBy({
+  by: ['name'],
+  page: 1,
+  pageSize: 5,
+  subscribe: true,
+});
+_p2Groups.jump(1);
+type _p2GroupsIsPaginated = Expect<
+  Eq<Has<'pages', typeof _p2Groups>, true>
+>;
+
+// Mode-mixing rejections from pagination.md are untouched by the split.
+// @ts-expect-error cursor and page are still mutually exclusive
+void client.user.findMany({
+  cursor: { id: 1 },
+  take: 10,
+  orderBy: { id: 'asc' },
+  page: 1,
+});

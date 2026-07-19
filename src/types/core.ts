@@ -1,0 +1,632 @@
+// Foundational type algebra: column tags, scalars, taggers, relations, key
+// selectors, and the tag-stripping Unwrap. Depended on by every other module.
+import type { UnionToIntersection } from 'utility-types';
+
+// ---------------- Data Types -----------------
+
+// Scalar tags
+export type ScalarListTag = { __scalarList: true };
+export type NumericTag = { __numeric: true };
+export type AutoTag = { __auto: true };
+export type JsonTag = { __json: true };
+export type PKeyTag = { __pKey: true };
+export type FKeyTag = { __fKey: true };
+// Custom columns (specs/custom-columns.md). Two flavors, one Args convention:
+// `Args = never` means argless. Defaults are wide (`unknown` — everything
+// extends it) so every concrete tag matches the bare name in membership
+// checks; both are parameterized, so both need explicit Unwrap branches.
+// CustomTag: app-resolver columns — selectable (opt-in, batched resolver),
+// never filterable/orderable. CustomSqlTag: runtime-configured SQL
+// expressions — full surface (select / where / orderBy), args beside the
+// operators.
+export type CustomTag<Args = unknown> = { __custom: true; __customArgs: Args };
+export type CustomSqlTag<Args = unknown> = {
+  __customSql: true;
+  __customSqlArgs: Args;
+};
+export type PartitionKeyTag = { __partitionKey: true };
+// Unique columns (specs/unique.md). The tag default is wide (`string`, the
+// relation tags' `any` trick) so every concrete group matches bare
+// `UniqueTag`; the tagger below defaults to '' — the reserved label meaning
+// "its own single-column group". Columns sharing a non-'' label form one
+// compound UNIQUE constraint.
+export type UniqueTag<Group extends string = string> = {
+  __unique: true;
+  __uniqueGroup: Group;
+};
+// Soft delete (specs/soft-delete.md): the column's presence is the model's
+// opt-in — reads auto-exclude deleted rows, delete turns soft, restore appears.
+export type DeletedAtTag = { __deletedAt: true };
+// Scalar families (specs/scalars.md): unparameterized tags — there is no
+// useful narrowing to thread — so tag and tagger collapse into one alias
+// each (see the taggers below).
+export type DecimalTag = { __decimal: true };
+export type UuidTag = { __uuid: true };
+export type BytesTag = { __bytes: true };
+export type IntervalTag = { __interval: true };
+export type TimeTag = { __time: true };
+// Native Postgres enums (specs/enums.md): the scalar-family recipe's first
+// reuse; the carrier rides on JsonScalar's `string`.
+export type EnumTag = { __enum: true };
+// PostGIS columns (specs/postgis.md). Parameterized like UniqueTag — and
+// therefore subject to the same Unwrap trap (see the explicit branches in
+// Unwrap below). Sub narrows the GeoJSON carrier; Srid is the identity-checked
+// spatial reference id. Defaults are wide so concrete tags match the bare
+// name in `Tag`/`Scalar` membership checks.
+export type GeometryTag<
+  Sub extends GeoSubtype = GeoSubtype,
+  Srid extends number = number,
+> = {
+  __geometry: true;
+  __geoSubtype: Sub;
+  __geoSrid: Srid;
+};
+export type GeographyTag<
+  Sub extends GeoSubtype = GeoSubtype,
+  Srid extends number = number,
+> = {
+  __geography: true;
+  __geogSubtype: Sub;
+  __geogSrid: Srid;
+};
+
+// Range columns (specs/ranges.md). One parameterized tag — the flavor names
+// which of the six built-in Postgres range types the column is, and decides
+// the element carrier (see RangeElement below). Parameterized like UniqueTag,
+// so it needs its own explicit Unwrap branch. The default is wide so every
+// concrete tag matches the bare name in `Tag`/`Scalar` membership checks.
+export type RangeFlavor = 'int4' | 'int8' | 'num' | 'ts' | 'tstz' | 'date';
+export type RangeTag<Flavor extends RangeFlavor = RangeFlavor> = {
+  __range: true;
+  __rangeFlavor: Flavor;
+};
+
+// Full-text search (specs/full-text-search.md). The carrier IS the tag — the
+// column is filter/order-only, never read or written, so there is no value
+// shape to carry. `Sources` records the declared source keys (documentation;
+// nothing downstream consumes it yet). Wide default as usual.
+export type TsVectorTag<Sources extends PropertyKey = PropertyKey> = {
+  __tsVector: true;
+  __tsVectorSources: Sources;
+};
+
+// Model-level brands (specs/views.md). Unlike column tags these mark the whole
+// model; BaseClient strips their keys before the model reaches the query
+// machinery so `__view` never surfaces in Select/Where/Result.
+export type ViewTag = { __view: true };
+export type MaterializedTag = { __materialized: true };
+
+// Relation tags
+//
+// `Ref = any` on HasOneTag/HasManyTag is load-bearing: the `Rel` default is
+// `RelationKey<Ref>`, which stays wide under `any` (so every concrete tag
+// matches the bare default and `Ref[Rel]` indexing works at use sites) but
+// collapses to `never` under `unknown`.
+export type HasOneTag<
+  // deno-lint-ignore no-explicit-any
+  Ref = any,
+  Rel extends RelationKey<NonNullable<Ref>> = RelationKey<NonNullable<Ref>>,
+> = {
+  __hasOne: true;
+  __hasOneRef: Ref;
+  __hasOneRel: Rel;
+};
+export type HasManyTag<
+  // deno-lint-ignore no-explicit-any
+  Ref = any,
+  Rel extends RelationKey<Ref> = RelationKey<Ref>,
+> = {
+  __hasMany: true;
+  __hasManyRef: Ref;
+  __hasManyRel: Rel;
+};
+export type HasOneThroughTag<
+  Ref = unknown,
+  RefCal = unknown,
+  ReverseRel = unknown,
+  Through = unknown,
+  ThroughCal = unknown,
+> = {
+  __oneThrough: true;
+  __oneThroughRef: Ref;
+  __oneThroughRefCal: RefCal;
+  __oneThroughReverseRel: ReverseRel;
+  __oneThroughThrough: Through;
+  __oneThroughThroughCal: ThroughCal;
+};
+export type HasManyThroughTag<
+  Ref = unknown,
+  RefCal = unknown,
+  ReverseRel = unknown,
+  Through = unknown,
+  ThroughCal = unknown,
+> = {
+  __manyThrough: true;
+  __manyThroughRef: Ref;
+  __manyThroughRefCal: RefCal;
+  __manyThroughReverseRel: ReverseRel;
+  __manyThroughThrough: Through;
+  __manyThroughThroughCal: ThroughCal;
+};
+// `DiscKey`/`DiscMap` (specs/polymorphic-relations.md): the opt-in
+// polymorphic-relation discriminator. `unknown` defaults here (not `never`)
+// are load-bearing the same way the other four params' `unknown` defaults
+// are — partial applications like `BelongsToTag<infer Ref>` fill the rest
+// from these defaults, and the pattern must stay a wildcard so it still
+// matches concrete tags that DO carry a real DiscKey/DiscMap. The `never`
+// "no discriminator" default lives on the `BelongsTo` tagger below, not here.
+export type BelongsToTag<
+  Ref = unknown,
+  RefCal = unknown,
+  ReverseRel = unknown,
+  Self = unknown,
+  SelfCal = unknown,
+  DiscKey = unknown,
+  DiscMap = unknown,
+> = {
+  __belongsTo: true;
+  __belongsToSelf: Self;
+  __belongsToRef: Ref;
+  __belongsToSelfCal: SelfCal;
+  __belongsToRefCal: RefCal;
+  __belongsToReverseRel: ReverseRel;
+  __belongsToDiscKey: DiscKey;
+  __belongsToDiscMap: DiscMap;
+};
+
+export type RelationTag =
+  | HasOneTag
+  | HasManyTag
+  | HasOneThroughTag
+  | HasManyThroughTag
+  | BelongsToTag;
+
+export type Tag =
+  | AutoTag
+  | ScalarListTag
+  | NumericTag
+  | JsonTag
+  | PKeyTag
+  | FKeyTag
+  | RelationTag
+  | CustomTag
+  | CustomSqlTag
+  | PartitionKeyTag
+  | UniqueTag
+  | DeletedAtTag
+  | DecimalTag
+  | UuidTag
+  | BytesTag
+  | IntervalTag
+  | TimeTag
+  | EnumTag
+  | GeometryTag
+  | GeographyTag
+  | RangeTag
+  | TsVectorTag;
+
+// Scalars
+export type NumericPure<Num extends number | bigint = number | bigint> = Num;
+export type PGScalar = string | NumericPure | boolean;
+export type JsonScalar = PGScalar | null;
+export type JsonObject = { [key: string | number]: JsonPure };
+export type JsonPure = JsonScalar | JsonObject | readonly JsonPure[];
+
+// GeoJSON carriers (specs/postgis.md). Positions are 2D with an optional Z
+// (elevation); M-coordinates are out of scope. All seven RFC 7946 subtypes;
+// GeometryCollection recurses over the full union.
+export type GeoPosition = [number, number] | [number, number, number];
+export type GeoSubtype =
+  | 'Point'
+  | 'LineString'
+  | 'Polygon'
+  | 'MultiPoint'
+  | 'MultiLineString'
+  | 'MultiPolygon'
+  | 'GeometryCollection';
+interface GeoShapeMap {
+  Point: { type: 'Point'; coordinates: GeoPosition };
+  LineString: { type: 'LineString'; coordinates: GeoPosition[] };
+  Polygon: { type: 'Polygon'; coordinates: GeoPosition[][] };
+  MultiPoint: { type: 'MultiPoint'; coordinates: GeoPosition[] };
+  MultiLineString: { type: 'MultiLineString'; coordinates: GeoPosition[][] };
+  MultiPolygon: { type: 'MultiPolygon'; coordinates: GeoPosition[][][] };
+  GeometryCollection: {
+    type: 'GeometryCollection';
+    geometries: GeoJsonGeometry[];
+  };
+}
+export type GeoShape<Sub extends GeoSubtype = GeoSubtype> = GeoShapeMap[Sub];
+export type GeoJsonGeometry = GeoShape;
+
+// Range carriers (specs/ranges.md): a typed bounds object. A `null` bound is
+// unbounded; omitted `bounds` means '[)' (Postgres's own default). The empty
+// range is a distinct variant — bounds on an empty range are meaningless — and
+// each branch never-blocks the other's fields because generic inference
+// through the client skips excess-property freshness.
+export type RangeBounds = '[)' | '(]' | '[]' | '()';
+export type RangeValue<Element> =
+  | {
+    lower: Element | null;
+    upper: Element | null;
+    bounds?: RangeBounds;
+    empty?: never;
+  }
+  | { empty: true; lower?: never; upper?: never; bounds?: never };
+
+// The element carrier per flavor: int4range ⇒ number, int8range ⇒ bigint,
+// numrange ⇒ string (the Decimal stance — exact numerics are string-carried),
+// ts/tstz/date ranges ⇒ Date.
+export type RangeElement<Flavor extends RangeFlavor = RangeFlavor> =
+  Flavor extends 'int4' ? number
+    : Flavor extends 'int8' ? bigint
+    : Flavor extends 'num' ? string
+    : Date;
+
+// Taggers
+export type Nullable<Type> = Type | null;
+export type Auto<Type> = Type & AutoTag;
+export type ScalarList<Type extends PGScalar> = Type[] & ScalarListTag;
+export type Numeric<
+  Num extends NumericPure = NumericPure,
+  N = NumericPure<Num>,
+> = N & NumericTag;
+// `patch` is JsonUpdate's op-form discriminant (operators.ts); a Shape that
+// declares its own top-level `patch` key would collide with it, so it's
+// rejected here rather than left ambiguous at the update call site (audit
+// 2026-07 §4 point 4, specs/mutation-payloads.md Edge cases).
+export type Json<T extends JsonPure> = T extends { patch: unknown } ? never
+  : T & JsonTag;
+export type PKey<Type> = Type & PKeyTag;
+export type FKey<Type> = Type & FKeyTag;
+// Custom columns (specs/custom-columns.md): Args declared at the column ride
+// the tag into select/where/orderBy, where they become required.
+export type Custom<Type, Args = never> = Type & CustomTag<Args>;
+export type CustomSql<Type, Args = never> = Type & CustomSqlTag<Args>;
+// Scalar families (specs/scalars.md). String-carried on purpose: Decimal
+// because a number literal has already lost precision before the ORM sees it;
+// UUID/Interval/Time because no better cross-runtime carrier exists. Bytes is
+// Uint8Array — the one binary type native to Node, Deno, and the browser.
+// (Postgres bigint needs no family here: `Numeric<bigint>` is the spelling.)
+export type Decimal = string & DecimalTag;
+export type UUID = string & UuidTag;
+export type Bytes = Uint8Array & BytesTag;
+export type Interval = string & IntervalTag;
+export type Time = string & TimeTag;
+// Native enum column (specs/enums.md) over a TS string enum or literal union;
+// the `string` bound keeps numeric TS enums (not a Postgres enum concept) out.
+export type Enum<Type extends string> = Type & EnumTag;
+// PostGIS columns (specs/postgis.md): the carrier is the subtype's GeoJSON
+// shape plus an optional `srid` — literal-checked against the column's SRID
+// when a value spells it, assumed when omitted — so writes and filter
+// arguments get the cross-SRID check without a wrapper. SRID defaults to
+// 4326 (WGS84) for both families; geography distances are meters, geometry
+// distances are SRID units.
+export type Geometry<
+  Sub extends GeoSubtype = GeoSubtype,
+  Srid extends number = 4326,
+> = GeoShape<Sub> & { srid?: Srid } & GeometryTag<Sub, Srid>;
+export type Geography<
+  Sub extends GeoSubtype = GeoSubtype,
+  Srid extends number = 4326,
+> = GeoShape<Sub> & { srid?: Srid } & GeographyTag<Sub, Srid>;
+// Range columns (specs/ranges.md): six named taggers over the one tag, so a
+// declaration reads Postgres-native. The flavor pins the element carrier.
+export type Int4Range = RangeValue<number> & RangeTag<'int4'>;
+export type Int8Range = RangeValue<bigint> & RangeTag<'int8'>;
+export type NumRange = RangeValue<string> & RangeTag<'num'>;
+export type TsRange = RangeValue<Date> & RangeTag<'ts'>;
+export type TstzRange = RangeValue<Date> & RangeTag<'tstz'>;
+export type DateRange = RangeValue<Date> & RangeTag<'date'>;
+export type PartitionKey<Type> = Type & PartitionKeyTag;
+export type Unique<Type, Group extends string = ''> = Type & UniqueTag<Group>;
+// Nullability is built in: NULL is the live state, so a non-nullable
+// deletedAt column would be meaningless. Rows are born live; the
+// delete/restore verbs own every transition (excluded from payloads).
+export type DeletedAt<Type extends Date = Date> = Nullable<
+  Type & DeletedAtTag
+>;
+
+// Full-text search (specs/full-text-search.md). A TsVector column is declared
+// over the model itself (self-reference is house style — relations do it), so
+// the weighted source keys are compile-checked: only string-valued or Json
+// columns qualify (Postgres to_tsvector speaks text and jsonb). `NonNullable`
+// rescues nullable text sources (the runtime coalesces). The tagger resolves
+// to the bare tag — the column is filter/order-only, so there is no carrier.
+export type TsWeight = 'A' | 'B' | 'C' | 'D';
+export type TsSourceKey<Model> = {
+  [K in keyof Model]: NonNullable<Model[K]> extends string ? K
+    : NonNullable<Model[K]> extends JsonTag ? K
+    : never;
+}[keyof Model];
+export type TsVector<
+  Model,
+  Weights extends Partial<Record<TsSourceKey<Model>, TsWeight>>,
+> = TsVectorTag<keyof Weights & PropertyKey>;
+
+export type View<Model> = Model & ViewTag;
+export type MaterializedView<Model> = Model & ViewTag & MaterializedTag;
+
+export type HasOne<Ref, Rel extends RelationKey<NonNullable<Ref>>> =
+  & Ref
+  & HasOneTag<Ref, Rel>;
+export type HasMany<Ref, Rel extends RelationKey<Ref>> =
+  & Ref[]
+  & HasManyTag<Ref, Rel>;
+export type HasOneThrough<
+  Ref,
+  RefCal extends ScalarKey<NonNullable<Ref>>,
+  ReverseRel extends RelationKey<NonNullable<Ref>>,
+  Through,
+  ThroughCal extends ScalarKey<Through>,
+> = Ref & HasOneThroughTag<Ref, RefCal, ReverseRel, Through, ThroughCal>;
+export type HasManyThrough<
+  Ref,
+  RefCal extends ScalarKey<Ref>,
+  ReverseRel extends RelationKey<Ref>,
+  Through,
+  ThroughCal extends ScalarKey<Through>,
+> = Ref[] & HasManyThroughTag<Ref, RefCal, ReverseRel, Through, ThroughCal>;
+// Polymorphic discriminator (specs/polymorphic-relations.md): opt-in, `never` by default so every
+// existing (monomorphic) `BelongsTo` site is unaffected. `DiscKey` names the
+// literal-valued column on `Self` that identifies which `Ref` member a given
+// row actually points to (e.g. `'entity'`); `DiscMap` pairs each of that
+// column's values to the concrete type it selects (e.g. `{ Article: Article,
+// Video: Video, Comment: Comment }`). Read consumers (`results.ts`) use the
+// pair to rebuild the fetched row as a real discriminated union, so
+// `row.entity === 'Article'` narrows `row.Record` the ordinary TypeScript
+// way. `Ref` stays the plain union either way — `DiscMap`'s values are
+// bounded by it so a mismatched pairing is rejected, not silently accepted.
+export type BelongsTo<
+  Ref,
+  RefCal extends ScalarKey<NonNullable<Ref>>,
+  ReverseRel extends RelationKey<NonNullable<Ref>>,
+  Self,
+  SelfCal extends ScalarKey<Self>,
+  DiscKey extends keyof Self = never,
+  DiscMap extends Partial<Record<PropertyKey, Ref>> = never,
+> =
+  & Ref
+  & BelongsToTag<Ref, RefCal, ReverseRel, Self, SelfCal, DiscKey, DiscMap>;
+
+// `JsonScalar` (not `PGScalar`) is load-bearing here: it keeps the bare `null`
+// type inside `Scalar`. Key selectors survive without it (the `infer T |
+// undefined` branch of `KeyOfType`/`KeyNotOfType` rescues nullable columns),
+// but the result path (`SelectResult`/`IncludeResult`) tests `Model[Key]
+// extends Scalar` directly with no such rescue — so dropping `null` sends a
+// nullable scalar like `Numeric<number> | null` into the relation branch and it
+// recurses as if it were a model. Confirmed by probe; do not swap to `PGScalar`.
+// Recipe rule (specs/scalars.md): a family whose carrier is string/number/
+// boolean rides on JsonScalar for free; any other carrier (Bytes and the
+// geo tags here; range objects later) must join explicitly, or it silently
+// classifies as a "relation" on the result path. The geo families join via
+// their bare tags (wide defaults), which every concrete column extends.
+export type Scalar =
+  | Numeric
+  | JsonScalar
+  | Date
+  | Bytes
+  | GeometryTag
+  | GeographyTag
+  | RangeTag
+  | TsVectorTag
+  // Custom columns join via their bare tags (specs/custom-columns.md) so
+  // object-carried custom values classify as scalars, not relations.
+  | CustomTag
+  | CustomSqlTag
+  | Json<JsonPure>
+  | ScalarList<PGScalar>;
+
+// ---------------------- Utils ----------------------
+
+export type KeyOfType<Obj, Type> = {
+  [Key in keyof Obj]: Obj[Key] extends Type ? Key
+    : Obj[Key] extends infer T | undefined ? T extends Type ? Key
+      : never
+    : never;
+}[keyof Obj];
+
+export type KeyNotOfType<Obj, Type> = {
+  [Key in keyof Obj]: Obj[Key] extends Type ? never
+    : Obj[Key] extends infer T | undefined ? T extends Type ? never
+      : Key
+    : never;
+}[keyof Obj];
+
+export type ScalarKey<Model, OmitAuto = false> = OmitAuto extends false
+  ? KeyOfType<Model, Scalar>
+  : Exclude<KeyOfType<Model, Scalar>, KeyOfType<Model, AutoTag>>;
+
+export type AutoKey<Model> = KeyOfType<Model, AutoTag>;
+
+export type RelationKey<Model> = KeyNotOfType<Model, Scalar>;
+
+export type PKeyKey<Model> = KeyOfType<Model, PKeyTag>;
+
+export type FKeyKey<Model> = KeyOfType<Model, FKeyTag>;
+
+// Plain union membership, not a tag check (`Nullable<Type> = Type | null` adds
+// no brand) — every other Key selector here tests `extends Type`, this one
+// tests the reverse (`null extends Model[Key]`) so it catches any column
+// whose declared type includes `null` as a member, tagged or not (audit
+// 2026-07 §4 point 5: CreatePayload's plain-scalar half needs this to
+// optionalize nullable columns the same way Auto/FKey already are).
+export type NullableKey<Model> = {
+  [Key in keyof Model]: null extends Model[Key] ? Key : never;
+}[keyof Model];
+
+// Computed / externally-sourced columns (specs/custom-columns.md). Read-only:
+// excluded from create/update payloads and from default reads — selection is
+// opt-in, with the column's Args required at the select site.
+export type CustomKey<Model> = KeyOfType<Model, CustomTag>;
+
+export type CustomSqlKey<Model> = KeyOfType<Model, CustomSqlTag>;
+
+// Search columns (specs/full-text-search.md): filter/order-only — excluded
+// from selection, results, and payloads alike.
+export type TsVectorKey<Model> = KeyOfType<Model, TsVectorTag>;
+
+export type PartitionKeyKey<Model> = KeyOfType<Model, PartitionKeyTag>;
+
+// `NonNullable` rescue, as with nullable Unique columns: DeletedAt is `| null`
+// by construction, which a plain `extends` would drop. `[…] extends [never]`
+// on this key gates the whole soft-delete surface (specs/soft-delete.md).
+export type DeletedAtKey<Model> = {
+  [Key in keyof Model]: NonNullable<Model[Key]> extends DeletedAtTag ? Key
+    : never;
+}[keyof Model];
+
+// ---- Unique key selection (specs/unique.md) ----
+// `NonNullable` rescues nullable/optional unique columns, which a plain
+// `extends` would drop (KeyOfType's `infer T | undefined` trick only handles
+// `undefined`; unique columns may also be `| null`).
+
+export type UniqueKey<Model> = {
+  [Key in keyof Model]: NonNullable<Model[Key]> extends UniqueTag ? Key
+    : never;
+}[keyof Model];
+
+type UniqueGroupOf<Model, Key extends keyof Model> =
+  NonNullable<Model[Key]> extends UniqueTag<infer Group> ? Group : never;
+
+// Columns with the '' label: each is its own single-column unique.
+export type SingleUniqueKey<Model> = {
+  [Key in UniqueKey<Model>]: UniqueGroupOf<Model, Key> extends '' ? Key
+    : never;
+}[UniqueKey<Model>];
+
+// The distinct non-'' labels — one compound constraint each.
+export type UniqueGroup<Model> = Exclude<
+  { [Key in UniqueKey<Model>]: UniqueGroupOf<Model, Key> }[UniqueKey<Model>],
+  ''
+>;
+
+export type UniqueGroupKeys<Model, Group extends string> = {
+  [Key in UniqueKey<Model>]: UniqueGroupOf<Model, Key> extends Group ? Key
+    : never;
+}[UniqueKey<Model>];
+
+// ---- i18n derivation (specs/i18n.md) ----
+// Translated columns are declared on the parent as ordinary columns; the
+// shadow `${Table}I18n` table type is derived from them, so the two cannot
+// drift. Value-shaping tags (Numeric, Json, Nullable) transfer; table-semantic
+// tags don't — their meaning doesn't survive the move to the shadow table.
+
+type UntranslatableTag =
+  | PKeyTag
+  | FKeyTag
+  | AutoTag
+  | UniqueTag
+  | PartitionKeyTag
+  | CustomTag
+  // Computed and derived columns aren't value columns — nothing to translate
+  // (specs/custom-columns.md, specs/full-text-search.md).
+  | CustomSqlTag
+  | TsVectorTag
+  | DeletedAtTag;
+
+// `NonNullable` rescue as usual (nullable translated columns stay legal).
+export type TranslatableKey<Model> = {
+  [Key in ScalarKey<Model>]: NonNullable<Model[Key]> extends UntranslatableTag
+    ? never
+    : Key;
+}[ScalarKey<Model>];
+
+type IsSingleKey<K> = [K] extends [never] ? false
+  : [K] extends [UnionToIntersection<K>] ? true
+  : false;
+
+// The derived shadow-table type, PK'd on (FK, lang). `lang` and the parent FK
+// document the runtime convention (`${Table}I18n`, `${camel(Table)}Id`); only
+// `Keys` feeds the type machinery. Compound-PK parents have no FK convention
+// yet — the helper collapses to `never` rather than derive a broken FK.
+export type I18nTable<
+  Model,
+  Keys extends TranslatableKey<Model>,
+  FK extends string = 'parentId',
+> = IsSingleKey<PKeyKey<Model>> extends false ? never
+  :
+    & { lang: PKey<string> }
+    & { [K in FK]: PKey<FKey<Unwrap<Model[PKeyKey<Model>]>>> }
+    & Pick<Model, Keys>;
+
+export type Unwrap<Wrapped, Till = never> = [Wrapped] extends [Till] ? Wrapped
+  : Wrapped extends infer _Wrapped | null
+    ? _Wrapped extends BelongsToTag<infer Ref> ? Ref
+    : _Wrapped extends HasOneTag<infer Ref> ? Ref
+    : _Wrapped extends HasManyTag<infer Ref> ? Ref[]
+    : _Wrapped extends HasOneThroughTag<infer Ref> ? Ref
+    : _Wrapped extends HasManyThroughTag<infer Ref> ? Ref[]
+      // UniqueTag is parameterized, so the `infer U & Tag` catch-all below
+      // cannot strip it — an intersection member only matches a pattern member
+      // that is *identical* to it, and `UniqueTag<'group'>` never equals the
+      // bare `UniqueTag` constituent (probed; specs/unique.md). Infer the group
+      // first, then strip with the exact tag. Must sit before the catch-all so
+      // the catch-all never matches with no progress.
+    : _Wrapped extends UniqueTag<infer G>
+      ? _Wrapped extends infer U & UniqueTag<G> ? Unwrap<U, Till> : _Wrapped
+      // GeometryTag/GeographyTag are parameterized like UniqueTag — same
+      // maneuver (specs/postgis.md). Stripping leaves the GeoJSON shape plus
+      // the optional srid property.
+    : _Wrapped extends GeometryTag<infer S, infer R>
+      ? _Wrapped extends infer U & GeometryTag<S, R> ? Unwrap<U, Till>
+      : _Wrapped
+    : _Wrapped extends GeographyTag<infer S, infer R>
+      ? _Wrapped extends infer U & GeographyTag<S, R> ? Unwrap<U, Till>
+      : _Wrapped
+      // RangeTag is parameterized — same maneuver (specs/ranges.md). Stripping
+      // leaves the RangeValue carrier.
+    : _Wrapped extends RangeTag<infer F>
+      ? _Wrapped extends infer U & RangeTag<F> ? Unwrap<U, Till> : _Wrapped
+      // TsVector's carrier IS the tag (specs/full-text-search.md) — there is
+      // nothing to strip, so this is a hard stop. Without it the `infer U &
+      // Tag` catch-all matches the bare (non-intersection) tag with U = the
+      // whole type and recurses forever: intersection inference only demands
+      // an identical member when the source is itself an intersection.
+    : _Wrapped extends TsVectorTag<PropertyKey> ? _Wrapped
+      // The custom tags are parameterized too (specs/custom-columns.md) —
+      // the UniqueTag maneuver again. Stripping recovers the value carrier.
+    : _Wrapped extends CustomTag<infer A>
+      ? _Wrapped extends infer U & CustomTag<A> ? Unwrap<U, Till> : _Wrapped
+    : _Wrapped extends CustomSqlTag<infer A>
+      ? _Wrapped extends infer U & CustomSqlTag<A> ? Unwrap<U, Till>
+      : _Wrapped
+    : _Wrapped extends infer U & Tag ? Unwrap<U, Till>
+    : _Wrapped extends Array<infer U>
+      ? U extends infer X & Tag ? Unwrap<X, Till>[]
+      : _Wrapped
+    : _Wrapped extends infer X & Tag ? Unwrap<X, Till>
+    : Wrapped
+  : Wrapped;
+
+export type UnwrapModel<Model, Nested = false> = {
+  [Key in keyof Model]: Key extends ScalarKey<Model> ? Unwrap<Model[Key]>
+    : Nested extends false ? Model[Key]
+    : Model[Key] extends (infer U & Tag)[]
+      ? UnwrapModel<Omit<U, keyof UnionToIntersection<Tag>>, Nested>[]
+    : Model[Key] extends infer T & Tag
+      ? UnwrapModel<Omit<T, keyof UnionToIntersection<Tag>>, Nested>
+    : Model[Key];
+};
+
+export type ScalarPart<Model, OmitAuto = false> = Pick<
+  Model,
+  ScalarKey<Model, OmitAuto>
+>;
+
+export type RelationPart<Model> = Pick<Model, RelationKey<Model>>;
+
+export type AutoPart<Model> = Pick<Model, AutoKey<Model>>;
+
+export type PKeyPart<Model> = Pick<Model, PKeyKey<Model>>;
+
+export type FKeyPart<Model> = Pick<Model, FKeyKey<Model>>;
+
+export type PartitionKeyPart<Model> = Pick<Model, PartitionKeyKey<Model>>;
+
+// The seam where view-branded models enter the query machinery: brand keys are
+// ordinary properties and would otherwise show up in Select/Where/Result.
+export type StripModelTags<Model> = Omit<
+  Model,
+  keyof ViewTag | keyof MaterializedTag
+>;

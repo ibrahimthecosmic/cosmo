@@ -1,0 +1,774 @@
+// Query INPUT types: selection (select / include / omit), filtering (where),
+// sorting (orderBy), and create / update payloads.
+import type {
+  AutoPart,
+  BelongsToTag,
+  Bytes,
+  CustomKey,
+  CustomSqlKey,
+  CustomSqlTag,
+  CustomTag,
+  Decimal,
+  DeletedAtKey,
+  Enum,
+  FKeyKey,
+  FKeyPart,
+  GeographyTag,
+  GeometryTag,
+  GeoSubtype,
+  HasManyTag,
+  HasManyThroughTag,
+  HasOne,
+  HasOneThroughTag,
+  Interval,
+  Json,
+  JsonPure,
+  KeyOfType,
+  NullableKey,
+  Numeric,
+  NumericPure,
+  PartitionKeyKey,
+  PGScalar,
+  PKeyKey,
+  RangeTag,
+  RelationKey,
+  RelationPart,
+  Scalar,
+  ScalarKey,
+  ScalarList,
+  ScalarPart,
+  SingleUniqueKey,
+  Time,
+  TsVectorKey,
+  TsVectorTag,
+  UniqueGroup,
+  UniqueGroupKeys,
+  Unwrap,
+  UnwrapModel,
+  UUID,
+  UuidTag,
+} from './core.ts';
+import type {
+  BooleanOperators,
+  BytesOperators,
+  DateOperators,
+  DecimalOperators,
+  EnumOperators,
+  GeoArg,
+  GeographyOperators,
+  GeometryOperators,
+  IntervalOperators,
+  JsonOperators,
+  JsonUpdate,
+  NumberOperators,
+  RangeFilterElement,
+  RangeOperators,
+  ScalarListOperators,
+  ScalarListUpdate,
+  StringOperators,
+  TimeOperators,
+  TsVectorOperators,
+  UuidOperators,
+} from './operators.ts';
+import type { OffsetFindManyQuery } from './query.ts';
+
+// AND/OR are single-or-array, matching the field-level operator closers
+// (audit B-7 — the array-only spelling was the odd one out).
+export type LogicalOperator<Model> = {
+  AND?: Where<Model>[] | Where<Model>;
+  OR?: Where<Model>[] | Where<Model>;
+  NOT?: Where<Model>;
+};
+
+export type ArrayRelationOperator<Model> = {
+  some?: Where<Model>;
+  none?: Where<Model>;
+  every?: Where<Model>;
+};
+
+// ---------------------- Selection -------------------------
+
+// Relation `_count` (specs/aggregates.md): a pseudo-field in select/include
+// counting list relations (to-one is a null check, not a count), each
+// countable outright or through a filter. `true` counts every list relation.
+// The filtered entry carries the counted relation's DeletedFilter
+// (specs/soft-delete.md): live rows by default, flags to count the rest.
+export type CountSelect<Model, _RelPart = RelationPart<Model>> = {
+  [
+    Key in keyof _RelPart as _RelPart[Key] extends Array<unknown> ? Key : never
+  ]?: _RelPart[Key] extends Array<infer Ref>
+    ? true | ({ where: Where<Ref> } & DeletedFilter<Ref>)
+    : never;
+};
+
+export type CountArg<Model> = true | { select: CountSelect<Model> };
+
+// To-many nested reads inherit `withDeleted`/`onlyDeleted` through the
+// embedded OffsetFindManyQuery; the to-one branches intersect DeletedFilter
+// directly (specs/soft-delete.md).
+
+// The to-many embed. Offset-only: cursors live on top-level findMany
+// (specs/pagination.md). `subscribe` is top-level-only too — the embed
+// inherits FindOneQuery's knob but nothing consumes it nested, so it's
+// tombstoned (rejected, not ignored).
+type NestedManyRead<Ref> =
+  & SelectOmitInclude<Ref>
+  & OffsetFindManyQuery<Ref>
+  & { subscribe?: never };
+
+export type Select<Model> =
+  & {
+    // TsVector columns are filter/order-only (specs/full-text-search.md):
+    // never-blocked here, excluded from the default row in DefaultResult.
+    // Custom columns (specs/custom-columns.md) are opt-in: argless ones
+    // select with `true`, args-bearing ones take their args here — `true`
+    // alone is rejected, so a required parameter can't be skipped.
+    // `NonNullable` rescues nullable custom columns as usual.
+    [Key in keyof Model]?: Model[Key] extends TsVectorTag ? never
+      : NonNullable<Model[Key]> extends CustomTag<infer A>
+        ? ([A] extends [never] ? true : { args: A })
+      : NonNullable<Model[Key]> extends CustomSqlTag<infer A>
+        ? ([A] extends [never] ? true : { args: A })
+      : Model[Key] extends Scalar ? true
+      : Model[Key] extends Array<infer T> ? NestedManyRead<T> | true
+      : NonNullable<Unwrap<Model[Key]>> extends infer Ref
+        ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | true
+      : never;
+  }
+  & { _count?: CountArg<Model> };
+
+// Mapped over `RelationKey` directly (no `Part = RelationPart<Model>`
+// indirection like the sibling types): the extra defaulted parameter kept
+// WebStorm from enumerating the relation keys in completions, offering only
+// the literal `_count` half of the intersection.
+export type Include<Model> =
+  & {
+    [Key in RelationKey<Model>]?: Model[Key] extends Array<infer T>
+      ? NestedManyRead<T> | true
+      : NonNullable<Unwrap<Model[Key]>> extends infer Ref
+        ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | true
+      : never;
+  }
+  & { _count?: CountArg<Model> };
+
+// TsVector and custom keys are excluded (specs/full-text-search.md,
+// specs/custom-columns.md): neither is ever in a default result, so
+// `omit`-ing one (or picking it in the aggregate blocks) would be a dead
+// knob — rejected, per house policy, not ignored.
+export type SelectScalarFields<Model, Type = Scalar, Value = true> = Partial<
+  Record<
+    Exclude<
+      KeyOfType<Model, Type>,
+      TsVectorKey<Model> | CustomKey<Model> | CustomSqlKey<Model>
+    >,
+    Value
+  >
+>;
+
+// The `_min`/`_max` key set (the scalars.md deferral, closed with audit B-7):
+// every comparable scalar except UUID — Postgres defines min/max for interval
+// and time but has no min(uuid)/max(uuid).
+export type MinMaxFields<Model, Value = true> = Omit<
+  SelectScalarFields<Model, Numeric | string | Date, Value>,
+  KeyOfType<Model, UuidTag>
+>;
+
+// `select` is mutually exclusive with `include`/`omit` (as in Prisma):
+// either pick fields explicitly with `select`, or take the default selection and
+// adjust it with `include` (relations) and/or `omit` (scalars) — never both.
+export type SelectOmitInclude<Model> =
+  | { select?: Select<Model>; include?: never; omit?: never }
+  | {
+    select?: never;
+    include?: Include<Model>;
+    omit?: SelectScalarFields<Model>;
+  };
+
+// ---------------------- Filter -------------------------
+
+// CustomSql filters (specs/custom-columns.md): the operator set derives from
+// the column's plain value type — CustomSql carriers are unbranded on purpose
+// (a computed expression has no column tags of its own). Args-bearing columns
+// take their `args` beside the operators, and the args are required.
+type CustomSqlOperators<V> = [V] extends [string] ? StringOperators
+  : [V] extends [number] ? NumberOperators<number>
+  : [V] extends [bigint] ? NumberOperators<bigint>
+  : [V] extends [boolean] ? { eq?: boolean; neq?: boolean }
+  : [V] extends [Date] ? DateOperators
+  : never;
+
+type CustomSqlCondition<V, Args> = [Args] extends [never] ? CustomSqlOperators<
+    V
+  >
+  : CustomSqlOperators<V> & { args: Args };
+
+export type WhereCondition<Model> = {
+  [Key in keyof Model]?: Model[Key] extends infer T | null
+    ? Unwrap<T, ScalarList<PGScalar>> extends ScalarList<infer Type>
+      ? ScalarListOperators<Unwrap<Type>>
+    : Unwrap<T, Json<JsonPure>> extends Json<infer Shape extends JsonPure>
+      ? JsonOperators<Shape>
+      // The tag-check group — scalar families (specs/scalars.md) and Enum
+      // (specs/enums.md). Must run before the plain-unwrap fallthrough: fully
+      // unwrapped, these carriers are bare strings and would leak
+      // StringOperators. Mutually exclusive tags, so order-free among
+      // themselves. Plain-value shorthands follow the StringOperators | string
+      // convention; Bytes deliberately has none (equality-by-content on a
+      // binary blob is almost never a real query).
+    : Unwrap<T, UUID> extends UUID ? UuidOperators | string
+    : Unwrap<T, Decimal> extends Decimal ? DecimalOperators | string | number
+    : Unwrap<T, Bytes> extends Bytes ? BytesOperators
+    : Unwrap<T, Interval> extends Interval ? IntervalOperators | string
+    : Unwrap<T, Time> extends Time ? TimeOperators | string
+      // PostGIS (specs/postgis.md): Till is the bare tag — a geo column is an
+      // intersection carrying it, so Unwrap stops immediately and the SRID
+      // infers off the concrete tag. Bracketed: a bare Geometry (subtype-
+      // union) column must not distribute. No plain-value shorthand (the
+      // Bytes stance): there is no single obvious predicate a naked GeoJSON
+      // literal would mean.
+    : [Unwrap<T, GeometryTag>] extends [GeometryTag<GeoSubtype, infer Srid>]
+      ? GeometryOperators<Srid>
+    : [Unwrap<T, GeographyTag>] extends [GeographyTag<GeoSubtype, infer Srid>]
+      ? GeographyOperators<Srid>
+      // Ranges (specs/ranges.md): Till is the bare tag, the flavor infers off
+      // the concrete tag and picks the filter-element convention. Bracketed —
+      // the carrier is a union (bounds | empty) and must not distribute.
+    : [Unwrap<T, RangeTag>] extends [RangeTag<infer Flavor>]
+      ? RangeOperators<RangeFilterElement<Flavor>>
+      // Full-text search (specs/full-text-search.md): the carrier is the tag
+      // itself, so Till stops immediately. No shorthand — `{ query }` is the
+      // only spelling.
+    : [Unwrap<T, TsVectorTag>] extends [TsVectorTag] ? TsVectorOperators
+      // Custom columns (specs/custom-columns.md): app-resolver values are
+      // computed after the query runs — no SQL to filter on — so the key is
+      // never-blocked, before the plain unwrap can leak the carrier's
+      // operators. CustomSql expressions do run in SQL: they filter through
+      // the value type's operator set, args required beside the operators.
+    : [Unwrap<T, CustomTag>] extends [CustomTag] ? never
+    : [Unwrap<T, CustomSqlTag>] extends [CustomSqlTag<infer A>]
+      ? CustomSqlCondition<Unwrap<T>, A>
+      // Bracketed on purpose: Enum<'a' | 'b'> is itself a union (the tag
+      // intersection distributes over the members), so a naked extends splits
+      // it and pins each `in:` element to a different single member. The value
+      // type is the full unwrap — the plain member type; `& string`
+      // re-satisfies the bound after the unconstrained Unwrap.
+    : [Unwrap<T, Enum<string>>] extends [Enum<string>]
+      ? EnumOperators<Unwrap<T> & string> | (Unwrap<T> & string)
+      // Compute the plain unwrapped type once; `[U] extends [...]` keeps the
+      // original non-distributive comparison semantics.
+    : Unwrap<T> extends infer U
+      ? [U] extends [string] ? StringOperators | string
+      : [U] extends [boolean] ? BooleanOperators | boolean
+      : [U] extends [number] ? NumberOperators<number> | number
+      : [U] extends [bigint] ? NumberOperators<bigint> | bigint
+        // Bare `Numeric` unwraps to the full number | bigint union, failing
+        // both width checks above — catch it before the relation fallthrough
+        // (audit B-7).
+      : [U] extends [NumericPure] ? NumberOperators<NumericPure> | NumericPure
+      : [U] extends [Date] ? DateOperators | Date | string
+      : T extends Array<infer Type> ? ArrayRelationOperator<Type>
+      : Where<NonNullable<U>> | null
+    : never
+    : never;
+};
+
+// One unique selector as a plain, fully-required value object — its columns
+// required and non-null (a NULL never identifies one row), every other key
+// `never`-blocked because generic inference through the client skips
+// excess-property freshness (same caveat as CreateQuery.skipDuplicates).
+type UniqueBranch<Model, Keys extends keyof Model> =
+  & { [Key in Keys]-?: NonNullable<Unwrap<Model[Key]>> }
+  & { [Key in Exclude<keyof Model, Keys>]?: never };
+
+// Exactly one unique selector (specs/unique.md): the full PK, one
+// single-column Unique, or all columns of one compound group. Deliberately
+// narrower than Prisma's WhereUniqueInput (no operators, no extra filters,
+// no mixing selectors): conditions belong in `where`. The anchor for cursor
+// pagination, the `where` of the singular mutations, and relation `connect`.
+// A model with no PKey and no Unique columns has no unique where at all —
+// `never` here disables those surfaces, instead of letting `{}` pass as a
+// "unique" anchor.
+export type UniqueWhere<Model> =
+  | ([PKeyKey<Model>] extends [never] ? never
+    : UniqueBranch<Model, PKeyKey<Model>>)
+  | (SingleUniqueKey<Model> extends infer Key
+    ? Key extends keyof Model ? UniqueBranch<Model, Key> : never
+    : never)
+  | (UniqueGroup<Model> extends infer Group
+    ? Group extends string ? UniqueBranch<Model, UniqueGroupKeys<Model, Group>>
+    : never
+    : never);
+
+export type Where<Model, Unique = false> = Unique extends false
+  ? WhereCondition<Model> & LogicalOperator<Model>
+  : UniqueWhere<Model>;
+
+// ---------------------- Having (specs/aggregates.md) ----------------------
+
+// SQL allows only grouped columns or aggregates in HAVING: plain conditions
+// are restricted to the `by` columns (`By`); everything else filters through
+// the aggregate blocks. `_min`/`_max` compare in the column's own type.
+type HavingNumericOps<Keys extends PropertyKey> = {
+  [K in Keys]?: NumberOperators<number> | number;
+};
+
+// avg()/sum() over a Decimal column produce numeric — comparisons follow the
+// Decimal filter convention (string | number, specs/scalars.md).
+type HavingDecimalOps<Keys extends PropertyKey> = {
+  [K in Keys]?: DecimalOperators | string | number;
+};
+
+export type Having<Model, By extends keyof Model = never> =
+  & Pick<WhereCondition<Model>, By & keyof WhereCondition<Model>>
+  // Non-`by` scalar columns are never-blocked, not just omitted: generic
+  // inference through the client skips excess-property freshness (the
+  // established caveat), so omission alone would let them through.
+  & { [K in Exclude<ScalarKey<Model>, By>]?: never }
+  & {
+    _count?:
+      & { _all?: NumberOperators<number> | number }
+      & HavingNumericOps<ScalarKey<Model>>;
+    _avg?:
+      & HavingNumericOps<KeyOfType<Model, Numeric>>
+      & HavingDecimalOps<KeyOfType<Model, Decimal>>;
+    _sum?:
+      & HavingNumericOps<KeyOfType<Model, Numeric>>
+      & HavingDecimalOps<KeyOfType<Model, Decimal>>;
+    // UUID keys are excluded like the `_min`/`_max` pickers (MinMaxFields).
+    _min?: {
+      [
+        K in Exclude<
+          KeyOfType<Model, Numeric | string | Date>,
+          KeyOfType<Model, UuidTag>
+        >
+      ]?: WhereCondition<Model>[K];
+    };
+    _max?: {
+      [
+        K in Exclude<
+          KeyOfType<Model, Numeric | string | Date>,
+          KeyOfType<Model, UuidTag>
+        >
+      ]?: WhereCondition<Model>[K];
+    };
+    AND?: Having<Model, By>[] | Having<Model, By>;
+    OR?: Having<Model, By>[] | Having<Model, By>;
+    NOT?: Having<Model, By>;
+  };
+
+// ---------------------- Partition pruning (specs/partitions.md) ----------
+
+// Under `pruned: true`, every partition-key column must appear at the top
+// level of `where` (operators allowed — a range is the typical predicate).
+export type PrunedWhere<Model> = {
+  [Key in PartitionKeyKey<Model>]-?: NonNullable<WhereCondition<Model>[Key]>;
+};
+
+// Intersected onto every where-bearing query type. On non-partitioned models
+// the flag is `never`-blocked, so even `pruned: false` is rejected rather
+// than silently no-oping on the wrong model.
+export type PartitionPruning<Model> = [PartitionKeyKey<Model>] extends [never]
+  ? { pruned?: never }
+  : { pruned?: false } | { pruned: true; where: PrunedWhere<Model> };
+
+// ---------------------- Soft delete (specs/soft-delete.md) ----------------
+
+// Reads (and updates/deletes) exclude soft-deleted rows by default; these
+// mutually-exclusive flags override per query. Never-blocked on untagged
+// models, following the `pruned` precedent.
+export type DeletedFilter<Model> = [DeletedAtKey<Model>] extends [never]
+  ? { withDeleted?: never; onlyDeleted?: never }
+  :
+    | { withDeleted?: true; onlyDeleted?: never }
+    | { withDeleted?: never; onlyDeleted?: true };
+
+// `force: true` turns a (default-soft) delete into a hard DELETE on tagged
+// models; untagged models hard-delete unconditionally and reject the flag.
+export type HardDelete<Model> = [DeletedAtKey<Model>] extends [never]
+  ? { force?: never }
+  : { force?: true };
+
+// ---------------------- Sort -------------------------
+
+export type SortDir = 'asc' | 'desc';
+
+export type SortInput = {
+  nulls?: 'first' | 'last';
+  dir: SortDir;
+};
+
+export type OrderByScalar<Model, _ScalarPart = ScalarPart<Model>> = {
+  [Key in keyof _ScalarPart]?: Unwrap<
+    NonNullable<_ScalarPart[Key]>,
+    ScalarList<PGScalar>
+  > extends ScalarList<PGScalar> ? SortDir | SortInput
+    // NonNullable rescue as in the geo/tsvector/custom branches below: a
+    // Nullable Json column is `X | null` here, and the null member would
+    // otherwise dodge the Till check and fall through to plain SortDir.
+    : Unwrap<NonNullable<_ScalarPart[Key]>, Json<JsonPure>> extends
+      Json<JsonPure> ? { path: `.${string}`; dir: SortDir | SortInput }
+    // Geo columns order by distance ONLY (specs/postgis.md): plain asc/desc
+    // on geometry compares bounding boxes — a trap that looks meaningful
+    // and isn't, so it's typed away rather than documented around.
+    // NonNullable is the UpdatePayload maneuver: a Nullable geo column is
+    // `X | null` here, and the null member would otherwise dodge the
+    // Till check and fall through to SortDir.
+    : [Unwrap<NonNullable<_ScalarPart[Key]>, GeometryTag>] extends
+      [GeometryTag<GeoSubtype, infer Srid>]
+      ? { distanceFrom: GeoArg<Srid>; dir: SortDir }
+    : [Unwrap<NonNullable<_ScalarPart[Key]>, GeographyTag>] extends
+      [GeographyTag<GeoSubtype, infer Srid>]
+      ? { distanceFrom: GeoArg<Srid>; dir: SortDir }
+    // TsVector columns order by rank ONLY (specs/full-text-search.md): the
+    // orderBy carries its own query text (the distanceFrom template) —
+    // ts_rank over the declared weights, websearch semantics. A plain
+    // asc/desc on a tsvector is a lexicographic-serialization trap, typed
+    // away like the geo bbox sort.
+    : [Unwrap<NonNullable<_ScalarPart[Key]>, TsVectorTag>] extends [TsVectorTag]
+      ? { rank: string; dir: SortDir }
+    // Custom columns (specs/custom-columns.md): app-resolver values don't
+    // exist in SQL — no ordering. CustomSql expressions order like any
+    // column; args-bearing ones carry their args at the column key.
+    : [Unwrap<NonNullable<_ScalarPart[Key]>, CustomTag>] extends [CustomTag]
+      ? never
+    : [Unwrap<NonNullable<_ScalarPart[Key]>, CustomSqlTag>] extends
+      [CustomSqlTag<infer A>]
+      ? ([A] extends [never] ? SortDir | SortInput : { args: A; dir: SortDir })
+    : SortDir | SortInput;
+};
+
+export type OrderBy<
+  Model,
+  _RelationPart = RelationPart<Model>,
+> =
+  & OrderByScalar<Model>
+  & {
+    [Key in keyof _RelationPart]?: _RelationPart[Key] extends Array<unknown> ? {
+        _count?: SortDir;
+      }
+      : OrderBy<NonNullable<Unwrap<_RelationPart[Key]>>>;
+  };
+
+// Each aggregate block orders by exactly the keys it can select, aligned with
+// AggregateFields (audit B-7): `_count` over any countable column plus
+// `_all`, `_avg`/`_sum` over the numeric-and-Decimal set, `_min`/`_max` over
+// the UUID-less comparable set.
+export type OrderByGroupBy<
+  Model,
+  _Num = SelectScalarFields<Model, Numeric | Decimal, SortDir>,
+  _MinMax = MinMaxFields<Model, SortDir>,
+> = OrderByScalar<Model> & {
+  _count?: SelectScalarFields<Model, Scalar, SortDir> & { _all?: SortDir };
+  _avg?: _Num;
+  _sum?: _Num;
+  _min?: _MinMax;
+  _max?: _MinMax;
+};
+
+// ---------------------- Payload -------------------------
+
+export type CreatePayload<
+  Model,
+  _RelPart = RelationPart<Model>,
+  _ScalarPart = Omit<
+    ScalarPart<Model, true>,
+    | CustomKey<Model>
+    | CustomSqlKey<Model>
+    | FKeyKey<Model>
+    | DeletedAtKey<Model>
+    | TsVectorKey<Model>
+  >,
+> =
+  // FKey columns are optional on create: supply the raw FK value, or omit it and
+  // wire the row up through the relation's `connect`. (TS can't express the
+  // "exactly one of the two" constraint without Prisma's checked/unchecked split.)
+  // DeletedAt is excluded like Custom: rows are born live, and the
+  // delete/restore verbs own every deletedAt transition (specs/soft-delete.md).
+  // Nullable columns are optional too (audit 2026-07 §4 point 5): omitting one
+  // means implicit NULL, matching Prisma's optional-nullable convention —
+  // split out of the required half the same way Auto/FKey already are below.
+  & UnwrapModel<Omit<_ScalarPart, NullableKey<Model>>>
+  & Partial<
+    UnwrapModel<Pick<_ScalarPart, NullableKey<Model> & keyof _ScalarPart>>
+  >
+  & Partial<UnwrapModel<AutoPart<Model>>>
+  & Partial<UnwrapModel<FKeyPart<Model>>>
+  & {
+    [Key in keyof _RelPart]?: _RelPart[Key] extends infer X | undefined
+      ? X extends
+        BelongsToTag<infer Ref, unknown, infer ReverseRel extends PropertyKey>
+        ? {
+          create?: CreatePayload<Omit<NonNullable<Ref>, ReverseRel>>;
+          connect?: {
+            where: UniqueWhere<NonNullable<Ref>>;
+            create?: CreatePayload<Omit<NonNullable<Ref>, ReverseRel>>;
+          };
+        }
+      : X extends HasManyThroughTag<
+        infer Ref,
+        unknown,
+        infer ReverseRel extends PropertyKey,
+        infer Through,
+        infer ThroughCal extends PropertyKey
+      > ? {
+          create?: {
+            data: {
+              relation: CreatePayload<Omit<Ref, ReverseRel>>;
+              join?: CreatePayload<Omit<Through, ThroughCal>>;
+            }[];
+            skipDuplicates?: boolean;
+          };
+          connect?: {
+            where: UniqueWhere<Ref>[];
+            create?: {
+              relation: CreatePayload<Omit<Ref, ReverseRel>>;
+              join?: CreatePayload<Omit<Through, ThroughCal>>;
+            }[];
+          };
+        }
+      : X extends HasOneThroughTag<
+        infer Ref,
+        unknown,
+        infer ReverseRel extends PropertyKey,
+        infer Through,
+        infer ThroughCal extends PropertyKey
+      > ? {
+          // The join wrapper: a plain top-level create must be able to
+          // spell through-table data, not just connect.create (below);
+          // matches both connect.create and the HasManyThrough sibling.
+          create?: {
+            relation: CreatePayload<Omit<NonNullable<Ref>, ReverseRel>>;
+            join?: CreatePayload<Omit<Through, ThroughCal>>;
+          };
+          connect?: {
+            where: UniqueWhere<NonNullable<Ref>>;
+            create?: {
+              relation: CreatePayload<Omit<NonNullable<Ref>, ReverseRel>>;
+              join?: CreatePayload<Omit<Through, ThroughCal>>;
+            };
+          };
+        }
+      : X extends HasOne<infer Ref, infer Rel>
+        ? NonNullable<Ref>[Rel] extends infer R ? R extends BelongsToTag<
+            unknown,
+            unknown,
+            unknown,
+            unknown,
+            // Read the back-reference key straight off the tag; constraining
+            // it to `keyof CreatePayload<Ref>` forced a full child-payload
+            // instantiation per relation at every depth (analysis §6).
+            infer RefSelfCal extends PropertyKey
+          > ? {
+              create?: CreatePayload<
+                Omit<NonNullable<Ref>, RefSelfCal | Rel>
+              >;
+              connect?: {
+                where: UniqueWhere<NonNullable<Ref>>;
+                create?: CreatePayload<
+                  Omit<NonNullable<Ref>, RefSelfCal | Rel>
+                >;
+              };
+            }
+          : never
+        : never
+      : X extends HasManyTag<infer Ref, infer Rel>
+        ? Ref[Rel] extends infer R ? R extends BelongsToTag<
+            unknown,
+            unknown,
+            unknown,
+            unknown,
+            infer RefSelfCal extends PropertyKey
+          > ? {
+              create?: {
+                data: CreatePayload<Omit<Ref, RefSelfCal | Rel>>[];
+                skipDuplicates?: boolean;
+              };
+              connect?: {
+                where: UniqueWhere<Ref>[];
+                create?: CreatePayload<Omit<Ref, RefSelfCal | Rel>>[];
+              };
+            }
+          : never
+        : never
+      : never
+      : never;
+  };
+
+export type UpdatePayload<
+  Model,
+  _RelPart = RelationPart<Model>,
+  _ScalarPart = UnwrapModel<
+    Omit<
+      ScalarPart<Model>,
+      | CustomKey<Model>
+      | CustomSqlKey<Model>
+      | DeletedAtKey<Model>
+      | TsVectorKey<Model>
+    >
+  >,
+> =
+  & {
+    // Structured-family update ops (specs/mutation-payloads.md): lists get
+    // push/remove/set, Json gets shape-derived jsonb_set patches. These
+    // branches consult the tagged Model[Key] (the WhereCondition maneuver) —
+    // the pre-unwrapped _ScalarPart has already erased the tags they key on.
+    // Extract<…, null> keeps the nullable contract: setting the column to
+    // NULL is a replacement spelling, a sibling of the ops object. Ops are
+    // update-only: CreatePayload keeps plain values (nothing to append to or
+    // patch on a row that doesn't exist).
+    [Key in keyof _ScalarPart]?: Key extends keyof Model ? Unwrap<
+        NonNullable<Model[Key]>,
+        ScalarList<PGScalar>
+      > extends ScalarList<infer Type> ?
+          | ScalarListUpdate<Unwrap<Type>>
+          | Extract<_ScalarPart[Key], null>
+      : Unwrap<
+        NonNullable<Model[Key]>,
+        Json<JsonPure>
+      > extends Json<infer Shape extends JsonPure> ?
+          | JsonUpdate<Shape>
+          | Extract<_ScalarPart[Key], null>
+      : _ScalarPart[Key] extends
+        | infer X
+        | undefined
+        | null ?
+          | (X extends number | bigint ?
+              | X
+              | {
+                increment?: X;
+                decrement?: X;
+                multiply?: X;
+                divide?: X;
+              }
+            : X)
+          | Extract<_ScalarPart[Key], null>
+      : never
+      : never;
+  }
+  & {
+    [Key in keyof _RelPart]?: _RelPart[Key] extends infer X | undefined
+      // BelongsTo updates the related row's fields directly (the bare
+      // payload spelling), or re-points the FK via `connect` — mirroring
+      // CreatePayload's connect-or-create (audit B-7). No disconnect verb:
+      // nulling the raw FK column already spells it.
+      ? X extends
+        BelongsToTag<infer Ref, unknown, infer ReverseRel extends PropertyKey> ?
+          | UpdatePayload<Omit<NonNullable<Ref>, ReverseRel>>
+          | {
+            connect: {
+              where: UniqueWhere<NonNullable<Ref>>;
+              create?: CreatePayload<Omit<NonNullable<Ref>, ReverseRel>>;
+            };
+          }
+      : X extends HasManyThroughTag<
+        infer Ref,
+        unknown,
+        infer ReverseRel extends PropertyKey,
+        infer Through,
+        infer ThroughCal extends PropertyKey
+      > ? {
+          set?: UniqueWhere<Ref>[];
+          disconnect?: Where<Ref>;
+          connect?: {
+            where: UniqueWhere<Ref>[];
+            create?: {
+              relation: CreatePayload<Omit<Ref, ReverseRel>>;
+              join?: CreatePayload<Omit<Through, ThroughCal>>;
+            }[];
+          };
+          create?: {
+            data: {
+              relation: CreatePayload<Omit<Ref, ReverseRel>>;
+              join?: CreatePayload<Omit<Through, ThroughCal>>;
+            }[];
+            skipDuplicates?: boolean;
+          };
+          update?: {
+            where: Where<Ref>;
+            data: {
+              relation: UpdatePayload<Omit<Ref, ReverseRel>>;
+              join?: UpdatePayload<Omit<Through, ThroughCal>>;
+            };
+            create?: CreatePayload<Omit<Ref, ReverseRel>>[];
+          };
+          delete?: Where<Ref>;
+        }
+      : X extends HasOneThroughTag<
+        infer Ref,
+        unknown,
+        infer ReverseRel extends PropertyKey,
+        infer Through,
+        infer ThroughCal extends PropertyKey
+      > ? {
+          disconnect?: Where<NonNullable<Ref>>;
+          update?: UpdatePayload<Omit<NonNullable<Ref>, ReverseRel>>;
+          // Same join-wrapper shape as CreatePayload's branch above.
+          create?: {
+            relation: CreatePayload<Omit<NonNullable<Ref>, ReverseRel>>;
+            join?: CreatePayload<Omit<Through, ThroughCal>>;
+          };
+          connect?: {
+            where: UniqueWhere<NonNullable<Ref>>;
+            // Optional like every other connect's `create` (audit B-7 fixed
+            // the one required outlier).
+            create?: {
+              relation: CreatePayload<Omit<NonNullable<Ref>, ReverseRel>>;
+              join?: CreatePayload<Omit<Through, ThroughCal>>;
+            };
+          };
+        }
+      : X extends HasOne<infer Ref, infer Rel>
+        ? NonNullable<Ref>[Rel] extends infer R ? R extends BelongsToTag<
+            unknown,
+            unknown,
+            unknown,
+            unknown,
+            // Read the back-reference key straight off the tag; constraining
+            // it to `keyof CreatePayload<Ref>` forced a full child-payload
+            // instantiation per relation at every depth (analysis §6).
+            infer RefSelfCal extends PropertyKey
+          > ? {
+              create?: CreatePayload<
+                Omit<NonNullable<Ref>, RefSelfCal | Rel>
+              >;
+              update?: UpdatePayload<
+                Omit<NonNullable<Ref>, RefSelfCal | Rel>
+              >;
+              connect?: {
+                where: UniqueWhere<NonNullable<Ref>>;
+                create?: CreatePayload<
+                  Omit<NonNullable<Ref>, RefSelfCal | Rel>
+                >;
+              };
+            }
+          : never
+        : never
+      : X extends HasManyTag<infer Ref, infer Rel>
+        ? Ref[Rel] extends infer R ? R extends BelongsToTag<
+            unknown,
+            unknown,
+            unknown,
+            unknown,
+            infer RefSelfCal extends PropertyKey
+          > ? {
+              disconnect?: Where<Ref>;
+              set?: UniqueWhere<Ref>[];
+              connect?: {
+                where: UniqueWhere<Ref>[];
+                create?: CreatePayload<Omit<Ref, RefSelfCal | Rel>>[];
+              };
+              create?: {
+                data: CreatePayload<Omit<Ref, RefSelfCal | Rel>>[];
+                skipDuplicates?: boolean;
+              };
+              update?: {
+                where: Where<Ref>;
+                data: UpdatePayload<Omit<Ref, RefSelfCal | Rel>>;
+              };
+              delete?: Where<Ref>;
+            }
+          : never
+        : never
+      : never
+      : never;
+  };

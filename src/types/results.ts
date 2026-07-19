@@ -1,0 +1,316 @@
+// Result types: the shape returned for a query (select / include / omit),
+// aggregate and group-by results, plus subscription / paginated-result surfaces.
+import type { NonUndefined } from 'utility-types';
+import type { IEventEmitter } from 'tseep';
+import type {
+  BelongsToTag,
+  CustomKey,
+  CustomSqlKey,
+  DecimalTag,
+  RelationPart,
+  Scalar,
+  ScalarPart,
+  TsVectorKey,
+  Unwrap,
+  UnwrapModel,
+} from './core.ts';
+import type {
+  Include,
+  Select,
+  SelectOmitInclude,
+  SelectScalarFields,
+  UniqueWhere,
+} from './inputs.ts';
+
+// ---------------------- Result -------------------------
+
+// The branded lazy promise every Promise-returning model query method returns
+// (specs/transactions.md). Awaiting reads exactly as before; the brand exists
+// so the batch $transaction can demand not-yet-dispatched queries — a bare
+// Promise has already executed by construction. Execution contract:
+// construction does not dispatch; dispatch happens once, on whichever comes
+// first — .then/await, or adoption by a batch $transaction, which re-routes
+// the query onto the transaction's connection. $refresh, $commit/$rollback/
+// $savepoint and the i18n management verbs stay plain Promise: commands, not
+// queries.
+export interface QueryPromise<R> extends Promise<R> {
+  readonly __queryPromise: true;
+}
+
+// The default (no `select`) row shape: every scalar column except `Custom<T>`
+// ones — computed / externally-sourced columns are opt-in via explicit
+// `select`, so a plain read never implies the external round-trip — and
+// TsVector columns, which are filter/order-only and never in any result
+// (specs/full-text-search.md).
+type DefaultResult<Model> = UnwrapModel<
+  Omit<
+    ScalarPart<Model>,
+    CustomKey<Model> | CustomSqlKey<Model> | TsVectorKey<Model>
+  >
+>;
+
+// Resolve one relation entry of a `select`/`include` object: `true` (or any
+// non-query value) yields the relation's default shape; a nested query
+// recurses through `Result`.
+type SubResult<Ref, Q> = Q extends SelectOmitInclude<Ref> ? Result<
+    Ref,
+    Q['select'] extends Select<Ref> ? Q['select'] : undefined,
+    Q['omit'] extends SelectScalarFields<Ref> ? Q['omit'] : undefined,
+    Q['include'] extends Include<Ref> ? Q['include'] : undefined
+  >
+  : DefaultResult<Ref>;
+
+// A nullable to-one relation (`HasOne<Nullable<Ref>>`) keeps its `| null` in
+// the result — the row can be absent at runtime.
+type ResolveRelation<Value, Q> = Value extends Array<infer T>
+  ? SubResult<Unwrap<T>, Q>[]
+  :
+    | SubResult<NonNullable<Unwrap<Value>>, Q>
+    | (null extends Unwrap<Value> ? null : never);
+
+// Relation `_count` (specs/aggregates.md): resolve the pseudo-field to a
+// number per counted relation; `true` counts every list relation. Filtered
+// entries narrow the counted rows, not the type.
+type ListRelationKey<Model, _RelPart = RelationPart<Model>> = {
+  [K in keyof _RelPart]: _RelPart[K] extends Array<unknown> ? K : never;
+}[keyof _RelPart];
+
+type ResolveCount<Model, Arg> = Arg extends true
+  ? { [K in ListRelationKey<Model>]: number }
+  : Arg extends { select: infer S } ? { [K in keyof S]: number }
+  : never;
+
+export type SelectResult<
+  Model,
+  _Select extends Select<Model> | undefined = undefined,
+> = _Select extends undefined ? DefaultResult<Model>
+  : {
+    [Key in keyof _Select]: Key extends '_count'
+      ? ResolveCount<Model, _Select[Key]>
+      : Key extends keyof Model ? Model[Key] extends Scalar ? Unwrap<Model[Key]>
+        : ResolveRelation<Model[Key], _Select[Key]>
+      : never;
+  };
+
+export type IncludeResult<Model, _Include extends Include<Model>> = {
+  [Key in keyof _Include]: Key extends '_count'
+    ? ResolveCount<Model, _Include[Key]>
+    : Key extends keyof Model ? ResolveRelation<Model[Key], _Include[Key]>
+    : never;
+};
+
+// Polymorphic-relation discriminator (specs/polymorphic-relations.md). `Select`/`Include`/`Where` only ever see
+// the union's common keys — there's no row yet to know which `Ref` member
+// applies when a query is authored. A *fetched* row is a different story: it
+// is one concrete value, so if the relation's tag carries a `DiscKey`/
+// `DiscMap` pair (`BelongsTo`'s two discriminator params, `core.ts`), the row
+// can be rebuilt as a genuine discriminated union and `row[DiscKey] ===
+// 'Article'` narrows `row[Key]` the ordinary TypeScript way.
+
+// The relation key on Model carrying a real discriminator, or `never` for
+// every ordinary (monomorphic) model — a no-op down the chain. Assumes at
+// most one such key per model (true of every model in this codebase); two
+// would infer as one unioned "Key" below rather than compound correctly.
+type DiscriminatedRelationKey<Model> = {
+  [Key in keyof Model]: NonNullable<Model[Key]> extends BelongsToTag<
+    unknown,
+    unknown,
+    unknown,
+    unknown,
+    unknown,
+    unknown,
+    infer DiscMap
+  > ? [DiscMap] extends [never] ? never : Key
+    : never;
+}[keyof Model];
+
+// The original select/include argument for `Key` (`true` when unspecified) —
+// `Base[Key]` has already lost the query shape by the time it's the merged
+// union of every possible member's sub-result, so re-deriving each branch
+// needs to re-resolve from the source argument, not slice up that union.
+type RelationArg<Model, Key extends keyof Model, _Select, _Include> =
+  Key extends keyof _Select ? _Select[Key]
+    : Key extends keyof _Include ? _Include[Key]
+    : true;
+
+type ApplyDiscriminatedRelation<Model, Key extends keyof Model, Base, Arg> =
+  NonNullable<Model[Key]> extends BelongsToTag<
+    unknown,
+    unknown,
+    unknown,
+    unknown,
+    unknown,
+    infer DiscKey extends PropertyKey,
+    infer DiscMap
+  > ? [DiscMap] extends [never] ? Base
+    : DiscKey extends keyof Base ? Key extends keyof Base ? {
+          // `Extract<Base[DiscKey], Variant>` (not the bare `Variant` map key)
+          // is load-bearing: a string-enum member is assignable to its own
+          // literal ('Article' extends RevisionTable ✕ narrowing wouldn't fire
+          // off a bare literal — RevisionTable.Article extends 'Article' ✓),
+          // so extracting recovers the real, narrowable enum member.
+          [Variant in keyof DiscMap]:
+            & Omit<Base, DiscKey | Key>
+            & Record<DiscKey, Extract<Base[DiscKey], Variant>>
+            & Record<Key, ResolveRelation<DiscMap[Variant], Arg>>;
+        }[keyof DiscMap]
+      : Base
+    : Base
+    : Base;
+
+type CorrelateDiscriminator<Model, Base, _Select, _Include> =
+  DiscriminatedRelationKey<Model> extends infer Key extends keyof Model
+    ? [Key] extends [never] ? Base
+    : ApplyDiscriminatedRelation<
+      Model,
+      Key,
+      Base,
+      RelationArg<Model, Key, _Select, _Include>
+    >
+    : Base;
+
+export type Result<
+  Model,
+  _Select extends Select<Model> | undefined = undefined,
+  _Omit extends SelectScalarFields<Model> | undefined = undefined,
+  _Include extends Include<Model> | undefined = undefined,
+  _Result = SelectResult<Model, _Select>,
+  _Omitted = _Omit extends SelectScalarFields<Model>
+    ? Required<Omit<_Result, keyof _Omit>>
+    : _Result,
+  _Combined = _Include extends Include<Model>
+    ? _Omitted & IncludeResult<Model, NonUndefined<_Include>>
+    : _Omitted,
+> = CorrelateDiscriminator<Model, _Combined, _Select, _Include>;
+
+export type SubscriptionEvents<Q, R> = {
+  data: (data: R, last: boolean) => void;
+  error: (error: Error) => void;
+  patch: (query: Q) => void;
+  loading: () => void;
+  destroy: () => void;
+};
+// Bulk mutations with `stream: true` (specs/mutations.md): the runtime mutates
+// row-by-row inside one transaction, emitting each applied row. On a row
+// failure the default is error → rollback → finish(0, false); with
+// `continueOnError: true` errors are per-row and survivors commit as
+// finish(n, true). `finish` always fires exactly once, last.
+export type MutationStreamEvents<R> = {
+  data: (row: R, index: number) => void;
+  // `index` present for per-row failures; absent for whole-statement failures.
+  error: (error: Error, index?: number) => void;
+  finish: (count: number, committed: boolean) => void;
+};
+
+export type MutationStream<R> = IEventEmitter<MutationStreamEvents<R>>;
+
+export interface Subscription<Query, Result>
+  extends IEventEmitter<SubscriptionEvents<Query, Result>> {
+  readonly query: Query;
+
+  patch(query: Omit<Query, 'select' | 'include' | 'omit' | 'subscribe'>): void;
+
+  reload(): void;
+
+  destroy(): void;
+}
+
+export interface PaginatedResult<Query, Result>
+  extends Subscription<Query, { data: Result[]; count: number }> {
+  readonly pageSize: number;
+  readonly page: number;
+
+  readonly pages: number;
+  readonly count: number;
+
+  readonly hasNext: boolean;
+  readonly hasPrev: boolean;
+
+  jump(page: number): void;
+
+  next(): void;
+
+  prev(): void;
+
+  first(): void;
+
+  last(): void;
+}
+
+// The cursor-mode counterpart of PaginatedResult (specs/pagination.md).
+// Deliberately no `count`/`pages`/`jump`/`first`/`last`: cursor pagination
+// exists to avoid total counts and random access. `hasNext`/`hasPrev` oblige
+// the runtime to peek one row beyond the window.
+export interface CursorPaginatedResult<Model, Query, Result>
+  extends Subscription<Query, { data: Result[] }> {
+  readonly hasNext: boolean;
+  readonly hasPrev: boolean;
+
+  // PKs of the window's first/last rows; null when the page is empty (e.g.
+  // the cursor row was deleted or filtered out).
+  readonly startCursor: UniqueWhere<Model> | null;
+  readonly endCursor: UniqueWhere<Model> | null;
+
+  // Sugar over patching `cursor`: re-anchor at endCursor / startCursor.
+  next(): void;
+
+  prev(): void;
+}
+
+// Precise aggregate results (specs/aggregates.md): every value is typed from
+// its column, and nullability is SQL-faithful. `aggregate()` (Grouped=false)
+// can see an empty set, so _avg/_sum/_min/_max are nullable; a groupBy group
+// (Grouped=true) always has ≥1 row, so only the column's own nullability
+// survives. `_count` is never null.
+type AggregateOp = '_count' | '_avg' | '_sum' | '_min' | '_max';
+
+type AggNull<Model, K, Grouped> = Grouped extends true
+  ? K extends keyof Model ? null extends Unwrap<Model[K]> ? null : never
+  : never
+  : null;
+
+// Query is intentionally unconstrained: callers pass (subsets of)
+// AggregateQuery, but an `extends` constraint here chokes on the generic
+// PartitionPruning keys when a generic Query flows through GroupByResult.
+// Mapping over `keyof Query & AggregateOp` keeps the non-aggregate members
+// (where, page, …) out of the result.
+export type AggregateResult<
+  Model,
+  Query,
+  Grouped = false,
+> = {
+  [Key in keyof Query & AggregateOp]: Key extends '_count'
+    ? Query[Key] extends true ? number
+    : { [K in keyof Query[Key]]: number } // per-column counts and `_all`
+    : Key extends '_avg' ? {
+        // avg() returns numeric/double regardless of input width — number —
+        // except over Decimal columns, where the numeric result keeps the
+        // exact string carrier (specs/scalars.md).
+        [K in keyof Query[Key]]:
+          | (K extends keyof Model
+            ? NonNullable<Model[K]> extends DecimalTag ? string : number
+            : number)
+          | AggNull<Model, K, Grouped>;
+      }
+    : Key extends '_sum' | '_min' | '_max' ? {
+        // sum keeps the column's width (bigint stays bigint); min/max return
+        // a value from the column (Date ⇒ Date, string ⇒ string).
+        [K in keyof Query[Key]]:
+          | (K extends keyof Model ? NonNullable<Unwrap<Model[K]>> : never)
+          | AggNull<Model, K, Grouped>;
+      }
+    : never;
+};
+
+// Constrained by shape, not by GroupByQuery: the client instantiates
+// GroupByQuery with its Lang/HasI18n parameters, and a lang-carrying query
+// would fail an `extends GroupByQuery<Model>` (whose default blocks `lang`).
+export type GroupByResult<
+  Model,
+  Query extends { by: readonly (keyof Model)[] },
+> =
+  & AggregateResult<Model, Query, true>
+  & {
+    [Key in Query['by'][number]]: Key extends keyof Model ? Unwrap<Model[Key]>
+      : never;
+  };

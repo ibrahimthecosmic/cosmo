@@ -1,0 +1,108 @@
+# CLAUDE.md
+
+Working guide for this repository. Read this first.
+
+## What this repo is
+
+The **implementation repo** for cosmo, a type‑first Postgres ORM for TypeScript
+shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
+(`../orm`); here the runtime and CLI get built. Deliverables:
+
+1. `src/types/` — the type layer (**complete**, regression‑tested; change it
+   only with the probe → fix → pin loop below),
+2. `src/client/` — the runtime query builder (in progress),
+3. `src/cli/` — `cosmo generate`: DB introspection → tagged model interfaces,
+4. `specs/` — per‑feature contracts (`specs/README.md` is the roadmap).
+
+Not published to npm — installed from GitHub. Node consumers get `dist/` from
+the `prepare` build; Deno consumes the TS source directly.
+
+## Toolchain — Deno-first (via `flow`), Node as build target
+
+Day‑to‑day development is driven with Deno. The local Deno binary is **`flow`**
+(a Deno 2.13 distribution; `deno` is an alias). Dependencies are managed with
+**pnpm** (`nodeModulesDir: manual` — Deno resolves the pnpm `node_modules`).
+
+```sh
+flow task check   # deno check src/mod.ts, src/cli/main.ts, tests/type-tests.ts
+flow task test    # runtime tests (deno test)
+flow fmt          # format
+flow lint         # lint
+pnpm run build    # tsc → dist/ (the Node artifact; also runs on git install)
+```
+
+Node compatibility rules:
+
+- Source is Deno‑style TS (`.ts` import extensions). `tsc` with
+  `rewriteRelativeImportExtensions` compiles it for Node — **never** import
+  without an extension, and never import `dist/`.
+- Runtime‑specific APIs (`Deno.*`, `process.*`) live **only** in `src/runtime/`;
+  everything else stays runtime‑agnostic.
+- After touching runtime code, verify both sides: `flow task check` **and**
+  `pnpm run build` must pass.
+
+### The verification loop for the type layer
+
+`src/types/`, `tests/models.ts`, `tests/type-tests.ts` type‑check clean. That is
+the invariant. `tests/type-tests.ts` is the **permanent regression suite**:
+type‑level assertions (`Expect`/`Eq` + `@ts-expect-error`) pinning every
+verified behavior — an unused `@ts-expect-error` fails the check, so green
+proves both accepted and rejected directions.
+
+Type claims are verified empirically: write a throwaway probe file, run
+`flow check` on it, read the result — never assert type behavior from reading
+alone. Fold anything worth keeping into `type-tests.ts`; delete the probe.
+
+## Layout
+
+```
+src/
+  mod.ts        public entry — re-exports types + createClient
+  types/        the type layer; mod.ts is its barrel
+  client/       runtime query builder
+  cli/          main.ts (arg parsing) + introspect.ts (pg_catalog queries)
+  runtime/      env/args/exit adapters — the only runtime-specific code
+specs/          per-feature contracts; README.md = roadmap + reading guide
+tests/          models.ts (example schema fixture) + type-tests.ts (type suite)
+```
+
+## Map of `src/types/`
+
+Six modules behind the `mod.ts` barrel; import from the barrel. Dependency order
+top→bottom:
+
+| Module         | Contents                                                                                                                         |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `core.ts`      | tag markers, scalars, taggers, relations, key selectors (`ScalarKey`/`RelationKey`/…), **`Unwrap`/`UnwrapModel`**, `*Part` picks |
+| `operators.ts` | `String`/`Number`/`Date`/**`Json` (shape‑driven)**/`ScalarList` field operators                                                  |
+| `inputs.ts`    | `Select`/`Include`, `Where`/logical, `OrderBy*`, `Create`/`UpdatePayload`                                                        |
+| `query.ts`     | `QueryCommon`, `Find*`/`Count`/`Aggregate`/`GroupBy`/`Create`/`Update`/`Delete` shapes                                           |
+| `results.ts`   | `SelectResult`/`IncludeResult`/`Result`, aggregate/group‑by results, `Subscription`/`PaginatedResult`                            |
+| `client.ts`    | `ModelsCombined`, `ModelClient`, `BaseClient`, `Client`                                                                          |
+
+`inputs` ↔ `query` is a type‑only import cycle (fine for the compiler); keep
+those imports `import type`.
+
+Core mental model:
+
+- **Columns are branded intersections** — `Numeric<number>` is
+  `number & { __numeric: true }`. Tags carry column semantics through the type
+  system.
+- **Key selectors + `Unwrap` do all the work**: selectors partition a model's
+  keys by tag; `Unwrap` strips tags back to the plain type. Almost every
+  downstream type is selector + `Unwrap` + a mapped type.
+- **`Models` registers each model three ways** (`base`/`unwrapped`/
+  `withRelations`); the client consumes `withRelations`; the other two are
+  reserved for the runtime/codegen.
+
+## Conventions
+
+- Type layer stays type‑only: `export type` / `import type`, no runtime code.
+- Formatting: 2‑space indent, single quotes, semicolons (`flow fmt`).
+- Prefer `unknown`/constrained defaults over `any`; leave a note if a genuine
+  `any` is required in an `infer` position.
+- **Verify, don't assume** — every type claim gets a `flow check` probe; runtime
+  claims get a test in `tests/`.
+- The postgres driver is our fork (`github:ibrahimthecosmic/postgres`, local
+  checkout at `../postgres`) — transaction events via
+  `sql.subscribe('transaction')`; per‑row subscribe events are disabled.

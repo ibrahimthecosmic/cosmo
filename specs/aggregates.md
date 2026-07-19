@@ -1,0 +1,376 @@
+# Aggregates — relation `_count`, aggregate-aware `having`, precise results
+
+Status: implemented in `src/types/`, pinned in `tests/type-tests.ts`.
+
+## Overview
+
+The aggregate surface exists but is shallow. `AggregateQuery` offers
+`_count`/`_avg`/`_sum`/`_min`/`_max` and `groupBy` reuses it, but three
+capabilities are missing:
+
+1. **Relation `_count` in `include`/`select`** — there is no way to read "this
+   article has 12 comments" alongside a row; `OrderBy` can already sort by a
+   relation `_count`, but the count itself is unreadable.
+2. **Aggregate-aware `having`** — `GroupByQuery['having']` is a plain
+   `Where<Model>`, so `HAVING avg(x) > 5` is inexpressible, while SQL-invalid
+   filters on ungrouped columns type-check today.
+3. **`Date` in `_min`/`_max`** — the field pickers stop at `Numeric | string`,
+   and `AggregateResult` maps every value to `number`, which is wrong for string
+   and Date columns and ignores SQL's NULL-on-empty-set behavior.
+
+This spec fixes all three: a Prisma-style `_count` (with per-relation `where`
+filters) inside `include`/`select`, a `Having` type that accepts aggregate
+blocks plus plain conditions on the `by` columns only, and result types that
+return each column's own unwrapped type with **precise nullability** — nullable
+in `aggregate()` (the set can be empty), non-null in `groupBy()` (a group always
+has at least one row) unless the column itself is nullable.
+
+## Goals
+
+- `include`/`select` accept a `_count` pseudo-field:
+  `_count: { select: { Comments: true | { where: Where<Comment> } } }`, or the
+  `_count: true` shorthand counting every list relation. The result carries
+  `_count: { Comments: number }`.
+- `having` on `groupBy` accepts `_count`/`_avg`/`_sum`/`_min`/`_max` operator
+  blocks and plain column conditions **restricted to the columns listed in
+  `by`** — `HAVING content ILIKE …` with `by: ['articleId']` is a compile error,
+  as it is in SQL.
+- `_min`/`_max` accept `Date` columns; every aggregate result value is typed
+  from the column (`_max.createdAt: Date | null`, `_sum` of a `bigint` column is
+  `bigint`), not blanket `number`.
+- `aggregate()` results are nullable for `_avg`/`_sum`/`_min`/`_max` (empty set
+  ⇒ SQL NULL); `groupBy()` results are non-null unless the column is `Nullable`
+  (a group exists only if it has rows). `_count` is never null.
+
+## Non-goals
+
+- **No scalar-column `_count` in `include`/`select`** — counting non-null values
+  of a column belongs to `aggregate()`'s `_count` field picker, unchanged.
+- **No `_count` on to-one relations** (matches Prisma): counting a
+  `HasOne`/`BelongsTo` is 0/1 and better expressed as a null check.
+- **No aggregation over relation columns** (`_avg` of `Comments.score`) — not in
+  Prisma either; requires a join surface this spec doesn't open.
+- **No new aggregate functions** (median, percentile, bool_and, …) and no window
+  functions.
+- **No `having` on `aggregate()`** — SQL requires GROUP BY for HAVING to be
+  meaningful; conditions on a global aggregate belong in application code.
+- `AggregateQuery` does not carry `orderBy`/`page`/`pageSize` (meaningless on a
+  one-row result); `GroupByQuery` keeps them (meaningful over groups).
+
+## Approach
+
+### Relation `_count` in `include`/`select` (`inputs.ts`)
+
+A picker over the model's **list relations only** (`HasMany`, `HasManyThrough`),
+each countable outright or through a filter:
+
+```ts
+export type CountSelect<Model, _RelPart = RelationPart<Model>> = {
+  [
+    Key in keyof _RelPart as _RelPart[Key] extends Array<unknown> ? Key : never
+  ]?: _RelPart[Key] extends Array<infer Ref>
+    ? true | ({ where: Where<Ref> } & DeletedFilter<Ref>)
+    : never;
+};
+
+export type CountArg<Model> = true | { select: CountSelect<Model> };
+```
+
+`Include<Model>` and `Select<Model>` each gain the pseudo-field by intersection
+(it cannot ride the mapped type — `_count` is not a model key):
+
+```ts
+export type Include<Model, Part = RelationPart<Model>> =
+  & {/* existing mapped relations */}
+  & { _count?: CountArg<Model> };
+```
+
+`_count` obeys the existing `select` XOR `include` rule by living inside both:
+in `select` it is one of the picked fields; in `include` it augments the default
+selection. No new combination rules.
+
+### `_count` in results (`results.ts`)
+
+```ts
+type ListRelationKey<Model, _RelPart = RelationPart<Model>> = {
+  [K in keyof _RelPart]: _RelPart[K] extends Array<unknown> ? K : never;
+}[keyof _RelPart];
+
+type ResolveCount<Model, Arg> = Arg extends true
+  ? { [K in ListRelationKey<Model>]: number }
+  : Arg extends { select: infer S } ? { [K in keyof S]: number }
+  : never;
+```
+
+`SelectResult` and `IncludeResult` resolve the pseudo-field inside their mapped
+types (a `Key extends '_count'` branch ahead of the `keyof Model` check), so
+`_count` lands in the row exactly where it was requested; filtered entries
+(`{ where: … }`) produce the same `number` — the filter narrows the counted
+rows, not the type.
+
+### `Date` in `_min`/`_max`, `Decimal` in `_avg`/`_sum` (`query.ts`)
+
+```ts
+_avg?: SelectScalarFields<Model, Numeric | Decimal>;
+_sum?: SelectScalarFields<Model, Numeric | Decimal>;
+_min?: MinMaxFields<Model>; // Numeric | string | Date, minus UUID keys
+_max?: MinMaxFields<Model>;
+```
+
+`Auto<Date>`/`DeletedAt<Date>` columns satisfy `Date` through their
+intersections; `KeyOfType`'s `infer T | undefined` branch rescues optional
+columns as usual. `Decimal` joins `_avg`/`_sum`; UUID is excluded from
+`_min`/`_max` (the `scalars.md` deferral) — Postgres defines min/max for
+interval and time but has no `min(uuid)`/`max(uuid)`. `MinMaxFields`
+(`inputs.ts`) is the shared key set, reused by `having` and the groupBy
+`orderBy` blocks.
+
+### Precise result types (`results.ts`)
+
+`AggregateResult` gains a `Grouped` flag and types every value off the model:
+
+```ts
+// null-augmentation: aggregate() can see an empty set; a groupBy group cannot,
+// so only the column's own nullability survives there.
+type AggNull<Model, K extends keyof Model, Grouped> = Grouped extends true
+  ? (null extends Unwrap<Model[K]> ? null : never)
+  : null;
+
+export type AggregateResult<Model, Query, Grouped = false> = {
+  [Key in keyof Query]: Key extends '_count' ? Query[Key] extends true ? number
+    : { [K in keyof Query[Key]]: number } // per-column counts and `_all`
+    : Key extends '_avg' ? {
+        [K in keyof Query[Key] & keyof Model]:
+          // avg() of any numeric is numeric/double — surfaced as number —
+          // except over Decimal columns, whose exact numeric result keeps
+          // the string carrier (scalars.md).
+          | (NonNullable<Model[K]> extends DecimalTag ? string : number)
+          | AggNull<Model, K, Grouped>;
+      }
+    : Key extends '_sum' ? {
+        [K in keyof Query[Key] & keyof Model]:
+          | NonNullable<Unwrap<Model[K]>> // bigint stays bigint
+          | AggNull<Model, K, Grouped>;
+      }
+    : Key extends '_min' | '_max' ? {
+        [K in keyof Query[Key] & keyof Model]:
+          | NonNullable<Unwrap<Model[K]>> // Date ⇒ Date, string ⇒ string
+          | AggNull<Model, K, Grouped>;
+      }
+    : never;
+};
+```
+
+`client.ts`: `aggregate` keeps `AggregateResult<Model, Q>` (Grouped=false);
+`GroupByResult` passes `Grouped=true` to its `AggregateResult` half. The
+`by`-column half of `GroupByResult` is already precisely typed via `Unwrap`.
+
+### Aggregate-aware `having` (`inputs.ts`, `query.ts`)
+
+`GroupByQuery` becomes generic over the `by` **element union** (not a tuple —
+literal element types are preserved by the `ScalarKey` constraint, which is all
+`having` needs), defaulting wide. The aggregate members move to a plain
+`AggregateFields<Model>` object so this `Omit` never runs over a union (the
+`PartitionPruning`/`DeletedFilter` intersections would collapse):
+
+```ts
+export type GroupByQuery<
+  Model,
+  By extends ScalarKey<Model> = ScalarKey<Model>,
+> =
+  & PartitionPruning<Model>
+  & DeletedFilter<Model>
+  & Omit<AggregateFields<Model>, 'orderBy'>
+  & {
+    by: [By, ...By[]]; // non-empty: GROUP BY () is aggregate()'s job
+    having?: Having<Model, By>;
+    orderBy?: OrderByGroupBy<Model>;
+  };
+```
+
+```ts
+type HavingAggOps<Model, Keys extends keyof Model, Value> = {
+  [K in Keys]?: Value extends 'column' ? WhereCondition<Model>[K] // _min/_max compare in the column's own type
+    : Value extends 'decimal' ? DecimalOperators | string | number
+    : NumberOperators<number> | number;
+};
+
+export type Having<Model, By extends keyof Model = never> =
+  & Pick<WhereCondition<Model>, By & keyof WhereCondition<Model>>
+  // Pick alone does NOT reject non-`by` columns through the client — generic
+  // inference skips excess-property freshness (the established caveat), so
+  // the non-`by` scalars must be never-blocked.
+  & { [K in Exclude<ScalarKey<Model>, By>]?: never }
+  & {
+    _count?:
+      & { _all?: NumberOperators<number> | number }
+      & HavingAggOps<Model, ScalarKey<Model>, 'number'>;
+    // Decimal keys compare Decimal-style (avg/sum of numeric is numeric);
+    // UUID keys are excluded from _min/_max like the pickers.
+    _avg?:
+      & HavingAggOps<Model, KeyOfType<Model, Numeric>, 'number'>
+      & HavingAggOps<Model, KeyOfType<Model, Decimal>, 'decimal'>;
+    _sum?:
+      & HavingAggOps<Model, KeyOfType<Model, Numeric>, 'number'>
+      & HavingAggOps<Model, KeyOfType<Model, Decimal>, 'decimal'>;
+    // MinMaxKey is spec shorthand, not an exported type — the key set of
+    // `MinMaxFields` (src/types/inputs.ts), spelled inline in the real code:
+    // Exclude<KeyOfType<Model, Numeric | string | Date>, KeyOfType<Model, UuidTag>>
+    _min?: HavingAggOps<Model, MinMaxKey<Model>, 'column'>;
+    _max?: HavingAggOps<Model, MinMaxKey<Model>, 'column'>;
+  }
+  & {
+    // Single-or-array like every other closer.
+    AND?: Having<Model, By>[] | Having<Model, By>;
+    OR?: Having<Model, By>[] | Having<Model, By>;
+    NOT?: Having<Model, By>;
+  };
+```
+
+`client.ts`'s `groupBy` re-checks `having` against the query's actual `by`
+columns via an intersection on the parameter type — the two-type-parameter
+inference risk is avoided entirely: literal `by` elements survive inference into
+`Q`, so `Q['by'][number]` is exactly the grouped keys:
+
+```ts
+groupBy: (<Q extends GroupByQuery<Model> = GroupByQuery<Model>>(
+  query: Q & { having?: Having<Model, Q['by'][number]> },
+) => Q['subscribe'] extends true
+  ? PaginatedResult<GroupByQuery<Model>, GroupByResult<Model, Q>>
+  : QueryPromise<GroupByResult<Model, Q>[]>);
+```
+
+`subscribe` discriminates the return type, the same pattern `findMany` uses:
+omitted resolves a plain awaitable array of groups; `subscribe: true` returns
+the reactive `PaginatedResult` shown below. (`GroupByResult` is constrained by
+shape — `{ by: readonly (keyof Model)[] }` — rather than
+`extends
+GroupByQuery<Model>`, since the client instantiates `GroupByQuery` with
+the i18n `Lang`/`HasI18n` parameters; `i18n.md`.)
+
+### Client-surface examples
+
+```ts
+// Relation _count: filtered per relation, or `true` for every list relation.
+const article = await client.article.findOne({
+  where: { id: 1 },
+  include: {
+    _count: {
+      select: {
+        Comments: { where: { parentId: { isNull: true } } }, // top-level only
+        Revisions: true,
+      },
+    },
+  },
+});
+article._count.Comments; // number
+const user = await client.user.findOne({ include: { _count: true } });
+user._count.Articles; // number
+
+// Date in _min/_max, nullable aggregate() results:
+const agg = await client.article.aggregate({
+  _avg: { userId: true },
+  _max: { createdAt: true },
+});
+agg._avg.userId; // number | null (empty table ⇒ null)
+agg._max.createdAt; // Date | null
+
+// groupBy, awaited: non-null aggregates, aggregate-aware having:
+const groups = await client.comment.groupBy({
+  by: ['articleId'],
+  _count: true,
+  _max: { createdAt: true },
+  having: {
+    articleId: { gt: 10 }, // ok: grouped column
+    _count: { _all: { gt: 5 } },
+    _max: { createdAt: { gt: new Date('2026-01-01') } },
+  },
+});
+groups[0]._max.createdAt; // Date — a group is never empty
+
+// groupBy with `subscribe: true` returns a reactive PaginatedResult instead.
+const live = client.comment.groupBy({
+  by: ['articleId'],
+  _count: true,
+  page: 1,
+  pageSize: 20,
+  subscribe: true,
+});
+live.on('data', (d) => d.data[0]._count); // number
+
+// Compile errors:
+client.article.findOne({
+  include: { _count: { select: { User: true } } }, // to-one: not countable
+});
+client.comment.groupBy({
+  by: ['articleId'],
+  having: { content: { contains: 'x' } }, // not in `by`
+});
+client.comment.groupBy({ by: [] }); // empty `by`
+client.article.aggregate({ _avg: { title: true } }); // _avg needs Numeric
+```
+
+The assertions live in the "Aggregates" section of `tests/type-tests.ts`:
+
+- `_count` result key set equals the picked relations (`true` shorthand ⇒ all
+  list relations); to-one keys rejected in `CountSelect`; `_count` works in both
+  `select` and `include`.
+- `_max.createdAt` is `Date | null` from `aggregate()` and `Date` from
+  `groupBy()`; `_max` over a `Nullable` column stays nullable in `groupBy()`.
+- Non-aggregate query members (`where`, …) don't leak into the result (the
+  mapped type intersects `keyof Query` with the aggregate ops).
+- `having` rejects non-`by` plain columns (via the never-blocks) and accepts
+  every aggregate block; logical closers recurse; empty `by` is rejected; `by`
+  literal inference holds through the client generic.
+
+## Decisions
+
+| Decision               | Choice                                                                      | Why                                                                                                                                                    |
+| ---------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `_count` surface       | Prisma-style `_count.select`, plus filtered counts and the `true` shorthand | Matches the audience's Prisma habits; filtered counts are the feature's real value. Rejected a flat-only `_count: true`.                               |
+| Countable relations    | List relations only                                                         | Counting a to-one is a null check; Prisma agrees.                                                                                                      |
+| `having` column scope  | Aggregate blocks + plain conditions on `by` columns only                    | Faithful to SQL's HAVING rule; catching ungrouped-column filters at compile time is the point. Rejected unrestricted columns.                          |
+| `having` logic closers | `AND`/`OR`/`NOT` over `Having` itself                                       | Same shape as `Where`'s `LogicalOperator`; HAVING composes in SQL.                                                                                     |
+| Result nullability     | `aggregate()` nullable; `groupBy()` nullable only for `Nullable` columns    | SQL-faithful both ways: an empty set nulls global aggregates, but a group can't be empty. Rejected Prisma's blanket `\| null` and a never-null result. |
+| `_min`/`_max` values   | `NonNullable<Unwrap<column>>` (+ null augmentation)                         | min/max return a value from the column; `number`-for-everything was simply wrong for string/Date.                                                      |
+| `_avg` value           | Always `number`                                                             | Postgres `avg()` returns numeric/double regardless of input width; surfacing `bigint` would be false precision.                                        |
+| `_sum` value           | The column's unwrapped type                                                 | `sum(bigint)` overflows `number` silently; keep `bigint` columns `bigint`.                                                                             |
+| `by` arity             | Non-empty tuple, `const`-inferred                                           | `GROUP BY ()` is meaningless here (that's `aggregate()`); the literal tuple powers both `having` and the result's grouped-key half.                    |
+| `aggregate()` `having` | Not added                                                                   | No GROUP BY, no HAVING.                                                                                                                                |
+
+## Edge cases
+
+- **Empty table, `aggregate()`**: `_avg`/`_sum`/`_min`/`_max` all `null`;
+  `_count` is `0`. The types force the null check exactly once, at the global
+  aggregate — never per group.
+- **`_count` with a filter that matches nothing** is `0`, not null — count never
+  nulls.
+- **`having` on an aggregate not requested in the output** (e.g. filter on
+  `_avg` while selecting only `_count`) is legal SQL and legal here — the blocks
+  in `having` are independent of the selection.
+- **A model column literally named `_count`** would collide with the
+  pseudo-field in `select`/`include` and in `OrderByGroupBy`. `_`-prefixed
+  column names are declared reserved (already implicitly true for `orderBy`).
+- **Soft-delete interplay** (`soft-delete.md`): relation `_count` counts live
+  rows only on soft-deletable relations; the nested `withDeleted`/ `onlyDeleted`
+  flags are needed to resurrect deleted rows in a filtered count — its `where`
+  carries the same `DeletedFilter` surface as nested reads.
+- **i18n interplay** (`i18n.md`): aggregating a translated column
+  (`_min: { title: true }`) sees fallback-resolved values, like any other read.
+- **`groupBy` on a `Nullable` column**: NULL forms its own group (SQL
+  semantics); the result's `by`-half types the key as `Unwrap<Model[K]>`, which
+  retains `| null` for nullable columns.
+- **`distinct` vs `groupBy`**: unchanged and unrelated; `distinct` stays a
+  `findMany` concern.
+- **Generic-inference caveat**: `never`-blocks do the work excess-property
+  freshness can't through the client's generics; the `having` by-restriction
+  relies on `Pick`, not freshness, so it holds under inference.
+
+## Runtime
+
+- SQL generation for filtered relation `_count` (LATERAL vs correlated subquery)
+  and HAVING pushdown are runtime query-builder concerns, not typed here.
+- Aggregates inside nested relation reads (`include: { Comments: { _avg: … } }`)
+  are not modeled — a much larger join surface; revisit if demanded.
+- `subscribe` semantics for aggregate/groupBy are unchanged, owned by
+  `subscriptions.md`.
