@@ -5,15 +5,15 @@
 The type layer erases at compile time: table/column names, relation join
 metadata, PK/FK/unique groups, enum members and every other runtime-critical
 fact ride branded tags the runtime can never see (`README.md` "Notes for the
-runtime"). This spec defines the **metadata artifact** that closes that gap:
-a generated, serializable description of the models that `cosmo generate`
-extracts from the interfaces (via the TypeScript checker — see `cli.md`) and
+runtime"). This spec defines the **metadata artifact** that closes that gap: a
+generated, serializable description of the models that `cosmo generate` extracts
+from the interfaces (via the TypeScript checker — see `cli.md`) and
 `createClient` consumes. It is the schema source — settling the repo's former
 open decision "codegen vs. runtime schema DSL" in favor of codegen.
 
-Nothing in production parses TypeScript: the CLI (dev-time) does the
-extraction once; the runtime imports the artifact, validates it, and caches it
-for the client's lifetime.
+Nothing in production parses TypeScript: the CLI (dev-time) does the extraction
+once; the runtime imports the artifact, validates it, and caches it for the
+client's lifetime.
 
 ## Goals
 
@@ -27,21 +27,21 @@ for the client's lifetime.
   model sources; `createClient` fails loudly when the models changed but
   `generate` wasn't re-run, or when the artifact predates a breaking format
   change.
-- **Loaded once**: parsed/validated a single time at client construction;
-  every query compiles against the cached in-memory form.
+- **Loaded once**: parsed/validated a single time at client construction; every
+  query compiles against the cached in-memory form.
 
 ## Non-goals
 
-- **No runtime schema DSL.** Interfaces + generated metadata are the only
-  schema inputs. (A hand-written metadata object is technically possible —
-  it's just a value — but unsupported and undocumented.)
+- **No runtime schema DSL.** Interfaces + generated metadata are the only schema
+  inputs. (A hand-written metadata object is technically possible — it's just a
+  value — but unsupported and undocumented.)
 - **No live-DB validation at init.** Verifying metadata against the connected
   database is a CLI concern (`pull` regenerates; diffing belongs there), not a
-  client-startup cost. The one exception is the subscriptions publication
-  check, which is lazy at first `subscribe()` (`subscriptions.md`).
-- **No type-level args/value information for custom columns.** `Custom`'s
-  `Args` and value types are compile-time contracts; the metadata records only
-  what the runtime needs — that the column is not a SQL column (see kinds).
+  client-startup cost. The one exception is the subscriptions publication check,
+  which is lazy at first `subscribe()` (`subscriptions.md`).
+- **No type-level args/value information for custom columns.** `Custom`'s `Args`
+  and value types are compile-time contracts; the metadata records only what the
+  runtime needs — that the column is not a SQL column (see kinds).
 - **No migrations state.** The metadata describes the schema; it does not
   version or diff it.
 
@@ -55,32 +55,32 @@ cleanly on both runtimes without loader flags and can carry a precise type):
 
 ```ts
 // generated: cosmo.metadata.ts
-export const metadata = { /* CosmoMetadata */ } as const satisfies CosmoMetadata;
+export const metadata = {/* CosmoMetadata */} as const satisfies CosmoMetadata;
 ```
 
-`CosmoMetadata` is a **runtime-facing value type** exported from `src/mod.ts`
-(a new `src/types/metadata.ts` module — value-level, so plain `export type`
+`CosmoMetadata` is a **runtime-facing value type** exported from `src/mod.ts` (a
+new `src/types/metadata.ts` module — value-level, so plain `export type`
 consumed by runtime code; it does not join the tag machinery).
 
 ### Envelope
 
 ```ts
 type CosmoMetadata = {
-  version: 1;            // format version; runtime rejects unknown majors
-  sourceHash: string;    // hash over the model source files generate read
-  models: Record<string, ModelMeta>;   // keyed by model (interface) name
-  enums: Record<string, EnumMeta>;     // native enums + domains
+  version: 1; // format version; runtime rejects unknown majors
+  sourceHash: string; // hash over the model source files generate read
+  models: Record<string, ModelMeta>; // keyed by model (interface) name
+  enums: Record<string, EnumMeta>; // native enums + domains
 };
 ```
 
 - `version` gates library ↔ artifact compatibility: the runtime throws at
-  `createClient` on a version it doesn't support, with a "re-run
-  cosmo generate" message.
-- `sourceHash` is the drift check: `generate` hashes the resolved model
-  sources (post-`extends` merge inputs — base file + user files). A dev-mode
-  helper (`cosmo generate --check`, and a runtime warning hook the CLI docs
-  describe) compares hashes; the runtime itself cannot re-hash TS in prod and
-  does not try.
+  `createClient` on a version it doesn't support, with a "re-run cosmo generate"
+  message.
+- `sourceHash` is the drift check: `generate` hashes the resolved model sources
+  (post-`extends` merge inputs — base file + user files). A dev-mode helper
+  (`cosmo generate --check`, and a runtime warning hook the CLI docs describe)
+  compares hashes; the runtime itself cannot re-hash TS in prod and does not
+  try.
 
 ### Per-model contents
 
@@ -89,19 +89,19 @@ type CosmoMetadata = {
 - **Identity**: `table` (relname), `schema`, `kind`
   (`table | view | materializedView | partitionedTable`), and the model-key ↔
   column-name mapping (`columns`, keyed by interface property name).
-- **Columns** (`ColumnMeta`): `column` (attname), `pgType` (the
-  `format_type()` string), `decode` (the runtime decode family —
+- **Columns** (`ColumnMeta`): `column` (attname), `pgType` (the `format_type()`
+  string), `decode` (the runtime decode family —
   `number | bigint | string | boolean | date | json | bytes | interval |
   time | uuid | decimal | enum:<name> | range:<flavor> | geometry | geography
-  | tsvector | scalarList:<inner>`), `nullable`, `auto` (DB-supplied:
-  serial/identity/default — excluded from create requirements), `generated`
-  (stored generated column — never in payloads), plus per-family extras:
-  `srid` for geo columns, `members` reference for enums, `weights`/`sources`
-  for tsvector.
-- **Keys**: `primaryKey` (ordered column list), `uniques` (labeled groups —
-  the `Unique<T, Group>` labels; single-column uniques are singleton groups),
-  `partitionKey` (when `PartitionKey` is tagged), `deletedAt` (the
-  soft-delete column key, when `DeletedAt` is tagged).
+  | tsvector | scalarList:<inner>`),
+  `nullable`, `auto` (DB-supplied: serial/identity/default — excluded from
+  create requirements), `generated` (stored generated column — never in
+  payloads), plus per-family extras: `srid` for geo columns, `members` reference
+  for enums, `weights`/`sources` for tsvector.
+- **Keys**: `primaryKey` (ordered column list), `uniques` (labeled groups — the
+  `Unique<T, Group>` labels; single-column uniques are singleton groups),
+  `partitionKey` (when `PartitionKey` is tagged), `deletedAt` (the soft-delete
+  column key, when `DeletedAt` is tagged).
 - **Relations** (`RelationMeta`, keyed by relation property name): `kind`
   (`hasOne | hasMany | belongsTo | hasOneThrough | hasManyThrough`), `target`
   model key, local/foreign column pairs, and for through-relations the join
@@ -114,8 +114,8 @@ type CosmoMetadata = {
 - **i18n**: for `I18nTable`-derived models, the shadow-table wiring — base
   table, lang column, translated column set (`i18n.md`).
 - **Subscriptions support**: `replicaIdentity`
-  (`default | full | index:<name> | nothing`) — recorded by `pull`, consumed
-  by the invalidation matcher to decide precise vs. table-level fallback
+  (`default | full | index:<name> | nothing`) — recorded by `pull`, consumed by
+  the invalidation matcher to decide precise vs. table-level fallback
   (`subscriptions.md`).
 
 `EnumMeta` carries `pgName`, `schema`, `members` (ordered); domains carry
@@ -130,23 +130,22 @@ const client = createClient({ url, metadata, custom: customConfig });
 - `createClient` validates the envelope (version, structural sanity) once,
   builds the internal lookup structures (model → table map, relation graph,
   decode plan per model), and caches them on the client. "Loaded once" is a
-  property of module import + client construction — there is no reload path;
-  new metadata means a new client.
-- The `Models` type-registration (`ModelsCombined`) and the metadata are
-  emitted by the same `generate` run, so the type-level and value-level
-  schemas cannot drift from each other — only from the DB, which `pull`
-  owns.
+  property of module import + client construction — there is no reload path; new
+  metadata means a new client.
+- The `Models` type-registration (`ModelsCombined`) and the metadata are emitted
+  by the same `generate` run, so the type-level and value-level schemas cannot
+  drift from each other — only from the DB, which `pull` owns.
 - The reserved `base`/`unwrapped` slots in `ModelsCombined`
-  (`src/types/client.ts`) remain the codegen surface: `generate` fills
-  `base` with the tagged interface and `unwrapped` with its `UnwrapModel`,
-  and the emitted metadata const's type can be correlated against them in a
-  later hardening pass (v1 ships `satisfies CosmoMetadata` only).
+  (`src/types/client.ts`) remain the codegen surface: `generate` fills `base`
+  with the tagged interface and `unwrapped` with its `UnwrapModel`, and the
+  emitted metadata const's type can be correlated against them in a later
+  hardening pass (v1 ships `satisfies CosmoMetadata` only).
 
 ## Decisions
 
-| Decision           | Choice                                    | Why                                                                                                   |
-| ------------------ | ----------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Schema source      | Codegen (interfaces → metadata)           | Interfaces stay the single authored truth; no second DSL to keep in sync; settles README open item 1. |
+| Decision           | Choice                                    | Why                                                                                                    |
+| ------------------ | ----------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Schema source      | Codegen (interfaces → metadata)           | Interfaces stay the single authored truth; no second DSL to keep in sync; settles README open item 1.  |
 | Artifact form      | Generated `.ts` module, JSON-serializable | Explicit import everywhere (Node/Deno/bundlers); still "a JSON" by shape; can carry a precise type.    |
 | Delivery           | Explicit `createClient({ metadata })`     | No fs/config discovery in prod; caching falls out of module semantics.                                 |
 | Drift defense      | `version` + `sourceHash`                  | Loud failure beats silently stale schema — the worst bug class this design can produce.                |
@@ -157,8 +156,8 @@ const client = createClient({ url, metadata, custom: customConfig });
 ## Edge cases
 
 - **Model without a PK** (possible for views): `primaryKey: []`; the runtime
-  rejects operations that require row identity (custom-column resolution,
-  cursor pagination) with a clear error naming the model.
+  rejects operations that require row identity (custom-column resolution, cursor
+  pagination) with a clear error naming the model.
 - **Cross-schema homonyms**: models are keyed by interface name; `schema` +
   `table` disambiguate at the SQL layer. `pull` is responsible for emitting
   distinct interface names (`cli.md`).
@@ -167,24 +166,25 @@ const client = createClient({ url, metadata, custom: customConfig });
   within the artifact.
 - **Unknown `decode` family** (artifact newer than library): rejected by the
   version gate before it can mis-decode.
-- **Partition children**: not models — the parent records `kind:
-  'partitionedTable'` and `partitionKey`; children never appear (mirrors
-  introspection, which excludes them).
+- **Partition children**: not models — the parent records
+  `kind:
+  'partitionedTable'` and `partitionKey`; children never appear
+  (mirrors introspection, which excludes them).
 
 ## Interactions
 
 - **`cli.md`**: `generate` produces this artifact; `pull` produces the
   interfaces it is extracted from and records `replicaIdentity`.
-- **`query-compilation.md`**: the compiler reads name mappings, relation
-  join metadata, decode plans, and soft-delete/partition/i18n wiring from the
-  cached metadata.
+- **`query-compilation.md`**: the compiler reads name mappings, relation join
+  metadata, decode plans, and soft-delete/partition/i18n wiring from the cached
+  metadata.
 - **`subscriptions.md`**: consumes `table`/`schema` (footprint matching) and
   `replicaIdentity` (precision selection).
-- **`custom-columns.md`**: the kind flag routes execution; `CustomConfig`
-  stays the behavior registry.
-- **`unique.md` / `soft-delete.md` / `partitions.md` / `i18n.md` /
-  `enums.md` / `postgis.md` / `full-text-search.md`**: each spec's
-  runtime-obligated facts appear as the fields listed above.
+- **`custom-columns.md`**: the kind flag routes execution; `CustomConfig` stays
+  the behavior registry.
+- **`unique.md` / `soft-delete.md` / `partitions.md` / `i18n.md` / `enums.md` /
+  `postgis.md` / `full-text-search.md`**: each spec's runtime-obligated facts
+  appear as the fields listed above.
 
 ## Runtime notes
 
@@ -193,5 +193,5 @@ const client = createClient({ url, metadata, custom: customConfig });
 - Hashing algorithm and file-set definition for `sourceHash` live in `cli.md`
   (generate owns both ends of the comparison).
 - A `flow check` probe pinning `CosmoMetadata`'s shape (a sample artifact
-  `satisfies` it) lands with the M1 implementation; the type is value-facing
-  and additive, so no existing pins move.
+  `satisfies` it) lands with the M1 implementation; the type is value-facing and
+  additive, so no existing pins move.

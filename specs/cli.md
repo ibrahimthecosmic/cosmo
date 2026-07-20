@@ -8,27 +8,27 @@ Two commands with one seam between them:
   (`src/cli/introspect.ts`) and emits **generated base interfaces** carrying
   every tag introspection can prove (`PKey`/`Auto`/`Nullable`/`FKey`/
   relations/`Enum`/`Unique` groups/`PartitionKey`/view brands/…).
-- **`cosmo generate`** — models → metadata. Reads the **final model
-  interfaces** (base + user extensions) through the TypeScript checker and
-  emits the value-level schema artifact (`metadata.md`) plus the `Models`
-  registration wiring.
+- **`cosmo generate`** — models → metadata. Reads the **final model interfaces**
+  (base + user extensions) through the TypeScript checker and emits the
+  value-level schema artifact (`metadata.md`) plus the `Models` registration
+  wiring.
 
-The DB owns structure; the user owns semantics the DB can't know. The
-split-file convention below keeps both owners from overwriting each other —
-`pull` is a sync tool forever, not a one-shot scaffold.
+The DB owns structure; the user owns semantics the DB can't know. The split-file
+convention below keeps both owners from overwriting each other — `pull` is a
+sync tool forever, not a one-shot scaffold.
 
 (The current `generate` command in `src/cli/main.ts` is this spec's `pull`
 mid-implementation; it is renamed, and `generate` takes the new meaning.)
 
 ## Goals
 
-- **Round-trip safety by construction**: re-running `pull` against a drifted
-  DB updates generated code without touching a line the user wrote.
-- **Checker-based extraction**: `generate` resolves each property's type via
-  the TS compiler API and matches tag markers semantically. Tags hide behind
-  aliases (`type Money = Numeric<bigint>`; `Unique<PKey<…>>` compositions) —
-  syntax-level parsing is not an option. `typescript` is a dependency of the
-  CLI only; nothing TS-aware ships in the runtime.
+- **Round-trip safety by construction**: re-running `pull` against a drifted DB
+  updates generated code without touching a line the user wrote.
+- **Checker-based extraction**: `generate` resolves each property's type via the
+  TS compiler API and matches tag markers semantically. Tags hide behind aliases
+  (`type Money = Numeric<bigint>`; `Unique<PKey<…>>` compositions) —
+  syntax-level parsing is not an option. `typescript` is a dependency of the CLI
+  only; nothing TS-aware ships in the runtime.
 - **One config, flags override**: `cosmo.json` at the project root carries the
   paths and names every command needs; any flag overrides its config key.
 - **Subscriptions prerequisites owned here**: publication creation and replica
@@ -43,10 +43,10 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
 - **No AST merge.** `pull` never edits user-owned files; the interview
   explicitly chose the split-file convention over a TS-aware merge engine.
 - **No class models.** Interfaces only (product decision; classes were
-  considered and reverted — instance hydration costs touched every read
-  path). Future, explicitly out of v-now: a decorated-class *emitter* (e.g.
-  NestJS `@ObjectType` DTOs generated *from* the models) so GraphQL users
-  don't write shapes twice — an output format, not an input format.
+  considered and reverted — instance hydration costs touched every read path).
+  Future, explicitly out of v-now: a decorated-class _emitter_ (e.g. NestJS
+  `@ObjectType` DTOs generated _from_ the models) so GraphQL users don't write
+  shapes twice — an output format, not an input format.
 - **No watch mode / daemon** in v1.
 
 ## Approach
@@ -55,13 +55,13 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
 
 ```jsonc
 {
-  "url": "env:DATABASE_URL",        // or a literal URL (discouraged)
+  "url": "env:DATABASE_URL", // or a literal URL (discouraged)
   "models": {
-    "base": "src/models.base.ts",    // pull's output (generated, overwritten)
-    "entry": "src/models.ts"         // user-owned; what generate reads
+    "base": "src/models.base.ts", // pull's output (generated, overwritten)
+    "entry": "src/models.ts" // user-owned; what generate reads
   },
   "metadata": "src/cosmo.metadata.ts", // generate's output
-  "publication": "cosmo"             // subscriptions publication name
+  "publication": "cosmo" // subscriptions publication name
 }
 ```
 
@@ -89,18 +89,18 @@ export interface UserBase {
 }
 ```
 
-The user owns the entry file, where models get their public names and
-authored semantics:
+The user owns the entry file, where models get their public names and authored
+semantics:
 
 ```ts
 // src/models.ts — user-owned; pull never touches it
 import type { OrgBase, UserBase } from './models.base.ts';
 
 export interface User extends UserBase {
-  totalFBFriends: Custom<number>;              // app resolver
-  deletedAt: DeletedAt<Nullable<Date>>;        // soft-delete election
+  totalFBFriends: Custom<number>; // app resolver
+  deletedAt: DeletedAt<Nullable<Date>>; // soft-delete election
 }
-export interface Org extends OrgBase {}        // no additions — still extends
+export interface Org extends OrgBase {} // no additions — still extends
 
 export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
 ```
@@ -109,103 +109,100 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
   reads only final interfaces, so public names and the `Models` registration
   stay stable while `pull` renames/regenerates freely underneath.
 - `pull` scaffolds missing entry-file stubs **once** (append-only: a new table
-  gets an empty `interface X extends XBase {}` added; existing entries are
-  never modified) — the one sanctioned write to the user file, purely
-  additive, skippable with `--no-scaffold`.
-- Overriding a base member (e.g. narrowing a `Json` column's shape, wrapping
-  a column in `DeletedAt`) uses TS's own rule: the extending interface may
+  gets an empty `interface X extends XBase {}` added; existing entries are never
+  modified) — the one sanctioned write to the user file, purely additive,
+  skippable with `--no-scaffold`.
+- Overriding a base member (e.g. narrowing a `Json` column's shape, wrapping a
+  column in `DeletedAt`) uses TS's own rule: the extending interface may
   redeclare a property with a compatible type. Incompatible overrides fail
   `flow task check` — the type system is the merge conflict detector.
 - Relation properties in base interfaces reference `*Base` types; because the
-  client consumes models through the `Models` registration, `generate`
-  resolves relation targets to their **entry-file models** by matching
-  table identity, so authored semantics apply through relation traversal too.
+  client consumes models through the `Models` registration, `generate` resolves
+  relation targets to their **entry-file models** by matching table identity, so
+  authored semantics apply through relation traversal too.
 
 ### `cosmo pull`
 
-1. Introspect (existing `introspectTables`/`introspectTypes`), **plus the
-   known gaps, which this spec turns into obligations** (tracked as TODOs in
+1. Introspect (existing `introspectTables`/`introspectTypes`), **plus the known
+   gaps, which this spec turns into obligations** (tracked as TODOs in
    `src/cli/introspect.ts` since the 2026-07 audit):
-   - unique constraints and unique indexes → `Unique<T>` tags / labeled
-     compound groups (`unique.md`),
+   - unique constraints and unique indexes → `Unique<T>` tags / labeled compound
+     groups (`unique.md`),
    - `pg_attribute.attgenerated` → stored generated columns (`TsVector`
      emission, `Auto`-like payload exclusion),
-   - `relreplident` (+ identity index) per table → recorded into metadata by
-     the next `generate` run (`subscriptions.md` precision selection).
-2. Map PG types → tag spellings (`scalars.md` families, `Enum<T>` for
-   emitted enum types, range flavors, PostGIS types with SRID from
-   `geometry_columns`, `ScalarList` for arrays, `Json` as
-   `Json<unknown>` for the user to narrow).
+   - `relreplident` (+ identity index) per table → recorded into metadata by the
+     next `generate` run (`subscriptions.md` precision selection).
+2. Map PG types → tag spellings (`scalars.md` families, `Enum<T>` for emitted
+   enum types, range flavors, PostGIS types with SRID from `geometry_columns`,
+   `ScalarList` for arrays, `Json` as `Json<unknown>` for the user to narrow).
 3. Derive relations from FKs: `BelongsTo` on the FK side, `HasMany`/`HasOne`
-   (unique FK ⇒ `HasOne`) inverses, join-table detection for
-   `HasManyThrough` pairs (two-FK tables; emitted alongside, not instead of,
-   the direct relations).
+   (unique FK ⇒ `HasOne`) inverses, join-table detection for `HasManyThrough`
+   pairs (two-FK tables; emitted alongside, not instead of, the direct
+   relations).
 4. Emit base file (+ entry-file scaffold stubs), `deno fmt`-clean.
 
-Naming: tables → PascalCase interfaces, columns → camelCase properties, with
-the original names preserved in the mapping `generate` writes into metadata —
-the TS side never needs to match DB spelling.
+Naming: tables → PascalCase interfaces, columns → camelCase properties, with the
+original names preserved in the mapping `generate` writes into metadata — the TS
+side never needs to match DB spelling.
 
 ### `cosmo generate`
 
-1. Load the entry file through the TS compiler API (program + checker over
-   the project's own tsconfig/deno config).
-2. For each model in the `Models` registration: resolve every property's
-   type, classify against the tag markers (membership checks against the
-   brand keys — the same discipline the type layer uses), unwrap to carrier
-   types, and record the `metadata.md` fields. Facts the tags can't carry
-   (table/column names, replica identity) come from the introspection cache
-   `pull` writes alongside the base file (`models.base.meta.json`,
-   generated, committed) — `generate` itself **does not need a live DB**.
-3. Hash the source files (content hash over base + entry + transitively
-   imported model files) into `sourceHash`.
-4. Emit the metadata module and the `Models`/`ModelsCombined` wiring
-   (filling the reserved `base`/`unwrapped` slots).
-5. `--check`: re-derive and diff instead of writing; nonzero exit on drift
-   (CI's guard against stale metadata).
+1. Load the entry file through the TS compiler API (program + checker over the
+   project's own tsconfig/deno config).
+2. For each model in the `Models` registration: resolve every property's type,
+   classify against the tag markers (membership checks against the brand keys —
+   the same discipline the type layer uses), unwrap to carrier types, and record
+   the `metadata.md` fields. Facts the tags can't carry (table/column names,
+   replica identity) come from the introspection cache `pull` writes alongside
+   the base file (`models.base.meta.json`, generated, committed) — `generate`
+   itself **does not need a live DB**.
+3. Hash the source files (content hash over base + entry + transitively imported
+   model files) into `sourceHash`.
+4. Emit the metadata module and the `Models`/`ModelsCombined` wiring (filling
+   the reserved `base`/`unwrapped` slots).
+5. `--check`: re-derive and diff instead of writing; nonzero exit on drift (CI's
+   guard against stale metadata).
 
 ### `cosmo subscription-setup`
 
 Creates the publication (`CREATE PUBLICATION <name> FOR ALL TABLES` — covers
-truncate by default) if missing, and applies replica identity changes the
-user requests (`--replica-identity-full <table>…`). Requires elevated
-privileges by nature; that's why it's a CLI step and not a runtime
-auto-create. The runtime only **verifies** (lazily, at first `subscribe()`)
-and fails loudly with the exact command to run (`subscriptions.md`).
+truncate by default) if missing, and applies replica identity changes the user
+requests (`--replica-identity-full <table>…`). Requires elevated privileges by
+nature; that's why it's a CLI step and not a runtime auto-create. The runtime
+only **verifies** (lazily, at first `subscribe()`) and fails loudly with the
+exact command to run (`subscriptions.md`).
 
 ## Decisions
 
-| Decision            | Choice                                       | Why                                                                                              |
-| ------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Round-trip          | Split files: generated base + user entry     | Zero merge logic; the type system itself flags conflicts; pull stays a sync tool forever.        |
-| Model form          | Interfaces only                              | Matches the type layer; classes reverted after weighing hydration cost (interview).              |
-| Extraction          | TS checker, not syntax                       | Tags hide behind aliases; only semantic type identity is reliable.                               |
-| generate needs DB?  | No — reads pull's introspection cache        | Metadata generation works offline/CI; only pull talks to Postgres.                               |
-| Entry-file stubs    | Append-only scaffold, `--no-scaffold` opt-out | New tables appear without hand-wiring, and pull still never modifies existing user lines.        |
-| Pull layout         | Single file default, `--split` optional      | Simple diffs and one import for most schemas; per-model files when scale demands.                |
-| Config              | `cosmo.json`, flags override, `env:` URLs    | Shared paths across commands without repeated flags; no credentials in the file.                 |
-| Publication setup   | Dedicated CLI command, runtime verifies only | Elevated privileges belong to an explicit operator action, not client startup.                   |
-| Naming              | Pascal/camel with mapping in metadata        | Idiomatic TS models; the mapping layer already exists for free in metadata.                      |
+| Decision           | Choice                                        | Why                                                                                       |
+| ------------------ | --------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Round-trip         | Split files: generated base + user entry      | Zero merge logic; the type system itself flags conflicts; pull stays a sync tool forever. |
+| Model form         | Interfaces only                               | Matches the type layer; classes reverted after weighing hydration cost (interview).       |
+| Extraction         | TS checker, not syntax                        | Tags hide behind aliases; only semantic type identity is reliable.                        |
+| generate needs DB? | No — reads pull's introspection cache         | Metadata generation works offline/CI; only pull talks to Postgres.                        |
+| Entry-file stubs   | Append-only scaffold, `--no-scaffold` opt-out | New tables appear without hand-wiring, and pull still never modifies existing user lines. |
+| Pull layout        | Single file default, `--split` optional       | Simple diffs and one import for most schemas; per-model files when scale demands.         |
+| Config             | `cosmo.json`, flags override, `env:` URLs     | Shared paths across commands without repeated flags; no credentials in the file.          |
+| Publication setup  | Dedicated CLI command, runtime verifies only  | Elevated privileges belong to an explicit operator action, not client startup.            |
+| Naming             | Pascal/camel with mapping in metadata         | Idiomatic TS models; the mapping layer already exists for free in metadata.               |
 
 ## Edge cases
 
-- **Renamed table/column in DB**: base file changes; the entry file's
-  `extends` breaks only if the user referenced the removed member — a compile
-  error at the exact site, which is the intended drift signal. The scaffold
-  never deletes stale entry stubs; `generate` errors on entries whose base
-  vanished.
-- **Tables cosmo can't model yet** (no PK and not a view, exotic types):
-  `pull` emits the interface with the unknown columns typed `unknown` +
-  a `// cosmo: unmapped type <pgtype>` comment rather than failing the whole
-  run; `generate` fails loudly if such a column is still `unknown` at
-  metadata time — the user either narrows it or excludes the model in
-  the entry file.
-- **User adds a property that shadows a future DB column**: next `pull`
-  emits the column in base; the extends-compatibility check catches type
-  clashes (see convention above).
-- **Multiple schemas**: qualified names collide post-PascalCase →
-  `pull` prefixes the non-`public` schema (`AuthUserBase`), mapping preserved
-  in metadata.
+- **Renamed table/column in DB**: base file changes; the entry file's `extends`
+  breaks only if the user referenced the removed member — a compile error at the
+  exact site, which is the intended drift signal. The scaffold never deletes
+  stale entry stubs; `generate` errors on entries whose base vanished.
+- **Tables cosmo can't model yet** (no PK and not a view, exotic types): `pull`
+  emits the interface with the unknown columns typed `unknown` + a
+  `// cosmo: unmapped type <pgtype>` comment rather than failing the whole run;
+  `generate` fails loudly if such a column is still `unknown` at metadata time —
+  the user either narrows it or excludes the model in the entry file.
+- **User adds a property that shadows a future DB column**: next `pull` emits
+  the column in base; the extends-compatibility check catches type clashes (see
+  convention above).
+- **Multiple schemas**: qualified names collide post-PascalCase → `pull`
+  prefixes the non-`public` schema (`AuthUserBase`), mapping preserved in
+  metadata.
 - **Partition parents/children**: parent emitted with `PartitionKey` tags,
   children never (matches introspection's exclusion).
 - **Views/matviews**: emitted with `View`/`MaterializedView` brands;
@@ -228,6 +225,6 @@ and fails loudly with the exact command to run (`subscriptions.md`).
 - The introspection cache format (`models.base.meta.json`) is CLI-internal —
   committed for reproducible `generate`, but not a public contract; only
   `cosmo.metadata.ts` is.
-- Emitted code must pass `flow task check` + `flow fmt --check` untouched;
-  the M1 acceptance test round-trips a fixture database and type-checks the
-  output against the patterns in `tests/models.ts`.
+- Emitted code must pass `flow task check` + `flow fmt --check` untouched; the
+  M1 acceptance test round-trips a fixture database and type-checks the output
+  against the patterns in `tests/models.ts`.

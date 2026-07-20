@@ -15,29 +15,29 @@ These were ported (compacted) from the original design repo. Two reading rules:
 
 ## Specs
 
-| Spec                                                   | Covers                                                                                                                             |
-| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| [`pagination.md`](pagination.md)                       | cursor pagination on `findMany` (`cursor`/`take`/`skip`), `CursorPaginatedResult`, the `UniqueWhere` helper.                       |
-| [`views.md`](views.md)                                 | `View`/`MaterializedView` brands, read-only client surface, matview `$refresh`.                                                    |
-| [`partitions.md`](partitions.md)                       | `PartitionKey` tag; opt-in `pruned: true` strict mode requiring the partition key in `where`.                                      |
-| [`mutations.md`](mutations.md)                         | singular/bulk mutation split, count-returning bulk forms, opt-in `stream: true` → `MutationStream`.                                |
-| [`unique.md`](unique.md)                               | `Unique<T>` with group-labeled compound uniques, exactly-one-selector `UniqueWhere`, unique-keyed `connect`.                       |
-| [`mutation-payloads.md`](mutation-payloads.md)         | `ScalarList` update ops (`push`/`remove`/`set`), shape-driven JSON `patch` (`jsonb_set`).                                          |
-| [`scalars.md`](scalars.md)                             | `Decimal`/`UUID`/`Bytes`/`Interval`/`Time` families, the add-a-scalar-family recipe, `Numeric<bigint>`.                            |
-| [`enums.md`](enums.md)                                 | `Enum<T>` for native Postgres enums; identity-only, member-typed filtering.                                                        |
-| [`transactions.md`](transactions.md)                   | `TransactionOptions` (isolation/read-only/deferrable), tuple-typed batch form, `$savepoint`.                                       |
-| [`aggregates.md`](aggregates.md)                       | relation `_count` in `include`/`select`, `having` restricted to `by` columns, precise result nullability.                          |
-| [`soft-delete.md`](soft-delete.md)                     | `DeletedAt<T>`, default exclusion + `withDeleted`/`onlyDeleted`, soft-by-default `delete` + `force`, `restore`.                    |
-| [`i18n.md`](i18n.md)                                   | shadow `${Table}I18n` tables via `I18nTable`, typed `lang` with fallback-chain reads, lang-scoped writes, `$translations`.         |
-| [`postgis.md`](postgis.md)                             | `Geometry`/`Geography` with typed GeoJSON carriers, SRID checking, per-family operator sets, distance-only `orderBy`.              |
-| [`ranges.md`](ranges.md)                               | six named range taggers over one `RangeTag`, bounds-object carrier, native operator roster.                                        |
-| [`full-text-search.md`](full-text-search.md)           | `TsVector<Model, Weights>` with compile-checked source keys, websearch-only `search.query`, rank-based `orderBy`.                  |
-| [`custom-columns.md`](custom-columns.md)               | `Custom<T, Args>` app resolvers (batched, blocked in where/orderBy) and `CustomSql<T, Args>` expressions, `CustomConfig` registry. |
-| [`polymorphic-relations.md`](polymorphic-relations.md) | `BelongsTo` discriminator (`DiscKey`/`DiscMap`); `Result` rebuilds rows as discriminated unions.                                   |
+| Spec                                                   | Covers                                                                                                                                  |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| [`pagination.md`](pagination.md)                       | cursor pagination on `findMany` (`cursor`/`take`/`skip`), `CursorPaginatedResult`, the `UniqueWhere` helper.                            |
+| [`views.md`](views.md)                                 | `View`/`MaterializedView` brands, read-only client surface, matview `$refresh`.                                                         |
+| [`partitions.md`](partitions.md)                       | `PartitionKey` tag; opt-in `pruned: true` strict mode requiring the partition key in `where`.                                           |
+| [`mutations.md`](mutations.md)                         | singular/bulk mutation split, count-returning bulk forms, opt-in `stream: true` → `MutationStream`.                                     |
+| [`unique.md`](unique.md)                               | `Unique<T>` with group-labeled compound uniques, exactly-one-selector `UniqueWhere`, unique-keyed `connect`.                            |
+| [`mutation-payloads.md`](mutation-payloads.md)         | `ScalarList` update ops (`push`/`remove`/`set`), shape-driven JSON `patch` (`jsonb_set`).                                               |
+| [`scalars.md`](scalars.md)                             | `Decimal`/`UUID`/`Bytes`/`Interval`/`Time` families, the add-a-scalar-family recipe, `Numeric<bigint>`.                                 |
+| [`enums.md`](enums.md)                                 | `Enum<T>` for native Postgres enums; identity-only, member-typed filtering.                                                             |
+| [`transactions.md`](transactions.md)                   | `TransactionOptions` (isolation/read-only/deferrable), tuple-typed batch form, `$savepoint`.                                            |
+| [`aggregates.md`](aggregates.md)                       | relation `_count` in `include`/`select`, `having` restricted to `by` columns, precise result nullability.                               |
+| [`soft-delete.md`](soft-delete.md)                     | `DeletedAt<T>`, default exclusion + `withDeleted`/`onlyDeleted`, soft-by-default `delete` + `force`, `restore`.                         |
+| [`i18n.md`](i18n.md)                                   | shadow `${Table}I18n` tables via `I18nTable`, typed `lang` with fallback-chain reads, lang-scoped writes, `$translations`.              |
+| [`postgis.md`](postgis.md)                             | `Geometry`/`Geography` with typed GeoJSON carriers, SRID checking, per-family operator sets, distance-only `orderBy`.                   |
+| [`ranges.md`](ranges.md)                               | six named range taggers over one `RangeTag`, bounds-object carrier, native operator roster.                                             |
+| [`full-text-search.md`](full-text-search.md)           | `TsVector<Model, Weights>` with compile-checked source keys, websearch-only `search.query`, rank-based `orderBy`.                       |
+| [`custom-columns.md`](custom-columns.md)               | `Custom<T, Args>` app resolvers (batched, blocked in where/orderBy) and `CustomSql<T, Args>` expressions, `CustomConfig` registry.      |
+| [`polymorphic-relations.md`](polymorphic-relations.md) | `BelongsTo` discriminator (`DiscKey`/`DiscMap`); `Result` rebuilds rows as discriminated unions.                                        |
 | [`metadata.md`](metadata.md)                           | the value-level schema: the `CosmoMetadata` artifact `generate` emits and `createClient` consumes; version + source-hash drift defense. |
-| [`cli.md`](cli.md)                                     | the `pull` (DB → base interfaces) / `generate` (models → metadata) split, split-file round-trip, `cosmo.json`, subscription setup. |
-| [`query-compilation.md`](query-compilation.md)         | the single-statement contract: LATERAL+jsonb reads, CTE-chain mutations, enumerated exceptions, dependency footprints.             |
-| [`subscriptions.md`](subscriptions.md)                 | live queries by invalidation + re-query over the fork's transaction events: layered matching, throttle walker, emit contract.      |
+| [`cli.md`](cli.md)                                     | the `pull` (DB → base interfaces) / `generate` (models → metadata) split, split-file round-trip, `cosmo.json`, subscription setup.      |
+| [`query-compilation.md`](query-compilation.md)         | the single-statement contract: LATERAL+jsonb reads, CTE-chain mutations, enumerated exceptions, dependency footprints.                  |
+| [`subscriptions.md`](subscriptions.md)                 | live queries by invalidation + re-query over the fork's transaction events: layered matching, throttle walker, emit contract.           |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a
 table" is the supported modeling — see `tests/models.ts`) and **RLS/session
@@ -82,8 +82,7 @@ the milestone roadmap:
    (`cli.md`, `metadata.md`). Nothing else executes without it — the metadata
    pipeline is implementation step one.
 2. **`subscriptions.md`** is written; the read path implements against it
-   (surfaces land findMany/findOne/count → paginate/cursor →
-   groupBy/aggregate).
+   (surfaces land findMany/findOne/count → paginate/cursor → groupBy/aggregate).
 3. **Introspection SQL gaps** (unique constraints/indexes, generated columns,
    replica identity) are obligations of `pull` in `cli.md`.
 

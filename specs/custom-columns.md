@@ -329,8 +329,8 @@ client.user.findOne({ omit: { totalFBFriends: true } }); // dead knob
 - **The metadata records a kind flag only** — `custom: 'app' | 'sql'` on the
   column entry. That is everything the runtime needs to route: `app` never
   appears in SQL and resolves through `CustomConfig`; `sql` interpolates the
-  configured fragment. `Args` and value types are compile-time contracts and
-  are deliberately absent from the artifact.
+  configured fragment. `Args` and value types are compile-time contracts and are
+  deliberately absent from the artifact.
 - **Custom columns live in the user-owned entry file** (the split-file
   round-trip convention in `cli.md`): they don't exist in the database, so
   `pull` never sees or touches them; `generate` picks them up from the final
