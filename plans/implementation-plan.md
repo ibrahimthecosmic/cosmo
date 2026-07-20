@@ -1,0 +1,117 @@
+# Implementation plan — from typed contracts to a running ORM
+
+Status: adopted 2026-07-20. Decisions were settled in a spec interview; the
+contracts live in `specs/` (see `specs/README.md` "Settled decisions"). This
+document sequences the build. Each milestone is independently shippable and
+gates the next; within a milestone, work items are ordered by dependency.
+
+## Ground rules
+
+- Specs bind: non-goals are product decisions; "Runtime:" notes are
+  obligations. Deviations go back through a spec change, not around it.
+- The type layer is regression-pinned. Any type change (there are exactly two
+  planned — see M4) goes through the probe → fix → pin loop in `CLAUDE.md`.
+- Every milestone verifies on both runtimes: `flow task check` + `flow task
+  test` (Deno) and `pnpm run build` (Node), plus integration tests against a
+  real Postgres (dockerized fixture DB seeded to exercise the `tests/models.ts`
+  patterns).
+
+## M1 — schema pipeline (`metadata.md`, `cli.md`)
+
+The value-level schema; nothing else can execute without it.
+
+1. `CosmoMetadata` type (`src/types/metadata.ts`, exported from `src/mod.ts`)
+   + a `flow check` probe pinning a sample artifact `satisfies` it.
+2. Introspection gap fixes in `src/cli/introspect.ts`: unique
+   constraints/indexes, `pg_attribute.attgenerated`, `relreplident` (+
+   identity index).
+3. `cosmo pull`: rename the current `generate` command; PG-type → tag mapping;
+   relation derivation (BelongsTo/HasOne/HasMany, through-pairs); base-file
+   emission (+ `--split`); entry-file append-only scaffold; introspection
+   cache (`models.base.meta.json`).
+4. `cosmo generate`: checker-based extraction (TS compiler API, CLI-only
+   dependency); `sourceHash`; metadata module + `Models`/`ModelsCombined`
+   wiring emission; `--check` mode.
+5. `cosmo.json` loading (upward search, `env:` URLs, flag overrides).
+6. `cosmo subscription-setup` (publication + replica identity) — small,
+   lands here because it's pure CLI.
+
+Acceptance: round-trip a fixture DB → `pull` → hand-add entry-file semantics
+(Custom column, DeletedAt) → `generate` → emitted models and metadata pass
+`flow task check` / `flow fmt --check`; `generate --check` goes red when a
+model is edited without regenerating; re-`pull` after a DB migration touches
+only the base file.
+
+## M2 — read path (`query-compilation.md`)
+
+1. Metadata intake in `createClient` (validation, cached lookup structures,
+   decode plans).
+2. The read compiler: single-statement SELECT with LATERAL+jsonb relation
+   projection, soft-delete/i18n/polymorphic/full-text/CustomSql composition,
+   footprint emission (behind a flag until M4 consumes it).
+3. Decode: top-level native columns + JSON-flattened rehydration per metadata
+   `decode` families.
+4. `QueryPromise` lazy dispatch (construction never executes — typed
+   contract).
+5. App-resolver `Custom` execution: dep merging, one batched resolver call
+   per query, positional merge, failure semantics per `custom-columns.md`.
+6. Surfaces: `findOne`, `findMany` (offset + cursor incl. the take+1 peek),
+   `count`, `aggregate`, `groupBy`.
+
+Acceptance: integration suite asserts statement count == 1 per contract
+operation (driver-level counter) and result parity against naive multi-query
+references; type-level result shapes already pinned.
+
+## M3 — mutations (`mutations.md`, `mutation-payloads.md`, `transactions.md`)
+
+1. Singular create/update/delete/restore with RETURNING read-shape
+   projection; soft-delete rewriting + `force`.
+2. Nested writes as data-modifying CTE chains (FK dependency order from the
+   metadata relation graph).
+3. Bulk forms (count-returning) and `stream: true` → `MutationStream`.
+4. `$transaction`: callback form, tuple batch (adopting lazy QueryPromises),
+   manual client + `$savepoint`, options (isolation/read-only/deferrable).
+5. ScalarList ops and JSON `patch` (`jsonb_set`) payload compilation.
+
+Acceptance: atomicity tests (nested create fails midway ⇒ nothing persisted,
+no explicit transaction), statement-count checks, transaction isolation
+matrix.
+
+## M4 — subscriptions (`subscriptions.md`)
+
+Order within the milestone follows the settled surface order:
+findMany/findOne/count → paginate/cursor → groupBy/aggregate.
+
+1. The two type-layer changes, probe → fix → pin:
+   `subscribe?: true | { throttle?: number }` (+ the `Q['subscribe']`
+   discriminant updates in `src/types/client.ts`) and the documented
+   settled-flag semantics of `SubscriptionEvents.data`.
+2. Registration: footprints from the M2 compiler into the three-level index
+   (table → column → equality-value).
+3. The consumer: transaction-event intake, per-(sub)xid buffering, abort
+   discard, commit-time merge — no awaits, no SQL on this path.
+4. The matcher: level-1 floor; identity-precise narrowing; `REPLICA IDENTITY
+   FULL` full precision; TOAST/`undefined` conservatism; truncate.
+5. The walker: trailing-edge throttle (1s default, per-client +
+   per-subscription), dedupe, concurrency cap, failure → stay stale + retry
+   next window.
+6. Emit surface: initial `loading`/`data`, settled `last`, `patch()` runtime
+   re-validation + re-registration, `reload()`, `destroy()`; publication
+   lazy-verify with actionable error.
+7. Reconnect: teardown → mark all stale → refresh on re-establish.
+8. Paginated/CursorPaginated refresh; then groupBy/aggregate surfaces.
+
+Acceptance: the matrix from `subscriptions.md` runtime notes — invalidation
+correctness per command × replica-identity mode, streamed-transaction aborts,
+reconnect reset, throttle bounds under sustained writes, consumer
+non-blocking — against the fork (`../postgres`) on a real Postgres.
+
+## Deferred (settled as later, not lost)
+
+- Self-write fast-path invalidation (v2; feeds the same stale-marking entry
+  point — no spec change).
+- Decorated-class emitter for GraphQL/NestJS shape sharing (output format of
+  `generate`, `cli.md` non-goals).
+- Class statics as config sugar merging into `CustomConfig`.
+- Subscription dedup/result-sharing across identical queries.
+- Durable replication slots (tracks the fork's future work).

@@ -1,0 +1,184 @@
+# Query compilation — the single-statement contract
+
+## Overview
+
+Every cosmo operation compiles to **one SQL statement** unless this spec
+explicitly says otherwise. This is a contract, not an optimization note: the
+enumerated exceptions below are closed — a new read or write shape that can't
+compile to a single statement needs a spec change, not a quiet extra
+round-trip. Relation loading never becomes N+1, and nested mutations never
+become non-atomic multi-statement sequences.
+
+A deliberate byproduct: compiling a query yields its **dependency footprint**
+(every table the statement touches), which is exactly what the subscription
+invalidation index needs (`subscriptions.md`). One compiler, two consumers.
+
+## Goals
+
+- **Reads**: `findOne`/`findMany`/`count`/`aggregate`/`groupBy`, at any
+  `include`/`select` nesting depth, are one `SELECT`.
+- **Writes**: singular and bulk mutations, including nested
+  creates/connects (`mutations.md`, `mutation-payloads.md`), are one
+  statement via data-modifying CTE chains — atomic even outside an explicit
+  transaction.
+- **Determinism**: same query object + metadata ⇒ same SQL text with only
+  parameter values varying, so statements hit the driver's prepared-statement
+  cache.
+- **Footprint emission**: `{ tables, columnsPerTable, equalityPredicates }`
+  produced during compilation, at zero extra cost, for the subscription
+  registry.
+
+## Non-goals
+
+- **No query-plan tuning surface** (hints, join-strategy knobs). The contract
+  is statement *count*, not plan shape; Postgres owns the plan.
+- **No cross-query batching** — two `findMany` calls are two statements
+  (`$transaction`'s tuple batch pipelines them but doesn't merge SQL).
+- **No raw-SQL analysis**: `$sql` escapes the contract entirely — its
+  footprint is unknown, and it never participates in subscriptions.
+- **No emulation of missing SQL features**: anything Postgres can't express
+  in one statement is either an enumerated exception or unsupported.
+
+## Approach
+
+### Reads: nested JSON projection
+
+Relations compile to `LEFT JOIN LATERAL (…) ON true` subqueries projected as
+JSON, one lateral per relation property, recursively:
+
+- **to-many** (`HasMany`, `HasManyThrough`): the lateral applies the embed's
+  `where`/`orderBy`/`take`/`skip`/`distinct` **per parent row** (this is what
+  LATERAL exists for) and aggregates with
+  `coalesce(jsonb_agg(… order by …), '[]')`.
+- **to-one** (`HasOne`, `BelongsTo`): the lateral is `LIMIT 1` projecting a
+  single `jsonb` (or SQL `NULL` for a missing row — distinguishing "no row"
+  from a null column).
+- **Polymorphic `BelongsTo`**: one lateral per discriminator arm over the
+  arm's table, `CASE` on the discriminator column selecting which arm's JSON
+  survives (`polymorphic-relations.md` union rebuild happens at decode).
+- **relation `_count`** rides the same lateral as a `count(*)` scalar
+  (`aggregates.md`).
+- Scalar columns project at the top level (not through JSON) so top-level
+  decode uses the driver's native parsers; only nested rows ride JSON, with
+  the decode plan from metadata (`decode` families) rehydrating types the
+  JSON transport flattens (dates, bigints, decimals, bytes).
+
+Query-level machinery composes into the same single statement:
+
+- **soft-delete** default exclusion / `withDeleted` / `onlyDeleted` predicates
+  applied at every depth (`soft-delete.md`);
+- **i18n** fallback-chain resolution as a lateral over the shadow table with
+  `ORDER BY` on the configured chain, `LIMIT 1` per translated column set
+  (`i18n.md`);
+- **partition pruning strict mode** is purely compile-time validation
+  (`partitions.md`) — no SQL shape change;
+- **`CustomSql`** fragments interpolate where the value is used (select
+  list, `WHERE`, `ORDER BY`) with their args parameterized
+  (`custom-columns.md`);
+- **full-text `search.query`** compiles to `websearch_to_tsquery` predicates
+  and rank expressions (`full-text-search.md`);
+- **cursor pagination** fetches `take + 1` rows in the same statement
+  (the `hasNext`/`hasPrev` peek obligation from `pagination.md`) —
+  over-fetch, not a second query;
+- **offset `paginate`** (`PaginatedResult`) includes `count(*) OVER ()` so
+  data + total arrive together.
+
+### Writes: CTE chains
+
+- Singular `create` with nested writes: the root `INSERT … RETURNING` is a
+  CTE; dependent inserts/connects reference it; the final `SELECT` projects
+  the mutation's read shape (which reuses the read compiler above).
+- `update`/`delete`/`restore` singular forms: one statement with
+  `RETURNING`, soft-delete rewriting `delete` → `UPDATE … SET deletedAt`
+  unless `force` (`soft-delete.md`).
+- Bulk count-returning forms: one statement, `RETURNING` only the count.
+- Ordering within a chain follows FK dependency order, computed from
+  metadata's relation graph at compile time.
+
+### Enumerated exceptions (the closed list)
+
+1. **App-resolver `Custom` columns**: still one SQL statement (deps are
+   merged into the select, deduplicated, never leaked), plus the resolver
+   calls after rows arrive — external calls, not extra SQL
+   (`custom-columns.md`).
+2. **`$refresh`** on materialized views: `REFRESH MATERIALIZED VIEW` is its
+   own statement by nature (`views.md`).
+3. **Mutation streaming** (`stream: true`): row-by-row delivery over one
+   statement where the driver allows; where it doesn't, the spec'd
+   `continueOnError` batching governs (`mutations.md` owns semantics).
+4. **`$transaction`**: multiple statements by definition; each member query
+   individually honors this spec.
+5. **Subscription refresh**: a re-run of the compiled single statement — the
+   exception is that it runs again, not that it splits.
+
+### The footprint
+
+Compilation walks every table reference it emits; the footprint records:
+
+- `tables`: every `(schema, table)` in the statement — root, laterals,
+  through-join tables, i18n shadow tables, polymorphic arms (all arms — the
+  discriminator is data, not schema);
+- `columnsPerTable`: columns read (select + where + orderBy + join keys), for
+  column-level invalidation;
+- `equalityPredicates`: top-level-`AND`-reachable `col = $param` /
+  `col IN ($params)` predicates with their parameter values, per table —
+  the subscription index's branch keys. Anything else (ranges, `ilike`,
+  `OR`, subquery predicates, `CustomSql`) is recorded as `opaque: true` for
+  that table, degrading that table to level-1/2 matching
+  (`subscriptions.md`).
+
+Footprints are computed for subscribed queries only (the walk is cheap, but
+there's no consumer otherwise).
+
+## Decisions
+
+| Decision              | Choice                                  | Why                                                                                       |
+| --------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Relation strategy     | LATERAL + jsonb, always                 | Per-parent limits/ordering work naturally; no N+1 cliff; one strategy to test and cache.  |
+| Contract scope        | Statement count, enumerated exceptions  | "Whenever possible" rots; a closed list keeps the promise checkable.                       |
+| Top-level scalars     | Native columns, JSON only when nested   | Full driver parser fidelity where it's free; decode plan covers the JSON-flattened rest.   |
+| Nested mutations      | Data-modifying CTEs                     | Single-statement atomicity without wrapping every create in a transaction.                 |
+| Total count (offset)  | `count(*) OVER ()`                      | One statement beats a second COUNT query; acceptable cost at page sizes.                   |
+| Footprint             | Byproduct of compilation                | The compiler is the only component that authoritatively knows what SQL touches.            |
+| Prepared statements   | Deterministic SQL text                  | Same shape ⇒ cache hit; parameter values never change the text.                            |
+
+## Edge cases
+
+- **Deep nesting**: no fixed depth limit; statement size grows linearly with
+  the query object the user wrote. Pathological depth is the user's latency
+  to own — the contract is about round-trips, not statement size.
+- **`take: 0`** embeds: compile to `'[]'::jsonb` without a lateral (skip the
+  join entirely); footprint still records the table (the shape depends on
+  it — a `patch` could raise `take`).
+- **Aggregates over empty groups / nullability**: decode honors
+  `aggregates.md`'s precise result nullability; no SQL-shape impact.
+- **`jsonb_agg` row-size limits**: a nested result exceeding Postgres's 1GB
+  jsonb cap fails the query loudly; not worked around.
+- **Identical relation included twice** (via different selects): two laterals
+  — deduplication is a future optimization, correctness first.
+
+## Interactions
+
+- **`subscriptions.md`**: consumes footprints; refresh re-runs compiled
+  statements as-is.
+- **`custom-columns.md`**: deps merge + resolver batching sit on top of the
+  single statement; `CustomSql` interpolates inside it.
+- **`pagination.md` / `aggregates.md` / `soft-delete.md` / `i18n.md` /
+  `polymorphic-relations.md` / `full-text-search.md`**: their runtime
+  obligations compile as described above, inside the one statement.
+- **`transactions.md`**: member queries adopt the transaction connection;
+  compilation is identical.
+- **`metadata.md`**: name mappings, relation graph, decode families, and
+  soft-delete/i18n/partition wiring all read from the cached metadata.
+
+## Runtime notes
+
+- SQL is built on the postgres.js fork's tagged-template/fragment API —
+  fragments compose the laterals; no string concatenation of identifiers
+  outside the driver's escaping.
+- The decode plan (JSON-flattened type rehydration) is derived once per
+  (model, select shape) and cached with the compiled statement.
+- M2's acceptance gate: an integration suite asserting **statement count ==
+  1** per contract operation (driver-level statement counter), plus result
+  parity against naive multi-query reference implementations for nested
+  reads.

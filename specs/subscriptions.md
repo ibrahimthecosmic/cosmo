@@ -1,0 +1,288 @@
+# Subscriptions — live queries by invalidation + re-query
+
+## Overview
+
+`subscribe: true` on a read turns it into a **live query**: the runtime keeps
+the query registered, watches committed database transactions through the
+postgres fork's `sql.subscribe('transaction')` stream, marks affected queries
+**stale**, and — on a throttled schedule — **re-runs their compiled single
+statement** and re-emits full results. The database re-answers every
+question; the live machinery only decides *which* queries to re-ask and
+*when*.
+
+This is deliberately not incremental view maintenance. The invalidation
+structure (the "tree") is an **index over registered queries, not a data
+structure holding rows** — no shared partial results, no patching of cached
+data. Correctness therefore reduces to one invariant: **never
+under-invalidate**. Over-invalidation costs a redundant refresh; missing an
+invalidation shows a user stale data indefinitely — so every uncertain case
+below resolves to "mark stale".
+
+## Goals
+
+- **Transaction-atomic invalidation**: staleness is computed from whole
+  committed transactions (the fork's event unit), never from uncommitted or
+  rolled-back changes.
+- **Precise fan-out where it's cheap**: the multi-tenant case —
+  `where: { orgId: 1 }` vs `orgId: 2` — routes a change to exactly the
+  affected subscriptions via an equality-predicate index.
+- **Bounded staleness under load**: a stale query refreshes at most once per
+  throttle window, and *at least* once per window while stale — sustained
+  writes delay freshness by one window, never indefinitely.
+- **Robust by reset**: every failure mode (reconnect, missed events,
+  unmatchable predicates) degrades to broader invalidation or a full
+  refresh, never to silence.
+
+## Non-goals
+
+- **No incremental view maintenance / result sharing.** Queries sharing a
+  table (or a whole predicate) share index nodes, not result rows.
+- **No per-row events.** The fork disables them (`../postgres/FORK.md`);
+  the transaction stream is the only transport.
+- **No self-write fast path in v1.** Writes through this client reach this
+  client's subscriptions via replication like everyone else's. The design
+  reserves the upgrade: direct invalidation at mutation commit would feed
+  the same stale-marking entry point, requiring no contract change (v2).
+- **No durable delivery.** The fork's slot is TEMPORARY (at-most-once); we
+  build correctness on "reset on doubt", not on replay. Durable named slots
+  are the fork's stated future work — adopting them would only shrink the
+  reset cases.
+- **No diffing**: emissions carry the full result (the existing
+  `SubscriptionEvents` contract), not deltas.
+
+## Approach
+
+### Transport (the fork's contract)
+
+`../postgres/specs/transaction-events.md` is normative. Facts this spec
+builds on:
+
+- One async-iterable event per transaction; changes are
+  `{ command: insert|update|delete, row, old, relation, xid }`, plus
+  `truncate` (with `relations`) and subtransaction `abort` markers;
+  `relation` carries schema/table/columns/replica-identity keys, and values
+  arrive parsed by the driver's own parsers.
+- Iterator end = COMMIT; iterator rejection = whole-transaction abort or
+  connection loss. Streamed transactions (> `logical_decoding_work_mem`)
+  yield changes **before** commit is known.
+- Old images: `old` is null unless a replica-identity column changed
+  (then key-only) or the table has `REPLICA IDENTITY FULL` (then complete).
+  Unchanged TOASTed columns arrive as `undefined` (distinct from `null`).
+- Reconnect is at-most-once: on stream close all iterators reject; the slot
+  is recreated at the current WAL position — intervening events are lost.
+- One slow consumer pauses the single replication stream for all
+  (head-of-line blocking).
+
+### Registration
+
+Creating a subscription compiles the query (`query-compilation.md`) and
+registers its **footprint**: tables, columns per table, equality predicates
+per table (or `opaque` where the compiler couldn't extract them). The index:
+
+```
+table → { subscriptions… }                          // level 1: table set
+table → column → { subscriptions reading it }       // level 2: column sets
+table → column → value → { subscriptions }          // level 3: equality index
+```
+
+`patch()`/`reload()` re-compile and atomically swap the registration;
+`destroy()` removes it. Includes, through-join tables, i18n shadow tables and
+every polymorphic arm are all in `tables` — a change to any of them can
+invalidate.
+
+### Matching a change to subscriptions
+
+For each change in a committed transaction, candidate subscriptions are the
+table's level-1 set, then narrowed **only when narrowing is provably safe**:
+
+1. **Insert** — full new row available. A level-3 subscription survives only
+   if its equality predicates match the new row; opaque-predicate and
+   level-1/2 subscriptions stay candidates.
+2. **Delete** — the delivered row is the old key tuple (or the full old row
+   under `REPLICA IDENTITY FULL`). Predicates over identity columns match
+   precisely; predicates over other columns can only be evaluated under
+   FULL — otherwise the subscription stays a candidate (table-level).
+3. **Update** — new row always available; the old side follows the identity
+   rules:
+   - `old` absent ⇒ **no replica-identity column changed** — identity-keyed
+     predicates are precise on both sides for free;
+   - non-identity predicate columns (the `orgId` case): precise only under
+     `REPLICA IDENTITY FULL` — otherwise the row may have *left* a
+     predicate's match set invisibly, so those subscriptions stay
+     candidates;
+   - a column-level (level-2) narrowing may drop subscriptions that read
+     none of the columns that verifiably changed — computable only where
+     old values are visible; `undefined` (TOAST) counts as unknown ⇒
+     changed.
+4. **Truncate** — all subscriptions on every listed relation.
+
+Metadata's recorded `replicaIdentity` (per `metadata.md`, from `pull`)
+selects the strategy per table up front; the matcher also self-corrects from
+the live `relation.keys` if they disagree (catalog changed since pull —
+and the mismatch is surfaced as a dev warning).
+
+The rule that makes all of this safe: **any doubt keeps the subscription in
+the candidate set.** Narrowing is an optimization with a proof obligation;
+the floor is level 1.
+
+### Commit discipline (streamed transactions)
+
+Changes can arrive before their transaction commits, and subtransactions can
+roll back. The consumer therefore:
+
+- accumulates each in-flight transaction's candidate set in a buffer keyed
+  by the change's (sub)xid — subscription IDs only, no rows retained;
+- on an `abort` marker, discards that subxid's contribution;
+- on iterator end (COMMIT), merges the surviving buffer into the global
+  stale set and starts/joins the throttle window;
+- on iterator rejection (transaction abort or connection loss), discards the
+  buffer entirely.
+
+The consumer never awaits and never runs SQL — pure in-memory marking — so
+it can't trigger the fork's head-of-line blocking (`transaction-events.md`
+§7) regardless of refresh load.
+
+### The walker (throttled refresh)
+
+- **Trailing-edge throttle**: a subscription's first invalidation starts its
+  window (default **1000ms**); at window end the walker refreshes it once,
+  covering all invalidations coalesced meanwhile. If it was invalidated
+  again during its own refresh, a new window starts — bounded staleness,
+  no starvation under sustained writes (the reason this is a throttle and
+  not the sketched debounce).
+- Configurable per client (`createClient({ subscribe: { throttle } })`) and
+  per subscription — the query knob widens from `subscribe?: true` to
+  `subscribe?: true | { throttle?: number }`. **Type-layer obligation**: the
+  client methods discriminate on `Q['subscribe'] extends true`
+  (`src/types/client.ts`); the widening updates those conditionals and the
+  pinned tests (probe → fix → pin loop).
+- Refresh = re-run the compiled statement (app resolvers re-run too —
+  `custom-columns.md` documents the per-emit cost; the throttle window is
+  the cost lever). A refresh that fails emits `error` and leaves the
+  subscription stale for the next window (retry by construction).
+- Concurrency cap (default: small, e.g. 8 concurrent refreshes per client)
+  so a hot table can't stampede the pool; excess stale queries wait for the
+  next slot, still ordered by window expiry.
+
+### Emit contract
+
+For plain `Subscription` (findOne and non-paginated shapes):
+
+- On subscribe: `loading`, then the initial `data` from a first run (the
+  initial emit is unconditional — a live query always answers first, then
+  stays live).
+- On refresh: `data` with the **full result**. The `last` flag is the
+  **settled marker**: `true` when no further refresh is scheduled for this
+  subscription at emit time; `false` when another window is already pending
+  (a UI may skip rendering non-settled emissions).
+- `patch(query)`: re-validates the patched query at runtime (the type-level
+  `Omit` can collapse mutually-exclusive never-blocks — `README.md` note),
+  re-compiles, re-registers, `loading` + fresh `data`.
+- `reload()`: manual immediate refresh, bypassing the window.
+- `destroy()`: deregisters, emits `destroy`, no further events.
+- `error`: refresh/transport failures. Transport loss is not terminal —
+  see reconnect.
+
+`PaginatedResult` refreshes the current page (`data` + `count` together —
+they ride one statement, `query-compilation.md`); page navigation
+(`jump`/`next`/`prev`) is an immediate query outside the throttle window,
+and re-registration follows the page. `CursorPaginatedResult` refreshes the
+current window and recomputes `hasNext`/`hasPrev`/cursors; a deleted cursor
+row surfaces as the spec'd null-cursor state (`pagination.md`), not an
+error. `count`/`aggregate`/`groupBy` subscriptions are plain `Subscription`s
+over their result shapes.
+
+Implementation order (product decision): findMany/findOne/count first,
+paginate/cursor second, groupBy/aggregate last — the contract above covers
+all of them now so later milestones add no spec work.
+
+### Reconnect and verification
+
+- On replication-stream loss: every in-flight buffer is discarded, **every
+  registered subscription is marked stale**, and refreshes run as the stream
+  re-establishes — required for correctness under at-most-once delivery,
+  and the universal answer to "did we miss something?".
+- First `subscribe()` on a client lazily verifies the publication exists
+  (name from metadata/config); failure is a loud error naming the exact
+  `cosmo subscription-setup` command (`cli.md`). No auto-create — that
+  needs privileges a runtime shouldn't hold.
+- Parser parity: predicate matching compares replication-decoded values
+  against query parameters — both sides must come from the same driver type
+  configuration. Using the client's own `sql` instance for the subscribe
+  connection makes this hold by construction; custom type parsers apply to
+  both or neither.
+
+## Decisions
+
+| Decision            | Choice                                        | Why                                                                                             |
+| ------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Architecture        | Invalidate + re-query, DB re-answers          | IVM is a research project; re-query is correct by construction and rides the single-statement compiler. |
+| The tree            | Index over queries, holds no rows             | Sharing results couples subscriptions and imports IVM's hardest problems for marginal wins.      |
+| Safety invariant    | Never under-invalidate; doubt ⇒ candidate     | Over-refresh costs a query; under-refresh shows stale data forever.                              |
+| Precision levels    | Table floor → column → equality index         | Ships correct at level 1; levels 2–3 are proof-gated optimizations, `REPLICA IDENTITY FULL` the opt-in for full precision. |
+| Pacing              | Trailing-edge throttle, 1s default            | Pure debounce starves under sustained writes; throttle bounds staleness with one knob.           |
+| Knob surface        | Per-client default + per-subscription object  | `subscribe: { throttle }` — one obvious place at each scope.                                     |
+| Commit discipline   | Buffer per (sub)xid, apply at iterator end    | Streamed transactions deliver pre-commit; invalidating early acts on data that may roll back.    |
+| Self-writes         | Via replication only (v1)                     | One invalidation source; the fast path is an additive v2 feeding the same entry point.           |
+| Reconnect           | Mark all stale                                | At-most-once transport makes this the only correct answer; cheap relative to its guarantee.      |
+| `last` flag         | Settled marker (no refresh pending)           | Gives UIs a skip-render signal; "final before destroy" duplicated the `destroy` event.           |
+| Emissions           | Full results                                  | Matches existing typings; diffing is IVM creep.                                                  |
+| Publication setup   | CLI provisions, runtime verifies lazily       | Privilege separation; loud failure with the fix in the message.                                  |
+
+## Edge cases
+
+- **Empty transactions** never fire (fork's lazy-fire) — no walker work.
+- **A subscription created mid-transaction** (after the fork snapshotted
+  subscribers): its initial run reflects whatever is committed at query
+  time; it joins invalidation at the next transaction. No gap: anything the
+  initial query couldn't see commits later and invalidates normally.
+- **`take`-windowed lists**: a change matching the predicate but outside the
+  window still refreshes (the window's membership may shift) — level-3
+  matching keys on predicates only, never on `take`/`skip`/`orderBy`.
+- **`IN` predicates** join the equality index with one branch per value.
+- **Null predicate values** (`{ col: null }` ⇒ `IS NULL`): indexable —
+  `null` is a legal branch key; TOAST's `undefined` is not (unknown ⇒
+  candidate).
+- **Schema drift while live** (live `relation.keys` ≠ metadata): matcher
+  degrades that table to level 1 and warns; `pull`+`generate` is the fix.
+- **Resolver-bearing queries** under rapid refresh: the throttle window is
+  the resolver-cost lever; a per-subscription `throttle` raise is the
+  documented mitigation (`custom-columns.md` edge case honored).
+- **Backpressure**: marking is O(candidates) in memory; even a paused
+  stream (fork HWM) only delays events — and delay resolves as ordinary
+  invalidation lag, never lost staleness (or, on disconnect, as reset).
+- **Two subscriptions, identical query objects**: independent registrations
+  and refreshes in v1 (no dedup) — correctness first, coalescing later.
+
+## Interactions
+
+- **`query-compilation.md`**: footprints in, compiled statements re-run on
+  refresh.
+- **`metadata.md`**: table/schema mapping and `replicaIdentity` drive the
+  matcher.
+- **`cli.md`**: `subscription-setup` provisions publication + replica
+  identity; runtime verifies and instructs.
+- **`custom-columns.md`**: resolvers re-run per emit; cost documented there,
+  throttle is the lever here.
+- **`pagination.md`**: Paginated/CursorPaginated refresh semantics above;
+  null-cursor state reused.
+- **`soft-delete.md` / `i18n.md` / `views.md`**: their tables (shadow
+  tables included) are ordinary footprint members. Matview subscriptions
+  invalidate on `$refresh` of the matview (replication doesn't cover
+  matviews — `$refresh` through this client marks them stale; external
+  refreshes are invisible, documented limitation).
+- **`transactions.md`**: a subscription never adopts a transaction
+  connection; live queries are client-scope.
+
+## Runtime notes
+
+- The type-layer widening (`subscribe?: true | { throttle?: number }`) and
+  the `SubscriptionEvents.data` settled-flag semantics are the only type
+  changes this spec induces; both go through the probe → fix → pin loop.
+- Internal walker/scheduler structure (timer wheel vs. sorted deadlines,
+  refresh queue) is unconstrained; only the pacing contract is.
+- M4's acceptance matrix: invalidation correctness per
+  command × replica-identity mode (default/FULL/index), streamed-transaction
+  abort handling, reconnect reset, throttle bounds under sustained write
+  load, and head-of-line safety (consumer never blocks) — all against the
+  fork on a real Postgres.

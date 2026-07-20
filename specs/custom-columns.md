@@ -320,8 +320,21 @@ client.user.findOne({ omit: { totalFBFriends: true } }); // dead knob
   declare custom columns.
 - **`transactions.md`**: `CustomSql` runs inside the query and rides the
   transaction connection; app resolvers run outside SQL entirely.
-- **`subscriptions.md`**: must state re-emit semantics for resolver-bearing
-  queries (see edge cases).
+- **`subscriptions.md`**: states the re-emit semantics for resolver-bearing
+  queries — resolvers re-run on every refresh; the subscription's throttle
+  window is the cost lever (see edge cases).
+
+## Metadata and codegen (`cli.md` / `metadata.md`)
+
+- **The metadata records a kind flag only** — `custom: 'app' | 'sql'` on the
+  column entry. That is everything the runtime needs to route: `app` never
+  appears in SQL and resolves through `CustomConfig`; `sql` interpolates the
+  configured fragment. `Args` and value types are compile-time contracts and
+  are deliberately absent from the artifact.
+- **Custom columns live in the user-owned entry file** (the split-file
+  round-trip convention in `cli.md`): they don't exist in the database, so
+  `pull` never sees or touches them; `generate` picks them up from the final
+  interfaces like any other tagged member.
 
 ## Runtime notes
 
