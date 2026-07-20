@@ -30,6 +30,7 @@ import type {
   AggregateResult,
   Auto,
   Client,
+  CosmoMetadata,
   CreatePayload,
   CustomConfig,
   CustomResolver,
@@ -44,6 +45,7 @@ import type {
   Include,
   Json,
   JsonOperators,
+  ModelEntry,
   Nullable,
   Numeric,
   OffsetFindManyQuery,
@@ -56,6 +58,7 @@ import type {
   Result,
   ScalarKey,
   ScalarList,
+  ScalarPart,
   Select,
   StripModelTags,
   TransactionClient,
@@ -3202,3 +3205,206 @@ void client.user.findMany({
   orderBy: { id: 'asc' },
   page: 1,
 });
+
+// ---------------------------------------------------------------------------
+// Metadata artifact (specs/metadata.md) + entry-file registration sugar
+// (specs/cli.md). Pins: CosmoMetadata accepts a fully-populated artifact,
+// rejects the documented failure directions (unsupported version major,
+// unknown decode family, malformed replica identity), and ModelEntry expands
+// to exactly the registration slots tests/models.ts writes by hand.
+
+const _metadataSample = {
+  version: 1,
+  sourceHash: 'abc123',
+  models: {
+    user: {
+      table: 'users',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: {
+          column: 'id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        email: {
+          column: 'email',
+          pgType: 'text',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        tags: {
+          column: 'tags',
+          pgType: 'text[]',
+          decode: 'scalarList:string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        status: {
+          column: 'status',
+          pgType: 'revision_table',
+          decode: 'enum:revisionTable',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        location: {
+          column: 'location',
+          pgType: 'geography(Point,4326)',
+          decode: 'geography',
+          nullable: true,
+          auto: false,
+          generated: false,
+          srid: 4326,
+        },
+        totalFBFriends: {
+          column: 'totalFBFriends',
+          pgType: '',
+          decode: 'number',
+          nullable: false,
+          auto: false,
+          generated: false,
+          custom: 'app',
+        },
+        search: {
+          column: 'search',
+          pgType: 'tsvector',
+          decode: 'tsvector',
+          nullable: false,
+          auto: false,
+          generated: true,
+          sources: ['name'],
+          weights: { name: 'A' },
+        },
+        deletedAt: {
+          column: 'deleted_at',
+          pgType: 'timestamp with time zone',
+          decode: 'date',
+          nullable: true,
+          auto: false,
+          generated: false,
+        },
+      },
+      primaryKey: ['id'],
+      uniques: { email: ['email'], authorTitle: ['id', 'email'] },
+      partitionKey: ['id'],
+      deletedAt: 'deletedAt',
+      relations: {
+        Articles: {
+          kind: 'hasMany',
+          target: 'article',
+          pairs: [['id', 'userId']],
+        },
+        Friends: {
+          kind: 'hasManyThrough',
+          target: 'user',
+          pairs: [['id', 'userId']],
+          through: 'friendShip',
+          targetPairs: [['friendId', 'id']],
+        },
+        Record: {
+          kind: 'belongsTo',
+          target: 'article',
+          pairs: [['id', 'id']],
+          discriminator: { column: 'status', map: { Article: 'article' } },
+        },
+      },
+      i18n: {
+        table: 'UserI18n',
+        schema: 'public',
+        langColumn: 'lang',
+        parentColumn: 'userId',
+        columns: ['email'],
+      },
+      replicaIdentity: 'index:users_pkey',
+    },
+    article: {
+      table: 'Article',
+      schema: 'public',
+      kind: 'view',
+      columns: {},
+      primaryKey: [],
+      uniques: {},
+      relations: {},
+      replicaIdentity: 'default',
+    },
+  },
+  enums: {
+    revisionTable: {
+      kind: 'enum',
+      pgName: 'revision_table',
+      schema: 'public',
+      members: ['Article', 'Video', 'Comment'],
+    },
+    money: {
+      kind: 'domain',
+      pgName: 'money_amount',
+      schema: 'public',
+      baseType: 'numeric(12,2)',
+    },
+  },
+} as const satisfies CosmoMetadata;
+type _metadataSampleOk = Expect<Eq<typeof _metadataSample.version, 1>>;
+
+const _metadataBadVersion = {
+  // @ts-expect-error — version 2 is not a supported format major
+  version: 2,
+  sourceHash: '',
+  models: {},
+  enums: {},
+} as const satisfies CosmoMetadata;
+type _metadataBadVersionPin = typeof _metadataBadVersion;
+
+const _metadataBadFields = {
+  version: 1,
+  sourceHash: '',
+  models: {
+    user: {
+      table: 'users',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: {
+          column: 'id',
+          pgType: 'integer',
+          // @ts-expect-error — 'float' is not a decode family
+          decode: 'float',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+      },
+      primaryKey: ['id'],
+      uniques: {},
+      relations: {},
+      // @ts-expect-error — replica identity must be default/full/nothing/index:<name>
+      replicaIdentity: 'indexes',
+    },
+  },
+  enums: {},
+} as const satisfies CosmoMetadata;
+type _metadataBadFieldsPin = typeof _metadataBadFields;
+
+// ModelEntry expands to the three registration slots (plus i18n when given) —
+// byte-for-byte what tests/models.ts registers by hand.
+type _me1 = Expect<Eq<ModelEntry<User>, Models['user']>>;
+type _me2 = Expect<
+  Eq<ModelEntry<Article, Models['article']['i18n']>, Models['article']>
+>;
+type _me3 = Expect<Eq<ModelEntry<User>['base'], ScalarPart<User>>>;
+type _me4 = Expect<
+  Eq<ModelEntry<User>['unwrapped'], UnwrapModel<ScalarPart<User>>>
+>;
+// View-branded models: the brand keys stay out of base/unwrapped.
+type _me5 = Expect<
+  Eq<
+    ModelEntry<Models['articleStats']['withRelations']>['base'],
+    Models['articleStats']['base']
+  >
+>;

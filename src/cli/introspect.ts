@@ -1,10 +1,5 @@
-// Database introspection for `cosmo generate` — reads tables, views,
-// partitions, foreign keys, enums, and domains from pg_catalog.
-//
-// TODO(introspect): known gaps (audit 2026-07) — unique constraints/indexes
-// are not extracted (needed to emit `Unique<T>` tags / compound unique
-// groups), and generated columns (pg_attribute.attgenerated) are not flagged
-// (needed to emit stored TsVector columns correctly).
+// Database introspection for `cosmo pull` — reads tables, views, matviews,
+// partitions, keys, foreign keys, enums, and domains from pg_catalog.
 import type { Sql } from 'postgres';
 
 export interface IntrospectedColumn {
@@ -13,17 +8,43 @@ export interface IntrospectedColumn {
   type: string;
   default?: string;
   nullable?: boolean;
+  /** GENERATED ALWAYS AS IDENTITY / BY DEFAULT (pg_attribute.attidentity). */
+  identity?: boolean;
+  /** Stored generated column (pg_attribute.attgenerated). */
+  generated?: boolean;
 }
+
+export interface IntrospectedUnique {
+  /** Constraint or index name — pull uses it as the compound-group label. */
+  name: string;
+  columns: string[];
+}
+
+export type IntrospectedReplicaIdentity =
+  | 'default'
+  | 'full'
+  | 'nothing'
+  | `index:${string}`;
 
 export interface IntrospectedTable {
   name: string;
-  type: 'table' | 'view';
+  type: 'table' | 'partitionedTable' | 'view' | 'materializedView';
   description: string | null;
   schema: string;
   primaryKey: string[];
   columns: IntrospectedColumn[];
   partitions: string[];
-  foreignKeys: { table: string; columns: Record<string, string> }[];
+  /** Partition key column names, for partitioned tables. */
+  partitionKey: string[];
+  /** Unique constraints and plain-column unique indexes (PK excluded). */
+  uniques: IntrospectedUnique[];
+  /** relreplident, with the identity index named when one is set. */
+  replicaIdentity: IntrospectedReplicaIdentity;
+  foreignKeys: {
+    table: string;
+    schema: string;
+    columns: Record<string, string>;
+  }[];
 }
 
 export interface IntrospectedType {
@@ -44,7 +65,8 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
              'type',
              CASE c.relkind
                WHEN 'v' THEN 'view'
-               WHEN 'm' THEN 'view'
+               WHEN 'm' THEN 'materializedView'
+               WHEN 'p' THEN 'partitionedTable'
                ELSE 'table'
              END,
              'description', pg_catalog.obj_description(c.oid),
@@ -52,11 +74,21 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
              'primaryKey', COALESCE(pk_info.primary_key, '[]'::json),
              'columns', COALESCE(col_info.columns, '[]'::json),
              'partitions', COALESCE(partition_info.partitions, '[]'::json),
+             'partitionKey', COALESCE(partition_key_info.partition_key, '[]'::json),
+             'uniques', COALESCE(unique_info.uniques, '[]'::json),
+             'replicaIdentity',
+             CASE c.relreplident
+               WHEN 'f' THEN 'full'
+               WHEN 'n' THEN 'nothing'
+               WHEN 'i' THEN 'index:' || COALESCE(ri_index.relname, '')
+               ELSE 'default'
+             END,
              'foreignKeys', COALESCE(foreign_key_info.foreignKeys, '[]'::json)
            ) AS _
     FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
-      -- Columns with optional defaults and nullable flag
+      -- Columns with optional defaults, nullability, identity and generated
+      -- flags (pg_attribute.attgenerated — audit 2026-07 gap)
       LEFT JOIN LATERAL (
         SELECT json_agg(
                  jsonb_strip_nulls(
@@ -65,9 +97,12 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                      'description', pg_catalog.col_description(a.attrelid, a.attnum),
                      'type', pg_catalog.format_type(a.atttypid, a.atttypmod),
                      'default', pg_get_expr(ad.adbin, ad.adrelid),
-                     'nullable', NOT a.attnotnull
+                     'nullable', NOT a.attnotnull,
+                     'identity', CASE WHEN a.attidentity <> '' THEN true END,
+                     'generated', CASE WHEN a.attgenerated <> '' THEN true END
                    )::jsonb
                  )::json
+                 ORDER BY a.attnum
                ) AS columns
         FROM pg_attribute a
           LEFT JOIN pg_attrdef ad
@@ -76,13 +111,13 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
           AND a.attnum > 0
           AND NOT a.attisdropped
       ) col_info ON true
-      -- Primary key columns
+      -- Primary key columns, in index-column order
       LEFT JOIN LATERAL (
-        SELECT json_agg(a.attname) AS primary_key
+        SELECT json_agg(a.attname ORDER BY pk_attnum.ord) AS primary_key
         FROM pg_index i
-          CROSS JOIN unnest(i.indkey) AS pk_attnum
+          CROSS JOIN unnest(i.indkey) WITH ORDINALITY AS pk_attnum(attnum, ord)
           JOIN pg_attribute a
-            ON a.attrelid = i.indrelid AND a.attnum = pk_attnum
+            ON a.attrelid = i.indrelid AND a.attnum = pk_attnum.attnum
         WHERE i.indrelid = c.oid
           AND i.indisprimary
           AND a.attnum > 0
@@ -95,11 +130,55 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
           JOIN pg_class cc ON inh.inhrelid = cc.oid
         WHERE inh.inhparent = c.oid
       ) partition_info ON true
+      -- Partition key columns (specs/partitions.md — PartitionKey tags)
+      LEFT JOIN LATERAL (
+        SELECT json_agg(a.attname ORDER BY pk_col.ord) AS partition_key
+        FROM pg_partitioned_table pt
+          CROSS JOIN unnest(pt.partattrs) WITH ORDINALITY AS pk_col(attnum, ord)
+          JOIN pg_attribute a
+            ON a.attrelid = pt.partrelid AND a.attnum = pk_col.attnum
+        WHERE pt.partrelid = c.oid
+          AND pk_col.attnum > 0
+      ) partition_key_info ON true
+      -- Unique constraints and plain unique indexes (audit 2026-07 gap;
+      -- specs/unique.md). PK, partial and expression indexes excluded.
+      LEFT JOIN LATERAL (
+        SELECT json_agg(
+                 json_build_object('name', u.name, 'columns', u.columns)
+                 ORDER BY u.name
+               ) AS uniques
+        FROM (
+          SELECT ic.relname AS name,
+                 (SELECT json_agg(a.attname ORDER BY key_col.ord)
+                  FROM unnest(i.indkey) WITH ORDINALITY AS key_col(attnum, ord)
+                    JOIN pg_attribute a
+                      ON a.attrelid = i.indrelid AND a.attnum = key_col.attnum
+                 ) AS columns
+          FROM pg_index i
+            JOIN pg_class ic ON ic.oid = i.indexrelid
+          WHERE i.indrelid = c.oid
+            AND i.indisunique
+            AND NOT i.indisprimary
+            AND i.indpred IS NULL
+            AND i.indexprs IS NULL
+            AND 0 <> ALL (i.indkey::int2[])
+        ) u
+      ) unique_info ON true
+      -- Replica identity index (relreplident = 'i' — audit 2026-07 gap;
+      -- specs/subscriptions.md precision selection)
+      LEFT JOIN LATERAL (
+        SELECT ic.relname
+        FROM pg_index i
+          JOIN pg_class ic ON ic.oid = i.indexrelid
+        WHERE i.indrelid = c.oid
+          AND i.indisreplident
+      ) ri_index ON true
       -- Foreign keys
       LEFT JOIN LATERAL (
         SELECT json_agg(
                  json_build_object(
                    'table', ft.relname,
+                   'schema', fn.nspname,
                    'columns', (
                      SELECT jsonb_object_agg(local_att.attname, foreign_att.attname)
                      FROM generate_subscripts(fkc.conkey, 1) AS s(i)
@@ -118,6 +197,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                ) AS foreignKeys
         FROM pg_constraint fkc
           JOIN pg_class ft ON ft.oid = fkc.confrelid
+          JOIN pg_namespace fn ON fn.oid = ft.relnamespace
         WHERE fkc.conrelid = c.oid
           AND fkc.contype = 'f'
       ) foreign_key_info ON true
@@ -144,16 +224,16 @@ export async function introspectTypes(sql: Sql): Promise<IntrospectedType[]> {
              'description', pg_catalog.obj_description(t.oid),
              'values', CASE
                          WHEN t.typtype = 'e'
-                           THEN (SELECT array_to_json(array_agg(e.enumlabel))
+                           THEN (SELECT array_to_json(
+                                          array_agg(e.enumlabel ORDER BY e.enumsortorder)
+                                        )
                                  FROM pg_enum e
                                  WHERE e.enumtypid = t.oid)
                          ELSE NULL
                        END,
              'base_type', CASE
                             WHEN t.typtype = 'd'
-                              THEN (SELECT bt.typname
-                                    FROM pg_type bt
-                                    WHERE bt.oid = t.typbasetype)
+                              THEN pg_catalog.format_type(t.typbasetype, t.typtypmod)
                             ELSE NULL
                           END
            ) AS _
