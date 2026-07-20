@@ -1,0 +1,129 @@
+// `cosmo.json` loading (specs/cli.md): one config, flags override, `env:`
+// URL indirection so the file never holds credentials. All commands search
+// upward from cwd; missing config + missing flags degrades to the ad-hoc
+// behavior ($DATABASE_URL, stdout).
+import { readFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { getEnv } from '../runtime/env.ts';
+
+export interface CosmoConfig {
+  /** Connection URL, or `env:<NAME>` indirection. */
+  url?: string;
+  models?: {
+    /** `pull`'s output — generated, overwritten. */
+    base?: string;
+    /** User-owned entry file — what `generate` reads. */
+    entry?: string;
+  };
+  /** `generate`'s output. */
+  metadata?: string;
+  /** Subscriptions publication name (default `cosmo`). */
+  publication?: string;
+  /** Import specifier emitted for cosmo types (default `cosmo`). */
+  import?: string;
+}
+
+/** A config error is a user error: reported, exit 1, no stack trace. */
+export class CliError extends Error {}
+
+function readIfExists(path: string): string | undefined {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function parseConfig(text: string, path: string): CosmoConfig {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new CliError(`cosmo: invalid JSON in ${path}: ${String(error)}`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CliError(`cosmo: ${path} must contain a JSON object`);
+  }
+  const config = parsed as Record<string, unknown>;
+  const bad = (key: string): never => {
+    throw new CliError(`cosmo: ${path}: invalid value for "${key}"`);
+  };
+  for (const key of ['url', 'metadata', 'publication', 'import'] as const) {
+    if (config[key] !== undefined && typeof config[key] !== 'string') bad(key);
+  }
+  if (config.models !== undefined) {
+    const models = config.models;
+    if (
+      models === null || typeof models !== 'object' || Array.isArray(models)
+    ) {
+      bad('models');
+    }
+    const m = models as Record<string, unknown>;
+    for (const key of ['base', 'entry'] as const) {
+      if (m[key] !== undefined && typeof m[key] !== 'string') {
+        bad(`models.${key}`);
+      }
+    }
+  }
+  return config as CosmoConfig;
+}
+
+/** Search for `cosmo.json` upward from `cwd`; `configPath` (--config)
+ * overrides the search and must exist. Returns the parsed config plus the
+ * directory config-relative paths resolve against. */
+export function loadConfig(
+  cwd: string,
+  configPath?: string,
+): { config: CosmoConfig; dir: string } {
+  if (configPath !== undefined) {
+    const path = resolve(cwd, configPath);
+    const text = readIfExists(path);
+    if (text === undefined) {
+      throw new CliError(`cosmo: config not found: ${path}`);
+    }
+    return { config: parseConfig(text, path), dir: dirname(path) };
+  }
+  let dir = resolve(cwd);
+  while (true) {
+    const path = join(dir, 'cosmo.json');
+    const text = readIfExists(path);
+    if (text !== undefined) {
+      return { config: parseConfig(text, path), dir };
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return { config: {}, dir: resolve(cwd) };
+    dir = parent;
+  }
+}
+
+/** Resolve the connection URL: flag > config (with `env:` indirection) >
+ * $DATABASE_URL. Undefined when none is set — callers decide how loud. */
+export function resolveUrl(
+  config: CosmoConfig,
+  urlFlag: string | undefined,
+): string | undefined {
+  if (urlFlag !== undefined) return urlFlag;
+  if (config.url !== undefined) {
+    if (config.url.startsWith('env:')) {
+      const name = config.url.slice(4);
+      const value = getEnv(name);
+      if (value === undefined) {
+        throw new CliError(
+          `cosmo: config url points at env:${name}, which is not set`,
+        );
+      }
+      return value;
+    }
+    return config.url;
+  }
+  return getEnv('DATABASE_URL');
+}
+
+/** Resolve a config-relative path against the config's directory; flags and
+ * absolute paths pass through against cwd semantics. */
+export function resolvePath(
+  dir: string,
+  path: string,
+): string {
+  return isAbsolute(path) ? path : resolve(dir, path);
+}

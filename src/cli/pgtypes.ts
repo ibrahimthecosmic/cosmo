@@ -1,0 +1,245 @@
+// PG type → tag spelling + decode family (specs/scalars.md families,
+// specs/cli.md mapping obligations). Input is `format_type()` output —
+// possibly schema-qualified, possibly parameterized, possibly an array.
+import type { DecodeFamily } from '../types/metadata.ts';
+import type { IntrospectedType } from './introspect.ts';
+
+/** A mapped column type: the TS source spelling, the cosmo type-layer names
+ * it needs imported, and the runtime decode family. `null` decode marks an
+ * unmapped type (emitted `unknown` + comment; `generate` rejects it). */
+export interface MappedType {
+  /** TS source for the carrier, before tag wrapping (e.g. `Numeric<number>`). */
+  source: string;
+  /** Names to import from the cosmo type layer. */
+  imports: string[];
+  decode: DecodeFamily | null;
+  srid?: number;
+}
+
+/** Enum/domain lookup, keyed by `schema.typname` and bare `typname` (for
+ * types on the search path format_type emits unqualified). */
+export interface TypeRegistry {
+  /** typname key → emitted TS type name + metadata key. */
+  byQualified: Map<
+    string,
+    { tsName: string; key: string; meta: IntrospectedType }
+  >;
+}
+
+export function buildTypeRegistry(
+  types: IntrospectedType[],
+  nameOf: (t: IntrospectedType) => string,
+  keyOf: (t: IntrospectedType) => string,
+): TypeRegistry {
+  const byQualified = new Map<
+    string,
+    { tsName: string; key: string; meta: IntrospectedType }
+  >();
+  for (const t of types) {
+    const entry = { tsName: nameOf(t), key: keyOf(t), meta: t };
+    byQualified.set(`${t.schema}.${t.name}`, entry);
+    // Unqualified spelling wins for the first schema seen; qualified lookups
+    // stay exact.
+    if (!byQualified.has(t.name)) byQualified.set(t.name, entry);
+  }
+  return { byQualified };
+}
+
+const NUMBER = { source: 'Numeric<number>', imports: ['Numeric'] };
+const BIGINT = { source: 'Numeric<bigint>', imports: ['Numeric'] };
+
+/** Scalar element mapping for array columns — `ScalarList` is bounded by
+ * `PGScalar` (string | number | bigint | boolean). */
+const ARRAY_ELEMENTS: Record<string, { source: string; decode: string }> = {
+  'text': { source: 'string', decode: 'string' },
+  'character varying': { source: 'string', decode: 'string' },
+  'character': { source: 'string', decode: 'string' },
+  'smallint': { source: 'number', decode: 'number' },
+  'integer': { source: 'number', decode: 'number' },
+  'real': { source: 'number', decode: 'number' },
+  'double precision': { source: 'number', decode: 'number' },
+  'bigint': { source: 'bigint', decode: 'bigint' },
+  'boolean': { source: 'boolean', decode: 'boolean' },
+};
+
+const RANGES: Record<string, { source: string; flavor: string }> = {
+  int4range: { source: 'Int4Range', flavor: 'int4' },
+  int8range: { source: 'Int8Range', flavor: 'int8' },
+  numrange: { source: 'NumRange', flavor: 'num' },
+  tsrange: { source: 'TsRange', flavor: 'ts' },
+  tstzrange: { source: 'TstzRange', flavor: 'tstz' },
+  daterange: { source: 'DateRange', flavor: 'date' },
+};
+
+/** Strip a `(typmod)` suffix: `numeric(12,2)` → `numeric`,
+ * `character varying(255)` → `character varying`. */
+function baseName(pgType: string): string {
+  return pgType.replace(/\((?:[^()]*)\)/, '').trim();
+}
+
+export function mapPgType(
+  pgType: string,
+  registry: TypeRegistry,
+): MappedType {
+  // Arrays: `elem[]` (possibly multi-dimensional — treated as unmapped).
+  if (pgType.endsWith('[]')) {
+    const inner = pgType.slice(0, -2);
+    const element = ARRAY_ELEMENTS[baseName(inner)];
+    if (element !== undefined && !inner.endsWith('[]')) {
+      return {
+        source: `ScalarList<${element.source}>`,
+        imports: ['ScalarList'],
+        decode: `scalarList:${element.decode}` as DecodeFamily,
+      };
+    }
+    return { source: 'unknown', imports: [], decode: null };
+  }
+
+  const base = baseName(pgType);
+  switch (base) {
+    case 'smallint':
+    case 'integer':
+    case 'real':
+    case 'double precision':
+      return { ...NUMBER, decode: 'number' };
+    case 'bigint':
+      return { ...BIGINT, decode: 'bigint' };
+    case 'numeric':
+      return { source: 'Decimal', imports: ['Decimal'], decode: 'decimal' };
+    case 'text':
+    case 'character varying':
+    case 'character':
+      return { source: 'string', imports: [], decode: 'string' };
+    case 'boolean':
+      return { source: 'boolean', imports: [], decode: 'boolean' };
+    case 'timestamp with time zone':
+    case 'timestamp without time zone':
+    case 'date':
+      return { source: 'Date', imports: [], decode: 'date' };
+    case 'time without time zone':
+    case 'time with time zone':
+      return { source: 'Time', imports: ['Time'], decode: 'time' };
+    case 'interval':
+      return { source: 'Interval', imports: ['Interval'], decode: 'interval' };
+    case 'uuid':
+      return { source: 'UUID', imports: ['UUID'], decode: 'uuid' };
+    case 'bytea':
+      return { source: 'Bytes', imports: ['Bytes'], decode: 'bytes' };
+    case 'json':
+    case 'jsonb':
+      return {
+        source: 'Json<JsonPure>',
+        imports: ['Json', 'JsonPure'],
+        decode: 'json',
+      };
+    case 'tsvector':
+      // The TsVector spelling needs the model's own name and the parsed
+      // sources — composed by the emitter, not here.
+      return { source: 'tsvector', imports: [], decode: 'tsvector' };
+  }
+
+  const range = RANGES[base];
+  if (range !== undefined) {
+    return {
+      source: range.source,
+      imports: [range.source],
+      decode: `range:${range.flavor}` as DecodeFamily,
+    };
+  }
+
+  // PostGIS: format_type spells `geometry(Point,4326)` / `geography(...)`.
+  const geo =
+    /^(?:[A-Za-z_][A-Za-z0-9_]*\.)?(geometry|geography)(?:\(([A-Za-z]+)(?:,(\d+))?\))?$/
+      .exec(pgType);
+  if (geo !== null) {
+    const tsName = geo[1] === 'geometry' ? 'Geometry' : 'Geography';
+    const subtype = geo[2];
+    const srid = geo[3] !== undefined ? Number(geo[3]) : undefined;
+    let source = tsName;
+    if (subtype !== undefined) {
+      source = srid !== undefined
+        ? `${tsName}<'${subtype}', ${srid}>`
+        : `${tsName}<'${subtype}'>`;
+    }
+    return {
+      source,
+      imports: [tsName],
+      decode: geo[1] as DecodeFamily,
+      ...(srid !== undefined ? { srid } : {}),
+    };
+  }
+
+  // User-defined enums and domains (schema-qualified or bare).
+  const named = registry.byQualified.get(pgType) ??
+    registry.byQualified.get(base);
+  if (named !== undefined) {
+    if (named.meta.type === 'enum') {
+      return {
+        source: `Enum<${named.tsName}>`,
+        imports: ['Enum'],
+        decode: `enum:${named.key}` as DecodeFamily,
+      };
+    }
+    // Domains map through their base type; the domain rides along in the
+    // artifact's enums record for reference.
+    const through = mapPgType(named.meta.base_type ?? '', registry);
+    return through.decode === null
+      ? { source: 'unknown', imports: [], decode: null }
+      : through;
+  }
+
+  return { source: 'unknown', imports: [], decode: null };
+}
+
+/** Best-effort parse of a stored generated tsvector expression into
+ * per-source weights: each `setweight(to_tsvector(…), 'A')` segment maps
+ * every column identifier in its source expression to that weight;
+ * unweighted `to_tsvector(…)` sources get Postgres's default 'D'. The
+ * caller filters the identifiers against the table's real columns. */
+export function parseTsVectorSources(
+  expression: string,
+): Record<string, 'A' | 'B' | 'C' | 'D'> {
+  const weights: Record<string, 'A' | 'B' | 'C' | 'D'> = {};
+  const segments = splitSegments(expression);
+  for (const segment of segments) {
+    for (const match of segment.text.matchAll(/[a-z_][a-z0-9_]*/g)) {
+      if (weights[match[0]] === undefined) weights[match[0]] = segment.weight;
+    }
+  }
+  return weights;
+}
+
+/** Split on `setweight(to_tsvector(config, <text>), '<W>')` calls with a
+ * balanced-paren scan; a bare expression is one unweighted segment. */
+function splitSegments(
+  expression: string,
+): { text: string; weight: 'A' | 'B' | 'C' | 'D' }[] {
+  const segments: { text: string; weight: 'A' | 'B' | 'C' | 'D' }[] = [];
+  const open = /setweight\(/g;
+  let match = open.exec(expression);
+  while (match !== null) {
+    let depth = 1;
+    let i = match.index + match[0].length;
+    while (i < expression.length && depth > 0) {
+      if (expression[i] === '(') depth++;
+      if (expression[i] === ')') depth--;
+      i++;
+    }
+    const call = expression.slice(match.index + match[0].length, i - 1);
+    const weight = /,\s*'([ABCD])'[^,]*$/.exec(call);
+    const body = weight === null ? call : call.slice(0, weight.index);
+    segments.push({
+      // Drop the to_tsvector config argument (regconfig) before the comma.
+      text: body.replace(/^to_tsvector\([^,]*,/, ''),
+      weight: weight === null ? 'D' : (weight[1] as 'A' | 'B' | 'C' | 'D'),
+    });
+    match = open.exec(expression);
+  }
+  if (segments.length === 0) {
+    return [{
+      text: expression.replace(/to_tsvector\([^,]*,/g, ' '),
+      weight: 'D',
+    }];
+  }
+  return segments;
+}
