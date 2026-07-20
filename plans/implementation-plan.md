@@ -16,6 +16,38 @@ gates the next; within a milestone, work items are ordered by dependency.
   test` (Deno) and `pnpm run build` (Node), plus integration tests
   against a real Postgres (dockerized fixture DB seeded to exercise the
   `tests/models.ts` patterns).
+- **100% e2e/integration coverage is a gate, not a goal.** Every milestone's
+  runtime code must reach full coverage under the integration suite before the
+  milestone closes — see "Testing & coverage" below for what counts and how
+  it's measured.
+
+## Testing & coverage
+
+Target: **100% line and branch coverage of `src/` runtime code**
+(`src/client/`, `src/cli/`, `src/runtime/`, and the value-level parts of
+`src/mod.ts`) **from the e2e/integration suite alone** — tests that drive the
+public surface (CLI commands, `createClient` and its query/mutation/
+subscription methods) against a real Postgres. `src/types/` is type-only and
+is covered by its own regression suite (`tests/type-tests.ts`), not by runtime
+coverage.
+
+Mechanics:
+
+- Coverage is collected with `deno test --coverage` (added to the `test` task
+  as `flow task test:coverage`) and reported with `deno coverage --lcov`;
+  the gate fails the run below 100% for the milestone's in-scope modules.
+- The dockerized fixture DB is the substrate for all integration tests; unit
+  tests may exist for tricky internals, but they do not count toward the gate
+  — the 100% figure must be reproducible with unit tests excluded.
+- Error paths count: connection failures, constraint violations, malformed
+  metadata, `--check` failures, subscription reconnects. If a branch can't be
+  driven end-to-end (e.g. a defensive throw for a state Postgres can't
+  produce), it is either deleted or annotated with an explicit
+  coverage-ignore comment naming why — annotations are reviewed at milestone
+  close and are the only permitted exclusions.
+- Scope grows with the plan: at each milestone's close, the gate covers every
+  module that milestone touched plus all previously gated modules. CI runs
+  the gate on every PR once M1 lands.
 
 ## M1 — schema pipeline (`metadata.md`, `cli.md`)
 
@@ -41,7 +73,10 @@ Acceptance: round-trip a fixture DB → `pull` → hand-add entry-file semantics
 (Custom column, DeletedAt) → `generate` → emitted models and metadata pass
 `flow task check` / `flow fmt --check`; `generate --check` goes red when a model
 is edited without regenerating; re-`pull` after a DB migration touches only the
-base file.
+base file. Coverage gate: 100% e2e coverage of `src/cli/` and `src/runtime/`,
+driven through the `pull`/`generate`/`subscription-setup` commands against the
+fixture DB (including failure exits: bad `cosmo.json`, unreachable DB,
+`--check` red).
 
 ## M2 — read path (`query-compilation.md`)
 
@@ -60,7 +95,10 @@ base file.
 
 Acceptance: integration suite asserts statement count == 1 per contract
 operation (driver-level counter) and result parity against naive multi-query
-references; type-level result shapes already pinned.
+references; type-level result shapes already pinned. Coverage gate extends to
+the read-path modules in `src/client/`: every compiler composition branch
+(soft-delete/i18n/polymorphic/full-text/CustomSql), every decode family, and
+resolver failure semantics exercised end-to-end.
 
 ## M3 — mutations (`mutations.md`, `mutation-payloads.md`, `transactions.md`)
 
@@ -75,6 +113,8 @@ references; type-level result shapes already pinned.
 
 Acceptance: atomicity tests (nested create fails midway ⇒ nothing persisted, no
 explicit transaction), statement-count checks, transaction isolation matrix.
+Coverage gate extends to the mutation and transaction modules, including
+rollback/savepoint-release branches and `MutationStream` teardown.
 
 ## M4 — subscriptions (`subscriptions.md`)
 
@@ -105,7 +145,10 @@ findMany/findOne/count → paginate/cursor → groupBy/aggregate.
 Acceptance: the matrix from `subscriptions.md` runtime notes — invalidation
 correctness per command × replica-identity mode, streamed-transaction aborts,
 reconnect reset, throttle bounds under sustained writes, consumer non-blocking —
-against the fork (`../postgres`) on a real Postgres.
+against the fork (`../postgres`) on a real Postgres. Coverage gate reaches 100%
+of all `src/` runtime code: registration/matcher/walker branches (including
+TOAST conservatism and abort discard) driven by real streamed transactions, not
+synthesized events.
 
 ## Deferred (settled as later, not lost)
 
