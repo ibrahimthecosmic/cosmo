@@ -238,28 +238,25 @@ class Extractor {
           `re-run \`cosmo pull\`, or declare it Custom/CustomSql`,
       );
     }
-    if (cached.decode === null) {
-      throw new CliError(
-        `cosmo: ${handle.key}.${name} has unmapped Postgres type ` +
-          `'${cached.pgType}' — narrow it in the entry file or drop the ` +
-          `model from Models`,
-      );
-    }
     if (nonNull.flags & ts.TypeFlags.Unknown) {
+      // The unmapped-type edge (specs/cli.md): pull emitted `unknown`; the
+      // user narrows it in the entry file or drops the model from Models.
       throw new CliError(
         `cosmo: ${handle.key}.${name} is still \`unknown\` — narrow it in ` +
           `the entry file (base emitted it for Postgres type '${cached.pgType}')`,
       );
     }
-    if (cached.decode.startsWith('enum:')) {
-      this.usedEnums.add(cached.decode.slice('enum:'.length));
+    // A narrowed formerly-unknown column decodes by its narrowed carrier.
+    const decode = cached.decode ?? this.carrierDecode(nonNull);
+    if (decode.startsWith('enum:')) {
+      this.usedEnums.add(decode.slice('enum:'.length));
     }
     const srid = this.sridOf(nonNull) ?? cached.srid;
     return {
       meta: {
         column: cached.column,
         pgType: cached.pgType,
-        decode: cached.decode,
+        decode,
         nullable: cached.nullable,
         auto: cached.auto || hasProp(nonNull, '__auto'),
         generated: cached.generated,

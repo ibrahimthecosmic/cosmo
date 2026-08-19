@@ -2,7 +2,7 @@
 // the FK side, `HasOne`/`HasMany` inverses (unique FK ⇒ HasOne), and
 // join-table through pairs — emitted alongside, not instead of, the direct
 // relations.
-import { camelCase, pascalCase, pluralize } from './naming.ts';
+import { pascalCase, pluralize } from './naming.ts';
 import type { IntrospectedTable } from './introspect.ts';
 
 export interface DerivedRelation {
@@ -46,15 +46,16 @@ interface TableInfo {
  * model Pascal name, in emission order (belongsTo in FK order, then inverses,
  * then throughs, each name-sorted). */
 export function deriveRelations(
-  tables: { table: IntrospectedTable; modelName: string }[],
+  tables: {
+    table: IntrospectedTable;
+    modelName: string;
+    /** The shared column → property naming (emit.ts owns the dedupe). */
+    propOf: (column: string) => string;
+  }[],
 ): Map<string, DerivedRelation[]> {
   const infos = new Map<string, TableInfo>();
-  for (const { table, modelName } of tables) {
-    infos.set(`${table.schema}.${table.name}`, {
-      table,
-      modelName,
-      propOf: (column) => camelCase(column),
-    });
+  for (const { table, modelName, propOf } of tables) {
+    infos.set(`${table.schema}.${table.name}`, { table, modelName, propOf });
   }
 
   // Pass 1 — one FkRecord per FK, with belongsTo prop names deduped per owner.

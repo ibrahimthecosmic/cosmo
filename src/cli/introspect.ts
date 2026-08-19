@@ -207,6 +207,14 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
       AND NOT EXISTS (
         SELECT 1 FROM pg_inherits WHERE inhrelid = c.oid
       )
+      -- Extension-owned relations (e.g. PostGIS's spatial_ref_sys) are not
+      -- user schema.
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend dep
+        WHERE dep.classid = 'pg_class'::regclass
+          AND dep.objid = c.oid
+          AND dep.deptype = 'e'
+      )
   `;
   return rows.map((r) => r._ as IntrospectedTable);
 }
@@ -242,6 +250,12 @@ export async function introspectTypes(sql: Sql): Promise<IntrospectedType[]> {
     WHERE t.typtype IN ('e', 'd')
       AND n.nspname NOT LIKE 'pg_%'
       AND n.nspname <> 'information_schema'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend dep
+        WHERE dep.classid = 'pg_type'::regclass
+          AND dep.objid = t.oid
+          AND dep.deptype = 'e'
+      )
   `;
   return rows.map((r) => r._ as IntrospectedType);
 }

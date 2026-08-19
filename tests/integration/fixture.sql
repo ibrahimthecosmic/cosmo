@@ -1,0 +1,193 @@
+-- The e2e fixture schema: exercises every pattern tests/models.ts encodes
+-- (plans/implementation-plan.md M1 acceptance) plus the pull edge cases —
+-- every scalar family, arrays, enums + domains, cross-schema homonyms,
+-- unique/compound-unique, generated tsvector (weighted + concatenated),
+-- PostGIS with SRID, all six ranges, partitioned tables, views, matviews,
+-- replica identities, join tables (incl. self-join + unique-FK through).
+CREATE EXTENSION IF NOT EXISTS postgis;
+
+CREATE TYPE revision_table AS ENUM ('Article', 'Video', 'Comment', 'legacy-note');
+CREATE TYPE payment_status AS ENUM
+  ('pending', 'settled', 'failed', 'refunded', 'disputed', 'charged_back', 'expired');
+CREATE DOMAIN money_amount AS numeric(12,2);
+
+CREATE SCHEMA auth;
+-- Same-named type in another schema: qualified lookups must stay exact.
+CREATE TYPE auth.revision_table AS ENUM ('grant', 'revoke');
+
+CREATE TABLE users (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name text NOT NULL,
+  email text NOT NULL UNIQUE,
+  tags text[] NOT NULL,
+  scores integer[],
+  big_scores bigint[],
+  flags boolean[],
+  ratio double precision,
+  tiny smallint,
+  approx real,
+  settings jsonb NOT NULL,
+  plain_json json,
+  nickname character varying(120),
+  country_code character(2),
+  balance money_amount,
+  legacy_blob xml,
+  legacy_times timestamptz[],
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz
+);
+ALTER TABLE users REPLICA IDENTITY USING INDEX users_email_key;
+
+-- Cross-schema homonym: PascalCase collides with public.users → AuthUsers.
+CREATE TABLE auth.users (
+  id serial PRIMARY KEY,
+  login text NOT NULL,
+  level auth.revision_table NOT NULL
+);
+
+CREATE TABLE profiles (
+  id integer PRIMARY KEY REFERENCES users (id),
+  age integer,
+  bio text,
+  image text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE profiles REPLICA IDENTITY NOTHING;
+
+CREATE TABLE articles (
+  id serial PRIMARY KEY,
+  user_id integer NOT NULL REFERENCES users (id),
+  slug text NOT NULL UNIQUE,
+  tags text[] NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz
+);
+
+-- The i18n shadow table (specs/i18n.md `${Table}I18n` convention) with a
+-- weighted generated tsvector over translated sources.
+CREATE TABLE articles_i18n (
+  article_id integer NOT NULL REFERENCES articles (id),
+  lang text NOT NULL,
+  title text NOT NULL,
+  meta jsonb NOT NULL,
+  content text NOT NULL,
+  search tsvector GENERATED ALWAYS AS (
+    setweight(to_tsvector('simple', title), 'A') ||
+    setweight(to_tsvector('simple', content), 'B')
+  ) STORED,
+  PRIMARY KEY (article_id, lang)
+);
+
+CREATE TABLE videos (
+  id serial PRIMARY KEY,
+  author_id integer NOT NULL REFERENCES users (id),
+  title text NOT NULL,
+  url text NOT NULL,
+  meta jsonb NOT NULL,
+  search tsvector GENERATED ALWAYS AS (
+    setweight(to_tsvector('simple', title), 'A') ||
+    setweight(to_tsvector('simple', coalesce(meta ->> 'description', '')), 'C')
+  ) STORED,
+  CONSTRAINT author_title UNIQUE (author_id, title)
+);
+
+CREATE TABLE comments (
+  id serial PRIMARY KEY,
+  user_id integer NOT NULL REFERENCES users (id),
+  article_id integer NOT NULL REFERENCES articles (id),
+  parent_id integer REFERENCES comments (id),
+  content text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Self-join join table → HasManyThrough both directions (specs/cli.md).
+CREATE TABLE friend_ships (
+  user_id integer NOT NULL REFERENCES users (id),
+  friend_id integer NOT NULL REFERENCES users (id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, friend_id)
+);
+ALTER TABLE friend_ships REPLICA IDENTITY FULL;
+
+-- Unique near-FK join table → HasOneThrough (articles → editor).
+CREATE TABLE assignments (
+  article_id integer PRIMARY KEY REFERENCES articles (id),
+  editor_id integer NOT NULL REFERENCES users (id),
+  note text
+);
+
+-- Polymorphic parent: the discriminator relation is entry-file-authored.
+CREATE TABLE revisions (
+  id serial PRIMARY KEY,
+  entity revision_table NOT NULL,
+  record_id integer NOT NULL,
+  data jsonb NOT NULL
+);
+
+-- The scalar families (specs/scalars.md).
+CREATE TABLE payments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  amount numeric NOT NULL,
+  fee bigint NOT NULL,
+  receipt bytea,
+  processing_time interval NOT NULL,
+  settles_at time NOT NULL,
+  settles_at_tz time with time zone,
+  paid_on date NOT NULL,
+  local_ts timestamp without time zone NOT NULL,
+  is_test boolean NOT NULL DEFAULT false,
+  status payment_status NOT NULL
+);
+
+-- PostGIS (specs/postgis.md): typed + SRID'd columns and a bare geometry;
+-- plus a non-generated tsvector (trigger-maintained pattern).
+CREATE TABLE places (
+  id serial PRIMARY KEY,
+  name text NOT NULL,
+  location geography(Point, 4326) NOT NULL,
+  footprint geometry(Polygon, 3857),
+  any_geom geometry,
+  plain_search tsvector
+);
+
+-- All six built-in ranges (specs/ranges.md).
+CREATE TABLE bookings (
+  id serial PRIMARY KEY,
+  period tstzrange NOT NULL,
+  seats int4range NOT NULL,
+  price numrange,
+  stay daterange NOT NULL,
+  ticket_block int8range NOT NULL,
+  local_window tsrange NOT NULL
+);
+
+-- Partitioned table (specs/partitions.md): partition key inside the PK;
+-- children must never surface.
+CREATE TABLE page_views (
+  id bigserial,
+  occurred_at timestamptz NOT NULL,
+  path text NOT NULL,
+  user_id integer,
+  PRIMARY KEY (id, occurred_at)
+) PARTITION BY RANGE (occurred_at);
+CREATE TABLE page_views_2026 PARTITION OF page_views
+  FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+
+CREATE VIEW article_stats AS
+  SELECT a.id AS article_id, a.slug, count(c.id) AS comment_count
+  FROM articles a LEFT JOIN comments c ON c.article_id = a.id
+  GROUP BY a.id;
+
+CREATE MATERIALIZED VIEW trending_articles AS
+  SELECT id AS article_id, slug FROM articles;
+
+-- Colliding belongsTo derivations (coach_id and "coachId" both strip to
+-- Coach) + a third FK so this is never join-table-detected.
+CREATE TABLE edge_cases (
+  id serial PRIMARY KEY,
+  coach_id integer REFERENCES users (id),
+  "coachId" integer REFERENCES users (id),
+  auth_user_id integer REFERENCES auth.users (id)
+);

@@ -68,10 +68,31 @@ export function emitPull(
     (t) => camelCase(enumNames.get(t) ?? modelName(t.schema, t.name)),
   );
 
+  // Column → property naming is shared by emission, relation derivation and
+  // the cache: camelCase, deduped in attnum order (`coach_id` + `"coachId"`
+  // both camel to `coachId` — the later column gets `_` suffixes).
+  const propMaps = new Map<IntrospectedTable, Map<string, string>>();
+  for (const table of sortedTables) {
+    const props = new Map<string, string>();
+    const used = new Set<string>();
+    for (const column of table.columns) {
+      let prop = camelCase(column.name);
+      while (used.has(prop)) prop = `${prop}_`;
+      used.add(prop);
+      props.set(column.name, prop);
+    }
+    propMaps.set(table, props);
+  }
+  const propOf = (table: IntrospectedTable) => {
+    const props = propMaps.get(table) as Map<string, string>;
+    return (column: string) => props.get(column) ?? camelCase(column);
+  };
+
   const relations = deriveRelations(
     sortedTables.map((table) => ({
       table,
       modelName: modelNames.get(table) as string,
+      propOf: propOf(table),
     })),
   );
 
@@ -105,7 +126,7 @@ export function emitPull(
   for (const table of sortedTables) {
     const name = modelNames.get(table) as string;
     const rels = relations.get(name) ?? [];
-    const block = renderModel(table, name, rels, registry);
+    const block = renderModel(table, name, rels, registry, propOf(table));
     modelBlocks.set(name, block);
     cache.models[`${name}Base`] = block.cacheModel;
   }
@@ -194,6 +215,7 @@ function renderModel(
   name: string,
   rels: DerivedRelation[],
   registry: TypeRegistry,
+  propOf: (column: string) => string,
 ): ModelBlock {
   const imports = new Set<string>();
   const enumRefs = new Set<string>();
@@ -206,7 +228,7 @@ function renderModel(
   const columns: Record<string, CacheColumn> = {};
 
   for (const column of table.columns) {
-    const prop = camelCase(column.name);
+    const prop = propOf(column.name);
     const rendered = renderColumn(
       column,
       table,
@@ -214,6 +236,7 @@ function renderModel(
       prop,
       registry,
       { pk, partitionKey, uniqueLabels },
+      propOf,
     );
     for (const imp of rendered.imports) imports.add(imp);
     for (const ref of rendered.enumRefs) enumRefs.add(ref);
@@ -245,9 +268,9 @@ function renderModel(
   const uniques: Record<string, string[]> = {};
   for (const unique of table.uniques) {
     const label = unique.columns.length === 1
-      ? camelCase(unique.columns[0])
+      ? propOf(unique.columns[0])
       : camelCase(unique.name);
-    uniques[label] = unique.columns.map((column) => camelCase(column));
+    uniques[label] = unique.columns.map((column) => propOf(column));
   }
 
   const cacheModel: CacheModel = {
@@ -257,10 +280,10 @@ function renderModel(
     kind: table.type,
     replicaIdentity: table.replicaIdentity,
     columns,
-    primaryKey: table.primaryKey.map((column) => camelCase(column)),
+    primaryKey: table.primaryKey.map((column) => propOf(column)),
     uniques,
     ...(table.partitionKey.length > 0
-      ? { partitionKey: table.partitionKey.map((column) => camelCase(column)) }
+      ? { partitionKey: table.partitionKey.map((column) => propOf(column)) }
       : {}),
     relations: cacheRelations,
   };
@@ -304,6 +327,7 @@ function renderColumn(
     partitionKey: Set<string>;
     uniqueLabels: Map<string, string>;
   },
+  propOf: (column: string) => string,
 ): {
   lines: string[];
   imports: string[];
@@ -323,18 +347,20 @@ function renderColumn(
       : {};
     // Only columns of the model itself qualify as sources; unknown parses
     // are dropped rather than emitted broken.
-    const columnNames = new Set(table.columns.map((c) => camelCase(c.name)));
+    const columnNames = new Set(table.columns.map((c) => propOf(c.name)));
     weights = Object.fromEntries(
       Object.entries(weights)
-        .map(([col, weight]) => [camelCase(col), weight] as const)
+        .map(([col, weight]) => [propOf(col), weight] as const)
         .filter(([col]) => columnNames.has(col)),
     );
     const entries = Object.entries(weights)
       .map(([col, weight]) => `${col}: '${weight}'`)
       .join('; ');
-    source = `TsVector<${model}Base, {${
-      entries.length > 0 ? ` ${entries} ` : ''
-    }}>`;
+    // `{}` is lint-banned (ban-types); the empty-weights spelling must pass
+    // the user's own lint untouched.
+    source = entries.length > 0
+      ? `TsVector<${model}Base, { ${entries} }>`
+      : `TsVector<${model}Base, Record<PropertyKey, never>>`;
     imports.push('TsVector');
   } else if (mapped.decode === null) {
     comment = ` // cosmo: unmapped type ${column.type}`;
@@ -350,18 +376,21 @@ function renderColumn(
 
   // Tag order (tests/models.ts house style):
   // PKey < Unique < PartitionKey < FKey < Auto < Nullable < carrier.
+  // Unmapped columns stay bare `unknown` — every tag would be noise on a
+  // column the user must narrow or exclude anyway.
   let type = source;
-  const wrap = (tag: string, imported = tag) => {
-    imports.push(imported);
+  const skipTags = mapped.decode === 'tsvector' || mapped.decode === null;
+  const wrap = (tag: string) => {
+    if (skipTags) return;
+    imports.push(tag);
     type = `${tag}<${type}>`;
   };
-  const isTsVector = mapped.decode === 'tsvector';
-  if (column.nullable === true && !isTsVector) wrap('Nullable');
-  if (auto && !isTsVector) wrap('Auto');
+  if (column.nullable === true) wrap('Nullable');
+  if (auto) wrap('Auto');
   if (isFkColumn(table, column.name)) wrap('FKey');
   if (keys.partitionKey.has(column.name)) wrap('PartitionKey');
   const uniqueLabel = keys.uniqueLabels.get(column.name);
-  if (uniqueLabel !== undefined && !isTsVector) {
+  if (uniqueLabel !== undefined && !skipTags) {
     imports.push('Unique');
     type = uniqueLabel === ''
       ? `Unique<${type}>`
@@ -508,7 +537,11 @@ function renderEnumType(name: string, members: string[]): string {
 export function renderImport(rawNames: string[], from: string): string {
   // dprint sorts named imports case-insensitively.
   const names = [...rawNames].sort((a, b) =>
-    a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0
+    a.toLowerCase() < b.toLowerCase()
+      ? -1
+      : a.toLowerCase() > b.toLowerCase()
+      ? 1
+      : 0
   );
   const oneLine = `import type { ${names.join(', ')} } from '${from}';`;
   if (oneLine.length <= 80) return `${oneLine}\n`;

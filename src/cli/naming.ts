@@ -33,10 +33,3 @@ export function modelName(schema: string, table: string): string {
     ? pascalCase(table)
     : pascalCase(schema) + pascalCase(table);
 }
-
-const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-
-/** Object-literal key spelling: bare identifier when legal, quoted otherwise. */
-export function propertyKey(name: string): string {
-  return IDENT.test(name) ? name : `'${name.replaceAll("'", "\\'")}'`;
-}

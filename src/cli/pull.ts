@@ -114,10 +114,3 @@ export function cachePathFor(basePath: string, split: boolean): string {
     ? join(basePath.replace(/\.ts$/, ''), 'models.base.meta.json')
     : basePath.replace(/\.ts$/, '.meta.json');
 }
-
-/** Detect split mode from what's on disk: the base path missing but its
- * directory form present. */
-export function detectSplit(basePath: string): boolean {
-  return !existsSync(basePath) &&
-    existsSync(join(basePath.replace(/\.ts$/, ''), 'models.base.meta.json'));
-}

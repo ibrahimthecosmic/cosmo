@@ -35,12 +35,19 @@ export function buildTypeRegistry(
     string,
     { tsName: string; key: string; meta: IntrospectedType }
   >();
+  // `format_type` only leaves a name unqualified when the type is on the
+  // search path — i.e. `public` for the introspection connection — so bare
+  // keys prefer the public type; other schemas claim a bare name only when
+  // no public homonym exists.
   for (const t of types) {
     const entry = { tsName: nameOf(t), key: keyOf(t), meta: t };
     byQualified.set(`${t.schema}.${t.name}`, entry);
-    // Unqualified spelling wins for the first schema seen; qualified lookups
-    // stay exact.
-    if (!byQualified.has(t.name)) byQualified.set(t.name, entry);
+    if (t.schema === 'public' || !byQualified.has(t.name)) {
+      const existing = byQualified.get(t.name);
+      if (existing === undefined || existing.meta.schema !== 'public') {
+        byQualified.set(t.name, entry);
+      }
+    }
   }
   return { byQualified };
 }
@@ -81,11 +88,11 @@ export function mapPgType(
   pgType: string,
   registry: TypeRegistry,
 ): MappedType {
-  // Arrays: `elem[]` (possibly multi-dimensional — treated as unmapped).
+  // Arrays: `elem[]` (format_type spells every dimensionality as one `[]`).
   if (pgType.endsWith('[]')) {
     const inner = pgType.slice(0, -2);
     const element = ARRAY_ELEMENTS[baseName(inner)];
-    if (element !== undefined && !inner.endsWith('[]')) {
+    if (element !== undefined) {
       return {
         source: `ScalarList<${element.source}>`,
         imports: ['ScalarList'],
