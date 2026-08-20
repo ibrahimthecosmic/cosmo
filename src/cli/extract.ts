@@ -238,7 +238,9 @@ class Extractor {
           `re-run \`cosmo pull\`, or declare it Custom/CustomSql`,
       );
     }
-    if (nonNull.flags & ts.TypeFlags.Unknown) {
+    // Checked on the declared type: `getNonNullableType` turns `unknown`
+    // into `{}`, which loses the Unknown flag.
+    if (type.flags & ts.TypeFlags.Unknown) {
       // The unmapped-type edge (specs/cli.md): pull emitted `unknown`; the
       // user narrows it in the entry file or drops the model from Models.
       throw new CliError(
