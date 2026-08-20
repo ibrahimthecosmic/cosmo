@@ -10,7 +10,9 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
 
 1. `src/types/` — the type layer (**complete**, regression‑tested; change it
    only with the probe → fix → pin loop below),
-2. `src/client/` — the runtime query builder (in progress),
+2. `src/client/` — the runtime client: the read path (M2) is complete —
+   `createClient`, single-statement read compiler, decode, Custom resolvers;
+   mutations land in M3, live queries in M4,
 3. `src/cli/` — the schema pipeline: `cosmo pull` (DB introspection → tagged
    base interfaces + cache), `cosmo generate` (entry models → metadata
    artifact), `cosmo subscription-setup` (publication / replica identities),
@@ -66,7 +68,9 @@ alone. Fold anything worth keeping into `type-tests.ts`; delete the probe.
 src/
   mod.ts        public entry — re-exports types + createClient
   types/        the type layer; mod.ts is its barrel
-  client/       runtime query builder
+  client/       runtime client: mod (createClient), schema (metadata intake),
+                context/where/compile/agg (the read compiler), decode,
+                query-promise, model-client, errors
   cli/          main.ts, config.ts, introspect.ts, pull/emit/relations/
                 naming/cache, extract.ts + generate.ts, subscription.ts
   runtime/      env/args/exit adapters — the only runtime-specific code
@@ -82,9 +86,9 @@ so coverage sees every line) against a real Postgres with PostGIS. It defaults
 to `postgres://postgres:postgres@127.0.0.1:5432/postgres`; override with
 `COSMO_TEST_ADMIN_URL`. Scratch databases `cosmo_e2e_*` are created and dropped
 per test file. `flow task test:coverage` runs the suite under `deno coverage`
-and fails on any uncovered line or branch in `src/cli/` + `src/runtime/`;
-sanctioned exceptions are `deno-coverage-ignore` ranges in the sources, each
-with a reason.
+and fails on any uncovered line or branch in `src/cli/`, `src/runtime/` and
+`src/client/`; sanctioned exceptions are `deno-coverage-ignore` ranges in the
+sources, each with a reason.
 
 ## Map of `src/types/`
 

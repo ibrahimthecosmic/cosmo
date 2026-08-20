@@ -2,8 +2,9 @@
 // in-process (so `deno test --coverage` sees every line) against a real
 // Postgres, one scratch database per test file.
 import postgres from 'postgres';
-import { relative } from 'node:path';
+import { join, relative } from 'node:path';
 import { main } from '../../src/cli/main.ts';
+import type { CosmoMetadata } from '../../src/types/mod.ts';
 
 export const ADMIN_URL = Deno.env.get('COSMO_TEST_ADMIN_URL') ??
   'postgres://postgres:postgres@127.0.0.1:5432/postgres';
@@ -114,6 +115,167 @@ export async function denoTool(
   const output = new TextDecoder().decode(result.stdout) +
     new TextDecoder().decode(result.stderr);
   return { ok: result.success, output };
+}
+
+/** The hand-authored entry file matching fixture.sql — the M1 round-trip's
+ * "user-owned" half (Custom columns, DeletedAt, i18n, the polymorphic
+ * discriminator), shared by the roundtrip and read-path suites. */
+export function fixtureEntrySource(importSource: string): string {
+  return `// user-owned entry file (test fixture)
+import type {
+  BelongsTo,
+  Custom,
+  CustomSql,
+  DeletedAt,
+  GeoArg,
+  HasMany,
+  I18nTable,
+  Json,
+  MaterializedView,
+  ModelEntry,
+  Nullable,
+  TsVector,
+  Unique,
+  View,
+} from '${importSource}';
+import type {
+  ArticlesBase,
+  ArticleStatsBase,
+  AssignmentsBase,
+  AuthUsersBase,
+  BookingsBase,
+  CommentsBase,
+  EdgeCasesBase,
+  FriendShipsBase,
+  PageViewsBase,
+  PaymentsBase,
+  PlacesBase,
+  ProfilesBase,
+  RevisionsBase,
+  TrendingArticlesBase,
+  UsersBase,
+  VideosBase,
+} from './models.base.ts';
+
+export interface User extends UsersBase {
+  totalFBFriends: Custom<number>;
+  mutualFriends: Custom<number, { withUserId: number }>;
+  legacyBlob: Nullable<string>;
+  legacyTimes: Nullable<Date[]>;
+  nickname: Nullable<Unique<string, string>>;
+  deletedAt: DeletedAt<Date>;
+}
+export interface Profile extends ProfilesBase {}
+export interface Article extends ArticlesBase {
+  deletedAt: DeletedAt<Date>;
+  title: string;
+  meta: Json<{ description: string; keywords: string[] }>;
+  content: string;
+  search: TsVector<Article, { title: 'A'; content: 'B' }>;
+  Revisions: HasMany<Revision, 'Record'>;
+}
+export type ArticleI18n = I18nTable<
+  Article,
+  'title' | 'meta' | 'content',
+  'articleId'
+>;
+export interface Video extends VideosBase {
+  Revisions: HasMany<Revision, 'Record'>;
+}
+export interface Comment extends CommentsBase {
+  Revisions: HasMany<Revision, 'Record'>;
+}
+export interface FriendShip extends FriendShipsBase {}
+export interface Assignment extends AssignmentsBase {}
+export interface Revision extends RevisionsBase {
+  Record: BelongsTo<
+    Article | Video | Comment,
+    'id',
+    'Revisions',
+    Revision,
+    'recordId',
+    'entity',
+    {
+      Article: Article;
+      Video: Video;
+      Comment: Comment;
+      'legacy-note': Comment;
+    }
+  >;
+}
+export interface Payment extends PaymentsBase {}
+export interface Place extends PlacesBase {
+  distance: CustomSql<number, { from: GeoArg<4326> }>;
+  nameLength: CustomSql<number>;
+}
+export interface Booking extends BookingsBase {}
+export interface PageView extends PageViewsBase {}
+export interface ArticleStats extends ArticleStatsBase {}
+export interface TrendingArticle extends TrendingArticlesBase {}
+export interface AuthUser extends AuthUsersBase {}
+export interface EdgeCase extends EdgeCasesBase {}
+
+export type Models = {
+  user: ModelEntry<User>;
+  profile: ModelEntry<Profile>;
+  article: ModelEntry<Article, ArticleI18n>;
+  video: ModelEntry<Video>;
+  comment: ModelEntry<Comment>;
+  friendShip: ModelEntry<FriendShip>;
+  assignment: ModelEntry<Assignment>;
+  revision: ModelEntry<Revision>;
+  payment: ModelEntry<Payment>;
+  place: ModelEntry<Place>;
+  booking: ModelEntry<Booking>;
+  pageView: ModelEntry<PageView>;
+  articleStats: ModelEntry<View<ArticleStats>>;
+  trendingArticle: ModelEntry<MaterializedView<TrendingArticle>>;
+  authUser: ModelEntry<AuthUser>;
+  edgeCase: ModelEntry<EdgeCase>;
+};
+`;
+}
+
+export function readSeedSql(): string {
+  return Deno.readTextFileSync(new URL('./seed.sql', import.meta.url));
+}
+
+/** pull + hand-authored entry + generate against `url`, in a scratch
+ * project dir; returns the imported metadata artifact. Callers remove
+ * `dir` when done. */
+export async function generateFixtureArtifacts(
+  url: string,
+): Promise<{ dir: string; metadata: CosmoMetadata }> {
+  const dir = makeProjectDir();
+  const importSource = importSourceFor(dir);
+  const base = join(dir, 'models.base.ts');
+  const entry = join(dir, 'models.ts');
+  const metadataPath = join(dir, 'cosmo.metadata.ts');
+  const flags = [
+    '--url',
+    url,
+    '--base',
+    base,
+    '--entry',
+    entry,
+    '--import',
+    importSource,
+  ];
+  const pull = await runCli(['pull', ...flags, '--no-scaffold']);
+  assert(pull.code === 0, `pull failed: ${pull.err}\n${pull.out}`);
+  Deno.writeTextFileSync(entry, fixtureEntrySource(importSource));
+  const generate = await runCli([
+    'generate',
+    ...flags,
+    '--metadata',
+    metadataPath,
+  ]);
+  assert(
+    generate.code === 0,
+    `generate failed: ${generate.err}\n${generate.out}`,
+  );
+  const metadata = (await import(`file://${metadataPath}`)).metadata;
+  return { dir, metadata };
 }
 
 export function assert(condition: boolean, message: string): asserts condition {

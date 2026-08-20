@@ -1,0 +1,265 @@
+// Decode plans (specs/query-compilation.md "Decode"): top-level columns
+// arrive through the driver's native parsers; nested rows ride jsonb, which
+// flattens dates, bigints, decimals, bytes and ranges — the compiler pairs
+// every projected value with a decoder for its transport, derived from the
+// metadata decode families.
+import type { DecodeFamily } from '../types/metadata.ts';
+import { CosmoError } from './errors.ts';
+
+export type Transport = 'native' | 'json';
+
+/** null-safe single-value decoder; identity is spelled `undefined` so plans
+ * stay cheap for the common untouched families. */
+export type Decoder = (value: unknown) => unknown;
+
+// ---------------------- range literals ----------------------
+
+type RangeElement = (raw: string) => unknown;
+
+/** `2026-01-01 00:00:00+00` → `2026-01-01T00:00:00+00:00`: JS Date.parse
+ * needs the T separator and a full ±HH:MM offset, Postgres emits neither. */
+function timestampText(raw: string): Date {
+  return new Date(raw.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00'));
+}
+
+const RANGE_ELEMENTS: Record<string, RangeElement> = {
+  int4: (raw) => Number(raw),
+  int8: (raw) => BigInt(raw),
+  num: (raw) => raw,
+  ts: timestampText,
+  tstz: timestampText,
+  date: (raw) => new Date(raw),
+};
+
+function rangeBound(
+  raw: string,
+  parse: RangeElement,
+): unknown {
+  if (raw === '') return null;
+  const unquoted = raw.startsWith('"')
+    ? raw.slice(1, -1).replaceAll('\\"', '"').replaceAll('""', '"')
+    : raw;
+  return parse(unquoted);
+}
+
+/** Parse a Postgres range literal (`[a,b)`, `empty`) into the RangeValue
+ * carrier (specs/ranges.md). */
+export function parseRange(flavor: string, text: string): unknown {
+  if (text === 'empty') return { empty: true };
+  const parse = RANGE_ELEMENTS[flavor];
+  const inner = text.slice(1, -1);
+  // Split at the one comma that separates the bounds. Postgres quotes
+  // timestamp bounds; the six built-in flavors never contain a quote or
+  // backslash inside a bound, so scanning to the closing quote is enough.
+  const split = inner.startsWith('"')
+    ? inner.indexOf('"', 1) + 1 // the comma right after the closing quote
+    : inner.indexOf(',');
+  return {
+    lower: rangeBound(inner.slice(0, split), parse),
+    upper: rangeBound(inner.slice(split + 1), parse),
+    bounds: text[0] + text[text.length - 1],
+  };
+}
+
+// ---------------------- family decoders ----------------------
+
+function base64Bytes(value: string): Uint8Array {
+  return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+}
+
+function nullSafe(decode: (value: unknown) => unknown): Decoder {
+  return (value) => value === null ? null : decode(value);
+}
+
+function listDecoder(inner: Decoder | undefined): Decoder | undefined {
+  if (inner === undefined) return undefined;
+  return nullSafe((value) => (value as unknown[]).map(inner));
+}
+
+/** Decoder for one column value on the given transport, or undefined when
+ * the transported value is already the carrier. */
+export function decoderFor(
+  family: DecodeFamily,
+  transport: Transport,
+): Decoder | undefined {
+  if (family.startsWith('scalarList:')) {
+    return listDecoder(
+      decoderFor(family.slice('scalarList:'.length) as DecodeFamily, transport),
+    );
+  }
+  if (family.startsWith('range:')) {
+    const flavor = family.slice('range:'.length);
+    return nullSafe((value) => parseRange(flavor, value as string));
+  }
+  switch (family) {
+    case 'bigint':
+      return nullSafe((value) => BigInt(value as string));
+    case 'date':
+      // The driver already parses native dates; only JSON-transported ISO
+      // strings need rehydration.
+      return transport === 'json'
+        ? nullSafe((value) => new Date(value as string))
+        : undefined;
+    case 'bytes':
+      // bytea rides JSON as base64 (the projection encodes it); natively the
+      // driver hands back a Uint8Array already.
+      return transport === 'json' ? nullSafe(base64Bytes as never) : undefined;
+    default:
+      // number/string/boolean/json/uuid/decimal/interval/time/enum:* are
+      // carried faithfully on both transports; geometry/geography project as
+      // GeoJSON jsonb on both, so they arrive parsed.
+      return undefined;
+  }
+}
+
+// ---------------------- result plans ----------------------
+
+/** How one result property decodes. `value`: a projected column under
+ * `alias`; `row`: a relation lateral's jsonb (object per row, or array via
+ * jsonb_agg); `count`: the `_count` pseudo-field assembled from per-relation
+ * scalar aliases. */
+export type PropPlan =
+  | { kind: 'value'; alias: string; decode: Decoder | undefined }
+  | { kind: 'row'; alias: string; row: RowPlan; many: boolean }
+  | {
+    kind: 'count';
+    alias?: never;
+    entries: { name: string; alias: string }[];
+  };
+
+/** Custom app-resolver execution at one row level
+ * (specs/custom-columns.md): one batched call per query, rows built from the
+ * PK + deps fields already decoded into the row (public or internal props),
+ * values merged positionally. */
+export interface CustomExec {
+  prop: string;
+  args: unknown;
+  resolve(rows: unknown[], args: unknown): Promise<unknown[]> | unknown[];
+  /** resolver-row field name ← decoded-row property to read it from. */
+  fields: { name: string; from: string }[];
+}
+
+export interface RowPlan {
+  props: Record<string, PropPlan>;
+  /** Polymorphic arms (specs/polymorphic-relations.md): each arm's object
+   * carries a `__arm` key naming its plan here; monomorphic rows have none. */
+  arms?: Record<string, RowPlan>;
+  customs: CustomExec[];
+  /** Internal (dep/PK) props to strip after resolvers ran. */
+  internals: string[];
+}
+
+function decodeJsonValue(plan: PropPlan, value: unknown): unknown {
+  if (plan.kind === 'value') {
+    return plan.decode === undefined ? value : plan.decode(value);
+  }
+  if (plan.kind === 'row') {
+    if (plan.many) {
+      return (value as unknown[]).map((entry) =>
+        decodeJsonRow(plan.row, entry as Record<string, unknown>)
+      );
+    }
+    return value === null
+      ? null
+      : decodeJsonRow(plan.row, value as Record<string, unknown>);
+  }
+  // kind === 'count': nested _count rides a pre-built jsonb object of
+  // bigint counts, which jsonb carries as exact numbers.
+  const source = value as Record<string, unknown>;
+  const counts: Record<string, number> = {};
+  for (const entry of plan.entries) {
+    counts[entry.name] = Number(source[entry.alias]);
+  }
+  return counts;
+}
+
+function decodeJsonRow(
+  plan: RowPlan,
+  source: Record<string, unknown>,
+): Record<string, unknown> {
+  const active = plan.arms === undefined
+    ? plan
+    : plan.arms[source['__arm'] as string];
+  const row: Record<string, unknown> = {};
+  for (const [prop, propPlan] of Object.entries(active.props)) {
+    row[prop] = decodeJsonValue(propPlan, source[prop]);
+  }
+  if (plan.arms !== undefined) row['__arm'] = source['__arm'];
+  return row;
+}
+
+/** Decode one driver row into the result shape (custom resolvers not yet
+ * applied — see runCustoms). Top-level values are native; every `row` plan's
+ * subtree is JSON transport. */
+export function decodeRow(
+  plan: RowPlan,
+  source: Record<string, unknown>,
+): Record<string, unknown> {
+  const row: Record<string, unknown> = {};
+  for (const [prop, propPlan] of Object.entries(plan.props)) {
+    if (propPlan.kind === 'value') {
+      const value = source[propPlan.alias];
+      row[prop] = propPlan.decode === undefined
+        ? value
+        : propPlan.decode(value);
+    } else if (propPlan.kind === 'row') {
+      row[prop] = decodeJsonValue(propPlan, source[propPlan.alias]);
+    } else {
+      const counts: Record<string, number> = {};
+      for (const entry of propPlan.entries) {
+        counts[entry.name] = Number(source[entry.alias]);
+      }
+      row[prop] = counts;
+    }
+  }
+  return row;
+}
+
+// ---------------------- custom resolvers ----------------------
+
+function planFor(plan: RowPlan, row: Record<string, unknown>): RowPlan {
+  return plan.arms === undefined ? plan : plan.arms[row['__arm'] as string];
+}
+
+/** Run every app resolver in the plan tree: children first, one batched call
+ * per (relation level × custom column), values merged positionally
+ * (specs/custom-columns.md execution contract). Internal dep/PK props are
+ * stripped afterwards. */
+export async function runCustoms(
+  plan: RowPlan,
+  rows: Record<string, unknown>[],
+): Promise<void> {
+  const nested = new Map<RowPlan, Record<string, unknown>[]>();
+  for (const row of rows) {
+    for (const [prop, propPlan] of Object.entries(planFor(plan, row).props)) {
+      if (propPlan.kind !== 'row') continue;
+      const value = row[prop];
+      if (value === null) continue;
+      const group = nested.get(propPlan.row) ?? [];
+      if (propPlan.many) group.push(...(value as Record<string, unknown>[]));
+      else group.push(value as Record<string, unknown>);
+      nested.set(propPlan.row, group);
+    }
+  }
+  for (const [subPlan, subRows] of nested) await runCustoms(subPlan, subRows);
+
+  for (const custom of plan.customs) {
+    const resolverRows = rows.map((row) =>
+      Object.fromEntries(
+        custom.fields.map((field) => [field.name, row[field.from]]),
+      )
+    );
+    const values = await custom.resolve(resolverRows, custom.args);
+    if (values.length !== rows.length) {
+      throw new CosmoError(
+        `cosmo: custom resolver for '${custom.prop}' returned ${values.length} values for ${rows.length} rows`,
+      );
+    }
+    rows.forEach((row, index) => row[custom.prop] = values[index]);
+  }
+  for (const row of rows) {
+    const active = planFor(plan, row);
+    for (const internal of active.internals) delete row[internal];
+    if (plan.arms !== undefined) delete row['__arm'];
+  }
+}
