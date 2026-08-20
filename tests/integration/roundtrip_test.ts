@@ -200,7 +200,7 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
       assertContains(baseText, 'CoachRef: BelongsTo<');
       assertContains(baseText, 'UsersViaFriendShipsFriend: HasManyThrough<');
       assertContains(baseText, 'UsersViaFriendShipsUser: HasManyThrough<');
-      assertContains(baseText, 'UserViaAssignments: HasOneThrough<');
+      assertContains(baseText, 'UsersViaAssignments: HasOneThrough<');
       assertContains(baseText, 'ArticlesViaAssignments: HasManyThrough<');
       // Partition children never surface.
       assert(
@@ -416,7 +416,7 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
           friends.targetPairs?.map((p) => p.join()).join(';') === 'friendId,id',
         'through pairs',
       );
-      const editor = metadata.models.article.relations.UserViaAssignments;
+      const editor = metadata.models.article.relations.UsersViaAssignments;
       assert(editor.kind === 'hasOneThrough', 'hasOneThrough kind');
       const authored = metadata.models.article.relations.Revisions;
       assert(

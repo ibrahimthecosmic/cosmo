@@ -19,9 +19,13 @@ export function camelCase(name: string): string {
     : pascal[0].toLowerCase() + pascal.slice(1);
 }
 
-/** Naive pluralizer for generated relation names — deterministic, not clever. */
+/** Naive pluralizer for generated relation names — deterministic, not
+ * clever. Names that already look plural (trailing `s` that isn't `ss`, the
+ * norm for plural table names) pass through unchanged so `Users` never
+ * becomes `Userses`. */
 export function pluralize(name: string): string {
-  if (/[sxz]$/.test(name) || /[cs]h$/.test(name)) return `${name}es`;
+  if (/[^s]s$/.test(name)) return name;
+  if (/(s|x|z|[cs]h)$/.test(name)) return `${name}es`;
   if (/[^aeiou]y$/.test(name)) return `${name.slice(0, -1)}ies`;
   return `${name}s`;
 }

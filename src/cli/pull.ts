@@ -69,13 +69,21 @@ export async function pull(options: PullOptions): Promise<void> {
     );
 
     if (options.entryPath === undefined || !options.scaffold) return;
+    // i18n shadow tables (`<parent>_i18n`, specs/i18n.md) are not client
+    // models — the entry file wires them through `I18nTable` on the parent's
+    // registration, so the scaffold never offers them as `ModelEntry`s. A
+    // genuine standalone `*_i18n` table can still be registered by hand.
+    const modelSet = new Set(emitted.models);
+    const scaffoldModels = emitted.models.filter((name) =>
+      !(name.endsWith('I18n') && modelSet.has(name.slice(0, -4)))
+    );
     const importFrom = relativeImport(options.entryPath, entryImportPath);
     if (!existsSync(options.entryPath)) {
       mkdirSync(dirname(options.entryPath), { recursive: true });
       writeFileSync(
         options.entryPath,
         renderEntryScaffold(
-          emitted.models,
+          scaffoldModels,
           emitted.kinds,
           importFrom,
           options.importSource,
@@ -85,7 +93,7 @@ export async function pull(options: PullOptions): Promise<void> {
       return;
     }
     const entryText = readFileSync(options.entryPath, 'utf8');
-    const missing = emitted.models.filter((name) =>
+    const missing = scaffoldModels.filter((name) =>
       !new RegExp(`extends\\s+${name}Base\\b`).test(entryText)
     );
     if (missing.length === 0) return;
