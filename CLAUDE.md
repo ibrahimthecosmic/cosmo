@@ -16,6 +16,10 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
    artifact), `cosmo subscription-setup` (publication / replica identities),
 4. `specs/` — per‑feature contracts (`specs/README.md` is the roadmap).
 
+Milestone status, cross-session decisions, and environment bootstrap live in
+**`plans/implementation-state.md`** — read it before starting milestone work,
+and update it at every milestone close.
+
 Not published to npm — installed from GitHub. Node consumers get `dist/` from
 the `prepare` build; Deno consumes the TS source directly.
 
