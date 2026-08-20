@@ -65,9 +65,9 @@ Deno.test('pull modes', async (t) => {
         Deno.writeTextFileSync(
           entry,
           `import type { ModelEntry } from '${importSourceFor(dir)}';
-import type { UsersBase } from './models.base/mod.ts';
-export interface Users extends UsersBase {}
-export type Models = { users: ModelEntry<Users> };
+import type { ProfilesBase } from './models.base/mod.ts';
+export interface Profiles extends ProfilesBase {}
+export type Models = { profiles: ModelEntry<Profiles> };
 `,
         );
         const generated = await runCli([
@@ -83,7 +83,7 @@ export type Models = { users: ModelEntry<Users> };
           generated.code === 0,
           `generate on split cache failed: ${generated.err}\n${generated.out}`,
         );
-        assertContains(generated.out, "table: 'users',");
+        assertContains(generated.out, "table: 'profiles',");
         await Deno.remove(dir, { recursive: true });
       },
     );
@@ -140,6 +140,29 @@ export type Models = { users: ModelEntry<Users> };
       assert(result.code === 0, `two-schema pull failed: ${result.err}`);
       assertContains(result.out, 'export interface UsersBase {');
       assertContains(result.out, 'export interface AuthUsersBase {');
+    });
+
+    await t.step('entry scaffold in a subdirectory', async () => {
+      const dir = makeProjectDir();
+      const base = join(dir, 'models.base.ts');
+      const entry = join(dir, 'src', 'models.ts');
+      const result = await runCli([
+        'pull',
+        '--url',
+        url,
+        '--base',
+        base,
+        '--entry',
+        entry,
+        '--import',
+        importSourceFor(dir),
+      ]);
+      assert(result.code === 0, `pull failed: ${result.err}`);
+      assertContains(
+        Deno.readTextFileSync(entry),
+        "from '../models.base.ts';",
+      );
+      await Deno.remove(dir, { recursive: true });
     });
 
     await t.step('base-only pull: no entry, base + cache written', async () => {

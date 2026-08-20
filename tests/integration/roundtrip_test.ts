@@ -178,6 +178,7 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
         "footprint: Nullable<Geometry<'Polygon', 3857>>;",
       );
       assertContains(baseText, 'anyGeom: Nullable<Geometry>;');
+      assertContains(baseText, "route: Nullable<Geometry<'LineString'>>;");
       assertContains(baseText, 'period: TstzRange;');
       assertContains(baseText, 'balance: Nullable<Decimal>;');
       assertContains(baseText, 'entity: Enum<RevisionTable>;');

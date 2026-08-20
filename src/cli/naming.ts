@@ -14,9 +14,7 @@ export function pascalCase(name: string): string {
 /** `user_accounts` → `userAccounts`. */
 export function camelCase(name: string): string {
   const pascal = pascalCase(name);
-  return pascal.length === 0
-    ? pascal
-    : pascal[0].toLowerCase() + pascal.slice(1);
+  return pascal.charAt(0).toLowerCase() + pascal.slice(1);
 }
 
 /** Naive pluralizer for generated relation names — deterministic, not

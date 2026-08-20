@@ -108,7 +108,8 @@ export function deriveRelations(
       const base = fk.inverseKind === 'hasOne'
         ? fk.owner.modelName
         : pluralize(fk.owner.modelName);
-      fk.inverseProp = (nameCount.get(base) ?? 0) > 1
+      // nameCount was filled for every base in the loop above.
+      fk.inverseProp = (nameCount.get(base) as number) > 1
         ? `${base}Via${fk.belongsToProp}`
         : base;
     }

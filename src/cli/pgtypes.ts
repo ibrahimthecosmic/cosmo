@@ -189,7 +189,8 @@ export function mapPgType(
     }
     // Domains map through their base type; the domain rides along in the
     // artifact's enums record for reference.
-    const through = mapPgType(named.meta.base_type ?? '', registry);
+    // introspectTypes only nulls base_type for enums.
+    const through = mapPgType(named.meta.base_type as string, registry);
     return through.decode === null
       ? { source: 'unknown', imports: [], decode: null }
       : through;

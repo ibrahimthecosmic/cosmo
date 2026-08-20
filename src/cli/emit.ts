@@ -113,7 +113,8 @@ export function emitPull(
         kind: 'domain',
         pgName: type.name,
         schema: type.schema,
-        baseType: type.base_type ?? '',
+        // introspectTypes only nulls base_type for enums.
+        baseType: type.base_type as string,
       };
   }
 
@@ -367,7 +368,8 @@ function renderColumn(
   } else {
     imports.push(...mapped.imports);
     if (mapped.decode.startsWith('enum:')) {
-      enumRefs.push(/^Enum<(.+)>$/.exec(source)?.[1] ?? source);
+      // enum decodes always render as `Enum<name>`.
+      enumRefs.push((/^Enum<(.+)>$/.exec(source) as RegExpExecArray)[1]);
     }
   }
 
@@ -472,7 +474,8 @@ function renderRelation(
         quote(rel.refCals),
         `'${rel.reverseProp}'`,
         throughBase,
-        quote(rel.throughCals ?? []),
+        // Derived through relations always carry their through columns.
+        quote(rel.throughCals as string[]),
       ];
       break;
     }
@@ -525,6 +528,8 @@ function splitTopLevel(text: string): string[] {
 }
 
 function renderEnumType(name: string, members: string[]): string {
+  // A zero-member enum (legal in Postgres) has no inhabitants.
+  if (members.length === 0) return `export type ${name} = never;\n`;
   const union = members.map((member) => `'${member.replaceAll("'", "\\'")}'`);
   const oneLine = `export type ${name} = ${union.join(' | ')};`;
   if (oneLine.length <= 80) return `${oneLine}\n`;
@@ -535,6 +540,9 @@ function renderEnumType(name: string, members: string[]): string {
 }
 
 export function renderImport(rawNames: string[], from: string): string {
+  // Nothing to import (e.g. a pull against an empty database) — an empty
+  // clause would not be fmt-clean.
+  if (rawNames.length === 0) return '';
   // dprint sorts named imports case-insensitively.
   const names = [...rawNames].sort((a, b) =>
     a.toLowerCase() < b.toLowerCase()

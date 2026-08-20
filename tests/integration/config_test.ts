@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   assert,
   assertContains,
+  importSourceFor,
   makeProjectDir,
   runCli,
   withDatabase,
@@ -144,6 +145,45 @@ Deno.test('config: env: URL indirection', async () => {
       result.err,
       'config url points at env:COSMO_TEST_URL_INDIR, which is not set',
     );
+    await Deno.remove(dir, { recursive: true });
+  });
+});
+
+Deno.test('config: absolute paths pass through untouched', async () => {
+  await withDatabase('config_abs', SMALL_SQL, async (url) => {
+    const dir = makeProjectDir();
+    const absBase = join(dir, 'elsewhere', 'models.base.ts');
+    writeConfig(dir, { url, models: { base: absBase } });
+    const result = await runCli(['pull'], { cwd: dir });
+    assert(result.code === 0, `pull failed: ${result.err}`);
+    assertContains(
+      Deno.readTextFileSync(absBase),
+      'export interface GadgetsBase {',
+    );
+    await Deno.remove(dir, { recursive: true });
+  });
+});
+
+Deno.test('config: generate runs fully config-driven', async () => {
+  await withDatabase('config_gen', SMALL_SQL, async (url) => {
+    const dir = makeProjectDir();
+    writeConfig(dir, {
+      url,
+      models: { base: 'db/models.base.ts', entry: 'db/models.ts' },
+      metadata: 'out/cosmo.metadata.ts',
+      import: importSourceFor(join(dir, 'db')),
+    });
+    const pulled = await runCli(['pull'], { cwd: dir });
+    assert(pulled.code === 0, `pull failed: ${pulled.err}`);
+    // No flags at all: entry, base, metadata, and import all from the config.
+    const result = await runCli(['generate'], { cwd: dir });
+    assert(result.code === 0, `generate failed: ${result.err}\n${result.out}`);
+    const metadataText = Deno.readTextFileSync(
+      join(dir, 'out', 'cosmo.metadata.ts'),
+    );
+    assertContains(metadataText, "table: 'gadgets',");
+    // The Models re-export points back up out of the metadata directory.
+    assertContains(metadataText, "from '../db/models.ts';");
     await Deno.remove(dir, { recursive: true });
   });
 });

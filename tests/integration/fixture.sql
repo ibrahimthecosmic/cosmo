@@ -148,6 +148,7 @@ CREATE TABLE places (
   name text NOT NULL,
   location geography(Point, 4326) NOT NULL,
   footprint geometry(Polygon, 3857),
+  route geometry(LineString),
   any_geom geometry,
   plain_search tsvector
 );

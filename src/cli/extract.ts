@@ -11,7 +11,7 @@ import type {
   ModelMeta,
   RelationMeta,
 } from '../types/metadata.ts';
-import type { CacheModel, PullCache } from './cache.ts';
+import type { CacheColumn, CacheModel, PullCache } from './cache.ts';
 import { CliError } from './config.ts';
 
 export interface ExtractResult {
@@ -324,6 +324,14 @@ class Extractor {
     if (nonNull.flags & ts.TypeFlags.StringLike) return 'string';
     if (nonNull.flags & ts.TypeFlags.BooleanLike) return 'boolean';
     if (nonNull.flags & ts.TypeFlags.BigIntLike) return 'bigint';
+    // `boolean & brand` distributes into `(true & brand) | (false & brand)`;
+    // a union decodes as its members when they all agree.
+    if (nonNull.isUnion()) {
+      const inner = new Set(
+        nonNull.types.map((member) => this.carrierDecode(member)),
+      );
+      if (inner.size === 1) return [...inner][0];
+    }
     if (nonNull.isIntersection()) {
       for (const member of nonNull.types) {
         const inner = this.carrierDecode(member);
@@ -443,49 +451,44 @@ class Extractor {
       };
     }
 
-    for (
-      const [marker, prefix, kind] of [
-        ['__oneThrough', '__oneThrough', 'hasOneThrough'],
-        ['__manyThrough', '__manyThrough', 'hasManyThrough'],
-      ] as const
-    ) {
-      if (!hasProp(nonNull, marker)) continue;
-      const target = this.targetKeyOf(this.propType(nonNull, `${prefix}Ref`));
-      const through = this.targetKeyOf(
-        this.propType(nonNull, `${prefix}Through`),
-      );
-      if (target === undefined || through === undefined) {
-        return fail('target or through model is not registered in Models');
-      }
-      const throughCals = literalsOf(
-        this.propType(nonNull, `${prefix}ThroughCal`),
-      );
-      const refCals = literalsOf(this.propType(nonNull, `${prefix}RefCal`));
-      if (throughCals.length !== 2 || refCals.length !== 1) {
-        return fail(
-          'through relations without a pull cache entry support exactly ' +
-            'one near and one far column',
-        );
-      }
-      const [near, far] = throughCals;
-      // The through model's BelongsTo with selfCal == near points back at
-      // this model; its refCal is the near-side key here.
-      const nearTag = this.belongsToWithSelfCal(through, near);
-      if (nearTag === undefined) {
-        return fail(`no BelongsTo on '${through}' uses '${near}'`);
-      }
-      const nearRef =
-        literalsOf(this.propType(nearTag, '__belongsToRefCal'))[0];
-      return {
-        kind,
-        target,
-        pairs: [[nearRef, near]],
-        through,
-        targetPairs: [[far, refCals[0]]],
-      };
+    // isRelation admitted this prop and the belongsTo/hasOne/hasMany markers
+    // did not match, so a through marker is present.
+    const kind = hasProp(nonNull, '__oneThrough')
+      ? 'hasOneThrough' as const
+      : 'hasManyThrough' as const;
+    const prefix = kind === 'hasOneThrough' ? '__oneThrough' : '__manyThrough';
+    const target = this.targetKeyOf(this.propType(nonNull, `${prefix}Ref`));
+    const through = this.targetKeyOf(
+      this.propType(nonNull, `${prefix}Through`),
+    );
+    if (target === undefined || through === undefined) {
+      return fail('target or through model is not registered in Models');
     }
-
-    return fail('unrecognized relation tag');
+    const throughCals = literalsOf(
+      this.propType(nonNull, `${prefix}ThroughCal`),
+    );
+    const refCals = literalsOf(this.propType(nonNull, `${prefix}RefCal`));
+    if (throughCals.length !== 2 || refCals.length !== 1) {
+      return fail(
+        'through relations without a pull cache entry support exactly ' +
+          'one near and one far column',
+      );
+    }
+    const [near, far] = throughCals;
+    // The through model's BelongsTo with selfCal == near points back at
+    // this model; its refCal is the near-side key here.
+    const nearTag = this.belongsToWithSelfCal(through, near);
+    if (nearTag === undefined) {
+      return fail(`no BelongsTo on '${through}' uses '${near}'`);
+    }
+    const nearRef = literalsOf(this.propType(nearTag, '__belongsToRefCal'))[0];
+    return {
+      kind,
+      target,
+      pairs: [[nearRef, near]],
+      through,
+      targetPairs: [[far, refCals[0]]],
+    };
   }
 
   private discriminatorOf(
@@ -520,8 +523,9 @@ class Extractor {
     modelKey: string,
     selfCal: string,
   ): ts.Type | undefined {
-    const handle = this.handles.find((h) => h.key === modelKey);
-    for (const prop of handle?.type.getProperties() ?? []) {
+    // modelKey came out of targetKeyOf, so the handle exists.
+    const handle = this.handles.find((h) => h.key === modelKey) as ModelHandle;
+    for (const prop of handle.type.getProperties()) {
       const type = this.typeOfSymbol(prop).getNonNullableType();
       if (!hasProp(type, '__belongsTo')) continue;
       const cals = literalsOf(this.propType(type, '__belongsToSelfCal'));
@@ -597,7 +601,8 @@ class Extractor {
         table: shadow.table,
         schema: shadow.schema,
         langColumn: shadow.columns['lang']?.column ?? 'lang',
-        parentColumn: shadow.columns[fkProp]?.column ?? fkProp,
+        // fkProp comes from shadow.primaryKey, which mirrors columns.
+        parentColumn: (shadow.columns[fkProp] as CacheColumn).column,
         columns: translated,
       },
     };
@@ -644,8 +649,10 @@ class Extractor {
 
   /** The `XBase` symbol an entry interface directly extends, when it does. */
   private baseSymbolOf(symbol: ts.Symbol): ts.Symbol | undefined {
-    const declared = this.checker.getDeclaredTypeOfSymbol(symbol);
-    if (!declared.isClassOrInterface()) return undefined;
+    // interfaceSymbolOf guarantees `symbol` declares an interface.
+    const declared = this.checker.getDeclaredTypeOfSymbol(
+      symbol,
+    ) as ts.InterfaceType;
     for (const base of this.checker.getBaseTypes(declared)) {
       const baseSymbol = interfaceSymbolOf(base);
       if (
