@@ -1,0 +1,165 @@
+// Metadata intake (specs/metadata.md "Runtime intake"): validate the
+// generated artifact once at createClient, build the lookup structures every
+// query compiles against. Only CosmoMetadata's shape is contract; everything
+// here is internal.
+import type {
+  ColumnMeta,
+  CosmoMetadata,
+  ModelMeta,
+  RelationMeta,
+} from '../types/metadata.ts';
+import { CosmoError } from './errors.ts';
+
+/** The value-level slice of CustomConfig the runtime consumes: per model,
+ * an app resolver per Custom column and a SQL expression per CustomSql
+ * column (specs/custom-columns.md). Deliberately loose — the precise typing
+ * lives on the public CustomConfig<M>; by the time it reaches the runtime
+ * the model types have erased. */
+export type RuntimeCustomConfig = Readonly<
+  Record<string, {
+    resolvers?: Readonly<
+      Record<string, {
+        deps?: Record<string, unknown>;
+        resolve(rows: unknown[], args: unknown): Promise<unknown[]> | unknown[];
+      }>
+    >;
+    expressions?: Readonly<
+      Record<string, { sql(sql: unknown, args: unknown): unknown }>
+    >;
+  }>
+>;
+
+export interface RuntimeModel {
+  key: string;
+  meta: ModelMeta;
+  /** Props physically stored on the i18n shadow table: the translated value
+   * columns plus tsvector columns whose sources are all translated
+   * (specs/full-text-search.md "rides the shadow table"). */
+  shadowProps: ReadonlySet<string>;
+}
+
+export interface RuntimeSchema {
+  metadata: CosmoMetadata;
+  models: Readonly<Record<string, RuntimeModel>>;
+  custom: RuntimeCustomConfig;
+}
+
+function fail(message: string): never {
+  throw new CosmoError(`cosmo: invalid metadata — ${message}`);
+}
+
+function validateRelation(
+  metadata: CosmoMetadata,
+  modelKey: string,
+  prop: string,
+  relation: RelationMeta,
+): void {
+  if (metadata.models[relation.target] === undefined) {
+    fail(
+      `relation ${modelKey}.${prop} targets unknown model '${relation.target}'`,
+    );
+  }
+  if (
+    relation.through !== undefined &&
+    metadata.models[relation.through] === undefined
+  ) {
+    fail(
+      `relation ${modelKey}.${prop} goes through unknown model '${relation.through}'`,
+    );
+  }
+  for (const target of Object.values(relation.discriminator?.map ?? {})) {
+    if (metadata.models[target] === undefined) {
+      fail(
+        `relation ${modelKey}.${prop} discriminator maps to unknown model '${target}'`,
+      );
+    }
+  }
+}
+
+function shadowPropsOf(modelKey: string, meta: ModelMeta): Set<string> {
+  const shadow = new Set<string>(meta.i18n?.columns ?? []);
+  if (meta.i18n === undefined) return shadow;
+  for (const [prop, column] of Object.entries(meta.columns)) {
+    if (column.decode !== 'tsvector' || column.sources === undefined) continue;
+    const translated = column.sources.filter((source) => shadow.has(source));
+    if (translated.length === column.sources.length) shadow.add(prop);
+    else if (translated.length > 0) {
+      // specs/full-text-search.md: one vector cannot span two tables.
+      fail(
+        `tsvector ${modelKey}.${prop} mixes translated and untranslated sources`,
+      );
+    }
+  }
+  return shadow;
+}
+
+function validateColumns(
+  metadata: CosmoMetadata,
+  custom: RuntimeCustomConfig,
+  modelKey: string,
+  meta: ModelMeta,
+): void {
+  for (const [prop, column] of Object.entries(meta.columns)) {
+    if (
+      column.decode.startsWith('enum:') &&
+      metadata.enums[column.decode.slice('enum:'.length)] === undefined
+    ) {
+      fail(`column ${modelKey}.${prop} references unknown ${column.decode}`);
+    }
+    if (column.custom === 'app' && !custom[modelKey]?.resolvers?.[prop]) {
+      fail(
+        `Custom column ${modelKey}.${prop} has no resolver configured (pass it in createClient's custom option)`,
+      );
+    }
+    if (column.custom === 'sql' && !custom[modelKey]?.expressions?.[prop]) {
+      fail(
+        `CustomSql column ${modelKey}.${prop} has no expression configured (pass it in createClient's custom option)`,
+      );
+    }
+  }
+  for (const i18nColumn of meta.i18n?.columns ?? []) {
+    if (meta.columns[i18nColumn] === undefined) {
+      fail(`i18n column ${modelKey}.${i18nColumn} is not a declared column`);
+    }
+  }
+}
+
+/** Validate the artifact and build the cached lookup form. Throws
+ * CosmoError with a re-run hint on version mismatch, and on structural
+ * holes (dangling relation targets, unresolved enum references, missing
+ * custom-column configuration, mixed-source tsvectors). */
+export function buildSchema(
+  metadata: CosmoMetadata,
+  custom: RuntimeCustomConfig,
+): RuntimeSchema {
+  if (metadata?.version !== 1) {
+    throw new CosmoError(
+      `cosmo: unsupported metadata version ${
+        JSON.stringify(metadata?.version)
+      } — re-run \`cosmo generate\` with this library version`,
+    );
+  }
+  const models: Record<string, RuntimeModel> = {};
+  for (const [modelKey, meta] of Object.entries(metadata.models)) {
+    validateColumns(metadata, custom, modelKey, meta);
+    for (const [prop, relation] of Object.entries(meta.relations)) {
+      validateRelation(metadata, modelKey, prop, relation);
+    }
+    models[modelKey] = {
+      key: modelKey,
+      meta,
+      shadowProps: shadowPropsOf(modelKey, meta),
+    };
+  }
+  return { metadata, models, custom };
+}
+
+/** Column lookup that names the model when a property does not exist —
+ * reachable from untyped (plain JS) callers the Strict types never saw. */
+export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {
+  const column = model.meta.columns[prop];
+  if (column === undefined) {
+    throw new CosmoError(`cosmo: unknown column ${model.key}.${prop}`);
+  }
+  return column;
+}

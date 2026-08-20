@@ -6,6 +6,15 @@
 -- replica identities, join tables (incl. self-join + unique-FK through).
 CREATE EXTENSION IF NOT EXISTS postgis;
 
+-- The generated tsvectors below use the 'simple' configuration; align the
+-- default so websearch_to_tsquery() tokenizes queries the same way.
+DO $$ BEGIN
+  EXECUTE format(
+    'ALTER DATABASE %I SET default_text_search_config = ''simple''',
+    current_database());
+END $$;
+SET default_text_search_config = 'simple';
+
 CREATE TYPE revision_table AS ENUM ('Article', 'Video', 'Comment', 'legacy-note');
 CREATE TYPE payment_status AS ENUM
   ('pending', 'settled', 'failed', 'refunded', 'disputed', 'charged_back', 'expired');
@@ -129,6 +138,7 @@ CREATE TABLE revisions (
 -- The scalar families (specs/scalars.md).
 CREATE TABLE payments (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id integer REFERENCES users (id),
   amount numeric NOT NULL,
   fee bigint NOT NULL,
   receipt bytea,
@@ -145,6 +155,7 @@ CREATE TABLE payments (
 -- plus a non-generated tsvector (trigger-maintained pattern).
 CREATE TABLE places (
   id serial PRIMARY KEY,
+  user_id integer REFERENCES users (id),
   name text NOT NULL,
   location geography(Point, 4326) NOT NULL,
   footprint geometry(Polygon, 3857),
@@ -156,6 +167,7 @@ CREATE TABLE places (
 -- All six built-in ranges (specs/ranges.md).
 CREATE TABLE bookings (
   id serial PRIMARY KEY,
+  user_id integer REFERENCES users (id),
   period tstzrange NOT NULL,
   seats int4range NOT NULL,
   price numrange,

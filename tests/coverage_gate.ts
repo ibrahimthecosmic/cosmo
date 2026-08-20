@@ -4,7 +4,7 @@
 // Sanctioned exceptions live in the sources as deno-coverage-ignore ranges
 // with reasons — never here.
 
-const GATED = ['src/cli/', 'src/runtime/'];
+const GATED = ['src/cli/', 'src/runtime/', 'src/client/'];
 
 // Type-only modules compile to nothing, so `deno coverage` never lists them;
 // their absence from the lcov is not a miss.

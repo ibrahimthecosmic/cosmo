@@ -11,6 +11,7 @@ import {
   assert,
   assertContains,
   denoTool,
+  fixtureEntrySource,
   importSourceFor,
   makeProjectDir,
   readFixtureSql,
@@ -19,122 +20,6 @@ import {
 } from './util.ts';
 
 const DENO_JSON = new URL('../../deno.json', import.meta.url).pathname;
-
-function entrySource(importSource: string): string {
-  return `// user-owned entry file (test fixture)
-import type {
-  BelongsTo,
-  Custom,
-  CustomSql,
-  DeletedAt,
-  GeoArg,
-  HasMany,
-  I18nTable,
-  Json,
-  MaterializedView,
-  ModelEntry,
-  Nullable,
-  TsVector,
-  Unique,
-  View,
-} from '${importSource}';
-import type {
-  ArticlesBase,
-  ArticleStatsBase,
-  AssignmentsBase,
-  AuthUsersBase,
-  BookingsBase,
-  CommentsBase,
-  EdgeCasesBase,
-  FriendShipsBase,
-  PageViewsBase,
-  PaymentsBase,
-  PlacesBase,
-  ProfilesBase,
-  RevisionsBase,
-  TrendingArticlesBase,
-  UsersBase,
-  VideosBase,
-} from './models.base.ts';
-
-export interface User extends UsersBase {
-  totalFBFriends: Custom<number>;
-  mutualFriends: Custom<number, { withUserId: number }>;
-  legacyBlob: Nullable<string>;
-  legacyTimes: Nullable<Date[]>;
-  nickname: Nullable<Unique<string, string>>;
-  deletedAt: DeletedAt<Date>;
-}
-export interface Profile extends ProfilesBase {}
-export interface Article extends ArticlesBase {
-  deletedAt: DeletedAt<Date>;
-  title: string;
-  meta: Json<{ description: string; keywords: string[] }>;
-  content: string;
-  search: TsVector<Article, { title: 'A'; content: 'B' }>;
-  Revisions: HasMany<Revision, 'Record'>;
-}
-export type ArticleI18n = I18nTable<
-  Article,
-  'title' | 'meta' | 'content',
-  'articleId'
->;
-export interface Video extends VideosBase {
-  Revisions: HasMany<Revision, 'Record'>;
-}
-export interface Comment extends CommentsBase {
-  Revisions: HasMany<Revision, 'Record'>;
-}
-export interface FriendShip extends FriendShipsBase {}
-export interface Assignment extends AssignmentsBase {}
-export interface Revision extends RevisionsBase {
-  Record: BelongsTo<
-    Article | Video | Comment,
-    'id',
-    'Revisions',
-    Revision,
-    'recordId',
-    'entity',
-    {
-      Article: Article;
-      Video: Video;
-      Comment: Comment;
-      'legacy-note': Comment;
-    }
-  >;
-}
-export interface Payment extends PaymentsBase {}
-export interface Place extends PlacesBase {
-  distance: CustomSql<number, { from: GeoArg<4326> }>;
-  nameLength: CustomSql<number>;
-}
-export interface Booking extends BookingsBase {}
-export interface PageView extends PageViewsBase {}
-export interface ArticleStats extends ArticleStatsBase {}
-export interface TrendingArticle extends TrendingArticlesBase {}
-export interface AuthUser extends AuthUsersBase {}
-export interface EdgeCase extends EdgeCasesBase {}
-
-export type Models = {
-  user: ModelEntry<User>;
-  profile: ModelEntry<Profile>;
-  article: ModelEntry<Article, ArticleI18n>;
-  video: ModelEntry<Video>;
-  comment: ModelEntry<Comment>;
-  friendShip: ModelEntry<FriendShip>;
-  assignment: ModelEntry<Assignment>;
-  revision: ModelEntry<Revision>;
-  payment: ModelEntry<Payment>;
-  place: ModelEntry<Place>;
-  booking: ModelEntry<Booking>;
-  pageView: ModelEntry<PageView>;
-  articleStats: ModelEntry<View<ArticleStats>>;
-  trendingArticle: ModelEntry<MaterializedView<TrendingArticle>>;
-  authUser: ModelEntry<AuthUser>;
-  edgeCase: ModelEntry<EdgeCase>;
-};
-`;
-}
 
 Deno.test('M1 acceptance: fixture round-trip', async (t) => {
   await withDatabase('roundtrip', readFixtureSql(), async (url) => {
@@ -221,7 +106,7 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
     });
 
     await t.step('hand-authored entry replaces the scaffold', () => {
-      Deno.writeTextFileSync(entry, entrySource(importSource));
+      Deno.writeTextFileSync(entry, fixtureEntrySource(importSource));
     });
 
     let metadata: CosmoMetadata;

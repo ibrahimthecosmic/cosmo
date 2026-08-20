@@ -1,26 +1,62 @@
+// createClient (specs/metadata.md "Runtime intake"): validate the generated
+// metadata artifact once, build the cached lookup structures, and hand back
+// the typed client. M2 ships the read path; mutations (M3) and live queries
+// (M4) throw a clear not-implemented error.
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
-import type { Client, ModelsCombined } from '../types/mod.ts';
+import type {
+  Client,
+  CosmoMetadata,
+  CustomConfig,
+  LangConfig,
+  ModelsCombined,
+} from '../types/mod.ts';
+import { buildSchema, type RuntimeCustomConfig } from './schema.ts';
+import { buildModelClient, type ClientCore } from './model-client.ts';
+import { notImplemented } from './errors.ts';
 
-export interface ClientOptions {
-  /** Connection URL, or an existing postgres.js `Sql` instance to reuse. */
+export { CosmoError } from './errors.ts';
+
+export interface ClientOptions<
+  M extends ModelsCombined = ModelsCombined,
+  L extends LangConfig = LangConfig,
+> {
+  /** Connection URL, or an existing postgres.js `Sql` instance to reuse
+   * (the fork — transaction events ride it for M4's live queries). */
   connection: string | Sql;
+  /** The artifact `cosmo generate` emitted. */
+  metadata: CosmoMetadata;
+  /** App resolvers and SQL expressions for Custom / CustomSql columns —
+   * required exactly when the models declare such columns
+   * (specs/custom-columns.md). */
+  custom?: CustomConfig<M>;
+  /** What an omitted `lang` resolves to on translated models
+   * (specs/i18n.md); the fallback chain's second step. */
+  defaultLang?: L['defaultLang'];
 }
 
-/**
- * Create a typed ORM client for a schema registered via `Models`.
- *
- * Runtime status: query building/execution is not implemented yet — the
- * client surface is defined by the type layer (`src/types/`) and the specs
- * (`specs/`). This factory currently only establishes the connection shape.
- */
-export function createClient<M extends ModelsCombined>(
-  options: ClientOptions,
-): Client<M> {
-  const _sql: Sql = typeof options.connection === 'string'
+export function createClient<
+  M extends ModelsCombined,
+  L extends LangConfig = LangConfig,
+>(options: ClientOptions<M, L>): Client<M, L> {
+  const sql: Sql = typeof options.connection === 'string'
     ? postgres(options.connection)
     : options.connection;
-  throw new Error(
-    'cosmo: runtime not implemented yet (specs/README.md tracks the roadmap)',
+  const schema = buildSchema(
+    options.metadata,
+    (options.custom ?? {}) as unknown as RuntimeCustomConfig,
   );
+  const core: ClientCore = {
+    sql,
+    schema,
+    defaultLang: options.defaultLang,
+  };
+  const client: Record<string, unknown> = {
+    $execute: sql,
+    $transaction: () => notImplemented('$transaction', 'M3'),
+  };
+  for (const model of Object.values(schema.models)) {
+    client[model.key] = buildModelClient(core, model);
+  }
+  return client as unknown as Client<M, L>;
 }

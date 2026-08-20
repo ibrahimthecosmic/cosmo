@@ -12,8 +12,8 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | ------------------------- | -------------------------------------------- |
 | Type layer (`src/types/`) | ✅ complete, pinned by `tests/type-tests.ts` |
 | M1 — schema pipeline      | ✅ closed 2026-08-21 (`737b5d0`)             |
-| M2 — read path            | ⬜ next                                      |
-| M3 — mutations            | ⬜                                           |
+| M2 — read path            | ✅ closed 2026-08-21                         |
+| M3 — mutations            | ⬜ next                                      |
 | M4 — subscriptions        | ⬜                                           |
 
 ## What M1 delivered
@@ -28,17 +28,67 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
   line+branch** on `src/cli/` + `src/runtime/`. The only coverage-ignore
   annotations are the four Node-only ranges in `src/runtime/env.ts`.
 
-## Starting M2 (read path)
+## What M2 delivered
 
-Contract: `plans/implementation-plan.md` §M2 + `specs/query-compilation.md`.
-Work lands in `src/client/`; the coverage gate must extend to every read-path
-module there before M2 closes (see §"Testing & coverage" in the plan). Reuse the
-M1 substrate: the fixture DB already exercises every scalar family, relations,
-i18n, soft-delete, polymorphic, PostGIS, ranges, views; the metadata artifact
-for it round-trips in `tests/integration/roundtrip_test.ts`. A driver-level
-statement counter is needed for the "one statement per operation" acceptance —
-the postgres fork (`../postgres`) is ours, so add a hook there if
-`sql.options.debug` doesn't suffice.
+- The read path in `src/client/`: `createClient` (metadata validation + cached
+  lookups), the single-statement read compiler (LATERAL+jsonb relation embeds,
+  per-family operator matrix, soft-delete/i18n/polymorphic/full-text/ CustomSql
+  composition), transport-aware decode plans, lazy `QueryPromise`, batched
+  app-resolver Custom columns, and the five surfaces (`findOne`/`findMany` incl.
+  cursor mode/`count`/`aggregate`/`groupBy`) plus matview `$refresh`. Modules:
+  `mod` (factory) / `schema` (metadata intake) / `context` (scopes, colRef, i18n
+  lateral, joins) / `where` (operators + relation predicates) / `compile`
+  (projection/laterals/orderBy/cursor) / `agg` / `decode` / `query-promise` /
+  `model-client` / `errors`.
+- `tests/integration/read_test.ts` (36 steps): every operator and decode family
+  end-to-end, **statement count == 1 asserted per operation** via the driver's
+  `debug` hook (pool pinned to `max: 1` — the array-type catalog fetch is per
+  connection), parity vs. a naive multi-query reference, and the
+  misuse/validation error surface. Coverage gate now includes `src/client/` at
+  100% line+branch; no new coverage-ignore annotations.
+- Node verified end-to-end: `dist/cli/main.js` pull/generate + `dist/mod.js`
+  `createClient` reads against the fixture DB (Node 26 type-stripping imports
+  the generated `.ts` metadata artifact directly).
+- Fixture additions: `payments`/`places`/`bookings` gained a `user_id` FK so
+  nested reads exercise every JSON-transport decode family; the fixture DB pins
+  `default_text_search_config = 'simple'` to match its generated tsvectors.
+
+## Decisions the specs don't pin (made in M2 — flag in review if disliked)
+
+- **Footprint emission deferred to M4**: plan §M2 item 2 wanted it behind a
+  flag, but a flag no public surface reaches cannot hit 100% e2e coverage; the
+  walk lands with its consumer (subscriptions).
+- **`subscribe: true` throws** a clear "not implemented (lands in M4)" error on
+  every read surface; mutations/`$transaction`/`$translations`/
+  `$deleteTranslation` throw the M3 equivalent. Every throw is e2e-tested. The
+  cursor take+1 peek (`hasNext`/`hasPrev`) belongs to the reactive surfaces and
+  lands with them in M4.
+- **i18n "oldest translation row" tiebreak**: shadow tables have no timestamp;
+  the chain's third step orders by `lang` ascending (deterministic). With
+  neither a query `lang` nor a client `defaultLang`, the chain is just that
+  ordering.
+- **`page` without `pageSize` is a runtime error** (`pageSize` alone means page
+  1). Plain (non-subscribe) findMany with `page`/`pageSize` compiles to
+  LIMIT/OFFSET; `count(*) OVER ()` waits for the reactive PaginatedResult.
+- **`distinct` row order**: DISTINCT ON picks the representative row via
+  distinct-keys-then-user-order; an outer wrapper restores the user's requested
+  order and applies limits post-dedup — all one statement.
+- **Relation-filter subqueries (`some`/`none`/`every`, to-one conditions) and
+  relation `_count` default to live rows** on soft-deletable targets (the
+  `_count` filter object carries the visibility flags; the filter operators
+  don't — no typed spelling exists there).
+- **Decimal `_avg`/`_sum` keep Postgres's text output verbatim**
+  (`8.6725000000000000`, trailing zeros included); plain numerics cast to float8
+  for the JS number carrier; `sum(bigint)` decodes BigInt.
+- **CustomSql expressions see unqualified column names**: the expression
+  interpolates into scopes where the model's table is the only unaliased name
+  source; a fragment referencing other tables' columns is on the config author.
+- **Compiled-statement caching** (decode plan per (model, select shape)) is
+  deferred — correctness first; `query-compilation.md`'s runtime notes allow
+  adding the cache later.
+- **jsonb_build_object arity**: nested rows build one `jsonb_build_object` call
+  — models are capped at 50 projected props per nesting level until chunking is
+  needed (fixture max is ~20).
 
 ## Decisions the specs don't pin (made in M1 — flag in review if disliked)
 
