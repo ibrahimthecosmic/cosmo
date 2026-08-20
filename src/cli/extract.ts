@@ -1,0 +1,737 @@
+// Checker-based model extraction for `cosmo generate` (specs/cli.md): resolve
+// every property's type through the TypeScript compiler API and classify it
+// against the tag markers semantically — tags hide behind aliases, so
+// syntax-level parsing is not an option. `typescript` is a CLI-only
+// dependency; nothing TS-aware ships in the runtime.
+import ts from 'typescript';
+import type {
+  ColumnMeta,
+  CosmoMetadata,
+  DecodeFamily,
+  ModelMeta,
+  RelationMeta,
+} from '../types/metadata.ts';
+import type { CacheColumn, CacheModel, PullCache } from './cache.ts';
+import { CliError } from './config.ts';
+
+export interface ExtractResult {
+  models: Record<string, ModelMeta>;
+  enums: CosmoMetadata['enums'];
+}
+
+export function extractModels(
+  entryPath: string,
+  cache: PullCache,
+): ExtractResult {
+  const program = ts.createProgram([entryPath], {
+    strict: true,
+    target: ts.ScriptTarget.ESNext,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    allowImportingTsExtensions: true,
+    noEmit: true,
+    skipLibCheck: true,
+  });
+  const checker = program.getTypeChecker();
+  const entry = program.getSourceFile(entryPath);
+  if (entry === undefined) {
+    throw new CliError(`cosmo: cannot load entry file ${entryPath}`);
+  }
+
+  // The `Models` registration is the extraction root (specs/cli.md).
+  const modelsDecl = entry.statements.find((statement) =>
+    ts.isTypeAliasDeclaration(statement) && statement.name.text === 'Models' &&
+    statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ===
+      true
+  ) as ts.TypeAliasDeclaration | undefined;
+  if (modelsDecl === undefined) {
+    throw new CliError(
+      `cosmo: ${entryPath} does not export a \`Models\` type registration`,
+    );
+  }
+  const modelsType = checker.getTypeAtLocation(modelsDecl.name);
+
+  const extractor = new Extractor(checker, cache, modelsDecl, entryPath);
+  return extractor.run(modelsType);
+}
+
+interface ModelHandle {
+  key: string;
+  /** The withRelations type (brands included). */
+  type: ts.Type;
+  /** The plain interface symbol under any view brand. */
+  symbol: ts.Symbol;
+  cacheModel: CacheModel;
+  /** The i18n slot's type, when registered. */
+  i18nType?: ts.Type;
+}
+
+class Extractor {
+  private readonly modelBySymbol = new Map<ts.Symbol, string>();
+  private readonly handles: ModelHandle[] = [];
+  private readonly usedEnums = new Set<string>();
+
+  constructor(
+    private readonly checker: ts.TypeChecker,
+    private readonly cache: PullCache,
+    private readonly site: ts.Node,
+    private readonly entryPath: string,
+  ) {}
+
+  run(modelsType: ts.Type): ExtractResult {
+    // Pass 1 — resolve every registration entry to its interface + cache
+    // model, and index symbols so relation targets can be mapped back.
+    for (const keySymbol of modelsType.getProperties()) {
+      const key = keySymbol.getName();
+      const entryType = this.typeOfSymbol(keySymbol);
+      const withRelations = this.propType(entryType, 'withRelations');
+      if (withRelations === undefined) {
+        throw new CliError(
+          `cosmo: Models entry '${key}' has no withRelations slot ` +
+            `(use ModelEntry<Model>)`,
+        );
+      }
+      const symbol = interfaceSymbolOf(withRelations);
+      if (symbol === undefined) {
+        throw new CliError(
+          `cosmo: Models entry '${key}' does not resolve to an interface`,
+        );
+      }
+      const cacheModel = this.findCacheModel(symbol, key);
+      const handle: ModelHandle = {
+        key,
+        type: withRelations,
+        symbol,
+        cacheModel,
+        i18nType: this.propType(entryType, 'i18n'),
+      };
+      this.handles.push(handle);
+      this.modelBySymbol.set(symbol, key);
+      // Relation refs in pulled base files point at `XBase`; map those too.
+      const baseSymbol = this.baseSymbolOf(symbol);
+      if (baseSymbol !== undefined) this.modelBySymbol.set(baseSymbol, key);
+    }
+
+    const models: Record<string, ModelMeta> = {};
+    for (const handle of this.handles) {
+      models[handle.key] = this.extractModel(handle);
+    }
+
+    // Enums: every referenced `enum:<name>` plus all domains (reference
+    // entries for domain-typed columns).
+    const enums: Record<string, CosmoMetadata['enums'][string]> = {};
+    for (const [key, meta] of Object.entries(this.cache.enums)) {
+      if (meta.kind === 'domain' || this.usedEnums.has(key)) enums[key] = meta;
+    }
+    return { models, enums };
+  }
+
+  private extractModel(handle: ModelHandle): ModelMeta {
+    const { cacheModel } = handle;
+    const columns: Record<string, ColumnMeta> = {};
+    const relations: Record<string, RelationMeta> = {};
+    const primaryKey: string[] = [];
+    const uniqueGroups = new Map<string, string[]>();
+    const partitionKey: string[] = [];
+    let deletedAt: string | undefined;
+
+    // i18n first: translated props resolve against the shadow table's cache
+    // entries (specs/i18n.md — they are virtual on the parent).
+    const i18n = handle.i18nType === undefined
+      ? undefined
+      : this.extractI18n(handle);
+
+    for (const prop of handle.type.getProperties()) {
+      const name = prop.getName();
+      if (name === '__view' || name === '__materialized') continue;
+      const type = this.typeOfSymbol(prop);
+      const nonNull = type.getNonNullableType();
+
+      if (hasProp(nonNull, '__tsVector')) {
+        columns[name] = this.tsVectorColumn(name, prop, nonNull, handle);
+        continue;
+      }
+      if (isRelation(nonNull)) {
+        const relation = this.extractRelation(handle, name, nonNull);
+        if (relation !== undefined) relations[name] = relation;
+        continue;
+      }
+
+      const column = this.extractColumn(handle, name, type, nonNull, i18n);
+      columns[name] = column.meta;
+
+      if (hasProp(nonNull, '__pKey')) primaryKey.push(name);
+      if (hasProp(nonNull, '__partitionKey')) partitionKey.push(name);
+      if (hasProp(nonNull, '__deletedAt')) deletedAt = name;
+      const uniqueGroup = this.uniqueGroupOf(nonNull);
+      if (uniqueGroup !== undefined) {
+        const label = uniqueGroup === '' ? name : uniqueGroup;
+        uniqueGroups.set(label, [...uniqueGroups.get(label) ?? [], name]);
+      }
+    }
+
+    // Cache order wins for the primary key when it covers the same props —
+    // property order is declaration order otherwise.
+    const orderedPk = cacheModel.primaryKey.length === primaryKey.length &&
+        cacheModel.primaryKey.every((prop) => primaryKey.includes(prop))
+      ? cacheModel.primaryKey
+      : primaryKey;
+
+    const uniques: Record<string, string[]> = {};
+    for (const [label, props] of uniqueGroups) {
+      const cached = cacheModel.uniques[label];
+      uniques[label] = cached !== undefined &&
+          cached.length === props.length &&
+          cached.every((prop) => props.includes(prop))
+        ? cached
+        : props;
+    }
+
+    return {
+      table: cacheModel.table,
+      schema: cacheModel.schema,
+      kind: cacheModel.kind,
+      columns,
+      primaryKey: orderedPk,
+      uniques,
+      ...(partitionKey.length > 0 ? { partitionKey } : {}),
+      ...(deletedAt !== undefined ? { deletedAt } : {}),
+      relations,
+      ...(i18n !== undefined ? { i18n: i18n.meta } : {}),
+      replicaIdentity: cacheModel.replicaIdentity,
+    };
+  }
+
+  // -------------------------------------------------------------- columns
+
+  private extractColumn(
+    handle: ModelHandle,
+    name: string,
+    type: ts.Type,
+    nonNull: ts.Type,
+    i18n: I18nExtraction | undefined,
+  ): { meta: ColumnMeta } {
+    const custom = hasProp(nonNull, '__custom')
+      ? 'app'
+      : hasProp(nonNull, '__customSql')
+      ? 'sql'
+      : undefined;
+    if (custom !== undefined) {
+      return {
+        meta: {
+          column: name,
+          pgType: '',
+          decode: this.carrierDecode(nonNull),
+          nullable: isNullable(type),
+          auto: false,
+          generated: false,
+          custom,
+        },
+      };
+    }
+
+    const cached = handle.cacheModel.columns[name] ??
+      i18n?.shadowColumns[name];
+    if (cached === undefined) {
+      throw new CliError(
+        `cosmo: ${handle.key}.${name} is not in the introspection cache — ` +
+          `re-run \`cosmo pull\`, or declare it Custom/CustomSql`,
+      );
+    }
+    // Checked on the declared type: `getNonNullableType` turns `unknown`
+    // into `{}`, which loses the Unknown flag.
+    if (type.flags & ts.TypeFlags.Unknown) {
+      // The unmapped-type edge (specs/cli.md): pull emitted `unknown`; the
+      // user narrows it in the entry file or drops the model from Models.
+      throw new CliError(
+        `cosmo: ${handle.key}.${name} is still \`unknown\` — narrow it in ` +
+          `the entry file (base emitted it for Postgres type '${cached.pgType}')`,
+      );
+    }
+    // A narrowed formerly-unknown column decodes by its narrowed carrier.
+    const decode = cached.decode ?? this.carrierDecode(nonNull);
+    if (decode.startsWith('enum:')) {
+      this.usedEnums.add(decode.slice('enum:'.length));
+    }
+    const srid = this.sridOf(nonNull) ?? cached.srid;
+    return {
+      meta: {
+        column: cached.column,
+        pgType: cached.pgType,
+        decode,
+        nullable: cached.nullable,
+        auto: cached.auto || hasProp(nonNull, '__auto'),
+        generated: cached.generated,
+        ...(srid !== undefined ? { srid } : {}),
+      },
+    };
+  }
+
+  private tsVectorColumn(
+    name: string,
+    prop: ts.Symbol,
+    nonNull: ts.Type,
+    handle: ModelHandle,
+  ): ColumnMeta {
+    const cached = handle.cacheModel.columns[name];
+    // Weights come from the `TsVector<Model, Weights>` alias args when the
+    // checker preserved them, else from pull's parse of the generated-column
+    // expression, else default 'D' per source key from the tag.
+    let weights = this.aliasWeights(prop) ?? cached?.weights;
+    if (weights === undefined) {
+      weights = {};
+      for (
+        const source of literalsOf(this.propType(nonNull, '__tsVectorSources'))
+      ) {
+        weights[source] = 'D';
+      }
+    }
+    return {
+      column: cached?.column ?? name,
+      pgType: cached?.pgType ?? 'tsvector',
+      decode: 'tsvector',
+      nullable: false,
+      auto: false,
+      generated: cached?.generated ?? false,
+      sources: Object.keys(weights),
+      weights,
+    };
+  }
+
+  /** Recover `TsVector<Model, { title: 'A' }>`'s second alias argument. */
+  private aliasWeights(
+    prop: ts.Symbol,
+  ): Record<string, 'A' | 'B' | 'C' | 'D'> | undefined {
+    const declared = this.typeOfSymbol(prop);
+    const args = declared.aliasTypeArguments;
+    if (declared.aliasSymbol?.getName() !== 'TsVector' || args === undefined) {
+      return undefined;
+    }
+    const weights: Record<string, 'A' | 'B' | 'C' | 'D'> = {};
+    for (const source of args[1].getProperties()) {
+      const value = this.typeOfSymbol(source);
+      if (value.isStringLiteral()) {
+        weights[source.getName()] = value.value as 'A' | 'B' | 'C' | 'D';
+      }
+    }
+    return weights;
+  }
+
+  /** Decode family for custom-column carriers — SQL expressions must decode
+   * like any column; app resolvers never touch SQL but the field is total. */
+  private carrierDecode(nonNull: ts.Type): DecodeFamily {
+    if (nonNull.flags & ts.TypeFlags.NumberLike) return 'number';
+    if (nonNull.flags & ts.TypeFlags.StringLike) return 'string';
+    if (nonNull.flags & ts.TypeFlags.BooleanLike) return 'boolean';
+    if (nonNull.flags & ts.TypeFlags.BigIntLike) return 'bigint';
+    // `boolean & brand` distributes into `(true & brand) | (false & brand)`;
+    // a union decodes as its members when they all agree.
+    if (nonNull.isUnion()) {
+      const inner = new Set(
+        nonNull.types.map((member) => this.carrierDecode(member)),
+      );
+      if (inner.size === 1) return [...inner][0];
+    }
+    if (nonNull.isIntersection()) {
+      for (const member of nonNull.types) {
+        const inner = this.carrierDecode(member);
+        if (inner !== 'json') return inner;
+      }
+    }
+    if (nonNull.getSymbol()?.getName() === 'Date') return 'date';
+    return 'json';
+  }
+
+  private uniqueGroupOf(nonNull: ts.Type): string | undefined {
+    if (!hasProp(nonNull, '__unique')) return undefined;
+    const group = this.propType(nonNull, '__uniqueGroup');
+    const literals = literalsOf(group);
+    return literals[0] ?? '';
+  }
+
+  private sridOf(nonNull: ts.Type): number | undefined {
+    for (const key of ['__geoSrid', '__geogSrid']) {
+      const type = this.propType(nonNull, key);
+      if (type !== undefined && type.isNumberLiteral()) return type.value;
+    }
+    return undefined;
+  }
+
+  // ------------------------------------------------------------ relations
+
+  private extractRelation(
+    handle: ModelHandle,
+    name: string,
+    nonNull: ts.Type,
+  ): RelationMeta | undefined {
+    const cached = handle.cacheModel.relations[name];
+    const discriminator = this.discriminatorOf(nonNull);
+    if (cached !== undefined) {
+      const target = this.keyOfBase(cached.target);
+      const through = cached.through !== undefined
+        ? this.keyOfBase(cached.through)
+        : undefined;
+      // Relations to unregistered models are dropped, not errors — e.g. the
+      // i18n shadow table stays out of Models by design (specs/i18n.md).
+      if (target === undefined) return undefined;
+      if (cached.through !== undefined && through === undefined) {
+        return undefined;
+      }
+      return {
+        kind: cached.kind,
+        target,
+        pairs: cached.pairs,
+        ...(through !== undefined
+          ? { through, targetPairs: cached.targetPairs }
+          : {}),
+        ...(discriminator !== undefined ? { discriminator } : {}),
+      };
+    }
+    return this.extractAuthoredRelation(handle, name, nonNull, discriminator);
+  }
+
+  /** Entry-authored relations (no cache entry): rebuild the join facts from
+   * the tag parameters. */
+  private extractAuthoredRelation(
+    handle: ModelHandle,
+    name: string,
+    nonNull: ts.Type,
+    discriminator: RelationMeta['discriminator'],
+  ): RelationMeta {
+    const fail = (reason: string): never => {
+      throw new CliError(`cosmo: relation ${handle.key}.${name}: ${reason}`);
+    };
+
+    if (hasProp(nonNull, '__belongsTo')) {
+      const target = this.targetKeyOf(this.propType(nonNull, '__belongsToRef'));
+      if (target === undefined) {
+        return fail('target model is not registered in Models');
+      }
+      const selfCals = literalsOf(this.propType(nonNull, '__belongsToSelfCal'));
+      const refCals = literalsOf(this.propType(nonNull, '__belongsToRefCal'));
+      if (selfCals.length !== refCals.length) {
+        return fail('local/foreign key counts differ');
+      }
+      return {
+        kind: 'belongsTo',
+        target,
+        pairs: selfCals.map((selfCal, i) => [selfCal, refCals[i]]),
+        ...(discriminator !== undefined ? { discriminator } : {}),
+      };
+    }
+
+    for (
+      const [marker, refKey, relKey, kind] of [
+        ['__hasOne', '__hasOneRef', '__hasOneRel', 'hasOne'],
+        ['__hasMany', '__hasManyRef', '__hasManyRel', 'hasMany'],
+      ] as const
+    ) {
+      if (!hasProp(nonNull, marker)) continue;
+      const refType = this.propType(nonNull, refKey);
+      const target = this.targetKeyOf(refType);
+      if (target === undefined) {
+        return fail('target model is not registered in Models');
+      }
+      const reverse = literalsOf(this.propType(nonNull, relKey))[0];
+      const reverseTag = this.relationTagOnModel(target, reverse);
+      if (reverseTag === undefined) {
+        return fail(`reverse relation '${reverse}' not found on '${target}'`);
+      }
+      // Invert the reverse BelongsTo: its selfCal columns live on the target.
+      const selfCals = literalsOf(
+        this.propType(reverseTag, '__belongsToSelfCal'),
+      );
+      const refCals = literalsOf(
+        this.propType(reverseTag, '__belongsToRefCal'),
+      );
+      return {
+        kind,
+        target,
+        pairs: refCals.map((refCal, i) => [refCal, selfCals[i]]),
+      };
+    }
+
+    // isRelation admitted this prop and the belongsTo/hasOne/hasMany markers
+    // did not match, so a through marker is present.
+    const kind = hasProp(nonNull, '__oneThrough')
+      ? 'hasOneThrough' as const
+      : 'hasManyThrough' as const;
+    const prefix = kind === 'hasOneThrough' ? '__oneThrough' : '__manyThrough';
+    const target = this.targetKeyOf(this.propType(nonNull, `${prefix}Ref`));
+    const through = this.targetKeyOf(
+      this.propType(nonNull, `${prefix}Through`),
+    );
+    if (target === undefined || through === undefined) {
+      return fail('target or through model is not registered in Models');
+    }
+    const throughCals = literalsOf(
+      this.propType(nonNull, `${prefix}ThroughCal`),
+    );
+    const refCals = literalsOf(this.propType(nonNull, `${prefix}RefCal`));
+    if (throughCals.length !== 2 || refCals.length !== 1) {
+      return fail(
+        'through relations without a pull cache entry support exactly ' +
+          'one near and one far column',
+      );
+    }
+    const [near, far] = throughCals;
+    // The through model's BelongsTo with selfCal == near points back at
+    // this model; its refCal is the near-side key here.
+    const nearTag = this.belongsToWithSelfCal(through, near);
+    if (nearTag === undefined) {
+      return fail(`no BelongsTo on '${through}' uses '${near}'`);
+    }
+    const nearRef = literalsOf(this.propType(nearTag, '__belongsToRefCal'))[0];
+    return {
+      kind,
+      target,
+      pairs: [[nearRef, near]],
+      through,
+      targetPairs: [[far, refCals[0]]],
+    };
+  }
+
+  private discriminatorOf(
+    nonNull: ts.Type,
+  ): RelationMeta['discriminator'] | undefined {
+    const keyType = this.propType(nonNull, '__belongsToDiscKey');
+    const mapType = this.propType(nonNull, '__belongsToDiscMap');
+    if (keyType === undefined || mapType === undefined) return undefined;
+    const column = literalsOf(keyType)[0];
+    if (column === undefined) return undefined;
+    const map: Record<string, string> = {};
+    for (const value of mapType.getProperties()) {
+      const target = this.targetKeyOf(this.typeOfSymbol(value));
+      if (target !== undefined) map[value.getName()] = target;
+    }
+    return { column, map };
+  }
+
+  /** The declared type of `model`'s relation property `prop`. */
+  private relationTagOnModel(
+    modelKey: string,
+    prop: string,
+  ): ts.Type | undefined {
+    const handle = this.handles.find((h) => h.key === modelKey);
+    const symbol = handle?.type.getProperty(prop);
+    if (symbol === undefined) return undefined;
+    return this.typeOfSymbol(symbol).getNonNullableType();
+  }
+
+  /** Find the BelongsTo tag on `modelKey` whose SelfCal is exactly `selfCal`. */
+  private belongsToWithSelfCal(
+    modelKey: string,
+    selfCal: string,
+  ): ts.Type | undefined {
+    // modelKey came out of targetKeyOf, so the handle exists.
+    const handle = this.handles.find((h) => h.key === modelKey) as ModelHandle;
+    for (const prop of handle.type.getProperties()) {
+      const type = this.typeOfSymbol(prop).getNonNullableType();
+      if (!hasProp(type, '__belongsTo')) continue;
+      const cals = literalsOf(this.propType(type, '__belongsToSelfCal'));
+      if (cals.length === 1 && cals[0] === selfCal) return type;
+    }
+    return undefined;
+  }
+
+  /** Map a relation Ref type (interface, Base interface, or union of them)
+   * to a registered model key. */
+  private targetKeyOf(type: ts.Type | undefined): string | undefined {
+    if (type === undefined) return undefined;
+    const nonNull = type.getNonNullableType();
+    // HasMany refs arrive as `Ref` (the tag param), unions member-by-member.
+    const candidates = nonNull.isUnion() ? nonNull.types : [nonNull];
+    for (const candidate of candidates) {
+      const symbol = interfaceSymbolOf(candidate);
+      if (symbol === undefined) continue;
+      const key = this.modelBySymbol.get(symbol);
+      if (key !== undefined) return key;
+    }
+    return undefined;
+  }
+
+  // ----------------------------------------------------------------- i18n
+
+  private extractI18n(handle: ModelHandle): I18nExtraction {
+    const type = handle.i18nType as ts.Type;
+    const shadowName = `${handle.cacheModel.name}I18n`;
+    const shadow = this.cache.models[`${shadowName}Base`];
+    if (shadow === undefined) {
+      throw new CliError(
+        `cosmo: ${handle.key} registers i18n but the cache has no ` +
+          `'${shadowName}' table — re-run \`cosmo pull\``,
+      );
+    }
+    const props = type.getProperties().map((p) => p.getName());
+    // The derived I18nTable shape: `lang`, the parent FK (PKey+FKey), and
+    // the translated keys (specs/i18n.md).
+    const fkProp = props.find((prop) =>
+      prop !== 'lang' && shadow.primaryKey.includes(prop)
+    );
+    if (fkProp === undefined) {
+      throw new CliError(
+        `cosmo: ${handle.key}: cannot identify the i18n parent key among ` +
+          props.join(', '),
+      );
+    }
+    const translated = props.filter((prop) =>
+      prop !== 'lang' && prop !== fkProp
+    );
+    const shadowColumns: Record<string, ColumnMeta> = {};
+    for (const prop of translated) {
+      const cached = shadow.columns[prop];
+      if (cached === undefined || cached.decode === null) {
+        throw new CliError(
+          `cosmo: ${handle.key}: translated column '${prop}' is not on ` +
+            `'${shadowName}'`,
+        );
+      }
+      shadowColumns[prop] = {
+        column: cached.column,
+        pgType: cached.pgType,
+        decode: cached.decode,
+        nullable: cached.nullable,
+        auto: cached.auto,
+        generated: cached.generated,
+      };
+    }
+    return {
+      shadowColumns,
+      meta: {
+        table: shadow.table,
+        schema: shadow.schema,
+        langColumn: shadow.columns['lang']?.column ?? 'lang',
+        // fkProp comes from shadow.primaryKey, which mirrors columns.
+        parentColumn: (shadow.columns[fkProp] as CacheColumn).column,
+        columns: translated,
+      },
+    };
+  }
+
+  // -------------------------------------------------------------- helpers
+
+  private typeOfSymbol(symbol: ts.Symbol): ts.Type {
+    return this.checker.getTypeOfSymbolAtLocation(symbol, this.site);
+  }
+
+  private propType(
+    type: ts.Type | undefined,
+    name: string,
+  ): ts.Type | undefined {
+    const symbol = type?.getProperty(name);
+    return symbol === undefined ? undefined : this.typeOfSymbol(symbol);
+  }
+
+  /** The cache model backing an entry interface: walk the base-type chain
+   * until a `XBase` name the cache knows. */
+  private findCacheModel(symbol: ts.Symbol, key: string): CacheModel {
+    const queue: ts.Symbol[] = [symbol];
+    const seen = new Set<ts.Symbol>();
+    while (queue.length > 0) {
+      const current = queue.shift() as ts.Symbol;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const cached = this.cache.models[current.getName()];
+      if (cached !== undefined) return cached;
+      const declared = this.checker.getDeclaredTypeOfSymbol(current);
+      if (declared.isClassOrInterface()) {
+        for (const base of this.checker.getBaseTypes(declared)) {
+          const baseSymbol = interfaceSymbolOf(base);
+          if (baseSymbol !== undefined) queue.push(baseSymbol);
+        }
+      }
+    }
+    throw new CliError(
+      `cosmo: Models entry '${key}' does not extend a pulled base ` +
+        `interface — re-run \`cosmo pull\` or fix the entry file`,
+    );
+  }
+
+  /** The `XBase` symbol an entry interface directly extends, when it does. */
+  private baseSymbolOf(symbol: ts.Symbol): ts.Symbol | undefined {
+    // interfaceSymbolOf guarantees `symbol` declares an interface.
+    const declared = this.checker.getDeclaredTypeOfSymbol(
+      symbol,
+    ) as ts.InterfaceType;
+    for (const base of this.checker.getBaseTypes(declared)) {
+      const baseSymbol = interfaceSymbolOf(base);
+      if (
+        baseSymbol !== undefined &&
+        this.cache.models[baseSymbol.getName()] !== undefined
+      ) {
+        return baseSymbol;
+      }
+    }
+    return undefined;
+  }
+
+  /** The model key for a cache target (`XBase`), when registered. */
+  private keyOfBase(baseName: string): string | undefined {
+    for (const handle of this.handles) {
+      const cached = this.cache.models[baseName];
+      if (cached !== undefined && handle.cacheModel === cached) {
+        return handle.key;
+      }
+    }
+    return undefined;
+  }
+}
+
+interface I18nExtraction {
+  shadowColumns: Record<string, ColumnMeta>;
+  meta: NonNullable<ModelMeta['i18n']>;
+}
+
+// ---------------------------------------------------------------- type utils
+
+function hasProp(type: ts.Type, name: string): boolean {
+  return type.getProperty(name) !== undefined;
+}
+
+const RELATION_MARKERS = [
+  '__hasOne',
+  '__hasMany',
+  '__belongsTo',
+  '__oneThrough',
+  '__manyThrough',
+];
+
+function isRelation(type: ts.Type): boolean {
+  return RELATION_MARKERS.some((marker) => hasProp(type, marker));
+}
+
+function isNullable(type: ts.Type): boolean {
+  return type.isUnion() &&
+    type.types.some((member) => (member.flags & ts.TypeFlags.Null) !== 0);
+}
+
+/** String-literal members of a (possibly union) type, in checker order. */
+function literalsOf(type: ts.Type | undefined): string[] {
+  if (type === undefined) return [];
+  if (type.isStringLiteral()) return [type.value];
+  if (type.isUnion()) {
+    return type.types.filter((member): member is ts.StringLiteralType =>
+      member.isStringLiteral()
+    ).map((member) => member.value);
+  }
+  return [];
+}
+
+/** The interface symbol under intersections/brands. */
+function interfaceSymbolOf(type: ts.Type): ts.Symbol | undefined {
+  if (type.isIntersection()) {
+    for (const member of type.types) {
+      const symbol = interfaceSymbolOf(member);
+      if (symbol !== undefined) return symbol;
+    }
+    return undefined;
+  }
+  const symbol = type.getSymbol();
+  if (
+    symbol !== undefined &&
+    symbol.declarations?.some(ts.isInterfaceDeclaration) === true
+  ) {
+    return symbol;
+  }
+  return undefined;
+}

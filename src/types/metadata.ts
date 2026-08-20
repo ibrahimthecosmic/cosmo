@@ -1,0 +1,138 @@
+// The value-level schema (specs/metadata.md): the shape of the artifact
+// `cosmo generate` emits and `createClient` consumes. Runtime-facing value
+// types — plain `export type`, no tag machinery. Arrays are `readonly` so an
+// `as const` artifact satisfies the contract directly.
+
+/** How the runtime decodes a column's wire value. `enum:<name>` references a
+ * key of the artifact's `enums`; `scalarList:<inner>` nests a scalar family. */
+export type DecodeFamily =
+  | 'number'
+  | 'bigint'
+  | 'string'
+  | 'boolean'
+  | 'date'
+  | 'json'
+  | 'bytes'
+  | 'interval'
+  | 'time'
+  | 'uuid'
+  | 'decimal'
+  | `enum:${string}`
+  | `range:${'int4' | 'int8' | 'num' | 'ts' | 'tstz' | 'date'}`
+  | 'geometry'
+  | 'geography'
+  | 'tsvector'
+  | `scalarList:${string}`;
+
+export type ColumnMeta = {
+  /** attname — the DB spelling of the column. */
+  column: string;
+  /** `format_type()` output for the column's type. */
+  pgType: string;
+  decode: DecodeFamily;
+  nullable: boolean;
+  /** DB-supplied (serial/identity/default) — excluded from create requirements. */
+  auto: boolean;
+  /** Stored generated column — never in payloads. */
+  generated: boolean;
+  /** Spatial reference id, for geometry/geography columns. */
+  srid?: number;
+  /** Custom columns (specs/custom-columns.md): `app` never reaches SQL and
+   * resolves via `CustomConfig`; `sql` interpolates the configured fragment. */
+  custom?: 'app' | 'sql';
+  /** TsVector source property keys (specs/full-text-search.md). */
+  sources?: readonly string[];
+  /** TsVector per-source weights, keyed by source property. */
+  weights?: Readonly<Record<string, 'A' | 'B' | 'C' | 'D'>>;
+};
+
+export type RelationMeta = {
+  kind: 'hasOne' | 'hasMany' | 'belongsTo' | 'hasOneThrough' | 'hasManyThrough';
+  /** Target model key (artifact `models` key). */
+  target: string;
+  /** Direct relations: [local property, target property] pairs. For through
+   * relations: [local property, through property] pairs (the near join). */
+  pairs: readonly (readonly [string, string])[];
+  /** Through relations: the join model key. */
+  through?: string;
+  /** Through relations: [through property, target property] pairs (far join). */
+  targetPairs?: readonly (readonly [string, string])[];
+  /** Polymorphic `BelongsTo` (specs/polymorphic-relations.md). */
+  discriminator?: {
+    /** The discriminator property on this model. */
+    column: string;
+    /** Discriminator value → target model key. */
+    map: Readonly<Record<string, string>>;
+  };
+};
+
+export type ReplicaIdentity =
+  | 'default'
+  | 'full'
+  | `index:${string}`
+  | 'nothing';
+
+export type ModelMeta = {
+  /** relname — the DB spelling of the table. */
+  table: string;
+  schema: string;
+  kind: 'table' | 'view' | 'materializedView' | 'partitionedTable';
+  /** Column facts keyed by interface property name. */
+  columns: Readonly<Record<string, ColumnMeta>>;
+  /** Ordered property keys of the primary key ([] when the model has none). */
+  primaryKey: readonly string[];
+  /** Labeled unique groups (specs/unique.md): compound groups keyed by their
+   * `Unique<T, Group>` label; single-column uniques are singleton groups keyed
+   * by the property name. Values are ordered property keys. */
+  uniques: Readonly<Record<string, readonly string[]>>;
+  /** Property keys tagged `PartitionKey` (specs/partitions.md). */
+  partitionKey?: readonly string[];
+  /** The soft-delete property key, when `DeletedAt` is tagged. */
+  deletedAt?: string;
+  relations: Readonly<Record<string, RelationMeta>>;
+  /** Shadow-table wiring for translated models (specs/i18n.md). */
+  i18n?: {
+    /** relname of the shadow table (`${Table}I18n` by convention). */
+    table: string;
+    schema: string;
+    /** The lang column's DB name. */
+    langColumn: string;
+    /** The parent-FK column's DB name in the shadow table. */
+    parentColumn: string;
+    /** Translated property keys (their `columns` entries live on the model). */
+    columns: readonly string[];
+  };
+  /** Recorded by `pull`, consumed by the subscription matcher
+   * (specs/subscriptions.md precision selection). */
+  replicaIdentity: ReplicaIdentity;
+};
+
+export type EnumMeta =
+  | {
+    kind: 'enum';
+    /** typname — the DB spelling. */
+    pgName: string;
+    schema: string;
+    /** Ordered member labels. */
+    members: readonly string[];
+  }
+  | {
+    kind: 'domain';
+    pgName: string;
+    schema: string;
+    /** `format_type()` of the domain's base type. */
+    baseType: string;
+  };
+
+/** The artifact envelope. `generate` emits one const `satisfies CosmoMetadata`;
+ * `createClient` validates it once and caches the parsed form. */
+export type CosmoMetadata = {
+  /** Format version; the runtime rejects majors it doesn't support. */
+  version: 1;
+  /** Content hash over the model sources `generate` read (drift defense). */
+  sourceHash: string;
+  /** Keyed by model key — the `Models` registration key. */
+  models: Readonly<Record<string, ModelMeta>>;
+  /** Native enums + domains, keyed by the name `decode: 'enum:<name>'` uses. */
+  enums: Readonly<Record<string, EnumMeta>>;
+};

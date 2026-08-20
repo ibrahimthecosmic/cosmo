@@ -1,0 +1,690 @@
+// `cosmo generate` error-matrix e2e: every CliError the extraction pipeline
+// can raise, driven through real entry-file variants against one pulled
+// cache.
+import { join } from 'node:path';
+import {
+  assert,
+  assertContains,
+  importSourceFor,
+  makeProjectDir,
+  runCli,
+  withDatabase,
+} from './util.ts';
+
+const FIXTURE = `
+  CREATE TABLE users (id serial PRIMARY KEY, email text NOT NULL UNIQUE);
+  CREATE TABLE posts (
+    id serial PRIMARY KEY,
+    author_id integer NOT NULL REFERENCES users(id),
+    title text NOT NULL,
+    kind text NOT NULL DEFAULT 'post',
+    blob xml
+  );
+  CREATE TABLE posts_i18n (
+    post_id integer NOT NULL REFERENCES posts(id),
+    lang text NOT NULL,
+    title text NOT NULL,
+    PRIMARY KEY (post_id, lang)
+  );
+  -- Join table: derives HasManyThrough posts <-> users.
+  CREATE TABLE memberships (
+    user_id integer NOT NULL REFERENCES users(id),
+    post_id integer NOT NULL REFERENCES posts(id),
+    PRIMARY KEY (user_id, post_id)
+  );
+  -- Naming edges: already-plural stays put, y->ies, +s, +es, and the
+  -- PascalCase collision (two spellings of FooBar / FooBox).
+  CREATE TABLE category (
+    id serial PRIMARY KEY,
+    parent_id integer REFERENCES category(id)
+  );
+  CREATE TABLE box (
+    id serial PRIMARY KEY,
+    label text NOT NULL,
+    category_id integer NOT NULL REFERENCES category(id)
+  );
+  -- An i18n shadow with no lang column (single-lang legacy layout).
+  CREATE TABLE box_i18n (
+    box_id integer PRIMARY KEY REFERENCES box(id),
+    label text NOT NULL
+  );
+  CREATE TABLE item (
+    id serial PRIMARY KEY,
+    box_id integer NOT NULL REFERENCES box(id),
+    legacy_payload_column_with_an_extremely_long_name d_weird_xml
+  );
+  CREATE TABLE foo_bar (id serial PRIMARY KEY);
+  CREATE TABLE foobar (id serial PRIMARY KEY);
+  CREATE TABLE "FooBar" (id serial PRIMARY KEY);
+  CREATE TYPE "FooBox" AS ENUM ('crate');
+  CREATE TABLE foo_box (id serial PRIMARY KEY);
+  CREATE TYPE empty_states AS ENUM ();
+  -- Weightless generated tsvector, long enough to force line wrapping.
+  CREATE TABLE notes_for_full_text_search (
+    id serial PRIMARY KEY,
+    title text NOT NULL,
+    body text NOT NULL,
+    summary text NOT NULL,
+    search tsvector GENERATED ALWAYS AS (
+      to_tsvector('english', title || ' ' || body || ' ' || summary)
+    ) STORED,
+    -- setweight whose weight is not a recognizable literal.
+    search2 tsvector GENERATED ALWAYS AS (
+      setweight(to_tsvector('english', title), chr(68)::"char")
+    ) STORED
+  );
+  CREATE VIEW v_posts AS SELECT id, title FROM posts;
+`;
+
+// The domain must exist before the table that uses it.
+const PRELUDE = 'CREATE DOMAIN d_weird_xml AS xml;';
+
+Deno.test('generate error matrix', async (t) => {
+  await withDatabase('generate', PRELUDE + FIXTURE, async (url) => {
+    const dir = makeProjectDir();
+    const importSource = importSourceFor(dir);
+    const base = join(dir, 'models.base.ts');
+    const entry = join(dir, 'models.ts');
+    const pulled = await runCli([
+      'pull',
+      '--url',
+      url,
+      '--base',
+      base,
+      '--entry',
+      entry,
+      '--import',
+      importSource,
+    ]);
+    assert(pulled.code === 0, `pull failed: ${pulled.err}`);
+
+    await t.step('pull emissions: naming, collisions, edge types', () => {
+      const baseText = Deno.readTextFileSync(base);
+      // pluralize: already-plural passthrough is pinned by roundtrip; here
+      // the +s / +es / y->ies rules.
+      assertContains(baseText, 'Items: HasMany<');
+      assertContains(baseText, 'Boxes: HasMany<');
+      assertContains(baseText, 'Categories: HasMany<');
+      // PascalCase collisions: tables claim first, later table gets `_`,
+      // enums dodge with `Enum`.
+      assertContains(baseText, 'export interface FooBar_Base {');
+      assertContains(baseText, 'export type FooBoxEnum =');
+      // Zero-member enums are legal in Postgres and have no inhabitants.
+      assertContains(baseText, 'export type EmptyStates = never;');
+      // Domain over an unmapped base type stays unknown, named by the domain.
+      assertContains(baseText, '// cosmo: unmapped type d_weird_xml');
+      // Weightless tsvector: every source gets weight D; the long line wraps.
+      assertContains(baseText, 'search: TsVector<\n');
+      assertContains(baseText, 'NotesForFullTextSearchBase');
+      assertContains(baseText, "{ title: 'D'; body: 'D'; summary: 'D' }");
+    });
+
+    const header = `import type {
+  BelongsTo,
+  Custom,
+  HasMany,
+  HasManyThrough,
+  HasOneThrough,
+  I18nTable,
+  ModelEntry,
+  Nullable,
+  Numeric,
+  PKey,
+  TsVector,
+  View,
+} from '${importSource}';
+import type {
+  BoxBase,
+  MembershipsBase,
+  NotesForFullTextSearchBase,
+  PostsBase,
+  UsersBase,
+  VPostsBase,
+} from './models.base.ts';
+`;
+    /** Write an entry variant and run generate against it, expecting the
+     * given error fragment on stderr with exit 1. */
+    async function expectError(
+      name: string,
+      body: string,
+      fragment: string,
+    ): Promise<void> {
+      await t.step(name, async () => {
+        Deno.writeTextFileSync(entry, header + body);
+        const result = await runCli([
+          'generate',
+          '--entry',
+          entry,
+          '--base',
+          base,
+          '--import',
+          importSource,
+        ]);
+        assert(
+          result.code === 1,
+          `expected failure, got ${result.code}: ${result.out}\n${result.err}`,
+        );
+        assertContains(result.err, fragment);
+      });
+    }
+
+    await expectError(
+      'entry without a Models export',
+      `export interface User extends UsersBase {}
+`,
+      'does not export a `Models` type registration',
+    );
+
+    await expectError(
+      'registration without a withRelations slot',
+      `export interface User extends UsersBase {}
+export type Models = { user: { foo: number } };
+`,
+      "Models entry 'user' has no withRelations slot",
+    );
+
+    await expectError(
+      'registration that is not an interface',
+      `export type Models = { user: { withRelations: { id: number } } };
+`,
+      "Models entry 'user' does not resolve to an interface",
+    );
+
+    await expectError(
+      'model not extending a pulled base',
+      `export interface Standalone {
+  id: number;
+}
+export type Models = { standalone: ModelEntry<Standalone> };
+`,
+      "Models entry 'standalone' does not extend a pulled base interface",
+    );
+
+    await expectError(
+      'column missing from the introspection cache',
+      `export interface User extends UsersBase {
+  extra: string;
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      'cosmo: user.extra is not in the introspection cache',
+    );
+
+    await expectError(
+      'column left `unknown` (unmapped pg type)',
+      `export interface Post extends PostsBase {}
+export type Models = { post: ModelEntry<Post> };
+`,
+      'cosmo: post.blob is still `unknown`',
+    );
+
+    await expectError(
+      'i18n registered with no shadow table in the cache',
+      `export interface User extends UsersBase {}
+export type UserI18n = I18nTable<User, 'email', 'userId'>;
+export type Models = { user: ModelEntry<User, UserI18n> };
+`,
+      "user registers i18n but the cache has no 'UsersI18n' table",
+    );
+
+    await expectError(
+      'i18n with an unidentifiable parent key',
+      `export interface Post extends PostsBase {
+  blob: Nullable<string>;
+}
+export type PostI18n = I18nTable<Post, 'title', 'id'>;
+export type Models = { post: ModelEntry<Post, PostI18n> };
+`,
+      'cosmo: post: cannot identify the i18n parent key among',
+    );
+
+    await expectError(
+      'i18n translated column missing from the shadow table',
+      `export interface Post extends PostsBase {
+  blob: Nullable<string>;
+  category: string;
+}
+export type PostI18n = I18nTable<Post, 'title' | 'category', 'postId'>;
+export type Models = { post: ModelEntry<Post, PostI18n> };
+`,
+      "cosmo: post: translated column 'category' is not on 'PostsI18n'",
+    );
+
+    await expectError(
+      'authored relation to an unregistered model',
+      `export interface Post extends PostsBase {
+  blob: Nullable<string>;
+}
+export interface User extends UsersBase {
+  Extra: HasMany<Post, 'Author'>;
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      'cosmo: relation user.Extra: target model is not registered in Models',
+    );
+
+    await expectError(
+      'authored relation whose reverse does not exist',
+      `export interface Post extends PostsBase {
+  blob: Nullable<string>;
+}
+export interface User extends UsersBase {
+  Extra: HasMany<Post, 'Nope'>;
+}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+};
+`,
+      "cosmo: relation user.Extra: reverse relation 'Nope' not found on 'post'",
+    );
+
+    await expectError(
+      'authored through relation with compound columns',
+      `export interface Post extends PostsBase {
+  blob: Nullable<string>;
+}
+export interface User extends UsersBase {
+  Weird: HasOneThrough<User, 'id', 'Whatever', Post, 'authorId'>;
+}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+};
+`,
+      'through relations without a pull cache entry support exactly one ' +
+        'near and one far column',
+    );
+
+    await expectError(
+      'authored through relation whose near column is not a BelongsTo',
+      `export interface Post extends PostsBase {
+  blob: Nullable<string>;
+}
+export interface User extends UsersBase {
+  Weird: HasOneThrough<User, 'id', 'Whatever', Post, 'title' | 'blob'>;
+}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+};
+`,
+      "cosmo: relation user.Weird: no BelongsTo on 'post' uses '",
+    );
+
+    await expectError(
+      'authored belongsTo with mismatched key counts',
+      `export interface Post extends PostsBase {
+  blob: Nullable<string>;
+}
+export interface User extends UsersBase {
+  Bad: BelongsTo<Post, 'id', 'Posts', User, 'id' | 'email'>;
+}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+};
+`,
+      'cosmo: relation user.Bad: local/foreign key counts differ',
+    );
+
+    await expectError(
+      'authored through with unregistered target',
+      `export interface Box extends BoxBase {}
+export interface Post extends PostsBase {
+  blob: Nullable<string>;
+}
+export interface User extends UsersBase {
+  T1: HasOneThrough<Box, 'id', 'X', Post, 'authorId'>;
+}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+};
+`,
+      'cosmo: relation user.T1: target or through model is not registered',
+    );
+
+    await expectError(
+      'hand-crafted relation tag with no target reference',
+      `export interface User extends UsersBase {
+  Fake: { __belongsTo: true };
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      'cosmo: relation user.Fake: target model is not registered in Models',
+    );
+
+    await expectError(
+      'hand-crafted relation tag with a non-model reference',
+      `export interface User extends UsersBase {
+  Fake: { __belongsTo: true; __belongsToRef: 'not-a-model' };
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      'cosmo: relation user.Fake: target model is not registered in Models',
+    );
+
+    await expectError(
+      'hand-crafted relation tag with an intersection non-model reference',
+      `export interface User extends UsersBase {
+  Fake: { __belongsTo: true; __belongsToRef: { a: true } & { b: true } };
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      'cosmo: relation user.Fake: target model is not registered in Models',
+    );
+
+    await t.step(
+      'success: authored relations, custom carriers, view pk',
+      async () => {
+        Deno.writeTextFileSync(
+          entry,
+          header + `interface Mid extends PostsBase {
+  blob: Nullable<string>;
+}
+interface SharedA extends Mid {}
+interface SharedB extends Mid {}
+export interface DPost extends SharedA, SharedB {}
+export interface Post extends PostsBase {
+  blob: Nullable<string>;
+  Author: BelongsTo<User, 'id', 'Posts', Post, 'authorId', 'kind', {
+    legacy: User;
+  }>;
+}
+export interface Membership extends MembershipsBase {}
+export interface User extends UsersBase {
+  flag: Custom<boolean>;
+  big: Custom<bigint>;
+  when: Custom<Date>;
+  score: Custom<{ __w: true } & string>;
+  pick: Custom<'a' | 'b'>;
+  maybe: Nullable<Custom<string>>;
+  search2: Nullable<TsVector<User, { email: 'D' }>>;
+  MyPosts: HasManyThrough<Post, 'id', 'Whatever', Membership, 'userId' | 'postId'>;
+  FakeOk: { __belongsTo: true; __belongsToRef: Post };
+}
+export interface VPosts extends VPostsBase {
+  id: PKey<Numeric<number>>;
+}
+export interface Note extends NotesForFullTextSearchBase {
+  search: Nullable<TsVector<Note, { title: 'D' }>>;
+  blob2: Custom<{ a: true } & { b: true }>;
+}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+  dpost: ModelEntry<DPost>;
+  membership: ModelEntry<Membership>;
+  vPosts: ModelEntry<View<VPosts>>;
+  note: ModelEntry<Note>;
+};
+`,
+        );
+        const mdPath = join(dir, 'md_success.ts');
+        const result = await runCli([
+          'generate',
+          '--entry',
+          entry,
+          '--base',
+          base,
+          '--import',
+          importSource,
+          '--metadata',
+          mdPath,
+        ]);
+        assert(
+          result.code === 0,
+          `generate failed: ${result.err}\n${result.out}`,
+        );
+        const { metadata } = await import(`file://${mdPath}`);
+        const user = metadata.models.user;
+        assert(user.columns.flag.decode === 'boolean', 'boolean carrier');
+        assert(user.columns.big.decode === 'bigint', 'bigint carrier');
+        assert(user.columns.when.decode === 'date', 'date carrier');
+        assert(user.columns.score.decode === 'string', 'branded carrier');
+        assert(user.columns.maybe.nullable === true, 'nullable custom');
+        assert(user.columns.pick.nullable === false, 'non-null union custom');
+        assert(user.columns.search2.weights?.email === 'D', 'default D weight');
+        assert(
+          user.relations.MyPosts.kind === 'hasManyThrough',
+          'authored through',
+        );
+        assert(user.relations.MyPosts.through === 'membership', 'through key');
+        assert(
+          user.relations.FakeOk.kind === 'belongsTo' &&
+            user.relations.FakeOk.pairs.length === 0,
+          'bare belongsTo tag extracts with no pairs',
+        );
+        assert(
+          metadata.models.post.relations.Author.discriminator?.column ===
+            'kind',
+          'discriminator on a cache-derived relation',
+        );
+        assert(
+          metadata.models.dpost.table === 'posts',
+          'diamond base resolution',
+        );
+        assert(
+          metadata.models.vPosts.primaryKey.join() === 'id',
+          'authored PKey wins when the cache has none',
+        );
+        const note = metadata.models.note;
+        assert(
+          note.columns.search.weights?.summary === 'D',
+          'cache weights back a Nullable-wrapped tsvector redeclare',
+        );
+        assert(
+          note.columns.search2.weights?.title === 'D',
+          'unparseable setweight weight defaults to D',
+        );
+        assert(
+          note.columns.blob2.decode === 'json',
+          'json intersection carrier',
+        );
+      },
+    );
+
+    await t.step(
+      'success: cached through dropped without its through model',
+      async () => {
+        Deno.writeTextFileSync(
+          entry,
+          header + `export interface Post extends PostsBase {
+  blob: Nullable<string>;
+}
+export interface User extends UsersBase {}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+};
+`,
+        );
+        const mdPath = join(dir, 'md_dropped.ts');
+        const result = await runCli([
+          'generate',
+          '--entry',
+          entry,
+          '--base',
+          base,
+          '--import',
+          importSource,
+          '--metadata',
+          mdPath,
+        ]);
+        assert(
+          result.code === 0,
+          `generate failed: ${result.err}\n${result.out}`,
+        );
+        const { metadata } = await import(`file://${mdPath}`);
+        assert(
+          metadata.models.user.relations.PostsViaMemberships === undefined,
+          'through relation with unregistered through model survived',
+        );
+        assert(
+          metadata.models.user.relations.Posts?.kind === 'hasMany',
+          'plain cached hasMany still present',
+        );
+      },
+    );
+
+    await t.step('success: i18n shadow without a lang column', async () => {
+      Deno.writeTextFileSync(
+        entry,
+        header + `export interface Box extends BoxBase {}
+export type BoxI18n = I18nTable<Box, 'label', 'boxId'>;
+export type Models = { box: ModelEntry<Box, BoxI18n> };
+`,
+      );
+      const mdPath = join(dir, 'md_langless.ts');
+      const result = await runCli([
+        'generate',
+        '--entry',
+        entry,
+        '--base',
+        base,
+        '--import',
+        importSource,
+        '--metadata',
+        mdPath,
+      ]);
+      assert(
+        result.code === 0,
+        `generate failed: ${result.err}\n${result.out}`,
+      );
+      const { metadata } = await import(`file://${mdPath}`);
+      assert(
+        metadata.models.box.i18n?.langColumn === 'lang',
+        'langColumn falls back to the conventional name',
+      );
+    });
+
+    await t.step(
+      '--check against a missing metadata file is stale',
+      async () => {
+        Deno.writeTextFileSync(
+          entry,
+          header + `export interface User extends UsersBase {}
+export type Models = { user: ModelEntry<User> };
+`,
+        );
+        const result = await runCli([
+          'generate',
+          '--entry',
+          entry,
+          '--base',
+          base,
+          '--import',
+          importSource,
+          '--metadata',
+          join(dir, 'never_written.metadata.ts'),
+          '--check',
+        ]);
+        assert(result.code === 1, 'missing metadata --check exit code');
+        assertContains(result.out, 'is stale');
+      },
+    );
+
+    await t.step('entry that the compiler cannot load', async () => {
+      const txt = join(dir, 'entry.txt');
+      Deno.writeTextFileSync(txt, 'not typescript');
+      const result = await runCli([
+        'generate',
+        '--entry',
+        txt,
+        '--base',
+        base,
+      ]);
+      assert(result.code === 1, 'unloadable entry exit code');
+      assertContains(result.err, 'cosmo: cannot load entry file');
+    });
+
+    await t.step('missing entry file', async () => {
+      const result = await runCli([
+        'generate',
+        '--entry',
+        join(dir, 'nope.ts'),
+        '--base',
+        base,
+      ]);
+      assert(result.code === 1, 'missing entry exit code');
+      assertContains(result.err, 'cosmo: entry file not found:');
+    });
+
+    await t.step('generate without --entry', async () => {
+      const result = await runCli(['generate', '--base', base], { cwd: dir });
+      assert(result.code === 1, 'no-entry exit code');
+      assertContains(result.err, 'cosmo: no entry file');
+    });
+
+    await t.step('generate without --base', async () => {
+      Deno.writeTextFileSync(
+        entry,
+        header + `export interface User extends UsersBase {}
+export type Models = { user: ModelEntry<User> };
+`,
+      );
+      const result = await runCli(['generate', '--entry', entry], {
+        cwd: dir,
+      });
+      assert(result.code === 1, 'no-base exit code');
+      assertContains(result.err, 'cosmo: generate needs the base path');
+    });
+
+    await t.step('--check without a metadata path', async () => {
+      const result = await runCli([
+        'generate',
+        '--entry',
+        entry,
+        '--base',
+        base,
+        '--import',
+        importSource,
+        '--check',
+      ]);
+      assert(result.code === 1, 'check-no-metadata exit code');
+      assertContains(result.err, 'cosmo: --check needs a metadata path');
+    });
+
+    await t.step('cache missing next to the base', async () => {
+      const orphanDir = makeProjectDir();
+      const orphanBase = join(orphanDir, 'models.base.ts');
+      Deno.copyFileSync(base, orphanBase);
+      const result = await runCli([
+        'generate',
+        '--entry',
+        entry,
+        '--base',
+        orphanBase,
+      ]);
+      assert(result.code === 1, 'missing cache exit code');
+      assertContains(result.err, 'cosmo: no introspection cache next to');
+      await Deno.remove(orphanDir, { recursive: true });
+    });
+
+    await t.step('unsupported cacheVersion', async () => {
+      const orphanDir = makeProjectDir();
+      const orphanBase = join(orphanDir, 'models.base.ts');
+      Deno.copyFileSync(base, orphanBase);
+      Deno.writeTextFileSync(
+        join(orphanDir, 'models.base.meta.json'),
+        '{ "cacheVersion": 2 }\n',
+      );
+      const result = await runCli([
+        'generate',
+        '--entry',
+        entry,
+        '--base',
+        orphanBase,
+      ]);
+      assert(result.code === 1, 'bad cacheVersion exit code');
+      assertContains(
+        result.err,
+        'cosmo: unsupported introspection cache version',
+      );
+      await Deno.remove(orphanDir, { recursive: true });
+    });
+
+    await Deno.remove(dir, { recursive: true });
+  });
+});

@@ -1,74 +1,167 @@
 #!/usr/bin/env node
-// cosmo CLI. Currently one command: `generate` — introspect a Postgres
-// database and emit model interfaces (emission is TODO; introspection works).
+// cosmo CLI (specs/cli.md): `pull` (DB → base interfaces), `generate`
+// (models → metadata artifact), `subscription-setup` (publication + replica
+// identity). One config (`cosmo.json`), flags override.
 import { parseArgs } from 'node:util';
-import postgres from 'postgres';
-import { exit, getArgs, getEnv } from '../runtime/env.ts';
-import { introspectTables, introspectTypes } from './introspect.ts';
+import { exit, getArgs, getCwd, isMain } from '../runtime/env.ts';
+import { CliError, loadConfig, resolvePath, resolveUrl } from './config.ts';
+import { pull } from './pull.ts';
+import { generate } from './generate.ts';
+import { subscriptionSetup } from './subscription.ts';
 
 const USAGE = `cosmo — type-first Postgres ORM for TypeScript
 
 Usage:
-  cosmo generate [--url <postgres-url>] [--out <models.ts>]
-
-Commands:
-  generate   Introspect the database and generate model interfaces.
+  cosmo pull [options]                Introspect the DB and (re)generate the
+                                      base interfaces + introspection cache.
+  cosmo generate [options]            Extract the metadata artifact from the
+                                      final model interfaces.
+  cosmo subscription-setup [options]  Create the publication / set replica
+                                      identities for live queries.
 
 Options:
-  --url      Connection URL (defaults to $DATABASE_URL).
-  --out      Output file for generated models (default: stdout).
-  -h, --help Show this help.
+  --url <postgres-url>   Connection URL (default: config url, $DATABASE_URL).
+  --config <path>        Config file (default: cosmo.json, searched upward).
+  --base <path>          Generated base file (config: models.base).
+  --entry <path>         User-owned entry file (config: models.entry).
+  --metadata <path>      Metadata artifact output (config: metadata).
+  --import <specifier>   Import specifier for cosmo types (default: cosmo).
+  --schema <name>        pull: restrict to schema (repeatable; default: all).
+  --split                pull: one file per model + barrel.
+  --no-scaffold          pull: skip entry-file scaffolding.
+  --check                generate: verify the artifact is current; exit 1 on
+                         drift instead of writing.
+  --publication <name>   subscription-setup: publication name (default: cosmo).
+  --replica-identity-full <table>
+                         subscription-setup: set REPLICA IDENTITY FULL
+                         (repeatable).
+  -h, --help             Show this help.
 `;
 
-async function generate(url: string, _out?: string): Promise<void> {
-  const sql = postgres(url);
+export async function main(args: string[]): Promise<number> {
+  let parsed: ReturnType<typeof parseCliArgs>;
   try {
-    const [tables, types] = await Promise.all([
-      introspectTables(sql),
-      introspectTypes(sql),
-    ]);
-    // TODO(codegen): map introspected tables/types onto tagged model
-    // interfaces (PKey/Auto/Nullable/Enum/…) and write `--out`.
-    console.log(JSON.stringify({ tables, types }, null, 2));
-  } finally {
-    await sql.end();
+    parsed = parseCliArgs(args);
+  } catch (error) {
+    console.error(`cosmo: ${(error as Error).message}\n\n${USAGE}`);
+    return 1;
+  }
+  const { values, positionals } = parsed;
+
+  const command = positionals[0];
+  if (values.help === true || command === undefined) {
+    console.log(USAGE);
+    return command === undefined && values.help !== true ? 1 : 0;
+  }
+
+  try {
+    switch (command) {
+      case 'pull': {
+        const { config, dir } = loadConfig(getCwd(), values.config);
+        const url = requireUrl(resolveUrl(config, values.url));
+        const basePath = values.base ??
+          (config.models?.base !== undefined
+            ? resolvePath(dir, config.models.base)
+            : undefined);
+        const entryPath = values.entry ??
+          (config.models?.entry !== undefined
+            ? resolvePath(dir, config.models.entry)
+            : undefined);
+        await pull({
+          url,
+          basePath,
+          entryPath,
+          split: values.split === true,
+          scaffold: values['no-scaffold'] !== true,
+          schemas: values.schema ?? [],
+          importSource: values.import ?? config.import ?? 'cosmo',
+          log: console.log,
+        });
+        return 0;
+      }
+      case 'generate': {
+        const { config, dir } = loadConfig(getCwd(), values.config);
+        const entryPath = values.entry ??
+          (config.models?.entry !== undefined
+            ? resolvePath(dir, config.models.entry)
+            : undefined);
+        if (entryPath === undefined) {
+          throw new CliError(
+            'cosmo: no entry file (pass --entry or set models.entry in cosmo.json)',
+          );
+        }
+        const basePath = values.base ??
+          (config.models?.base !== undefined
+            ? resolvePath(dir, config.models.base)
+            : undefined);
+        const metadataPath = values.metadata ??
+          (config.metadata !== undefined
+            ? resolvePath(dir, config.metadata)
+            : undefined);
+        return generate({
+          entryPath,
+          basePath,
+          metadataPath,
+          check: values.check === true,
+          importSource: values.import ?? config.import ?? 'cosmo',
+          log: console.log,
+        });
+      }
+      case 'subscription-setup': {
+        const { config } = loadConfig(getCwd(), values.config);
+        const url = requireUrl(resolveUrl(config, values.url));
+        await subscriptionSetup({
+          url,
+          publication: values.publication ?? config.publication ?? 'cosmo',
+          replicaIdentityFull: values['replica-identity-full'] ?? [],
+          log: console.log,
+        });
+        return 0;
+      }
+      default:
+        console.error(`cosmo: unknown command '${command}'\n\n${USAGE}`);
+        return 1;
+    }
+  } catch (error) {
+    console.error(
+      error instanceof CliError ? error.message : `cosmo: ${String(error)}`,
+    );
+    return 1;
   }
 }
 
-export async function main(args: string[]): Promise<number> {
-  const { values, positionals } = parseArgs({
+function parseCliArgs(args: string[]) {
+  return parseArgs({
     args,
     allowPositionals: true,
     options: {
       url: { type: 'string' },
-      out: { type: 'string' },
+      config: { type: 'string' },
+      base: { type: 'string' },
+      entry: { type: 'string' },
+      metadata: { type: 'string' },
+      import: { type: 'string' },
+      schema: { type: 'string', multiple: true },
+      split: { type: 'boolean' },
+      'no-scaffold': { type: 'boolean' },
+      check: { type: 'boolean' },
+      publication: { type: 'string' },
+      'replica-identity-full': { type: 'string', multiple: true },
       help: { type: 'boolean', short: 'h' },
     },
   });
-
-  const command = positionals[0];
-  if (values.help || command === undefined) {
-    console.log(USAGE);
-    return command === undefined && !values.help ? 1 : 0;
-  }
-
-  switch (command) {
-    case 'generate': {
-      const url = values.url ?? getEnv('DATABASE_URL');
-      if (!url) {
-        console.error(
-          'cosmo: no connection URL (pass --url or set DATABASE_URL)',
-        );
-        return 1;
-      }
-      await generate(url, values.out);
-      return 0;
-    }
-    default:
-      console.error(`cosmo: unknown command '${command}'\n\n${USAGE}`);
-      return 1;
-  }
 }
 
-const exitCode = await main(getArgs());
-if (exitCode !== 0) exit(exitCode);
+function requireUrl(url: string | undefined): string {
+  if (url === undefined) {
+    throw new CliError(
+      'cosmo: no connection URL (pass --url, set cosmo.json url, or set DATABASE_URL)',
+    );
+  }
+  return url;
+}
+
+if (isMain(import.meta)) {
+  const exitCode = await main(getArgs());
+  if (exitCode !== 0) exit(exitCode);
+}

@@ -7,3 +7,4 @@ export * from './inputs.ts';
 export * from './query.ts';
 export * from './results.ts';
 export * from './client.ts';
+export * from './metadata.ts';

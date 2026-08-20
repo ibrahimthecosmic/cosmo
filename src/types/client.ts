@@ -9,6 +9,7 @@ import type {
   MaterializedTag,
   PKeyPart,
   ScalarKey,
+  ScalarPart,
   StripModelTags,
   Unwrap,
   UnwrapModel,
@@ -63,6 +64,23 @@ export interface ModelsCombined {
     i18n?: object;
   };
 }
+
+// The entry-file registration sugar (specs/cli.md): one line per model in the
+// user-owned entry file — `user: ModelEntry<User>` — expanding to the three
+// slots `ModelsCombined` requires (plus the `i18n` slot when the model is
+// translated). `StripModelTags` keeps view brands out of the scalar slots the
+// same way `BaseClient` keeps them out of the query machinery.
+export type ModelEntry<Model, I18n = never> = [I18n] extends [never] ? {
+    base: ScalarPart<StripModelTags<Model>>;
+    unwrapped: UnwrapModel<ScalarPart<StripModelTags<Model>>>;
+    withRelations: Model;
+  }
+  : {
+    base: ScalarPart<StripModelTags<Model>>;
+    unwrapped: UnwrapModel<ScalarPart<StripModelTags<Model>>>;
+    withRelations: Model;
+    i18n: I18n;
+  };
 
 // Client-level i18n configuration (specs/i18n.md): `langs` is the union of
 // ISO codes every `lang` knob accepts; `defaultLang` is what an omitted lang

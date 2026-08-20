@@ -4,16 +4,23 @@
     "check": "deno check src/mod.ts src/cli/main.ts tests/type-tests.ts",
     "fmt": "deno fmt",
     "lint": "deno lint",
-    "test": "deno test --allow-env --allow-net tests/"
+    "test": "deno test --allow-all tests/",
+    "test:coverage": "rm -rf .coverage && COSMO_COVERAGE_DIR=$PWD/.coverage deno test --allow-all --coverage=.coverage tests/ && deno coverage .coverage --lcov --output=.coverage/lcov.info && deno run --allow-read tests/coverage_gate.ts .coverage/lcov.info"
   },
   "fmt": {
     "semiColons": true,
     "singleQuote": true
   },
   "lint": {
-    "exclude": ["dist/"]
+    "exclude": [
+      "dist/"
+    ]
   },
-  "exclude": ["dist/", "node_modules/"],
+  "exclude": [
+    "dist/",
+    "node_modules/",
+    ".coverage/"
+  ],
   "compilerOptions": {
     "module": "esnext",
     "strict": true,
