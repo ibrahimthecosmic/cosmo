@@ -11,7 +11,9 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
 1. `src/types/` — the type layer (**complete**, regression‑tested; change it
    only with the probe → fix → pin loop below),
 2. `src/client/` — the runtime query builder (in progress),
-3. `src/cli/` — `cosmo generate`: DB introspection → tagged model interfaces,
+3. `src/cli/` — the schema pipeline: `cosmo pull` (DB introspection → tagged
+   base interfaces + cache), `cosmo generate` (entry models → metadata
+   artifact), `cosmo subscription-setup` (publication / replica identities),
 4. `specs/` — per‑feature contracts (`specs/README.md` is the roadmap).
 
 Not published to npm — installed from GitHub. Node consumers get `dist/` from
@@ -25,7 +27,8 @@ Day‑to‑day development is driven with Deno. The local Deno binary is **`flow
 
 ```sh
 flow task check   # deno check src/mod.ts, src/cli/main.ts, tests/type-tests.ts
-flow task test    # runtime tests (deno test)
+flow task test    # runtime + e2e tests (deno test; needs Postgres, see below)
+flow task test:coverage  # same + enforce 100% line/branch on src/cli, src/runtime
 flow fmt          # format
 flow lint         # lint
 pnpm run build    # tsc → dist/ (the Node artifact; also runs on git install)
@@ -60,11 +63,24 @@ src/
   mod.ts        public entry — re-exports types + createClient
   types/        the type layer; mod.ts is its barrel
   client/       runtime query builder
-  cli/          main.ts (arg parsing) + introspect.ts (pg_catalog queries)
+  cli/          main.ts, config.ts, introspect.ts, pull/emit/relations/
+                naming/cache, extract.ts + generate.ts, subscription.ts
   runtime/      env/args/exit adapters — the only runtime-specific code
 specs/          per-feature contracts; README.md = roadmap + reading guide
-tests/          models.ts (example schema fixture) + type-tests.ts (type suite)
+tests/          models.ts + type-tests.ts (type suite), integration/ (e2e:
+                fixture.sql + in-process CLI harness), coverage_gate.ts
 ```
+
+### The e2e suite and its Postgres
+
+`tests/integration/` drives the CLI in-process (`util.ts#runCli` calls `main()`,
+so coverage sees every line) against a real Postgres with PostGIS. It defaults
+to `postgres://postgres:postgres@127.0.0.1:5432/postgres`; override with
+`COSMO_TEST_ADMIN_URL`. Scratch databases `cosmo_e2e_*` are created and dropped
+per test file. `flow task test:coverage` runs the suite under `deno coverage`
+and fails on any uncovered line or branch in `src/cli/` + `src/runtime/`;
+sanctioned exceptions are `deno-coverage-ignore` ranges in the sources, each
+with a reason.
 
 ## Map of `src/types/`
 
