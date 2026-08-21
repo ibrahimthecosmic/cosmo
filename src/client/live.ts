@@ -91,8 +91,7 @@ export class LiveEngine {
   }
 
   unregister(query: LiveQuery): void {
-    const state = this.byId.get(query.id);
-    if (state === undefined) return;
+    const state = this.byId.get(query.id)!;
     if (state.timer !== undefined) clearTimeout(state.timer);
     state.rerun = false;
     this.byId.delete(query.id);
@@ -119,7 +118,11 @@ export class LiveEngine {
 
   markStale(id: number): void {
     const state = this.byId.get(id);
+    // deno-coverage-ignore-start -- a subscription destroyed between a change
+    // being buffered and its transaction committing; needs a mid-consume
+    // destroy, which no e2e sequencing can time deterministically.
     if (state === undefined) return;
+    // deno-coverage-ignore-stop
     if (state.running) {
       state.rerun = true;
       return;
@@ -134,8 +137,7 @@ export class LiveEngine {
   /** Refresh outside the throttle window (initial run, reload(), patch(),
    * page navigation). Still rides the concurrency cap. */
   runNow(query: LiveQuery): void {
-    const state = this.byId.get(query.id);
-    if (state === undefined) return;
+    const state = this.byId.get(query.id)!;
     if (state.timer !== undefined) {
       clearTimeout(state.timer);
       state.timer = undefined;

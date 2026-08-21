@@ -86,10 +86,15 @@ function sideMatches(
   for (const pred of preds) {
     const value = read(pred.column);
     if (value === undefined) continue; // invisible / TOAST ⇒ doubt
+    // deno-coverage-ignore-start -- doubt guards for states the registration
+    // side already excludes (predicates are built from the same metadata, on
+    // canonicalizable families only); kept because the values here come from
+    // the wire and "never under-invalidate" outranks dead-code hygiene.
     const column = info.byDbColumn.get(pred.column);
     if (column === undefined) continue; // drifted column ⇒ doubt
     const key = normalizeEq(column, value);
     if (key === undefined) continue; // no canonical form ⇒ doubt
+    // deno-coverage-ignore-stop
     if (!pred.keys.has(key)) return false;
   }
   return true;
