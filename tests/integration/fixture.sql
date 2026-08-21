@@ -77,7 +77,9 @@ CREATE TABLE articles (
 -- The i18n shadow table (specs/i18n.md `${Table}I18n` convention) with a
 -- weighted generated tsvector over translated sources.
 CREATE TABLE articles_i18n (
-  article_id integer NOT NULL REFERENCES articles (id),
+  -- Hard-deleting a parent cascades its translation rows (specs/i18n.md
+  -- documents the ON DELETE CASCADE DDL expectation).
+  article_id integer NOT NULL REFERENCES articles (id) ON DELETE CASCADE,
   lang text NOT NULL,
   title text NOT NULL,
   meta jsonb NOT NULL,
@@ -195,6 +197,26 @@ CREATE VIEW article_stats AS
 
 CREATE MATERIALIZED VIEW trending_articles AS
   SELECT id AS article_id, slug FROM articles;
+
+-- M3 shapes: a PK-less table addressed through its unique column, an
+-- all-defaults table (INSERT … DEFAULT VALUES), and an untagged
+-- through-target (labels) so through `delete` hard-deletes.
+CREATE TABLE api_keys (
+  token text NOT NULL UNIQUE,
+  label text NOT NULL
+);
+CREATE TABLE counters (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY
+);
+CREATE TABLE labels (
+  id serial PRIMARY KEY,
+  name text NOT NULL UNIQUE
+);
+CREATE TABLE article_labels (
+  article_id integer NOT NULL REFERENCES articles (id),
+  label_id integer NOT NULL REFERENCES labels (id),
+  PRIMARY KEY (article_id, label_id)
+);
 
 -- Colliding belongsTo derivations (coach_id and "coachId" both strip to
 -- Coach) + a third FK so this is never join-table-detected.

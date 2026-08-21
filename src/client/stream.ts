@@ -1,0 +1,163 @@
+// MutationStream (specs/mutations.md): `stream: true` bulk mutations execute
+// row-by-row inside ONE transaction — enumerated exception 3 of
+// specs/query-compilation.md — emitting each applied row. Default mode is
+// all-or-nothing (first failure → rollback → finish(0, false));
+// `continueOnError: true` wraps each row in a savepoint and commits the
+// survivors.
+import type { Sql, TransactionSql } from 'postgres';
+import { EventEmitter } from 'tseep';
+import { CosmoError } from './errors.ts';
+import type { RuntimeModel } from './schema.ts';
+import { type ClientCore, ctxFor, executeSingular } from './execute.ts';
+import {
+  compileCreate,
+  compileDelete,
+  compileRestore,
+  compileUpdate,
+} from './mutate.ts';
+import { compileFindMany } from './compile.ts';
+import { decodeRow } from './decode.ts';
+
+type Rec = Record<string, unknown>;
+
+export type StreamKind = 'create' | 'update' | 'delete' | 'restore';
+
+/** Thrown to roll the transaction back after a row failure was already
+ * emitted with its index (default, non-continueOnError mode). */
+class StreamAbort extends Error {}
+
+/** The matched-row identities for update/delete/restore streams, fetched
+ * first inside the transaction, ordered by PK for deterministic emission. */
+async function matchedKeys(
+  core: ClientCore,
+  sql: Sql,
+  model: RuntimeModel,
+  query: Rec,
+  kind: StreamKind,
+): Promise<Rec[]> {
+  const keyProps = model.meta.primaryKey;
+  const select: Rec = {};
+  const orderBy: Rec = {};
+  for (const prop of keyProps) {
+    select[prop] = true;
+    orderBy[prop] = 'asc';
+  }
+  const find: Rec = {
+    select,
+    orderBy,
+    where: query.where,
+    withDeleted: query.withDeleted,
+    onlyDeleted: kind === 'restore' ? true : query.onlyDeleted,
+  };
+  const compiled = compileFindMany(ctxFor(core, query, sql), model, find);
+  const rows = await (compiled.statement as unknown as PromiseLike<Rec[]>);
+  return rows.map((row) => decodeRow(compiled.plan, row));
+}
+
+/** The per-row singular query for one stream element. */
+function rowQuery(query: Rec, kind: StreamKind, item: Rec): Rec {
+  const projection = {
+    select: query.select,
+    omit: query.omit,
+    include: query.include,
+    lang: query.lang,
+  };
+  if (kind === 'create') return { ...projection, data: item };
+  if (kind === 'update') {
+    // The row was matched under the query's visibility flags already;
+    // address it regardless of visibility.
+    return { ...projection, where: item, data: query.data, withDeleted: true };
+  }
+  if (kind === 'delete') {
+    return {
+      ...projection,
+      where: item,
+      force: query.force,
+      withDeleted: true,
+    };
+  }
+  return { ...projection, where: item };
+}
+
+export function runMutationStream(
+  core: ClientCore,
+  model: RuntimeModel,
+  query: Rec,
+  kind: StreamKind,
+): unknown {
+  if (kind !== 'create' && model.meta.primaryKey.length === 0) {
+    throw new CosmoError(
+      `cosmo: model '${model.key}' has no primary key — a ${kind} stream cannot address its rows`,
+    );
+  }
+  const emitter = new EventEmitter<{
+    data(row: Rec, index: number): void;
+    error(error: Error, index?: number): void;
+    finish(count: number, committed: boolean): void;
+  }>();
+  const continueOnError = query.continueOnError === true;
+  let count = 0;
+
+  const runOne = async (sql: Sql, item: Rec): Promise<Rec | null> => {
+    const ctx = ctxFor(core, query, sql);
+    const compiled = kind === 'create'
+      ? compileCreate(
+        ctx,
+        model,
+        rowQuery(query, kind, item),
+        query.skipDuplicates === true,
+      )
+      : kind === 'update'
+      ? compileUpdate(ctx, model, rowQuery(query, kind, item))
+      : kind === 'delete'
+      ? compileDelete(ctx, model, rowQuery(query, kind, item))
+      : compileRestore(ctx, model, rowQuery(query, kind, item));
+    return await executeSingular(compiled);
+  };
+
+  (async () => {
+    let committed = false;
+    try {
+      await core.sql.begin(async (tx) => {
+        const items = kind === 'create'
+          ? query.data as Rec[]
+          : await matchedKeys(core, tx as unknown as Sql, model, query, kind);
+        for (let index = 0; index < items.length; index++) {
+          let row: Rec | null;
+          if (continueOnError) {
+            try {
+              row = await (tx as TransactionSql).savepoint((sp) =>
+                runOne(sp as unknown as Sql, items[index])
+              ) as Rec | null;
+            } catch (error) {
+              emitter.emit('error', error as Error, index);
+              continue;
+            }
+          } else {
+            try {
+              row = await runOne(tx as unknown as Sql, items[index]);
+            } catch (error) {
+              emitter.emit('error', error as Error, index);
+              throw new StreamAbort();
+            }
+          }
+          // null = skipped (a skipDuplicates conflict): no data event, not
+          // counted, not an error (specs/mutations.md edge cases).
+          if (row !== null) {
+            count++;
+            emitter.emit('data', row, index);
+          }
+        }
+      });
+      committed = true;
+    } catch (error) {
+      if (!(error instanceof StreamAbort)) {
+        // Whole-statement failure (connection loss, failed BEGIN, a broken
+        // matcher query): no row index to blame.
+        emitter.emit('error', error as Error);
+      }
+    }
+    emitter.emit('finish', committed ? count : 0, committed);
+  })();
+  return emitter;
+}

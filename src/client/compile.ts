@@ -135,7 +135,7 @@ interface Projection {
   plan: RowPlan;
 }
 
-interface LevelQuery extends Rec {
+export interface LevelQuery extends Rec {
   select?: Rec;
   omit?: Rec;
   include?: Rec;
@@ -657,7 +657,7 @@ export function buildOrder(
 
 // ---------------------- level assembly ----------------------
 
-interface LevelCore {
+export interface LevelCore {
   query: Fragment;
   plan: RowPlan;
   /** In JSON mode, the order keys projected for the outer jsonb_agg. */
@@ -687,7 +687,7 @@ function limitOffset(
  * distinct + limit/offset. Shared by the top level (native transport) and
  * to-many embeds (json transport, jsonb_agg applied by the caller).
  * `baseFrom`/`basePreds` carry a relation join when this level is an embed. */
-function buildLevelCore(
+export function buildLevelCore(
   ctx: Ctx,
   scope: Scope,
   query: LevelQuery,

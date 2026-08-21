@@ -45,14 +45,34 @@ export const NUMBER_COLUMN: ColumnMeta = {
 
 // ---------------------- parameter shaping ----------------------
 
-/** `<expr> = any($1::<type>[])` — the array param is explicitly cast so the
- * server never has to infer an anyarray type. `pgType` comes from
- * format_type() via the metadata, so the text is generated, not user input. */
+/** Postgres array-literal text for a JS array. Rendered by the compiler
+ * rather than through the driver's `sql.array`: its serializer for array
+ * types depends on the per-connection type fetch having completed, so a
+ * fresh connection's first statement would send bare elements. */
+export function arrayLiteral(values: readonly unknown[]): string {
+  const parts = values.map((value) => {
+    if (value === null) return 'NULL';
+    const text = value instanceof Date
+      ? value.toISOString()
+      : value instanceof Uint8Array
+      ? `\\x${
+        Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join('')
+      }`
+      : String(value);
+    return `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+  });
+  return `{${parts.join(',')}}`;
+}
+
+/** `<expr> = any($1::<type>[])` — the array rides as literal text and the
+ * explicit cast resolves it, so the server never has to infer an anyarray
+ * type. `pgType` comes from format_type() via the metadata, so the text is
+ * generated, not user input. */
 function anyList(env: OpEnv, values: unknown[], negate: boolean): Fragment {
   const { sql } = env.ctx;
   if (values.length === 0) return negate ? sql`true` : sql`false`;
   const cast = sql.unsafe(`::${env.column.pgType}[]`);
-  const list = sql`${sql.array(values as never[])}${cast}`;
+  const list = sql`${arrayLiteral(values)}${cast}`;
   return negate
     ? sql`not (${env.expr} = any(${list}))`
     : sql`${env.expr} = any(${list})`;
@@ -226,7 +246,7 @@ const rangeOps: Roster = {
 function listCompare(operator: string): OpBuilder {
   return (env, value) =>
     env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
-      env.ctx.sql.array(value as never[])
+      arrayLiteral(value as unknown[])
     }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`;
 }
 

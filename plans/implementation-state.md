@@ -13,8 +13,8 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | Type layer (`src/types/`) | ✅ complete, pinned by `tests/type-tests.ts` |
 | M1 — schema pipeline      | ✅ closed 2026-08-21 (`737b5d0`)             |
 | M2 — read path            | ✅ closed 2026-08-21                         |
-| M3 — mutations            | ⬜ next                                      |
-| M4 — subscriptions        | ⬜                                           |
+| M3 — mutations            | ✅ closed 2026-08-21                         |
+| M4 — subscriptions        | ⬜ next                                      |
 
 ## What M1 delivered
 
@@ -52,6 +52,98 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 - Fixture additions: `payments`/`places`/`bookings` gained a `user_id` FK so
   nested reads exercise every JSON-transport decode family; the fixture DB pins
   `default_text_search_config = 'simple'` to match its generated tsvectors.
+
+## What M3 delivered
+
+- The mutation path in `src/client/`: every mutation is ONE statement — a
+  data-modifying CTE chain in FK dependency order closed by either the projected
+  read-back (singular) or a count (bulk). New modules: `payload` (encode side of
+  the decode families + numeric/ScalarList/JSON-patch ops), `mutate` (the chain
+  compiler: create/update/upsert/delete/restore × singular/bulk, nested writes,
+  connect/or-create resolution, i18n shadow upserts with gap-fill,
+  `$translations`/`$deleteTranslation`), `execute` (run + check validation +
+  decode), `stream` (MutationStream row-by-row in one transaction,
+  savepoint-per-row under `continueOnError`), `transaction` (callback /
+  tuple-batch / manual `$transaction`, `$savepoint`, options). `query-promise`
+  gained batch adoption; `context.tableRef` gained post-mutation table overrides
+  (see below).
+- **The read-back visibility trick**: data-modifying CTEs are invisible to
+  same-statement table reads, so the singular read-back re-routes every written
+  table to a snapshot ∪ CTE-delta subquery (`Ctx.tableOverrides`: insert =
+  union, update = anti-join + union, delete = anti-join). The top-level FROM is
+  the root CTE itself; nested includes see the post-mutation state.
+- **Strict connects are gated, not just checked**: a plain `connect` both
+  projects a must-match count (`__chk<i>`, runtime throws not-found naming the
+  relation) and contributes an `exists(sel)` guard to the dependent write, so a
+  missing/soft-deleted target aborts the whole chain — nothing half-writes. The
+  singular read-back rides a constant spine row (`__found` + checks readable
+  even when nothing matched).
+- Tests: `tests/integration/mutation_test.ts` (23 steps) + `transaction_test.ts`
+  (5 steps) + shared `asserts.ts`; statement count == 1 asserted per non-stream
+  mutation; the M3 acceptance atomicity tests (nested create fails midway ⇒
+  nothing persisted); coverage gate stays 100% line+branch over all of `src/cli`
+  / `src/runtime` / `src/client`.
+- Fixture additions: `api_keys` (PK-less, unique-addressed), `counters`
+  (all-defaults insert), `labels`/`article_labels` (untagged through-target),
+  `articles_i18n` FK now `ON DELETE CASCADE` (the i18n.md DDL expectation).
+- **Driver bug fixed in the compiler (M2 latent too)**: `sql.array`'s serializer
+  needs the per-connection type fetch, which a fresh connection's first
+  statement races (malformed literal). All array params now render as literal
+  text (`where.ts#arrayLiteral`) + explicit cast. Known remaining driver quirk
+  (fork-level, not fixed here): the array _parser_ feeds unquoted `NULL` tokens
+  to element parsers, so NULL array elements decode as NaN/'NULL' on every read
+  path.
+- Node verified end-to-end: `dist/cli/main.js` pull/generate + `dist/mod.js`
+  mutations (nested create, i18n update, batch + manual $transaction rollback,
+  stream) against the fixture DB on a cold connection.
+
+## Decisions the specs don't pin (made in M3 — flag in review if disliked)
+
+- **Numeric op objects fold in a fixed order**: ((current + increment −
+  decrement) × multiply ÷ divide); the types allow several keys at once.
+- **Relation-op application order** inside one update payload entry: set,
+  disconnect, connect, create, update, delete. `set` = detach-all-not-in +
+  connect-each (through: delete join rows not-in + insert idempotently).
+- **belongsTo update discrimination**: an op object with a `connect` key is the
+  connect form; anything else is the bare related-row update. (A target model
+  column literally named `connect` would be misread — same stance as the `patch`
+  Shape key, but only runtime-deep.)
+- **Pairwise connect-or-create**: to-many `connect.where[i]` falls back to
+  `connect.create[i]`; elements without a create entry are strict connects.
+- **createMany compiles one chain per element** (nested writes differ per
+  element); count = sum of root-insert counts. Under `skipDuplicates`, a skipped
+  root gates its children/shadow rows, but a belongsTo target _created before_
+  the skipped root stays (it precedes the conflict).
+- **Bulk row addressing** is `(tableoid, ctid) IN (select … from sel)` — the sel
+  CTE carries the full read machinery (visibility flags, i18n laterals, relation
+  predicates); works on partitioned tables.
+- **Nested `delete` op** follows the verbs' soft-by-default rule on tagged
+  targets (no `force` spelling exists in payloads). Through-`delete` on untagged
+  targets removes join rows + targets in one chain (FK checks settle at
+  statement end); on tagged targets it soft-deletes the targets and keeps the
+  join rows.
+- **hasManyThrough `update.create`** (the odd typed key) is implemented as
+  upsert-flavored: the fallback rows are created only when the scoped update
+  matched nothing.
+- **`$translations` returns `[]` for a missing/hidden parent** (the ≥1 invariant
+  makes [] unambiguous); `$deleteTranslation` throws not-found for a missing
+  parent _or_ missing translation row, and the last-translation guard is
+  enforced in-statement (the DELETE is inert unless another row remains).
+- **Streams**: update/delete/restore streams fetch matched PKs first (ordered by
+  PK) and run per-row singular mutations addressed by PK with
+  `withDeleted: true`; `data` index is the batch index for createMany and the
+  matched-row ordinal otherwise; executeSingular's `null` (a skipDuplicates
+  conflict) is a silent skip. PK-less models reject row-addressed streams
+  synchronously.
+- **`readOnly`/`deferrable`/isolation** ride `BEGIN` via postgres.js's
+  `begin(options)`; the manual form reserves a connection and speaks
+  `begin/commit/rollback/savepoint` verbatim (savepoint names quote-escaped,
+  generated as `cosmo_sp_<n>` when omitted).
+- **updatedAt is not auto-touched** on update — no spec pins Prisma's
+  auto-`@updatedAt` behavior; `Auto<Date>` columns are DB-supplied only.
+- Two new coverage-ignore ranges in `mutate.ts`, both unreachable from the typed
+  surface: keyColumnsOf on a model with neither PK nor unique, and a guarded
+  all-defaults insert (CreatePayload demands required columns).
 
 ## Decisions the specs don't pin (made in M2 — flag in review if disliked)
 
