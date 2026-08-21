@@ -44,6 +44,13 @@ export type ColumnMeta = {
   sources?: readonly string[];
   /** TsVector per-source weights, keyed by source property. */
   weights?: Readonly<Record<string, 'A' | 'B' | 'C' | 'D'>>;
+  /** TsVector regconfig the generated expression stems with — query building
+   * passes it to `websearch_to_tsquery`. Absent when `pull` could not
+   * recover one; the server's `default_text_search_config` then rules. */
+  config?: string;
+  /** TsVector per-lang regconfig map for translated sources (a `CASE` on the
+   * shadow table's lang column); `config` carries the CASE's ELSE default. */
+  configs?: Readonly<Record<string, string>>;
 };
 
 export type RelationMeta = {

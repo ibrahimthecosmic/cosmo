@@ -13,7 +13,9 @@ import { camelCase, modelName } from './naming.ts';
 import {
   buildTypeRegistry,
   mapPgType,
+  parseTsVectorConfig,
   parseTsVectorSources,
+  type TsVectorConfig,
   type TypeRegistry,
 } from './pgtypes.ts';
 import { type DerivedRelation, deriveRelations } from './relations.ts';
@@ -342,9 +344,13 @@ function renderColumn(
   const mapped = mapPgType(column.type, registry);
   let source = mapped.source;
   let weights: Record<string, 'A' | 'B' | 'C' | 'D'> | undefined;
+  let tsConfig: TsVectorConfig | undefined;
   if (mapped.decode === 'tsvector') {
     weights = column.default !== undefined
       ? parseTsVectorSources(column.default)
+      : {};
+    tsConfig = column.default !== undefined
+      ? parseTsVectorConfig(column.default)
       : {};
     // Only columns of the model itself qualify as sources; unknown parses
     // are dropped rather than emitted broken.
@@ -418,6 +424,8 @@ function renderColumn(
       ...(weights !== undefined && Object.keys(weights).length > 0
         ? { sources: Object.keys(weights), weights }
         : {}),
+      ...(tsConfig?.config !== undefined ? { config: tsConfig.config } : {}),
+      ...(tsConfig?.configs !== undefined ? { configs: tsConfig.configs } : {}),
     },
   };
 }

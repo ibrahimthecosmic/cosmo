@@ -6,8 +6,9 @@
 -- replica identities, join tables (incl. self-join + unique-FK through).
 CREATE EXTENSION IF NOT EXISTS postgis;
 
--- The generated tsvectors below use the 'simple' configuration; align the
--- default so websearch_to_tsquery() tokenizes queries the same way.
+-- Generated tsvectors carry explicit regconfigs (pull extracts them); the
+-- database default backs the non-generated `places.plain_search`, so pin
+-- it to 'simple' for deterministic tokenizing there.
 DO $$ BEGIN
   EXECUTE format(
     'ALTER DATABASE %I SET default_text_search_config = ''simple''',
@@ -84,9 +85,15 @@ CREATE TABLE articles_i18n (
   title text NOT NULL,
   meta jsonb NOT NULL,
   content text NOT NULL,
+  -- Per-lang stemming (specs/full-text-search.md i18n interaction): the
+  -- CASE maps each row's lang to its regconfig; pull extracts the map.
   search tsvector GENERATED ALWAYS AS (
-    setweight(to_tsvector('simple', title), 'A') ||
-    setweight(to_tsvector('simple', content), 'B')
+    setweight(to_tsvector(
+      CASE lang WHEN 'bn' THEN 'simple'::regconfig
+      ELSE 'english'::regconfig END, title), 'A') ||
+    setweight(to_tsvector(
+      CASE lang WHEN 'bn' THEN 'simple'::regconfig
+      ELSE 'english'::regconfig END, content), 'B')
   ) STORED,
   PRIMARY KEY (article_id, lang)
 );

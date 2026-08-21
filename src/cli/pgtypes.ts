@@ -251,3 +251,51 @@ function splitSegments(
   }
   return segments;
 }
+
+/** The regconfig facts recoverable from a generated tsvector expression
+ * (specs/full-text-search.md runtime notes): a single literal config, or a
+ * per-lang `CASE` map with its ELSE default. */
+export interface TsVectorConfig {
+  config?: string;
+  configs?: Record<string, string>;
+}
+
+/** Best-effort parse of the `to_tsvector` config argument(s): every call
+ * must agree on one recognized shape — `'name'::regconfig`, or
+ * `CASE <col> WHEN '<lang>' THEN '<name>'::regconfig … ELSE
+ * '<name>'::regconfig END` (assumed to switch on the shadow table's lang
+ * column). Anything else yields `{}` and query building leaves the server's
+ * `default_text_search_config` in charge. */
+export function parseTsVectorConfig(expression: string): TsVectorConfig {
+  // Recognized config args contain no commas or parens, so a lazy scan up
+  // to the argument comma is exact; an arg the class excludes (nested call,
+  // single-argument to_tsvector) simply never matches.
+  const keys = new Set(
+    [...expression.matchAll(/to_tsvector\(([^,()]*),/g)]
+      .map((match) => classifyConfigArg(match[1])),
+  );
+  if (keys.size !== 1) return {};
+  const only = [...keys][0];
+  return only === undefined ? {} : JSON.parse(only) as TsVectorConfig;
+}
+
+/** One config arg → a canonical JSON key (so agreement across segments is
+ * string equality), or undefined when the shape is not recognized. */
+function classifyConfigArg(arg: string): string | undefined {
+  const trimmed = arg.trim();
+  const literal = /^'([^']+)'::regconfig$/.exec(trimmed);
+  if (literal !== null) return JSON.stringify({ config: literal[1] });
+  const branched =
+    /^CASE\s+\S+\s+((?:WHEN\s+'[^']*'(?:::text)?\s+THEN\s+'[^']*'::regconfig\s+)+)ELSE\s+'([^']*)'::regconfig\s+END$/
+      .exec(trimmed);
+  if (branched === null) return undefined;
+  const configs: Record<string, string> = {};
+  for (
+    const pair of branched[1].matchAll(
+      /WHEN\s+'([^']*)'(?:::text)?\s+THEN\s+'([^']*)'::regconfig/g,
+    )
+  ) {
+    configs[pair[1]] = pair[2];
+  }
+  return JSON.stringify({ config: branched[2], configs });
+}

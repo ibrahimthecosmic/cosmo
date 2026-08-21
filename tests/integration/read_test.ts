@@ -622,6 +622,40 @@ Deno.test('M2 read path', async (t) => {
             })
           );
           assertSame(bn.map((a: Loose) => a.id), [1], 'translated fts (bn)');
+          // Per-lang regconfig (specs/full-text-search.md): the shadow CASE
+          // maps bn → 'simple' and defaults to 'english', so an en query
+          // stems ('contents' → 'content') while a bn query stays literal.
+          const stemmed = await one(() =>
+            client.article.findMany({
+              where: { search: { query: 'contents' } },
+            })
+          );
+          assertSame(
+            stemmed.map((a: Loose) => a.id),
+            [1, 3],
+            'resolved lang maps to the english stemmer',
+          );
+          const bnLiteral = await one(() =>
+            client.article.findMany({
+              lang: 'bn',
+              where: { search: { query: 'contents' } },
+            })
+          );
+          assertSame(bnLiteral.length, 0, "bn maps to 'simple' (no stemming)");
+          // No query lang and no defaultLang: the CASE default still rules.
+          const bare = createClient({
+            connection: sql,
+            metadata,
+            custom: custom as never,
+          }) as Loose;
+          const noLang = await one(() =>
+            bare.article.findMany({ where: { search: { query: 'contents' } } })
+          );
+          assertSame(
+            noLang.map((a: Loose) => a.id),
+            [1, 3],
+            'config default without any lang',
+          );
           const plain = await one(() =>
             client.place.findMany({
               where: { plainSearch: { query: 'hello' } },
@@ -1922,6 +1956,16 @@ Deno.test('M2 read path', async (t) => {
               }),
             '_count needs a list relation',
             'to-one _count',
+          );
+          await assertThrows(
+            () =>
+              client.apiKey.findMany({
+                cursor: { token: 'tok' },
+                take: 1,
+                orderBy: { token: 'asc' },
+              }),
+            'has no primary key',
+            'cursor pagination without row identity',
           );
           await assertThrows(
             () => client.user.findMany({ page: 2 }),

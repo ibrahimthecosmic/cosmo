@@ -184,8 +184,9 @@ ride one statement, `query-compilation.md`); page navigation
 re-registration follows the page. `CursorPaginatedResult` refreshes the current
 window and recomputes `hasNext`/`hasPrev`/cursors; a deleted cursor row surfaces
 as the spec'd null-cursor state (`pagination.md`), not an error.
-`count`/`aggregate`/`groupBy` subscriptions are plain `Subscription`s over their
-result shapes.
+`count`/`aggregate` subscriptions are plain `Subscription`s over their result
+shapes; a live `groupBy` rides `PaginatedResult` (groups stay offset-only —
+`pagination.md`), degenerating to one page without `pageSize`.
 
 Implementation order (product decision): findMany/findOne/count first,
 paginate/cursor second, groupBy/aggregate last — the contract above covers all

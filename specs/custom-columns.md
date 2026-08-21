@@ -296,8 +296,10 @@ client.user.findOne({ omit: { totalFBFriends: true } }); // dead knob
 - **Custom columns in nested relation selects** work — `Select<Ref>` is the same
   type at every depth; batching is per relation level.
 - **`_count`/`distinct`/`by` and custom columns**: aggregate pickers and `omit`
-  exclude them (dead knobs); `distinct`/`by` remain unguarded like every
-  non-result knob — grouping by a computed column is a runtime rejection.
+  exclude them (dead knobs); `by` remains unguarded like every non-result knob —
+  grouping by a computed column is a runtime rejection. `distinct` excludes
+  custom keys (`DistinctKey`, `query.ts`): an app resolver never reaches SQL, so
+  `DISTINCT ON` it is unimplementable, not merely odd.
 - **Two custom columns selected at once**: independent resolver calls; deps
   deduplicated by the runtime, not the types.
 - **Resolver throw / length mismatch**: fails the whole query (silently nulling

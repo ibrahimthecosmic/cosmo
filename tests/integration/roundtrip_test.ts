@@ -237,6 +237,22 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
           video.search.weights?.meta === 'C',
         'video tsvector weights',
       );
+      assert(video.search.config === 'simple', 'literal regconfig');
+      assert(video.search.configs === undefined, 'no per-lang map on videos');
+      const articleSearch = metadata.models.article.columns.search;
+      assert(
+        articleSearch.config === 'english' &&
+          articleSearch.configs?.bn === 'simple',
+        'per-lang regconfig map from the shadow CASE',
+      );
+      assert(
+        articleSearch.generated,
+        'shadow-resident tsvector reads pull facts',
+      );
+      assert(
+        metadata.models.place.columns.plainSearch.config === undefined,
+        'non-generated tsvector has no config',
+      );
     });
 
     await t.step('metadata: uniques, enums, i18n, relations', () => {

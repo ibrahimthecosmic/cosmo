@@ -20,7 +20,8 @@ import {
   softDeletePredicate,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
-import { compileFieldCondition, compileWhere } from './where.ts';
+import { compileFieldCondition, compileWhere, tsQuery } from './where.ts';
+import { recordTable } from './footprint.ts';
 import {
   type CustomExec,
   type Decoder,
@@ -435,8 +436,18 @@ function buildRelationValue(
   }
 
   // The `pageSize: 0` embed (specs/query-compilation.md edge cases): a
-  // constant empty array, no lateral at all.
+  // constant empty array, no lateral at all. The footprint still records
+  // the relation's tables — the shape depends on them (a live `patch`
+  // could raise the page size).
   if (query.pageSize === 0) {
+    if (ctx.footprint !== undefined) {
+      const target = modelOf(ctx, relation.target).meta;
+      recordTable(ctx.footprint, target.schema, target.table);
+      if (relation.through !== undefined) {
+        const through = modelOf(ctx, relation.through).meta;
+        recordTable(ctx.footprint, through.schema, through.table);
+      }
+    }
     return {
       laterals: [],
       expr: sql`'[]'::jsonb`,
@@ -622,9 +633,9 @@ export function buildOrder(
     } else if (family === 'tsvector') {
       const { rank, dir } = value as { rank: string; dir: 'asc' | 'desc' };
       items.push({
-        expr: sql`ts_rank(${
-          colRef(ctx, scope, prop)
-        }, websearch_to_tsquery(${rank}))`,
+        expr: sql`ts_rank(${colRef(ctx, scope, prop)}, ${
+          tsQuery(ctx, column, rank)
+        })`,
         dir,
       });
     } else if (
@@ -911,12 +922,23 @@ function buildKeyset(
   return sql`(${joinFragments(ctx, branches, ' or ')})`;
 }
 
+/** Cursor pagination needs row identity for the keyset anchor
+ * (specs/metadata.md edge cases — PK-less models reject it loudly). */
+function requireCursorPk(model: RuntimeModel): void {
+  if (model.meta.primaryKey.length === 0) {
+    throw new CosmoError(
+      `cosmo: model '${model.key}' has no primary key — cursor pagination needs row identity (specs/metadata.md)`,
+    );
+  }
+}
+
 function compileCursorFind(
   ctx: Ctx,
   model: RuntimeModel,
   query: Rec,
 ): CompiledRead {
   const { sql } = ctx;
+  requireCursorPk(model);
   const take = query.take as number;
   if (take === 0 || !Number.isInteger(take)) {
     throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
@@ -1170,6 +1192,7 @@ export function compileLiveCursor(
   query: Rec,
 ): CompiledLiveCursor {
   const { sql } = ctx;
+  requireCursorPk(model);
   const take = query.take as number;
   if (take === 0 || !Number.isInteger(take)) {
     throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');

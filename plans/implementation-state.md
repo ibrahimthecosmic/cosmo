@@ -16,6 +16,42 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M3 — mutations            | ✅ closed 2026-08-21                         |
 | M4 — subscriptions        | ✅ closed 2026-08-21                         |
 
+## Post-M4 spec-audit fixes (2026-08-21)
+
+A full specs-vs-implementation audit found three unimplemented obligations; all
+three are fixed and gated:
+
+- **lang→regconfig mapping** (`full-text-search.md` runtime notes): `pull`
+  parses the generated expression's `to_tsvector` config args
+  (`pgtypes.ts#parseTsVectorConfig` — `'name'::regconfig` literal, or a per-lang
+  `CASE` with its ELSE default; disagreement/unrecognized shapes record nothing)
+  into the cache and `ColumnMeta.config`/`configs`; translated vectors read
+  their pull facts through the shadow table's cache (`extract.ts`
+  I18nExtraction.shadowCache). Query building (`where.ts#tsQuery`, used by the
+  `query` operator and rank `orderBy`) passes the resolved lang's config to
+  `websearch_to_tsquery`; no recorded config defers to the server's
+  `default_text_search_config`. The fixture's `articles_i18n.search` now maps bn
+  → 'simple' with default 'english', and read_test pins the stemming difference
+  per lang.
+- **`pageSize: 0` embeds record their footprint** (`query-compilation.md` edge
+  cases): the constant-`'[]'` shortcut now records the relation's target (and
+  through) tables so a live subscription still invalidates on them
+  (`compile.ts`, live_test step).
+- **Cursor pagination on PK-less models throws** (`metadata.md` edge cases):
+  `compile.ts#requireCursorPk` guards both the plain and live cursor compilers
+  with a CosmoError naming the model (read_test + live_test misuse entries on
+  `apiKey`).
+
+The audit's spec-vs-implementation deviations were resolved by amending the
+specs to the implemented (and pinned) behavior: live `groupBy` rides
+`PaginatedResult` (`subscriptions.md`), `distinct` excludes tsvector/custom keys
+while `by` stays unguarded (`full-text-search.md`, `custom-columns.md`), the
+i18n fallback tiebreak is smallest-`lang` not "oldest" (`i18n.md`),
+`createClient` samples say `connection` (`metadata.md`), `sourceHash` drift
+detection is `generate --check` only — no runtime hook (`metadata.md`), and
+unique-violation errors are blessed as raw driver pass-through, no `P2002`
+wrapper (`unique.md`).
+
 ## What M1 delivered
 
 - `cosmo pull` / `generate` / `subscription-setup` + `cosmo.json` (`src/cli/`),

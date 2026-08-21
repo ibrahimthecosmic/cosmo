@@ -220,5 +220,7 @@ client.article.create({
 
 - Uniqueness itself is enforced by the database (`UNIQUE`/PK constraints from
   the tag + group label); the type layer only shapes the query surface.
-- Runtime must surface `P2002`-style conflict errors on writes —
+- Unique-violation errors on writes pass through as the driver's raw error
+  (SQLSTATE 23505) — deliberately unwrapped, the `errors.ts` pass-through
+  policy; a typed conflict error would be an additive change if ever wanted.
   `skipDuplicates` semantics stay with specs/mutations.md.

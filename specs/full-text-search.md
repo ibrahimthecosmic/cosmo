@@ -110,9 +110,11 @@ is excluded from every value surface:
 - **i18n derivation**: `TsVectorTag` joins `UntranslatableTag` — derived, not a
   value column, can't be picked as a translated key.
 
-`distinct` and groupBy's `by` are deliberately left unguarded (accept any
-`ScalarKey`, search columns included) — both legal SQL over a tsvector, no trap
-to type away.
+groupBy's `by` is deliberately left unguarded (accepts any `ScalarKey`, search
+columns included) — legal SQL over a tsvector, no trap to type away. `distinct`
+excludes tsvector keys alongside custom keys (`DistinctKey`, `query.ts`):
+`DISTINCT ON` a search column compares the serialized lexeme list — the
+bare-`ORDER BY` trap in different clothes.
 
 ### Operators (`operators.ts`) and `WhereCondition`
 
@@ -212,7 +214,7 @@ type Bad3 = TsVector<Video, { nope: 'A' }>; // unknown key
 | i18n sources        | Full interaction — vector rides shadow table | Searching translated content in the reader's language is the honest behavior; per-row lang picks the stemmer. |
 | Carrier             | The bare tag                                 | No value shape exists to carry; forced the `Unwrap` hard-stop branch (see Approach).                          |
 | `omit`/picker knobs | Rejected (`SelectScalarFields` exclusion)    | Dead knobs are rejected, not ignored — the `pruned`/`lang` precedent.                                         |
-| `distinct`/`by`     | Left unguarded                               | Legal SQL, no trap; exclusion machinery would buy no safety.                                                  |
+| `distinct`/`by`     | `by` unguarded; `distinct` excludes search   | `by` is legal SQL, no trap; `DISTINCT ON` compares the serialized lexeme list — the bare-`ORDER BY` trap.     |
 
 ## Edge cases
 
@@ -256,7 +258,13 @@ type Bad3 = TsVector<Video, { nope: 'A' }>; // unknown key
 
 - DDL/introspection owns the generated column expression
   (`setweight(to_tsvector(cfg, coalesce(col, '')), 'A') || …`), the GIN index,
-  and the lang→regconfig metadata mapping.
+  and the lang→regconfig metadata mapping. `pull` recovers the mapping from the
+  expression's config args when every `to_tsvector` call agrees on one
+  recognized shape: a `'name'::regconfig` literal, or a
+  `CASE <langcol> WHEN '<lang>' THEN '<name>'::regconfig … ELSE
+  '<name>'::regconfig END`
+  (per-lang map + default). Anything else records no config and query building
+  defers to the server's `default_text_search_config`.
 - Query building (`websearch_to_tsquery` invocation, rank normalization
   constant) follows the contracts stated above.
 - Dictionary/synonym/stopword configuration is pure DDL — not modeled here.

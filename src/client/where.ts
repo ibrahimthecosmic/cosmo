@@ -274,9 +274,27 @@ const scalarListOps: Roster = {
 
 // ---------------------- full-text search ----------------------
 
+/** `websearch_to_tsquery` with the regconfig the metadata records for the
+ * column (specs/full-text-search.md): translated sources map the query's
+ * resolved lang through `configs` (`config` is the CASE's default);
+ * untranslated columns carry a single `config`. No recorded config leaves
+ * the server's `default_text_search_config` in charge. */
+export function tsQuery(
+  ctx: Ctx,
+  column: ColumnMeta,
+  query: unknown,
+): Fragment {
+  const config = column.configs?.[ctx.lang ?? ''] ?? column.config;
+  return config === undefined
+    ? ctx.sql`websearch_to_tsquery(${param(query)})`
+    : ctx.sql`websearch_to_tsquery(${param(config)}::regconfig, ${
+      param(query)
+    })`;
+}
+
 const tsVectorOps: Roster = {
   query: (env, value) =>
-    env.ctx.sql`${env.expr} @@ websearch_to_tsquery(${param(value)})`,
+    env.ctx.sql`${env.expr} @@ ${tsQuery(env.ctx, env.column, value)}`,
 };
 
 // ---------------------- JSON (shape-driven) ----------------------

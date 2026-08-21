@@ -71,6 +71,16 @@ const FIXTURE = `
     -- setweight whose weight is not a recognizable literal.
     search2 tsvector GENERATED ALWAYS AS (
       setweight(to_tsvector('english', title), chr(68)::"char")
+    ) STORED,
+    -- Disagreeing regconfigs across segments: no config is recoverable.
+    search3 tsvector GENERATED ALWAYS AS (
+      setweight(to_tsvector('simple', title), 'A') ||
+      to_tsvector('english', body)
+    ) STORED,
+    -- CASE without a literal ELSE (renders ELSE NULL::regconfig): not a
+    -- recognized config shape.
+    search4 tsvector GENERATED ALWAYS AS (
+      to_tsvector(CASE title WHEN 'ml' THEN 'simple'::regconfig END, title)
     ) STORED
   );
   CREATE VIEW v_posts AS SELECT id, title FROM posts;
@@ -477,6 +487,22 @@ export type Models = {
         assert(
           note.columns.search2.weights?.title === 'D',
           'unparseable setweight weight defaults to D',
+        );
+        assert(
+          note.columns.search.config === 'english',
+          'literal regconfig recovered from the generated expression',
+        );
+        assert(
+          note.columns.search3.config === undefined,
+          'disagreeing regconfigs recover nothing',
+        );
+        assert(
+          note.columns.search4.config === undefined,
+          'unrecognized CASE regconfig shape recovers nothing',
+        );
+        assert(
+          user.columns.search2.config === undefined,
+          'authored tsvector without a DB column has no config',
         );
         assert(
           note.columns.blob2.decode === 'json',

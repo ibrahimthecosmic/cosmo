@@ -148,7 +148,7 @@ class Extractor {
       const nonNull = type.getNonNullableType();
 
       if (hasProp(nonNull, '__tsVector')) {
-        columns[name] = this.tsVectorColumn(name, prop, nonNull, handle);
+        columns[name] = this.tsVectorColumn(name, prop, nonNull, handle, i18n);
         continue;
       }
       if (isRelation(nonNull)) {
@@ -272,8 +272,12 @@ class Extractor {
     prop: ts.Symbol,
     nonNull: ts.Type,
     handle: ModelHandle,
+    i18n: I18nExtraction | undefined,
   ): ColumnMeta {
-    const cached = handle.cacheModel.columns[name];
+    // A translated vector lives on the shadow table (specs/full-text-search.md
+    // i18n interaction) — its pull facts (generated flag, regconfig) too.
+    const cached = handle.cacheModel.columns[name] ??
+      i18n?.shadowCache[name];
     // Weights come from the `TsVector<Model, Weights>` alias args when the
     // checker preserved them, else from pull's parse of the generated-column
     // expression, else default 'D' per source key from the tag.
@@ -295,6 +299,8 @@ class Extractor {
       generated: cached?.generated ?? false,
       sources: Object.keys(weights),
       weights,
+      ...(cached?.config !== undefined ? { config: cached.config } : {}),
+      ...(cached?.configs !== undefined ? { configs: cached.configs } : {}),
     };
   }
 
@@ -597,6 +603,7 @@ class Extractor {
     }
     return {
       shadowColumns,
+      shadowCache: shadow.columns,
       meta: {
         table: shadow.table,
         schema: shadow.schema,
@@ -679,6 +686,9 @@ class Extractor {
 
 interface I18nExtraction {
   shadowColumns: Record<string, ColumnMeta>;
+  /** The shadow table's raw pull-cache columns — shadow-resident tsvectors
+   * read their generated-expression facts here. */
+  shadowCache: Record<string, CacheColumn>;
   meta: NonNullable<ModelMeta['i18n']>;
 }
 

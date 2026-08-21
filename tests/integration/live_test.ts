@@ -531,6 +531,46 @@ Deno.test('M4 live queries', async (t) => {
         },
       );
 
+      await t.step(
+        'pageSize-0 embeds keep their tables in the footprint',
+        async () => {
+          await syncStream();
+          // The embed compiles to a constant '[]', but a patch could raise
+          // the page size (specs/query-compilation.md edge cases) — the
+          // relation's tables still invalidate.
+          const direct = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              include: { Articles: { pageSize: 0 } },
+              subscribe: true,
+            }),
+            'direct-ps0',
+          );
+          const through = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              include: { UsersViaFriendShipsUser: { pageSize: 0 } },
+              subscribe: true,
+            }),
+            'through-ps0',
+          );
+          await Promise.all([direct.next('data'), through.next('data')]);
+          await admin`insert into articles (user_id, slug, tags, created_at)
+                    values (1, 'ps0', '{}', now())`;
+          await direct.next('data');
+          await admin`insert into friend_ships (user_id, friend_id)
+                    select 2, id from users where email = 'zed@x.com'`;
+          await through.next('data');
+          direct.sub.destroy();
+          through.sub.destroy();
+          // Leave later steps' data untouched.
+          await admin`delete from articles where slug = 'ps0'`;
+          await admin`delete from friend_ships
+                    where user_id = 2
+                      and friend_id = (select id from users where email = 'zed@x.com')`;
+        },
+      );
+
       await t.step('i18n shadow tables are footprint members', async () => {
         await syncStream();
         const translated = watch(client.article.findOne({
@@ -1173,6 +1213,16 @@ Deno.test('M4 live queries', async (t) => {
                   subscribe: true,
                 }),
               'non-zero integer',
+            ],
+            [
+              () =>
+                client.apiKey.findMany({
+                  cursor: { token: 'tok' },
+                  take: 1,
+                  orderBy: { token: 'asc' },
+                  subscribe: true,
+                }),
+              'has no primary key',
             ],
           ] as [() => Loose, string][]
         ) {

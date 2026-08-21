@@ -22,6 +22,8 @@ export interface CacheColumn {
    * recoverable. */
   sources?: string[];
   weights?: Record<string, 'A' | 'B' | 'C' | 'D'>;
+  config?: string;
+  configs?: Record<string, string>;
 }
 
 export interface CacheRelation {

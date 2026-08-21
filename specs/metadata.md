@@ -77,10 +77,9 @@ type CosmoMetadata = {
   `createClient` on a version it doesn't support, with a "re-run cosmo generate"
   message.
 - `sourceHash` is the drift check: `generate` hashes the resolved model sources
-  (post-`extends` merge inputs — base file + user files). A dev-mode helper
-  (`cosmo generate --check`, and a runtime warning hook the CLI docs describe)
-  compares hashes; the runtime itself cannot re-hash TS in prod and does not
-  try.
+  (post-`extends` merge inputs — base file + user files). The dev-mode helper
+  `cosmo generate --check` compares hashes; the runtime itself cannot re-hash TS
+  in prod and does not try — its drift defense is the `version` gate.
 
 ### Per-model contents
 
@@ -124,7 +123,7 @@ type CosmoMetadata = {
 ### Runtime intake
 
 ```ts
-const client = createClient({ url, metadata, custom: customConfig });
+const client = createClient({ connection, metadata, custom: customConfig });
 ```
 
 - `createClient` validates the envelope (version, structural sanity) once,
