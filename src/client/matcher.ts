@@ -128,20 +128,20 @@ export function matchChange(
   const { relation } = change;
   const liveFull = relation.keys.length > 0 &&
     relation.keys.length === relation.columns.length;
-  if (info.metaFull !== liveFull) {
+  // Drift is detectable only in the downgrade direction: an all-columns
+  // primary key is wire-indistinguishable from REPLICA IDENTITY FULL, so a
+  // not-full artifact simply self-corrects to the live key set (safe under
+  // either reading — level 2 stays off, old-side reads use real keys).
+  if (info.metaFull && !liveFull) {
     if (!info.warned) {
       info.warned = true;
       warn(
-        `cosmo: replica identity of ${relation.schema}.${relation.table} drifted from the metadata artifact (recorded ${
-          info.metaFull ? 'full' : 'not full'
-        }, stream says ${
-          liveFull ? 'full' : 'not full'
-        }) — invalidation degrades to table level; re-run \`cosmo pull\` + \`cosmo generate\``,
+        `cosmo: replica identity of ${relation.schema}.${relation.table} drifted from the metadata artifact (recorded full, the stream is not) — invalidation degrades to table level; re-run \`cosmo pull\` + \`cosmo generate\``,
       );
     }
     return [...regs.keys()];
   }
-  const identity: 'full' | ReadonlySet<string> = liveFull
+  const identity: 'full' | ReadonlySet<string> = info.metaFull
     ? 'full'
     : new Set(relation.keys.map((key) => key.name));
 
