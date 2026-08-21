@@ -1,10 +1,9 @@
 // The per-model runtime surface: the M2 read path (findOne / findMany /
-// count / aggregate / groupBy, matview $refresh) plus the M3 mutations
+// count / aggregate / groupBy, matview $refresh), the M3 mutations
 // (create/update/upsert/delete + bulk forms, restore, streams, translation
-// management). Live queries land in M4 — subscribe still throws a clear
-// not-implemented error rather than silently mis-executing.
+// management), and the M4 live queries — a `subscribe` knob on any read
+// returns the reactive surface instead of a lazy promise.
 import type { Sql } from 'postgres';
-import { notImplemented } from './errors.ts';
 import type { RuntimeModel } from './schema.ts';
 import { compileCount, compileFindMany, compileFindOne } from './compile.ts';
 import { compileAggregate, compileGroupBy } from './agg.ts';
@@ -33,16 +32,15 @@ import {
 } from './mutate.ts';
 import { runMutationStream, type StreamKind } from './stream.ts';
 import { CosmoError } from './errors.ts';
+import {
+  createSubscription,
+  isSubscribeQuery,
+  type LiveContext,
+} from './subscription.ts';
 
 type Rec = Record<string, unknown>;
 
 export type { ClientCore };
-
-function guardSubscribe(query: Rec): void {
-  if (query.subscribe === true) {
-    notImplemented('subscribe (live queries)', 'M4');
-  }
-}
 
 async function fetchRows(
   statement: PromiseLike<Rec[]>,
@@ -57,6 +55,7 @@ async function fetchRows(
 export function buildModelClient(
   core: ClientCore,
   model: RuntimeModel,
+  live: LiveContext,
 ): Rec {
   const singular = (
     verb: string,
@@ -84,7 +83,9 @@ export function buildModelClient(
 
   const client: Rec = {
     findOne: (query: Rec = {}) => {
-      guardSubscribe(query);
+      if (isSubscribeQuery(query)) {
+        return createSubscription(live, model, query, 'findOne');
+      }
       return queryPromise(async (sql?: Sql) => {
         const compiled = compileFindOne(ctxFor(core, query, sql), model, query);
         const rows = await fetchRows(compiled.statement, compiled.plan);
@@ -93,7 +94,9 @@ export function buildModelClient(
     },
 
     findMany: (query: Rec = {}) => {
-      guardSubscribe(query);
+      if (isSubscribeQuery(query)) {
+        return createSubscription(live, model, query, 'findMany');
+      }
       return queryPromise(async (sql?: Sql) => {
         const compiled = compileFindMany(
           ctxFor(core, query, sql),
@@ -107,7 +110,9 @@ export function buildModelClient(
     },
 
     count: (query: Rec = {}) => {
-      guardSubscribe(query);
+      if (isSubscribeQuery(query)) {
+        return createSubscription(live, model, query, 'count');
+      }
       return queryPromise(async (sql?: Sql) => {
         const statement = compileCount(ctxFor(core, query, sql), model, query);
         const [row] = await statement;
@@ -116,7 +121,9 @@ export function buildModelClient(
     },
 
     aggregate: (query: Rec = {}) => {
-      guardSubscribe(query);
+      if (isSubscribeQuery(query)) {
+        return createSubscription(live, model, query, 'aggregate');
+      }
       return queryPromise(async (sql?: Sql) => {
         const compiled = compileAggregate(
           ctxFor(core, query, sql),
@@ -129,7 +136,9 @@ export function buildModelClient(
     },
 
     groupBy: (query: Rec) => {
-      guardSubscribe(query);
+      if (isSubscribeQuery(query)) {
+        return createSubscription(live, model, query, 'groupBy');
+      }
       return queryPromise(async (sql?: Sql) => {
         const compiled = compileGroupBy(ctxFor(core, query, sql), model, query);
         const rows = await compiled.statement;
@@ -208,6 +217,9 @@ export function buildModelClient(
       } else {
         await sql`refresh materialized view ${view}`;
       }
+      // Replication does not cover matviews: a $refresh through this client
+      // is their one invalidation source (specs/subscriptions.md).
+      live.engine.markTableStale(model.meta.schema, model.meta.table);
     };
   }
   return client;
@@ -216,10 +228,10 @@ export function buildModelClient(
 /** Assemble the model clients + $execute over one connection — the shape
  * shared by the top-level client and both transaction clients
  * (specs/transactions.md: `$execute` lives on BaseClient itself). */
-export function buildBaseClient(core: ClientCore): Rec {
+export function buildBaseClient(core: ClientCore, live: LiveContext): Rec {
   const client: Rec = { $execute: core.sql };
   for (const model of Object.values(core.schema.models)) {
-    client[model.key] = buildModelClient(core, model);
+    client[model.key] = buildModelClient(core, model, live);
   }
   return client;
 }

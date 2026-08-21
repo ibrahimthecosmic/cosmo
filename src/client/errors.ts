@@ -4,11 +4,3 @@
 export class CosmoError extends Error {
   override name = 'CosmoError';
 }
-
-/** Surfaces that exist in the type layer but land in a later milestone
- * (specs/README.md roadmap). Throwing beats silently mis-executing. */
-export function notImplemented(surface: string, milestone: string): never {
-  throw new CosmoError(
-    `cosmo: ${surface} is not implemented yet (lands in ${milestone})`,
-  );
-}

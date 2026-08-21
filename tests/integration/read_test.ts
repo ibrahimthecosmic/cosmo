@@ -1877,12 +1877,7 @@ Deno.test('M2 read path', async (t) => {
           );
         });
 
-        await t.step('later-milestone surfaces throw clearly', async () => {
-          await assertThrows(
-            () => client.user.findMany({ subscribe: true }),
-            'lands in M4',
-            'subscribe',
-          );
+        await t.step('surface presence follows the model', () => {
           assert(
             client.payment.restore === undefined,
             'restore absent on untagged models',

@@ -257,6 +257,7 @@ export function readSeedSql(): string {
  * `dir` when done. */
 export async function generateFixtureArtifacts(
   url: string,
+  entrySource: (importSource: string) => string = fixtureEntrySource,
 ): Promise<{ dir: string; metadata: CosmoMetadata }> {
   const dir = makeProjectDir();
   const importSource = importSourceFor(dir);
@@ -275,7 +276,7 @@ export async function generateFixtureArtifacts(
   ];
   const pull = await runCli(['pull', ...flags, '--no-scaffold']);
   assert(pull.code === 0, `pull failed: ${pull.err}\n${pull.out}`);
-  Deno.writeTextFileSync(entry, fixtureEntrySource(importSource));
+  Deno.writeTextFileSync(entry, entrySource(importSource));
   const generate = await runCli([
     'generate',
     ...flags,

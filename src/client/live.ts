@@ -1,0 +1,306 @@
+// The live-query engine (specs/subscriptions.md): owns the registration
+// index, consumes the fork's transaction stream, buffers candidates per
+// (sub)transaction until commit, and paces refreshes with a trailing-edge
+// throttle under a per-client concurrency cap. The consumer path never
+// awaits I/O and never runs SQL — pure in-memory marking — so it cannot
+// trigger the replication stream's head-of-line blocking.
+import type { Sql, TransactionChange } from 'postgres';
+import { CosmoError } from './errors.ts';
+import type { RuntimeSchema } from './schema.ts';
+import { tableKey } from './footprint.ts';
+import {
+  buildTableInfos,
+  matchChange,
+  type TableInfo,
+  type TableReg,
+} from './matcher.ts';
+
+/** What the engine needs from a live subscription. The surface object owns
+ * compilation and emission; the engine owns pacing and invalidation. */
+export interface LiveQuery {
+  readonly id: number;
+  /** Registration by table key — swapped wholesale on patch()/page moves. */
+  tables: ReadonlyMap<string, TableReg>;
+  /** Trailing-edge window in ms (per-subscription override or the client
+   * default). */
+  readonly throttle: number;
+  /** Run the compiled statement once and emit. Resolves false on failure
+   * (the engine leaves the query stale and retries next window). Never
+   * throws. */
+  refresh(settled: () => boolean): Promise<boolean>;
+  /** Transport-level failure (replication stream error, publication
+   * missing) — emitted as an `error` event; never terminal by itself. */
+  transportError(error: Error): void;
+}
+
+interface QueryState {
+  query: LiveQuery;
+  /** Pending trailing-edge window. */
+  timer: ReturnType<typeof setTimeout> | undefined;
+  /** A refresh is running or queued for a slot. */
+  running: boolean;
+  /** Invalidated while running (or the refresh failed) — a new window
+   * starts when the current refresh finishes. */
+  rerun: boolean;
+}
+
+export interface LiveOptions {
+  /** Max concurrent refreshes per client (the per-query window lives on
+   * LiveQuery.throttle). */
+  concurrency: number;
+  /** Publication name the CLI provisioned (specs/cli.md). */
+  publication: string;
+}
+
+export const LIVE_DEFAULTS = { throttle: 1000, concurrency: 8 };
+
+export class LiveEngine {
+  private readonly sql: Sql;
+  private readonly options: LiveOptions;
+  private readonly infos: Map<string, TableInfo>;
+  private readonly byId = new Map<number, QueryState>();
+  private readonly byTable = new Map<string, Map<number, TableReg>>();
+  private transport: Promise<void> | undefined;
+  private connected = false;
+  private active = 0;
+  private readonly waiters: (() => void)[] = [];
+
+  constructor(sql: Sql, schema: RuntimeSchema, options: LiveOptions) {
+    this.sql = sql;
+    this.options = options;
+    this.infos = buildTableInfos(schema);
+  }
+
+  // ---------------------- registration ----------------------
+
+  register(query: LiveQuery): void {
+    this.byId.set(query.id, {
+      query,
+      timer: undefined,
+      running: false,
+      rerun: false,
+    });
+    this.index(query);
+    this.ensureTransport(query);
+  }
+
+  /** Re-index after the query's `tables` were replaced (patch, page move). */
+  swap(query: LiveQuery): void {
+    this.deindex(query.id);
+    this.index(query);
+  }
+
+  unregister(query: LiveQuery): void {
+    const state = this.byId.get(query.id)!;
+    if (state.timer !== undefined) clearTimeout(state.timer);
+    state.rerun = false;
+    this.byId.delete(query.id);
+    this.deindex(query.id);
+  }
+
+  private index(query: LiveQuery): void {
+    for (const [key, reg] of query.tables) {
+      const regs = this.byTable.get(key);
+      if (regs === undefined) {
+        this.byTable.set(key, new Map([[query.id, reg]]));
+      } else regs.set(query.id, reg);
+    }
+  }
+
+  private deindex(id: number): void {
+    for (const [key, regs] of this.byTable) {
+      regs.delete(id);
+      if (regs.size === 0) this.byTable.delete(key);
+    }
+  }
+
+  // ---------------------- the walker (trailing-edge throttle) --------------
+
+  markStale(id: number): void {
+    const state = this.byId.get(id);
+    // deno-coverage-ignore-start -- a subscription destroyed between a change
+    // being buffered and its transaction committing; needs a mid-consume
+    // destroy, which no e2e sequencing can time deterministically.
+    if (state === undefined) return;
+    // deno-coverage-ignore-stop
+    if (state.running) {
+      state.rerun = true;
+      return;
+    }
+    if (state.timer !== undefined) return; // window already open — coalesce
+    state.timer = setTimeout(() => {
+      state.timer = undefined;
+      void this.run(state);
+    }, state.query.throttle);
+  }
+
+  /** Refresh outside the throttle window (initial run, reload(), patch(),
+   * page navigation). Still rides the concurrency cap. */
+  runNow(query: LiveQuery): void {
+    const state = this.byId.get(query.id)!;
+    if (state.timer !== undefined) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
+    if (state.running) {
+      state.rerun = true;
+      return;
+    }
+    void this.run(state);
+  }
+
+  /** No further refresh scheduled at this instant — the `last` flag of the
+   * emit contract. Read mid-refresh, a pending re-invalidation shows as
+   * `rerun`. */
+  settled(id: number): boolean {
+    const state = this.byId.get(id);
+    return state === undefined ||
+      (state.timer === undefined && !state.rerun);
+  }
+
+  private async run(state: QueryState): Promise<void> {
+    state.running = true;
+    if (this.active >= this.options.concurrency) {
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+    this.active++;
+    let ok = false;
+    try {
+      ok = await state.query.refresh(() => this.settled(state.query.id));
+    } finally {
+      this.active--;
+      this.waiters.shift()?.();
+      state.running = false;
+      // Gone mid-refresh (destroy() during the await) — nothing to reschedule.
+      if (this.byId.get(state.query.id) === state) {
+        if (!ok || state.rerun) {
+          state.rerun = false;
+          state.timer = setTimeout(() => {
+            state.timer = undefined;
+            void this.run(state);
+          }, state.query.throttle);
+        }
+      }
+    }
+  }
+
+  /** Matview `$refresh` rides this client, not replication
+   * (specs/subscriptions.md interactions): mark its subscriptions stale. */
+  markTableStale(schema: string, table: string): void {
+    const regs = this.byTable.get(tableKey(schema, table));
+    if (regs === undefined) return;
+    for (const id of regs.keys()) this.markStale(id);
+  }
+
+  // ---------------------- transport ----------------------
+
+  private ensureTransport(query: LiveQuery): void {
+    this.transport ??= this.start().catch((error: Error) => {
+      // Loud, actionable, and retriable: the next subscribe (or reload)
+      // attempts the setup again.
+      this.transport = undefined;
+      throw error;
+    });
+    this.transport.catch((error: Error) => query.transportError(error));
+  }
+
+  private async start(): Promise<void> {
+    const { publication } = this.options;
+    const configured =
+      (this.sql.options as unknown as { publications?: unknown }).publications;
+    if (configured !== publication) {
+      throw new CosmoError(
+        `cosmo: live queries need the replication stream to read publication "${publication}", but the postgres() instance was configured with \`publications: ${
+          JSON.stringify(configured)
+        }\` — construct it with \`publications: '${publication}'\`, or hand createClient the connection URL instead`,
+      );
+    }
+    const rows = await this
+      .sql`select 1 from pg_publication where pubname = ${publication}`;
+    if (rows.length === 0) {
+      throw new CosmoError(
+        `cosmo: publication "${publication}" does not exist in this database — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) once, with sufficient privileges`,
+      );
+    }
+    await this.sql.subscribe(
+      'transaction',
+      (changes) => this.consume(changes),
+      () => this.onSubscribed(),
+      (error) => this.onStreamError(error),
+    );
+  }
+
+  private onSubscribed(): void {
+    if (!this.connected) {
+      this.connected = true;
+      return;
+    }
+    // Reconnect: the slot is TEMPORARY (at-most-once) — anything between
+    // loss and re-establish is gone, so every registered query is stale.
+    for (const id of this.byId.keys()) this.markStale(id);
+  }
+
+  private onStreamError(error: Error): void {
+    for (const state of this.byId.values()) {
+      state.query.transportError(error);
+    }
+  }
+
+  // ---------------------- the consumer ----------------------
+
+  /** One committed transaction in, stale marks out. Buffers candidate ids
+   * per (sub)xid; an `abort` marker discards that subtransaction's
+   * contribution; iterator end (COMMIT) merges survivors; iterator
+   * rejection (whole-transaction abort or connection loss) discards all.
+   * Pure in-memory marking — no awaits beyond the iterator itself. */
+  private async consume(
+    changes: AsyncIterable<TransactionChange>,
+  ): Promise<void> {
+    const buffers = new Map<number, Set<number>>();
+    const bufferFor = (xid: number): Set<number> => {
+      const existing = buffers.get(xid);
+      if (existing !== undefined) return existing;
+      const created = new Set<number>();
+      buffers.set(xid, created);
+      return created;
+    };
+    try {
+      for await (const change of changes) {
+        if (change.command === 'abort') {
+          buffers.delete(change.xid);
+          continue;
+        }
+        if (change.command === 'truncate') {
+          const buffer = bufferFor(change.xid);
+          for (const relation of change.relations) {
+            const regs = this.byTable.get(
+              tableKey(relation.schema, relation.table),
+            );
+            if (regs === undefined) continue;
+            for (const id of regs.keys()) buffer.add(id);
+          }
+          continue;
+        }
+        const key = tableKey(change.relation.schema, change.relation.table);
+        const regs = this.byTable.get(key);
+        if (regs === undefined) continue;
+        const ids = matchChange(
+          regs,
+          this.infos.get(key),
+          change,
+          console.warn,
+        );
+        if (ids.length === 0) continue;
+        const buffer = bufferFor(change.xid);
+        for (const id of ids) buffer.add(id);
+      }
+      for (const buffer of buffers.values()) {
+        for (const id of buffer) this.markStale(id);
+      }
+    } catch {
+      // Whole-transaction abort or connection loss: nothing committed —
+      // discard. Connection loss additionally reaches onSubscribed() when
+      // the stream re-establishes, which marks everything stale.
+    }
+  }
+}

@@ -183,6 +183,13 @@ export type Result<
     : _Omitted,
 > = CorrelateDiscriminator<Model, _Combined, _Select, _Include>;
 
+// Live-query emissions (specs/subscriptions.md emit contract): every `data`
+// carries the FULL result of a fresh run of the compiled statement — never a
+// delta. `last` is the SETTLED marker: `true` when no further refresh is
+// scheduled for this subscription at emit time, `false` when another
+// throttle window is already pending (a UI may skip rendering non-settled
+// emissions). `error` covers refresh and transport failures and is never
+// terminal by itself — reconnects mark the subscription stale and retry.
 export type SubscriptionEvents<Q, R> = {
   data: (data: R, last: boolean) => void;
   error: (error: Error) => void;

@@ -14,7 +14,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M1 — schema pipeline      | ✅ closed 2026-08-21 (`737b5d0`)             |
 | M2 — read path            | ✅ closed 2026-08-21                         |
 | M3 — mutations            | ✅ closed 2026-08-21                         |
-| M4 — subscriptions        | ⬜ next                                      |
+| M4 — subscriptions        | ✅ closed 2026-08-21                         |
 
 ## What M1 delivered
 
@@ -96,6 +96,122 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 - Node verified end-to-end: `dist/cli/main.js` pull/generate + `dist/mod.js`
   mutations (nested create, i18n update, batch + manual $transaction rollback,
   stream) against the fixture DB on a cold connection.
+
+## What M4 delivered
+
+- Live queries in `src/client/`: a `subscribe` knob (now
+  `true | { throttle?: number }`) on every read surface returns the reactive
+  Subscription / PaginatedResult / CursorPaginatedResult instead of a lazy
+  promise. New modules: `footprint` (compile-time table/column recording +
+  equality-conjunct extraction with per-family value normalization), `matcher`
+  (change → candidates per command × replica identity, levels 1–3), `live`
+  (LiveEngine: registration index, transaction-stream consumer with per-(sub)xid
+  buffers, trailing-edge walker with a per-client concurrency cap, reconnect
+  mark-all-stale, lazy publication verify), `subscription` (the surface objects:
+  emit contract, patch/reload/destroy, offset/cursor/groupBy pagination).
+  Compile additions: `compileLiveList` / `compileLiveCursor` (jsonb-wrapped
+  single statements: page slice + count, or window+1 peek + anchored-outside
+  probe) and `compileGroupByLive` (transport-aware aggregate cells; exact
+  carriers ride text inside jsonb).
+- Type-layer changes (both pinned): the knob widening in `query.ts`/`client.ts`
+  (`SubscribeKnob`) and the documented settled-flag semantics on
+  `SubscriptionEvents.data`.
+- `createClient` gained
+  `subscribe: { publication ('cosmo'), throttle (1000ms),
+  concurrency (8) }`;
+  string connections get `publications` configured automatically; matview
+  `$refresh` marks its subscriptions stale.
+- **Fork release v3.6.1** (pinned): the subscribe reconnect path had an
+  unhandled rejection (Node process killer) plus a permanent hang —
+  `stream.on('close', sql.close)` erased the already-closed connection from the
+  queues, stranding the re-init's queries. Both close paths now funnel into one
+  serialized, guarded `reestablish()` loop with backoff and fresh TEMPORARY slot
+  names per attempt; attempt errors forward to the subscribers' onerror.
+  Regression test upstream (walsender termination).
+- Tests: `tests/integration/live_test.ts` (22 steps) — the acceptance matrix:
+  invalidation per command × replica identity (default PK / USING INDEX / FULL /
+  post-pull drift), TOAST conservatism, level-2 read-set precision, equality
+  routing incl. IN / IS NULL / uuid case / `date` truncation, self-relation
+  scope rule, i18n shadow + polymorphic + through footprints, matview
+  `$refresh`, throttle bounds under sustained writes, concurrency cap, all
+  reactive surfaces incl. page/cursor navigation and null-cursor state,
+  patch/reload/destroy semantics, refresh-failure retry, streamed transactions
+  (subxact abort markers, top-level abort) via `logical_decoding_work_mem`,
+  reconnect reset via `pg_terminate_backend`, transaction-client scope, and the
+  publication failure modes. Coverage gate: 100 % line+branch over all of
+  `src/cli` / `src/runtime` / `src/client`.
+- Node verified end-to-end: `dist/cli/main.js` pull/generate/subscription-setup
+  - `dist/mod.js` live findOne (app resolver re-runs per emit), paginated live,
+    and a self-write reaching the subscription via replication, on a cold
+    connection.
+
+## Decisions the specs don't pin (made in M4 — flag in review if disliked)
+
+- **The level-3 "equality index" is per-registration value sets** (normalized
+  keys checked per change), not a global table→column→value map — identical
+  observable fan-out, O(regs-on-table) per change; the global map is a scale
+  optimization deferred until profiling demands it.
+- **Equality extraction**: top-level `eq` / `isNull: true` / `in` conjuncts
+  only; every other conjunct (other operators, relation blocks, OR/NOT,
+  full-text) is simply ignored — predicates AND together, so indexing a conjunct
+  subset can only over-invalidate. Families with a canonical form:
+  number/decimal (via Number), bigint, string, time, uuid (lowercased), boolean,
+  date (`date` columns truncate to the day; timestamps key on epoch ms), enums.
+  Everything else ⇒ no narrowing for that conjunct.
+- **Root-single-scope rule**: equality narrowing turns off when the root table
+  is read by a second scope (self-relation embed, cursor anchor, polymorphic
+  self-arm) — those scopes read rows the root `where` never filtered. Scope
+  counting rides the footprint.
+- **Level-2 read sets** come from colRef during compile (predicates, order,
+  projection, join columns); CustomSql marks the whole table 'all'. A
+  predicate-less `count()` reads zero columns and is provably unaffected by
+  updates under FULL — it refreshes only on insert/delete/truncate.
+- **Drift detection is downgrade-only**: `pull` said FULL but the stream is not
+  ⇒ warn once (console.warn) + degrade the table to level 1. The opposite
+  direction is wire-indistinguishable from an all-columns PK, so a not-full
+  artifact silently self-corrects to the live key set (safe under either
+  reading; level 2 stays off).
+- **Unknown tables** (i18n shadow tables, out-of-artifact tables) match at level
+  1; unknown or json-family columns count as changed (doubt).
+- **Walker mechanics**: a mark during a running refresh sets a rerun flag (one
+  follow-up window); a failed refresh emits `error` and reschedules a window
+  (retry by construction); reload/patch/page-navigation run immediately but
+  still ride the concurrency cap.
+- **PaginatedResult**: data + count are ONE statement (jsonb page slice +
+  `count(*)` reading the same unlimited CTE — the count is known even on an
+  out-of-range empty page). No `pageSize` ⇒ one page, `pageSize` property
+  Infinity. `jump()` validates 1-based integers and allows beyond-range pages;
+  `next`/`prev` clamp at the edges; page navigation emits loading + immediate
+  data (no `patch` event). groupBy live rides the same wrapper with exact
+  carriers (`sum(bigint)`, decimal strings) cast to text inside the json.
+- **CursorPaginatedResult**: one statement fetches |take|+1 (peek) plus an
+  anchored-outside existence probe (`not <keyset>`); reversed walks flip the
+  peek onto hasPrev; `skip > 0` with a non-empty keyset counts as hasPrev
+  (lead-in rows). `next()`/`prev()` keep the user's `skip` and force the take
+  sign (with `skip: 0` the anchor row repeats — cursor is inclusive, Prisma
+  parity). Empty window ⇒ null cursors, no peeks, `next`/`prev` no-op. PKs the
+  projection omitted ride internally and are stripped after resolvers.
+- **patch()** replaces the query wholesale except `select`/`include`/`omit`/
+  `subscribe` (the originals win over anything a collapsed Omit let through),
+  emits `patch` → `loading` → fresh data, and re-validates per surface: an
+  offset list refuses cursor fields, a cursor surface requires `cursor`+`take`
+  and refuses page fields, groupBy requires a non-empty `by`.
+- **destroy() is idempotent**; patch/reload/jump/next/prev on a destroyed
+  subscription throw CosmoError. Subscriptions created through a transaction
+  client register on the client-scope engine and refresh on the pool connection
+  (never the transaction's).
+- **Publication wiring**: a hand-constructed postgres() instance must carry
+  `publications: '<publication>'` (loud CosmoError otherwise, at first
+  subscribe); transport setup failures are retried on the next subscribe or
+  reload. The publication check + `sql.subscribe` are the sanctioned extra
+  statements (once per client).
+- Two coverage-ignore ranges added: the matcher's wire-doubt guards (states the
+  registration side already excludes — kept because the values come off the
+  wire) and the engine's markStale-after-destroy race (needs a mid-consume
+  destroy no e2e sequencing can time).
+- Test-local fixture DDL (not in fixture.sql): `friend_ships` gains
+  `note text` + `meta jsonb` before `pull` (TOAST + json-doubt coverage), and
+  the live entry file adds a CustomSql `noteLength` to FriendShip.
 
 ## Decisions the specs don't pin (made in M3 — flag in review if disliked)
 
