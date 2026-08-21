@@ -52,6 +52,18 @@ detection is `generate --check` only — no runtime hook (`metadata.md`), and
 unique-violation errors are blessed as raw driver pass-through, no `P2002`
 wrapper (`unique.md`).
 
+Follow-ups on the audit's minor findings: the compiled-statement/decode-plan
+cache is now on the plan's Deferred list and `query-compilation.md`'s runtime
+note states the actual contract (per-statement alias counter ⇒ stable SQL text ⇒
+the driver's prepared statements cache; the app-side cache needs a
+value-placeholder refactor) — determinism itself is pinned by a read_test step
+asserting identical SQL text across parameter values. Type-tests gained the two
+unexercised claims: `FKey<UUID>`/uuid-keyed relations (synthetic
+`UuidNode`/`UuidEntry` pair) and bare `Geometry` + `GeometryCollection`
+(synthetic `GeoBag`). The "head-of-line safety" acceptance item stays untested
+by design — structural (the stream consumer has no awaits/SQL), documented in
+`live.ts`'s module header.
+
 ## What M1 delivered
 
 - `cosmo pull` / `generate` / `subscription-setup` + `cosmo.json` (`src/cli/`),

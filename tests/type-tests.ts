@@ -29,6 +29,7 @@ import type {
   AggregateQuery,
   AggregateResult,
   Auto,
+  BelongsTo,
   Client,
   CosmoMetadata,
   CreatePayload,
@@ -38,8 +39,10 @@ import type {
   Enum,
   FindOneQuery,
   FKey,
+  Geometry,
   GeoShape,
   GroupByQuery,
+  HasMany,
   HasOneThrough,
   I18nTable,
   Include,
@@ -1372,6 +1375,35 @@ type _sc10 = Expect<
   Eq<Awaited<typeof feeSumPromise>['_sum']['fee'], bigint | null>
 >;
 
+// FKey<UUID> stacking + uuid-keyed relations (specs/scalars.md edge cases):
+// the relation machinery is generic over the tag stack — no fixture model
+// keys a relation by uuid, so a synthetic pair pins the claim.
+interface UuidNode {
+  id: PKey<Auto<UUID>>;
+  label: string;
+  Entries: HasMany<UuidEntry, 'Node'>;
+}
+interface UuidEntry {
+  id: PKey<Auto<Numeric<number>>>;
+  nodeId: FKey<UUID>;
+  Node: BelongsTo<UuidNode, 'id', 'Entries', UuidEntry, 'nodeId'>;
+}
+type _uk1 = Expect<Eq<Unwrap<UuidEntry['nodeId']>, string>>;
+type _uk2 = Expect<Eq<UniqueWhere<UuidNode>['id'], string>>;
+const _uk3: Where<UuidEntry> = {
+  nodeId: uuidA,
+  Node: { label: { startsWith: 'x' } },
+};
+const _uk4: CreatePayload<UuidEntry> = {
+  Node: { connect: { where: { id: uuidA } } },
+};
+const _uk5: Where<UuidEntry> = {
+  // @ts-expect-error uuid FKs keep the identity-only roster — no string ops
+  nodeId: { contains: '4f' },
+};
+type UuidEntryRow = Result<UuidEntry, { Node: true }>;
+type _uk6 = Expect<Eq<UuidEntryRow['Node']['id'], string>>;
+
 // ---------------- Enums (specs/enums.md) -----------------------------------
 
 type Revision = Models['revision']['withRelations'];
@@ -1786,6 +1818,32 @@ void client.place.aggregate({
     location: true,
   },
 });
+
+// Bare `Geometry` (mixed subtypes) + GeometryCollection (specs/postgis.md):
+// runtime-covered by the fixture's route/any_geom columns; pinned here since
+// no tests/models.ts column spells them. Predicates stay cross-subtype; the
+// write carrier keeps the declared subtype.
+interface GeoBag {
+  id: PKey<Auto<Numeric<number>>>;
+  anyGeom: Geometry;
+  shapes: Geometry<'GeometryCollection'>;
+}
+declare const lineArg: GeoShape<'LineString'>;
+declare const collectionValue: GeoShape<'GeometryCollection'>;
+const _gb1: Where<GeoBag> = {
+  anyGeom: { intersects: here, contains: lineArg },
+  shapes: { intersects: here },
+};
+type _gb2 = Expect<Eq<Unwrap<GeoBag['anyGeom']>, GeoShape & { srid?: 4326 }>>;
+const _gb3: CreatePayload<GeoBag> = {
+  anyGeom: lineArg,
+  shapes: collectionValue,
+};
+const _gb4: CreatePayload<GeoBag> = {
+  anyGeom: here,
+  // @ts-expect-error a GeometryCollection column writes only collections
+  shapes: here,
+};
 
 // ---------------- Ranges (specs/ranges.md) ----------------------------------
 

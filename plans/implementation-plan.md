@@ -157,3 +157,8 @@ synthesized events.
 - Class statics as config sugar merging into `CustomConfig`.
 - Subscription dedup/result-sharing across identical queries.
 - Durable replication slots (tracks the fork's future work).
+- App-side compiled-statement/decode-plan cache per (model, select shape) —
+  determinism (stable SQL text, pinned e2e) already lets the driver's prepared
+  statements cache; parameter values interpolate at fragment-build time, so the
+  app-side cache needs a value-placeholder refactor to beat recompilation
+  (`query-compilation.md` runtime notes).

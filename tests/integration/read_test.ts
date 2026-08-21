@@ -95,7 +95,15 @@ Deno.test('M2 read path', async (t) => {
       // One pinned connection: the driver's one-time array-type catalog
       // fetch happens per connection and must not pollute the
       // statement-count assertions (warmed up below).
-      const sql = postgres(url, { max: 1, debug: () => statements++ });
+      const captured: string[] = [];
+      let capture = false;
+      const sql = postgres(url, {
+        max: 1,
+        debug: (_conn: number, query: string) => {
+          statements++;
+          if (capture) captured.push(query);
+        },
+      });
 
       const custom = {
         user: {
@@ -1910,6 +1918,44 @@ Deno.test('M2 read path', async (t) => {
             'single statement matches naive reference',
           );
         });
+
+        await t.step(
+          'compilation is deterministic per query shape',
+          async () => {
+            // The alias counter is per statement, so one query shape always
+            // yields one SQL text — the property that lets the driver's
+            // prepared-statement cache do the caching
+            // (specs/query-compilation.md runtime notes).
+            const run = (id: number, name: string) =>
+              one(() =>
+                client.user.findMany({
+                  where: { id: { gt: id }, name: { startsWith: name } },
+                  include: {
+                    Articles: {
+                      select: { slug: true },
+                      where: { tags: { contains: ['t1'] } },
+                      orderBy: { createdAt: 'desc' },
+                    },
+                  },
+                  orderBy: { id: 'asc' },
+                  page: 1,
+                  pageSize: 10,
+                })
+              );
+            capture = true;
+            await run(0, 'A');
+            const first = captured.splice(0);
+            await run(5, 'B');
+            const second = captured.splice(0);
+            capture = false;
+            assertSame(first.length, 1, 'one captured statement per run');
+            assertSame(
+              first,
+              second,
+              'identical SQL text across parameter values',
+            );
+          },
+        );
 
         await t.step('surface presence follows the model', () => {
           assert(

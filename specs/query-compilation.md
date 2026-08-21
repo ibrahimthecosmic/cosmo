@@ -172,8 +172,13 @@ there's no consumer otherwise).
 - SQL is built on the postgres.js fork's tagged-template/fragment API —
   fragments compose the laterals; no string concatenation of identifiers outside
   the driver's escaping.
-- The decode plan (JSON-flattened type rehydration) is derived once per (model,
-  select shape) and cached with the compiled statement.
+- Compilation is deterministic per query shape: the alias counter is per
+  statement, so identical shapes yield identical SQL text (pinned by an e2e
+  text-equality test) and the driver's prepared-statement cache does the
+  caching. An app-side (model, select shape) → statement/decode-plan cache is a
+  sanctioned later optimization (`plans/implementation-plan.md` Deferred) —
+  parameter values interpolate at fragment-build time, so it needs a placeholder
+  refactor to beat recompilation.
 - M2's acceptance gate: an integration suite asserting **statement count == 1**
   per contract operation (driver-level statement counter), plus result parity
   against naive multi-query reference implementations for nested reads.
