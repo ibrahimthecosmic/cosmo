@@ -92,6 +92,6 @@ the milestone roadmap:
    map (see `CLAUDE.md`).
 2. Show the model-author's syntax, then the client surface it enables, with
    typed examples.
-3. Include a `flow check`-verified snippet proving the types behave; pin it in
+3. Include a `deno check`-verified snippet proving the types behave; pin it in
    `tests/type-tests.ts` when it lands.
 4. Note interactions with other specs and any "Runtime:" obligations.

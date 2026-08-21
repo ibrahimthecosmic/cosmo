@@ -2,7 +2,7 @@
 //
 // This file is never executed — it exists to be type-checked:
 //
-//   flow check playground/type-tests.ts   (or: flow task check)
+//   deno check playground/type-tests.ts   (or: deno task check)
 //
 // Each assertion either constructs a type that must be accepted, or pins a
 // rejection with `@ts-expect-error` — an unused directive fails the check, so

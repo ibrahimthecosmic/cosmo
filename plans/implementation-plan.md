@@ -11,9 +11,8 @@ gates the next; within a milestone, work items are ordered by dependency.
   Deviations go back through a spec change, not around it.
 - The type layer is regression-pinned. Any type change (there are exactly two
   planned — see M4) goes through the probe → fix → pin loop in `CLAUDE.md`.
-- Every milestone verifies on both runtimes: `flow task check` +
-  `flow task
-  test` (Deno) and `pnpm run build` (Node), plus integration tests
+- Every milestone verifies on both runtimes: `deno task check` +
+  `deno task test` (Deno) and `pnpm run build` (Node), plus integration tests
   against a real Postgres (dockerized fixture DB seeded to exercise the
   `tests/models.ts` patterns).
 - **100% e2e/integration coverage is a gate, not a goal.** Every milestone's
@@ -33,7 +32,7 @@ suite (`tests/type-tests.ts`), not by runtime coverage.
 Mechanics:
 
 - Coverage is collected with `deno test --coverage` (added to the `test` task as
-  `flow task test:coverage`) and reported with `deno coverage --lcov`; the gate
+  `deno task test:coverage`) and reported with `deno coverage --lcov`; the gate
   fails the run below 100% for the milestone's in-scope modules.
 - The dockerized fixture DB is the substrate for all integration tests; unit
   tests may exist for tricky internals, but they do not count toward the gate —
@@ -53,7 +52,7 @@ Mechanics:
 The value-level schema; nothing else can execute without it.
 
 1. `CosmoMetadata` type (`src/types/metadata.ts`, exported from `src/mod.ts`),
-   plus a `flow check` probe pinning a sample artifact `satisfies` it.
+   plus a `deno check` probe pinning a sample artifact `satisfies` it.
 2. Introspection gap fixes in `src/cli/introspect.ts`: unique
    constraints/indexes, `pg_attribute.attgenerated`, `relreplident` (+ identity
    index).
@@ -70,7 +69,7 @@ The value-level schema; nothing else can execute without it.
 
 Acceptance: round-trip a fixture DB → `pull` → hand-add entry-file semantics
 (Custom column, DeletedAt) → `generate` → emitted models and metadata pass
-`flow task check` / `flow fmt --check`; `generate --check` goes red when a model
+`deno task check` / `deno fmt --check`; `generate --check` goes red when a model
 is edited without regenerating; re-`pull` after a DB migration touches only the
 base file. Coverage gate: 100% e2e coverage of `src/cli/` and `src/runtime/`,
 driven through the `pull`/`generate`/`subscription-setup` commands against the
