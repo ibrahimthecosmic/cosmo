@@ -94,3 +94,8 @@ INSERT INTO auth.users (login, level) VALUES ('root', 'grant');
 INSERT INTO edge_cases (coach_id, "coachId", auth_user_id) VALUES (1, 2, 1);
 
 REFRESH MATERIALIZED VIEW trending_articles;
+
+-- M3 seed: labels linked through article_labels, and a PK-less api key.
+INSERT INTO labels (name) VALUES ('news'), ('tech'), ('idle');
+INSERT INTO article_labels (article_id, label_id) VALUES (1, 1), (1, 2), (3, 1);
+INSERT INTO api_keys (token, label) VALUES ('k-alpha', 'alpha');

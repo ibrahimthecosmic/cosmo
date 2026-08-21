@@ -139,14 +139,18 @@ import type {
   View,
 } from '${importSource}';
 import type {
+  ApiKeysBase,
+  ArticleLabelsBase,
   ArticlesBase,
   ArticleStatsBase,
   AssignmentsBase,
   AuthUsersBase,
   BookingsBase,
   CommentsBase,
+  CountersBase,
   EdgeCasesBase,
   FriendShipsBase,
+  LabelsBase,
   PageViewsBase,
   PaymentsBase,
   PlacesBase,
@@ -214,6 +218,10 @@ export interface ArticleStats extends ArticleStatsBase {}
 export interface TrendingArticle extends TrendingArticlesBase {}
 export interface AuthUser extends AuthUsersBase {}
 export interface EdgeCase extends EdgeCasesBase {}
+export interface ApiKey extends ApiKeysBase {}
+export interface Counter extends CountersBase {}
+export interface Label extends LabelsBase {}
+export interface ArticleLabel extends ArticleLabelsBase {}
 
 export type Models = {
   user: ModelEntry<User>;
@@ -232,6 +240,10 @@ export type Models = {
   trendingArticle: ModelEntry<MaterializedView<TrendingArticle>>;
   authUser: ModelEntry<AuthUser>;
   edgeCase: ModelEntry<EdgeCase>;
+  apiKey: ModelEntry<ApiKey>;
+  counter: ModelEntry<Counter>;
+  label: ModelEntry<Label>;
+  articleLabel: ModelEntry<ArticleLabel>;
 };
 `;
 }

@@ -1,35 +1,42 @@
-// The per-model runtime surface. M2 ships the read path (findOne / findMany
-// / count / aggregate / groupBy) plus matview $refresh; mutations land in
-// M3 and live queries in M4 — those members throw a clear not-implemented
-// error rather than silently mis-executing (plans/implementation-state.md).
+// The per-model runtime surface: the M2 read path (findOne / findMany /
+// count / aggregate / groupBy, matview $refresh) plus the M3 mutations
+// (create/update/upsert/delete + bulk forms, restore, streams, translation
+// management). Live queries land in M4 — subscribe still throws a clear
+// not-implemented error rather than silently mis-executing.
 import type { Sql } from 'postgres';
-import type { Ctx } from './context.ts';
 import { notImplemented } from './errors.ts';
-import type { RuntimeModel, RuntimeSchema } from './schema.ts';
+import type { RuntimeModel } from './schema.ts';
 import { compileCount, compileFindMany, compileFindOne } from './compile.ts';
 import { compileAggregate, compileGroupBy } from './agg.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
 import { queryPromise } from './query-promise.ts';
+import {
+  type ClientCore,
+  ctxFor,
+  executeCount,
+  executeSingular,
+  notFound,
+} from './execute.ts';
+import {
+  compileCreate,
+  compileCreateMany,
+  compileDelete,
+  compileDeleteMany,
+  compileDeleteTranslation,
+  type CompiledMutation,
+  compileRestore,
+  compileRestoreMany,
+  compileTranslations,
+  compileUpdate,
+  compileUpdateMany,
+  compileUpsert,
+} from './mutate.ts';
+import { runMutationStream, type StreamKind } from './stream.ts';
+import { CosmoError } from './errors.ts';
 
 type Rec = Record<string, unknown>;
 
-export interface ClientCore {
-  sql: Sql;
-  schema: RuntimeSchema;
-  defaultLang: string | undefined;
-}
-
-function ctxFor(core: ClientCore, query: Rec): Ctx {
-  return {
-    sql: core.sql,
-    schema: core.schema,
-    defaultLang: core.defaultLang,
-    // Omitted lang means defaultLang (specs/i18n.md); untranslated models
-    // never consult it.
-    lang: (query.lang as string | undefined) ?? core.defaultLang,
-    aliases: { count: 0 },
-  };
-}
+export type { ClientCore };
 
 function guardSubscribe(query: Rec): void {
   if (query.subscribe === true) {
@@ -51,13 +58,35 @@ export function buildModelClient(
   core: ClientCore,
   model: RuntimeModel,
 ): Rec {
-  const { sql } = core;
+  const singular = (
+    verb: string,
+    compile: (ctx: ReturnType<typeof ctxFor>) => CompiledMutation,
+    query: Rec,
+  ) =>
+    queryPromise(async (sql?: Sql) => {
+      const row = await executeSingular(compile(ctxFor(core, query, sql)));
+      if (row === null) notFound(model, verb);
+      return row;
+    });
+
+  const bulk = (
+    kind: StreamKind,
+    compile: (ctx: ReturnType<typeof ctxFor>) => CompiledMutation,
+    query: Rec,
+  ) => {
+    if (query.stream === true) {
+      return runMutationStream(core, model, query, kind);
+    }
+    return queryPromise(async (sql?: Sql) =>
+      await executeCount(compile(ctxFor(core, query, sql)))
+    );
+  };
 
   const client: Rec = {
     findOne: (query: Rec = {}) => {
       guardSubscribe(query);
-      return queryPromise(async () => {
-        const compiled = compileFindOne(ctxFor(core, query), model, query);
+      return queryPromise(async (sql?: Sql) => {
+        const compiled = compileFindOne(ctxFor(core, query, sql), model, query);
         const rows = await fetchRows(compiled.statement, compiled.plan);
         return rows[0] ?? null;
       });
@@ -65,8 +94,12 @@ export function buildModelClient(
 
     findMany: (query: Rec = {}) => {
       guardSubscribe(query);
-      return queryPromise(async () => {
-        const compiled = compileFindMany(ctxFor(core, query), model, query);
+      return queryPromise(async (sql?: Sql) => {
+        const compiled = compileFindMany(
+          ctxFor(core, query, sql),
+          model,
+          query,
+        );
         const rows = await fetchRows(compiled.statement, compiled.plan);
         if (compiled.reversed) rows.reverse();
         return rows;
@@ -75,8 +108,8 @@ export function buildModelClient(
 
     count: (query: Rec = {}) => {
       guardSubscribe(query);
-      return queryPromise(async () => {
-        const statement = compileCount(ctxFor(core, query), model, query);
+      return queryPromise(async (sql?: Sql) => {
+        const statement = compileCount(ctxFor(core, query, sql), model, query);
         const [row] = await statement;
         return Number((row as Rec).n);
       });
@@ -84,8 +117,12 @@ export function buildModelClient(
 
     aggregate: (query: Rec = {}) => {
       guardSubscribe(query);
-      return queryPromise(async () => {
-        const compiled = compileAggregate(ctxFor(core, query), model, query);
+      return queryPromise(async (sql?: Sql) => {
+        const compiled = compileAggregate(
+          ctxFor(core, query, sql),
+          model,
+          query,
+        );
         const [row] = await compiled.statement;
         return compiled.assemble(row as Rec);
       });
@@ -93,35 +130,78 @@ export function buildModelClient(
 
     groupBy: (query: Rec) => {
       guardSubscribe(query);
-      return queryPromise(async () => {
-        const compiled = compileGroupBy(ctxFor(core, query), model, query);
+      return queryPromise(async (sql?: Sql) => {
+        const compiled = compileGroupBy(ctxFor(core, query, sql), model, query);
         const rows = await compiled.statement;
         return (rows as unknown as Rec[]).map(compiled.assemble);
       });
     },
 
-    create: () => notImplemented('create', 'M3'),
-    createMany: () => notImplemented('createMany', 'M3'),
-    update: () => notImplemented('update', 'M3'),
-    updateMany: () => notImplemented('updateMany', 'M3'),
-    upsert: () => notImplemented('upsert', 'M3'),
-    delete: () => notImplemented('delete', 'M3'),
-    deleteMany: () => notImplemented('deleteMany', 'M3'),
+    create: (query: Rec) =>
+      singular('create', (ctx) => compileCreate(ctx, model, query), query),
+    update: (query: Rec) =>
+      singular('update', (ctx) => compileUpdate(ctx, model, query), query),
+    upsert: (query: Rec) =>
+      singular('upsert', (ctx) => compileUpsert(ctx, model, query), query),
+    delete: (query: Rec) =>
+      singular('delete', (ctx) => compileDelete(ctx, model, query), query),
+
+    createMany: (query: Rec) =>
+      bulk('create', (ctx) => compileCreateMany(ctx, model, query), query),
+    updateMany: (query: Rec) =>
+      bulk('update', (ctx) => compileUpdateMany(ctx, model, query), query),
+    deleteMany: (query: Rec) =>
+      bulk('delete', (ctx) => compileDeleteMany(ctx, model, query), query),
   };
 
   if (model.meta.deletedAt !== undefined) {
-    client.restore = () => notImplemented('restore', 'M3');
-    client.restoreMany = () => notImplemented('restoreMany', 'M3');
+    client.restore = (query: Rec) =>
+      singular('restore', (ctx) => compileRestore(ctx, model, query), query);
+    client.restoreMany = (query: Rec) =>
+      bulk('restore', (ctx) => compileRestoreMany(ctx, model, query), query);
   }
   if (model.meta.i18n !== undefined) {
-    client.$translations = () => notImplemented('$translations', 'M3');
-    client.$deleteTranslation = () =>
-      notImplemented('$deleteTranslation', 'M3');
+    client.$translations = (query: Rec) =>
+      queryPromise(async (sql?: Sql) => {
+        const ctx = ctxFor(core, query, sql);
+        const statement = compileTranslations(ctx, model, query.where as Rec);
+        const rows = await (statement as unknown as PromiseLike<Rec[]>);
+        return rows[0].langs;
+      });
+    client.$deleteTranslation = (query: Rec) =>
+      queryPromise(async (sql?: Sql) => {
+        const ctx = ctxFor(core, query, sql);
+        const statement = compileDeleteTranslation(
+          ctx,
+          model,
+          query.where as Rec,
+          query.lang as string,
+        );
+        const rows = await (statement as unknown as PromiseLike<Rec[]>);
+        const row = rows[0] as {
+          parent_found: boolean;
+          existed: boolean;
+          deleted: unknown;
+          remaining: string[];
+        };
+        if (!row.parent_found || !row.existed) {
+          throw new CosmoError(
+            `cosmo: ${model.key}.$deleteTranslation matched no translation row for lang '${query.lang}'`,
+          );
+        }
+        if (Number(row.deleted) === 0) {
+          throw new CosmoError(
+            `cosmo: cannot delete the last remaining translation of a ${model.key} row — remove the parent instead (specs/i18n.md)`,
+          );
+        }
+        return row.remaining;
+      });
   }
   if (model.meta.kind === 'materializedView') {
     // REFRESH MATERIALIZED VIEW is its own statement by nature — enumerated
     // exception 2 in specs/query-compilation.md.
     client.$refresh = async (options?: { concurrently?: boolean }) => {
+      const { sql } = core;
       const view = sql(`${model.meta.schema}.${model.meta.table}`);
       if (options?.concurrently === true) {
         await sql`refresh materialized view concurrently ${view}`;
@@ -129,6 +209,17 @@ export function buildModelClient(
         await sql`refresh materialized view ${view}`;
       }
     };
+  }
+  return client;
+}
+
+/** Assemble the model clients + $execute over one connection — the shape
+ * shared by the top-level client and both transaction clients
+ * (specs/transactions.md: `$execute` lives on BaseClient itself). */
+export function buildBaseClient(core: ClientCore): Rec {
+  const client: Rec = { $execute: core.sql };
+  for (const model of Object.values(core.schema.models)) {
+    client[model.key] = buildModelClient(core, model);
   }
   return client;
 }

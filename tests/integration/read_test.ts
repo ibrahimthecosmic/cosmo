@@ -1883,23 +1883,6 @@ Deno.test('M2 read path', async (t) => {
             'lands in M4',
             'subscribe',
           );
-          const m3 = [
-            () => client.user.create(),
-            () => client.user.createMany(),
-            () => client.user.update(),
-            () => client.user.updateMany(),
-            () => client.user.upsert(),
-            () => client.user.delete(),
-            () => client.user.deleteMany(),
-            () => client.user.restore(),
-            () => client.user.restoreMany(),
-            () => client.article.$translations(),
-            () => client.article.$deleteTranslation(),
-            () => client.$transaction(),
-          ];
-          for (const surface of m3) {
-            await assertThrows(surface, 'lands in M3', 'M3 surface');
-          }
           assert(
             client.payment.restore === undefined,
             'restore absent on untagged models',

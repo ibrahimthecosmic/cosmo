@@ -1,7 +1,7 @@
 // createClient (specs/metadata.md "Runtime intake"): validate the generated
 // metadata artifact once, build the cached lookup structures, and hand back
-// the typed client. M2 ships the read path; mutations (M3) and live queries
-// (M4) throw a clear not-implemented error.
+// the typed client. M2 shipped the read path, M3 the mutations and
+// $transaction; live queries (M4) throw a clear not-implemented error.
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
 import type {
@@ -12,8 +12,8 @@ import type {
   ModelsCombined,
 } from '../types/mod.ts';
 import { buildSchema, type RuntimeCustomConfig } from './schema.ts';
-import { buildModelClient, type ClientCore } from './model-client.ts';
-import { notImplemented } from './errors.ts';
+import { buildBaseClient } from './model-client.ts';
+import { makeTransaction } from './transaction.ts';
 
 export { CosmoError } from './errors.ts';
 
@@ -46,17 +46,10 @@ export function createClient<
     options.metadata,
     (options.custom ?? {}) as unknown as RuntimeCustomConfig,
   );
-  const core: ClientCore = {
-    sql,
-    schema,
-    defaultLang: options.defaultLang,
-  };
-  const client: Record<string, unknown> = {
-    $execute: sql,
-    $transaction: () => notImplemented('$transaction', 'M3'),
-  };
-  for (const model of Object.values(schema.models)) {
-    client[model.key] = buildModelClient(core, model);
-  }
+  const defaultLang = options.defaultLang;
+  const base = (connection: Sql) =>
+    buildBaseClient({ sql: connection, schema, defaultLang });
+  const client = base(sql);
+  client.$transaction = makeTransaction(sql, base);
   return client as unknown as Client<M, L>;
 }

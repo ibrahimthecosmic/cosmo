@@ -19,6 +19,11 @@ export interface Ctx {
   /** Monotonic alias source; deterministic per query shape, so SQL text is
    * stable and prepared statements cache. */
   aliases: { count: number };
+  /** Post-mutation table sources (the mutation read-back,
+   * specs/query-compilation.md "Writes"): data-modifying CTEs are invisible
+   * to same-statement table reads, so every table the chain wrote is
+   * re-routed to a snapshot ∪ CTE-delta subquery, keyed `schema.table`. */
+  tableOverrides?: Map<string, Fragment>;
 }
 
 export interface Scope {
@@ -46,6 +51,8 @@ export function newScope(ctx: Ctx, model: RuntimeModel): Scope {
 }
 
 export function tableRef(ctx: Ctx, schema: string, table: string): Fragment {
+  const override = ctx.tableOverrides?.get(`${schema}.${table}`);
+  if (override !== undefined) return ctx.sql`(${override})`;
   return ctx.sql`${ctx.sql(schema)}.${ctx.sql(table)}`;
 }
 
