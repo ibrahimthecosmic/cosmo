@@ -30,6 +30,7 @@ import type {
   RestoreManyQuery,
   RestoreQuery,
   Strict,
+  SubscribeKnob,
   UpdateManyQuery,
   UpdateQuery,
   UpsertQuery,
@@ -116,7 +117,7 @@ export type ModelClient<
           | null,
       >(
         query: Q & Strict<Q, FindOneQuery<Model, Lang, HasI18n>>,
-      ): Q['subscribe'] extends true
+      ): Q['subscribe'] extends SubscribeKnob
         ? Subscription<FindOneQuery<Model, Lang, HasI18n>, R>
         : QueryPromise<R>;
     };
@@ -136,7 +137,7 @@ export type ModelClient<
         >,
       >(
         query: Q & Strict<Q, FindManyQuery<Model, Lang, HasI18n>>,
-      ): Q['subscribe'] extends true ? (
+      ): Q['subscribe'] extends SubscribeKnob ? (
           Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
               Model,
               CursorFindManyQuery<Model, Lang, HasI18n>,
@@ -151,7 +152,7 @@ export type ModelClient<
       (): QueryPromise<number>;
       <Q extends CountQuery<Model, Lang, HasI18n>>(
         query: Q & Strict<Q, CountQuery<Model, Lang, HasI18n>>,
-      ): Q['subscribe'] extends true
+      ): Q['subscribe'] extends SubscribeKnob
         ? Subscription<CountQuery<Model, Lang, HasI18n>, number>
         : QueryPromise<number>;
     };
@@ -165,7 +166,7 @@ export type ModelClient<
         R = AggregateResult<Model, Q>,
       >(
         query: Q & Strict<Q, AggregateQuery<Model, Lang, HasI18n>>,
-      ): Q['subscribe'] extends true
+      ): Q['subscribe'] extends SubscribeKnob
         ? Subscription<AggregateQuery<Model, Lang, HasI18n>, R>
         : QueryPromise<R>;
     };
@@ -183,7 +184,7 @@ export type ModelClient<
         & Q
         & { having?: Having<Model, Q['by'][number]> }
         & Strict<Q, GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n>>,
-    ) => Q['subscribe'] extends true ? PaginatedResult<
+    ) => Q['subscribe'] extends SubscribeKnob ? PaginatedResult<
         GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n>,
         GroupByResult<Model, Q>
       >

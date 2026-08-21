@@ -52,6 +52,7 @@ import type {
   OrderByScalar,
   PKey,
   QueryPromise,
+  Subscription,
   RangeValue,
   RestoreManyQuery,
   RestoreQuery,
@@ -3196,6 +3197,65 @@ _p2Groups.jump(1);
 type _p2GroupsIsPaginated = Expect<
   Eq<Has<'pages', typeof _p2Groups>, true>
 >;
+
+// ---------------- the M4 knob widening (specs/subscriptions.md) ------------
+// `subscribe?: true | { throttle?: number }` — the object form overrides the
+// trailing-edge throttle window per subscription and still selects the
+// reactive surface on every read.
+
+const _m4FindOne = client.user.findOne({
+  where: { id: 1 },
+  subscribe: { throttle: 500 },
+});
+type _m4FindOneIsSub = Expect<
+  Eq<typeof _m4FindOne extends Subscription<infer _Q, infer _R> ? true : false, true>
+>;
+
+// an empty object is legal (throttle is optional) and still reactive
+const _m4Offset = client.user.findMany({ subscribe: {} });
+type _m4OffsetIsPaginated = Expect<Eq<Has<'pages', typeof _m4Offset>, true>>;
+
+const _m4Cursor = client.user.findMany({
+  cursor: { id: 1 },
+  take: 10,
+  orderBy: { id: 'asc' },
+  subscribe: { throttle: 250 },
+});
+type _m4CursorIsCursor = Expect<
+  Eq<Has<'startCursor', typeof _m4Cursor>, true>
+>;
+
+const _m4Count = client.user.count({ subscribe: { throttle: 100 } });
+type _m4CountIsSub = Expect<
+  Eq<typeof _m4Count extends Subscription<infer _Q, number> ? true : false, true>
+>;
+
+const _m4Agg = client.payment.aggregate({
+  _count: true,
+  subscribe: { throttle: 100 },
+});
+type _m4AggIsSub = Expect<
+  Eq<typeof _m4Agg extends Subscription<infer _Q, infer _R> ? true : false, true>
+>;
+
+const _m4Groups = client.payment.groupBy({
+  by: ['status'],
+  subscribe: { throttle: 100 },
+});
+type _m4GroupsIsPaginated = Expect<Eq<Has<'pages', typeof _m4Groups>, true>>;
+
+// omitted subscribe still resolves to the plain lazy promise
+const _m4Plain = client.user.findOne({ where: { id: 1 } });
+type _m4PlainIsPromise = Expect<
+  Eq<typeof _m4Plain extends Subscription<infer _Q, infer _R> ? true : false, false>
+>;
+
+// @ts-expect-error M4: subscribe: false is not a knob (true or object only)
+void client.user.findOne({ where: { id: 1 }, subscribe: false });
+// @ts-expect-error M4: throttle is milliseconds — a number
+void client.user.findOne({ where: { id: 1 }, subscribe: { throttle: '1s' } });
+// @ts-expect-error M4: throttle is the only per-subscription knob
+void client.user.findOne({ where: { id: 1 }, subscribe: { debounce: 5 } });
 
 // Mode-mixing rejections from pagination.md are untouched by the split.
 // @ts-expect-error cursor and page are still mutually exclusive

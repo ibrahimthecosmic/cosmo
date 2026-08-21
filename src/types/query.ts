@@ -40,6 +40,11 @@ export type QueryCommon<
   HasI18n extends boolean = false,
 > = SelectOmitInclude<Model> & I18nLang<Lang, HasI18n>;
 
+// The live-query knob (specs/subscriptions.md): `true` subscribes with the
+// client-level throttle; the object form overrides the trailing-edge
+// throttle window (milliseconds) per subscription.
+export type SubscribeKnob = true | { throttle?: number };
+
 // Every where-bearing operation carries PartitionPruning (specs/partitions.md)
 // and DeletedFilter (specs/soft-delete.md): `pruned: true` makes the
 // partition-key columns required in `where`; `withDeleted`/`onlyDeleted`
@@ -55,7 +60,7 @@ export type FindOneQuery<
   & {
     where?: Where<Model>;
     orderBy?: OrderBy<Model>;
-    subscribe?: true;
+    subscribe?: SubscribeKnob;
   };
 
 // DISTINCT ON needs a real SQL column: filter-only (TsVector) and app/
@@ -99,7 +104,7 @@ export type CursorFindManyQuery<
     where?: Where<Model>;
     // Required: without a stable order a cursor silently skips/repeats rows.
     orderBy: OrderBy<Model>;
-    subscribe?: true;
+    subscribe?: SubscribeKnob;
     distinct?: DistinctKey<Model>[];
     cursor: UniqueWhere<Model>;
     // Signed, as in Prisma: negative walks backward from the cursor.
@@ -127,7 +132,7 @@ export type CountQuery<
   & I18nLang<Lang, HasI18n>
   & {
     where?: Where<Model>;
-    subscribe?: true;
+    subscribe?: SubscribeKnob;
   };
 
 // The aggregate field pickers + common members, shared by aggregate and
@@ -152,7 +157,7 @@ type AggregateFields<Model> = {
   orderBy?: OrderBy<Model>;
   page?: number;
   pageSize?: number;
-  subscribe?: true;
+  subscribe?: SubscribeKnob;
 };
 
 export type AggregateQuery<
