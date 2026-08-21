@@ -10,9 +10,10 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
 
 1. `src/types/` — the type layer (**complete**, regression‑tested; change it
    only with the probe → fix → pin loop below),
-2. `src/client/` — the runtime client: the read path (M2) is complete —
-   `createClient`, single-statement read compiler, decode, Custom resolvers;
-   mutations land in M3, live queries in M4,
+2. `src/client/` — the runtime client (**complete through M4**): the read path
+   (`createClient`, single-statement read compiler, decode, Custom resolvers),
+   mutations (CTE-chain compiler, streams, $transaction), and live queries
+   (footprints, matcher, LiveEngine, reactive surfaces),
 3. `src/cli/` — the schema pipeline: `cosmo pull` (DB introspection → tagged
    base interfaces + cache), `cosmo generate` (entry models → metadata
    artifact), `cosmo subscription-setup` (publication / replica identities),

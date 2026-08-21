@@ -264,45 +264,51 @@ Deno.test('M4 live queries', async (t) => {
 
       // ---------------- emit contract ----------------
 
-      await t.step('emit contract: loading → data, 1 statement/refresh', async () => {
-        await sleep(120); // let any trailing sentinel window settle
-        const before = statements;
-        const w = watch(client.comment.count({
-          where: { articleId: 1 },
-          subscribe: true,
-        }));
-        const initial = await w.next('data');
-        assert(
-          statements - before === 1,
-          `initial refresh is ONE statement (got ${statements - before})`,
-        );
-        assert(w.events[0].type === 'loading', 'loading precedes data');
-        assert(initial.args[0] === 2, `initial count (got ${initial.args[0]})`);
-        assert(initial.args[1] === true, 'settled emit carries last=true');
+      await t.step(
+        'emit contract: loading → data, 1 statement/refresh',
+        async () => {
+          await sleep(120); // let any trailing sentinel window settle
+          const before = statements;
+          const w = watch(client.comment.count({
+            where: { articleId: 1 },
+            subscribe: true,
+          }));
+          const initial = await w.next('data');
+          assert(
+            statements - before === 1,
+            `initial refresh is ONE statement (got ${statements - before})`,
+          );
+          assert(w.events[0].type === 'loading', 'loading precedes data');
+          assert(
+            initial.args[0] === 2,
+            `initial count (got ${initial.args[0]})`,
+          );
+          assert(initial.args[1] === true, 'settled emit carries last=true');
 
-        const mid = statements;
-        await admin`insert into comments (user_id, article_id, content)
+          const mid = statements;
+          await admin`insert into comments (user_id, article_id, content)
                     values (1, 1, 'live one')`;
-        const refreshed = await w.next('data');
-        assert(refreshed.args[0] === 3, 'count refreshed');
-        assert(
-          statements - mid === 1,
-          `refresh is ONE statement (got ${statements - mid})`,
-        );
+          const refreshed = await w.next('data');
+          assert(refreshed.args[0] === 3, 'count refreshed');
+          assert(
+            statements - mid === 1,
+            `refresh is ONE statement (got ${statements - mid})`,
+          );
 
-        // reload(): immediate, bypasses the window, still one statement.
-        const reloadMark = statements;
-        w.sub.reload();
-        const reloaded = await w.next('data');
-        assert(reloaded.args[0] === 3, 'reload re-answers');
-        assert(statements - reloadMark === 1, 'reload is one statement');
+          // reload(): immediate, bypasses the window, still one statement.
+          const reloadMark = statements;
+          w.sub.reload();
+          const reloaded = await w.next('data');
+          assert(reloaded.args[0] === 3, 'reload re-answers');
+          assert(statements - reloadMark === 1, 'reload is one statement');
 
-        w.sub.destroy();
-        const destroyed = w.events[w.events.length - 1];
-        assert(destroyed.type === 'destroy', 'destroy event emitted');
-        await admin`delete from comments where content = 'live one'`;
-        await w.quiet('data', 200, 'destroyed subscription stays silent');
-      });
+          w.sub.destroy();
+          const destroyed = w.events[w.events.length - 1];
+          assert(destroyed.type === 'destroy', 'destroy event emitted');
+          await admin`delete from comments where content = 'live one'`;
+          await w.quiet('data', 200, 'destroyed subscription stays silent');
+        },
+      );
 
       // ---------------- level 3: equality narrowing ----------------
 
@@ -369,152 +375,161 @@ Deno.test('M4 live queries', async (t) => {
         for (const w of [one, three, anyAll, inList, orphan]) w.sub.destroy();
       });
 
-      await t.step('update/delete narrowing follows replica identity', async () => {
-        await syncStream();
-        // Default identity (PK): a non-identity predicate column may have
-        // LEFT the match set invisibly — the subscription must stay a
-        // candidate even when the new row misses (doubt ⇒ refresh).
-        const one = watch(client.comment.count({
-          where: { articleId: 1 },
-          subscribe: true,
-        }));
-        await one.next('data');
-        await admin`update comments set content = content || '!'
+      await t.step(
+        'update/delete narrowing follows replica identity',
+        async () => {
+          await syncStream();
+          // Default identity (PK): a non-identity predicate column may have
+          // LEFT the match set invisibly — the subscription must stay a
+          // candidate even when the new row misses (doubt ⇒ refresh).
+          const one = watch(client.comment.count({
+            where: { articleId: 1 },
+            subscribe: true,
+          }));
+          await one.next('data');
+          await admin`update comments set content = content || '!'
                     where article_id = 3 and content = 'narrow me'`;
-        await one.next('data'); // over-invalidation by design
+          await one.next('data'); // over-invalidation by design
 
-        // REPLICA IDENTITY USING INDEX (users → email): identity-keyed
-        // predicates are precise on delete and across identity changes.
-        await admin`insert into users (name, email, tags, settings)
+          // REPLICA IDENTITY USING INDEX (users → email): identity-keyed
+          // predicates are precise on delete and across identity changes.
+          await admin`insert into users (name, email, tags, settings)
                     values ('Temp', 'temp@x.com', '{}', '{}'),
                            ('Other', 'other@x.com', '{}', '{}')`;
-        await syncStream();
-        const temp = watch(client.user.count({
-          where: { email: 'temp@x.com' },
-          withDeleted: true,
-          subscribe: true,
-        }));
-        const other = watch(client.user.count({
-          where: { email: 'other@x.com' },
-          withDeleted: true,
-          subscribe: true,
-        }));
-        await Promise.all([temp.next('data'), other.next('data')]);
+          await syncStream();
+          const temp = watch(client.user.count({
+            where: { email: 'temp@x.com' },
+            withDeleted: true,
+            subscribe: true,
+          }));
+          const other = watch(client.user.count({
+            where: { email: 'other@x.com' },
+            withDeleted: true,
+            subscribe: true,
+          }));
+          await Promise.all([temp.next('data'), other.next('data')]);
 
-        // Identity change: old key tuple is delivered — both sides precise.
-        await admin`update users set email = 'temp2@x.com'
+          // Identity change: old key tuple is delivered — both sides precise.
+          await admin`update users set email = 'temp2@x.com'
                     where email = 'temp@x.com'`;
-        await temp.next('data');
-        await other.quiet('data', 250, 'identity-precise update narrowing');
+          await temp.next('data');
+          await other.quiet('data', 250, 'identity-precise update narrowing');
 
-        // Delete: the delivered row is the old key tuple.
-        await admin`delete from users where email = 'other@x.com'`;
-        await other.next('data');
-        await temp.quiet('data', 250, 'identity-precise delete narrowing');
+          // Delete: the delivered row is the old key tuple.
+          await admin`delete from users where email = 'other@x.com'`;
+          await other.next('data');
+          await temp.quiet('data', 250, 'identity-precise delete narrowing');
 
-        // REPLICA IDENTITY FULL: complete old rows — precise both sides
-        // even on non-identity columns.
-        const fs5 = watch(client.friendShip.count({
-          where: { userId: 999 },
-          subscribe: true,
-        }));
-        await fs5.next('data');
-        await admin`update friend_ships set note = 'x'
+          // REPLICA IDENTITY FULL: complete old rows — precise both sides
+          // even on non-identity columns.
+          const fs5 = watch(client.friendShip.count({
+            where: { userId: 999 },
+            subscribe: true,
+          }));
+          await fs5.next('data');
+          await admin`update friend_ships set note = 'x'
                     where user_id = 1 and friend_id = 2`;
-        await fs5.quiet('data', 250, 'FULL precision drops non-matching');
+          await fs5.quiet('data', 250, 'FULL precision drops non-matching');
 
-        for (const w of [one, temp, other, fs5]) w.sub.destroy();
-      });
+          for (const w of [one, temp, other, fs5]) w.sub.destroy();
+        },
+      );
 
-      await t.step('level 2: column read-sets under FULL + TOAST doubt', async () => {
-        await syncStream();
-        // Reads only the key columns — an update to `note` verifiably
-        // changes nothing it reads: dropped.
-        const keysOnly = watch(client.friendShip.findMany({
-          select: { userId: true, friendId: true },
-          subscribe: true,
-        }));
-        // Reads the toastable column: an unchanged-TOAST update arrives as
-        // `undefined` (unknown ⇒ changed ⇒ candidate).
-        const readsNote = watch(client.friendShip.findMany({
-          select: { userId: true, note: true },
-          subscribe: true,
-        }));
-        // CustomSql makes the read set unknowable ('all'): always candidate.
-        const viaSql = watch(client.friendShip.findMany({
-          select: { userId: true, noteLength: true },
-          subscribe: true,
-        }));
-        await Promise.all([
-          keysOnly.next('data'),
-          readsNote.next('data'),
-          viaSql.next('data'),
-        ]);
+      await t.step(
+        'level 2: column read-sets under FULL + TOAST doubt',
+        async () => {
+          await syncStream();
+          // Reads only the key columns — an update to `note` verifiably
+          // changes nothing it reads: dropped.
+          const keysOnly = watch(client.friendShip.findMany({
+            select: { userId: true, friendId: true },
+            subscribe: true,
+          }));
+          // Reads the toastable column: an unchanged-TOAST update arrives as
+          // `undefined` (unknown ⇒ changed ⇒ candidate).
+          const readsNote = watch(client.friendShip.findMany({
+            select: { userId: true, note: true },
+            subscribe: true,
+          }));
+          // CustomSql makes the read set unknowable ('all'): always candidate.
+          const viaSql = watch(client.friendShip.findMany({
+            select: { userId: true, noteLength: true },
+            subscribe: true,
+          }));
+          await Promise.all([
+            keysOnly.next('data'),
+            readsNote.next('data'),
+            viaSql.next('data'),
+          ]);
 
-        const big = 'x'.repeat(64) +
-          Array.from(
-            { length: 4000 },
-            () => Math.random().toString(36).slice(2),
-          ).join('');
-        await admin`update friend_ships set note = ${big}
+          const big = 'x'.repeat(64) +
+            Array.from(
+              { length: 4000 },
+              () => Math.random().toString(36).slice(2),
+            ).join('');
+          await admin`update friend_ships set note = ${big}
                     where user_id = 1 and friend_id = 3`;
-        await Promise.all([readsNote.next('data'), viaSql.next('data')]);
-        keysOnly.events.length = 0;
+          await Promise.all([readsNote.next('data'), viaSql.next('data')]);
+          keysOnly.events.length = 0;
 
-        // Touch only created_at: the TOASTed note arrives undefined on the
-        // new image ⇒ counts as changed ⇒ note-readers stay candidates;
-        // key-only readers verifiably read nothing that changed.
-        await admin`update friend_ships set created_at = now()
+          // Touch only created_at: the TOASTed note arrives undefined on the
+          // new image ⇒ counts as changed ⇒ note-readers stay candidates;
+          // key-only readers verifiably read nothing that changed.
+          await admin`update friend_ships set created_at = now()
                     where user_id = 1 and friend_id = 3`;
-        await Promise.all([readsNote.next('data'), viaSql.next('data')]);
-        await keysOnly.quiet(
-          'data',
-          250,
-          'level-2 drop: reads none of the changed columns',
-        );
+          await Promise.all([readsNote.next('data'), viaSql.next('data')]);
+          await keysOnly.quiet(
+            'data',
+            250,
+            'level-2 drop: reads none of the changed columns',
+          );
 
-        for (const w of [keysOnly, readsNote, viaSql]) w.sub.destroy();
-      });
+          for (const w of [keysOnly, readsNote, viaSql]) w.sub.destroy();
+        },
+      );
 
-      await t.step('footprints span embeds; self-reads disable narrowing', async () => {
-        await syncStream();
-        // where { id } would be indexable — but the self-through include
-        // reads users rows the root predicate never filtered, so equality
-        // narrowing turns off (any user change refreshes).
-        const withFriends = watch(client.user.findOne({
-          where: { id: 1 },
-          include: { UsersViaFriendShipsUser: { select: { id: true } } },
-          subscribe: true,
-        }));
-        // The plain sibling keeps its equality index.
-        const plain = watch(client.user.findOne({
-          where: { id: 1 },
-          select: { id: true, name: true },
-          subscribe: true,
-        }));
-        await Promise.all([withFriends.next('data'), plain.next('data')]);
+      await t.step(
+        'footprints span embeds; self-reads disable narrowing',
+        async () => {
+          await syncStream();
+          // where { id } would be indexable — but the self-through include
+          // reads users rows the root predicate never filtered, so equality
+          // narrowing turns off (any user change refreshes).
+          const withFriends = watch(client.user.findOne({
+            where: { id: 1 },
+            include: { UsersViaFriendShipsUser: { select: { id: true } } },
+            subscribe: true,
+          }));
+          // The plain sibling keeps its equality index.
+          const plain = watch(client.user.findOne({
+            where: { id: 1 },
+            select: { id: true, name: true },
+            subscribe: true,
+          }));
+          await Promise.all([withFriends.next('data'), plain.next('data')]);
 
-        await admin`insert into users (name, email, tags, settings)
+          await admin`insert into users (name, email, tags, settings)
                     values ('Zed', 'zed@x.com', '{}', '{}')`;
-        await withFriends.next('data');
-        await plain.quiet('data', 250, 'root equality still narrows');
+          await withFriends.next('data');
+          await plain.quiet('data', 250, 'root equality still narrows');
 
-        // The join table is in the footprint: a friend_ships change lands.
-        await admin`insert into friend_ships (user_id, friend_id)
+          // The join table is in the footprint: a friend_ships change lands.
+          await admin`insert into friend_ships (user_id, friend_id)
                     select 1, id from users where email = 'zed@x.com'`;
-        await withFriends.next('data');
+          await withFriends.next('data');
 
-        // Polymorphic arms are all in the footprint.
-        const rev = watch(client.revision.findMany({
-          include: { Record: true },
-          subscribe: true,
-        }));
-        await rev.next('data');
-        await admin`update videos set title = 'Sailing ships' where id = 1`;
-        await rev.next('data');
+          // Polymorphic arms are all in the footprint.
+          const rev = watch(client.revision.findMany({
+            include: { Record: true },
+            subscribe: true,
+          }));
+          await rev.next('data');
+          await admin`update videos set title = 'Sailing ships' where id = 1`;
+          await rev.next('data');
 
-        for (const w of [withFriends, plain, rev]) w.sub.destroy();
-      });
+          for (const w of [withFriends, plain, rev]) w.sub.destroy();
+        },
+      );
 
       await t.step('i18n shadow tables are footprint members', async () => {
         await syncStream();
@@ -546,60 +561,69 @@ Deno.test('M4 live queries', async (t) => {
         untranslated.sub.destroy();
       });
 
-      await t.step('matviews invalidate via $refresh, not replication', async () => {
-        await syncStream();
-        const trending = watch(client.trendingArticle.findMany({
-          subscribe: true,
-        }));
-        const first = await trending.next('data');
-        const seen = (first.args[0].data as Loose[]).length;
-        await admin`insert into articles (user_id, slug, tags)
+      await t.step(
+        'matviews invalidate via $refresh, not replication',
+        async () => {
+          await syncStream();
+          const trending = watch(client.trendingArticle.findMany({
+            subscribe: true,
+          }));
+          const first = await trending.next('data');
+          const seen = (first.args[0].data as Loose[]).length;
+          await admin`insert into articles (user_id, slug, tags)
                     values (1, 'm4-live', '{}')`;
-        await trending.quiet('data', 250, 'replication skips matviews');
-        await client.trendingArticle.$refresh();
-        const after = await trending.next('data');
-        assert(
-          (after.args[0].data as Loose[]).length === seen + 1,
-          '$refresh marks the matview subscription stale',
-        );
-        trending.sub.destroy();
-      });
+          await trending.quiet('data', 250, 'replication skips matviews');
+          await client.trendingArticle.$refresh();
+          const after = await trending.next('data');
+          assert(
+            (after.args[0].data as Loose[]).length === seen + 1,
+            '$refresh marks the matview subscription stale',
+          );
+          trending.sub.destroy();
+        },
+      );
 
-      await t.step('throttle: trailing edge, coalescing, last flag', async () => {
-        await syncStream();
-        // Per-subscription override widens the window (specs/subscriptions.md
-        // knob surface).
-        const slow = watch(client.comment.count({
-          where: { articleId: 1 },
-          subscribe: { throttle: 300 },
-        }));
-        await slow.seen('data');
-        const baseline = slow.count('data');
-        // Sustained writes: one refresh per window, not one per write.
-        for (let i = 0; i < 6; i++) {
-          await admin`insert into comments (user_id, article_id, content)
+      await t.step(
+        'throttle: trailing edge, coalescing, last flag',
+        async () => {
+          await syncStream();
+          // Per-subscription override widens the window (specs/subscriptions.md
+          // knob surface).
+          const slow = watch(client.comment.count({
+            where: { articleId: 1 },
+            subscribe: { throttle: 300 },
+          }));
+          await slow.seen('data');
+          const baseline = slow.count('data');
+          // Sustained writes: one refresh per window, not one per write.
+          for (let i = 0; i < 6; i++) {
+            await admin`insert into comments (user_id, article_id, content)
                       values (1, 1, ${'burst ' + i})`;
-          await sleep(30);
-        }
-        await sleep(900);
-        const emits = slow.count('data') - baseline;
-        assert(
-          emits >= 1 && emits <= 3,
-          `6 writes over ~180ms with a 300ms window coalesce (got ${emits})`,
-        );
-        const finalEmit = slow.events.filter((e) => e.type === 'data').pop()!;
-        assert(finalEmit.args[1] === true, 'final emit is settled (last=true)');
-        assert(finalEmit.args[0] >= 8, 'final emit reflects all writes');
-        const nonSettled = slow.events.filter((e) =>
-          e.type === 'data' && e.args[1] === false
-        );
-        assert(
-          emits === 1 || nonSettled.length > 0,
-          'mid-burst emits carry last=false',
-        );
-        slow.sub.destroy();
-        await admin`delete from comments where content like 'burst %'`;
-      });
+            await sleep(30);
+          }
+          await sleep(900);
+          const emits = slow.count('data') - baseline;
+          assert(
+            emits >= 1 && emits <= 3,
+            `6 writes over ~180ms with a 300ms window coalesce (got ${emits})`,
+          );
+          const finalEmit = slow.events.filter((e) => e.type === 'data').pop()!;
+          assert(
+            finalEmit.args[1] === true,
+            'final emit is settled (last=true)',
+          );
+          assert(finalEmit.args[0] >= 8, 'final emit reflects all writes');
+          const nonSettled = slow.events.filter((e) =>
+            e.type === 'data' && e.args[1] === false
+          );
+          assert(
+            emits === 1 || nonSettled.length > 0,
+            'mid-burst emits carry last=false',
+          );
+          slow.sub.destroy();
+          await admin`delete from comments where content like 'burst %'`;
+        },
+      );
 
       await t.step('refresh concurrency is capped per client', async () => {
         await syncStream();
@@ -632,7 +656,6 @@ Deno.test('M4 live queries', async (t) => {
         await syncStream();
         await admin`insert into labels (name)
                     select 'page-' || i from generate_series(1, 7) i`;
-        const total = Number(await client.label.count());
         const w = watch(client.label.findMany({
           orderBy: { name: 'asc' },
           where: { name: { startsWith: 'page-' } },
@@ -689,7 +712,10 @@ Deno.test('M4 live queries', async (t) => {
         // No pageSize: one page holding everything, count = rows.
         const all = watch(client.label.findMany({ subscribe: true }));
         const allData = await all.seen('data');
-        assert(all.sub.pages === 1 && all.sub.pageSize === Infinity, 'single page');
+        assert(
+          all.sub.pages === 1 && all.sub.pageSize === Infinity,
+          'single page',
+        );
         assert(
           allData.args[0].count === allData.args[0].data.length,
           'count equals data length without pageSize',
@@ -699,98 +725,116 @@ Deno.test('M4 live queries', async (t) => {
         all.sub.destroy();
       });
 
-      await t.step('CursorPaginatedResult: window, peeks, re-anchoring', async () => {
-        await syncStream();
-        const rows = await client.label.findMany({
-          where: { name: { startsWith: 'page-' } },
-          orderBy: { name: 'asc' },
-        });
-        assert(rows.length === 8, 'seeded');
-        const w = watch(client.label.findMany({
-          cursor: { id: rows[0].id },
-          take: 3,
-          orderBy: { name: 'asc' },
-          where: { name: { startsWith: 'page-' } },
-          subscribe: true,
-        }));
-        const first = await w.seen('data');
-        assert(first.args[0].data.length === 3, 'window size');
-        assert(first.args[0].data[0].name === 'page-1', 'anchored inclusive');
-        assert(w.sub.hasNext === true, 'peek sees more ahead');
-        assert(w.sub.hasPrev === false, 'nothing before the first row');
-        assert(w.sub.startCursor.id === rows[0].id, 'startCursor');
-        assert(w.sub.endCursor.id === rows[2].id, 'endCursor');
+      await t.step(
+        'CursorPaginatedResult: window, peeks, re-anchoring',
+        async () => {
+          await syncStream();
+          const rows = await client.label.findMany({
+            where: { name: { startsWith: 'page-' } },
+            orderBy: { name: 'asc' },
+          });
+          assert(rows.length === 8, 'seeded');
+          const w = watch(client.label.findMany({
+            cursor: { id: rows[0].id },
+            take: 3,
+            orderBy: { name: 'asc' },
+            where: { name: { startsWith: 'page-' } },
+            subscribe: true,
+          }));
+          const first = await w.seen('data');
+          assert(first.args[0].data.length === 3, 'window size');
+          assert(first.args[0].data[0].name === 'page-1', 'anchored inclusive');
+          assert(w.sub.hasNext === true, 'peek sees more ahead');
+          assert(w.sub.hasPrev === false, 'nothing before the first row');
+          assert(w.sub.startCursor.id === rows[0].id, 'startCursor');
+          assert(w.sub.endCursor.id === rows[2].id, 'endCursor');
 
-        // next(): re-anchor at endCursor (inclusive — Prisma parity).
-        w.sub.next();
-        const second = await w.next('data');
-        assert(second.args[0].data[0].name === 'page-3', 'anchored at end');
-        assert(w.sub.hasPrev === true, 'rows exist before the new anchor');
+          // next(): re-anchor at endCursor (inclusive — Prisma parity).
+          w.sub.next();
+          const second = await w.next('data');
+          assert(second.args[0].data[0].name === 'page-3', 'anchored at end');
+          assert(w.sub.hasPrev === true, 'rows exist before the new anchor');
 
-        // prev(): walk backward from startCursor; rows come back in user
-        // order and the peek maps to hasPrev.
-        w.sub.prev();
-        const back = await w.next('data');
-        assert(back.args[0].data[2].name === 'page-3', 'backward window ends at anchor');
-        assert(
-          back.args[0].data[0].name === 'page-1',
-          'backward rows in user order',
-        );
-        assert(w.sub.hasNext === true, 'forward rows exist beyond the window');
+          // prev(): walk backward from startCursor; rows come back in user
+          // order and the peek maps to hasPrev.
+          w.sub.prev();
+          const back = await w.next('data');
+          assert(
+            back.args[0].data[2].name === 'page-3',
+            'backward window ends at anchor',
+          );
+          assert(
+            back.args[0].data[0].name === 'page-1',
+            'backward rows in user order',
+          );
+          assert(
+            w.sub.hasNext === true,
+            'forward rows exist beyond the window',
+          );
 
-        // skip excludes the anchor row (the Prisma idiom).
-        const skipped = watch(client.label.findMany({
-          cursor: { id: rows[0].id },
-          take: 2,
-          skip: 1,
-          orderBy: { name: 'asc' },
-          where: { name: { startsWith: 'page-' } },
-          subscribe: true,
-        }));
-        const skipData = await skipped.seen('data');
-        assert(skipData.args[0].data[0].name === 'page-2', 'skip walks past');
-        assert(skipped.sub.hasPrev === true, 'skipped lead-in row counts as prev');
+          // skip excludes the anchor row (the Prisma idiom).
+          const skipped = watch(client.label.findMany({
+            cursor: { id: rows[0].id },
+            take: 2,
+            skip: 1,
+            orderBy: { name: 'asc' },
+            where: { name: { startsWith: 'page-' } },
+            subscribe: true,
+          }));
+          const skipData = await skipped.seen('data');
+          assert(skipData.args[0].data[0].name === 'page-2', 'skip walks past');
+          assert(
+            skipped.sub.hasPrev === true,
+            'skipped lead-in row counts as prev',
+          );
 
-        // A deleted anchor row is the null-cursor state, not an error.
-        const doomed = await client.label.create({ data: { name: 'page-0' } });
-        const anchored = watch(client.label.findMany({
-          cursor: { id: doomed.id },
-          take: 2,
-          orderBy: { name: 'asc' },
-          subscribe: true,
-        }));
-        const before = await anchored.seen('data');
-        assert(before.args[0].data.length === 2, 'live window');
-        await admin`delete from labels where id = ${doomed.id}`;
-        let empty = await anchored.next('data');
-        if ((empty.args[0].data as Loose[]).length > 0) {
-          empty = await anchored.next('data');
-        }
-        assert((empty.args[0].data as Loose[]).length === 0, 'window emptied');
-        assert(
-          anchored.sub.startCursor === null && anchored.sub.endCursor === null,
-          'null-cursor state',
-        );
-        assert(
-          anchored.sub.hasNext === false && anchored.sub.hasPrev === false,
-          'no peeks without an anchor',
-        );
-        anchored.sub.next(); // no-op on the null-cursor state
-        anchored.sub.prev();
+          // A deleted anchor row is the null-cursor state, not an error.
+          const doomed = await client.label.create({
+            data: { name: 'page-0' },
+          });
+          const anchored = watch(client.label.findMany({
+            cursor: { id: doomed.id },
+            take: 2,
+            orderBy: { name: 'asc' },
+            subscribe: true,
+          }));
+          const before = await anchored.seen('data');
+          assert(before.args[0].data.length === 2, 'live window');
+          await admin`delete from labels where id = ${doomed.id}`;
+          let empty = await anchored.next('data');
+          if ((empty.args[0].data as Loose[]).length > 0) {
+            empty = await anchored.next('data');
+          }
+          assert(
+            (empty.args[0].data as Loose[]).length === 0,
+            'window emptied',
+          );
+          assert(
+            anchored.sub.startCursor === null &&
+              anchored.sub.endCursor === null,
+            'null-cursor state',
+          );
+          assert(
+            anchored.sub.hasNext === false && anchored.sub.hasPrev === false,
+            'no peeks without an anchor',
+          );
+          anchored.sub.next(); // no-op on the null-cursor state
+          anchored.sub.prev();
 
-        // patch validation: cursor mode cannot lose its cursor.
-        let refused = '';
-        try {
-          w.sub.patch({ where: { name: { startsWith: 'page-' } } });
-        } catch (error) {
-          refused = (error as Error).message;
-        }
-        assert(refused.includes('cursor'), 'cursor patch re-validated');
+          // patch validation: cursor mode cannot lose its cursor.
+          let refused = '';
+          try {
+            w.sub.patch({ where: { name: { startsWith: 'page-' } } });
+          } catch (error) {
+            refused = (error as Error).message;
+          }
+          assert(refused.includes('cursor'), 'cursor patch re-validated');
 
-        w.sub.destroy();
-        skipped.sub.destroy();
-        anchored.sub.destroy();
-      });
+          w.sub.destroy();
+          skipped.sub.destroy();
+          anchored.sub.destroy();
+        },
+      );
 
       await t.step('live groupBy, aggregate, count surfaces', async () => {
         await syncStream();
@@ -856,9 +900,11 @@ Deno.test('M4 live queries', async (t) => {
         const patched = await w.next('data');
         assert(w.count('patch') === 1, 'patch event emitted');
         assert(w.count('loading') === 2, 'patch re-emits loading');
-        const onThree = Number(await client.comment.count({
-          where: { articleId: 3 },
-        }));
+        const onThree = Number(
+          await client.comment.count({
+            where: { articleId: 3 },
+          }),
+        );
         assert(patched.args[0] === onThree, 'patched query answers');
         assert(
           (w.sub.query as Loose).where.articleId === 3,
@@ -895,11 +941,17 @@ Deno.test('M4 live queries', async (t) => {
         );
 
         // Offset lists cannot patch into cursor mode.
-        const list = watch(client.label.findMany({ pageSize: 2, subscribe: true }));
+        const list = watch(
+          client.label.findMany({ pageSize: 2, subscribe: true }),
+        );
         await list.seen('data');
         let modeError = '';
         try {
-          list.sub.patch({ cursor: { id: 1 }, take: 2, orderBy: { id: 'asc' } });
+          list.sub.patch({
+            cursor: { id: 1 },
+            take: 2,
+            orderBy: { id: 'asc' },
+          });
         } catch (error) {
           modeError = (error as Error).message;
         }
@@ -964,7 +1016,10 @@ Deno.test('M4 live queries', async (t) => {
           await admin`update friend_ships set note = 'drift-2'
                       where user_id = 1 and friend_id = 2`;
           await w.next('data');
-          assert(warns.length === 1, `drift warns exactly once (${warns.length})`);
+          assert(
+            warns.length === 1,
+            `drift warns exactly once (${warns.length})`,
+          );
           assertContains(warns[0], 'replica identity of public.friend_ships');
           assertContains(warns[0], 'cosmo pull');
           w.sub.destroy();
@@ -1064,28 +1119,31 @@ Deno.test('M4 live queries', async (t) => {
         }
       });
 
-      await t.step('reconnect: at-most-once ⇒ mark everything stale', async () => {
-        await syncStream();
-        const a = watch(client.label.count({ subscribe: true }));
-        const b = watch(client.payment.count({ subscribe: true }));
-        await Promise.all([a.seen('data'), b.seen('data')]);
-        const aData = a.count('data');
-        const bData = b.count('data');
-        await admin`select pg_terminate_backend(pid)
+      await t.step(
+        'reconnect: at-most-once ⇒ mark everything stale',
+        async () => {
+          await syncStream();
+          const a = watch(client.label.count({ subscribe: true }));
+          const b = watch(client.payment.count({ subscribe: true }));
+          await Promise.all([a.seen('data'), b.seen('data')]);
+          const aData = a.count('data');
+          const bData = b.count('data');
+          await admin`select pg_terminate_backend(pid)
                     from pg_stat_activity where backend_type = 'walsender'`;
-        // No writes at all — the reconnect itself must refresh everything.
-        await Promise.all([a.next('data'), b.next('data')]);
-        assert(
-          a.count('data') > aData && b.count('data') > bData,
-          'reconnect marked all subscriptions stale',
-        );
-        // The re-established stream keeps delivering.
-        await syncStream();
-        await admin`insert into labels (name) values ('after-reconnect')`;
-        await a.next('data');
-        a.sub.destroy();
-        b.sub.destroy();
-      });
+          // No writes at all — the reconnect itself must refresh everything.
+          await Promise.all([a.next('data'), b.next('data')]);
+          assert(
+            a.count('data') > aData && b.count('data') > bData,
+            'reconnect marked all subscriptions stale',
+          );
+          // The re-established stream keeps delivering.
+          await syncStream();
+          await admin`insert into labels (name) values ('after-reconnect')`;
+          await a.next('data');
+          a.sub.destroy();
+          b.sub.destroy();
+        },
+      );
 
       await t.step('surface + footprint edge matrix', async () => {
         await syncStream();
@@ -1129,11 +1187,14 @@ Deno.test('M4 live queries', async (t) => {
 
         // findOne live can answer null; a patch on the plain surfaces
         // re-validates trivially and re-answers.
-        const nobody = watch(client.user.findOne({
-          where: { id: -1 },
-          select: { id: true },
-          subscribe: true,
-        }), 'nobody');
+        const nobody = watch(
+          client.user.findOne({
+            where: { id: -1 },
+            select: { id: true },
+            subscribe: true,
+          }),
+          'nobody',
+        );
         const nothing = await nobody.seen('data');
         assert(nothing.args[0] === null, 'live findOne answers null');
         nobody.sub.patch({ where: { id: 1 } });
@@ -1141,23 +1202,31 @@ Deno.test('M4 live queries', async (t) => {
         assert(somebody.args[0].id === 1, 'patched findOne answers');
         nobody.sub.destroy();
 
-        const counted = watch(client.label.count({ subscribe: true }), 'counted');
+        const counted = watch(
+          client.label.count({ subscribe: true }),
+          'counted',
+        );
         await counted.seen('data');
         counted.sub.patch({});
         await counted.next('data');
         counted.sub.destroy();
 
-        const agged = watch(client.payment.aggregate({
-          _count: true,
-          subscribe: true,
-        }), 'agged');
+        const agged = watch(
+          client.payment.aggregate({
+            _count: true,
+            subscribe: true,
+          }),
+          'agged',
+        );
         await agged.seen('data');
         agged.sub.patch({ _count: true, where: { isTest: false } });
         await agged.next('data');
         agged.sub.destroy();
 
         // Offset-list patch validation: each cursor-mode field refuses.
-        const list = watch(client.label.findMany({ pageSize: 2, subscribe: true }));
+        const list = watch(
+          client.label.findMany({ pageSize: 2, subscribe: true }),
+        );
         await list.seen('data');
         for (const bad of [{ take: 2 }, { skip: 1 }] as Loose[]) {
           let refused = '';
@@ -1194,6 +1263,7 @@ Deno.test('M4 live queries', async (t) => {
         for (
           const bad of [
             { cursor: { id: anchorRow[0].id }, take: 2, page: 1 },
+            { cursor: { id: anchorRow[0].id }, take: 2, pageSize: 5 },
             { cursor: { id: anchorRow[0].id }, take: 'x' },
           ] as Loose[]
         ) {
@@ -1203,7 +1273,10 @@ Deno.test('M4 live queries', async (t) => {
           } catch (error) {
             refused = (error as Error).message;
           }
-          assert(refused.includes('CursorPaginatedResult'), 'cursor patch shape');
+          assert(
+            refused.includes('CursorPaginatedResult'),
+            'cursor patch shape',
+          );
         }
         cursorSub.sub.destroy();
 
@@ -1222,7 +1295,10 @@ Deno.test('M4 live queries', async (t) => {
         }));
         const selectedData = await selected.seen('data');
         assert(selectedData.args[0].data[0].id === undefined, 'pk stripped');
-        assert(selected.sub.startCursor.id === labelRows[0].id, 'cursor from internal pk');
+        assert(
+          selected.sub.startCursor.id === labelRows[0].id,
+          'cursor from internal pk',
+        );
         const omitted = watch(client.label.findMany({
           cursor: { id: labelRows[0].id },
           take: 1,
@@ -1231,8 +1307,14 @@ Deno.test('M4 live queries', async (t) => {
           subscribe: true,
         }));
         const omittedData = await omitted.seen('data');
-        assert(omittedData.args[0].data[0].id === undefined, 'omitted pk stripped');
-        assert(omitted.sub.endCursor.id === labelRows[0].id, 'cursor despite omit');
+        assert(
+          omittedData.args[0].data[0].id === undefined,
+          'omitted pk stripped',
+        );
+        assert(
+          omitted.sub.endCursor.id === labelRows[0].id,
+          'cursor despite omit',
+        );
         selected.sub.destroy();
         omitted.sub.destroy();
 
@@ -1260,12 +1342,25 @@ Deno.test('M4 live queries', async (t) => {
           _count: true,
           where: { userId: { gt: 0 } },
           having: { _count: { id: { gte: 1 } } },
-          orderBy: { _count: { id: 'desc' }, userId: undefined },
+          orderBy: {
+            _count: { id: 'desc', userId: undefined },
+            userId: undefined,
+          },
           subscribe: true,
         }));
         const rich = await richGroups.seen('data');
         assert(rich.args[0].data.length >= 1, 'grouped with having');
         richGroups.sub.destroy();
+        // Grouping by a translated column rides the i18n lateral.
+        const titled = watch(client.article.groupBy({
+          by: ['title'],
+          _count: true,
+          lang: 'en',
+          subscribe: true,
+        }));
+        const titledData = await titled.seen('data');
+        assert(titledData.args[0].data.length >= 1, 'grouped by shadow prop');
+        titled.sub.destroy();
         const feeGroups = watch(client.payment.groupBy({
           by: ['fee'],
           _count: true,
@@ -1281,19 +1376,28 @@ Deno.test('M4 live queries', async (t) => {
         // Equality-extraction families: Date keys, `date`-typed truncation,
         // case-insensitive uuids — precise narrowing end-to-end.
         const uuid = crypto.randomUUID();
-        const byUuid = watch(client.payment.count({
-          where: { id: uuid.toUpperCase() },
-          subscribe: true,
-        }), 'byUuid');
-        const byDay = watch(client.payment.count({
-          where: { paidOn: new Date('2026-08-15T10:30:00Z') },
-          subscribe: true,
-        }), 'byDay');
-        const byDate = watch(client.user.count({
-          where: { createdAt: new Date('2026-01-03T00:00:00Z') },
-          withDeleted: true,
-          subscribe: true,
-        }), 'byDate');
+        const byUuid = watch(
+          client.payment.count({
+            where: { id: uuid.toUpperCase() },
+            subscribe: true,
+          }),
+          'byUuid',
+        );
+        const byDay = watch(
+          client.payment.count({
+            where: { paidOn: new Date('2026-08-15T10:30:00Z') },
+            subscribe: true,
+          }),
+          'byDay',
+        );
+        const byDate = watch(
+          client.user.count({
+            where: { createdAt: new Date('2026-01-03T00:00:00Z') },
+            withDeleted: true,
+            subscribe: true,
+          }),
+          'byDate',
+        );
         await Promise.all([
           byUuid.seen('data'),
           byDay.seen('data'),
@@ -1322,10 +1426,25 @@ Deno.test('M4 live queries', async (t) => {
               }),
             () =>
               client.comment.count({
+                where: { articleId: { gt: 0 } },
+                subscribe: true,
+              }),
+            () =>
+              client.user.count({
+                where: { createdAt: { eq: '2026-01-03T00:00:00Z' } },
+                withDeleted: true,
+                subscribe: true,
+              }),
+            () =>
+              client.comment.count({
                 where: { OR: [{ articleId: 1 }, { articleId: 3 }] },
                 subscribe: true,
               }),
-            () => client.article.count({ where: { title: 'Hello' }, subscribe: true }),
+            () =>
+              client.article.count({
+                where: { title: 'Hello' },
+                subscribe: true,
+              }),
             () =>
               client.place.count({
                 where: { nameLength: { eq: 3 } },
@@ -1392,6 +1511,12 @@ Deno.test('M4 live queries', async (t) => {
                 where: { status: { in: [{ bad: 1 } as never] } },
                 subscribe: true,
               }),
+            () =>
+              client.user.count({
+                where: { createdAt: { eq: 'not a date' } },
+                withDeleted: true,
+                subscribe: true,
+              }),
           ]
         ) {
           const w = watch(make());
@@ -1401,17 +1526,65 @@ Deno.test('M4 live queries', async (t) => {
 
         // Non-identity predicates stay candidates through updates AND
         // deletes (the delivered images cannot disprove them).
-        const byName = watch(client.user.count({
-          where: { name: 'Nobody Whatsoever' },
-          withDeleted: true,
-          subscribe: true,
-        }), 'byName');
-        await byName.seen('data');
+        const byName = watch(
+          client.user.count({
+            where: { name: 'Nobody Whatsoever' },
+            withDeleted: true,
+            subscribe: true,
+          }),
+          'byName',
+        );
+        const byEmail = watch(
+          client.user.count({
+            where: { email: 'temp2@x.com' },
+            withDeleted: true,
+            subscribe: true,
+          }),
+          'byEmail',
+        );
+        // Identity predicate that matches nothing: with no old tuple both
+        // sides read the (non-matching) new row — dropped precisely.
+        const byOther = watch(
+          client.user.count({
+            where: { email: 'byother@nowhere' },
+            withDeleted: true,
+            subscribe: true,
+          }),
+          'byOther',
+        );
+        await Promise.all([
+          byName.seen('data'),
+          byEmail.seen('data'),
+          byOther.seen('data'),
+        ]);
+        // No identity column changed ⇒ no old tuple ⇒ identity predicates
+        // read the new row for both sides — still a candidate here.
         await admin`update users set tiny = 7 where email = 'temp2@x.com'`;
-        await byName.next('data');
+        await Promise.all([byName.next('data'), byEmail.next('data')]);
+        await byOther.quiet('data', 200, 'null-old identity precision');
+        byEmail.sub.destroy();
+        byOther.sub.destroy();
         await admin`delete from users where email = 'temp2@x.com'`;
         await byName.next('data');
         byName.sub.destroy();
+
+        // FULL update that rewrites the predicate column itself: level 2
+        // keeps the reader, and both complete images disprove the match —
+        // dropped with full precision.
+        const fs999 = watch(
+          client.friendShip.count({
+            where: { userId: 999 },
+            subscribe: true,
+          }),
+          'fs999',
+        );
+        await fs999.seen('data');
+        await admin`update friend_ships set user_id = 3
+                    where user_id = 2 and friend_id = 1`;
+        await fs999.quiet('data', 250, 'both old and new images disprove');
+        await admin`update friend_ships set user_id = 2
+                    where user_id = 3 and friend_id = 1`;
+        fs999.sub.destroy();
 
         // Schema drift beyond the artifact: a column added after `pull`
         // shows up in FULL images — unknown to the matcher ⇒ it counts as
@@ -1434,6 +1607,9 @@ Deno.test('M4 live queries', async (t) => {
         await admin`update friend_ships set extra = 'x'
                     where user_id = 1 and friend_id = 2`;
         await fsAll.next('data');
+        await admin`update friend_ships set extra = 'y'
+                    where user_id = 1 and friend_id = 2`;
+        await fsAll.next('data');
         await fsSub.quiet(
           'data',
           200,
@@ -1442,10 +1618,68 @@ Deno.test('M4 live queries', async (t) => {
         fsSub.sub.destroy();
         fsAll.sub.destroy();
 
+        // A mark landing while its refresh runs schedules one more window
+        // (bounded staleness): a deliberately slow CustomSql expression
+        // keeps the refresh in flight while a second write commits.
+        const slowCustom = {
+          ...custom,
+          place: {
+            expressions: {
+              distance: custom.place.expressions.distance,
+              nameLength: {
+                sql: (sql_: Loose) =>
+                  sql_`case when pg_sleep(0.4) is null then char_length(name) end`,
+              },
+            },
+          },
+        };
+        const slowClient = createClient({
+          connection: url,
+          metadata,
+          custom: slowCustom as never,
+          subscribe: { throttle: 40 },
+        }) as Loose;
+        const slowSub = watch(
+          slowClient.place.findOne({
+            where: { id: { gt: 0 } },
+            orderBy: { id: 'asc' },
+            select: { id: true, nameLength: true },
+            subscribe: true,
+          }),
+          'slowSub',
+        );
+        await slowSub.seen('data');
+        {
+          const before = slowSub.count('data');
+          let n = 0;
+          while (slowSub.count('data') === before) {
+            await admin`insert into places (name, location)
+                        values (${'slow-' + n++},
+                                ST_GeogFromText('POINT(0 0)'))`;
+            await sleep(300);
+            assert(n < 30, 'slow client never went live');
+          }
+          // Open a window, then land a committed write while its ~0.4s
+          // refresh is still in flight — the walker schedules exactly one
+          // follow-up window instead of dropping or stacking refreshes.
+          await admin`insert into places (name, location)
+                      values ('slow-a', ST_GeogFromText('POINT(0 0)'))`;
+          await sleep(200);
+          await admin`insert into places (name, location)
+                      values ('slow-b', ST_GeogFromText('POINT(0 0)'))`;
+          await slowSub.next('data', 10000);
+          await sleep(900); // any follow-up window settles
+        }
+        slowSub.sub.destroy();
+        await slowClient.$execute.end();
+
         // reload() cancels a pending throttle window; destroy() clears one.
-        const windowed = watch(client.label.count({
-          subscribe: { throttle: 500 },
-        }), 'windowed');
+        const windowed = watch(
+          client.label.count({
+            subscribe: { throttle: 500 },
+          }),
+          'windowed',
+        );
         await windowed.seen('data');
         await admin`insert into labels (name) values ('window-1')`;
         await syncStream(); // the mark landed; the 500ms window is pending
@@ -1460,42 +1694,49 @@ Deno.test('M4 live queries', async (t) => {
         await windowed.quiet('data', 700, 'destroy cleared the window');
       });
 
-      await t.step('subscribe inside $transaction rides client scope', async () => {
-        await syncStream();
-        let w: Loose;
-        await client.$transaction(async (tx: Loose) => {
-          // Created inside the callback, but never adopting its connection —
-          // with max:1 the refresh could not even run while the transaction
-          // holds the pool's only connection (specs/transactions.md).
-          w = watch(tx.label.count({ subscribe: true }));
-        });
-        await w!.seen('data');
-        // The transaction is over; the subscription lives on the client.
-        await admin`insert into labels (name) values ('tx-scope')`;
-        await w!.next('data');
-        w!.sub.destroy();
-      });
+      await t.step(
+        'subscribe inside $transaction rides client scope',
+        async () => {
+          await syncStream();
+          let w: Loose;
+          await client.$transaction((tx: Loose) => {
+            // Created inside the callback, but never adopting its connection —
+            // with max:1 the refresh could not even run while the transaction
+            // holds the pool's only connection (specs/transactions.md).
+            w = watch(tx.label.count({ subscribe: true }));
+            return Promise.resolve();
+          });
+          await w!.seen('data');
+          // The transaction is over; the subscription lives on the client.
+          await admin`insert into labels (name) values ('tx-scope')`;
+          await w!.next('data');
+          w!.sub.destroy();
+        },
+      );
 
-      await t.step('string-URL clients get a configured connection', async () => {
-        const viaUrl = createClient({
-          connection: url,
-          metadata,
-          custom: custom as never,
-          subscribe: { throttle: 30 },
-        }) as Loose;
-        const w = watch(viaUrl.label.count({ subscribe: true }));
-        await w.seen('data');
-        // This client's own replication stream races the first write — poll.
-        const before = w.count('data');
-        let n = 0;
-        while (w.count('data') === before) {
-          await admin`insert into labels (name) values (${'via-url-' + n++})`;
-          await sleep(250);
-          assert(n < 30, 'via-url client never went live');
-        }
-        w.sub.destroy();
-        await viaUrl.$execute.end();
-      });
+      await t.step(
+        'string-URL clients get a configured connection',
+        async () => {
+          const viaUrl = createClient({
+            connection: url,
+            metadata,
+            custom: custom as never,
+            subscribe: { throttle: 30 },
+          }) as Loose;
+          const w = watch(viaUrl.label.count({ subscribe: true }));
+          await w.seen('data');
+          // This client's own replication stream races the first write — poll.
+          const before = w.count('data');
+          let n = 0;
+          while (w.count('data') === before) {
+            await admin`insert into labels (name) values (${'via-url-' + n++})`;
+            await sleep(250);
+            assert(n < 30, 'via-url client never went live');
+          }
+          w.sub.destroy();
+          await viaUrl.$execute.end();
+        },
+      );
 
       sentinel.destroy();
       await sleep(50);

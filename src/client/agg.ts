@@ -125,7 +125,13 @@ function aggEntries(
       block,
       name,
       alias: `__a${entries.length}`,
-      value: aggValue(ctx, scope, block, name === '' ? '_all' : name, transport),
+      value: aggValue(
+        ctx,
+        scope,
+        block,
+        name === '' ? '_all' : name,
+        transport,
+      ),
     });
   };
   for (const block of AGG_BLOCKS) {

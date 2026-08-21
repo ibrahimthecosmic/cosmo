@@ -108,7 +108,9 @@ abstract class BaseLive extends EventEmitter {
   async refresh(settled: () => boolean): Promise<boolean> {
     let payload: unknown;
     try {
-      const { statement, finish } = this.compile(ctxFor(this.live.core, this.query));
+      const { statement, finish } = this.compile(
+        ctxFor(this.live.core, this.query),
+      );
       const rows = await (statement as PromiseLike<Rec[]>);
       payload = await finish(rows);
     } catch (error) {

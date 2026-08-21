@@ -5,7 +5,6 @@ settings:
   excludeLinksFromLockfile: false
 
 importers:
-
   .:
     dependencies:
       postgres:
@@ -26,32 +25,44 @@ importers:
         version: 26.1.1
 
 packages:
-
   '@types/node@26.1.1':
-    resolution: {integrity: sha512-nxAkRSVkN1Y0JC1W8ky/fTfkGsMmcrRsbx+3XoZE+rMOX71kLYTV7fLXpqud1GpbpP5TuffXFqfX7fH2GgZREw==}
+    resolution: {
+      integrity: sha512-nxAkRSVkN1Y0JC1W8ky/fTfkGsMmcrRsbx+3XoZE+rMOX71kLYTV7fLXpqud1GpbpP5TuffXFqfX7fH2GgZREw==,
+    }
 
   postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/880408b382207cd7a38913fdec9b408bf6425049:
-    resolution: {gitHosted: true, integrity: sha512-CbNBWp6ou6sEfCgbSMaktZpnbqwrGXCyK9vmZ/4T3ZR+MT20xde4qOTQPVsXRHOAUVnBHDQuFONmgsik8PkKaw==, tarball: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/880408b382207cd7a38913fdec9b408bf6425049}
+    resolution: {
+      gitHosted: true,
+      integrity: sha512-CbNBWp6ou6sEfCgbSMaktZpnbqwrGXCyK9vmZ/4T3ZR+MT20xde4qOTQPVsXRHOAUVnBHDQuFONmgsik8PkKaw==,
+      tarball: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/880408b382207cd7a38913fdec9b408bf6425049,
+    }
     version: 3.6.1
-    engines: {node: '>=12'}
+    engines: { node: '>=12' }
 
   tseep@1.3.1:
-    resolution: {integrity: sha512-ZPtfk1tQnZVyr7BPtbJ93qaAh2lZuIOpTMjhrYa4XctT8xe7t4SAW9LIxrySDuYMsfNNayE51E/WNGrNVgVicQ==}
+    resolution: {
+      integrity: sha512-ZPtfk1tQnZVyr7BPtbJ93qaAh2lZuIOpTMjhrYa4XctT8xe7t4SAW9LIxrySDuYMsfNNayE51E/WNGrNVgVicQ==,
+    }
 
   typescript@5.9.3:
-    resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
-    engines: {node: '>=14.17'}
+    resolution: {
+      integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==,
+    }
+    engines: { node: '>=14.17' }
     hasBin: true
 
   undici-types@8.3.0:
-    resolution: {integrity: sha512-j375ScV60dom+YkPFIfTLcOiPxkN/buHz5GobjLhixFuANaNs3C9l4GmrWqejgXWJ7BbJcFYpTEUkS1Ge8bpZQ==}
+    resolution: {
+      integrity: sha512-j375ScV60dom+YkPFIfTLcOiPxkN/buHz5GobjLhixFuANaNs3C9l4GmrWqejgXWJ7BbJcFYpTEUkS1Ge8bpZQ==,
+    }
 
   utility-types@3.11.0:
-    resolution: {integrity: sha512-6Z7Ma2aVEWisaL6TvBCy7P8rm2LQoPv6dJ7ecIaIixHcwfbJ0x7mWdbcwlIM5IGQxPZSFYeqRCqlOOeKoJYMkw==}
-    engines: {node: '>= 4'}
+    resolution: {
+      integrity: sha512-6Z7Ma2aVEWisaL6TvBCy7P8rm2LQoPv6dJ7ecIaIixHcwfbJ0x7mWdbcwlIM5IGQxPZSFYeqRCqlOOeKoJYMkw==,
+    }
+    engines: { node: '>= 4' }
 
 snapshots:
-
   '@types/node@26.1.1':
     dependencies:
       undici-types: 8.3.0

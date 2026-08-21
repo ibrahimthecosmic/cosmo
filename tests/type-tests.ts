@@ -52,7 +52,6 @@ import type {
   OrderByScalar,
   PKey,
   QueryPromise,
-  Subscription,
   RangeValue,
   RestoreManyQuery,
   RestoreQuery,
@@ -62,6 +61,7 @@ import type {
   ScalarPart,
   Select,
   StripModelTags,
+  Subscription,
   TransactionClient,
   TranslatableKey,
   TsVector,
@@ -3208,7 +3208,10 @@ const _m4FindOne = client.user.findOne({
   subscribe: { throttle: 500 },
 });
 type _m4FindOneIsSub = Expect<
-  Eq<typeof _m4FindOne extends Subscription<infer _Q, infer _R> ? true : false, true>
+  Eq<
+    typeof _m4FindOne extends Subscription<infer _Q, infer _R> ? true : false,
+    true
+  >
 >;
 
 // an empty object is legal (throttle is optional) and still reactive
@@ -3227,7 +3230,10 @@ type _m4CursorIsCursor = Expect<
 
 const _m4Count = client.user.count({ subscribe: { throttle: 100 } });
 type _m4CountIsSub = Expect<
-  Eq<typeof _m4Count extends Subscription<infer _Q, number> ? true : false, true>
+  Eq<
+    typeof _m4Count extends Subscription<infer _Q, number> ? true : false,
+    true
+  >
 >;
 
 const _m4Agg = client.payment.aggregate({
@@ -3235,7 +3241,10 @@ const _m4Agg = client.payment.aggregate({
   subscribe: { throttle: 100 },
 });
 type _m4AggIsSub = Expect<
-  Eq<typeof _m4Agg extends Subscription<infer _Q, infer _R> ? true : false, true>
+  Eq<
+    typeof _m4Agg extends Subscription<infer _Q, infer _R> ? true : false,
+    true
+  >
 >;
 
 const _m4Groups = client.payment.groupBy({
@@ -3247,7 +3256,10 @@ type _m4GroupsIsPaginated = Expect<Eq<Has<'pages', typeof _m4Groups>, true>>;
 // omitted subscribe still resolves to the plain lazy promise
 const _m4Plain = client.user.findOne({ where: { id: 1 } });
 type _m4PlainIsPromise = Expect<
-  Eq<typeof _m4Plain extends Subscription<infer _Q, infer _R> ? true : false, false>
+  Eq<
+    typeof _m4Plain extends Subscription<infer _Q, infer _R> ? true : false,
+    false
+  >
 >;
 
 // @ts-expect-error M4: subscribe: false is not a knob (true or object only)

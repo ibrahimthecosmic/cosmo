@@ -1214,7 +1214,11 @@ export function compileLiveCursor(
   const probePreds: Fragment[] = [];
   const probeSoftDelete = softDeletePredicate(ctx, probeScope, query);
   if (probeSoftDelete !== undefined) probePreds.push(probeSoftDelete);
-  const probeWhere = compileWhere(ctx, probeScope, query.where as Rec | undefined);
+  const probeWhere = compileWhere(
+    ctx,
+    probeScope,
+    query.where as Rec | undefined,
+  );
   if (probeWhere !== undefined) probePreds.push(probeWhere);
   probePreds.push(
     sql`not ${buildKeyset(ctx, model, probeScope, cursor, effectiveOrder)}`,
