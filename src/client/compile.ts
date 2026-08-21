@@ -872,33 +872,19 @@ function cursorAnchorExpr(
   } limit 1)`;
 }
 
-function compileCursorFind(
+/** Keyset predicate anchored at the cursor row (inclusive; `skip` walks
+ * past it): OR over "equal on every prior key, strictly beyond on this
+ * one", plus the all-equal term for the anchor row itself. A missing
+ * anchor row makes every comparison NULL ⇒ no rows, Prisma's semantics. */
+function buildKeyset(
   ctx: Ctx,
   model: RuntimeModel,
-  query: Rec,
-): CompiledRead {
+  scope: Scope,
+  cursor: Rec,
+  effectiveOrder: Rec,
+): Fragment {
   const { sql } = ctx;
-  const take = query.take as number;
-  if (take === 0 || !Number.isInteger(take)) {
-    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
-  }
-  const reversed = take < 0;
-  const orderBy = query.orderBy as Rec;
-  const cursor = query.cursor as Rec;
-
-  const scope = newScope(ctx, model);
-  // In reverse mode every direction flips for the walk; rows are flipped
-  // back after decode.
-  const effectiveOrder: Rec = {};
-  for (const [prop, value] of Object.entries(orderBy)) {
-    effectiveOrder[prop] = reversed ? flipOrderValue(value) : value;
-  }
   const items = buildOrder(ctx, scope, effectiveOrder);
-
-  // Keyset predicate anchored at the cursor row (inclusive; `skip` walks
-  // past it): OR over "equal on every prior key, strictly beyond on this
-  // one", plus the all-equal term for the anchor row itself. A missing
-  // anchor row makes every comparison NULL ⇒ no rows, Prisma's semantics.
   const anchorExprs = items.map((_, index) =>
     cursorAnchorExpr(ctx, model, cursor, effectiveOrder, index)
   );
@@ -922,7 +908,31 @@ function compileCursorFind(
       ' and ',
     )
   })`);
-  const keyset = sql`(${joinFragments(ctx, branches, ' or ')})`;
+  return sql`(${joinFragments(ctx, branches, ' or ')})`;
+}
+
+function compileCursorFind(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+): CompiledRead {
+  const { sql } = ctx;
+  const take = query.take as number;
+  if (take === 0 || !Number.isInteger(take)) {
+    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
+  }
+  const reversed = take < 0;
+  const orderBy = query.orderBy as Rec;
+  const cursor = query.cursor as Rec;
+
+  const scope = newScope(ctx, model);
+  // In reverse mode every direction flips for the walk; rows are flipped
+  // back after decode.
+  const effectiveOrder: Rec = {};
+  for (const [prop, value] of Object.entries(orderBy)) {
+    effectiveOrder[prop] = reversed ? flipOrderValue(value) : value;
+  }
+  const keyset = buildKeyset(ctx, model, scope, cursor, effectiveOrder);
 
   const level: LevelQuery = {
     select: query.select as Rec | undefined,
@@ -1016,4 +1026,227 @@ export function compileCount(
   return wherePart === undefined
     ? sql`select count(*) as n from ${from}`
     : sql`select count(*) as n from ${from} where ${wherePart}`;
+}
+
+// ---------------------- live reads (specs/subscriptions.md) ----------------
+
+/** Wrap a jsonb page slice + its count into the single-statement live-list
+ * shape: `q` is a JSON-transport level (row object `j` + projected order
+ * keys), the page slice orders/limits inside a subquery, and jsonb_agg
+ * re-asserts the order — one row out, always. */
+export function liveListStatement(
+  ctx: Ctx,
+  core: Pick<LevelCore, 'query' | 'orderAliases'>,
+  limit: { pageSize: number; offset: number } | undefined,
+  extras: Fragment[] = [],
+): Fragment {
+  const { sql } = ctx;
+  const order = core.orderAliases.length === 0 ? undefined : {
+    slice: joinFragments(
+      ctx,
+      core.orderAliases.map((entry) =>
+        sql`${sql(entry.alias)} ${sql.unsafe(entry.suffix)}`
+      ),
+      ', ',
+    ),
+    agg: joinFragments(
+      ctx,
+      core.orderAliases.map((entry) =>
+        sql`p.${sql(entry.alias)} ${sql.unsafe(entry.suffix)}`
+      ),
+      ', ',
+    ),
+  };
+  let slice = order === undefined
+    ? sql`select * from q`
+    : sql`select * from q order by ${order.slice}`;
+  if (limit !== undefined) {
+    slice = limit.offset === 0
+      ? sql`${slice} limit ${limit.pageSize}`
+      : sql`${slice} limit ${limit.pageSize} offset ${limit.offset}`;
+  }
+  const agg = order === undefined
+    ? sql`jsonb_agg(p.j)`
+    : sql`jsonb_agg(p.j order by ${order.agg})`;
+  const items = [
+    sql`coalesce((select ${agg} from (${slice}) as p), '[]'::jsonb) as data`,
+    ...extras,
+  ];
+  return sql`with q as (${core.query}) select ${
+    joinFragments(ctx, items, ', ')
+  }`;
+}
+
+const numberDecoder: Decoder = (value) => Number(value);
+
+export interface CompiledLiveList {
+  statement: Fragment;
+  /** Wrapper plan — decodes the one result row to
+   * `{ data: Rec[]; count: number }`. */
+  plan: RowPlan;
+}
+
+/** Live offset findMany (the reactive PaginatedResult): rows and the total
+ * count ride ONE statement — the page slice and `count(*)` both read the
+ * same unlimited CTE, so an out-of-range page still reports the count. */
+export function compileLiveList(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+): CompiledLiveList {
+  const { sql } = ctx;
+  const scope = newScope(ctx, model);
+  const level: LevelQuery = { ...(query as LevelQuery) };
+  const { page, pageSize } = level;
+  delete level.page;
+  delete level.pageSize;
+  if (pageSize === undefined && page !== undefined) {
+    throw new CosmoError('cosmo: `page` requires `pageSize`');
+  }
+  const core = buildLevelCore(ctx, scope, level, 'json');
+  const limit = pageSize === undefined
+    ? undefined
+    : { pageSize, offset: ((page ?? 1) - 1) * pageSize };
+  const statement = liveListStatement(ctx, core, limit, [
+    sql`(select count(*) from q) as n`,
+  ]);
+  return {
+    statement,
+    plan: {
+      props: {
+        data: { kind: 'row', alias: 'data', row: core.plan, many: true },
+        count: { kind: 'value', alias: 'n', decode: numberDecoder },
+      },
+      customs: [],
+      internals: [],
+    },
+  };
+}
+
+/** Ensure the primary key rides the projection (the live cursor surface
+ * derives start/end cursors from it); injected props are stripped with the
+ * plan's internals after resolvers ran. Returns the injected prop names. */
+function injectPk(model: RuntimeModel, level: LevelQuery): string[] {
+  const injected: string[] = [];
+  if (level.select !== undefined) {
+    const select = { ...level.select };
+    for (const pk of model.meta.primaryKey) {
+      if (select[pk] === undefined) {
+        select[pk] = true;
+        injected.push(pk);
+      }
+    }
+    level.select = select;
+  } else if (level.omit !== undefined) {
+    const omit = { ...level.omit };
+    for (const pk of model.meta.primaryKey) {
+      if (omit[pk] === true) {
+        delete omit[pk];
+        injected.push(pk);
+      }
+    }
+    level.omit = omit;
+  }
+  return injected;
+}
+
+export interface CompiledLiveCursor {
+  statement: Fragment;
+  /** Wrapper plan — decodes to `{ data: Rec[]; qne: boolean;
+   * outside: boolean }`. */
+  plan: RowPlan;
+  reversed: boolean;
+  /** |take| — a row beyond it is the peek (more rows in walk direction). */
+  fetch: number;
+}
+
+/** Live cursor findMany (the reactive CursorPaginatedResult): the window
+ * plus one peeked row, whether the keyset set is non-empty (`qne`), and
+ * whether matching rows exist strictly before the anchor (`outside`) — all
+ * one statement (specs/pagination.md hasNext/hasPrev obligation). */
+export function compileLiveCursor(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+): CompiledLiveCursor {
+  const { sql } = ctx;
+  const take = query.take as number;
+  if (take === 0 || !Number.isInteger(take)) {
+    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
+  }
+  const reversed = take < 0;
+  const orderBy = query.orderBy as Rec;
+  const cursor = query.cursor as Rec;
+  const scope = newScope(ctx, model);
+  const effectiveOrder: Rec = {};
+  for (const [prop, value] of Object.entries(orderBy)) {
+    effectiveOrder[prop] = reversed ? flipOrderValue(value) : value;
+  }
+  const keyset = buildKeyset(ctx, model, scope, cursor, effectiveOrder);
+
+  const level: LevelQuery = {
+    select: query.select as Rec | undefined,
+    omit: query.omit as Rec | undefined,
+    include: query.include as Rec | undefined,
+    where: query.where as Rec | undefined,
+    orderBy: effectiveOrder,
+    distinct: query.distinct as string[] | undefined,
+    withDeleted: query.withDeleted,
+    onlyDeleted: query.onlyDeleted,
+  };
+  const injected = injectPk(model, level);
+  const core = buildLevelCore(
+    ctx,
+    scope,
+    level,
+    'json',
+    undefined,
+    [],
+    keyset,
+  );
+  core.plan.internals.push(...injected);
+
+  // "Rows strictly before the anchor": everything the (inclusive) forward
+  // keyset excludes. With a missing anchor row every keyset comparison is
+  // NULL on both scans — no window rows, no `outside` rows: the null-cursor
+  // state (specs/pagination.md edge cases).
+  const probeScope = newScope(ctx, model);
+  const probePreds: Fragment[] = [];
+  const probeSoftDelete = softDeletePredicate(ctx, probeScope, query);
+  if (probeSoftDelete !== undefined) probePreds.push(probeSoftDelete);
+  const probeWhere = compileWhere(ctx, probeScope, query.where as Rec | undefined);
+  if (probeWhere !== undefined) probePreds.push(probeWhere);
+  probePreds.push(
+    sql`not ${buildKeyset(ctx, model, probeScope, cursor, effectiveOrder)}`,
+  );
+  const probeI18n = i18nLateral(ctx, probeScope);
+  const probeFrom = probeI18n === undefined
+    ? scopeFrom(ctx, probeScope)
+    : sql`${scopeFrom(ctx, probeScope)} ${probeI18n}`;
+  const probe = sql`exists(select 1 from ${probeFrom} where ${
+    joinFragments(ctx, probePreds, ' and ')
+  })`;
+
+  const fetch = Math.abs(take);
+  const skip = (query.skip as number | undefined) ?? 0;
+  const statement = liveListStatement(
+    ctx,
+    core,
+    { pageSize: fetch + 1, offset: skip },
+    [sql`exists(select 1 from q) as qne`, sql`${probe} as outside`],
+  );
+  return {
+    statement,
+    plan: {
+      props: {
+        data: { kind: 'row', alias: 'data', row: core.plan, many: true },
+        qne: { kind: 'value', alias: 'qne', decode: undefined },
+        outside: { kind: 'value', alias: 'outside', decode: undefined },
+      },
+      customs: [],
+      internals: [],
+    },
+    reversed,
+    fetch,
+  };
 }

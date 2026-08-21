@@ -5,6 +5,13 @@
 // tagged-template fragments (specs/query-compilation.md runtime notes).
 import type { Fragment, Sql } from 'postgres';
 import type { RelationMeta } from '../types/metadata.ts';
+import {
+  type Footprint,
+  recordAllColumns,
+  recordColumn,
+  recordScope,
+  recordTable,
+} from './footprint.ts';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel, type RuntimeSchema } from './schema.ts';
 
@@ -19,6 +26,10 @@ export interface Ctx {
   /** Monotonic alias source; deterministic per query shape, so SQL text is
    * stable and prepared statements cache. */
   aliases: { count: number };
+  /** Live-query footprint (specs/subscriptions.md): when set, tableRef and
+   * colRef record every table and column the compile touches. Ordinary
+   * (non-subscription) compiles leave it unset. */
+  footprint?: Footprint;
   /** Post-mutation table sources (the mutation read-back,
    * specs/query-compilation.md "Writes"): data-modifying CTEs are invisible
    * to same-statement table reads, so every table the chain wrote is
@@ -43,6 +54,9 @@ export function modelOf(ctx: Ctx, key: string): RuntimeModel {
 }
 
 export function newScope(ctx: Ctx, model: RuntimeModel): Scope {
+  if (ctx.footprint !== undefined) {
+    recordScope(ctx.footprint, model.meta.schema, model.meta.table);
+  }
   const scope: Scope = { model, alias: nextAlias(ctx, 't') };
   if (model.meta.i18n !== undefined) {
     scope.i18n = { alias: `${scope.alias}_i18n`, used: false };
@@ -51,6 +65,7 @@ export function newScope(ctx: Ctx, model: RuntimeModel): Scope {
 }
 
 export function tableRef(ctx: Ctx, schema: string, table: string): Fragment {
+  if (ctx.footprint !== undefined) recordTable(ctx.footprint, schema, table);
   const override = ctx.tableOverrides?.get(`${schema}.${table}`);
   if (override !== undefined) return ctx.sql`(${override})`;
   return ctx.sql`${ctx.sql(schema)}.${ctx.sql(table)}`;
@@ -75,7 +90,13 @@ export function colRef(
   args?: unknown,
 ): Fragment {
   const column = columnOf(scope.model, prop);
+  const meta = scope.model.meta;
   if (column.custom === 'sql') {
+    // The expression is raw SQL over the model's table — the read set is
+    // unknowable, so level-2 narrowing is off for this table.
+    if (ctx.footprint !== undefined) {
+      recordAllColumns(ctx.footprint, meta.schema, meta.table);
+    }
     const expression = ctx.schema.custom[scope.model.key]!
       .expressions![prop];
     return expression.sql(ctx.sql, args) as Fragment;
@@ -87,7 +108,14 @@ export function colRef(
   }
   if (scope.model.shadowProps.has(prop)) {
     scope.i18n!.used = true;
+    if (ctx.footprint !== undefined) {
+      const i18n = meta.i18n!;
+      recordColumn(ctx.footprint, i18n.schema, i18n.table, column.column);
+    }
     return ctx.sql`${ctx.sql(scope.i18n!.alias)}.${ctx.sql(column.column)}`;
+  }
+  if (ctx.footprint !== undefined) {
+    recordColumn(ctx.footprint, meta.schema, meta.table, column.column);
   }
   return ctx.sql`${ctx.sql(scope.alias)}.${ctx.sql(column.column)}`;
 }
@@ -101,6 +129,11 @@ export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
   if (scope.i18n === undefined || !scope.i18n.used) return undefined;
   const { sql } = ctx;
   const i18n = scope.model.meta.i18n!;
+  if (ctx.footprint !== undefined) {
+    // The lateral's join and fallback-rank columns are reads too.
+    recordColumn(ctx.footprint, i18n.schema, i18n.table, i18n.langColumn);
+    recordColumn(ctx.footprint, i18n.schema, i18n.table, i18n.parentColumn);
+  }
   const shadow = sql`${sql(scope.i18n.alias)}`;
   const lang = sql`s.${sql(i18n.langColumn)}`;
   const parentPk = columnOf(scope.model, scope.model.meta.primaryKey[0]);

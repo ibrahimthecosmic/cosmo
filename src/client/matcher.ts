@@ -1,0 +1,204 @@
+// The subscription matcher (specs/subscriptions.md "Matching a change to
+// subscriptions"): for one replication change, decide which registered
+// queries might be affected. The floor is level 1 (every subscription on
+// the table); narrowing by column read-sets (level 2) and equality
+// predicates (level 3) applies only where the row images prove it safe —
+// any doubt keeps the subscription in the candidate set.
+import type { RelationInfo } from 'postgres';
+import type { ColumnMeta } from '../types/metadata.ts';
+import type { RuntimeSchema } from './schema.ts';
+import {
+  type ColumnSet,
+  type EqPredicate,
+  normalizeEq,
+  tableKey,
+} from './footprint.ts';
+
+type Rec = Record<string, unknown>;
+
+/** One subscription's registration on one table. */
+export interface TableReg {
+  columns: ColumnSet;
+  /** Extracted equality conjuncts, or null — no level-3 narrowing. */
+  eq: EqPredicate[] | null;
+}
+
+/** Per-table metadata the matcher narrows with; tables without one (i18n
+ * shadow tables, or tables outside the artifact) stay at level 1. */
+export interface TableInfo {
+  byDbColumn: Map<string, ColumnMeta>;
+  /** `pull` recorded REPLICA IDENTITY FULL (specs/metadata.md). */
+  metaFull: boolean;
+  /** Drift warning already emitted for this table. */
+  warned: boolean;
+}
+
+export function buildTableInfos(schema: RuntimeSchema): Map<string, TableInfo> {
+  const infos = new Map<string, TableInfo>();
+  for (const model of Object.values(schema.models)) {
+    const byDbColumn = new Map<string, ColumnMeta>();
+    for (const column of Object.values(model.meta.columns)) {
+      if (column.custom !== undefined) continue;
+      byDbColumn.set(column.column, column);
+    }
+    infos.set(tableKey(model.meta.schema, model.meta.table), {
+      byDbColumn,
+      metaFull: model.meta.replicaIdentity === 'full',
+      warned: false,
+    });
+  }
+  return infos;
+}
+
+/** The row-bearing slice of the fork's TransactionChange (the relation's
+ * `keys` are the replica-identity columns; under FULL every column is one).
+ * A delete's `row` IS the old image — key columns only unless FULL — and
+ * can be null entirely under REPLICA IDENTITY NOTHING. */
+export interface WireRowChange {
+  command: 'insert' | 'update' | 'delete';
+  row: Rec | null;
+  old: Rec | null;
+  relation: RelationInfo;
+  xid: number;
+}
+
+/** The old-side value of one column under the wire's identity rules, or
+ * undefined (unknown ⇒ doubt). With `old` absent no replica-identity column
+ * changed, so identity columns read from the new row; a key-only `old`
+ * carries identity columns; only FULL exposes the rest. */
+function oldValue(
+  change: WireRowChange,
+  identity: 'full' | ReadonlySet<string>,
+  column: string,
+): unknown {
+  const visible = identity === 'full' || identity.has(column);
+  if (!visible) return undefined;
+  return change.old !== null ? change.old[column] : change.row?.[column];
+}
+
+/** True unless the predicates provably reject the values `read` yields
+ * (undefined reads are unknowable ⇒ doubt ⇒ true). */
+function sideMatches(
+  preds: EqPredicate[],
+  info: TableInfo,
+  read: (column: string) => unknown,
+): boolean {
+  for (const pred of preds) {
+    const value = read(pred.column);
+    if (value === undefined) continue; // invisible / TOAST ⇒ doubt
+    const column = info.byDbColumn.get(pred.column);
+    if (column === undefined) continue; // drifted column ⇒ doubt
+    const key = normalizeEq(column, value);
+    if (key === undefined) continue; // no canonical form ⇒ doubt
+    if (!pred.keys.has(key)) return false;
+  }
+  return true;
+}
+
+/** Whether a column's value verifiably changed between the two images;
+ * unknown (TOAST, unmapped column, no canonical form) counts as changed. */
+function valueChanged(
+  info: TableInfo,
+  name: string,
+  before: unknown,
+  after: unknown,
+): boolean {
+  if (before === undefined || after === undefined) return true;
+  if (before === null || after === null) return before !== after;
+  const column = info.byDbColumn.get(name);
+  if (column === undefined) return true;
+  const beforeKey = normalizeEq(column, before);
+  const afterKey = normalizeEq(column, after);
+  if (beforeKey === undefined || afterKey === undefined) return true;
+  return beforeKey !== afterKey;
+}
+
+/** Match one row change against a table's registrations, returning the
+ * surviving candidate ids. `warn` fires once per table on replica-identity
+ * drift between the artifact and the live stream (the matcher then degrades
+ * the table to level 1 — `pull` + `generate` is the fix). */
+export function matchChange(
+  regs: ReadonlyMap<number, TableReg>,
+  info: TableInfo | undefined,
+  change: WireRowChange,
+  warn: (message: string) => void,
+): number[] {
+  if (info === undefined) return [...regs.keys()];
+
+  const { relation } = change;
+  const liveFull = relation.keys.length > 0 &&
+    relation.keys.length === relation.columns.length;
+  if (info.metaFull !== liveFull) {
+    if (!info.warned) {
+      info.warned = true;
+      warn(
+        `cosmo: replica identity of ${relation.schema}.${relation.table} drifted from the metadata artifact (recorded ${
+          info.metaFull ? 'full' : 'not full'
+        }, stream says ${
+          liveFull ? 'full' : 'not full'
+        }) — invalidation degrades to table level; re-run \`cosmo pull\` + \`cosmo generate\``,
+      );
+    }
+    return [...regs.keys()];
+  }
+  const identity: 'full' | ReadonlySet<string> = liveFull
+    ? 'full'
+    : new Set(relation.keys.map((key) => key.name));
+
+  // Level 2 (updates under a complete old image): the columns that
+  // verifiably changed. A subscription reading none of them is unaffected —
+  // its predicates, ordering and projection all read only unchanged values.
+  let changed: Set<string> | undefined;
+  if (
+    change.command === 'update' && identity === 'full' &&
+    change.old !== null && change.row !== null
+  ) {
+    changed = new Set();
+    for (const { name } of relation.columns) {
+      if (valueChanged(info, name, change.old[name], change.row[name])) {
+        changed.add(name);
+      }
+    }
+  }
+
+  const candidates: number[] = [];
+  for (const [id, reg] of regs) {
+    if (changed !== undefined && reg.columns !== 'all') {
+      let reads = false;
+      for (const column of changed) {
+        if (reg.columns.has(column)) {
+          reads = true;
+          break;
+        }
+      }
+      if (!reads) continue;
+    }
+    if (reg.eq === null) {
+      candidates.push(id);
+      continue;
+    }
+    let candidate: boolean;
+    if (change.command === 'insert') {
+      candidate = sideMatches(reg.eq, info, (column) => change.row?.[column]);
+    } else if (change.command === 'delete') {
+      // The delivered row IS the old image (key columns only unless FULL).
+      candidate = sideMatches(
+        reg.eq,
+        info,
+        (column) =>
+          identity === 'full' || identity.has(column)
+            ? change.row?.[column]
+            : undefined,
+      );
+    } else {
+      candidate = sideMatches(reg.eq, info, (column) => change.row?.[column]) ||
+        sideMatches(
+          reg.eq,
+          info,
+          (column) => oldValue(change, identity, column),
+        );
+    }
+    if (candidate) candidates.push(id);
+  }
+  return candidates;
+}

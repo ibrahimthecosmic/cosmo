@@ -1,7 +1,7 @@
 // createClient (specs/metadata.md "Runtime intake"): validate the generated
 // metadata artifact once, build the cached lookup structures, and hand back
 // the typed client. M2 shipped the read path, M3 the mutations and
-// $transaction; live queries (M4) throw a clear not-implemented error.
+// $transaction, M4 the live queries (`subscribe` on any read).
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
 import type {
@@ -14,6 +14,8 @@ import type {
 import { buildSchema, type RuntimeCustomConfig } from './schema.ts';
 import { buildBaseClient } from './model-client.ts';
 import { makeTransaction } from './transaction.ts';
+import { LIVE_DEFAULTS, LiveEngine } from './live.ts';
+import type { LiveContext } from './subscription.ts';
 
 export { CosmoError } from './errors.ts';
 
@@ -21,8 +23,10 @@ export interface ClientOptions<
   M extends ModelsCombined = ModelsCombined,
   L extends LangConfig = LangConfig,
 > {
-  /** Connection URL, or an existing postgres.js `Sql` instance to reuse
-   * (the fork — transaction events ride it for M4's live queries). */
+  /** Connection URL, or an existing postgres.js `Sql` instance to reuse.
+   * Live queries ride the fork's replication stream on this instance — an
+   * instance you construct yourself must carry
+   * `publications: '<publication>'` before its first `subscribe`. */
   connection: string | Sql;
   /** The artifact `cosmo generate` emitted. */
   metadata: CosmoMetadata;
@@ -33,22 +37,41 @@ export interface ClientOptions<
   /** What an omitted `lang` resolves to on translated models
    * (specs/i18n.md); the fallback chain's second step. */
   defaultLang?: L['defaultLang'];
+  /** Live-query knobs (specs/subscriptions.md): the publication
+   * `cosmo subscription-setup` provisioned (default 'cosmo'), the
+   * client-default trailing-edge throttle window (default 1000ms), and the
+   * refresh concurrency cap (default 8). */
+  subscribe?: {
+    publication?: string;
+    throttle?: number;
+    concurrency?: number;
+  };
 }
 
 export function createClient<
   M extends ModelsCombined,
   L extends LangConfig = LangConfig,
 >(options: ClientOptions<M, L>): Client<M, L> {
+  const publication = options.subscribe?.publication ?? 'cosmo';
   const sql: Sql = typeof options.connection === 'string'
-    ? postgres(options.connection)
+    ? postgres(options.connection, { publications: publication })
     : options.connection;
   const schema = buildSchema(
     options.metadata,
     (options.custom ?? {}) as unknown as RuntimeCustomConfig,
   );
   const defaultLang = options.defaultLang;
+  const core = { sql, schema, defaultLang };
+  const live: LiveContext = {
+    engine: new LiveEngine(sql, schema, {
+      publication,
+      concurrency: options.subscribe?.concurrency ?? LIVE_DEFAULTS.concurrency,
+    }),
+    core,
+    throttle: options.subscribe?.throttle ?? LIVE_DEFAULTS.throttle,
+  };
   const base = (connection: Sql) =>
-    buildBaseClient({ sql: connection, schema, defaultLang });
+    buildBaseClient({ sql: connection, schema, defaultLang }, live);
   const client = base(sql);
   client.$transaction = makeTransaction(sql, base);
   return client as unknown as Client<M, L>;
