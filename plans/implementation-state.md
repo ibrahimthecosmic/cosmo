@@ -24,7 +24,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
   sugar (`src/types/client.ts`).
 - The e2e suite: `tests/integration/` (fixture.sql + in-process CLI harness
   `util.ts#runCli` + roundtrip/cli/config/pull/generate/subscription tests) and
-  `tests/coverage_gate.ts` — `flow task test:coverage` enforces **100%
+  `tests/coverage_gate.ts` — `deno task test:coverage` enforces **100%
   line+branch** on `src/cli/` + `src/runtime/`. The only coverage-ignore
   annotations are the four Node-only ranges in `src/runtime/env.ts`.
 
@@ -342,13 +342,12 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
   password `postgres`, `wal_level=logical`):
   `COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres`.
   If stopped: `docker start cosmo-postgis`.
-- **flow/deno**: any Deno ≥ 2.9 works (`npm i -g deno@2` + symlink as `flow` was
-  enough on a bare box).
+- **deno**: any Deno ≥ 2.9 works (`npm i -g deno@2` was enough on a bare box).
 - **pnpm install** needs the git-hosted postgres fork's build script allowed —
   `pnpm-workspace.yaml` (`allowBuilds: postgres: true`) is committed. Stale
   `node_modules` with typescript@7 breaks `extract.ts` (TS7 has no JS compiler
   API); typescript is a **runtime dep pinned ^5.9** — re-run `pnpm install` if
   `deno check` shows typescript namespace errors.
-- Milestone-close checklist: `flow task check` + `flow task test:coverage` +
-  `flow lint` + `flow fmt --check` + `pnpm run build` green; review
+- Milestone-close checklist: `deno task check` + `deno task test:coverage` +
+  `deno lint` + `deno fmt --check` + `pnpm run build` green; review
   coverage-ignore annotations; update this file; push.

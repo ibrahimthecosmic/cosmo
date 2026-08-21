@@ -115,7 +115,7 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
 - Overriding a base member (e.g. narrowing a `Json` column's shape, wrapping a
   column in `DeletedAt`) uses TS's own rule: the extending interface may
   redeclare a property with a compatible type. Incompatible overrides fail
-  `flow task check` — the type system is the merge conflict detector.
+  `deno task check` — the type system is the merge conflict detector.
 - Relation properties in base interfaces reference `*Base` types; because the
   client consumes models through the `Models` registration, `generate` resolves
   relation targets to their **entry-file models** by matching table identity, so
@@ -225,6 +225,6 @@ exact command to run (`subscriptions.md`).
 - The introspection cache format (`models.base.meta.json`) is CLI-internal —
   committed for reproducible `generate`, but not a public contract; only
   `cosmo.metadata.ts` is.
-- Emitted code must pass `flow task check` + `flow fmt --check` untouched; the
+- Emitted code must pass `deno task check` + `deno fmt --check` untouched; the
   M1 acceptance test round-trips a fixture database and type-checks the output
   against the patterns in `tests/models.ts`.

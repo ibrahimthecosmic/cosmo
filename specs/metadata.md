@@ -192,6 +192,6 @@ const client = createClient({ url, metadata, custom: customConfig });
   implementation detail — only `CosmoMetadata`'s shape is contract.
 - Hashing algorithm and file-set definition for `sourceHash` live in `cli.md`
   (generate owns both ends of the comparison).
-- A `flow check` probe pinning `CosmoMetadata`'s shape (a sample artifact
+- A `deno check` probe pinning `CosmoMetadata`'s shape (a sample artifact
   `satisfies` it) lands with the M1 implementation; the type is value-facing and
   additive, so no existing pins move.

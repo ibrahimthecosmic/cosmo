@@ -26,18 +26,18 @@ and update it at every milestone close.
 Not published to npm — installed from GitHub. Node consumers get `dist/` from
 the `prepare` build; Deno consumes the TS source directly.
 
-## Toolchain — Deno-first (via `flow`), Node as build target
+## Toolchain — Deno-first, Node as build target
 
-Day‑to‑day development is driven with Deno. The local Deno binary is **`flow`**
-(a Deno 2.13 distribution; `deno` is an alias). Dependencies are managed with
-**pnpm** (`nodeModulesDir: manual` — Deno resolves the pnpm `node_modules`).
+Day‑to‑day development is driven with Deno 2 (2.9 or newer). Dependencies are
+managed with **pnpm** (`nodeModulesDir: manual` — Deno resolves the pnpm
+`node_modules`).
 
 ```sh
-flow task check   # deno check src/mod.ts, src/cli/main.ts, tests/type-tests.ts
-flow task test    # runtime + e2e tests (deno test; needs Postgres, see below)
-flow task test:coverage  # same + enforce 100% line/branch on src/cli, src/runtime
-flow fmt          # format
-flow lint         # lint
+deno task check   # deno check src/mod.ts, src/cli/main.ts, tests/type-tests.ts
+deno task test    # runtime + e2e tests (deno test; needs Postgres, see below)
+deno task test:coverage  # same + enforce 100% line/branch on src/cli, src/runtime
+deno fmt          # format
+deno lint         # lint
 pnpm run build    # tsc → dist/ (the Node artifact; also runs on git install)
 ```
 
@@ -48,7 +48,7 @@ Node compatibility rules:
   without an extension, and never import `dist/`.
 - Runtime‑specific APIs (`Deno.*`, `process.*`) live **only** in `src/runtime/`;
   everything else stays runtime‑agnostic.
-- After touching runtime code, verify both sides: `flow task check` **and**
+- After touching runtime code, verify both sides: `deno task check` **and**
   `pnpm run build` must pass.
 
 ### The verification loop for the type layer
@@ -60,7 +60,7 @@ verified behavior — an unused `@ts-expect-error` fails the check, so green
 proves both accepted and rejected directions.
 
 Type claims are verified empirically: write a throwaway probe file, run
-`flow check` on it, read the result — never assert type behavior from reading
+`deno check` on it, read the result — never assert type behavior from reading
 alone. Fold anything worth keeping into `type-tests.ts`; delete the probe.
 
 ## Layout
@@ -86,7 +86,7 @@ tests/          models.ts + type-tests.ts (type suite), integration/ (e2e:
 so coverage sees every line) against a real Postgres with PostGIS. It defaults
 to `postgres://postgres:postgres@127.0.0.1:5432/postgres`; override with
 `COSMO_TEST_ADMIN_URL`. Scratch databases `cosmo_e2e_*` are created and dropped
-per test file. `flow task test:coverage` runs the suite under `deno coverage`
+per test file. `deno task test:coverage` runs the suite under `deno coverage`
 and fails on any uncovered line or branch in `src/cli/`, `src/runtime/` and
 `src/client/`; sanctioned exceptions are `deno-coverage-ignore` ranges in the
 sources, each with a reason.
@@ -123,10 +123,10 @@ Core mental model:
 ## Conventions
 
 - Type layer stays type‑only: `export type` / `import type`, no runtime code.
-- Formatting: 2‑space indent, single quotes, semicolons (`flow fmt`).
+- Formatting: 2‑space indent, single quotes, semicolons (`deno fmt`).
 - Prefer `unknown`/constrained defaults over `any`; leave a note if a genuine
   `any` is required in an `infer` position.
-- **Verify, don't assume** — every type claim gets a `flow check` probe; runtime
+- **Verify, don't assume** — every type claim gets a `deno check` probe; runtime
   claims get a test in `tests/`.
 - The postgres driver is our fork (`github:ibrahimthecosmic/postgres`, local
   checkout at `../postgres`) — transaction events via
