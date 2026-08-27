@@ -1,0 +1,399 @@
+// Shared harness for the unit suites: a hand-authored metadata fixture, a
+// compile context over a lazy (never-connected) driver instance, and a
+// renderer that turns compiled fragments into the exact SQL text +
+// parameters the wire would carry — via the driver's own `stringify`, so
+// the tests exercise the same serialization production uses.
+import postgres from 'postgres';
+import type { Fragment } from 'postgres';
+// Not part of the package's export map; reached by path. The unit suites
+// are Deno-only (tsc never compiles tests/), so the direct file import is
+// safe — and it is the one way to build query text without a connection.
+import { stringify } from '../../node_modules/postgres/src/types.js';
+import type { CosmoMetadata } from '../../src/types/metadata.ts';
+import type { Ctx } from '../../src/client/context.ts';
+import {
+  buildSchema,
+  type RuntimeCustomConfig,
+  type RuntimeModel,
+  type RuntimeSchema,
+} from '../../src/client/schema.ts';
+
+// Lazy by design: postgres.js opens no socket until a query is awaited, and
+// the unit suites never await one.
+export const sql = postgres('postgres://unit:unit@127.0.0.1:1/unit');
+
+export interface Rendered {
+  text: string;
+  params: unknown[];
+}
+
+/** Build the statement text + parameter list exactly as the driver would on
+ * execute (connection.js `build`). */
+export function render(fragment: Fragment): Rendered {
+  const query = fragment as unknown as { strings: string[]; args: unknown[] };
+  const params: unknown[] = [];
+  const types: unknown[] = [];
+  const text = stringify(
+    query,
+    query.strings[0],
+    query.args[0],
+    params,
+    types,
+    (sql as unknown as { options: unknown }).options,
+  ) as string;
+  return { text, params };
+}
+
+// ---------------------- the fixture schema ----------------------
+
+export const METADATA: CosmoMetadata = {
+  version: 1,
+  sourceHash: 'unit-fixture',
+  models: {
+    user: {
+      table: 'users',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: {
+          column: 'id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        email: {
+          column: 'email',
+          pgType: 'text',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        name: {
+          column: 'name',
+          pgType: 'text',
+          decode: 'string',
+          nullable: true,
+          auto: false,
+          generated: false,
+        },
+        age: {
+          column: 'age',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: true,
+          auto: false,
+          generated: false,
+        },
+        active: {
+          column: 'active',
+          pgType: 'boolean',
+          decode: 'boolean',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        role: {
+          column: 'role',
+          pgType: 'role',
+          decode: 'enum:role',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        tags: {
+          column: 'tags',
+          pgType: 'text[]',
+          decode: 'scalarList:string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        profile: {
+          column: 'profile',
+          pgType: 'jsonb',
+          decode: 'json',
+          nullable: true,
+          auto: false,
+          generated: false,
+        },
+        createdAt: {
+          column: 'created_at',
+          pgType: 'timestamp with time zone',
+          decode: 'date',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+      },
+      primaryKey: ['id'],
+      uniques: { email: ['email'] },
+      relations: {
+        posts: { kind: 'hasMany', target: 'post', pairs: [['id', 'authorId']] },
+      },
+      replicaIdentity: 'default',
+    },
+    post: {
+      table: 'posts',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: {
+          column: 'id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        authorId: {
+          column: 'author_id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        title: {
+          column: 'title',
+          pgType: 'text',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        views: {
+          column: 'views',
+          pgType: 'bigint',
+          decode: 'bigint',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        published: {
+          column: 'published',
+          pgType: 'boolean',
+          decode: 'boolean',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        deletedAt: {
+          column: 'deleted_at',
+          pgType: 'timestamp with time zone',
+          decode: 'date',
+          nullable: true,
+          auto: false,
+          generated: false,
+        },
+      },
+      primaryKey: ['id'],
+      uniques: {},
+      deletedAt: 'deletedAt',
+      relations: {
+        author: {
+          kind: 'belongsTo',
+          target: 'user',
+          pairs: [['authorId', 'id']],
+        },
+        tags: {
+          kind: 'hasManyThrough',
+          target: 'tag',
+          through: 'postTag',
+          pairs: [['id', 'postId']],
+          targetPairs: [['tagId', 'id']],
+        },
+      },
+      replicaIdentity: 'full',
+    },
+    tag: {
+      table: 'tags',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: {
+          column: 'id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        label: {
+          column: 'label',
+          pgType: 'text',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+      },
+      primaryKey: ['id'],
+      uniques: { label: ['label'] },
+      relations: {},
+      replicaIdentity: 'default',
+    },
+    postTag: {
+      table: 'post_tags',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        postId: {
+          column: 'post_id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        tagId: {
+          column: 'tag_id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+      },
+      primaryKey: ['postId', 'tagId'],
+      uniques: {},
+      relations: {},
+      replicaIdentity: 'default',
+    },
+    article: {
+      table: 'articles',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: {
+          column: 'id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        slug: {
+          column: 'slug',
+          pgType: 'text',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        title: {
+          column: 'title',
+          pgType: 'text',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+      },
+      primaryKey: ['id'],
+      uniques: { slug: ['slug'] },
+      relations: {},
+      i18n: {
+        table: 'article_i18n',
+        schema: 'public',
+        langColumn: 'lang',
+        parentColumn: 'article_id',
+        columns: ['title'],
+      },
+      replicaIdentity: 'default',
+    },
+  },
+  enums: {
+    role: {
+      kind: 'enum',
+      pgName: 'role',
+      schema: 'public',
+      members: ['admin', 'member'],
+    },
+  },
+};
+
+export function schemaFor(
+  metadata: CosmoMetadata = METADATA,
+  custom: RuntimeCustomConfig = {},
+): RuntimeSchema {
+  return buildSchema(metadata, custom);
+}
+
+export const SCHEMA: RuntimeSchema = schemaFor();
+
+export function ctx(
+  overrides: Partial<Ctx> = {},
+): Ctx {
+  return {
+    sql,
+    schema: SCHEMA,
+    defaultLang: undefined,
+    lang: undefined,
+    aliases: { count: 0 },
+    ...overrides,
+  };
+}
+
+export function model(key: string): RuntimeModel {
+  return SCHEMA.models[key];
+}
+
+// ---------------------- assertions ----------------------
+
+export function assert(condition: boolean, message: string): asserts condition {
+  if (!condition) throw new Error(`assertion failed: ${message}`);
+}
+
+function show(value: unknown): string {
+  return JSON.stringify(
+    value,
+    (_key, entry) => typeof entry === 'bigint' ? `${entry}n` : entry,
+  );
+}
+
+export function assertEq(actual: unknown, expected: unknown, label: string) {
+  const a = show(actual);
+  const b = show(expected);
+  if (a !== b) {
+    throw new Error(`${label}:\n  actual:   ${a}\n  expected: ${b}`);
+  }
+}
+
+/** Pin a compiled fragment to exact statement text + parameter list. */
+export function assertSql(
+  fragment: Fragment,
+  text: string,
+  params: unknown[],
+  label: string,
+): void {
+  const rendered = render(fragment);
+  if (rendered.text !== text) {
+    throw new Error(
+      `${label}: SQL text mismatch\n  actual:   ${rendered.text}\n  expected: ${text}`,
+    );
+  }
+  assertEq(rendered.params, params, `${label}: parameters`);
+}
+
+export function assertThrowsMessage(
+  run: () => unknown,
+  fragment: string,
+  label: string,
+): void {
+  try {
+    run();
+  } catch (error) {
+    const message = (error as Error).message;
+    assert(
+      message.includes(fragment),
+      `${label}: expected error containing ${
+        JSON.stringify(fragment)
+      }, got: ${message}`,
+    );
+    return;
+  }
+  throw new Error(`${label}: expected an error, got none`);
+}

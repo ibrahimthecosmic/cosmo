@@ -76,7 +76,9 @@ src/
                 naming/cache, extract.ts + generate.ts, subscription.ts
   runtime/      env/args/exit adapters — the only runtime-specific code
 specs/          per-feature contracts; README.md = roadmap + reading guide
-tests/          models.ts + type-tests.ts (type suite), integration/ (e2e:
+tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
+                pins + matcher/footprint suites; no Postgres — fragments render
+                through the driver's own serializer), integration/ (e2e:
                 fixture.sql + in-process CLI harness), coverage_gate.ts
 ```
 

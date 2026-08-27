@@ -1,0 +1,334 @@
+// Subscription-matcher unit suite (src/client/matcher.ts): for one wire
+// change, which registered subscriptions stay candidates. The invariant
+// under test is "never under-invalidate" — narrowing (level 2 column
+// read-sets, level 3 equality predicates) applies only where the row images
+// prove it safe, and every unknowable value degrades to candidacy.
+import type { RelationInfo } from 'postgres';
+import { assertEq, SCHEMA } from './util.ts';
+import {
+  buildTableInfos,
+  matchChange,
+  type TableReg,
+  type WireRowChange,
+} from '../../src/client/matcher.ts';
+import type { EqPredicate } from '../../src/client/footprint.ts';
+
+type Rec = Record<string, unknown>;
+
+// users: replicaIdentity 'default' in the fixture; posts: 'full'.
+const INFOS = () => buildTableInfos(SCHEMA);
+
+const USER_COLUMNS = [
+  'id',
+  'email',
+  'name',
+  'age',
+  'active',
+  'role',
+  'tags',
+  'profile',
+  'created_at',
+];
+const POST_COLUMNS = [
+  'id',
+  'author_id',
+  'title',
+  'views',
+  'published',
+  'deleted_at',
+];
+
+function relation(
+  table: string,
+  columns: string[],
+  keys: string[],
+): RelationInfo {
+  const wrap = (name: string) => ({ name, type: 0, atttypmod: -1 });
+  return {
+    schema: 'public',
+    table,
+    columns: columns.map(wrap),
+    keys: keys.map(wrap),
+  } as RelationInfo;
+}
+
+function change(
+  command: WireRowChange['command'],
+  rel: RelationInfo,
+  row: Rec | null,
+  old: Rec | null = null,
+): WireRowChange {
+  return { command, row, old, relation: rel, xid: 1 };
+}
+
+function regs(...entries: [number, TableReg][]): ReadonlyMap<number, TableReg> {
+  return new Map(entries);
+}
+
+function eq(column: string, ...keys: string[]): EqPredicate[] {
+  return [{ column, keys: new Set(keys) }];
+}
+
+const LEVEL1: TableReg = { columns: 'all', eq: null };
+
+function noWarn(message: string): never {
+  throw new Error(`unexpected drift warning: ${message}`);
+}
+
+Deno.test('matcher: a table without metadata stays at level 1 (all candidates)', () => {
+  const ids = matchChange(
+    regs([1, LEVEL1], [2, { columns: new Set(['x']), eq: eq('x', 'n:1') }]),
+    undefined,
+    change('insert', relation('unknown', ['x'], ['x']), { x: 99 }),
+    noWarn,
+  );
+  assertEq(ids, [1, 2], 'no info, no narrowing');
+});
+
+Deno.test('matcher: replica-identity drift warns once and degrades to level 1', () => {
+  const info = INFOS().get('public.posts')!; // artifact says FULL
+  const warnings: string[] = [];
+  // The live stream reports only a key subset ⇒ not FULL any more.
+  const rel = relation('posts', POST_COLUMNS, ['id']);
+  const registered = regs([1, {
+    columns: new Set(['title']),
+    eq: eq('id', 'n:1'),
+  }]);
+  const first = matchChange(
+    registered,
+    info,
+    change('insert', rel, { id: 999, title: 'x' }),
+    (message) => warnings.push(message),
+  );
+  assertEq(first, [1], 'drift keeps every subscription');
+  const second = matchChange(
+    registered,
+    info,
+    change('insert', rel, { id: 999 }),
+    (message) => warnings.push(message),
+  );
+  assertEq(second, [1], 'still level 1');
+  assertEq(warnings.length, 1, 'warned exactly once');
+  assertEq(
+    warnings[0].includes('replica identity of public.posts drifted'),
+    true,
+    'warning names the table',
+  );
+});
+
+Deno.test('matcher: insert narrows by level-3 equality on the new row', () => {
+  const info = INFOS().get('public.users')!;
+  const rel = relation('users', USER_COLUMNS, ['id']);
+  const registered = regs(
+    [1, { columns: 'all', eq: eq('age', 'n:30') }],
+    [2, { columns: 'all', eq: eq('age', 'n:31') }],
+    [3, LEVEL1],
+  );
+  assertEq(
+    matchChange(
+      registered,
+      info,
+      change('insert', rel, { id: 1, age: 30 }),
+      noWarn,
+    ),
+    [1, 3],
+    'matching equality + unpredicated survive',
+  );
+  // The value is normalized before comparison — the wire may carry text.
+  assertEq(
+    matchChange(
+      registered,
+      info,
+      change('insert', rel, { id: 1, age: '31' }),
+      noWarn,
+    ),
+    [2, 3],
+    'wire string matches through normalization',
+  );
+  // An invisible value is unknowable ⇒ doubt ⇒ candidate.
+  assertEq(
+    matchChange(registered, info, change('insert', rel, { id: 1 }), noWarn),
+    [1, 2, 3],
+    'missing column keeps everyone',
+  );
+});
+
+Deno.test('matcher: delete reads the old image, key columns only under default identity', () => {
+  const info = INFOS().get('public.users')!;
+  const rel = relation('users', USER_COLUMNS, ['id']);
+  const registered = regs(
+    [1, { columns: 'all', eq: eq('id', 'n:1') }],
+    [2, { columns: 'all', eq: eq('id', 'n:2') }],
+    [3, { columns: 'all', eq: eq('age', 'n:30') }],
+  );
+  // The delivered row IS the old image; id is an identity column, age is not
+  // visible ⇒ the age predicate cannot be disproved.
+  assertEq(
+    matchChange(registered, info, change('delete', rel, { id: 1 }), noWarn),
+    [1, 3],
+    'id narrows, age stays in doubt',
+  );
+});
+
+Deno.test('matcher: update is a candidate if either side matches', () => {
+  const info = INFOS().get('public.users')!;
+  const rel = relation('users', USER_COLUMNS, ['id']);
+  const registered = regs([1, { columns: 'all', eq: eq('id', 'n:1') }]);
+  // Row moved out of the predicate: old image still matches ⇒ candidate
+  // (the subscription must see the row leave).
+  assertEq(
+    matchChange(
+      registered,
+      info,
+      change('update', rel, { id: 2 }, { id: 1 }),
+      noWarn,
+    ),
+    [1],
+    'old side matches',
+  );
+  // No old image ⇒ no identity column changed ⇒ identity reads from the new
+  // row: provably never id=1.
+  assertEq(
+    matchChange(
+      registered,
+      info,
+      change('update', rel, { id: 2 }, null),
+      noWarn,
+    ),
+    [],
+    'provably unrelated update is dropped',
+  );
+});
+
+Deno.test('matcher: level 2 drops subscriptions reading only unchanged columns', () => {
+  const infos = INFOS();
+  const info = infos.get('public.posts')!; // FULL ⇒ complete old images
+  const rel = relation('posts', POST_COLUMNS, POST_COLUMNS);
+  const registered = regs(
+    [1, { columns: new Set(['title']), eq: null }],
+    [2, { columns: new Set(['views']), eq: null }],
+    [3, LEVEL1],
+  );
+  const ids = matchChange(
+    registered,
+    info,
+    change(
+      'update',
+      rel,
+      { id: 1, title: 'new', views: 5 },
+      { id: 1, title: 'old', views: 5 },
+    ),
+    noWarn,
+  );
+  assertEq(ids, [1, 3], 'only title readers (and level 1) survive');
+});
+
+Deno.test('matcher: level 2 change detection normalizes values before comparing', () => {
+  const info = INFOS().get('public.posts')!;
+  const rel = relation('posts', POST_COLUMNS, POST_COLUMNS);
+  const registered = regs([1, { columns: new Set(['views']), eq: null }]);
+  // '5' vs 5 is the same canonical key ⇒ verifiably unchanged.
+  assertEq(
+    matchChange(
+      registered,
+      info,
+      change('update', rel, { id: 1, views: 5 }, { id: 1, views: '5' }),
+      noWarn,
+    ),
+    [],
+    'type-only difference is not a change',
+  );
+  // A wire column the artifact doesn't know counts as changed (doubt) even
+  // when the two images carry the same value.
+  const drifted = relation(
+    'posts',
+    [...POST_COLUMNS, 'mystery'],
+    [...POST_COLUMNS, 'mystery'],
+  );
+  assertEq(
+    matchChange(
+      regs([1, { columns: new Set(['mystery']), eq: null }]),
+      info,
+      change('update', drifted, { id: 1, mystery: 'a' }, {
+        id: 1,
+        mystery: 'a',
+      }),
+      noWarn,
+    ),
+    [1],
+    'unmapped column keeps its readers',
+  );
+  // An absent old value (TOAST) counts as changed.
+  assertEq(
+    matchChange(
+      registered,
+      info,
+      change('update', rel, { id: 1, views: 5 }, { id: 1 }),
+      noWarn,
+    ),
+    [1],
+    'invisible old value keeps its readers',
+  );
+});
+
+Deno.test('matcher: level 2 never applies without a complete old image', () => {
+  const info = INFOS().get('public.users')!; // default identity, not FULL
+  const rel = relation('users', USER_COLUMNS, ['id']);
+  const registered = regs([1, { columns: new Set(['name']), eq: null }]);
+  assertEq(
+    matchChange(
+      registered,
+      info,
+      change('update', rel, { id: 1, name: 'same' }, null),
+      noWarn,
+    ),
+    [1],
+    'non-FULL identity cannot prove the read-set untouched',
+  );
+});
+
+Deno.test('matcher: level 3 with several conjuncts requires all to hold', () => {
+  const info = INFOS().get('public.users')!;
+  const rel = relation('users', USER_COLUMNS, ['id']);
+  const registered = regs([1, {
+    columns: 'all',
+    eq: [
+      { column: 'age', keys: new Set(['n:30']) },
+      { column: 'active', keys: new Set(['b:true']) },
+    ],
+  }]);
+  assertEq(
+    matchChange(
+      registered,
+      info,
+      change('insert', rel, { id: 1, age: 30, active: false }),
+      noWarn,
+    ),
+    [],
+    'one failing conjunct disproves the row',
+  );
+  assertEq(
+    matchChange(
+      registered,
+      info,
+      change('insert', rel, { id: 1, age: 30, active: true }),
+      noWarn,
+    ),
+    [1],
+    'all conjuncts hold',
+  );
+});
+
+Deno.test('matcher: buildTableInfos indexes by DB column name and records FULL', () => {
+  const infos = INFOS();
+  const users = infos.get('public.users')!;
+  const posts = infos.get('public.posts')!;
+  assertEq(users.metaFull, false, 'users identity');
+  assertEq(posts.metaFull, true, 'posts identity');
+  assertEq(
+    users.byDbColumn.get('created_at')?.decode,
+    'date',
+    'indexed by DB spelling, not prop name',
+  );
+  assertEq(users.byDbColumn.has('createdAt'), false, 'prop name absent');
+});

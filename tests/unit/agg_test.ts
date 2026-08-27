@@ -1,0 +1,155 @@
+// Aggregate/groupBy compiler unit suite (src/client/agg.ts): pins the
+// statement text and exercises the assemble step's per-family decode wiring
+// (avg → float8 except Decimal, bigint sums staying bigint).
+import {
+  assertEq,
+  assertSql,
+  assertThrowsMessage,
+  ctx,
+  METADATA,
+  model,
+  schemaFor,
+} from './util.ts';
+import { compileAggregate, compileGroupBy } from '../../src/client/agg.ts';
+import type { CosmoMetadata } from '../../src/types/metadata.ts';
+
+Deno.test('aggregate: blocks compile to one SELECT with per-family casts', () => {
+  const compiled = compileAggregate(ctx(), model('post'), {
+    _count: true,
+    _avg: { views: true },
+    _sum: { views: true },
+    _max: { title: true },
+    where: { published: true },
+  });
+  assertSql(
+    compiled.statement,
+    'select count(*) as "__a0", avg("t0"."views")::float8 as "__a1", sum("t0"."views") as "__a2", ' +
+      'max("t0"."title") as "__a3" from "public"."posts" as "t0" ' +
+      'where "t0"."deleted_at" is null and "t0"."published" = $1',
+    [true],
+    'aggregate',
+  );
+  // assemble: count decodes to number, bigint sum stays bigint, the rest
+  // pass through.
+  assertEq(
+    compiled.assemble({ __a0: '3', __a1: 2.5, __a2: '9', __a3: 'zeta' }),
+    {
+      _count: 3,
+      _avg: { views: 2.5 },
+      _sum: { views: 9n },
+      _max: { title: 'zeta' },
+    },
+    'assemble decode',
+  );
+});
+
+Deno.test('aggregate: decimal avg/sum keep the exact string carrier (no float8 cast)', () => {
+  const metadata: CosmoMetadata = {
+    ...METADATA,
+    models: {
+      account: {
+        table: 'accounts',
+        schema: 'public',
+        kind: 'table',
+        columns: {
+          id: {
+            column: 'id',
+            pgType: 'integer',
+            decode: 'number',
+            nullable: false,
+            auto: true,
+            generated: false,
+          },
+          balance: {
+            column: 'balance',
+            pgType: 'numeric',
+            decode: 'decimal',
+            nullable: false,
+            auto: false,
+            generated: false,
+          },
+        },
+        primaryKey: ['id'],
+        uniques: {},
+        relations: {},
+        replicaIdentity: 'default',
+      },
+    },
+  };
+  const schema = schemaFor(metadata);
+  const compiled = compileAggregate(ctx({ schema }), schema.models.account, {
+    _avg: { balance: true },
+    _sum: { balance: true },
+  });
+  assertSql(
+    compiled.statement,
+    'select avg("t0"."balance") as "__a0", sum("t0"."balance") as "__a1" ' +
+      'from "public"."accounts" as "t0"',
+    [],
+    'decimal aggregate',
+  );
+  assertEq(
+    compiled.assemble({ __a0: '12.50', __a1: '25.00' }),
+    { _avg: { balance: '12.50' }, _sum: { balance: '25.00' } },
+    'exact carriers pass through',
+  );
+});
+
+Deno.test('aggregate: at least one block is required', () => {
+  assertThrowsMessage(
+    () =>
+      compileAggregate(ctx(), model('post'), { where: { published: true } }),
+    'aggregate() needs at least one aggregate block',
+    'no blocks',
+  );
+});
+
+Deno.test('groupBy: by + having + aggregate ordering + limit compose', () => {
+  const compiled = compileGroupBy(ctx(), model('post'), {
+    by: ['authorId'],
+    _count: true,
+    having: { _count: { _all: { gt: 1 } } },
+    orderBy: { _count: { _all: 'desc' }, authorId: 'asc' },
+    pageSize: 5,
+  });
+  assertSql(
+    compiled.statement,
+    'select "t0"."author_id" as "authorId", count(*) as "__a0" from "public"."posts" as "t0" ' +
+      'where "t0"."deleted_at" is null group by "t0"."author_id" having count(*) > $1 ' +
+      'order by count(*) desc, "t0"."author_id" asc limit $2',
+    [1, 5],
+    'groupBy',
+  );
+  assertEq(
+    compiled.assemble({ authorId: 7, __a0: '2' }),
+    { _count: 2, authorId: 7 },
+    'group assemble',
+  );
+});
+
+Deno.test('groupBy: having can also filter on grouped scalar columns', () => {
+  assertSql(
+    compileGroupBy(ctx(), model('post'), {
+      by: ['authorId'],
+      _count: true,
+      having: { authorId: { gt: 10 } },
+    }).statement,
+    'select "t0"."author_id" as "authorId", count(*) as "__a0" from "public"."posts" as "t0" ' +
+      'where "t0"."deleted_at" is null group by "t0"."author_id" having "t0"."author_id" > $1',
+    [10],
+    'scalar having',
+  );
+});
+
+Deno.test('groupBy: page requires pageSize', () => {
+  assertThrowsMessage(
+    () =>
+      compileGroupBy(ctx(), model('post'), {
+        by: ['authorId'],
+        _count: true,
+        page: 2,
+      }),
+    '`page` requires `pageSize`',
+    'page without pageSize',
+  );
+});

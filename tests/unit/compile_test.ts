@@ -1,0 +1,339 @@
+// Read-compiler unit suite: pins the exact single-statement SELECT each
+// query shape produces (src/client/compile.ts) — projection, relation
+// laterals, soft-delete visibility, i18n fallback, distinct, pagination and
+// cursor keysets.
+import {
+  assertEq,
+  assertSql,
+  assertThrowsMessage,
+  ctx,
+  METADATA,
+  model,
+  schemaFor,
+} from './util.ts';
+import {
+  compileCount,
+  compileFindMany,
+  compileFindOne,
+} from '../../src/client/compile.ts';
+
+Deno.test('read: bare findMany projects every non-internal column', () => {
+  assertSql(
+    compileFindMany(ctx(), model('tag'), {}).statement,
+    'select "t0"."id" as "id", "t0"."label" as "label" from "public"."tags" as "t0"',
+    [],
+    'bare findMany',
+  );
+});
+
+Deno.test('read: select + where + orderBy + page/pageSize compose', () => {
+  const compiled = compileFindMany(ctx(), model('user'), {
+    select: { id: true, email: true },
+    where: { active: true },
+    orderBy: { createdAt: 'desc', id: 'asc' },
+    page: 2,
+    pageSize: 10,
+  });
+  assertSql(
+    compiled.statement,
+    'select "t0"."id" as "id", "t0"."email" as "email" from "public"."users" as "t0" ' +
+      'where "t0"."active" = $1 order by "t0"."created_at" desc, "t0"."id" asc limit $2 offset $3',
+    [true, 10, 10],
+    'paged findMany',
+  );
+  assertEq(compiled.reversed, false, 'not reversed');
+});
+
+Deno.test('read: omit drops columns from the default projection', () => {
+  assertSql(
+    compileFindMany(ctx(), model('tag'), { omit: { label: true } }).statement,
+    'select "t0"."id" as "id" from "public"."tags" as "t0"',
+    [],
+    'omit',
+  );
+});
+
+Deno.test('read: nulls ordering renders the suffix', () => {
+  assertSql(
+    compileFindMany(ctx(), model('user'), {
+      select: { id: true },
+      orderBy: { age: { dir: 'desc', nulls: 'last' } },
+    }).statement,
+    'select "t0"."id" as "id" from "public"."users" as "t0" order by "t0"."age" desc nulls last',
+    [],
+    'nulls last',
+  );
+});
+
+Deno.test('read: to-one relation ordering becomes a correlated subquery', () => {
+  assertSql(
+    compileFindMany(ctx(), model('post'), {
+      select: { id: true },
+      orderBy: { author: { email: 'asc' } },
+    }).statement,
+    'select "t0"."id" as "id" from "public"."posts" as "t0" where "t0"."deleted_at" is null ' +
+      'order by (select "t1"."email" from "public"."users" as "t1" where "t0"."author_id" = "t1"."id" limit 1) asc',
+    [],
+    'relation order',
+  );
+});
+
+Deno.test('read: include embeds the relation as an ordered jsonb lateral', () => {
+  assertSql(
+    compileFindOne(ctx(), model('user'), {
+      where: { id: 1 },
+      select: {
+        id: true,
+        posts: {
+          select: { title: true },
+          where: { published: true },
+          orderBy: { id: 'asc' },
+        },
+      },
+    }).statement,
+    'select "t0"."id" as "id", "r2".v as "posts" from "public"."users" as "t0" ' +
+      'left join lateral (select coalesce(jsonb_agg(sub.j order by sub."__o0" asc), \'[]\'::jsonb) as v ' +
+      'from (select jsonb_build_object($1::text, "t1"."title") as j, "t1"."id" as "__o0" ' +
+      'from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and "t1"."deleted_at" is null ' +
+      'and "t1"."published" = $2 order by "t1"."id" asc) as sub) as "r2" on true ' +
+      'where "t0"."id" = $3 limit 1',
+    ['title', true, 1],
+    'include',
+  );
+});
+
+Deno.test('read: soft-delete visibility — default, onlyDeleted, withDeleted', () => {
+  const projection = 'select "t0"."id" as "id" from "public"."posts" as "t0"';
+  assertSql(
+    compileFindMany(ctx(), model('post'), { select: { id: true } }).statement,
+    `${projection} where "t0"."deleted_at" is null`,
+    [],
+    'default hides deleted',
+  );
+  assertSql(
+    compileFindMany(ctx(), model('post'), {
+      select: { id: true },
+      onlyDeleted: true,
+    })
+      .statement,
+    `${projection} where "t0"."deleted_at" is not null`,
+    [],
+    'onlyDeleted',
+  );
+  assertSql(
+    compileFindMany(ctx(), model('post'), {
+      select: { id: true },
+      withDeleted: true,
+    })
+      .statement,
+    projection,
+    [],
+    'withDeleted lifts the filter',
+  );
+});
+
+Deno.test('read: translated columns route through the i18n fallback lateral', () => {
+  assertSql(
+    compileFindMany(ctx({ lang: 'de', defaultLang: 'en' }), model('article'), {
+      select: { id: true, title: true },
+    }).statement,
+    'select "t0"."id" as "id", "t0_i18n"."title" as "title" from "public"."articles" as "t0" ' +
+      'left join lateral (select s.* from "public"."article_i18n" as s where s."article_id" = "t0"."id" ' +
+      'order by case when s."lang" = $1 then 0 when s."lang" = $2 then 1 else 2 end, s."lang" limit 1) ' +
+      'as "t0_i18n" on true',
+    ['de', 'en'],
+    'i18n lateral',
+  );
+});
+
+Deno.test('read: untouched shadow columns leave the lateral out', () => {
+  assertSql(
+    compileFindMany(ctx({ lang: 'de' }), model('article'), {
+      select: { id: true, slug: true },
+    }).statement,
+    'select "t0"."id" as "id", "t0"."slug" as "slug" from "public"."articles" as "t0"',
+    [],
+    'no shadow read, no lateral',
+  );
+});
+
+Deno.test('read: distinct wraps in DISTINCT ON with restored outer order', () => {
+  assertSql(
+    compileFindMany(ctx(), model('user'), {
+      select: { id: true, name: true },
+      distinct: ['name'],
+      orderBy: { id: 'desc' },
+      pageSize: 3,
+    }).statement,
+    'select * from (select distinct on ("t0"."name") "t0"."id" as "id", "t0"."name" as "name", ' +
+      '"t0"."id" as "__o0" from "public"."users" as "t0" order by "t0"."name", "t0"."id" desc) as d ' +
+      'order by d."__o0" desc limit $1',
+    [3],
+    'distinct',
+  );
+});
+
+Deno.test('read: _count projects a count lateral per list relation', () => {
+  assertSql(
+    compileFindMany(ctx(), model('user'), {
+      select: { id: true, _count: true },
+    }).statement,
+    'select "t0"."id" as "id", "c2".n as "__cnt_posts" from "public"."users" as "t0" ' +
+      'left join lateral (select count(*) as n from "public"."posts" as "t1" ' +
+      'where "t0"."id" = "t1"."author_id" and "t1"."deleted_at" is null) as "c2" on true',
+    [],
+    '_count',
+  );
+});
+
+Deno.test('read: pageSize 0 embed is a constant empty array, no lateral', () => {
+  assertSql(
+    compileFindMany(ctx(), model('user'), {
+      select: { id: true, posts: { pageSize: 0 } },
+    }).statement,
+    'select "t0"."id" as "id", \'[]\'::jsonb as "posts" from "public"."users" as "t0"',
+    [],
+    'pageSize 0',
+  );
+});
+
+Deno.test('read: count compiles to a single COUNT(*) with the same predicates', () => {
+  assertSql(
+    compileCount(ctx(), model('user'), { where: { age: { gte: 18 } } }),
+    'select count(*) as n from "public"."users" as "t0" where "t0"."age" >= $1',
+    [18],
+    'count',
+  );
+});
+
+Deno.test('read: cursor pagination builds the inclusive keyset anchor', () => {
+  const compiled = compileFindMany(ctx(), model('user'), {
+    cursor: { id: 5 },
+    take: 2,
+    orderBy: { id: 'asc' },
+  });
+  const anchor =
+    '(select "t1"."id" from "public"."users" as "t1" where "t1"."id" = $';
+  assertSql(
+    compiled.statement,
+    'select "t0"."id" as "id", "t0"."email" as "email", "t0"."name" as "name", "t0"."age" as "age", ' +
+      '"t0"."active" as "active", "t0"."role" as "role", "t0"."tags" as "tags", ' +
+      '"t0"."profile" as "profile", "t0"."created_at" as "createdAt" from "public"."users" as "t0" ' +
+      `where ((("t0"."id" > ${anchor}1 limit 1) or ` +
+      `("t0"."id" is null and ${anchor}2 limit 1) is not null))) or ` +
+      `("t0"."id" is not distinct from ${anchor}3 limit 1))) ` +
+      'order by "t0"."id" asc limit $4',
+    [5, 5, 5, 2],
+    'forward cursor',
+  );
+  assertEq(compiled.reversed, false, 'forward is not reversed');
+});
+
+Deno.test('read: negative take flips the walk and reports reversed', () => {
+  const compiled = compileFindMany(ctx(), model('user'), {
+    cursor: { id: 5 },
+    take: -2,
+    orderBy: { id: 'asc' },
+  });
+  const anchor =
+    '(select "t1"."id" from "public"."users" as "t1" where "t1"."id" = $';
+  assertSql(
+    compiled.statement,
+    'select "t0"."id" as "id", "t0"."email" as "email", "t0"."name" as "name", "t0"."age" as "age", ' +
+      '"t0"."active" as "active", "t0"."role" as "role", "t0"."tags" as "tags", ' +
+      '"t0"."profile" as "profile", "t0"."created_at" as "createdAt" from "public"."users" as "t0" ' +
+      `where ((("t0"."id" < ${anchor}1 limit 1) or ` +
+      `(${anchor}2 limit 1) is null and "t0"."id" is not null))) or ` +
+      `("t0"."id" is not distinct from ${anchor}3 limit 1))) ` +
+      'order by "t0"."id" desc limit $4',
+    [5, 5, 5, 2],
+    'reversed cursor',
+  );
+  assertEq(compiled.reversed, true, 'reversed flag');
+});
+
+// ---------------------- rejection paths ----------------------
+
+Deno.test('read: page without pageSize is rejected', () => {
+  assertThrowsMessage(
+    () => compileFindMany(ctx(), model('user'), { page: 2 }),
+    '`page` requires `pageSize`',
+    'page without pageSize',
+  );
+});
+
+Deno.test('read: cursor take must be a non-zero integer', () => {
+  for (const take of [0, 1.5, undefined]) {
+    assertThrowsMessage(
+      () =>
+        compileFindMany(ctx(), model('user'), {
+          cursor: { id: 1 },
+          take,
+          orderBy: { id: 'asc' },
+        }),
+      'cursor `take` must be a non-zero integer',
+      `take ${take}`,
+    );
+  }
+});
+
+Deno.test('read: cursor pagination rejects PK-less models', () => {
+  const schema = schemaFor({
+    ...METADATA,
+    models: {
+      ...METADATA.models,
+      log: {
+        table: 'logs',
+        schema: 'public',
+        kind: 'table',
+        columns: {
+          at: {
+            column: 'at',
+            pgType: 'timestamp with time zone',
+            decode: 'date',
+            nullable: false,
+            auto: false,
+            generated: false,
+          },
+        },
+        primaryKey: [],
+        uniques: {},
+        relations: {},
+        replicaIdentity: 'nothing',
+      },
+    },
+  });
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx({ schema }), schema.models.log, {
+        cursor: { at: new Date(0) },
+        take: 1,
+        orderBy: { at: 'asc' },
+      }),
+    "model 'log' has no primary key — cursor pagination needs row identity",
+    'cursor without PK',
+  );
+});
+
+Deno.test('read: _count rejects non-list relations', () => {
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('post'), {
+        select: { id: true, _count: { select: { author: true } } },
+      }),
+    "_count needs a list relation, got 'post.author'",
+    '_count on belongsTo',
+  );
+});
+
+Deno.test('read: invalid sort direction is rejected', () => {
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        select: { id: true },
+        orderBy: { id: 'sideways' },
+      }),
+    'invalid sort direction',
+    'bad direction',
+  );
+});
