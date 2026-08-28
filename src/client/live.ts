@@ -14,6 +14,7 @@ import {
   type TableInfo,
   type TableReg,
 } from './matcher.ts';
+import { TableTrie } from './trie.ts';
 
 /** What the engine needs from a live subscription. The surface object owns
  * compilation and emission; the engine owns pacing and invalidation. */
@@ -59,7 +60,9 @@ export class LiveEngine {
   private readonly options: LiveOptions;
   private readonly infos: Map<string, TableInfo>;
   private readonly byId = new Map<number, QueryState>();
-  private readonly byTable = new Map<string, Map<number, TableReg>>();
+  /** Per-table predicate tries (specs/subscription-index.md): routing
+   * pre-filters, each holding its table's registrations. */
+  private readonly byTable = new Map<string, TableTrie>();
   private transport: Promise<void> | undefined;
   private connected = false;
   private active = 0;
@@ -100,17 +103,19 @@ export class LiveEngine {
 
   private index(query: LiveQuery): void {
     for (const [key, reg] of query.tables) {
-      const regs = this.byTable.get(key);
-      if (regs === undefined) {
-        this.byTable.set(key, new Map([[query.id, reg]]));
-      } else regs.set(query.id, reg);
+      let trie = this.byTable.get(key);
+      if (trie === undefined) {
+        trie = new TableTrie();
+        this.byTable.set(key, trie);
+      }
+      trie.set(query.id, reg);
     }
   }
 
   private deindex(id: number): void {
-    for (const [key, regs] of this.byTable) {
-      regs.delete(id);
-      if (regs.size === 0) this.byTable.delete(key);
+    for (const [key, trie] of this.byTable) {
+      trie.delete(id);
+      if (trie.regs.size === 0) this.byTable.delete(key);
     }
   }
 
@@ -187,9 +192,9 @@ export class LiveEngine {
   /** Matview `$refresh` rides this client, not replication
    * (specs/subscriptions.md interactions): mark its subscriptions stale. */
   markTableStale(schema: string, table: string): void {
-    const regs = this.byTable.get(tableKey(schema, table));
-    if (regs === undefined) return;
-    for (const id of regs.keys()) this.markStale(id);
+    const trie = this.byTable.get(tableKey(schema, table));
+    if (trie === undefined) return;
+    for (const id of trie.regs.keys()) this.markStale(id);
   }
 
   // ---------------------- transport ----------------------
@@ -273,20 +278,23 @@ export class LiveEngine {
         if (change.command === 'truncate') {
           const buffer = bufferFor(change.xid);
           for (const relation of change.relations) {
-            const regs = this.byTable.get(
+            const trie = this.byTable.get(
               tableKey(relation.schema, relation.table),
             );
-            if (regs === undefined) continue;
-            for (const id of regs.keys()) buffer.add(id);
+            if (trie === undefined) continue;
+            for (const id of trie.regs.keys()) buffer.add(id);
           }
           continue;
         }
         const key = tableKey(change.relation.schema, change.relation.table);
-        const regs = this.byTable.get(key);
-        if (regs === undefined) continue;
+        const trie = this.byTable.get(key);
+        if (trie === undefined) continue;
+        // Trie-routed superset in, exact fan-out out: matchChange re-checks
+        // the routed subset (specs/subscription-index.md).
+        const info = this.infos.get(key);
         const ids = matchChange(
-          regs,
-          this.infos.get(key),
+          trie.route(info, change),
+          info,
           change,
           console.warn,
         );

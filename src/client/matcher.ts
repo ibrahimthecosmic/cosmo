@@ -62,11 +62,29 @@ export interface WireRowChange {
   xid: number;
 }
 
+/** The effective replica identity of one change: 'full' (complete old
+ * images), the live key-column set, or 'drift' when the artifact recorded
+ * FULL but the stream disagrees. Drift is detectable only in that downgrade
+ * direction — an all-columns primary key is wire-indistinguishable from
+ * REPLICA IDENTITY FULL, so a not-full artifact simply self-corrects to the
+ * live key set (safe under either reading — level 2 stays off, old-side
+ * reads use real keys). Shared by the matcher and the trie router
+ * (specs/subscription-index.md) so the two can never disagree. */
+export function identityOf(
+  info: TableInfo,
+  relation: RelationInfo,
+): 'full' | 'drift' | ReadonlySet<string> {
+  if (!info.metaFull) return new Set(relation.keys.map((key) => key.name));
+  const liveFull = relation.keys.length > 0 &&
+    relation.keys.length === relation.columns.length;
+  return liveFull ? 'full' : 'drift';
+}
+
 /** The old-side value of one column under the wire's identity rules, or
  * undefined (unknown ⇒ doubt). With `old` absent no replica-identity column
  * changed, so identity columns read from the new row; a key-only `old`
  * carries identity columns; only FULL exposes the rest. */
-function oldValue(
+export function oldValue(
   change: WireRowChange,
   identity: 'full' | ReadonlySet<string>,
   column: string,
@@ -131,13 +149,8 @@ export function matchChange(
   if (info === undefined) return [...regs.keys()];
 
   const { relation } = change;
-  const liveFull = relation.keys.length > 0 &&
-    relation.keys.length === relation.columns.length;
-  // Drift is detectable only in the downgrade direction: an all-columns
-  // primary key is wire-indistinguishable from REPLICA IDENTITY FULL, so a
-  // not-full artifact simply self-corrects to the live key set (safe under
-  // either reading — level 2 stays off, old-side reads use real keys).
-  if (info.metaFull && !liveFull) {
+  const identity = identityOf(info, relation);
+  if (identity === 'drift') {
     if (!info.warned) {
       info.warned = true;
       warn(
@@ -146,9 +159,6 @@ export function matchChange(
     }
     return [...regs.keys()];
   }
-  const identity: 'full' | ReadonlySet<string> = info.metaFull
-    ? 'full'
-    : new Set(relation.keys.map((key) => key.name));
 
   // Level 2 (updates under a complete old image): the columns that
   // verifiably changed. A subscription reading none of them is unaffected —
