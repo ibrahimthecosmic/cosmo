@@ -159,8 +159,8 @@ emit-contract changes, existing `live_test.ts` assertions pass unchanged.
 2. Shared refreshes (`src/client/share.ts` + `subscription.ts` + ride
    bookkeeping in `live.ts`): canonical share keys, superset statements,
    leader/rider execution with per-member finish + projection.
-3. Acceptance: the spec's runtime notes — one statement per coalesced window
-   for twins, tier-2 projection, per-member failure retry, re-keying, plus the
+3. Acceptance: the spec's runtime notes — one statement per coalesced window for
+   twins, tier-2 projection, per-member failure retry, re-keying, plus the
    unchanged M4 matrix. Coverage gate unchanged (100% on `src/client/`).
 
 ## Deferred (settled as later, not lost)

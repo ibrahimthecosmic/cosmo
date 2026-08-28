@@ -36,9 +36,9 @@ below resolves to "mark stale".
 
 - **No incremental view maintenance / result caching.** Queries sharing a table
   (or a whole predicate) share index nodes, not result rows. Same-shape
-  subscriptions may share one statement *execution* per refresh
-  (`subscription-index.md`), but no rows are ever retained between refreshes
-  and no subscription reads another's emitted objects.
+  subscriptions may share one statement _execution_ per refresh
+  (`subscription-index.md`), but no rows are ever retained between refreshes and
+  no subscription reads another's emitted objects.
 - **No per-row events.** The fork disables them (`../postgres/FORK.md`); the
   transaction stream is the only transport.
 - **No self-write fast path in v1.** Writes through this client reach this
@@ -87,8 +87,8 @@ table → column → value → { subscriptions }          // level 3: equality i
 ```
 
 The three levels are the logical contract; the physical structure is the
-per-table discrimination trie of `subscription-index.md`, which must produce
-the same fan-out.
+per-table discrimination trie of `subscription-index.md`, which must produce the
+same fan-out.
 
 `patch()`/`reload()` re-compile and atomically swap the registration;
 `destroy()` removes it. Includes, through-join tables, i18n shadow tables and
@@ -259,9 +259,8 @@ of them now so later milestones add no spec work.
 
 ## Interactions
 
-- **`subscription-index.md`**: the registration index's physical structure
-  (the predicate trie) and shared refresh execution across same-shape
-  subscriptions.
+- **`subscription-index.md`**: the registration index's physical structure (the
+  predicate trie) and shared refresh execution across same-shape subscriptions.
 - **`query-compilation.md`**: footprints in, compiled statements re-run on
   refresh.
 - **`metadata.md`**: table/schema mapping and `replicaIdentity` drive the
