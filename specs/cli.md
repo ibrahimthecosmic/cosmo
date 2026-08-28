@@ -44,9 +44,9 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
   explicitly chose the split-file convention over a TS-aware merge engine.
 - **No class models.** Interfaces only (product decision; classes were
   considered and reverted — instance hydration costs touched every read path).
-  Future, explicitly out of v-now: a decorated-class _emitter_ (e.g. NestJS
-  `@ObjectType` DTOs generated _from_ the models) so GraphQL users don't write
-  shapes twice — an output format, not an input format.
+  The decorated-class _emitter_ half (shapes generated _from_ the models so
+  GraphQL users don't write them twice) shipped as an **output format only**:
+  `generate --classes` (`specs/decorated-classes.md`). Input stays interfaces.
 - **No watch mode / daemon** in v1.
 
 ## Approach

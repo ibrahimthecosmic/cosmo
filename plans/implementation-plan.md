@@ -167,8 +167,6 @@ emit-contract changes, existing `live_test.ts` assertions pass unchanged.
 
 - Self-write fast-path invalidation (v2; feeds the same stale-marking entry
   point — no spec change).
-- Decorated-class emitter for GraphQL/NestJS shape sharing (output format of
-  `generate`, `cli.md` non-goals).
 - Class statics as config sugar merging into `CustomConfig`.
 - Durable replication slots (tracks the fork's future work).
 - App-side compiled-statement/decode-plan cache per (model, select shape) —

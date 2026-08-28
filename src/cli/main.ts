@@ -25,6 +25,8 @@ Options:
   --base <path>          Generated base file (config: models.base).
   --entry <path>         User-owned entry file (config: models.entry).
   --metadata <path>      Metadata artifact output (config: metadata).
+  --classes <path>       generate: also emit framework-neutral shape classes
+                         (config: classes).
   --import <specifier>   Import specifier for cosmo types (default: cosmo).
   --schema <name>        pull: restrict to schema (repeatable; default: all).
   --split                pull: one file per model + barrel.
@@ -98,10 +100,15 @@ export async function main(args: string[]): Promise<number> {
           (config.metadata !== undefined
             ? resolvePath(dir, config.metadata)
             : undefined);
+        const classesPath = values.classes ??
+          (config.classes !== undefined
+            ? resolvePath(dir, config.classes)
+            : undefined);
         return generate({
           entryPath,
           basePath,
           metadataPath,
+          classesPath,
           check: values.check === true,
           importSource: values.import ?? config.import ?? 'cosmo',
           log: console.log,
@@ -140,6 +147,7 @@ function parseCliArgs(args: string[]) {
       base: { type: 'string' },
       entry: { type: 'string' },
       metadata: { type: 'string' },
+      classes: { type: 'string' },
       import: { type: 'string' },
       schema: { type: 'string', multiple: true },
       split: { type: 'boolean' },
