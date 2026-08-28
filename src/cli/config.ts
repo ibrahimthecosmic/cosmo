@@ -17,6 +17,9 @@ export interface CosmoConfig {
   };
   /** `generate`'s output. */
   metadata?: string;
+  /** `generate`'s optional shape-classes output
+   * (specs/decorated-classes.md). */
+  classes?: string;
   /** Subscriptions publication name (default `cosmo`). */
   publication?: string;
   /** Import specifier emitted for cosmo types (default `cosmo`). */
@@ -48,7 +51,15 @@ function parseConfig(text: string, path: string): CosmoConfig {
   const bad = (key: string): never => {
     throw new CliError(`cosmo: ${path}: invalid value for "${key}"`);
   };
-  for (const key of ['url', 'metadata', 'publication', 'import'] as const) {
+  for (
+    const key of [
+      'url',
+      'metadata',
+      'classes',
+      'publication',
+      'import',
+    ] as const
+  ) {
     if (config[key] !== undefined && typeof config[key] !== 'string') bad(key);
   }
   if (config.models !== undefined) {

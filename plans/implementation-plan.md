@@ -152,8 +152,6 @@ synthesized events.
 
 - Self-write fast-path invalidation (v2; feeds the same stale-marking entry
   point — no spec change).
-- Decorated-class emitter for GraphQL/NestJS shape sharing (output format of
-  `generate`, `cli.md` non-goals).
 - Class statics as config sugar merging into `CustomConfig`.
 - Subscription dedup/result-sharing across identical queries.
 - Durable replication slots (tracks the fork's future work).

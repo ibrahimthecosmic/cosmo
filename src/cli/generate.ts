@@ -10,6 +10,7 @@ import type { CosmoMetadata } from '../types/metadata.ts';
 import type { PullCache } from './cache.ts';
 import { CliError } from './config.ts';
 import { extractModels } from './extract.ts';
+import { renderClassesModule } from './classes.ts';
 import { renderImport } from './emit.ts';
 import { cachePathFor } from './pull.ts';
 
@@ -18,6 +19,9 @@ export interface GenerateOptions {
   basePath?: string;
   /** Artifact output path; `undefined` = print to stdout (ad-hoc mode). */
   metadataPath?: string;
+  /** Shape-classes output path (specs/decorated-classes.md); `undefined` =
+   * no classes emission. */
+  classesPath?: string;
   check: boolean;
   importSource: string;
   log: (line: string) => void;
@@ -39,6 +43,9 @@ export function generate(options: GenerateOptions): number {
   const { models, enums } = extractModels(entryPath, cache);
   const sourceHash = hashSources(entryPath, options.importSource);
   const metadata: CosmoMetadata = { version: 1, sourceHash, models, enums };
+  const classesText = options.classesPath === undefined
+    ? undefined
+    : renderClassesModule(metadata, options.importSource);
 
   if (options.metadataPath === undefined) {
     if (options.check) {
@@ -47,6 +54,10 @@ export function generate(options: GenerateOptions): number {
           'metadata in cosmo.json)',
       );
     }
+    // Ad-hoc mode prints the artifact; the classes file (a path by
+    // construction) is still written, silently — a status line here would
+    // corrupt the piped module text.
+    if (classesText !== undefined) writeOut(options.classesPath!, classesText);
     options.log(renderMetadataModule(metadata, '', entryPath, options));
     return 0;
   }
@@ -54,26 +65,41 @@ export function generate(options: GenerateOptions): number {
   const metadataPath = resolve(options.metadataPath);
   const text = renderMetadataModule(metadata, metadataPath, entryPath, options);
   if (options.check) {
-    const existing = existsSync(metadataPath)
-      ? readFileSync(metadataPath, 'utf8')
+    const stale = readCurrent(metadataPath) !== text
+      ? options.metadataPath
+      : classesText !== undefined &&
+          readCurrent(resolve(options.classesPath!)) !== classesText
+      ? options.classesPath!
       : undefined;
-    if (existing !== text) {
+    if (stale !== undefined) {
       options.log(
-        `cosmo generate --check: ${options.metadataPath} is stale — ` +
-          `re-run \`cosmo generate\``,
+        `cosmo generate --check: ${stale} is stale — re-run \`cosmo generate\``,
       );
       return 1;
     }
     options.log(`cosmo generate --check: ${options.metadataPath} is current`);
     return 0;
   }
-  mkdirSync(dirname(metadataPath), { recursive: true });
-  writeFileSync(metadataPath, text);
+  writeOut(metadataPath, text);
   options.log(
     `cosmo generate: ${Object.keys(models).length} models → ` +
       options.metadataPath,
   );
+  if (classesText !== undefined) {
+    writeOut(resolve(options.classesPath!), classesText);
+    options.log(`cosmo generate: classes → ${options.classesPath}`);
+  }
   return 0;
+}
+
+function readCurrent(path: string): string | undefined {
+  return existsSync(path) ? readFileSync(path, 'utf8') : undefined;
+}
+
+function writeOut(path: string, text: string): void {
+  const resolved = resolve(path);
+  mkdirSync(dirname(resolved), { recursive: true });
+  writeFileSync(resolved, text);
 }
 
 function loadCache(basePath: string): PullCache {

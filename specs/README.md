@@ -36,6 +36,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`polymorphic-relations.md`](polymorphic-relations.md) | `BelongsTo` discriminator (`DiscKey`/`DiscMap`); `Result` rebuilds rows as discriminated unions.                                        |
 | [`metadata.md`](metadata.md)                           | the value-level schema: the `CosmoMetadata` artifact `generate` emits and `createClient` consumes; version + source-hash drift defense. |
 | [`cli.md`](cli.md)                                     | the `pull` (DB → base interfaces) / `generate` (models → metadata) split, split-file round-trip, `cosmo.json`, subscription setup.      |
+| [`decorated-classes.md`](decorated-classes.md)         | `generate --classes`: framework-neutral shape classes (unwrapped carriers, optional relations) for GraphQL/NestJS sharing.              |
 | [`query-compilation.md`](query-compilation.md)         | the single-statement contract: LATERAL+jsonb reads, CTE-chain mutations, enumerated exceptions, dependency footprints.                  |
 | [`subscriptions.md`](subscriptions.md)                 | live queries by invalidation + re-query over the fork's transaction events: layered matching, throttle walker, emit contract.           |
 

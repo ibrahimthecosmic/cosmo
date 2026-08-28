@@ -535,7 +535,7 @@ function splitTopLevel(text: string): string[] {
   return parts;
 }
 
-function renderEnumType(name: string, members: string[]): string {
+export function renderEnumType(name: string, members: string[]): string {
   // A zero-member enum (legal in Postgres) has no inhabitants.
   if (members.length === 0) return `export type ${name} = never;\n`;
   const union = members.map((member) => `'${member.replaceAll("'", "\\'")}'`);
