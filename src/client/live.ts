@@ -149,6 +149,37 @@ export class LiveEngine {
     void this.run(state);
   }
 
+  /** A stale group mate with an open window joins a shared refresh
+   * (specs/subscription-index.md "Execution flow"): its window is cleared
+   * and it is flagged running — the leader's slot covers the work. False
+   * when it has no pending window, is already refreshing, or is gone. */
+  beginRide(id: number): boolean {
+    const state = this.byId.get(id);
+    if (state === undefined || state.running || state.timer === undefined) {
+      return false;
+    }
+    clearTimeout(state.timer);
+    state.timer = undefined;
+    state.running = true;
+    return true;
+  }
+
+  /** Close a ride opened by beginRide, mirroring run()'s bookkeeping: a
+   * failed shared execution or a mid-ride invalidation opens a fresh
+   * window; a rider destroyed mid-ride has no state left to close. */
+  endRide(id: number, ok: boolean): void {
+    const state = this.byId.get(id);
+    if (state === undefined) return;
+    state.running = false;
+    if (!ok || state.rerun) {
+      state.rerun = false;
+      state.timer = setTimeout(() => {
+        state.timer = undefined;
+        void this.run(state);
+      }, state.query.throttle);
+    }
+  }
+
   /** No further refresh scheduled at this instant — the `last` flag of the
    * emit contract. Read mid-refresh, a pending re-invalidation shows as
    * `rerun`. */

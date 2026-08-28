@@ -15,6 +15,7 @@ import { buildSchema, type RuntimeCustomConfig } from './schema.ts';
 import { buildBaseClient } from './model-client.ts';
 import { makeTransaction } from './transaction.ts';
 import { LIVE_DEFAULTS, LiveEngine } from './live.ts';
+import { ShareRegistry } from './share.ts';
 import type { LiveContext } from './subscription.ts';
 
 export { CosmoError } from './errors.ts';
@@ -69,6 +70,7 @@ export function createClient<
     }),
     core,
     throttle: options.subscribe?.throttle ?? LIVE_DEFAULTS.throttle,
+    shares: new ShareRegistry(),
   };
   const base = (connection: Sql) =>
     buildBaseClient({ sql: connection, schema, defaultLang }, live);

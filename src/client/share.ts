@@ -1,0 +1,338 @@
+// Shared refreshes (specs/subscription-index.md "Shared refreshes"):
+// same-shape live queries coalesce into share groups keyed by everything
+// that picks rows — the query minus its scalar/custom projection — and a
+// group refresh executes ONE superset statement whose raw rows fan out to
+// every stale member. No rows are retained between refreshes, and no member
+// ever holds references into another member's emitted objects (riders
+// decode from clones).
+import type { RuntimeModel } from './schema.ts';
+
+type Rec = Record<string, unknown>;
+
+export type SurfaceKind =
+  | 'findOne'
+  | 'list'
+  | 'cursor'
+  | 'count'
+  | 'aggregate'
+  | 'groupBy';
+
+/** Kinds with no free projection: the whole query (minus the subscribe
+ * knob) is the share key and payloads fan out unprojected. */
+const EXACT_KINDS: ReadonlySet<string> = new Set([
+  'count',
+  'aggregate',
+  'groupBy',
+]);
+
+// ---------------------- canonical serialization ----------------------
+
+/** Total, deterministic serialization of a query value: sorted object keys,
+ * arrays in order, tagged Date/BigInt/Uint8Array, undefined object entries
+ * skipped. Returns undefined for values with no reliable canonical form —
+ * the subscription is then unshareable: a group of one, never a wrong
+ * group. */
+export function canonical(value: unknown): string | undefined {
+  return canon(value, new Set());
+}
+
+function canon(value: unknown, seen: Set<object>): string | undefined {
+  if (value === null) return 'null';
+  switch (typeof value) {
+    case 'string':
+      return JSON.stringify(value);
+    case 'number':
+      return `n:${value}`;
+    case 'boolean':
+      return `b:${value}`;
+    case 'bigint':
+      return `big:${value}`;
+    case 'undefined':
+      // Only reachable inside arrays — object entries skip undefined.
+      return 'u';
+    case 'object':
+      break;
+    // deno-coverage-ignore-start -- functions/symbols in a query are
+    // unreachable from the typed surface; the guard keeps an untyped caller
+    // from landing in a wrong group (unshareable beats cross-talk).
+    default:
+      return undefined;
+      // deno-coverage-ignore-stop
+  }
+  const object = value as object;
+  if (object instanceof Date) return `date:${object.getTime()}`;
+  if (object instanceof Uint8Array) {
+    let hex = 'bytes:';
+    for (const byte of object) hex += byte.toString(16).padStart(2, '0');
+    return hex;
+  }
+  // deno-coverage-ignore-start -- a reference cycle cannot come from the
+  // typed surface (and would break compilation anyway); same stance as the
+  // function guard above.
+  if (seen.has(object)) return undefined;
+  // deno-coverage-ignore-stop
+  seen.add(object);
+  let out: string | undefined;
+  if (Array.isArray(object)) {
+    const parts: string[] = [];
+    out = '[]';
+    for (const element of object) {
+      const part = canon(element, seen);
+      if (part === undefined) {
+        out = undefined;
+        break;
+      }
+      parts.push(part);
+    }
+    if (out !== undefined) out = `[${parts.join(',')}]`;
+  } else {
+    const parts: string[] = [];
+    out = '';
+    for (const key of Object.keys(object as Rec).sort()) {
+      const entry = (object as Rec)[key];
+      if (entry === undefined) continue;
+      const part = canon(entry, seen);
+      if (part === undefined) {
+        out = undefined;
+        break;
+      }
+      parts.push(`${JSON.stringify(key)}:${part}`);
+    }
+    if (out !== undefined) out = `{${parts.join(',')}}`;
+  }
+  seen.delete(object);
+  return out;
+}
+
+// ---------------------- member scopes ----------------------
+
+/** How one member relates to its group's superset statement. `exact`: the
+ * projection is folded into the share key, so every group mate runs the
+ * byte-identical query and payloads need no narrowing. `union`: the member
+ * contributes `props` to the superset projection and strips emitted rows
+ * down to `keep` (its props plus its include-derived keys). */
+export type ShareScope =
+  | { mode: 'exact' }
+  | {
+    mode: 'union';
+    /** Member is select-mode (union renders as an explicit select). */
+    select: boolean;
+    /** Scalar/custom props this member's projection resolves to. */
+    props: ReadonlySet<string>;
+    /** Emit filter: props ∪ include-derived payload keys. */
+    keep: ReadonlySet<string>;
+  };
+
+/** Props a projectionless query selects (compile.ts#selectionOf): every
+ * non-custom, non-tsvector column. */
+function defaultProps(model: RuntimeModel): string[] {
+  const props: string[] = [];
+  for (const [prop, column] of Object.entries(model.meta.columns)) {
+    if (column.custom !== undefined || column.decode === 'tsvector') continue;
+    props.push(prop);
+  }
+  return props;
+}
+
+/** A projection entry unions safely only when it is a bare `true` over a
+ * column prop — relation keys, `_count`, and args-bearing values change the
+ * statement beyond prop membership, so they fold into the key instead. */
+function simpleEntries(
+  model: RuntimeModel,
+  projection: Rec,
+): Set<string> | undefined {
+  const props = new Set<string>();
+  for (const [prop, value] of Object.entries(projection)) {
+    if (value === undefined) continue;
+    if (value !== true) return undefined;
+    if (prop === '_count' || model.meta.relations[prop] !== undefined) {
+      return undefined;
+    }
+    if (model.meta.columns[prop] === undefined) return undefined;
+    props.add(prop);
+  }
+  return props;
+}
+
+export function scopeOf(
+  model: RuntimeModel,
+  kind: SurfaceKind,
+  query: Rec,
+): ShareScope {
+  if (EXACT_KINDS.has(kind)) return { mode: 'exact' };
+  const select = query.select as Rec | undefined;
+  if (select !== undefined) {
+    const props = simpleEntries(model, select);
+    if (props === undefined || query.omit !== undefined) {
+      return { mode: 'exact' };
+    }
+    return { mode: 'union', select: true, props, keep: props };
+  }
+  const omit = query.omit as Rec | undefined;
+  const omitted = omit === undefined
+    ? new Set<string>()
+    : simpleEntries(model, omit);
+  if (omitted === undefined) return { mode: 'exact' };
+  const props = new Set(defaultProps(model).filter((p) => !omitted.has(p)));
+  const keep = new Set([
+    ...props,
+    ...Object.keys((query.include as Rec | undefined) ?? {}),
+  ]);
+  return { mode: 'union', select: false, props, keep };
+}
+
+// ---------------------- share keys ----------------------
+
+const PROJECTION_KEYS = new Set(['select', 'omit']);
+
+/** The group key: model + kind + canonical(query minus the subscribe knob,
+ * and minus select/omit for union scopes). Undefined ⇒ unshareable. */
+export function shareKey(
+  model: RuntimeModel,
+  kind: SurfaceKind,
+  query: Rec,
+  scope: ShareScope,
+): string | undefined {
+  const rest: Rec = {};
+  for (const [key, value] of Object.entries(query)) {
+    if (key === 'subscribe') continue;
+    if (scope.mode === 'union' && PROJECTION_KEYS.has(key)) continue;
+    rest[key] = value;
+  }
+  const body = canonical(rest);
+  if (body === undefined) return undefined;
+  return `${model.key}|${kind}|${scope.mode}|${body}`;
+}
+
+// ---------------------- groups ----------------------
+
+/** What a group needs from a member. `rideFinish` runs the member's own
+ * decode/customs/surface-state/projection over its own copy of the raw rows
+ * and emits `data`; both callbacks skip destroyed members. */
+export interface ShareMember {
+  readonly id: number;
+  readonly query: Rec;
+  scope: ShareScope;
+  rideFinish(superset: Rec, rows: Rec[]): Promise<void>;
+  rideError(error: Error): void;
+}
+
+export class ShareGroup {
+  readonly key: string;
+  readonly members = new Map<number, ShareMember>();
+  private readonly model: RuntimeModel;
+  private superset: Rec | undefined;
+  /** Union groups: the superset's scalar/custom prop set. */
+  private union: Set<string> | undefined;
+
+  constructor(model: RuntimeModel, key: string) {
+    this.model = model;
+    this.key = key;
+  }
+
+  invalidate(): void {
+    this.superset = undefined;
+    this.union = undefined;
+  }
+
+  /** The one query a group refresh compiles and executes: any member's
+   * query for exact groups; the shared base with the projection widened to
+   * the union of member projections for union groups (select-union when any
+   * member is select-mode, omit-intersection otherwise —
+   * specs/subscription-index.md "The superset statement"). */
+  supersetQuery(): Rec {
+    if (this.superset !== undefined) return this.superset;
+    const members = [...this.members.values()];
+    const base = members[0];
+    if (base.scope.mode === 'exact') {
+      this.superset = base.query;
+      return this.superset;
+    }
+    const union = new Set<string>();
+    let anySelect = false;
+    for (const member of this.members.values()) {
+      // A group is homogeneous: exact keys and union keys never collide
+      // (the mode rides the key), so every member here is union-scoped.
+      const scope = member.scope as Extract<ShareScope, { mode: 'union' }>;
+      anySelect = anySelect || scope.select;
+      for (const prop of scope.props) union.add(prop);
+    }
+    const superset: Rec = { ...base.query };
+    if (anySelect) {
+      // Mixed select/omit members can only meet include-free (the include
+      // rides the key), so an explicit select is always expressible.
+      const select: Rec = {};
+      for (const prop of [...union].sort()) select[prop] = true;
+      superset.select = select;
+      delete superset.omit;
+    } else {
+      const omitted = defaultProps(this.model).filter((p) => !union.has(p));
+      if (omitted.length > 0) {
+        const omit: Rec = {};
+        for (const prop of omitted.sort()) omit[prop] = true;
+        superset.omit = omit;
+      } else delete superset.omit;
+    }
+    this.union = union;
+    this.superset = superset;
+    return superset;
+  }
+
+  /** Whether the superset payload carries props this member must strip
+   * before emitting. */
+  needsProjection(member: ShareMember): boolean {
+    if (member.scope.mode === 'exact') return false;
+    this.supersetQuery();
+    for (const prop of this.union!) {
+      if (!member.scope.keep.has(prop)) return true;
+    }
+    return false;
+  }
+}
+
+export class ShareRegistry {
+  private readonly groups = new Map<string, ShareGroup>();
+
+  /** Compute the member's scope + key and put it in its group (creating the
+   * group as needed). Unshareable queries get a group of one. */
+  join(
+    model: RuntimeModel,
+    kind: SurfaceKind,
+    member: ShareMember,
+  ): ShareGroup {
+    member.scope = scopeOf(model, kind, member.query);
+    const key = shareKey(model, kind, member.query, member.scope) ??
+      `unshareable:${member.id}`;
+    let group = this.groups.get(key);
+    if (group === undefined) {
+      group = new ShareGroup(model, key);
+      this.groups.set(key, group);
+    }
+    group.members.set(member.id, member);
+    group.invalidate();
+    return group;
+  }
+
+  leave(group: ShareGroup, id: number): void {
+    group.members.delete(id);
+    group.invalidate();
+    if (group.members.size === 0) this.groups.delete(group.key);
+  }
+}
+
+// ---------------------- payload projection ----------------------
+
+/** Narrow one emitted row to the member's keep-set. Shallow by design: the
+ * kept values are the member's own decoded objects (riders decode from
+ * clones), so nothing here can alias another member's emit. */
+export function projectRow(
+  row: Rec | null,
+  keep: ReadonlySet<string>,
+): Rec | null {
+  if (row === null) return null;
+  const out: Rec = {};
+  for (const key of Object.keys(row)) {
+    if (keep.has(key)) out[key] = row[key];
+  }
+  return out;
+}
