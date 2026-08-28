@@ -38,6 +38,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`cli.md`](cli.md)                                     | the `pull` (DB → base interfaces) / `generate` (models → metadata) split, split-file round-trip, `cosmo.json`, subscription setup.      |
 | [`query-compilation.md`](query-compilation.md)         | the single-statement contract: LATERAL+jsonb reads, CTE-chain mutations, enumerated exceptions, dependency footprints.                  |
 | [`subscriptions.md`](subscriptions.md)                 | live queries by invalidation + re-query over the fork's transaction events: layered matching, throttle walker, emit contract.           |
+| [`subscription-index.md`](subscription-index.md)       | subscriptions.md internals v2: the per-table predicate trie (adaptive discriminants, exact recheck) and shared refresh executions.      |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a
 table" is the supported modeling — see `tests/models.ts`) and **RLS/session

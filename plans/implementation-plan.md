@@ -148,6 +148,21 @@ of all `src/` runtime code: registration/matcher/walker branches (including
 TOAST conservatism and abort discard) driven by real streamed transactions, not
 synthesized events.
 
+## M5 — subscription index & shared refreshes (adopted 2026-08-28)
+
+`specs/subscription-index.md` binds. Internals-only: no type-layer changes, no
+emit-contract changes, existing `live_test.ts` assertions pass unchanged.
+
+1. The predicate trie (`src/client/trie.ts`): adaptive discriminants, routing
+   per command × identity, exact `matchChange` recheck on the routed subset;
+   LiveEngine consumes it in place of the flat per-table maps.
+2. Shared refreshes (`src/client/share.ts` + `subscription.ts` + ride
+   bookkeeping in `live.ts`): canonical share keys, superset statements,
+   leader/rider execution with per-member finish + projection.
+3. Acceptance: the spec's runtime notes — one statement per coalesced window
+   for twins, tier-2 projection, per-member failure retry, re-keying, plus the
+   unchanged M4 matrix. Coverage gate unchanged (100% on `src/client/`).
+
 ## Deferred (settled as later, not lost)
 
 - Self-write fast-path invalidation (v2; feeds the same stale-marking entry
@@ -155,7 +170,6 @@ synthesized events.
 - Decorated-class emitter for GraphQL/NestJS shape sharing (output format of
   `generate`, `cli.md` non-goals).
 - Class statics as config sugar merging into `CustomConfig`.
-- Subscription dedup/result-sharing across identical queries.
 - Durable replication slots (tracks the fork's future work).
 - App-side compiled-statement/decode-plan cache per (model, select shape) —
   determinism (stable SQL text, pinned e2e) already lets the driver's prepared
