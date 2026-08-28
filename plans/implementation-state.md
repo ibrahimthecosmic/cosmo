@@ -15,6 +15,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M2 — read path            | ✅ closed 2026-08-21                         |
 | M3 — mutations            | ✅ closed 2026-08-21                         |
 | M4 — subscriptions        | ✅ closed 2026-08-21                         |
+| M5 — subscription index   | ✅ closed 2026-08-28 (`live/v2-index`)       |
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -63,6 +64,90 @@ unexercised claims: `FKey<UUID>`/uuid-keyed relations (synthetic
 (synthetic `GeoBag`). The "head-of-line safety" acceptance item stays untested
 by design — structural (the stream consumer has no awaits/SQL), documented in
 `live.ts`'s module header.
+
+## What M5 delivered
+
+- `specs/subscription-index.md` (new, binding) + amendments to
+  `subscriptions.md` (result-caching non-goal wording, identical-queries edge
+  case, logical-vs-physical index note): the per-table predicate trie and shared
+  refresh executions. No type-layer changes; the M4 emit contract and
+  invalidation fan-out are byte-identical (the trie is a superset pre-filter,
+  `matchChange` re-runs on the routed subset for exactness).
+- `src/client/trie.ts` (new): `TableTrie` — adaptive discriminants
+  (registration-frequency desc, name asc; full rebuild on any registration
+  change), branch-per-normalized-key insertion with `in` fan-out and wildcard
+  levels, early membership at the deepest constrained column, per-command
+  candidate-key routing (insert new-image; delete identity- visible old; update
+  both-image union), bypasses (no TableInfo, drift, truncate) returning all
+  regs. `matcher.ts` exports the shared `identityOf`/`oldValue`; `live.ts`'s
+  `byTable` is now tries.
+- `src/client/share.ts` (new): `canonical()` total deterministic query
+  serialization, `scopeOf` (exact vs union projections), `shareKey`,
+  `ShareRegistry`/`ShareGroup` with cached superset construction (select-union /
+  omit-intersection / bare widening) and `projectRow`. `subscription.ts`:
+  `compile(ctx, query)` threading, group join/re-key/leave on
+  start/move/destroy, and the leader/rider `refresh` flow (riders =
+  stale-with-open-window group mates via `beginRide`; one superset execution;
+  `structuredClone` per rider before any finish; per-member finish +
+  projection + settled flag; per-member failure isolation). `live.ts` gains
+  `beginRide`/`endRide` mirroring `run()`'s bookkeeping.
+- Built by three parallel agents (trie / sharing / e2e-coverage) off the spec
+  commit; sharing landed via merge of `live/sharing`. The work sits on
+  **`live/v2-index`, not yet merged to main**. The independent
+  `deferred/decorated-emitter` branch (decorated-class emitter, own spec) awaits
+  review separately.
+- Tests: three new `live_test.ts` steps (26 total) — trie discriminant
+  descent/branch sharing/wildcards/adaptive reorder + FULL two-branch union
+  routing; share-group coalescing with statement-count pins (tier-1 twins,
+  tier-2 findOne/cursor pairs, omit-intersection pair, bare+narrow), patch
+  re-keying, survivor/GC destroys; failure isolation on a dedicated
+  flaky-resolver client (rider-only finish failure with solo retry, leader
+  finish failure with riders unaffected, destroy mid-ride, mark-mid-ride
+  reschedule, shared statement failure fan-out). Unit suites: `trie_test.ts`
+  (incl. a 200-round seeded parity check vs `matchChange`-on-all) and
+  `share_test.ts`. Coverage gate: 100% line+branch over all 33 gated files.
+- Node verified end-to-end: `dist/mod.js` twin `label.count` subscriptions on a
+  cold connection — one statement per coalesced refresh, twins agree (CLI
+  untouched by M5; M4's dist CLI verification stands).
+
+## Decisions the specs don't pin (made in M5 — flag in review if disliked)
+
+- **The trie is a pure pre-filter**: routing must only be a superset of v1
+  candidates; the unchanged `matchChange` re-runs on the routed subset, so
+  observable fan-out is exactly M4's. Update routing takes the per-column union
+  of both images (over-approximates either-side-matches by design).
+- **Consumer stays id-based**: routing collects member ids per change into the
+  existing per-(sub)xid buffers; node-level dirty marks with lazy expansion were
+  considered and rejected for v1 (throttle state is per-sub, so leaf expansion
+  happens regardless; the win is the O(paths) matching).
+- **Adaptive order determinism**: registration-count desc, column name asc;
+  rebuild-outright on register/swap/unregister (regs are few). Membership is
+  stored at the node after the reg's deepest constrained column — no trailing
+  wildcard chains.
+- **Ride bookkeeping mirrors `run()`**: `beginRide` = stale-with-open-window ∧
+  not running ∧ registered (clears the timer, flags running, no concurrency slot
+  — the leader's slot covers the ride); `endRide` reopens a window on failure or
+  mid-ride invalidation; a rider destroyed mid-ride has no state left to close.
+  Riders never emit unless they were stale.
+- **Share-key canonicalization**: `Date` → tagged epoch ms (total — ISO throws
+  on invalid dates), `BigInt`/`Uint8Array` tagged, object keys sorted, undefined
+  entries skipped; functions/symbols/reference cycles ⇒ unshareable (group of
+  one; typed-surface-unreachable, coverage-ignored).
+- **Union scope is bare-`true` scalar/custom entries only**: relation keys,
+  `_count`, args-bearing values, and select+omit combinations fold the whole
+  projection into the key (exact sharing). Undefined projection entries are
+  skipped before classification.
+- **Superset caching**: the group memoizes its superset query + union set,
+  invalidated on any membership change. Riders decode from `structuredClone`d
+  raw rows; the leader decodes the originals. Custom resolvers run per member
+  per shared execution (the tier-2 union bounds which customs run; extras are
+  stripped by projection).
+- Two new coverage-ignore ranges: `share.ts#canon`'s function/symbol and cycle
+  guards (typed-surface-unreachable, kept so an untyped caller lands unshareable
+  rather than in a wrong group) and `trie.ts#candidateKeys`'s meta-undefined
+  doubt guard (discriminants come from registrations resolved against the same
+  artifact as `byDbColumn` — kept because "never under-invalidate" outranks
+  dead-code hygiene, the matcher.ts precedent).
 
 ## What M1 delivered
 

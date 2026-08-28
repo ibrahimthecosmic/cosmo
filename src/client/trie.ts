@@ -42,7 +42,13 @@ function candidateKeys(
   column: string,
 ): ReadonlySet<string> | 'all' {
   const meta = info.byDbColumn.get(column);
+  // deno-coverage-ignore-start -- discriminants come from registered
+  // predicates whose columns extractEquality resolved against the same
+  // artifact byDbColumn is built from, so this lookup cannot miss; kept
+  // because "never under-invalidate" outranks dead-code hygiene (the
+  // matcher.ts wire-doubt precedent).
   if (meta === undefined) return 'all'; // drifted column ⇒ doubt
+  // deno-coverage-ignore-stop
   if (change.command === 'delete') {
     // The delivered row IS the old image (key columns only unless FULL).
     const visible = identity === 'full' || identity.has(column);

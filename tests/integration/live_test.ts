@@ -1744,6 +1744,516 @@ Deno.test('M4 live queries', async (t) => {
         await windowed.quiet('data', 700, 'destroy cleared the window');
       });
 
+      // ---------------- M5: trie routing ----------------
+
+      await t.step(
+        'trie: discriminants, branch sharing, adaptive reorder',
+        async () => {
+          await syncStream();
+          // Two discriminant columns on comments: article_id (3 regs — the
+          // same-value pair a1/a1b shares one branch) then user_id (2 regs);
+          // u3 rides the article-level wildcard, `both` sits two levels deep.
+          const a1 = watch(
+            client.comment.count({ where: { articleId: 1 }, subscribe: true }),
+            'a1',
+          );
+          const a1b = watch(
+            client.comment.findMany({
+              where: { articleId: 1 },
+              subscribe: true,
+            }),
+            'a1b',
+          );
+          const u3 = watch(
+            client.comment.count({ where: { userId: 3 }, subscribe: true }),
+            'u3',
+          );
+          const both = watch(
+            client.comment.count({
+              where: { articleId: 1, userId: 3 },
+              subscribe: true,
+            }),
+            'both',
+          );
+          await Promise.all(
+            [a1, a1b, u3, both].map((w) => w.seen('data')),
+          );
+
+          await admin`insert into comments (user_id, article_id, content)
+                    values (3, 1, 'trie-hit-all')`;
+          await Promise.all([a1, a1b, u3, both].map((w) => w.next('data')));
+
+          // article=3 routes past the article=1 branch; only the wildcard
+          // level is descended, and u3's user=3 branch matches.
+          await admin`insert into comments (user_id, article_id, content)
+                    values (3, 3, 'trie-wildcard')`;
+          await u3.next('data');
+          await a1.quiet('data', 250, 'article=3 skips the article=1 branch');
+          assert(
+            both.count('data') === 2,
+            'two-level reg needs both branches to match',
+          );
+
+          // article=1, user=1: the shared branch fires for both a1 regs; the
+          // user level disproves u3 (wildcard path) and `both` (branch path).
+          await admin`insert into comments (user_id, article_id, content)
+                    values (1, 1, 'trie-branch-only')`;
+          await Promise.all([a1.next('data'), a1b.next('data')]);
+          await u3.quiet('data', 250, 'user branch disproves the wildcard reg');
+          assert(both.count('data') === 2, 'user level disproves both-reg');
+
+          // FULL identity: an update rewriting the predicated column routes
+          // through BOTH images' branches — the row left one predicate's
+          // match set and entered the other's.
+          const f2 = watch(
+            client.friendShip.count({ where: { userId: 2 }, subscribe: true }),
+            'f2',
+          );
+          const f3 = watch(
+            client.friendShip.count({ where: { userId: 3 }, subscribe: true }),
+            'f3',
+          );
+          await Promise.all([f2.seen('data'), f3.seen('data')]);
+          await admin`update friend_ships set user_id = 3
+                    where user_id = 2 and friend_id = 1`;
+          await Promise.all([f2.next('data'), f3.next('data')]);
+          await admin`update friend_ships set user_id = 2
+                    where user_id = 3 and friend_id = 1`;
+          await Promise.all([f2.next('data'), f3.next('data')]);
+          f2.sub.destroy();
+          f3.sub.destroy();
+
+          // Adaptive reorder: dropping every article_id reg leaves user_id
+          // as the only (and first) discriminant — routing stays precise
+          // through the rebuild.
+          a1.sub.destroy();
+          a1b.sub.destroy();
+          both.sub.destroy();
+          await admin`insert into comments (user_id, article_id, content)
+                    values (3, 3, 'trie-reordered-hit')`;
+          await u3.next('data');
+          await admin`insert into comments (user_id, article_id, content)
+                    values (1, 1, 'trie-reordered-miss')`;
+          await u3.quiet('data', 250, 'reordered trie still disproves');
+          u3.sub.destroy();
+          await admin`delete from comments where content like 'trie-%'`;
+        },
+      );
+
+      // ---------------- M5: share groups ----------------
+
+      await t.step(
+        'share groups: coalesced statements, supersets, re-keying',
+        async () => {
+          await syncStream();
+          await sleep(120); // drain trailing sentinel windows
+
+          // Tier-1 exact twins (count): the 40ms window leads, the 400ms
+          // window rides — one statement, two emits.
+          const cntA = watch(
+            client.comment.count({
+              where: { articleId: 2 },
+              subscribe: { throttle: 40 },
+            }),
+            'cntA',
+          );
+          const cntB = watch(
+            client.comment.count({
+              where: { articleId: 2 },
+              subscribe: { throttle: 400 },
+            }),
+            'cntB',
+          );
+          await Promise.all([cntA.seen('data'), cntB.seen('data')]);
+          let mark = statements;
+          await admin`insert into comments (user_id, article_id, content)
+                    values (1, 2, 'share-tier1')`;
+          await Promise.all([cntA.next('data'), cntB.next('data')]);
+          assert(
+            statements - mark === 1,
+            `tier-1 twins coalesce into one statement (got ${
+              statements - mark
+            })`,
+          );
+
+          // patch() re-keys: diverged twins refresh apart…
+          cntB.sub.patch({ where: { articleId: 1 } });
+          await cntB.next('data');
+          mark = statements;
+          await admin`insert into comments (user_id, article_id, content)
+                    values (1, 2, 'share-diverged')`;
+          await cntA.next('data');
+          await cntB.quiet('data', 250, 'diverged twin no longer rides');
+          assert(
+            statements - mark === 1,
+            'diverged twin refreshes alone',
+          );
+          // …and re-coalesce on patching back.
+          cntB.sub.patch({ where: { articleId: 2 } });
+          await cntB.next('data');
+          await sleep(100);
+          mark = statements;
+          await admin`insert into comments (user_id, article_id, content)
+                    values (1, 2, 'share-rejoined')`;
+          await Promise.all([cntA.next('data'), cntB.next('data')]);
+          assert(
+            statements - mark === 1,
+            `re-keyed twins coalesce again (got ${statements - mark})`,
+          );
+          // Destroying one twin leaves the survivor refreshing alone.
+          cntB.sub.destroy();
+          mark = statements;
+          await admin`delete from comments where content like 'share-%'`;
+          await cntA.next('data');
+          assert(statements - mark === 1, 'survivor refreshes alone');
+          cntA.sub.destroy();
+
+          // Tier-2 findOne pair: differing scalar selects share one superset
+          // statement; each emit is narrowed to its own projection. The
+          // undefined select entry is contractually skipped.
+          const foA = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              select: { id: true, name: true, nickname: undefined },
+              subscribe: { throttle: 40 },
+            }),
+            'foA',
+          );
+          const foB = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              select: { id: true, email: true },
+              subscribe: { throttle: 400 },
+            }),
+            'foB',
+          );
+          const [foAInit, foBInit] = await Promise.all([
+            foA.seen('data'),
+            foB.seen('data'),
+          ]);
+          assert(
+            !('email' in foAInit.args[0]) && foAInit.args[0].name !== undefined,
+            'initial solo run already projects to the own select',
+          );
+          assert(!('name' in foBInit.args[0]), 'twin projection disjoint');
+          mark = statements;
+          await admin`update users set name = 'Shared One' where id = 1`;
+          const [foAData, foBData] = await Promise.all([
+            foA.next('data'),
+            foB.next('data'),
+          ]);
+          assert(
+            statements - mark === 1,
+            `tier-2 superset executes once (got ${statements - mark})`,
+          );
+          assert(
+            foAData.args[0].name === 'Shared One' &&
+              !('email' in foAData.args[0]),
+            'leader payload narrowed to its select',
+          );
+          assert(
+            foBData.args[0].email !== undefined &&
+              !('name' in foBData.args[0]),
+            'rider payload narrowed to its select',
+          );
+          foA.sub.destroy();
+          foB.sub.destroy();
+          await admin`update users set name = 'Alice' where id = 1`;
+
+          // Tier-2 cursor pair: same window, differing selects.
+          const cuA = watch(
+            client.user.findMany({
+              cursor: { id: 1 },
+              take: 3,
+              orderBy: { id: 'asc' },
+              select: { id: true, name: true },
+              subscribe: { throttle: 40 },
+            }),
+            'cuA',
+          );
+          const cuB = watch(
+            client.user.findMany({
+              cursor: { id: 1 },
+              take: 3,
+              orderBy: { id: 'asc' },
+              select: { id: true, email: true },
+              subscribe: { throttle: 400 },
+            }),
+            'cuB',
+          );
+          await Promise.all([cuA.seen('data'), cuB.seen('data')]);
+          mark = statements;
+          await admin`update users set nickname = nickname where id = 1`;
+          const [cuAData, cuBData] = await Promise.all([
+            cuA.next('data'),
+            cuB.next('data'),
+          ]);
+          assert(
+            statements - mark === 1,
+            `cursor twins coalesce (got ${statements - mark})`,
+          );
+          assert(
+            cuAData.args[0].data.every((row: Loose) => !('email' in row)) &&
+              cuBData.args[0].data.every((row: Loose) => !('name' in row)),
+            'cursor rows narrowed per member',
+          );
+          cuA.sub.destroy();
+          cuB.sub.destroy();
+
+          // Omit-mode list pair with an identical include: the superset is
+          // the omit intersection (here: nothing omitted); include-derived
+          // props survive every member's projection.
+          const omA = watch(
+            client.user.findMany({
+              orderBy: { id: 'asc' },
+              include: { Comments: true },
+              omit: { email: true },
+              subscribe: { throttle: 40 },
+            }),
+            'omA',
+          );
+          const omB = watch(
+            client.user.findMany({
+              orderBy: { id: 'asc' },
+              include: { Comments: true },
+              omit: { name: true },
+              subscribe: { throttle: 400 },
+            }),
+            'omB',
+          );
+          await Promise.all([omA.seen('data'), omB.seen('data')]);
+          mark = statements;
+          await admin`update users set nickname = nickname where id = 1`;
+          const [omAData, omBData] = await Promise.all([
+            omA.next('data'),
+            omB.next('data'),
+          ]);
+          assert(
+            statements - mark === 1,
+            `omit twins coalesce (got ${statements - mark})`,
+          );
+          const omARow = omAData.args[0].data[0];
+          const omBRow = omBData.args[0].data[0];
+          assert(
+            !('email' in omARow) && omARow.name !== undefined &&
+              Array.isArray(omARow.Comments),
+            'omit member keeps include props, drops its omit',
+          );
+          assert(
+            !('name' in omBRow) && omBRow.email !== undefined &&
+              Array.isArray(omBRow.Comments),
+            'twin omit member projects independently',
+          );
+          omA.sub.destroy();
+          omB.sub.destroy();
+
+          // Bare + narrow: the projectionless member widens the superset to
+          // everything and needs no narrowing of its own.
+          const bareA = watch(
+            client.label.findMany({
+              orderBy: { id: 'asc' },
+              subscribe: { throttle: 40 },
+            }),
+            'bareA',
+          );
+          const narrowB = watch(
+            client.label.findMany({
+              orderBy: { id: 'asc' },
+              select: { id: true },
+              subscribe: { throttle: 400 },
+            }),
+            'narrowB',
+          );
+          await Promise.all([bareA.seen('data'), narrowB.seen('data')]);
+          mark = statements;
+          await admin`insert into labels (name) values ('share-bare')`;
+          const [bareData, narrowData] = await Promise.all([
+            bareA.next('data'),
+            narrowB.next('data'),
+          ]);
+          assert(
+            statements - mark === 1,
+            `bare + narrow coalesce (got ${statements - mark})`,
+          );
+          assert(
+            bareData.args[0].data.every((row: Loose) => row.name !== undefined),
+            'bare member emits unprojected rows',
+          );
+          assert(
+            narrowData.args[0].data.every((row: Loose) => !('name' in row)),
+            'narrow member strips the superset extras',
+          );
+          bareA.sub.destroy();
+          narrowB.sub.destroy();
+          await admin`delete from labels where name = 'share-bare'`;
+        },
+      );
+
+      await t.step(
+        'share groups: failure isolation, mid-ride churn',
+        async () => {
+          await syncStream();
+          // A dedicated client whose user resolver is controllable: fail on
+          // the Nth call, run slow while armed, fire a one-shot hook.
+          let resolverCalls = 0;
+          let failOn = -1;
+          let slowUntil = 0;
+          let onCall: (() => void) | null = null;
+          const flakyCustom = {
+            ...custom,
+            user: {
+              resolvers: {
+                totalFBFriends: {
+                  resolve: async (rows: { id: number }[]) => {
+                    resolverCalls++;
+                    if (onCall !== null) {
+                      const hook = onCall;
+                      onCall = null;
+                      hook();
+                    }
+                    if (resolverCalls === failOn) {
+                      throw new Error('flaky resolver');
+                    }
+                    if (Date.now() < slowUntil) await sleep(300);
+                    return rows.map((row) => row.id * 10);
+                  },
+                },
+                mutualFriends: custom.user.resolvers.mutualFriends,
+              },
+            },
+          };
+          const flaky = createClient({
+            connection: url,
+            metadata,
+            custom: flakyCustom as never,
+            subscribe: { throttle: 40 },
+          }) as Loose;
+          const query = {
+            where: { id: { gt: 0 } },
+            orderBy: { id: 'asc' },
+            select: { id: true, totalFBFriends: true },
+          };
+          const fA = watch(
+            flaky.user.findMany({ ...query, subscribe: true }),
+            'fA',
+          );
+          const fB = watch(
+            flaky.user.findMany({ ...query, subscribe: { throttle: 400 } }),
+            'fB',
+          );
+          let fC: Loose;
+          let badA: Loose;
+          let badB: Loose;
+          await Promise.all([fA.seen('data'), fB.seen('data')]);
+          try {
+            // This client's own replication stream races the first write.
+            const beforeA = fA.count('data');
+            const beforeB = fB.count('data');
+            let n = 0;
+            while (fA.count('data') === beforeA) {
+              await admin`update users set nickname = nickname where id = 1`;
+              await sleep(250);
+              assert(n++ < 30, 'flaky client never went live');
+            }
+            while (fB.count('data') === beforeB) {
+              await sleep(50);
+              assert(n++ < 60, 'rider twin never caught up');
+            }
+            await sleep(500); // drain both windows
+
+            // Rider-only finish failure: the leader's resolver call succeeds,
+            // the rider's throws — leader data, rider error, and the rider
+            // retries ALONE at its own next window (its group mate is fresh).
+            let fAData = fA.count('data');
+            let fBData = fB.count('data');
+            failOn = resolverCalls + 2;
+            await admin`update users set nickname = nickname where id = 1`;
+            await fA.next('data');
+            await fB.next('error');
+            await fB.next('data'); // the solo retry succeeds
+            assert(
+              fA.count('data') === fAData + 1,
+              'leader unaffected by rider failure',
+            );
+            await sleep(500);
+
+            // Leader finish failure: riders still get their data; the leader
+            // emits error and its own next window retries.
+            fAData = fA.count('data');
+            failOn = resolverCalls + 1;
+            await admin`update users set nickname = nickname where id = 1`;
+            await fA.next('error');
+            await fB.next('data');
+            await fA.next('data'); // the walker's retry window
+            assert(fA.count('data') === fAData + 1, 'leader recovered');
+            await sleep(500);
+
+            // Destroyed mid-ride: the leader's finish destroys the rider after
+            // it was collected — its emit is skipped and its ride closes on a
+            // gone registration.
+            fBData = fB.count('data');
+            onCall = () => fB.sub.destroy();
+            await admin`update users set nickname = nickname where id = 1`;
+            await fA.next('data');
+            await fB.seen('destroy');
+            await sleep(500);
+            assert(fB.count('data') === fBData, 'destroyed rider never emits');
+
+            // A mark landing mid-ride reschedules the rider (and the leader):
+            // the armed resolver keeps the shared refresh in flight while a
+            // second write commits.
+            fC = watch(
+              flaky.user.findMany({ ...query, subscribe: { throttle: 400 } }),
+              'fC',
+            );
+            await fC.seen('data');
+            await sleep(500);
+            fAData = fA.count('data');
+            const fCData = fC.count('data');
+            slowUntil = Date.now() + 2000;
+            await admin`update users set nickname = nickname where id = 1`;
+            await sleep(200); // in flight (the resolver sleeps 300ms per call)
+            await admin`update users set nickname = nickname where id = 1`;
+            await fA.next('data', 10000);
+            await fC.next('data', 10000);
+            await fA.next('data', 10000);
+            await fC.next('data', 10000);
+            slowUntil = 0;
+            assert(
+              fA.count('data') === fAData + 2 &&
+                fC.count('data') === fCData + 2,
+              'mid-ride mark yields exactly one follow-up refresh each',
+            );
+
+            // A shared statement failure reaches every participant, and every
+            // participant stays stale (retried at its own window).
+            const badQuery = {
+              where: { id: 1 },
+              select: { id: true, distance: { args: { from: 'junk' } } },
+            };
+            badA = watch(
+              flaky.place.findOne({ ...badQuery, subscribe: true }),
+              'badA',
+            );
+            badB = watch(
+              flaky.place.findOne({
+                ...badQuery,
+                subscribe: { throttle: 400 },
+              }),
+              'badB',
+            );
+            await Promise.all([badA.seen('error'), badB.seen('error')]);
+            // The leader's 40ms retry rides the twin (still stale, 400ms
+            // window open): the shared failure fans out to both.
+            await badB.next('error');
+            assert(badA.count('error') >= 2, 'leader keeps retrying');
+          } finally {
+            for (const w of [fA, fB, fC, badA, badB]) w?.sub.destroy();
+            await flaky.$execute.end();
+          }
+        },
+      );
+
       await t.step(
         'subscribe inside $transaction rides client scope',
         async () => {

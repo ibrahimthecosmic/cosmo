@@ -106,8 +106,9 @@ free projection, so their whole query lands in the key: they share exactly (tier
 share across differing projections (tier 2).
 
 `canonical()` is a total, deterministic serialization: object keys sorted,
-arrays in order, `Date` → tagged ISO string, `BigInt`/`Uint8Array` tagged,
-`undefined` entries skipped. A value it cannot serialize deterministically
+arrays in order, `Date` → tagged epoch milliseconds (total — invalid dates
+serialize where ISO would throw), `BigInt`/`Uint8Array` tagged, `undefined`
+entries skipped. A value it cannot serialize deterministically
 (functions/symbols — unreachable from the typed surface) makes the subscription
 **unshareable**: a group of one, never a wrong group.
 

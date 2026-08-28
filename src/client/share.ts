@@ -145,10 +145,12 @@ function simpleEntries(
   for (const [prop, value] of Object.entries(projection)) {
     if (value === undefined) continue;
     if (value !== true) return undefined;
-    if (prop === '_count' || model.meta.relations[prop] !== undefined) {
+    if (
+      prop === '_count' || model.meta.relations[prop] !== undefined ||
+      model.meta.columns[prop] === undefined
+    ) {
       return undefined;
     }
-    if (model.meta.columns[prop] === undefined) return undefined;
     props.add(prop);
   }
   return props;
