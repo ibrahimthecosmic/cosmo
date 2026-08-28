@@ -21,6 +21,14 @@ import { decodeRow, runCustoms } from './decode.ts';
 import { extractEquality, type Footprint, tableKey } from './footprint.ts';
 import type { LiveEngine } from './live.ts';
 import type { TableReg } from './matcher.ts';
+import {
+  projectRow,
+  type ShareGroup,
+  type ShareMember,
+  type ShareRegistry,
+  type ShareScope,
+  type SurfaceKind,
+} from './share.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -33,6 +41,9 @@ export interface LiveContext {
   core: ClientCore;
   /** Client-default trailing-edge window, ms. */
   throttle: number;
+  /** Share groups: same-shape subscriptions coalesce refresh executions
+   * (specs/subscription-index.md). */
+  shares: ShareRegistry;
 }
 
 interface CompiledRefresh {
@@ -42,11 +53,15 @@ interface CompiledRefresh {
 
 let liveId = 1;
 
-abstract class BaseLive extends EventEmitter {
+abstract class BaseLive extends EventEmitter implements ShareMember {
   readonly id = liveId++;
   query: Rec;
   tables: ReadonlyMap<string, TableReg> = new Map();
   readonly throttle: number;
+  /** Assigned by ShareRegistry.join before anything can refresh. */
+  scope: ShareScope = { mode: 'exact' };
+  protected group!: ShareGroup;
+  protected abstract readonly kind: SurfaceKind;
   protected readonly live: LiveContext;
   protected readonly model: RuntimeModel;
   protected destroyed = false;
@@ -62,9 +77,10 @@ abstract class BaseLive extends EventEmitter {
       : live.throttle;
   }
 
-  /** Compile the current query on `ctx`. Called with a footprint-bearing
-   * context at (re)registration and with a plain one per refresh. */
-  protected abstract compile(ctx: Ctx): CompiledRefresh;
+  /** Compile `query` on `ctx`. Called with a footprint-bearing context at
+   * (re)registration (own query) and with a plain one per refresh (the
+   * group's superset query — specs/subscription-index.md). */
+  protected abstract compile(ctx: Ctx, query: Rec): CompiledRefresh;
 
   /** Kind-specific runtime re-validation of a patched query — the typed
    * `Omit` can collapse the mode never-blocks (specs/subscriptions.md). */
@@ -73,6 +89,7 @@ abstract class BaseLive extends EventEmitter {
   /** Register + the subscribe-time emissions: `loading`, then the
    * unconditional initial `data` (a live query always answers first). */
   start(): this {
+    this.group = this.live.shares.join(this.model, this.kind, this);
     this.tables = this.buildTables();
     this.live.engine.register(this);
     queueMicrotask(() => {
@@ -86,7 +103,7 @@ abstract class BaseLive extends EventEmitter {
     const footprint: Footprint = new Map();
     const ctx = ctxFor(this.live.core, this.query);
     ctx.footprint = footprint;
-    this.compile(ctx);
+    this.compile(ctx, this.query);
     const rootKey = tableKey(this.model.meta.schema, this.model.meta.table);
     const eq = extractEquality(this.model, this.query.where as Rec | undefined);
     const tables = new Map<string, TableReg>();
@@ -105,21 +122,81 @@ abstract class BaseLive extends EventEmitter {
 
   // ---------------------- LiveQuery (the engine's view) ----------------
 
+  /** One walker-granted refresh. The refreshing member leads its share
+   * group: stale group mates with open windows ride along, the superset
+   * statement executes once, and every participant runs its own finish over
+   * its own copy of the raw rows (specs/subscription-index.md). */
   async refresh(settled: () => boolean): Promise<boolean> {
-    let payload: unknown;
+    const riders: ShareMember[] = [];
+    for (const member of this.group.members.values()) {
+      if (member.id === this.id) continue;
+      if (this.live.engine.beginRide(member.id)) riders.push(member);
+    }
+    const superset = this.group.supersetQuery();
+    const copies: Rec[][] = [];
+    let raw: Rec[];
+    let compiled: CompiledRefresh;
     try {
-      const { statement, finish } = this.compile(
-        ctxFor(this.live.core, this.query),
-      );
-      const rows = await (statement as PromiseLike<Rec[]>);
-      payload = await finish(rows);
+      compiled = this.compile(ctxFor(this.live.core, superset), superset);
+      raw = await (compiled.statement as PromiseLike<Rec[]>);
+      // Cloned before ANY finish runs — finishes may mutate their rows.
+      for (let i = 0; i < riders.length; i++) copies.push(structuredClone(raw));
     } catch (error) {
       if (!this.destroyed) this.emit('error', error as Error);
+      for (const rider of riders) {
+        rider.rideError(error as Error);
+        this.live.engine.endRide(rider.id, false);
+      }
       return false;
     }
-    if (this.destroyed) return true;
-    this.emit('data', payload, settled());
-    return true;
+    let ok = true;
+    try {
+      const payload = this.projectPayload(await compiled.finish(raw));
+      if (!this.destroyed) this.emit('data', payload, settled());
+    } catch (error) {
+      if (!this.destroyed) this.emit('error', error as Error);
+      ok = false;
+    }
+    for (let i = 0; i < riders.length; i++) {
+      let rideOk = true;
+      try {
+        await riders[i].rideFinish(superset, copies[i]);
+      } catch (error) {
+        riders[i].rideError(error as Error);
+        rideOk = false;
+      }
+      this.live.engine.endRide(riders[i].id, rideOk);
+    }
+    return ok;
+  }
+
+  /** ShareMember: this member's own decode/customs/surface state +
+   * projection over its own copy of the shared raw rows, then its emit. */
+  async rideFinish(superset: Rec, rows: Rec[]): Promise<void> {
+    const compiled = this.compile(ctxFor(this.live.core, superset), superset);
+    const payload = this.projectPayload(await compiled.finish(rows));
+    if (!this.destroyed) {
+      this.emit('data', payload, this.live.engine.settled(this.id));
+    }
+  }
+
+  rideError(error: Error): void {
+    if (!this.destroyed) this.emit('error', error);
+  }
+
+  /** Narrow a superset payload to this member's own projection — overridden
+   * by the surfaces that project; identity for the exact kinds
+   * (count/aggregate/groupBy — whole-query share keys). */
+  protected projectPayload(payload: unknown): unknown {
+    return payload;
+  }
+
+  /** The emit filter when the superset carries props this member didn't ask
+   * for, or null when the payload is already exactly its own shape. */
+  protected keepSet(): ReadonlySet<string> | null {
+    return this.scope.mode === 'union' && this.group.needsProjection(this)
+      ? this.scope.keep
+      : null;
   }
 
   transportError(error: Error): void {
@@ -151,14 +228,18 @@ abstract class BaseLive extends EventEmitter {
     if (this.destroyed) return;
     this.destroyed = true;
     this.live.engine.unregister(this);
+    this.live.shares.leave(this.group, this.id);
     this.emit('destroy');
     this.removeAllListeners();
   }
 
   /** Swap to a new query (patch, page navigation): atomically re-register
-   * the recompiled footprint, then answer immediately outside the window. */
+   * the recompiled footprint (and re-key the share group — the query is the
+   * key), then answer immediately outside the window. */
   protected move(query: Rec): void {
+    this.live.shares.leave(this.group, this.id);
     this.query = query;
+    this.group = this.live.shares.join(this.model, this.kind, this);
     this.tables = this.buildTables();
     this.live.engine.swap(this);
     this.emit('loading');
@@ -175,8 +256,10 @@ abstract class BaseLive extends EventEmitter {
 // ---------------------- plain Subscription surfaces ----------------------
 
 class FindOneLive extends BaseLive {
-  protected compile(ctx: Ctx): CompiledRefresh {
-    const compiled = compileFindOne(ctx, this.model, this.query);
+  protected override readonly kind = 'findOne';
+
+  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
+    const compiled = compileFindOne(ctx, this.model, query);
     return {
       statement: compiled.statement,
       finish: async (raw) => {
@@ -187,13 +270,20 @@ class FindOneLive extends BaseLive {
     };
   }
 
+  protected override projectPayload(payload: unknown): unknown {
+    const keep = this.keepSet();
+    return keep === null ? payload : projectRow(payload as Rec | null, keep);
+  }
+
   protected validate(_query: Rec): void {}
 }
 
 class CountLive extends BaseLive {
-  protected compile(ctx: Ctx): CompiledRefresh {
+  protected override readonly kind = 'count';
+
+  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
     return {
-      statement: compileCount(ctx, this.model, this.query),
+      statement: compileCount(ctx, this.model, query),
       finish: (raw) => Number(raw[0].n),
     };
   }
@@ -202,8 +292,10 @@ class CountLive extends BaseLive {
 }
 
 class AggregateLive extends BaseLive {
-  protected compile(ctx: Ctx): CompiledRefresh {
-    const compiled = compileAggregate(ctx, this.model, this.query);
+  protected override readonly kind = 'aggregate';
+
+  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
+    const compiled = compileAggregate(ctx, this.model, query);
     return {
       statement: compiled.statement,
       finish: (raw) => compiled.assemble(raw[0]),
@@ -279,8 +371,20 @@ abstract class PaginatedLive extends BaseLive {
 }
 
 class ListLive extends PaginatedLive {
-  protected compile(ctx: Ctx): CompiledRefresh {
-    const compiled = compileLiveList(ctx, this.model, this.query);
+  protected override readonly kind = 'list';
+
+  protected override projectPayload(payload: unknown): unknown {
+    const keep = this.keepSet();
+    if (keep === null) return payload;
+    const result = payload as { data: Rec[]; count: number };
+    return {
+      data: result.data.map((row) => projectRow(row, keep)),
+      count: result.count,
+    };
+  }
+
+  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
+    const compiled = compileLiveList(ctx, this.model, query);
     return {
       statement: compiled.statement,
       finish: async (raw) => {
@@ -306,8 +410,10 @@ class ListLive extends PaginatedLive {
 }
 
 class GroupByLive extends PaginatedLive {
-  protected compile(ctx: Ctx): CompiledRefresh {
-    const compiled = compileGroupByLive(ctx, this.model, this.query);
+  protected override readonly kind = 'groupBy';
+
+  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
+    const compiled = compileGroupByLive(ctx, this.model, query);
     return {
       statement: compiled.statement,
       finish: (raw) => {
@@ -343,8 +449,17 @@ class CursorLive extends BaseLive {
     return pk;
   }
 
-  protected compile(ctx: Ctx): CompiledRefresh {
-    const compiled = compileLiveCursor(ctx, this.model, this.query);
+  protected override readonly kind = 'cursor';
+
+  protected override projectPayload(payload: unknown): unknown {
+    const keep = this.keepSet();
+    if (keep === null) return payload;
+    const result = payload as { data: Rec[] };
+    return { data: result.data.map((row) => projectRow(row, keep)) };
+  }
+
+  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
+    const compiled = compileLiveCursor(ctx, this.model, query);
     return {
       statement: compiled.statement,
       finish: async (raw) => {
