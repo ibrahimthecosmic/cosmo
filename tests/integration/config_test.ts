@@ -114,6 +114,9 @@ Deno.test('config: wrongly-typed keys error by name', async () => {
     [{ models: ['a'] }, '"models"'],
     [{ models: { base: 5 } }, '"models.base"'],
     [{ models: { entry: {} } }, '"models.entry"'],
+    [{ subscription: 'org_id' }, '"subscription"'],
+    [{ subscription: null }, '"subscription"'],
+    [{ subscription: { tenantKey: 5 } }, '"subscription.tenantKey"'],
   ];
   for (const [config, needle] of cases) {
     writeConfig(dir, config);
