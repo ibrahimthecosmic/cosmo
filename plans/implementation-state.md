@@ -17,7 +17,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M4 — subscriptions        | ✅ closed 2026-08-21                         |
 | M5 — subscription index   | ✅ closed 2026-08-28 (`live/v2-index`)       |
 | M6 — include precision    | ✅ closed 2026-09-02                         |
-| M7 — dynamic membership   | ✅ closed 2026-09-02 (`m7/membership`)       |
+| M7 — dynamic membership   | ✅ closed 2026-09-02, merged to main         |
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -123,9 +123,9 @@ by design — structural (the stream consumer has no awaits/SQL), documented in
   signature, shadow eligibility, compile injection per hop kind incl. a
   polymorphic `note` model added to the unit fixture); coverage gate 100%
   line+branch over all 34 gated files (161 tests / 170 steps) with one new
-  coverage-ignore (`subscription.ts`, extractor doubt path). Built on
-  `m7/membership`, uncommitted at close; `deno task check`, `pnpm run build`,
-  `deno lint` and `deno fmt --check` clean.
+  coverage-ignore (`subscription.ts`, extractor doubt path). Merged to main at
+  close (`83380e8`), milestone branches deleted; `deno task check`,
+  `pnpm run build`, `deno lint` and `deno fmt --check` clean.
 
 ## Decisions the specs don't pin (made in M7 — flag in review if disliked)
 
@@ -291,10 +291,10 @@ by design — structural (the stream consumer has no awaits/SQL), documented in
   projection + settled flag; per-member failure isolation). `live.ts` gains
   `beginRide`/`endRide` mirroring `run()`'s bookkeeping.
 - Built by three parallel agents (trie / sharing / e2e-coverage) off the spec
-  commit; sharing landed via merge of `live/sharing`. The work sits on
-  **`live/v2-index`, not yet merged to main**. The independent
-  `deferred/decorated-emitter` branch (decorated-class emitter, own spec) awaits
-  review separately.
+  commit; sharing landed via merge of `live/sharing`. Both `live/v2-index` and
+  the independent `deferred/decorated-emitter` branch (decorated-class emitter,
+  own spec) were merged to main before M6; every milestone branch was deleted at
+  the M7 close (main is the only branch).
 - Tests: three new `live_test.ts` steps (26 total) — trie discriminant
   descent/branch sharing/wildcards/adaptive reorder + FULL two-branch union
   routing; share-group coalescing with statement-count pins (tier-1 twins,
