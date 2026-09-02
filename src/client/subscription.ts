@@ -10,6 +10,7 @@ import { CosmoError } from './errors.ts';
 import type { RuntimeModel } from './schema.ts';
 import { type ClientCore, ctxFor } from './execute.ts';
 import type { Ctx } from './context.ts';
+import { type Compiled, compileThrough } from './cache.ts';
 import { compileAggregate, compileGroupByLive } from './agg.ts';
 import {
   compileCount,
@@ -62,6 +63,8 @@ export interface LiveContext {
 
 interface CompiledRefresh {
   statement: unknown;
+  /** The footprint a registration compile recorded (register mode only). */
+  footprint?: Footprint;
   finish(rows: Rec[]): Promise<unknown> | unknown;
   /** The row level membership keys are extracted from: its plan and its raw
    * rows (pre-decode). Absent on the row-less surfaces (count, aggregate,
@@ -127,10 +130,33 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       : live.throttle;
   }
 
-  /** Compile `query` on `ctx`. Called with a footprint-bearing context at
-   * (re)registration (own query) and with a plain one per refresh (the
-   * group's superset query — specs/subscription-index.md). */
-  protected abstract compile(ctx: Ctx, query: Rec): CompiledRefresh;
+  /** Compile `query`: with a footprint at (re)registration (`register`,
+   * own query) and without one per refresh (the group's superset query —
+   * specs/subscription-index.md). Both go through the statement cache as
+   * distinct operations (specs/statement-cache.md). */
+  protected abstract compile(query: Rec, register: boolean): CompiledRefresh;
+
+  /** The cache dispatch behind `compile`: the registration compile's
+   * footprint rides the entry as a byproduct, so a hit hands back the same
+   * (read-only) footprint the miss recorded. */
+  protected cached<B extends Compiled>(
+    query: Rec,
+    register: boolean,
+    compile: (ctx: Ctx) => B,
+  ): B & { footprint?: Footprint } {
+    return compileThrough(
+      this.live.core.cache,
+      `${this.model.key}.live:${this.kind}:${register ? 'reg' : 'run'}`,
+      query,
+      this.live.core.sql,
+      () => {
+        const ctx = this.ctx(query);
+        if (register) ctx.footprint = new Map();
+        return ctx;
+      },
+      (ctx) => ({ ...compile(ctx), footprint: ctx.footprint }),
+    );
+  }
 
   /** Kind-specific runtime re-validation of a patched query — the typed
    * `Omit` can collapse the mode never-blocks (specs/subscriptions.md). */
@@ -162,10 +188,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   }
 
   protected buildTables(): Map<string, TableReg> {
-    const footprint: Footprint = new Map();
-    const ctx = this.ctx(this.query);
-    ctx.footprint = footprint;
-    this.compile(ctx, this.query);
+    const footprint = this.compile(this.query, true).footprint!;
     // (Re)registration lands at the floor — there is no result yet
     // (specs/subscription-membership.md "Registration and resync").
     this.epoch++;
@@ -282,7 +305,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     let raw: Rec[];
     let compiled: CompiledRefresh;
     try {
-      compiled = this.compile(this.ctx(superset), superset);
+      compiled = this.compile(superset, false);
       // From here until the rows resync the membership sets, a change on a
       // membership table routes to every participant at the floor
       // (specs/subscription-membership.md "The race").
@@ -328,7 +351,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   /** ShareMember: this member's own decode/customs/surface state +
    * projection over its own copy of the shared raw rows, then its emit. */
   async rideFinish(superset: Rec, rows: Rec[]): Promise<void> {
-    const compiled = this.compile(this.ctx(superset), superset);
+    const compiled = this.compile(superset, false);
     this.resync(this.epoch, compiled, rows);
     const payload = this.projectPayload(await compiled.finish(rows));
     if (!this.destroyed) {
@@ -436,10 +459,15 @@ class FindOneLive extends BaseLive {
     return true;
   }
 
-  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
-    const compiled = compileFindOne(ctx, this.model, query);
+  protected compile(query: Rec, register: boolean): CompiledRefresh {
+    const compiled = this.cached(
+      query,
+      register,
+      (ctx) => compileFindOne(ctx, this.model, query),
+    );
     return {
       statement: compiled.statement,
+      footprint: compiled.footprint,
       finish: async (raw) => {
         const rows = raw.map((row) => decodeRow(compiled.plan, row));
         await runCustoms(compiled.plan, rows);
@@ -460,9 +488,13 @@ class FindOneLive extends BaseLive {
 class CountLive extends BaseLive {
   protected override readonly kind = 'count';
 
-  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
-    return {
+  protected compile(query: Rec, register: boolean): CompiledRefresh {
+    const compiled = this.cached(query, register, (ctx) => ({
       statement: compileCount(ctx, this.model, query),
+    }));
+    return {
+      statement: compiled.statement,
+      footprint: compiled.footprint,
       finish: (raw) => Number(raw[0].n),
     };
   }
@@ -473,10 +505,15 @@ class CountLive extends BaseLive {
 class AggregateLive extends BaseLive {
   protected override readonly kind = 'aggregate';
 
-  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
-    const compiled = compileAggregate(ctx, this.model, query);
+  protected compile(query: Rec, register: boolean): CompiledRefresh {
+    const compiled = this.cached(
+      query,
+      register,
+      (ctx) => compileAggregate(ctx, this.model, query),
+    );
     return {
       statement: compiled.statement,
+      footprint: compiled.footprint,
       finish: (raw) => compiled.assemble(raw[0]),
     };
   }
@@ -566,10 +603,15 @@ class ListLive extends PaginatedLive {
     };
   }
 
-  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
-    const compiled = compileLiveList(ctx, this.model, query);
+  protected compile(query: Rec, register: boolean): CompiledRefresh {
+    const compiled = this.cached(
+      query,
+      register,
+      (ctx) => compileLiveList(ctx, this.model, query),
+    );
     return {
       statement: compiled.statement,
+      footprint: compiled.footprint,
       finish: async (raw) => {
         const row = decodeRow(compiled.plan, raw[0]);
         await runCustoms(compiled.plan, [row]);
@@ -596,10 +638,15 @@ class ListLive extends PaginatedLive {
 class GroupByLive extends PaginatedLive {
   protected override readonly kind = 'groupBy';
 
-  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
-    const compiled = compileGroupByLive(ctx, this.model, query);
+  protected compile(query: Rec, register: boolean): CompiledRefresh {
+    const compiled = this.cached(
+      query,
+      register,
+      (ctx) => compileGroupByLive(ctx, this.model, query),
+    );
     return {
       statement: compiled.statement,
+      footprint: compiled.footprint,
       finish: (raw) => {
         const row = raw[0];
         const count = Number(row.n);
@@ -646,10 +693,15 @@ class CursorLive extends BaseLive {
     return { data: result.data.map((row) => projectRow(row, keep)) };
   }
 
-  protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
-    const compiled = compileLiveCursor(ctx, this.model, query);
+  protected compile(query: Rec, register: boolean): CompiledRefresh {
+    const compiled = this.cached(
+      query,
+      register,
+      (ctx) => compileLiveCursor(ctx, this.model, query),
+    );
     return {
       statement: compiled.statement,
+      footprint: compiled.footprint,
       finish: async (raw) => {
         const row = decodeRow(compiled.plan, raw[0]);
         let rows = row.data as Rec[];

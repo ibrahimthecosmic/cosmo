@@ -10,6 +10,7 @@ import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
   assert,
+  CACHE_OPTIONS,
   generateFixtureArtifacts,
   readFixtureSql,
   readSeedSql,
@@ -152,6 +153,7 @@ Deno.test('M6 emit suppression', async (t) => {
         publications: 'cosmo',
       });
       const client = createClient({
+        cache: CACHE_OPTIONS,
         connection: sql,
         metadata,
         custom: custom as never,
@@ -464,6 +466,7 @@ Deno.test('M6 emit suppression', async (t) => {
 
       await t.step('emitUnchanged: true emits every refresh', async () => {
         const verbose = createClient({
+          cache: CACHE_OPTIONS,
           connection: url,
           metadata,
           custom: custom as never,

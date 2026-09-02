@@ -11,6 +11,7 @@ import type { Fragment } from 'postgres';
 import { stringify } from '../../node_modules/postgres/src/types.js';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
 import type { Ctx } from '../../src/client/context.ts';
+import { render as cacheRender } from '../../src/client/cache.ts';
 import {
   buildSchema,
   type RuntimeCustomConfig,
@@ -28,7 +29,9 @@ export interface Rendered {
 }
 
 /** Build the statement text + parameter list exactly as the driver would on
- * execute (connection.js `build`). */
+ * execute (connection.js `build`) — and assert the statement cache's own
+ * renderer (src/client/cache.ts#render) agrees, so every SQL pin in the
+ * suite doubles as a serializer-equivalence check. */
 export function render(fragment: Fragment): Rendered {
   const query = fragment as unknown as { strings: string[]; args: unknown[] };
   const params: unknown[] = [];
@@ -41,6 +44,20 @@ export function render(fragment: Fragment): Rendered {
     types,
     (sql as unknown as { options: unknown }).options,
   ) as string;
+  const ours = cacheRender(sql, fragment);
+  if (ours.text !== text) {
+    throw new Error(
+      `cache renderer disagrees with the driver\n  driver: ${text}\n  cache:  ${ours.text}`,
+    );
+  }
+  // The driver unwraps typed parameters (`sql.json`) as it renders; the
+  // cache keeps them wrapped so `unsafe` sees the type — compare unwrapped.
+  const unwrapped = ours.params.map((entry) =>
+    Object.getPrototypeOf(entry) === Object.getPrototypeOf(sql.json(null))
+      ? (entry as { value: unknown }).value
+      : entry
+  );
+  assertEq(unwrapped, params, 'cache renderer parameters');
   return { text, params };
 }
 

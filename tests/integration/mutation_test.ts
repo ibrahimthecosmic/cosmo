@@ -9,6 +9,7 @@ import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
   assert,
+  CACHE_OPTIONS,
   generateFixtureArtifacts,
   readFixtureSql,
   readSeedSql,
@@ -53,6 +54,7 @@ Deno.test('M3 mutations', async (t) => {
         },
       };
       const client: Loose = createClient({
+        cache: CACHE_OPTIONS,
         connection: sql,
         metadata,
         defaultLang: 'en',
@@ -60,6 +62,7 @@ Deno.test('M3 mutations', async (t) => {
       });
       // No defaultLang: the lang-required error surface.
       const bare: Loose = createClient({
+        cache: CACHE_OPTIONS,
         connection: sql,
         metadata,
         custom: custom as Loose,
@@ -2099,6 +2102,7 @@ Deno.test('M3 mutations', async (t) => {
           // fresh-connection failure found in the Node smoke.
           const fresh = postgres(url, { max: 1 });
           const freshClient: Loose = createClient({
+            cache: CACHE_OPTIONS,
             connection: fresh,
             metadata,
             defaultLang: 'en',

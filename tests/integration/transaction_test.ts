@@ -6,6 +6,7 @@ import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
   assert,
+  CACHE_OPTIONS,
   generateFixtureArtifacts,
   readFixtureSql,
   readSeedSql,
@@ -32,6 +33,7 @@ Deno.test('M3 transactions', async (t) => {
         },
       });
       const client: Loose = createClient({
+        cache: CACHE_OPTIONS,
         connection: sql,
         metadata,
         defaultLang: 'en',

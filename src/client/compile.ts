@@ -7,20 +7,30 @@ import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
 import { CosmoError } from './errors.ts';
 import {
   allOf,
+  asConstant,
   colRef,
+  constant,
   type Ctx,
   i18nLateral,
   joinFragments,
   modelOf,
   newScope,
   nextAlias,
+  param,
+  params,
+  type Path,
   relationJoin,
   type Scope,
   scopeFrom,
   softDeletePredicate,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
-import { compileFieldCondition, compileWhere, tsQuery } from './where.ts';
+import {
+  compileFieldCondition,
+  compileWhere,
+  geoExpr,
+  tsQuery,
+} from './where.ts';
 import { levelReadsShadow, recordTable, tableKey } from './footprint.ts';
 import {
   type CustomExec,
@@ -41,8 +51,9 @@ interface Selection {
   scalars: { prop: string; args?: unknown }[];
   /** App-resolver Custom props (specs/custom-columns.md) — never in SQL. */
   customs: { prop: string; args?: unknown }[];
-  relations: { prop: string; arg: unknown }[];
-  count?: unknown;
+  /** Relation embeds, each with its argument's path in the query. */
+  relations: { prop: string; arg: unknown; at: Path }[];
+  count?: { arg: unknown; at: Path };
 }
 
 function argsOf(value: unknown): unknown {
@@ -53,16 +64,24 @@ function argsOf(value: unknown): unknown {
 
 /** Normalize select XOR include/omit into one picked shape
  * (src/types/inputs.ts SelectOmitInclude). */
-export function selectionOf(model: RuntimeModel, query: Rec): Selection {
+export function selectionOf(
+  model: RuntimeModel,
+  query: Rec,
+  at: Path,
+): Selection {
   const selection: Selection = { scalars: [], customs: [], relations: [] };
   const select = query.select as Rec | undefined;
   if (select !== undefined) {
     for (const [prop, value] of Object.entries(select)) {
       if (value === undefined) continue;
       if (prop === '_count') {
-        selection.count = value;
+        selection.count = { arg: value, at: [...at, 'select', '_count'] };
       } else if (model.meta.relations[prop] !== undefined) {
-        selection.relations.push({ prop, arg: value });
+        selection.relations.push({
+          prop,
+          arg: value,
+          at: [...at, 'select', prop],
+        });
       } else if (columnOf(model, prop).custom === 'app') {
         selection.customs.push({ prop, args: argsOf(value) });
       } else {
@@ -80,8 +99,15 @@ export function selectionOf(model: RuntimeModel, query: Rec): Selection {
   const include = query.include as Rec | undefined;
   for (const [prop, value] of Object.entries(include ?? {})) {
     if (value === undefined) continue;
-    if (prop === '_count') selection.count = value;
-    else selection.relations.push({ prop, arg: value });
+    if (prop === '_count') {
+      selection.count = { arg: value, at: [...at, 'include', '_count'] };
+    } else {
+      selection.relations.push({
+        prop,
+        arg: value,
+        at: [...at, 'include', prop],
+      });
+    }
   }
   return selection;
 }
@@ -169,7 +195,7 @@ function buildProjection(
     projection.items.push(
       transport === 'native'
         ? sql`${expr} as ${sql(alias)}`
-        : sql`${alias}::text, ${expr}`,
+        : sql`${constant(alias)}::text, ${expr}`,
     );
     projection.plan.props[alias] = {
       kind: 'value',
@@ -194,14 +220,14 @@ function buildProjection(
 
   for (const { prop, args } of selection.scalars) project(prop, args, prop);
 
-  for (const { prop, arg } of selection.relations) {
+  for (const { prop, arg, at: argAt } of selection.relations) {
     const relation = scope.model.meta.relations[prop];
-    const value = buildRelationValue(ctx, scope, relation, arg);
+    const value = buildRelationValue(ctx, scope, relation, arg, argAt);
     projection.laterals.push(...value.laterals);
     projection.items.push(
       transport === 'native'
         ? sql`${value.expr} as ${sql(prop)}`
-        : sql`${prop}::text, ${value.expr}`,
+        : sql`${constant(prop)}::text, ${value.expr}`,
     );
     projection.plan.props[prop] = { ...value.plan, alias: prop };
     if (ctx.membership === true) {
@@ -216,7 +242,12 @@ function buildProjection(
   }
 
   if (selection.count !== undefined) {
-    const count = buildCount(ctx, scope, selection.count);
+    const count = buildCount(
+      ctx,
+      scope,
+      selection.count.arg,
+      selection.count.at,
+    );
     projection.laterals.push(...count.laterals);
     if (transport === 'native') {
       for (const entry of count.entries) {
@@ -228,7 +259,7 @@ function buildProjection(
       };
     } else {
       const pairs = count.entries.map((entry) =>
-        sql`${entry.name}::text, ${entry.expr}`
+        sql`${constant(entry.name)}::text, ${entry.expr}`
       );
       projection.items.push(
         sql`'_count', jsonb_build_object(${joinFragments(ctx, pairs, ', ')})`,
@@ -263,12 +294,22 @@ function buildProjection(
         // included twice" case query-compilation.md sanctions.
         const alias = `__i${nextAlias(ctx, '')}`;
         const relation = scope.model.meta.relations[dep];
-        const value = buildRelationValue(ctx, scope, relation, depArg);
+        // The dep query is client config, not query input: its values are
+        // constants of the shape (specs/statement-cache.md).
+        const value = asConstant(
+          ctx,
+          () =>
+            buildRelationValue(ctx, scope, relation, depArg, [
+              '$custom',
+              prop,
+              dep,
+            ]),
+        );
         projection.laterals.push(...value.laterals);
         projection.items.push(
           transport === 'native'
             ? sql`${value.expr} as ${sql(alias)}`
-            : sql`${alias}::text, ${value.expr}`,
+            : sql`${constant(alias)}::text, ${value.expr}`,
         );
         projection.plan.props[alias] = { ...value.plan, alias };
         projection.plan.internals.push(alias);
@@ -410,7 +451,7 @@ function hopSources(
     projection.items.push(
       transport === 'native'
         ? sql`${sql(lateral)}.v as ${sql(alias)}`
-        : sql`${alias}::text, ${sql(lateral)}.v`,
+        : sql`${constant(alias)}::text, ${sql(lateral)}.v`,
     );
     projection.plan.props[alias] = { kind: 'value', alias, decode: undefined };
     projection.plan.internals.push(alias);
@@ -443,6 +484,7 @@ function countLateral(
   scope: Scope,
   prop: string,
   arg: unknown,
+  at: Path,
 ): { lateral: Fragment; expr: Fragment } {
   const { sql } = ctx;
   const relation = scope.model.meta.relations[prop];
@@ -464,7 +506,10 @@ function countLateral(
   const preds: Fragment[] = [joined];
   const softDelete = softDeletePredicate(ctx, target, filter ?? {});
   if (softDelete !== undefined) preds.push(softDelete);
-  const where = compileWhere(ctx, target, filter?.where as Rec | undefined);
+  const where = compileWhere(ctx, target, filter?.where as Rec | undefined, [
+    ...at,
+    'where',
+  ]);
   if (where !== undefined) preds.push(where);
   const i18n = i18nLateral(ctx, target);
   const source = i18n === undefined ? from : sql`${from} ${i18n}`;
@@ -481,6 +526,7 @@ function buildCount(
   ctx: Ctx,
   scope: Scope,
   arg: unknown,
+  at: Path,
 ): { laterals: Fragment[]; entries: CountEntry[] } {
   const laterals: Fragment[] = [];
   const entries: CountEntry[] = [];
@@ -499,7 +545,11 @@ function buildCount(
     }
   }
   for (const [prop, value] of picks) {
-    const { lateral, expr } = countLateral(ctx, scope, prop, value);
+    const { lateral, expr } = countLateral(ctx, scope, prop, value, [
+      ...at,
+      'select',
+      prop,
+    ]);
     laterals.push(lateral);
     entries.push({ name: prop, alias: `__cnt_${prop}`, expr });
   }
@@ -525,6 +575,7 @@ function buildRelationValue(
   parent: Scope,
   relation: RelationMeta,
   arg: unknown,
+  at: Path,
 ): RelationValue {
   const { sql } = ctx;
   const query = relationTargetQuery(arg);
@@ -552,13 +603,14 @@ function buildRelationValue(
         relation,
         targetKey,
         query,
-        sql`'__arm', ${discValue}::text`,
+        at,
+        sql`'__arm', ${constant(discValue)}::text`,
         !seenTargets.has(targetKey),
       );
       seenTargets.add(targetKey);
       laterals.push(...armValue.laterals);
       cases.push(
-        sql`when ${disc}::text = ${discValue} then ${armValue.expr}`,
+        sql`when ${disc}::text = ${constant(discValue)} then ${armValue.expr}`,
       );
       arms[discValue] = armValue.plan;
     }
@@ -582,6 +634,7 @@ function buildRelationValue(
       relation,
       relation.target,
       query,
+      at,
       undefined,
     );
     return {
@@ -617,7 +670,7 @@ function buildRelationValue(
     relation,
     relation.target,
   );
-  const core = buildLevelCore(ctx, target, query, 'json', from, [joined]);
+  const core = buildLevelCore(ctx, target, query, 'json', at, from, [joined]);
   const alias = nextAlias(ctx, 'r');
   const order = core.orderAliases.length === 0
     ? sql`sub.j`
@@ -647,6 +700,7 @@ function buildToOneLateral(
   relation: RelationMeta,
   targetKey: string,
   query: LevelQuery,
+  at: Path,
   extraPair: Fragment | undefined,
   countScope = true,
 ): { laterals: Fragment[]; expr: Fragment; plan: RowPlan } {
@@ -658,7 +712,7 @@ function buildToOneLateral(
     targetKey,
     countScope,
   );
-  const selection = selectionOf(modelOf(ctx, targetKey), query);
+  const selection = selectionOf(modelOf(ctx, targetKey), query, at);
   const projection = buildProjection(ctx, target, selection, 'json', query);
   const pairs = extraPair === undefined
     ? projection.items
@@ -721,6 +775,7 @@ export function buildOrder(
   ctx: Ctx,
   scope: Scope,
   orderBy: Rec | undefined,
+  at: Path,
 ): OrderItem[] {
   if (orderBy === undefined) return [];
   const { sql } = ctx;
@@ -757,7 +812,9 @@ export function buildOrder(
           relation,
           relation.target,
         );
-        for (const leaf of buildOrder(ctx, target, value as Rec)) {
+        for (
+          const leaf of buildOrder(ctx, target, value as Rec, [...at, prop])
+        ) {
           const i18n = i18nLateral(ctx, target);
           const source = i18n === undefined ? from : sql`${from} ${i18n}`;
           items.push({
@@ -777,22 +834,17 @@ export function buildOrder(
         distanceFrom: Rec;
         dir: 'asc' | 'desc';
       };
-      const { srid, ...shape } = distanceFrom as { srid?: number };
-      // The metadata always records a geo column's SRID (4326 assumed for
-      // bare columns — plans/implementation-state.md).
-      const anchor = sql`ST_SetSRID(ST_GeomFromGeoJSON(${
-        JSON.stringify(shape)
-      }), ${(srid ?? column.srid) as number})`;
-      const cast = family === 'geography' ? sql`${anchor}::geography` : anchor;
       items.push({
-        expr: sql`${colRef(ctx, scope, prop)} <-> ${cast}`,
+        expr: sql`${colRef(ctx, scope, prop)} <-> ${
+          geoExpr(ctx, column, distanceFrom, [...at, prop, 'distanceFrom'])
+        }`,
         dir,
       });
     } else if (family === 'tsvector') {
       const { rank, dir } = value as { rank: string; dir: 'asc' | 'desc' };
       items.push({
         expr: sql`ts_rank(${colRef(ctx, scope, prop)}, ${
-          tsQuery(ctx, column, rank)
+          tsQuery(ctx, column, rank, [...at, prop, 'rank'])
         })`,
         dir,
       });
@@ -834,22 +886,46 @@ export interface LevelCore {
   scope: Scope;
 }
 
-function limitOffset(
+/** `(page - 1) * pageSize` — the offset parameter is a composite of two
+ * query values (specs/statement-cache.md). */
+export const offsetOf = (page: unknown, pageSize: unknown): number =>
+  (((page as number | undefined) ?? 1) - 1) * (pageSize as number);
+
+/** The `limit … offset …` tail for a page/pageSize pair at `at`. Whether
+ * the offset clause exists follows from page = 1 / pageSize = 0, both of
+ * which the numeric shape markers carry. */
+export function pageLimits(
   ctx: Ctx,
-  query: LevelQuery,
+  page: number | undefined,
+  pageSize: number | undefined,
+  at: Path,
 ): Fragment | undefined {
   const { sql } = ctx;
-  if (query.pageSize === undefined) {
-    if (query.page !== undefined) {
+  if (pageSize === undefined) {
+    if (page !== undefined) {
       throw new CosmoError('cosmo: `page` requires `pageSize`');
     }
     return undefined;
   }
-  const page = query.page ?? 1;
-  const offset = (page - 1) * query.pageSize;
-  return offset === 0
-    ? sql`limit ${query.pageSize}`
-    : sql`limit ${query.pageSize} offset ${offset}`;
+  const limit = param(ctx, [...at, 'pageSize'], pageSize);
+  return offsetOf(page, pageSize) === 0
+    ? sql`limit ${limit}`
+    : sql`limit ${limit} offset ${
+      params(
+        ctx,
+        [[...at, 'page'], [...at, 'pageSize']],
+        [page, pageSize],
+        offsetOf,
+      )
+    }`;
+}
+
+function limitOffset(
+  ctx: Ctx,
+  query: LevelQuery,
+  at: Path,
+): Fragment | undefined {
+  return pageLimits(ctx, query.page, query.pageSize, at);
 }
 
 /** Build one level's SELECT: projection + laterals + where + order +
@@ -861,18 +937,19 @@ export function buildLevelCore(
   scope: Scope,
   query: LevelQuery,
   transport: Transport,
+  at: Path,
   baseFrom?: Fragment,
   basePreds: Fragment[] = [],
   extraPredicate?: Fragment,
 ): LevelCore {
   const { sql } = ctx;
-  const selection = selectionOf(scope.model, query);
+  const selection = selectionOf(scope.model, query, at);
   const projection = buildProjection(ctx, scope, selection, transport, query);
-  const order = buildOrder(ctx, scope, query.orderBy);
+  const order = buildOrder(ctx, scope, query.orderBy, [...at, 'orderBy']);
   const preds = [...basePreds];
   const softDelete = softDeletePredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
-  const where = compileWhere(ctx, scope, query.where);
+  const where = compileWhere(ctx, scope, query.where, [...at, 'where']);
   if (where !== undefined) preds.push(where);
   if (extraPredicate !== undefined) preds.push(extraPredicate);
 
@@ -895,7 +972,7 @@ export function buildLevelCore(
   );
 
   const wherePart = allOf(ctx, preds);
-  const limits = limitOffset(ctx, query);
+  const limits = limitOffset(ctx, query, at);
 
   const orderAliases = order.map((item, index) => ({
     alias: `__o${index}`,
@@ -998,7 +1075,7 @@ export function compileFindMany(
     return compileCursorFind(ctx, model, query);
   }
   const scope = newScope(ctx, model);
-  const core = buildLevelCore(ctx, scope, query as LevelQuery, 'native');
+  const core = buildLevelCore(ctx, scope, query as LevelQuery, 'native', []);
   return { statement: core.query, plan: core.plan, reversed: false };
 }
 
@@ -1009,7 +1086,7 @@ export function compileFindOne(
 ): CompiledRead {
   const scope = newScope(ctx, model);
   const level: LevelQuery = { ...(query as LevelQuery) };
-  const core = buildLevelCore(ctx, scope, level, 'native');
+  const core = buildLevelCore(ctx, scope, level, 'native', []);
   return {
     statement: ctx.sql`${core.query} limit 1`,
     plan: core.plan,
@@ -1028,9 +1105,9 @@ function cursorAnchorExpr(
 ): Fragment {
   const { sql } = ctx;
   const anchor = newScope(ctx, model);
-  const item = buildOrder(ctx, anchor, orderBy)[index];
+  const item = buildOrder(ctx, anchor, orderBy, ['orderBy'])[index];
   const preds = Object.entries(cursor).map(([prop, value]) =>
-    compileFieldCondition(ctx, anchor, prop, value)
+    compileFieldCondition(ctx, anchor, prop, value, ['cursor', prop])
   );
   const i18n = i18nLateral(ctx, anchor);
   const source = i18n === undefined
@@ -1053,7 +1130,7 @@ function buildKeyset(
   effectiveOrder: Rec,
 ): Fragment {
   const { sql } = ctx;
-  const items = buildOrder(ctx, scope, effectiveOrder);
+  const items = buildOrder(ctx, scope, effectiveOrder, ['orderBy']);
   const anchorExprs = items.map((_, index) =>
     cursorAnchorExpr(ctx, model, cursor, effectiveOrder, index)
   );
@@ -1129,16 +1206,22 @@ function compileCursorFind(
     scope,
     level,
     'native',
+    [],
     undefined,
     [],
     keyset,
   );
   const skip = (query.skip as number | undefined) ?? 0;
+  const limit = param(ctx, ['take'], take, { transform: absOf });
   const statement = skip === 0
-    ? sql`${core.query} limit ${Math.abs(take)}`
-    : sql`${core.query} limit ${Math.abs(take)} offset ${skip}`;
+    ? sql`${core.query} limit ${limit}`
+    : sql`${core.query} limit ${limit} offset ${param(ctx, ['skip'], skip)}`;
   return { statement, plan: core.plan, reversed };
 }
+
+const absOf = (take: unknown) => Math.abs(take as number);
+/** |take| + 1: the window plus the peek row (live cursor surfaces). */
+const fetchOf = (take: unknown) => Math.abs(take as number) + 1;
 
 /** "sorts strictly after the anchor" for one order key, null-aware: a bare
  * `>` is NULL (false) whenever either side is NULL, which would strand the
@@ -1196,7 +1279,9 @@ export function compileCount(
   const preds: Fragment[] = [];
   const softDelete = softDeletePredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
-  const where = compileWhere(ctx, scope, query.where as Rec | undefined);
+  const where = compileWhere(ctx, scope, query.where as Rec | undefined, [
+    'where',
+  ]);
   if (where !== undefined) preds.push(where);
   const i18n = i18nLateral(ctx, scope);
   const from = i18n === undefined
@@ -1214,10 +1299,18 @@ export function compileCount(
  * shape: `q` is a JSON-transport level (row object `j` + projected order
  * keys), the page slice orders/limits inside a subquery, and jsonb_agg
  * re-asserts the order — one row out, always. */
+/** The page slice's bound parameters: `limit` always, `offset` only when
+ * the caller decided the clause exists (a shape decision the callers make
+ * from the numeric values). */
+export interface LiveLimit {
+  limit: Fragment;
+  offset?: Fragment;
+}
+
 export function liveListStatement(
   ctx: Ctx,
   core: Pick<LevelCore, 'query' | 'orderAliases'>,
-  limit: { pageSize: number; offset: number } | undefined,
+  limit: LiveLimit | undefined,
   extras: Fragment[] = [],
 ): Fragment {
   const { sql } = ctx;
@@ -1241,9 +1334,9 @@ export function liveListStatement(
     ? sql`select * from q`
     : sql`select * from q order by ${order.slice}`;
   if (limit !== undefined) {
-    slice = limit.offset === 0
-      ? sql`${slice} limit ${limit.pageSize}`
-      : sql`${slice} limit ${limit.pageSize} offset ${limit.offset}`;
+    slice = limit.offset === undefined
+      ? sql`${slice} limit ${limit.limit}`
+      : sql`${slice} limit ${limit.limit} offset ${limit.offset}`;
   }
   const agg = order === undefined
     ? sql`jsonb_agg(p.j)`
@@ -1258,6 +1351,27 @@ export function liveListStatement(
 }
 
 const numberDecoder: Decoder = (value) => Number(value);
+
+/** The live-list page slice bounds for a top-level page/pageSize pair (the
+ * live wrapper's counterpart of `pageLimits`). */
+export function pageLimit(
+  ctx: Ctx,
+  page: number | undefined,
+  pageSize: number | undefined,
+): LiveLimit | undefined {
+  if (pageSize === undefined) return undefined;
+  const limit = param(ctx, ['pageSize'], pageSize) as unknown as Fragment;
+  if (offsetOf(page, pageSize) === 0) return { limit };
+  return {
+    limit,
+    offset: params(
+      ctx,
+      [['page'], ['pageSize']],
+      [page, pageSize],
+      offsetOf,
+    ) as unknown as Fragment,
+  };
+}
 
 export interface CompiledLiveList {
   statement: Fragment;
@@ -1286,13 +1400,15 @@ export function compileLiveList(
   if (pageSize === undefined && page !== undefined) {
     throw new CosmoError('cosmo: `page` requires `pageSize`');
   }
-  const core = buildLevelCore(ctx, scope, level, 'json');
-  const limit = pageSize === undefined
-    ? undefined
-    : { pageSize, offset: ((page ?? 1) - 1) * pageSize };
-  const statement = liveListStatement(ctx, core, limit, [
-    sql`(select count(*) from q) as n`,
-  ]);
+  const core = buildLevelCore(ctx, scope, level, 'json', []);
+  const statement = liveListStatement(
+    ctx,
+    core,
+    pageLimit(ctx, page, pageSize),
+    [
+      sql`(select count(*) from q) as n`,
+    ],
+  );
   return {
     statement,
     plan: {
@@ -1388,6 +1504,7 @@ export function compileLiveCursor(
     scope,
     level,
     'json',
+    [],
     undefined,
     [],
     keyset,
@@ -1406,6 +1523,7 @@ export function compileLiveCursor(
     ctx,
     probeScope,
     query.where as Rec | undefined,
+    ['where'],
   );
   if (probeWhere !== undefined) probePreds.push(probeWhere);
   probePreds.push(
@@ -1421,10 +1539,18 @@ export function compileLiveCursor(
 
   const fetch = Math.abs(take);
   const skip = (query.skip as number | undefined) ?? 0;
+  const limit: LiveLimit = {
+    limit: param(ctx, ['take'], take, {
+      transform: fetchOf,
+    }) as unknown as Fragment,
+  };
+  if (skip !== 0) {
+    limit.offset = param(ctx, ['skip'], skip) as unknown as Fragment;
+  }
   const statement = liveListStatement(
     ctx,
     core,
-    { pageSize: fetch + 1, offset: skip },
+    limit,
     [sql`exists(select 1 from q) as qne`, sql`${probe} as outside`],
   );
   return {

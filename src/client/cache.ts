@@ -1,0 +1,658 @@
+// The statement cache (specs/statement-cache.md): compile once per query
+// shape. A miss compiles in recording mode — every `param` site yields a
+// Placeholder — renders the fragment tree to text once, and keeps the text,
+// the value-extraction list and the compile's byproducts (decode plan,
+// footprint, images, …) under the shape key. Later queries of the same
+// shape skip the compiler: values are read along the recorded paths and the
+// statement dispatches through `sql.unsafe(text, values)` — the same path a
+// miss takes after compiling, so hits and misses cannot diverge.
+//
+// Keys are two-stage. The *structure key* (every leaf masked) picks a
+// bucket; the *shape key* — computed per candidate entry from the value
+// paths that entry's compile recorded — masks exactly those subtrees (with
+// type/sign/zero markers) and keeps every other leaf literal. Whatever the
+// compiler read without binding it is therefore literal in the key, so a
+// site that steers SQL text from a raw leaf is automatically shape-correct
+// (it merely fragments the cache); only values that are bound *and* steer
+// text need a marker, and those are the numeric classes (`take` sign,
+// `page` one, `pageSize`/`skip` zero) and the lang decisions.
+import type { Fragment, Sql } from 'postgres';
+import { CosmoError } from './errors.ts';
+import {
+  type Ctx,
+  newRecording,
+  type Path,
+  Placeholder,
+  type ValueNode,
+} from './context.ts';
+
+type Rec = Record<string, unknown>;
+
+// ---------------------- keys ----------------------
+
+/** The default shape marker of a bound value: its type class (JSON filter
+ * modes follow the sample's type), and for numbers the sign/zero/one
+ * classes the compiler's `offset`/reversal decisions read
+ * (specs/statement-cache.md "Values and shape"). */
+export function markerOf(value: unknown): string {
+  if (value === null) return '∅';
+  switch (typeof value) {
+    case 'boolean':
+      return 'b';
+    case 'number':
+      return value < 0 ? 'n-' : value === 0 ? 'n0' : value === 1 ? 'n1' : 'n';
+    case 'string':
+      return 's';
+    case 'bigint':
+      return 'big';
+    case 'object':
+      if (value instanceof Date) return 'd';
+      if (value instanceof Uint8Array) return 'y';
+      if (Array.isArray(value)) return value.length === 0 ? '[]' : '[·]';
+      return '{·}';
+    default:
+      // undefined/functions/symbols never reach a value site (the compiler
+      // skips undefined entries; the structure key rejects functions).
+      return '?';
+  }
+}
+
+function isLeaf(value: unknown): boolean {
+  return value === null || typeof value !== 'object' ||
+    value instanceof Date || value instanceof Uint8Array;
+}
+
+/** Literal canonical form of a shape leaf (share.ts#canonical's leaf
+ * rules). */
+function literal(value: unknown): string | undefined {
+  if (value === null) return 'null';
+  switch (typeof value) {
+    case 'string':
+      return JSON.stringify(value);
+    case 'number':
+      return `n:${value}`;
+    case 'boolean':
+      return `b:${value}`;
+    case 'bigint':
+      return `big:${value}`;
+    case 'undefined':
+      // Only reachable inside arrays — object entries skip undefined.
+      return 'u';
+    case 'object': {
+      if (value instanceof Date) return `date:${value.getTime()}`;
+      let hex = 'bytes:';
+      for (const byte of value as Uint8Array) {
+        hex += byte.toString(16).padStart(2, '0');
+      }
+      return hex;
+    }
+    default:
+      // Functions/symbols have no canonical form: the query is uncacheable.
+      return undefined;
+  }
+}
+
+/** Quoted object keys, memoized: the keys of a query are overwhelmingly
+ * the schema's prop names and operators, so a small cache beats quoting on
+ * every walk. Bounded — JSON write values contribute arbitrary keys. */
+const quotedKeys = new Map<string, string>();
+
+function quoteKey(key: string): string {
+  let quoted = quotedKeys.get(key);
+  if (quoted === undefined) {
+    quoted = JSON.stringify(key);
+    if (quotedKeys.size < 4096) quotedKeys.set(key, quoted);
+  }
+  return quoted;
+}
+
+/** Walk a query in the order the compiler does (object keys in insertion
+ * order — the compiler emits conjuncts in that order, so key order IS
+ * shape; `undefined` entries skipped). Leaves render literally (shape
+ * mode) or masked (structure mode); `values` (shape mode) masks the
+ * recorded value subtrees; the structure mode collapses leaf-only arrays so
+ * list length never splits a bucket. */
+function walk(
+  value: unknown,
+  values: ValueNode | undefined,
+  structure: boolean,
+  seen: Set<object>,
+): string | undefined {
+  if (values?.markers !== undefined) {
+    let marker = markerOf(value);
+    for (const extra of values.markers.values()) marker += extra.of(value);
+    return marker;
+  }
+  if (isLeaf(value)) {
+    if (!structure) return literal(value);
+    if (typeof value === 'function' || typeof value === 'symbol') {
+      return undefined;
+    }
+    return value === null ? '∅' : '·';
+  }
+  const object = value as object;
+  // deno-coverage-ignore-start -- a reference cycle cannot come from the
+  // typed surface (share.ts takes the same stance).
+  if (seen.has(object)) return undefined;
+  // deno-coverage-ignore-stop
+  seen.add(object);
+  let out: string | undefined;
+  if (Array.isArray(object)) {
+    if (structure && object.every(isLeaf)) {
+      out = object.length === 0 ? '[]' : '[·]';
+    } else {
+      out = '[';
+      for (let index = 0; index < object.length; index++) {
+        const part = walk(
+          object[index],
+          values?.children.get(index),
+          structure,
+          seen,
+        );
+        if (part === undefined) {
+          out = undefined;
+          break;
+        }
+        out += index === 0 ? part : `,${part}`;
+      }
+      if (out !== undefined) out += ']';
+    }
+  } else {
+    out = '{';
+    let first = true;
+    for (const key in object) {
+      const entry = (object as Rec)[key];
+      if (entry === undefined) continue;
+      const part = walk(entry, values?.children.get(key), structure, seen);
+      if (part === undefined) {
+        out = undefined;
+        break;
+      }
+      out += `${first ? '' : ','}${quoteKey(key)}:${part}`;
+      first = false;
+    }
+    if (out !== undefined) out += '}';
+  }
+  seen.delete(object);
+  return out;
+}
+
+/** The bucket key: operation + the query with every leaf masked. Undefined
+ * when the query has no canonical form (a function or symbol inside it) —
+ * such queries compile fresh every time. */
+export function structureKey(op: string, query: Rec): string | undefined {
+  const body = walk(query, undefined, true, new Set());
+  return body === undefined ? undefined : `${op}|${body}`;
+}
+
+/** The entry key: the query with the recorded value subtrees masked by
+ * their markers and every other leaf literal. */
+export function shapeKey(query: Rec, values: ValueNode): string {
+  return walk(query, values, false, new Set())!;
+}
+
+// ---------------------- rendering ----------------------
+
+/** The driver's fragment classes, learnt from instances rather than
+ * imported: the package's export map does not expose `src/types.js`. */
+interface Kinds {
+  query: object;
+  identifier: object;
+  parameter: object;
+  builder: object;
+}
+
+let kinds: Kinds | undefined;
+
+function kindsOf(sql: Sql): Kinds {
+  if (kinds === undefined) {
+    const probe = sql as unknown as (first: unknown) => object;
+    kinds = {
+      query: Object.getPrototypeOf(sql``),
+      identifier: Object.getPrototypeOf(probe('x')),
+      parameter: Object.getPrototypeOf(sql.json(null)),
+      builder: Object.getPrototypeOf(probe({})),
+    };
+  }
+  return kinds;
+}
+
+interface Q {
+  strings: string[];
+  args: unknown[];
+}
+
+export interface Rendered {
+  text: string;
+  /** Rendered parameters in `$n` order: Placeholders for bound values,
+   * anything else a constant of the shape. */
+  params: unknown[];
+}
+
+/** Render a fragment tree to statement text + `$n` parameters exactly as
+ * the driver's `stringify` would (connection.js `build`): nested fragments
+ * inline, identifiers escape, everything else becomes the next parameter.
+ * Pinned equal to the driver's own serializer over the whole unit corpus
+ * (tests/unit/util.ts#render). */
+export function render(sql: Sql, fragment: Fragment): Rendered {
+  const params: unknown[] = [];
+  const text = renderFragment(fragment as unknown as Q, params, kindsOf(sql));
+  return { text, params };
+}
+
+function renderFragment(q: Q, params: unknown[], kinds: Kinds): string {
+  let text = q.strings[0];
+  for (let i = 1; i < q.strings.length; i++) {
+    text += renderValue(q.args[i - 1], params, kinds) + q.strings[i];
+  }
+  return text;
+}
+
+function renderValue(x: unknown, params: unknown[], kinds: Kinds): string {
+  const proto = x === null || typeof x !== 'object'
+    ? null
+    : Object.getPrototypeOf(x);
+  if (proto === kinds.builder) {
+    // The compiler never builds with `sql(object)`/`sql(array)` helpers
+    // (query-compilation.md runtime notes); a future misuse fails loudly
+    // rather than miscompiling.
+    throw new CosmoError(
+      'cosmo: the statement cache cannot render a driver helper (sql(object)) — compile with identifiers and fragments',
+    );
+  }
+  if (proto === kinds.query) return renderFragment(x as Q, params, kinds);
+  if (proto === kinds.identifier) return (x as { value: string }).value;
+  if (
+    Array.isArray(x) && x.length > 0 &&
+    Object.getPrototypeOf(x[0]) === kinds.query
+  ) {
+    // Fragment arrays: a driver feature the compiler does not use, mirrored
+    // for serializer fidelity (the driver joins with a leading space).
+    return x.reduce<string>(
+      (acc, part) => `${acc} ${renderFragment(part as Q, params, kinds)}`,
+      '',
+    );
+  }
+  const value = proto === kinds.parameter ? (x as { value: unknown }).value : x;
+  if (value === undefined) {
+    throw new CosmoError(
+      'cosmo: undefined value in a compiled statement (the driver rejects undefined parameters)',
+    );
+  }
+  params.push(x);
+  return `$${params.length}`;
+}
+
+// ---------------------- extraction ----------------------
+
+type Extraction =
+  | {
+    kind: 'value';
+    paths: readonly Path[];
+    transform: ((...values: unknown[]) => unknown) | undefined;
+  }
+  | { kind: 'constant'; value: unknown };
+
+function extractionOf(params: unknown[]): Extraction[] {
+  return params.map((entry) =>
+    entry instanceof Placeholder
+      ? { kind: 'value', paths: entry.paths, transform: entry.transform }
+      : { kind: 'constant', value: entry }
+  );
+}
+
+/** Read one recorded path off a query of the entry's shape. A missing step
+ * or an undefined leaf cannot happen for a same-shape query; it means an
+ * extraction path disagrees with the compiler's traversal — a contract
+ * violation, thrown before anything reaches the database. */
+export function readPath(query: Rec, path: Path): unknown {
+  let current: unknown = query;
+  for (const step of path) {
+    if (current === null || typeof current !== 'object') {
+      current = undefined;
+      break;
+    }
+    current = (current as Rec)[step as string];
+  }
+  if (current === undefined) {
+    throw new CosmoError(
+      `cosmo: statement cache found no value at ${
+        JSON.stringify(path)
+      } in a query of a cached shape — extraction path disagrees with the compiler`,
+    );
+  }
+  return current;
+}
+
+function extract(extraction: readonly Extraction[], query: Rec): unknown[] {
+  return extraction.map((entry) => {
+    if (entry.kind === 'constant') return entry.value;
+    const values = entry.paths.map((path) => readPath(query, path));
+    return entry.transform === undefined
+      ? values[0]
+      : entry.transform(...values);
+  });
+}
+
+// ---------------------- structural comparison / freezing -----------------
+
+/** Structural equality for shadow comparison: plain objects by own
+ * enumerable keys, arrays in order, Map/Set by content, Dates by time,
+ * bytes by value, functions by both-being-functions (decoders are fresh
+ * closures per compile). */
+export function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  if (typeof a === 'function') return true;
+  if (typeof a !== 'object' || a === null || b === null) {
+    return typeof a === 'number' && Number.isNaN(a) &&
+      Number.isNaN(b as number);
+  }
+  if (a instanceof Date) {
+    return b instanceof Date && a.getTime() === b.getTime();
+  }
+  if (a instanceof Uint8Array) {
+    return b instanceof Uint8Array && a.length === b.length &&
+      a.every((byte, index) => byte === b[index]);
+  }
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length &&
+      a.every((entry, index) => deepEqual(entry, b[index]));
+  }
+  if (a instanceof Map) {
+    if (!(b instanceof Map) || a.size !== b.size) return false;
+    for (const [key, value] of a) {
+      if (!b.has(key) || !deepEqual(value, b.get(key))) return false;
+    }
+    return true;
+  }
+  if (a instanceof Set) {
+    if (!(b instanceof Set) || a.size !== b.size) return false;
+    for (const value of a) if (!b.has(value)) return false;
+    return true;
+  }
+  if (Array.isArray(b) || b instanceof Map || b instanceof Set) return false;
+  const keysA = Object.keys(a as Rec);
+  const keysB = Object.keys(b as Rec);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.hasOwn(b as Rec, key)) return false;
+    if (!deepEqual((a as Rec)[key], (b as Rec)[key])) return false;
+  }
+  return true;
+}
+
+/** Freeze a compile's byproducts so a shared plan cannot be mutated by any
+ * hit (specs/statement-cache.md proof obligation 3). Skips `args`: those
+ * are the caller's own objects (Custom resolver arguments), and Maps/Sets
+ * (footprints), which hold no plan state. */
+export function deepFreeze(value: unknown): void {
+  if (
+    value === null || typeof value !== 'object' || Object.isFrozen(value) ||
+    value instanceof Map || value instanceof Set || value instanceof Date ||
+    value instanceof Uint8Array
+  ) return;
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (const entry of value) deepFreeze(entry);
+    return;
+  }
+  for (const [key, entry] of Object.entries(value as Rec)) {
+    if (key !== 'args') deepFreeze(entry);
+  }
+}
+
+// ---------------------- the cache ----------------------
+
+/** What every compile function returns: the statement plus shape-derived
+ * byproducts. */
+export interface Compiled {
+  statement: Fragment;
+}
+
+/** An op-specific environment signature: compile-time inputs that are
+ * neither query values nor client constants (a mutation's watched tables).
+ * Evaluated against a candidate entry's byproducts at lookup. */
+export type EnvOf<B> = (ctx: Ctx, byproducts: Omit<B, 'statement'>) => string;
+
+interface Entry {
+  structure: string;
+  shape: string;
+  env: string;
+  values: ValueNode;
+  text: string;
+  extraction: Extraction[];
+  byproducts: Rec;
+}
+
+export interface CacheOptions {
+  /** Entry cap (LRU). */
+  statements: number;
+  /** Compile fresh on every hit too and throw on any difference. */
+  shadow: boolean;
+}
+
+export interface CacheStats {
+  hits: number;
+  compiles: number;
+  /** Compiles whose result was not stored (CustomSql, uncanonical query). */
+  bypasses: number;
+  size: number;
+}
+
+/** Hits and misses alike dispatch prepared, extended-protocol statements —
+ * exactly what a tagged fragment does (`unsafe` alone would default to
+ * unprepared, and to the simple protocol when there are no parameters). */
+const UNSAFE = { prepare: true, simple: false };
+
+interface Fresh<B> {
+  rendered: Rendered;
+  byproducts: Omit<B, 'statement'>;
+  values: ValueNode;
+  bypass: boolean;
+}
+
+export class StatementCache {
+  private readonly buckets = new Map<string, Entry[]>();
+  /** LRU order: least recently used first (Map insertion order). */
+  private readonly order = new Map<Entry, true>();
+  private readonly capacity: number;
+  readonly shadow: boolean;
+  readonly stats: CacheStats = { hits: 0, compiles: 0, bypasses: 0, size: 0 };
+
+  constructor(options: CacheOptions) {
+    this.capacity = options.statements;
+    this.shadow = options.shadow;
+  }
+
+  /** Compile-or-hit for one operation. `makeCtx` builds the compile
+   * context (fresh per call: it carries the connection and per-call
+   * selfWrite scope); `envOf` contributes the environment signature. */
+  run<B extends Compiled>(
+    op: string,
+    query: Rec,
+    connection: Sql,
+    makeCtx: () => Ctx,
+    compile: (ctx: Ctx) => B,
+    envOf?: EnvOf<B>,
+  ): B {
+    const structure = structureKey(op, query);
+    const ctx = makeCtx();
+    if (structure !== undefined) {
+      const bucket = this.buckets.get(structure);
+      if (bucket !== undefined) {
+        for (const entry of bucket) {
+          if (entry.shape !== shapeKey(query, entry.values)) continue;
+          if (
+            entry.env !==
+              (envOf?.(ctx, entry.byproducts as Omit<B, 'statement'>) ?? '')
+          ) continue;
+          this.touch(entry);
+          this.stats.hits++;
+          const values = extract(entry.extraction, query);
+          if (this.shadow) {
+            this.shadowCheck(op, query, entry, values, makeCtx, compile, envOf);
+          }
+          return this.dispatch(connection, entry, values) as B;
+        }
+      }
+    }
+    // Miss: record, render, extract (the same way a hit will), store.
+    const fresh = this.compileFresh(ctx, compile);
+    const entry: Entry = {
+      structure: structure ?? '',
+      shape: shapeKey(query, fresh.values),
+      env: envOf?.(ctx, fresh.byproducts) ?? '',
+      values: fresh.values,
+      text: fresh.rendered.text,
+      extraction: extractionOf(fresh.rendered.params),
+      byproducts: fresh.byproducts as Rec,
+    };
+    deepFreeze(entry.byproducts);
+    const values = extract(entry.extraction, query);
+    // The extraction must reproduce what the compile bound: a disagreement
+    // here is a wrong path, caught on the very first compile of the shape.
+    fresh.rendered.params.forEach((bound, index) => {
+      if (
+        bound instanceof Placeholder && !deepEqual(bound.value, values[index])
+      ) {
+        throw new CosmoError(
+          `cosmo: statement cache extraction for ${op} disagrees with the compiler at $${
+            index + 1
+          } (${JSON.stringify(bound.paths)})`,
+        );
+      }
+    });
+    this.stats.compiles++;
+    if (fresh.bypass || structure === undefined) this.stats.bypasses++;
+    else this.store(entry);
+    return this.dispatch(connection, entry, values) as B;
+  }
+
+  private compileFresh<B extends Compiled>(
+    ctx: Ctx,
+    compile: (ctx: Ctx) => B,
+  ): Fresh<B> {
+    const rec = newRecording();
+    ctx.rec = rec;
+    const { statement, ...byproducts } = compile(ctx);
+    return {
+      rendered: render(ctx.sql, statement),
+      byproducts,
+      values: rec.values,
+      bypass: rec.bypass,
+    };
+  }
+
+  private dispatch(connection: Sql, entry: Entry, values: unknown[]): Compiled {
+    return {
+      ...entry.byproducts,
+      statement: connection.unsafe(entry.text, values as never[], UNSAFE),
+    };
+  }
+
+  /** Differential mode (specs/statement-cache.md "Differential mode"): the
+   * fresh compile must agree with the entry on text, shape key,
+   * environment, parameters and byproducts. */
+  private shadowCheck<B extends Compiled>(
+    op: string,
+    query: Rec,
+    entry: Entry,
+    values: unknown[],
+    makeCtx: () => Ctx,
+    compile: (ctx: Ctx) => B,
+    envOf: EnvOf<B> | undefined,
+  ): void {
+    const ctx = makeCtx();
+    const fresh = this.compileFresh(ctx, compile);
+    const fail = (what: string): never => {
+      throw new CosmoError(
+        `cosmo: statement cache shadow mismatch for ${op}: ${what}`,
+      );
+    };
+    if (fresh.rendered.text !== entry.text) {
+      let at = 0;
+      while (
+        at < entry.text.length && entry.text[at] === fresh.rendered.text[at]
+      ) at++;
+      fail(
+        `text differs at position ${at} (cached …${
+          entry.text.slice(at, at + 40)
+        }, fresh …${fresh.rendered.text.slice(at, at + 40)})`,
+      );
+    }
+    const shape = shapeKey(query, fresh.values);
+    if (shape !== entry.shape) fail(`shape key differs (${shape})`);
+    const env = envOf?.(ctx, fresh.byproducts) ?? '';
+    if (env !== entry.env) fail(`environment differs (${env})`);
+    // Equal texts carry equal `$n` counts, so a positional compare suffices.
+    const bound = fresh.rendered.params.map((param) =>
+      param instanceof Placeholder ? param.value : param
+    );
+    bound.forEach((value, index) => {
+      if (!deepEqual(value, values[index])) {
+        fail(`parameter $${index + 1} differs`);
+      }
+    });
+    if (!deepEqual(fresh.byproducts, entry.byproducts)) fail('plan differs');
+  }
+
+  private store(entry: Entry): void {
+    let bucket = this.buckets.get(entry.structure);
+    if (bucket === undefined) {
+      bucket = [];
+      this.buckets.set(entry.structure, bucket);
+    }
+    bucket.push(entry);
+    this.order.set(entry, true);
+    this.stats.size = this.order.size;
+    if (this.order.size > this.capacity) {
+      const oldest = this.order.keys().next().value!;
+      this.evict(oldest);
+    }
+  }
+
+  private touch(entry: Entry): void {
+    this.order.delete(entry);
+    this.order.set(entry, true);
+  }
+
+  private evict(entry: Entry): void {
+    this.order.delete(entry);
+    const bucket = this.buckets.get(entry.structure)!;
+    const index = bucket.indexOf(entry);
+    bucket.splice(index, 1);
+    if (bucket.length === 0) this.buckets.delete(entry.structure);
+    this.stats.size = this.order.size;
+  }
+}
+
+/** Dispatch one compile through the client's cache — or, with the cache
+ * off, compile directly and let the tagged fragment execute as before
+ * (the `statements: false` escape hatch: no recording, no rendering). */
+export function compileThrough<B extends Compiled>(
+  cache: StatementCache | undefined,
+  op: string,
+  query: Rec,
+  connection: Sql,
+  makeCtx: () => Ctx,
+  compile: (ctx: Ctx) => B,
+  envOf?: EnvOf<B>,
+): B {
+  if (cache === undefined) return compile(makeCtx());
+  return cache.run(op, query, connection, makeCtx, compile, envOf);
+}
+
+// ---------------------- debug access ----------------------
+
+const registry = new WeakMap<object, StatementCache>();
+
+/** Attach a client's cache for inspection (the e2e suite reads hit/compile
+ * counters — not a public API). */
+export function attachCache(client: object, cache: StatementCache): void {
+  registry.set(client, cache);
+}
+
+export function cacheOf(client: object): StatementCache | undefined {
+  return registry.get(client);
+}

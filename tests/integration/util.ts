@@ -9,6 +9,15 @@ import type { CosmoMetadata } from '../../src/types/mod.ts';
 export const ADMIN_URL = Deno.env.get('COSMO_TEST_ADMIN_URL') ??
   'postgres://postgres:postgres@127.0.0.1:5432/postgres';
 
+/** Statement-cache options every e2e client is built with
+ * (specs/statement-cache.md "Differential mode"): `COSMO_SHADOW_CACHE=1`
+ * turns on shadow mode, so each cache hit in the corpus is also a fresh
+ * compile compared bit-for-bit — the whole suite becomes the cache's
+ * equivalence proof. The deno tasks set it; a plain run leaves it off. */
+export const CACHE_OPTIONS = {
+  shadow: Deno.env.get('COSMO_SHADOW_CACHE') === '1',
+};
+
 export interface RunResult {
   code: number;
   /** console.log output, joined. */

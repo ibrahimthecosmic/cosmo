@@ -19,8 +19,22 @@ import { ShareRegistry } from './share.ts';
 import type { LiveContext } from './subscription.ts';
 import type { ClientCore, SelfWriteContext } from './execute.ts';
 import { tableKey } from './footprint.ts';
+import { attachCache, StatementCache } from './cache.ts';
+import { CosmoError } from './errors.ts';
 
 export { CosmoError } from './errors.ts';
+
+/** Statement-cache knobs (specs/statement-cache.md). */
+export interface CacheClientOptions {
+  /** Most compiled shapes kept per client (LRU), default 512; `false`
+   * disables the cache — every query compiles and executes as a tagged
+   * fragment. */
+  statements?: number | false;
+  /** Differential mode: every cache hit also compiles fresh and throws
+   * `CosmoError` on any difference in text, parameters or plan. For
+   * staging and the test corpus; default off. */
+  shadow?: boolean;
+}
 
 export interface ClientOptions<
   M extends ModelsCombined = ModelsCombined,
@@ -66,6 +80,25 @@ export interface ClientOptions<
     selfWrite?: boolean;
     selfWriteCap?: number;
   };
+  /** The compiled-statement cache (specs/statement-cache.md): on by default
+   * with 512 entries; `{ statements: false }` turns it off, `shadow: true`
+   * verifies every hit against a fresh compile. */
+  cache?: CacheClientOptions;
+}
+
+function buildCache(
+  options: CacheClientOptions | undefined,
+): StatementCache | undefined {
+  const statements = options?.statements ?? 512;
+  if (statements === false) return undefined;
+  if (!Number.isInteger(statements) || statements < 1) {
+    throw new CosmoError(
+      `cosmo: cache.statements must be a positive integer or false, got ${
+        String(statements)
+      }`,
+    );
+  }
+  return new StatementCache({ statements, shadow: options?.shadow ?? false });
 }
 
 export function createClient<
@@ -95,7 +128,8 @@ export function createClient<
         push: (images) => engine.selfWrite(images),
       }
       : undefined;
-  const core: ClientCore = { sql, schema, defaultLang, selfWrite };
+  const cache = buildCache(options.cache);
+  const core: ClientCore = { sql, schema, defaultLang, selfWrite, cache };
   const live: LiveContext = {
     engine,
     core,
@@ -106,12 +140,16 @@ export function createClient<
     membershipCap: options.subscribe?.membershipCap ??
       LIVE_DEFAULTS.membershipCap,
   };
+  // Every connection scope (transactions included) shares the client's
+  // cache: extraction is connection-independent, only the dispatch target
+  // changes (specs/statement-cache.md edge cases).
   const base = (connection: Sql, scope: SelfWriteContext | undefined) =>
     buildBaseClient(
-      { sql: connection, schema, defaultLang, selfWrite: scope },
+      { sql: connection, schema, defaultLang, selfWrite: scope, cache },
       live,
     );
   const client = base(sql, selfWrite);
   client.$transaction = makeTransaction(sql, base, selfWrite);
+  if (cache !== undefined) attachCache(client, cache);
   return client as unknown as Client<M, L>;
 }

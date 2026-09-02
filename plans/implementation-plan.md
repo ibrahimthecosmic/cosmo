@@ -206,7 +206,7 @@ changes.
 4. Acceptance per the spec's runtime notes on a replication-less client;
    coverage gate unchanged.
 
-## M9 — statement cache (adopted 2026-09-03; build not yet scheduled)
+## M9 — statement cache (adopted 2026-09-03; closed 2026-09-03)
 
 `specs/statement-cache.md` binds. Runtime-internal; no type-layer changes, no
 SQL text changes (existing pins stay).

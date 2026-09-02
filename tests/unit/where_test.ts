@@ -19,7 +19,7 @@ type Rec = Record<string, unknown>;
 function whereSql(modelKey: string, where: Rec): Fragment {
   const c = ctx();
   const scope = newScope(c, model(modelKey));
-  const compiled = compileWhere(c, scope, where);
+  const compiled = compileWhere(c, scope, where, ['where']);
   if (compiled === undefined) throw new Error('expected a predicate');
   return compiled;
 }
@@ -250,7 +250,7 @@ Deno.test('where: geometry operators build PostGIS calls with SRID anchoring', (
   assertSql(
     compileValueCondition(c, sql`"g"."geom"`, GEOMETRY_COLUMN, {
       within: point,
-    }),
+    }, ['c']),
     'ST_Within("g"."geom", ST_SetSRID(ST_GeomFromGeoJSON($1), $2))',
     ['{"type":"Point","coordinates":[1,2]}', 4326],
     'within',
@@ -258,7 +258,7 @@ Deno.test('where: geometry operators build PostGIS calls with SRID anchoring', (
   assertSql(
     compileValueCondition(c, sql`"g"."geom"`, GEOMETRY_COLUMN, {
       dWithin: { from: { ...point, srid: 3857 }, distance: 100 },
-    }),
+    }, ['c']),
     'ST_DWithin("g"."geom", ST_SetSRID(ST_GeomFromGeoJSON($1), $2), $3)',
     ['{"type":"Point","coordinates":[1,2]}', 3857, 100],
     'dWithin with explicit srid',
@@ -280,7 +280,7 @@ Deno.test('where: range operators render range literals with casts', () => {
     compileValueCondition(c, sql`"r"."span"`, RANGE_COLUMN, {
       overlaps: { lower: 1, upper: 10, bounds: '[)' },
       containsElement: 5,
-    }),
+    }, ['c']),
     '"r"."span" && $1::int4range and "r"."span" @> $2::int4',
     ['["1","10")', 5],
     'range ops',
@@ -302,23 +302,28 @@ Deno.test('where: tsvector query picks the regconfig from lang, then config', ()
   assertSql(
     compileValueCondition(ctx(), sql`"d"."search"`, TSVECTOR_COLUMN, {
       query: 'hello',
-    }),
+    }, ['c']),
     '"d"."search" @@ websearch_to_tsquery($1::regconfig, $2)',
     ['english', 'hello'],
     'default config',
   );
   assertSql(
-    tsQuery(ctx({ lang: 'de' }), TSVECTOR_COLUMN, 'hallo'),
+    tsQuery(ctx({ lang: 'de' }), TSVECTOR_COLUMN, 'hallo', ['q']),
     'websearch_to_tsquery($1::regconfig, $2)',
     ['german', 'hallo'],
     'lang-mapped config',
   );
   assertSql(
-    tsQuery(ctx(), {
-      ...TSVECTOR_COLUMN,
-      config: undefined,
-      configs: undefined,
-    }, 'x'),
+    tsQuery(
+      ctx(),
+      {
+        ...TSVECTOR_COLUMN,
+        config: undefined,
+        configs: undefined,
+      },
+      'x',
+      ['q'],
+    ),
     'websearch_to_tsquery($1)',
     ['x'],
     'no recorded config',

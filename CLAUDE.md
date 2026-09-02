@@ -71,7 +71,7 @@ src/
   types/        the type layer; mod.ts is its barrel
   client/       runtime client: mod (createClient), schema (metadata intake),
                 context/where/compile/agg (the read compiler), decode,
-                query-promise, model-client, errors
+                cache (statement cache), query-promise, model-client, errors
   cli/          main.ts, config.ts, introspect.ts, pull/emit/relations/
                 naming/cache, extract.ts + generate.ts, subscription.ts
   runtime/      env/args/exit adapters — the only runtime-specific code

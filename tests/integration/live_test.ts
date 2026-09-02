@@ -6,9 +6,11 @@
 // the full pipeline (pull → generate → createClient).
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
+import { cacheOf } from '../../src/client/cache.ts';
 import {
   assert,
   assertContains,
+  CACHE_OPTIONS,
   fixtureEntrySource,
   generateFixtureArtifacts,
   readFixtureSql,
@@ -169,12 +171,17 @@ Deno.test('M4 live queries', async (t) => {
       };
 
       let statements = 0;
+      let lastStatement = '';
       const sql = postgres(url, {
         max: 1,
-        debug: () => statements++,
+        debug: (_connection: unknown, query: string) => {
+          statements++;
+          lastStatement = query;
+        },
         publications: 'cosmo',
       });
       const client = createClient({
+        cache: CACHE_OPTIONS,
         connection: sql,
         metadata,
         custom: custom as never,
@@ -230,6 +237,7 @@ Deno.test('M4 live queries', async (t) => {
         // A hand-constructed instance must carry the publications option.
         const bare = postgres(url, { prepare: false });
         const bareClient = createClient({
+          cache: CACHE_OPTIONS,
           connection: bare,
           metadata,
           custom: custom as never,
@@ -279,6 +287,44 @@ Deno.test('M4 live queries', async (t) => {
         counterRows = Math.max(counterRows, sentinelSeen);
         await sleep(150); // drain trailing sentinel windows
       });
+
+      // ---------------- statement cache (specs/statement-cache.md) --------
+
+      await t.step(
+        'statement cache: refreshes hit after the first compile',
+        async () => {
+          const cache = cacheOf(client)!;
+          const w = watch(client.comment.findMany({
+            where: { articleId: 2 },
+            select: { id: true, content: true },
+            orderBy: { id: 'asc' },
+            subscribe: true,
+          }));
+          const initial = await w.next('data');
+          const initialText = lastStatement;
+          const before = (initial.args[0] as { data: unknown[] }).data.length;
+          const { compiles, hits } = { ...cache.stats };
+          await admin`insert into comments (user_id, article_id, content)
+                    values (1, 2, 'cached refresh')`;
+          const refreshed = await w.next('data');
+          assert(
+            (refreshed.args[0] as { data: unknown[] }).data.length ===
+              before + 1,
+            'refresh delivered the new row',
+          );
+          assert(
+            cache.stats.compiles === compiles,
+            `refresh compiled nothing (compiles ${compiles} → ${cache.stats.compiles})`,
+          );
+          assert(cache.stats.hits > hits, 'refresh was a cache hit');
+          assert(
+            lastStatement === initialText,
+            'refresh statement text is identical to the first',
+          );
+          w.sub.destroy();
+          await admin`delete from comments where content = 'cached refresh'`;
+        },
+      );
 
       // ---------------- emit contract ----------------
 
@@ -698,6 +744,7 @@ Deno.test('M4 live queries', async (t) => {
         await syncStream();
         // concurrency: 1 — the second stale refresh waits for the slot.
         const capped = createClient({
+          cache: CACHE_OPTIONS,
           connection: url,
           metadata,
           custom: custom as never,
@@ -1713,6 +1760,7 @@ Deno.test('M4 live queries', async (t) => {
           },
         };
         const slowClient = createClient({
+          cache: CACHE_OPTIONS,
           connection: url,
           metadata,
           custom: slowCustom as never,
@@ -2152,6 +2200,7 @@ Deno.test('M4 live queries', async (t) => {
             },
           };
           const flaky = createClient({
+            cache: CACHE_OPTIONS,
             connection: url,
             metadata,
             custom: flakyCustom as never,
@@ -2307,6 +2356,7 @@ Deno.test('M4 live queries', async (t) => {
         'string-URL clients get a configured connection',
         async () => {
           const viaUrl = createClient({
+            cache: CACHE_OPTIONS,
             connection: url,
             metadata,
             custom: custom as never,

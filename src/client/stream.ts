@@ -12,8 +12,10 @@ import {
   type ClientCore,
   ctxFor,
   executeSingular,
+  mutationEnv,
   type SelfWriteImages,
 } from './execute.ts';
+import { compileThrough } from './cache.ts';
 import {
   compileCreate,
   compileDelete,
@@ -54,7 +56,14 @@ async function matchedKeys(
     withDeleted: query.withDeleted,
     onlyDeleted: kind === 'restore' ? true : query.onlyDeleted,
   };
-  const compiled = compileFindMany(ctxFor(core, query, sql), model, find);
+  const compiled = compileThrough(
+    core.cache,
+    `${model.key}.findMany`,
+    find,
+    sql,
+    () => ctxFor(core, query, sql),
+    (ctx) => compileFindMany(ctx, model, find),
+  );
   const rows = await (compiled.statement as unknown as PromiseLike<Rec[]>);
   return rows.map((row) => decodeRow(compiled.plan, row));
 }
@@ -67,7 +76,9 @@ function rowQuery(query: Rec, kind: StreamKind, item: Rec): Rec {
     include: query.include,
     lang: query.lang,
   };
-  if (kind === 'create') return { ...projection, data: item };
+  if (kind === 'create') {
+    return { ...projection, data: item, skipDuplicates: query.skipDuplicates };
+  }
   if (kind === 'update') {
     // The row was matched under the query's visibility flags already;
     // address it regardless of visibility.
@@ -111,19 +122,25 @@ export function runMutationStream(
   };
 
   const runOne = async (sql: Sql, item: Rec): Promise<Rec | null> => {
-    const ctx = ctxFor(core, query, sql, selfWrite);
-    const compiled = kind === 'create'
-      ? compileCreate(
-        ctx,
-        model,
-        rowQuery(query, kind, item),
-        query.skipDuplicates === true,
-      )
-      : kind === 'update'
-      ? compileUpdate(ctx, model, rowQuery(query, kind, item))
-      : kind === 'delete'
-      ? compileDelete(ctx, model, rowQuery(query, kind, item))
-      : compileRestore(ctx, model, rowQuery(query, kind, item));
+    // Every row of a stream has the same shape: after the first, the
+    // statement cache serves the rest (specs/statement-cache.md).
+    const rowQ = rowQuery(query, kind, item);
+    const compiled = compileThrough(
+      core.cache,
+      `${model.key}.${kind}`,
+      rowQ,
+      sql,
+      () => ctxFor(core, rowQ, sql, selfWrite),
+      (ctx) =>
+        kind === 'create'
+          ? compileCreate(ctx, model, rowQ)
+          : kind === 'update'
+          ? compileUpdate(ctx, model, rowQ)
+          : kind === 'delete'
+          ? compileDelete(ctx, model, rowQ)
+          : compileRestore(ctx, model, rowQ),
+      mutationEnv,
+    );
     const { row, images } = await executeSingular(compiled);
     selfWrite?.push(images);
     return row;

@@ -11,12 +11,16 @@ import { CosmoError } from './errors.ts';
 import {
   allOf,
   colRef,
+  constant,
   type Ctx,
   i18nLateral,
   joinFragments,
+  langParam,
   modelOf,
   newScope,
   nextAlias,
+  param,
+  type Path,
   type Scope,
   scopeFrom,
   softDeletePredicate,
@@ -86,6 +90,10 @@ export interface CompiledMutation {
    * with (`cap + 1` rows in a column means over). */
   images: ImageColumn[];
   cap: number;
+  /** Every table the chain wrote (`schema.table`, chain order) — the
+   * statement cache keys a mutation on which of these are watched
+   * (specs/statement-cache.md edge cases). */
+  tables: string[];
 }
 
 function newChain(): Chain {
@@ -180,24 +188,29 @@ function partitionData(model: RuntimeModel, data: Rec): Partition {
 
 /** The query's resolved lang, required whenever a translated model is
  * written (specs/i18n.md write semantics). */
-function requireLang(ctx: Ctx, model: RuntimeModel): string {
+function requireLang(ctx: Ctx, model: RuntimeModel): never {
   if (ctx.lang === undefined) {
     throw new CosmoError(
       `cosmo: writing translated model '${model.key}' needs a query lang or a client defaultLang`,
     );
   }
-  return ctx.lang;
+  return langParam(ctx);
 }
 
 // ---------------------- unique where ----------------------
 
 /** The AND of a UniqueWhere's entries. The type layer guarantees exactly one
  * selector; the runtime just compiles what it is handed. */
-function uniquePredicate(ctx: Ctx, scope: Scope, where: Rec): Fragment {
+function uniquePredicate(
+  ctx: Ctx,
+  scope: Scope,
+  where: Rec,
+  at: Path,
+): Fragment {
   const preds: Fragment[] = [];
   for (const [prop, value] of Object.entries(where)) {
     if (value === undefined) continue;
-    preds.push(compileFieldCondition(ctx, scope, prop, value));
+    preds.push(compileFieldCondition(ctx, scope, prop, value, [...at, prop]));
   }
   if (preds.length === 0) {
     throw new CosmoError('cosmo: a unique `where` cannot be empty');
@@ -216,12 +229,15 @@ function resolveConnect(
   chain: Chain,
   target: RuntimeModel,
   connect: { where: Rec; create?: unknown },
+  at: { where: Path; create: Path },
   label: string,
   guards: Fragment[],
 ): string {
   const { sql } = ctx;
   const scope = newScope(ctx, target);
-  const preds: Fragment[] = [uniquePredicate(ctx, scope, connect.where)];
+  const preds: Fragment[] = [
+    uniquePredicate(ctx, scope, connect.where, at.where),
+  ];
   // Connect targets live rows only (specs/soft-delete.md edge cases).
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
@@ -237,9 +253,14 @@ function resolveConnect(
     guards.push(sql`exists (select 1 from ${sql(sel)})`);
     return sel;
   }
-  const created = createChain(ctx, chain, target, connect.create as Rec, {
-    guards: [sql`not exists (select 1 from ${sql(sel)})`],
-  });
+  const created = createChain(
+    ctx,
+    chain,
+    target,
+    connect.create as Rec,
+    at.create,
+    { guards: [sql`not exists (select 1 from ${sql(sel)})`] },
+  );
   // Both branches are physical-order row sets (alias.* and RETURNING * both
   // expand in attnum order), so the positional union is safe.
   return addCte(
@@ -291,6 +312,7 @@ function createChain(
   chain: Chain,
   model: RuntimeModel,
   data: Rec,
+  at: Path,
   options: CreateOptions = {},
 ): string {
   const { sql } = ctx;
@@ -314,15 +336,18 @@ function createChain(
     }
     let source: string;
     if (entry.create !== undefined) {
-      source = createChain(ctx, chain, target, entry.create, {
-        guards: options.guards,
-      });
+      source = createChain(ctx, chain, target, entry.create, [
+        ...at,
+        prop,
+        'create',
+      ], { guards: options.guards });
     } else if (entry.connect !== undefined) {
       source = resolveConnect(
         ctx,
         chain,
         target,
         entry.connect,
+        connectPaths([...at, prop, 'connect']),
         `${model.key}.${prop}`,
         guards,
       );
@@ -347,7 +372,7 @@ function createChain(
   for (const [prop, value] of partition.scalars) {
     const column = columnOf(model, prop);
     columns.push(column.column);
-    values.push(writeValue(ctx, column, value));
+    values.push(writeValue(ctx, column, value, [...at, prop]));
   }
   for (const [column, value] of fkValues) {
     if (columns.includes(column)) {
@@ -431,7 +456,7 @@ function createChain(
     for (const [prop, value] of partition.shadow) {
       const column = columnOf(model, prop);
       cols.push(sql`${sql(column.column)}`);
-      vals.push(writeValue(ctx, column, value));
+      vals.push(writeValue(ctx, column, value, [...at, prop]));
     }
     const shadow = addCte(
       ctx,
@@ -454,9 +479,29 @@ function createChain(
   // Children, connects and through rows referencing the root.
   for (const [prop, relation, op] of partition.relations) {
     if (relation.kind === 'belongsTo') continue;
-    applyCreateRelationOp(ctx, chain, model, prop, relation, op as Rec, root);
+    applyCreateRelationOp(
+      ctx,
+      chain,
+      model,
+      prop,
+      relation,
+      op as Rec,
+      [...at, prop],
+      root,
+    );
   }
   return root;
+}
+
+/** The `where`/`create` paths of a `connect: { where, create? }` object at
+ * `at` — or, for the list forms, of its `index`-th entry. */
+function connectPaths(
+  at: Path,
+  index?: number,
+): { where: Path; create: Path } {
+  return index === undefined
+    ? { where: [...at, 'where'], create: [...at, 'create'] }
+    : { where: [...at, 'where', index], create: [...at, 'create', index] };
 }
 
 function assertWritableRelation(
@@ -497,6 +542,7 @@ function connectByFk(
   target: RuntimeModel,
   parentCte: string,
   where: Rec,
+  whereAt: Path,
   label: string,
 ): string {
   const { sql } = ctx;
@@ -506,7 +552,7 @@ function connectByFk(
       sql(columnOf(parentModel, localProp).column)
     } from ${sql(parentCte)})`
   );
-  const preds: Fragment[] = [uniquePredicate(ctx, scope, where)];
+  const preds: Fragment[] = [uniquePredicate(ctx, scope, where, whereAt)];
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   const cte = addCte(
@@ -537,11 +583,12 @@ function insertJoinRow(
   parentCte: string,
   targetCte: string,
   joinData: Rec | undefined,
+  joinAt: Path,
   options: { onConflictNothing?: boolean } = {},
 ): string {
   const through = modelOf(ctx, relation.through!);
   const target = modelOf(ctx, relation.target);
-  return createChain(ctx, chain, through, joinData ?? {}, {
+  return createChain(ctx, chain, through, joinData ?? {}, joinAt, {
     parents: [
       {
         cte: parentCte,
@@ -571,6 +618,7 @@ function applyCreateRelationOp(
   prop: string,
   relation: RelationMeta,
   op: Rec,
+  at: Path,
   root: string,
 ): void {
   assertWritableRelation(model, prop, relation);
@@ -583,7 +631,7 @@ function applyCreateRelationOp(
       connect?: { where: Rec; create?: Rec };
     };
     if (entry.create !== undefined) {
-      createChain(ctx, chain, target, entry.create, {
+      createChain(ctx, chain, target, entry.create, [...at, 'create'], {
         parents: [childLink(root, model, relation)],
       });
     }
@@ -596,6 +644,7 @@ function applyCreateRelationOp(
         target,
         root,
         entry.connect,
+        connectPaths([...at, 'connect']),
         label,
       );
     }
@@ -609,19 +658,34 @@ function applyCreateRelationOp(
     };
     if (entry.connect !== undefined) {
       entry.connect.where.forEach((where, index) => {
-        connectOrCreateByFk(ctx, chain, model, relation, target, root, {
-          where,
-          create: entry.connect!.create?.[index],
-        }, label);
+        connectOrCreateByFk(
+          ctx,
+          chain,
+          model,
+          relation,
+          target,
+          root,
+          {
+            where,
+            create: entry.connect!.create?.[index],
+          },
+          connectPaths([...at, 'connect'], index),
+          label,
+        );
       });
     }
     if (entry.create !== undefined) {
-      for (const element of entry.create.data) {
-        createChain(ctx, chain, target, element, {
+      entry.create.data.forEach((element, index) => {
+        createChain(ctx, chain, target, element, [
+          ...at,
+          'create',
+          'data',
+          index,
+        ], {
           parents: [childLink(root, model, relation)],
-          onConflictNothing: entry.create.skipDuplicates,
+          onConflictNothing: entry.create!.skipDuplicates,
         });
-      }
+      });
     }
     return;
   }
@@ -632,7 +696,11 @@ function applyCreateRelationOp(
       connect?: { where: Rec; create?: { relation: Rec; join?: Rec } };
     };
     if (entry.create !== undefined) {
-      const created = createChain(ctx, chain, target, entry.create.relation);
+      const created = createChain(ctx, chain, target, entry.create.relation, [
+        ...at,
+        'create',
+        'relation',
+      ]);
       insertJoinRow(
         ctx,
         chain,
@@ -641,10 +709,20 @@ function applyCreateRelationOp(
         root,
         created,
         entry.create.join,
+        [...at, 'create', 'join'],
       );
     }
     if (entry.connect !== undefined) {
-      connectThrough(ctx, chain, model, relation, root, entry.connect, label);
+      connectThrough(
+        ctx,
+        chain,
+        model,
+        relation,
+        root,
+        entry.connect,
+        connectPaths([...at, 'connect']),
+        label,
+      );
     }
     return;
   }
@@ -662,21 +740,40 @@ function applyCreateRelationOp(
   };
   if (entry.connect !== undefined) {
     entry.connect.where.forEach((where, index) => {
-      connectThrough(ctx, chain, model, relation, root, {
-        where,
-        create: entry.connect!.create?.[index],
-      }, label);
+      connectThrough(
+        ctx,
+        chain,
+        model,
+        relation,
+        root,
+        {
+          where,
+          create: entry.connect!.create?.[index],
+        },
+        connectPaths([...at, 'connect'], index),
+        label,
+      );
     });
   }
   if (entry.create !== undefined) {
-    for (const element of entry.create.data) {
-      const created = createChain(ctx, chain, target, element.relation, {
-        onConflictNothing: entry.create.skipDuplicates,
-      });
-      insertJoinRow(ctx, chain, model, relation, root, created, element.join, {
-        onConflictNothing: entry.create.skipDuplicates,
-      });
-    }
+    entry.create.data.forEach((element, index) => {
+      const elementAt = [...at, 'create', 'data', index];
+      const created = createChain(ctx, chain, target, element.relation, [
+        ...elementAt,
+        'relation',
+      ], { onConflictNothing: entry.create!.skipDuplicates });
+      insertJoinRow(
+        ctx,
+        chain,
+        model,
+        relation,
+        root,
+        created,
+        element.join,
+        [...elementAt, 'join'],
+        { onConflictNothing: entry.create!.skipDuplicates },
+      );
+    });
   }
 }
 
@@ -690,6 +787,7 @@ function connectOrCreateByFk(
   target: RuntimeModel,
   root: string,
   connect: { where: Rec; create?: Rec },
+  at: { where: Path; create: Path },
   label: string,
 ): void {
   const { sql } = ctx;
@@ -702,6 +800,7 @@ function connectOrCreateByFk(
       target,
       root,
       connect.where,
+      at.where,
       label,
     );
     return;
@@ -714,7 +813,9 @@ function connectOrCreateByFk(
       sql(columnOf(model, localProp).column)
     } from ${sql(root)})`
   );
-  const preds: Fragment[] = [uniquePredicate(ctx, scope, connect.where)];
+  const preds: Fragment[] = [
+    uniquePredicate(ctx, scope, connect.where, at.where),
+  ];
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   const updated = addCte(
@@ -731,7 +832,7 @@ function connectOrCreateByFk(
     kind: 'upsert',
     keyColumns: keyColumnsOf(target),
   });
-  createChain(ctx, chain, target, connect.create, {
+  createChain(ctx, chain, target, connect.create, at.create, {
     parents: [childLink(root, model, relation)],
     guards: [sql`not exists (select 1 from ${sql(updated)})`],
   });
@@ -746,6 +847,7 @@ function connectThrough(
   relation: RelationMeta,
   root: string,
   connect: { where: Rec; create?: { relation: Rec; join?: Rec } },
+  at: { where: Path; create: Path },
   label: string,
 ): void {
   const target = modelOf(ctx, relation.target);
@@ -757,6 +859,7 @@ function connectThrough(
     connect.create === undefined
       ? { where: connect.where }
       : { where: connect.where, create: connect.create.relation },
+    { where: at.where, create: [...at.create, 'relation'] },
     label,
     guards,
   );
@@ -768,13 +871,14 @@ function connectThrough(
     root,
     resolved,
     connect.create?.join,
+    [...at.create, 'join'],
   );
 }
 
 // ---------------------- row mutation (update / delete / restore) ----------
 
 type RowAction =
-  | { kind: 'update'; data: Rec }
+  | { kind: 'update'; data: Rec; at: Path }
   | { kind: 'softDelete' }
   | { kind: 'hardDelete' }
   | { kind: 'restore' };
@@ -800,12 +904,15 @@ function mutateRows(
     /** Extra predicates against the sel scope (unique where, parent joins). */
     extra?: (scope: Scope) => Fragment[];
     where?: Rec;
+    /** Path of `where` in the query. */
+    whereAt?: Path;
     flags: Rec;
     action: RowAction;
   },
 ): RowMutation {
   const { sql } = ctx;
   const action = options.action;
+  const dataAt: Path = action.kind === 'update' ? action.at : [];
   const partition = action.kind === 'update'
     ? partitionData(model, action.data)
     : { scalars: [], shadow: [], relations: [] } as Partition;
@@ -826,6 +933,7 @@ function mutateRows(
         chain,
         target,
         entry.connect as { where: Rec; create?: Rec },
+        connectPaths([...dataAt, prop, 'connect']),
         `${model.key}.${prop}`,
         guards,
       );
@@ -855,7 +963,7 @@ function mutateRows(
     const soft = softDeletePredicate(ctx, scope, options.flags);
     if (soft !== undefined) preds.push(soft);
   }
-  const where = compileWhere(ctx, scope, options.where);
+  const where = compileWhere(ctx, scope, options.where, options.whereAt ?? []);
   if (where !== undefined) preds.push(where);
   preds.push(...guards.splice(0));
 
@@ -924,6 +1032,7 @@ function mutateRows(
             column,
             sql`${sql(alias)}.${sql(column.column)}`,
             value,
+            [...dataAt, prop],
           )
         }`,
       );
@@ -967,7 +1076,12 @@ function mutateRows(
       const current = sql`s.${sql(`__tr_${column.column}`)}`;
       cols.push(sql`${sql(column.column)}`);
       if (specified.has(prop)) {
-        vals.push(updateValue(ctx, column, current, specified.get(prop)));
+        vals.push(
+          updateValue(ctx, column, current, specified.get(prop), [
+            ...dataAt,
+            prop,
+          ]),
+        );
         conflictSets.push(
           sql`${sql(column.column)} = excluded.${sql(column.column)}`,
         );
@@ -995,24 +1109,40 @@ function mutateRows(
 
   // Bare belongsTo updates and the has*/through nested ops, keyed on the
   // post-action rows.
-  for (const [, relation, entry] of bareBelongsTo) {
+  for (const [prop, relation, entry] of bareBelongsTo) {
     const target = modelOf(ctx, relation.target);
-    applyUpdateData(ctx, chain, target, entry, (targetScope) => [
-      rowIn(
-        ctx,
-        targetScope,
-        target,
-        relation.pairs.map((
-          [localProp, targetProp],
-        ) => [targetProp, localProp] as [string, string]),
-        out,
-        model,
-      ),
-    ]);
+    applyUpdateData(
+      ctx,
+      chain,
+      target,
+      entry,
+      [...dataAt, prop],
+      (targetScope) => [
+        rowIn(
+          ctx,
+          targetScope,
+          target,
+          relation.pairs.map((
+            [localProp, targetProp],
+          ) => [targetProp, localProp] as [string, string]),
+          out,
+          model,
+        ),
+      ],
+    );
   }
   for (const [prop, relation, op] of partition.relations) {
     if (relation.kind === 'belongsTo') continue;
-    applyUpdateRelationOp(ctx, chain, model, prop, relation, op as Rec, out);
+    applyUpdateRelationOp(
+      ctx,
+      chain,
+      model,
+      prop,
+      relation,
+      op as Rec,
+      [...dataAt, prop],
+      out,
+    );
   }
   return { sel, out };
 }
@@ -1046,14 +1176,17 @@ function applyUpdateData(
   chain: Chain,
   model: RuntimeModel,
   data: Rec,
+  dataAt: Path,
   extra: (scope: Scope) => Fragment[],
   where?: Rec,
+  whereAt?: Path,
 ): RowMutation {
   return mutateRows(ctx, chain, model, {
     extra,
     where,
+    whereAt,
     flags: {},
-    action: { kind: 'update', data },
+    action: { kind: 'update', data, at: dataAt },
   });
 }
 
@@ -1067,6 +1200,7 @@ function applyUpdateRelationOp(
   prop: string,
   relation: RelationMeta,
   op: Rec,
+  at: Path,
   parentCte: string,
 ): void {
   const { sql } = ctx;
@@ -1093,14 +1227,16 @@ function applyUpdateRelationOp(
       detachChildren(ctx, chain, relation, target, (scope) => {
         const preds = [parentJoin(scope)];
         if (entry.set!.length > 0) {
-          const spared = entry.set!.map((where) =>
-            sql`not (${uniquePredicate(ctx, scope, where)})`
+          const spared = entry.set!.map((where, index) =>
+            sql`not (${
+              uniquePredicate(ctx, scope, where, [...at, 'set', index])
+            })`
           );
           preds.push(joinFragments(ctx, spared, ' and '));
         }
         return preds;
       });
-      for (const where of entry.set) {
+      entry.set.forEach((where, index) => {
         connectByFk(
           ctx,
           chain,
@@ -1109,21 +1245,26 @@ function applyUpdateRelationOp(
           target,
           parentCte,
           where,
+          [...at, 'set', index],
           label,
         );
-      }
+      });
     }
     if (entry.disconnect !== undefined) {
       detachChildren(ctx, chain, relation, target, (scope) => {
         const preds = [parentJoin(scope)];
         const soft = softDeletePredicate(ctx, scope, {});
         if (soft !== undefined) preds.push(soft);
-        const where = compileWhere(ctx, scope, entry.disconnect);
+        const where = compileWhere(ctx, scope, entry.disconnect, [
+          ...at,
+          'disconnect',
+        ]);
         if (where !== undefined) preds.push(where);
         return preds;
       });
     }
     if (entry.connect !== undefined) {
+      const listed = Array.isArray(entry.connect.where);
       const wheres = Array.isArray(entry.connect.where)
         ? entry.connect.where
         : [entry.connect.where];
@@ -1133,23 +1274,49 @@ function applyUpdateRelationOp(
         ? entry.connect.create
         : [entry.connect.create];
       wheres.forEach((where, index) => {
-        connectOrCreateByFk(ctx, chain, model, relation, target, parentCte, {
-          where,
-          create: creates[index],
-        }, label);
+        connectOrCreateByFk(
+          ctx,
+          chain,
+          model,
+          relation,
+          target,
+          parentCte,
+          {
+            where,
+            create: creates[index],
+          },
+          connectPaths([...at, 'connect'], listed ? index : undefined),
+          label,
+        );
       });
     }
     if (entry.create !== undefined) {
-      const elements = relation.kind === 'hasOne'
-        ? [entry.create as Rec]
-        : (entry.create as { data: Rec[] }).data;
-      const skip = relation.kind === 'hasOne'
-        ? undefined
-        : (entry.create as { skipDuplicates?: boolean }).skipDuplicates;
-      for (const element of elements) {
-        createChain(ctx, chain, target, element, {
-          parents: [link],
-          onConflictNothing: skip,
+      if (relation.kind === 'hasOne') {
+        createChain(
+          ctx,
+          chain,
+          target,
+          entry.create as Rec,
+          [...at, 'create'],
+          {
+            parents: [link],
+          },
+        );
+      } else {
+        const scoped = entry.create as {
+          data: Rec[];
+          skipDuplicates?: boolean;
+        };
+        scoped.data.forEach((element, index) => {
+          createChain(ctx, chain, target, element, [
+            ...at,
+            'create',
+            'data',
+            index,
+          ], {
+            parents: [link],
+            onConflictNothing: scoped.skipDuplicates,
+          });
         });
       }
     }
@@ -1161,6 +1328,7 @@ function applyUpdateRelationOp(
         chain,
         target,
         isScoped ? scoped.data as Rec : entry.update as Rec,
+        isScoped ? [...at, 'update', 'data'] : [...at, 'update'],
         (scope) => {
           const preds = [parentJoin(scope)];
           const soft = softDeletePredicate(ctx, scope, {});
@@ -1168,12 +1336,14 @@ function applyUpdateRelationOp(
           return preds;
         },
         isScoped ? scoped.where : undefined,
+        [...at, 'update', 'where'],
       );
     }
     if (entry.delete !== undefined) {
       mutateRows(ctx, chain, target, {
         extra: (scope) => [parentJoin(scope)],
         where: entry.delete,
+        whereAt: [...at, 'delete'],
         flags: {},
         action: target.meta.deletedAt === undefined
           ? { kind: 'hardDelete' }
@@ -1206,25 +1376,26 @@ function applyUpdateRelationOp(
       ),
       ' and ',
     );
-  /** Join rows for this parent whose target matches `where`. */
-  const joinRowPreds = (where: Rec | undefined) => (joinScope: Scope) => {
-    const targetScope = newScope(ctx, target);
-    const targetPreds: Fragment[] = [farJoin(joinScope, targetScope)];
-    const soft = softDeletePredicate(ctx, targetScope, {});
-    if (soft !== undefined) targetPreds.push(soft);
-    const compiled = compileWhere(ctx, targetScope, where);
-    if (compiled !== undefined) targetPreds.push(compiled);
-    const i18n = i18nLateral(ctx, targetScope);
-    const from = i18n === undefined
-      ? scopeFrom(ctx, targetScope)
-      : sql`${scopeFrom(ctx, targetScope)} ${i18n}`;
-    return [
-      throughParentJoin(joinScope),
-      sql`exists (select 1 from ${from} where ${
-        joinFragments(ctx, targetPreds, ' and ')
-      })`,
-    ];
-  };
+  /** Join rows for this parent whose target matches `where` (at `whereAt`). */
+  const joinRowPreds =
+    (where: Rec | undefined, whereAt: Path) => (joinScope: Scope) => {
+      const targetScope = newScope(ctx, target);
+      const targetPreds: Fragment[] = [farJoin(joinScope, targetScope)];
+      const soft = softDeletePredicate(ctx, targetScope, {});
+      if (soft !== undefined) targetPreds.push(soft);
+      const compiled = compileWhere(ctx, targetScope, where, whereAt);
+      if (compiled !== undefined) targetPreds.push(compiled);
+      const i18n = i18nLateral(ctx, targetScope);
+      const from = i18n === undefined
+        ? scopeFrom(ctx, targetScope)
+        : sql`${scopeFrom(ctx, targetScope)} ${i18n}`;
+      return [
+        throughParentJoin(joinScope),
+        sql`exists (select 1 from ${from} where ${
+          joinFragments(ctx, targetPreds, ' and ')
+        })`,
+      ];
+    };
   /** Targets reachable from this parent through the join table. */
   const reachableTargets = (targetScope: Scope) => {
     const joinScope = newScope(ctx, through);
@@ -1259,8 +1430,8 @@ function applyUpdateRelationOp(
         const preds = [throughParentJoin(joinScope)];
         if (entry.set!.length > 0) {
           const targetScope = newScope(ctx, target);
-          const uniques = entry.set!.map((where) =>
-            uniquePredicate(ctx, targetScope, where)
+          const uniques = entry.set!.map((where, index) =>
+            uniquePredicate(ctx, targetScope, where, [...at, 'set', index])
           );
           preds.push(
             sql`not exists (select 1 from ${
@@ -1275,13 +1446,15 @@ function applyUpdateRelationOp(
       flags: {},
       action: { kind: 'hardDelete' },
     });
-    for (const where of entry.set) {
+    entry.set.forEach((where, index) => {
       const guards: Fragment[] = [];
+      const setAt = [...at, 'set', index];
       const resolved = resolveConnect(
         ctx,
         chain,
         target,
         { where },
+        { where: setAt, create: setAt },
         label,
         guards,
       );
@@ -1293,20 +1466,20 @@ function applyUpdateRelationOp(
         parentCte,
         resolved,
         undefined,
-        {
-          onConflictNothing: true,
-        },
+        setAt,
+        { onConflictNothing: true },
       );
-    }
+    });
   }
   if (entry.disconnect !== undefined) {
     mutateRows(ctx, chain, through, {
-      extra: joinRowPreds(entry.disconnect),
+      extra: joinRowPreds(entry.disconnect, [...at, 'disconnect']),
       flags: {},
       action: { kind: 'hardDelete' },
     });
   }
   if (entry.connect !== undefined) {
+    const listed = Array.isArray(entry.connect.where);
     const wheres = Array.isArray(entry.connect.where)
       ? entry.connect.where
       : [entry.connect.where];
@@ -1316,10 +1489,19 @@ function applyUpdateRelationOp(
       ? entry.connect.create as { relation: Rec; join?: Rec }[]
       : [entry.connect.create as { relation: Rec; join?: Rec }];
     wheres.forEach((where, index) => {
-      connectThrough(ctx, chain, model, relation, parentCte, {
-        where,
-        create: creates[index],
-      }, label);
+      connectThrough(
+        ctx,
+        chain,
+        model,
+        relation,
+        parentCte,
+        {
+          where,
+          create: creates[index],
+        },
+        connectPaths([...at, 'connect'], listed ? index : undefined),
+        label,
+      );
     });
   }
   if (entry.create !== undefined) {
@@ -1327,12 +1509,22 @@ function applyUpdateRelationOp(
       data?: { relation: Rec; join?: Rec }[];
       skipDuplicates?: boolean;
     };
-    const elements = scoped.data ??
-      [entry.create as { relation: Rec; join?: Rec }];
-    for (const element of elements) {
-      const created = createChain(ctx, chain, target, element.relation, {
-        onConflictNothing: scoped.skipDuplicates,
-      });
+    const elements = scoped.data === undefined
+      ? [[entry.create as { relation: Rec; join?: Rec }, [...at, 'create']]]
+      : scoped.data.map((
+        element,
+        index,
+      ) => [element, [...at, 'create', 'data', index]]);
+    for (
+      const [element, elementAt] of elements as [
+        { relation: Rec; join?: Rec },
+        Path,
+      ][]
+    ) {
+      const created = createChain(ctx, chain, target, element.relation, [
+        ...elementAt,
+        'relation',
+      ], { onConflictNothing: scoped.skipDuplicates });
       insertJoinRow(
         ctx,
         chain,
@@ -1341,9 +1533,8 @@ function applyUpdateRelationOp(
         parentCte,
         created,
         element.join,
-        {
-          onConflictNothing: scoped.skipDuplicates,
-        },
+        [...elementAt, 'join'],
+        { onConflictNothing: scoped.skipDuplicates },
       );
     }
   }
@@ -1363,22 +1554,34 @@ function applyUpdateRelationOp(
         return preds;
       },
       where: isScoped ? scoped.where : undefined,
+      whereAt: [...at, 'update', 'where'],
       flags: {},
-      action: { kind: 'update', data: relationData },
+      action: {
+        kind: 'update',
+        data: relationData,
+        at: isScoped
+          ? [...at, 'update', 'data', 'relation']
+          : [...at, 'update'],
+      },
     });
     if (isScoped && scoped.data!.join !== undefined) {
       mutateRows(ctx, chain, through, {
-        extra: joinRowPreds(scoped.where),
+        extra: joinRowPreds(scoped.where, [...at, 'update', 'where']),
         flags: {},
-        action: { kind: 'update', data: scoped.data!.join },
+        action: {
+          kind: 'update',
+          data: scoped.data!.join,
+          at: [...at, 'update', 'data', 'join'],
+        },
       });
     }
     if (isScoped && scoped.create !== undefined) {
       // The upsert-flavored nested update (src/types/inputs.ts): when the
       // scoped update matched nothing, create these rows instead.
       const guard = sql`not exists (select 1 from ${sql(targetMutation.sel)})`;
-      for (const element of scoped.create) {
-        const created = createChain(ctx, chain, target, element, {
+      scoped.create.forEach((element, index) => {
+        const elementAt = [...at, 'update', 'create', index];
+        const created = createChain(ctx, chain, target, element, elementAt, {
           guards: [guard],
         });
         insertJoinRow(
@@ -1389,8 +1592,9 @@ function applyUpdateRelationOp(
           parentCte,
           created,
           undefined,
+          elementAt,
         );
-      }
+      });
     }
   }
   if (entry.delete !== undefined) {
@@ -1405,6 +1609,7 @@ function applyUpdateRelationOp(
           return preds;
         },
         where: entry.delete,
+        whereAt: [...at, 'delete'],
         flags: {},
         action: { kind: 'softDelete' },
       });
@@ -1414,6 +1619,7 @@ function applyUpdateRelationOp(
       const targetMutation = mutateRows(ctx, chain, target, {
         extra: reachableTargets,
         where: entry.delete,
+        whereAt: [...at, 'delete'],
         flags: {},
         action: { kind: 'hardDelete' },
       });
@@ -1512,7 +1718,7 @@ function imageColumns(
       );
       items.push(
         sql`(select coalesce(jsonb_agg(x.j), '[]'::jsonb) from (${rows} limit ${
-          watch.cap + 1
+          constant(watch.cap + 1)
         }) as x) as ${sql(alias)}`,
       );
       images.push({ schema, table, alias, kind, key: writes[0].keyColumns });
@@ -1595,6 +1801,7 @@ function closeSingular(
     scope,
     level,
     'native',
+    [],
     sql`(${rootFrom}) as ${sql(scope.alias)}`,
   );
   const spine: Fragment[] = [
@@ -1620,6 +1827,7 @@ function closeSingular(
     checks: chain.checks,
     images,
     cap: ctx.selfWrite?.cap ?? 0,
+    tables: [...chain.writes.keys()],
   };
 }
 
@@ -1647,20 +1855,22 @@ function closeCount(
     checks: chain.checks,
     images: imaged.images,
     cap: ctx.selfWrite?.cap ?? 0,
+    tables: [...chain.writes.keys()],
   };
 }
 
 // ---------------------- the compiled surfaces ----------------------
 
+/** `skipDuplicates` on a singular create is the createMany stream's per-row
+ * form (stream.ts) — a shape bit of the row query. */
 export function compileCreate(
   ctx: Ctx,
   model: RuntimeModel,
   query: Rec,
-  skipDuplicates = false,
 ): CompiledMutation {
   const chain = newChain();
-  const root = createChain(ctx, chain, model, query.data as Rec, {
-    onConflictNothing: skipDuplicates,
+  const root = createChain(ctx, chain, model, query.data as Rec, ['data'], {
+    onConflictNothing: query.skipDuplicates === true,
   });
   return closeSingular(
     ctx,
@@ -1678,9 +1888,11 @@ export function compileUpdate(
 ): CompiledMutation {
   const chain = newChain();
   const mutation = mutateRows(ctx, chain, model, {
-    extra: (scope) => [uniquePredicate(ctx, scope, query.where as Rec)],
+    extra: (scope) => [
+      uniquePredicate(ctx, scope, query.where as Rec, ['where']),
+    ],
     flags: query,
-    action: { kind: 'update', data: query.data as Rec },
+    action: { kind: 'update', data: query.data as Rec, at: ['data'] },
   });
   return closeSingular(
     ctx,
@@ -1701,16 +1913,18 @@ export function compileUpsert(
   const { sql } = ctx;
   const chain = newChain();
   const mutation = mutateRows(ctx, chain, model, {
-    extra: (scope) => [uniquePredicate(ctx, scope, query.where as Rec)],
+    extra: (scope) => [
+      uniquePredicate(ctx, scope, query.where as Rec, ['where']),
+    ],
     flags: query,
-    action: { kind: 'update', data: query.update as Rec },
+    action: { kind: 'update', data: query.update as Rec, at: ['update'] },
   });
   // The create branch runs exactly when the (visibility-scoped) update
   // matched nothing — a soft-deleted row without withDeleted looks missing,
   // so create runs (specs/soft-delete.md edge cases).
-  const created = createChain(ctx, chain, model, query.create as Rec, {
-    guards: [sql`not exists (select 1 from ${sql(mutation.sel)})`],
-  });
+  const created = createChain(ctx, chain, model, query.create as Rec, [
+    'create',
+  ], { guards: [sql`not exists (select 1 from ${sql(mutation.sel)})`] });
   const cols = physicalColumns(ctx, model);
   return closeSingular(
     ctx,
@@ -1731,7 +1945,9 @@ export function compileDelete(
   const chain = newChain();
   const hard = model.meta.deletedAt === undefined || query.force === true;
   const mutation = mutateRows(ctx, chain, model, {
-    extra: (scope) => [uniquePredicate(ctx, scope, query.where as Rec)],
+    extra: (scope) => [
+      uniquePredicate(ctx, scope, query.where as Rec, ['where']),
+    ],
     flags: query,
     action: { kind: hard ? 'hardDelete' : 'softDelete' },
   });
@@ -1753,7 +1969,9 @@ export function compileRestore(
 ): CompiledMutation {
   const chain = newChain();
   const mutation = mutateRows(ctx, chain, model, {
-    extra: (scope) => [uniquePredicate(ctx, scope, query.where as Rec)],
+    extra: (scope) => [
+      uniquePredicate(ctx, scope, query.where as Rec, ['where']),
+    ],
     flags: {},
     action: { kind: 'restore' },
   });
@@ -1776,8 +1994,8 @@ export function compileCreateMany(
   const { sql } = ctx;
   const chain = newChain();
   const data = query.data as Rec[];
-  const roots = data.map((element) =>
-    createChain(ctx, chain, model, element, {
+  const roots = data.map((element, index) =>
+    createChain(ctx, chain, model, element, ['data', index], {
       onConflictNothing: query.skipDuplicates === true,
     })
   );
@@ -1797,8 +2015,9 @@ export function compileUpdateMany(
   const chain = newChain();
   const mutation = mutateRows(ctx, chain, model, {
     where: query.where as Rec,
+    whereAt: ['where'],
     flags: query,
-    action: { kind: 'update', data: query.data as Rec },
+    action: { kind: 'update', data: query.data as Rec, at: ['data'] },
   });
   return closeCount(
     ctx,
@@ -1816,6 +2035,7 @@ export function compileDeleteMany(
   const hard = model.meta.deletedAt === undefined || query.force === true;
   const mutation = mutateRows(ctx, chain, model, {
     where: query.where as Rec,
+    whereAt: ['where'],
     flags: query,
     action: { kind: hard ? 'hardDelete' : 'softDelete' },
   });
@@ -1834,6 +2054,7 @@ export function compileRestoreMany(
   const chain = newChain();
   const mutation = mutateRows(ctx, chain, model, {
     where: query.where as Rec,
+    whereAt: ['where'],
     flags: {},
     action: { kind: 'restore' },
   });
@@ -1852,7 +2073,7 @@ function parentPkSelect(
   where: Rec,
 ): { cte: Fragment; pkColumn: string } {
   const scope = newScope(ctx, model);
-  const preds: Fragment[] = [uniquePredicate(ctx, scope, where)];
+  const preds: Fragment[] = [uniquePredicate(ctx, scope, where, ['where'])];
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   const pkColumn = columnOf(model, model.meta.primaryKey[0]).column;
@@ -1901,5 +2122,6 @@ export function compileDeleteTranslation(
   const shadow = tableRef(ctx, i18n.schema, i18n.table);
   const langCol = sql(i18n.langColumn);
   const parentCol = sql(i18n.parentColumn);
-  return sql`with p as (${parent.cte}), del as (delete from ${shadow} as s where s.${parentCol} = (select k from p) and s.${langCol} = ${lang} and (select count(*) from ${shadow} as c where c.${parentCol} = (select k from p)) > 1 returning s.${langCol} as lang) select exists (select 1 from p) as parent_found, exists (select 1 from ${shadow} as e where e.${parentCol} = (select k from p) and e.${langCol} = ${lang}) as existed, (select count(*) from del) as deleted, coalesce((select array_agg(r.${langCol} order by r.${langCol}) from ${shadow} as r where r.${parentCol} = (select k from p) and r.${langCol} not in (select lang from del)), '{}') as remaining`;
+  const langValue = () => param(ctx, ['lang'], lang);
+  return sql`with p as (${parent.cte}), del as (delete from ${shadow} as s where s.${parentCol} = (select k from p) and s.${langCol} = ${langValue()} and (select count(*) from ${shadow} as c where c.${parentCol} = (select k from p)) > 1 returning s.${langCol} as lang) select exists (select 1 from p) as parent_found, exists (select 1 from ${shadow} as e where e.${parentCol} = (select k from p) and e.${langCol} = ${langValue()}) as existed, (select count(*) from del) as deleted, coalesce((select array_agg(r.${langCol} order by r.${langCol}) from ${shadow} as r where r.${parentCol} = (select k from p) and r.${langCol} not in (select lang from del)), '{}') as remaining`;
 }

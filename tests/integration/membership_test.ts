@@ -11,6 +11,7 @@ import { createClient } from '../../src/mod.ts';
 import {
   assert,
   assertContains,
+  CACHE_OPTIONS,
   generateFixtureArtifacts,
   readFixtureSql,
   readSeedSql,
@@ -152,6 +153,7 @@ Deno.test('M7 dynamic membership', async (t) => {
           publications: 'cosmo',
         });
         const client = createClient({
+          cache: CACHE_OPTIONS,
           connection: sql,
           metadata,
           custom: custom as never,

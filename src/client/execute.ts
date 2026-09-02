@@ -7,6 +7,7 @@ import { CosmoError } from './errors.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import type { CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, runCustoms } from './decode.ts';
+import type { EnvOf, StatementCache } from './cache.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -33,7 +34,25 @@ export interface ClientCore {
   defaultLang: string | undefined;
   /** Unset when the fast path is off (`subscribe: { selfWrite: false }`). */
   selfWrite?: SelfWriteContext;
+  /** The client's statement cache (specs/statement-cache.md), shared by
+   * every connection scope of the client; unset when `cache.statements` is
+   * `false`. */
+  cache?: StatementCache;
 }
+
+/** A mutation's cache environment (specs/statement-cache.md edge cases):
+ * which of the written tables the self-write index watches decides which
+ * image columns exist, so it rides beside the shape key. */
+export const mutationEnv: EnvOf<CompiledMutation> = (ctx, compiled) => {
+  const watch = ctx.selfWrite;
+  if (watch === undefined) return 'off';
+  return compiled.tables
+    .filter((key) => {
+      const dot = key.indexOf('.');
+      return watch.watched(key.slice(0, dot), key.slice(dot + 1));
+    })
+    .join(',');
+};
 
 export function ctxFor(
   core: ClientCore,
@@ -41,13 +60,15 @@ export function ctxFor(
   sql?: Sql,
   selfWrite: SelfWriteContext | undefined = core.selfWrite,
 ): Ctx {
+  const lang = (query.lang as string | undefined) ?? undefined;
   const ctx: Ctx = {
     sql: sql ?? core.sql,
     schema: core.schema,
     defaultLang: core.defaultLang,
     // Omitted lang means defaultLang (specs/i18n.md); untranslated models
     // never consult it.
-    lang: (query.lang as string | undefined) ?? core.defaultLang,
+    lang: lang ?? core.defaultLang,
+    langFromQuery: lang !== undefined,
     aliases: { count: 0 },
   };
   if (selfWrite !== undefined) {

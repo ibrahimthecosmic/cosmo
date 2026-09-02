@@ -86,13 +86,22 @@ via `arrayLiteral`), range and geo literals, payload scalars, `lang`'s value,
 `pageSize`, `take`'s magnitude, `skip`, cursor values, aggregate `having`
 operands — is a **value**.
 
-The **shape key** is the canonical serialization (`share.ts#canonical`'s rules:
-sorted keys, `undefined` skipped, tagged special types) of the query with every
-value leaf replaced by a marker — `∅` for `null`, `[]` for an empty array, `·`
-otherwise — prefixed by the operation (`user.findMany`, `post.update`,
+The **shape key** is the canonical serialization (`share.ts#canonical`'s rules
+for leaves and `undefined` entries, but object keys in **insertion order** — the
+compiler emits conjuncts in that order, so key order is shape) of the query with
+every value leaf replaced by a marker — its type class, and for numbers the sign
+/ zero / one classes the compiler's reversal and offset decisions read —
+prefixed by the operation (`user.findMany`, `post.update`,
 `article.$translations`, `live:list`, …) and, for live compiles, the surface
 kind. Two queries with the same key compile to the same text: that is the
 theorem the acceptance suite tests, not an assumption.
+
+The runtime computes it in two stages, because which leaves are values is known
+only after a compile: a _structure key_ (every leaf masked) selects a bucket,
+and each entry in the bucket carries the value paths its compile recorded; the
+query's shape key against those paths must equal the entry's. Whatever the
+compiler read without binding is therefore literal in the key — an unbound value
+site fragments the cache but can never produce a wrong hit.
 
 ### The cache
 
@@ -160,7 +169,7 @@ defaults `512` and `false`.
 | Execution on hit         | `sql.unsafe(text, values)`                        | Same driver inference and serialization as interpolated values; no second code path.    |
 | Miss executes like a hit | Compile → text → `sql.unsafe`                     | One execution path; the compile is only ever a producer of cache entries.               |
 | CustomSql                | Bypass                                            | User-built fragments have no shape contract.                                            |
-| Key canonicalization     | Reuse `share.ts#canonical` rules                  | Already total and deterministic; markers replace value leaves.                          |
+| Key canonicalization     | `share.ts#canonical` leaf rules, insertion order  | Total and deterministic; key order is the compiler's traversal order, so it is shape.   |
 | Arrays                   | Values (one text parameter)                       | `arrayLiteral` already renders them as a single `$n::type[]`; length is not shape.      |
 | Proof                    | Shadow mode over the whole e2e suite              | Turns the existing corpus into thousands of equivalence checks at zero authoring cost.  |
 | Eviction                 | LRU, 512 default                                  | Shapes are few per application; the cap only guards pathological key generation.        |
@@ -202,12 +211,16 @@ defaults `512` and `false`.
 
 ## Runtime notes
 
-- Modules: `context.ts` (`Ctx.value`, recording state), `where.ts` /
-  `compile.ts` / `agg.ts` / `mutate.ts` / `payload.ts` (every value site through
-  `ctx.value` with its path), a new `cache.ts` (shape key, LRU, entry shape,
-  shadow compare), `execute.ts` / `model-client.ts` / `subscription.ts`
-  (dispatch through the cache), `mod.ts` (`cache` option). No type-layer
-  changes.
+- Naming in the runtime: `ctx.value(path, value)` is `param(ctx, path, value)`
+  in `context.ts`, with an optional `transform` (`params` for a composite such
+  as `offset`, `constant` for shape constants, `langParam`/`markLang` for the
+  resolved lang and its extra shape markers); the raw-interpolation gate is
+  `tests/unit/param_gate_test.ts` (type-checker based, not a grep).
+- Modules: `context.ts` (`param`, recording state), `where.ts` / `compile.ts` /
+  `agg.ts` / `mutate.ts` / `payload.ts` (every value site through `ctx.value`
+  with its path), a new `cache.ts` (shape key, LRU, entry shape, shadow
+  compare), `execute.ts` / `model-client.ts` / `subscription.ts` (dispatch
+  through the cache), `mod.ts` (`cache` option). No type-layer changes.
 - Build order for M9: (1) `ctx.value` at every site with a grep gate that no raw
   value interpolation remains in the compiler directories; (2) recording mode +
   text rendering + extraction, shadow mode; (3) the LRU and the dispatch switch;

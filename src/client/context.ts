@@ -23,6 +23,15 @@ export interface Ctx {
   /** The query's resolved language — top-level only, inherited by nested
    * reads. undefined on untranslated queries. */
   lang: string | undefined;
+  /** Whether `lang` came from the query (`query.lang`) rather than the
+   * client default — a query lang is a cacheable *value* at `['lang']`, a
+   * default is a per-client constant (specs/statement-cache.md). */
+  langFromQuery?: boolean;
+  /** Statement-cache recording state (specs/statement-cache.md): set on a
+   * cache miss, so every `param` site yields a Placeholder and records its
+   * extraction path instead of embedding the value. Unset ⇒ values embed
+   * directly (cache off, or unit compiles). */
+  rec?: Recording;
   /** Monotonic alias source; deterministic per query shape, so SQL text is
    * stable and prepared statements cache. */
   aliases: { count: number };
@@ -53,6 +62,164 @@ export interface Scope {
   /** Set when the model is translated; `used` flips when a shadow-resident
    * column is referenced, which is what makes the lateral join appear. */
   i18n?: { alias: string; used: boolean };
+}
+
+// ---------------------- values and shape (specs/statement-cache.md) --------
+
+/** Where a value lives in the query object: object keys and array indices
+ * from the root the cache keys on. */
+export type Path = readonly (string | number)[];
+
+/** A shape marker: the equivalence class of a value with respect to SQL
+ * text, appended to the value's default marker in the shape key. Named so
+ * repeated registrations of the same decision dedupe. */
+export interface Marker {
+  readonly name: string;
+  of(value: unknown): string;
+}
+
+/** One recorded value site: read `paths` from the query (one path, or
+ * several for a composite such as `offset = (page - 1) * pageSize`), apply
+ * `transform`, and that is the parameter. `value` is what this compile
+ * produced, for the miss-time extraction self-check. */
+export class Placeholder {
+  constructor(
+    readonly paths: readonly Path[],
+    readonly transform: ((...values: unknown[]) => unknown) | undefined,
+    readonly value: unknown,
+  ) {}
+}
+
+/** The trie of value paths a compile touched, with the markers registered
+ * on each. The shape key masks exactly these subtrees. */
+export interface ValueNode {
+  children: Map<string | number, ValueNode>;
+  /** Present ⇒ this node is a value; the markers refine its class. */
+  markers?: Map<string, Marker>;
+}
+
+export interface Recording {
+  values: ValueNode;
+  /** The compile reached a CustomSql expression: user-built fragments have
+   * no shape contract, so the result must not be cached. */
+  bypass: boolean;
+  /** > 0 while compiling client-constant input (a Custom dep's relation
+   * query): values embed as constants, nothing is recorded. */
+  constantDepth: number;
+}
+
+export function newRecording(): Recording {
+  return {
+    values: { children: new Map() },
+    bypass: false,
+    constantDepth: 0,
+  };
+}
+
+function valueNode(rec: Recording, path: Path): ValueNode {
+  let node = rec.values;
+  for (const step of path) {
+    let child = node.children.get(step);
+    if (child === undefined) {
+      child = { children: new Map() };
+      node.children.set(step, child);
+    }
+    node = child;
+  }
+  node.markers ??= new Map();
+  return node;
+}
+
+export interface ParamOptions {
+  /** Pure function of the value producing the parameter (array literal,
+   * LIKE escaping, `sql.json`, …). */
+  transform?: (value: unknown) => unknown;
+}
+
+/** Register a shape marker on a query path — for a bound value that also
+ * steers text beyond its default marker (today: the lang decisions). */
+export function mark(ctx: Ctx, path: Path, marker: Marker): void {
+  const rec = ctx.rec;
+  if (rec === undefined || rec.constantDepth > 0) return;
+  valueNode(rec, path).markers!.set(marker.name, marker);
+}
+
+/** The one way a query value reaches a fragment (specs/statement-cache.md
+ * "Values and shape"). Outside recording it returns the (transformed)
+ * value for the driver to bind; in recording mode it returns a Placeholder
+ * the renderer numbers, and records `path` as a value of the shape. Typed
+ * `never` so it slots into any template position. */
+export function param(
+  ctx: Ctx,
+  path: Path,
+  value: unknown,
+  options?: ParamOptions,
+): never {
+  const transform = options?.transform;
+  const rec = ctx.rec;
+  if (rec === undefined || rec.constantDepth > 0) {
+    return (transform === undefined ? value : transform(value)) as never;
+  }
+  valueNode(rec, path);
+  return new Placeholder(
+    [path],
+    transform,
+    transform === undefined ? value : transform(value),
+  ) as never;
+}
+
+/** A parameter computed from several query values (each recorded as a
+ * value of the shape). */
+export function params(
+  ctx: Ctx,
+  paths: readonly Path[],
+  values: readonly unknown[],
+  transform: (...values: unknown[]) => unknown,
+): never {
+  const rec = ctx.rec;
+  if (rec === undefined || rec.constantDepth > 0) {
+    return transform(...values) as never;
+  }
+  for (const path of paths) valueNode(rec, path);
+  return new Placeholder(paths, transform, transform(...values)) as never;
+}
+
+/** A parameter that is a function of the shape (or of client config), not
+ * of any query value: metadata literals, internal aliases, caps. Purely a
+ * declaration for the raw-interpolation gate (tests/unit/param_gate_test);
+ * the renderer stores it in the cache entry as a constant. */
+export function constant(value: unknown): never {
+  return value as never;
+}
+
+/** Compile `body` over client-constant input (a Custom column's dep
+ * relation query — specs/custom-columns.md): its values embed as constants
+ * and register nothing, since they are not in the query object. */
+export function asConstant<T>(ctx: Ctx, body: () => T): T {
+  const rec = ctx.rec;
+  if (rec === undefined) return body();
+  rec.constantDepth++;
+  try {
+    return body();
+  } finally {
+    rec.constantDepth--;
+  }
+}
+
+/** The resolved lang as a parameter: a query value at `['lang']` when the
+ * query supplied it, a client constant otherwise. Callers ensure a lang is
+ * resolved (`requireLang`, or an `undefined` check). */
+export function langParam(ctx: Ctx, options?: ParamOptions): never {
+  if (ctx.langFromQuery === true) {
+    return param(ctx, ['lang'], ctx.lang, options);
+  }
+  const transform = options?.transform;
+  return (transform === undefined ? ctx.lang : transform(ctx.lang)) as never;
+}
+
+/** Register a marker on `['lang']` when the lang is a query value. */
+export function markLang(ctx: Ctx, marker: Marker): void {
+  if (ctx.langFromQuery === true) mark(ctx, ['lang'], marker);
 }
 
 export function nextAlias(ctx: Ctx, prefix: string): string {
@@ -115,6 +282,9 @@ export function colRef(
     if (ctx.footprint !== undefined) {
       recordAllColumns(ctx.footprint, meta.schema, meta.table);
     }
+    // A user-built fragment per call: no shape contract, so the statement
+    // cache must not keep this compile (specs/statement-cache.md).
+    if (ctx.rec !== undefined) ctx.rec.bypass = true;
     const expression = ctx.schema.custom[scope.model.key]!
       .expressions![prop];
     return expression.sql(ctx.sql, args) as Fragment;
@@ -169,12 +339,20 @@ export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
   const chain: Fragment[] = [];
   if (ctx.lang !== undefined) {
     chain.push(
-      sql`when ${lang} = ${ctx.lang} then ${sql.unsafe(String(chain.length))}`,
+      sql`when ${lang} = ${langParam(ctx)} then ${
+        sql.unsafe(String(chain.length))
+      }`,
     );
   }
+  // Whether the default arm exists depends on the lang's value, so a query
+  // lang carries that decision in its shape marker.
+  markLang(ctx, {
+    name: 'lang:default',
+    of: (value) => value === ctx.defaultLang ? 'D' : '.',
+  });
   if (ctx.defaultLang !== undefined && ctx.defaultLang !== ctx.lang) {
     chain.push(
-      sql`when ${lang} = ${ctx.defaultLang} then ${
+      sql`when ${lang} = ${constant(ctx.defaultLang)} then ${
         sql.unsafe(String(chain.length))
       }`,
     );

@@ -14,9 +14,12 @@ import {
   ctxFor,
   executeCount,
   executeSingular,
+  mutationEnv,
   notFound,
   type SelfWriteContext,
 } from './execute.ts';
+import { type Compiled, compileThrough } from './cache.ts';
+import type { Ctx } from './context.ts';
 import {
   compileCreate,
   compileCreateMany,
@@ -58,19 +61,36 @@ export function buildModelClient(
   model: RuntimeModel,
   live: LiveContext,
 ): Rec {
+  /** Compile `verb` over `query` through the statement cache
+   * (specs/statement-cache.md), on the dispatching connection. */
+  const compiled = <B extends Compiled>(
+    verb: string,
+    query: Rec,
+    sql: Sql | undefined,
+    compile: (ctx: Ctx) => B,
+  ): B =>
+    compileThrough(
+      core.cache,
+      `${model.key}.${verb}`,
+      query,
+      sql ?? core.sql,
+      () => ctxFor(core, query, sql),
+      compile,
+    );
+
   // Mutations: one statement, then its self-write images go to the sink of
   // the scope that ran it — the adopting transaction's when a batch
   // $transaction dispatched the query, else this core's
   // (specs/subscription-selfwrite.md "At commit").
   const singular = (
     verb: string,
-    compile: (ctx: ReturnType<typeof ctxFor>) => CompiledMutation,
+    compile: (ctx: Ctx) => CompiledMutation,
     query: Rec,
   ) =>
     queryPromise(async (sql?: Sql, adopted?: SelfWriteContext) => {
       const selfWrite = sql === undefined ? core.selfWrite : adopted;
       const { row, images } = await executeSingular(
-        compile(ctxFor(core, query, sql, selfWrite)),
+        mutation(verb, query, sql, compile, selfWrite),
       );
       selfWrite?.push(images);
       if (row === null) notFound(model, verb);
@@ -79,7 +99,7 @@ export function buildModelClient(
 
   const bulk = (
     kind: StreamKind,
-    compile: (ctx: ReturnType<typeof ctxFor>) => CompiledMutation,
+    compile: (ctx: Ctx) => CompiledMutation,
     query: Rec,
   ) => {
     if (query.stream === true) {
@@ -88,12 +108,30 @@ export function buildModelClient(
     return queryPromise(async (sql?: Sql, adopted?: SelfWriteContext) => {
       const selfWrite = sql === undefined ? core.selfWrite : adopted;
       const { count, images } = await executeCount(
-        compile(ctxFor(core, query, sql, selfWrite)),
+        mutation(`${kind}Many`, query, sql, compile, selfWrite),
       );
       selfWrite?.push(images);
       return count;
     });
   };
+
+  /** Mutations key on the watched written tables too (`mutationEnv`). */
+  const mutation = (
+    verb: string,
+    query: Rec,
+    sql: Sql | undefined,
+    compile: (ctx: Ctx) => CompiledMutation,
+    selfWrite: SelfWriteContext | undefined,
+  ): CompiledMutation =>
+    compileThrough(
+      core.cache,
+      `${model.key}.${verb}`,
+      query,
+      sql ?? core.sql,
+      () => ctxFor(core, query, sql, selfWrite),
+      compile,
+      mutationEnv,
+    );
 
   const client: Rec = {
     findOne: (query: Rec = {}) => {
@@ -101,8 +139,13 @@ export function buildModelClient(
         return createSubscription(live, model, query, 'findOne');
       }
       return queryPromise(async (sql?: Sql) => {
-        const compiled = compileFindOne(ctxFor(core, query, sql), model, query);
-        const rows = await fetchRows(compiled.statement, compiled.plan);
+        const read = compiled(
+          'findOne',
+          query,
+          sql,
+          (ctx) => compileFindOne(ctx, model, query),
+        );
+        const rows = await fetchRows(read.statement, read.plan);
         return rows[0] ?? null;
       });
     },
@@ -112,13 +155,14 @@ export function buildModelClient(
         return createSubscription(live, model, query, 'findMany');
       }
       return queryPromise(async (sql?: Sql) => {
-        const compiled = compileFindMany(
-          ctxFor(core, query, sql),
-          model,
+        const read = compiled(
+          'findMany',
           query,
+          sql,
+          (ctx) => compileFindMany(ctx, model, query),
         );
-        const rows = await fetchRows(compiled.statement, compiled.plan);
-        if (compiled.reversed) rows.reverse();
+        const rows = await fetchRows(read.statement, read.plan);
+        if (read.reversed) rows.reverse();
         return rows;
       });
     },
@@ -128,7 +172,12 @@ export function buildModelClient(
         return createSubscription(live, model, query, 'count');
       }
       return queryPromise(async (sql?: Sql) => {
-        const statement = compileCount(ctxFor(core, query, sql), model, query);
+        const { statement } = compiled(
+          'count',
+          query,
+          sql,
+          (ctx) => ({ statement: compileCount(ctx, model, query) }),
+        );
         const [row] = await statement;
         return Number((row as Rec).n);
       });
@@ -139,13 +188,14 @@ export function buildModelClient(
         return createSubscription(live, model, query, 'aggregate');
       }
       return queryPromise(async (sql?: Sql) => {
-        const compiled = compileAggregate(
-          ctxFor(core, query, sql),
-          model,
+        const agg = compiled(
+          'aggregate',
           query,
+          sql,
+          (ctx) => compileAggregate(ctx, model, query),
         );
-        const [row] = await compiled.statement;
-        return compiled.assemble(row as Rec);
+        const [row] = await agg.statement;
+        return agg.assemble(row as Rec);
       });
     },
 
@@ -154,9 +204,14 @@ export function buildModelClient(
         return createSubscription(live, model, query, 'groupBy');
       }
       return queryPromise(async (sql?: Sql) => {
-        const compiled = compileGroupBy(ctxFor(core, query, sql), model, query);
-        const rows = await compiled.statement;
-        return (rows as unknown as Rec[]).map(compiled.assemble);
+        const grouped = compiled(
+          'groupBy',
+          query,
+          sql,
+          (ctx) => compileGroupBy(ctx, model, query),
+        );
+        const rows = await grouped.statement;
+        return (rows as unknown as Rec[]).map(grouped.assemble);
       });
     },
 
@@ -186,19 +241,31 @@ export function buildModelClient(
   if (model.meta.i18n !== undefined) {
     client.$translations = (query: Rec) =>
       queryPromise(async (sql?: Sql) => {
-        const ctx = ctxFor(core, query, sql);
-        const statement = compileTranslations(ctx, model, query.where as Rec);
+        const { statement } = compiled(
+          '$translations',
+          query,
+          sql,
+          (ctx) => ({
+            statement: compileTranslations(ctx, model, query.where as Rec),
+          }),
+        );
         const rows = await (statement as unknown as PromiseLike<Rec[]>);
         return rows[0].langs;
       });
     client.$deleteTranslation = (query: Rec) =>
       queryPromise(async (sql?: Sql) => {
-        const ctx = ctxFor(core, query, sql);
-        const statement = compileDeleteTranslation(
-          ctx,
-          model,
-          query.where as Rec,
-          query.lang as string,
+        const { statement } = compiled(
+          '$deleteTranslation',
+          query,
+          sql,
+          (ctx) => ({
+            statement: compileDeleteTranslation(
+              ctx,
+              model,
+              query.where as Rec,
+              query.lang as string,
+            ),
+          }),
         );
         const rows = await (statement as unknown as PromiseLike<Rec[]>);
         const row = rows[0] as {

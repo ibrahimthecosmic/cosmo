@@ -19,6 +19,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M6 — include precision    | ✅ closed 2026-09-02                         |
 | M7 — dynamic membership   | ✅ closed 2026-09-02, merged to main         |
 | M8 — self-write fast path | ✅ closed 2026-09-03                         |
+| M9 — statement cache      | ✅ closed 2026-09-03                         |
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -67,6 +68,99 @@ unexercised claims: `FKey<UUID>`/uuid-keyed relations (synthetic
 (synthetic `GeoBag`). The "head-of-line safety" acceptance item stays untested
 by design — structural (the stream consumer has no awaits/SQL), documented in
 `live.ts`'s module header.
+
+## What M9 delivered
+
+- Spec: `statement-cache.md` (binding) — two runtime clarifications folded in:
+  shape keys keep object keys in insertion order (the compiler's traversal
+  order), and the key is computed in two stages (structure bucket → per-entry
+  shape key over the compile's recorded value paths). No type-layer changes, no
+  SQL text changes (every existing unit pin unchanged).
+- `src/client/context.ts`: the value primitive
+  `param(ctx, path, value,
+  { transform? })` (+ `params` for composites,
+  `constant` for shape constants, `langParam`/`markLang` for the resolved lang,
+  `asConstant` for client-config subtrees such as Custom dep queries). Outside
+  recording it returns the transformed value; in recording mode a `Placeholder`
+  and a value-path trie entry. `colRef` flags CustomSql reaches as `bypass`.
+  `Ctx.langFromQuery` distinguishes a query lang (value at `['lang']`) from the
+  client default (constant).
+- `where.ts` / `payload.ts` / `compile.ts` / `agg.ts` / `mutate.ts`: every value
+  interpolation routed through `param` with its query path threaded down (`at`);
+  `compileCreate` reads `skipDuplicates` off the row query (stream rows carry
+  it). ~330 template sites, gated.
+- `src/client/cache.ts` (new): `structureKey` / `shapeKey` walkers, default
+  markers (type class; numbers split by sign/0/1), a renderer mirroring the
+  driver's `stringify` (classes learnt from probe instances — the package export
+  map hides `src/types.js`), extraction (`readPath`, contract-violation throws),
+  `StatementCache` (buckets + LRU, `run` with miss-time extraction self-check,
+  shadow compare on hits, environment signature per entry), `compileThrough`
+  (legacy path when off), `deepEqual`/`deepFreeze`, `attachCache`/`cacheOf` for
+  test inspection.
+- Dispatch: `model-client.ts` (every verb, `$translations`,
+  `$deleteTranslation`), `stream.ts` (matcher find + per-row mutations),
+  `subscription.ts` (`compile(query, register)` — registration compiles carry
+  the footprint as a byproduct, refresh compiles are a distinct op),
+  `execute.ts` (`ClientCore.cache`, `mutationEnv` = the watched written tables),
+  `mod.ts` (`cache: { statements?: number | false; shadow? }`, default 512,
+  shared by every transaction scope). Hits and misses alike execute
+  `sql.unsafe(text, values, { prepare: true, simple: false })`.
+- Tests: `tests/unit/cache_test.ts` (new, 27 tests: keys, markers, every surface
+  miss→hit under shadow, list length vs. sign/page/pageSize splits, lang
+  markers, JSON mode by type, LRU, off switch, CustomSql and uncanonical bypass,
+  mutation environment, freezing, shadow mismatch messages, extraction contract,
+  renderer, deepEqual, the hit-cost microbenchmark);
+  `tests/unit/param_gate_test.ts` (new: TypeScript-checker gate over the six
+  compiler modules — every `${…}` in a sql template must be a fragment, an
+  identifier, a `never`-typed binding or a `sql.array` shape path);
+  `tests/unit/util.ts#render` now cross-checks the cache renderer against the
+  driver's `stringify` on every SQL pin. e2e: `CACHE_OPTIONS` in
+  `tests/integration/util.ts` (`COSMO_SHADOW_CACHE=1` ⇒ shadow) on all 22
+  clients, set by the `test` / `test:coverage` tasks — the whole corpus runs as
+  the equivalence proof (zero mismatches); `live_test.ts` +1 step (refresh is a
+  hit: compile counter unchanged, statement text identical). Coverage gate: 100%
+  line+branch over all 35 gated files (193 tests / 178 steps, the whole corpus
+  under `COSMO_SHADOW_CACHE=1`), no new coverage-ignore ranges.
+  `deno task check`, `pnpm run build`, `deno lint`, `deno fmt --check` clean.
+- Measured on the dev machine (unit fixture, three-level `findMany`): compile ≈
+  260µs, hit ≈ 12µs (structure key 3µs, shape key 3µs, `unsafe` 1µs).
+
+## Decisions the specs don't pin (made in M9 — flag in review if disliked)
+
+- **Insertion-order keys** (spec said sorted): sorted keys would make the key
+  coarser than the SQL text (`{a, b}` and `{b, a}` compile to different conjunct
+  orders), and shadow mode would flag every such hit. Callers that vary key
+  order get two entries, never a wrong one.
+- **Two-stage key with a self-defining shape**: what the compiler binds via
+  `param` is a value; everything else it read is literal in the key. A missed
+  `param` site is therefore a fragmentation bug, not a correctness bug — the
+  gate test and the miss-time extraction self-check make it a loud one.
+- **Booleans share one marker; numbers split into `<0`, `0`, `1`, other; JSON
+  filter samples split by type** — exactly the classes the compiler's text
+  decisions read (`take` sign, `page = 1`, `pageSize`/`skip = 0`, JSON mode
+  inference). `where: { id: 1 }` and `where: { id: 2 }` are two entries.
+- **JSON write values split the _bucket_ by their structure** (the structure key
+  descends into them before any compile can say they are values) — a known
+  fragmentation for `data: { profile: <varying shape> }`, bounded by the LRU.
+- **`statements: false` keeps the legacy path** (tagged fragment, no recording,
+  no rendering) as an escape hatch; `shadow` and the on path share one execution
+  route (`sql.unsafe`, prepared, extended protocol — `unsafe`'s defaults would
+  have been unprepared and, parameterless, simple-protocol).
+- **Own renderer instead of importing the driver's `stringify`**: the fork's
+  export map does not expose `src/types.js`; the renderer mirrors `stringify`
+  for the compiler's fragment subset (Query, Identifier, Parameter, raw values;
+  Builders throw) and is pinned equal to the driver on every unit SQL pin.
+- **Miss-time extraction self-check always on** (not just in shadow): the values
+  extracted along the recorded paths must equal what the compile bound, so a
+  wrong path fails on the first compile of a shape rather than on a later hit.
+- **`constant()` is a type-level declaration** for shape-constant parameters
+  (metadata literals, internal aliases, caps); the gate accepts `never`.
+- **Benchmark bar under coverage instrumentation is 20%** (10% bare, as the spec
+  says): instrumentation taxes the branch-dense hit path harder than the
+  allocation-bound compile.
+- **Custom dep relation queries compile as constants** (`asConstant`): they are
+  client config, not query input, so their values embed as constants and
+  register no paths.
 
 ## What M8 delivered
 

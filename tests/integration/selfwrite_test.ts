@@ -8,6 +8,7 @@ import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
   assert,
+  CACHE_OPTIONS,
   generateFixtureArtifacts,
   readFixtureSql,
   readSeedSql,
@@ -114,6 +115,7 @@ Deno.test('M8 self-write fast path', async (t) => {
           publications: (subscribe.publication as string) ?? 'cosmo',
         });
         const client = createClient({
+          cache: CACHE_OPTIONS,
           connection: sql,
           metadata,
           custom: custom as never,

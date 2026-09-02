@@ -7,6 +7,7 @@ import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
   assert,
+  CACHE_OPTIONS,
   generateFixtureArtifacts,
   readFixtureSql,
   readSeedSql,
@@ -147,6 +148,7 @@ Deno.test('M2 read path', async (t) => {
       };
 
       const client = createClient({
+        cache: CACHE_OPTIONS,
         connection: sql,
         metadata,
         custom: custom as never,
@@ -652,6 +654,7 @@ Deno.test('M2 read path', async (t) => {
           assertSame(bnLiteral.length, 0, "bn maps to 'simple' (no stemming)");
           // No query lang and no defaultLang: the CASE default still rules.
           const bare = createClient({
+            cache: CACHE_OPTIONS,
             connection: sql,
             metadata,
             custom: custom as never,
@@ -2057,6 +2060,7 @@ Deno.test('M2 read path', async (t) => {
           'resolver misconfiguration surfaces at the query',
           async () => {
             const bad = createClient({
+              cache: CACHE_OPTIONS,
               connection: sql,
               metadata,
               custom: {
@@ -2091,6 +2095,7 @@ Deno.test('M2 read path', async (t) => {
               custom: 'app',
             };
             const pkless = createClient({
+              cache: CACHE_OPTIONS,
               connection: sql,
               metadata: doctored,
               custom: {
@@ -2119,6 +2124,7 @@ Deno.test('M2 read path', async (t) => {
             return assertThrows(
               () =>
                 createClient({
+                  cache: CACHE_OPTIONS,
                   connection: sql,
                   metadata: doctored,
                   custom: customConfig as never,
@@ -2680,6 +2686,7 @@ Deno.test('M2 read path', async (t) => {
 
             // No lang config at all: the chain is just "oldest" (lang asc).
             const langless = createClient({
+              cache: CACHE_OPTIONS,
               connection: sql,
               metadata,
               custom: custom as never,
@@ -2698,6 +2705,7 @@ Deno.test('M2 read path', async (t) => {
             delete stripped.models.place.columns.distance;
             delete stripped.models.place.columns.nameLength;
             const viaUrl = createClient({
+              cache: CACHE_OPTIONS,
               connection: url,
               metadata: stripped,
             }) as Loose;
@@ -2722,6 +2730,7 @@ Deno.test('M2 read path', async (t) => {
             const alien = structuredClone(metadata) as Loose;
             alien.models.user.columns.name.decode = 'martian';
             const alienClient = createClient({
+              cache: CACHE_OPTIONS,
               connection: sql,
               metadata: alien,
               custom: custom as never,

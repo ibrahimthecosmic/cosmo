@@ -7,10 +7,12 @@ import { CosmoError } from './errors.ts';
 import {
   allOf,
   colRef,
+  constant,
   type Ctx,
   i18nLateral,
   joinFragments,
   newScope,
+  type Path,
   type Scope,
   scopeFrom,
   softDeletePredicate,
@@ -27,6 +29,8 @@ import {
   liveListStatement,
   orderDirOf,
   orderSuffix,
+  pageLimit,
+  pageLimits,
   valueDecoder,
   valueExpr,
 } from './compile.ts';
@@ -187,7 +191,9 @@ export function compileAggregate(
   const preds: Fragment[] = [];
   const softDelete = softDeletePredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
-  const where = compileWhere(ctx, scope, query.where as Rec | undefined);
+  const where = compileWhere(ctx, scope, query.where as Rec | undefined, [
+    'where',
+  ]);
   if (where !== undefined) preds.push(where);
   const items = entries.map((entry) =>
     sql`${entry.value.expr} as ${sql(entry.alias)}`
@@ -211,14 +217,18 @@ function compileHaving(
   ctx: Ctx,
   scope: Scope,
   having: Rec,
+  at: Path,
 ): Fragment | undefined {
   const { sql } = ctx;
   const preds: Fragment[] = [];
   for (const [key, value] of Object.entries(having)) {
     if (value === undefined) continue;
     if (key === 'AND' || key === 'OR') {
-      const parts = (Array.isArray(value) ? value : [value])
-        .map((entry) => compileHaving(ctx, scope, entry as Rec))
+      const entries = Array.isArray(value)
+        ? value.map((entry, index) => [entry, [...at, key, index]])
+        : [[value, [...at, key]]];
+      const parts = (entries as [Rec, Path][])
+        .map(([entry, entryAt]) => compileHaving(ctx, scope, entry, entryAt))
         .filter((part): part is Fragment => part !== undefined);
       if (parts.length > 0) {
         preds.push(
@@ -226,21 +236,54 @@ function compileHaving(
         );
       }
     } else if (key === 'NOT') {
-      const inner = compileHaving(ctx, scope, value as Rec);
+      const inner = compileHaving(ctx, scope, value as Rec, [...at, 'NOT']);
       if (inner !== undefined) preds.push(sql`not (${inner})`);
     } else if (isAggBlock(key)) {
       for (const [name, condition] of Object.entries(value as Rec)) {
         if (condition === undefined) continue;
         const cell = aggValue(ctx, scope, key, name, 'native');
         preds.push(
-          compileValueCondition(ctx, cell.expr, cell.column, condition),
+          compileValueCondition(ctx, cell.expr, cell.column, condition, [
+            ...at,
+            key,
+            name,
+          ]),
         );
       }
     } else {
-      preds.push(compileFieldCondition(ctx, scope, key, value));
+      preds.push(compileFieldCondition(ctx, scope, key, value, [...at, key]));
     }
   }
   return allOf(ctx, preds);
+}
+
+/** OrderByGroupBy: scalar keys order by the grouped column; aggregate
+ * blocks order by the aggregate expression. */
+function groupOrder(
+  ctx: Ctx,
+  scope: Scope,
+  query: Rec,
+): { expr: Fragment; suffix: string }[] {
+  const orderItems: { expr: Fragment; suffix: string }[] = [];
+  for (const [key, value] of Object.entries((query.orderBy ?? {}) as Rec)) {
+    if (value === undefined) continue;
+    if (isAggBlock(key)) {
+      for (const [name, dir] of Object.entries(value as Rec)) {
+        if (dir === undefined) continue;
+        orderItems.push({
+          expr: aggValue(ctx, scope, key, name, 'native').expr,
+          suffix: orderSuffix(orderDirOf(dir)),
+        });
+      }
+    } else {
+      for (
+        const item of buildOrder(ctx, scope, { [key]: value }, ['orderBy'])
+      ) {
+        orderItems.push({ expr: item.expr, suffix: orderSuffix(item) });
+      }
+    }
+  }
+  return orderItems;
 }
 
 export interface CompiledGroupBy {
@@ -266,32 +309,16 @@ export function compileGroupBy(
   const preds: Fragment[] = [];
   const softDelete = softDeletePredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
-  const where = compileWhere(ctx, scope, query.where as Rec | undefined);
+  const where = compileWhere(ctx, scope, query.where as Rec | undefined, [
+    'where',
+  ]);
   if (where !== undefined) preds.push(where);
 
   const having = query.having === undefined
     ? undefined
-    : compileHaving(ctx, scope, query.having as Rec);
+    : compileHaving(ctx, scope, query.having as Rec, ['having']);
 
-  // OrderByGroupBy: scalar keys order by the grouped column; aggregate
-  // blocks order by the aggregate expression.
-  const orderItems: { expr: Fragment; suffix: string }[] = [];
-  for (const [key, value] of Object.entries((query.orderBy ?? {}) as Rec)) {
-    if (value === undefined) continue;
-    if (isAggBlock(key)) {
-      for (const [name, dir] of Object.entries(value as Rec)) {
-        if (dir === undefined) continue;
-        orderItems.push({
-          expr: aggValue(ctx, scope, key, name, 'native').expr,
-          suffix: orderSuffix(orderDirOf(dir)),
-        });
-      }
-    } else {
-      for (const item of buildOrder(ctx, scope, { [key]: value })) {
-        orderItems.push({ expr: item.expr, suffix: orderSuffix(item) });
-      }
-    }
-  }
+  const orderItems = groupOrder(ctx, scope, query);
 
   const items = [
     ...byItems.map((item) => sql`${item.expr} as ${sql(item.prop)}`),
@@ -318,15 +345,13 @@ export function compileGroupBy(
       )
     }`;
   }
-  if (query.pageSize !== undefined) {
-    const page = (query.page as number | undefined) ?? 1;
-    const offset = (page - 1) * (query.pageSize as number);
-    statement = offset === 0
-      ? sql`${statement} limit ${query.pageSize as number}`
-      : sql`${statement} limit ${query.pageSize as number} offset ${offset}`;
-  } else if (query.page !== undefined) {
-    throw new CosmoError('cosmo: `page` requires `pageSize`');
-  }
+  const limits = pageLimits(
+    ctx,
+    query.page as number | undefined,
+    query.pageSize as number | undefined,
+    [],
+  );
+  if (limits !== undefined) statement = sql`${statement} ${limits}`;
 
   return {
     statement,
@@ -374,34 +399,22 @@ export function compileGroupByLive(
   const preds: Fragment[] = [];
   const softDelete = softDeletePredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
-  const where = compileWhere(ctx, scope, query.where as Rec | undefined);
+  const where = compileWhere(ctx, scope, query.where as Rec | undefined, [
+    'where',
+  ]);
   if (where !== undefined) preds.push(where);
 
   const having = query.having === undefined
     ? undefined
-    : compileHaving(ctx, scope, query.having as Rec);
+    : compileHaving(ctx, scope, query.having as Rec, ['having']);
 
-  const orderItems: { expr: Fragment; suffix: string }[] = [];
-  for (const [key, value] of Object.entries((query.orderBy ?? {}) as Rec)) {
-    if (value === undefined) continue;
-    if (isAggBlock(key)) {
-      for (const [name, dir] of Object.entries(value as Rec)) {
-        if (dir === undefined) continue;
-        orderItems.push({
-          expr: aggValue(ctx, scope, key, name, 'native').expr,
-          suffix: orderSuffix(orderDirOf(dir)),
-        });
-      }
-    } else {
-      for (const item of buildOrder(ctx, scope, { [key]: value })) {
-        orderItems.push({ expr: item.expr, suffix: orderSuffix(item) });
-      }
-    }
-  }
+  const orderItems = groupOrder(ctx, scope, query);
 
   const pairs = [
-    ...byItems.map((item) => sql`${item.prop}::text, ${item.expr}`),
-    ...entries.map((entry) => sql`${entry.alias}::text, ${entry.value.expr}`),
+    ...byItems.map((item) => sql`${constant(item.prop)}::text, ${item.expr}`),
+    ...entries.map((entry) =>
+      sql`${constant(entry.alias)}::text, ${entry.value.expr}`
+    ),
   ];
   const orderAliases = orderItems.map((item, index) => ({
     alias: `__o${index}`,
@@ -434,13 +447,10 @@ export function compileGroupByLive(
   if (pageSize === undefined && page !== undefined) {
     throw new CosmoError('cosmo: `page` requires `pageSize`');
   }
-  const limit = pageSize === undefined
-    ? undefined
-    : { pageSize, offset: ((page ?? 1) - 1) * pageSize };
   const statement = liveListStatement(
     ctx,
     { query: grouped, orderAliases },
-    limit,
+    pageLimit(ctx, page, pageSize),
     [sql`(select count(*) from q) as n`],
   );
 

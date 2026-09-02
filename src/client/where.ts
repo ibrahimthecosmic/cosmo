@@ -1,35 +1,39 @@
 // WHERE compilation: the per-family operator matrix (src/types/operators.ts
 // is the authored surface; metadata decode families pick the roster), the
 // logical closers, and relation predicates as EXISTS subqueries. Everything
-// composes into the enclosing single statement.
+// composes into the enclosing single statement. Every query value reaches
+// its fragment through `param` with its path in the query object
+// (specs/statement-cache.md "Values and shape").
 import type { Fragment } from 'postgres';
 import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
 import { CosmoError } from './errors.ts';
 import {
   allOf,
   colRef,
+  constant,
   type Ctx,
   i18nLateral,
   joinFragments,
+  langParam,
+  markLang,
+  param,
+  type Path,
   relationJoin,
   type Scope,
   softDeletePredicate,
 } from './context.ts';
 import { columnOf } from './schema.ts';
 
-/** postgres.js accepts primitives/Date/Uint8Array/arrays; the compiler's
- * values arrive as unknown. */
-function param(value: unknown): never {
-  return value as never;
-}
-
 interface OpEnv {
   ctx: Ctx;
   expr: Fragment;
   column: ColumnMeta;
+  /** Path of the condition object the operators are read from. */
+  at: Path;
 }
 
-type OpBuilder = (env: OpEnv, value: unknown) => Fragment;
+/** `value` sits at `at` in the query. */
+type OpBuilder = (env: OpEnv, value: unknown, at: Path) => Fragment;
 type Roster = Record<string, OpBuilder>;
 
 /** Synthetic column meta for derived numeric expressions (lengths, counts) —
@@ -64,15 +68,27 @@ export function arrayLiteral(values: readonly unknown[]): string {
   return `{${parts.join(',')}}`;
 }
 
+const arrayParam = (value: unknown) => arrayLiteral(value as unknown[]);
+
 /** `<expr> = any($1::<type>[])` — the array rides as literal text and the
  * explicit cast resolves it, so the server never has to infer an anyarray
  * type. `pgType` comes from format_type() via the metadata, so the text is
- * generated, not user input. */
-function anyList(env: OpEnv, values: unknown[], negate: boolean): Fragment {
+ * generated, not user input. `element` maps each element before the literal
+ * renders (range values). */
+function anyList(
+  env: OpEnv,
+  values: unknown[],
+  at: Path,
+  negate: boolean,
+  element?: (value: unknown) => unknown,
+): Fragment {
   const { sql } = env.ctx;
   if (values.length === 0) return negate ? sql`true` : sql`false`;
   const cast = sql.unsafe(`::${env.column.pgType}[]`);
-  const list = sql`${arrayLiteral(values)}${cast}`;
+  const transform = element === undefined
+    ? arrayParam
+    : (value: unknown) => arrayLiteral((value as unknown[]).map(element));
+  const list = sql`${param(env.ctx, at, values, { transform })}${cast}`;
   return negate
     ? sql`not (${env.expr} = any(${list}))`
     : sql`${env.expr} = any(${list})`;
@@ -82,41 +98,60 @@ function likeEscape(value: string): string {
   return value.replaceAll(/[\\%_]/g, (char) => `\\${char}`);
 }
 
+const likeContains = (value: unknown) => `%${likeEscape(value as string)}%`;
+const likeStartsWith = (value: unknown) => `${likeEscape(value as string)}%`;
+const likeEndsWith = (value: unknown) => `%${likeEscape(value as string)}`;
+
 // ---------------------- shared builders ----------------------
 
 const identityOps: Roster = {
-  eq: (env, value) => env.ctx.sql`${env.expr} = ${param(value)}`,
-  neq: (env, value) => env.ctx.sql`${env.expr} <> ${param(value)}`,
-  in: (env, value) => anyList(env, value as unknown[], false),
-  notIn: (env, value) => anyList(env, value as unknown[], true),
+  eq: (env, value, at) =>
+    env.ctx.sql`${env.expr} = ${param(env.ctx, at, value)}`,
+  neq: (env, value, at) =>
+    env.ctx.sql`${env.expr} <> ${param(env.ctx, at, value)}`,
+  in: (env, value, at) => anyList(env, value as unknown[], at, false),
+  notIn: (env, value, at) => anyList(env, value as unknown[], at, true),
 };
 
 const compareOps: Roster = {
   ...identityOps,
-  lt: (env, value) => env.ctx.sql`${env.expr} < ${param(value)}`,
-  lte: (env, value) => env.ctx.sql`${env.expr} <= ${param(value)}`,
-  gt: (env, value) => env.ctx.sql`${env.expr} > ${param(value)}`,
-  gte: (env, value) => env.ctx.sql`${env.expr} >= ${param(value)}`,
+  lt: (env, value, at) =>
+    env.ctx.sql`${env.expr} < ${param(env.ctx, at, value)}`,
+  lte: (env, value, at) =>
+    env.ctx.sql`${env.expr} <= ${param(env.ctx, at, value)}`,
+  gt: (env, value, at) =>
+    env.ctx.sql`${env.expr} > ${param(env.ctx, at, value)}`,
+  gte: (env, value, at) =>
+    env.ctx.sql`${env.expr} >= ${param(env.ctx, at, value)}`,
 };
 
 const stringOps: Roster = {
   ...identityOps,
-  contains: (env, value) =>
-    env.ctx.sql`${env.expr} like ${`%${likeEscape(value as string)}%`}`,
-  startsWith: (env, value) =>
-    env.ctx.sql`${env.expr} like ${`${likeEscape(value as string)}%`}`,
-  endsWith: (env, value) =>
-    env.ctx.sql`${env.expr} like ${`%${likeEscape(value as string)}`}`,
-  like: (env, value) => env.ctx.sql`${env.expr} like ${param(value)}`,
-  iLike: (env, value) => env.ctx.sql`${env.expr} ilike ${param(value)}`,
-  similarTo: (env, value) =>
-    env.ctx.sql`${env.expr} similar to ${param(value)}`,
-  length: (env, value) =>
+  contains: (env, value, at) =>
+    env.ctx.sql`${env.expr} like ${
+      param(env.ctx, at, value, { transform: likeContains })
+    }`,
+  startsWith: (env, value, at) =>
+    env.ctx.sql`${env.expr} like ${
+      param(env.ctx, at, value, { transform: likeStartsWith })
+    }`,
+  endsWith: (env, value, at) =>
+    env.ctx.sql`${env.expr} like ${
+      param(env.ctx, at, value, { transform: likeEndsWith })
+    }`,
+  like: (env, value, at) =>
+    env.ctx.sql`${env.expr} like ${param(env.ctx, at, value)}`,
+  iLike: (env, value, at) =>
+    env.ctx.sql`${env.expr} ilike ${param(env.ctx, at, value)}`,
+  similarTo: (env, value, at) =>
+    env.ctx.sql`${env.expr} similar to ${param(env.ctx, at, value)}`,
+  length: (env, value, at) =>
     compileOps(
       {
         ctx: env.ctx,
         expr: env.ctx.sql`char_length(${env.expr})`,
         column: NUMBER_COLUMN,
+        at,
       },
       compareOps,
       value as Record<string, unknown>,
@@ -130,38 +165,54 @@ const booleanOps: Roster = {
 
 // ---------------------- PostGIS (specs/postgis.md) ----------------------
 
-function geoValue(env: OpEnv, value: unknown): Fragment {
-  const { sql } = env.ctx;
-  const { srid, ...shape } = value as { srid?: number };
-  // The metadata always records a geo column's SRID (4326 assumed for bare
-  // columns — plans/implementation-state.md).
+/** The GeoJSON text of a geo carrier, `srid` stripped (it rides beside the
+ * GeoJSON members — specs/postgis.md). */
+export function geoJsonOf(value: unknown): string {
+  const { srid: _srid, ...shape } = value as { srid?: number };
+  return JSON.stringify(shape);
+}
+
+/** The carrier's SRID, else the column's (the metadata always records a geo
+ * column's SRID — 4326 assumed for bare columns,
+ * plans/implementation-state.md). */
+export function sridOf(column: ColumnMeta): (value: unknown) => unknown {
+  return (value) => (value as { srid?: number }).srid ?? column.srid;
+}
+
+/** `ST_SetSRID(ST_GeomFromGeoJSON($json), $srid)` for the geo value at
+ * `at`, cast to geography for geography columns. */
+export function geoExpr(
+  ctx: Ctx,
+  column: ColumnMeta,
+  value: unknown,
+  at: Path,
+): Fragment {
+  const { sql } = ctx;
   const geometry = sql`ST_SetSRID(ST_GeomFromGeoJSON(${
-    JSON.stringify(shape)
-  }), ${(srid ?? env.column.srid) as number})`;
-  return env.column.decode === 'geography'
-    ? sql`${geometry}::geography`
-    : geometry;
+    param(ctx, at, value, { transform: geoJsonOf })
+  }), ${param(ctx, at, value, { transform: sridOf(column) })})`;
+  return column.decode === 'geography' ? sql`${geometry}::geography` : geometry;
 }
 
 function geoFn(name: string): OpBuilder {
-  return (env, value) =>
+  return (env, value, at) =>
     env.ctx.sql`${env.ctx.sql.unsafe(name)}(${env.expr}, ${
-      geoValue(env, value)
+      geoExpr(env.ctx, env.column, value, at)
     })`;
 }
 
 const geographyOps: Roster = {
-  dWithin: (env, value) => {
+  dWithin: (env, value, at) => {
     const { from, distance } = value as { from: unknown; distance: number };
     return env.ctx.sql`ST_DWithin(${env.expr}, ${
-      geoValue(env, from)
-    }, ${distance})`;
+      geoExpr(env.ctx, env.column, from, [...at, 'from'])
+    }, ${param(env.ctx, [...at, 'distance'], distance)})`;
   },
   intersects: geoFn('ST_Intersects'),
   covers: geoFn('ST_Covers'),
   coveredBy: geoFn('ST_CoveredBy'),
-  bboxIntersects: (env, value) =>
-    env.ctx.sql`${env.expr} && ${geoValue(env, value)}`,
+  bboxIntersects: (env, value, at) =>
+    env.ctx.sql`${env.expr} && ${geoExpr(env.ctx, env.column, value, at)}`,
 };
 
 const geometryOps: Roster = {
@@ -196,16 +247,16 @@ export function rangeLiteral(value: unknown): string {
   return `${bounds[0]}${lower},${upper}${bounds[1]}`;
 }
 
-function rangeValue(env: OpEnv, value: unknown): Fragment {
-  return env.ctx.sql`${rangeLiteral(value)}${
+function rangeValue(env: OpEnv, value: unknown, at: Path): Fragment {
+  return env.ctx.sql`${param(env.ctx, at, value, { transform: rangeLiteral })}${
     env.ctx.sql.unsafe(`::${env.column.pgType}`)
   }`;
 }
 
 function rangeOp(operator: string): OpBuilder {
-  return (env, value) =>
+  return (env, value, at) =>
     env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
-      rangeValue(env, value)
+      rangeValue(env, value, at)
     }`;
 }
 
@@ -219,12 +270,14 @@ const RANGE_ELEMENT_TYPES: Record<string, string> = {
 };
 
 const rangeOps: Roster = {
-  eq: (env, value) => env.ctx.sql`${env.expr} = ${rangeValue(env, value)}`,
-  neq: (env, value) => env.ctx.sql`${env.expr} <> ${rangeValue(env, value)}`,
-  in: (env, value) =>
-    anyList(env, (value as unknown[]).map(rangeLiteral), false),
-  notIn: (env, value) =>
-    anyList(env, (value as unknown[]).map(rangeLiteral), true),
+  eq: (env, value, at) =>
+    env.ctx.sql`${env.expr} = ${rangeValue(env, value, at)}`,
+  neq: (env, value, at) =>
+    env.ctx.sql`${env.expr} <> ${rangeValue(env, value, at)}`,
+  in: (env, value, at) =>
+    anyList(env, value as unknown[], at, false, rangeLiteral),
+  notIn: (env, value, at) =>
+    anyList(env, value as unknown[], at, true, rangeLiteral),
   overlaps: rangeOp('&&'),
   contains: rangeOp('@>'),
   containedBy: rangeOp('<@'),
@@ -233,9 +286,9 @@ const rangeOps: Roster = {
   strictlyRight: rangeOp('>>'),
   notExtendsRight: rangeOp('&<'),
   notExtendsLeft: rangeOp('&>'),
-  containsElement: (env, value) => {
+  containsElement: (env, value, at) => {
     const flavor = env.column.decode.slice('range:'.length);
-    return env.ctx.sql`${env.expr} @> ${param(value)}${
+    return env.ctx.sql`${env.expr} @> ${param(env.ctx, at, value)}${
       env.ctx.sql.unsafe(`::${RANGE_ELEMENT_TYPES[flavor]}`)
     }`;
   },
@@ -244,9 +297,9 @@ const rangeOps: Roster = {
 // ---------------------- scalar lists ----------------------
 
 function listCompare(operator: string): OpBuilder {
-  return (env, value) =>
+  return (env, value, at) =>
     env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
-      arrayLiteral(value as unknown[])
+      param(env.ctx, at, value, { transform: arrayParam })
     }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`;
 }
 
@@ -260,12 +313,13 @@ const scalarListOps: Roster = {
   contains: listCompare('@>'),
   containedBy: listCompare('<@'),
   overlap: listCompare('&&'),
-  length: (env, value) =>
+  length: (env, value, at) =>
     compileOps(
       {
         ctx: env.ctx,
         expr: env.ctx.sql`coalesce(cardinality(${env.expr}), 0)`,
         column: NUMBER_COLUMN,
+        at,
       },
       compareOps,
       value as Record<string, unknown>,
@@ -274,27 +328,40 @@ const scalarListOps: Roster = {
 
 // ---------------------- full-text search ----------------------
 
-/** `websearch_to_tsquery` with the regconfig the metadata records for the
- * column (specs/full-text-search.md): translated sources map the query's
- * resolved lang through `configs` (`config` is the CASE's default);
- * untranslated columns carry a single `config`. No recorded config leaves
- * the server's `default_text_search_config` in charge. */
+/** The regconfig the metadata records for `column` under `lang`
+ * (specs/full-text-search.md): translated sources map through `configs`
+ * (`config` is the CASE's default); untranslated columns carry a single
+ * `config`. */
+function tsConfigOf(column: ColumnMeta, lang: unknown): string | undefined {
+  return column.configs?.[(lang as string | undefined) ?? ''] ?? column.config;
+}
+
+/** `websearch_to_tsquery` with the column's regconfig for the query's
+ * resolved lang. No recorded config leaves the server's
+ * `default_text_search_config` in charge. The query text sits at `at`. */
 export function tsQuery(
   ctx: Ctx,
   column: ColumnMeta,
   query: unknown,
+  at: Path,
 ): Fragment {
-  const config = column.configs?.[ctx.lang ?? ''] ?? column.config;
+  const config = tsConfigOf(column, ctx.lang);
+  // Whether a regconfig arm exists depends on the lang's value — a query
+  // lang carries that in its shape marker (per column: configs differ).
+  markLang(ctx, {
+    name: `lang:tsconfig:${column.column}`,
+    of: (lang) => tsConfigOf(column, lang) === undefined ? '0' : '1',
+  });
   return config === undefined
-    ? ctx.sql`websearch_to_tsquery(${param(query)})`
-    : ctx.sql`websearch_to_tsquery(${param(config)}::regconfig, ${
-      param(query)
-    })`;
+    ? ctx.sql`websearch_to_tsquery(${param(ctx, at, query)})`
+    : ctx.sql`websearch_to_tsquery(${
+      langParam(ctx, { transform: (lang) => tsConfigOf(column, lang) })
+    }::regconfig, ${param(ctx, at, query)})`;
 }
 
 const tsVectorOps: Roster = {
-  query: (env, value) =>
-    env.ctx.sql`${env.expr} @@ ${tsQuery(env.ctx, env.column, value)}`,
+  query: (env, value, at) =>
+    env.ctx.sql`${env.expr} @@ ${tsQuery(env.ctx, env.column, value, at)}`,
 };
 
 // ---------------------- JSON (shape-driven) ----------------------
@@ -334,22 +401,31 @@ function inferJsonMode(cond: Record<string, unknown>): JsonMode {
   return 'string';
 }
 
+/** `sql.json(value)` as a param transform — the driver serializes it under
+ * the json type. */
+export function jsonParam(ctx: Ctx): (value: unknown) => unknown {
+  return (value) => ctx.sql.json(value as never);
+}
+
 function jsonPredicate(
   env: OpEnv,
   jsonExpr: Fragment,
   condition: unknown,
   mode: JsonMode | undefined,
+  at: Path,
 ): Fragment {
   const { sql } = env.ctx;
   if (typeof condition === 'boolean') {
     // A boolean leaf's condition IS the expected value (JsonFilter<'boolean'>).
-    return sql`(${jsonExpr} #>> '{}')::boolean = ${condition}`;
+    return sql`(${jsonExpr} #>> '{}')::boolean = ${
+      param(env.ctx, at, condition)
+    }`;
   }
   const cond = condition as Record<string, unknown>;
   const resolved = mode ?? inferJsonMode(cond);
   if (resolved === 'string') {
     return compileOps(
-      { ctx: env.ctx, expr: sql`${jsonExpr} #>> '{}'`, column: env.column },
+      { ctx: env.ctx, expr: sql`${jsonExpr} #>> '{}'`, column: env.column, at },
       stringOps,
       cond,
     );
@@ -360,6 +436,7 @@ function jsonPredicate(
         ctx: env.ctx,
         expr: sql`(${jsonExpr} #>> '{}')::numeric`,
         column: NUMBER_COLUMN,
+        at,
       },
       compareOps,
       cond,
@@ -371,20 +448,34 @@ function jsonPredicate(
         ctx: env.ctx,
         expr: sql`(${jsonExpr} #>> '{}')::boolean`,
         column: env.column,
+        at,
       },
       booleanOps,
       cond,
     );
   }
+  const json = jsonParam(env.ctx);
   const preds: Fragment[] = [];
   if (cond.eq !== undefined) {
-    preds.push(sql`${jsonExpr} = ${sql.json(cond.eq as never)}::jsonb`);
+    preds.push(
+      sql`${jsonExpr} = ${
+        param(env.ctx, [...at, 'eq'], cond.eq, { transform: json })
+      }::jsonb`,
+    );
   }
   if (cond.neq !== undefined) {
-    preds.push(sql`${jsonExpr} <> ${sql.json(cond.neq as never)}::jsonb`);
+    preds.push(
+      sql`${jsonExpr} <> ${
+        param(env.ctx, [...at, 'neq'], cond.neq, { transform: json })
+      }::jsonb`,
+    );
   }
   if (cond.contains !== undefined) {
-    preds.push(sql`${jsonExpr} @> ${sql.json(cond.contains as never)}::jsonb`);
+    preds.push(
+      sql`${jsonExpr} @> ${
+        param(env.ctx, [...at, 'contains'], cond.contains, { transform: json })
+      }::jsonb`,
+    );
   }
   if (resolved === 'array') {
     if (cond.length !== undefined) {
@@ -393,6 +484,7 @@ function jsonPredicate(
           ctx: env.ctx,
           expr: sql`jsonb_array_length(${jsonExpr})`,
           column: NUMBER_COLUMN,
+          at: [...at, 'length'],
         },
         compareOps,
         cond.length as Record<string, unknown>,
@@ -405,9 +497,12 @@ function jsonPredicate(
       preds.push(jsonPredicate(
         env,
         // The cast disambiguates -> (jsonb, int) from -> (jsonb, text).
-        sql`${jsonExpr} -> ${filter.index}::int`,
+        sql`${jsonExpr} -> ${
+          param(env.ctx, [...at, 'filter', 'index'], filter.index)
+        }::int`,
         filter.condition,
         filter.as,
+        [...at, 'filter', 'condition'],
       ));
     }
   } else {
@@ -417,6 +512,7 @@ function jsonPredicate(
           ctx: env.ctx,
           expr: sql`array(select jsonb_object_keys(${jsonExpr}))`,
           column: { ...NUMBER_COLUMN, pgType: 'text[]' },
+          at: [...at, 'keys'],
         },
         scalarListOps,
         cond.keys as Record<string, unknown>,
@@ -428,9 +524,12 @@ function jsonPredicate(
     if (filter !== undefined) {
       preds.push(jsonPredicate(
         env,
-        sql`${jsonExpr} -> ${filter.key}::text`,
+        sql`${jsonExpr} -> ${
+          param(env.ctx, [...at, 'filter', 'key'], filter.key)
+        }::text`,
         filter.condition,
         undefined,
+        [...at, 'filter', 'condition'],
       ));
     }
   }
@@ -454,7 +553,7 @@ function compileJsonOperators(
   for (const [key, value] of Object.entries(cond)) {
     if (value === undefined || key === 'as') continue;
     if (key === 'where') {
-      preds.push(jsonPredicate(env, jsonExpr, value, as));
+      preds.push(jsonPredicate(env, jsonExpr, value, as, [...env.at, 'where']));
     } else if (key === 'isNull') {
       preds.push(
         value === true
@@ -464,12 +563,24 @@ function compileJsonOperators(
     } else if (key === 'NOT') {
       preds.push(
         sql`not (${
-          compileJsonOperators(env, value as Record<string, unknown>, as)
+          compileJsonOperators(
+            { ...env, at: [...env.at, 'NOT'] },
+            value as Record<string, unknown>,
+            as,
+          )
         })`,
       );
     } else if (key === 'AND' || key === 'OR') {
-      const parts = (Array.isArray(value) ? value : [value]).map((entry) =>
-        compileJsonOperators(env, entry as Record<string, unknown>, as)
+      const parts = logicalParts(
+        env.at,
+        key,
+        value,
+        (entry, at) =>
+          compileJsonOperators(
+            { ...env, at },
+            entry as Record<string, unknown>,
+            as,
+          ),
       );
       preds.push(
         sql`(${
@@ -485,6 +596,20 @@ function compileJsonOperators(
 }
 
 // ---------------------- dispatch ----------------------
+
+/** Compile the entries of an `AND`/`OR` value (one object or an array of
+ * them) with each entry's own path. */
+function logicalParts<T>(
+  at: Path,
+  key: string,
+  value: unknown,
+  compile: (entry: unknown, at: Path) => T,
+): T[] {
+  if (Array.isArray(value)) {
+    return value.map((entry, index) => compile(entry, [...at, key, index]));
+  }
+  return [compile(value, [...at, key])];
+}
 
 const FAMILY_ROSTERS: Record<string, Roster> = {
   string: stringOps,
@@ -531,11 +656,21 @@ function compileOps(
       );
     } else if (key === 'NOT') {
       preds.push(
-        sql`not (${compileOps(env, roster, value as Record<string, unknown>)})`,
+        sql`not (${
+          compileOps(
+            { ...env, at: [...env.at, 'NOT'] },
+            roster,
+            value as Record<string, unknown>,
+          )
+        })`,
       );
     } else if (key === 'AND' || key === 'OR') {
-      const parts = (Array.isArray(value) ? value : [value]).map((entry) =>
-        compileOps(env, roster, entry as Record<string, unknown>)
+      const parts = logicalParts(
+        env.at,
+        key,
+        value,
+        (entry, at) =>
+          compileOps({ ...env, at }, roster, entry as Record<string, unknown>),
       );
       preds.push(
         sql`(${
@@ -547,7 +682,7 @@ function compileOps(
       if (builder === undefined) {
         throw new CosmoError(`cosmo: unknown operator '${key}'`);
       }
-      preds.push(builder(env, value));
+      preds.push(builder(env, value, [...env.at, key]));
     }
   }
   if (preds.length === 0) return sql`true`;
@@ -556,20 +691,22 @@ function compileOps(
 
 /** One condition against an arbitrary expression: shorthand values mean
  * equality; operator objects dispatch through the column's family roster.
- * Shared by field conditions and HAVING's aggregate blocks. */
+ * Shared by field conditions and HAVING's aggregate blocks. `at` is the
+ * condition's path in the query. */
 export function compileValueCondition(
   ctx: Ctx,
   expr: Fragment,
   column: ColumnMeta,
   condition: unknown,
+  at: Path,
 ): Fragment {
-  const env: OpEnv = { ctx, expr, column };
+  const env: OpEnv = { ctx, expr, column, at };
   if (condition === null) return ctx.sql`${expr} is null`;
   if (
     typeof condition !== 'object' || condition instanceof Date ||
     condition instanceof Uint8Array
   ) {
-    return identityOps.eq(env, condition);
+    return identityOps.eq(env, condition, at);
   }
   if (column.decode === 'json') {
     return compileJsonOperators(env, condition as Record<string, unknown>);
@@ -588,6 +725,7 @@ export function compileFieldCondition(
   scope: Scope,
   prop: string,
   condition: unknown,
+  at: Path,
 ): Fragment {
   const column = columnOf(scope.model, prop);
   const args = typeof condition === 'object' && condition !== null
@@ -598,6 +736,7 @@ export function compileFieldCondition(
     colRef(ctx, scope, prop, args),
     column,
     condition,
+    at,
   );
 }
 
@@ -609,6 +748,7 @@ function existsRelation(
   relation: RelationMeta,
   targetKey: string,
   innerWhere: Record<string, unknown> | undefined,
+  at: Path,
   options: { negate?: boolean; negateInner?: boolean } = {},
 ): Fragment {
   const { sql } = ctx;
@@ -621,7 +761,7 @@ function existsRelation(
   const preds: Fragment[] = [joined];
   const softDelete = softDeletePredicate(ctx, target, {});
   if (softDelete !== undefined) preds.push(softDelete);
-  const inner = compileWhere(ctx, target, innerWhere);
+  const inner = compileWhere(ctx, target, innerWhere, at);
   if (options.negateInner === true) {
     // `every P` ≡ no related row violating P.
     preds.push(inner === undefined ? sql`false` : sql`not (${inner})`);
@@ -641,6 +781,7 @@ function relationPredicate(
   scope: Scope,
   relation: RelationMeta,
   value: unknown,
+  at: Path,
 ): Fragment {
   const { sql } = ctx;
   if (relation.discriminator !== undefined) {
@@ -651,8 +792,8 @@ function relationPredicate(
     const inner = value === null ? undefined : value as Record<string, unknown>;
     const arms = Object.entries(relation.discriminator.map).map(
       ([discValue, targetKey]) =>
-        sql`(${disc}::text = ${discValue} and ${
-          existsRelation(ctx, scope, relation, targetKey, inner)
+        sql`(${disc}::text = ${constant(discValue)} and ${
+          existsRelation(ctx, scope, relation, targetKey, inner, at)
         })`,
     );
     const anyArm = sql`(${joinFragments(ctx, arms, ' or ')})`;
@@ -666,22 +807,34 @@ function relationPredicate(
       )
     ) {
       if (inner === undefined) continue;
+      const innerAt = [...at, key];
       if (key === 'some') {
         preds.push(
-          existsRelation(ctx, scope, relation, relation.target, inner),
+          existsRelation(ctx, scope, relation, relation.target, inner, innerAt),
         );
       } else if (key === 'none') {
         preds.push(
-          existsRelation(ctx, scope, relation, relation.target, inner, {
-            negate: true,
-          }),
+          existsRelation(
+            ctx,
+            scope,
+            relation,
+            relation.target,
+            inner,
+            innerAt,
+            { negate: true },
+          ),
         );
       } else if (key === 'every') {
         preds.push(
-          existsRelation(ctx, scope, relation, relation.target, inner, {
-            negate: true,
-            negateInner: true,
-          }),
+          existsRelation(
+            ctx,
+            scope,
+            relation,
+            relation.target,
+            inner,
+            innerAt,
+            { negate: true, negateInner: true },
+          ),
         );
       } else {
         throw new CosmoError(`cosmo: unknown relation filter '${key}'`);
@@ -692,9 +845,15 @@ function relationPredicate(
   }
   // to-one: null means "no related row"; an object is a condition on it.
   if (value === null) {
-    return existsRelation(ctx, scope, relation, relation.target, undefined, {
-      negate: true,
-    });
+    return existsRelation(
+      ctx,
+      scope,
+      relation,
+      relation.target,
+      undefined,
+      at,
+      { negate: true },
+    );
   }
   return existsRelation(
     ctx,
@@ -702,15 +861,19 @@ function relationPredicate(
     relation,
     relation.target,
     value as Record<string, unknown>,
+    at,
   );
 }
 
 /** Compile a Where object for `scope`. Returns undefined for an empty
- * filter so callers can skip the clause entirely. */
+ * filter so callers can skip the clause entirely. `at` is the where
+ * object's path in the query (`['where']`, `['include', 'posts', 'where']`,
+ * …). */
 export function compileWhere(
   ctx: Ctx,
   scope: Scope,
   where: Record<string, unknown> | undefined,
+  at: Path,
 ): Fragment | undefined {
   if (where === undefined) return undefined;
   const { sql } = ctx;
@@ -718,10 +881,13 @@ export function compileWhere(
   for (const [key, value] of Object.entries(where)) {
     if (value === undefined) continue;
     if (key === 'AND' || key === 'OR') {
-      const parts = (Array.isArray(value) ? value : [value])
-        .map((entry) =>
-          compileWhere(ctx, scope, entry as Record<string, unknown>)
-        )
+      const parts = logicalParts(
+        at,
+        key,
+        value,
+        (entry, entryAt) =>
+          compileWhere(ctx, scope, entry as Record<string, unknown>, entryAt),
+      )
         .filter((part): part is Fragment => part !== undefined);
       if (parts.length > 0) {
         preds.push(
@@ -729,14 +895,25 @@ export function compileWhere(
         );
       }
     } else if (key === 'NOT') {
-      const inner = compileWhere(ctx, scope, value as Record<string, unknown>);
+      const inner = compileWhere(
+        ctx,
+        scope,
+        value as Record<string, unknown>,
+        [...at, 'NOT'],
+      );
       if (inner !== undefined) preds.push(sql`not (${inner})`);
     } else if (scope.model.meta.relations[key] !== undefined) {
       preds.push(
-        relationPredicate(ctx, scope, scope.model.meta.relations[key], value),
+        relationPredicate(
+          ctx,
+          scope,
+          scope.model.meta.relations[key],
+          value,
+          [...at, key],
+        ),
       );
     } else {
-      preds.push(compileFieldCondition(ctx, scope, key, value));
+      preds.push(compileFieldCondition(ctx, scope, key, value, [...at, key]));
     }
   }
   return allOf(ctx, preds);
