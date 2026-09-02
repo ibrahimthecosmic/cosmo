@@ -304,6 +304,52 @@ export const METADATA: CosmoMetadata = {
       },
       replicaIdentity: 'default',
     },
+    note: {
+      table: 'notes',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: {
+          column: 'id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        kind: {
+          column: 'kind',
+          pgType: 'text',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        subjectId: {
+          column: 'subject_id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: true,
+          auto: false,
+          generated: false,
+        },
+      },
+      primaryKey: ['id'],
+      uniques: {},
+      relations: {
+        // Polymorphic BelongsTo: two discriminator values share one arm.
+        subject: {
+          kind: 'belongsTo',
+          target: 'user',
+          pairs: [['subjectId', 'id']],
+          discriminator: {
+            column: 'kind',
+            map: { user: 'user', post: 'post', legacy: 'post' },
+          },
+        },
+      },
+      replicaIdentity: 'default',
+    },
   },
   enums: {
     role: {

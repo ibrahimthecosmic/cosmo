@@ -21,11 +21,12 @@ import {
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import { compileFieldCondition, compileWhere, tsQuery } from './where.ts';
-import { recordTable } from './footprint.ts';
+import { levelReadsShadow, recordTable, tableKey } from './footprint.ts';
 import {
   type CustomExec,
   type Decoder,
   decoderFor,
+  type KeySource,
   type PropPlan,
   type RowPlan,
   type Transport,
@@ -156,6 +157,7 @@ function buildProjection(
   scope: Scope,
   selection: Selection,
   transport: Transport,
+  level: LevelQuery,
 ): Projection {
   const { sql } = ctx;
   const projection: Projection = { items: [], laterals: [], plan: emptyPlan() };
@@ -176,6 +178,19 @@ function buildProjection(
     };
     projected.set(prop, alias);
   };
+  // A scalar the caller already selected is reused; anything else rides the
+  // statement under an internal alias, stripped after resolution (resolver
+  // PK/deps, live join keys).
+  const internalFor = (source: string): string => {
+    let from = projected.get(source);
+    if (from === undefined) {
+      from = `__i${nextAlias(ctx, '')}`;
+      project(source, undefined, from);
+      projection.plan.internals.push(from);
+    }
+    return from;
+  };
+  const membership: KeySource[] = [];
 
   for (const { prop, args } of selection.scalars) project(prop, args, prop);
 
@@ -189,6 +204,15 @@ function buildProjection(
         : sql`${prop}::text, ${value.expr}`,
     );
     projection.plan.props[prop] = { ...value.plan, alias: prop };
+    if (ctx.membership === true) {
+      membership.push(
+        ...hopSources(ctx, scope, projection, transport, internalFor, {
+          path: prop,
+          relation,
+          arg,
+        }),
+      );
+    }
   }
 
   if (selection.count !== undefined) {
@@ -228,17 +252,6 @@ function buildProjection(
   for (const { prop, args } of selection.customs) {
     const config = ctx.schema.custom[scope.model.key]!.resolvers![prop];
     const fields: CustomExec['fields'] = [];
-    // A scalar the caller already selected is reused; anything else rides
-    // the statement under an internal alias, stripped after resolution.
-    const internalFor = (source: string): string => {
-      let from = projected.get(source);
-      if (from === undefined) {
-        from = `__i${nextAlias(ctx, '')}`;
-        project(source, undefined, from);
-        projection.plan.internals.push(from);
-      }
-      return from;
-    };
     for (const pk of scope.model.meta.primaryKey) {
       fields.push({ name: pk, from: internalFor(pk) });
     }
@@ -260,6 +273,15 @@ function buildProjection(
         projection.plan.props[alias] = { ...value.plan, alias };
         projection.plan.internals.push(alias);
         fields.push({ name: dep, from: alias });
+        if (ctx.membership === true) {
+          membership.push(
+            ...hopSources(ctx, scope, projection, transport, internalFor, {
+              path: dep,
+              relation,
+              arg: depArg,
+            }),
+          );
+        }
       } else {
         fields.push({ name: dep, from: internalFor(dep) });
       }
@@ -271,7 +293,136 @@ function buildProjection(
       fields,
     });
   }
+
+  // i18n shadow rows of this level's rows (specs/subscription-membership.md
+  // "i18n shadow tables"): when nothing but the projection reads the shadow
+  // table, the rows' PKs bound exactly the shadow rows that can matter.
+  // Emitted whether or not the lateral ends up used — an unused shadow table
+  // is not in the footprint, and the subscription ignores sources on tables
+  // it did not register.
+  const i18n = scope.model.meta.i18n;
+  if (
+    ctx.membership === true && i18n !== undefined &&
+    !levelReadsShadow(scope.model, level)
+  ) {
+    const pk = scope.model.meta.primaryKey[0];
+    membership.push({
+      table: tableKey(i18n.schema, i18n.table),
+      column: { ...columnOf(scope.model, pk), column: i18n.parentColumn },
+      alias: internalFor(pk),
+      list: false,
+      path: '$i18n',
+    });
+  }
+  if (membership.length > 0) projection.plan.membership = membership;
   return projection;
+}
+
+/** Membership key sources for one relation hop leaving `parent`
+ * (specs/subscription-membership.md "Key extraction"): the parent-side join
+ * columns ride the parent rows as internals; a through hop additionally
+ * projects, per parent row, the far-side values of *every* join row (not
+ * the surviving target rows — the target level's own where, soft-delete,
+ * window or `limit 1` may hide rows that a later target write brings back).
+ * A polymorphic hop feeds each arm table from the rows whose discriminator
+ * selects it. A join pair whose two columns decode under different families
+ * has no shared canonical form and contributes nothing. */
+function hopSources(
+  ctx: Ctx,
+  parent: Scope,
+  projection: Projection,
+  transport: Transport,
+  internalFor: (prop: string) => string,
+  hop: { path: string; relation: RelationMeta; arg: unknown },
+): KeySource[] {
+  const { sql } = ctx;
+  const { relation, path } = hop;
+  const query = relationTargetQuery(hop.arg);
+  // The constant-`[]` embed reads nothing (buildRelationValue) — its tables
+  // stay at the floor the footprint gave them.
+  if (
+    (relation.kind === 'hasMany' || relation.kind === 'hasManyThrough') &&
+    query.pageSize === 0
+  ) return [];
+  const sources: KeySource[] = [];
+  const direct = (
+    targetKey: string,
+    pairs: readonly (readonly [string, string])[],
+    arm?: KeySource['arm'],
+  ) => {
+    const target = modelOf(ctx, targetKey);
+    for (const [localProp, targetProp] of pairs) {
+      const local = columnOf(parent.model, localProp);
+      const column = columnOf(target, targetProp);
+      if (column.decode !== local.decode) continue;
+      sources.push({
+        table: tableKey(target.meta.schema, target.meta.table),
+        column,
+        alias: internalFor(localProp),
+        list: false,
+        ...(arm === undefined ? {} : { arm }),
+        path,
+      });
+    }
+  };
+  if (relation.discriminator !== undefined) {
+    const discAlias = internalFor(relation.discriminator.column);
+    const byTarget = new Map<string, string[]>();
+    for (
+      const [discValue, targetKey] of Object.entries(relation.discriminator.map)
+    ) {
+      byTarget.set(targetKey, [...(byTarget.get(targetKey) ?? []), discValue]);
+    }
+    for (const [targetKey, values] of byTarget) {
+      direct(targetKey, relation.pairs, { alias: discAlias, values });
+    }
+    return sources;
+  }
+  if (relation.through === undefined) {
+    direct(relation.target, relation.pairs);
+    return sources;
+  }
+  // Through: the join table narrows on its near columns (parent keys) …
+  direct(relation.through, relation.pairs);
+  // … and the far target on the join rows' far values. One lateral per far
+  // pair, over the join table alone — no scope of its own (the footprint
+  // already counts the relation's reference), no target join, no filters.
+  const through = modelOf(ctx, relation.through);
+  const target = modelOf(ctx, relation.target);
+  for (const [throughProp, targetProp] of relation.targetPairs!) {
+    const far = columnOf(through, throughProp);
+    const column = columnOf(target, targetProp);
+    if (column.decode !== far.decode) continue;
+    const joinScope: Scope = { model: through, alias: nextAlias(ctx, 't') };
+    const near = relation.pairs.map(([localProp, nearProp]) =>
+      sql`${colRef(ctx, parent, localProp)} = ${
+        colRef(ctx, joinScope, nearProp)
+      }`
+    );
+    const value = valueExpr(ctx, joinScope, throughProp, undefined, 'json');
+    const lateral = nextAlias(ctx, 'm');
+    const alias = `__i${nextAlias(ctx, '')}`;
+    projection.laterals.push(
+      sql`left join lateral (select jsonb_agg(${value}) as v from ${
+        scopeFrom(ctx, joinScope)
+      } where ${joinFragments(ctx, near, ' and ')}) as ${sql(lateral)} on true`,
+    );
+    projection.items.push(
+      transport === 'native'
+        ? sql`${sql(lateral)}.v as ${sql(alias)}`
+        : sql`${alias}::text, ${sql(lateral)}.v`,
+    );
+    projection.plan.props[alias] = { kind: 'value', alias, decode: undefined };
+    projection.plan.internals.push(alias);
+    sources.push({
+      table: tableKey(target.meta.schema, target.meta.table),
+      column,
+      alias,
+      list: true,
+      path,
+    });
+  }
+  return sources;
 }
 
 function jsonObject(ctx: Ctx, pairs: Fragment[]): Fragment {
@@ -389,6 +540,9 @@ function buildRelationValue(
     const laterals: Fragment[] = [];
     const cases: Fragment[] = [];
     const arms: Record<string, RowPlan> = {};
+    // Arms sharing a target model are one footprint scope on it: the same
+    // relation, disjoint discriminator predicates, one membership conjunct.
+    const seenTargets = new Set<string>();
     for (
       const [discValue, targetKey] of Object.entries(relation.discriminator.map)
     ) {
@@ -399,7 +553,9 @@ function buildRelationValue(
         targetKey,
         query,
         sql`'__arm', ${discValue}::text`,
+        !seenTargets.has(targetKey),
       );
+      seenTargets.add(targetKey);
       laterals.push(...armValue.laterals);
       cases.push(
         sql`when ${disc}::text = ${discValue} then ${armValue.expr}`,
@@ -492,6 +648,7 @@ function buildToOneLateral(
   targetKey: string,
   query: LevelQuery,
   extraPair: Fragment | undefined,
+  countScope = true,
 ): { laterals: Fragment[]; expr: Fragment; plan: RowPlan } {
   const { sql } = ctx;
   const { target, from, joined } = relationJoin(
@@ -499,9 +656,10 @@ function buildToOneLateral(
     parent,
     relation,
     targetKey,
+    countScope,
   );
   const selection = selectionOf(modelOf(ctx, targetKey), query);
-  const projection = buildProjection(ctx, target, selection, 'json');
+  const projection = buildProjection(ctx, target, selection, 'json', query);
   const pairs = extraPair === undefined
     ? projection.items
     : [extraPair, ...projection.items];
@@ -709,7 +867,7 @@ export function buildLevelCore(
 ): LevelCore {
   const { sql } = ctx;
   const selection = selectionOf(scope.model, query);
-  const projection = buildProjection(ctx, scope, selection, transport);
+  const projection = buildProjection(ctx, scope, selection, transport, query);
   const order = buildOrder(ctx, scope, query.orderBy);
   const preds = [...basePreds];
   const softDelete = softDeletePredicate(ctx, scope, query);
@@ -1106,6 +1264,9 @@ export interface CompiledLiveList {
   /** Wrapper plan — decodes the one result row to
    * `{ data: Rec[]; count: number }`. */
   plan: RowPlan;
+  /** The row level's plan (the `data` entries) — membership extraction
+   * walks it over the raw jsonb rows. */
+  level: RowPlan;
 }
 
 /** Live offset findMany (the reactive PaginatedResult): rows and the total
@@ -1142,6 +1303,7 @@ export function compileLiveList(
       customs: [],
       internals: [],
     },
+    level: core.plan,
   };
 }
 
@@ -1177,6 +1339,9 @@ export interface CompiledLiveCursor {
   /** Wrapper plan — decodes to `{ data: Rec[]; qne: boolean;
    * outside: boolean }`. */
   plan: RowPlan;
+  /** The row level's plan — membership extraction walks it over the window
+   * rows (the peek row excluded). */
+  level: RowPlan;
   reversed: boolean;
   /** |take| — a row beyond it is the peek (more rows in walk direction). */
   fetch: number;
@@ -1273,6 +1438,7 @@ export function compileLiveCursor(
       customs: [],
       internals: [],
     },
+    level: core.plan,
     reversed,
     fetch,
   };

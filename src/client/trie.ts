@@ -64,62 +64,97 @@ function candidateKeys(
   return oldKey === undefined ? 'all' : new Set([newKey, oldKey]);
 }
 
-/** One table's registrations, indexed for routing. Rebuilt outright on any
- * registration change — registrations are few and rebuilds are
- * O(regs × discriminants × values). */
+/** The trie paths one registration occupies: its equality keys per
+ * constrained column (conjuncts on one column intersect) and the index of
+ * the deepest discriminant it constrains; 'floor' for a registration with
+ * no usable conjunct (root membership). Shared by insert and remove so a
+ * registration always leaves along the paths it entered. */
+type Paths = 'floor' | {
+  byColumn: Map<string, ReadonlySet<string>>;
+  deepest: number;
+};
+
+/** One table's registrations, indexed for routing. Maintained
+ * incrementally (specs/subscription-membership.md "Trie maintenance"):
+ * `set`/`delete` edit branches in place and rebuild only when the
+ * discriminant order itself changes — membership resyncs on a hot table
+ * are pure branch edits. */
 export class TableTrie {
   /** Source of truth; feeds rebuilds, truncate, and the bypass paths. */
   readonly regs = new Map<number, TableReg>();
   /** Equality-conjunct columns ordered by registration count descending,
    * name ascending — adaptive, affects cost only, never correctness. */
   private discriminants: string[] = [];
+  /** Registrations per conjunct column — the discriminant order's source. */
+  private readonly counts = new Map<string, number>();
   private root = newNode();
 
   set(id: number, reg: TableReg): void {
+    const previous = this.regs.get(id);
+    if (previous !== undefined) {
+      this.remove(id, previous);
+      this.count(previous, -1);
+    }
     this.regs.set(id, reg);
-    this.rebuild();
+    this.count(reg, 1);
+    if (this.reorder()) this.rebuild();
+    else this.insert(id, reg);
   }
 
   delete(id: number): void {
-    if (this.regs.delete(id)) this.rebuild();
+    const previous = this.regs.get(id);
+    if (previous === undefined) return;
+    this.regs.delete(id);
+    this.remove(id, previous);
+    this.count(previous, -1);
+    if (this.reorder()) this.rebuild();
+  }
+
+  private count(reg: TableReg, delta: number): void {
+    if (reg.eq === null) return;
+    for (const pred of reg.eq) {
+      const next = (this.counts.get(pred.column) ?? 0) + delta;
+      if (next === 0) this.counts.delete(pred.column);
+      else this.counts.set(pred.column, next);
+    }
+  }
+
+  /** Re-derive the discriminant order from the counts; true when it
+   * differs from the current one (the trie must be rebuilt). */
+  private reorder(): boolean {
+    const order = [...this.counts.keys()].sort((a, b) =>
+      this.counts.get(b)! - this.counts.get(a)! || (a < b ? -1 : 1)
+    );
+    if (
+      order.length === this.discriminants.length &&
+      order.every((column, index) => column === this.discriminants[index])
+    ) return false;
+    this.discriminants = order;
+    return true;
   }
 
   private rebuild(): void {
-    const counts = new Map<string, number>();
-    for (const reg of this.regs.values()) {
-      if (reg.eq === null) continue;
-      for (const pred of reg.eq) {
-        counts.set(pred.column, (counts.get(pred.column) ?? 0) + 1);
-      }
-    }
-    this.discriminants = [...counts.keys()].sort((a, b) =>
-      counts.get(b)! - counts.get(a)! || (a < b ? -1 : 1)
-    );
     this.root = newNode();
     for (const [id, reg] of this.regs) this.insert(id, reg);
   }
 
-  private insert(id: number, reg: TableReg): void {
-    if (reg.eq === null) {
-      this.root.members.add(id);
-      return;
-    }
+  private pathsOf(reg: TableReg): Paths {
+    if (reg.eq === null) return 'floor';
     const byColumn = new Map<string, ReadonlySet<string>>();
     for (const pred of reg.eq) {
       const existing = byColumn.get(pred.column);
       // deno-coverage-ignore-start -- duplicate conjuncts on one column are
-      // unreachable from the typed surface (one `where` entry per prop);
-      // handled because the trie must stay superset-safe for any TableReg:
-      // conjuncts intersect (conjunction), and an empty intersection —
-      // unsatisfiable when visible, a candidate only under doubt — keeps
-      // the id at the level-1 floor where every change reaches it.
+      // unreachable from the typed surface (one `where` entry per prop, and
+      // footprint.ts skips a membership conjunct on a statically pinned
+      // column); handled because the trie must stay superset-safe for any
+      // TableReg: conjuncts intersect (conjunction), and an empty
+      // intersection — unsatisfiable when visible, a candidate only under
+      // doubt — keeps the id at the level-1 floor where every change
+      // reaches it.
       if (existing !== undefined) {
         const merged = new Set<string>();
         for (const key of existing) if (pred.keys.has(key)) merged.add(key);
-        if (merged.size === 0) {
-          this.root.members.add(id);
-          return;
-        }
+        if (merged.size === 0) return 'floor';
         byColumn.set(pred.column, merged);
         continue;
       }
@@ -130,13 +165,30 @@ export class TableTrie {
     for (let index = 0; index < this.discriminants.length; index++) {
       if (byColumn.has(this.discriminants[index])) deepest = index;
     }
+    return { byColumn, deepest };
+  }
+
+  private insert(id: number, reg: TableReg): void {
+    const paths = this.pathsOf(reg);
+    if (paths === 'floor') {
+      this.root.members.add(id);
+      return;
+    }
+    // An empty key set (a membership conjunct over no parents —
+    // specs/subscription-membership.md) matches nothing: the id is stored
+    // under no branch and routes nowhere, while `regs` still carries it for
+    // truncate and the bypasses. Nothing is created for it either, so the
+    // trie never holds dead nodes.
+    for (let depth = 0; depth <= paths.deepest; depth++) {
+      if (paths.byColumn.get(this.discriminants[depth])?.size === 0) return;
+    }
     // Descend one level per discriminant through `deepest`, fanning out over
     // each constrained column's keys (an `in` duplicates membership), taking
     // the wildcard where unconstrained; store at the frontier — never
     // chaining trailing wildcards.
     let frontier: TrieNode[] = [this.root];
-    for (let depth = 0; depth <= deepest; depth++) {
-      const keys = byColumn.get(this.discriminants[depth]);
+    for (let depth = 0; depth <= paths.deepest; depth++) {
+      const keys = paths.byColumn.get(this.discriminants[depth]);
       const next: TrieNode[] = [];
       for (const node of frontier) {
         if (keys === undefined) {
@@ -156,6 +208,39 @@ export class TableTrie {
       frontier = next;
     }
     for (const node of frontier) node.members.add(id);
+  }
+
+  /** Remove `id` along the paths `reg` inserted it on (under the current
+   * discriminant order — callers remove before any reorder), pruning nodes
+   * left empty so a hot table's trie never accumulates dead branches. */
+  private remove(id: number, reg: TableReg): void {
+    const paths = this.pathsOf(reg);
+    if (paths === 'floor') {
+      this.root.members.delete(id);
+      return;
+    }
+    const prune = (node: TrieNode, depth: number): boolean => {
+      if (depth > paths.deepest) {
+        node.members.delete(id);
+      } else {
+        const keys = paths.byColumn.get(this.discriminants[depth]);
+        if (keys === undefined) {
+          if (
+            node.wildcard !== undefined && prune(node.wildcard, depth + 1)
+          ) node.wildcard = undefined;
+        } else {
+          for (const key of keys) {
+            const child = node.branches.get(key);
+            if (child !== undefined && prune(child, depth + 1)) {
+              node.branches.delete(key);
+            }
+          }
+        }
+      }
+      return node.members.size === 0 && node.branches.size === 0 &&
+        node.wildcard === undefined;
+    };
+    prune(this.root, 0);
   }
 
   /** The registrations one change might affect — a superset of what

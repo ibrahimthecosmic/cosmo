@@ -13,6 +13,7 @@ import {
   matchChange,
   type TableInfo,
   type TableReg,
+  type WireRowChange,
 } from './matcher.ts';
 import { TableTrie } from './trie.ts';
 
@@ -43,6 +44,20 @@ interface QueryState {
   /** Invalidated while running (or the refresh failed) — a new window
    * starts when the current refresh finishes. */
   rerun: boolean;
+  /** A refresh statement is in flight and its result has not yet resynced
+   * the membership registrations (specs/subscription-membership.md "The
+   * race"): changes on the tables where this query holds membership
+   * conjuncts route to it at the floor until the resync lands. */
+  exposed: boolean;
+}
+
+/** One table's registration change from a membership resync: the merged
+ * registration to index, and the registration the query falls back to
+ * while exposed (its static conjuncts only) — null when the table carries
+ * no membership conjunct any more. */
+export interface RegChange {
+  reg: TableReg;
+  floor: TableReg | null;
 }
 
 export interface LiveOptions {
@@ -53,7 +68,11 @@ export interface LiveOptions {
   publication: string;
 }
 
-export const LIVE_DEFAULTS = { throttle: 1000, concurrency: 8 };
+export const LIVE_DEFAULTS = {
+  throttle: 1000,
+  concurrency: 8,
+  membershipCap: 256,
+};
 
 export class LiveEngine {
   private readonly sql: Sql;
@@ -63,6 +82,10 @@ export class LiveEngine {
   /** Per-table predicate tries (specs/subscription-index.md): routing
    * pre-filters, each holding its table's registrations. */
   private readonly byTable = new Map<string, TableTrie>();
+  /** Per table, the queries holding membership conjuncts there with their
+   * exposure floor (specs/subscription-membership.md): consumed changes
+   * route to the exposed ones regardless of the trie. */
+  private readonly floors = new Map<string, Map<number, TableReg>>();
   private transport: Promise<void> | undefined;
   private connected = false;
   private active = 0;
@@ -82,6 +105,7 @@ export class LiveEngine {
       timer: undefined,
       running: false,
       rerun: false,
+      exposed: false,
     });
     this.index(query);
     this.ensureTransport(query);
@@ -117,6 +141,67 @@ export class LiveEngine {
       trie.delete(id);
       if (trie.regs.size === 0) this.byTable.delete(key);
     }
+    for (const [key, holders] of this.floors) {
+      holders.delete(id);
+      if (holders.size === 0) this.floors.delete(key);
+    }
+  }
+
+  // ---------------------- dynamic membership ----------------------
+
+  /** A refresh statement is about to be issued for this query (leader or
+   * rider): until its rows resync the membership sets, route at the floor
+   * on every table where it holds one. A change consumed before this point
+   * committed before the statement's snapshot and is visible to it. */
+  expose(id: number): void {
+    // Callers hold a registered leader (run()) or a rider beginRide just
+    // accepted, synchronously — the state exists.
+    this.byId.get(id)!.exposed = true;
+  }
+
+  /** Swap the membership registrations a refresh result changed
+   * (specs/subscription-membership.md "Registration and resync") and close
+   * the exposure window. Incremental on the tries; a query destroyed
+   * mid-refresh has no state left and nothing happens. */
+  resync(query: LiveQuery, changes: ReadonlyMap<string, RegChange>): void {
+    const state = this.byId.get(query.id);
+    if (state === undefined) return;
+    state.exposed = false;
+    for (const [key, change] of changes) {
+      this.byTable.get(key)!.set(query.id, change.reg);
+      const holders = this.floors.get(key);
+      if (change.floor === null) {
+        // Back to the floor: the query held membership here (the surface
+        // only reports transitions), so the holder map exists.
+        holders!.delete(query.id);
+        if (holders!.size === 0) this.floors.delete(key);
+      } else if (holders === undefined) {
+        this.floors.set(key, new Map([[query.id, change.floor]]));
+      } else {
+        holders.set(query.id, change.floor);
+      }
+    }
+  }
+
+  /** The trie's routed subset, plus every exposed membership holder on the
+   * table at its floor registration — a stale set must not reject a change
+   * the in-flight snapshot missed. Allocation-free when nobody is exposed. */
+  private routed(
+    key: string,
+    trie: TableTrie,
+    info: TableInfo | undefined,
+    change: WireRowChange,
+  ): ReadonlyMap<number, TableReg> {
+    const subset = trie.route(info, change);
+    const holders = this.floors.get(key);
+    if (holders === undefined) return subset;
+    let merged: Map<number, TableReg> | undefined;
+    for (const [id, floor] of holders) {
+      if (!this.byId.get(id)!.exposed) continue;
+      merged ??= new Map(subset);
+      merged.set(id, floor);
+    }
+    return merged ?? subset;
   }
 
   // ---------------------- the walker (trailing-edge throttle) --------------
@@ -176,6 +261,7 @@ export class LiveEngine {
     const state = this.byId.get(id);
     if (state === undefined) return;
     state.running = false;
+    state.exposed = false;
     if (!ok || state.rerun) {
       state.rerun = false;
       state.timer = setTimeout(() => {
@@ -207,6 +293,7 @@ export class LiveEngine {
       this.active--;
       this.waiters.shift()?.();
       state.running = false;
+      state.exposed = false;
       // Gone mid-refresh (destroy() during the await) — nothing to reschedule.
       if (this.byId.get(state.query.id) === state) {
         if (!ok || state.rerun) {
@@ -324,7 +411,7 @@ export class LiveEngine {
         // the routed subset (specs/subscription-index.md).
         const info = this.infos.get(key);
         const ids = matchChange(
-          trie.route(info, change),
+          this.routed(key, trie, info, change),
           info,
           change,
           console.warn,

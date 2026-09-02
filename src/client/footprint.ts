@@ -8,6 +8,7 @@
 import type { ColumnMeta } from '../types/metadata.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import { columnOf } from './schema.ts';
+import type { KeySource, RowPlan } from './decode.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -343,4 +344,132 @@ export function extractLiveEquality(
     result.set(key, count === 1 ? conjuncts.get(key) ?? null : null);
   }
   return result;
+}
+
+// ---------------------- dynamic membership (M7) ----------------------
+
+/** One membership conjunct extracted from a result
+ * (specs/subscription-membership.md): the parent keys of one hop, or
+ * `keys: null` when a value had no canonical form — that hop stays at the
+ * floor (doubt). */
+export interface MembershipConjunct {
+  /** Include path, for the cap diagnostic. */
+  path: string;
+  /** DB column on the registered table. */
+  column: string;
+  keys: Set<string> | null;
+}
+
+function collectKeys(
+  source: KeySource,
+  rows: Rec[],
+): Set<string> | null {
+  const keys = new Set<string>();
+  for (const row of rows) {
+    if (
+      source.arm !== undefined &&
+      !source.arm.values.includes(String(row[source.arm.alias]))
+    ) continue;
+    const raw = row[source.alias];
+    const values = source.list ? (raw as unknown[] | null) ?? [] : [raw];
+    for (const value of values) {
+      // A NULL join key never satisfies an equality join — no child row can
+      // hang off it, so it contributes no key (adding one would only
+      // over-route).
+      if (value === null) continue;
+      const key = normalizeEq(source.column, value);
+      if (key === undefined) return null;
+      keys.add(key);
+    }
+  }
+  return keys;
+}
+
+/** Walk one result level by level and extract every hop's parent-key set
+ * from the raw rows (pre-decode: JSON-transported values normalize like
+ * wire values do). Nested hops use the nested rows as their parent level;
+ * polymorphic children recurse per arm plan. Returns the conjuncts per
+ * table key — a table reached by one hop only, so each list holds one
+ * conjunct per join column. */
+export function extractMembership(
+  plan: RowPlan,
+  rows: Rec[],
+): Map<string, MembershipConjunct[]> {
+  const out = new Map<string, MembershipConjunct[]>();
+  const walk = (level: RowPlan, levelRows: Rec[]): void => {
+    for (const source of level.membership ?? []) {
+      const list = out.get(source.table) ?? [];
+      list.push({
+        path: source.path,
+        column: source.column.column,
+        keys: collectKeys(source, levelRows),
+      });
+      out.set(source.table, list);
+    }
+    for (const [prop, propPlan] of Object.entries(level.props)) {
+      if (propPlan.kind !== 'row') continue;
+      const children: Rec[] = [];
+      for (const row of levelRows) {
+        const value = row[prop];
+        if (value === null || value === undefined) continue;
+        if (propPlan.many) children.push(...(value as Rec[]));
+        else children.push(value as Rec);
+      }
+      const arms = propPlan.row.arms;
+      if (arms === undefined) {
+        walk(propPlan.row, children);
+        continue;
+      }
+      const byArm = new Map<string, Rec[]>();
+      for (const child of children) {
+        const arm = child['__arm'] as string;
+        const group = byArm.get(arm) ?? [];
+        group.push(child);
+        byArm.set(arm, group);
+      }
+      for (const [arm, group] of byArm) walk(arms[arm], group);
+    }
+  };
+  walk(plan, rows);
+  return out;
+}
+
+/** Canonical text of a membership registration on one table — equal text ⇔
+ * equal key sets, so an unchanged result costs no trie work. */
+export function membershipSignature(conjuncts: EqPredicate[]): string {
+  return conjuncts
+    .map((pred) => `${pred.column}=${[...pred.keys].sort().join(',')}`)
+    .join(';');
+}
+
+function whereReadsShadow(model: RuntimeModel, where: unknown): boolean {
+  if (where === null || typeof where !== 'object') return false;
+  for (const [key, value] of Object.entries(where as Rec)) {
+    if (value === undefined) continue;
+    if (key === 'AND' || key === 'OR' || key === 'NOT') {
+      const parts = Array.isArray(value) ? value : [value];
+      if (parts.some((part) => whereReadsShadow(model, part))) return true;
+    } else if (model.shadowProps.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Whether one query level's row set or window depends on its i18n shadow
+ * table: a `where` (any nesting), `orderBy` or `distinct` over a translated
+ * prop. When it does, a shadow row of a parent outside the result can move
+ * a row into it, so membership on the shadow table is unsound for that
+ * level; when it does not, shadow rows only project and the level's own
+ * PKs bound exactly the shadow rows that matter. */
+export function levelReadsShadow(model: RuntimeModel, level: Rec): boolean {
+  if (model.meta.i18n === undefined) return false;
+  if (whereReadsShadow(model, level.where)) return true;
+  for (const prop of Object.keys((level.orderBy as Rec | undefined) ?? {})) {
+    if (model.shadowProps.has(prop)) return true;
+  }
+  for (const prop of (level.distinct as string[] | undefined) ?? []) {
+    if (model.shadowProps.has(prop)) return true;
+  }
+  return false;
 }

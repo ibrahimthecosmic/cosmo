@@ -44,38 +44,76 @@ The live compilers (`compileFindOne`, `compileLiveList`, `compileLiveCursor`)
 existing internals facility: projected, stripped after resolvers) when
 membership is enabled, so the keys survive any user projection:
 
-| Hop kind                | Registered table(s)       | Conjunct                                                   | Key source (per parent-level row)          |
-| ----------------------- | ------------------------- | ---------------------------------------------------------- | ------------------------------------------ |
-| hasMany / hasOne        | target                    | `far FK ∈ {near values}`                                   | parent's near column (usually its PK)      |
-| belongsTo               | target                    | `target PK ∈ {FK values}`                                  | parent's FK column                         |
-| hasManyThrough / hasOne | join table **and** target | join: `near ∈ {parent near}`; target: `PK ∈ {far row PKs}` | parent near col; far rows' PKs             |
-| polymorphic belongsTo   | one target per arm        | per arm: `PK ∈ {FK values of rows in arm}`                 | parent's FK + `__arm` (captured pre-strip) |
-| i18n shadow of a model  | shadow table              | `parent FK ∈ {row PKs}`                                    | the translated model's rows' PKs           |
+| Hop kind                | Registered table(s)       | Conjunct                                                                    | Key source (per parent-level row)                               |
+| ----------------------- | ------------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| hasMany / hasOne        | target                    | `far FK ∈ {near values}`                                                    | parent's near column (usually its PK)                           |
+| belongsTo               | target                    | `target PK ∈ {FK values}`                                                   | parent's FK column                                              |
+| hasManyThrough / hasOne | join table **and** target | join: `near ∈ {parent near}`; target: `far col ∈ {join rows' far values}`   | parent near col; a per-parent lateral over the join table alone |
+| polymorphic belongsTo   | one target per arm        | per arm: `target col ∈ {FK values of parents whose discriminator picks it}` | parent's FK + parent's discriminator column                     |
+| i18n shadow of a level  | shadow table              | `parent FK ∈ {row PKs}`                                                     | the translated level's rows' PKs (root level included)          |
 
 Keys are extracted from the **raw rows** (before decode/customs/projection),
 walking the include tree level by level; nested hops use the nested rows as
-their parent level. A hop whose parent level is empty registers an **empty key
-set**: a conjunct that matches nothing (the trie stores the id under no branch;
-`matchChange` rejects on the visible side) — root changes still route via the
-root table, and truncate still marks via `trie.regs`.
+their parent level, polymorphic children recurse per arm plan. Every relation
+read at a level is a hop — `include`/`select` entries and a Custom resolver's
+relation deps alike; `_count` entries and relation filters are not (they are
+scopes without rows). A hop whose parent level is empty registers an **empty key
+set**: a conjunct that matches nothing (the trie stores the id under no branch
+and creates none; `matchChange` is never reached) — root changes still route via
+the root table, and truncate still marks via `trie.regs`. A `NULL` join key
+contributes no key (it never satisfies an equality join).
+
+**Through far targets key on the join rows, not the surviving target rows.** The
+target level's own `where`, soft-delete filter, window or `limit 1` can hide a
+target row that a later target write brings back; its key must already be
+registered. So the parent level projects, per parent row, `jsonb_agg(far)` over
+the join table (an extra lateral, no target join, no filters — like the relation
+join it applies no soft-delete to the join model), and the far target's conjunct
+is `far col ∈` that flattened set. With FK-backed join tables (what `pull`
+derives) that set is exactly the reachable targets.
+
+**Polymorphic arms are chosen by the parent's discriminator**, injected as an
+internal alongside the FK, not by the child's `__arm` tag: a parent whose arm
+row is missing (null child) must still key its target table, or the row's later
+insert is missed. Discriminator values sharing a target model union into one
+conjunct on that table.
+
+**i18n shadow membership applies to any level whose row set and window are
+independent of the shadow** — no `where` conjunct (at any nesting), `orderBy` or
+`distinct` over a translated prop at that level. Shadow rows then only project,
+and the level's PKs bound exactly the shadow rows that can matter. A level that
+filters or orders on translated props leaves its shadow table at the floor (an
+outside parent's translation can move it into the window). The shadow table is
+one scope per model scope that reads it, so the single-scope rule applies to it
+too.
 
 Values normalize with `normalizeEq` against the **child column's** meta; a value
-with no canonical form makes that hop fall back to the floor (doubt).
+with no canonical form makes that hop fall back to the floor (doubt). A join
+pair whose columns decode under different families contributes nothing (the M6
+mismatch rule); the table keeps whatever other conjuncts it has, else its floor.
+Membership rides the row surfaces (`findOne`, offset and cursor `findMany`);
+`count`/`aggregate`/`groupBy` have no include hops.
 
 ### Registration and resync
 
 - `buildTables()` (start, `patch()`, page/cursor navigation) registers include
   tables **at the floor** (plus any static M6 conjuncts) — there is no result
   yet.
-- Each refresh, after the statement returns and before any emit, every
-  participant (leader and riders alike; they hold identical rows) extracts its
-  key sets, compares them to the currently registered ones (as canonical sorted
-  key lists), and on any difference **swaps its registration** with the new
-  membership conjuncts. Unchanged sets do not touch the engine — the common case
-  for a busy list is zero trie work per refresh.
+- Each refresh, after the statement returns and before any finish or emit
+  (finishes may mutate the raw rows), every participant (leader and riders
+  alike; they hold identical rows) extracts its key sets, compares them to the
+  currently registered ones (as canonical sorted key lists), and on any
+  difference **swaps its registration** with the new membership conjuncts.
+  Unchanged sets do not touch the engine — the common case for a busy list is
+  zero trie work per refresh. A refresh compiled before a `patch()`/navigation
+  re-registered the query never resyncs the newer registration (the swap bumps
+  an epoch the refresh compares against); the immediate refresh the move
+  scheduled resyncs it.
 - Membership conjuncts **concatenate** (AND) with nested-where conjuncts on the
-  same table; when M6 static propagation already pins the hop (root pinned the
-  near column), membership adds nothing and is skipped for that hop.
+  same table; a membership conjunct on a column the registration already pins
+  statically (M6 propagation, or a nested `where` on the join column) is skipped
+  — the static conjunct is sound alone and identical in the common case, so
+  there is no churn.
 - The **single-scope rule** stands: a table with more than one scope in the
   footprint gets no conjuncts of any kind (`include` + `_count` on one table,
   two includes of one table, self-relations).
@@ -89,7 +127,9 @@ A registration's key set may hold at most `membershipCap` keys (default **256**,
 registers at the floor and the runtime `console.warn`s **once per subscription**
 naming the model, the include path, the set size and the knob. The cap counts
 keys per registered table (an `in`-style fan-out of that many trie branches),
-not rows.
+not rows — summed over the table's membership conjuncts when a composite join
+yields several. A set that later shrinks back under the cap regains membership
+silently.
 
 ### Soundness
 
@@ -102,14 +142,19 @@ marked the subscription, and its refresh re-syncs the set.
 
 **The race** — a child change committed _after_ the refresh's snapshot but
 delivered to the consumer _before_ the new keys are registered would be routed
-against the stale set and missed. Therefore: **while a subscription is
-mid-refresh (`running`, whether as leader or rider), its membership
-registrations are treated as the floor** — every change on a table where it
-holds a membership conjunct marks it (`rerun`), and the follow-up refresh
-resyncs. This costs nothing on the trie (no re-registration): the engine keeps,
-per table, the running subscriptions holding membership conjuncts there and
-unions them into the routed set at consume time. The window between snapshot and
-resync is exactly the `running` window, so the rule closes it.
+against the stale set and missed. Therefore: **from the moment a refresh
+statement is issued until its rows resync the sets, every participant (leader
+and riders) is _exposed_: its membership registrations are treated as the
+floor** — every change on a table where it holds a membership conjunct routes to
+it with its static registration only, marking it (`rerun`), and the follow-up
+refresh resyncs. This costs nothing on the trie (no re-registration): the engine
+keeps, per table, the subscriptions holding membership conjuncts there with
+their floor registrations, and unions the exposed ones into the routed set at
+consume time. The exposure window is a sub-window of `running` (a
+queued-for-a-slot refresh is not exposed): a change consumed before the
+statement was issued committed before its snapshot and is visible to it, so only
+the issue→resync interval needs the floor. A failed statement and the end of the
+refresh both close the window.
 
 Reconnect's mark-all-stale still covers lost events; membership sets are
 re-synced by the refreshes that follow.
@@ -118,19 +163,25 @@ re-synced by the refreshes that follow.
 
 Registrations now change on refreshes, not only on subscribe/destroy, so
 `TableTrie` gains **incremental** `set`/`delete`: remove the id's memberships
-and insert the new ones without rebuilding, re-deriving the discriminant order
-(and rebuilding) only when the set of predicate columns or their frequency order
-actually changes — membership conjuncts on a table all use the same FK column,
-so steady-state resyncs are pure branch edits. `regs` stays the source of truth.
+along the paths it entered on (pruning nodes left empty, so a hot table never
+accumulates dead branches) and insert the new ones without rebuilding,
+re-deriving the discriminant order (and rebuilding) only when the set of
+predicate columns or their frequency order actually changes — membership
+conjuncts on a table all use the same FK column, so steady-state resyncs are
+pure branch edits. An empty key set creates no nodes. `regs` stays the source of
+truth; a fresh rebuild and the incremental result are structurally identical
+(unit-pinned).
 
 ### i18n shadow tables
 
 The engine synthesizes a `TableInfo` for each translated model's shadow table
-from the artifact (`meta.i18n`: table, parent-FK, lang, translated columns'
-metas) so the trie can route on it; `metaFull` is false and the identity comes
-from the wire keys (the shadow PK is `(parent FK, lang)`, so the parent FK is
-identity-visible — deletes and updates route precisely for free). Drift handling
-is unchanged.
+from the artifact (`meta.i18n`: table, parent-FK — the parent PK's meta under
+the shadow column name — lang as a string column, and the shadow-resident props'
+metas including translated tsvectors) so the trie can route on it; `metaFull` is
+false and the identity comes from the wire keys (the shadow PK is
+`(parent FK, lang)`, so the parent FK is identity-visible — deletes and updates
+route precisely for free). Level-2 narrowing stays off (never FULL); drift
+handling is unchanged.
 
 ## Decisions
 
@@ -139,11 +190,13 @@ is unchanged.
 | Cap                | 256 keys per registration, per-client knob     | Covers list pages with headroom; beyond it precision costs more trie than it saves.      |
 | Degrade signal     | `console.warn` once per subscription           | Drift-warning precedent: discoverable, silent in steady state.                           |
 | Depth              | All hops, each capped independently            | Nested rows are in hand; deeper floors would leak the same way the first hop did.        |
-| Polymorphic        | Per-arm key sets                               | Closes the last include shape; arm tag is in the raw jsonb.                              |
+| Polymorphic        | Per-arm key sets, arm from the parent's disc.  | Closes the last include shape; a null child still needs its arm table keyed.             |
+| Through far target | Join rows' far values, extra lateral           | Surviving target rows under-approximate (filters, windows, `limit 1`); join rows do not. |
 | i18n shadows       | Synthesized TableInfo, membership by parent FK | Translation edits are frequent in translated apps; identity makes them precise for free. |
+| Shadow eligibility | Level reads no translated prop in filters      | Filtering/ordering on the shadow lets an outside parent's translation move rows in.      |
 | Multi-scope tables | Single-scope rule kept                         | Provably safe; shared-parent proof for `include + _count` deferred until data demands.   |
 | Opt-out            | `subscribe: { membership: false }`             | Same runtime-only pattern as `emitUnchanged`; matrix compares precise vs floor.          |
-| Race handling      | Running ⇒ floor on membership tables           | Closes the snapshot/resync window with zero trie churn.                                  |
+| Race handling      | Issued→resynced ⇒ floor on membership tables   | Closes the snapshot/resync window with zero trie churn; queued refreshes stay precise.   |
 | Key source         | Raw rows via injected internals                | Independent of user projection, customs and tier-2 superset projection.                  |
 | Resync trigger     | Only when the key set differs                  | Busy lists with stable parents cost nothing per refresh.                                 |
 | Empty parent set   | Explicit matches-nothing conjunct              | Floor would over-route every child write of an empty list; root/truncate still mark.     |
@@ -169,6 +222,29 @@ is unchanged.
 - **Through relations with the join table also declared as a model and included
   on its own**: two scopes on the join table ⇒ floor there; the far target keeps
   membership.
+- **Through target hidden by its own filter** (nested `where`, soft-delete,
+  `pageSize`, hasOneThrough's `limit 1`): its key is in the join-row far set, so
+  a write that un-hides it routes.
+- **Polymorphic parent with a null child** (FK points at nothing, or the
+  discriminator names no arm): the FK still keys its arm table; a discriminator
+  outside the map keys nothing.
+- **Two discriminator values mapping to one target model** (`Comment` and
+  `legacy-note` → comments): two arm laterals, but one footprint scope on the
+  target — the hop's single conjunct unions the parents of both arms, so the
+  single-scope rule is not violated (`newScope(…, countScope: false)` for the
+  repeated arm).
+- **Updates under a non-FULL identity**: an update's old image hides the join
+  column unless it is part of the replica identity, so the trie doubts the old
+  side and routes every update on the child table — membership then narrows
+  inserts and deletes only. `REPLICA IDENTITY FULL` or `--tenant-key` (M6) makes
+  updates precise; the acceptance suite sets FULL on the tables whose updates it
+  asserts quiet.
+- **Translated include with `include: { Articles: true }`**: the default
+  projection reads the shadow, so the shadow table gets membership by the
+  articles' PKs; a `select` without translated props leaves the shadow out of
+  the footprint entirely.
+- **Patch during an in-flight refresh**: the old compile's rows never touch the
+  new registration; the move's own refresh resyncs.
 
 ## Out of scope
 
@@ -179,20 +255,33 @@ is unchanged.
 
 ## Runtime notes
 
-- Modules: `footprint.ts` (membership key extraction from raw rows per hop;
-  conjunct merge), `subscription.ts` (post-statement resync before emit; the
-  cap + warn), `live.ts` (running-floor union at consume; `TableInfo` synthesis
-  for shadow tables in `buildTableInfos`), `trie.ts` (incremental set/delete),
-  `compile.ts` (join-key internals injection for live compiles), `mod.ts`
-  (`membership`, `membershipCap` options). No type-layer changes.
-- Acceptance (e2e, statement-count proofs via the driver debug hook):
-  unrelated-parent child insert does not refresh a findMany+include; related
-  does; belongsTo, through (join and far), polymorphic per arm, nested two-hop,
-  i18n shadow edit for an out-of-result parent; empty list ignores all child
-  writes; cap exceeded ⇒ warn once + floor; `membership: false` ⇒ floor; the
-  race — a child write committed during a slow refresh (slow resolver) marks a
-  rerun and the follow-up shows it; resync skipped when the parent set is
-  unchanged (trie untouched — unit-pinned); patch/navigation re-floors then
-  resyncs; unchanged-payload-but-changed-parents resyncs under suppression.
-  Unit: incremental trie ≡ rebuild (parity), extraction per hop kind. Coverage
-  gate unchanged.
+- Modules: `compile.ts` (`ctx.membership`: join-key/discriminator/PK internals
+  injection per hop, the through far-set lateral, `RowPlan.membership` key
+  sources), `decode.ts` (`KeySource` on `RowPlan`), `footprint.ts`
+  (`extractMembership` over raw rows per level, `membershipSignature`,
+  `levelReadsShadow`), `subscription.ts` (post-statement resync before any
+  finish; static-pin skip, single-scope rule, cap + warn, epoch guard),
+  `live.ts` (`expose`/`resync`, per-table floor holders unioned at consume;
+  `RegChange`), `matcher.ts` (`buildTableInfos` synthesizes shadow-table infos),
+  `context.ts` (shadow scope recording), `trie.ts` (incremental set/delete with
+  pruning), `mod.ts` (`membership`, `membershipCap`). No type-layer changes.
+- Acceptance (`tests/integration/membership_test.ts`, statement-count proofs via
+  the driver debug hook, stream barrier per client): unrelated-parent child
+  insert does not refresh a findMany+include; related does; static pin / two
+  scopes / `pageSize: 0` stay at their M6 behavior; belongsTo, through (join and
+  far, far set following new join rows), polymorphic per arm (empty arm set),
+  nested two-hop, i18n shadow edit for an out-of-result parent (and the floor
+  when the level filters on a translated prop, and no registration when the
+  shadow is unread); empty list ignores all child writes until a parent appears;
+  cap crossed on growth ⇒ warn once + floor; `membership: false` ⇒ floor; the
+  race — a child write committed during a slow _statement_ (CustomSql
+  `pg_sleep`, so it lands after the snapshot and before the rows) marks a rerun
+  and the follow-up shows it; patch during the in-flight statement; page
+  navigation / patch re-floor then resync; unchanged-payload-but-changed-parents
+  resyncs under suppression. The M4–M6 matrix (`live_test.ts`) runs with
+  `membership: false` so its static floors stay pinned. Unit: incremental trie ≡
+  fresh rebuild (structure + routing parity, empty sets included), same-column
+  resync never rebuilds, extraction per hop kind and per source shape, compile
+  injection per hop kind, shadow eligibility. Coverage gate unchanged (one
+  coverage-ignore: the extractor's doubt path in `subscription.ts`,
+  typed-surface-unreachable).

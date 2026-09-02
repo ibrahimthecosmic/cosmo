@@ -182,7 +182,10 @@ Deno.test('M4 live queries', async (t) => {
         // The M4 matrix observes refreshes through `data` emits, unchanged
         // payloads included — opt out of emit suppression
         // (specs/subscription-index.md; suppress_test.ts pins the default).
-        subscribe: { throttle: 40, emitUnchanged: true },
+        // It also pins the static (M6) floors on include tables, so dynamic
+        // membership is off here (specs/subscription-membership.md;
+        // membership_test.ts pins the default).
+        subscribe: { throttle: 40, emitUnchanged: true, membership: false },
       }) as Loose;
       // Warm the connection (array-type catalog fetch happens once).
       await client.user.count();

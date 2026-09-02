@@ -30,6 +30,11 @@ export interface Ctx {
    * colRef record every table and column the compile touches. Ordinary
    * (non-subscription) compiles leave it unset. */
   footprint?: Footprint;
+  /** Live compiles with dynamic membership on
+   * (specs/subscription-membership.md): every include hop's join keys ride
+   * the projection as internal props and the row plans carry where to find
+   * them (`RowPlan.membership`). */
+  membership?: boolean;
   /** Post-mutation table sources (the mutation read-back,
    * specs/query-compilation.md "Writes"): data-modifying CTEs are invisible
    * to same-statement table reads, so every table the chain wrote is
@@ -53,8 +58,16 @@ export function modelOf(ctx: Ctx, key: string): RuntimeModel {
   return ctx.schema.models[key];
 }
 
-export function newScope(ctx: Ctx, model: RuntimeModel): Scope {
-  if (ctx.footprint !== undefined) {
+/** `countScope: false` compiles a reference that shares its predicate with
+ * one already counted — a polymorphic hop's second arm onto the same target
+ * model (the hop's membership conjunct unions the arms, so the table still
+ * plays one role — specs/subscription-membership.md). */
+export function newScope(
+  ctx: Ctx,
+  model: RuntimeModel,
+  countScope = true,
+): Scope {
+  if (ctx.footprint !== undefined && countScope) {
     recordScope(ctx.footprint, model.meta.schema, model.meta.table);
   }
   const scope: Scope = { model, alias: nextAlias(ctx, 't') };
@@ -107,9 +120,15 @@ export function colRef(
     );
   }
   if (scope.model.shadowProps.has(prop)) {
+    const i18n = meta.i18n!;
+    if (!scope.i18n!.used && ctx.footprint !== undefined) {
+      // The shadow table is one more scope per model scope that reads it —
+      // its membership narrowing obeys the same single-scope rule as any
+      // other table (specs/subscription-membership.md).
+      recordScope(ctx.footprint, i18n.schema, i18n.table);
+    }
     scope.i18n!.used = true;
     if (ctx.footprint !== undefined) {
-      const i18n = meta.i18n!;
       recordColumn(ctx.footprint, i18n.schema, i18n.table, column.column);
     }
     return ctx.sql`${ctx.sql(scope.i18n!.alias)}.${ctx.sql(column.column)}`;
@@ -188,9 +207,10 @@ export function relationJoin(
   parent: Scope,
   relation: RelationMeta,
   targetKey: string,
+  countScope = true,
 ): { target: Scope; from: Fragment; joined: Fragment } {
   const { sql } = ctx;
-  const target = newScope(ctx, modelOf(ctx, targetKey));
+  const target = newScope(ctx, modelOf(ctx, targetKey), countScope);
   if (relation.through === undefined) {
     const preds = relation.pairs.map(([localProp, targetProp]) =>
       sql`${colRef(ctx, parent, localProp)} = ${

@@ -18,9 +18,16 @@ import {
   compileLiveList,
 } from './compile.ts';
 import { decodeRow, runCustoms } from './decode.ts';
-import { extractLiveEquality, type Footprint } from './footprint.ts';
-import type { LiveEngine } from './live.ts';
+import {
+  type EqPredicate,
+  extractLiveEquality,
+  extractMembership,
+  type Footprint,
+  membershipSignature,
+} from './footprint.ts';
+import type { LiveEngine, RegChange } from './live.ts';
 import type { TableReg } from './matcher.ts';
+import type { RowPlan } from './decode.ts';
 import {
   canonical,
   projectRow,
@@ -47,11 +54,19 @@ export interface LiveContext {
   shares: ShareRegistry;
   /** Per-client opt-out of emit suppression: every refresh emits `data`. */
   emitUnchanged: boolean;
+  /** Dynamic membership predicates on include tables
+   * (specs/subscription-membership.md) and the per-registration key cap. */
+  membership: boolean;
+  membershipCap: number;
 }
 
 interface CompiledRefresh {
   statement: unknown;
   finish(rows: Rec[]): Promise<unknown> | unknown;
+  /** The row level membership keys are extracted from: its plan and its raw
+   * rows (pre-decode). Absent on the row-less surfaces (count, aggregate,
+   * groupBy), which have no include hops. */
+  rows?(raw: Rec[]): { plan: RowPlan; rows: Rec[] };
 }
 
 let liveId = 1;
@@ -86,6 +101,16 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   protected readonly live: LiveContext;
   protected readonly model: RuntimeModel;
   protected destroyed = false;
+  /** Tables the footprint reads through exactly one scope — the only ones
+   * membership (like any equality narrowing) may narrow. */
+  private eligible = new Set<string>();
+  /** Membership registrations currently indexed, by table: the signature
+   * of their key sets. Absent ⇒ the table sits at its `tables` entry. */
+  private synced = new Map<string, string>();
+  /** Bumped by every (re)registration so a refresh compiled against an
+   * older query cannot resync the newer registration. */
+  private epoch = 0;
+  private capWarned = false;
   /** Hash of the last *settled* `data` emit, or null when the next emit is
    * unconditional (initial run, reload/patch/navigation, after an error, or
    * after a non-settled emit — the settled-marker guarantee). */
@@ -124,11 +149,28 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     return this;
   }
 
+  /** A compile context for this query: membership key injection follows
+   * the client knob (row surfaces only — the row-less kinds have no hops). */
+  protected ctx(query: Rec): Ctx {
+    const ctx = ctxFor(this.live.core, query);
+    if (this.live.membership && this.rowSurface) ctx.membership = true;
+    return ctx;
+  }
+
+  protected get rowSurface(): boolean {
+    return false;
+  }
+
   protected buildTables(): Map<string, TableReg> {
     const footprint: Footprint = new Map();
-    const ctx = ctxFor(this.live.core, this.query);
+    const ctx = this.ctx(this.query);
     ctx.footprint = footprint;
     this.compile(ctx, this.query);
+    // (Re)registration lands at the floor — there is no result yet
+    // (specs/subscription-membership.md "Registration and resync").
+    this.epoch++;
+    this.synced = new Map();
+    this.eligible = new Set();
     // Root where, nested include wheres, and first-hop join-key propagation
     // (specs/subscription-index.md "Include precision").
     const equality = extractLiveEquality(
@@ -146,8 +188,80 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
         columns: entry.columns,
         eq: entry.scopes === 1 ? equality.get(key) ?? null : null,
       });
+      if (entry.scopes === 1) this.eligible.add(key);
     }
     return tables;
+  }
+
+  /** Membership resync (specs/subscription-membership.md "Registration and
+   * resync"): extract every hop's parent keys from the raw rows, compare
+   * them to what is registered, and swap only the tables whose sets
+   * changed. Static M6 conjuncts win on their column (identical keys, no
+   * churn); a table outside the single-scope rule, a hop with a
+   * non-canonical key, or one over the cap sits at its floor. Always closes
+   * the exposure window; does nothing else for a stale compile. */
+  private resync(
+    epoch: number,
+    compiled: CompiledRefresh,
+    raw: Rec[],
+  ): void {
+    const changes = new Map<string, RegChange>();
+    if (epoch === this.epoch && compiled.rows !== undefined) {
+      const { plan, rows } = compiled.rows(raw);
+      for (const [table, conjuncts] of extractMembership(plan, rows)) {
+        const base = this.tables.get(table);
+        if (base === undefined || !this.eligible.has(table)) continue;
+        let predicates: EqPredicate[] | null = [];
+        let size = 0;
+        for (const conjunct of conjuncts) {
+          // deno-coverage-ignore-start -- join-key columns come in
+          // canonicalizable families (FK-backed relations pair like-typed
+          // keys), so extraction never doubts on the typed surface; kept
+          // because the values come from result rows and "never
+          // under-invalidate" outranks dead-code hygiene (footprint_test
+          // pins the extractor side).
+          if (conjunct.keys === null) {
+            predicates = null;
+            break;
+          }
+          // deno-coverage-ignore-stop
+          if (base.eq?.some((pred) => pred.column === conjunct.column)) {
+            continue;
+          }
+          predicates.push({ column: conjunct.column, keys: conjunct.keys });
+          size += conjunct.keys.size;
+        }
+        if (predicates !== null && size > this.live.membershipCap) {
+          if (!this.capWarned) {
+            this.capWarned = true;
+            console.warn(
+              `cosmo: live ${this.model.key} query — include path "${
+                conjuncts[0].path
+              }" spans ${size} parent keys, above subscribe.membershipCap (${this.live.membershipCap}); that hop refreshes on every write to its table (raise the cap via createClient({ subscribe: { membershipCap } }))`,
+            );
+          }
+          predicates = null;
+        }
+        const signature = predicates === null || predicates.length === 0
+          ? null
+          : membershipSignature(predicates);
+        if (signature === (this.synced.get(table) ?? null)) continue;
+        if (signature === null) {
+          this.synced.delete(table);
+          changes.set(table, { reg: base, floor: null });
+        } else {
+          this.synced.set(table, signature);
+          changes.set(table, {
+            reg: {
+              columns: base.columns,
+              eq: [...(base.eq ?? []), ...predicates!],
+            },
+            floor: base,
+          });
+        }
+      }
+    }
+    this.live.engine.resync(this, changes);
   }
 
   // ---------------------- LiveQuery (the engine's view) ----------------
@@ -164,13 +278,22 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     }
     const superset = this.group.supersetQuery();
     const copies: Rec[][] = [];
+    const epoch = this.epoch;
     let raw: Rec[];
     let compiled: CompiledRefresh;
     try {
-      compiled = this.compile(ctxFor(this.live.core, superset), superset);
+      compiled = this.compile(this.ctx(superset), superset);
+      // From here until the rows resync the membership sets, a change on a
+      // membership table routes to every participant at the floor
+      // (specs/subscription-membership.md "The race").
+      this.live.engine.expose(this.id);
+      for (const rider of riders) this.live.engine.expose(rider.id);
       raw = await (compiled.statement as PromiseLike<Rec[]>);
       // Cloned before ANY finish runs — finishes may mutate their rows.
       for (let i = 0; i < riders.length; i++) copies.push(structuredClone(raw));
+      // Resync before any emit — key extraction reads the raw rows, which a
+      // finish may mutate.
+      this.resync(epoch, compiled, raw);
     } catch (error) {
       this.lastHash = null;
       if (!this.destroyed) this.emit('error', error as Error);
@@ -205,7 +328,8 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   /** ShareMember: this member's own decode/customs/surface state +
    * projection over its own copy of the shared raw rows, then its emit. */
   async rideFinish(superset: Rec, rows: Rec[]): Promise<void> {
-    const compiled = this.compile(ctxFor(this.live.core, superset), superset);
+    const compiled = this.compile(this.ctx(superset), superset);
+    this.resync(this.epoch, compiled, rows);
     const payload = this.projectPayload(await compiled.finish(rows));
     if (!this.destroyed) {
       this.emitData(payload, this.live.engine.settled(this.id));
@@ -308,6 +432,10 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
 class FindOneLive extends BaseLive {
   protected override readonly kind = 'findOne';
 
+  protected override get rowSurface(): boolean {
+    return true;
+  }
+
   protected compile(ctx: Ctx, query: Rec): CompiledRefresh {
     const compiled = compileFindOne(ctx, this.model, query);
     return {
@@ -317,6 +445,7 @@ class FindOneLive extends BaseLive {
         await runCustoms(compiled.plan, rows);
         return rows[0] ?? null;
       },
+      rows: (raw) => ({ plan: compiled.plan, rows: raw }),
     };
   }
 
@@ -423,6 +552,10 @@ abstract class PaginatedLive extends BaseLive {
 class ListLive extends PaginatedLive {
   protected override readonly kind = 'list';
 
+  protected override get rowSurface(): boolean {
+    return true;
+  }
+
   protected override projectPayload(payload: unknown): unknown {
     const keep = this.keepSet();
     if (keep === null) return payload;
@@ -444,6 +577,7 @@ class ListLive extends PaginatedLive {
         this.updatePagination(count);
         return { data: row.data, count };
       },
+      rows: (raw) => ({ plan: compiled.level, rows: raw[0].data as Rec[] }),
     };
   }
 
@@ -501,6 +635,10 @@ class CursorLive extends BaseLive {
 
   protected override readonly kind = 'cursor';
 
+  protected override get rowSurface(): boolean {
+    return true;
+  }
+
   protected override projectPayload(payload: unknown): unknown {
     const keep = this.keepSet();
     if (keep === null) return payload;
@@ -533,6 +671,12 @@ class CursorLive extends BaseLive {
         await runCustoms(compiled.plan, [row]);
         return { data: rows };
       },
+      // The peek row is beyond the window: its children never affect the
+      // emitted rows or `hasNext` (specs/subscription-membership.md).
+      rows: (raw) => ({
+        plan: compiled.level,
+        rows: (raw[0].data as Rec[]).slice(0, compiled.fetch),
+      }),
     };
   }
 

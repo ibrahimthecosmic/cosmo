@@ -370,3 +370,128 @@ Deno.test('trie: routed-subset-then-matchChange equals matchChange-on-all (rando
     );
   }
 });
+
+// ---------------------- incremental maintenance (M7) ----------------------
+
+Deno.test('trie: an empty key set routes nowhere but stays registered', () => {
+  const trie = trieOf([1, reg([['age', []]])], [2, reg(null)]);
+  assertEq(
+    routedIds(trie, change('insert', USERS, { id: 1 })),
+    [2],
+    'even under doubt the matches-nothing conjunct is not routed',
+  );
+  assertEq([...trie.regs.keys()], [1, 2], 'regs still carry it (truncate)');
+});
+
+Deno.test('trie: a same-column resync edits branches without rebuilding', () => {
+  const trie = trieOf(
+    [1, reg([['age', ['n:1', 'n:2']]])],
+    [2, reg([['age', ['n:3']]])],
+  );
+  const guarded = trie as unknown as { rebuild(): void; root: unknown };
+  guarded.rebuild = () => {
+    throw new Error('rebuild during a steady-state resync');
+  };
+  trie.set(1, reg([['age', ['n:2', 'n:9']]]));
+  assertEq(
+    routedIds(trie, change('insert', USERS, { id: 1, age: 1 })),
+    [],
+    'the departed key no longer routes (branch pruned)',
+  );
+  assertEq(
+    routedIds(trie, change('insert', USERS, { id: 1, age: 9 })),
+    [1],
+    'the new key routes',
+  );
+  trie.delete(2);
+  assertEq(
+    routedIds(trie, change('insert', USERS, { id: 1, age: 3 })),
+    [],
+    'delete prunes too',
+  );
+  // A new column changes the discriminant order ⇒ a rebuild is legitimate.
+  guarded.rebuild = Object.getPrototypeOf(trie).rebuild;
+  trie.set(3, reg([['active', ['b:true']], ['age', ['n:9']]]));
+  assertEq(discriminantsOf(trie), ['age', 'active'], 'reordered on demand');
+});
+
+Deno.test('trie: incremental set/delete ≡ fresh rebuild (randomized parity)', () => {
+  const rand = lcg(20260902);
+  const pick = <T>(pool: readonly T[]): T =>
+    pool[Math.floor(rand() * pool.length)];
+  const COLUMNS = ['id', 'age', 'active', 'email'] as const;
+  const KEYS: Record<string, readonly string[]> = {
+    id: ['n:1', 'n:2', 'n:3'],
+    age: ['n:30', 'n:31', ' null'],
+    active: ['b:true', 'b:false'],
+    email: ['s:a@x', 's:b@x'],
+  };
+  const VALUES: Record<string, readonly unknown[]> = {
+    id: [1, 2, 3, undefined],
+    age: [30, 31, null, undefined],
+    active: [true, false, undefined],
+    email: ['a@x', 'b@x', undefined],
+  };
+  const randomReg = (): TableReg => {
+    if (rand() < 0.15) return reg(null);
+    const conjuncts: [string, string[]][] = [];
+    const columns = [...COLUMNS].filter(() => rand() < 0.5);
+    if (columns.length === 0) columns.push(pick(COLUMNS));
+    for (const column of columns) {
+      // Empty key sets included: the matches-nothing conjunct.
+      conjuncts.push([column, KEYS[column].filter(() => rand() < 0.5)]);
+    }
+    return reg(conjuncts);
+  };
+  const shape = (node: unknown): string =>
+    JSON.stringify(
+      node,
+      (_k, v) =>
+        v instanceof Set
+          ? [...v].sort()
+          : v instanceof Map
+          ? [...v.entries()].sort()
+          : v,
+    );
+  for (let round = 0; round < 150; round++) {
+    const live = new TableTrie();
+    const regs = new Map<number, TableReg>();
+    const steps = 1 + Math.floor(rand() * 12);
+    for (let step = 0; step < steps; step++) {
+      const id = 1 + Math.floor(rand() * 5);
+      if (regs.has(id) && rand() < 0.35) {
+        regs.delete(id);
+        live.delete(id);
+      } else {
+        const entry = randomReg();
+        regs.set(id, entry);
+        live.set(id, entry);
+      }
+    }
+    const fresh = new TableTrie();
+    for (const [id, entry] of regs) fresh.set(id, entry);
+    assertEq(
+      discriminantsOf(live),
+      discriminantsOf(fresh),
+      `round ${round}: discriminant order`,
+    );
+    assertEq(
+      shape((live as unknown as { root: unknown }).root),
+      shape((fresh as unknown as { root: unknown }).root),
+      `round ${round}: trie structure (pruning parity)`,
+    );
+    for (let probe = 0; probe < 4; probe++) {
+      const row: Rec = {};
+      for (const column of COLUMNS) {
+        const value = pick(VALUES[column]);
+        if (value !== undefined) row[column] = value;
+      }
+      const wire = change(pick(['insert', 'update'] as const), USERS, row);
+      assertEq(
+        routedIds(live, wire),
+        routedIds(fresh, wire),
+        `round ${round}: routing ${JSON.stringify(row)}`,
+      );
+    }
+  }
+});

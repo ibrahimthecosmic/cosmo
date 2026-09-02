@@ -23,8 +23,9 @@ export interface TableReg {
   eq: EqPredicate[] | null;
 }
 
-/** Per-table metadata the matcher narrows with; tables without one (i18n
- * shadow tables, or tables outside the artifact) stay at level 1. */
+/** Per-table metadata the matcher narrows with; tables without one (tables
+ * outside the artifact) stay at level 1. i18n shadow tables get a
+ * synthesized entry (see buildTableInfos). */
 export interface TableInfo {
   byDbColumn: Map<string, ColumnMeta>;
   /** `pull` recorded REPLICA IDENTITY FULL (specs/metadata.md). */
@@ -44,6 +45,34 @@ export function buildTableInfos(schema: RuntimeSchema): Map<string, TableInfo> {
     infos.set(tableKey(model.meta.schema, model.meta.table), {
       byDbColumn,
       metaFull: model.meta.replicaIdentity === 'full',
+      warned: false,
+    });
+    const i18n = model.meta.i18n;
+    if (i18n === undefined) continue;
+    // The shadow table has no model of its own; synthesize its metadata
+    // from the artifact (specs/subscription-membership.md "i18n shadow
+    // tables") so membership conjuncts on the parent FK can route. `pull`
+    // records no replica identity for it — the identity comes from the wire
+    // keys (its PK is (parent FK, lang), so the parent FK is always
+    // identity-visible).
+    const shadow = new Map<string, ColumnMeta>();
+    for (const prop of model.shadowProps) {
+      const column = model.meta.columns[prop];
+      shadow.set(column.column, column);
+    }
+    const parentPk = model.meta.columns[model.meta.primaryKey[0]];
+    shadow.set(i18n.parentColumn, { ...parentPk, column: i18n.parentColumn });
+    shadow.set(i18n.langColumn, {
+      column: i18n.langColumn,
+      pgType: 'text',
+      decode: 'string',
+      nullable: false,
+      auto: false,
+      generated: false,
+    });
+    infos.set(tableKey(i18n.schema, i18n.table), {
+      byDbColumn: shadow,
+      metaFull: false,
       warned: false,
     });
   }

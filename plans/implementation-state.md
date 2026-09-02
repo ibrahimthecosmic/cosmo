@@ -17,6 +17,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M4 — subscriptions        | ✅ closed 2026-08-21                         |
 | M5 — subscription index   | ✅ closed 2026-08-28 (`live/v2-index`)       |
 | M6 — include precision    | ✅ closed 2026-09-02                         |
+| M7 — dynamic membership   | ✅ closed 2026-09-02 (`m7/membership`)       |
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -65,6 +66,124 @@ unexercised claims: `FKey<UUID>`/uuid-keyed relations (synthetic
 (synthetic `GeoBag`). The "head-of-line safety" acceptance item stays untested
 by design — structural (the stream consumer has no awaits/SQL), documented in
 `live.ts`'s module header.
+
+## What M7 delivered
+
+- Spec: `subscription-membership.md` amended to the built (and pinned) behavior
+  where the build found the draft unsound or underspecified: through far targets
+  key on the **join rows'** far values (a per-parent lateral over the join
+  table), polymorphic arms are selected by the **parent's** discriminator (null
+  children still key), i18n shadow membership applies to any level — root
+  included — whose `where`/`orderBy`/`distinct` read no translated prop, and the
+  race floor covers the **issued→resynced** window (a sub-window of `running`).
+  No type-layer changes.
+- `src/client/compile.ts`: with `ctx.membership`, `buildProjection` injects
+  every hop's parent-side join columns (and the polymorphic discriminator, and a
+  translated level's PK) as internal props via the hoisted `internalFor`, adds
+  one `jsonb_agg(far)` lateral per through far pair, and records
+  `RowPlan.membership: KeySource[]` (`decode.ts`) — alias, child column meta,
+  list/arm flags, hop path. Custom-resolver relation deps are hops too;
+  `pageSize: 0` embeds and family-mismatched pairs emit nothing.
+- `src/client/footprint.ts`: `extractMembership(plan, rows)` walks the raw rows
+  level by level (nested rows as the next parent level, polymorphic children per
+  arm plan), skipping NULL join keys, doubting on non-canonical values;
+  `membershipSignature` (canonical sorted text) drives the change-detected
+  resync; `levelReadsShadow` is the shadow eligibility rule. `context.ts#colRef`
+  records the shadow table as a scope the first time a model scope reads it
+  (single-scope rule applies to shadows).
+- `src/client/subscription.ts`: `BaseLive.resync(epoch, compiled, raw)` runs
+  after the statement returns and before any finish (leader and riders): per
+  eligible table (footprint scopes === 1, registered) it drops conjuncts whose
+  column the base registration already pins, sums keys against `membershipCap`
+  (warn once per subscription, floor), compares signatures, and hands the engine
+  only the changed tables as `RegChange { reg, floor }`. `buildTables` bumps an
+  epoch and resets the synced state (re-registration is at the floor); a refresh
+  compiled before a move never resyncs the new registration. Row surfaces expose
+  `CompiledRefresh.rows(raw)` (the cursor drops its peek row);
+  count/aggregate/groupBy have none.
+- `src/client/live.ts`: `expose(id)` before the statement is issued,
+  `resync(query, changes)` swaps tries incrementally and maintains per-table
+  floor holders, `routed()` unions exposed holders (at their static
+  registration) into the trie's subset at consume time — allocation-free when
+  nobody is exposed; `run()`/`endRide` close the window.
+  `matcher.ts#
+  buildTableInfos` synthesizes shadow-table infos (parent FK = PK
+  meta under the shadow column name, lang as string, shadow-resident props).
+- `src/client/trie.ts`: incremental `set`/`delete` — remove along the previous
+  registration's paths with pruning, insert along the new ones, counts per
+  column maintained, rebuild only when the derived discriminant order changes;
+  empty key sets create no nodes. Fresh rebuild ≡ incremental structurally
+  (randomized unit parity).
+- `createClient({ subscribe: { membership (true), membershipCap (256) } })`.
+- Tests: `membership_test.ts` (new, 12 steps, three extra clients for cap /
+  opt-out / suppression); `live_test.ts` client opts out (`membership:
+  false`)
+  so the M4–M6 floors stay pinned; `trie_test.ts` +3 (empty set, no-rebuild
+  resync, incremental parity); `footprint_test.ts` +10 (extraction shapes,
+  signature, shadow eligibility, compile injection per hop kind incl. a
+  polymorphic `note` model added to the unit fixture); coverage gate 100%
+  line+branch over all 34 gated files (161 tests / 170 steps) with one new
+  coverage-ignore (`subscription.ts`, extractor doubt path). Built on
+  `m7/membership`, uncommitted at close; `deno task check`, `pnpm run build`,
+  `deno lint` and `deno fmt --check` clean.
+
+## Decisions the specs don't pin (made in M7 — flag in review if disliked)
+
+- **Membership on by default**; the M4–M6 acceptance matrix runs with
+  `membership: false` (its "belongsTo unpinned ⇒ refresh" and similar floor pins
+  are exactly what M7 removes), the new suite pins the precise side.
+- **Exposure window instead of `running`**: the floor applies from statement
+  issue to resync only — a change consumed before issue committed before the
+  snapshot and is visible to it — so refreshes queued for a concurrency slot
+  keep precise routing. Riders are exposed with their leader.
+- **Resync before finish** (not before emit): finishes may mutate raw rows, and
+  the extractor reads raw rows. The spec's "slow resolver" race test therefore
+  had to become a slow _statement_ (CustomSql `pg_sleep`) to land a write inside
+  the window.
+- **The epoch guard is tidiness, not the soundness argument**: a stale resync (a
+  refresh compiled before a `patch()`, or a rider moved mid-ride) would only
+  ever be followed by the move's own refresh (`rerun`), whose snapshot sees
+  every change consumed before its statement was issued and whose exposure
+  covers the rest — so even without the guard nothing is missed. The guard keeps
+  the stale rows off the new registration anyway (leader side; riders resync
+  under their current epoch).
+- **Static pin wins by column**: a membership conjunct on a column the base
+  registration already constrains (M6 propagation or a nested `where` on the
+  join column) is skipped rather than intersected — sound alone, no churn.
+- **Cap counts the sum of keys** over a table's membership conjuncts (one per
+  join column; composite joins are rare). Crossing back under the cap regains
+  membership silently; the warning is once per subscription lifetime.
+- **NULL join keys contribute nothing** (an equality join never matches NULL); a
+  polymorphic discriminator outside the map keys nothing.
+- **Through far set = join rows, FK-backed**: without FK constraints a dangling
+  far value keys a nonexistent target — sound (over-approximate); the reverse (a
+  far value missing from the set) cannot happen because the set is read from the
+  join table itself.
+- **Shadow eligibility is structural** (`levelReadsShadow` over the level's
+  `where`/`orderBy`/`distinct`), emitted whether or not the lateral ends up used
+  — an unused shadow is simply not in the footprint, and the subscription
+  ignores sources on unregistered tables.
+- **Trie empty sets create no nodes** (and `insert` returns early), so pruning
+  parity with a fresh rebuild is exact; the "duplicate conjunct" intersection
+  branch stays coverage-ignored (the static-pin skip keeps it unreachable).
+- **Polymorphic arms sharing a target count as one scope**
+  (`context.ts#
+  newScope(…, countScope)` / `relationJoin`, threaded from
+  `buildRelationValue` through `buildToOneLateral`): the fixture's `Comment` +
+  `legacy-note` arms both hit `comments`; the hop emits one unioned conjunct, so
+  the second arm is not a second role. Without this the single-scope rule
+  floored every polymorphic table with aliased arms.
+- **Update precision needs the join column in the identity**: under the default
+  PK identity an update's old FK is invisible, so the trie doubts and routes
+  every child update (M4 semantics — inserts/deletes narrow). The suite sets
+  `REPLICA IDENTITY FULL` on the tables whose updates it asserts quiet;
+  production gets the same from `--tenant-key`. Not an M7 regression, but the
+  first place the floor-vs-precise difference is visible to a test.
+- **Test barrier**: each client's `counters` sentinel proves its stream is live
+  only after its _initial_ answer (which predates the slot) — the barrier
+  re-inserts until the sentinel reflects the count, and statement proofs
+  subtract the sentinel's own emits. Recorded because two flaky runs traced to
+  this before the barrier was hardened.
 
 ## What M6 delivered
 

@@ -3,7 +3,7 @@
 // flattens dates, bigints, decimals, bytes and ranges — the compiler pairs
 // every projected value with a decoder for its transport, derived from the
 // metadata decode families.
-import type { DecodeFamily } from '../types/metadata.ts';
+import type { ColumnMeta, DecodeFamily } from '../types/metadata.ts';
 import { CosmoError } from './errors.ts';
 
 export type Transport = 'native' | 'json';
@@ -145,8 +145,31 @@ export interface RowPlan {
    * carries a `__arm` key naming its plan here; monomorphic rows have none. */
   arms?: Record<string, RowPlan>;
   customs: CustomExec[];
-  /** Internal (dep/PK) props to strip after resolvers ran. */
+  /** Internal (dep/PK/join-key) props to strip after resolvers ran. */
   internals: string[];
+  /** Live membership key sources at this level
+   * (specs/subscription-membership.md): where the join keys of each hop
+   * leaving this level ride in the raw rows. Set by live compiles only. */
+  membership?: KeySource[];
+}
+
+/** One membership conjunct's key source (specs/subscription-membership.md
+ * "Key extraction"): the raw-row alias whose values, normalized against
+ * `column`, become the equality keys registered on `table`. */
+export interface KeySource {
+  /** Registered table (`schema.table`). */
+  table: string;
+  /** The conjunct's column on that table — keys normalize against it. */
+  column: ColumnMeta;
+  /** Alias in this level's raw rows holding the key value(s). */
+  alias: string;
+  /** The alias holds a jsonb array of values (a through hop's far set). */
+  list: boolean;
+  /** Polymorphic hop: only rows whose discriminator alias holds one of
+   * these values feed this arm's table. */
+  arm?: { alias: string; values: readonly string[] };
+  /** Include path for diagnostics (`Articles.Comments`, `$i18n`). */
+  path: string;
 }
 
 function decodeJsonValue(plan: PropPlan, value: unknown): unknown {

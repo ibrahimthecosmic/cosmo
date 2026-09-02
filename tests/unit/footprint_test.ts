@@ -2,15 +2,28 @@
 // forms (parser parity between query parameters and replication-decoded
 // values), level-3 equality extraction from a top-level where, and the
 // table/column read-sets a subscription compile records.
-import { assertEq, ctx, METADATA, model, SCHEMA, schemaFor } from './util.ts';
+import {
+  assert,
+  assertEq,
+  ctx,
+  METADATA,
+  model,
+  render,
+  SCHEMA,
+  schemaFor,
+} from './util.ts';
 import {
   extractEquality,
   extractLiveEquality,
+  extractMembership,
   type Footprint,
+  levelReadsShadow,
+  membershipSignature,
   normalizeEq,
 } from '../../src/client/footprint.ts';
-import { compileFindMany } from '../../src/client/compile.ts';
-import type { ColumnMeta } from '../../src/types/metadata.ts';
+import { compileFindMany, compileFindOne } from '../../src/client/compile.ts';
+import type { RowPlan } from '../../src/client/decode.ts';
+import type { ColumnMeta, CosmoMetadata } from '../../src/types/metadata.ts';
 
 function column(decode: ColumnMeta['decode'], pgType = 'x'): ColumnMeta {
   return {
@@ -356,4 +369,380 @@ Deno.test('extractLiveEquality: unpinned root and no where give nulls', () => {
     { 'public.users': null, 'public.posts': null },
     'nothing extractable anywhere',
   );
+});
+
+// ---------------------- dynamic membership (M7) ----------------------
+
+Deno.test('extractMembership: direct hops key on the parent rows, skipping NULL joins', () => {
+  const plan: RowPlan = {
+    props: {
+      id: { kind: 'value', alias: 'id', decode: undefined },
+      __i1: { kind: 'value', alias: '__i1', decode: undefined },
+      posts: {
+        kind: 'row',
+        alias: 'posts',
+        many: true,
+        row: { props: {}, customs: [], internals: [] },
+      },
+    },
+    customs: [],
+    internals: ['__i1'],
+    membership: [{
+      table: 'public.posts',
+      column: model('post').meta.columns.authorId,
+      alias: '__i1',
+      list: false,
+      path: 'posts',
+    }],
+  };
+  const sets = extractMembership(plan, [
+    { id: 1, __i1: 1, posts: [] },
+    { id: 2, __i1: '2', posts: [] }, // JSON-transported text still keys
+    { id: 3, __i1: null, posts: [] }, // NULL never joins
+  ]);
+  assertEq(
+    [...sets.get('public.posts')![0].keys!].sort(),
+    ['n:1', 'n:2'],
+    'parent keys normalized against the child column',
+  );
+  assertEq(sets.get('public.posts')![0].column, 'author_id', 'db column');
+  const doubt = extractMembership(plan, [{ id: 1, __i1: 'abc', posts: [] }]);
+  assertEq(doubt.get('public.posts')![0].keys, null, 'non-canonical ⇒ doubt');
+  assertEq(
+    [...extractMembership(plan, []).get('public.posts')![0].keys!],
+    [],
+    'an empty parent level registers an empty set',
+  );
+});
+
+Deno.test('extractMembership: lists flatten, arms filter by discriminator, nested hops recurse', () => {
+  const user = model('user');
+  const post = model('post');
+  const armPlan = (table: string): RowPlan => ({
+    props: {},
+    customs: [],
+    internals: [],
+    membership: [{
+      table,
+      column: post.meta.columns.authorId,
+      alias: 'k',
+      list: false,
+      path: 'deep',
+    }],
+  });
+  const plan: RowPlan = {
+    props: {
+      subject: {
+        kind: 'row',
+        alias: 'subject',
+        many: false,
+        row: {
+          props: {},
+          customs: [],
+          internals: [],
+          arms: {
+            user: armPlan('public.a'),
+            post: armPlan('public.b'),
+            legacy: armPlan('public.b'),
+          },
+        },
+      },
+      tags: {
+        kind: 'row',
+        alias: 'tags',
+        many: true,
+        row: {
+          props: {},
+          customs: [],
+          internals: [],
+          membership: [{
+            table: 'public.nested',
+            column: user.meta.columns.id,
+            alias: 'n',
+            list: false,
+            path: 'inner',
+          }],
+        },
+      },
+    },
+    customs: [],
+    internals: [],
+    membership: [
+      {
+        table: 'public.users',
+        column: user.meta.columns.id,
+        alias: 'fk',
+        list: false,
+        arm: { alias: 'kind', values: ['user'] },
+        path: 'subject',
+      },
+      {
+        table: 'public.posts',
+        column: post.meta.columns.id,
+        alias: 'fk',
+        list: false,
+        arm: { alias: 'kind', values: ['post', 'legacy'] },
+        path: 'subject',
+      },
+      {
+        table: 'public.tags',
+        column: user.meta.columns.id,
+        alias: 'fars',
+        list: true,
+        path: 'tags',
+      },
+    ],
+  };
+  const sets = extractMembership(plan, [
+    {
+      kind: 'user',
+      fk: 7,
+      fars: [1, 2],
+      subject: { __arm: 'user', k: 70 },
+      tags: [{ n: 100 }],
+    },
+    {
+      kind: 'legacy',
+      fk: 8,
+      fars: null,
+      subject: { __arm: 'legacy', k: 80 },
+      tags: [],
+    },
+    { kind: 'post', fk: 9, fars: [2, null, 3], subject: null, tags: [] },
+    { kind: 'other', fk: 10, fars: [], subject: null, tags: [] },
+  ]);
+  const keys = (table: string) => [...sets.get(table)![0].keys!].sort();
+  assertEq(keys('public.users'), ['n:7'], 'user arm rows only');
+  assertEq(keys('public.posts'), ['n:8', 'n:9'], 'two disc values, one arm');
+  assertEq(
+    keys('public.tags'),
+    ['n:1', 'n:2', 'n:3'],
+    'lists flatten, no null',
+  );
+  assertEq(keys('public.nested'), ['n:100'], 'nested level uses nested rows');
+  assertEq(keys('public.a'), ['n:70'], 'arm plans recurse per arm');
+  assertEq(keys('public.b'), ['n:80'], 'the legacy child fed the shared arm');
+});
+
+Deno.test('membershipSignature: order-free, column-scoped', () => {
+  const a = membershipSignature([
+    { column: 'x', keys: new Set(['n:2', 'n:1']) },
+    { column: 'y', keys: new Set(['s:a']) },
+  ]);
+  const b = membershipSignature([
+    { column: 'x', keys: new Set(['n:1', 'n:2']) },
+    { column: 'y', keys: new Set(['s:a']) },
+  ]);
+  assertEq(a, b, 'set order is irrelevant');
+  assertEq(a, 'x=n:1,n:2;y=s:a', 'canonical text');
+});
+
+Deno.test('levelReadsShadow: where (nested), orderBy and distinct over translated props', () => {
+  const article = model('article');
+  assertEq(levelReadsShadow(article, {}), false, 'nothing');
+  assertEq(
+    levelReadsShadow(article, { where: { slug: 'x' } }),
+    false,
+    'untranslated where',
+  );
+  assertEq(
+    levelReadsShadow(article, { where: { title: 'x' } }),
+    true,
+    'translated where',
+  );
+  assertEq(
+    levelReadsShadow(article, {
+      where: { OR: [{ slug: 'x' }, { NOT: { title: 'y' } }] },
+    }),
+    true,
+    'nested logical',
+  );
+  assertEq(
+    levelReadsShadow(article, { where: { AND: { slug: 'x' } } }),
+    false,
+    'object-form AND without shadow',
+  );
+  assertEq(
+    levelReadsShadow(article, { where: { title: undefined, slug: 'x' } }),
+    false,
+    'an undefined entry is no read',
+  );
+  assertEq(
+    levelReadsShadow(article, { orderBy: { title: 'asc' } }),
+    true,
+    'orderBy',
+  );
+  assertEq(
+    levelReadsShadow(article, { distinct: ['title'] }),
+    true,
+    'distinct',
+  );
+  assertEq(
+    levelReadsShadow(model('user'), { where: { name: 'x' } }),
+    false,
+    'untranslated model never reads a shadow',
+  );
+});
+
+Deno.test('compile: membership injects join keys as internals and emits sources', () => {
+  const live = ctx({ membership: true });
+  const users = compileFindOne(live, model('user'), {
+    where: { id: 1 },
+    select: { email: true, posts: { select: { title: true, author: true } } },
+  });
+  const root = users.plan;
+  const [source] = root.membership!;
+  assertEq(source.table, 'public.posts', 'hasMany registers the target');
+  assertEq(source.column.column, 'author_id', 'on the far FK');
+  assert(source.alias.startsWith('__i'), 'the parent PK rides as an internal');
+  assertEq(root.internals, [source.alias], 'stripped after resolvers');
+  const posts = (root.props.posts as { row: RowPlan }).row;
+  const [back] = posts.membership!;
+  assertEq(back.table, 'public.users', 'belongsTo registers the target');
+  assertEq(back.column.column, 'id', 'on the target PK');
+  assertEq(back.path, 'author', 'hop path');
+  assert(back.alias.startsWith('__i'), 'the FK rides as an internal');
+  // Same selection with the FK selected: no injection, alias reuse.
+  const explicit = compileFindOne(live, model('post'), {
+    select: { authorId: true, author: true },
+  });
+  assertEq(explicit.plan.membership![0].alias, 'authorId', 'reused prop');
+  assertEq(explicit.plan.internals, [], 'nothing injected');
+  // Without the flag nothing changes.
+  const plain = compileFindOne(ctx(), model('user'), {
+    include: { posts: true },
+  });
+  assertEq(plain.plan.membership, undefined, 'plain compiles carry no sources');
+});
+
+Deno.test("compile: through hops project the join rows' far set per parent", () => {
+  const live = ctx({ membership: true });
+  const compiled = compileFindOne(live, model('post'), {
+    select: { id: true, tags: { where: { label: 'x' } } },
+  });
+  const [near, far] = compiled.plan.membership!;
+  assertEq(near.table, 'public.post_tags', 'join table narrows on near');
+  assertEq(near.column.column, 'post_id', 'the near column');
+  assertEq(near.alias, 'id', 'parent PK already selected');
+  assertEq(far.table, 'public.tags', 'far target');
+  assertEq(far.column.column, 'id', 'on the target join column');
+  assertEq(far.list, true, 'a list of far values');
+  const { text } = render(compiled.statement);
+  assert(
+    text.includes(
+      `left join lateral (select jsonb_agg("t4"."tag_id") as v from "public"."post_tags" as "t4" where "t0"."id" = "t4"."post_id") as "m5" on true`,
+    ),
+    `far-set lateral over the join table alone:\n${text}`,
+  );
+  assertEq(compiled.plan.internals, [far.alias], 'the far set is internal');
+});
+
+Deno.test('compile: polymorphic hops key each arm from the discriminator', () => {
+  const live = ctx({ membership: true });
+  const compiled = compileFindOne(live, model('note'), {
+    select: { id: true, subject: true },
+  });
+  const sources = compiled.plan.membership!;
+  assertEq(sources.length, 2, 'one source per arm table');
+  const [users, posts] = sources;
+  assertEq(users.table, 'public.users', 'user arm');
+  assertEq(users.arm!.values, ['user'], 'user disc values');
+  assertEq(posts.table, 'public.posts', 'post arm');
+  assertEq(posts.arm!.values, ['post', 'legacy'], 'two values share an arm');
+  assertEq(users.arm!.alias, posts.arm!.alias, 'one discriminator alias');
+  assertEq(
+    compiled.plan.internals.sort(),
+    [users.alias, users.arm!.alias].sort(),
+    'FK + discriminator ride as internals',
+  );
+});
+
+Deno.test('compile: i18n shadow source unless the level filters on the shadow', () => {
+  const live = ctx({ membership: true });
+  const clean = compileFindOne(live, model('article'), {
+    select: { title: true },
+    where: { slug: 'x' },
+  });
+  const [shadow] = clean.plan.membership!;
+  assertEq(shadow.table, 'public.article_i18n', 'the shadow table');
+  assertEq(shadow.column.column, 'article_id', 'parent FK column');
+  assertEq(shadow.column.decode, 'number', 'PK family');
+  assertEq(shadow.path, '$i18n', 'path marker');
+  const filtered = compileFindOne(ctx({ membership: true }), model('article'), {
+    select: { title: true },
+    where: { title: 'x' },
+  });
+  assertEq(filtered.plan.membership, undefined, 'shadow where ⇒ no source');
+});
+
+Deno.test('compile: pageSize 0 embeds and family mismatches emit no source', () => {
+  const live = ctx({ membership: true });
+  const empty = compileFindOne(live, model('user'), {
+    include: { posts: { pageSize: 0 } },
+  });
+  assertEq(empty.plan.membership, undefined, 'constant [] reads nothing');
+  const mismatch: CosmoMetadata = structuredClone(METADATA);
+  (mismatch.models.post.columns.authorId as { decode: string }).decode =
+    'bigint';
+  const schema = schemaFor(mismatch);
+  const compiled = compileFindOne(
+    ctx({ membership: true, schema }),
+    schema.models.user,
+    { include: { posts: true } },
+  );
+  assertEq(compiled.plan.membership, undefined, 'int8 FK onto int4 PK');
+  // A through hop whose far pair mismatches keeps the join-table source.
+  const farMismatch: CosmoMetadata = structuredClone(METADATA);
+  (farMismatch.models.postTag.columns.tagId as { decode: string }).decode =
+    'bigint';
+  const farSchema = schemaFor(farMismatch);
+  const through = compileFindOne(
+    ctx({ membership: true, schema: farSchema }),
+    farSchema.models.post,
+    { include: { tags: true } },
+  );
+  assertEq(
+    through.plan.membership!.map((source) => source.table),
+    ['public.post_tags'],
+    'near source only',
+  );
+});
+
+Deno.test("compile: a resolver's relation dep is a hop too", () => {
+  const withDep: CosmoMetadata = structuredClone(METADATA);
+  (withDep.models.user.columns as Record<string, ColumnMeta>).postCount = {
+    column: 'post_count',
+    pgType: 'integer',
+    decode: 'number',
+    nullable: false,
+    auto: false,
+    generated: false,
+    custom: 'app',
+  };
+  const schema = schemaFor(withDep, {
+    user: {
+      resolvers: {
+        postCount: {
+          deps: { posts: { select: { id: true } } },
+          resolve: (rows: unknown[]) => rows.map(() => 0),
+        },
+      },
+    },
+  });
+  const compiled = compileFindOne(
+    ctx({ membership: true, schema }),
+    schema.models.user,
+    { select: { postCount: true } },
+  );
+  const [source] = compiled.plan.membership!;
+  assertEq(source.table, 'public.posts', 'the dep relation registers');
+  assertEq(source.path, 'posts', 'named after the dep');
+  const depAlias = Object.keys(compiled.plan.props).find((key) =>
+    compiled.plan.props[key].kind === 'row'
+  )!;
+  assert(depAlias.startsWith('__i'), 'the dep rows ride an internal alias');
+  const keys = extractMembership(compiled.plan, [
+    { [source.alias]: 4, [depAlias]: [] },
+  ]);
+  assertEq([...keys.get('public.posts')![0].keys!], ['n:4'], 'keys extract');
 });
