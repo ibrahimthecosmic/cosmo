@@ -18,7 +18,7 @@ import {
   compileLiveList,
 } from './compile.ts';
 import { decodeRow, runCustoms } from './decode.ts';
-import { extractEquality, type Footprint, tableKey } from './footprint.ts';
+import { extractLiveEquality, type Footprint } from './footprint.ts';
 import type { LiveEngine } from './live.ts';
 import type { TableReg } from './matcher.ts';
 import {
@@ -104,17 +104,22 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const ctx = ctxFor(this.live.core, this.query);
     ctx.footprint = footprint;
     this.compile(ctx, this.query);
-    const rootKey = tableKey(this.model.meta.schema, this.model.meta.table);
-    const eq = extractEquality(this.model, this.query.where as Rec | undefined);
+    // Root where, nested include wheres, and first-hop join-key propagation
+    // (specs/subscription-index.md "Include precision").
+    const equality = extractLiveEquality(
+      this.live.core.schema,
+      this.model,
+      this.query,
+    );
     const tables = new Map<string, TableReg>();
     for (const [key, entry] of footprint) {
-      // Equality narrowing is sound only while the root table plays exactly
-      // one role — a second scope on it (self-relation embed, cursor
-      // anchor, polymorphic self-arm) reads rows the root `where` never
-      // filtered (footprint.ts).
+      // Equality narrowing is sound only while a table plays exactly one
+      // role — a second scope on it (self-relation embed, cursor anchor,
+      // polymorphic self-arm, an include plus its `_count`) reads rows the
+      // indexed conjuncts never filtered (footprint.ts).
       tables.set(key, {
         columns: entry.columns,
-        eq: key === rootKey && entry.scopes === 1 ? eq : null,
+        eq: entry.scopes === 1 ? equality.get(key) ?? null : null,
       });
     }
     return tables;

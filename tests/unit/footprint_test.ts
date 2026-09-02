@@ -2,9 +2,10 @@
 // forms (parser parity between query parameters and replication-decoded
 // values), level-3 equality extraction from a top-level where, and the
 // table/column read-sets a subscription compile records.
-import { assertEq, ctx, model } from './util.ts';
+import { assertEq, ctx, METADATA, model, SCHEMA, schemaFor } from './util.ts';
 import {
   extractEquality,
+  extractLiveEquality,
   type Footprint,
   normalizeEq,
 } from '../../src/client/footprint.ts';
@@ -206,5 +207,153 @@ Deno.test('footprint: i18n reads record the shadow table columns', () => {
     [...(shadow.columns as Set<string>)].sort(),
     ['article_id', 'lang', 'title'],
     'shadow read-set includes join and rank columns',
+  );
+});
+
+// ---------------------- include precision (M6) ----------------------
+
+function shape(map: Map<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of map) {
+    out[key] = value === null
+      ? null
+      : (value as { column: string; keys: Set<string> }[])
+        .map((p) => ({ column: p.column, keys: [...p.keys].sort() }));
+  }
+  return out;
+}
+
+Deno.test('extractLiveEquality: pinned root propagates to hasMany + nested where', () => {
+  const result = extractLiveEquality(SCHEMA, model('user'), {
+    where: { id: 5 },
+    include: { posts: { where: { published: true } } },
+  });
+  assertEq(shape(result), {
+    'public.users': [{ column: 'id', keys: ['n:5'] }],
+    'public.posts': [
+      { column: 'author_id', keys: ['n:5'] },
+      { column: 'published', keys: ['b:true'] },
+    ],
+  }, 'join key + nested conjunct concatenate on the target');
+});
+
+Deno.test('extractLiveEquality: belongsTo pins the target PK; a pinned root PK does not', () => {
+  assertEq(
+    shape(extractLiveEquality(SCHEMA, model('post'), {
+      where: { authorId: { in: [3, 4] } },
+      include: { author: true },
+    })),
+    {
+      'public.posts': [{ column: 'author_id', keys: ['n:3', 'n:4'] }],
+      'public.users': [{ column: 'id', keys: ['n:3', 'n:4'] }],
+    },
+    'FK pin reaches the target PK',
+  );
+  assertEq(
+    shape(extractLiveEquality(SCHEMA, model('post'), {
+      where: { id: 1 },
+      include: { author: true },
+    })),
+    {
+      'public.posts': [{ column: 'id', keys: ['n:1'] }],
+      'public.users': null,
+    },
+    'the far value is data-dependent',
+  );
+});
+
+Deno.test('extractLiveEquality: through relations narrow the join table only', () => {
+  assertEq(
+    shape(extractLiveEquality(SCHEMA, model('post'), {
+      where: { id: 1 },
+      select: { id: true, tags: { where: { label: 'x' } } },
+    })),
+    {
+      'public.posts': [{ column: 'id', keys: ['n:1'] }],
+      'public.post_tags': [{ column: 'post_id', keys: ['n:1'] }],
+      'public.tags': [{ column: 'label', keys: ['s:x'] }],
+    },
+    'near pairs on the join table, nested where on the far target',
+  );
+});
+
+Deno.test('extractLiveEquality: propagation is first-hop only, nested wheres recurse', () => {
+  assertEq(
+    shape(extractLiveEquality(SCHEMA, model('user'), {
+      where: { id: 5 },
+      include: { posts: { include: { tags: { where: { label: 'x' } } } } },
+    })),
+    {
+      'public.users': [{ column: 'id', keys: ['n:5'] }],
+      'public.posts': [{ column: 'author_id', keys: ['n:5'] }],
+      'public.post_tags': null,
+      'public.tags': [{ column: 'label', keys: ['s:x'] }],
+    },
+    'depth-2 join table unconstrained, depth-2 where extracted',
+  );
+});
+
+Deno.test('extractLiveEquality: a second reference to a table drops its conjuncts', () => {
+  assertEq(
+    shape(extractLiveEquality(SCHEMA, model('user'), {
+      where: { id: 5 },
+      include: {
+        posts: { where: { published: true } },
+        _count: { select: { posts: true } },
+      },
+    })),
+    {
+      'public.users': [{ column: 'id', keys: ['n:5'] }],
+      'public.posts': null,
+    },
+    'include + _count on one table ⇒ floor',
+  );
+  // A lone _count still propagates and takes its own where.
+  assertEq(
+    shape(extractLiveEquality(SCHEMA, model('user'), {
+      where: { id: 5 },
+      select: {
+        id: true,
+        _count: { select: { posts: { where: { views: 0 } } } },
+      },
+    })),
+    {
+      'public.users': [{ column: 'id', keys: ['n:5'] }],
+      'public.posts': [
+        { column: 'author_id', keys: ['n:5'] },
+        { column: 'views', keys: ['n:0'] },
+      ],
+    },
+    'count reference alone is one reference',
+  );
+});
+
+Deno.test('extractLiveEquality: a decode-family mismatch blocks propagation', () => {
+  const metadata = structuredClone(METADATA);
+  // An int8 FK onto the int4 users.id: canonical forms would still agree
+  // numerically, but the families differ ⇒ conservative no-propagation.
+  metadata.models.post.columns.authorId.decode = 'bigint';
+  const schema = schemaFor(metadata);
+  assertEq(
+    shape(extractLiveEquality(schema, schema.models.post, {
+      where: { authorId: 3 },
+      include: { author: true },
+    })),
+    {
+      'public.posts': [{ column: 'author_id', keys: ['n:3'] }],
+      'public.users': null,
+    },
+    'mismatched families stay at the floor',
+  );
+});
+
+Deno.test('extractLiveEquality: unpinned root and no where give nulls', () => {
+  assertEq(
+    shape(extractLiveEquality(SCHEMA, model('user'), {
+      where: { name: { contains: 'a' } },
+      include: { posts: true },
+    })),
+    { 'public.users': null, 'public.posts': null },
+    'nothing extractable anywhere',
   );
 });

@@ -100,10 +100,19 @@ function liveEntrySource(importSource: string): string {
   const base = fixtureEntrySource(importSource);
   const marker = 'export interface FriendShip extends FriendShipsBase {}';
   if (!base.includes(marker)) throw new Error('fixture entry drifted');
-  return base.replace(
-    marker,
-    'export interface FriendShip extends FriendShipsBase {\n  noteLength: CustomSql<number>;\n}',
-  );
+  return base
+    .replace(
+      marker,
+      'export interface FriendShip extends FriendShipsBase {\n  noteLength: CustomSql<number>;\n}\n' +
+        // M6: an int8 FK onto the int4 users.id — the decode families differ,
+        // so join-key propagation must refuse (specs/subscription-index.md).
+        'export interface BigRef extends BigRefsBase {}',
+    )
+    .replace('  FriendShipsBase,\n', '  BigRefsBase,\n  FriendShipsBase,\n')
+    .replace(
+      '  label: ModelEntry<Label>;\n',
+      '  label: ModelEntry<Label>;\n  bigRef: ModelEntry<BigRef>;\n',
+    );
 }
 
 Deno.test('M4 live queries', async (t) => {
@@ -118,6 +127,9 @@ Deno.test('M4 live queries', async (t) => {
         'ALTER TABLE friend_ships ADD COLUMN note text, ADD COLUMN meta jsonb',
       );
       await admin.unsafe(`UPDATE friend_ships SET meta = '{"k":1}'`);
+      await admin.unsafe(
+        'CREATE TABLE big_refs (id serial PRIMARY KEY, user_id bigint NOT NULL REFERENCES users (id))',
+      );
       const { dir: _dir, metadata } = await generateFixtureArtifacts(
         url,
         liveEntrySource,
@@ -513,9 +525,20 @@ Deno.test('M4 live queries', async (t) => {
           await withFriends.next('data');
           await plain.quiet('data', 250, 'root equality still narrows');
 
-          // The join table is in the footprint: a friend_ships change lands.
+          // The join table is in the footprint — narrowed to the near join
+          // column by the pinned root (specs/subscription-index.md "Include
+          // precision"): UsersViaFriendShipsUser joins on friend_id, so a row
+          // user 1 *owns* is provably outside the include, while a row
+          // pointing at user 1 lands.
           await admin`insert into friend_ships (user_id, friend_id)
                     select 1, id from users where email = 'zed@x.com'`;
+          await withFriends.quiet(
+            'data',
+            250,
+            'join-key propagation on the join table',
+          );
+          await admin`insert into friend_ships (user_id, friend_id)
+                    select id, 1 from users where email = 'zed@x.com'`;
           await withFriends.next('data');
 
           // Polymorphic arms are all in the footprint.
@@ -2295,6 +2318,245 @@ Deno.test('M4 live queries', async (t) => {
           }
           w.sub.destroy();
           await viaUrl.$execute.end();
+        },
+      );
+
+      // ---------------- M6: include precision ----------------
+
+      await t.step(
+        'include precision: nested wheres + join-key propagation',
+        async () => {
+          await syncStream();
+          const newArticle = (userId: number, slug: string) =>
+            admin`insert into articles (user_id, slug, tags, created_at)
+                  values (${userId}, ${slug}, '{}', now())`;
+          const newComment = (userId: number, articleId: number) =>
+            admin`insert into comments (user_id, article_id, content)
+                  values (${userId}, ${articleId}, 'm6')`;
+
+          // hasMany: a pinned root PK narrows the include table to its FK.
+          const mine = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              include: { Articles: true, Comments: undefined },
+              subscribe: true,
+            }),
+            'has-many',
+          );
+          // hasMany + nested where: both conjuncts AND on comments.
+          const filtered = watch(
+            client.article.findOne({
+              where: { id: 1 },
+              include: { Comments: { where: { userId: 2 } } },
+              subscribe: true,
+            }),
+            'nested-where',
+          );
+          // Depth 2: nested where still extracts, propagation stops at hop 1.
+          const deep = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              include: {
+                Articles: { include: { Comments: { where: { userId: 2 } } } },
+              },
+              subscribe: true,
+            }),
+            'depth-2',
+          );
+          await Promise.all([
+            mine.next('data'),
+            filtered.next('data'),
+            deep.next('data'),
+          ]);
+
+          await newArticle(2, 'm6-other');
+          await mine.quiet('data', 250, "another author's article");
+          await newArticle(1, 'm6-mine');
+          await mine.next('data');
+
+          await newComment(1, 1); // join hit, nested miss
+          await newComment(2, 3); // nested hit, join miss
+          await filtered.quiet('data', 250, 'one conjunct failing suffices');
+          await deep.quiet('data', 250, 'depth-2 nested where misses');
+          await newComment(2, 1);
+          await Promise.all([filtered.next('data'), deep.next('data')]);
+          for (const w of [mine, filtered, deep]) w.sub.destroy();
+
+          // belongsTo: a pinned FK narrows the target to its PK; a pinned
+          // root PK cannot (the far value is data-dependent).
+          await syncStream();
+          const byArticle = watch(
+            client.comment.findMany({
+              where: { articleId: 3 },
+              include: { Article: true },
+              subscribe: true,
+            }),
+            'belongs-to',
+          );
+          const byId = watch(
+            client.comment.findMany({
+              where: { id: 1 },
+              include: { Article: true },
+              subscribe: true,
+            }),
+            'belongs-to-unpinned',
+          );
+          await Promise.all([byArticle.next('data'), byId.next('data')]);
+          const byIdRefresh = byId.next('data');
+          await newArticle(2, 'm6-unrelated');
+          await byArticle.quiet('data', 250, 'unrelated article');
+          await byIdRefresh;
+          await admin`update articles set tags = '{m6}' where id = 3`;
+          await byArticle.next('data');
+          byArticle.sub.destroy();
+          byId.sub.destroy();
+
+          // through: the join table narrows on the near column, the far
+          // target stays at the floor; at depth 2 nothing propagates.
+          // Earlier steps truncate labels — mint the one we attach up front
+          // (a labels insert is itself a far-target floor refresh).
+          const [{ id: spare }] = await admin`insert into labels (name)
+                      values ('m6-spare') returning id`;
+          await syncStream();
+          const labels = watch(
+            client.article.findOne({
+              where: { id: 1 },
+              include: { LabelsViaArticleLabels: true },
+              subscribe: true,
+            }),
+            'through',
+          );
+          const deepLabels = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              include: {
+                Articles: { include: { LabelsViaArticleLabels: true } },
+              },
+              subscribe: true,
+            }),
+            'through-depth-2',
+          );
+          await Promise.all([labels.next('data'), deepLabels.next('data')]);
+          const deepRefresh = deepLabels.next('data');
+          await admin`insert into article_labels (article_id, label_id)
+                      values (3, ${spare})`;
+          await labels.quiet('data', 250, 'other article labelled');
+          await deepRefresh;
+          await admin`insert into labels (name) values ('m6')`;
+          await labels.next('data');
+          await admin`insert into article_labels (article_id, label_id)
+                      select 1, id from labels where name = 'm6'`;
+          await labels.next('data');
+          labels.sub.destroy();
+          deepLabels.sub.destroy();
+
+          // Polymorphic: a pinned root propagates to no arm.
+          await syncStream();
+          const rev = watch(
+            client.revision.findOne({
+              where: { id: 1 },
+              include: { Record: true },
+              subscribe: true,
+            }),
+            'polymorphic',
+          );
+          await rev.next('data');
+          await admin`update videos set title = 'M6 cooking' where id = 2`;
+          await rev.next('data');
+          rev.sub.destroy();
+
+          // Single-scope rule: an include plus its _count reference the
+          // table twice ⇒ floor; a lone _count keeps propagation and takes
+          // its own where; `_count: true` references every list relation.
+          await syncStream();
+          const twice = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              include: {
+                Articles: true,
+                _count: { select: { Articles: true } },
+              },
+              subscribe: true,
+            }),
+            'two-references',
+          );
+          const counted = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              select: {
+                id: true,
+                _count: {
+                  select: {
+                    Articles: { where: { slug: 'hello' } },
+                    Comments: undefined,
+                  },
+                },
+              },
+              subscribe: true,
+            }),
+            'lone-count',
+          );
+          const countAll = watch(
+            client.user.findOne({
+              where: { id: 1 },
+              include: { _count: true },
+              subscribe: true,
+            }),
+            'count-all',
+          );
+          await Promise.all([
+            twice.next('data'),
+            counted.next('data'),
+            countAll.next('data'),
+          ]);
+          await newArticle(2, 'm6-twice');
+          await twice.next('data');
+          await counted.quiet('data', 250, 'count: other author');
+          await countAll.quiet('data', 250, 'count-all: other author');
+          const countAllRefresh = countAll.next('data');
+          await newArticle(1, 'm6-not-hello');
+          await counted.quiet('data', 250, 'count: nested slug miss');
+          await countAllRefresh;
+          await admin`update articles set tags = '{m6}' where id = 1`;
+          await counted.next('data');
+          for (const w of [twice, counted, countAll]) w.sub.destroy();
+
+          // Decode-family mismatch (int8 FK → int4 PK): no propagation.
+          await syncStream();
+          await admin`insert into big_refs (user_id) values (1)`;
+          const mismatch = watch(
+            client.bigRef.findMany({
+              where: { userId: 1 },
+              include: { User: true },
+              subscribe: true,
+            }),
+            'family-mismatch',
+          );
+          const matched = watch(
+            client.comment.findMany({
+              where: { userId: 1 },
+              include: { User: true },
+              subscribe: true,
+            }),
+            'family-match',
+          );
+          await Promise.all([mismatch.next('data'), matched.next('data')]);
+          await admin`insert into users (name, email, tags, settings)
+                      values ('M6', 'm6@x.com', '{}', '{}')`;
+          await mismatch.next('data');
+          await matched.quiet('data', 250, 'users.id = 1 excludes a new user');
+          mismatch.sub.destroy();
+          matched.sub.destroy();
+
+          // Leave later steps' data untouched.
+          await admin`delete from comments where content = 'm6'`;
+          await admin`delete from article_labels
+                      where label_id in (select id from labels where name like 'm6%')`;
+          await admin`delete from labels where name like 'm6%'`;
+          await admin`delete from articles where slug like 'm6-%'`;
+          await admin`update articles set tags = '{t1}' where id = 1`;
+          await admin`update articles set tags = '{t1,t2}' where id = 3`;
+          await admin`update videos set title = 'Cooking pasta' where id = 2`;
         },
       );
 
