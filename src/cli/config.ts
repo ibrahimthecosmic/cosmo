@@ -22,6 +22,12 @@ export interface CosmoConfig {
   classes?: string;
   /** Subscriptions publication name (default `cosmo`). */
   publication?: string;
+  /** `subscription-setup` provisioning knobs (specs/cli.md). */
+  subscription?: {
+    /** Tenant column exposed through `REPLICA IDENTITY USING INDEX` over
+     * `(pk…, <column>)` on every table carrying it. */
+    tenantKey?: string;
+  };
   /** Import specifier emitted for cosmo types (default `cosmo`). */
   import?: string;
 }
@@ -74,6 +80,19 @@ function parseConfig(text: string, path: string): CosmoConfig {
       if (m[key] !== undefined && typeof m[key] !== 'string') {
         bad(`models.${key}`);
       }
+    }
+  }
+  if (config.subscription !== undefined) {
+    const subscription = config.subscription;
+    if (
+      subscription === null || typeof subscription !== 'object' ||
+      Array.isArray(subscription)
+    ) {
+      bad('subscription');
+    }
+    const sub = subscription as Record<string, unknown>;
+    if (sub.tenantKey !== undefined && typeof sub.tenantKey !== 'string') {
+      bad('subscription.tenantKey');
     }
   }
   return config as CosmoConfig;

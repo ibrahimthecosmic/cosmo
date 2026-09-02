@@ -37,6 +37,9 @@ Options:
   --replica-identity-full <table>
                          subscription-setup: set REPLICA IDENTITY FULL
                          (repeatable).
+  --tenant-key <column>  subscription-setup: on every table carrying the
+                         column, REPLICA IDENTITY USING INDEX over
+                         (pk…, column) (config: subscription.tenantKey).
   -h, --help             Show this help.
 `;
 
@@ -121,6 +124,7 @@ export async function main(args: string[]): Promise<number> {
           url,
           publication: values.publication ?? config.publication ?? 'cosmo',
           replicaIdentityFull: values['replica-identity-full'] ?? [],
+          tenantKey: values['tenant-key'] ?? config.subscription?.tenantKey,
           log: console.log,
         });
         return 0;
@@ -155,6 +159,7 @@ function parseCliArgs(args: string[]) {
       check: { type: 'boolean' },
       publication: { type: 'string' },
       'replica-identity-full': { type: 'string', multiple: true },
+      'tenant-key': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
