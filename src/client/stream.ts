@@ -8,7 +8,12 @@ import type { Sql, TransactionSql } from 'postgres';
 import { EventEmitter } from 'tseep';
 import { CosmoError } from './errors.ts';
 import type { RuntimeModel } from './schema.ts';
-import { type ClientCore, ctxFor, executeSingular } from './execute.ts';
+import {
+  type ClientCore,
+  ctxFor,
+  executeSingular,
+  type SelfWriteImages,
+} from './execute.ts';
 import {
   compileCreate,
   compileDelete,
@@ -97,9 +102,16 @@ export function runMutationStream(
   }>();
   const continueOnError = query.continueOnError === true;
   let count = 0;
+  // Self-write images buffer until the stream's transaction commits
+  // (specs/subscription-selfwrite.md); a rolled-back stream marks nothing.
+  const pending: SelfWriteImages[] = [];
+  const selfWrite = core.selfWrite === undefined ? undefined : {
+    ...core.selfWrite,
+    push: (images: SelfWriteImages[]) => void pending.push(...images),
+  };
 
   const runOne = async (sql: Sql, item: Rec): Promise<Rec | null> => {
-    const ctx = ctxFor(core, query, sql);
+    const ctx = ctxFor(core, query, sql, selfWrite);
     const compiled = kind === 'create'
       ? compileCreate(
         ctx,
@@ -112,7 +124,9 @@ export function runMutationStream(
       : kind === 'delete'
       ? compileDelete(ctx, model, rowQuery(query, kind, item))
       : compileRestore(ctx, model, rowQuery(query, kind, item));
-    return await executeSingular(compiled);
+    const { row, images } = await executeSingular(compiled);
+    selfWrite?.push(images);
+    return row;
   };
 
   (async () => {
@@ -150,6 +164,7 @@ export function runMutationStream(
         }
       });
       committed = true;
+      core.selfWrite?.push(pending);
     } catch (error) {
       if (!(error instanceof StreamAbort)) {
         // Whole-statement failure (connection loss, failed BEGIN, a broken

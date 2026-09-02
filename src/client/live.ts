@@ -4,10 +4,13 @@
 // throttle under a per-client concurrency cap. The consumer path never
 // awaits I/O and never runs SQL — pure in-memory marking — so it cannot
 // trigger the replication stream's head-of-line blocking.
-import type { Sql, TransactionChange } from 'postgres';
+import type { RelationInfo, Sql, TransactionChange } from 'postgres';
 import { CosmoError } from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
+import type { SelfWriteImages } from './execute.ts';
 import { tableKey } from './footprint.ts';
+
+type Rec = Record<string, unknown>;
 import {
   buildTableInfos,
   matchChange,
@@ -72,7 +75,66 @@ export const LIVE_DEFAULTS = {
   throttle: 1000,
   concurrency: 8,
   membershipCap: 256,
+  selfWriteCap: 256,
 };
+
+/** Turn one committed statement's images for one table into wire-shaped
+ * changes (specs/subscription-selfwrite.md "Routing"): inserts and deletes
+ * as they are; `new`/`old` paired by the key columns into updates (an
+ * unpaired post-image is an insert, an orphaned pre-image a delete — a key
+ * changed); post-images without a pre-image as updates whose old side is
+ * the empty object, which every consumer reads as doubt. Pure; exported for
+ * the unit suite. */
+export function imageChanges(
+  images: readonly SelfWriteImages[],
+  relation: RelationInfo,
+): WireRowChange[] {
+  const changes: WireRowChange[] = [];
+  const push = (
+    command: WireRowChange['command'],
+    row: Rec,
+    old: Rec | null,
+  ) => changes.push({ command, row, old, relation, xid: 0 });
+  const olds = new Map<string, Rec>();
+  for (const image of images) {
+    if (image.rows === 'over') continue; // the caller floored the table
+    if (image.kind === 'old') {
+      for (const row of image.rows) olds.set(keyOf(image.key, row), row);
+    }
+  }
+  for (const image of images) {
+    if (image.rows === 'over') continue;
+    for (const row of image.rows) {
+      switch (image.kind) {
+        case 'ins':
+          push('insert', row, null);
+          break;
+        case 'del':
+          push('delete', row, null);
+          break;
+        case 'upd':
+          push('update', row, {});
+          break;
+        case 'new': {
+          const key = keyOf(image.key, row);
+          const old = olds.get(key);
+          if (old === undefined) push('insert', row, null);
+          else {
+            olds.delete(key);
+            push('update', row, old);
+          }
+          break;
+        }
+      }
+    }
+  }
+  for (const old of olds.values()) push('delete', old, null);
+  return changes;
+}
+
+function keyOf(key: readonly string[], row: Rec): string {
+  return JSON.stringify(key.map((column) => row[column]));
+}
 
 export class LiveEngine {
   private readonly sql: Sql;
@@ -313,6 +375,53 @@ export class LiveEngine {
     const trie = this.byTable.get(tableKey(schema, table));
     if (trie === undefined) return;
     for (const id of trie.regs.keys()) this.markStale(id);
+  }
+
+  // ---------------------- self-writes ----------------------
+
+  /** Whether any registration reads this table — the mutation compiler
+   * images written tables only when one does. */
+  watches(key: string): boolean {
+    return this.byTable.has(key);
+  }
+
+  /** Mark the subscriptions one committed statement of this client affects,
+   * from its row images (specs/subscription-selfwrite.md): each image routes
+   * through the trie and matcher like a wire change under a complete
+   * identity (the images are whole rows). A table over the cap, or one
+   * without metadata, marks every registration on it. */
+  selfWrite(images: readonly SelfWriteImages[]): void {
+    const byKey = new Map<string, SelfWriteImages[]>();
+    for (const image of images) {
+      const key = tableKey(image.schema, image.table);
+      byKey.set(key, [...(byKey.get(key) ?? []), image]);
+    }
+    for (const [key, group] of byKey) {
+      const trie = this.byTable.get(key);
+      if (trie === undefined) continue; // nobody listens any more
+      const info = this.infos.get(key);
+      if (info === undefined || group.some((image) => image.rows === 'over')) {
+        for (const id of trie.regs.keys()) this.markStale(id);
+        continue;
+      }
+      const wrap = (name: string) => ({ name, type: 0, atttypmod: -1 });
+      const columns = [...info.byDbColumn.keys()].map(wrap);
+      const relation = {
+        schema: group[0].schema,
+        table: group[0].table,
+        columns,
+        keys: columns,
+      } as unknown as RelationInfo;
+      for (const change of imageChanges(group, relation)) {
+        const ids = matchChange(
+          this.routed(key, trie, info, change),
+          info,
+          change,
+          console.warn,
+        );
+        for (const id of ids) this.markStale(id);
+      }
+    }
   }
 
   // ---------------------- transport ----------------------

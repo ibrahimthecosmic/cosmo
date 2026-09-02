@@ -17,6 +17,8 @@ import { makeTransaction } from './transaction.ts';
 import { LIVE_DEFAULTS, LiveEngine } from './live.ts';
 import { ShareRegistry } from './share.ts';
 import type { LiveContext } from './subscription.ts';
+import type { ClientCore, SelfWriteContext } from './execute.ts';
+import { tableKey } from './footprint.ts';
 
 export { CosmoError } from './errors.ts';
 
@@ -48,7 +50,12 @@ export interface ClientOptions<
    * `membership` (default true) registers each include hop's parent keys as
    * equality conjuncts on the child table after every refresh, and
    * `membershipCap` (default 256) is the most keys one such registration
-   * may hold before the hop falls back to table level. */
+   * may hold before the hop falls back to table level. `selfWrite` (default
+   * true) marks this client's own subscriptions at each mutation's commit
+   * from the statement's row images, independent of replication
+   * (specs/subscription-selfwrite.md); `selfWriteCap` (default 256) is the
+   * most images per written table a statement ships before that table is
+   * marked wholesale. */
   subscribe?: {
     publication?: string;
     throttle?: number;
@@ -56,6 +63,8 @@ export interface ClientOptions<
     emitUnchanged?: boolean;
     membership?: boolean;
     membershipCap?: number;
+    selfWrite?: boolean;
+    selfWriteCap?: number;
   };
 }
 
@@ -72,12 +81,23 @@ export function createClient<
     (options.custom ?? {}) as unknown as RuntimeCustomConfig,
   );
   const defaultLang = options.defaultLang;
-  const core = { sql, schema, defaultLang };
+  const engine = new LiveEngine(sql, schema, {
+    publication,
+    concurrency: options.subscribe?.concurrency ?? LIVE_DEFAULTS.concurrency,
+  });
+  // The client scope's self-write sink: images of a committed statement go
+  // straight to the engine (specs/subscription-selfwrite.md).
+  const selfWrite: SelfWriteContext | undefined =
+    (options.subscribe?.selfWrite ?? true)
+      ? {
+        watched: (schema, table) => engine.watches(tableKey(schema, table)),
+        cap: options.subscribe?.selfWriteCap ?? LIVE_DEFAULTS.selfWriteCap,
+        push: (images) => engine.selfWrite(images),
+      }
+      : undefined;
+  const core: ClientCore = { sql, schema, defaultLang, selfWrite };
   const live: LiveContext = {
-    engine: new LiveEngine(sql, schema, {
-      publication,
-      concurrency: options.subscribe?.concurrency ?? LIVE_DEFAULTS.concurrency,
-    }),
+    engine,
     core,
     throttle: options.subscribe?.throttle ?? LIVE_DEFAULTS.throttle,
     shares: new ShareRegistry(),
@@ -86,9 +106,12 @@ export function createClient<
     membershipCap: options.subscribe?.membershipCap ??
       LIVE_DEFAULTS.membershipCap,
   };
-  const base = (connection: Sql) =>
-    buildBaseClient({ sql: connection, schema, defaultLang }, live);
-  const client = base(sql);
-  client.$transaction = makeTransaction(sql, base);
+  const base = (connection: Sql, scope: SelfWriteContext | undefined) =>
+    buildBaseClient(
+      { sql: connection, schema, defaultLang, selfWrite: scope },
+      live,
+    );
+  const client = base(sql, selfWrite);
+  client.$transaction = makeTransaction(sql, base, selfWrite);
   return client as unknown as Client<M, L>;
 }

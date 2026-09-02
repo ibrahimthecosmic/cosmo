@@ -5,15 +5,19 @@
 import type { Sql } from 'postgres';
 import type { QueryPromise } from '../types/results.ts';
 import { CosmoError } from './errors.ts';
+import type { SelfWriteContext } from './execute.ts';
 
 const ADOPT = Symbol('cosmo.adopt');
 
 interface Adoptable {
-  [ADOPT](sql: Sql): Promise<unknown>;
+  [ADOPT](sql: Sql, selfWrite: SelfWriteContext | undefined): Promise<unknown>;
 }
 
+/** `run` receives the adopting transaction's connection and self-write
+ * sink when a batch $transaction dispatches the query
+ * (specs/subscription-selfwrite.md: marks buffer until that COMMIT). */
 export function queryPromise<R>(
-  run: (sql?: Sql) => Promise<R>,
+  run: (sql?: Sql, selfWrite?: SelfWriteContext) => Promise<R>,
 ): QueryPromise<R> {
   let started: Promise<R> | undefined;
   const start = () => (started ??= run());
@@ -27,7 +31,7 @@ export function queryPromise<R>(
       start().catch(onRejected),
     finally: (onFinally?: (() => void) | null) => start().finally(onFinally),
     [Symbol.toStringTag]: 'QueryPromise',
-    [ADOPT]: (sql: Sql) => {
+    [ADOPT]: (sql: Sql, selfWrite: SelfWriteContext | undefined) => {
       // Adopting an already-dispatched query is a contract violation
       // (specs/transactions.md edge cases) — the rows already went to the
       // original connection.
@@ -36,7 +40,7 @@ export function queryPromise<R>(
           'cosmo: cannot adopt an already-dispatched query into $transaction',
         );
       }
-      return (started = run(sql));
+      return (started = run(sql, selfWrite));
     },
   };
   return promise as unknown as QueryPromise<R>;
@@ -47,6 +51,7 @@ export function queryPromise<R>(
 export function adoptQueryPromise(
   query: unknown,
   sql: Sql,
+  selfWrite?: SelfWriteContext,
 ): Promise<unknown> {
   const adoptable = query as Partial<Adoptable> | null;
   if (typeof adoptable?.[ADOPT] !== 'function') {
@@ -54,5 +59,5 @@ export function adoptQueryPromise(
       'cosmo: $transaction batches take not-yet-dispatched cosmo queries only',
     );
   }
-  return adoptable[ADOPT]!(sql);
+  return adoptable[ADOPT]!(sql, selfWrite);
 }

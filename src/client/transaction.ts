@@ -6,8 +6,27 @@
 // honors the single-statement contract.
 import type { Sql } from 'postgres';
 import { adoptQueryPromise } from './query-promise.ts';
+import type { SelfWriteContext, SelfWriteImages } from './execute.ts';
 
 type Rec = Record<string, unknown>;
+
+/** A transaction's self-write scope (specs/subscription-selfwrite.md "At
+ * commit"): statements inside it buffer their images; `flush()` after a
+ * successful COMMIT hands them to the client scope's sink; a rollback simply
+ * drops the buffer. Undefined when the fast path is off. */
+function transactionScope(
+  outer: SelfWriteContext | undefined,
+): { context: SelfWriteContext | undefined; flush(): void } {
+  if (outer === undefined) return { context: undefined, flush: () => {} };
+  const pending: SelfWriteImages[] = [];
+  return {
+    context: {
+      ...outer,
+      push: (images) => void pending.push(...images),
+    },
+    flush: () => outer.push(pending),
+  };
+}
 
 interface TransactionOptions {
   isolationLevel?: string;
@@ -33,50 +52,65 @@ function quoteIdent(name: string): string {
 }
 
 /** Build the $transaction method over a client's connection. `buildBase`
- * assembles a BaseClient over an arbitrary connection — the callback/batch
- * forms get a transaction-scoped one, the manual form a reserved one. */
+ * assembles a BaseClient over an arbitrary connection and self-write scope
+ * — the callback/batch forms get a transaction-scoped one, the manual form
+ * a reserved one. `selfWrite` is the client scope's sink the transaction
+ * flushes into at COMMIT. */
 export function makeTransaction(
   sql: Sql,
-  buildBase: (sql: Sql) => Rec,
+  buildBase: (sql: Sql, selfWrite: SelfWriteContext | undefined) => Rec,
+  selfWrite: SelfWriteContext | undefined,
 ): (first?: unknown, second?: unknown) => Promise<unknown> {
-  return (first?: unknown, second?: unknown) => {
+  return async (first?: unknown, second?: unknown) => {
     if (typeof first === 'function') {
-      return sql.begin(
+      const scope = transactionScope(selfWrite);
+      const result = await sql.begin(
         beginOptions(second as TransactionOptions | undefined),
         (tx) =>
           (first as (client: Rec) => Promise<unknown>)(
-            buildBase(tx as unknown as Sql),
+            buildBase(tx as unknown as Sql, scope.context),
           ),
       );
+      scope.flush();
+      return result;
     }
     if (Array.isArray(first)) {
       // Sequential, in order, all-or-nothing; each element re-routes onto
       // the transaction's connection.
-      return sql.begin(
+      const scope = transactionScope(selfWrite);
+      const results = await sql.begin(
         beginOptions(second as TransactionOptions | undefined),
         async (tx) => {
           const results: unknown[] = [];
           for (const query of first) {
             results.push(
-              await adoptQueryPromise(query, tx as unknown as Sql),
+              await adoptQueryPromise(
+                query,
+                tx as unknown as Sql,
+                scope.context,
+              ),
             );
           }
           return results;
         },
       );
+      scope.flush();
+      return results;
     }
-    return manualTransaction(
+    return await manualTransaction(
       sql,
       buildBase,
       first as TransactionOptions | undefined,
+      selfWrite,
     );
   };
 }
 
 async function manualTransaction(
   sql: Sql,
-  buildBase: (sql: Sql) => Rec,
+  buildBase: (sql: Sql, selfWrite: SelfWriteContext | undefined) => Rec,
   options: TransactionOptions | undefined,
+  selfWrite: SelfWriteContext | undefined,
 ): Promise<Rec> {
   const reserved = await sql.reserve();
   try {
@@ -93,8 +127,12 @@ async function manualTransaction(
       reserved.release();
     }
   };
-  const client = buildBase(reserved);
-  client.$commit = () => finish('commit');
+  const scope = transactionScope(selfWrite);
+  const client = buildBase(reserved, scope.context);
+  client.$commit = async () => {
+    await finish('commit');
+    scope.flush();
+  };
   client.$rollback = () => finish('rollback');
   // A supplied name lands in the SQL verbatim (quoted); omitted names are
   // generated (specs/transactions.md).

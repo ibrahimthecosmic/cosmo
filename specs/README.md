@@ -41,6 +41,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`subscriptions.md`](subscriptions.md)                     | live queries by invalidation + re-query over the fork's transaction events: layered matching, throttle walker, emit contract.           |
 | [`subscription-index.md`](subscription-index.md)           | subscriptions.md internals v2: the per-table predicate trie (adaptive discriminants, exact recheck) and shared refresh executions.      |
 | [`subscription-membership.md`](subscription-membership.md) | dynamic parent-key conjuncts on include tables (all hops, polymorphic arms, i18n shadows), cap + warn, running-floor race rule.         |
+| [`subscription-selfwrite.md`](subscription-selfwrite.md)   | self-write fast path: mutation-chain row images routed at commit through the same trie/matcher, buffered per transaction, watched-only. |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a
 table" is the supported modeling — see `tests/models.ts`) and **RLS/session

@@ -2,7 +2,7 @@
 // (src/client/mutate.ts) — insert chains, ctid-targeted updates/deletes,
 // soft-delete routing, connect checks, upsert's guarded create branch, and
 // the i18n translation statements.
-import { assertEq, assertSql, ctx, model } from './util.ts';
+import { assert, assertEq, assertSql, ctx, model, render } from './util.ts';
 import {
   compileCreate,
   compileCreateMany,
@@ -264,4 +264,109 @@ Deno.test('mutate: $deleteTranslation guards the last-translation invariant in-s
     ['a', 'de', 'de'],
     'deleteTranslation',
   );
+});
+
+// ---------------------- self-write images (M8) ----------------------
+
+Deno.test('mutate: self-write images ride the closer for watched tables only', () => {
+  const watchAll = { watched: () => true, cap: 2 };
+  const updated = compileUpdate(
+    ctx({ selfWrite: watchAll }),
+    model('post'),
+    { where: { id: 1 }, data: { title: 'x' }, select: { id: true } },
+  );
+  assertSql(
+    updated.statement,
+    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* from "public"."posts" as "t0" where "t0"."id" = $1 and "t0"."deleted_at" is null), "w3" as (update "public"."posts" as "u2" set "title" = $2::text where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) select exists (select 1 from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as f) as __found, (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w3" as s limit $3) as x) as "__sw5_new", (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w1" as s limit $4) as x) as "__sw5_old", q.* from (select 1) as __one left join (select "t4"."id" as "id" from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as "t4") as q on true',
+    [1, 'x', 3, 3],
+    'update: post-images from the update CTE, pre-images from sel, cap + 1',
+  );
+  assertEq(
+    updated.images,
+    [
+      {
+        schema: 'public',
+        table: 'posts',
+        alias: '__sw5_new',
+        kind: 'new',
+        key: ['id'],
+      },
+      {
+        schema: 'public',
+        table: 'posts',
+        alias: '__sw5_old',
+        kind: 'old',
+        key: ['id'],
+      },
+    ],
+    'update image columns',
+  );
+  assertEq(updated.cap, 2, 'the cap rides the compiled mutation');
+
+  const deleted = compileDeleteMany(
+    ctx({ selfWrite: watchAll }),
+    model('user'),
+    { where: { age: 3 } },
+  );
+  assertSql(
+    deleted.statement,
+    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* from "public"."users" as "t0" where "t0"."age" = $1), "w3" as (delete from "public"."users" as "u2" where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) select (select count(*) from "w1") as n, (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w3" as s limit $2) as x) as "__sw4_del"',
+    [3, 3],
+    'deleteMany: the delete CTE returns the old rows',
+  );
+  assertEq(deleted.images.map((i) => i.kind), ['del'], 'delete kind');
+
+  // Nested create: one insert group per written table; a translated upsert
+  // splits into the on-conflict branch (doubt) and the create branch.
+  const created = compileCreate(ctx({ selfWrite: watchAll }), model('user'), {
+    data: {
+      email: 'a',
+      posts: { create: { data: [{ title: 't', views: 1n, published: true }] } },
+    },
+    select: { id: true },
+  });
+  assertEq(
+    created.images.map((i) => [i.table, i.kind]),
+    [['users', 'ins'], ['posts', 'ins']],
+    'create: an ins group per table',
+  );
+  const upserted = compileUpsert(
+    ctx({ selfWrite: watchAll, lang: 'en' }),
+    model('article'),
+    {
+      where: { id: 1 },
+      update: { title: 'T' },
+      create: { slug: 's', title: 'T' },
+      select: { id: true },
+    },
+  );
+  assertEq(
+    upserted.images.map((i) => [i.table, i.kind]),
+    [['article_i18n', 'upd'], ['article_i18n', 'ins'], ['articles', 'ins']],
+    'upsert: shadow on-conflict is doubt, both create-branch inserts image',
+  );
+
+  // Unwatched tables and a plain context add nothing.
+  const partial = compileCreate(
+    ctx({ selfWrite: { watched: (_s, table) => table === 'posts', cap: 2 } }),
+    model('user'),
+    {
+      data: {
+        email: 'a',
+        posts: {
+          create: { data: [{ title: 't', views: 1n, published: true }] },
+        },
+      },
+      select: { id: true },
+    },
+  );
+  assertEq(partial.images.map((i) => i.table), ['posts'], 'watched only');
+  const plain = compileUpdate(ctx(), model('post'), {
+    where: { id: 1 },
+    data: { title: 'x' },
+    select: { id: true },
+  });
+  assertEq(plain.images, [], 'no context, no images');
+  assertEq(plain.cap, 0, 'no cap either');
+  assert(!render(plain.statement).text.includes('__sw'), 'plain SQL');
 });

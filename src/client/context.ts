@@ -30,6 +30,11 @@ export interface Ctx {
    * colRef record every table and column the compile touches. Ordinary
    * (non-subscription) compiles leave it unset. */
   footprint?: Footprint;
+  /** Mutation compiles under the self-write fast path
+   * (specs/subscription-selfwrite.md): which written tables get image
+   * columns, and the per-table row cap. Unset ⇒ mutation SQL is the plain
+   * M3 shape. */
+  selfWrite?: { watched(schema: string, table: string): boolean; cap: number };
   /** Live compiles with dynamic membership on
    * (specs/subscription-membership.md): every include hop's join keys ride
    * the projection as internal props and the row plans carry where to find
@@ -246,7 +251,7 @@ export function relationJoin(
 export function joinFragments(
   ctx: Ctx,
   fragments: Fragment[],
-  separator: ', ' | ' and ' | ' or ' | ' ',
+  separator: ', ' | ' and ' | ' or ' | ' ' | ' union all ',
 ): Fragment {
   const { sql } = ctx;
   return fragments.reduce((left, right) =>
@@ -256,6 +261,8 @@ export function joinFragments(
       ? sql`${left} and ${right}`
       : separator === ' or '
       ? sql`${left} or ${right}`
+      : separator === ' union all '
+      ? sql`${left} union all ${right}`
       : sql`${left} ${right}`
   );
 }

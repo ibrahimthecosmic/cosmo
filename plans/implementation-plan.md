@@ -192,14 +192,41 @@ changes.
    TableInfo synthesis; incremental trie set/delete.
 4. Acceptance per the spec's runtime notes; coverage gate unchanged.
 
+## M8 — self-write fast path (adopted 2026-09-03)
+
+`specs/subscription-selfwrite.md` binds. Runtime-internal; no type-layer
+changes.
+
+1. Mutation closers project per-table image columns (new / old / deleted) for
+   watched tables under `Ctx.selfWrite`; `CompiledMutation.images`.
+2. Sinks: immediate dispatch outside transactions; buffered and flushed after
+   COMMIT for `$transaction` (all three forms) and `MutationStream`.
+3. Engine: `selfWrite(images)` routes synthesized FULL-identity changes through
+   the trie and matcher; `old: {}` encodes doubt; cap ⇒ table floor.
+4. Acceptance per the spec's runtime notes on a replication-less client;
+   coverage gate unchanged.
+
 ## Deferred (settled as later, not lost)
 
-- Self-write fast-path invalidation (v2; feeds the same stale-marking entry
-  point — no spec change).
-- Class statics as config sugar merging into `CustomConfig`.
-- Durable replication slots (tracks the fork's future work).
+- Class statics as config sugar merging into `CustomConfig`. Needs a spec first:
+  `decorated-classes.md` binds the classes as an output format only ("nothing
+  about the input side or the client runtime changes"), so statics as
+  resolver/expression carriers is a new intake surface — a type-layer change
+  under the probe → fix → pin loop, plus a `createClient` merge rule.
+- Durable replication slots (tracks the fork's future work). Blocked outside
+  this repo: `../postgres/src/subscribe.js` creates a random-named `TEMPORARY`
+  slot per (re)connect; durability needs a named-slot option, resume from the
+  confirmed LSN, and slot lifecycle/cleanup in the fork before the runtime can
+  adopt it (then reconnect's mark-all-stale shrinks to the genuinely lost
+  cases).
 - App-side compiled-statement/decode-plan cache per (model, select shape) —
   determinism (stable SQL text, pinned e2e) already lets the driver's prepared
   statements cache; parameter values interpolate at fragment-build time, so the
   app-side cache needs a value-placeholder refactor to beat recompilation
-  (`query-compilation.md` runtime notes).
+  (`query-compilation.md` runtime notes). Sized 2026-09-03: a three-level
+  `findMany` compiles in ~620µs and a singular `update` in ~170µs on the dev
+  machine (driver serialization adds ~65µs), so the win is real for hot paths;
+  the refactor touches every value interpolation site (~340 `sql\` fragments
+  across``where`/`compile`/`mutate`/`agg`/`payload`) and needs a placeholder
+  scheme that stays race-free across concurrent same-shape queries — its own
+  milestone with a spec.

@@ -15,6 +15,7 @@ import {
   executeCount,
   executeSingular,
   notFound,
+  type SelfWriteContext,
 } from './execute.ts';
 import {
   compileCreate,
@@ -57,13 +58,21 @@ export function buildModelClient(
   model: RuntimeModel,
   live: LiveContext,
 ): Rec {
+  // Mutations: one statement, then its self-write images go to the sink of
+  // the scope that ran it — the adopting transaction's when a batch
+  // $transaction dispatched the query, else this core's
+  // (specs/subscription-selfwrite.md "At commit").
   const singular = (
     verb: string,
     compile: (ctx: ReturnType<typeof ctxFor>) => CompiledMutation,
     query: Rec,
   ) =>
-    queryPromise(async (sql?: Sql) => {
-      const row = await executeSingular(compile(ctxFor(core, query, sql)));
+    queryPromise(async (sql?: Sql, adopted?: SelfWriteContext) => {
+      const selfWrite = sql === undefined ? core.selfWrite : adopted;
+      const { row, images } = await executeSingular(
+        compile(ctxFor(core, query, sql, selfWrite)),
+      );
+      selfWrite?.push(images);
       if (row === null) notFound(model, verb);
       return row;
     });
@@ -76,9 +85,14 @@ export function buildModelClient(
     if (query.stream === true) {
       return runMutationStream(core, model, query, kind);
     }
-    return queryPromise(async (sql?: Sql) =>
-      await executeCount(compile(ctxFor(core, query, sql)))
-    );
+    return queryPromise(async (sql?: Sql, adopted?: SelfWriteContext) => {
+      const selfWrite = sql === undefined ? core.selfWrite : adopted;
+      const { count, images } = await executeCount(
+        compile(ctxFor(core, query, sql, selfWrite)),
+      );
+      selfWrite?.push(images);
+      return count;
+    });
   };
 
   const client: Rec = {

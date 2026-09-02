@@ -18,6 +18,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M5 — subscription index   | ✅ closed 2026-08-28 (`live/v2-index`)       |
 | M6 — include precision    | ✅ closed 2026-09-02                         |
 | M7 — dynamic membership   | ✅ closed 2026-09-02, merged to main         |
+| M8 — self-write fast path | ✅ closed 2026-09-03                         |
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -66,6 +67,70 @@ unexercised claims: `FKey<UUID>`/uuid-keyed relations (synthetic
 (synthetic `GeoBag`). The "head-of-line safety" acceptance item stays untested
 by design — structural (the stream consumer has no awaits/SQL), documented in
 `live.ts`'s module header.
+
+## What M8 delivered
+
+- Spec: `subscription-selfwrite.md` (new, binding) — the v2 upgrade
+  `subscriptions.md` reserved: mutation-chain row images routed at commit
+  through the same trie/matcher path. `subscriptions.md`'s non-goal and decision
+  rows now point at it; plan gained M8. No type-layer changes.
+- `src/client/mutate.ts`: under `Ctx.selfWrite` (a watched-table predicate +
+  cap), `closeSingular`/`closeCount` append **image columns** per written table
+  × kind — `ins` (insert CTEs), `new`/`old` (an update CTE and the `sel` CTE
+  that addressed it; `Write.old` records the pairing), `upd` (updates with no
+  pre-image: on-conflict upserts, connect FK re-points), `del` — each
+  `jsonb_agg(to_jsonb(s))` over the `union all` of the group's CTEs,
+  `limit cap + 1`. `CompiledMutation.images` + `cap`. Plain contexts compile
+  byte-identical M3 SQL (unit pins unchanged).
+- `src/client/execute.ts`: `SelfWriteContext { watched, cap, push }` on
+  `ClientCore`; `ctxFor` threads the predicate; `executeSingular`/
+  `executeCount` return `{ row | count, images }` with `rows: 'over'` past the
+  cap. `model-client.ts` pushes images to the scope that ran the statement (the
+  adopting transaction's for batch `$transaction`, else the core's).
+  `query-promise.ts` threads the sink through adoption.
+- `src/client/transaction.ts`: a per-transaction buffering scope for all three
+  forms, flushed after COMMIT (callback return, batch completion, manual
+  `$commit`), dropped on throw/`$rollback`. `stream.ts` buffers per stream and
+  flushes at its commit.
+- `src/client/live.ts`: `watches(key)`; `selfWrite(images)` groups by table,
+  floors tables over the cap or without metadata (`markStale` on every reg),
+  else routes `imageChanges(...)` — a pure exported function pairing `new`/`old`
+  by key (unpaired post-image ⇒ insert, orphaned pre-image ⇒ delete), `upd` ⇒
+  update with `old: {}` (every consumer reads the empty old side as doubt) —
+  through `routed()` + `matchChange` under a synthesized all-columns identity,
+  marking directly (no xid buffering: the images are the committed transaction).
+- `createClient({ subscribe: { selfWrite (true), selfWriteCap (256) } })`.
+- Tests: `selfwrite_test.ts` (new, 7 steps, on a client whose publication does
+  not exist so every observed refresh is the fast path's): all singular verbs
+  with statement-count proofs (write + one refresh), trie routing of images
+  (equality, membership outside-parent, an update moving a row between parents
+  marks both lists via the pre-image, bulk forms per row), cap ⇒ table floor,
+  `$transaction` callback/batch/manual commit-vs-rollback timing,
+  `MutationStream` finish vs abort, `selfWrite: false`, and a replication-live
+  client pinning one coalesced refresh per self-write. Unit: `mutate_test.ts` +1
+  (image-column SQL pins, kinds per shape, watched-only, plain),
+  `selfwrite_test.ts` (new: pairing, key-change split, `over` skipped, the doubt
+  encoding through `matchChange`). Coverage gate: 100% line+branch over all 34
+  gated files (166 tests / 177 steps), no new coverage-ignore ranges.
+  `deno task check`, `pnpm run build`, `deno lint` and `deno fmt --check` clean.
+
+## Decisions the specs don't pin (made in M8 — flag in review if disliked)
+
+- **Images only for watched tables, decided at compile time** — a subscription
+  registering between compile and commit is covered by replication (sound, only
+  the latency benefit is lost for that write).
+- **`to_jsonb(s)` per CTE row, then `union all`** rather than `union all` of the
+  CTEs' columns: `sel` CTEs carry `__toid`/`__tid`/`__tr_*` extras that differ
+  per update, and a column-count mismatch would break the union.
+- **The cap is a parameter** (`limit $n`), so the mutation SQL text stays stable
+  across cap values (prepared-statement cache).
+- **No image for `$deleteTranslation`** (replication covers it) and none for the
+  count-only `sel` of a no-op update (an update whose data touches only
+  translated columns writes no parent row ⇒ no parent images; the shadow upsert
+  images as `upd`).
+- **Test client design**: a nonexistent publication makes "quiet" assertions
+  deterministic (no replication can ever mark), so the suite proves the fast
+  path in isolation with 200ms silences instead of stream barriers.
 
 ## What M7 delivered
 

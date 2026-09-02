@@ -40,6 +40,23 @@ interface Write {
   cte: string;
   kind: 'insert' | 'upsert' | 'delete';
   keyColumns: readonly string[];
+  /** The `sel` CTE holding this update's pre-image rows, when the chain
+   * addressed them through one (specs/subscription-selfwrite.md). */
+  old?: string;
+}
+
+/** One self-write image column on a mutation's result row
+ * (specs/subscription-selfwrite.md "Images in the chain"): a jsonb array of
+ * row images for one written table and kind. `ins` are inserted rows,
+ * `new`/`old` the post- and pre-images of updates addressed through a `sel`
+ * CTE (paired by `key`), `upd` post-images of updates with no pre-image
+ * (their old side is doubt), `del` the deleted rows. */
+export interface ImageColumn {
+  schema: string;
+  table: string;
+  alias: string;
+  kind: 'ins' | 'new' | 'old' | 'upd' | 'del';
+  key: readonly string[];
 }
 
 /** A connect that must have matched: `cte` holds the resolution rows, the
@@ -64,6 +81,11 @@ export interface CompiledMutation {
   /** Decode plan for the read-back row; absent on count forms. */
   plan?: RowPlan;
   checks: Check[];
+  /** Self-write image columns on the result row (empty unless the context
+   * watches one of the written tables), and the row cap they were compiled
+   * with (`cap + 1` rows in a column means over). */
+  images: ImageColumn[];
+  cap: number;
 }
 
 function newChain(): Chain {
@@ -921,6 +943,7 @@ function mutateRows(
         cte: out,
         kind: 'upsert',
         keyColumns: keyColumnsOf(model),
+        old: sel,
       });
     }
   }
@@ -1446,6 +1469,58 @@ function detachChildren(
   });
 }
 
+// ---------------------- self-write images ----------------------
+
+/** The image columns for every written table the context watches
+ * (specs/subscription-selfwrite.md): per table and kind, one jsonb array
+ * over the `union all` of the relevant CTEs, each row rendered by
+ * `to_jsonb` so CTEs with differing extra columns (a `sel` with `__tr_*`
+ * items) still union. `cap + 1` rows lets the runtime tell "over the cap"
+ * from "exactly at it". */
+function imageColumns(
+  ctx: Ctx,
+  chain: Chain,
+): { items: Fragment[]; images: ImageColumn[] } {
+  const { sql } = ctx;
+  const items: Fragment[] = [];
+  const images: ImageColumn[] = [];
+  const watch = ctx.selfWrite;
+  if (watch === undefined) return { items, images };
+  for (const [key, writes] of chain.writes) {
+    const dot = key.indexOf('.');
+    const schema = key.slice(0, dot);
+    const table = key.slice(dot + 1);
+    if (!watch.watched(schema, table)) continue;
+    const groups = new Map<ImageColumn['kind'], string[]>();
+    const group = (kind: ImageColumn['kind'], cte: string) =>
+      groups.set(kind, [...(groups.get(kind) ?? []), cte]);
+    for (const write of writes) {
+      if (write.kind === 'insert') group('ins', write.cte);
+      else if (write.kind === 'delete') group('del', write.cte);
+      else if (write.old !== undefined) {
+        group('new', write.cte);
+        group('old', write.old);
+      } else group('upd', write.cte);
+    }
+    const base = nextAlias(ctx, '__sw');
+    for (const [kind, ctes] of groups) {
+      const alias = `${base}_${kind}`;
+      const rows = joinFragments(
+        ctx,
+        ctes.map((cte) => sql`select to_jsonb(s) as j from ${sql(cte)} as s`),
+        ' union all ',
+      );
+      items.push(
+        sql`(select coalesce(jsonb_agg(x.j), '[]'::jsonb) from (${rows} limit ${
+          watch.cap + 1
+        }) as x) as ${sql(alias)}`,
+      );
+      images.push({ schema, table, alias, kind, key: writes[0].keyColumns });
+    }
+  }
+  return { items, images };
+}
+
 // ---------------------- read-back ----------------------
 
 /** The snapshot ∪ CTE-delta source for one written table. */
@@ -1530,6 +1605,8 @@ function closeSingular(
       sql`(select count(*) from ${sql(check.cte)}) as ${sql(check.alias)}`,
     );
   }
+  const { items, images } = imageColumns(ctx, chain);
+  spine.push(...items);
   const statement = assemble(
     ctx,
     chain,
@@ -1537,7 +1614,13 @@ function closeSingular(
       joinFragments(ctx, spine, ', ')
     }, q.* from (select 1) as __one left join (${core.query}) as q on true`,
   );
-  return { statement, plan: core.plan, checks: chain.checks };
+  return {
+    statement,
+    plan: core.plan,
+    checks: chain.checks,
+    images,
+    cap: ctx.selfWrite?.cap ?? 0,
+  };
 }
 
 /** Close a bulk mutation with its count (+ checks). */
@@ -1553,6 +1636,8 @@ function closeCount(
       sql`(select count(*) from ${sql(check.cte)}) as ${sql(check.alias)}`,
     );
   }
+  const imaged = imageColumns(ctx, chain);
+  items.push(...imaged.items);
   return {
     statement: assemble(
       ctx,
@@ -1560,6 +1645,8 @@ function closeCount(
       sql`select ${joinFragments(ctx, items, ', ')}`,
     ),
     checks: chain.checks,
+    images: imaged.images,
+    cap: ctx.selfWrite?.cap ?? 0,
   };
 }
 

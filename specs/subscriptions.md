@@ -41,10 +41,11 @@ below resolves to "mark stale".
   no subscription reads another's emitted objects.
 - **No per-row events.** The fork disables them (`../postgres/FORK.md`); the
   transaction stream is the only transport.
-- **No self-write fast path in v1.** Writes through this client reach this
-  client's subscriptions via replication like everyone else's. The design
-  reserves the upgrade: direct invalidation at mutation commit would feed the
-  same stale-marking entry point, requiring no contract change (v2).
+- **Self-writes are not a second contract.** Writes through this client reach
+  its subscriptions via replication like everyone else's; the M8 fast path
+  (`subscription-selfwrite.md`) additionally marks them at commit through the
+  same stale-marking entry point — an additive latency bound, not a different
+  invalidation source.
 - **No durable delivery.** The fork's slot is TEMPORARY (at-most-once); we build
   correctness on "reset on doubt", not on replay. Durable named slots are the
   fork's stated future work — adopting them would only shrink the reset cases.
@@ -231,7 +232,7 @@ of them now so later milestones add no spec work.
 | Pacing            | Trailing-edge throttle, 1s default           | Pure debounce starves under sustained writes; throttle bounds staleness with one knob.                                     |
 | Knob surface      | Per-client default + per-subscription object | `subscribe: { throttle }` — one obvious place at each scope.                                                               |
 | Commit discipline | Buffer per (sub)xid, apply at iterator end   | Streamed transactions deliver pre-commit; invalidating early acts on data that may roll back.                              |
-| Self-writes       | Via replication only (v1)                    | One invalidation source; the fast path is an additive v2 feeding the same entry point.                                     |
+| Self-writes       | Replication + commit-time fast path (M8)     | One matching path; the fast path only feeds it earlier (`subscription-selfwrite.md`).                                      |
 | Reconnect         | Mark all stale                               | At-most-once transport makes this the only correct answer; cheap relative to its guarantee.                                |
 | `last` flag       | Settled marker (no refresh pending)          | Gives UIs a skip-render signal; "final before destroy" duplicated the `destroy` event.                                     |
 | Emissions         | Full results                                 | Matches existing typings; diffing is IVM creep.                                                                            |
