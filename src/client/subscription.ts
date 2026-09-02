@@ -45,6 +45,8 @@ export interface LiveContext {
   /** Share groups: same-shape subscriptions coalesce refresh executions
    * (specs/subscription-index.md). */
   shares: ShareRegistry;
+  /** Per-client opt-out of emit suppression: every refresh emits `data`. */
+  emitUnchanged: boolean;
 }
 
 interface CompiledRefresh {
@@ -216,9 +218,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * non-settled emit leaves the next one unconditional so a UI waiting for
    * `last: true` always receives it; explicit refreshes and errors reset. */
   protected emitData(payload: unknown, settled: boolean): void {
-    const hash = payloadHash(payload);
-    if (hash !== null && hash === this.lastHash) return;
-    this.lastHash = settled ? hash : null;
+    if (!this.live.emitUnchanged) {
+      const hash = payloadHash(payload);
+      if (hash !== null && hash === this.lastHash) return;
+      this.lastHash = settled ? hash : null;
+    }
     this.emit('data', payload, settled);
   }
 

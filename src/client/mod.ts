@@ -40,12 +40,15 @@ export interface ClientOptions<
   defaultLang?: L['defaultLang'];
   /** Live-query knobs (specs/subscriptions.md): the publication
    * `cosmo subscription-setup` provisioned (default 'cosmo'), the
-   * client-default trailing-edge throttle window (default 1000ms), and the
-   * refresh concurrency cap (default 8). */
+   * client-default trailing-edge throttle window (default 1000ms), the
+   * refresh concurrency cap (default 8), and `emitUnchanged` — opt out of
+   * emit suppression so every refresh emits `data` even when the payload
+   * is unchanged (specs/subscription-index.md "Emit suppression"). */
   subscribe?: {
     publication?: string;
     throttle?: number;
     concurrency?: number;
+    emitUnchanged?: boolean;
   };
 }
 
@@ -71,6 +74,7 @@ export function createClient<
     core,
     throttle: options.subscribe?.throttle ?? LIVE_DEFAULTS.throttle,
     shares: new ShareRegistry(),
+    emitUnchanged: options.subscribe?.emitUnchanged ?? false,
   };
   const base = (connection: Sql) =>
     buildBaseClient({ sql: connection, schema, defaultLang }, live);

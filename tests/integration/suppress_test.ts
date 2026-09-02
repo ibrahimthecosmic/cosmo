@@ -460,6 +460,40 @@ Deno.test('M6 emit suppression', async (t) => {
         await admin`update users set email = ${originalEmail} where id = 2`;
       });
 
+      // ---------------- the per-client opt-out ----------------
+
+      await t.step('emitUnchanged: true emits every refresh', async () => {
+        const verbose = createClient({
+          connection: url,
+          metadata,
+          custom: custom as never,
+          subscribe: { throttle: 40, emitUnchanged: true },
+        }) as Loose;
+        const w = watch(
+          verbose.comment.count({ where: { articleId: 1 }, subscribe: true }),
+          'verbose',
+        );
+        const initial = await w.next('data');
+        // This client's own stream races the first write — poll with the
+        // same no-op until an emit proves it live; every one of them is an
+        // unchanged refresh, so each is emitted.
+        let n = 0;
+        while (w.count('data') === 1) {
+          await admin`update comments set content = content where id = 1`;
+          await sleep(250);
+          assert(n++ < 30, 'opt-out client never went live');
+        }
+        await sleep(150); // drain any straggling liveness-poll refresh
+        const before = w.count('data');
+        await admin`update comments set content = content where id = 1`;
+        const again = await w.next('data');
+        assert(w.count('data') === before + 1, 'one emit per refresh');
+        assert(again.args[0] === initial.args[0], 'same count re-emitted');
+        assert(again.args[1] === true, 'settled');
+        w.sub.destroy();
+        await verbose.$execute.end();
+      });
+
       await sleep(50);
       await sql.end();
       await admin.end();
