@@ -251,6 +251,12 @@ Rules:
   emits.
 - Per member: riders and leaders hash their own payloads; the hash lives on the
   subscription, not the share group.
+- **Per-client opt-out**: `createClient({ subscribe: { emitUnchanged: true } })`
+  disables suppression for that client — every refresh emits `data` again,
+  restoring the per-refresh observable that tests, debugging and
+  refresh-counting UIs rely on. Runtime option only (`ClientOptions`), no
+  type-layer change; the acceptance matrix runs its precision assertions on an
+  opted-out client and its suppression assertions on a default one.
 
 ## Decisions
 
