@@ -172,12 +172,16 @@ requests (`--replica-identity-full <table>…`, and `--tenant-key <column>` /
 primary key, create a unique index over `(pk…, <column>)` named
 `<table>_cosmo_ri` if absent and set `REPLICA IDENTITY USING INDEX` on it —
 idempotent; tables already `FULL` are left alone; a nullable tenant column or a
-PK-less table is reported and skipped, never silently. This is what makes the
-trie's update/delete routing precise without FULL — `subscription-index.md`).
-Requires elevated privileges by nature; that's why it's a CLI step and not a
-runtime auto-create. The runtime only **verifies** (lazily, at first
-`subscribe()`) and fails loudly with the exact command to run
-(`subscriptions.md`).
+PK-less table is reported and skipped, never silently. A primary key that
+already contains the column needs no index: under the default identity it is
+reported as already exposed; under NOTHING or a different USING INDEX it is
+reported and left alone — a deliberately set identity is never overridden.
+Partitioned parents are excluded (leaves are handled individually); index names
+follow Postgres's 63-byte identifier truncation. This is what makes the trie's
+update/delete routing precise without FULL — `subscription-index.md`). Requires
+elevated privileges by nature; that's why it's a CLI step and not a runtime
+auto-create. The runtime only **verifies** (lazily, at first `subscribe()`) and
+fails loudly with the exact command to run (`subscriptions.md`).
 
 ## Decisions
 
