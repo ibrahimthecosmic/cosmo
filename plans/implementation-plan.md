@@ -222,16 +222,18 @@ SQL text changes (existing pins stay).
 4. Acceptance per the spec's runtime notes, including the hit-cost
    microbenchmark; coverage gate unchanged.
 
-## M10 — class statics (adopted 2026-09-03; build not yet scheduled)
+## M10 — class statics (adopted 2026-09-03; closed 2026-09-03)
 
 `specs/class-statics.md` binds. Type-layer change (probe → fix → pin) plus one
 emitter line and a small runtime helper module.
 
 1. `generate --classes` emits `static readonly cosmoModel = '<key>' as const`.
-2. `src/types/client.ts`: export `ModelCustomConfig`, add `CustomStatics` and
-   `CustomFrom`; `tests/type-tests.ts` pins the acceptance list.
-3. `src/client/custom.ts`: `defineCustom` (identity) and `customFrom` (merge
-   with duplicate / missing-key `CosmoError`s); barrel exports.
+2. `src/types/client.ts`: export `ModelCustomConfig`, add `CustomStatics`,
+   `CustomSource`, `CustomFrom`, `CustomDeps`, `DefineCustomConfig`,
+   `CustomDefiner`; `tests/type-tests.ts` pins the acceptance list.
+3. `src/client/custom.ts`: `defineCustom<M>()` → `define(key, block)` (identity;
+   infers deps-typed rows) and `customFrom` (merge with duplicate / missing-key
+   `CosmoError`s); barrel exports.
 4. Acceptance per the spec's runtime notes; coverage gate unchanged.
 
 ## Deferred (settled as later, not lost)

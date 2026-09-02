@@ -23,6 +23,7 @@ import { attachCache, StatementCache } from './cache.ts';
 import { CosmoError } from './errors.ts';
 
 export { CosmoError } from './errors.ts';
+export { customFrom, defineCustom } from './custom.ts';
 
 /** Statement-cache knobs (specs/statement-cache.md). */
 export interface CacheClientOptions {

@@ -25,6 +25,7 @@
 //   per-line to stay stable under `deno fmt`.
 
 import type { Models } from './models.ts';
+import { customFrom, defineCustom } from '../src/mod.ts';
 import type {
   AggregateQuery,
   AggregateResult,
@@ -34,8 +35,10 @@ import type {
   CosmoMetadata,
   CreatePayload,
   CustomConfig,
+  CustomFrom,
   CustomResolver,
   CustomSqlResolver,
+  CustomStatics,
   Enum,
   FindOneQuery,
   FKey,
@@ -48,6 +51,7 @@ import type {
   Include,
   Json,
   JsonOperators,
+  ModelCustomConfig,
   ModelEntry,
   Nullable,
   Numeric,
@@ -3538,3 +3542,164 @@ type _me5 = Expect<
     Models['articleStats']['base']
   >
 >;
+
+// ---------------- M10 — class statics (specs/class-statics.md) -----------
+
+// `defineCustom<Models>()` is the once-per-project definer; `define(model,
+// block)` types the block as the model's CustomConfig slice and infers each
+// resolver's rows from its own deps — the deps-precise typing the registry
+// cannot express on its own (it types rows as the PK row). The model key is
+// a value, not a type argument: TS infers all type arguments or none, and
+// the deps map must be inferred.
+const csDefine = defineCustom<Models>();
+const csUser = csDefine('user', {
+  resolvers: {
+    totalFBFriends: {
+      deps: { Friends: { select: { id: true } }, name: true },
+      resolve: (rows) => {
+        // Rows: PK row + exactly the deps, as plain (non-readonly) shapes.
+        const row: { id: number; name: string; Friends: { id: number }[] } =
+          rows[0];
+        row.Friends[0].id = row.id;
+        // @ts-expect-error deps didn't select email
+        rows[0].email;
+        return rows.map((r) => r.Friends.length + r.name.length);
+      },
+    },
+    mutualFriends: {
+      resolve: (rows, args) => {
+        const _uid: number = args.withUserId;
+        const _pk: number = rows[0].id; // PK row always present
+        // @ts-expect-error no deps ⇒ default rows carry no relations
+        rows[0].Friends;
+        return rows.map(() => 1);
+      },
+    },
+  },
+});
+type _csSlice = Expect<Eq<typeof csUser, ModelCustomConfig<Models, 'user'>>>;
+type _csSliceIsRegistry = Expect<
+  Eq<ModelCustomConfig<Models, 'user'>, CustomConfig<Models>['user']>
+>;
+const csPlace = csDefine('place', {
+  expressions: {
+    distance: {
+      sql: (sql, { from }) => {
+        // @ts-expect-error args are the column's declared args
+        from.nope;
+        return sql`ST_Distance(location, ${JSON.stringify(from)})`;
+      },
+    },
+    nameLength: { sql: (sql) => sql`char_length(name)` },
+  },
+});
+type _csPlace = Expect<Eq<typeof csPlace, ModelCustomConfig<Models, 'place'>>>;
+
+// Everything the registry rejects, the definer rejects where it is written.
+csDefine('user', {
+  resolvers: {
+    totalFBFriends: { resolve: (rows) => rows.map(() => 1) },
+    mutualFriends: { resolve: (rows) => rows.map(() => 1) },
+    // @ts-expect-error unknown column
+    bogus: { resolve: () => [] },
+  },
+});
+csDefine('user', {
+  // @ts-expect-error mutualFriends resolver is missing
+  resolvers: {
+    totalFBFriends: { resolve: (rows) => rows.map(() => 1) },
+  },
+});
+csDefine('user', {
+  resolvers: {
+    // @ts-expect-error resolver must return the column's value type
+    totalFBFriends: { resolve: (rows) => rows.map(() => 'nope') },
+    mutualFriends: { resolve: (rows) => rows.map(() => 1) },
+  },
+});
+csDefine('user', {
+  resolvers: {
+    totalFBFriends: {
+      // @ts-expect-error deps cannot select another app-resolver column
+      deps: { mutualFriends: { args: { withUserId: 1 } } },
+      resolve: (rows) => rows.map(() => 1),
+    },
+    mutualFriends: { resolve: (rows) => rows.map(() => 1) },
+  },
+});
+// A model without custom columns has the empty slice: nothing to configure.
+csDefine('booking', {});
+csDefine('booking', {
+  // @ts-expect-error booking has no custom columns
+  expressions: {},
+});
+const _csEmpty: ModelCustomConfig<Models, 'booking'> = {};
+// @ts-expect-error not a model key
+csDefine('nope', {});
+
+// The emitted shape classes carry `static readonly cosmoModel`; user
+// subclasses inherit it and add `static cosmo`.
+class CsUserShape {
+  static readonly cosmoModel = 'user' as const;
+  declare id: number;
+}
+class CsPlaceShape {
+  static readonly cosmoModel = 'place' as const;
+}
+class CsBookingShape {
+  static readonly cosmoModel = 'booking' as const;
+}
+class CsUser extends CsUserShape {
+  static cosmo = csDefine('user', {
+    resolvers: {
+      totalFBFriends: {
+        deps: { Friends: { select: { id: true } } },
+        resolve: (rows) => rows.map((row) => row.Friends.length),
+      },
+      mutualFriends: { resolve: (rows) => rows.map(() => 1) },
+    },
+  });
+}
+class CsPlace extends CsPlaceShape {
+  static cosmo = csPlace;
+}
+class CsAdmin extends CsUser {}
+class CsBooking extends CsBookingShape {
+  // @ts-expect-error booking has no custom columns
+  static cosmo = csDefine('booking', { expressions: {} });
+}
+void CsBooking;
+const _csStatics1: CustomStatics<Models, 'user'> = CsUser;
+const _csStatics2: CustomStatics<Models, 'user'> = CsUserShape;
+// @ts-expect-error a user class is not place statics
+const _csStatics3: CustomStatics<Models, 'place'> = CsUser;
+
+// customFrom: each source contributes its slice; createClient's
+// `custom: CustomConfig<Models>` then checks completeness.
+const _csFrom1: CustomConfig<Models> = customFrom(CsUser, CsPlace);
+const _csFrom2: CustomConfig<Models> = customFrom(CsAdmin, CsPlace);
+const _csFrom3: CustomConfig<Models> = customFrom(
+  CsUser,
+  CsPlace,
+  CsBookingShape,
+);
+const _csFrom4: CustomConfig<Models> = customFrom(CsUser, { place: csPlace });
+type _csFromType = Expect<
+  Eq<
+    CustomFrom<[typeof CsUser, typeof CsPlace, typeof CsBookingShape]>,
+    Pick<CustomConfig<Models>, 'user' | 'place'>
+  >
+>;
+// @ts-expect-error place has custom columns and nobody covers it
+const _csFromMissing: CustomConfig<Models> = customFrom(CsUser);
+// @ts-expect-error a bare shape class contributes nothing
+const _csFromBare: CustomConfig<Models> = customFrom(CsUserShape, CsPlace);
+class CsRogue {
+  static cosmo = csUser;
+}
+// @ts-expect-error a `cosmo` block without `cosmoModel` is not a source
+customFrom(CsRogue);
+// @ts-expect-error a slice under the wrong model is not the model's slice
+const _csFromWrong: CustomConfig<Models> = customFrom(CsPlace, {
+  user: csPlace,
+});

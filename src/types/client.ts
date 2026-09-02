@@ -1,5 +1,6 @@
 // The typed client surface: per-model methods and the top-level Client.
 import type { Sql } from 'postgres';
+import type { UnionToIntersection } from 'utility-types';
 import type {
   CustomKey,
   CustomSqlKey,
@@ -475,26 +476,29 @@ type CustomSqlArgsOf<Column> = NonNullable<Column> extends CustomSqlTag<infer A>
   ? A
   : never;
 
-// Per-model registry: every declared custom column must be configured — a
-// Custom column without a resolver is a runtime error waiting for its first
-// select. The registry cannot quantify over each entry's deps (that
-// inference belongs to a runtime createClient), so its rows are the one
+// The registry's resolver map: every declared custom column must be
+// configured — a Custom column without a resolver is a runtime error waiting
+// for its first select. The registry cannot quantify over each entry's deps
+// (that inference belongs to `defineCustom`, below), so its rows are the one
 // guaranteed shape — the PK row; method syntax keeps the check bivariant, so
 // a deps-precise CustomResolver (whose rows extend the PK row) assigns.
 // Value and Args stay exact either way.
-type ModelCustomConfig<Model> =
+type RegistryResolvers<Model> = {
+  [Col in CustomKey<Model>]: {
+    deps?: DepsSelect<Model>;
+    resolve(
+      rows: UnwrapModel<PKeyPart<Model>>[],
+      args: CustomArgsOf<Model[Col]>,
+    ): Promise<Unwrap<Model[Col]>[]> | Unwrap<Model[Col]>[];
+  };
+};
+
+// One model's entry: both maps are total, and a model without a flavor of
+// custom column cannot carry that map at all (`?: never`). `Resolvers` is
+// the seam `defineCustom` swaps its deps-precise map into.
+type CustomEntry<Model, Resolvers = RegistryResolvers<Model>> =
   & ([CustomKey<Model>] extends [never] ? { resolvers?: never }
-    : {
-      resolvers: {
-        [Col in CustomKey<Model>]: {
-          deps?: DepsSelect<Model>;
-          resolve(
-            rows: UnwrapModel<PKeyPart<Model>>[],
-            args: CustomArgsOf<Model[Col]>,
-          ): Promise<Unwrap<Model[Col]>[]> | Unwrap<Model[Col]>[];
-        };
-      };
-    })
+    : { resolvers: Resolvers })
   & ([CustomSqlKey<Model>] extends [never] ? { expressions?: never }
     : {
       expressions: {
@@ -504,16 +508,119 @@ type ModelCustomConfig<Model> =
       };
     });
 
+type ModelOf<M extends ModelsCombined, K extends keyof M> = StripModelTags<
+  M[K]['withRelations']
+>;
+
 export type CustomConfig<M extends ModelsCombined> = {
   [
     Key in keyof M as [
-      CustomKey<StripModelTags<M[Key]['withRelations']>>,
-      CustomSqlKey<StripModelTags<M[Key]['withRelations']>>,
+      CustomKey<ModelOf<M, Key>>,
+      CustomSqlKey<ModelOf<M, Key>>,
     ] extends [never, never] ? never : Key
-  ]: ModelCustomConfig<
-    StripModelTags<M[Key]['withRelations']>
-  >;
+  ]: CustomEntry<ModelOf<M, Key>>;
 };
+
+// ---------------------- Class statics (specs/class-statics.md) ------------
+
+/** The per-model slice of `CustomConfig<M>`: what one model's `custom` entry
+ * — and one class's `cosmo` static — must be. A model without custom columns
+ * has the empty slice (`{ resolvers?: never; expressions?: never }`). */
+export type ModelCustomConfig<M extends ModelsCombined, K extends keyof M> =
+  CustomEntry<ModelOf<M, K>>;
+
+/** The statics `customFrom` reads off a class: the model key `generate
+ * --classes` emits, and — on a subclass that configures its model — the
+ * config block. */
+export type CustomStatics<M extends ModelsCombined, K extends keyof M> = {
+  readonly cosmoModel: K;
+  readonly cosmo?: ModelCustomConfig<M, K>;
+};
+
+/** What `customFrom` accepts: a class carrying the statics (`cosmo` optional
+ * — a bare shape class contributes nothing), or a plain object of per-model
+ * slices for config that lives elsewhere. A class with `cosmo` but no
+ * `cosmoModel` fits neither arm. */
+export type CustomSource =
+  | { readonly cosmoModel: string; readonly cosmo?: object }
+  | {
+    readonly cosmoModel?: undefined;
+    readonly [model: string]: object | undefined;
+  };
+
+// One source's contribution: `{ [cosmoModel]: cosmo }` for a configuring
+// class, the object itself for an object source, nothing for a bare shape
+// class (an empty object type, not `unknown` — `unknown` would swallow the
+// intersection below).
+type SourceConfig<Src> = Src extends
+  { readonly cosmoModel: infer K extends string }
+  ? Src extends { readonly cosmo: infer Block } ? { [P in K]: Block }
+  : Record<never, never>
+  : Src;
+
+/** `customFrom`'s return: every source's contribution, intersected — the
+ * per-model slices of the models the sources cover, which `createClient`'s
+ * `custom: CustomConfig<M>` then checks for completeness (a covered model
+ * carries its exact slice; a model with custom columns nobody covers is the
+ * usual "property is missing"). */
+export type CustomFrom<S extends readonly CustomSource[]> = UnionToIntersection<
+  { [I in keyof S]: SourceConfig<S[I]> }[number]
+>;
+
+// `defineCustom`'s deps inference. `D` is inferred `const` from the literal
+// (so `true` stays `true` and nested selects keep their shape) as one slot
+// per Custom column — `unknown` where an entry has no deps. The const
+// inference leaves the literal `readonly`; `Writable` strips that again so
+// rows come out as the plain shapes CustomResolver produces, intersected
+// with the original so the Deps constraint stays provable.
+type Writable<T> = T extends (...args: never[]) => unknown ? T
+  : T extends object ? { -readonly [K in keyof T]: Writable<T[K]> }
+  : T;
+type DepsArg<X, Model> = X extends DepsSelect<Model> ? Writable<X> & X
+  : undefined;
+
+/** The deps map `defineCustom` infers: one slot per Custom column. */
+export type CustomDeps<M extends ModelsCombined, K extends keyof M> = Record<
+  CustomKey<ModelOf<M, K>>,
+  unknown
+>;
+
+// The deps-precise resolver map: homomorphic over the inferred `D` so TS
+// infers each slot from its entry's `deps` (a reverse mapped type — the
+// sibling `resolve` arrow is context-sensitive and would block inference
+// were the whole map the type variable); keys outside the model's Custom
+// columns collapse to `never`, so an unknown column is rejected where it is
+// written.
+type PreciseResolvers<Model, D> = {
+  [Col in keyof D]: Col extends CustomKey<Model> ? CustomResolver<
+      Model,
+      Unwrap<Model[Col]>,
+      CustomArgsOf<Model[Col]>,
+      DepsArg<D[Col], Model>
+    >
+    : never;
+};
+
+/** A definer's argument: the model's slice with rows typed from each
+ * resolver's own `deps`. */
+export type DefineCustomConfig<
+  M extends ModelsCombined,
+  K extends keyof M,
+  D extends CustomDeps<M, K>,
+> = CustomEntry<ModelOf<M, K>, PreciseResolvers<ModelOf<M, K>, D>>;
+
+/** What `defineCustom<M>()` returns: `define(model, config)` — the model key
+ * as a value so `K` and the deps map infer together (TS infers all type
+ * arguments or none, which is why `M` alone lives on the outer call). The
+ * result is the registry slice `CustomConfig<M>[K]`, i.e. exactly what a
+ * class's `cosmo` static and `customFrom` expect. */
+export type CustomDefiner<M extends ModelsCombined> = <
+  K extends keyof M,
+  const D extends CustomDeps<M, K>,
+>(
+  model: K,
+  config: DefineCustomConfig<M, K, D>,
+) => ModelCustomConfig<M, K>;
 
 // ---------------------- Transactions (specs/transactions.md) --------------
 

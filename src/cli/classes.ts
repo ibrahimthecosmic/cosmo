@@ -2,7 +2,9 @@
 // entry model — unwrapped carriers from the metadata decode families,
 // optional relation fields, self-contained enum aliases. Fields are
 // `declare`d so the classes erase at runtime; the class token is the
-// deliverable. Output must be `deno fmt`-clean untouched, like every emitter.
+// deliverable, plus one string static — `cosmoModel`, the model key — that
+// lets `customFrom` identify a (sub)class's model (specs/class-statics.md).
+// Output must be `deno fmt`-clean untouched, like every emitter.
 import type {
   CosmoMetadata,
   DecodeFamily,
@@ -76,6 +78,7 @@ export function renderClassesModule(
       classNames.get(key) as string,
       renderClass(
         classNames.get(key) as string,
+        key,
         model,
         classNames,
         aliasFor,
@@ -101,12 +104,19 @@ export function renderClassesModule(
 
 function renderClass(
   name: string,
+  key: string,
   model: ModelMeta,
   classNames: Map<string, string>,
   aliasFor: (enumKey: string) => string,
   imports: Set<string>,
 ): string {
-  const lines = [`export class ${name} {`];
+  // The only non-erased member: a literal, inherited by user subclasses, so
+  // `class User extends UserShape {}` still knows its model.
+  const lines = [
+    `export class ${name} {`,
+    `  static readonly cosmoModel = '${key}' as const;`,
+    '',
+  ];
   for (const [prop, column] of Object.entries(model.columns)) {
     const carrier = carrierFor(column.decode, aliasFor, imports);
     if (carrier === undefined) continue; // tsvector — not a data field

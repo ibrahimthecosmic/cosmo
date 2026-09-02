@@ -190,9 +190,10 @@ can't quantify over each entry's `Deps` (TS has no existentials), so `resolve`
 types rows as the one guaranteed shape — **the PK row** — via **method syntax**,
 which `strictFunctionTypes` checks bivariantly: a deps-precise `CustomResolver`
 (rows extending the PK row) assigns cleanly, while `Value`/`Args` stay exactly
-checked. A runtime `createClient` should additionally infer `Deps` per entry so
-inline resolvers get deps-typed rows; the type layer alone types inline rows as
-the PK row (still enough to key an external API call, the common case).
+checked. The type layer alone types inline rows as the PK row (still enough to
+key an external API call, the common case); `defineCustom` (`class-statics.md`)
+is the generic function that infers `Deps` per entry, so a block written through
+it gets deps-typed rows inline — with or without a class.
 
 ### Model-author syntax and client surface
 

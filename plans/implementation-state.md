@@ -20,6 +20,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M7 — dynamic membership   | ✅ closed 2026-09-02, merged to main         |
 | M8 — self-write fast path | ✅ closed 2026-09-03                         |
 | M9 — statement cache      | ✅ closed 2026-09-03                         |
+| M10 — class statics       | ✅ closed 2026-09-03                         |
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -68,6 +69,74 @@ unexercised claims: `FKey<UUID>`/uuid-keyed relations (synthetic
 (synthetic `GeoBag`). The "head-of-line safety" acceptance item stays untested
 by design — structural (the stream consumer has no awaits/SQL), documented in
 `live.ts`'s module header.
+
+## What M10 delivered
+
+- Spec: `class-statics.md` (binding), amended during the build for the one thing
+  TS forced (see decisions): the definer is curried —
+  `const define = defineCustom<Models>()` once, then
+  `static cosmo = define('user', { … })` — and `customFrom(...sources)` takes no
+  `M`. `custom-columns.md`'s "a runtime should infer Deps per entry" note now
+  points at `defineCustom` as that function.
+- `src/cli/classes.ts`: every emitted class opens with
+  `static readonly cosmoModel = '<key>' as const;` + blank line — the one
+  non-erased member. Pinned in `classes_test.ts` (full fixture + naming fixture;
+  the emitted file still `deno check`s and is fmt-clean untouched).
+- `src/types/client.ts`: the registry entry is now
+  `CustomEntry<Model, Resolvers>` with the resolver map as a seam; exported
+  `ModelCustomConfig<M, K>` (= `CustomConfig<M>[K]`), `CustomStatics<M, K>`,
+  `CustomSource`, `CustomFrom<S>` (per-source contributions intersected via
+  `UnionToIntersection`; a bare shape class contributes `Record<never, never>`,
+  not `unknown`), `CustomDeps<M, K>`, `DefineCustomConfig<M, K, D>`,
+  `CustomDefiner<M>`. Deps inference: `const D` inferred through a reverse
+  mapped type (`PreciseResolvers`, homomorphic in `D`), `Writable<X> & X` to
+  hand `CustomResolver` plain (non-readonly) deps while keeping its constraint
+  provable.
+- `src/client/custom.ts` (new): `defineCustom<M>()` (identity definer) and
+  `customFrom` (statics path for functions / `{ cosmoModel | cosmo }` objects,
+  object path otherwise; `CosmoError` on a duplicate model or a `cosmo` block
+  without `cosmoModel`, naming the class). Exported from `src/client/mod.ts` and
+  `src/mod.ts`.
+- Tests: `tests/type-tests.ts` M10 section (deps-typed rows inline, every
+  registry rejection reproduced inside `define`, the empty slice for a
+  custom-less model, `CustomStatics`, `customFrom` completeness/bare/missing-key
+  pins, `CustomFrom` equals the `Pick`); `tests/unit/custom_test.ts` (key
+  collection, source order, inheritance and override, bare/undefined
+  contributions, statics objects, duplicate and missing-key errors incl. the
+  anonymous-class wording); `classes_test.ts` new step — subclasses of the
+  emitted classes + `customFrom` (classes, mixed, object forms) drive three
+  clients over the seeded fixture and return identical Custom + CustomSql reads;
+  the duplicate and missing-key errors at runtime. Coverage gate unchanged.
+
+## Decisions the specs don't pin (made in M10 — flag in review if disliked)
+
+- **Curried definer, key as a value** (the spec had the key as a type argument,
+  `defineCustom<Models, 'user'>(block)`): TS infers all of a call's type
+  arguments or none, and the deps map has to be inferred to give deps-typed rows
+  — the spec's headline promise. With the original shape, rows would have been
+  the PK row (the registry seam) and the spec's own `row.FriendShips.length`
+  example would not compile. Verified by probe: the self-referential form
+  (`R extends ResolversShape<Model, R>`) also fails — the whole resolver literal
+  is non-inferrable in pass one because the `resolve` arrows are
+  context-sensitive, so `R` falls back to its constraint and rows come out
+  `never`.
+- **`customFrom` takes no `M`** (spec had `customFrom<M>(...)`): same partial-
+  inference limit; the contributions are structural and `createClient` checks
+  them against `CustomConfig<M>` anyway. Consequence: an inline object source
+  has no contextual type — type its slices with `define` (or
+  `CustomConfig<Models>['user']`); documented in the spec.
+- **`const D` + `Writable`**: without `const`, `true` in deps widens to
+  `boolean` (the contextual type in pass one is the unresolved `D[Col]`) and the
+  deps fail the Select check; `const` leaves the literal `readonly`, which
+  `Result` would propagate into rows — stripped via `Writable<X> & X` (functions
+  pass through; the intersection keeps the constraint provable where
+  `Writable<X>` alone does not).
+- **Statics objects are sources too**: a plain `{ cosmoModel: 'user', cosmo }`
+  is read like a class (the runtime takes the statics path for any function and
+  for any object carrying a `cosmoModel` or `cosmo` key — not on class-ness), so
+  hand-written statics need no class.
+- **Undefined slots are skipped**: `static cosmo = undefined` and
+  `{ place: undefined }` contribute nothing rather than claiming a key.
 
 ## What M9 delivered
 
