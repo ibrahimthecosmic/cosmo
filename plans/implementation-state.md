@@ -16,6 +16,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M3 — mutations            | ✅ closed 2026-08-21                         |
 | M4 — subscriptions        | ✅ closed 2026-08-21                         |
 | M5 — subscription index   | ✅ closed 2026-08-28 (`live/v2-index`)       |
+| M6 — include precision    | ✅ closed 2026-09-02                         |
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -64,6 +65,85 @@ unexercised claims: `FKey<UUID>`/uuid-keyed relations (synthetic
 (synthetic `GeoBag`). The "head-of-line safety" acceptance item stays untested
 by design — structural (the stream consumer has no awaits/SQL), documented in
 `live.ts`'s module header.
+
+## What M6 delivered
+
+- Spec: `subscription-index.md` gained "Include precision (M6)" (nested-where
+  conjuncts, first-hop join-key propagation, tenant-key replica identity) and
+  "Emit suppression" (+ the `emitUnchanged` per-client opt-out, added after the
+  build showed suppression removes the only per-refresh observable); `cli.md`'s
+  `subscription-setup` gained `--tenant-key` with its edge cases;
+  `subscriptions.md`'s emit contract notes suppression; plan gained M6. No
+  type-layer changes.
+- `src/client/footprint.ts`: `extractLiveEquality(schema, model, query)` →
+  per-table `EqPredicate[]` — root `where` as before, plus each include's nested
+  `where` on its target table, plus join-key propagation when the root pins the
+  join's near column (hasMany/hasOne → far FK on the target; belongsTo → target
+  PK; through → the join table's near column; polymorphic and
+  belongsTo-via-pinned-PK: none). Keys re-normalize against the far column's
+  meta. `subscription.ts#buildTables` applies the single-scope rule per table
+  (an include plus its `_count` now counts as two scopes). Also fixed a literal
+  NUL byte in `NULL_KEY` (`'\0null'` — the file had been binary to git since
+  M4).
+- Emit suppression (`subscription.ts`): `emitData(payload, settled)` hashes the
+  final payload (`canonical()` → two independent 32-bit multiplicative hashes,
+  16 hex chars) and skips the emit when equal to `lastHash`; `lastHash` stores
+  the hash only for settled emits (`null` otherwise — the settled-marker
+  guarantee in one field) and resets on `reload()`, `move()` (patch/navigation)
+  and every error path. Unserializable payloads hash to `null` and always emit.
+  `createClient({ subscribe: { emitUnchanged: true } })` (`mod.ts` →
+  `LiveContext.emitUnchanged`) bypasses the compare. `share.ts` dropped the
+  coverage-ignore on `canon()`'s function/symbol branch (now e2e-reached).
+- `cosmo subscription-setup --tenant-key <column>` /
+  `cosmo.json#subscription.tenantKey` (`src/cli/subscription.ts`, `config.ts`,
+  `main.ts`): per table carrying the column with a PK — `CREATE UNIQUE INDEX
+  <table>_cosmo_ri (pk…, col)` if absent + `REPLICA IDENTITY USING INDEX`;
+  idempotent; FULL left alone; nullable column / PK-less table / PK-contains-
+  column-under-NOTHING-or-other-index reported and skipped; partitioned
+  parents excluded. `pull` records `index:<table>_cosmo_ri` unchanged.
+- Built by three parallel agents off the spec commit (footprint in the main
+  tree; suppression and tenant-key in worktrees, merged). The footprint agent
+  was terminated by a session rate limit during its final verification; its
+  finished work was verified and committed by the coordinator.
+- Tests: `live_test.ts` +1 step (include-precision matrix: nested-where
+  miss/hit, join-key per relation kind, single-scope demotion, no-propagation
+  cases; M4 matrix clients opt out of suppression via `emitUnchanged`);
+  `suppress_test.ts` (new, 5 steps: silent unchanged refresh with the SELECT
+  proven via the debug hook, settled-marker guarantee, error reset, unhashable
+  payload, navigation/reload/patch unconditional, twins/tier-2 suppression,
+  opt-out); `subscription_test.ts` +5 (9-table tenant-key matrix incl. a
+  non-public schema, idempotency, no-such-column, config vs flag precedence,
+  pull records `index:`); `config_test.ts` +3; `footprint_test.ts` extended.
+  Coverage gate: 100% line+branch over all 34 gated files (147 tests / 157
+  steps).
+
+## Decisions the specs don't pin (made in M6 — flag in review if disliked)
+
+- **Emit-suppression observability**: with suppression on, a refreshed-but-
+  unchanged subscription is indistinguishable from a not-refreshed one through
+  the public surface. Resolved with the runtime-only `emitUnchanged` client knob
+  (spec'd mid-build); the acceptance matrix opts out, the suppression suite does
+  not. No `refresh` event was added (that would be a type change).
+- **Hash state**: one field, `lastHash: string | null`; a non-settled emit
+  stores `null` so the next refresh is unconditional — the guarantee needs no
+  second flag. Unhashable payloads (a resolver returning a function) emit every
+  refresh rather than suppressing on a guess.
+- **`_count` on an include** is a second scope on the target table (footprint
+  records it), so equality narrowing is dropped there — the count reads rows the
+  include's `where` never filtered.
+- **Join-key family mismatch** (FK and referenced column normalize under
+  different families) ⇒ no propagation for that hop, rather than a best-effort
+  key.
+- **`--tenant-key` never overrides a deliberately set identity**: NOTHING or a
+  different USING INDEX with a PK already containing the column is reported with
+  the exact `ALTER TABLE … REPLICA IDENTITY DEFAULT` to run; default identity
+  with the column in the PK needs nothing. Partitioned parents are skipped (a
+  unique index there must include the partition key; leaves are handled
+  individually). Index names are subject to Postgres's 63-byte truncation,
+  unhandled.
+- **Suppression suite lives in its own file** (`suppress_test.ts`) on a default
+  client so the M4 matrix keeps its refresh observable and the suppression
+  assertions stay real.
 
 ## What M5 delivered
 
