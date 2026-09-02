@@ -212,7 +212,8 @@ conjunct on the target table:
 Keys are re-normalized against the **far column's** `ColumnMeta` (same family by
 FK construction; a family mismatch ⇒ no propagation). Propagation reaches **the
 first hop only** — a to-many level yields a set, not a value (that is the
-dynamic-membership follow-up, out of scope here).
+dynamic-membership follow-up, out of scope here). `subscription-membership.md`
+supplies the dynamic sets.
 
 Both extensions obey the existing **single-scope rule**: a table's equality
 conjuncts register only while it plays exactly one role in the footprint

@@ -178,6 +178,20 @@ type-layer changes.
    guarantee, unconditional explicit refreshes.
 4. Acceptance per the spec's runtime notes; coverage gate unchanged.
 
+## M7 — dynamic membership (adopted 2026-09-02)
+
+`specs/subscription-membership.md` binds. Runtime-internal; no type-layer
+changes.
+
+1. Live compiles inject include join keys as internals; per-hop key extraction
+   from raw rows (hasMany/hasOne, belongsTo, through join+far, polymorphic per
+   arm, i18n shadow).
+2. Post-statement resync before emit, change-detected; cap (256, knob) + warn
+   once; `membership: false` opt-out.
+3. Engine: running ⇒ floor on membership tables (the race rule); shadow-table
+   TableInfo synthesis; incremental trie set/delete.
+4. Acceptance per the spec's runtime notes; coverage gate unchanged.
+
 ## Deferred (settled as later, not lost)
 
 - Self-write fast-path invalidation (v2; feeds the same stale-marking entry
