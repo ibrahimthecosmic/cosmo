@@ -183,6 +183,8 @@ For plain `Subscription` (findOne and non-paginated shapes):
 - A refresh whose result is unchanged since the last emit is **suppressed**
   unless that emit was non-settled (`subscription-index.md` "Emit suppression");
   the initial run, `reload()`, `patch()` and navigation always emit.
+  `createClient({ subscribe: { emitUnchanged: true } })` opts a client out of
+  suppression.
 - `reload()`: manual immediate refresh, bypassing the window.
 - `destroy()`: deregisters, emits `destroy`, no further events.
 - `error`: refresh/transport failures. Transport loss is not terminal — see
