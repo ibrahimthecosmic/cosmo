@@ -22,6 +22,7 @@ import { extractLiveEquality, type Footprint } from './footprint.ts';
 import type { LiveEngine } from './live.ts';
 import type { TableReg } from './matcher.ts';
 import {
+  canonical,
   projectRow,
   type ShareGroup,
   type ShareMember,
@@ -44,6 +45,8 @@ export interface LiveContext {
   /** Share groups: same-shape subscriptions coalesce refresh executions
    * (specs/subscription-index.md). */
   shares: ShareRegistry;
+  /** Per-client opt-out of emit suppression: every refresh emits `data`. */
+  emitUnchanged: boolean;
 }
 
 interface CompiledRefresh {
@@ -52,6 +55,24 @@ interface CompiledRefresh {
 }
 
 let liveId = 1;
+
+/** Content hash of an emitted payload (specs/subscription-index.md "Emit
+ * suppression"): two independent 32-bit FNV-style passes over the canonical
+ * serialization, so a subscription remembers 16 hex chars, not its last
+ * result. Null when the payload has no canonical form (a resolver produced
+ * something unserializable) — such subscriptions emit on every refresh. */
+function payloadHash(payload: unknown): string | null {
+  const text = canonical(payload);
+  if (text === undefined) return null;
+  let a = 0x811c9dc5;
+  let b = 0x050c5d1f;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    a = Math.imul(a ^ code, 0x01000193) >>> 0;
+    b = Math.imul(b ^ code, 0x5bd1e995) >>> 0;
+  }
+  return `${a.toString(16)}:${b.toString(16)}`;
+}
 
 abstract class BaseLive extends EventEmitter implements ShareMember {
   readonly id = liveId++;
@@ -65,6 +86,10 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   protected readonly live: LiveContext;
   protected readonly model: RuntimeModel;
   protected destroyed = false;
+  /** Hash of the last *settled* `data` emit, or null when the next emit is
+   * unconditional (initial run, reload/patch/navigation, after an error, or
+   * after a non-settled emit — the settled-marker guarantee). */
+  private lastHash: string | null = null;
 
   constructor(live: LiveContext, model: RuntimeModel, query: Rec) {
     super();
@@ -147,6 +172,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       // Cloned before ANY finish runs — finishes may mutate their rows.
       for (let i = 0; i < riders.length; i++) copies.push(structuredClone(raw));
     } catch (error) {
+      this.lastHash = null;
       if (!this.destroyed) this.emit('error', error as Error);
       for (const rider of riders) {
         rider.rideError(error as Error);
@@ -157,8 +183,9 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     let ok = true;
     try {
       const payload = this.projectPayload(await compiled.finish(raw));
-      if (!this.destroyed) this.emit('data', payload, settled());
+      if (!this.destroyed) this.emitData(payload, settled());
     } catch (error) {
+      this.lastHash = null;
       if (!this.destroyed) this.emit('error', error as Error);
       ok = false;
     }
@@ -181,12 +208,27 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const compiled = this.compile(ctxFor(this.live.core, superset), superset);
     const payload = this.projectPayload(await compiled.finish(rows));
     if (!this.destroyed) {
-      this.emit('data', payload, this.live.engine.settled(this.id));
+      this.emitData(payload, this.live.engine.settled(this.id));
     }
   }
 
   rideError(error: Error): void {
+    this.lastHash = null;
     if (!this.destroyed) this.emit('error', error);
+  }
+
+  /** The `data` emit behind every refresh: suppressed when the payload is
+   * unchanged since the last settled emit (specs/subscription-index.md "Emit
+   * suppression") — over-invalidation costs a SELECT, never a render. A
+   * non-settled emit leaves the next one unconditional so a UI waiting for
+   * `last: true` always receives it; explicit refreshes and errors reset. */
+  protected emitData(payload: unknown, settled: boolean): void {
+    if (!this.live.emitUnchanged) {
+      const hash = payloadHash(payload);
+      if (hash !== null && hash === this.lastHash) return;
+      this.lastHash = settled ? hash : null;
+    }
+    this.emit('data', payload, settled);
   }
 
   /** Narrow a superset payload to this member's own projection — overridden
@@ -205,6 +247,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   }
 
   transportError(error: Error): void {
+    this.lastHash = null;
     if (!this.destroyed) this.emit('error', error);
   }
 
@@ -226,6 +269,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
 
   reload(): void {
     this.assertLive('reload');
+    this.lastHash = null; // an explicit ask always answers
     this.live.engine.runNow(this);
   }
 
@@ -242,6 +286,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * the recompiled footprint (and re-key the share group — the query is the
    * key), then answer immediately outside the window. */
   protected move(query: Rec): void {
+    this.lastHash = null; // patch/navigation always answers
     this.live.shares.leave(this.group, this.id);
     this.query = query;
     this.group = this.live.shares.join(this.model, this.kind, this);

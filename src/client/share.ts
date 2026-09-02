@@ -52,12 +52,12 @@ function canon(value: unknown, seen: Set<object>): string | undefined {
       return 'u';
     case 'object':
       break;
-    // deno-coverage-ignore-start -- functions/symbols in a query are
-    // unreachable from the typed surface; the guard keeps an untyped caller
-    // from landing in a wrong group (unshareable beats cross-talk).
     default:
+      // Functions/symbols: unreachable in a query from the typed surface
+      // (the guard keeps an untyped caller out of a wrong group), reachable
+      // in an emitted payload through an app resolver — the payload is then
+      // unhashable and emit suppression never applies to it.
       return undefined;
-      // deno-coverage-ignore-stop
   }
   const object = value as object;
   if (object instanceof Date) return `date:${object.getTime()}`;

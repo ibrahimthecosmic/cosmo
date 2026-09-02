@@ -179,7 +179,10 @@ Deno.test('M4 live queries', async (t) => {
         metadata,
         custom: custom as never,
         defaultLang: 'en',
-        subscribe: { throttle: 40 },
+        // The M4 matrix observes refreshes through `data` emits, unchanged
+        // payloads included — opt out of emit suppression
+        // (specs/subscription-index.md; suppress_test.ts pins the default).
+        subscribe: { throttle: 40, emitUnchanged: true },
       }) as Loose;
       // Warm the connection (array-type catalog fetch happens once).
       await client.user.count();
@@ -695,7 +698,7 @@ Deno.test('M4 live queries', async (t) => {
           connection: url,
           metadata,
           custom: custom as never,
-          subscribe: { throttle: 30, concurrency: 1 },
+          subscribe: { throttle: 30, concurrency: 1, emitUnchanged: true },
         }) as Loose;
         const a = watch(capped.label.count({ subscribe: true }));
         const b = watch(capped.label.findMany({ subscribe: true }));
@@ -1710,7 +1713,7 @@ Deno.test('M4 live queries', async (t) => {
           connection: url,
           metadata,
           custom: slowCustom as never,
-          subscribe: { throttle: 40 },
+          subscribe: { throttle: 40, emitUnchanged: true },
         }) as Loose;
         const slowSub = watch(
           slowClient.place.findOne({
@@ -2149,7 +2152,7 @@ Deno.test('M4 live queries', async (t) => {
             connection: url,
             metadata,
             custom: flakyCustom as never,
-            subscribe: { throttle: 40 },
+            subscribe: { throttle: 40, emitUnchanged: true },
           }) as Loose;
           const query = {
             where: { id: { gt: 0 } },
