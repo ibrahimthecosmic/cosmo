@@ -180,6 +180,9 @@ For plain `Subscription` (findOne and non-paginated shapes):
 - `patch(query)`: re-validates the patched query at runtime (the type-level
   `Omit` can collapse mutually-exclusive never-blocks — `README.md` note),
   re-compiles, re-registers, `loading` + fresh `data`.
+- A refresh whose result is unchanged since the last emit is **suppressed**
+  unless that emit was non-settled (`subscription-index.md` "Emit suppression");
+  the initial run, `reload()`, `patch()` and navigation always emit.
 - `reload()`: manual immediate refresh, bypassing the window.
 - `destroy()`: deregisters, emits `destroy`, no further events.
 - `error`: refresh/transport failures. Transport loss is not terminal — see

@@ -171,19 +171,104 @@ different windows share only when both happen to be stale when one fires.
   hold references into the same result graph.
 - **No retained rows**: a group holds queries and member ids, never data.
 
+## Include precision (M6)
+
+Today only the root table's `where` yields equality conjuncts; every other table
+in a footprint (include targets, through tables) registers with `eq: null` and
+sits at the level-1 floor — any committed change on an included table
+invalidates every subscription that includes it. Two extensions narrow that,
+both by the same argument that justifies root extraction: **predicates AND
+together, so indexing on any conjunct subset can only over-invalidate.**
+
+### Nested-where conjuncts
+
+An include's own `where` block
+(`include: { Articles: { where: { published:
+true } } }`) contributes equality
+conjuncts to the **target table's** registration, extracted with the same rules
+as the root (`eq` / `isNull: true` / `in`, canonicalizable families only, shadow
+props and customs skipped). An insert that fails a nested conjunct provably
+never enters the include; an update flipping it is caught by the two-image
+union. Nested includes recurse: each level's `where` feeds its own target table.
+
+### Join-key propagation
+
+When the root `where` **pins the join's near column** with an equality conjunct,
+the include set is statically known on the far side and registers as an equality
+conjunct on the target table:
+
+- `hasMany` / `hasOne`: root conjunct on the relation's near column (usually the
+  PK) ⇒ `far FK column ∈ keys` on the target table
+  (`user.findOne({ where: { id: 5 }, include: { Articles: true } })` ⇒
+  `articles.author_id = 5`).
+- `belongsTo`: root conjunct on the FK column ⇒ `target PK ∈ keys`
+  (`where: { authorId: 5 }, include: { Author: true }` ⇒ `users.id = 5`).
+- `hasManyThrough` / `hasOneThrough`: root conjunct on the near column ⇒ the
+  **join table's** near column; the far target stays unconstrained (its
+  membership is dynamic).
+- Polymorphic arms and belongsTo-via-pinned-root-PK: no propagation (the far
+  value is data-dependent).
+
+Keys are re-normalized against the **far column's** `ColumnMeta` (same family by
+FK construction; a family mismatch ⇒ no propagation). Propagation reaches **the
+first hop only** — a to-many level yields a set, not a value (that is the
+dynamic-membership follow-up, out of scope here).
+
+Both extensions obey the existing **single-scope rule**: a table's equality
+conjuncts register only while it plays exactly one role in the footprint
+(`scopes === 1`); two includes targeting the same table, or a self-relation,
+drop that table to `eq: null`. Nested-where and join-key conjuncts on one table
+concatenate (AND).
+
+### Tenant-key replica identity
+
+Routing precision on updates is bounded by old-side visibility, and the
+per-column candidate set is `'all'` for a non-identity column under a default
+identity. `cosmo subscription-setup --tenant-key <column>` (`cli.md`) provisions
+`REPLICA IDENTITY USING INDEX` over `(pk…, <column>)` on every table carrying
+that column, making the tenant key old-side-visible — update routing collapses
+to at most two branches at that trie level. The runtime needs nothing new: the
+wire's `relation.keys` already drive `oldValue`, and `pull` records
+`index:<name>`.
+
+## Emit suppression
+
+A refresh whose payload is **unchanged** since this subscription's last `data`
+emit does not emit again. The comparison is a content hash of the member's final
+payload (post decode, resolvers, projection) via the canonical serialization of
+`share.ts` — so over-invalidation degrades to one redundant SELECT, never to a
+redundant render.
+
+Rules:
+
+- **Settled-marker guarantee**: suppression applies only when the previous emit
+  carried `last: true`. If the previous emit was non-settled (`last: false`),
+  the next refresh emits even when unchanged, so a UI that waits for the settled
+  marker always receives it.
+- **Explicit asks always emit**: the initial run, `reload()`, `patch()` and
+  page/cursor navigation reset the hash — their `data` is unconditional.
+- **Errors reset the hash**: the first successful refresh after an `error`
+  emits.
+- Per member: riders and leaders hash their own payloads; the hash lives on the
+  subscription, not the share group.
+
 ## Decisions
 
-| Decision            | Choice                                                | Why                                                                                 |
-| ------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Trie exactness      | Route ⊇ v1, then re-run matchChange on the subset     | Fan-out stays byte-identical to v1; the trie needs no proof beyond "superset".      |
-| Discriminant order  | Adaptive: frequency desc, name asc; rebuild on change | Order affects cost only, never correctness; observed workload beats static guesses. |
-| Early membership    | Store at deepest constrained column                   | No trailing-wildcard chains; members collected on the way down.                     |
-| Update routing      | Per-column union of both images                       | Over-approximates either-side-matches; exact recheck restores precision.            |
-| Share key           | Query minus scalar/custom projection; else verbatim   | Row selection identity is what makes one execution answer many subscriptions.       |
-| Superset projection | Union select / intersection omit                      | Every member's props ride one statement; extras stripped per member at emit.        |
-| Fan-out mechanics   | Riders clone raw, run own finish + plan               | Per-member surface state and resolver runs with zero cross-member aliasing.         |
-| Scheduling          | Opportunistic ride-along, per-sub windows kept        | Honors per-subscription throttle contract; no group-level cadence.                  |
-| Unserializable keys | Unshareable (group of one)                            | A wrong group could cross-talk results; a lonely group only loses an optimization.  |
+| Decision                | Choice                                                | Why                                                                                 |
+| ----------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Trie exactness          | Route ⊇ v1, then re-run matchChange on the subset     | Fan-out stays byte-identical to v1; the trie needs no proof beyond "superset".      |
+| Discriminant order      | Adaptive: frequency desc, name asc; rebuild on change | Order affects cost only, never correctness; observed workload beats static guesses. |
+| Early membership        | Store at deepest constrained column                   | No trailing-wildcard chains; members collected on the way down.                     |
+| Update routing          | Per-column union of both images                       | Over-approximates either-side-matches; exact recheck restores precision.            |
+| Share key               | Query minus scalar/custom projection; else verbatim   | Row selection identity is what makes one execution answer many subscriptions.       |
+| Superset projection     | Union select / intersection omit                      | Every member's props ride one statement; extras stripped per member at emit.        |
+| Fan-out mechanics       | Riders clone raw, run own finish + plan               | Per-member surface state and resolver runs with zero cross-member aliasing.         |
+| Scheduling              | Opportunistic ride-along, per-sub windows kept        | Honors per-subscription throttle contract; no group-level cadence.                  |
+| Unserializable keys     | Unshareable (group of one)                            | A wrong group could cross-talk results; a lonely group only loses an optimization.  |
+| Nested-where extraction | Per include target, same extractor                    | Predicates AND — any conjunct subset is a sound narrowing on the include table.     |
+| Join-key propagation    | First hop only, near column pinned by eq              | Statically known far value; deeper hops are sets (dynamic membership, later).       |
+| Tenant identity         | `USING INDEX (pk…, tenant)` via the CLI               | Old-side visibility without FULL's write amplification; runtime unchanged.          |
+| Emit suppression        | Hash of final payload; settled-guarded                | Over-invalidation costs a SELECT, not a render; UIs still get `last: true`.         |
 
 ## Edge cases
 
@@ -205,6 +290,12 @@ different windows share only when both happen to be stale when one fires.
 - **Drift / unknown tables**: trie bypass keeps them level-1 exactly as v1.
 - **`in` fan-out**: one registration under several branches; routing may reach
   it through any of them; the id-set dedupes.
+- **Nested where on a through relation**: the conjunct lands on the far target
+  table (where the where applies), the join-key propagation on the join table.
+- **Root pins the PK and the include is belongsTo**: the far row is the root
+  row's FK value — data-dependent, no propagation (floor).
+- **Unchanged payload but a resolver with side effects**: still runs (the
+  refresh happens); only the emit is suppressed.
 
 ## Interactions
 
@@ -231,3 +322,9 @@ different windows share only when both happen to be stale when one fires.
   subscriptions (driver debug hook), tier-2 superset + per-member projection,
   shared-failure retry per member, patch/navigation re-keying, destroy
   mid-group. Coverage gate unchanged: 100% line+branch on `src/client/`.
+- M6 acceptance: include-table routing — nested-where insert miss/hit, join-key
+  propagation per relation kind (hasMany, belongsTo, through join table,
+  polymorphic no-op), single-scope demotion with two includes on one table;
+  `--tenant-key` provisioning idempotent + pull records `index:`; emit
+  suppression — unchanged refresh silent, settled-marker guarantee,
+  reload/patch/navigation unconditional, error reset. Coverage gate unchanged.

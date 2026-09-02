@@ -167,10 +167,17 @@ side never needs to match DB spelling.
 
 Creates the publication (`CREATE PUBLICATION <name> FOR ALL TABLES` — covers
 truncate by default) if missing, and applies replica identity changes the user
-requests (`--replica-identity-full <table>…`). Requires elevated privileges by
-nature; that's why it's a CLI step and not a runtime auto-create. The runtime
-only **verifies** (lazily, at first `subscribe()`) and fails loudly with the
-exact command to run (`subscriptions.md`).
+requests (`--replica-identity-full <table>…`, and `--tenant-key <column>` /
+`cosmo.json#subscription.tenantKey`: for every table carrying that column and a
+primary key, create a unique index over `(pk…, <column>)` named
+`<table>_cosmo_ri` if absent and set `REPLICA IDENTITY USING INDEX` on it —
+idempotent; tables already `FULL` are left alone; a nullable tenant column or a
+PK-less table is reported and skipped, never silently. This is what makes the
+trie's update/delete routing precise without FULL — `subscription-index.md`).
+Requires elevated privileges by nature; that's why it's a CLI step and not a
+runtime auto-create. The runtime only **verifies** (lazily, at first
+`subscribe()`) and fails loudly with the exact command to run
+(`subscriptions.md`).
 
 ## Decisions
 

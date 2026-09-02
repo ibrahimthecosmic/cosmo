@@ -163,6 +163,21 @@ emit-contract changes, existing `live_test.ts` assertions pass unchanged.
    twins, tier-2 projection, per-member failure retry, re-keying, plus the
    unchanged M4 matrix. Coverage gate unchanged (100% on `src/client/`).
 
+## M6 — include precision & emit suppression (adopted 2026-09-02)
+
+`specs/subscription-index.md` "Include precision" + "Emit suppression" and
+`cli.md`'s `--tenant-key` bind. Runtime-internal plus one CLI flag; no
+type-layer changes.
+
+1. Footprint: nested-where conjuncts per include target; join-key propagation
+   from a pinned root (first hop; hasMany/hasOne, belongsTo, through join
+   table); single-scope rule unchanged.
+2. `subscription-setup --tenant-key`: `(pk…, tenant)` unique index +
+   `REPLICA IDENTITY USING INDEX`, idempotent, loud skips.
+3. Emit suppression: canonical payload hash per subscription, settled-marker
+   guarantee, unconditional explicit refreshes.
+4. Acceptance per the spec's runtime notes; coverage gate unchanged.
+
 ## Deferred (settled as later, not lost)
 
 - Self-write fast-path invalidation (v2; feeds the same stale-marking entry
