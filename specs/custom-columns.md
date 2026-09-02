@@ -266,6 +266,10 @@ client.user.findOne({ omit: { totalFBFriends: true } }); // dead knob
 // resolver column, a resolver returning the wrong value type — all rejected.
 ```
 
+The colocated form — the same per-model slice declared as a static on a shape
+class and assembled with `customFrom` — is `class-statics.md` (M10); it produces
+this registry and changes nothing below.
+
 ## Decisions
 
 | Decision           | Choice                                   | Why                                                                                                              |

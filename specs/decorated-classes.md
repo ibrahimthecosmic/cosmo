@@ -130,6 +130,11 @@ export class Revision {
 - **`metadata.md`**: the decode families and enum registry are the carrier
   source; anything new there must extend the carrier table above.
 - **`custom-columns.md`**: custom props share whatever family they declare.
+- **`class-statics.md`** (M10): every emitted class gains
+  `static readonly cosmoModel = '<key>' as const` — the one non-erased member —
+  so a user subclass can carry its model's custom config as a static and
+  `customFrom` can assemble `CustomConfig` from classes. The runtime still never
+  reads the classes file.
 
 ## Runtime notes
 

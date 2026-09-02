@@ -43,6 +43,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`subscription-membership.md`](subscription-membership.md) | dynamic parent-key conjuncts on include tables (all hops, polymorphic arms, i18n shadows), cap + warn, running-floor race rule.          |
 | [`subscription-selfwrite.md`](subscription-selfwrite.md)   | self-write fast path: mutation-chain row images routed at commit through the same trie/matcher, buffered per transaction, watched-only.  |
 | [`statement-cache.md`](statement-cache.md)                 | compile once per query shape: `ctx.value` placeholders + extraction paths, shape-bit key, per-client LRU, shadow-mode equivalence proof. |
+| [`class-statics.md`](class-statics.md)                     | custom-column config as class statics: emitted `cosmoModel`, `defineCustom` typing, `customFrom` assembling `CustomConfig` with checks.  |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a
 table" is the supported modeling — see `tests/models.ts`) and **RLS/session

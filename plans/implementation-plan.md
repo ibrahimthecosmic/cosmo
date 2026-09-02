@@ -222,13 +222,22 @@ SQL text changes (existing pins stay).
 4. Acceptance per the spec's runtime notes, including the hit-cost
    microbenchmark; coverage gate unchanged.
 
+## M10 — class statics (adopted 2026-09-03; build not yet scheduled)
+
+`specs/class-statics.md` binds. Type-layer change (probe → fix → pin) plus one
+emitter line and a small runtime helper module.
+
+1. `generate --classes` emits `static readonly cosmoModel = '<key>' as const`.
+2. `src/types/client.ts`: export `ModelCustomConfig`, add `CustomStatics` and
+   `CustomFrom`; `tests/type-tests.ts` pins the acceptance list.
+3. `src/client/custom.ts`: `defineCustom` (identity) and `customFrom` (merge
+   with duplicate / missing-key `CosmoError`s); barrel exports.
+4. Acceptance per the spec's runtime notes; coverage gate unchanged.
+
 ## Deferred (settled as later, not lost)
 
-- Class statics as config sugar merging into `CustomConfig`. Needs a spec first:
-  `decorated-classes.md` binds the classes as an output format only ("nothing
-  about the input side or the client runtime changes"), so statics as
-  resolver/expression carriers is a new intake surface — a type-layer change
-  under the probe → fix → pin loop, plus a `createClient` merge rule.
+- ~~Class statics as config sugar~~ — specified as M10
+  (`specs/class-statics.md`).
 - Durable replication slots (tracks the fork's future work). Blocked outside
   this repo: `../postgres/src/subscribe.js` creates a random-named `TEMPORARY`
   slot per (re)connect; durability needs a named-slot option, resume from the
