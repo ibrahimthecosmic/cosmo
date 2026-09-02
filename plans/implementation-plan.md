@@ -206,6 +206,22 @@ changes.
 4. Acceptance per the spec's runtime notes on a replication-less client;
    coverage gate unchanged.
 
+## M9 — statement cache (adopted 2026-09-03; build not yet scheduled)
+
+`specs/statement-cache.md` binds. Runtime-internal; no type-layer changes, no
+SQL text changes (existing pins stay).
+
+1. `ctx.value(path, value)` at every value interpolation site in `where` /
+   `compile` / `agg` / `mutate` / `payload`, with a grep gate forbidding raw
+   value interpolation in the compiler directories.
+2. Recording mode: placeholders → text + extraction list; shape key (canonical
+   query with value markers, shape bits kept); `cache.ts` LRU; dispatch via
+   `sql.unsafe(text, values)` for hits and misses alike.
+3. Shadow mode (`cache: { shadow: true }`, `COSMO_SHADOW_CACHE=1` in the
+   harness): the whole e2e corpus as the equivalence proof.
+4. Acceptance per the spec's runtime notes, including the hit-cost
+   microbenchmark; coverage gate unchanged.
+
 ## Deferred (settled as later, not lost)
 
 - Class statics as config sugar merging into `CustomConfig`. Needs a spec first:
@@ -219,14 +235,8 @@ changes.
   confirmed LSN, and slot lifecycle/cleanup in the fork before the runtime can
   adopt it (then reconnect's mark-all-stale shrinks to the genuinely lost
   cases).
-- App-side compiled-statement/decode-plan cache per (model, select shape) —
-  determinism (stable SQL text, pinned e2e) already lets the driver's prepared
-  statements cache; parameter values interpolate at fragment-build time, so the
-  app-side cache needs a value-placeholder refactor to beat recompilation
-  (`query-compilation.md` runtime notes). Sized 2026-09-03: a three-level
+- ~~App-side compiled-statement cache~~ — specified as M9
+  (`specs/statement-cache.md`); the sizing that motivated it: a three-level
   `findMany` compiles in ~620µs and a singular `update` in ~170µs on the dev
-  machine (driver serialization adds ~65µs), so the win is real for hot paths;
-  the refactor touches every value interpolation site (~340 `sql\` fragments
-  across``where`/`compile`/`mutate`/`agg`/`payload`) and needs a placeholder
-  scheme that stays race-free across concurrent same-shape queries — its own
-  milestone with a spec.
+  machine, driver serialization ~65µs, ~340 fragment sites to route through
+  `ctx.value`.

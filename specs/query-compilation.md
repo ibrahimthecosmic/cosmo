@@ -175,10 +175,10 @@ there's no consumer otherwise).
 - Compilation is deterministic per query shape: the alias counter is per
   statement, so identical shapes yield identical SQL text (pinned by an e2e
   text-equality test) and the driver's prepared-statement cache does the
-  caching. An app-side (model, select shape) → statement/decode-plan cache is a
-  sanctioned later optimization (`plans/implementation-plan.md` Deferred) —
-  parameter values interpolate at fragment-build time, so it needs a placeholder
-  refactor to beat recompilation.
+  caching. The app-side per-shape cache is specified in `statement-cache.md`
+  (M9): values route through `ctx.value(path, value)` placeholders so a shape
+  compiles once and later queries execute by extraction; the SQL text is
+  unchanged by it.
 - M2's acceptance gate: an integration suite asserting **statement count == 1**
   per contract operation (driver-level statement counter), plus result parity
   against naive multi-query reference implementations for nested reads.
