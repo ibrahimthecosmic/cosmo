@@ -68,7 +68,9 @@ file paths into `sourceHash`, so an artifact was only "current" in the directory
 it was generated in (`/home/ibrahim/…` vs `/home/runner/…`). Paths now enter the
 digest relative to the entry file's directory (`specs/cli.md`), pinned by the
 round-trip test's "--check agrees from a different checkout path" step. Backlog
-B4 (formatter-induced staleness) is a different, still-open cause.
+B4 (formatter-induced staleness) is a different, still-open cause. The fixed
+job's first green run (`09683f1`) also closed B8: the example's Deno leg now
+runs on upstream Deno in CI, not only on the local compatible runtime.
 
 Landed the same day from the backlog: **B2** (`SubscriptionData<S>` /
 `SubscriptionQuery<S>` exported from the type layer, branched per surface

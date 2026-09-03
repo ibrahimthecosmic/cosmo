@@ -7,7 +7,7 @@
 // as a smoke test of the installed package.
 import assert from 'node:assert/strict';
 import process from 'node:process';
-import { createClient, type PaginatedResult, type Subscription } from 'cosmo';
+import { createClient, type Subscription, type SubscriptionData } from 'cosmo';
 import { metadata, type Models } from './cosmo.metadata.ts';
 
 const url = process.env.DATABASE_URL;
@@ -19,23 +19,15 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
   { connection: url, metadata, defaultLang: 'en' },
 );
 
-/** The payload a subscription's `data` event carries: rows + count for a
- * paginated result, the bare result otherwise. (`any` in the query slot: it
- * sits in a contravariant position, so `unknown` would not match.) */
-// deno-lint-ignore no-explicit-any
-type DataOf<S> = S extends PaginatedResult<any, infer R>
-  ? { data: R[]; count: number }
-  // deno-lint-ignore no-explicit-any
-  : S extends Subscription<any, infer R> ? R
-  : never;
-
-/** Resolve on the subscription's next `data` event. */
+/** Resolve on the subscription's next `data` event. `SubscriptionData` names
+ * the payload for any reactive surface (rows + count for a paginated result,
+ * the bare result otherwise). */
 // deno-lint-ignore no-explicit-any
 function nextData<S extends Subscription<any, unknown>>(
   sub: S,
-): Promise<DataOf<S>> {
+): Promise<SubscriptionData<S>> {
   return new Promise((resolve) =>
-    sub.on('data', (data) => resolve(data as DataOf<S>))
+    sub.on('data', (data) => resolve(data as SubscriptionData<S>))
   );
 }
 

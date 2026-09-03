@@ -94,14 +94,3 @@ comes after the milestones.
   `patch: [{ path: '.key', value }]`.
 - **Fix:** a "coming from Prisma" page plus the per-feature guides already
   listed as next-steps item 4 in `plans/implementation-state.md`.
-
-## Testing
-
-### B8 — Verify the Deno leg on upstream Deno
-
-- **Found:** 2026-09-03. The local `deno` is a compatible runtime, not upstream
-  Deno; the example's Deno run is verified locally only there.
-- **Fix:** the CI `example` job runs it on `denoland/setup-deno@v2` — closes on
-  the first green run. If it fails, the likely causes are a missing permission
-  flag (`--allow-sys` is already passed) or `nodeModulesDir: manual` resolution
-  of the `cosmo` bare specifier.
