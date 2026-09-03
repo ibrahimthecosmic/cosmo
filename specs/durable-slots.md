@@ -172,11 +172,13 @@ establishment for every connect except the slot's very first creation.
   and the rule (each client instance needs its own slot). This is the same lazy,
   loud verification the publication gets.
 - **Removal**: `cosmo subscription-setup --drop-slot <name>` runs
-  `pg_drop_replication_slot`. A missing slot is reported and is not an error
-  (idempotent, like the publication); an active slot is an error naming the
-  holder's pid — stop the consumer first. No runtime drop surface: the client
-  has no shutdown method today, and dropping a slot an app still depends on is
-  the dangerous half of the lifecycle, so it stays an explicit operator action.
+  `pg_drop_replication_slot` and nothing else — no publication or identity
+  changes ride along in that invocation. A missing slot is reported and is not
+  an error (idempotent, like the publication); an active slot is an error naming
+  the holder's pid — stop the consumer first. No runtime drop surface: the
+  client has no shutdown method today, and dropping a slot an app still depends
+  on is the dangerous half of the lifecycle, so it stays an explicit operator
+  action.
 - **Retention**: an abandoned durable slot pins WAL until dropped. Operators set
   `max_slot_wal_keep_size`; when the server invalidates the slot the fork
   recreates it and the engine resets (row 4 above). The runtime does not monitor

@@ -3,10 +3,14 @@
 // action — the runtime only verifies, lazily, at first `subscribe()`.
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
+import { CliError } from './config.ts';
 
 export interface SubscriptionSetupOptions {
   url: string;
   publication: string;
+  /** Drop this durable replication slot and do nothing else
+   * (specs/durable-slots.md "Lifecycle"). */
+  dropSlot?: string;
   /** Tables to `ALTER TABLE … REPLICA IDENTITY FULL`. */
   replicaIdentityFull: string[];
   /** Tenant column: every table carrying it (with a primary key) gets
@@ -22,6 +26,10 @@ export async function subscriptionSetup(
 ): Promise<void> {
   const sql = postgres(options.url, { prepare: false });
   try {
+    if (options.dropSlot !== undefined) {
+      await dropSlot(sql, options.dropSlot, options.log);
+      return;
+    }
     const existing = await sql`
       SELECT 1 FROM pg_publication WHERE pubname = ${options.publication}
     `;
@@ -48,6 +56,37 @@ export async function subscriptionSetup(
   } finally {
     await sql.end();
   }
+}
+
+// ---------------------- --drop-slot ----------------------
+
+/** The removal half of a durable slot's lifecycle — the runtime creates and
+ * reuses the slot, never drops it. A missing slot is not an error
+ * (idempotent, like the publication); an active one is: the consumer
+ * holding it would otherwise reconnect into a fresh slot and reset. */
+async function dropSlot(
+  sql: Sql,
+  name: string,
+  log: (line: string) => void,
+): Promise<void> {
+  const rows = await sql<{ active_pid: number | null }[]>`
+    SELECT active_pid FROM pg_replication_slots WHERE slot_name = ${name}
+  `;
+  if (rows.length === 0) {
+    log(
+      `cosmo subscription-setup: replication slot "${name}" does not exist — nothing to drop`,
+    );
+    return;
+  }
+  if (rows[0].active_pid !== null) {
+    throw new CliError(
+      `cosmo subscription-setup: replication slot "${name}" is active (pid ${
+        rows[0].active_pid
+      }) — stop that consumer first`,
+    );
+  }
+  await sql`SELECT pg_drop_replication_slot(${name})`;
+  log(`cosmo subscription-setup: dropped replication slot "${name}"`);
 }
 
 // ---------------------- --tenant-key ----------------------

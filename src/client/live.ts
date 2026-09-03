@@ -4,7 +4,12 @@
 // throttle under a per-client concurrency cap. The consumer path never
 // awaits I/O and never runs SQL — pure in-memory marking — so it cannot
 // trigger the replication stream's head-of-line blocking.
-import type { RelationInfo, Sql, TransactionChange } from 'postgres';
+import type {
+  RelationInfo,
+  Sql,
+  SubscribeInfo,
+  TransactionChange,
+} from 'postgres';
 import { CosmoError } from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { SelfWriteImages } from './execute.ts';
@@ -69,6 +74,9 @@ export interface LiveOptions {
   concurrency: number;
   /** Publication name the CLI provisioned (specs/cli.md). */
   publication: string;
+  /** Durable (named) replication slot, or null for the fork's temporary
+   * slot (specs/durable-slots.md). */
+  slot: string | null;
 }
 
 export const LIVE_DEFAULTS = {
@@ -454,21 +462,48 @@ export class LiveEngine {
         `cosmo: publication "${publication}" does not exist in this database — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) once, with sufficient privileges`,
       );
     }
+    const { slot } = this.options;
+    if (slot !== null) {
+      // One consumer per slot (specs/durable-slots.md "Lifecycle"): the
+      // fork would hit the server's "slot is active" on START_REPLICATION
+      // and retry it forever — say it once, here, with the holder.
+      const holders = await this.sql`
+        select active_pid from pg_replication_slots
+        where slot_name = ${slot} and active_pid is not null
+      `;
+      if (holders.length > 0) {
+        throw new CosmoError(
+          `cosmo: replication slot "${slot}" is already streaming to pid ${
+            String(holders[0].active_pid)
+          } — each client instance needs its own slot; stop that consumer or configure a different subscribe.slot (specs/durable-slots.md)`,
+        );
+      }
+    }
+    // The consumer's promise is the fork's ack (specs/durable-slots.md "Ack
+    // discipline"): consume() places every stale mark before it resolves,
+    // so a durable slot never advances past a transaction we have not
+    // marked. Nothing else is needed for that guarantee.
     await this.sql.subscribe(
       'transaction',
       (changes) => this.consume(changes),
-      () => this.onSubscribed(),
+      (info) => this.onSubscribed(info),
       (error) => this.onStreamError(error),
+      slot === null ? undefined : { slot },
     );
   }
 
-  private onSubscribed(): void {
+  private onSubscribed(info: SubscribeInfo): void {
     if (!this.connected) {
       this.connected = true;
       return;
     }
-    // Reconnect: the slot is TEMPORARY (at-most-once) — anything between
-    // loss and re-establish is gone, so every registered query is stale.
+    // Reconnect. A durable slot that resumed replays the gap as ordinary
+    // transactions — nothing to do. A temporary slot (at-most-once), or a
+    // durable one the fork had to recreate (dropped or invalidated while we
+    // were away), lost everything between loss and re-establish: every
+    // registered query is stale (specs/durable-slots.md "Reconnect
+    // semantics").
+    if (info.resumed) return;
     for (const id of this.byId.keys()) this.markStale(id);
   }
 

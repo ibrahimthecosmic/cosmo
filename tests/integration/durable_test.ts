@@ -1,0 +1,358 @@
+// M11 durable slots (specs/durable-slots.md): a client on a named
+// replication slot keeps its subscriptions precise across a replication
+// stream loss — the gap replays as ordinary invalidation — and resets only
+// when the slot had to be recreated. Also the configuration checks, the
+// one-consumer-per-slot rule, the process-restart shape, and the slot's
+// lifecycle across `sql.end()` and `subscription-setup --drop-slot`.
+import postgres from 'postgres';
+import { createClient } from '../../src/mod.ts';
+import {
+  assert,
+  assertContains,
+  CACHE_OPTIONS,
+  generateFixtureArtifacts,
+  readFixtureSql,
+  readSeedSql,
+  runCli,
+  withDatabase,
+} from './util.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+interface Watched {
+  type: string;
+  args: Loose[];
+}
+
+function watch(sub: Loose, label = 'sub') {
+  const events: Watched[] = [];
+  const waiters: {
+    predicate: (event: Watched) => boolean;
+    resolve: (event: Watched) => void;
+  }[] = [];
+  for (const type of ['data', 'error', 'loading', 'patch', 'destroy']) {
+    sub.on(type, (...args: Loose[]) => {
+      const event = { type, args };
+      events.push(event);
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].predicate(event)) {
+          const [waiter] = waiters.splice(i, 1);
+          waiter.resolve(event);
+        }
+      }
+    });
+  }
+  return {
+    events,
+    sub,
+    next(type: string, timeoutMs = 8000): Promise<Watched> {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `[${label}] timed out waiting for '${type}' (saw: ${
+                  events.map((e) => e.type).join(',')
+                })`,
+              ),
+            ),
+          timeoutMs,
+        );
+        waiters.push({
+          predicate: (event) => event.type === type,
+          resolve: (event) => {
+            clearTimeout(timer);
+            resolve(event);
+          },
+        });
+      });
+    },
+    async quiet(type: string, ms: number, why: string): Promise<void> {
+      const before = events.filter((e) => e.type === type).length;
+      await sleep(ms);
+      const after = events.filter((e) => e.type === type).length;
+      assert(
+        after === before,
+        `[${label}] ${why}: expected no '${type}' events, got ${
+          after - before
+        }`,
+      );
+    },
+    seen(type: string, timeoutMs = 8000): Promise<Watched> {
+      const past = events.find((e) => e.type === type);
+      if (past !== undefined) return Promise.resolve(past);
+      return this.next(type, timeoutMs);
+    },
+  };
+}
+
+const SLOT = 'cosmo_e2e_durable';
+
+Deno.test('M11 durable slots', async (t) => {
+  await withDatabase(
+    'durable',
+    `${readFixtureSql()}\n${readSeedSql()}`,
+    async (url) => {
+      const admin = postgres(url, { prepare: false });
+      const { metadata } = await generateFixtureArtifacts(url);
+      const setup = await runCli(['subscription-setup', '--url', url]);
+      assert(setup.code === 0, `setup failed: ${setup.err}`);
+      const custom = {
+        user: {
+          resolvers: {
+            totalFBFriends: {
+              resolve: (rows: { id: number }[]) => rows.map((row) => row.id),
+            },
+            mutualFriends: {
+              resolve: (rows: { id: number }[], args: { withUserId: number }) =>
+                rows.map((row) => row.id + args.withUserId),
+            },
+          },
+        },
+        place: {
+          expressions: {
+            distance: { sql: (sql_: Loose) => sql_`0` },
+            nameLength: { sql: (sql_: Loose) => sql_`char_length(name)` },
+          },
+        },
+      };
+
+      /** A client over its own postgres() instance; `instance` are extra
+       * options for that instance (a `slot` there is the hand-constructed
+       * form). */
+      function makeClient(
+        subscribe: Record<string, unknown>,
+        instance: Record<string, unknown> = {},
+      ) {
+        const sql = postgres(url, {
+          max: 1,
+          publications: 'cosmo',
+          ...instance,
+        });
+        const make = () =>
+          createClient({
+            cache: CACHE_OPTIONS,
+            connection: sql,
+            metadata,
+            custom: custom as never,
+            defaultLang: 'en',
+            subscribe: { throttle: 40, emitUnchanged: true, ...subscribe },
+          }) as Loose;
+        return {
+          sql,
+          make,
+          async end() {
+            await sleep(60);
+            await sql.end();
+          },
+        };
+      }
+
+      const slotRow = async () => {
+        const rows = await admin`
+          select active_pid from pg_replication_slots where slot_name = ${SLOT}
+        `;
+        return rows.length === 0
+          ? undefined
+          : (rows[0] as { active_pid: number | null });
+      };
+      const until = async (
+        predicate: () => Promise<boolean>,
+        why: string,
+      ) => {
+        for (let i = 0; i < 400; i++) {
+          if (await predicate()) return;
+          await sleep(25);
+        }
+        throw new Error(`timed out: ${why}`);
+      };
+      const untilActive = () =>
+        until(
+          async () => (await slotRow())?.active_pid != null,
+          'slot became active',
+        );
+      const untilInactive = () =>
+        until(
+          async () => (await slotRow())?.active_pid == null,
+          'slot became inactive',
+        );
+      /** Kill the durable slot's walsender and wait until the server has
+       * released the slot — a write after this lands in the gap. */
+      const terminate = async () => {
+        await admin`select pg_terminate_backend(active_pid)
+                    from pg_replication_slots
+                    where slot_name = ${SLOT} and active_pid is not null`;
+        await untilInactive();
+      };
+
+      await t.step('configuration is checked at createClient', async () => {
+        const invalid = makeClient({ slot: 'Not-Valid' });
+        let message = '';
+        try {
+          invalid.make();
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        assertContains(message, 'is not a valid replication slot name');
+        await invalid.end();
+
+        const mismatch = makeClient({ slot: SLOT }, {
+          slot: 'cosmo_e2e_other',
+        });
+        message = '';
+        try {
+          mismatch.make();
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        assertContains(
+          message,
+          `disagrees with the postgres() instance's slot`,
+        );
+        await mismatch.end();
+
+        // Both places, same name: fine.
+        const agreed = makeClient({ slot: SLOT }, { slot: SLOT });
+        agreed.make();
+        await agreed.end();
+
+        // Instance-level slot only: adopted — the slot the stream creates is
+        // the instance's.
+        const inherited = makeClient({}, { slot: SLOT });
+        const client = inherited.make();
+        const labels = watch(client.label.findMany({ subscribe: true }), 'inh');
+        await labels.next('data');
+        await untilActive();
+        labels.sub.destroy();
+        await inherited.end();
+        await untilInactive();
+        assert((await slotRow()) !== undefined, 'sql.end() keeps the slot');
+      });
+
+      // The client the middle steps share. Its first connect resumes the
+      // slot the step above created — a first connect never marks.
+      const durable = makeClient({ slot: SLOT });
+      const client = durable.make();
+      const affected = watch(client.label.findMany({ subscribe: true }), 'A');
+      const unaffected = watch(
+        client.counter.findMany({ subscribe: true }),
+        'B',
+      );
+
+      await t.step(
+        'a resumed reconnect replays the gap, no reset',
+        async () => {
+          await Promise.all([affected.next('data'), unaffected.next('data')]);
+          await untilActive();
+          await sleep(150); // let the first onsubscribe land client-side
+          await terminate();
+          await admin`insert into labels (name) values ('m11-gap')`;
+          // The gap's transaction arrives through the resumed slot and marks
+          // exactly what it touches.
+          const data = await affected.next('data');
+          assert(
+            data.args[0].data.some((row: Loose) => row.name === 'm11-gap'),
+            'the write during the gap is in the refreshed result',
+          );
+          await unaffected.quiet(
+            'data',
+            400,
+            'an unaffected subscription does not refresh on a resumed reconnect',
+          );
+          // The re-established stream keeps delivering.
+          await admin`insert into counters default values`;
+          await unaffected.next('data');
+        },
+      );
+
+      await t.step('a recreated slot resets every subscription', async () => {
+        // Drop the slot while its consumer is away; the fork's reconnect
+        // recreates it (resumed: false). Its retry may win the race, so
+        // repeat until a drop lands between termination and re-establish.
+        await until(async () => {
+          await terminate();
+          try {
+            await admin`select pg_drop_replication_slot(${SLOT})`;
+            return true;
+          } catch {
+            return false;
+          }
+        }, 'slot dropped while the consumer was away');
+        // No writes at all — the recreation itself refreshes everything.
+        await Promise.all([affected.next('data'), unaffected.next('data')]);
+        await untilActive();
+        await admin`insert into labels (name) values ('m11-after-reset')`;
+        await affected.next('data');
+      });
+
+      await t.step(
+        'one consumer per slot, verified before subscribing',
+        async () => {
+          const second = makeClient({ slot: SLOT });
+          const other = second.make();
+          const late = watch(other.label.findMany({ subscribe: true }), 'late');
+          await late.next('data'); // the initial answer is unconditional
+          const failure = await late.seen('error');
+          assertContains(
+            (failure.args[0] as Error).message,
+            `replication slot "${SLOT}" is already streaming to pid`,
+          );
+          late.sub.destroy();
+          await second.end();
+          // The holder is untouched.
+          await admin`insert into labels (name) values ('m11-still-live')`;
+          await affected.next('data');
+        },
+      );
+
+      await t.step(
+        'process restart: the slot replays what was not confirmed',
+        async () => {
+          affected.sub.destroy();
+          unaffected.sub.destroy();
+          await durable.end();
+          await untilInactive();
+          // Committed while no process is listening.
+          await admin`insert into labels (name) values ('m11-restart')`;
+
+          const restarted = makeClient({ slot: SLOT });
+          const next = restarted.make();
+          const labels = watch(next.label.findMany({ subscribe: true }), 'R');
+          const initial = await labels.next('data');
+          assert(
+            initial.args[0].data.some((row: Loose) =>
+              row.name === 'm11-restart'
+            ),
+            'the initial query reads the committed state',
+          );
+          // The replayed transaction marks the new registration: a refresh
+          // (emitUnchanged) with no further writes — over-refresh, the safe
+          // direction.
+          await labels.next('data');
+          labels.sub.destroy();
+          await restarted.end();
+          await untilInactive();
+        },
+      );
+
+      await t.step('--drop-slot removes what sql.end() kept', async () => {
+        assert((await slotRow()) !== undefined, 'slot survived the process');
+        const drop = await runCli([
+          'subscription-setup',
+          '--url',
+          url,
+          '--drop-slot',
+          SLOT,
+        ]);
+        assert(drop.code === 0, `drop failed: ${drop.err}`);
+        assertContains(drop.out, `dropped replication slot "${SLOT}"`);
+        assert((await slotRow()) === undefined, 'slot is gone');
+      });
+
+      await admin.end();
+    },
+  );
+});

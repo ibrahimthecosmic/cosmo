@@ -296,6 +296,74 @@ Deno.test('subscription-setup', async (t) => {
         await Deno.remove(dir, { recursive: true });
       });
 
+      await t.step(
+        '--drop-slot: a missing slot is reported, exit 0',
+        async () => {
+          const result = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--drop-slot',
+            'cosmo_e2e_nowhere',
+          ]);
+          assert(result.code === 0, `drop failed: ${result.err}`);
+          assertContains(
+            result.out,
+            'replication slot "cosmo_e2e_nowhere" does not exist — nothing to drop',
+          );
+          // --drop-slot runs alone: no publication work in the same invocation.
+          assert(!result.out.includes('publication'), 'nothing else ran');
+        },
+      );
+
+      await t.step('--drop-slot: an inactive slot is dropped', async () => {
+        await sql`select pg_create_logical_replication_slot('cosmo_e2e_idle', 'pgoutput')`;
+        const result = await runCli([
+          'subscription-setup',
+          '--url',
+          url,
+          '--drop-slot',
+          'cosmo_e2e_idle',
+        ]);
+        assert(result.code === 0, `drop failed: ${result.err}`);
+        assertContains(result.out, 'dropped replication slot "cosmo_e2e_idle"');
+        const [{ n }] = await sql`
+          select count(*)::int as n from pg_replication_slots
+          where slot_name = 'cosmo_e2e_idle'
+        `;
+        assert(n === 0, 'slot gone from the catalog');
+      });
+
+      await t.step(
+        '--drop-slot: an active slot is an error naming the pid',
+        async () => {
+          const consumer = postgres(url, {
+            publications: 'cosmo',
+            slot: 'cosmo_e2e_busy',
+            fetch_types: false,
+          });
+          const handle = await consumer.subscribe('transaction', () => {});
+          try {
+            const result = await runCli([
+              'subscription-setup',
+              '--url',
+              url,
+              '--drop-slot',
+              'cosmo_e2e_busy',
+            ]);
+            assert(result.code === 1, 'active slot is an error');
+            assertContains(
+              result.err,
+              'replication slot "cosmo_e2e_busy" is active (pid ',
+            );
+            assertContains(result.err, 'stop that consumer first');
+          } finally {
+            await handle.drop();
+            await consumer.end();
+          }
+        },
+      );
+
       await t.step('pull records the provisioned identity index', async () => {
         const dir = makeProjectDir();
         const base = join(dir, 'models.base.ts');

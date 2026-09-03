@@ -2,6 +2,7 @@
 // in-process (so `deno test --coverage` sees every line) against a real
 // Postgres, one scratch database per test file.
 import postgres from 'postgres';
+import type { Sql } from 'postgres';
 import { join, relative } from 'node:path';
 import { main } from '../../src/cli/main.ts';
 import type { CosmoMetadata } from '../../src/types/mod.ts';
@@ -61,6 +62,24 @@ export async function runCli(
 
 /** Create a scratch database, load `fixtureSql` into it, hand its URL to
  * `fn`, and drop it afterwards. */
+/** `DROP DATABASE … WITH (FORCE)`, retried while a replication slot is still
+ * active: a client ending its stream closes the socket, but the walsender
+ * releases its slot only as it exits, so the drop can race it (55006
+ * object_in_use — specs/durable-slots.md edge cases). */
+async function dropDatabase(admin: Sql, dbName: string): Promise<void> {
+  for (let attempt = 0;; attempt++) {
+    try {
+      await admin.unsafe(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+      return;
+    } catch (error) {
+      if ((error as { code?: string }).code !== '55006' || attempt >= 50) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
 export async function withDatabase(
   name: string,
   fixtureSql: string | undefined,
@@ -69,7 +88,7 @@ export async function withDatabase(
   const dbName = `cosmo_e2e_${name}`;
   const admin = postgres(ADMIN_URL, { prepare: false });
   try {
-    await admin.unsafe(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await dropDatabase(admin, dbName);
     await admin.unsafe(`CREATE DATABASE ${dbName}`);
     const url = ADMIN_URL.replace(/\/[^/]*$/, `/${dbName}`);
     if (fixtureSql !== undefined) {
@@ -83,7 +102,7 @@ export async function withDatabase(
     try {
       await fn(url);
     } finally {
-      await admin.unsafe(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+      await dropDatabase(admin, dbName);
     }
   } finally {
     await admin.end();

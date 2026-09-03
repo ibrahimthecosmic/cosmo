@@ -40,6 +40,8 @@ Options:
   --tenant-key <column>  subscription-setup: on every table carrying the
                          column, REPLICA IDENTITY USING INDEX over
                          (pk…, column) (config: subscription.tenantKey).
+  --drop-slot <name>     subscription-setup: drop a durable replication
+                         slot (and do nothing else); errors while active.
   -h, --help             Show this help.
 `;
 
@@ -125,6 +127,7 @@ export async function main(args: string[]): Promise<number> {
           publication: values.publication ?? config.publication ?? 'cosmo',
           replicaIdentityFull: values['replica-identity-full'] ?? [],
           tenantKey: values['tenant-key'] ?? config.subscription?.tenantKey,
+          dropSlot: values['drop-slot'],
           log: console.log,
         });
         return 0;
@@ -160,6 +163,7 @@ function parseCliArgs(args: string[]) {
       publication: { type: 'string' },
       'replica-identity-full': { type: 'string', multiple: true },
       'tenant-key': { type: 'string' },
+      'drop-slot': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });

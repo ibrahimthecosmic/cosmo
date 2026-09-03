@@ -183,9 +183,10 @@ elevated privileges by nature; that's why it's a CLI step and not a runtime
 auto-create. The runtime only **verifies** (lazily, at first `subscribe()`) and
 fails loudly with the exact command to run (`subscriptions.md`). The command
 also owns the removal half of a durable replication slot's lifecycle:
-`--drop-slot <name>` runs `pg_drop_replication_slot` — a missing slot is
-reported and not an error, an active one is an error naming the holder's pid
-(`durable-slots.md`; the runtime creates and reuses the slot, never drops it).
+`--drop-slot <name>` runs `pg_drop_replication_slot` and nothing else in that
+invocation — a missing slot is reported and not an error, an active one is an
+error naming the holder's pid (`durable-slots.md`; the runtime creates and
+reuses the slot, never drops it).
 
 ## Decisions
 

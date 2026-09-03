@@ -21,6 +21,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M8 — self-write fast path | ✅ closed 2026-09-03                         |
 | M9 — statement cache      | ✅ closed 2026-09-03                         |
 | M10 — class statics       | ✅ closed 2026-09-03                         |
+| M11 — durable slots       | ✅ closed 2026-09-03                         |
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -69,6 +70,79 @@ unexercised claims: `FKey<UUID>`/uuid-keyed relations (synthetic
 (synthetic `GeoBag`). The "head-of-line safety" acceptance item stays untested
 by design — structural (the stream consumer has no awaits/SQL), documented in
 `live.ts`'s module header.
+
+## What M11 delivered
+
+- Spec: `durable-slots.md` (binding), amended during the build for one thing:
+  `--drop-slot` runs alone (no publication/identity work in that invocation).
+- **Fork release v3.7.1** (`../postgres` 275b88f, pinned; was v3.6.1):
+  `onsubscribe({ slot, resumed })` on every connect, and an invalidated slot
+  (`wal_status = 'lost'`, PG ≥ 13) is dropped and recreated at the current
+  position with `resumed: false` instead of retried forever. The new tests
+  exposed a pre-existing reconnect bug, fixed alongside: `reestablish()` never
+  refreshed `connection`, so a `subscribe()` after a reconnect re-installed the
+  stream that had just closed and `drop()` then failed with COPY_IN_PROGRESS.
+  Fork tests: resumed reporting across a walsender kill for a temporary and a
+  durable slot side by side (the durable one replays the gap), and invalidation
+  driven by `ALTER SYSTEM SET max_slot_wal_keep_size = '1MB'` + `pg_switch_wal`
+  - `CHECKPOINT`, recovered by recreation.
+- `src/client/mod.ts`: `subscribe.slot`; `resolveSlot` — configured name, else
+  the postgres() instance's own `slot` option, else null (temporary); the fork's
+  `[a-z0-9_]{1,63}` rule and an instance/config mismatch are `CosmoError`s at
+  `createClient`.
+- `src/client/live.ts`: `LiveOptions.slot`; `start()` verifies nobody holds the
+  slot (`pg_replication_slots.active_pid`; `CosmoError` naming the pid) before
+  passing `{ slot }` to `sql.subscribe`; `onSubscribed(info)` marks all stale on
+  a reconnect only when `!info.resumed`. The consumer's promise was already the
+  ack shape (marks placed before it resolves) — now load-bearing, documented at
+  the subscribe call.
+- `src/cli/subscription.ts` + `main.ts`: `--drop-slot <name>` — missing ⇒
+  reported, exit 0; active ⇒ `CliError` with the holder's pid; else
+  `pg_drop_replication_slot`.
+- Tests: `tests/integration/durable_test.ts` (6 steps: configuration checks
+  incl. adopting an instance-level slot; a resumed reconnect replays the gap —
+  the affected subscription refreshes, the unaffected one stays quiet; a
+  recreated slot resets every subscription; one consumer per slot; the
+  process-restart replay; `--drop-slot` removes what `sql.end()` kept);
+  `subscription_test.ts` gained the three `--drop-slot` steps. Coverage gate:
+  100 % line+branch over `src/cli` / `src/runtime` / `src/client`, unchanged.
+- Node verified end-to-end: `dist/mod.js` on a durable slot, walsender
+  terminated, write in the gap ⇒ only the affected subscription refreshes.
+
+## Decisions the specs don't pin (made in M11 — flag in review if disliked)
+
+- **The slot check at transport start is a catalog query**, not the fork's
+  error: the fork's `START_REPLICATION` on a held slot fails with `55006` and
+  its reestablish loop retries forever, forwarding each attempt to `onerror`;
+  one `pg_replication_slots` read before subscribing turns that into a single
+  loud `CosmoError` with the pid. The check is a snapshot — a holder arriving
+  between the read and `START_REPLICATION` still lands in the fork's retry loop
+  (transport errors on every subscription, as before).
+- **`max_replication_slots` exhaustion is not e2e-tested** (needs a server
+  restart to reconfigure); the spec's edge case relies on the fork forwarding
+  the `53400` to `onerror`, which the existing transport-error path surfaces.
+- **e2e harness for the gap**: terminate the slot's own walsender
+  (`pg_terminate_backend(active_pid)`), poll until `active_pid is null`, then
+  write — deterministic "committed while nobody listens". The recreate step
+  loops terminate + `pg_drop_replication_slot` until a drop lands before the
+  fork's reconnect wins the race.
+- **`--drop-slot` runs alone.** Creating a publication as a side effect of a
+  drop would be surprising; the spec now says so.
+- **e2e harness `DROP DATABASE` retries on `55006`** (`util.ts#dropDatabase`): a
+  client ending its stream closes the socket, but the walsender releases its
+  (temporary or durable) slot only as it exits, and `DROP DATABASE` checks for
+  active slots before `WITH (FORCE)` terminates anything. The race was always
+  there; fork 3.7.x's teardown (which forwards `{ timeout: 0 }` instead of
+  dropping it) ends the connection fast enough to lose it — three suites (live,
+  membership, suppress) failed at teardown on the first gate run with every step
+  green.
+- **Fork test recipe** (not in CI docs): a throwaway `postgres:16` container
+  with `POSTGRES_HOST_AUTH_METHOD=trust` and
+  `-c wal_level=logical -c max_prepared_transactions=100`, run with
+  `PGHOST=127.0.0.1 PGPORT=<port> PGUSER=postgres node tests/index.js`. Four
+  upstream tests hardcode port 5432 or a unix socket and the SSL test needs
+  server certs — environmental, skipped locally; everything else (262 tests)
+  passes. The harness's `ot` (only) works for a single test at a time.
 
 ## What M10 delivered
 

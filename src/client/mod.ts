@@ -70,9 +70,14 @@ export interface ClientOptions<
    * from the statement's row images, independent of replication
    * (specs/subscription-selfwrite.md); `selfWriteCap` (default 256) is the
    * most images per written table a statement ships before that table is
-   * marked wholesale. */
+   * marked wholesale. `slot` names a durable replication slot
+   * (specs/durable-slots.md): delivery becomes at-least-once and a
+   * reconnect no longer resets every subscription; the slot survives the
+   * process and is removed with `cosmo subscription-setup --drop-slot`.
+   * Default: the fork's temporary slot. */
   subscribe?: {
     publication?: string;
+    slot?: string;
     throttle?: number;
     concurrency?: number;
     emitUnchanged?: boolean;
@@ -85,6 +90,35 @@ export interface ClientOptions<
    * with 512 entries; `{ statements: false }` turns it off, `shadow: true`
    * verifies every hit against a fresh compile. */
   cache?: CacheClientOptions;
+}
+
+/** The fork's own rule for slot names — they are interpolated into
+ * replication commands, which take no parameters. */
+const SLOT_NAME = /^[a-z0-9_]{1,63}$/;
+
+/** The effective replication slot: `subscribe.slot`, else the slot a
+ * hand-constructed postgres() instance carries, else none (temporary).
+ * Validated here, synchronously — the fork would refuse the same things,
+ * but only once the transport starts (specs/durable-slots.md
+ * "Configuration"). */
+function resolveSlot(
+  configured: string | undefined,
+  sql: Sql,
+): string | null {
+  const instance = (sql.options as unknown as { slot?: unknown }).slot;
+  const inherited = typeof instance === 'string' ? instance : null;
+  if (configured === undefined) return inherited;
+  if (!SLOT_NAME.test(configured)) {
+    throw new CosmoError(
+      `cosmo: subscribe.slot "${configured}" is not a valid replication slot name — use lowercase letters, digits and underscores, 1–63 characters (specs/durable-slots.md)`,
+    );
+  }
+  if (inherited !== null && inherited !== configured) {
+    throw new CosmoError(
+      `cosmo: subscribe.slot "${configured}" disagrees with the postgres() instance's slot "${inherited}" — configure the slot in one place`,
+    );
+  }
+  return configured;
 }
 
 function buildCache(
@@ -117,6 +151,7 @@ export function createClient<
   const defaultLang = options.defaultLang;
   const engine = new LiveEngine(sql, schema, {
     publication,
+    slot: resolveSlot(options.subscribe?.slot, sql),
     concurrency: options.subscribe?.concurrency ?? LIVE_DEFAULTS.concurrency,
   });
   // The client scope's self-write sink: images of a committed statement go

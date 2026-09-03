@@ -236,7 +236,7 @@ emitter line and a small runtime helper module.
    `CosmoError`s); barrel exports.
 4. Acceptance per the spec's runtime notes; coverage gate unchanged.
 
-## M11 — durable slots (adopted 2026-09-03)
+## M11 — durable slots (adopted 2026-09-03; closed 2026-09-03)
 
 `specs/durable-slots.md` binds. Runtime-internal plus one CLI flag; no
 type-layer changes, no SQL text changes. Fork prerequisite first.
