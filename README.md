@@ -1,5 +1,7 @@
 # cosmo
 
+[![CI](https://github.com/ibrahimthecosmic/cosmo/actions/workflows/ci.yml/badge.svg)](https://github.com/ibrahimthecosmic/cosmo/actions/workflows/ci.yml)
+
 A type‑first, Postgres‑native ORM for **TypeScript**, running on both **Node.js
 and Deno**. The API is deliberately close to [Prisma](https://www.prisma.io/) —
 `findMany`, `where`, `select`, `include`, `create`, nested writes — but the

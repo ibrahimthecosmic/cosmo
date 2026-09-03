@@ -1,0 +1,78 @@
+# The milestone-close checklist from plans/implementation-state.md, run on every
+# push and pull request: static checks + the Node build, and the e2e suite under
+# the 100 % line/branch coverage gate against Postgres 16 with PostGIS.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: fmt · lint · check · build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4 # version from package.json#packageManager
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      # The git-hosted driver fork builds on install (allowBuilds in
+      # pnpm-workspace.yaml); the lockfile must already match package.json.
+      - run: pnpm install --frozen-lockfile
+      - run: deno fmt --check
+      - run: deno lint
+      - run: deno task check
+      - run: pnpm run build
+
+  e2e:
+    name: e2e + coverage gate
+    runs-on: ubuntu-latest
+    env:
+      COSMO_TEST_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - run: pnpm install --frozen-lockfile
+
+      # Same image and server flag as the local cosmo-postgis container. A plain
+      # `docker run` rather than a service container because services cannot
+      # pass command-line flags, and live queries need wal_level=logical.
+      - name: Start Postgres 16 + PostGIS
+        run: |
+          docker run -d --name cosmo-postgis \
+            -e POSTGRES_PASSWORD=postgres \
+            -p 5432:5432 \
+            postgis/postgis:16-3.4 \
+            -c wal_level=logical
+          for i in $(seq 1 60); do
+            if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+              echo "postgres ready after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "postgres did not become ready"; docker logs cosmo-postgis; exit 1
+
+      - name: Test with coverage gate
+        run: deno task test:coverage
+
+      - name: Postgres logs on failure
+        if: failure()
+        run: docker logs cosmo-postgis

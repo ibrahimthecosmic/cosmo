@@ -24,6 +24,35 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M11 — durable slots       | ✅ closed 2026-09-03                         |
 | M12 — client lifecycle    | ✅ closed 2026-09-03                         |
 
+## What's next (recorded 2026-09-03, after v0.1.0)
+
+Every milestone is closed and the plan's Deferred list is empty; the next steps
+are choices, not backlog. Candidates in the order they were judged worth doing:
+
+1. **CI** — _in progress_. A GitHub Actions workflow
+   (`.github/workflows/ci.yml`) running the milestone-close checklist on every
+   push and PR: `deno fmt
+   --check`, `deno lint`, `deno task check`,
+   `pnpm run build`, and the e2e coverage gate against a
+   `postgis/postgis:16-3.4` container started with `wal_level=logical` (the same
+   image and flag as the local `cosmo-postgis` container). Until this lands the
+   whole quality story runs only on ibrahim's machine.
+2. **Dogfood with a real consumer** — an `examples/` app installed from GitHub
+   the way the README describes, on both Node and Deno. Nothing outside `tests/`
+   has used cosmo yet; a consumer surfaces API friction, install-path bugs and
+   doc gaps the spec-driven build cannot see.
+3. **Node test parity** — the e2e suite is Deno-only; Node is covered by the
+   manual smoke runs recorded per milestone. A scripted Node smoke (or the
+   integration suite itself) under CI closes that gap.
+4. **User-facing docs** — `specs/` are contracts, not guides. Per-feature guides
+   (live queries, i18n, soft delete, durable slots, custom columns) for a reader
+   who has not read the specs.
+5. **A new spec** — the two obvious gaps for an ORM of this kind: a migrations
+   story (today the database is the source of truth and `pull` follows it), and
+   RLS/session context, which `specs/README.md` records as cut by decision and
+   would have to be re-opened. Both are scope additions and get an interview
+   before any code.
+
 ## Post-M4 spec-audit fixes (2026-08-21)
 
 A full specs-vs-implementation audit found three unimplemented obligations; all
