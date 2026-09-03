@@ -92,14 +92,22 @@ transactions with savepoints, and raw `$execute` round out the surface — see
 pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.1.0'   # or npm/yarn
 ```
 
-Pin a tag; `main` moves. The `prepare` script compiles `dist/` at install time,
-so git installs work directly on Node (≥ 26). Deno projects use the same
-`package.json` dependency with `"nodeModulesDir": "manual"` (Deno resolves
-`node_modules`) and import `cosmo` as usual, or import the TypeScript source at
-`node_modules/cosmo/src/mod.ts` directly. The postgres driver is a fork
-installed from GitHub as well (`github:ibrahimthecosmic/postgres`); pnpm needs
-its build script allowed — copy the `pnpm-workspace.yaml` `allowBuilds` entry
-from this repo.
+Pin a tag; `main` moves. Two pnpm settings are needed in the consuming project's
+`pnpm-workspace.yaml`, because cosmo and its postgres driver fork are both
+git‑hosted and both build on install (verified against pnpm 11):
+
+```yaml
+blockExoticSubdeps: false # the driver fork is a git-hosted subdependency
+allowBuilds:
+  cosmo: true # `prepare` compiles dist/
+  postgres: true # the fork regenerates its cjs/deno/cf outputs
+```
+
+The `prepare` script compiles `dist/` at install time, so git installs work
+directly on Node (≥ 26). Deno projects use the same `package.json` dependency
+with `"nodeModulesDir": "manual"` (Deno resolves `node_modules`) and import
+`cosmo` as usual, or import the TypeScript source at
+`node_modules/cosmo/src/mod.ts` directly.
 
 ## CLI
 
