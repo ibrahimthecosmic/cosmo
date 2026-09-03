@@ -29,14 +29,16 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 Every milestone is closed and the plan's Deferred list is empty; the next steps
 are choices, not backlog. Candidates in the order they were judged worth doing:
 
-1. **CI** — _in progress_. A GitHub Actions workflow
-   (`.github/workflows/ci.yml`) running the milestone-close checklist on every
-   push and PR: `deno fmt
-   --check`, `deno lint`, `deno task check`,
-   `pnpm run build`, and the e2e coverage gate against a
-   `postgis/postgis:16-3.4` container started with `wal_level=logical` (the same
-   image and flag as the local `cosmo-postgis` container). Until this lands the
-   whole quality story runs only on ibrahim's machine.
+1. ~~**CI**~~ — landed 2026-09-03 (`cf16088`; first run green). The GitHub
+   Actions workflow (`.github/workflows/ci.yml`) runs the milestone-close
+   checklist on every push to `main`, tag and PR: `deno fmt --check`,
+   `deno lint`, `deno task check`, `pnpm run build`, and the e2e coverage gate
+   against a `postgis/postgis:16-3.4` container started with `wal_level=logical`
+   (the same image and flag as the local `cosmo-postgis` container; a plain
+   `docker run` because service containers cannot pass server flags). ~5 min per
+   run. Note: the `gh` CLI's active account on ibrahim's machine is not the repo
+   owner — address the runs with
+   `GH_TOKEN=$(gh auth token --user ibrahimthecosmic)`.
 2. **Dogfood with a real consumer** — an `examples/` app installed from GitHub
    the way the README describes, on both Node and Deno. Nothing outside `tests/`
    has used cosmo yet; a consumer surfaces API friction, install-path bugs and
