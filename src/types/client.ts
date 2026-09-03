@@ -687,4 +687,10 @@ export type Client<
     options?: TransactionOptions,
   ): Promise<{ -readonly [K in keyof P]: Awaited<P[K]> }>;
   $transaction(options?: TransactionOptions): Promise<TransactionClient<M, L>>;
+  /** End what cosmo created (specs/client-lifecycle.md): every live
+   * subscription (each emits `destroy`), the engine's replication consumer,
+   * and — when `connection` was a URL — the pool. A caller-supplied `Sql` is
+   * never ended; a durable slot is kept. `timeout` (ms) bounds the wait for
+   * in-flight statements. Idempotent. */
+  $disconnect(options?: { timeout?: number }): Promise<void>;
 };

@@ -1607,6 +1607,14 @@ void client.$transaction([client.user.count()], {
   isolationLevel: 'serializable',
 });
 
+// M12 (specs/client-lifecycle.md): $disconnect on the client — not on a
+// transaction client, whose connection belongs to the transaction.
+const disconnected: Promise<void> = client.$disconnect();
+void disconnected;
+void client.$disconnect({ timeout: 500 });
+// @ts-expect-error — TransactionClient has no $disconnect
+void tx.$disconnect();
+
 // Manual form: options at BEGIN, savepoint handles, commit/rollback.
 const manualTx = await client.$transaction({
   isolationLevel: 'repeatable read',

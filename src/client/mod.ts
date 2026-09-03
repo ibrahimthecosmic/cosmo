@@ -175,6 +175,7 @@ export function createClient<
     membership: options.subscribe?.membership ?? true,
     membershipCap: options.subscribe?.membershipCap ??
       LIVE_DEFAULTS.membershipCap,
+    subscriptions: new Set(),
   };
   // Every connection scope (transactions included) shares the client's
   // cache: extraction is connection-independent, only the dispatch target
@@ -186,6 +187,29 @@ export function createClient<
     );
   const client = base(sql, selfWrite);
   client.$transaction = makeTransaction(sql, base, selfWrite);
+  // $disconnect (specs/client-lifecycle.md): end what cosmo created — every
+  // live subscription, the engine's consumer, and the pool only when it was
+  // built here from a URL; a caller's instance is theirs to end. Idempotent
+  // through one shared promise.
+  const owned = typeof options.connection === 'string';
+  let disconnected: Promise<void> | undefined;
+  client.$disconnect = (opts?: { timeout?: number }): Promise<void> => {
+    disconnected ??= (async () => {
+      for (const subscription of [...live.subscriptions]) {
+        subscription.destroy();
+      }
+      engine.stop();
+      if (owned) {
+        // The driver's timeout is in seconds; every cosmo knob is ms.
+        await sql.end(
+          opts?.timeout === undefined
+            ? undefined
+            : { timeout: opts.timeout / 1000 },
+        );
+      }
+    })();
+    return disconnected;
+  };
   if (cache !== undefined) attachCache(client, cache);
   return client as unknown as Client<M, L>;
 }

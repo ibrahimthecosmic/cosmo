@@ -258,7 +258,7 @@ type-layer changes, no SQL text changes. Fork prerequisite first.
    step; temporary-mode steps untouched; coverage gate unchanged; Node smoke
    with a durable slot.
 
-## M12 — client lifecycle (adopted 2026-09-03)
+## M12 — client lifecycle (adopted 2026-09-03; closed 2026-09-03)
 
 `specs/client-lifecycle.md` binds. One type-layer addition (probe → fix → pin)
 plus runtime changes in `mod.ts` / `live.ts` / `subscription.ts`; no SQL text

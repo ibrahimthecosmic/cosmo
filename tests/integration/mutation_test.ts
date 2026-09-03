@@ -2124,10 +2124,9 @@ Deno.test('M3 mutations', async (t) => {
             'array literal on a cold connection',
           );
           await fresh.end();
-          // NULL elements render as unquoted NULL in the literal. (Verified
-          // through scalar projections: the driver's array parser feeds the
-          // NULL token to the element parser — a fork-level decode quirk that
-          // NULL-element carriers inherit on every read path.)
+          // NULL elements render as unquoted NULL in the literal; since fork
+          // 3.7.2 they also decode back as null (the parser used to hand the
+          // token to the element parser: NaN / 'NULL').
           await client.user.update({
             where: { email: 'fresh@example.com' },
             data: { scores: [3, null] as Loose },
@@ -2140,6 +2139,15 @@ Deno.test('M3 mutations', async (t) => {
             written,
             { first: 3, second_null: true },
             'NULL array element literal',
+          );
+          const decoded = await client.user.findOne({
+            where: { email: 'fresh@example.com' },
+            select: { scores: true },
+          });
+          assertSame(
+            decoded,
+            { scores: [3, null] },
+            'NULL array element decodes as null',
           );
           // Uint8Array elements in an in-list render as hex literals.
           const byBytes = await client.payment.findMany({

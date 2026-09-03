@@ -1252,6 +1252,18 @@ Deno.test('M4 live queries', async (t) => {
             a.count('data') > aData && b.count('data') > bData,
             'reconnect marked all subscriptions stale',
           );
+          // One error per outage (specs/client-lifecycle.md), cosmo-worded.
+          for (const w of [a, b]) {
+            assert(
+              w.count('error') === 1,
+              `one error per outage, got ${w.count('error')}`,
+            );
+            assertContains(
+              (w.events.find((e) => e.type === 'error')!.args[0] as Error)
+                .message,
+              'replication stream lost',
+            );
+          }
           // The re-established stream keeps delivering.
           await syncStream();
           await admin`insert into labels (name) values ('after-reconnect')`;

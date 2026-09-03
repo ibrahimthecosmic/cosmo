@@ -262,6 +262,21 @@ Deno.test('M11 durable slots', async (t) => {
             400,
             'an unaffected subscription does not refresh on a resumed reconnect',
           );
+          // One error per outage (specs/client-lifecycle.md): the fork reports
+          // the loss twice, each subscription heard it once, in cosmo's words,
+          // with the driver's error attached.
+          for (const w of [affected, unaffected]) {
+            assert(
+              w.events.filter((e) => e.type === 'error').length === 1,
+              `one error per outage, got ${
+                w.events.filter((e) => e.type === 'error').length
+              }`,
+            );
+            const error = w.events.find((e) => e.type === 'error')!
+              .args[0] as Error;
+            assertContains(error.message, 'replication stream lost');
+            assert(error.cause instanceof Error, 'driver error rides as cause');
+          }
           // The re-established stream keeps delivering.
           await admin`insert into counters default values`;
           await unaffected.next('data');

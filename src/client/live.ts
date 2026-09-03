@@ -8,6 +8,7 @@ import type {
   RelationInfo,
   Sql,
   SubscribeInfo,
+  SubscriptionHandle,
   TransactionChange,
 } from 'postgres';
 import { CosmoError } from './errors.ts';
@@ -158,6 +159,13 @@ export class LiveEngine {
   private readonly floors = new Map<string, Map<number, TableReg>>();
   private transport: Promise<void> | undefined;
   private connected = false;
+  /** The fork's handle for this engine's consumer; released by stop(). */
+  private handle: SubscriptionHandle | undefined;
+  /** Set by stop(): no registrations, no consumer, no marks. */
+  private stopped = false;
+  /** Between a stream loss and the next successful onsubscribe
+   * (specs/client-lifecycle.md "One error per outage"). */
+  private outage = false;
   private active = 0;
   private readonly waiters: (() => void)[] = [];
 
@@ -483,16 +491,44 @@ export class LiveEngine {
     // discipline"): consume() places every stale mark before it resolves,
     // so a durable slot never advances past a transaction we have not
     // marked. Nothing else is needed for that guarantee.
-    await this.sql.subscribe(
+    const handle = await this.sql.subscribe(
       'transaction',
       (changes) => this.consume(changes),
       (info) => this.onSubscribed(info),
       (error) => this.onStreamError(error),
       slot === null ? undefined : { slot },
     );
+    // stop() ran while the transport was coming up (an instance client that
+    // disconnected at once): release the consumer the fork just registered.
+    if (this.stopped) {
+      handle.unsubscribe();
+      return;
+    }
+    this.handle = handle;
+  }
+
+  // ---------------------- lifecycle ----------------------
+
+  /** A live query on a disconnected client is a programming error
+   * (specs/client-lifecycle.md): loud and synchronous, at registration. */
+  assertOpen(): void {
+    if (this.stopped) {
+      throw new CosmoError('cosmo: subscribe on a disconnected client');
+    }
+  }
+
+  /** `$disconnect` step 2: no more registrations, and this engine's consumer
+   * leaves the fork's stream. The subscriptions were destroyed first (their
+   * timers went with them); the stream and pool are the client's business —
+   * ended when cosmo constructed them, left alone when the caller did. */
+  stop(): void {
+    this.stopped = true;
+    this.handle?.unsubscribe();
+    this.handle = undefined;
   }
 
   private onSubscribed(info: SubscribeInfo): void {
+    this.outage = false;
     if (!this.connected) {
       this.connected = true;
       return;
@@ -508,8 +544,18 @@ export class LiveEngine {
   }
 
   private onStreamError(error: Error): void {
+    // The fork reports one loss several times — the stream's own error, then
+    // every failed reestablish attempt. A subscription hears the outage once,
+    // in cosmo's words, with the driver's error attached; the recovery is the
+    // data that follows (specs/client-lifecycle.md).
+    if (this.outage) return;
+    this.outage = true;
+    const wrapped = new CosmoError(
+      `cosmo: replication stream lost (${error.message}) — reconnecting; live results lag until the stream is back`,
+      { cause: error },
+    );
     for (const state of this.byId.values()) {
-      state.query.transportError(error);
+      state.query.transportError(wrapped);
     }
   }
 

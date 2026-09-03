@@ -22,6 +22,7 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M9 — statement cache      | ✅ closed 2026-09-03                         |
 | M10 — class statics       | ✅ closed 2026-09-03                         |
 | M11 — durable slots       | ✅ closed 2026-09-03                         |
+| M12 — client lifecycle    | ✅ closed 2026-09-03                         |
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -70,6 +71,56 @@ unexercised claims: `FKey<UUID>`/uuid-keyed relations (synthetic
 (synthetic `GeoBag`). The "head-of-line safety" acceptance item stays untested
 by design — structural (the stream consumer has no awaits/SQL), documented in
 `live.ts`'s module header.
+
+## What M12 delivered
+
+- Spec: `client-lifecycle.md` (binding) — `client.$disconnect(options?)` and the
+  one-error-per-outage rule for the live transport.
+- `src/types/client.ts`: `Client<M, L>` gains
+  `$disconnect(options?: { timeout?: number }): Promise<void>`; pinned in
+  `tests/type-tests.ts` (present on the client, `@ts-expect-error` on
+  `TransactionClient`).
+- `src/client/mod.ts`: `$disconnect` — destroy every live subscription (the
+  `LiveContext` now tracks them), `engine.stop()`, then `sql.end({ timeout })`
+  only when `createClient` built the instance from a URL (ms → the driver's
+  seconds); a caller-supplied `Sql` is left alone; idempotent through one shared
+  promise.
+- `src/client/live.ts`: keeps the fork's subscription handle; `stop()`
+  unsubscribes this engine's consumer and flips `stopped` (a subscribe on a
+  disconnected client throws `CosmoError` at registration, via `assertOpen()` in
+  `BaseLive.start`); a subscribe that resolves after `stop()` (an instance
+  client disconnected before its transport came up) releases the consumer at
+  once. `onStreamError` forwards the first failure of an outage as one
+  `CosmoError` ("replication stream lost (…) — reconnecting; live results lag
+  until the stream is back", driver error as `cause`) and drops the rest until
+  `onSubscribed`.
+- **Fork release v3.7.2** (`../postgres` 7dda2d6, pinned; was v3.7.1): the array
+  parser decodes an unquoted `NULL` element as `null` (was `NaN` / `'NULL'`, the
+  M3-era quirk); the quoted literal string stays `"NULL"`. Cosmo pins the decode
+  in `mutation_test.ts` next to the literal pin.
+- Tests: `tests/integration/lifecycle_test.ts` (3 steps: URL client — destroy
+  events, durable slot kept and released, `CONNECTION_ENDED` on a plain query,
+  the cosmo error on a live query, idempotence, `timeout`, disconnect before any
+  transport; instance client — the caller's pool answers and the stream stays
+  active until their `end()`, plus disconnect before the transport came up). The
+  live and durable suites' walsender-kill steps assert exactly one `error` per
+  subscription with the cosmo wording (durable: the driver error as `cause`).
+  Coverage gate: 100 % line+branch, unchanged.
+- Node verified end-to-end: `dist/mod.js` — subscribe, `$disconnect`, return
+  from the top level ⇒ the process exits on its own (exit 0, < 1 s).
+
+## Decisions the specs don't pin (made in M12 — flag in review if disliked)
+
+- **`stop()` does not sweep timers**: `$disconnect` destroys every subscription
+  first, and `unregister` clears each timer; a sweep would be dead code under
+  the coverage gate. The spec's order of operations is the guarantee.
+- **After `stop()`, `ensureTransport` is not guarded**: registration is —
+  `assertOpen()` runs before a subscription joins its share group, so nothing
+  can reach the transport on a stopped engine.
+- **Node smoke and the slot**: a `$disconnect` issued right after the first
+  `data` (before the transport finished coming up) never creates the durable
+  slot — the spec's "disconnect before any live transport" case; the e2e suite
+  waits for the slot to be active before disconnecting to pin "kept".
 
 ## What M11 delivered
 

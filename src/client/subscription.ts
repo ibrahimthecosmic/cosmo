@@ -59,6 +59,9 @@ export interface LiveContext {
    * (specs/subscription-membership.md) and the per-registration key cap. */
   membership: boolean;
   membershipCap: number;
+  /** This client's live subscriptions — what `$disconnect` destroys
+   * (specs/client-lifecycle.md). */
+  subscriptions: Set<{ destroy(): void }>;
 }
 
 interface CompiledRefresh {
@@ -165,9 +168,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   /** Register + the subscribe-time emissions: `loading`, then the
    * unconditional initial `data` (a live query always answers first). */
   start(): this {
+    this.live.engine.assertOpen();
     this.group = this.live.shares.join(this.model, this.kind, this);
     this.tables = this.buildTables();
     this.live.engine.register(this);
+    this.live.subscriptions.add(this);
     queueMicrotask(() => {
       if (!this.destroyed) this.emit('loading');
     });
@@ -423,6 +428,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.live.subscriptions.delete(this);
     this.live.engine.unregister(this);
     this.live.shares.leave(this.group, this.id);
     this.emit('destroy');
