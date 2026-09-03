@@ -21,9 +21,14 @@ first‑class:
 - **🔔 Live queries** — `subscribe: true` turns any query into a subscription;
   paginated results are first‑class objects with `next()` / `prev()`.
 
-> **Status: implementation phase.** The type layer (`src/types/`) is complete
-> and regression‑tested; the specs (`specs/`) define the semantics. The runtime
-> query builder and the model‑generating CLI are being built now.
+> **Status: v0.1.0 — feature‑complete against the specs.** The type layer, the
+> runtime client (reads, mutations, transactions, live queries with durable
+> replication slots, statement cache), and the schema CLI (`pull`, `generate`,
+> `subscription-setup`) are implemented and gated at 100 % line/branch e2e
+> coverage against a real Postgres. Every feature's contract lives in
+> [`specs/`](specs/README.md); milestone history in
+> [`plans/implementation-state.md`](plans/implementation-state.md). Not yet on
+> npm — install from GitHub (below).
 
 ## Schema as plain TypeScript
 
@@ -72,6 +77,9 @@ const sub = client.comment.findMany({
   subscribe: true,
 });
 sub.on('data', ({ data, count }) => {/* … */});
+
+// Shutdown: destroys subscriptions, ends the stream and the pool it created
+await client.$disconnect();
 ```
 
 Aggregates, `groupBy`, cursor pagination, nested writes, atomic updates,
@@ -81,28 +89,44 @@ transactions with savepoints, and raw `$execute` round out the surface — see
 ## Install (from GitHub — not published to npm)
 
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo'   # or npm/yarn
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.1.0'   # or npm/yarn
 ```
 
-The `prepare` script compiles `dist/` at install time, so git installs work
-directly on Node. Deno projects use the same `package.json` dependency (Deno
-resolves `node_modules`), or import the TypeScript source in
-`node_modules/cosmo/src/mod.ts` directly.
+Pin a tag; `main` moves. The `prepare` script compiles `dist/` at install time,
+so git installs work directly on Node (≥ 26). Deno projects use the same
+`package.json` dependency with `"nodeModulesDir": "manual"` (Deno resolves
+`node_modules`) and import `cosmo` as usual, or import the TypeScript source at
+`node_modules/cosmo/src/mod.ts` directly. The postgres driver is a fork
+installed from GitHub as well (`github:ibrahimthecosmic/postgres`); pnpm needs
+its build script allowed — copy the `pnpm-workspace.yaml` `allowBuilds` entry
+from this repo.
 
 ## CLI
 
-For now the CLI only generates models by introspecting an existing database:
+Three commands, driven by flags or a `cosmo.json` (`specs/cli.md`):
 
 ```sh
-# Node
-npx cosmo generate --url postgres://… --out models.ts
+# 1. Introspect the database → generated base interfaces + introspection cache
+npx cosmo pull --url postgres://… --base models.base.ts --entry models.ts
 
-# Deno
-deno run -A node_modules/cosmo/src/cli/main.ts generate --out models.ts
+# 2. Your entry file extends the base interfaces with tags (relations, i18n,
+#    custom columns…); extract the runtime metadata artifact from it
+npx cosmo generate --entry models.ts --metadata cosmo.metadata.ts
+npx cosmo generate --check          # CI: fail if the artifact is stale
+
+# 3. Live queries need a publication (and, optionally, replica identities)
+npx cosmo subscription-setup --url postgres://… [--tenant-key org_id]
+npx cosmo subscription-setup --url postgres://… --drop-slot my_consumer
+
+# Deno: same commands from the source
+deno run -A node_modules/cosmo/src/cli/main.ts pull --url postgres://…
 ```
 
-It reads tables, views, materialized views, partitions, primary/foreign keys,
-enums, and domains, and emits tagged model interfaces.
+`pull` reads tables, views, materialized views, partitions, primary/foreign
+keys, unique constraints, enums, domains, replica identities and PostGIS /
+tsvector details; `generate` emits the `CosmoMetadata` artifact that
+`createClient` consumes (and, with `--classes`, framework‑neutral shape classes
+for GraphQL/NestJS).
 
 ## Repository layout
 
@@ -110,12 +134,13 @@ enums, and domains, and emits tagged model interfaces.
 cosmo/
 ├── src/
 │   ├── mod.ts       # public entry point
-│   ├── types/       # the type layer (complete)
-│   ├── client/      # runtime query builder (in progress)
-│   ├── cli/         # `cosmo generate` — DB introspection → models
-│   └── runtime/     # Node/Deno adapters (env, args)
-├── specs/           # per-feature contracts; README.md = roadmap
-├── tests/           # type-level regression suite + fixtures
+│   ├── types/       # the type layer
+│   ├── client/      # runtime client: compiler, decode, mutations, live engine
+│   ├── cli/         # pull / generate / subscription-setup
+│   └── runtime/     # Node/Deno adapters (env, args, exit)
+├── specs/           # per-feature contracts; README.md = index + reading guide
+├── plans/           # implementation plan + the milestone ledger
+├── tests/           # type-level suite, unit SQL pins, e2e against Postgres
 └── CLAUDE.md        # working guide: toolchain, conventions, module map
 ```
 
