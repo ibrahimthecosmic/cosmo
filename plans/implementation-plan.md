@@ -236,16 +236,36 @@ emitter line and a small runtime helper module.
    `CosmoError`s); barrel exports.
 4. Acceptance per the spec's runtime notes; coverage gate unchanged.
 
+## M11 — durable slots (adopted 2026-09-03)
+
+`specs/durable-slots.md` binds. Runtime-internal plus one CLI flag; no
+type-layer changes, no SQL text changes. Fork prerequisite first.
+
+1. Fork v3.7.1 (`../postgres`): `onsubscribe({ slot, resumed })` and
+   invalidated-slot recreation (`wal_status = 'lost'` ⇒ drop + create,
+   `resumed: false`), each with a regression test upstream; bump the
+   `package.json` pin + lockfile, `deno task check` + `pnpm run build` green.
+2. `src/client/mod.ts`: `subscribe.slot` — name validation (`[a-z0-9_]{1,63}`)
+   and the instance-mismatch `CosmoError` at `createClient`.
+3. `src/client/live.ts`: `{ slot }` on `sql.subscribe`; active-holder
+   verification in `start()` (pid-naming `CosmoError`); `onSubscribed(info)`
+   marks all stale only on a reconnect with `resumed: false`. The consumer's
+   promise is already the ack (marks placed before it resolves) — pin that
+   ordering in a comment, no plumbing.
+4. `src/cli/subscription.ts` + `main.ts`: `--drop-slot <name>`
+   (`pg_drop_replication_slot`; missing ⇒ reported, active ⇒ error with pid).
+5. Acceptance per the spec's runtime notes (a)–(f) beside the existing reconnect
+   step; temporary-mode steps untouched; coverage gate unchanged; Node smoke
+   with a durable slot.
+
 ## Deferred (settled as later, not lost)
 
 - ~~Class statics as config sugar~~ — specified as M10
   (`specs/class-statics.md`).
-- Durable replication slots (tracks the fork's future work). Blocked outside
-  this repo: `../postgres/src/subscribe.js` creates a random-named `TEMPORARY`
-  slot per (re)connect; durability needs a named-slot option, resume from the
-  confirmed LSN, and slot lifecycle/cleanup in the fork before the runtime can
-  adopt it (then reconnect's mark-all-stale shrinks to the genuinely lost
-  cases).
+- ~~Durable replication slots~~ — unblocked by fork 3.7.0 (issue #1 closed
+  2026-09-03: named slots, resume from the confirmed LSN, consumer-driven acks,
+  `drop()`); specified as M11 (`specs/durable-slots.md`). Two small fork
+  follow-ups (`resumed` flag, invalidated-slot recreation) are M11's first step.
 - ~~App-side compiled-statement cache~~ — specified as M9
   (`specs/statement-cache.md`); the sizing that motivated it: a three-level
   `findMany` compiles in ~620µs and a singular `update` in ~170µs on the dev

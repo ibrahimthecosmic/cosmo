@@ -46,9 +46,10 @@ below resolves to "mark stale".
   (`subscription-selfwrite.md`) additionally marks them at commit through the
   same stale-marking entry point — an additive latency bound, not a different
   invalidation source.
-- **No durable delivery.** The fork's slot is TEMPORARY (at-most-once); we build
-  correctness on "reset on doubt", not on replay. Durable named slots are the
-  fork's stated future work — adopting them would only shrink the reset cases.
+- **No durable delivery by default.** The fork's default slot is TEMPORARY
+  (at-most-once); we build correctness on "reset on doubt", not on replay. A
+  named slot (`durable-slots.md`, opt-in) makes delivery at-least-once and
+  shrinks the reset to the genuinely lost cases; nothing below changes for it.
 - **No diffing**: emissions carry the full result (the existing
   `SubscriptionEvents` contract), not deltas.
 
@@ -71,7 +72,9 @@ on:
   key-only) or the table has `REPLICA IDENTITY FULL` (then complete). Unchanged
   TOASTed columns arrive as `undefined` (distinct from `null`).
 - Reconnect is at-most-once: on stream close all iterators reject; the slot is
-  recreated at the current WAL position — intervening events are lost.
+  recreated at the current WAL position — intervening events are lost. With a
+  durable (named) slot the stream resumes from the confirmed position instead
+  and the transactions committed in between are delivered (`durable-slots.md`).
 - One slow consumer pauses the single replication stream for all (head-of-line
   blocking).
 
@@ -210,7 +213,9 @@ of them now so later milestones add no spec work.
 - On replication-stream loss: every in-flight buffer is discarded, **every
   registered subscription is marked stale**, and refreshes run as the stream
   re-establishes — required for correctness under at-most-once delivery, and the
-  universal answer to "did we miss something?".
+  universal answer to "did we miss something?". A client on a durable slot skips
+  the reset when the slot resumed (the gap replays as ordinary invalidation) and
+  keeps it when the slot had to be recreated (`durable-slots.md`).
 - First `subscribe()` on a client lazily verifies the publication exists (name
   from metadata/config); failure is a loud error naming the exact
   `cosmo subscription-setup` command (`cli.md`). No auto-create — that needs
@@ -223,20 +228,20 @@ of them now so later milestones add no spec work.
 
 ## Decisions
 
-| Decision          | Choice                                       | Why                                                                                                                        |
-| ----------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Architecture      | Invalidate + re-query, DB re-answers         | IVM is a research project; re-query is correct by construction and rides the single-statement compiler.                    |
-| The tree          | Index over queries, holds no rows            | Sharing results couples subscriptions and imports IVM's hardest problems for marginal wins.                                |
-| Safety invariant  | Never under-invalidate; doubt ⇒ candidate    | Over-refresh costs a query; under-refresh shows stale data forever.                                                        |
-| Precision levels  | Table floor → column → equality index        | Ships correct at level 1; levels 2–3 are proof-gated optimizations, `REPLICA IDENTITY FULL` the opt-in for full precision. |
-| Pacing            | Trailing-edge throttle, 1s default           | Pure debounce starves under sustained writes; throttle bounds staleness with one knob.                                     |
-| Knob surface      | Per-client default + per-subscription object | `subscribe: { throttle }` — one obvious place at each scope.                                                               |
-| Commit discipline | Buffer per (sub)xid, apply at iterator end   | Streamed transactions deliver pre-commit; invalidating early acts on data that may roll back.                              |
-| Self-writes       | Replication + commit-time fast path (M8)     | One matching path; the fast path only feeds it earlier (`subscription-selfwrite.md`).                                      |
-| Reconnect         | Mark all stale                               | At-most-once transport makes this the only correct answer; cheap relative to its guarantee.                                |
-| `last` flag       | Settled marker (no refresh pending)          | Gives UIs a skip-render signal; "final before destroy" duplicated the `destroy` event.                                     |
-| Emissions         | Full results                                 | Matches existing typings; diffing is IVM creep.                                                                            |
-| Publication setup | CLI provisions, runtime verifies lazily      | Privilege separation; loud failure with the fix in the message.                                                            |
+| Decision          | Choice                                       | Why                                                                                                                            |
+| ----------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Architecture      | Invalidate + re-query, DB re-answers         | IVM is a research project; re-query is correct by construction and rides the single-statement compiler.                        |
+| The tree          | Index over queries, holds no rows            | Sharing results couples subscriptions and imports IVM's hardest problems for marginal wins.                                    |
+| Safety invariant  | Never under-invalidate; doubt ⇒ candidate    | Over-refresh costs a query; under-refresh shows stale data forever.                                                            |
+| Precision levels  | Table floor → column → equality index        | Ships correct at level 1; levels 2–3 are proof-gated optimizations, `REPLICA IDENTITY FULL` the opt-in for full precision.     |
+| Pacing            | Trailing-edge throttle, 1s default           | Pure debounce starves under sustained writes; throttle bounds staleness with one knob.                                         |
+| Knob surface      | Per-client default + per-subscription object | `subscribe: { throttle }` — one obvious place at each scope.                                                                   |
+| Commit discipline | Buffer per (sub)xid, apply at iterator end   | Streamed transactions deliver pre-commit; invalidating early acts on data that may roll back.                                  |
+| Self-writes       | Replication + commit-time fast path (M8)     | One matching path; the fast path only feeds it earlier (`subscription-selfwrite.md`).                                          |
+| Reconnect         | Mark all stale (temporary slot)              | At-most-once transport makes this the only correct answer; cheap relative to its guarantee. Durable slots: `durable-slots.md`. |
+| `last` flag       | Settled marker (no refresh pending)          | Gives UIs a skip-render signal; "final before destroy" duplicated the `destroy` event.                                         |
+| Emissions         | Full results                                 | Matches existing typings; diffing is IVM creep.                                                                                |
+| Publication setup | CLI provisions, runtime verifies lazily      | Privilege separation; loud failure with the fix in the message.                                                                |
 
 ## Edge cases
 
@@ -267,6 +272,8 @@ of them now so later milestones add no spec work.
 
 - **`subscription-index.md`**: the registration index's physical structure (the
   predicate trie) and shared refresh execution across same-shape subscriptions.
+- **`durable-slots.md`**: the opt-in named replication slot — at-least-once
+  delivery, the consumer's promise as the ack, reset only on a recreated slot.
 - **`query-compilation.md`**: footprints in, compiled statements re-run on
   refresh.
 - **`metadata.md`**: table/schema mapping and `replicaIdentity` drive the
