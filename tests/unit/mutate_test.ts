@@ -2,6 +2,7 @@
 // (src/client/mutate.ts) — insert chains, ctid-targeted updates/deletes,
 // soft-delete routing, connect checks, upsert's guarded create branch, and
 // the i18n translation statements.
+import { test } from '../runtime.ts';
 import { assert, assertEq, assertSql, ctx, model, render } from './util.ts';
 import {
   compileCreate,
@@ -37,7 +38,7 @@ const POST_SNAPSHOT = (where: string) =>
   `with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ` +
   `from "public"."posts" as "t0" where ${where})`;
 
-Deno.test('mutate: create is one insert CTE plus the read-back', () => {
+test('mutate: create is one insert CTE plus the read-back', () => {
   const compiled = compileCreate(ctx(), model('tag'), {
     data: { label: 'news' },
   });
@@ -52,7 +53,7 @@ Deno.test('mutate: create is one insert CTE plus the read-back', () => {
   assertEq(compiled.plan !== undefined, true, 'read-back plan present');
 });
 
-Deno.test('mutate: nested hasMany create chains the child insert onto the root CTE', () => {
+test('mutate: nested hasMany create chains the child insert onto the root CTE', () => {
   assertSql(
     compileCreate(ctx(), model('user'), {
       data: {
@@ -75,7 +76,7 @@ Deno.test('mutate: nested hasMany create chains the child insert onto the root C
   );
 });
 
-Deno.test('mutate: belongsTo connect resolves the target and registers a count check', () => {
+test('mutate: belongsTo connect resolves the target and registers a count check', () => {
   const compiled = compileCreate(ctx(), model('post'), {
     data: {
       title: 'p',
@@ -105,7 +106,7 @@ Deno.test('mutate: belongsTo connect resolves the target and registers a count c
   );
 });
 
-Deno.test('mutate: update snapshots by ctid, updates through it, reads back', () => {
+test('mutate: update snapshots by ctid, updates through it, reads back', () => {
   assertSql(
     compileUpdate(ctx(), model('user'), {
       where: { id: 1 },
@@ -128,7 +129,7 @@ Deno.test('mutate: update snapshots by ctid, updates through it, reads back', ()
   );
 });
 
-Deno.test('mutate: updateMany counts the snapshot, not the returning set', () => {
+test('mutate: updateMany counts the snapshot, not the returning set', () => {
   assertSql(
     compileUpdateMany(ctx(), model('post'), {
       where: { published: false },
@@ -143,7 +144,7 @@ Deno.test('mutate: updateMany counts the snapshot, not the returning set', () =>
   );
 });
 
-Deno.test('mutate: delete on a soft-delete model routes to a deleted_at update', () => {
+test('mutate: delete on a soft-delete model routes to a deleted_at update', () => {
   assertSql(
     compileDelete(ctx(), model('post'), { where: { id: 1 } }).statement,
     POST_SNAPSHOT('"t0"."id" = $1 and "t0"."deleted_at" is null') +
@@ -155,7 +156,7 @@ Deno.test('mutate: delete on a soft-delete model routes to a deleted_at update',
   );
 });
 
-Deno.test('mutate: force delete hard-deletes even with deletedAt tagged', () => {
+test('mutate: force delete hard-deletes even with deletedAt tagged', () => {
   assertSql(
     compileDelete(ctx(), model('post'), { where: { id: 1 }, force: true })
       .statement,
@@ -168,7 +169,7 @@ Deno.test('mutate: force delete hard-deletes even with deletedAt tagged', () => 
   );
 });
 
-Deno.test('mutate: deleteMany on an untagged model is a hard delete count', () => {
+test('mutate: deleteMany on an untagged model is a hard delete count', () => {
   assertSql(
     compileDeleteMany(ctx(), model('tag'), { where: { label: 'x' } }).statement,
     'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
@@ -181,7 +182,7 @@ Deno.test('mutate: deleteMany on an untagged model is a hard delete count', () =
   );
 });
 
-Deno.test('mutate: restore targets only-deleted rows and clears deleted_at', () => {
+test('mutate: restore targets only-deleted rows and clears deleted_at', () => {
   assertSql(
     compileRestore(ctx(), model('post'), { where: { id: 1 } }).statement,
     POST_SNAPSHOT('"t0"."id" = $1 and "t0"."deleted_at" is not null') +
@@ -193,7 +194,7 @@ Deno.test('mutate: restore targets only-deleted rows and clears deleted_at', () 
   );
 });
 
-Deno.test('mutate: upsert unions the update branch with a guarded insert', () => {
+test('mutate: upsert unions the update branch with a guarded insert', () => {
   assertSql(
     compileUpsert(ctx(), model('tag'), {
       where: { label: 'news' },
@@ -215,7 +216,7 @@ Deno.test('mutate: upsert unions the update branch with a guarded insert', () =>
   );
 });
 
-Deno.test('mutate: createMany sums per-element root counts; skipDuplicates adds ON CONFLICT', () => {
+test('mutate: createMany sums per-element root counts; skipDuplicates adds ON CONFLICT', () => {
   assertSql(
     compileCreateMany(ctx(), model('tag'), {
       data: [{ label: 'a' }, { label: 'b' }],
@@ -229,7 +230,7 @@ Deno.test('mutate: createMany sums per-element root counts; skipDuplicates adds 
   );
 });
 
-Deno.test('mutate: createMany with no rows compiles to a constant zero', () => {
+test('mutate: createMany with no rows compiles to a constant zero', () => {
   assertSql(
     compileCreateMany(ctx(), model('tag'), { data: [] }).statement,
     'select 0::int8 as n',
@@ -238,7 +239,7 @@ Deno.test('mutate: createMany with no rows compiles to a constant zero', () => {
   );
 });
 
-Deno.test('mutate: $translations lists the ordered langs behind the parent lookup', () => {
+test('mutate: $translations lists the ordered langs behind the parent lookup', () => {
   assertSql(
     compileTranslations(ctx(), model('article'), { id: 3 }),
     'with p as (select "t0"."id" as k from "public"."articles" as "t0" where "t0"."id" = $1) ' +
@@ -249,7 +250,7 @@ Deno.test('mutate: $translations lists the ordered langs behind the parent looku
   );
 });
 
-Deno.test('mutate: $deleteTranslation guards the last-translation invariant in-statement', () => {
+test('mutate: $deleteTranslation guards the last-translation invariant in-statement', () => {
   assertSql(
     compileDeleteTranslation(ctx(), model('article'), { slug: 'a' }, 'de'),
     'with p as (select "t0"."id" as k from "public"."articles" as "t0" where "t0"."slug" = $1), ' +
@@ -268,7 +269,7 @@ Deno.test('mutate: $deleteTranslation guards the last-translation invariant in-s
 
 // ---------------------- self-write images (M8) ----------------------
 
-Deno.test('mutate: self-write images ride the closer for watched tables only', () => {
+test('mutate: self-write images ride the closer for watched tables only', () => {
   const watchAll = { watched: () => true, cap: 2 };
   const updated = compileUpdate(
     ctx({ selfWrite: watchAll }),

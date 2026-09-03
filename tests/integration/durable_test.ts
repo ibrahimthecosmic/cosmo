@@ -4,6 +4,7 @@
 // when the slot had to be recreated. Also the configuration checks, the
 // one-consumer-per-slot rule, the process-restart shape, and the slot's
 // lifecycle across `sql.end()` and `subscription-setup --drop-slot`.
+import { test } from '../runtime.ts';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
@@ -91,7 +92,7 @@ function watch(sub: Loose, label = 'sub') {
 
 const SLOT = 'cosmo_e2e_durable';
 
-Deno.test('M11 durable slots', async (t) => {
+test('M11 durable slots', async (t) => {
   await withDatabase(
     'durable',
     `${readFixtureSql()}\n${readSeedSql()}`,

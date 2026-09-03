@@ -4,6 +4,7 @@
 // runs on a client whose publication does not exist, so replication can
 // never deliver anything and every refresh observed is the fast path's. A
 // second, replication-live client pins the coalescing claim.
+import { test } from '../runtime.ts';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
@@ -75,7 +76,7 @@ function watch(sub: Loose, label = 'sub') {
   };
 }
 
-Deno.test('M8 self-write fast path', async (t) => {
+test('M8 self-write fast path', async (t) => {
   await withDatabase(
     'selfwrite',
     `${readFixtureSql()}\n${readSeedSql()}`,

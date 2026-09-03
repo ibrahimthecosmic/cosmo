@@ -1,6 +1,8 @@
 # The milestone-close checklist from plans/implementation-state.md, run on every
-# push and pull request: static checks + the Node build, and the e2e suite under
-# the 100 % line/branch coverage gate against Postgres 16 with PostGIS.
+# push and pull request: static checks + the Node build, the e2e suite under
+# the 100 % line/branch coverage gate against Postgres 16 with PostGIS (Deno),
+# the same suite on Node, and the consumer example installed from GitHub and
+# run on Node and Deno.
 name: CI
 
 on:
@@ -72,6 +74,120 @@ jobs:
 
       - name: Test with coverage gate
         run: deno task test:coverage
+
+      - name: Postgres logs on failure
+        if: failure()
+        run: docker logs cosmo-postgis
+
+  e2e-node:
+    name: e2e on Node
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COSMO_TEST_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      # Deno stays installed: the suite shells out to `deno check` / `deno fmt`
+      # to assert emitted code is check- and fmt-clean on either runtime.
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - run: pnpm install --frozen-lockfile
+
+      - name: Start Postgres 16 + PostGIS
+        run: |
+          docker run -d --name cosmo-postgis \
+            -e POSTGRES_PASSWORD=postgres \
+            -p 5432:5432 \
+            postgis/postgis:16-3.4 \
+            -c wal_level=logical
+          for i in $(seq 1 60); do
+            if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+              echo "postgres ready after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "postgres did not become ready"; docker logs cosmo-postgis; exit 1
+
+      # `node --test` over the same files, type-stripping the source directly
+      # (src/ is erasable-syntax-only; tsc pins that with erasableSyntaxOnly).
+      - name: Test on Node
+        run: pnpm test
+
+      - name: Postgres logs on failure
+        if: failure()
+        run: docker logs cosmo-postgis
+
+  example:
+    name: example · install from GitHub · Node + Deno
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/blog
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/cosmo_example_blog
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      # The repo is private, and because cosmo builds on install (`prepare`)
+      # pnpm clones it with git — over SSH, which the runner cannot do. Route
+      # every spelling of a GitHub URL over HTTPS with the workflow token.
+      - name: Let git reach GitHub with the workflow token
+        run: |
+          auth="https://x-access-token:${{ github.token }}@github.com/"
+          git config --global url."$auth".insteadOf "https://github.com/"
+          git config --global --add url."$auth".insteadOf "ssh://git@github.com/"
+          git config --global --add url."$auth".insteadOf "git@github.com:"
+
+      - name: Start Postgres 16 and load the schema
+        run: |
+          docker run -d --name cosmo-postgis \
+            -e POSTGRES_PASSWORD=postgres \
+            -p 5432:5432 \
+            postgis/postgis:16-3.4 \
+            -c wal_level=logical
+          for i in $(seq 1 60); do
+            if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+              echo "postgres ready after ${i}s"; break
+            fi
+            sleep 1
+          done
+          docker exec cosmo-postgis psql -U postgres -c "CREATE DATABASE cosmo_example_blog"
+          docker exec -i cosmo-postgis psql -U postgres -d cosmo_example_blog -v ON_ERROR_STOP=1 < schema.sql
+
+      # The committed example pins a release tag; CI re-points it at the commit
+      # under test through the same git-install path a consumer uses (clone,
+      # `prepare` build, the driver fork's own build).
+      - name: Install, with cosmo at the commit under test
+        run: pnpm add "cosmo@github:ibrahimthecosmic/cosmo#${{ github.event.pull_request.head.sha || github.sha }}"
+
+      - run: pnpm exec cosmo subscription-setup
+
+      # `pull` against the fresh database must reproduce the committed base
+      # file and cache byte for byte; `check` = tsc + `generate --check`.
+      - name: Schema round-trip is current
+        run: |
+          pnpm exec cosmo pull
+          git diff --exit-code -- src/models.base.ts src/models.base.meta.json src/models.ts
+          pnpm run check
+          deno task check
+
+      - name: Run on Node
+        run: pnpm start
+      - name: Run on Deno
+        run: deno task start
 
       - name: Postgres logs on failure
         if: failure()

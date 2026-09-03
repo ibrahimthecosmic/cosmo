@@ -3,6 +3,7 @@
 // pool when createClient built it from a URL — keeps a durable slot, and
 // never ends a caller-supplied instance. One error per outage is pinned in
 // the live and durable suites' walsender-kill steps.
+import { test } from '../runtime.ts';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
@@ -67,7 +68,7 @@ function watch(sub: Loose, label = 'sub') {
 const failureCode = (promise: Promise<unknown>): Promise<string | undefined> =>
   promise.then(() => undefined, (error: Loose) => error.code as string);
 
-Deno.test('M12 client lifecycle', async (t) => {
+test('M12 client lifecycle', async (t) => {
   await withDatabase(
     'lifecycle',
     `${readFixtureSql()}\n${readSeedSql()}`,

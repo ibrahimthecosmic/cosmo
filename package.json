@@ -22,6 +22,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "test": "COSMO_SHADOW_CACHE=1 node --test --test-concurrency=1 --test-timeout=300000 'tests/unit/*_test.ts' 'tests/integration/*_test.ts'",
     "prepare": "pnpm run build"
   },
   "packageManager": "pnpm@11.5.2",

@@ -5,6 +5,7 @@
     "moduleResolution": "NodeNext",
     "rewriteRelativeImportExtensions": true,
     "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
     "strict": true,
     "noImplicitOverride": true,
     "declaration": true,

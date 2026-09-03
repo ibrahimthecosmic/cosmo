@@ -83,11 +83,19 @@ export interface Marker {
  * `transform`, and that is the parameter. `value` is what this compile
  * produced, for the miss-time extraction self-check. */
 export class Placeholder {
+  readonly paths: readonly Path[];
+  readonly transform: ((...values: unknown[]) => unknown) | undefined;
+  readonly value: unknown;
+
   constructor(
-    readonly paths: readonly Path[],
-    readonly transform: ((...values: unknown[]) => unknown) | undefined,
-    readonly value: unknown,
-  ) {}
+    paths: readonly Path[],
+    transform: ((...values: unknown[]) => unknown) | undefined,
+    value: unknown,
+  ) {
+    this.paths = paths;
+    this.transform = transform;
+    this.value = value;
+  }
 }
 
 /** The trie of value paths a compile touched, with the markers registered

@@ -3,6 +3,7 @@
 // under test is "never under-invalidate" — narrowing (level 2 column
 // read-sets, level 3 equality predicates) applies only where the row images
 // prove it safe, and every unknowable value degrades to candidacy.
+import { test } from '../runtime.ts';
 import type { RelationInfo } from 'postgres';
 import { assertEq, SCHEMA } from './util.ts';
 import {
@@ -75,7 +76,7 @@ function noWarn(message: string): never {
   throw new Error(`unexpected drift warning: ${message}`);
 }
 
-Deno.test('matcher: a table without metadata stays at level 1 (all candidates)', () => {
+test('matcher: a table without metadata stays at level 1 (all candidates)', () => {
   const ids = matchChange(
     regs([1, LEVEL1], [2, { columns: new Set(['x']), eq: eq('x', 'n:1') }]),
     undefined,
@@ -85,7 +86,7 @@ Deno.test('matcher: a table without metadata stays at level 1 (all candidates)',
   assertEq(ids, [1, 2], 'no info, no narrowing');
 });
 
-Deno.test('matcher: replica-identity drift warns once and degrades to level 1', () => {
+test('matcher: replica-identity drift warns once and degrades to level 1', () => {
   const info = INFOS().get('public.posts')!; // artifact says FULL
   const warnings: string[] = [];
   // The live stream reports only a key subset ⇒ not FULL any more.
@@ -116,7 +117,7 @@ Deno.test('matcher: replica-identity drift warns once and degrades to level 1', 
   );
 });
 
-Deno.test('matcher: insert narrows by level-3 equality on the new row', () => {
+test('matcher: insert narrows by level-3 equality on the new row', () => {
   const info = INFOS().get('public.users')!;
   const rel = relation('users', USER_COLUMNS, ['id']);
   const registered = regs(
@@ -153,7 +154,7 @@ Deno.test('matcher: insert narrows by level-3 equality on the new row', () => {
   );
 });
 
-Deno.test('matcher: delete reads the old image, key columns only under default identity', () => {
+test('matcher: delete reads the old image, key columns only under default identity', () => {
   const info = INFOS().get('public.users')!;
   const rel = relation('users', USER_COLUMNS, ['id']);
   const registered = regs(
@@ -170,7 +171,7 @@ Deno.test('matcher: delete reads the old image, key columns only under default i
   );
 });
 
-Deno.test('matcher: update is a candidate if either side matches', () => {
+test('matcher: update is a candidate if either side matches', () => {
   const info = INFOS().get('public.users')!;
   const rel = relation('users', USER_COLUMNS, ['id']);
   const registered = regs([1, { columns: 'all', eq: eq('id', 'n:1') }]);
@@ -200,7 +201,7 @@ Deno.test('matcher: update is a candidate if either side matches', () => {
   );
 });
 
-Deno.test('matcher: level 2 drops subscriptions reading only unchanged columns', () => {
+test('matcher: level 2 drops subscriptions reading only unchanged columns', () => {
   const infos = INFOS();
   const info = infos.get('public.posts')!; // FULL ⇒ complete old images
   const rel = relation('posts', POST_COLUMNS, POST_COLUMNS);
@@ -223,7 +224,7 @@ Deno.test('matcher: level 2 drops subscriptions reading only unchanged columns',
   assertEq(ids, [1, 3], 'only title readers (and level 1) survive');
 });
 
-Deno.test('matcher: level 2 change detection normalizes values before comparing', () => {
+test('matcher: level 2 change detection normalizes values before comparing', () => {
   const info = INFOS().get('public.posts')!;
   const rel = relation('posts', POST_COLUMNS, POST_COLUMNS);
   const registered = regs([1, { columns: new Set(['views']), eq: null }]);
@@ -271,7 +272,7 @@ Deno.test('matcher: level 2 change detection normalizes values before comparing'
   );
 });
 
-Deno.test('matcher: level 2 never applies without a complete old image', () => {
+test('matcher: level 2 never applies without a complete old image', () => {
   const info = INFOS().get('public.users')!; // default identity, not FULL
   const rel = relation('users', USER_COLUMNS, ['id']);
   const registered = regs([1, { columns: new Set(['name']), eq: null }]);
@@ -287,7 +288,7 @@ Deno.test('matcher: level 2 never applies without a complete old image', () => {
   );
 });
 
-Deno.test('matcher: level 3 with several conjuncts requires all to hold', () => {
+test('matcher: level 3 with several conjuncts requires all to hold', () => {
   const info = INFOS().get('public.users')!;
   const rel = relation('users', USER_COLUMNS, ['id']);
   const registered = regs([1, {
@@ -319,7 +320,7 @@ Deno.test('matcher: level 3 with several conjuncts requires all to hold', () => 
   );
 });
 
-Deno.test('matcher: buildTableInfos indexes by DB column name and records FULL', () => {
+test('matcher: buildTableInfos indexes by DB column name and records FULL', () => {
   const infos = INFOS();
   const users = infos.get('public.users')!;
   const posts = infos.get('public.posts')!;

@@ -1,6 +1,7 @@
 // Aggregate/groupBy compiler unit suite (src/client/agg.ts): pins the
 // statement text and exercises the assemble step's per-family decode wiring
 // (avg → float8 except Decimal, bigint sums staying bigint).
+import { test } from '../runtime.ts';
 import {
   assertEq,
   assertSql,
@@ -13,7 +14,7 @@ import {
 import { compileAggregate, compileGroupBy } from '../../src/client/agg.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
 
-Deno.test('aggregate: blocks compile to one SELECT with per-family casts', () => {
+test('aggregate: blocks compile to one SELECT with per-family casts', () => {
   const compiled = compileAggregate(ctx(), model('post'), {
     _count: true,
     _avg: { views: true },
@@ -43,7 +44,7 @@ Deno.test('aggregate: blocks compile to one SELECT with per-family casts', () =>
   );
 });
 
-Deno.test('aggregate: decimal avg/sum keep the exact string carrier (no float8 cast)', () => {
+test('aggregate: decimal avg/sum keep the exact string carrier (no float8 cast)', () => {
   const metadata: CosmoMetadata = {
     ...METADATA,
     models: {
@@ -95,7 +96,7 @@ Deno.test('aggregate: decimal avg/sum keep the exact string carrier (no float8 c
   );
 });
 
-Deno.test('aggregate: at least one block is required', () => {
+test('aggregate: at least one block is required', () => {
   assertThrowsMessage(
     () =>
       compileAggregate(ctx(), model('post'), { where: { published: true } }),
@@ -104,7 +105,7 @@ Deno.test('aggregate: at least one block is required', () => {
   );
 });
 
-Deno.test('groupBy: by + having + aggregate ordering + limit compose', () => {
+test('groupBy: by + having + aggregate ordering + limit compose', () => {
   const compiled = compileGroupBy(ctx(), model('post'), {
     by: ['authorId'],
     _count: true,
@@ -127,7 +128,7 @@ Deno.test('groupBy: by + having + aggregate ordering + limit compose', () => {
   );
 });
 
-Deno.test('groupBy: having can also filter on grouped scalar columns', () => {
+test('groupBy: having can also filter on grouped scalar columns', () => {
   assertSql(
     compileGroupBy(ctx(), model('post'), {
       by: ['authorId'],
@@ -141,7 +142,7 @@ Deno.test('groupBy: having can also filter on grouped scalar columns', () => {
   );
 });
 
-Deno.test('groupBy: page requires pageSize', () => {
+test('groupBy: page requires pageSize', () => {
   assertThrowsMessage(
     () =>
       compileGroupBy(ctx(), model('post'), {

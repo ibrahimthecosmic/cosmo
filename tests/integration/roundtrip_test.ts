@@ -4,6 +4,8 @@
 // metadata pass `deno check` / `deno fmt --check` untouched; `--check` goes
 // red when a model changes without regenerating; re-`pull` after a DB
 // migration touches only the base file (append-only entry scaffold).
+import { test } from '../runtime.ts';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import postgres from 'postgres';
 import { join } from 'node:path';
 import type { CosmoMetadata } from '../../src/types/mod.ts';
@@ -21,7 +23,7 @@ import {
 
 const DENO_JSON = new URL('../../deno.json', import.meta.url).pathname;
 
-Deno.test('M1 acceptance: fixture round-trip', async (t) => {
+test('M1 acceptance: fixture round-trip', async (t) => {
   await withDatabase('roundtrip', readFixtureSql(), async (url) => {
     const dir = makeProjectDir();
     const importSource = importSourceFor(dir);
@@ -42,7 +44,7 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
     await t.step('pull emits base + cache + scaffold', async () => {
       const result = await runCli(['pull', ...flags]);
       assert(result.code === 0, `pull failed: ${result.err}\n${result.out}`);
-      const baseText = Deno.readTextFileSync(base);
+      const baseText = readFileSync(base, 'utf8');
       assertContains(baseText, 'export interface UsersBase {');
       assertContains(baseText, 'id: PKey<Auto<Numeric<number>>>;');
       assertContains(baseText, 'email: Unique<string>;');
@@ -94,7 +96,7 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
         'partition child leaked into the base file',
       );
       // Scaffold registered views/matviews with their brands.
-      const entryText = Deno.readTextFileSync(entry);
+      const entryText = readFileSync(entry, 'utf8');
       assertContains(
         entryText,
         'articleStats: ModelEntry<View<ArticleStats>>;',
@@ -106,7 +108,7 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
     });
 
     await t.step('hand-authored entry replaces the scaffold', () => {
-      Deno.writeTextFileSync(entry, fixtureEntrySource(importSource));
+      writeFileSync(entry, fixtureEntrySource(importSource));
     });
 
     let metadata: CosmoMetadata;
@@ -361,9 +363,9 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
       ]);
       assert(green.code === 0, `expected green --check: ${green.out}`);
       assertContains(green.out, 'is current');
-      Deno.writeTextFileSync(
+      writeFileSync(
         entry,
-        Deno.readTextFileSync(entry) + '\n// edited without regenerating\n',
+        readFileSync(entry, 'utf8') + '\n// edited without regenerating\n',
       );
       const red = await runCli([
         'generate',
@@ -393,11 +395,11 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
       } finally {
         await db.end();
       }
-      const entryBefore = Deno.readTextFileSync(entry);
+      const entryBefore = readFileSync(entry, 'utf8');
       const result = await runCli(['pull', ...flags]);
       assert(result.code === 0, `re-pull failed: ${result.err}`);
       assertContains(result.out, 'appended 1 entry stub(s)');
-      const entryAfter = Deno.readTextFileSync(entry);
+      const entryAfter = readFileSync(entry, 'utf8');
       assert(
         entryAfter.startsWith(entryBefore),
         're-pull modified existing entry lines',
@@ -407,18 +409,18 @@ Deno.test('M1 acceptance: fixture round-trip', async (t) => {
         'export interface Badges extends BadgesBase {}',
       );
       assertContains(
-        Deno.readTextFileSync(base),
+        readFileSync(base, 'utf8'),
         'export interface BadgesBase {',
       );
       // Idempotent: nothing to append the second time.
       const again = await runCli(['pull', ...flags]);
       assert(again.code === 0, 're-pull twice');
       assert(
-        Deno.readTextFileSync(entry) === entryAfter,
+        readFileSync(entry, 'utf8') === entryAfter,
         'second re-pull touched the entry file',
       );
     });
 
-    await Deno.remove(dir, { recursive: true });
+    rmSync(dir, { recursive: true });
   });
 });

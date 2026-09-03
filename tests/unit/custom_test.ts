@@ -2,6 +2,7 @@
 // customFrom's key collection and merge order, the duplicate and
 // missing-key errors, what a bare class or an undefined slot contributes,
 // and defineCustom's identity. No Postgres.
+import { test } from '../runtime.ts';
 import type { Models } from '../models.ts';
 import { assert, assertEq, assertThrowsMessage } from './util.ts';
 import { customFrom, defineCustom } from '../../src/client/custom.ts';
@@ -44,7 +45,7 @@ function throwsCosmo(run: () => unknown, fragment: string, label: string) {
   }
 }
 
-Deno.test('defineCustom is the identity', () => {
+test('defineCustom is the identity', () => {
   const block = {
     resolvers: {
       totalFBFriends: {
@@ -56,14 +57,14 @@ Deno.test('defineCustom is the identity', () => {
   assert(define('user', block) === block, 'the block is returned as-is');
 });
 
-Deno.test('customFrom collects each class under its cosmoModel', () => {
+test('customFrom collects each class under its cosmoModel', () => {
   const config = customFrom(User, Place);
   assertEq(Object.keys(config), ['user', 'place'], 'keys');
   assert(config.user === userBlock, 'user slice is the class static');
   assert(config.place === placeBlock, 'place slice is the class static');
 });
 
-Deno.test('customFrom: subclasses inherit; a redeclared static wins', () => {
+test('customFrom: subclasses inherit; a redeclared static wins', () => {
   class Admin extends User {}
   assert(customFrom(Admin).user === userBlock, 'inherited static');
   const other = define('user', {
@@ -78,7 +79,7 @@ Deno.test('customFrom: subclasses inherit; a redeclared static wins', () => {
   assert(customFrom(Override).user === other, 'overriding static');
 });
 
-Deno.test('customFrom: bare classes and undefined slots contribute nothing', () => {
+test('customFrom: bare classes and undefined slots contribute nothing', () => {
   assertEq(customFrom(UserShape, PlaceShape), {}, 'shape classes');
   class Neither {}
   assertEq(customFrom(Neither as never), {}, 'a class with neither static');
@@ -93,7 +94,7 @@ Deno.test('customFrom: bare classes and undefined slots contribute nothing', () 
   );
 });
 
-Deno.test('customFrom: objects and statics objects mix, in source order', () => {
+test('customFrom: objects and statics objects mix, in source order', () => {
   assertEq(
     Object.keys(customFrom(User, { place: placeBlock })),
     ['user', 'place'],
@@ -111,7 +112,7 @@ Deno.test('customFrom: objects and statics objects mix, in source order', () => 
   assert(config.user === userBlock, 'statics object slice');
 });
 
-Deno.test('customFrom: two sources for one model is an error', () => {
+test('customFrom: two sources for one model is an error', () => {
   throwsCosmo(
     () => customFrom(User, Place, User),
     "model 'user' is configured by more than one source (class User repeats",
@@ -135,7 +136,7 @@ Deno.test('customFrom: two sources for one model is an error', () => {
   );
 });
 
-Deno.test('customFrom: a cosmo block without cosmoModel is an error', () => {
+test('customFrom: a cosmo block without cosmoModel is an error', () => {
   class Rogue {
     static cosmo = userBlock;
   }

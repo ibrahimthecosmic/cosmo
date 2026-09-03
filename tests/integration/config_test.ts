@@ -1,6 +1,14 @@
 // `cosmo.json` e2e (specs/cli.md): upward search, --config override,
 // validation errors, `env:` URL indirection, and flag-over-config
 // precedence.
+import { test } from '../runtime.ts';
+import {
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import {
   assert,
@@ -17,18 +25,18 @@ const SMALL_SQL = `
 
 function writeConfig(dir: string, config: unknown, name = 'cosmo.json') {
   const path = join(dir, name);
-  Deno.writeTextFileSync(
+  writeFileSync(
     path,
     typeof config === 'string' ? config : JSON.stringify(config, null, 2),
   );
   return path;
 }
 
-Deno.test('config: found by upward search, paths resolve against it', async () => {
+test('config: found by upward search, paths resolve against it', async () => {
   await withDatabase('config_search', SMALL_SQL, async (url) => {
     const dir = makeProjectDir();
     const nested = join(dir, 'packages', 'app');
-    Deno.mkdirSync(nested, { recursive: true });
+    mkdirSync(nested, { recursive: true });
     writeConfig(dir, {
       url,
       models: { base: 'db/models.base.ts', entry: 'db/models.ts' },
@@ -37,18 +45,18 @@ Deno.test('config: found by upward search, paths resolve against it', async () =
     assert(result.code === 0, `pull failed: ${result.err}`);
     // Relative config paths land next to the config, not the cwd.
     assertContains(
-      Deno.readTextFileSync(join(dir, 'db', 'models.base.ts')),
+      readFileSync(join(dir, 'db', 'models.base.ts'), 'utf8'),
       'export interface GadgetsBase {',
     );
     assert(
-      Deno.statSync(join(dir, 'db', 'models.ts')).isFile,
+      statSync(join(dir, 'db', 'models.ts')).isFile(),
       'entry scaffolded',
     );
-    await Deno.remove(dir, { recursive: true });
+    rmSync(dir, { recursive: true });
   });
 });
 
-Deno.test('config: --config overrides the search (absolute + relative)', async () => {
+test('config: --config overrides the search (absolute + relative)', async () => {
   await withDatabase('config_flag', SMALL_SQL, async (url) => {
     const configDir = makeProjectDir();
     const cwd = makeProjectDir();
@@ -60,7 +68,7 @@ Deno.test('config: --config overrides the search (absolute + relative)', async (
     let result = await runCli(['pull', '--config', path], { cwd });
     assert(result.code === 0, `absolute --config failed: ${result.err}`);
     assert(
-      Deno.statSync(join(configDir, 'out', 'models.base.ts')).isFile,
+      statSync(join(configDir, 'out', 'models.base.ts')).isFile(),
       'base written next to config',
     );
     // Relative path resolves against cwd.
@@ -68,31 +76,31 @@ Deno.test('config: --config overrides the search (absolute + relative)', async (
     result = await runCli(['pull', '--config', 'other.json'], { cwd });
     assert(result.code === 0, `relative --config failed: ${result.err}`);
     assertContains(result.out, 'export interface GadgetsBase {');
-    await Deno.remove(configDir, { recursive: true });
-    await Deno.remove(cwd, { recursive: true });
+    rmSync(configDir, { recursive: true });
+    rmSync(cwd, { recursive: true });
   });
 });
 
-Deno.test('config: --config pointing nowhere errors', async () => {
+test('config: --config pointing nowhere errors', async () => {
   const dir = makeProjectDir();
   const result = await runCli(['pull', '--config', 'missing.json'], {
     cwd: dir,
   });
   assert(result.code === 1, 'missing config exit code');
   assertContains(result.err, 'cosmo: config not found:');
-  await Deno.remove(dir, { recursive: true });
+  rmSync(dir, { recursive: true });
 });
 
-Deno.test('config: invalid JSON errors', async () => {
+test('config: invalid JSON errors', async () => {
   const dir = makeProjectDir();
   writeConfig(dir, '{ not json');
   const result = await runCli(['pull'], { cwd: dir });
   assert(result.code === 1, 'invalid json exit code');
   assertContains(result.err, 'invalid JSON in');
-  await Deno.remove(dir, { recursive: true });
+  rmSync(dir, { recursive: true });
 });
 
-Deno.test('config: non-object JSON errors', async () => {
+test('config: non-object JSON errors', async () => {
   const dir = makeProjectDir();
   for (const bad of ['[1, 2]', '"url"', 'null']) {
     writeConfig(dir, bad);
@@ -100,10 +108,10 @@ Deno.test('config: non-object JSON errors', async () => {
     assert(result.code === 1, `non-object exit code for ${bad}`);
     assertContains(result.err, 'must contain a JSON object');
   }
-  await Deno.remove(dir, { recursive: true });
+  rmSync(dir, { recursive: true });
 });
 
-Deno.test('config: wrongly-typed keys error by name', async () => {
+test('config: wrongly-typed keys error by name', async () => {
   const dir = makeProjectDir();
   const cases: [unknown, string][] = [
     [{ url: 5 }, '"url"'],
@@ -124,10 +132,10 @@ Deno.test('config: wrongly-typed keys error by name', async () => {
     assert(result.code === 1, `exit code for ${JSON.stringify(config)}`);
     assertContains(result.err, `invalid value for ${needle}`);
   }
-  await Deno.remove(dir, { recursive: true });
+  rmSync(dir, { recursive: true });
 });
 
-Deno.test('config: env: URL indirection', async () => {
+test('config: env: URL indirection', async () => {
   await withDatabase('config_env', SMALL_SQL, async (url) => {
     const dir = makeProjectDir();
     writeConfig(dir, { url: 'env:COSMO_TEST_URL_INDIR' });
@@ -148,11 +156,11 @@ Deno.test('config: env: URL indirection', async () => {
       result.err,
       'config url points at env:COSMO_TEST_URL_INDIR, which is not set',
     );
-    await Deno.remove(dir, { recursive: true });
+    rmSync(dir, { recursive: true });
   });
 });
 
-Deno.test('config: absolute paths pass through untouched', async () => {
+test('config: absolute paths pass through untouched', async () => {
   await withDatabase('config_abs', SMALL_SQL, async (url) => {
     const dir = makeProjectDir();
     const absBase = join(dir, 'elsewhere', 'models.base.ts');
@@ -160,14 +168,14 @@ Deno.test('config: absolute paths pass through untouched', async () => {
     const result = await runCli(['pull'], { cwd: dir });
     assert(result.code === 0, `pull failed: ${result.err}`);
     assertContains(
-      Deno.readTextFileSync(absBase),
+      readFileSync(absBase, 'utf8'),
       'export interface GadgetsBase {',
     );
-    await Deno.remove(dir, { recursive: true });
+    rmSync(dir, { recursive: true });
   });
 });
 
-Deno.test('config: generate runs fully config-driven', async () => {
+test('config: generate runs fully config-driven', async () => {
   await withDatabase('config_gen', SMALL_SQL, async (url) => {
     const dir = makeProjectDir();
     writeConfig(dir, {
@@ -181,17 +189,18 @@ Deno.test('config: generate runs fully config-driven', async () => {
     // No flags at all: entry, base, metadata, and import all from the config.
     const result = await runCli(['generate'], { cwd: dir });
     assert(result.code === 0, `generate failed: ${result.err}\n${result.out}`);
-    const metadataText = Deno.readTextFileSync(
+    const metadataText = readFileSync(
       join(dir, 'out', 'cosmo.metadata.ts'),
+      'utf8',
     );
     assertContains(metadataText, "table: 'gadgets',");
     // The Models re-export points back up out of the metadata directory.
     assertContains(metadataText, "from '../db/models.ts';");
-    await Deno.remove(dir, { recursive: true });
+    rmSync(dir, { recursive: true });
   });
 });
 
-Deno.test('config: --url flag beats the config url', async () => {
+test('config: --url flag beats the config url', async () => {
   await withDatabase('config_prec', SMALL_SQL, async (url) => {
     const dir = makeProjectDir();
     writeConfig(dir, {
@@ -200,6 +209,6 @@ Deno.test('config: --url flag beats the config url', async () => {
     const result = await runCli(['pull', '--url', url], { cwd: dir });
     assert(result.code === 0, `flag-over-config failed: ${result.err}`);
     assertContains(result.out, 'export interface GadgetsBase {');
-    await Deno.remove(dir, { recursive: true });
+    rmSync(dir, { recursive: true });
   });
 });

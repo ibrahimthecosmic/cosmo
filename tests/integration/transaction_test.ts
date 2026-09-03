@@ -2,6 +2,8 @@
 // batch adopting lazy QueryPromises, the manual client with $commit /
 // $rollback / $savepoint, and TransactionOptions — against the fixture DB
 // with driver-level statement counting.
+import { test } from '../runtime.ts';
+import { rmSync } from 'node:fs';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
@@ -17,7 +19,7 @@ import { assertSame, assertThrows } from './asserts.ts';
 // deno-lint-ignore no-explicit-any
 type Loose = any;
 
-Deno.test('M3 transactions', async (t) => {
+test('M3 transactions', async (t) => {
   await withDatabase(
     'transaction',
     `${readFixtureSql()}\n${readSeedSql()}`,
@@ -251,7 +253,7 @@ Deno.test('M3 transactions', async (t) => {
       });
 
       await sql.end();
-      await Deno.remove(dir, { recursive: true });
+      rmSync(dir, { recursive: true });
     },
   );
 });

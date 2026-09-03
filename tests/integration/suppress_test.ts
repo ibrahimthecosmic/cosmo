@@ -6,6 +6,7 @@
 // navigation), error recovery, unhashable payloads and per-member hashing
 // inside share groups all keep emitting. Driven through the full pipeline
 // (pull → generate → createClient) against the fork's transaction stream.
+import { test } from '../runtime.ts';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
@@ -90,7 +91,7 @@ function watch(sub: Loose, label = 'sub') {
   };
 }
 
-Deno.test('M6 emit suppression', async (t) => {
+test('M6 emit suppression', async (t) => {
   await withDatabase(
     'suppress',
     `${readFixtureSql()}\n${readSeedSql()}`,

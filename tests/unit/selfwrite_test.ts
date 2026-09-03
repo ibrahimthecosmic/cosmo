@@ -4,6 +4,7 @@
 // updates by key (a key change splits into insert + delete), post-images
 // without a pre-image as updates whose old side is the empty object — and
 // the matcher reads that empty old side as doubt.
+import { test } from '../runtime.ts';
 import type { RelationInfo } from 'postgres';
 import { assertEq, SCHEMA } from './util.ts';
 import { imageChanges } from '../../src/client/live.ts';
@@ -39,7 +40,7 @@ function image(
   return { schema: 'public', table: 'posts', kind, key: ['id'], rows };
 }
 
-Deno.test('imageChanges: inserts, deletes, doubt updates pass through', () => {
+test('imageChanges: inserts, deletes, doubt updates pass through', () => {
   const changes = imageChanges([
     image('ins', [{ id: 1, author_id: 5 }]),
     image('del', [{ id: 2, author_id: 6 }]),
@@ -54,7 +55,7 @@ Deno.test('imageChanges: inserts, deletes, doubt updates pass through', () => {
   assertEq(changes[0].relation, RELATION, 'the synthesized relation rides');
 });
 
-Deno.test('imageChanges: post/pre-images pair by key; a key change splits', () => {
+test('imageChanges: post/pre-images pair by key; a key change splits', () => {
   const changes = imageChanges([
     image('new', [{ id: 1, author_id: 9 }, { id: 4, author_id: 1 }]),
     image('old', [{ id: 1, author_id: 5 }, { id: 3, author_id: 8 }]),
@@ -66,7 +67,7 @@ Deno.test('imageChanges: post/pre-images pair by key; a key change splits', () =
   );
 });
 
-Deno.test('imageChanges + matchChange: an empty old side is doubt everywhere', () => {
+test('imageChanges + matchChange: an empty old side is doubt everywhere', () => {
   const info = buildTableInfos(SCHEMA).get('public.posts')!;
   const regs = new Map<number, TableReg>([
     [1, { columns: new Set(['title']), eq: null }],

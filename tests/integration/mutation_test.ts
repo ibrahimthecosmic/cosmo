@@ -5,6 +5,8 @@
 // full pipeline (pull → generate → createClient) against the fixture DB.
 // Every non-stream operation is asserted to execute exactly ONE statement
 // (specs/query-compilation.md "Writes") via the driver's debug hook.
+import { test } from '../runtime.ts';
+import { rmSync } from 'node:fs';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
@@ -23,7 +25,7 @@ import { assertSame, assertThrows, sameValue, show } from './asserts.ts';
 // deno-lint-ignore no-explicit-any
 type Loose = any;
 
-Deno.test('M3 mutations', async (t) => {
+test('M3 mutations', async (t) => {
   await withDatabase(
     'mutation',
     `${readFixtureSql()}\n${readSeedSql()}`,
@@ -2182,7 +2184,7 @@ Deno.test('M3 mutations', async (t) => {
       });
 
       await sql.end();
-      await Deno.remove(dir, { recursive: true });
+      rmSync(dir, { recursive: true });
     },
   );
 });

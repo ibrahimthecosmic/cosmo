@@ -105,11 +105,21 @@ allowBuilds:
   postgres: true # the fork regenerates its cjs/deno/cf outputs
 ```
 
+The repository is private, and because cosmo builds on install (`prepare`), pnpm
+clones it with git rather than downloading a tarball — over SSH by default. Your
+git therefore needs access to the repo: an SSH key on a developer machine; in
+CI, route GitHub over HTTPS with a token instead (the `example` job in
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) shows the three
+`insteadOf` rewrites).
+
 The `prepare` script compiles `dist/` at install time, so git installs work
 directly on Node (≥ 26). Deno projects use the same `package.json` dependency
 with `"nodeModulesDir": "manual"` (Deno resolves `node_modules`) and import
 `cosmo` as usual, or import the TypeScript source at
 `node_modules/cosmo/src/mod.ts` directly.
+
+A complete consumer — schema, generated files, and a script that runs unchanged
+on Node and Deno — lives in [`examples/blog/`](examples/blog/README.md).
 
 ## CLI
 
@@ -150,7 +160,8 @@ cosmo/
 │   └── runtime/     # Node/Deno adapters (env, args, exit)
 ├── specs/           # per-feature contracts; README.md = index + reading guide
 ├── plans/           # implementation plan + the milestone ledger
-├── tests/           # type-level suite, unit SQL pins, e2e against Postgres
+├── examples/blog/   # a consumer installed from GitHub; runs on Node and Deno
+├── tests/           # type-level suite, unit SQL pins, e2e against Postgres (Deno + Node)
 └── CLAUDE.md        # working guide: toolchain, conventions, module map
 ```
 

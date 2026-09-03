@@ -2,6 +2,7 @@
 // query shape produces (src/client/compile.ts) — projection, relation
 // laterals, soft-delete visibility, i18n fallback, distinct, pagination and
 // cursor keysets.
+import { test } from '../runtime.ts';
 import {
   assertEq,
   assertSql,
@@ -17,7 +18,7 @@ import {
   compileFindOne,
 } from '../../src/client/compile.ts';
 
-Deno.test('read: bare findMany projects every non-internal column', () => {
+test('read: bare findMany projects every non-internal column', () => {
   assertSql(
     compileFindMany(ctx(), model('tag'), {}).statement,
     'select "t0"."id" as "id", "t0"."label" as "label" from "public"."tags" as "t0"',
@@ -26,7 +27,7 @@ Deno.test('read: bare findMany projects every non-internal column', () => {
   );
 });
 
-Deno.test('read: select + where + orderBy + page/pageSize compose', () => {
+test('read: select + where + orderBy + page/pageSize compose', () => {
   const compiled = compileFindMany(ctx(), model('user'), {
     select: { id: true, email: true },
     where: { active: true },
@@ -44,7 +45,7 @@ Deno.test('read: select + where + orderBy + page/pageSize compose', () => {
   assertEq(compiled.reversed, false, 'not reversed');
 });
 
-Deno.test('read: omit drops columns from the default projection', () => {
+test('read: omit drops columns from the default projection', () => {
   assertSql(
     compileFindMany(ctx(), model('tag'), { omit: { label: true } }).statement,
     'select "t0"."id" as "id" from "public"."tags" as "t0"',
@@ -53,7 +54,7 @@ Deno.test('read: omit drops columns from the default projection', () => {
   );
 });
 
-Deno.test('read: nulls ordering renders the suffix', () => {
+test('read: nulls ordering renders the suffix', () => {
   assertSql(
     compileFindMany(ctx(), model('user'), {
       select: { id: true },
@@ -65,7 +66,7 @@ Deno.test('read: nulls ordering renders the suffix', () => {
   );
 });
 
-Deno.test('read: to-one relation ordering becomes a correlated subquery', () => {
+test('read: to-one relation ordering becomes a correlated subquery', () => {
   assertSql(
     compileFindMany(ctx(), model('post'), {
       select: { id: true },
@@ -78,7 +79,7 @@ Deno.test('read: to-one relation ordering becomes a correlated subquery', () => 
   );
 });
 
-Deno.test('read: include embeds the relation as an ordered jsonb lateral', () => {
+test('read: include embeds the relation as an ordered jsonb lateral', () => {
   assertSql(
     compileFindOne(ctx(), model('user'), {
       where: { id: 1 },
@@ -102,7 +103,7 @@ Deno.test('read: include embeds the relation as an ordered jsonb lateral', () =>
   );
 });
 
-Deno.test('read: soft-delete visibility — default, onlyDeleted, withDeleted', () => {
+test('read: soft-delete visibility — default, onlyDeleted, withDeleted', () => {
   const projection = 'select "t0"."id" as "id" from "public"."posts" as "t0"';
   assertSql(
     compileFindMany(ctx(), model('post'), { select: { id: true } }).statement,
@@ -132,7 +133,7 @@ Deno.test('read: soft-delete visibility — default, onlyDeleted, withDeleted', 
   );
 });
 
-Deno.test('read: translated columns route through the i18n fallback lateral', () => {
+test('read: translated columns route through the i18n fallback lateral', () => {
   assertSql(
     compileFindMany(ctx({ lang: 'de', defaultLang: 'en' }), model('article'), {
       select: { id: true, title: true },
@@ -146,7 +147,7 @@ Deno.test('read: translated columns route through the i18n fallback lateral', ()
   );
 });
 
-Deno.test('read: untouched shadow columns leave the lateral out', () => {
+test('read: untouched shadow columns leave the lateral out', () => {
   assertSql(
     compileFindMany(ctx({ lang: 'de' }), model('article'), {
       select: { id: true, slug: true },
@@ -157,7 +158,7 @@ Deno.test('read: untouched shadow columns leave the lateral out', () => {
   );
 });
 
-Deno.test('read: distinct wraps in DISTINCT ON with restored outer order', () => {
+test('read: distinct wraps in DISTINCT ON with restored outer order', () => {
   assertSql(
     compileFindMany(ctx(), model('user'), {
       select: { id: true, name: true },
@@ -173,7 +174,7 @@ Deno.test('read: distinct wraps in DISTINCT ON with restored outer order', () =>
   );
 });
 
-Deno.test('read: _count projects a count lateral per list relation', () => {
+test('read: _count projects a count lateral per list relation', () => {
   assertSql(
     compileFindMany(ctx(), model('user'), {
       select: { id: true, _count: true },
@@ -186,7 +187,7 @@ Deno.test('read: _count projects a count lateral per list relation', () => {
   );
 });
 
-Deno.test('read: pageSize 0 embed is a constant empty array, no lateral', () => {
+test('read: pageSize 0 embed is a constant empty array, no lateral', () => {
   assertSql(
     compileFindMany(ctx(), model('user'), {
       select: { id: true, posts: { pageSize: 0 } },
@@ -197,7 +198,7 @@ Deno.test('read: pageSize 0 embed is a constant empty array, no lateral', () => 
   );
 });
 
-Deno.test('read: count compiles to a single COUNT(*) with the same predicates', () => {
+test('read: count compiles to a single COUNT(*) with the same predicates', () => {
   assertSql(
     compileCount(ctx(), model('user'), { where: { age: { gte: 18 } } }),
     'select count(*) as n from "public"."users" as "t0" where "t0"."age" >= $1',
@@ -206,7 +207,7 @@ Deno.test('read: count compiles to a single COUNT(*) with the same predicates', 
   );
 });
 
-Deno.test('read: cursor pagination builds the inclusive keyset anchor', () => {
+test('read: cursor pagination builds the inclusive keyset anchor', () => {
   const compiled = compileFindMany(ctx(), model('user'), {
     cursor: { id: 5 },
     take: 2,
@@ -229,7 +230,7 @@ Deno.test('read: cursor pagination builds the inclusive keyset anchor', () => {
   assertEq(compiled.reversed, false, 'forward is not reversed');
 });
 
-Deno.test('read: negative take flips the walk and reports reversed', () => {
+test('read: negative take flips the walk and reports reversed', () => {
   const compiled = compileFindMany(ctx(), model('user'), {
     cursor: { id: 5 },
     take: -2,
@@ -254,7 +255,7 @@ Deno.test('read: negative take flips the walk and reports reversed', () => {
 
 // ---------------------- rejection paths ----------------------
 
-Deno.test('read: page without pageSize is rejected', () => {
+test('read: page without pageSize is rejected', () => {
   assertThrowsMessage(
     () => compileFindMany(ctx(), model('user'), { page: 2 }),
     '`page` requires `pageSize`',
@@ -262,7 +263,7 @@ Deno.test('read: page without pageSize is rejected', () => {
   );
 });
 
-Deno.test('read: cursor take must be a non-zero integer', () => {
+test('read: cursor take must be a non-zero integer', () => {
   for (const take of [0, 1.5, undefined]) {
     assertThrowsMessage(
       () =>
@@ -277,7 +278,7 @@ Deno.test('read: cursor take must be a non-zero integer', () => {
   }
 });
 
-Deno.test('read: cursor pagination rejects PK-less models', () => {
+test('read: cursor pagination rejects PK-less models', () => {
   const schema = schemaFor({
     ...METADATA,
     models: {
@@ -315,7 +316,7 @@ Deno.test('read: cursor pagination rejects PK-less models', () => {
   );
 });
 
-Deno.test('read: _count rejects non-list relations', () => {
+test('read: _count rejects non-list relations', () => {
   assertThrowsMessage(
     () =>
       compileFindMany(ctx(), model('post'), {
@@ -326,7 +327,7 @@ Deno.test('read: _count rejects non-list relations', () => {
   );
 });
 
-Deno.test('read: invalid sort direction is rejected', () => {
+test('read: invalid sort direction is rejected', () => {
   assertThrowsMessage(
     () =>
       compileFindMany(ctx(), model('user'), {

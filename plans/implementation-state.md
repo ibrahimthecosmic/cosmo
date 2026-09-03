@@ -27,7 +27,8 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 ## What's next (recorded 2026-09-03, after v0.1.0)
 
 Every milestone is closed and the plan's Deferred list is empty; the next steps
-are choices, not backlog. Candidates in the order they were judged worth doing:
+are choices. Smaller open items (friction, gaps, ideas) live in
+`plans/backlog.md`. Candidates in the order they were judged worth doing:
 
 1. ~~**CI**~~ — landed 2026-09-03 (`cf16088`; first run green). The GitHub
    Actions workflow (`.github/workflows/ci.yml`) runs the milestone-close
@@ -39,13 +40,16 @@ are choices, not backlog. Candidates in the order they were judged worth doing:
    run. Note: the `gh` CLI's active account on ibrahim's machine is not the repo
    owner — address the runs with
    `GH_TOKEN=$(gh auth token --user ibrahimthecosmic)`.
-2. **Dogfood with a real consumer** — an `examples/` app installed from GitHub
-   the way the README describes, on both Node and Deno. Nothing outside `tests/`
-   has used cosmo yet; a consumer surfaces API friction, install-path bugs and
-   doc gaps the spec-driven build cannot see.
-3. **Node test parity** — the e2e suite is Deno-only; Node is covered by the
-   manual smoke runs recorded per milestone. A scripted Node smoke (or the
-   integration suite itself) under CI closes that gap.
+2. ~~**Dogfood with a real consumer**~~ — landed 2026-09-03: `examples/blog/`,
+   installed from GitHub the way the README describes, runs one script unchanged
+   on Node 26 and Deno; the CI `example` job installs the commit under test
+   through the git path and runs it on both. Findings below.
+3. ~~**Node test parity**~~ — landed 2026-09-03: the unit + e2e suite runs
+   unchanged on Node (`pnpm test`, `node --test` over the `.ts` sources; CI job
+   `e2e-node`). Tests go through `tests/runtime.ts` (`Deno.test` / `node:test`)
+   and `node:` builtins; `src/` is erasable-syntax-only so Node type-strips it
+   unbuilt (pinned by tsc `erasableSyntaxOnly`). Coverage stays a Deno-only
+   measurement. First Node-only bug found on the first run — see below.
 4. **User-facing docs** — `specs/` are contracts, not guides. Per-feature guides
    (live queries, i18n, soft delete, durable slots, custom columns) for a reader
    who has not read the specs.
@@ -54,6 +58,41 @@ are choices, not backlog. Candidates in the order they were judged worth doing:
    RLS/session context, which `specs/README.md` records as cut by decision and
    would have to be re-opened. Both are scope additions and get an interview
    before any code.
+
+## What Node parity found (2026-09-03)
+
+- **`sql.end()` hangs on Node after a refused connection.** `cosmo pull` against
+  an unreachable URL exited 13 with no message on Node (Deno:
+  `cosmo:
+  … ECONNREFUSED`, exit 1). Cause, in the driver: `pull` opens two
+  connections (`Promise.all` of the two introspection queries); the first
+  refusal rejects and `end()` runs while the second is still connecting, so its
+  `end()` parks on a promise only `terminate()` settles — and a connecting
+  socket that then dies goes through `closed()` → `onclose()` without ever
+  settling it. Deno's `node:net` delivers both refusals before `end()` runs,
+  which is why the Deno suite never saw it. Fixed in the fork (`../postgres`,
+  `src/connection.js#closed`: settle a pending `ended` when nothing is left to
+  do; regression test "End settles while a connection is still failing to
+  connect"). **Needs a fork release**: commit, tag `v3.7.3`, push, then bump
+  `package.json` to `#v3.7.3` and `pnpm install`; until then the `e2e-node` job
+  fails on `cli: unreachable URL` (the per-test `--test-timeout` in `pnpm test`
+  turns the hang into a failure).
+
+## What the dogfood found (2026-09-03)
+
+`examples/blog/` is the first consumer outside `tests/`. The runtime passed
+every step on the first run, on both runtimes; the friction was all at the edges
+the e2e suite cannot see (it drives the client untyped and never installs the
+package). The findings are tracked as items in **`plans/backlog.md`**: the
+type-level relation-target gap (B1), the private-repo install path (B5), plural
+scaffold names (B3), formatter-induced artifact staleness (B4), the subscription
+payload utility type (B2), and the Prisma-shaped guesses that need a guide (B6).
+
+Confirmed good: `node src/main.ts` runs the Deno-style source unchanged (Node 26
+type stripping + `.ts` import extensions); `pull` is byte-for-byte idempotent;
+`generate --check` catches drift; `subscription-setup` is idempotent; the
+`cosmo` bin, `exports`, and `dist/` types all resolve for tsc and for Deno
+through `nodeModulesDir: manual`.
 
 ## Post-M4 spec-audit fixes (2026-08-21)
 
@@ -1064,6 +1103,11 @@ by design — structural (the stream consumer has no awaits/SQL), documented in
   `node_modules` with typescript@7 breaks `extract.ts` (TS7 has no JS compiler
   API); typescript is a **runtime dep pinned ^5.9** — re-run `pnpm install` if
   `deno check` shows typescript namespace errors.
+- **Node**: ≥ 26 (`node --test` over `.ts` with default type stripping).
+  `pnpm test` needs the same Postgres (reads `COSMO_TEST_ADMIN_URL`) and `deno`
+  on PATH (emitted-code checks); it runs one file at a time with a 5-minute
+  per-test timeout, ~2 min in all. Deno and Node runs share the `cosmo_e2e_*`
+  scratch names — run them one after the other.
 - Milestone-close checklist: `deno task check` + `deno task test:coverage` +
-  `deno lint` + `deno fmt --check` + `pnpm run build` green; review
-  coverage-ignore annotations; update this file; push.
+  `pnpm test` + `deno lint` + `deno fmt --check` + `pnpm run build` green;
+  review coverage-ignore annotations; update this file; push.

@@ -1,0 +1,21 @@
+{
+  "name": "cosmo-example-blog",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "pull": "cosmo pull",
+    "generate": "cosmo generate",
+    "check": "tsc --noEmit -p tsconfig.json && cosmo generate --check",
+    "start": "node src/main.ts"
+  },
+  "dependencies": {
+    "cosmo": "github:ibrahimthecosmic/cosmo#v0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1",
+    "typescript": "^5.9.0"
+  }
+}

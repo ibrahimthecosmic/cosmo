@@ -5,6 +5,7 @@
 // value interpolation would embed a query value into a cached statement as
 // a constant. Checked with the TypeScript type checker, not a regex, so a
 // value hiding behind a variable is caught too.
+import { test } from '../runtime.ts';
 import ts from 'typescript';
 import { assert } from './util.ts';
 
@@ -22,7 +23,7 @@ function isSqlTag(tag: ts.Expression): boolean {
   return tag.getText().endsWith('sql');
 }
 
-Deno.test('gate: compiler templates interpolate only fragments, identifiers and bound params', () => {
+test('gate: compiler templates interpolate only fragments, identifiers and bound params', () => {
   const files = MODULES.map((name) =>
     new URL(`../../src/client/${name}.ts`, import.meta.url).pathname
   );

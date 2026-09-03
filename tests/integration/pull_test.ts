@@ -1,6 +1,14 @@
 // `cosmo pull` mode e2e: --split layout (files + barrel + cache, emitted
 // code stays fmt/check-clean, generate finds the split cache), --no-scaffold,
 // --schema filtering, and base-only pulls.
+import { test } from '../runtime.ts';
+import {
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import {
   assert,
@@ -15,7 +23,7 @@ import {
 
 const DENO_JSON = new URL('../../deno.json', import.meta.url).pathname;
 
-Deno.test('pull modes', async (t) => {
+test('pull modes', async (t) => {
   await withDatabase('pull', readFixtureSql(), async (url) => {
     await t.step(
       '--split: per-model files, barrel, cache, generate',
@@ -34,7 +42,7 @@ Deno.test('pull modes', async (t) => {
           importSourceFor(splitDir),
         ]);
         assert(result.code === 0, `split pull failed: ${result.err}`);
-        const files = [...Deno.readDirSync(splitDir)].map((e) => e.name).sort();
+        const files = readdirSync(splitDir).sort();
         assert(files.includes('mod.ts'), 'barrel emitted');
         assert(files.includes('enums.ts'), 'enums file emitted');
         assert(files.includes('Users.ts'), 'per-model file emitted');
@@ -44,7 +52,7 @@ Deno.test('pull modes', async (t) => {
           'cache inside the split dir',
         );
         assert(
-          !files.includes('models.base.ts') && !Deno.statSync(splitDir).isFile,
+          !files.includes('models.base.ts') && !statSync(splitDir).isFile(),
           'no single-file base in split mode',
         );
         // Emitted split files are fmt-clean and check-clean untouched.
@@ -62,7 +70,7 @@ Deno.test('pull modes', async (t) => {
         assert(fmt.ok, `deno fmt --check failed:\n${fmt.output}`);
         // generate resolves the cache inside the split dir from --base.
         const entry = join(dir, 'models.ts');
-        Deno.writeTextFileSync(
+        writeFileSync(
           entry,
           `import type { ModelEntry } from '${importSourceFor(dir)}';
 import type { ProfilesBase } from './models.base/mod.ts';
@@ -84,7 +92,7 @@ export type Models = { profiles: ModelEntry<Profiles> };
           `generate on split cache failed: ${generated.err}\n${generated.out}`,
         );
         assertContains(generated.out, "table: 'profiles',");
-        await Deno.remove(dir, { recursive: true });
+        rmSync(dir, { recursive: true });
       },
     );
 
@@ -105,9 +113,9 @@ export type Models = { profiles: ModelEntry<Profiles> };
         importSourceFor(dir),
       ]);
       assert(result.code === 0, `pull failed: ${result.err}`);
-      assert(Deno.statSync(base).isFile, 'base written');
+      assert(statSync(base).isFile(), 'base written');
       assert(!existsSync(entry), 'entry scaffolded despite --no-scaffold');
-      await Deno.remove(dir, { recursive: true });
+      rmSync(dir, { recursive: true });
     });
 
     await t.step('--schema restricts models and enums', async () => {
@@ -159,10 +167,10 @@ export type Models = { profiles: ModelEntry<Profiles> };
       ]);
       assert(result.code === 0, `pull failed: ${result.err}`);
       assertContains(
-        Deno.readTextFileSync(entry),
+        readFileSync(entry, 'utf8'),
         "from '../models.base.ts';",
       );
-      await Deno.remove(dir, { recursive: true });
+      rmSync(dir, { recursive: true });
     });
 
     await t.step('base-only pull: no entry, base + cache written', async () => {
@@ -178,19 +186,19 @@ export type Models = { profiles: ModelEntry<Profiles> };
         importSourceFor(dir),
       ]);
       assert(result.code === 0, `pull failed: ${result.err}`);
-      const files = [...Deno.readDirSync(dir)].map((e) => e.name).sort();
+      const files = readdirSync(dir).sort();
       assert(
         files.join() === 'models.base.meta.json,models.base.ts',
         `unexpected files: ${files.join()}`,
       );
-      await Deno.remove(dir, { recursive: true });
+      rmSync(dir, { recursive: true });
     });
   });
 });
 
 function existsSync(path: string): boolean {
   try {
-    Deno.statSync(path);
+    statSync(path);
     return true;
   } catch {
     return false;

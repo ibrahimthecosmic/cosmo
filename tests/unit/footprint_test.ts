@@ -2,6 +2,7 @@
 // forms (parser parity between query parameters and replication-decoded
 // values), level-3 equality extraction from a top-level where, and the
 // table/column read-sets a subscription compile records.
+import { test } from '../runtime.ts';
 import {
   assert,
   assertEq,
@@ -36,12 +37,12 @@ function column(decode: ColumnMeta['decode'], pgType = 'x'): ColumnMeta {
   };
 }
 
-Deno.test('normalizeEq: null and undefined', () => {
+test('normalizeEq: null and undefined', () => {
   assertEq(normalizeEq(column('number'), null), '\u0000null', 'null key');
   assertEq(normalizeEq(column('number'), undefined), undefined, 'undefined');
 });
 
-Deno.test('normalizeEq: numeric families parse both sides to one key', () => {
+test('normalizeEq: numeric families parse both sides to one key', () => {
   assertEq(normalizeEq(column('number'), 5), 'n:5', 'number');
   assertEq(normalizeEq(column('number'), '5'), 'n:5', 'wire string number');
   assertEq(normalizeEq(column('number'), 'abc'), undefined, 'NaN');
@@ -64,7 +65,7 @@ Deno.test('normalizeEq: numeric families parse both sides to one key', () => {
   );
 });
 
-Deno.test('normalizeEq: strings, uuids, booleans, enums', () => {
+test('normalizeEq: strings, uuids, booleans, enums', () => {
   assertEq(normalizeEq(column('string'), 'a'), 's:a', 'string');
   assertEq(normalizeEq(column('string'), { x: 1 }), undefined, 'object string');
   assertEq(normalizeEq(column('time'), '12:00:00'), 's:12:00:00', 'time');
@@ -79,7 +80,7 @@ Deno.test('normalizeEq: strings, uuids, booleans, enums', () => {
   assertEq(normalizeEq(column('enum:role'), {}), undefined, 'enum object');
 });
 
-Deno.test('normalizeEq: timestamps key by epoch, date columns by day', () => {
+test('normalizeEq: timestamps key by epoch, date columns by day', () => {
   const instant = new Date('2026-01-02T15:00:00.000Z');
   const timestamptz = column('date', 'timestamp with time zone');
   assertEq(
@@ -100,7 +101,7 @@ Deno.test('normalizeEq: timestamps key by epoch, date columns by day', () => {
   assertEq(normalizeEq(timestamptz, 'nope'), undefined, 'invalid date');
 });
 
-Deno.test('normalizeEq: families without a canonical form yield undefined', () => {
+test('normalizeEq: families without a canonical form yield undefined', () => {
   assertEq(normalizeEq(column('json'), { a: 1 }), undefined, 'json');
   assertEq(
     normalizeEq(column('geometry'), { type: 'Point' }),
@@ -110,7 +111,7 @@ Deno.test('normalizeEq: families without a canonical form yield undefined', () =
   assertEq(normalizeEq(column('scalarList:string'), ['a']), undefined, 'list');
 });
 
-Deno.test('extractEquality: shorthand, eq, in and isNull conjuncts', () => {
+test('extractEquality: shorthand, eq, in and isNull conjuncts', () => {
   const predicates = extractEquality(model('user'), {
     id: 7,
     email: { eq: 'a@x.com' },
@@ -129,7 +130,7 @@ Deno.test('extractEquality: shorthand, eq, in and isNull conjuncts', () => {
   );
 });
 
-Deno.test('extractEquality: extra operator keys keep the equality conjunct', () => {
+test('extractEquality: extra operator keys keep the equality conjunct', () => {
   const predicates = extractEquality(model('user'), {
     age: { eq: 5, lt: 100 },
   });
@@ -140,7 +141,7 @@ Deno.test('extractEquality: extra operator keys keep the equality conjunct', () 
   );
 });
 
-Deno.test('extractEquality: non-extractable conjuncts are ignored, not fatal', () => {
+test('extractEquality: non-extractable conjuncts are ignored, not fatal', () => {
   const predicates = extractEquality(model('user'), {
     id: 7,
     name: { contains: 'a' }, // not an equality
@@ -155,7 +156,7 @@ Deno.test('extractEquality: non-extractable conjuncts are ignored, not fatal', (
   );
 });
 
-Deno.test('extractEquality: shadow-table props never index the root table', () => {
+test('extractEquality: shadow-table props never index the root table', () => {
   const predicates = extractEquality(model('article'), {
     slug: 'a',
     title: 'übersetzt', // lives on article_i18n, not articles
@@ -163,7 +164,7 @@ Deno.test('extractEquality: shadow-table props never index the root table', () =
   assertEq(predicates?.map((p) => p.column), ['slug'], 'title skipped');
 });
 
-Deno.test('extractEquality: returns null when nothing is extractable', () => {
+test('extractEquality: returns null when nothing is extractable', () => {
   assertEq(extractEquality(model('user'), undefined), null, 'no where');
   assertEq(
     extractEquality(model('user'), { name: { contains: 'a' } }),
@@ -177,7 +178,7 @@ Deno.test('extractEquality: returns null when nothing is extractable', () => {
   );
 });
 
-Deno.test('footprint: a compile records tables, columns and scope counts', () => {
+test('footprint: a compile records tables, columns and scope counts', () => {
   const footprint: Footprint = new Map();
   compileFindMany(ctx({ footprint }), model('user'), {
     select: { id: true, posts: { select: { title: true } } },
@@ -199,7 +200,7 @@ Deno.test('footprint: a compile records tables, columns and scope counts', () =>
   );
 });
 
-Deno.test('footprint: a second scope on the same table is counted', () => {
+test('footprint: a second scope on the same table is counted', () => {
   const footprint: Footprint = new Map();
   // The cursor anchor opens a second scope over the root table.
   compileFindMany(ctx({ footprint }), model('user'), {
@@ -210,7 +211,7 @@ Deno.test('footprint: a second scope on the same table is counted', () => {
   assertEq(footprint.get('public.users')!.scopes, 2, 'root + anchor scope');
 });
 
-Deno.test('footprint: i18n reads record the shadow table columns', () => {
+test('footprint: i18n reads record the shadow table columns', () => {
   const footprint: Footprint = new Map();
   compileFindMany(ctx({ footprint, lang: 'de' }), model('article'), {
     select: { id: true, title: true },
@@ -236,7 +237,7 @@ function shape(map: Map<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-Deno.test('extractLiveEquality: pinned root propagates to hasMany + nested where', () => {
+test('extractLiveEquality: pinned root propagates to hasMany + nested where', () => {
   const result = extractLiveEquality(SCHEMA, model('user'), {
     where: { id: 5 },
     include: { posts: { where: { published: true } } },
@@ -250,7 +251,7 @@ Deno.test('extractLiveEquality: pinned root propagates to hasMany + nested where
   }, 'join key + nested conjunct concatenate on the target');
 });
 
-Deno.test('extractLiveEquality: belongsTo pins the target PK; a pinned root PK does not', () => {
+test('extractLiveEquality: belongsTo pins the target PK; a pinned root PK does not', () => {
   assertEq(
     shape(extractLiveEquality(SCHEMA, model('post'), {
       where: { authorId: { in: [3, 4] } },
@@ -275,7 +276,7 @@ Deno.test('extractLiveEquality: belongsTo pins the target PK; a pinned root PK d
   );
 });
 
-Deno.test('extractLiveEquality: through relations narrow the join table only', () => {
+test('extractLiveEquality: through relations narrow the join table only', () => {
   assertEq(
     shape(extractLiveEquality(SCHEMA, model('post'), {
       where: { id: 1 },
@@ -290,7 +291,7 @@ Deno.test('extractLiveEquality: through relations narrow the join table only', (
   );
 });
 
-Deno.test('extractLiveEquality: propagation is first-hop only, nested wheres recurse', () => {
+test('extractLiveEquality: propagation is first-hop only, nested wheres recurse', () => {
   assertEq(
     shape(extractLiveEquality(SCHEMA, model('user'), {
       where: { id: 5 },
@@ -306,7 +307,7 @@ Deno.test('extractLiveEquality: propagation is first-hop only, nested wheres rec
   );
 });
 
-Deno.test('extractLiveEquality: a second reference to a table drops its conjuncts', () => {
+test('extractLiveEquality: a second reference to a table drops its conjuncts', () => {
   assertEq(
     shape(extractLiveEquality(SCHEMA, model('user'), {
       where: { id: 5 },
@@ -341,7 +342,7 @@ Deno.test('extractLiveEquality: a second reference to a table drops its conjunct
   );
 });
 
-Deno.test('extractLiveEquality: a decode-family mismatch blocks propagation', () => {
+test('extractLiveEquality: a decode-family mismatch blocks propagation', () => {
   const metadata = structuredClone(METADATA);
   // An int8 FK onto the int4 users.id: canonical forms would still agree
   // numerically, but the families differ ⇒ conservative no-propagation.
@@ -360,7 +361,7 @@ Deno.test('extractLiveEquality: a decode-family mismatch blocks propagation', ()
   );
 });
 
-Deno.test('extractLiveEquality: unpinned root and no where give nulls', () => {
+test('extractLiveEquality: unpinned root and no where give nulls', () => {
   assertEq(
     shape(extractLiveEquality(SCHEMA, model('user'), {
       where: { name: { contains: 'a' } },
@@ -373,7 +374,7 @@ Deno.test('extractLiveEquality: unpinned root and no where give nulls', () => {
 
 // ---------------------- dynamic membership (M7) ----------------------
 
-Deno.test('extractMembership: direct hops key on the parent rows, skipping NULL joins', () => {
+test('extractMembership: direct hops key on the parent rows, skipping NULL joins', () => {
   const plan: RowPlan = {
     props: {
       id: { kind: 'value', alias: 'id', decode: undefined },
@@ -415,7 +416,7 @@ Deno.test('extractMembership: direct hops key on the parent rows, skipping NULL 
   );
 });
 
-Deno.test('extractMembership: lists flatten, arms filter by discriminator, nested hops recurse', () => {
+test('extractMembership: lists flatten, arms filter by discriminator, nested hops recurse', () => {
   const user = model('user');
   const post = model('post');
   const armPlan = (table: string): RowPlan => ({
@@ -524,7 +525,7 @@ Deno.test('extractMembership: lists flatten, arms filter by discriminator, neste
   assertEq(keys('public.b'), ['n:80'], 'the legacy child fed the shared arm');
 });
 
-Deno.test('membershipSignature: order-free, column-scoped', () => {
+test('membershipSignature: order-free, column-scoped', () => {
   const a = membershipSignature([
     { column: 'x', keys: new Set(['n:2', 'n:1']) },
     { column: 'y', keys: new Set(['s:a']) },
@@ -537,7 +538,7 @@ Deno.test('membershipSignature: order-free, column-scoped', () => {
   assertEq(a, 'x=n:1,n:2;y=s:a', 'canonical text');
 });
 
-Deno.test('levelReadsShadow: where (nested), orderBy and distinct over translated props', () => {
+test('levelReadsShadow: where (nested), orderBy and distinct over translated props', () => {
   const article = model('article');
   assertEq(levelReadsShadow(article, {}), false, 'nothing');
   assertEq(
@@ -584,7 +585,7 @@ Deno.test('levelReadsShadow: where (nested), orderBy and distinct over translate
   );
 });
 
-Deno.test('compile: membership injects join keys as internals and emits sources', () => {
+test('compile: membership injects join keys as internals and emits sources', () => {
   const live = ctx({ membership: true });
   const users = compileFindOne(live, model('user'), {
     where: { id: 1 },
@@ -615,7 +616,7 @@ Deno.test('compile: membership injects join keys as internals and emits sources'
   assertEq(plain.plan.membership, undefined, 'plain compiles carry no sources');
 });
 
-Deno.test("compile: through hops project the join rows' far set per parent", () => {
+test("compile: through hops project the join rows' far set per parent", () => {
   const live = ctx({ membership: true });
   const compiled = compileFindOne(live, model('post'), {
     select: { id: true, tags: { where: { label: 'x' } } },
@@ -637,7 +638,7 @@ Deno.test("compile: through hops project the join rows' far set per parent", () 
   assertEq(compiled.plan.internals, [far.alias], 'the far set is internal');
 });
 
-Deno.test('compile: polymorphic hops key each arm from the discriminator', () => {
+test('compile: polymorphic hops key each arm from the discriminator', () => {
   const live = ctx({ membership: true });
   const compiled = compileFindOne(live, model('note'), {
     select: { id: true, subject: true },
@@ -657,7 +658,7 @@ Deno.test('compile: polymorphic hops key each arm from the discriminator', () =>
   );
 });
 
-Deno.test('compile: i18n shadow source unless the level filters on the shadow', () => {
+test('compile: i18n shadow source unless the level filters on the shadow', () => {
   const live = ctx({ membership: true });
   const clean = compileFindOne(live, model('article'), {
     select: { title: true },
@@ -675,7 +676,7 @@ Deno.test('compile: i18n shadow source unless the level filters on the shadow', 
   assertEq(filtered.plan.membership, undefined, 'shadow where ⇒ no source');
 });
 
-Deno.test('compile: pageSize 0 embeds and family mismatches emit no source', () => {
+test('compile: pageSize 0 embeds and family mismatches emit no source', () => {
   const live = ctx({ membership: true });
   const empty = compileFindOne(live, model('user'), {
     include: { posts: { pageSize: 0 } },
@@ -708,7 +709,7 @@ Deno.test('compile: pageSize 0 embeds and family mismatches emit no source', () 
   );
 });
 
-Deno.test("compile: a resolver's relation dep is a hop too", () => {
+test("compile: a resolver's relation dep is a hop too", () => {
   const withDep: CosmoMetadata = structuredClone(METADATA);
   (withDep.models.user.columns as Record<string, ColumnMeta>).postCount = {
     column: 'post_count',

@@ -4,6 +4,7 @@
 // discriminant order, early membership, wildcard levels, `in` fan-out), the
 // per-command routing rules, the bypasses, and — the load-bearing one — a
 // randomized parity check that routed-then-matched equals matched-on-all.
+import { test } from '../runtime.ts';
 import type { RelationInfo } from 'postgres';
 import { assert, assertEq, SCHEMA } from './util.ts';
 import {
@@ -88,7 +89,7 @@ function discriminantsOf(trie: TableTrie): string[] {
 
 const USERS = relation('users', USER_COLUMNS, ['id']);
 
-Deno.test('trie: level-1 registrations always route (root members)', () => {
+test('trie: level-1 registrations always route (root members)', () => {
   const trie = trieOf([1, reg(null)], [2, reg([['age', ['n:30']]])]);
   assertEq(
     routedIds(trie, change('insert', USERS, { id: 1, age: 99 })),
@@ -97,7 +98,7 @@ Deno.test('trie: level-1 registrations always route (root members)', () => {
   );
 });
 
-Deno.test('trie: insert routes by the new row; `in` fans out and dedupes', () => {
+test('trie: insert routes by the new row; `in` fans out and dedupes', () => {
   const trie = trieOf(
     [1, reg([['age', ['n:30', 'n:31']]])], // in (30, 31)
     [2, reg([['age', ['n:31']]])],
@@ -120,7 +121,7 @@ Deno.test('trie: insert routes by the new row; `in` fans out and dedupes', () =>
   );
 });
 
-Deno.test('trie: adaptive discriminants order by frequency desc, name asc', () => {
+test('trie: adaptive discriminants order by frequency desc, name asc', () => {
   const trie = trieOf(
     [1, reg([['age', ['n:1']]])],
     [2, reg([['age', ['n:2']], ['active', ['b:true']]])],
@@ -147,7 +148,7 @@ Deno.test('trie: adaptive discriminants order by frequency desc, name asc', () =
   );
 });
 
-Deno.test('trie: wildcard levels route registrations missing a discriminant', () => {
+test('trie: wildcard levels route registrations missing a discriminant', () => {
   // age appears twice (level 0), active once (level 1); reg 3 constrains
   // only active — it descends the level-0 wildcard.
   const trie = trieOf(
@@ -167,7 +168,7 @@ Deno.test('trie: wildcard levels route registrations missing a discriminant', ()
   );
 });
 
-Deno.test('trie: early membership — a shallower registration is collected en route', () => {
+test('trie: early membership — a shallower registration is collected en route', () => {
   const trie = trieOf(
     [1, reg([['age', ['n:30']]])],
     [2, reg([['age', ['n:30']], ['active', ['b:true']]])],
@@ -184,7 +185,7 @@ Deno.test('trie: early membership — a shallower registration is collected en r
   );
 });
 
-Deno.test('trie: update routes the union of both images', () => {
+test('trie: update routes the union of both images', () => {
   const trie = trieOf(
     [1, reg([['id', ['n:1']]])],
     [2, reg([['id', ['n:2']]])],
@@ -204,7 +205,7 @@ Deno.test('trie: update routes the union of both images', () => {
   );
 });
 
-Deno.test('trie: update with an invisible old side routes every branch', () => {
+test('trie: update with an invisible old side routes every branch', () => {
   // age is not an identity column: the row may have left any age branch.
   const trie = trieOf(
     [1, reg([['age', ['n:30']]])],
@@ -217,7 +218,7 @@ Deno.test('trie: update with an invisible old side routes every branch', () => {
   );
 });
 
-Deno.test('trie: delete routes identity columns precisely, doubts the rest', () => {
+test('trie: delete routes identity columns precisely, doubts the rest', () => {
   const trie = trieOf(
     [1, reg([['id', ['n:1']]])],
     [2, reg([['id', ['n:2']]])],
@@ -230,7 +231,7 @@ Deno.test('trie: delete routes identity columns precisely, doubts the rest', () 
   );
 });
 
-Deno.test('trie: bypasses return the full registration map by reference', () => {
+test('trie: bypasses return the full registration map by reference', () => {
   const trie = trieOf([1, reg([['age', ['n:30']]])]);
   const wire = change('insert', USERS, { id: 1, age: 99 });
   assert(
@@ -259,7 +260,7 @@ Deno.test('trie: bypasses return the full registration map by reference', () => 
   );
 });
 
-Deno.test('trie: duplicate conjuncts intersect; an empty intersection floors to level 1', () => {
+test('trie: duplicate conjuncts intersect; an empty intersection floors to level 1', () => {
   const overlapping = trieOf(
     [1, reg([['age', ['n:30', 'n:31']], ['age', ['n:31', 'n:32']]])],
   );
@@ -294,7 +295,7 @@ function lcg(seed: number): () => number {
   };
 }
 
-Deno.test('trie: routed-subset-then-matchChange equals matchChange-on-all (randomized)', () => {
+test('trie: routed-subset-then-matchChange equals matchChange-on-all (randomized)', () => {
   const rand = lcg(20260828);
   const pick = <T>(pool: readonly T[]): T =>
     pool[Math.floor(rand() * pool.length)];
@@ -373,7 +374,7 @@ Deno.test('trie: routed-subset-then-matchChange equals matchChange-on-all (rando
 
 // ---------------------- incremental maintenance (M7) ----------------------
 
-Deno.test('trie: an empty key set routes nowhere but stays registered', () => {
+test('trie: an empty key set routes nowhere but stays registered', () => {
   const trie = trieOf([1, reg([['age', []]])], [2, reg(null)]);
   assertEq(
     routedIds(trie, change('insert', USERS, { id: 1 })),
@@ -383,7 +384,7 @@ Deno.test('trie: an empty key set routes nowhere but stays registered', () => {
   assertEq([...trie.regs.keys()], [1, 2], 'regs still carry it (truncate)');
 });
 
-Deno.test('trie: a same-column resync edits branches without rebuilding', () => {
+test('trie: a same-column resync edits branches without rebuilding', () => {
   const trie = trieOf(
     [1, reg([['age', ['n:1', 'n:2']]])],
     [2, reg([['age', ['n:3']]])],
@@ -415,7 +416,7 @@ Deno.test('trie: a same-column resync edits branches without rebuilding', () => 
   assertEq(discriminantsOf(trie), ['age', 'active'], 'reordered on demand');
 });
 
-Deno.test('trie: incremental set/delete ≡ fresh rebuild (randomized parity)', () => {
+test('trie: incremental set/delete ≡ fresh rebuild (randomized parity)', () => {
   const rand = lcg(20260902);
   const pick = <T>(pool: readonly T[]): T =>
     pool[Math.floor(rand() * pool.length)];

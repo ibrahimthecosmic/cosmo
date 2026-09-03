@@ -2,6 +2,7 @@
 // filter shape produces (src/client/where.ts). Rendering goes through the
 // driver's own serializer (tests/unit/util.ts#render), so a pin here is the
 // statement the wire would carry.
+import { test } from '../runtime.ts';
 import { assertSql, assertThrowsMessage, ctx, model, sql } from './util.ts';
 import {
   arrayLiteral,
@@ -24,7 +25,7 @@ function whereSql(modelKey: string, where: Rec): Fragment {
   return compiled;
 }
 
-Deno.test('where: shorthand value means equality', () => {
+test('where: shorthand value means equality', () => {
   assertSql(
     whereSql('user', { name: 'ada' }),
     '"t0"."name" = $1',
@@ -33,7 +34,7 @@ Deno.test('where: shorthand value means equality', () => {
   );
 });
 
-Deno.test('where: null shorthand means IS NULL', () => {
+test('where: null shorthand means IS NULL', () => {
   assertSql(
     whereSql('user', { name: null }),
     '"t0"."name" is null',
@@ -42,7 +43,7 @@ Deno.test('where: null shorthand means IS NULL', () => {
   );
 });
 
-Deno.test('where: operator objects across families', () => {
+test('where: operator objects across families', () => {
   assertSql(
     whereSql('user', {
       age: { gte: 18, lt: 65 },
@@ -58,7 +59,7 @@ Deno.test('where: operator objects across families', () => {
   );
 });
 
-Deno.test('where: LIKE metacharacters are escaped in contains/startsWith/endsWith only', () => {
+test('where: LIKE metacharacters are escaped in contains/startsWith/endsWith only', () => {
   assertSql(
     whereSql('user', { name: { startsWith: '50%' } }),
     '"t0"."name" like $1',
@@ -73,7 +74,7 @@ Deno.test('where: LIKE metacharacters are escaped in contains/startsWith/endsWit
   );
 });
 
-Deno.test('where: string length delegates to the numeric roster', () => {
+test('where: string length delegates to the numeric roster', () => {
   assertSql(
     whereSql('user', { name: { length: { gte: 3, lte: 10 } } }),
     'char_length("t0"."name") >= $1 and char_length("t0"."name") <= $2',
@@ -82,7 +83,7 @@ Deno.test('where: string length delegates to the numeric roster', () => {
   );
 });
 
-Deno.test('where: empty in/notIn short-circuit to constants', () => {
+test('where: empty in/notIn short-circuit to constants', () => {
   assertSql(whereSql('user', { age: { in: [] } }), 'false', [], 'empty in');
   assertSql(
     whereSql('user', { age: { notIn: [] } }),
@@ -92,7 +93,7 @@ Deno.test('where: empty in/notIn short-circuit to constants', () => {
   );
 });
 
-Deno.test('where: notIn wraps the ANY in a negation', () => {
+test('where: notIn wraps the ANY in a negation', () => {
   assertSql(
     whereSql('user', { age: { notIn: [1, 2] } }),
     'not ("t0"."age" = any($1::integer[]))',
@@ -101,7 +102,7 @@ Deno.test('where: notIn wraps the ANY in a negation', () => {
   );
 });
 
-Deno.test('where: logical closers nest and parenthesize', () => {
+test('where: logical closers nest and parenthesize', () => {
   assertSql(
     whereSql('user', { OR: [{ name: null }, { NOT: { age: { lte: 30 } } }] }),
     '("t0"."name" is null or not ("t0"."age" <= $1))',
@@ -118,7 +119,7 @@ Deno.test('where: logical closers nest and parenthesize', () => {
   );
 });
 
-Deno.test('where: isNull operator in both directions', () => {
+test('where: isNull operator in both directions', () => {
   assertSql(
     whereSql('user', { age: { isNull: true } }),
     '"t0"."age" is null',
@@ -133,7 +134,7 @@ Deno.test('where: isNull operator in both directions', () => {
   );
 });
 
-Deno.test('where: hasMany some/none become EXISTS with soft-delete applied', () => {
+test('where: hasMany some/none become EXISTS with soft-delete applied', () => {
   assertSql(
     whereSql('user', {
       posts: { some: { published: true }, none: { title: 'x' } },
@@ -147,7 +148,7 @@ Deno.test('where: hasMany some/none become EXISTS with soft-delete applied', () 
   );
 });
 
-Deno.test('where: every is NOT EXISTS over the violating rows', () => {
+test('where: every is NOT EXISTS over the violating rows', () => {
   assertSql(
     whereSql('user', { posts: { every: { published: true } } }),
     'not exists (select 1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
@@ -157,7 +158,7 @@ Deno.test('where: every is NOT EXISTS over the violating rows', () => {
   );
 });
 
-Deno.test('where: belongsTo condition and through-relation join geometry', () => {
+test('where: belongsTo condition and through-relation join geometry', () => {
   assertSql(
     whereSql('post', {
       author: { email: 'a@x.com' },
@@ -172,7 +173,7 @@ Deno.test('where: belongsTo condition and through-relation join geometry', () =>
   );
 });
 
-Deno.test('where: to-one null means no related row', () => {
+test('where: to-one null means no related row', () => {
   assertSql(
     whereSql('post', { author: null }),
     'not exists (select 1 from "public"."users" as "t1" where "t0"."author_id" = "t1"."id")',
@@ -181,7 +182,7 @@ Deno.test('where: to-one null means no related row', () => {
   );
 });
 
-Deno.test('where: scalar-list operators ride as array literals with casts', () => {
+test('where: scalar-list operators ride as array literals with casts', () => {
   assertSql(
     whereSql('user', { tags: { contains: ['a', 'b'], length: { gt: 1 } } }),
     '"t0"."tags" @> $1::text[] and coalesce(cardinality("t0"."tags"), 0) > $2',
@@ -190,7 +191,7 @@ Deno.test('where: scalar-list operators ride as array literals with casts', () =
   );
 });
 
-Deno.test('where: json object filter drills with -> and compares as text', () => {
+test('where: json object filter drills with -> and compares as text', () => {
   assertSql(
     whereSql('user', {
       profile: {
@@ -203,7 +204,7 @@ Deno.test('where: json object filter drills with -> and compares as text', () =>
   );
 });
 
-Deno.test('where: json numeric leaf casts through ::numeric', () => {
+test('where: json numeric leaf casts through ::numeric', () => {
   assertSql(
     whereSql('user', { profile: { where: { gt: 5 } } }),
     '(("t0"."profile")::jsonb #>> \'{}\')::numeric > $1',
@@ -212,7 +213,7 @@ Deno.test('where: json numeric leaf casts through ::numeric', () => {
   );
 });
 
-Deno.test('where: json array mode via length and containment', () => {
+test('where: json array mode via length and containment', () => {
   assertSql(
     whereSql('user', {
       profile: { where: { contains: [1], length: { gte: 2 } } },
@@ -223,7 +224,7 @@ Deno.test('where: json array mode via length and containment', () => {
   );
 });
 
-Deno.test('where: json isNull tests the column itself', () => {
+test('where: json isNull tests the column itself', () => {
   assertSql(
     whereSql('user', { profile: { isNull: true } }),
     '"t0"."profile" is null',
@@ -244,7 +245,7 @@ const GEOMETRY_COLUMN: ColumnMeta = {
   srid: 4326,
 };
 
-Deno.test('where: geometry operators build PostGIS calls with SRID anchoring', () => {
+test('where: geometry operators build PostGIS calls with SRID anchoring', () => {
   const c = ctx();
   const point = { type: 'Point', coordinates: [1, 2] };
   assertSql(
@@ -274,7 +275,7 @@ const RANGE_COLUMN: ColumnMeta = {
   generated: false,
 };
 
-Deno.test('where: range operators render range literals with casts', () => {
+test('where: range operators render range literals with casts', () => {
   const c = ctx();
   assertSql(
     compileValueCondition(c, sql`"r"."span"`, RANGE_COLUMN, {
@@ -298,7 +299,7 @@ const TSVECTOR_COLUMN: ColumnMeta = {
   configs: { de: 'german' },
 };
 
-Deno.test('where: tsvector query picks the regconfig from lang, then config', () => {
+test('where: tsvector query picks the regconfig from lang, then config', () => {
   assertSql(
     compileValueCondition(ctx(), sql`"d"."search"`, TSVECTOR_COLUMN, {
       query: 'hello',
@@ -332,7 +333,7 @@ Deno.test('where: tsvector query picks the regconfig from lang, then config', ()
 
 // ---------------------- literal builders ----------------------
 
-Deno.test('arrayLiteral: quoting, escaping, NULL, Date and bytes forms', () => {
+test('arrayLiteral: quoting, escaping, NULL, Date and bytes forms', () => {
   const literal = arrayLiteral([
     'plain',
     'has"quote',
@@ -349,7 +350,7 @@ Deno.test('arrayLiteral: quoting, escaping, NULL, Date and bytes forms', () => {
   }
 });
 
-Deno.test('rangeLiteral: bounds, open ends, empty, and element escaping', () => {
+test('rangeLiteral: bounds, open ends, empty, and element escaping', () => {
   const cases: [unknown, string][] = [
     [{ lower: 1, upper: 5, bounds: '[)' }, '["1","5")'],
     [{ lower: 1, upper: 5, bounds: '(]' }, '("1","5"]'],
@@ -376,7 +377,7 @@ Deno.test('rangeLiteral: bounds, open ends, empty, and element escaping', () => 
 
 // ---------------------- rejection paths ----------------------
 
-Deno.test('where: unknown operator, column, and relation filter throw', () => {
+test('where: unknown operator, column, and relation filter throw', () => {
   assertThrowsMessage(
     () => whereSql('user', { age: { almost: 3 } }),
     "unknown operator 'almost'",
@@ -394,7 +395,7 @@ Deno.test('where: unknown operator, column, and relation filter throw', () => {
   );
 });
 
-Deno.test('where: JSON rejects unknown operators and empty filter conditions', () => {
+test('where: JSON rejects unknown operators and empty filter conditions', () => {
   assertThrowsMessage(
     () => whereSql('user', { profile: { query: 'x' } }),
     "unknown JSON operator 'query'",

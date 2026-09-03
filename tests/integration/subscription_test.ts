@@ -2,6 +2,8 @@
 // replica-identity changes, and `--tenant-key` provisioning (specs/cli.md,
 // specs/subscription-index.md "Tenant-key replica identity"), verified
 // against pg_catalog and through a subsequent `pull`.
+import { test } from '../runtime.ts';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import postgres from 'postgres';
 import { join } from 'node:path';
 import {
@@ -65,7 +67,7 @@ const FIXTURE = `
   CREATE TABLE auth.sessions (id serial PRIMARY KEY, org_id integer NOT NULL);
 `;
 
-Deno.test('subscription-setup', async (t) => {
+test('subscription-setup', async (t) => {
   await withDatabase('subscription', FIXTURE, async (url) => {
     const sql = postgres(url, { prepare: false });
     /** relreplident + identity index name per table. */
@@ -275,7 +277,7 @@ Deno.test('subscription-setup', async (t) => {
 
       await t.step('cosmo.json subscription.tenantKey, flag wins', async () => {
         const dir = makeProjectDir();
-        Deno.writeTextFileSync(
+        writeFileSync(
           join(dir, 'cosmo.json'),
           JSON.stringify({ subscription: { tenantKey: 'org_id' } }),
         );
@@ -293,7 +295,7 @@ Deno.test('subscription-setup', async (t) => {
         assert(result.code === 0, `flag run failed: ${result.err}`);
         assertContains(result.out, 'no table carries a column "nowhere"');
         assert(!result.out.includes('projects'), 'config key not applied');
-        await Deno.remove(dir, { recursive: true });
+        rmSync(dir, { recursive: true });
       });
 
       await t.step(
@@ -376,10 +378,10 @@ Deno.test('subscription-setup', async (t) => {
           '--no-scaffold',
         ]);
         assert(result.code === 0, `pull failed: ${result.err}`);
-        const cache = Deno.readTextFileSync(join(dir, 'models.base.meta.json'));
+        const cache = readFileSync(join(dir, 'models.base.meta.json'), 'utf8');
         assertContains(cache, '"index:projects_cosmo_ri"');
         assertContains(cache, '"index:invoices_cosmo_ri"');
-        await Deno.remove(dir, { recursive: true });
+        rmSync(dir, { recursive: true });
       });
     } finally {
       await sql.end();

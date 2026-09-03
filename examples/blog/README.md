@@ -1,0 +1,79 @@
+# examples/blog
+
+A small blog on cosmo, installed from GitHub exactly the way the
+[README](../../README.md#install-from-github--not-published-to-npm) describes,
+and run unchanged on **Node.js** and **Deno**. `src/main.ts` walks the surface a
+consumer touches first — nested creates, translated columns, typed reads with
+includes and counts, aggregates, scalar-list and JSON updates, soft delete, a
+transaction, a paginated result and a live query — asserting as it goes, so it
+doubles as a smoke test of the installed package. CI runs it on every push.
+
+## Files
+
+| File                        | Owner            | Purpose                                                      |
+| --------------------------- | ---------------- | ------------------------------------------------------------ |
+| `schema.sql`                | you              | The database (authors, posts, translations, comments).       |
+| `cosmo.json`                | you              | Paths and the publication name every `cosmo` command reads.  |
+| `src/models.base.ts`        | `cosmo pull`     | Generated base interfaces — never edit.                      |
+| `src/models.base.meta.json` | `cosmo pull`     | Introspection cache `generate` reads — commit it.            |
+| `src/models.ts`             | you              | Entry file: public names + the semantics the DB cannot know. |
+| `src/cosmo.metadata.ts`     | `cosmo generate` | The artifact `createClient` consumes — commit it.            |
+| `src/main.ts`               | you              | The app.                                                     |
+| `pnpm-workspace.yaml`       | you              | The two pnpm settings a git install of cosmo needs.          |
+
+## Run it
+
+You need Postgres 16 with `wal_level = logical` (live queries ride logical
+replication), Node ≥ 26, pnpm, and, for the Deno side, Deno 2.
+
+```sh
+# 1. A database with the schema
+createdb cosmo_example_blog
+psql cosmo_example_blog -f schema.sql
+export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/cosmo_example_blog
+
+# 2. Install — the repo is private: your git needs access to it (an SSH key,
+#    or a token; see the root README). pnpm builds cosmo and the driver fork
+#    on install; expect a minute the first time.
+pnpm install
+
+# 3. The publication live queries need (idempotent)
+pnpm exec cosmo subscription-setup
+
+# 4. Run
+pnpm start          # node src/main.ts
+deno task start     # the same file under Deno
+```
+
+Expected output ends with `ok`. The script resets its own rows, so it is safe to
+run repeatedly.
+
+## The schema round-trip
+
+The generated files are committed, but this is how they came to be, and what you
+run after changing the database:
+
+```sh
+pnpm exec cosmo pull          # DB → src/models.base.ts (+ cache, + entry stubs for new tables)
+#   edit src/models.ts        # rename, extend, elect soft-delete, declare translations…
+pnpm exec cosmo generate      # models → src/cosmo.metadata.ts
+pnpm run check                # tsc --noEmit + `cosmo generate --check` (fails if the artifact is stale)
+deno task check               # the same type-check under Deno
+```
+
+Two things `src/models.ts` shows that the spec convention implies but a first
+read may miss:
+
+- **Model names are yours.** `pull` scaffolds `Authors extends AuthorsBase`; the
+  entry file renames to `Author`, `Post`, `Comment`. Only the entry file and its
+  `Models` registration are read by `generate`, so `pull` can keep regenerating
+  underneath.
+- **Redeclare relations that point at an extended model.** The base file's
+  relations reference `*Base` types. `Post` adds translated columns, a narrowed
+  JSON shape and a soft-delete marker, so `Author.Posts` and `Comment.Post` are
+  redeclared to target `Post`; otherwise `include: { Posts: … }` would only see
+  the base columns. The runtime resolves targets by table identity either way.
+
+`generate` hashes the entry and base files into the artifact, so a formatter
+pass over them (Prettier, `deno fmt`) makes the artifact stale: run
+`cosmo generate` after formatting, or put it in the same pre-commit step.

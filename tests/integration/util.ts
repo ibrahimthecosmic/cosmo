@@ -3,11 +3,15 @@
 // Postgres, one scratch database per test file.
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
+import process from 'node:process';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { main } from '../../src/cli/main.ts';
 import type { CosmoMetadata } from '../../src/types/mod.ts';
+import { denoExecutable, spawnCapture } from '../runtime.ts';
 
-export const ADMIN_URL = Deno.env.get('COSMO_TEST_ADMIN_URL') ??
+export const ADMIN_URL = process.env.COSMO_TEST_ADMIN_URL ??
   'postgres://postgres:postgres@127.0.0.1:5432/postgres';
 
 /** Statement-cache options every e2e client is built with
@@ -16,7 +20,7 @@ export const ADMIN_URL = Deno.env.get('COSMO_TEST_ADMIN_URL') ??
  * compile compared bit-for-bit — the whole suite becomes the cache's
  * equivalence proof. The deno tasks set it; a plain run leaves it off. */
 export const CACHE_OPTIONS = {
-  shadow: Deno.env.get('COSMO_SHADOW_CACHE') === '1',
+  shadow: process.env.COSMO_SHADOW_CACHE === '1',
 };
 
 export interface RunResult {
@@ -36,26 +40,28 @@ export async function runCli(
   const err: string[] = [];
   const prevLog = console.log;
   const prevError = console.error;
-  const prevCwd = Deno.cwd();
+  const prevCwd = process.cwd();
   const prevEnv = new Map<string, string | undefined>();
   console.log = (...parts: unknown[]) => out.push(parts.join(' '));
   console.error = (...parts: unknown[]) => err.push(parts.join(' '));
+  // `process.env` is the live environment on both runtimes (Deno mirrors it
+  // onto `Deno.env`), which is what `src/runtime/env.ts` reads.
   try {
-    if (options.cwd !== undefined) Deno.chdir(options.cwd);
+    if (options.cwd !== undefined) process.chdir(options.cwd);
     for (const [name, value] of Object.entries(options.env ?? {})) {
-      prevEnv.set(name, Deno.env.get(name));
-      if (value === undefined) Deno.env.delete(name);
-      else Deno.env.set(name, value);
+      prevEnv.set(name, process.env[name]);
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
     }
     const code = await main(args);
     return { code, out: out.join('\n'), err: err.join('\n') };
   } finally {
     console.log = prevLog;
     console.error = prevError;
-    Deno.chdir(prevCwd);
+    process.chdir(prevCwd);
     for (const [name, value] of prevEnv) {
-      if (value === undefined) Deno.env.delete(name);
-      else Deno.env.set(name, value);
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
     }
   }
 }
@@ -110,14 +116,12 @@ export async function withDatabase(
 }
 
 export function readFixtureSql(): string {
-  return Deno.readTextFileSync(
-    new URL('./fixture.sql', import.meta.url),
-  );
+  return readFileSync(new URL('./fixture.sql', import.meta.url), 'utf8');
 }
 
 /** A scratch project directory (auto-created under the system temp dir). */
 export function makeProjectDir(): string {
-  return Deno.makeTempDirSync({ prefix: 'cosmo_e2e_' });
+  return mkdtempSync(join(tmpdir(), 'cosmo_e2e_'));
 }
 
 /** The import specifier emitted files should use to reach the repo's type
@@ -129,20 +133,13 @@ export function importSourceFor(dir: string): string {
 }
 
 /** Run a deno subcommand (check / fmt --check) on files, returning success.
- * Used to assert emitted code type-checks and is fmt-clean untouched. */
+ * Used to assert emitted code type-checks and is fmt-clean untouched — on
+ * both runtimes, since Deno is the checker of record for emitted files. */
 export async function denoTool(
   args: string[],
 ): Promise<{ ok: boolean; output: string }> {
-  const command = new Deno.Command(Deno.execPath(), {
-    args,
-    stdout: 'piped',
-    stderr: 'piped',
-    env: { NO_COLOR: '1' },
-  });
-  const result = await command.output();
-  const output = new TextDecoder().decode(result.stdout) +
-    new TextDecoder().decode(result.stderr);
-  return { ok: result.success, output };
+  const result = await spawnCapture(denoExecutable(), args);
+  return { ok: result.code === 0, output: result.stdout + result.stderr };
 }
 
 /** The hand-authored entry file matching fixture.sql — the M1 round-trip's
@@ -277,7 +274,7 @@ export type Models = {
 }
 
 export function readSeedSql(): string {
-  return Deno.readTextFileSync(new URL('./seed.sql', import.meta.url));
+  return readFileSync(new URL('./seed.sql', import.meta.url), 'utf8');
 }
 
 /** pull + hand-authored entry + generate against `url`, in a scratch
@@ -304,7 +301,7 @@ export async function generateFixtureArtifacts(
   ];
   const pull = await runCli(['pull', ...flags, '--no-scaffold']);
   assert(pull.code === 0, `pull failed: ${pull.err}\n${pull.out}`);
-  Deno.writeTextFileSync(entry, entrySource(importSource));
+  writeFileSync(entry, entrySource(importSource));
   const generate = await runCli([
     'generate',
     ...flags,

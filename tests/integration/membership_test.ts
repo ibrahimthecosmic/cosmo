@@ -6,6 +6,7 @@
 // under emit suppression — driven through the full pipeline (pull →
 // generate → createClient) against the fork's transaction stream, with
 // refreshes proven by the driver's statement counter.
+import { test } from '../runtime.ts';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
@@ -84,7 +85,7 @@ function watch(sub: Loose, label = 'sub') {
   };
 }
 
-Deno.test('M7 dynamic membership', async (t) => {
+test('M7 dynamic membership', async (t) => {
   await withDatabase(
     'membership',
     `${readFixtureSql()}\n${readSeedSql()}`,

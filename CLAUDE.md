@@ -21,7 +21,9 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
 
 Milestone status, cross-session decisions, and environment bootstrap live in
 **`plans/implementation-state.md`** — read it before starting milestone work,
-and update it at every milestone close.
+and update it at every milestone close. Open non-milestone items (friction,
+gaps, ideas, each with its candidate fix) live in **`plans/backlog.md`**; add
+findings there, and remove items when they land.
 
 Not published to npm — installed from GitHub. Node consumers get `dist/` from
 the `prepare` build; Deno consumes the TS source directly.
@@ -36,6 +38,7 @@ managed with **pnpm** (`nodeModulesDir: manual` — Deno resolves the pnpm
 deno task check   # deno check src/mod.ts, src/cli/main.ts, tests/type-tests.ts
 deno task test    # runtime + e2e tests (deno test; needs Postgres, see below)
 deno task test:coverage  # same + enforce 100% line/branch on src/cli, src/runtime
+pnpm test         # the same suite on Node (node --test over the .ts sources)
 deno fmt          # format
 deno lint         # lint
 pnpm run build    # tsc → dist/ (the Node artifact; also runs on git install)
@@ -48,8 +51,11 @@ Node compatibility rules:
   without an extension, and never import `dist/`.
 - Runtime‑specific APIs (`Deno.*`, `process.*`) live **only** in `src/runtime/`;
   everything else stays runtime‑agnostic.
+- Source is **erasable-syntax-only** (no `enum`, `namespace`, or constructor
+  parameter properties) so Node's type stripping runs it unbuilt; tsc pins this
+  with `erasableSyntaxOnly`.
 - After touching runtime code, verify both sides: `deno task check` **and**
-  `pnpm run build` must pass.
+  `pnpm run build` must pass; `pnpm test` runs the suite on Node.
 
 ### The verification loop for the type layer
 
@@ -76,10 +82,13 @@ src/
                 naming/cache, extract.ts + generate.ts, subscription.ts
   runtime/      env/args/exit adapters — the only runtime-specific code
 specs/          per-feature contracts; README.md = roadmap + reading guide
+examples/blog/  a consumer project installed from GitHub (own pnpm workspace,
+                own deno.json); CI runs its script on Node and Deno
 tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
                 pins + matcher/footprint suites; no Postgres — fragments render
                 through the driver's own serializer), integration/ (e2e:
-                fixture.sql + in-process CLI harness), coverage_gate.ts
+                fixture.sql + in-process CLI harness), runtime.ts (the
+                test/step shim over Deno.test and node:test), coverage_gate.ts
 ```
 
 ### The e2e suite and its Postgres
@@ -92,6 +101,13 @@ per test file. `deno task test:coverage` runs the suite under `deno coverage`
 and fails on any uncovered line or branch in `src/cli/`, `src/runtime/` and
 `src/client/`; sanctioned exceptions are `deno-coverage-ignore` ranges in the
 sources, each with a reason.
+
+The suite is runtime-agnostic: tests register through `tests/runtime.ts` (`test`
+/ `t.step`, backed by `Deno.test` on Deno and `node:test` on Node) and use
+`node:` builtins (`fs`, `process`, `child_process`) for files, env and
+subprocesses — never `Deno.*` directly (`coverage_gate.ts`, a Deno-only tool, is
+the exception). `pnpm test` runs the same files under `node --test`, one file at
+a time; coverage is measured on the Deno run only.
 
 ## Map of `src/types/`
 

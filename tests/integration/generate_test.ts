@@ -1,6 +1,8 @@
 // `cosmo generate` error-matrix e2e: every CliError the extraction pipeline
 // can raise, driven through real entry-file variants against one pulled
 // cache.
+import { test } from '../runtime.ts';
+import { copyFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   assert,
@@ -89,7 +91,7 @@ const FIXTURE = `
 // The domain must exist before the table that uses it.
 const PRELUDE = 'CREATE DOMAIN d_weird_xml AS xml;';
 
-Deno.test('generate error matrix', async (t) => {
+test('generate error matrix', async (t) => {
   await withDatabase('generate', PRELUDE + FIXTURE, async (url) => {
     const dir = makeProjectDir();
     const importSource = importSourceFor(dir);
@@ -109,7 +111,7 @@ Deno.test('generate error matrix', async (t) => {
     assert(pulled.code === 0, `pull failed: ${pulled.err}`);
 
     await t.step('pull emissions: naming, collisions, edge types', () => {
-      const baseText = Deno.readTextFileSync(base);
+      const baseText = readFileSync(base, 'utf8');
       // pluralize: already-plural passthrough is pinned by roundtrip; here
       // the +s / +es / y->ies rules.
       assertContains(baseText, 'Items: HasMany<');
@@ -160,7 +162,7 @@ import type {
       fragment: string,
     ): Promise<void> {
       await t.step(name, async () => {
-        Deno.writeTextFileSync(entry, header + body);
+        writeFileSync(entry, header + body);
         const result = await runCli([
           'generate',
           '--entry',
@@ -388,7 +390,7 @@ export type Models = { user: ModelEntry<User> };
     await t.step(
       'success: authored relations, custom carriers, view pk',
       async () => {
-        Deno.writeTextFileSync(
+        writeFileSync(
           entry,
           header + `interface Mid extends PostsBase {
   blob: Nullable<string>;
@@ -514,7 +516,7 @@ export type Models = {
     await t.step(
       'success: cached through dropped without its through model',
       async () => {
-        Deno.writeTextFileSync(
+        writeFileSync(
           entry,
           header + `export interface Post extends PostsBase {
   blob: Nullable<string>;
@@ -555,7 +557,7 @@ export type Models = {
     );
 
     await t.step('success: i18n shadow without a lang column', async () => {
-      Deno.writeTextFileSync(
+      writeFileSync(
         entry,
         header + `export interface Box extends BoxBase {}
 export type BoxI18n = I18nTable<Box, 'label', 'boxId'>;
@@ -588,7 +590,7 @@ export type Models = { box: ModelEntry<Box, BoxI18n> };
     await t.step(
       '--check against a missing metadata file is stale',
       async () => {
-        Deno.writeTextFileSync(
+        writeFileSync(
           entry,
           header + `export interface User extends UsersBase {}
 export type Models = { user: ModelEntry<User> };
@@ -613,7 +615,7 @@ export type Models = { user: ModelEntry<User> };
 
     await t.step('entry that the compiler cannot load', async () => {
       const txt = join(dir, 'entry.txt');
-      Deno.writeTextFileSync(txt, 'not typescript');
+      writeFileSync(txt, 'not typescript');
       const result = await runCli([
         'generate',
         '--entry',
@@ -644,7 +646,7 @@ export type Models = { user: ModelEntry<User> };
     });
 
     await t.step('generate without --base', async () => {
-      Deno.writeTextFileSync(
+      writeFileSync(
         entry,
         header + `export interface User extends UsersBase {}
 export type Models = { user: ModelEntry<User> };
@@ -675,7 +677,7 @@ export type Models = { user: ModelEntry<User> };
     await t.step('cache missing next to the base', async () => {
       const orphanDir = makeProjectDir();
       const orphanBase = join(orphanDir, 'models.base.ts');
-      Deno.copyFileSync(base, orphanBase);
+      copyFileSync(base, orphanBase);
       const result = await runCli([
         'generate',
         '--entry',
@@ -685,14 +687,14 @@ export type Models = { user: ModelEntry<User> };
       ]);
       assert(result.code === 1, 'missing cache exit code');
       assertContains(result.err, 'cosmo: no introspection cache next to');
-      await Deno.remove(orphanDir, { recursive: true });
+      rmSync(orphanDir, { recursive: true });
     });
 
     await t.step('unsupported cacheVersion', async () => {
       const orphanDir = makeProjectDir();
       const orphanBase = join(orphanDir, 'models.base.ts');
-      Deno.copyFileSync(base, orphanBase);
-      Deno.writeTextFileSync(
+      copyFileSync(base, orphanBase);
+      writeFileSync(
         join(orphanDir, 'models.base.meta.json'),
         '{ "cacheVersion": 2 }\n',
       );
@@ -708,9 +710,9 @@ export type Models = { user: ModelEntry<User> };
         result.err,
         'cosmo: unsupported introspection cache version',
       );
-      await Deno.remove(orphanDir, { recursive: true });
+      rmSync(orphanDir, { recursive: true });
     });
 
-    await Deno.remove(dir, { recursive: true });
+    rmSync(dir, { recursive: true });
   });
 });

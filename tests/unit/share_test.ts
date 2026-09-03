@@ -3,6 +3,7 @@
 // payload projection behind shared refreshes (specs/subscription-index.md
 // "Shared refreshes"). Engine scheduling (beginRide/endRide) and the
 // leader/rider flow are e2e territory — live_test.ts.
+import { test } from '../runtime.ts';
 import { assert, assertEq, model } from './util.ts';
 import {
   canonical,
@@ -38,7 +39,7 @@ function member(id: number, query: Rec): ShareMember {
   };
 }
 
-Deno.test('share: canonical is total, sorted, and tag-typed', () => {
+test('share: canonical is total, sorted, and tag-typed', () => {
   assertEq(
     canonical({ b: 1, a: 'x', skipped: undefined }),
     '{"a":"x","b":n:1}',
@@ -81,7 +82,7 @@ Deno.test('share: canonical is total, sorted, and tag-typed', () => {
   assertEq(canonical(cycle), undefined, 'cycles are unshareable');
 });
 
-Deno.test('share: scopeOf classifies projections', () => {
+test('share: scopeOf classifies projections', () => {
   const user = model('user');
   const sel = scopeOf(user, 'findOne', {
     where: { id: 1 },
@@ -140,7 +141,7 @@ Deno.test('share: scopeOf classifies projections', () => {
   );
 });
 
-Deno.test('share: keys coalesce row-shape twins and separate the rest', () => {
+test('share: keys coalesce row-shape twins and separate the rest', () => {
   const user = model('user');
   const keyOf = (query: Rec) =>
     shareKey(user, 'findOne', query, scopeOf(user, 'findOne', query));
@@ -172,7 +173,7 @@ Deno.test('share: keys coalesce row-shape twins and separate the rest', () => {
   );
 });
 
-Deno.test('share: groups build union supersets and flag projection needs', () => {
+test('share: groups build union supersets and flag projection needs', () => {
   const registry = new ShareRegistry();
   const user = model('user');
   const narrow = member(1, {
@@ -221,7 +222,7 @@ Deno.test('share: groups build union supersets and flag projection needs', () =>
   assertEq(group.needsProjection(narrow), true, 'narrow member still strips');
 });
 
-Deno.test('share: omit-mode groups intersect omits', () => {
+test('share: omit-mode groups intersect omits', () => {
   const registry = new ShareRegistry();
   const user = model('user');
   const a = member(1, { omit: { profile: true, name: true }, subscribe: true });
@@ -244,7 +245,7 @@ Deno.test('share: omit-mode groups intersect omits', () => {
   );
 });
 
-Deno.test('share: exact groups run any member query verbatim', () => {
+test('share: exact groups run any member query verbatim', () => {
   const registry = new ShareRegistry();
   const user = model('user');
   const query = { where: { active: true }, subscribe: true };
@@ -260,7 +261,7 @@ Deno.test('share: exact groups run any member query verbatim', () => {
   );
 });
 
-Deno.test('share: unshareable queries get a group of one', () => {
+test('share: unshareable queries get a group of one', () => {
   const registry = new ShareRegistry();
   const user = model('user');
   const odd = () => ({
@@ -272,7 +273,7 @@ Deno.test('share: unshareable queries get a group of one', () => {
   assert(a !== b, 'identical unserializable queries still never share');
 });
 
-Deno.test('share: projectRow strips to the keep set', () => {
+test('share: projectRow strips to the keep set', () => {
   const keep = new Set(['id', 'posts']);
   assertEq(
     projectRow({ id: 1, name: 'x', posts: [{ id: 2 }] }, keep),
@@ -282,7 +283,7 @@ Deno.test('share: projectRow strips to the keep set', () => {
   assertEq(projectRow(null, keep), null, 'null rows pass through');
 });
 
-Deno.test('share: scope type narrows', () => {
+test('share: scope type narrows', () => {
   // Compile-time sanity that ShareScope discriminates on mode.
   const scope: ShareScope = { mode: 'exact' };
   assertEq(scope.mode, 'exact', 'exact scope');

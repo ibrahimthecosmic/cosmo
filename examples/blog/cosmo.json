@@ -1,0 +1,9 @@
+{
+  "url": "env:DATABASE_URL",
+  "models": {
+    "base": "src/models.base.ts",
+    "entry": "src/models.ts"
+  },
+  "metadata": "src/cosmo.metadata.ts",
+  "publication": "cosmo"
+}

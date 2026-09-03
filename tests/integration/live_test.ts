@@ -4,6 +4,7 @@
 // aborts, reconnect reset, throttle bounds, and the reactive surfaces —
 // against the fork's transaction stream on a real Postgres, driven through
 // the full pipeline (pull → generate → createClient).
+import { test } from '../runtime.ts';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import { cacheOf } from '../../src/client/cache.ts';
@@ -117,7 +118,7 @@ function liveEntrySource(importSource: string): string {
     );
 }
 
-Deno.test('M4 live queries', async (t) => {
+test('M4 live queries', async (t) => {
   await withDatabase(
     'live',
     `${readFixtureSql()}\n${readSeedSql()}`,

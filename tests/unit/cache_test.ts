@@ -3,6 +3,8 @@
 // the off switch, CustomSql bypass, the mutation environment (watched
 // tables), shadow mode, and the hit-cost microbenchmark. No Postgres: the
 // dispatched `sql.unsafe` queries are inspected, never awaited.
+import { test } from '../runtime.ts';
+import process from 'node:process';
 import type { Fragment, Sql } from 'postgres';
 import {
   assert,
@@ -125,7 +127,7 @@ function missThenHit(
 
 // ---------------------- keys ----------------------
 
-Deno.test('cache: structure key masks leaves, skips undefined, collapses leaf lists', () => {
+test('cache: structure key masks leaves, skips undefined, collapses leaf lists', () => {
   const a = structureKey('user.findMany', {
     where: { name: 'a', age: { in: [1, 2] }, x: undefined },
     take: 5,
@@ -152,13 +154,13 @@ Deno.test('cache: structure key masks leaves, skips undefined, collapses leaf li
   );
 });
 
-Deno.test('cache: structure key keeps insertion order — the compiler emits conjuncts in that order', () => {
+test('cache: structure key keeps insertion order — the compiler emits conjuncts in that order', () => {
   const ab = structureKey('op', { where: { a: 1, b: 2 } });
   const ba = structureKey('op', { where: { b: 2, a: 1 } });
   assert(ab !== ba, 'key order is shape');
 });
 
-Deno.test('cache: shape key masks recorded value paths with markers and keeps other leaves literal', () => {
+test('cache: shape key masks recorded value paths with markers and keeps other leaves literal', () => {
   const values: ValueNode = { children: new Map() };
   const ctx = unitCtx({ rec: newRecording() });
   param(ctx, ['where', 'name'], 'x');
@@ -194,13 +196,13 @@ Deno.test('cache: shape key masks recorded value paths with markers and keeps ot
   assertEq(markerOf(undefined), '?', 'no marker class for undefined');
 });
 
-Deno.test('cache: mark() outside recording is a no-op', () => {
+test('cache: mark() outside recording is a no-op', () => {
   const ctx = unitCtx();
   mark(ctx, ['lang'], { name: 'x', of: () => 'x' });
   assertEq(ctx.rec, undefined, 'nothing recorded');
 });
 
-Deno.test('cache: the tsvector regconfig marker splits langs with and without a config', () => {
+test('cache: the tsvector regconfig marker splits langs with and without a config', () => {
   const column: ColumnMeta = {
     column: 'search',
     pgType: 'tsvector',
@@ -231,7 +233,7 @@ Deno.test('cache: the tsvector regconfig marker splits langs with and without a 
   );
 });
 
-Deno.test('cache: default markers carry type, sign, zero and one (booleans never steer text)', () => {
+test('cache: default markers carry type, sign, zero and one (booleans never steer text)', () => {
   assertEq(
     [
       markerOf(null),
@@ -271,7 +273,7 @@ Deno.test('cache: default markers carry type, sign, zero and one (booleans never
 
 // ---------------------- hits ----------------------
 
-Deno.test('cache: a hit reproduces a fresh compile — nested where, extraction in text order', () => {
+test('cache: a hit reproduces a fresh compile — nested where, extraction in text order', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   const shape = (
     name: string,
@@ -308,7 +310,7 @@ Deno.test('cache: a hit reproduces a fresh compile — nested where, extraction 
   );
 });
 
-Deno.test('cache: every read/mutation surface hits under shadow mode', () => {
+test('cache: every read/mutation surface hits under shadow mode', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   missThenHit(
     cache,
@@ -437,7 +439,7 @@ Deno.test('cache: every read/mutation surface hits under shadow mode', () => {
   assertEq(cache.stats.hits, 7, 'seven hits');
 });
 
-Deno.test('cache: list length shares an entry; take sign, page one and pageSize zero split', () => {
+test('cache: list length shares an entry; take sign, page one and pageSize zero split', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   const q = (ids: number[]) => ({ where: { id: { in: ids } } });
   const hit = missThenHit(
@@ -509,7 +511,7 @@ Deno.test('cache: list length shares an entry; take sign, page one and pageSize 
   );
 });
 
-Deno.test('cache: a query lang is a value whose default-equality and regconfig presence are shape', () => {
+test('cache: a query lang is a value whose default-equality and regconfig presence are shape', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   const overrides = { defaultLang: 'en' };
   const q = (lang: string) => ({ select: { title: true }, lang });
@@ -559,7 +561,7 @@ Deno.test('cache: a query lang is a value whose default-equality and regconfig p
   assertEq(cache.stats.compiles, 3, 'three shapes compiled');
 });
 
-Deno.test('cache: JSON filter mode follows the sample type, so the type is shape', () => {
+test('cache: JSON filter mode follows the sample type, so the type is shape', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   const q = (eq: unknown) => ({
     select: { id: true },
@@ -583,7 +585,7 @@ Deno.test('cache: JSON filter mode follows the sample type, so the type is shape
 
 // ---------------------- bounds and switches ----------------------
 
-Deno.test('cache: LRU eviction at the entry cap, least recently used first', () => {
+test('cache: LRU eviction at the entry cap, least recently used first', () => {
   const cache = new StatementCache({ statements: 2, shadow: false });
   const q = (key: string) => ({
     select: { id: true },
@@ -600,7 +602,7 @@ Deno.test('cache: LRU eviction at the entry cap, least recently used first', () 
   assertEq(cache.stats.compiles, 4, 'age was evicted and recompiled');
 });
 
-Deno.test('cache: statements: false compiles and dispatches the tagged fragment as before', () => {
+test('cache: statements: false compiles and dispatches the tagged fragment as before', () => {
   const compiled = through(
     undefined,
     'user.findMany',
@@ -615,7 +617,7 @@ Deno.test('cache: statements: false compiles and dispatches the tagged fragment 
   assertEq(query.strings.length > 1, true, 'not pre-rendered');
 });
 
-Deno.test('cache: queries reaching a CustomSql column compile but are never stored', () => {
+test('cache: queries reaching a CustomSql column compile but are never stored', () => {
   const metadata: CosmoMetadata = structuredClone(METADATA);
   (metadata.models.user.columns as Record<string, unknown>).nameLength = {
     column: '',
@@ -650,7 +652,7 @@ Deno.test('cache: queries reaching a CustomSql column compile but are never stor
   assert(second.text.includes('char_length'), 'still executes the expression');
 });
 
-Deno.test('cache: an uncanonical query (function inside) bypasses', () => {
+test('cache: an uncanonical query (function inside) bypasses', () => {
   const cache = new StatementCache({ statements: 512, shadow: false });
   const query = { select: { id: true }, where: { id: 1 }, note: () => 1 };
   through(cache, 'user.findMany', query, findMany(query));
@@ -662,7 +664,7 @@ Deno.test('cache: an uncanonical query (function inside) bypasses', () => {
   );
 });
 
-Deno.test('cache: a mutation keys on which written tables are watched', () => {
+test('cache: a mutation keys on which written tables are watched', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   const query = { data: { email: 'a' }, select: { id: true } };
   const run = (watched: (schema: string, table: string) => boolean) =>
@@ -697,7 +699,7 @@ Deno.test('cache: a mutation keys on which written tables are watched', () => {
   assertEq(cache.stats.compiles, 3, 'selfWrite off compiles separately');
 });
 
-Deno.test("cache: plans are frozen; the caller's Custom args are not", () => {
+test("cache: plans are frozen; the caller's Custom args are not", () => {
   const plan = {
     props: { a: { kind: 'value' } },
     customs: [{ args: { mine: 1 } }],
@@ -716,7 +718,7 @@ Deno.test("cache: plans are frozen; the caller's Custom args are not", () => {
 
 // ---------------------- shadow mode ----------------------
 
-Deno.test('cache: shadow mode throws on a text mismatch, naming the operation', () => {
+test('cache: shadow mode throws on a text mismatch, naming the operation', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   let calls = 0;
   const query = { select: { id: true } };
@@ -734,7 +736,7 @@ Deno.test('cache: shadow mode throws on a text mismatch, naming the operation', 
   );
 });
 
-Deno.test('cache: shadow mode throws on parameter and plan mismatches', () => {
+test('cache: shadow mode throws on parameter and plan mismatches', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   let calls = 0;
   const query = { select: { id: true } };
@@ -772,7 +774,7 @@ Deno.test('cache: shadow mode throws on parameter and plan mismatches', () => {
   );
 });
 
-Deno.test('cache: a wrong extraction path is caught on the first compile', () => {
+test('cache: a wrong extraction path is caught on the first compile', () => {
   const cache = new StatementCache({ statements: 512, shadow: false });
   const query = { where: { id: 1 } };
   assertThrowsMessage(
@@ -795,7 +797,7 @@ Deno.test('cache: a wrong extraction path is caught on the first compile', () =>
   );
 });
 
-Deno.test('cache: the renderer rejects undefined values like the driver', () => {
+test('cache: the renderer rejects undefined values like the driver', () => {
   assertThrowsMessage(
     () => render(sql, sql`select ${undefined as never}`),
     'undefined value in a compiled statement',
@@ -822,7 +824,7 @@ Deno.test('cache: the renderer rejects undefined values like the driver', () => 
   );
 });
 
-Deno.test('cache: shadow mode throws when the environment signature drifts', () => {
+test('cache: shadow mode throws when the environment signature drifts', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   let calls = 0;
   const query = { select: { id: true } };
@@ -842,7 +844,7 @@ Deno.test('cache: shadow mode throws when the environment signature drifts', () 
   assertThrowsMessage(run, 'environment differs (2)', 'env drift');
 });
 
-Deno.test('cache: createClient validates the cache knob and attaches the cache', () => {
+test('cache: createClient validates the cache knob and attaches the cache', () => {
   const url = 'postgres://unit:unit@127.0.0.1:1/unit';
   assertThrowsMessage(
     () =>
@@ -865,7 +867,7 @@ Deno.test('cache: createClient validates the cache knob and attaches the cache',
   assertEq(cacheOf(on)?.shadow, false, 'shadow off by default');
 });
 
-Deno.test('cache: deepEqual compares structure, Maps, Sets, dates, bytes; functions by kind', () => {
+test('cache: deepEqual compares structure, Maps, Sets, dates, bytes; functions by kind', () => {
   assert(
     deepEqual({ a: [1, new Date(5)], m: new Map([['k', new Set([1])]]) }, {
       a: [1, new Date(5)],
@@ -891,13 +893,13 @@ Deno.test('cache: deepEqual compares structure, Maps, Sets, dates, bytes; functi
   assert(!deepEqual(null, {}), 'null vs object');
 });
 
-Deno.test('cache: cacheOf finds nothing for an untracked object', () => {
+test('cache: cacheOf finds nothing for an untracked object', () => {
   assertEq(cacheOf({}), undefined, 'untracked');
 });
 
 // ---------------------- the hit-cost microbenchmark ----------------------
 
-Deno.test('cache: a hit costs less than 10% of a miss for a three-level findMany', () => {
+test('cache: a hit costs less than 10% of a miss for a three-level findMany', () => {
   const query = {
     where: { active: true, name: { contains: 'a' } },
     include: {
@@ -933,7 +935,7 @@ Deno.test('cache: a hit costs less than 10% of a miss for a three-level findMany
   // Coverage instrumentation taxes the many small branches of a hit far
   // more than the allocation-bound compile (≈10% vs ≈5% bare), so the bar
   // relaxes under `deno coverage`; the spec's 10% is the bare figure.
-  const bar = Deno.env.get('COSMO_COVERAGE_DIR') === undefined ? 0.1 : 0.2;
+  const bar = process.env.COSMO_COVERAGE_DIR === undefined ? 0.1 : 0.2;
   assert(
     hit < miss * bar,
     `hit ${hit.toFixed(1)}µs should be under ${bar * 100}% of miss ${

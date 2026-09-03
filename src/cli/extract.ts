@@ -70,13 +70,22 @@ class Extractor {
   private readonly modelBySymbol = new Map<ts.Symbol, string>();
   private readonly handles: ModelHandle[] = [];
   private readonly usedEnums = new Set<string>();
+  private readonly checker: ts.TypeChecker;
+  private readonly cache: PullCache;
+  private readonly site: ts.Node;
+  private readonly entryPath: string;
 
   constructor(
-    private readonly checker: ts.TypeChecker,
-    private readonly cache: PullCache,
-    private readonly site: ts.Node,
-    private readonly entryPath: string,
-  ) {}
+    checker: ts.TypeChecker,
+    cache: PullCache,
+    site: ts.Node,
+    entryPath: string,
+  ) {
+    this.checker = checker;
+    this.cache = cache;
+    this.site = site;
+    this.entryPath = entryPath;
+  }
 
   run(modelsType: ts.Type): ExtractResult {
     // Pass 1 — resolve every registration entry to its interface + cache

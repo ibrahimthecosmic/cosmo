@@ -3,6 +3,8 @@
 // the full pipeline (pull → generate → createClient). Every operation is
 // also checked to execute exactly ONE statement (the query-compilation.md
 // contract) via the driver's debug hook.
+import { test } from '../runtime.ts';
+import { rmSync } from 'node:fs';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
@@ -86,7 +88,7 @@ async function assertThrows(
   throw new Error(`${label}: expected an error, got none`);
 }
 
-Deno.test('M2 read path', async (t) => {
+test('M2 read path', async (t) => {
   await withDatabase(
     'read',
     `${readFixtureSql()}\n${readSeedSql()}`,
@@ -2745,7 +2747,7 @@ Deno.test('M2 read path', async (t) => {
         );
       } finally {
         await sql.end();
-        await Deno.remove(dir, { recursive: true });
+        rmSync(dir, { recursive: true });
       }
     },
   );

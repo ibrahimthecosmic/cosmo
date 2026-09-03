@@ -1,0 +1,323 @@
+{
+  "cacheVersion": 1,
+  "enums": {},
+  "models": {
+    "AuthorsBase": {
+      "name": "Authors",
+      "table": "authors",
+      "schema": "public",
+      "kind": "table",
+      "replicaIdentity": "default",
+      "columns": {
+        "id": {
+          "column": "id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        },
+        "email": {
+          "column": "email",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "name": {
+          "column": "name",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "createdAt": {
+          "column": "created_at",
+          "pgType": "timestamp with time zone",
+          "decode": "date",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        }
+      },
+      "primaryKey": [
+        "id"
+      ],
+      "uniques": {
+        "email": [
+          "email"
+        ]
+      },
+      "relations": {
+        "Comments": {
+          "kind": "hasMany",
+          "target": "CommentsBase",
+          "pairs": [
+            [
+              "id",
+              "authorId"
+            ]
+          ]
+        },
+        "Posts": {
+          "kind": "hasMany",
+          "target": "PostsBase",
+          "pairs": [
+            [
+              "id",
+              "authorId"
+            ]
+          ]
+        }
+      }
+    },
+    "CommentsBase": {
+      "name": "Comments",
+      "table": "comments",
+      "schema": "public",
+      "kind": "table",
+      "replicaIdentity": "default",
+      "columns": {
+        "id": {
+          "column": "id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        },
+        "postId": {
+          "column": "post_id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "authorId": {
+          "column": "author_id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "body": {
+          "column": "body",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "createdAt": {
+          "column": "created_at",
+          "pgType": "timestamp with time zone",
+          "decode": "date",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        }
+      },
+      "primaryKey": [
+        "id"
+      ],
+      "uniques": {},
+      "relations": {
+        "Author": {
+          "kind": "belongsTo",
+          "target": "AuthorsBase",
+          "pairs": [
+            [
+              "authorId",
+              "id"
+            ]
+          ]
+        },
+        "Post": {
+          "kind": "belongsTo",
+          "target": "PostsBase",
+          "pairs": [
+            [
+              "postId",
+              "id"
+            ]
+          ]
+        }
+      }
+    },
+    "PostsBase": {
+      "name": "Posts",
+      "table": "posts",
+      "schema": "public",
+      "kind": "table",
+      "replicaIdentity": "default",
+      "columns": {
+        "id": {
+          "column": "id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        },
+        "authorId": {
+          "column": "author_id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "slug": {
+          "column": "slug",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "tags": {
+          "column": "tags",
+          "pgType": "text[]",
+          "decode": "scalarList:string",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        },
+        "meta": {
+          "column": "meta",
+          "pgType": "jsonb",
+          "decode": "json",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        },
+        "publishedAt": {
+          "column": "published_at",
+          "pgType": "timestamp with time zone",
+          "decode": "date",
+          "nullable": true,
+          "auto": false,
+          "generated": false
+        },
+        "deletedAt": {
+          "column": "deleted_at",
+          "pgType": "timestamp with time zone",
+          "decode": "date",
+          "nullable": true,
+          "auto": false,
+          "generated": false
+        },
+        "createdAt": {
+          "column": "created_at",
+          "pgType": "timestamp with time zone",
+          "decode": "date",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        }
+      },
+      "primaryKey": [
+        "id"
+      ],
+      "uniques": {
+        "slug": [
+          "slug"
+        ]
+      },
+      "relations": {
+        "Author": {
+          "kind": "belongsTo",
+          "target": "AuthorsBase",
+          "pairs": [
+            [
+              "authorId",
+              "id"
+            ]
+          ]
+        },
+        "Comments": {
+          "kind": "hasMany",
+          "target": "CommentsBase",
+          "pairs": [
+            [
+              "id",
+              "postId"
+            ]
+          ]
+        },
+        "PostsI18ns": {
+          "kind": "hasMany",
+          "target": "PostsI18nBase",
+          "pairs": [
+            [
+              "id",
+              "postId"
+            ]
+          ]
+        }
+      }
+    },
+    "PostsI18nBase": {
+      "name": "PostsI18n",
+      "table": "posts_i18n",
+      "schema": "public",
+      "kind": "table",
+      "replicaIdentity": "default",
+      "columns": {
+        "postId": {
+          "column": "post_id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "lang": {
+          "column": "lang",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "title": {
+          "column": "title",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "body": {
+          "column": "body",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        }
+      },
+      "primaryKey": [
+        "postId",
+        "lang"
+      ],
+      "uniques": {},
+      "relations": {
+        "Post": {
+          "kind": "belongsTo",
+          "target": "PostsBase",
+          "pairs": [
+            [
+              "postId",
+              "id"
+            ]
+          ]
+        }
+      }
+    }
+  }
+}
