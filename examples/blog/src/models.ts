@@ -1,28 +1,16 @@
 // cosmo entry file — user-owned. `cosmo pull` appends stubs for new tables
 // but never edits existing lines; every model gets its public name and the
 // semantics the database cannot know here.
-import type {
-  Auto,
-  BelongsTo,
-  DeletedAt,
-  HasMany,
-  I18nTable,
-  Json,
-  ModelEntry,
-} from 'cosmo';
+import type { Auto, DeletedAt, I18nTable, Json, ModelEntry } from 'cosmo';
 import type { AuthorsBase, CommentsBase, PostsBase } from './models.base.ts';
 
-// Relations in the base file point at the *Base interfaces. Redeclare the ones
-// that target an extended model so its authored members (here: Post's
-// translated columns, narrowed JSON and soft-delete marker) are visible
-// through `include` and nested writes.
-export interface Author extends AuthorsBase {
-  Posts: HasMany<Post, 'Author'>;
-}
+// Relations in the base file point at the *Base interfaces; the client
+// resolves each to the registered model that extends it, so Post's authored
+// members below are visible through `include`, filters and nested writes on
+// Author and Comment without any redeclaration here.
+export interface Author extends AuthorsBase {}
 
-export interface Comment extends CommentsBase {
-  Post: BelongsTo<Post, 'id', 'Comments', Comment, 'postId'>;
-}
+export interface Comment extends CommentsBase {}
 
 export interface Post extends PostsBase {
   // Narrow the JSONB column to its real shape.

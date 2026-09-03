@@ -68,11 +68,16 @@ read may miss:
   (`Author extends AuthorsBase`, registered as `author`); rename anything you
   like. Only the entry file and its `Models` registration are read by
   `generate`, so `pull` can keep regenerating underneath.
-- **Redeclare relations that point at an extended model.** The base file's
-  relations reference `*Base` types. `Post` adds translated columns, a narrowed
-  JSON shape and a soft-delete marker, so `Author.Posts` and `Comment.Post` are
-  redeclared to target `Post`; otherwise `include: { Posts: … }` would only see
-  the base columns. The runtime resolves targets by table identity either way.
+- **Relations see your entry models.** The base file's relations reference
+  `*Base` types, but `Post` adds translated columns, a narrowed JSON shape and a
+  soft-delete marker, and `include: { Posts: … }` on an author sees all of them:
+  the client resolves each relation target to the registered model that extends
+  it (the runtime matches by table identity, the types by assignability). Only
+  when two registered models are both assignable to one base — two tables with
+  identical columns and relations — does a target stay on its base; redeclare
+  that one relation in the entry file (`Posts: HasMany<Post, 'Author'>`) to
+  pick. `ClientModel<Models, 'post'>` names what `client.post` is typed against,
+  for annotations.
 
 `generate` hashes the entry and base files into the artifact, so a formatter
 pass over them (Prettier, `deno fmt`) makes the artifact stale: run

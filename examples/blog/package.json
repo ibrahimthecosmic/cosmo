@@ -12,7 +12,7 @@
     "start": "node src/main.ts"
   },
   "dependencies": {
-    "cosmo": "github:ibrahimthecosmic/cosmo#09683f1cb4affad850ce87a4355be7e7697d047b"
+    "cosmo": "github:ibrahimthecosmic/cosmo#0018ebbdb9744adb6a36ebec91ac9e4fe031161e"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",

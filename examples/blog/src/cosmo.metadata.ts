@@ -4,7 +4,7 @@ import type { CosmoMetadata } from 'cosmo';
 export const metadata = {
   version: 1,
   sourceHash:
-    '865b80dcc4401cd5eebc08da1ee91b58360ae468daac1ec06bc122efdacb0c20',
+    'f39e4182acd7925bb62a202cb347ecd516d58a5f6e49c1bed68b55a9259c9ca7',
   models: {
     author: {
       table: 'authors',
@@ -49,14 +49,14 @@ export const metadata = {
         email: ['email'],
       },
       relations: {
-        Posts: {
-          kind: 'hasMany',
-          target: 'post',
-          pairs: [['id', 'authorId']],
-        },
         Comments: {
           kind: 'hasMany',
           target: 'comment',
+          pairs: [['id', 'authorId']],
+        },
+        Posts: {
+          kind: 'hasMany',
+          target: 'post',
           pairs: [['id', 'authorId']],
         },
       },
@@ -111,15 +111,15 @@ export const metadata = {
       primaryKey: ['id'],
       uniques: {},
       relations: {
-        Post: {
-          kind: 'belongsTo',
-          target: 'post',
-          pairs: [['postId', 'id']],
-        },
         Author: {
           kind: 'belongsTo',
           target: 'author',
           pairs: [['authorId', 'id']],
+        },
+        Post: {
+          kind: 'belongsTo',
+          target: 'post',
+          pairs: [['postId', 'id']],
         },
       },
       replicaIdentity: 'default',
