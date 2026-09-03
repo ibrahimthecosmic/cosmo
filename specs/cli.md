@@ -124,9 +124,21 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
   redeclare a property with a compatible type. Incompatible overrides fail
   `deno task check` — the type system is the merge conflict detector.
 - Relation properties in base interfaces reference `*Base` types; because the
-  client consumes models through the `Models` registration, `generate` resolves
-  relation targets to their **entry-file models** by matching table identity, so
-  authored semantics apply through relation traversal too.
+  client consumes models through the `Models` registration, relation targets
+  resolve to their **entry-file models** on both sides, so authored semantics
+  apply through relation traversal too. `generate` matches by table identity.
+  The types match by assignability (`ClientModel<Models, K>`,
+  `src/types/client.ts`): each relation target becomes the one registered model
+  assignable to it, recursively, at the client boundary — `include`, nested
+  `select`, relation filters, `orderBy`, nested writes and results all see the
+  entry model. No registered match (an unregistered table, e.g. a derived i18n
+  table) or more than one (two tables with identical columns _and_ relations,
+  the only way two entry models are both assignable to one base) keeps the
+  declared `*Base` target; the escape hatch is to redeclare that relation in the
+  entry file against the entry model. `ClientModel<Models, K>` is exported so a
+  query's row type can be named exactly
+  (`Result<ClientModel<Models, 'post'>,
+  …>`).
 
 ### `cosmo pull`
 

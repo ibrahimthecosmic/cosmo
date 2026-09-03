@@ -25,6 +25,14 @@
 //   per-line to stay stable under `deno fmt`.
 
 import type { Models } from './models.ts';
+import type {
+  Left,
+  PostsI18nBase,
+  Right,
+  SplitModels,
+  TieFixedModels,
+  TieModels,
+} from './models.split.ts';
 import { customFrom, defineCustom } from '../src/mod.ts';
 import type {
   AggregateQuery,
@@ -32,6 +40,7 @@ import type {
   Auto,
   BelongsTo,
   Client,
+  ClientModel,
   CosmoMetadata,
   CreatePayload,
   CustomConfig,
@@ -3767,3 +3776,176 @@ type _sdGroupsIsPage = Expect<
 const _sdPlain = client.user.findOne({ where: { id: 1 } });
 type _sdPlainData = Expect<Eq<SubscriptionData<typeof _sdPlain>, never>>;
 type _sdPlainQuery = Expect<Eq<SubscriptionQuery<typeof _sdPlain>, never>>;
+
+// ---------------- Relation targets resolve to entry models (backlog B1) ------
+//
+// `tests/models.split.ts` is the pull/entry split a real project has: base
+// relations point at `*Base` interfaces, the entry file adds translated
+// columns, a narrowed Json, a DeletedAt election and a Custom column. The
+// client resolves every relation target to the registered entry model
+// (`ClientModel`, client.ts), so authored semantics apply through include,
+// select, where, orderBy, nested writes and results.
+declare const split: Client<SplitModels>;
+type SplitPost = ClientModel<SplitModels, 'post'>;
+
+// The public handle: relation members carry the entry model, recursively.
+type _b1Handle1 = Expect<
+  Eq<Unwrap<SplitPost['Comments'][number]['Post']['title']>, string>
+>;
+type _b1Handle2 = Expect<
+  Eq<
+    Unwrap<ClientModel<SplitModels, 'author'>['Posts'][number]['meta']>,
+    { readingMinutes?: number; cover?: string }
+  >
+>;
+// An unregistered table (the derived i18n table) keeps its declared base…
+type _b1Fallback1 = Expect<
+  Eq<Has<'lang', SplitPost['PostsI18ns'][number]>, true>
+>;
+type _b1Fallback2 = Expect<
+  Eq<SplitPost['PostsI18ns'][number] extends PostsI18nBase ? true : false, true>
+>;
+// …while its own relations still resolve.
+type _b1Fallback3 = Expect<
+  Eq<Unwrap<SplitPost['PostsI18ns'][number]['Post']['title']>, string>
+>;
+
+// include / nested select see the entry model's members.
+const _b1Rows = await split.author.findMany({
+  include: {
+    Posts: { select: { id: true, title: true, meta: true } },
+    Profile: { select: { gravatar: true } },
+  },
+});
+type _b1Include1 = Expect<
+  Eq<typeof _b1Rows[number]['Posts'][number], {
+    id: number;
+    title: string;
+    meta: { readingMinutes?: number; cover?: string };
+  }>
+>;
+type _b1Include2 = Expect<
+  Eq<typeof _b1Rows[number]['Profile'], { gravatar: string } | null>
+>;
+// The row type is nameable through ClientModel.
+type _b1Named = Expect<
+  Eq<
+    typeof _b1Rows[number],
+    Result<ClientModel<SplitModels, 'author'>, undefined, undefined, {
+      Posts: { select: { id: true; title: true; meta: true } };
+      Profile: { select: { gravatar: true } };
+    }>
+  >
+>;
+
+// Two levels deep, through a to-one.
+const _b1Deep = await split.comment.findMany({
+  include: { Post: { include: { Author: { select: { name: true } } } } },
+});
+type _b1Deep1 = Expect<Eq<typeof _b1Deep[number]['Post']['title'], string>>;
+type _b1Deep2 = Expect<
+  Eq<typeof _b1Deep[number]['Post']['Author'], { name: string }>
+>;
+
+// where / orderBy through relations.
+split.author.findMany({
+  where: { Posts: { some: { title: { contains: 'cosmo' } } } },
+  orderBy: { name: 'asc' },
+});
+split.comment.findMany({ orderBy: { Post: { title: 'asc' } } });
+split.author.findMany({
+  where: {
+    Posts: {
+      some: {
+        // @ts-expect-error not a column on the entry model either
+        nope: { contains: 'x' },
+      },
+    },
+  },
+});
+
+// The DeletedAt election crosses the relation: the knob exists on Posts…
+split.author.findMany({ include: { Posts: { withDeleted: true } } });
+// …and stays rejected on a model without one.
+split.author.findMany({
+  include: {
+    Comments: {
+      // @ts-expect-error Comment has no DeletedAt column
+      withDeleted: true,
+    },
+  },
+});
+
+// Nested writes: the entry's translated columns are required on create.
+split.author.create({
+  data: {
+    email: 'a@example.com',
+    name: 'A',
+    Posts: { create: { data: [{ slug: 'hello', title: 'Hello', body: '…' }] } },
+  },
+});
+split.author.create({
+  data: {
+    email: 'a@example.com',
+    name: 'A',
+    Posts: {
+      create: {
+        // @ts-expect-error `title` and `body` are required (entry model)
+        data: [{ slug: 'hello' }],
+      },
+    },
+  },
+});
+split.comment.create({
+  data: {
+    body: 'first',
+    Author: { connect: { where: { id: 1 } } },
+    Post: { create: { slug: 's', title: 't', body: 'b', authorId: 1 } },
+  },
+});
+
+// Through relations resolve both ends.
+const _b1Through = await split.post.findMany({
+  include: { Tags: { select: { label: true } } },
+  where: { Tags: { some: { label: { startsWith: 'c' } } } },
+});
+type _b1Through1 = Expect<
+  Eq<typeof _b1Through[number]['Tags'], { label: string }[]>
+>;
+
+// Polymorphic: each union member and each DiscMap value resolves on its own,
+// so the discriminator still narrows — to the entry models.
+const _b1Rev = await split.revision.findMany({ include: { Record: true } });
+const _b1RevRow = _b1Rev[0];
+if (_b1RevRow.entity === 'Post') {
+  _b1RevRow.Record.title;
+  const _b1Meta: { readingMinutes?: number; cover?: string } =
+    _b1RevRow.Record.meta;
+  // @ts-expect-error narrowed to Post — Comment's field isn't visible
+  _b1RevRow.Record.postId;
+}
+if (_b1RevRow.entity === 'Comment') {
+  _b1RevRow.Record.body;
+  // @ts-expect-error narrowed to Comment — Post's translated column isn't
+  _b1RevRow.Record.title;
+}
+
+// A tie keeps the declared base: Left and Right are identical tables, so
+// neither `*Base` has a unique registered match and `Owner` stays on the
+// bases — the pre-B1 view, nothing narrower and nothing wrong.
+declare const tie: Client<TieModels>;
+const _b1Tie = await tie.link.findMany({ include: { Owner: true } });
+_b1Tie[0].Owner.name;
+// @ts-expect-error `label` is an entry-file column; the tie kept the base
+_b1Tie[0].Owner.label;
+// The escape hatch: the entry file redeclares the relation against the entry
+// models, and the resolution is the identity on an already-entry target.
+declare const tieFixed: Client<TieFixedModels>;
+const _b1Fixed = await tieFixed.link.findMany({ include: { Owner: true } });
+const _b1Label: string = _b1Fixed[0].Owner.label;
+type _b1FixedOwner = Expect<
+  Eq<
+    UnwrapModel<ScalarPart<StripModelTags<Left | Right>>>,
+    UnwrapModel<ScalarPart<StripModelTags<typeof _b1Fixed[number]['Owner']>>>
+  >
+>;

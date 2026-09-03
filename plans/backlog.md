@@ -11,45 +11,6 @@ Ordering within a section is by judged value, highest first.
 implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
-## Type layer
-
-### B1 — Authored semantics do not cross relations at the type level
-
-- **Found:** 2026-09-03, `examples/blog/` (first typed consumer).
-- **What a user hits:** `pull` emits relations that target `*Base` interfaces
-  (`Posts: HasMany<PostsBase, 'Author'>`). Members added or narrowed in the
-  entry file — translated columns from `I18nTable`, a narrowed `Json<Shape>`, a
-  `DeletedAt` election, `Custom` columns — are not visible through `include`,
-  nested writes or relation filters. Concretely,
-  `include: { Posts: { select: { title: true } } }` fails to type-check when
-  `title` is a translated column declared on `Post`.
-- **Why the suite missed it:** the e2e client runs untyped (`Loose`), and
-  `tests/type-tests.ts` uses hand-written models, not the pull/entry split.
-- **Spec state:** `specs/cli.md` "Relation properties in base interfaces
-  reference `*Base` types; … `generate` resolves relation targets to their
-  entry-file models" — true for the runtime, silent about the types.
-- **Workaround (in the example):** redeclare each affected relation in the entry
-  file: `Posts: HasMany<Post, 'Author'>`,
-  `Post: BelongsTo<Post, 'id', 'Comments', Comment, 'postId'>`.
-- **Candidate fixes:**
-  1. _Scaffold emits the redeclarations._ `pull` knows the entry names it
-     scaffolds, so each stub could carry its relations retargeted to entry
-     models. Cheap; but stubs are append-only, so once the user renames a stub
-     the emitted lines go stale and become the user's to maintain — the
-     redeclaration then is just documented convention.
-  2. _Type-level resolution through the `Models` registration._ Every
-     relation-traversing type (`Include`, `IncludeResult`, `Where` relation
-     arms, `CreatePayload`/`UpdatePayload` relation ops, `OrderBy` relation
-     arms) maps a relation's target `T` to the registered model assignable to it
-     (`{ [K in keyof M]: M[K]['withRelations'] extends T ? … }[keyof M]`),
-     falling back to `T` when none matches. Makes the spec sentence true for the
-     types; touches the whole pinned type layer and threads `M` through types
-     that today take only `Model`. Needs an interview and the probe → fix → pin
-     loop.
-- **Recommendation:** interview first; (2) is the right end state, (1) or the
-  documented convention is the stopgap. Either way, add a split-file model set
-  to `tests/type-tests.ts` so the gap is pinned.
-
 ## CLI
 
 ### B4 — `generate --check` goes stale after a formatter pass

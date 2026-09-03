@@ -59,6 +59,43 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    would have to be re-opened. Both are scope additions and get an interview
    before any code.
 
+## Relation targets at the type level (backlog B1, 2026-09-04)
+
+The first typed consumer found that authored semantics did not cross relations
+in the types: `pull` emits relations against `*Base` interfaces, so
+`include: { Posts: { select: { title: true } } }` failed when `title` was a
+translated column declared on the entry model. Decided (interview) and landed:
+
+- **Resolve once, at the client boundary.** `ClientModel<M, K>`
+  (`src/types/client.ts`) rewrites every relation member of a registered model —
+  `Ref`, `Self`, `Through`, DiscMap values, per union member, `null` kept — to
+  the registered entry model, recursively and lazily. `BaseClient`, the view
+  clients, the transaction clients and the Custom registry all build on it; the
+  17 relation-traversing sites in `inputs.ts` and `ModelClient` are untouched.
+- **Structural match, unique or fall back.** The target becomes the one
+  registered `withRelations` type assignable to it. None (an unregistered table)
+  or several keep the declared base — today's behaviour — and the entry-file
+  redeclaration is the documented escape hatch. A tie needs two entry models
+  both assignable to one base, i.e. identical columns _and_ relations (relation
+  keys and targets take part in the check), pinned by `TieModels` in
+  `tests/models.split.ts`.
+- **`ClientModel` is public** so a row type can be named precisely.
+- **Check-time budget held after one fix.** Cold `deno task check`: 8.3 s → 8.7
+  s; tsc instantiations on the type suite 751K → 855K. The first cut hit TS2589
+  (6.1M instantiations, 22 s) at `defineCustom` alone: while `D` is still being
+  inferred, the naked `Deps extends Select<Model>` in `CustomResolver`'s rows
+  type is a deferred conditional whose constraint TS computes by substituting
+  the whole `Select` of the resolved model — the entire schema graph. The tuple
+  form `[Deps] extends [Select<Model>]` defers without the substitution; the
+  Custom registry also reads keys and args from the raw registration and only
+  rows from the resolved model.
+- **Proof.** `tests/models.split.ts` is the pull/entry split as a fixture
+  (translated columns, narrowed Json, DeletedAt, Custom, through relations, a
+  polymorphic target, a tie and its escape hatch); the B1 section of
+  `type-tests.ts` pins include/select/where/orderBy/nested writes/results
+  against it. `examples/blog/` dropped its three redeclarations and runs
+  unchanged on Node and Deno.
+
 ## What CI found on the example (2026-09-03)
 
 The `example` job's first run failed at "Schema round-trip is current":
@@ -103,9 +140,10 @@ name; `tests/unit/naming_test.ts` pins the rule table).
 every step on the first run, on both runtimes; the friction was all at the edges
 the e2e suite cannot see (it drives the client untyped and never installs the
 package). The findings are tracked as items in **`plans/backlog.md`**: the
-type-level relation-target gap (B1), the private-repo install path (B5), plural
-scaffold names (B3), formatter-induced artifact staleness (B4), the subscription
-payload utility type (B2), and the Prisma-shaped guesses that need a guide (B6).
+type-level relation-target gap (B1, landed 2026-09-04), the private-repo install
+path (B5), plural scaffold names (B3), formatter-induced artifact staleness
+(B4), the subscription payload utility type (B2), and the Prisma-shaped guesses
+that need a guide (B6).
 
 Confirmed good: `node src/main.ts` runs the Deno-style source unchanged (Node 26
 type stripping + `.ts` import extensions); `pull` is byte-for-byte idempotent;

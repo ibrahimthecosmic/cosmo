@@ -2,13 +2,19 @@
 import type { Sql } from 'postgres';
 import type { UnionToIntersection } from 'utility-types';
 import type {
+  BelongsToTag,
   CustomKey,
   CustomSqlKey,
   CustomSqlTag,
   CustomTag,
   DeletedAtKey,
+  HasManyTag,
+  HasManyThroughTag,
+  HasOneTag,
+  HasOneThroughTag,
   MaterializedTag,
   PKeyPart,
+  RelationTag,
   ScalarKey,
   ScalarPart,
   StripModelTags,
@@ -83,6 +89,119 @@ export type ModelEntry<Model, I18n = never> = [I18n] extends [never] ? {
     withRelations: Model;
     i18n: I18n;
   };
+
+// Relation targets resolve to registered models (specs/cli.md "Relation
+// properties in base interfaces reference `*Base` types"). A pulled base file
+// can only point relations at other `*Base` interfaces; the semantics a user
+// authors in the entry file (translated columns, a narrowed `Json`, a
+// `DeletedAt` election, `Custom` columns) live on the entry model that
+// extends the base. The runtime resolves targets by table identity; the types
+// do the equivalent here, once per model, at the client boundary: every
+// relation member of a model is re-pointed at the registered entry model that
+// is assignable to its declared target, recursively (lazily — each level
+// instantiates when a query traverses it). The match is structural — the one
+// registered `withRelations` type assignable to the target. Two candidates
+// (one table's entry model also assignable to another's base, the polymorphic
+// superset case) tie, and a tie — like no candidate at all (an unregistered
+// table such as a derived i18n table) — keeps the declared target, which is
+// exactly today's behaviour; the escape hatch is to redeclare the relation
+// against the entry model in the entry file. `null` (a nullable to-one) and
+// union members (a polymorphic `BelongsTo`) resolve per member.
+type IsUnion<T, U = T> = T extends unknown ? [U] extends [T] ? false : true
+  : never;
+
+type RegisteredKey<M extends ModelsCombined, Ref> = {
+  [K in keyof M]: M[K]['withRelations'] extends Ref ? K : never;
+}[keyof M];
+
+type Registered<M extends ModelsCombined, Ref> = RegisteredKey<M, Ref> extends
+  infer K ? [K] extends [never] ? Ref
+  : IsUnion<K> extends true ? Ref
+  : M[K & keyof M]['withRelations']
+  : Ref;
+
+type Retarget<M extends ModelsCombined, Ref> = Ref extends null ? null
+  : Ref extends object ? ResolveModel<M, Registered<M, Ref>>
+  : Ref;
+
+// The polymorphic DiscMap: `never` (no discriminator) stays `never`.
+type RetargetMap<M extends ModelsCombined, Map> = [Map] extends [never] ? never
+  : { [K in keyof Map]: Retarget<M, Map[K]> };
+
+// The Has* arms spell the tag object out instead of going through the
+// taggers: `HasOneTag<Ref, Rel extends RelationKey<Ref>>` cannot be proven
+// for an inferred `Rel` against a not-yet-instantiated resolved `Ref`.
+type RetargetRelation<M extends ModelsCombined, T> = T extends BelongsToTag<
+  infer Ref,
+  infer RefCal,
+  infer ReverseRel,
+  infer Self,
+  infer SelfCal,
+  infer DiscKey,
+  infer DiscMap
+> ?
+    & Retarget<M, Ref>
+    & BelongsToTag<
+      Retarget<M, Ref>,
+      RefCal,
+      ReverseRel,
+      Retarget<M, Self>,
+      SelfCal,
+      DiscKey,
+      RetargetMap<M, DiscMap>
+    >
+  : T extends HasOneTag<infer Ref, infer Rel> ? Retarget<M, Ref> & {
+      __hasOne: true;
+      __hasOneRef: Retarget<M, Ref>;
+      __hasOneRel: Rel;
+    }
+  : T extends HasManyTag<infer Ref, infer Rel> ? Retarget<M, Ref>[] & {
+      __hasMany: true;
+      __hasManyRef: Retarget<M, Ref>;
+      __hasManyRel: Rel;
+    }
+  : T extends HasOneThroughTag<
+    infer Ref,
+    infer RefCal,
+    infer ReverseRel,
+    infer Through,
+    infer ThroughCal
+  > ?
+      & Retarget<M, Ref>
+      & HasOneThroughTag<
+        Retarget<M, Ref>,
+        RefCal,
+        ReverseRel,
+        Retarget<M, Through>,
+        ThroughCal
+      >
+  : T extends HasManyThroughTag<
+    infer Ref,
+    infer RefCal,
+    infer ReverseRel,
+    infer Through,
+    infer ThroughCal
+  > ?
+      & Retarget<M, Ref>[]
+      & HasManyThroughTag<
+        Retarget<M, Ref>,
+        RefCal,
+        ReverseRel,
+        Retarget<M, Through>,
+        ThroughCal
+      >
+  : T;
+
+export type ResolveModel<M extends ModelsCombined, T> = {
+  [K in keyof T]: T[K] extends RelationTag ? RetargetRelation<M, T[K]> : T[K];
+};
+
+/** The model `client[K]` is typed against: the registered `withRelations`
+ * model with every relation target resolved to its registered entry model.
+ * `Result<ClientModel<Models, 'post'>, …>` names a query's return type
+ * precisely; `Result<Post, …>` names the entry interface's view of it. */
+export type ClientModel<M extends ModelsCombined, K extends keyof M> =
+  ResolveModel<M, M[K]['withRelations']>;
 
 // Client-level i18n configuration (specs/i18n.md): `langs` is the union of
 // ISO codes every `lang` knob accepts; `defaultLang` is what an omitted lang
@@ -407,16 +526,16 @@ export type BaseClient<
   & {
     [Key in keyof M]: M[Key]['withRelations'] extends MaterializedTag
       ? MaterializedViewClient<
-        StripModelTags<M[Key]['withRelations']>,
+        StripModelTags<ClientModel<M, Key>>,
         L['langs'],
         HasI18nEntry<M[Key]>
       >
       : M[Key]['withRelations'] extends ViewTag ? ReadonlyModelClient<
-          StripModelTags<M[Key]['withRelations']>,
+          StripModelTags<ClientModel<M, Key>>,
           L['langs'],
           HasI18nEntry<M[Key]>
         >
-      : ModelClient<M[Key]['withRelations'], L['langs'], HasI18nEntry<M[Key]>>;
+      : ModelClient<ClientModel<M, Key>, L['langs'], HasI18nEntry<M[Key]>>;
   }
   // Raw SQL, available on every client flavor including both transaction
   // clients — a typed transaction shouldn't be unable to carry raw SQL
@@ -453,10 +572,18 @@ export type CustomResolver<
   // can rely on it — and it is what makes these precisely-typed resolvers
   // assignable to the deps-agnostic registry entries below (whose rows are
   // the PK row alone, checked bivariantly via method syntax).
+  // `[Deps] extends [Select<Model>]` is non-distributive on purpose. While
+  // `defineCustom` is still inferring `D`, `Deps` is an open type variable
+  // and a naked `Deps extends Select<Model>` is a deferred conditional whose
+  // constraint TS computes by substituting the whole `Select<Model>` — on
+  // the resolved model that walks Select/Where/OrderBy of every relation
+  // target, the entire schema graph (14 s and 5M+ instantiations on the type
+  // suite, TS2589). The tuple form defers without that substitution; `Deps`
+  // is never a union here.
   resolve(
     rows: (
       & UnwrapModel<PKeyPart<Model>>
-      & Result<Model, Deps extends Select<Model> ? Deps : undefined>
+      & Result<Model, [Deps] extends [Select<Model>] ? Deps : undefined>
     )[],
     args: Args,
   ): Promise<Value[]> | Value[];
@@ -483,9 +610,11 @@ type CustomSqlArgsOf<Column> = NonNullable<Column> extends CustomSqlTag<infer A>
 // guaranteed shape — the PK row; method syntax keeps the check bivariant, so
 // a deps-precise CustomResolver (whose rows extend the PK row) assigns.
 // Value and Args stay exact either way.
-type RegistryResolvers<Model> = {
+// `Model` is the raw registration (keys, args, values); `Rows` the resolved
+// model (`ClientModel`) that types what a resolver reads — see `ModelOf`.
+type RegistryResolvers<Model, Rows = Model> = {
   [Col in CustomKey<Model>]: {
-    deps?: DepsSelect<Model>;
+    deps?: DepsSelect<Rows>;
     resolve(
       rows: UnwrapModel<PKeyPart<Model>>[],
       args: CustomArgsOf<Model[Col]>,
@@ -496,7 +625,11 @@ type RegistryResolvers<Model> = {
 // One model's entry: both maps are total, and a model without a flavor of
 // custom column cannot carry that map at all (`?: never`). `Resolvers` is
 // the seam `defineCustom` swaps its deps-precise map into.
-type CustomEntry<Model, Resolvers = RegistryResolvers<Model>> =
+type CustomEntry<
+  Model,
+  Rows = Model,
+  Resolvers = RegistryResolvers<Model, Rows>,
+> =
   & ([CustomKey<Model>] extends [never] ? { resolvers?: never }
     : { resolvers: Resolvers })
   & ([CustomSqlKey<Model>] extends [never] ? { expressions?: never }
@@ -508,17 +641,25 @@ type CustomEntry<Model, Resolvers = RegistryResolvers<Model>> =
       };
     });
 
+// Resolver rows are typed on the resolved model (relation deps see entry
+// models); the key computations (which columns are Custom, their args) read
+// the raw registration — resolution cannot change them, and computing them
+// on the resolved model makes `defineCustom`'s inference instantiate the
+// resolution over the whole registry while `K` is still open (TS2589).
 type ModelOf<M extends ModelsCombined, K extends keyof M> = StripModelTags<
+  ClientModel<M, K>
+>;
+type RawModelOf<M extends ModelsCombined, K extends keyof M> = StripModelTags<
   M[K]['withRelations']
 >;
 
 export type CustomConfig<M extends ModelsCombined> = {
   [
     Key in keyof M as [
-      CustomKey<ModelOf<M, Key>>,
-      CustomSqlKey<ModelOf<M, Key>>,
+      CustomKey<RawModelOf<M, Key>>,
+      CustomSqlKey<RawModelOf<M, Key>>,
     ] extends [never, never] ? never : Key
-  ]: CustomEntry<ModelOf<M, Key>>;
+  ]: CustomEntry<RawModelOf<M, Key>, ModelOf<M, Key>>;
 };
 
 // ---------------------- Class statics (specs/class-statics.md) ------------
@@ -527,7 +668,7 @@ export type CustomConfig<M extends ModelsCombined> = {
  * — and one class's `cosmo` static — must be. A model without custom columns
  * has the empty slice (`{ resolvers?: never; expressions?: never }`). */
 export type ModelCustomConfig<M extends ModelsCombined, K extends keyof M> =
-  CustomEntry<ModelOf<M, K>>;
+  CustomEntry<RawModelOf<M, K>, ModelOf<M, K>>;
 
 /** The statics `customFrom` reads off a class: the model key `generate
  * --classes` emits, and — on a subclass that configures its model — the
@@ -581,7 +722,7 @@ type DepsArg<X, Model> = X extends DepsSelect<Model> ? Writable<X> & X
 
 /** The deps map `defineCustom` infers: one slot per Custom column. */
 export type CustomDeps<M extends ModelsCombined, K extends keyof M> = Record<
-  CustomKey<ModelOf<M, K>>,
+  CustomKey<RawModelOf<M, K>>,
   unknown
 >;
 
@@ -591,12 +732,12 @@ export type CustomDeps<M extends ModelsCombined, K extends keyof M> = Record<
 // were the whole map the type variable); keys outside the model's Custom
 // columns collapse to `never`, so an unknown column is rejected where it is
 // written.
-type PreciseResolvers<Model, D> = {
+type PreciseResolvers<Model, Rows, D> = {
   [Col in keyof D]: Col extends CustomKey<Model> ? CustomResolver<
-      Model,
+      Rows,
       Unwrap<Model[Col]>,
       CustomArgsOf<Model[Col]>,
-      DepsArg<D[Col], Model>
+      DepsArg<D[Col], Rows>
     >
     : never;
 };
@@ -607,7 +748,11 @@ export type DefineCustomConfig<
   M extends ModelsCombined,
   K extends keyof M,
   D extends CustomDeps<M, K>,
-> = CustomEntry<ModelOf<M, K>, PreciseResolvers<ModelOf<M, K>, D>>;
+> = CustomEntry<
+  RawModelOf<M, K>,
+  ModelOf<M, K>,
+  PreciseResolvers<RawModelOf<M, K>, ModelOf<M, K>, D>
+>;
 
 /** What `defineCustom<M>()` returns: `define(model, config)` — the model key
  * as a value so `K` and the deps map infer together (TS infers all type
