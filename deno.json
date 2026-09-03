@@ -21,7 +21,8 @@
     "node_modules/",
     ".coverage/",
     "examples/*/node_modules/",
-    "examples/*/pnpm-lock.yaml"
+    "examples/*/pnpm-lock.yaml",
+    "pnpm-lock.yaml"
   ],
   "compilerOptions": {
     "module": "esnext",

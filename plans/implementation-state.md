@@ -73,10 +73,8 @@ are choices. Smaller open items (friction, gaps, ideas) live in
   which is why the Deno suite never saw it. Fixed in the fork (`../postgres`,
   `src/connection.js#closed`: settle a pending `ended` when nothing is left to
   do; regression test "End settles while a connection is still failing to
-  connect"). **Needs a fork release**: commit, tag `v3.7.3`, push, then bump
-  `package.json` to `#v3.7.3` and `pnpm install`; until then the `e2e-node` job
-  fails on `cli: unreachable URL` (the per-test `--test-timeout` in `pnpm test`
-  turns the hang into a failure).
+  connect"). Released as fork `v3.7.3` (`0aa3dda`) and pinned in `package.json`
+  the same day; the `e2e-node` job runs against it.
 
 ## What the dogfood found (2026-09-03)
 
