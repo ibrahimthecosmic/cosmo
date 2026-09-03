@@ -239,14 +239,16 @@ establishment for every connect except the slot's very first creation.
 - **`subscription-index.md`** / **`subscription-membership.md`**: unchanged —
   replayed transactions route through the same trie and matcher.
 - **`cli.md`**: `subscription-setup` gains `--drop-slot <name>`.
+- **`client-lifecycle.md`**: `$disconnect` keeps the slot; a stream loss is one
+  `error` per subscription per outage, resumed or not.
 - **`metadata.md`**: no artifact change; the slot is client configuration, not
   schema.
 
 ## Out of scope
 
 - Slot-lag monitoring or alerts from the runtime.
-- A client shutdown surface (`$disconnect`) — not introduced here; if one lands
-  later it must _not_ drop a durable slot by default.
+- Dropping the slot from the runtime: `client.$disconnect()`
+  (`client-lifecycle.md`) ends the stream and keeps the slot.
 - Multiple slots per client, or per-subscription slots.
 - Exactly-once processing.
 

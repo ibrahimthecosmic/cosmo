@@ -215,7 +215,11 @@ of them now so later milestones add no spec work.
   re-establishes — required for correctness under at-most-once delivery, and the
   universal answer to "did we miss something?". A client on a durable slot skips
   the reset when the slot resumed (the gap replays as ordinary invalidation) and
-  keeps it when the slot had to be recreated (`durable-slots.md`).
+  keeps it when the slot had to be recreated (`durable-slots.md`). A stream loss
+  reaches each registered subscription as **one** `error` (cosmo-worded, the
+  driver's error as `cause`) for the whole outage, however many reconnect
+  attempts it takes; recovery is signalled by data, not by a second event
+  (`client-lifecycle.md`).
 - First `subscribe()` on a client lazily verifies the publication exists (name
   from metadata/config); failure is a loud error naming the exact
   `cosmo subscription-setup` command (`cli.md`). No auto-create — that needs
@@ -274,6 +278,8 @@ of them now so later milestones add no spec work.
   predicate trie) and shared refresh execution across same-shape subscriptions.
 - **`durable-slots.md`**: the opt-in named replication slot — at-least-once
   delivery, the consumer's promise as the ack, reset only on a recreated slot.
+- **`client-lifecycle.md`**: `$disconnect` destroys every live subscription and
+  ends what cosmo created; one `error` per outage.
 - **`query-compilation.md`**: footprints in, compiled statements re-run on
   refresh.
 - **`metadata.md`**: table/schema mapping and `replicaIdentity` drive the

@@ -258,6 +258,27 @@ type-layer changes, no SQL text changes. Fork prerequisite first.
    step; temporary-mode steps untouched; coverage gate unchanged; Node smoke
    with a durable slot.
 
+## M12 — client lifecycle (adopted 2026-09-03)
+
+`specs/client-lifecycle.md` binds. One type-layer addition (probe → fix → pin)
+plus runtime changes in `mod.ts` / `live.ts` / `subscription.ts`; no SQL text
+changes.
+
+1. `src/types/client.ts`: `Client<M, L>` gains
+   `$disconnect(options?: { timeout?: number }): Promise<void>`; type-tests pin
+   presence on `Client`, absence on `TransactionClient`.
+2. `src/client/subscription.ts`: the `LiveContext` tracks this client's live
+   subscriptions; `src/client/live.ts`: keep the fork's subscription handle,
+   `stop()` (timers, queue, `unsubscribe()`, `register` throws), and the outage
+   flag — one cosmo-worded `error` with `cause` per outage, reset on
+   `onsubscribe`.
+3. `src/client/mod.ts`: `$disconnect` — destroy subscriptions, `engine.stop()`,
+   then `sql.end({ timeout })` only when cosmo constructed the instance;
+   idempotent.
+4. Acceptance per the spec's runtime notes (`lifecycle_test.ts`; the
+   walsender-kill steps in the live and durable suites assert one error per
+   subscription); Node smoke exits on its own; coverage gate unchanged.
+
 ## Deferred (settled as later, not lost)
 
 - ~~Class statics as config sugar~~ — specified as M10

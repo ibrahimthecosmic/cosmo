@@ -45,6 +45,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`statement-cache.md`](statement-cache.md)                 | compile once per query shape: `ctx.value` placeholders + extraction paths, shape-bit key, per-client LRU, shadow-mode equivalence proof.         |
 | [`class-statics.md`](class-statics.md)                     | custom-column config as class statics: emitted `cosmoModel`, `defineCustom` typing, `customFrom` assembling `CustomConfig` with checks.          |
 | [`durable-slots.md`](durable-slots.md)                     | opt-in named replication slot: at-least-once delivery, the consumer's promise as the ack, reset only when the slot was recreated, `--drop-slot`. |
+| [`client-lifecycle.md`](client-lifecycle.md)               | `client.$disconnect()` — end what cosmo created, keep a durable slot, never the caller's instance; one `error` per replication outage.           |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a
 table" is the supported modeling — see `tests/models.ts`) and **RLS/session
