@@ -6,6 +6,7 @@ import { dirname, join, relative } from 'node:path';
 import postgres from 'postgres';
 import { introspectTables, introspectTypes } from './introspect.ts';
 import { emitPull, renderEntryAppendix, renderEntryScaffold } from './emit.ts';
+import { entryNames } from './naming.ts';
 
 export interface PullOptions {
   url: string;
@@ -78,6 +79,9 @@ export async function pull(options: PullOptions): Promise<void> {
       !(name.endsWith('I18n') && modelSet.has(name.slice(0, -4)))
     );
     const importFrom = relativeImport(options.entryPath, entryImportPath);
+    // Stubs are singular (`User extends UsersBase`); collisions keep the
+    // table-literal name (naming.ts#entryNames).
+    const names = entryNames(emitted.models);
     if (!existsSync(options.entryPath)) {
       mkdirSync(dirname(options.entryPath), { recursive: true });
       writeFileSync(
@@ -87,6 +91,7 @@ export async function pull(options: PullOptions): Promise<void> {
           emitted.kinds,
           importFrom,
           options.importSource,
+          names,
         ),
       );
       options.log(`cosmo pull: scaffolded entry file → ${options.entryPath}`);
@@ -99,7 +104,8 @@ export async function pull(options: PullOptions): Promise<void> {
     if (missing.length === 0) return;
     writeFileSync(
       options.entryPath,
-      entryText + renderEntryAppendix(missing, emitted.kinds, importFrom),
+      entryText +
+        renderEntryAppendix(missing, emitted.kinds, importFrom, names),
     );
     options.log(
       `cosmo pull: appended ${missing.length} entry stub(s) → ` +

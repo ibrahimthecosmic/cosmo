@@ -204,6 +204,14 @@ as the spec'd null-cursor state (`pagination.md`), not an error.
 shapes; a live `groupBy` rides `PaginatedResult` (groups stay offset-only —
 `pagination.md`), degenerating to one page without `pageSize`.
 
+Two utility types read a surface's parameters back out: `SubscriptionData<S>` is
+the type of a `data` emission (`{ data; count }` for `PaginatedResult`,
+`{ data }` for `CursorPaginatedResult`, the result itself for a plain
+`Subscription`; `never` for a non-reactive promise) and `SubscriptionQuery<S>`
+the query the surface was opened with (what `patch` takes). They are the
+supported way to name a payload in application code — the query slot is
+invariant, so ad-hoc `S extends Subscription<unknown, infer R>` never matches.
+
 Implementation order (product decision): findMany/findOne/count first,
 paginate/cursor second, groupBy/aggregate last — the contract above covers all
 of them now so later milestones add no spec work.

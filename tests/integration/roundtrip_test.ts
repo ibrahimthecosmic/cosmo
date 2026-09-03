@@ -5,7 +5,7 @@
 // red when a model changes without regenerating; re-`pull` after a DB
 // migration touches only the base file (append-only entry scaffold).
 import { test } from '../runtime.ts';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import postgres from 'postgres';
 import { join } from 'node:path';
 import type { CosmoMetadata } from '../../src/types/mod.ts';
@@ -97,13 +97,21 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       );
       // Scaffold registered views/matviews with their brands.
       const entryText = readFileSync(entry, 'utf8');
+      // …under singular entry names (backlog B3): the base interface stays
+      // table-literal, the stub and its `Models` key are singular.
+      assertContains(entryText, 'export interface User extends UsersBase {}');
+      assertContains(entryText, 'user: ModelEntry<User>;');
       assertContains(
         entryText,
-        'articleStats: ModelEntry<View<ArticleStats>>;',
+        'export interface PageView extends PageViewsBase',
       );
       assertContains(
         entryText,
-        'trendingArticles: ModelEntry<MaterializedView<TrendingArticles>>;',
+        'articleStat: ModelEntry<View<ArticleStat>>;',
+      );
+      assertContains(
+        entryText,
+        'trendingArticle: ModelEntry<MaterializedView<TrendingArticle>>;',
       );
     });
 
@@ -126,6 +134,32 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       metadata = (await import(`file://${metadataPath}`)).metadata;
       assert(metadata.version === 1, 'artifact version');
       assert(metadata.sourceHash.length === 64, 'sourceHash is a sha256');
+    });
+
+    // The artifact is generated on one machine and `--check`ed on another:
+    // `sourceHash` must not depend on where the tree is checked out (it once
+    // hashed absolute paths, and CI's first run of examples/blog was "stale").
+    await t.step('--check agrees from a different checkout path', async () => {
+      const copy = makeProjectDir();
+      cpSync(dir, copy, { recursive: true });
+      const result = await runCli([
+        'generate',
+        '--base',
+        join(copy, 'models.base.ts'),
+        '--entry',
+        join(copy, 'models.ts'),
+        '--import',
+        importSource,
+        '--metadata',
+        join(copy, 'cosmo.metadata.ts'),
+        '--check',
+      ]);
+      assert(
+        result.code === 0,
+        `--check on the copied tree failed: ${result.err}\n${result.out}`,
+      );
+      assertContains(result.out, 'is current');
+      rmSync(copy, { recursive: true });
     });
 
     await t.step('metadata: identity, keys, kinds', () => {
@@ -406,7 +440,8 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       );
       assertContains(
         entryAfter,
-        'export interface Badges extends BadgesBase {}',
+        '// Models entry: badge: ModelEntry<Badge>\n' +
+          'export interface Badge extends BadgesBase {}',
       );
       assertContains(
         readFileSync(base, 'utf8'),

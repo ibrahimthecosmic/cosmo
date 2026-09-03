@@ -264,6 +264,27 @@ export interface CursorPaginatedResult<Model, Query, Result>
   prev(): void;
 }
 
+// Payload / query extractors for a reactive surface (specs/subscriptions.md):
+// `SubscriptionData<typeof sub>` is the type of a `data` emission,
+// `SubscriptionQuery<typeof sub>` the query it was opened with. Branched by
+// surface because TS infers `unknown` for the result slot when it matches a
+// PaginatedResult against the bare `Subscription<_, infer R>` shape (probed;
+// pinned in tests/type-tests.ts). `any` is required in the infer positions:
+// the query slot is invariant (`patch()` takes it, `query` returns it), so
+// `unknown` never matches.
+export type SubscriptionData<S> =
+  // deno-lint-ignore no-explicit-any
+  S extends PaginatedResult<any, infer R> ? { data: R[]; count: number }
+    // deno-lint-ignore no-explicit-any
+    : S extends CursorPaginatedResult<any, any, infer R> ? { data: R[] }
+    // deno-lint-ignore no-explicit-any
+    : S extends Subscription<any, infer R> ? R
+    : never;
+
+// deno-lint-ignore no-explicit-any
+export type SubscriptionQuery<S> = S extends Subscription<infer Q, any> ? Q
+  : never;
+
 // Precise aggregate results (specs/aggregates.md): every value is typed from
 // its column, and nullability is SQL-faithful. `aggregate()` (Grouped=false)
 // can see an empty set, so _avg/_sum/_min/_max are nullable; a groupBy group

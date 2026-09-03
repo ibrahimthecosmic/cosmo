@@ -34,9 +34,9 @@ comes after the milestones.
 - **Candidate fixes:**
   1. _Scaffold emits the redeclarations._ `pull` knows the entry names it
      scaffolds, so each stub could carry its relations retargeted to entry
-     models. Cheap; but stubs are append-only, so after the user renames
-     `Authors` → `Author` the emitted lines go stale and become the user's to
-     maintain — the redeclaration then is just documented convention.
+     models. Cheap; but stubs are append-only, so once the user renames a stub
+     the emitted lines go stale and become the user's to maintain — the
+     redeclaration then is just documented convention.
   2. _Type-level resolution through the `Models` registration._ Every
      relation-traversing type (`Include`, `IncludeResult`, `Where` relation
      arms, `CreatePayload`/`UpdatePayload` relation ops, `OrderBy` relation
@@ -50,30 +50,7 @@ comes after the milestones.
   documented convention is the stopgap. Either way, add a split-file model set
   to `tests/type-tests.ts` so the gap is pinned.
 
-### B2 — A `SubscriptionData<S>` utility type
-
-- **Found:** 2026-09-03, `examples/blog/src/main.ts#DataOf`.
-- **What a user hits:** extracting a subscription's `data` payload type needs
-  `S extends Subscription<any, infer R>`: `Q` sits in a contravariant position
-  (`patch(query)`), so `unknown` never matches, and `PaginatedResult` has to be
-  special-cased to `{ data: R[]; count: number }`.
-- **Fix:** export `SubscriptionData<S>` (and maybe `SubscriptionQuery<S>`) from
-  `src/types/results.ts`, pinned in `type-tests.ts`. Small.
-
 ## CLI
-
-### B3 — Singularize scaffolded model names
-
-- **Found:** 2026-09-03, `examples/blog/`.
-- **What a user hits:** `pull` scaffolds `Authors extends AuthorsBase` and
-  registers `authors: ModelEntry<Authors>`; every consumer renames to
-  `Author`/`author` by hand, and the base file's relation names (`PostsI18ns`)
-  inherit the plural.
-- **Fix:** an English singularizer in `src/cli/naming.ts` for the scaffolded
-  entry names and the `Models` keys (base interface names can stay table-literal
-  — they are generated and never typed by hand). Irregulars and uncountables
-  need a small table; a wrong guess is only a stub the user edits once. Pin in
-  `pull_test.ts`.
 
 ### B4 — `generate --check` goes stale after a formatter pass
 

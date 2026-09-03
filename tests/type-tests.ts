@@ -69,6 +69,8 @@ import type {
   Select,
   StripModelTags,
   Subscription,
+  SubscriptionData,
+  SubscriptionQuery,
   TransactionClient,
   TranslatableKey,
   TsVector,
@@ -3711,3 +3713,57 @@ customFrom(CsRogue);
 const _csFromWrong: CustomConfig<Models> = customFrom(CsPlace, {
   user: csPlace,
 });
+
+// ---------------- SubscriptionData / SubscriptionQuery (backlog B2) ---------
+// Payload and query extractors for every reactive surface. Pinned per surface
+// because inference through the bare `Subscription<_, infer R>` shape yields
+// `unknown` for PaginatedResult (which is why the type is branched).
+
+const _sdOne = client.user.findOne({
+  where: { id: 1 },
+  select: { id: true },
+  subscribe: true,
+});
+type _sdOneData = Expect<
+  Eq<SubscriptionData<typeof _sdOne>, { id: number } | null>
+>;
+type _sdOneQueryKeys = Expect<
+  Eq<Has<'where', SubscriptionQuery<typeof _sdOne>>, true>
+>;
+
+const _sdMany = client.user.findMany({ select: { id: true }, subscribe: true });
+type _sdManyData = Expect<
+  Eq<
+    SubscriptionData<typeof _sdMany>,
+    { data: { id: number }[]; count: number }
+  >
+>;
+// the query slot is the surface's declared query type (what `patch` takes),
+// not the literal the call was made with
+type _sdManyQuery = Expect<
+  Eq<Has<'page', SubscriptionQuery<typeof _sdMany>>, true>
+>;
+
+const _sdCursor = client.user.findMany({
+  cursor: { id: 1 },
+  take: 10,
+  orderBy: { id: 'asc' },
+  select: { id: true },
+  subscribe: true,
+});
+type _sdCursorData = Expect<
+  Eq<SubscriptionData<typeof _sdCursor>, { data: { id: number }[] }>
+>;
+
+const _sdCount = client.user.count({ subscribe: true });
+type _sdCountData = Expect<Eq<SubscriptionData<typeof _sdCount>, number>>;
+
+const _sdGroups = client.payment.groupBy({ by: ['status'], subscribe: true });
+type _sdGroupsIsPage = Expect<
+  Eq<Has<'count', SubscriptionData<typeof _sdGroups>>, true>
+>;
+
+// a lazy promise is not a subscription: both extractors collapse to never
+const _sdPlain = client.user.findOne({ where: { id: 1 } });
+type _sdPlainData = Expect<Eq<SubscriptionData<typeof _sdPlain>, never>>;
+type _sdPlainQuery = Expect<Eq<SubscriptionQuery<typeof _sdPlain>, never>>;

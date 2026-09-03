@@ -64,10 +64,10 @@ deno task check               # the same type-check under Deno
 Two things `src/models.ts` shows that the spec convention implies but a first
 read may miss:
 
-- **Model names are yours.** `pull` scaffolds `Authors extends AuthorsBase`; the
-  entry file renames to `Author`, `Post`, `Comment`. Only the entry file and its
-  `Models` registration are read by `generate`, so `pull` can keep regenerating
-  underneath.
+- **Model names are yours.** `pull` scaffolds a singular stub per table
+  (`Author extends AuthorsBase`, registered as `author`); rename anything you
+  like. Only the entry file and its `Models` registration are read by
+  `generate`, so `pull` can keep regenerating underneath.
 - **Redeclare relations that point at an extended model.** The base file's
   relations reference `*Base` types. `Post` adds translated columns, a narrowed
   JSON shape and a soft-delete marker, so `Author.Posts` and `Comment.Post` are

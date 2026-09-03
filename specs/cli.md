@@ -111,7 +111,14 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
 - `pull` scaffolds missing entry-file stubs **once** (append-only: a new table
   gets an empty `interface X extends XBase {}` added; existing entries are never
   modified) — the one sanctioned write to the user file, purely additive,
-  skippable with `--no-scaffold`.
+  skippable with `--no-scaffold`. Stub names and `Models` keys are
+  **singularized** (`users` → `User extends UsersBase`,
+  `user: ModelEntry<User>`; last PascalCase word only, small irregular table,
+  `naming.ts#singularize`); base interfaces stay table-literal because they are
+  generated and never typed by hand. When the singular is another model's
+  literal name (`post` + `posts`) or two models share a singular, those stubs
+  keep the literal name. A wrong guess is a stub the user renames once — the
+  entry file is theirs.
 - Overriding a base member (e.g. narrowing a `Json` column's shape, wrapping a
   column in `DeletedAt`) uses TS's own rule: the extending interface may
   redeclare a property with a compatible type. Incompatible overrides fail
@@ -157,7 +164,9 @@ side never needs to match DB spelling.
    the base file (`models.base.meta.json`, generated, committed) — `generate`
    itself **does not need a live DB**.
 3. Hash the source files (content hash over base + entry + transitively imported
-   model files) into `sourceHash`.
+   model files) into `sourceHash`. File paths enter the digest **relative to the
+   entry file's directory**, so the artifact generated on one machine verifies
+   as current from any checkout path (CI's `--check`).
 4. Emit the metadata module and the `Models`/`ModelsCombined` wiring (filling
    the reserved `base`/`unwrapped` slots).
 5. `--check`: re-derive and diff instead of writing; nonzero exit on drift (CI's

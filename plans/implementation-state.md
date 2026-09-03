@@ -59,6 +59,25 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    would have to be re-opened. Both are scope additions and get an interview
    before any code.
 
+## What CI found on the example (2026-09-03)
+
+The `example` job's first run failed at "Schema round-trip is current":
+`generate --check` called the committed artifact stale although `pull` had
+reproduced the base file byte for byte. Cause: `hashSources` fed **absolute**
+file paths into `sourceHash`, so an artifact was only "current" in the directory
+it was generated in (`/home/ibrahim/…` vs `/home/runner/…`). Paths now enter the
+digest relative to the entry file's directory (`specs/cli.md`), pinned by the
+round-trip test's "--check agrees from a different checkout path" step. Backlog
+B4 (formatter-induced staleness) is a different, still-open cause.
+
+Landed the same day from the backlog: **B2** (`SubscriptionData<S>` /
+`SubscriptionQuery<S>` exported from the type layer, branched per surface
+because inference through the bare `Subscription` shape yields `unknown` for
+`PaginatedResult`) and **B3** (singular scaffold names:
+`User extends
+UsersBase`, `user: ModelEntry<User>`; collisions keep the literal
+name; `tests/unit/naming_test.ts` pins the rule table).
+
 ## What Node parity found (2026-09-03)
 
 - **`sql.end()` hangs on Node after a refused connection.** `cosmo pull` against

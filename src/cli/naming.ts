@@ -35,3 +35,147 @@ export function modelName(schema: string, table: string): string {
     ? pascalCase(table)
     : pascalCase(schema) + pascalCase(table);
 }
+
+// English singularizer for the entry-file scaffold (specs/cli.md): base
+// interfaces stay table-literal (`UsersBase`); the stub a user edits and the
+// `Models` key are singular (`User extends UsersBase`, `user: ModelEntry`).
+// A wrong guess is a stub the user renames once, so the rules stay small — a
+// short irregular table, pass-throughs, then suffix rules on the last word.
+const IRREGULAR: Record<string, string> = {
+  people: 'person',
+  children: 'child',
+  men: 'man',
+  women: 'woman',
+  teeth: 'tooth',
+  feet: 'foot',
+  geese: 'goose',
+  mice: 'mouse',
+  oxen: 'ox',
+  dice: 'die',
+  indices: 'index',
+  matrices: 'matrix',
+  vertices: 'vertex',
+  appendices: 'appendix',
+  criteria: 'criterion',
+  phenomena: 'phenomenon',
+  analyses: 'analysis',
+  theses: 'thesis',
+  hypotheses: 'hypothesis',
+  diagnoses: 'diagnosis',
+  crises: 'crisis',
+  axes: 'axis',
+  alumni: 'alumnus',
+  cacti: 'cactus',
+  fungi: 'fungus',
+  nuclei: 'nucleus',
+  stimuli: 'stimulus',
+  syllabi: 'syllabus',
+  radii: 'radius',
+};
+const UNCOUNTABLE = new Set([
+  'news',
+  'series',
+  'species',
+  'media',
+  'data',
+  'metadata',
+  'analytics',
+  'statistics',
+  'physics',
+  'mathematics',
+  'economics',
+  'logistics',
+  'ethics',
+  'politics',
+  'genetics',
+  'sms',
+]);
+/** Nouns whose singular keeps the trailing `ie` (`movies` → `movie`). */
+const KEEPS_IE = new Set([
+  'movies',
+  'cookies',
+  'calories',
+  'zombies',
+  'selfies',
+  'pies',
+  'ties',
+  'lies',
+  'rookies',
+  'hoodies',
+  'freebies',
+  'goalies',
+  'genies',
+  'sorties',
+  'prairies',
+  'brownies',
+  'birdies',
+  'cuties',
+  'foodies',
+  'hippies',
+  'junkies',
+  'newbies',
+  'oldies',
+  'smoothies',
+  'sweeties',
+  'techies',
+  'veggies',
+]);
+/** `-uses` nouns whose singular is `-use` (the rest are `-us`: statuses). */
+const KEEPS_USE = new Set(['excuses', 'fuses', 'abuses', 'muses', 'ruses']);
+
+function singularWord(lower: string): string {
+  const irregular = IRREGULAR[lower];
+  if (irregular !== undefined) return irregular;
+  if (
+    UNCOUNTABLE.has(lower) || /(ss|us|is)$/.test(lower) || !lower.endsWith('s')
+  ) return lower;
+  if (KEEPS_IE.has(lower)) return lower.slice(0, -1);
+  if (/[^aeiou]ies$/.test(lower)) return `${lower.slice(0, -3)}y`;
+  if (/zzes$/.test(lower)) return lower.slice(0, -3);
+  if (/(ch|sh|ss|x)es$/.test(lower)) return lower.slice(0, -2);
+  if (/[^aeiou]uses$/.test(lower) && !KEEPS_USE.has(lower)) {
+    return lower.slice(0, -2);
+  }
+  if (/(l|ie|ea|oa)ves$/.test(lower) && lower !== 'valves') {
+    return `${lower.slice(0, -3)}f`;
+  }
+  if (/(kni|wi)ves$/.test(lower)) return `${lower.slice(0, -3)}fe`;
+  return lower.slice(0, -1);
+}
+
+/** `PageViews` → `PageView`, `Categories` → `Category`, `People` → `Person`,
+ * `News` → `News`. Only the last PascalCase word changes; the original word's
+ * casing (capitalized / all-caps / lower) is restored on the result. */
+export function singularize(name: string): string {
+  const words = name.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+/g);
+  if (words === null) return name;
+  const last = words[words.length - 1];
+  const singular = singularWord(last.toLowerCase());
+  const cased = last === last.toUpperCase() && last.length > 1
+    ? singular.toUpperCase()
+    : last[0] === last[0].toUpperCase()
+    ? singular[0].toUpperCase() + singular.slice(1)
+    : singular;
+  return words.slice(0, -1).join('') + cased;
+}
+
+/** Entry-file names for the scaffold, keyed by base model name: singularized,
+ * falling back to the table-literal name when the singular is another model's
+ * literal name (`post` + `posts`) or two models share a singular. */
+export function entryNames(models: string[]): Map<string, string> {
+  const literal = new Set(models);
+  const singulars = models.map((name) => [name, singularize(name)] as const);
+  const claims = new Map<string, number>();
+  for (const [, singular] of singulars) {
+    claims.set(singular, (claims.get(singular) ?? 0) + 1);
+  }
+  return new Map(
+    singulars.map(([name, singular]) => [
+      name,
+      singular === name ||
+        (!literal.has(singular) && claims.get(singular) === 1)
+        ? singular
+        : name,
+    ]),
+  );
+}

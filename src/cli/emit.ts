@@ -570,13 +570,16 @@ export function renderImport(rawNames: string[], from: string): string {
 
 // ---------------------------------------------------------------------------
 // Entry-file scaffold (specs/cli.md): created whole when missing; existing
-// files only ever get append-only stubs for new tables.
+// files only ever get append-only stubs for new tables. `names` maps each base
+// model name to its scaffolded entry name (naming.ts#entryNames — singular,
+// literal on collision); base interfaces keep the table-literal name.
 
 export function renderEntryScaffold(
   models: string[],
   kinds: Map<string, IntrospectedTable['type']>,
   basePath: string,
   importSource: string,
+  names: Map<string, string>,
 ): string {
   const needsView = models.some((name) => kinds.get(name) === 'view');
   const needsMatView = models.some((name) =>
@@ -587,6 +590,7 @@ export function renderEntryScaffold(
     ...(needsMatView ? ['MaterializedView'] : []),
     ...(needsView ? ['View'] : []),
   ].sort();
+  const entry = (name: string) => names.get(name) as string;
   const parts = [
     '// cosmo entry file — user-owned. `cosmo pull` appends stubs for new\n' +
     '// tables but never edits existing lines; every model gets its public\n' +
@@ -596,12 +600,14 @@ export function renderEntryScaffold(
     '',
   ];
   for (const name of models) {
-    parts.push(`export interface ${name} extends ${name}Base {}\n`);
+    parts.push(`export interface ${entry(name)} extends ${name}Base {}\n`);
   }
   parts.push('');
   const lines = ['export type Models = {'];
   for (const name of models) {
-    lines.push(`  ${camelCase(name)}: ${registrationType(name, kinds)};`);
+    lines.push(
+      `  ${camelCase(entry(name))}: ${registrationType(name, kinds, entry)};`,
+    );
   }
   lines.push('};');
   parts.push(lines.join('\n') + '\n');
@@ -611,13 +617,14 @@ export function renderEntryScaffold(
 function registrationType(
   name: string,
   kinds: Map<string, IntrospectedTable['type']>,
+  entry: (name: string) => string,
 ): string {
   const kind = kinds.get(name);
-  if (kind === 'view') return `ModelEntry<View<${name}>>`;
+  if (kind === 'view') return `ModelEntry<View<${entry(name)}>>`;
   if (kind === 'materializedView') {
-    return `ModelEntry<MaterializedView<${name}>>`;
+    return `ModelEntry<MaterializedView<${entry(name)}>>`;
   }
-  return `ModelEntry<${name}>`;
+  return `ModelEntry<${entry(name)}>`;
 }
 
 /** Append-only stubs for base interfaces the entry file doesn't reference. */
@@ -625,17 +632,19 @@ export function renderEntryAppendix(
   missing: string[],
   kinds: Map<string, IntrospectedTable['type']>,
   basePath: string,
+  names: Map<string, string>,
 ): string {
+  const entry = (name: string) => names.get(name) as string;
   const parts = [
     '\n// cosmo pull: scaffold for new tables — register each in `Models`.\n',
   ];
   parts.push(renderImport(missing.map((name) => `${name}Base`), basePath));
   for (const name of missing) {
     parts.push(
-      `// Models entry: ${camelCase(name)}: ${
-        registrationType(name, kinds)
+      `// Models entry: ${camelCase(entry(name))}: ${
+        registrationType(name, kinds, entry)
       }\n` +
-        `export interface ${name} extends ${name}Base {}\n`,
+        `export interface ${entry(name)} extends ${name}Base {}\n`,
     );
   }
   return parts.join('');

@@ -4,7 +4,7 @@
 // re-derives and diffs instead of writing (CI's stale-metadata guard).
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, relative, resolve } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 import type { CosmoMetadata } from '../types/metadata.ts';
 import type { PullCache } from './cache.ts';
@@ -123,9 +123,13 @@ function loadCache(basePath: string): PullCache {
 
 /** Content hash over the model sources: entry + everything reachable through
  * relative imports (the base file included), excluding the cosmo type layer
- * itself (`importSource` may be spelled relative in tests). */
+ * itself (`importSource` may be spelled relative in tests). Paths enter the
+ * digest relative to the entry file's directory, so the same tree hashes the
+ * same wherever it is checked out — `--check` in CI must agree with the
+ * artifact generated on a developer's machine. */
 export function hashSources(entryPath: string, importSource: string): string {
   const files = new Map<string, string>();
+  const root = dirname(resolve(entryPath));
   const queue = [resolve(entryPath)];
   while (queue.length > 0) {
     const path = queue.pop() as string;
@@ -153,7 +157,7 @@ export function hashSources(entryPath: string, importSource: string): string {
   }
   const hash = createHash('sha256');
   for (const path of [...files.keys()].sort()) {
-    hash.update(path);
+    hash.update(relative(root, path).split(sep).join('/'));
     hash.update('\0');
     hash.update(files.get(path) as string);
     hash.update('\0');
