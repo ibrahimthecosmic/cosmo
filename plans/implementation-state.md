@@ -8,21 +8,22 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Status
 
-| Milestone                 | State                                        |
-| ------------------------- | -------------------------------------------- |
-| Type layer (`src/types/`) | ✅ complete, pinned by `tests/type-tests.ts` |
-| M1 — schema pipeline      | ✅ closed 2026-08-21 (`737b5d0`)             |
-| M2 — read path            | ✅ closed 2026-08-21                         |
-| M3 — mutations            | ✅ closed 2026-08-21                         |
-| M4 — subscriptions        | ✅ closed 2026-08-21                         |
-| M5 — subscription index   | ✅ closed 2026-08-28 (`live/v2-index`)       |
-| M6 — include precision    | ✅ closed 2026-09-02                         |
-| M7 — dynamic membership   | ✅ closed 2026-09-02, merged to main         |
-| M8 — self-write fast path | ✅ closed 2026-09-03                         |
-| M9 — statement cache      | ✅ closed 2026-09-03                         |
-| M10 — class statics       | ✅ closed 2026-09-03                         |
-| M11 — durable slots       | ✅ closed 2026-09-03                         |
-| M12 — client lifecycle    | ✅ closed 2026-09-03                         |
+| Milestone                 | State                                                                   |
+| ------------------------- | ----------------------------------------------------------------------- |
+| Type layer (`src/types/`) | ✅ complete, pinned by `tests/type-tests.ts`                            |
+| M1 — schema pipeline      | ✅ closed 2026-08-21 (`737b5d0`)                                        |
+| M2 — read path            | ✅ closed 2026-08-21                                                    |
+| M3 — mutations            | ✅ closed 2026-08-21                                                    |
+| M4 — subscriptions        | ✅ closed 2026-08-21                                                    |
+| M5 — subscription index   | ✅ closed 2026-08-28 (`live/v2-index`)                                  |
+| M6 — include precision    | ✅ closed 2026-09-02                                                    |
+| M7 — dynamic membership   | ✅ closed 2026-09-02, merged to main                                    |
+| M8 — self-write fast path | ✅ closed 2026-09-03                                                    |
+| M9 — statement cache      | ✅ closed 2026-09-03                                                    |
+| M10 — class statics       | ✅ closed 2026-09-03                                                    |
+| M11 — durable slots       | ✅ closed 2026-09-03                                                    |
+| M12 — client lifecycle    | ✅ closed 2026-09-03                                                    |
+| M13 — migrations          | 📝 spec written 2026-09-04 (`specs/migrations.md`); implementation open |
 
 ## What's next (recorded 2026-09-03, after v0.1.0)
 
@@ -54,10 +55,12 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    snippets type-checked against `examples/blog/` by `deno task check:docs` (CI
    `static` job). Findings below.
 5. **A new spec** — the two obvious gaps for an ORM of this kind: a migrations
-   story (today the database is the source of truth and `pull` follows it), and
-   RLS/session context, which `specs/README.md` records as cut by decision and
-   would have to be re-opened. Both are scope additions and get an interview
-   before any code.
+   story and RLS/session context. ~~Migrations~~: interviewed and written
+   2026-09-04 as `specs/migrations.md` (hand-written SQL files, `cosmo migrate`
+   with a checksummed ledger and per-file transactions, `status`/`new`/
+   `baseline`, auto-`pull` afterwards; no downs, no diffing, CLI only) — the
+   implementation is **M13**, open. RLS/session context stays cut
+   (`specs/README.md`) and would need its own interview to re-open.
 
 ## `lang` reaches through relations (backlog B9, 2026-09-04)
 

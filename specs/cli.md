@@ -37,9 +37,11 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
 
 ## Non-goals
 
-- **No migrations.** The database is the source of structural truth; schema
-  changes flow DB → models, never models → DB. (Publication/replica-identity
-  setup below is operational configuration, not schema migration.)
+- **No models → DB flow.** The database is the source of structural truth;
+  schema changes flow DB → models, never models → DB. Schema changes themselves
+  are hand-written SQL files applied by `cosmo migrate` (`migrations.md`), which
+  hands off to `pull` afterwards. (Publication/replica-identity setup below is
+  operational configuration, not schema migration.)
 - **No AST merge.** `pull` never edits user-owned files; the interview
   explicitly chose the split-file convention over a TS-aware merge engine.
 - **No class models.** Interfaces only (product decision; classes were
