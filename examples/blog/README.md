@@ -4,9 +4,11 @@ A small blog on cosmo, installed from GitHub exactly the way the
 [README](../../README.md#install-from-github--not-published-to-npm) describes,
 and run unchanged on **Node.js** and **Deno**. `src/main.ts` walks the surface a
 consumer touches first — nested creates, translated columns, typed reads with
-includes and counts, aggregates, scalar-list and JSON updates, soft delete, a
-transaction, a paginated result and a live query — asserting as it goes, so it
-doubles as a smoke test of the installed package. CI runs it on every push.
+includes and counts, aggregates, custom columns, scalar-list and JSON updates,
+soft delete, a transaction, a paginated result and a live query — asserting as
+it goes, so it doubles as a smoke test of the installed package. CI runs it on
+every push, and the guides in [`docs/`](../../docs/README.md) type-check their
+snippets against this schema.
 
 ## Files
 
@@ -18,6 +20,7 @@ doubles as a smoke test of the installed package. CI runs it on every push.
 | `src/models.base.meta.json` | `cosmo pull`     | Introspection cache `generate` reads — commit it.            |
 | `src/models.ts`             | you              | Entry file: public names + the semantics the DB cannot know. |
 | `src/cosmo.metadata.ts`     | `cosmo generate` | The artifact `createClient` consumes — commit it.            |
+| `src/custom.ts`             | you              | Resolver + SQL expression behind the two custom columns.     |
 | `src/main.ts`               | you              | The app.                                                     |
 | `pnpm-workspace.yaml`       | you              | The two pnpm settings a git install of cosmo needs.          |
 

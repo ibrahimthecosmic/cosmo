@@ -4,13 +4,22 @@ import type { CosmoMetadata } from 'cosmo';
 export const metadata = {
   version: 1,
   sourceHash:
-    'cc0b9a0fb394e59f7fb46c5e6353aef8bdb2fdc2a4830b95ecf012344693f1ef',
+    '8133ab1833a79b75036eafc4314de387f4153dbe1f65a36b08995d8b52c22009',
   models: {
     author: {
       table: 'authors',
       schema: 'public',
       kind: 'table',
       columns: {
+        avatarUrl: {
+          column: 'avatarUrl',
+          pgType: '',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+          custom: 'app',
+        },
         id: {
           column: 'id',
           pgType: 'integer',
@@ -160,6 +169,15 @@ export const metadata = {
           nullable: false,
           auto: false,
           generated: false,
+        },
+        ageDays: {
+          column: 'ageDays',
+          pgType: '',
+          decode: 'number',
+          nullable: false,
+          auto: false,
+          generated: false,
+          custom: 'sql',
         },
         id: {
           column: 'id',

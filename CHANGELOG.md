@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Docs: `docs/` — task-oriented guides (coming from Prisma, live queries,
+  translated columns, soft delete, durable slots, custom columns) whose snippets
+  are type-checked against `examples/blog/` by `deno task check:docs`.
+- Example: `examples/blog/` gains a `Custom` and a `CustomSql` column
+  (`src/custom.ts`), exercised on Node and Deno.
+
 ## v0.1.0 — 2026-09-03
 
 First tagged release: every spec in `specs/` implemented and gated at 100 %

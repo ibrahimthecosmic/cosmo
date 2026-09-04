@@ -1,14 +1,27 @@
 // cosmo entry file — user-owned. `cosmo pull` appends stubs for new tables
 // but never edits existing lines; every model gets its public name and the
 // semantics the database cannot know here.
-import type { Auto, DeletedAt, I18nTable, Json, ModelEntry } from 'cosmo';
+import type {
+  Auto,
+  Custom,
+  CustomSql,
+  DeletedAt,
+  I18nTable,
+  Json,
+  ModelEntry,
+} from 'cosmo';
 import type { AuthorsBase, CommentsBase, PostsBase } from './models.base.ts';
 
 // Relations in the base file point at the *Base interfaces; the client
 // resolves each to the registered model that extends it, so Post's authored
 // members below are visible through `include`, filters and nested writes on
 // Author and Comment without any redeclaration here.
-export interface Author extends AuthorsBase {}
+export interface Author extends AuthorsBase {
+  // A column the database does not own: an app resolver computes it after
+  // the query runs, once per query for every row (specs/custom-columns.md).
+  // Opt-in — never part of a default read.
+  avatarUrl: Custom<string>;
+}
 
 export interface Comment extends CommentsBase {}
 
@@ -21,6 +34,9 @@ export interface Post extends PostsBase {
   // Translated columns are declared on the parent; they live in `posts_i18n`.
   title: string;
   body: string;
+  // A SQL expression with a parameter: selectable, filterable and orderable,
+  // the `asOf` argument required at every use site.
+  ageDays: CustomSql<number, { asOf: Date }>;
 }
 export type PostI18n = I18nTable<Post, 'title' | 'body', 'postId'>;
 

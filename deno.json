@@ -2,6 +2,7 @@
   "nodeModulesDir": "manual",
   "tasks": {
     "check": "deno check src/mod.ts src/cli/main.ts tests/type-tests.ts",
+    "check:docs": "deno run --allow-read --allow-write --allow-run --allow-env docs/check.ts",
     "fmt": "deno fmt",
     "lint": "deno lint",
     "test": "COSMO_SHADOW_CACHE=1 deno test --allow-all tests/",
@@ -9,11 +10,15 @@
   },
   "fmt": {
     "semiColons": true,
-    "singleQuote": true
+    "singleQuote": true,
+    "exclude": [
+      ".docs-check/"
+    ]
   },
   "lint": {
     "exclude": [
-      "dist/"
+      "dist/",
+      ".docs-check/"
     ]
   },
   "exclude": [

@@ -50,14 +50,48 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    and `node:` builtins; `src/` is erasable-syntax-only so Node type-strips it
    unbuilt (pinned by tsc `erasableSyntaxOnly`). Coverage stays a Deno-only
    measurement. First Node-only bug found on the first run — see below.
-4. **User-facing docs** — `specs/` are contracts, not guides. Per-feature guides
-   (live queries, i18n, soft delete, durable slots, custom columns) for a reader
-   who has not read the specs.
+4. ~~**User-facing docs**~~ — landed 2026-09-04: `docs/` (index + six guides),
+   snippets type-checked against `examples/blog/` by `deno task check:docs` (CI
+   `static` job). Findings below.
 5. **A new spec** — the two obvious gaps for an ORM of this kind: a migrations
    story (today the database is the source of truth and `pull` follows it), and
    RLS/session context, which `specs/README.md` records as cut by decision and
    would have to be re-opened. Both are scope additions and get an interview
    before any code.
+
+## User-facing guides (2026-09-04)
+
+`docs/` holds the guides item 4 asked for: `from-prisma.md` (backlog B6 — the
+six Prisma-shaped guesses the specs reject, plus the rest of the surface
+mapped), `live-queries.md`, `i18n.md`, `soft-delete.md`, `durable-slots.md`,
+`custom-columns.md`, and `README.md` as the index. Decisions:
+
+- **Snippets are real code, checked in CI.** `docs/check.ts` concatenates each
+  guide's ```ts blocks (imports hoisted, `./x.ts` pointed at
+  `examples/blog/src`, `cosmo` mapped to `src/mod.ts` through an import map on
+  top of the repo's own `deno.json`) into `.docs-check/<guide>.ts` and
+  `deno check`s it; diagnostics are mapped back to `docs/<guide>.md:<line>`.
+  Rejections a guide demonstrates are written with `// @ts-expect-error`, so a
+  guide fails the build both when a shown-accepted snippet breaks and when a
+  shown-rejected one starts compiling. A `<!-- docs-check: skip -->` marker
+  exempts a block that shows a file fragment. The probes must live under the
+  repo root, not `$TMPDIR`: `deno check` resolves `node:` types and the driver
+  through the config file's `node_modules`, and a config in a temp dir has none;
+  the repo's `exclude` must not list `.docs-check/` either, because `deno check`
+  silently skips excluded roots and reports success — the checker asserts every
+  probe appears in the output.
+- **The example is the guides' schema.** `examples/blog/` gained one custom
+  column of each flavour (`Author.avatarUrl: Custom<string>`,
+  `Post.ageDays: CustomSql<number, { asOf: Date }>`), configured through
+  `defineCustom` in `src/custom.ts` and exercised by `main.ts` (select, where,
+  orderBy with args; fixed `createdAt`s so `ageDays` is deterministic). No pin
+  bump: the pinned cosmo already supports everything the example uses;
+  `generate --check` passes against the regenerated artifact.
+- **One type gap surfaced** (B9, `plans/backlog.md`): `lang` is rejected on an
+  untranslated model even when an included relation is translated, so posts read
+  through an author always resolve in `defaultLang`. Documented in
+  `docs/i18n.md`; fix is a spec amendment plus a registry-level reachability
+  bit.
 
 ## `sourceHash` fingerprints the extracted metadata (backlog B4, 2026-09-04)
 

@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import process from 'node:process';
 import { createClient, type Subscription, type SubscriptionData } from 'cosmo';
 import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
 
 const url = process.env.DATABASE_URL;
 if (url === undefined) throw new Error('DATABASE_URL is not set');
@@ -16,7 +17,7 @@ if (url === undefined) throw new Error('DATABASE_URL is not set');
 // `langs` is the set of translations this app writes; `defaultLang` is what an
 // omitted `lang` resolves to on translated models (specs/i18n.md).
 const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
-  { connection: url, metadata, defaultLang: 'en' },
+  { connection: url, metadata, custom, defaultLang: 'en' },
 );
 
 /** Resolve on the subscription's next `data` event. `SubscriptionData` names
@@ -54,12 +55,14 @@ const ada = await client.author.create({
             tags: ['postgres', 'typescript'],
             meta: { readingMinutes: 3 },
             publishedAt: new Date('2026-09-01T09:00:00Z'),
+            createdAt: new Date('2026-08-25T00:00:00Z'),
           },
           {
             slug: 'drafts-are-fine',
             title: 'Drafts are fine',
             body: 'Not published yet.',
             tags: ['meta'],
+            createdAt: new Date('2026-08-30T00:00:00Z'),
           },
         ],
       },
@@ -148,6 +151,33 @@ const stats = await client.post.aggregate({
 });
 assert.equal(stats._count, 2);
 assert.ok(stats._min.createdAt instanceof Date);
+
+// ── Custom columns: an app resolver and a SQL expression ─────────────────────
+
+// Both are opt-in: a default read never runs the resolver or the expression.
+const withAvatar = await client.author.findOne({
+  where: { email: 'ada@example.blog' },
+  select: { name: true, avatarUrl: true },
+});
+assert.match(
+  withAvatar!.avatarUrl,
+  /^https:\/\/avatars\.example\/[0-9a-f]{64}$/,
+);
+// The expression takes its argument at every site — select, where, orderBy.
+const asOf = new Date('2026-09-04T00:00:00Z');
+const byAge = await client.post.findMany({
+  select: { slug: true, ageDays: { args: { asOf } } },
+  orderBy: { ageDays: { args: { asOf }, dir: 'asc' } },
+});
+assert.deepEqual(
+  byAge.map((p) => [p.slug, p.ageDays]),
+  [['drafts-are-fine', 5], ['hello-cosmo', 10]],
+);
+const olderThanAWeek = await client.post.count({
+  where: { ageDays: { args: { asOf }, gte: 7 } },
+});
+assert.equal(olderThanAWeek, 1);
+console.log('custom columns: avatar resolved, posts ordered by age');
 
 // ── Updates: scalar-list ops, JSON patch ─────────────────────────────────────
 

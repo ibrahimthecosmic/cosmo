@@ -17,7 +17,8 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
 3. `src/cli/` — the schema pipeline: `cosmo pull` (DB introspection → tagged
    base interfaces + cache), `cosmo generate` (entry models → metadata
    artifact), `cosmo subscription-setup` (publication / replica identities),
-4. `specs/` — per‑feature contracts (`specs/README.md` is the roadmap).
+4. `specs/` — per‑feature contracts (`specs/README.md` is the roadmap),
+5. `docs/` — user-facing guides, snippets type-checked (`deno task check:docs`).
 
 Milestone status, cross-session decisions, and environment bootstrap live in
 **`plans/implementation-state.md`** — read it before starting milestone work,
@@ -34,15 +35,16 @@ Day‑to‑day development is driven with Deno 2 (2.9 or newer). Dependencies ar
 managed with **pnpm** (`nodeModulesDir: manual` — Deno resolves the pnpm
 `node_modules`).
 
-```sh
+````sh
 deno task check   # deno check src/mod.ts, src/cli/main.ts, tests/type-tests.ts
+deno task check:docs  # type-check every ```ts snippet in docs/*.md (docs/check.ts)
 deno task test    # runtime + e2e tests (deno test; needs Postgres, see below)
 deno task test:coverage  # same + enforce 100% line/branch on src/cli, src/runtime
 pnpm test         # the same suite on Node (node --test over the .ts sources)
 deno fmt          # format
 deno lint         # lint
 pnpm run build    # tsc → dist/ (the Node artifact; also runs on git install)
-```
+````
 
 Node compatibility rules:
 
@@ -71,7 +73,7 @@ alone. Fold anything worth keeping into `type-tests.ts`; delete the probe.
 
 ## Layout
 
-```
+````
 src/
   mod.ts        public entry — re-exports types + createClient
   types/        the type layer; mod.ts is its barrel
@@ -82,6 +84,10 @@ src/
                 naming/cache, extract.ts + generate.ts, subscription.ts
   runtime/      env/args/exit adapters — the only runtime-specific code
 specs/          per-feature contracts; README.md = roadmap + reading guide
+docs/           user guides (README.md = index); check.ts concatenates each
+                guide's ```ts blocks into a probe against examples/blog's
+                schema and `deno check`s it — a guide cannot drift from the
+                types; rejected shapes carry `// @ts-expect-error`
 examples/blog/  a consumer project installed from GitHub (own pnpm workspace,
                 own deno.json); CI runs its script on Node and Deno
 tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
@@ -89,7 +95,7 @@ tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
                 through the driver's own serializer), integration/ (e2e:
                 fixture.sql + in-process CLI harness), runtime.ts (the
                 test/step shim over Deno.test and node:test), coverage_gate.ts
-```
+````
 
 ### The e2e suite and its Postgres
 

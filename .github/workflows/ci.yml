@@ -35,6 +35,8 @@ jobs:
       - run: deno fmt --check
       - run: deno lint
       - run: deno task check
+      # The guides' snippets type-check against examples/blog's schema.
+      - run: deno task check:docs
       - run: pnpm run build
 
   e2e:

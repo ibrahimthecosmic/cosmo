@@ -27,16 +27,25 @@ comes after the milestones.
   settings consumers must add), or ship a prebuilt `dist/` on a release branch
   so the tarball path works. Product decision.
 
-## Docs
+## Types
 
-### B6 — Guides for the Prisma-shaped guesses the spec rejects
+### B9 — `lang` is rejected on an untranslated parent that includes a translated relation
 
-- **Found:** 2026-09-03, `examples/blog/` type errors on first draft.
-- **What a user hits** (all by decision, none bugs): bulk mutations require
-  `where` (`where: {}` for all rows); nested has-many create is
-  `create: { data: [...] }`; connect is `connect: { where }` with optional
-  `create`; null tests are `isNull: boolean`, not `not: null`; scalar-list
-  membership is `contains: [x]`, not `has`; JSON updates are path-addressed
-  `patch: [{ path: '.key', value }]`.
-- **Fix:** a "coming from Prisma" page plus the per-feature guides already
-  listed as next-steps item 4 in `plans/implementation-state.md`.
+- **Found:** 2026-09-04, writing `docs/i18n.md` against `examples/blog/`.
+- **What a user hits:**
+  `client.author.findOne({ lang: 'bn', include: { Posts: true } })` fails to
+  compile — `Author` has no `i18n` entry, so `QueryCommon` never-blocks `lang` —
+  yet the included `Posts` carry translated columns. Nested reads inherit the
+  top-level lang (`specs/i18n.md`, "top-level only"), so the only way to read
+  posts in Bengali is to query `post` directly; through the author they always
+  resolve in `defaultLang`. The runtime would honor a top-level `lang` on any
+  model; the block is type-side only. Documented as a limitation in
+  `docs/i18n.md`.
+- **Candidate fix:** compute `HasI18n` for a query as "this model or any model
+  reachable through its relations has an `i18n` entry" (a registry-level boolean
+  per model, computed once in `BaseClient` — the reachability closure is over
+  the registered `Models`, not per query, so it should not touch the check-time
+  budget), or simply allow `lang` on every model once the client's `L['langs']`
+  is narrower than `string`. Spec amendment either way; the never-block on
+  untranslated models was meant to catch a dead knob, and a translated include
+  makes the knob live.

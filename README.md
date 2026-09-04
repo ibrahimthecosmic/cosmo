@@ -88,6 +88,15 @@ Aggregates, `groupBy`, cursor pagination, nested writes, atomic updates,
 transactions with savepoints, and raw `$execute` round out the surface — see
 [`specs/`](specs/README.md) for every feature's contract.
 
+## Guides
+
+[`docs/`](docs/README.md) holds task-oriented guides whose snippets are
+type-checked against the example schema:
+[coming from Prisma](docs/from-prisma.md), [live queries](docs/live-queries.md),
+[translated columns](docs/i18n.md), [soft delete](docs/soft-delete.md),
+[durable slots](docs/durable-slots.md) and
+[custom columns](docs/custom-columns.md).
+
 ## Install (from GitHub — not published to npm)
 
 ```sh
@@ -159,6 +168,7 @@ cosmo/
 │   ├── cli/         # pull / generate / subscription-setup
 │   └── runtime/     # Node/Deno adapters (env, args, exit)
 ├── specs/           # per-feature contracts; README.md = index + reading guide
+├── docs/            # user guides; every snippet type-checked by `deno task check:docs`
 ├── plans/           # implementation plan + the milestone ledger
 ├── examples/blog/   # a consumer installed from GitHub; runs on Node and Deno
 ├── tests/           # type-level suite, unit SQL pins, e2e against Postgres (Deno + Node)
