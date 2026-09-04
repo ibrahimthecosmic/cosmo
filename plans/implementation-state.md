@@ -59,6 +59,24 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    would have to be re-opened. Both are scope additions and get an interview
    before any code.
 
+## `lang` reaches through relations (backlog B9, 2026-09-04)
+
+Writing `docs/i18n.md` found `lang` rejected on an untranslated model even when
+an included relation was translated, so posts read through an author always
+resolved in `defaultLang` — the runtime honors a top-level `lang` on any model;
+only the types blocked it. Decided and landed: `lang` is live on a model when
+it, or any model reachable from it through relations, has an `i18n` entry
+(`specs/i18n.md` "lang reach"). `BaseClient` computes it once per registry as a
+fixed point (`LangLive` in `src/types/client.ts`: translated keys, then every
+key whose relation targets resolve to a live key, until nothing new joins), so
+it costs N adjacency lookups, not a per-query walk. The never-block stays where
+the knob is dead: a model reaching no translation table (`payment`, the views)
+and every model of a client with no translated model. `$translations` /
+`$deleteTranslation` stay bound to the model's own entry — `ModelClient` gained
+a fourth parameter, `Translated`, defaulting to `HasI18n`. Pinned in the B9
+section of `type-tests.ts`; cold `deno task check` 9.2 s → 9.3 s (noise).
+`docs/i18n.md` now shows the author-in-Bengali read instead of the limitation.
+
 ## User-facing guides (2026-09-04)
 
 `docs/` holds the guides item 4 asked for: `from-prisma.md` (backlog B6 — the
@@ -87,11 +105,9 @@ mapped), `live-queries.md`, `i18n.md`, `soft-delete.md`, `durable-slots.md`,
   orderBy with args; fixed `createdAt`s so `ageDays` is deterministic). No pin
   bump: the pinned cosmo already supports everything the example uses;
   `generate --check` passes against the regenerated artifact.
-- **One type gap surfaced** (B9, `plans/backlog.md`): `lang` is rejected on an
-  untranslated model even when an included relation is translated, so posts read
-  through an author always resolve in `defaultLang`. Documented in
-  `docs/i18n.md`; fix is a spec amendment plus a registry-level reachability
-  bit.
+- **One type gap surfaced** (B9): `lang` was rejected on an untranslated model
+  even when an included relation was translated. Closed the same day — see
+  "`lang` reaches through relations" above.
 
 ## `sourceHash` fingerprints the extracted metadata (backlog B4, 2026-09-04)
 

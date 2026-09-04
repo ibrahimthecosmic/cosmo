@@ -1200,9 +1200,14 @@ void i18nClient.article.findOne({
   // @ts-expect-error fr is not in the configured lang union
   lang: 'fr',
 });
+// B9 (specs/i18n.md "lang reach"): `lang` is live wherever it does work — on
+// a translated model and on every model that reaches one through relations,
+// because nested reads inherit the top-level lang. User is untranslated but
+// its Articles are, so reading articles through a user in Bengali compiles;
+// the knob carries into the nested read (which still blocks its own `lang`).
 void i18nClient.user.findMany({
-  // @ts-expect-error user has no i18n table — lang is never-blocked
-  lang: 'en',
+  lang: 'bn',
+  include: { Articles: { select: { title: true } } },
 });
 void i18nClient.user.findOne({
   include: {
@@ -1212,6 +1217,41 @@ void i18nClient.user.findOne({
     },
   },
 });
+void i18nClient.user.findOne({
+  where: { id: 1 },
+  // @ts-expect-error the union still applies on a reaching model
+  lang: 'fr',
+});
+// Reach is transitive (Revision → Article via the polymorphic Record) and
+// includes to-many-through targets (FriendShip → User → Article).
+void i18nClient.revision.findMany({ lang: 'es' });
+void i18nClient.friendShip.count({ lang: 'es' });
+// Payment reaches no translated model — the knob is dead there and stays
+// never-blocked; same for the views (relation-less by construction).
+void i18nClient.payment.findMany({
+  // @ts-expect-error payment reaches no i18n table — lang is never-blocked
+  lang: 'en',
+});
+void i18nClient.articleStats.findMany({
+  // @ts-expect-error a relation-less view reaches nothing
+  lang: 'en',
+});
+// A client with no translated model at all keeps `lang` dead everywhere.
+declare const noI18nClient: Client<
+  Pick<Models, 'user' | 'profile' | 'friendShip'>,
+  { langs: 'en' | 'bn'; defaultLang: 'en' }
+>;
+void noI18nClient.user.findMany({
+  // @ts-expect-error nothing in this registry is translated
+  lang: 'en',
+});
+// Reach opens `lang`, not the translation-management surface: $translations
+// / $deleteTranslation stay bound to the model's own i18n entry.
+type _i0a = Expect<Eq<Has<'$translations', typeof i18nClient.user>, false>>;
+type _i0b = Expect<
+  Eq<Has<'$deleteTranslation', typeof i18nClient.user>, false>
+>;
+type _i0c = Expect<Eq<Has<'$translations', typeof i18nClient.article>, true>>;
 
 // Writes are lang-scoped: create writes one translation row, update upserts
 // the lang's row — translated fields ride the normal payload, still required
@@ -1227,9 +1267,12 @@ void i18nClient.article.update({
 });
 void i18nClient.article.delete({ where: { id: 1 }, lang: 'en' });
 void i18nClient.article.createMany({ data: [], lang: 'es' });
-void i18nClient.user.create({
-  data: userPayload,
-  // @ts-expect-error untranslated model rejects lang on mutations too
+// Mutations follow the same reach rule: a create through user can carry the
+// lang its nested Articles write in; payment's mutations stay blocked.
+void i18nClient.user.create({ data: userPayload, lang: 'bn' });
+void i18nClient.payment.deleteMany({
+  where: {},
+  // @ts-expect-error payment reaches no i18n table — lang is never-blocked
   lang: 'en',
 });
 type _i2 = Expect<Eq<CreatePayload<Article>['title'], string>>;

@@ -14,6 +14,7 @@ import type {
   HasOneThroughTag,
   MaterializedTag,
   PKeyPart,
+  RelationKey,
   RelationTag,
   ScalarKey,
   ScalarPart,
@@ -210,10 +211,16 @@ export type LangConfig = { langs: string; defaultLang: string };
 
 type DefaultLangConfig = { langs: string; defaultLang: string };
 
+// `HasI18n` is whether `lang` is live on this model's queries — the model or
+// a model reachable through its relations is translated (`LangLive`, below).
+// `Translated` is whether the model itself carries a translation table, which
+// alone brings the $translations surface; it defaults to `HasI18n` for the
+// hand-built case where the two coincide.
 export type ModelClient<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
+  Translated extends boolean = HasI18n,
 > =
   & {
     // The optional-query reads are no-arg + required-arg overload pairs, not
@@ -437,7 +444,7 @@ export type ModelClient<
       : QueryPromise<number>;
   }
   & SoftDeleteClient<Model, Lang, HasI18n>
-  & I18nClient<Model, Lang, HasI18n>;
+  & I18nClient<Model, Lang, Translated>;
 
 // restore/restoreMany exist only on soft-deletable models — absent, not
 // never-typed, on everything else (the $refresh pattern; specs/soft-delete.md).
@@ -486,8 +493,8 @@ type SoftDeleteClient<Model, Lang extends string, HasI18n extends boolean> =
 // row's available langs; $deleteTranslation removes one (deleting the last
 // remaining translation row is a runtime error — hard-delete the parent
 // instead) and resolves the remaining langs.
-type I18nClient<Model, Lang extends string, HasI18n extends boolean> =
-  HasI18n extends true ? {
+type I18nClient<Model, Lang extends string, Translated extends boolean> =
+  Translated extends true ? {
       $translations: (query: { where: UniqueWhere<Model> }) => Promise<Lang[]>;
 
       $deleteTranslation: (
@@ -517,6 +524,53 @@ export type MaterializedViewClient<
 
 type HasI18nEntry<Entry> = Entry extends { i18n: object } ? true : false;
 
+// Where `lang` is live (specs/i18n.md "lang reach"): on a translated model,
+// and on every model from which a translated one is reachable through
+// relations — a nested read inherits the top-level lang, so an untranslated
+// parent including a translated child is exactly where the knob does work.
+// The never-block stays for models that reach no translation table (and for
+// a client with none at all): there the knob is dead. Computed once per
+// registry as a fixed point — the translated keys, then every key whose
+// relations point at a live key, until nothing new joins — so a schema of N
+// models costs N adjacency lookups plus at most N cheap rounds, not a
+// per-query graph walk. `Adjacent` is the registered keys a model's relation
+// targets resolve to, by the same structural rule as `Registered`, except a
+// tie counts every candidate: reachability wants the superset.
+type RelationRefs<T> = T extends BelongsToTag<infer Ref> ? NonNullable<Ref>
+  : T extends HasOneTag<infer Ref> ? NonNullable<Ref>
+  : T extends HasManyTag<infer Ref> ? Ref
+  : T extends HasOneThroughTag<infer Ref, unknown, unknown, infer Through>
+    ? NonNullable<Ref> | Through
+  : T extends HasManyThroughTag<infer Ref, unknown, unknown, infer Through>
+    ? Ref | Through
+  : never;
+
+type Adjacent<M extends ModelsCombined, K extends keyof M> = RegisteredKey<
+  M,
+  RelationRefs<M[K]['withRelations'][RelationKey<M[K]['withRelations']>]>
+>;
+
+type TranslatedKeys<M extends ModelsCombined> = {
+  [K in keyof M]: HasI18nEntry<M[K]> extends true ? K : never;
+}[keyof M];
+
+type Expand<M extends ModelsCombined, Live extends keyof M> =
+  | Live
+  | {
+    [K in keyof M]: [Extract<Adjacent<M, K>, Live>] extends [never] ? never
+      : K;
+  }[keyof M];
+
+type Closure<M extends ModelsCombined, Live extends keyof M> = Expand<
+  M,
+  Live
+> extends infer Next ? [Next] extends [Live] ? Live
+  : Closure<M, Next & keyof M>
+  : never;
+
+type LangLive<M extends ModelsCombined, K extends keyof M> = K extends
+  Closure<M, TranslatedKeys<M>> ? true : false;
+
 // StripModelTags removes the view brand keys before the model reaches the
 // query machinery, so `__view` never surfaces in Select/Where/Result.
 export type BaseClient<
@@ -528,14 +582,19 @@ export type BaseClient<
       ? MaterializedViewClient<
         StripModelTags<ClientModel<M, Key>>,
         L['langs'],
-        HasI18nEntry<M[Key]>
+        LangLive<M, Key>
       >
       : M[Key]['withRelations'] extends ViewTag ? ReadonlyModelClient<
           StripModelTags<ClientModel<M, Key>>,
           L['langs'],
-          HasI18nEntry<M[Key]>
+          LangLive<M, Key>
         >
-      : ModelClient<ClientModel<M, Key>, L['langs'], HasI18nEntry<M[Key]>>;
+      : ModelClient<
+        ClientModel<M, Key>,
+        L['langs'],
+        LangLive<M, Key>,
+        HasI18nEntry<M[Key]>
+      >;
   }
   // Raw SQL, available on every client flavor including both transaction
   // clients — a typed transaction shouldn't be unable to carry raw SQL
