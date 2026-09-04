@@ -30,7 +30,18 @@ export interface CosmoConfig {
   };
   /** Import specifier emitted for cosmo types (default `cosmo`). */
   import?: string;
+  /** `cosmo migrate` (specs/migrations.md). */
+  migrations?: {
+    /** Migration files directory, config-relative (default `migrations`). */
+    dir?: string;
+    /** Ledger table name, an identifier (default `cosmo_migrations`). */
+    table?: string;
+  };
 }
+
+export const DEFAULT_MIGRATIONS_DIR = 'migrations';
+export const DEFAULT_MIGRATIONS_TABLE = 'cosmo_migrations';
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** A config error is a user error: reported, exit 1, no stack trace. */
 export class CliError extends Error {}
@@ -93,6 +104,23 @@ function parseConfig(text: string, path: string): CosmoConfig {
     const sub = subscription as Record<string, unknown>;
     if (sub.tenantKey !== undefined && typeof sub.tenantKey !== 'string') {
       bad('subscription.tenantKey');
+    }
+  }
+  if (config.migrations !== undefined) {
+    const migrations = config.migrations;
+    if (
+      migrations === null || typeof migrations !== 'object' ||
+      Array.isArray(migrations)
+    ) {
+      bad('migrations');
+    }
+    const m = migrations as Record<string, unknown>;
+    if (m.dir !== undefined && typeof m.dir !== 'string') bad('migrations.dir');
+    if (
+      m.table !== undefined &&
+      (typeof m.table !== 'string' || !IDENTIFIER.test(m.table))
+    ) {
+      bad('migrations.table');
     }
   }
   return config as CosmoConfig;

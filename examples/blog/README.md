@@ -12,17 +12,17 @@ snippets against this schema.
 
 ## Files
 
-| File                        | Owner            | Purpose                                                      |
-| --------------------------- | ---------------- | ------------------------------------------------------------ |
-| `schema.sql`                | you              | The database (authors, posts, translations, comments).       |
-| `cosmo.json`                | you              | Paths and the publication name every `cosmo` command reads.  |
-| `src/models.base.ts`        | `cosmo pull`     | Generated base interfaces — never edit.                      |
-| `src/models.base.meta.json` | `cosmo pull`     | Introspection cache `generate` reads — commit it.            |
-| `src/models.ts`             | you              | Entry file: public names + the semantics the DB cannot know. |
-| `src/cosmo.metadata.ts`     | `cosmo generate` | The artifact `createClient` consumes — commit it.            |
-| `src/custom.ts`             | you              | Resolver + SQL expression behind the two custom columns.     |
-| `src/main.ts`               | you              | The app.                                                     |
-| `pnpm-workspace.yaml`       | you              | The two pnpm settings a git install of cosmo needs.          |
+| File                        | Owner            | Purpose                                                       |
+| --------------------------- | ---------------- | ------------------------------------------------------------- |
+| `migrations/*.sql`          | you              | The database, as SQL migration files `cosmo migrate` applies. |
+| `cosmo.json`                | you              | Paths and the publication name every `cosmo` command reads.   |
+| `src/models.base.ts`        | `cosmo pull`     | Generated base interfaces — never edit.                       |
+| `src/models.base.meta.json` | `cosmo pull`     | Introspection cache `generate` reads — commit it.             |
+| `src/models.ts`             | you              | Entry file: public names + the semantics the DB cannot know.  |
+| `src/cosmo.metadata.ts`     | `cosmo generate` | The artifact `createClient` consumes — commit it.             |
+| `src/custom.ts`             | you              | Resolver + SQL expression behind the two custom columns.      |
+| `src/main.ts`               | you              | The app.                                                      |
+| `pnpm-workspace.yaml`       | you              | The two pnpm settings a git install of cosmo needs.           |
 
 ## Run it
 
@@ -30,9 +30,8 @@ You need Postgres 16 with `wal_level = logical` (live queries ride logical
 replication), Node ≥ 26, pnpm, and, for the Deno side, Deno 2.
 
 ```sh
-# 1. A database with the schema
+# 1. An empty database
 createdb cosmo_example_blog
-psql cosmo_example_blog -f schema.sql
 export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/cosmo_example_blog
 
 # 2. Install — the repo is private: your git needs access to it (an SSH key,
@@ -40,10 +39,15 @@ export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/cosmo_example_bl
 #    on install; expect a minute the first time.
 pnpm install
 
-# 3. The publication live queries need (idempotent)
+# 3. The schema: applies migrations/*.sql in order, then re-runs `pull`
+#    (which reproduces the committed src/models.base.ts) and reports whether
+#    the artifact is current
+pnpm exec cosmo migrate
+
+# 4. The publication live queries need (idempotent)
 pnpm exec cosmo subscription-setup
 
-# 4. Run
+# 5. Run
 pnpm start          # node src/main.ts
 deno task start     # the same file under Deno
 ```
@@ -57,6 +61,8 @@ The generated files are committed, but this is how they came to be, and what you
 run after changing the database:
 
 ```sh
+pnpm exec cosmo migrate new add_tags   # scaffold migrations/<timestamp>_add_tags.sql; write the SQL
+pnpm exec cosmo migrate       # apply it; `pull` runs afterwards on its own
 pnpm exec cosmo pull          # DB → src/models.base.ts (+ cache, + entry stubs for new tables)
 #   edit src/models.ts        # rename, extend, elect soft-delete, declare translations…
 pnpm exec cosmo generate      # models → src/cosmo.metadata.ts
@@ -81,6 +87,11 @@ read may miss:
   that one relation in the entry file (`Posts: HasMany<Post, 'Author'>`) to
   pick. `ClientModel<Models, 'post'>` names what `client.post` is typed against,
   for annotations.
+
+`migrations/` holds two files on purpose: the schema, and a
+`-- cosmo: no-transaction` file with a concurrent index, so both execution paths
+run in CI. `cosmo migrate status` exits 1 when anything is pending or an applied
+file was edited ([guide](../../docs/migrations.md)).
 
 `generate` fingerprints the extracted schema, not the source bytes, so a
 formatter pass over the model files leaves the committed artifact current;

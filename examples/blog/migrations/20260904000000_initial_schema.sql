@@ -1,7 +1,7 @@
--- The example's schema. Apply once:
---   psql "$DATABASE_URL" -f schema.sql
--- Live queries additionally need `wal_level = logical` on the server and the
--- publication `cosmo subscription-setup` creates (see README.md).
+-- 20260904000000_initial_schema.sql
+-- The blog's schema. Applied by `cosmo migrate` (see README.md); live queries
+-- additionally need `wal_level = logical` on the server and the publication
+-- `cosmo subscription-setup` creates.
 
 CREATE TABLE authors (
   id serial PRIMARY KEY,

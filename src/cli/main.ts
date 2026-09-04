@@ -1,13 +1,28 @@
 #!/usr/bin/env node
 // cosmo CLI (specs/cli.md): `pull` (DB → base interfaces), `generate`
 // (models → metadata artifact), `subscription-setup` (publication + replica
-// identity). One config (`cosmo.json`), flags override.
+// identity), `migrate` (SQL migration files, specs/migrations.md). One config
+// (`cosmo.json`), flags override.
 import { parseArgs } from 'node:util';
 import { exit, getArgs, getCwd, isMain } from '../runtime/env.ts';
-import { CliError, loadConfig, resolvePath, resolveUrl } from './config.ts';
-import { pull } from './pull.ts';
+import {
+  CliError,
+  type CosmoConfig,
+  DEFAULT_MIGRATIONS_DIR,
+  DEFAULT_MIGRATIONS_TABLE,
+  loadConfig,
+  resolvePath,
+  resolveUrl,
+} from './config.ts';
+import { pull, type PullOptions } from './pull.ts';
 import { generate } from './generate.ts';
 import { subscriptionSetup } from './subscription.ts';
+import {
+  migrate,
+  migrateBaseline,
+  migrateNew,
+  migrateStatus,
+} from './migrate/mod.ts';
 
 const USAGE = `cosmo — type-first Postgres ORM for TypeScript
 
@@ -18,6 +33,13 @@ Usage:
                                       final model interfaces.
   cosmo subscription-setup [options]  Create the publication / set replica
                                       identities for live queries.
+  cosmo migrate [options]             Apply pending SQL migration files, then
+                                      pull and report artifact drift.
+  cosmo migrate status                List applied / pending / modified files
+                                      (exit 1 when anything is pending).
+  cosmo migrate new <name>            Scaffold a timestamped migration file.
+  cosmo migrate baseline [--force]    Record every file as applied without
+                                      running it (adopting an existing DB).
 
 Options:
   --url <postgres-url>   Connection URL (default: config url, $DATABASE_URL).
@@ -42,6 +64,14 @@ Options:
                          (pk…, column) (config: subscription.tenantKey).
   --drop-slot <name>     subscription-setup: drop a durable replication
                          slot (and do nothing else); errors while active.
+  --dir <path>           migrate: migrations directory (config:
+                         migrations.dir; default migrations).
+  --dry-run              migrate: list what would run; apply nothing.
+  --repair               migrate: re-record checksums of modified files.
+  --allow-out-of-order   migrate: apply pending files that sort before an
+                         applied one.
+  --no-pull              migrate: skip the pull + generate --check hand-off.
+  --force                migrate baseline: allow a non-empty ledger.
   -h, --help             Show this help.
 `;
 
@@ -66,24 +96,7 @@ export async function main(args: string[]): Promise<number> {
       case 'pull': {
         const { config, dir } = loadConfig(getCwd(), values.config);
         const url = requireUrl(resolveUrl(config, values.url));
-        const basePath = values.base ??
-          (config.models?.base !== undefined
-            ? resolvePath(dir, config.models.base)
-            : undefined);
-        const entryPath = values.entry ??
-          (config.models?.entry !== undefined
-            ? resolvePath(dir, config.models.entry)
-            : undefined);
-        await pull({
-          url,
-          basePath,
-          entryPath,
-          split: values.split === true,
-          scaffold: values['no-scaffold'] !== true,
-          schemas: values.schema ?? [],
-          importSource: values.import ?? config.import ?? 'cosmo',
-          log: console.log,
-        });
+        await pull(pullOptions(url, values, config, dir));
         return 0;
       }
       case 'generate': {
@@ -119,6 +132,49 @@ export async function main(args: string[]): Promise<number> {
           log: console.log,
         });
       }
+      case 'migrate': {
+        const { config, dir } = loadConfig(getCwd(), values.config);
+        const migrationsDir = values.dir ??
+          resolvePath(dir, config.migrations?.dir ?? DEFAULT_MIGRATIONS_DIR);
+        const table = config.migrations?.table ?? DEFAULT_MIGRATIONS_TABLE;
+        const sub = positionals[1];
+        if (sub === 'new') {
+          const name = positionals[2];
+          if (name === undefined) {
+            throw new CliError('cosmo migrate new: a name is required');
+          }
+          return migrateNew({ dir: migrationsDir, name, log: console.log });
+        }
+        const url = requireUrl(resolveUrl(config, values.url));
+        const connection = {
+          url,
+          dir: migrationsDir,
+          table,
+          log: console.log,
+          warn: console.error,
+        };
+        if (sub === 'status') return await migrateStatus(connection);
+        if (sub === 'baseline') {
+          return await migrateBaseline({
+            ...connection,
+            force: values.force === true,
+          });
+        }
+        if (sub !== undefined) {
+          throw new CliError(
+            `cosmo migrate: unknown subcommand '${sub}' (status, new, baseline)`,
+          );
+        }
+        return await migrate({
+          ...connection,
+          dryRun: values['dry-run'] === true,
+          repair: values.repair === true,
+          allowOutOfOrder: values['allow-out-of-order'] === true,
+          afterApply: values['no-pull'] === true
+            ? undefined
+            : () => afterMigrate(url, values, config, dir),
+        });
+      }
       case 'subscription-setup': {
         const { config } = loadConfig(getCwd(), values.config);
         const url = requireUrl(resolveUrl(config, values.url));
@@ -144,6 +200,86 @@ export async function main(args: string[]): Promise<number> {
   }
 }
 
+type Values = ReturnType<typeof parseCliArgs>['values'];
+
+function pullOptions(
+  url: string,
+  values: Values,
+  config: CosmoConfig,
+  dir: string,
+): PullOptions {
+  const basePath = values.base ??
+    (config.models?.base !== undefined
+      ? resolvePath(dir, config.models.base)
+      : undefined);
+  const entryPath = values.entry ??
+    (config.models?.entry !== undefined
+      ? resolvePath(dir, config.models.entry)
+      : undefined);
+  return {
+    url,
+    basePath,
+    entryPath,
+    split: values.split === true,
+    scaffold: values['no-scaffold'] !== true,
+    schemas: values.schema ?? [],
+    exclude: [config.migrations?.table ?? DEFAULT_MIGRATIONS_TABLE],
+    importSource: values.import ?? config.import ?? 'cosmo',
+    log: console.log,
+  };
+}
+
+/** The hand-off after `migrate` applied something (specs/migrations.md step
+ * 8): `pull` as configured, then the `generate --check` verdict — printed,
+ * never an exit code. Without a configured base file there is nothing to
+ * pull into; without an entry + metadata path there is nothing to check. */
+async function afterMigrate(
+  url: string,
+  values: Values,
+  config: CosmoConfig,
+  dir: string,
+): Promise<void> {
+  const options = pullOptions(url, values, config, dir);
+  if (options.basePath === undefined) {
+    console.log(
+      'cosmo migrate: no base file configured (models.base) — skipping pull',
+    );
+    return;
+  }
+  await pull(options);
+  const metadataPath = values.metadata ??
+    (config.metadata !== undefined
+      ? resolvePath(dir, config.metadata)
+      : undefined);
+  if (options.entryPath === undefined || metadataPath === undefined) {
+    console.log(
+      'cosmo migrate: no entry file or metadata path configured — skipping ' +
+        'generate --check',
+    );
+    return;
+  }
+  try {
+    generate({
+      entryPath: options.entryPath,
+      basePath: options.basePath,
+      metadataPath,
+      classesPath: values.classes ??
+        (config.classes !== undefined
+          ? resolvePath(dir, config.classes)
+          : undefined),
+      check: true,
+      importSource: options.importSource,
+      log: console.log,
+    });
+  } catch (error) {
+    console.log(
+      `cosmo migrate: generate --check did not run: ${
+        (error as Error).message
+      }`,
+    );
+  }
+}
+
 function parseCliArgs(args: string[]) {
   return parseArgs({
     args,
@@ -164,6 +300,12 @@ function parseCliArgs(args: string[]) {
       'replica-identity-full': { type: 'string', multiple: true },
       'tenant-key': { type: 'string' },
       'drop-slot': { type: 'string' },
+      dir: { type: 'string' },
+      'dry-run': { type: 'boolean' },
+      repair: { type: 'boolean' },
+      'allow-out-of-order': { type: 'boolean' },
+      'no-pull': { type: 'boolean' },
+      force: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });

@@ -17,6 +17,7 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
 3. `src/cli/` — the schema pipeline: `cosmo pull` (DB introspection → tagged
    base interfaces + cache), `cosmo generate` (entry models → metadata
    artifact), `cosmo subscription-setup` (publication / replica identities),
+   `cosmo migrate` (SQL migration files + ledger; `src/cli/migrate/`),
 4. `specs/` — per‑feature contracts (`specs/README.md` is the roadmap),
 5. `docs/` — user-facing guides, snippets type-checked (`deno task check:docs`).
 
@@ -81,7 +82,8 @@ src/
                 context/where/compile/agg (the read compiler), decode,
                 cache (statement cache), query-promise, model-client, errors
   cli/          main.ts, config.ts, introspect.ts, pull/emit/relations/
-                naming/cache, extract.ts + generate.ts, subscription.ts
+                naming/cache, extract.ts + generate.ts, subscription.ts,
+                migrate/ (mod = commands, split = statement splitter, ledger)
   runtime/      env/args/exit adapters — the only runtime-specific code
 specs/          per-feature contracts; README.md = roadmap + reading guide
 docs/           user guides (README.md = index); check.ts concatenates each

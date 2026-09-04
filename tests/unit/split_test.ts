@@ -1,0 +1,256 @@
+// Migration-file parsing unit suite (src/cli/migrate/split.ts,
+// specs/migrations.md "Files" / "Statement execution"): every quoting form
+// the splitter must respect, the directive rules, transaction-control and
+// COPY detection, and the CRLF-normalized checksum. No Postgres.
+import { test } from '../runtime.ts';
+import { assert, assertEq } from './util.ts';
+import {
+  checksum,
+  firstKeyword,
+  isCopyFromStdin,
+  isTransactionControl,
+  parseDirectives,
+  SplitError,
+  splitStatements,
+} from '../../src/cli/migrate/split.ts';
+
+const texts = (source: string): string[] =>
+  splitStatements(source).map((s) => s.text);
+
+function assertSplitError(
+  source: string,
+  message: string,
+  line: number,
+  label: string,
+): void {
+  let caught: unknown;
+  try {
+    splitStatements(source);
+  } catch (error) {
+    caught = error;
+  }
+  assert(caught instanceof SplitError, `${label}: expected a SplitError`);
+  assertEq(caught.message, message, `${label}: message`);
+  assertEq(caught.line, line, `${label}: line`);
+}
+
+test('splitStatements: top-level semicolons, trailing statement, empties', () => {
+  assertEq(
+    texts('create table a (id int);\ncreate table b (id int)'),
+    ['create table a (id int)', 'create table b (id int)'],
+    'two statements, last without `;`',
+  );
+  assertEq(texts(';;  ;\n'), [], 'empty statements are dropped');
+  assertEq(
+    texts('-- only a comment\n/* and a block */\n'),
+    [],
+    'comment-only input has no statements',
+  );
+  assertEq(
+    texts('select 1; -- trailing comment\n-- another\n'),
+    ['select 1'],
+    'comments after the last `;` do not form a statement',
+  );
+  assertEq(
+    texts('select 1 -- inline ; not a terminator\n, 2;'),
+    ['select 1 -- inline ; not a terminator\n, 2'],
+    'a `;` inside a line comment does not split; the comment stays in the text',
+  );
+});
+
+test('splitStatements: quoting forms hide semicolons', () => {
+  assertEq(
+    texts(`insert into t values ('a;b', 'it''s;');`),
+    [`insert into t values ('a;b', 'it''s;')`],
+    "single quotes with `''` escape",
+  );
+  assertEq(
+    texts(`insert into t values (E'a\\';b');`),
+    [`insert into t values (E'a\\';b')`],
+    'E-strings escape a quote with a backslash',
+  );
+  assertEq(
+    texts(`select "we;ird" from "a""b;c";`),
+    [`select "we;ird" from "a""b;c"`],
+    'double-quoted identifiers with `""` escape',
+  );
+  assertEq(
+    texts(`create function f() returns int as $$ select 1; $$ language sql;`),
+    [`create function f() returns int as $$ select 1; $$ language sql`],
+    'anonymous dollar quotes',
+  );
+  assertEq(
+    texts(`do $fn$ begin perform 1; end $fn$; select 2;`),
+    [`do $fn$ begin perform 1; end $fn$`, 'select 2'],
+    'tagged dollar quotes',
+  );
+  assertEq(
+    texts(`select $1; select a$b$ from t;`),
+    ['select $1', 'select a$b$ from t'],
+    'a positional `$1` and a `$` inside an identifier are not quotes',
+  );
+  assertEq(
+    texts(`select 1 /* ; /* nested ; */ still ; */; select 2;`),
+    ['select 1 /* ; /* nested ; */ still ; */', 'select 2'],
+    'nested block comments',
+  );
+  assertEq(
+    texts(`select 'e' 'x'; select e'y';`),
+    [`select 'e' 'x'`, `select e'y'`],
+    'lower-case e-string; a quote after a quoted literal is plain',
+  );
+});
+
+test('splitStatements: line numbers', () => {
+  const statements = splitStatements(
+    `-- header\n\n/* block\n comment */\nselect 1;\n\nselect 'multi\nline';\n  select 3`,
+  );
+  assertEq(
+    statements.map((s) => s.line),
+    [5, 7, 9],
+    'each statement is stamped with the line of its first token',
+  );
+  assertEq(
+    splitStatements('select 1;\r\nselect 2;\r\n').map((s) => s.line),
+    [1, 2],
+    'CRLF input counts lines',
+  );
+  assertEq(
+    splitStatements('do $$\n\n$$; select 1;').map((s) => s.line),
+    [1, 3],
+    'newlines inside a dollar body count',
+  );
+  assertEq(
+    splitStatements('select E"x\n" -- odd but legal\n;select 1').map((s) =>
+      s.line
+    ),
+    [1, 3],
+    'newlines inside a quoted identifier count',
+  );
+});
+
+test('splitStatements: errors name the opening line', () => {
+  assertSplitError(
+    "select 1;\nselect 'open",
+    'unterminated string literal',
+    2,
+    'string',
+  );
+  assertSplitError(
+    'select "open\n\n',
+    'unterminated quoted identifier',
+    1,
+    'identifier',
+  );
+  assertSplitError(
+    'select 1;\n\ndo $x$ never closed;',
+    'unterminated dollar-quoted string ($x$)',
+    3,
+    'dollar',
+  );
+  assertSplitError(
+    'select 1; /* open\n /* nested */',
+    'unterminated block comment',
+    1,
+    'block comment',
+  );
+  assertSplitError(
+    'select 1;\n\\connect other',
+    'psql meta-commands are not SQL (a line starting with `\\`)',
+    2,
+    'meta-command',
+  );
+  assertEq(
+    texts('select 1 \\ 2;'),
+    ['select 1 \\ 2'],
+    'a backslash that does not start a line is left to Postgres',
+  );
+});
+
+test('parseDirectives: leading comment block only', () => {
+  assertEq(parseDirectives('select 1;'), { noTransaction: false }, 'none');
+  assertEq(
+    parseDirectives('-- a note\n\n--   cosmo:no-transaction\nselect 1;'),
+    { noTransaction: true },
+    'blank lines and other comments may precede it; spacing is loose',
+  );
+  const attempt = (source: string): SplitError => {
+    try {
+      parseDirectives(source);
+    } catch (error) {
+      return error as SplitError;
+    }
+    throw new Error('expected a SplitError');
+  };
+  const unknown = attempt('-- cosmo: fast\nselect 1;');
+  assertEq(
+    unknown.message,
+    'unknown directive `-- cosmo: fast` (the only directive is `no-transaction`)',
+    'unknown directive message',
+  );
+  assertEq(unknown.line, 1, 'unknown directive line');
+  const late = attempt('select 1;\n-- cosmo: no-transaction\nselect 2;');
+  assertEq(
+    late.message,
+    'directives must appear in the leading comment block, before the first statement',
+    'late directive message',
+  );
+  assertEq(late.line, 2, 'late directive line');
+  const afterBlock = attempt('/* header */\n-- cosmo: no-transaction\n');
+  assertEq(
+    afterBlock.line,
+    2,
+    'a block comment ends the leading `--` block, so the directive is late',
+  );
+});
+
+test('firstKeyword / isTransactionControl / isCopyFromStdin', () => {
+  assertEq(firstKeyword('  Select 1'), 'SELECT', 'upper-cased first word');
+  assertEq(
+    firstKeyword('-- c\n/* b */ start transaction'),
+    'START',
+    'skips comments',
+  );
+  assertEq(firstKeyword('/* unterminated'), '', 'no keyword');
+  assertEq(firstKeyword('-- only a comment'), '', 'comment without newline');
+  assertEq(firstKeyword('42'), '', 'not a word');
+  for (
+    const text of [
+      'BEGIN',
+      'begin',
+      'start transaction',
+      'COMMIT',
+      'rollback',
+      'END',
+      'abort',
+    ]
+  ) {
+    assert(isTransactionControl(text), `${text} is transaction control`);
+  }
+  assert(!isTransactionControl('select 1'), 'select is not');
+  assert(
+    !isTransactionControl('create table beginnings (id int)'),
+    'prefix only',
+  );
+  assert(
+    isCopyFromStdin('COPY t (a, b) FROM STDIN WITH (FORMAT csv)'),
+    'copy from stdin',
+  );
+  assert(
+    isCopyFromStdin('-- load\ncopy t from stdin'),
+    'with a leading comment',
+  );
+  assert(
+    !isCopyFromStdin(`copy t from '/tmp/x.csv'`),
+    'copy from a file is fine',
+  );
+  assert(!isCopyFromStdin('copy t to stdout'), 'copy to stdout is fine');
+  assert(!isCopyFromStdin('select 1 from stdin_table'), 'not a copy');
+});
+
+test('checksum: sha256 hex, CRLF-normalized', () => {
+  const lf = checksum('select 1;\nselect 2;\n');
+  assert(/^[0-9a-f]{64}$/.test(lf), 'hex sha256');
+  assertEq(checksum('select 1;\r\nselect 2;\r\n'), lf, 'CRLF hashes like LF');
+  assert(checksum('select 1;\nselect 3;\n') !== lf, 'content changes the hash');
+});

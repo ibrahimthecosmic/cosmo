@@ -1,0 +1,764 @@
+// `cosmo migrate` e2e (specs/migrations.md): apply with per-file rollback,
+// the no-transaction opt-out and its partial-failure contract, the ledger's
+// integrity states (modified / out-of-order / missing) and their overrides,
+// `status` exit codes, `new`, `baseline` (+ `--force`), the race guard
+// through a second connection, the pull hand-off (and `--no-pull`), the
+// ledger's exclusion from `pull`, and the config surface.
+import { test } from '../runtime.ts';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import postgres from 'postgres';
+import {
+  assert,
+  assertContains,
+  importSourceFor,
+  makeProjectDir,
+  runCli,
+  withDatabase,
+} from './util.ts';
+import { checksum } from '../../src/cli/migrate/split.ts';
+import { migrateNew } from '../../src/cli/migrate/mod.ts';
+
+const LEDGER = 'cosmo_migrations';
+
+async function ledgerNames(url: string): Promise<string[]> {
+  const sql = postgres(url, { prepare: false });
+  try {
+    const rows = await sql.unsafe(`SELECT name FROM ${LEDGER} ORDER BY name`);
+    return rows.map((row) => row.name as string);
+  } finally {
+    await sql.end();
+  }
+}
+
+async function tableExists(url: string, table: string): Promise<boolean> {
+  const sql = postgres(url, { prepare: false });
+  try {
+    const rows = await sql.unsafe(`SELECT to_regclass('${table}') AS r`);
+    return rows[0].r !== null;
+  } finally {
+    await sql.end();
+  }
+}
+
+test('cosmo migrate: apply, integrity, status, no-transaction, race guard', async (t) => {
+  await withDatabase('migrate', undefined, async (url) => {
+    const dir = makeProjectDir();
+    const migrations = join(dir, 'migrations');
+    const base = ['migrate', '--url', url, '--dir', migrations];
+    const write = (name: string, text: string): void =>
+      writeFileSync(join(migrations, name), text);
+    const USERS = '20260101000000_users.sql';
+    const SEED = '20260101000100_seed.sql';
+    const POSTS = '20260101000200_posts.sql';
+    const EARLY = '20260101000050_early.sql';
+    const INDEX = '20260101000300_index.sql';
+
+    await t.step(
+      'missing directory is an error that names `migrate new`',
+      async () => {
+        const result = await runCli([...base, '--no-pull']);
+        assert(result.code === 1, `expected exit 1, got ${result.code}`);
+        assertContains(result.err, `no migrations directory at ${migrations}`);
+        assertContains(result.err, 'cosmo migrate new <name>');
+      },
+    );
+
+    await t.step(
+      'new: scaffolds a timestamped file, validates the slug',
+      async () => {
+        const result = await runCli([...base, 'new', 'users']);
+        assert(result.code === 0, `new failed: ${result.err}`);
+        const created = readdirSync(migrations);
+        assert(created.length === 1, `one file, got ${created.join(',')}`);
+        assert(
+          /^\d{14}_users\.sql$/.test(created[0]),
+          `timestamped name, got ${created[0]}`,
+        );
+        assertContains(
+          result.out,
+          `cosmo migrate new: ${join(migrations, created[0])}`,
+        );
+        const text = readFileSync(join(migrations, created[0]), 'utf8');
+        assertContains(text, `-- ${created[0]}`);
+        assertContains(text, '-- cosmo: no-transaction');
+        rmSync(join(migrations, created[0]));
+
+        const bad = await runCli([...base, 'new', 'Add-Users']);
+        assert(bad.code === 1, 'bad slug rejected');
+        assertContains(bad.err, "'Add-Users' is not a valid name");
+        const nameless = await runCli([...base, 'new']);
+        assert(nameless.code === 1, 'name required');
+        assertContains(nameless.err, 'a name is required');
+
+        // The same second twice: the clock is injectable for this one.
+        const now = new Date('2026-02-03T04:05:06Z');
+        migrateNew({ dir: migrations, name: 'twice', now, log: () => {} });
+        assert(
+          existsSync(join(migrations, '20260203040506_twice.sql')),
+          'UTC stamp',
+        );
+        let refused = '';
+        try {
+          migrateNew({ dir: migrations, name: 'twice', now, log: () => {} });
+        } catch (error) {
+          refused = (error as Error).message;
+        }
+        assertContains(refused, 'already exists');
+        rmSync(join(migrations, '20260203040506_twice.sql'));
+      },
+    );
+
+    await t.step(
+      'empty directory: nothing to apply, ledger created',
+      async () => {
+        const result = await runCli([...base, '--no-pull']);
+        assert(result.code === 0, `expected exit 0: ${result.err}`);
+        assertContains(result.out, 'cosmo migrate: nothing to apply');
+        assert(await tableExists(url, LEDGER), 'ledger exists');
+      },
+    );
+
+    await t.step(
+      'invalid files are all reported before any connection',
+      async () => {
+        write('notes.sql', 'select 1;');
+        write('20260101000000_Bad-Name.sql', 'select 1;');
+        write('20260101000001_unterminated.sql', "select 'open");
+        write(
+          '20260101000002_late_directive.sql',
+          'select 1;\n-- cosmo: no-transaction\n',
+        );
+        write('20260101000003_copy.sql', 'copy t from stdin;');
+        write(
+          '20260101000004_begin.sql',
+          'begin;\ncreate table x (id int);\ncommit;',
+        );
+        write('20260101000005_empty.sql', '-- nothing here\n');
+        write('20260101000006_unknown.sql', '-- cosmo: turbo\nselect 1;');
+        const result = await runCli([
+          ...base,
+          '--no-pull',
+          '--url',
+          'postgres://nobody@127.0.0.1:1/none',
+        ]);
+        assert(result.code === 1, 'invalid files exit 1');
+        assertContains(result.err, `invalid migration files in ${migrations}`);
+        assertContains(
+          result.err,
+          'notes.sql: file name must be <YYYYMMDDHHMMSS>_<slug>.sql',
+        );
+        assertContains(
+          result.err,
+          '20260101000000_Bad-Name.sql: file name must be',
+        );
+        assertContains(
+          result.err,
+          '20260101000001_unterminated.sql (line 1): unterminated string literal',
+        );
+        assertContains(
+          result.err,
+          '20260101000002_late_directive.sql (line 2): directives must appear',
+        );
+        assertContains(
+          result.err,
+          '20260101000003_copy.sql (line 1): COPY … FROM STDIN is not supported',
+        );
+        assertContains(
+          result.err,
+          '20260101000004_begin.sql (line 1): cosmo owns the transaction',
+        );
+        assertContains(
+          result.err,
+          '20260101000004_begin.sql (line 3): cosmo owns the transaction',
+        );
+        assertContains(result.err, '20260101000005_empty.sql: no statements');
+        assertContains(
+          result.err,
+          '20260101000006_unknown.sql (line 1): unknown directive `-- cosmo: turbo`',
+        );
+        // status validates too
+        const status = await runCli([...base, 'status']);
+        assert(status.code === 1, 'status exits 1 on invalid files');
+        assertContains(status.err, 'invalid migration files');
+        for (const name of readdirSync(migrations)) {
+          rmSync(join(migrations, name));
+        }
+        mkdirSync(join(migrations, 'notes'), { recursive: true }); // directories are ignored
+        writeFileSync(join(migrations, 'README.md'), 'not sql'); // so are other files
+      },
+    );
+
+    await t.step(
+      'apply: two files, quoting forms, ledger rows, status',
+      async () => {
+        write(
+          USERS,
+          `-- users
+CREATE TABLE users (id serial PRIMARY KEY, name text NOT NULL);
+`,
+        );
+        write(
+          SEED,
+          `INSERT INTO users (name) VALUES ('semi;colon'), ('it''s');
+CREATE FUNCTION user_count() RETURNS bigint AS $$ SELECT count(*) FROM users; $$ LANGUAGE sql;
+/* a; block */ INSERT INTO users (name) VALUES (E'esc\\'aped;');`,
+        );
+        const result = await runCli([...base, '--no-pull']);
+        assert(result.code === 0, `apply failed: ${result.err}`);
+        assertContains(result.out, `applied ${USERS} (1 statements,`);
+        assertContains(result.out, `applied ${SEED} (3 statements,`);
+        assertContains(result.out, 'cosmo migrate: 2 applied');
+        assert(
+          JSON.stringify(await ledgerNames(url)) ===
+            JSON.stringify([USERS, SEED]),
+          'ledger has both rows',
+        );
+        const sql = postgres(url, { prepare: false });
+        try {
+          const [{ n }] = await sql.unsafe('SELECT user_count() AS n');
+          assert(Number(n) === 3, `three users seeded, got ${n}`);
+        } finally {
+          await sql.end();
+        }
+        const status = await runCli([...base, 'status']);
+        assert(status.code === 0, `status clean: ${status.err}`);
+        assertContains(status.out, `applied       ${USERS}  20`);
+        assertContains(
+          status.out,
+          'cosmo migrate status: 2 applied, 0 pending, 0 modified, 0 out-of-order, 0 missing',
+        );
+
+        const again = await runCli([...base, '--no-pull']);
+        assert(again.code === 0, 'idempotent');
+        assertContains(again.out, 'nothing to apply');
+      },
+    );
+
+    await t.step(
+      'dry run lists the plan and applies nothing; status goes red',
+      async () => {
+        write(
+          POSTS,
+          `CREATE TABLE posts (id serial PRIMARY KEY, user_id int NOT NULL REFERENCES users (id));
+INSERT INTO posts (user_id) VALUES ('not a number');`,
+        );
+        const dry = await runCli([...base, '--dry-run', '--no-pull']);
+        assert(dry.code === 0, `dry run: ${dry.err}`);
+        assertContains(
+          dry.out,
+          `would apply ${POSTS} (2 statements, one transaction)`,
+        );
+        assertContains(dry.out, 'cosmo migrate --dry-run: 1 pending');
+        assert(!(await tableExists(url, 'posts')), 'nothing applied');
+        const status = await runCli([...base, 'status']);
+        assert(status.code === 1, 'pending ⇒ exit 1');
+        assertContains(status.out, `pending       ${POSTS}`);
+      },
+    );
+
+    await t.step(
+      'a failing statement rolls the file back and names itself',
+      async () => {
+        const result = await runCli([...base, '--no-pull']);
+        assert(result.code === 1, 'failure exits 1');
+        assertContains(
+          result.err,
+          `cosmo migrate: ${POSTS} statement 2 (line 2): `,
+        );
+        assertContains(result.err, 'invalid input syntax for type integer');
+        assertContains(
+          result.err,
+          "  INSERT INTO posts (user_id) VALUES ('not a number')",
+        );
+        assertContains(result.err, 'rolled back; the file stays pending');
+        assert(
+          !(await tableExists(url, 'posts')),
+          'DDL rolled back with the file',
+        );
+        assert((await ledgerNames(url)).length === 2, 'no ledger row');
+        write(
+          POSTS,
+          `CREATE TABLE posts (id serial PRIMARY KEY, user_id int NOT NULL REFERENCES users (id));
+INSERT INTO posts (user_id) SELECT id FROM users;`,
+        );
+        const fixed = await runCli([...base, '--no-pull']);
+        assert(fixed.code === 0, `fixed apply: ${fixed.err}`);
+        assertContains(fixed.out, `applied ${POSTS}`);
+      },
+    );
+
+    await t.step('modified applied file: error, status, --repair', async () => {
+      write(
+        SEED,
+        readFileSync(join(migrations, SEED), 'utf8') +
+          '\n-- touched after apply\n',
+      );
+      const result = await runCli([...base, '--no-pull']);
+      assert(result.code === 1, 'modified ⇒ exit 1');
+      assertContains(result.err, 'cosmo migrate: integrity check failed:');
+      assertContains(result.err, `${SEED} was modified after it was applied`);
+      const status = await runCli([...base, 'status']);
+      assert(status.code === 1, 'status red on modified');
+      assertContains(status.out, `modified      ${SEED}  20`);
+      assertContains(status.out, '(checksum differs from the ledger)');
+      const repair = await runCli([...base, '--repair', '--no-pull']);
+      assert(repair.code === 0, `repair: ${repair.err}`);
+      assertContains(repair.out, `repaired ${SEED}`);
+      assertContains(
+        repair.out,
+        'cosmo migrate --repair: 1 checksum(s) re-recorded',
+      );
+      const clean = await runCli([...base, 'status']);
+      assert(clean.code === 0, 'clean after repair');
+      const nothing = await runCli([...base, '--repair', '--no-pull']);
+      assert(nothing.code === 0, 'repair with nothing modified');
+      assertContains(nothing.out, 'cosmo migrate --repair: no modified files');
+    });
+
+    await t.step(
+      'out-of-order pending file: error, status, --allow-out-of-order',
+      async () => {
+        write(EARLY, 'CREATE TABLE early (id int);');
+        const result = await runCli([...base, '--no-pull']);
+        assert(result.code === 1, 'out of order ⇒ exit 1');
+        assertContains(
+          result.err,
+          `${EARLY} is pending but sorts before an applied migration`,
+        );
+        const status = await runCli([...base, 'status']);
+        assert(status.code === 1, 'status red');
+        assertContains(
+          status.out,
+          `out-of-order  ${EARLY}  (sorts before an applied migration)`,
+        );
+        const dry = await runCli([
+          ...base,
+          '--dry-run',
+          '--allow-out-of-order',
+          '--no-pull',
+        ]);
+        assert(dry.code === 0, `dry run allows: ${dry.err}`);
+        assertContains(dry.out, `would apply ${EARLY}`);
+        const allowed = await runCli([
+          ...base,
+          '--allow-out-of-order',
+          '--no-pull',
+        ]);
+        assert(allowed.code === 0, `allowed: ${allowed.err}`);
+        assertContains(allowed.out, `applied ${EARLY}`);
+        assert(await tableExists(url, 'early'), 'applied');
+      },
+    );
+
+    await t.step(
+      'missing applied file: warning on migrate, listed by status, exit 0',
+      async () => {
+        rmSync(join(migrations, EARLY));
+        const result = await runCli([...base, '--no-pull']);
+        assert(result.code === 0, `missing is not fatal: ${result.err}`);
+        assertContains(
+          result.err,
+          `cosmo migrate: missing: ${EARLY} is in the ledger but not in ${migrations}`,
+        );
+        assertContains(result.out, 'nothing to apply');
+        const status = await runCli([...base, 'status']);
+        assert(status.code === 0, 'missing alone exits 0');
+        assertContains(status.out, `missing       ${EARLY}  20`);
+        assertContains(status.out, `(in the ledger, not in ${migrations})`);
+        assertContains(
+          status.out,
+          '3 applied, 0 pending, 0 modified, 0 out-of-order, 1 missing',
+        );
+      },
+    );
+
+    await t.step(
+      'no-transaction: concurrent index, partial failure contract',
+      async () => {
+        write(
+          INDEX,
+          `-- an index the app can't wait for
+-- cosmo: no-transaction
+CREATE INDEX CONCURRENTLY IF NOT EXISTS posts_user_idx ON posts (user_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS users_name_idx ON users (name);
+`,
+        );
+        const dry = await runCli([...base, '--dry-run', '--no-pull']);
+        assertContains(
+          dry.out,
+          `would apply ${INDEX} (2 statements, no-transaction)`,
+        );
+        const result = await runCli([...base, '--no-pull']);
+        assert(result.code === 0, `no-tx apply: ${result.err}`);
+        assertContains(result.out, `applied ${INDEX} (2 statements,`);
+        const sql = postgres(url, { prepare: false });
+        try {
+          const rows = await sql.unsafe(
+            `SELECT indexname FROM pg_indexes WHERE indexname IN ('posts_user_idx', 'users_name_idx')`,
+          );
+          assert(rows.length === 2, 'both indexes exist');
+        } finally {
+          await sql.end();
+        }
+
+        // Statement 2 of 3 fails: statement 1 stays applied, no ledger row.
+        const PARTIAL = '20260101000400_partial.sql';
+        write(
+          PARTIAL,
+          `-- cosmo: no-transaction
+CREATE TABLE IF NOT EXISTS nt_partial (id int);
+INSERT INTO nt_partial VALUES ('x');
+CREATE TABLE nt_never (id int);`,
+        );
+        const partial = await runCli([...base, '--no-pull']);
+        assert(partial.code === 1, 'partial failure exits 1');
+        assertContains(partial.err, `${PARTIAL} statement 2 (line 3): `);
+        assertContains(
+          partial.err,
+          'no-transaction file: statements 1–1 stayed applied and the file stays pending',
+        );
+        assert(await tableExists(url, 'nt_partial'), 'statement 1 stayed');
+        assert(!(await tableExists(url, 'nt_never')), 'statement 3 never ran');
+        assert(!(await ledgerNames(url)).includes(PARTIAL), 'no ledger row');
+        // First statement fails: nothing applied at all.
+        write(
+          PARTIAL,
+          `-- cosmo: no-transaction
+INSERT INTO nt_partial VALUES ('x');`,
+        );
+        const first = await runCli([...base, '--no-pull']);
+        assert(first.code === 1, 'first-statement failure exits 1');
+        assertContains(
+          first.err,
+          'no-transaction file: nothing recorded; the file stays pending',
+        );
+        // Transaction control is the author's in a no-transaction file.
+        write(
+          PARTIAL,
+          `-- cosmo: no-transaction
+BEGIN;
+INSERT INTO nt_partial VALUES (1);
+COMMIT;`,
+        );
+        const own = await runCli([...base, '--no-pull']);
+        assert(own.code === 0, `author-managed transaction: ${own.err}`);
+        assertContains(own.out, `applied ${PARTIAL} (3 statements,`);
+      },
+    );
+
+    await t.step(
+      'race guard: the ledger PK makes the second runner fail loudly',
+      async () => {
+        const RACE = '20260101000500_race.sql';
+        const RACE_NT = '20260101000600_race_nt.sql';
+        const raceSql = 'CREATE TABLE race (id int);';
+        write(RACE, raceSql);
+        // Another "runner" holds an uncommitted ledger row for the same file;
+        // our insert waits on it and fails with 23505 once it commits.
+        const holder = postgres(url, { prepare: false, max: 1 });
+        try {
+          await holder.unsafe('BEGIN');
+          await holder.unsafe(
+            `INSERT INTO ${LEDGER} (name, checksum, duration_ms) VALUES ($1, $2, 0)`,
+            [RACE, checksum(raceSql)],
+          );
+          const running = runCli([...base, '--no-pull']);
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          await holder.unsafe('COMMIT');
+          const result = await running;
+          assert(result.code === 1, 'loser exits 1');
+          assertContains(
+            result.err,
+            `cosmo migrate: another runner applied ${RACE}; re-run to continue`,
+          );
+          assert(
+            !result.err.includes('ran twice'),
+            'transactional: nothing ran twice',
+          );
+          // The loser's DDL rolled back with its transaction; the winner's row
+          // stands and the file now reads as applied.
+          const status = await runCli([...base, 'status']);
+          assert(status.code === 0, `status after race: ${status.out}`);
+          assertContains(status.out, `applied       ${RACE}`);
+
+          const raceNt =
+            `-- cosmo: no-transaction\nCREATE TABLE IF NOT EXISTS race_nt (id int);`;
+          write(RACE_NT, raceNt);
+          await holder.unsafe('BEGIN');
+          await holder.unsafe(
+            `INSERT INTO ${LEDGER} (name, checksum, duration_ms) VALUES ($1, $2, 0)`,
+            [RACE_NT, checksum(raceNt)],
+          );
+          const runningNt = runCli([...base, '--no-pull']);
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          await holder.unsafe('COMMIT');
+          const lost = await runningNt;
+          assert(lost.code === 1, 'no-tx loser exits 1');
+          assertContains(
+            lost.err,
+            `another runner applied ${RACE_NT}; re-run to continue (a no-transaction file: its statements ran twice)`,
+          );
+        } finally {
+          await holder.end();
+        }
+      },
+    );
+
+    await t.step('unknown subcommand', async () => {
+      const result = await runCli([...base, 'rollback']);
+      assert(result.code === 1, 'unknown subcommand exits 1');
+      assertContains(
+        result.err,
+        "unknown subcommand 'rollback' (status, new, baseline)",
+      );
+    });
+
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+test('cosmo migrate: baseline, status before the ledger, config surface, pull hand-off', async (t) => {
+  await withDatabase('migrate_project', undefined, async (url) => {
+    const dir = makeProjectDir();
+    const migrations = join(dir, 'migrations');
+    mkdirSync(migrations);
+    // The entry file lives in `src/`; the relative import must resolve from
+    // there.
+    const importSource = importSourceFor(join(dir, 'src'));
+    const write = (name: string, text: string): void =>
+      writeFileSync(join(migrations, name), text);
+    const A = '20260301000000_authors.sql';
+    const B = '20260301000100_books.sql';
+    write(
+      A,
+      'CREATE TABLE authors (id serial PRIMARY KEY, name text NOT NULL);',
+    );
+    write(
+      B,
+      'CREATE TABLE books (id serial PRIMARY KEY, author_id int NOT NULL REFERENCES authors (id), title text NOT NULL);',
+    );
+    const config = {
+      url: 'env:DATABASE_URL',
+      models: { base: 'src/models.base.ts', entry: 'src/models.ts' },
+      metadata: 'src/cosmo.metadata.ts',
+      classes: 'src/models.classes.ts',
+      import: importSource,
+      migrations: { dir: 'migrations', table: 'schema_history' },
+    };
+    const writeConfig = (value: unknown): void =>
+      writeFileSync(join(dir, 'cosmo.json'), JSON.stringify(value));
+    writeConfig(config);
+    const env = { DATABASE_URL: url };
+    const run = (args: string[]) =>
+      runCli(['migrate', ...args], { cwd: dir, env });
+
+    await t.step('config validation', async () => {
+      for (
+        const [bad, key] of [
+          [{ ...config, migrations: [] }, 'migrations'],
+          [{ ...config, migrations: { dir: 3 } }, 'migrations.dir'],
+          [
+            { ...config, migrations: { table: 'with space' } },
+            'migrations.table',
+          ],
+          [{ ...config, migrations: { table: 7 } }, 'migrations.table'],
+        ] as [unknown, string][]
+      ) {
+        writeConfig(bad);
+        const result = await run(['status']);
+        assert(result.code === 1, `${key}: exit 1`);
+        assertContains(result.err, `invalid value for "${key}"`);
+      }
+      writeConfig(config);
+    });
+
+    await t.step(
+      'status before the ledger exists: everything pending, read-only',
+      async () => {
+        // Without a `migrations` block the defaults apply: `migrations/`
+        // beside cosmo.json and the `cosmo_migrations` table.
+        writeConfig({ ...config, migrations: undefined });
+        const defaults = await run(['status']);
+        assert(defaults.code === 1, 'defaults: pending ⇒ exit 1');
+        assertContains(defaults.out, `pending       ${A}`);
+        writeConfig(config);
+        const result = await run(['status']);
+        assert(result.code === 1, 'pending ⇒ exit 1');
+        assertContains(result.out, `pending       ${A}`);
+        assertContains(result.out, `pending       ${B}`);
+        assert(
+          !(await tableExists(url, 'schema_history')),
+          'status created nothing',
+        );
+      },
+    );
+
+    await t.step(
+      'baseline: records without running; refuses a non-empty ledger; --force',
+      async () => {
+        // Pretend the schema is already there (the adoption scenario).
+        const sql = postgres(url, { prepare: false });
+        try {
+          await sql.unsafe(readFileSync(join(migrations, A), 'utf8'));
+          await sql.unsafe(readFileSync(join(migrations, B), 'utf8'));
+        } finally {
+          await sql.end();
+        }
+        const result = await run(['baseline']);
+        assert(result.code === 0, `baseline: ${result.err}`);
+        assertContains(result.out, `baselined ${A}`);
+        assertContains(result.out, `baselined ${B}`);
+        assertContains(result.out, 'cosmo migrate baseline: 2 recorded');
+        const status = await run(['status']);
+        assert(status.code === 0, `clean after baseline: ${status.out}`);
+        assertContains(status.out, `applied       ${A}`);
+
+        const refused = await run(['baseline']);
+        assert(refused.code === 1, 'non-empty ledger refused');
+        assertContains(
+          refused.err,
+          'the ledger already has 2 row(s); `--force` baselines only the files it lacks',
+        );
+
+        const C = '20260301000200_reviews.sql';
+        write(C, 'CREATE TABLE reviews (id serial PRIMARY KEY);');
+        const forced = await run(['baseline', '--force']);
+        assert(forced.code === 0, `forced: ${forced.err}`);
+        assertContains(forced.out, `baselined ${C}`);
+        assert(!forced.out.includes(`baselined ${A}`), 'only the pending one');
+        assert(!(await tableExists(url, 'reviews')), 'baseline ran no SQL');
+        const nothing = await run(['baseline', '--force']);
+        assert(nothing.code === 0, 'nothing left');
+        assertContains(
+          nothing.out,
+          'cosmo migrate baseline: nothing to baseline',
+        );
+        // The reviews table was never created; drop the file so the next apply
+        // does not pretend it was.
+        rmSync(join(migrations, C));
+        const dropWarn = await run(['baseline', '--force']);
+        assertContains(dropWarn.err, `cosmo migrate: missing: ${C}`);
+      },
+    );
+
+    await t.step(
+      'a ledger table that exists with the wrong shape is a plain error',
+      async () => {
+        // `migrations.table` naming an unrelated existing table: the read
+        // fails on its columns, not on `42P01`, and surfaces as-is.
+        writeConfig({ ...config, migrations: { table: 'authors' } });
+        const result = await run(['status']);
+        assert(result.code === 1, 'wrong-shape ledger exits 1');
+        assertContains(result.err, 'column "checksum" does not exist');
+        writeConfig(config);
+      },
+    );
+
+    await t.step(
+      'apply hands off to pull (ledger excluded) and reports the artifact verdict',
+      async () => {
+        const D = '20260301000300_tags.sql';
+        write(
+          D,
+          'CREATE TABLE tags (id serial PRIMARY KEY, label text NOT NULL UNIQUE);',
+        );
+        const result = await run([]);
+        assert(result.code === 0, `apply + pull: ${result.err}\n${result.out}`);
+        assertContains(result.out, `applied ${D}`);
+        assertContains(result.out, 'cosmo pull: 3 models');
+        const baseText = readFileSync(join(dir, 'src/models.base.ts'), 'utf8');
+        assertContains(baseText, 'export interface TagsBase');
+        assert(
+          !baseText.includes('SchemaHistory'),
+          'the ledger is not a model',
+        );
+        assert(existsSync(join(dir, 'src/models.ts')), 'scaffolded entry');
+        // No artifact yet ⇒ the verdict is "stale", and migrate still exits 0.
+        assertContains(result.out, 'cosmo generate --check: ');
+        assertContains(result.out, 'cosmo.metadata.ts is stale');
+
+        // A plain pull also excludes the ledger.
+        const pull = await runCli(['pull'], { cwd: dir, env });
+        assert(pull.code === 0, `pull: ${pull.err}`);
+        const cache = readFileSync(
+          join(dir, 'src/models.base.meta.json'),
+          'utf8',
+        );
+        assert(!cache.includes('schema_history'), 'ledger not in the cache');
+        const adHoc = await runCli([
+          'pull',
+          '--url',
+          url,
+          '--import',
+          importSource,
+        ], { cwd: dir });
+        assert(adHoc.code === 0, 'ad-hoc pull');
+        assert(
+          !adHoc.out.includes('SchemaHistory'),
+          'ad-hoc pull excludes the ledger too',
+        );
+      },
+    );
+
+    await t.step(
+      'hand-off variants: --no-pull, no base configured, no entry, generate failure',
+      async () => {
+        const E = '20260301000400_e.sql';
+        write(E, 'CREATE TABLE e (id int);');
+        const noPull = await run(['--no-pull']);
+        assert(noPull.code === 0, 'no-pull');
+        assert(!noPull.out.includes('cosmo pull'), 'pull skipped');
+
+        const F = '20260301000500_f.sql';
+        write(F, 'CREATE TABLE f (id int);');
+        writeConfig({ ...config, models: undefined, metadata: undefined });
+        const noBase = await run([]);
+        assert(noBase.code === 0, `no base: ${noBase.err}`);
+        assertContains(
+          noBase.out,
+          'no base file configured (models.base) — skipping pull',
+        );
+
+        const G = '20260301000600_g.sql';
+        write(G, 'CREATE TABLE g (id int);');
+        writeConfig({
+          ...config,
+          models: { base: 'src/models.base.ts' },
+          metadata: undefined,
+        });
+        const noEntry = await run([]);
+        assert(noEntry.code === 0, `no entry: ${noEntry.err}`);
+        assertContains(noEntry.out, 'cosmo pull: ');
+        assertContains(
+          noEntry.out,
+          'no entry file or metadata path configured — skipping generate --check',
+        );
+
+        const H = '20260301000700_h.sql';
+        write(H, 'CREATE TABLE h (id int);');
+        // No classes path this time: the plain metadata-only check.
+        writeConfig({ ...config, classes: undefined });
+        rmSync(join(dir, 'src/models.ts'));
+        const broken = await run(['--no-scaffold']);
+        assert(
+          broken.code === 0,
+          `generate failure is not migrate's exit code: ${broken.err}`,
+        );
+        assertContains(
+          broken.out,
+          'cosmo migrate: generate --check did not run: cosmo: entry file not found',
+        );
+      },
+    );
+
+    rmSync(dir, { recursive: true, force: true });
+  });
+});

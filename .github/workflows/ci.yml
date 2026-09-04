@@ -153,7 +153,7 @@ jobs:
           git config --global --add url."$auth".insteadOf "ssh://git@github.com/"
           git config --global --add url."$auth".insteadOf "git@github.com:"
 
-      - name: Start Postgres 16 and load the schema
+      - name: Start Postgres 16
         run: |
           docker run -d --name cosmo-postgis \
             -e POSTGRES_PASSWORD=postgres \
@@ -167,7 +167,6 @@ jobs:
             sleep 1
           done
           docker exec cosmo-postgis psql -U postgres -c "CREATE DATABASE cosmo_example_blog"
-          docker exec -i cosmo-postgis psql -U postgres -d cosmo_example_blog -v ON_ERROR_STOP=1 < schema.sql
 
       # The committed example pins a release tag; CI re-points it at the commit
       # under test through the same git-install path a consumer uses (clone,
@@ -175,9 +174,17 @@ jobs:
       - name: Install, with cosmo at the commit under test
         run: pnpm add "cosmo@github:ibrahimthecosmic/cosmo#${{ github.event.pull_request.head.sha || github.sha }}"
 
+      # The schema arrives through the migration files (one transactional, one
+      # `no-transaction`); `migrate` then re-runs `pull` itself. `status` must
+      # come back clean.
+      - name: Apply migrations
+        run: |
+          pnpm exec cosmo migrate
+          pnpm exec cosmo migrate status
+
       - run: pnpm exec cosmo subscription-setup
 
-      # `pull` against the fresh database must reproduce the committed base
+      # `pull` against the migrated database must reproduce the committed base
       # file and cache byte for byte; `check` = tsc + `generate --check`.
       - name: Schema round-trip is current
         run: |

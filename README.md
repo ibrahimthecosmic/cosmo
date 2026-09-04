@@ -26,9 +26,9 @@ first‑class:
 > **Status: v0.1.0 — feature‑complete against the specs.** The type layer, the
 > runtime client (reads, mutations, transactions, live queries with durable
 > replication slots, statement cache), and the schema CLI (`pull`, `generate`,
-> `subscription-setup`) are implemented and gated at 100 % line/branch e2e
-> coverage against a real Postgres. Every feature's contract lives in
-> [`specs/`](specs/README.md); milestone history in
+> `subscription-setup`, `migrate`) are implemented and gated at 100 %
+> line/branch e2e coverage against a real Postgres. Every feature's contract
+> lives in [`specs/`](specs/README.md); milestone history in
 > [`plans/implementation-state.md`](plans/implementation-state.md). Not yet on
 > npm — install from GitHub (below).
 
@@ -132,7 +132,8 @@ on Node and Deno — lives in [`examples/blog/`](examples/blog/README.md).
 
 ## CLI
 
-Three commands, driven by flags or a `cosmo.json` (`specs/cli.md`):
+Four commands, driven by flags or a `cosmo.json` (`specs/cli.md`,
+`specs/migrations.md`):
 
 ```sh
 # 1. Introspect the database → generated base interfaces + introspection cache
@@ -147,6 +148,12 @@ npx cosmo generate --check          # CI: fail if the artifact is stale
 npx cosmo subscription-setup --url postgres://… [--tenant-key org_id]
 npx cosmo subscription-setup --url postgres://… --drop-slot my_consumer
 
+# 4. Schema changes: SQL files in migrations/, applied in order with a ledger,
+#    then `pull` follows the database
+npx cosmo migrate new add_tags      # scaffold migrations/<timestamp>_add_tags.sql
+npx cosmo migrate                   # apply pending files, then pull + generate --check
+npx cosmo migrate status            # CI: exit 1 if anything is pending or modified
+
 # Deno: same commands from the source
 deno run -A node_modules/cosmo/src/cli/main.ts pull --url postgres://…
 ```
@@ -155,7 +162,9 @@ deno run -A node_modules/cosmo/src/cli/main.ts pull --url postgres://…
 keys, unique constraints, enums, domains, replica identities and PostGIS /
 tsvector details; `generate` emits the `CosmoMetadata` artifact that
 `createClient` consumes (and, with `--classes`, framework‑neutral shape classes
-for GraphQL/NestJS).
+for GraphQL/NestJS); `migrate` runs hand‑written SQL files one transaction each
+(`-- cosmo: no-transaction` opts a file out), checksums them into a ledger, and
+refuses edited or out‑of‑order history ([guide](docs/migrations.md)).
 
 ## Repository layout
 
@@ -165,7 +174,7 @@ cosmo/
 │   ├── mod.ts       # public entry point
 │   ├── types/       # the type layer
 │   ├── client/      # runtime client: compiler, decode, mutations, live engine
-│   ├── cli/         # pull / generate / subscription-setup
+│   ├── cli/         # pull / generate / subscription-setup / migrate
 │   └── runtime/     # Node/Deno adapters (env, args, exit)
 ├── specs/           # per-feature contracts; README.md = index + reading guide
 ├── docs/            # user guides; every snippet type-checked by `deno task check:docs`

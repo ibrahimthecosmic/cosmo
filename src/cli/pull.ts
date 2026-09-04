@@ -19,6 +19,9 @@ export interface PullOptions {
   scaffold: boolean;
   /** Restrict introspection to these schemas (default: all user schemas). */
   schemas: string[];
+  /** Table names that never become models — the migrations ledger
+   * (specs/migrations.md "Ledger"). Matched in every schema. */
+  exclude: string[];
   importSource: string;
   log: (line: string) => void;
 }
@@ -30,9 +33,11 @@ export async function pull(options: PullOptions): Promise<void> {
       introspectTables(sql),
       introspectTypes(sql),
     ]);
-    const tables = options.schemas.length === 0
-      ? allTables
-      : allTables.filter((table) => options.schemas.includes(table.schema));
+    const tables = allTables.filter((table) =>
+      (options.schemas.length === 0 ||
+        options.schemas.includes(table.schema)) &&
+      !options.exclude.includes(table.name)
+    );
     const types = options.schemas.length === 0
       ? allTypes
       : allTypes.filter((type) => options.schemas.includes(type.schema));

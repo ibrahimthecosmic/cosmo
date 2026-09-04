@@ -8,22 +8,22 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Status
 
-| Milestone                 | State                                                                   |
-| ------------------------- | ----------------------------------------------------------------------- |
-| Type layer (`src/types/`) | ✅ complete, pinned by `tests/type-tests.ts`                            |
-| M1 — schema pipeline      | ✅ closed 2026-08-21 (`737b5d0`)                                        |
-| M2 — read path            | ✅ closed 2026-08-21                                                    |
-| M3 — mutations            | ✅ closed 2026-08-21                                                    |
-| M4 — subscriptions        | ✅ closed 2026-08-21                                                    |
-| M5 — subscription index   | ✅ closed 2026-08-28 (`live/v2-index`)                                  |
-| M6 — include precision    | ✅ closed 2026-09-02                                                    |
-| M7 — dynamic membership   | ✅ closed 2026-09-02, merged to main                                    |
-| M8 — self-write fast path | ✅ closed 2026-09-03                                                    |
-| M9 — statement cache      | ✅ closed 2026-09-03                                                    |
-| M10 — class statics       | ✅ closed 2026-09-03                                                    |
-| M11 — durable slots       | ✅ closed 2026-09-03                                                    |
-| M12 — client lifecycle    | ✅ closed 2026-09-03                                                    |
-| M13 — migrations          | 📝 spec written 2026-09-04 (`specs/migrations.md`); implementation open |
+| Milestone                 | State                                        |
+| ------------------------- | -------------------------------------------- |
+| Type layer (`src/types/`) | ✅ complete, pinned by `tests/type-tests.ts` |
+| M1 — schema pipeline      | ✅ closed 2026-08-21 (`737b5d0`)             |
+| M2 — read path            | ✅ closed 2026-08-21                         |
+| M3 — mutations            | ✅ closed 2026-08-21                         |
+| M4 — subscriptions        | ✅ closed 2026-08-21                         |
+| M5 — subscription index   | ✅ closed 2026-08-28 (`live/v2-index`)       |
+| M6 — include precision    | ✅ closed 2026-09-02                         |
+| M7 — dynamic membership   | ✅ closed 2026-09-02, merged to main         |
+| M8 — self-write fast path | ✅ closed 2026-09-03                         |
+| M9 — statement cache      | ✅ closed 2026-09-03                         |
+| M10 — class statics       | ✅ closed 2026-09-03                         |
+| M11 — durable slots       | ✅ closed 2026-09-03                         |
+| M12 — client lifecycle    | ✅ closed 2026-09-03                         |
+| M13 — migrations          | ✅ closed 2026-09-04                         |
 
 ## What's next (recorded 2026-09-03, after v0.1.0)
 
@@ -58,9 +58,54 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    story and RLS/session context. ~~Migrations~~: interviewed and written
    2026-09-04 as `specs/migrations.md` (hand-written SQL files, `cosmo migrate`
    with a checksummed ledger and per-file transactions, `status`/`new`/
-   `baseline`, auto-`pull` afterwards; no downs, no diffing, CLI only) — the
-   implementation is **M13**, open. RLS/session context stays cut
-   (`specs/README.md`) and would need its own interview to re-open.
+   `baseline`, auto-`pull` afterwards; no downs, no diffing, CLI only) —
+   implemented and closed the same day as **M13** (below). RLS/session context
+   stays cut (`specs/README.md`) and would need its own interview to re-open.
+
+## What M13 delivered (migrations, 2026-09-04)
+
+- Spec: `migrations.md` (binding). `cli.md`'s "No migrations" non-goal narrowed
+  to "no models → DB flow".
+- `src/cli/migrate/`: `split.ts` (directives, the SQL-aware statement splitter,
+  transaction-control / `COPY … FROM STDIN` detection, CRLF-normalized sha256),
+  `ledger.ts` (lazy `CREATE TABLE IF NOT EXISTS`, read with `42P01` → empty,
+  parameterized insert, checksum update), `mod.ts` (`loadMigrationFiles`
+  aggregating every validation finding before any connection, `planMigrations` →
+  applied / pending / modified / out-of-order / missing, `migrate`,
+  `migrateStatus`, `migrateNew`, `migrateBaseline`). `main.ts` dispatches
+  `migrate [status|new <name>|baseline]` and builds the pull hand-off from the
+  config; `config.ts` validates `migrations.dir` / `migrations.table` (an
+  identifier, interpolated quoted); `pull` takes `exclude` and drops the ledger
+  table by name in every schema.
+- Two implementation facts the spec did not anticipate, now in the code
+  comments: the runner connects with **`max: 1`** — the driver refuses
+  transaction control (`BEGIN` in a no-transaction file) on a pooled connection,
+  and a no-transaction file's statements must share one session anyway — and
+  with **`onnotice` silenced**, because the ledger's
+  `CREATE TABLE IF NOT EXISTS` raises a NOTICE on every run after the first
+  (postgres.js prints it as `[object Object]`).
+- Tests: `tests/unit/split_test.ts` (quoting forms, nesting, line numbers, every
+  error, directive placement, keyword detection, checksum);
+  `tests/integration/migrate_test.ts` (18 steps: apply + quoting, rollback
+  naming statement/line, dry-run, modified/`--repair`, out-of-order/
+  `--allow-out-of-order`, missing warning, no-transaction incl. partial-failure
+  wording and author-managed BEGIN/COMMIT, the race guard via a second
+  connection holding an uncommitted ledger row for both modes, `new` (+ injected
+  clock), `baseline`/`--force`, status before the ledger exists, config
+  validation, the pull hand-off with ledger exclusion and every skip /
+  did-not-run variant). Coverage gate: green (39 gated files, 214 steps); the
+  same two files pass under `node --test` (28 tests).
+- `examples/blog`: `schema.sql` → `migrations/20260904000000_initial_schema.sql`
+  plus `20260904000100_posts_published_at_idx.sql` (`no-transaction`,
+  `CREATE INDEX CONCURRENTLY IF NOT EXISTS`); README and the CI `example` job
+  apply the schema with `cosmo migrate` and gate on `migrate status`. Verified
+  locally through the dist build on a fresh database: migrate → pull reproduces
+  the committed base file byte for byte → `generate --check` current → the
+  script runs on Node and Deno. The pin bump to the M13 commit is a follow-up
+  commit (the committed pin predates `migrate`).
+- Docs: `docs/migrations.md` (the loop, files, the no-transaction contract, the
+  ledger's states table, adoption with `baseline`, CI); `docs/README.md`,
+  `docs/from-prisma.md`, root README and CLAUDE.md updated.
 
 ## `lang` reaches through relations (backlog B9, 2026-09-04)
 

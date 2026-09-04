@@ -14,6 +14,7 @@ you need the exact rule.
 | [Soft delete](soft-delete.md)        | `DeletedAt`: default exclusion, `withDeleted`/`onlyDeleted`, `force`, `restore`, uniqueness among live rows. |
 | [Durable slots](durable-slots.md)    | Named replication slots for live queries: replay instead of reset, and the operational commitments.          |
 | [Custom columns](custom-columns.md)  | Batched app resolvers and SQL expressions: declaring, configuring, selecting, filtering, live-query cost.    |
+| [Migrations](migrations.md)          | `cosmo migrate`: SQL migration files, per-file transactions, the ledger's checks, adopting an existing DB.   |
 
 ## The snippets are checked
 
