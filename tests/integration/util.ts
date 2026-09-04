@@ -86,6 +86,51 @@ async function dropDatabase(admin: Sql, dbName: string): Promise<void> {
   }
 }
 
+/** A replication slot as the suite reads it: `undefined` when there is no
+ * slot row at all. */
+export interface SlotState {
+  activePid: number | null;
+  /** The holder is past `CREATE_REPLICATION_SLOT` and streaming. */
+  streaming: boolean;
+}
+
+export async function slotState(
+  admin: Sql,
+  name: string,
+): Promise<SlotState | undefined> {
+  const rows = await admin<{ activePid: number | null; streaming: boolean }[]>`
+    select s.active_pid as "activePid",
+           coalesce(r.state, '') = 'streaming' as streaming
+    from pg_replication_slots s
+    left join pg_stat_replication r on r.pid = s.active_pid
+    where s.slot_name = ${name}
+  `;
+  return rows.length === 0 ? undefined : rows[0];
+}
+
+/** Wait until `name` is a slot the server will keep — the only sound "the
+ * live transport is up" gate, and the fix for backlog B10.
+ *
+ * A slot row is not yet a durable slot. `CREATE_REPLICATION_SLOT` creates it
+ * EPHEMERAL and persists it only as the command returns, so a session that
+ * goes away in between takes the slot with it — which is what an
+ * `active_pid is not null` gate let a following `$disconnect` do. Neither
+ * cheaper signal works: `confirmed_flush_lsn` goes non-null while the slot
+ * is still ephemeral, and `active_pid` drops back to null for a moment
+ * between the two replication commands (the holder releases the persisted
+ * slot before `START_REPLICATION` re-acquires it). `pg_stat_replication`
+ * reports `startup` for the walsender until it streams. */
+export async function untilSlotStreaming(
+  admin: Sql,
+  name: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    if ((await slotState(admin, name))?.streaming) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out waiting for slot "${name}" to stream`);
+}
+
 export async function withDatabase(
   name: string,
   fixtureSql: string | undefined,

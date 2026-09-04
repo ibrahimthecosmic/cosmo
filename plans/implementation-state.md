@@ -107,6 +107,50 @@ are choices. Smaller open items (friction, gaps, ideas) live in
   ledger's states table, adoption with `baseline`, CI); `docs/README.md`,
   `docs/from-prisma.md`, root README and CLAUDE.md updated.
 
+## The flaky "durable slot kept" (backlog B10, 2026-09-05)
+
+`lifecycle_test.ts` failed `durable slot kept` about once in twelve runs
+(reproduced: 1/12 on the committed test, and the mechanism caught in the act
+with a probe). Neither suspect in the backlog item was it — no other file's
+`DROP DATABASE` was involved (the file fails on its own), and the runtime never
+drops a slot. **A `pg_replication_slots` row is not yet a durable slot.**
+Postgres creates the slot ephemeral inside `CREATE_REPLICATION_SLOT` and
+persists it only as the command returns (~25 ms here, ~90 ms after the first
+`data` event); an ephemeral slot dies with its session. The test's gate —
+`active_pid is not null` — was satisfied by that in-flight slot, so
+`$disconnect()` ended the pool mid-command and Postgres took the slot with it. A
+timeline of the whole bring-up, in case another gate ever needs one:
+
+| t      | slot row | `active_pid` | `confirmed_flush_lsn` | `pg_stat_replication.state` | walsender query           |
+| ------ | -------- | ------------ | --------------------- | --------------------------- | ------------------------- |
+| +113ms | absent   | —            | —                     | —                           | (first `data` fires here) |
+| +204ms | present  | set          | null                  | `startup`                   | `CREATE_REPLICATION_SLOT` |
+| +210ms | present  | set          | **set**               | `startup`                   | `CREATE_REPLICATION_SLOT` |
+| +217ms | present  | **null**     | set                   | —                           | (persisted, released)     |
+| +221ms | present  | set          | set                   | `streaming`                 | `START_REPLICATION`       |
+
+So both cheaper signals lie: `confirmed_flush_lsn` goes non-null while the slot
+is still ephemeral, and `active_pid` drops back to null for a moment between the
+two replication commands (which is a second latent flake — the instance- client
+step asserted `active_pid != null` right after the same gate).
+`pg_stat_replication.state = 'streaming'` is the discriminator, and it is now
+the suite's one bring-up gate: `untilSlotStreaming` in
+`tests/integration/
+util.ts` (with `slotState`, replacing the two files' local
+copies). Used by `lifecycle_test.ts` (both slot steps; the "released" poll now
+asserts existence inside the loop, so a vanished slot fails where it happens)
+and `durable_test.ts`, whose `end()` helper lost the bare `sleep(60)` that had
+been masking the same race. After: 20/20 lifecycle runs and 8/8 durable runs
+green.
+
+Decided, and written into `specs/client-lifecycle.md` and `durable-slots.md`
+("Creation"): the runtime does **not** grow a wait for the transport to finish
+coming up. `$disconnect` during slot creation leaves no slot — the spec's
+"before any live query" case one step later — because slot creation blocks on
+the server for every running transaction, and a shutdown that can hang for
+minutes is worse than a slot the next start recreates. A process exit in the
+same window is unfixable anyway. `docs/durable-slots.md` says it in one clause.
+
 ## `lang` reaches through relations (backlog B9, 2026-09-04)
 
 Writing `docs/i18n.md` found `lang` rejected on an untranslated model even when

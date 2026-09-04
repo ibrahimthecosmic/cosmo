@@ -165,7 +165,13 @@ establishment for every connect except the slot's very first creation.
 ### Lifecycle
 
 - **Creation**: by the runtime, on the first `subscribe()` of a client, inside
-  the fork. Reuse on every later connect and every later process.
+  the fork. Reuse on every later connect and every later process. The slot
+  becomes the server's to keep only as `CREATE_REPLICATION_SLOT` returns —
+  Postgres creates it ephemeral and persists it there — so a client that
+  disconnects, or a process that exits, while that command is in flight leaves
+  no slot behind. A `pg_replication_slots` row is not proof of the contrary: the
+  ephemeral slot is already in the view, held by its walsender, and
+  `confirmed_flush_lsn` is already set.
 - **One consumer per slot**: before subscribing, the runtime reads
   `pg_replication_slots` for the configured name; an `active_pid` means another
   consumer holds it, and the transport fails with a `CosmoError` naming the pid

@@ -26,24 +26,3 @@ comes after the milestones.
   (which also removes the `prepare`-at-install build and the two pnpm workspace
   settings consumers must add), or ship a prebuilt `dist/` on a release branch
   so the tarball path works. Product decision.
-
-## Tests
-
-### B10 — `lifecycle_test.ts` "durable slot kept" is flaky
-
-- **Found:** 2026-09-04, running the coverage gate for M13 (twice in one
-  session: one full-gate failure, then one failure and one pass of the file
-  alone, with no change to `src/client/` or the test).
-- **What a developer hits:**
-  `M12 client lifecycle › URL client: destroys,
-  unsubscribes, ends the pool, keeps the slot`
-  fails at `tests/integration/lifecycle_test.ts:160`: right after
-  `$disconnect()` resolves and the slot reads as released (`active_pid` null),
-  `slotState(SLOT)` returns `undefined` — the durable slot is gone, although the
-  contract (`specs/client-lifecycle.md`) keeps it. A rerun passes.
-- **Candidate fix:** find who drops the slot. Two suspects: the previous test
-  file's `DROP DATABASE … WITH (FORCE)` teardown racing a walsender that still
-  holds a slot on the cluster (the harness already retries 55006 there), or the
-  disconnect path itself when the stream ends while the slot is still being
-  created. Pin whichever it is with a step that polls `pg_replication_slots`
-  across the boundary, then fix the runtime or the harness accordingly.

@@ -78,7 +78,9 @@ A durable slot is an operator commitment, which is why there is no default name.
   Exhausting it surfaces as a transport error on every subscription, message
   verbatim from the server.
 - **Removal is yours.** `$disconnect()` ends the stream and keeps the slot;
-  nothing in the runtime drops one. When a consumer is retired:
+  nothing in the runtime drops one. (A client that disconnects before its stream
+  is up never had a slot to keep — Postgres persists one only as it finishes
+  creating it, and the next start creates it fresh.) When a consumer is retired:
 
   ```sh
   npx cosmo subscription-setup --url "$DATABASE_URL" --drop-slot cosmo_blog_api

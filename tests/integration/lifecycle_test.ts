@@ -14,6 +14,8 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  slotState,
+  untilSlotStreaming,
   withDatabase,
 } from './util.ts';
 
@@ -103,14 +105,7 @@ test('M12 client lifecycle', async (t) => {
         defaultLang: 'en' as const,
         subscribe: { throttle: 40, emitUnchanged: true, ...subscribe },
       });
-      const slotState = async (name: string) => {
-        const rows = await admin`
-          select active_pid from pg_replication_slots where slot_name = ${name}
-        `;
-        return rows.length === 0
-          ? undefined
-          : (rows[0] as { active_pid: number | null });
-      };
+      const slot = (name: string) => slotState(admin, name);
       const until = async (predicate: () => Promise<boolean>, why: string) => {
         for (let i = 0; i < 400; i++) {
           if (await predicate()) return;
@@ -140,10 +135,11 @@ test('M12 client lifecycle', async (t) => {
           const labels = watch(client.label.findMany({ subscribe: true }), 'L');
           const counts = watch(client.counter.count({ subscribe: true }), 'C');
           await Promise.all([labels.next('data'), counts.next('data')]);
-          await until(
-            async () => (await slotState(SLOT))?.active_pid != null,
-            'slot active',
-          );
+          // The slot is only the server's to keep once its holder streams —
+          // `active_pid` alone would let this disconnect land inside
+          // `CREATE_REPLICATION_SLOT` and take the still-ephemeral slot with
+          // it (backlog B10, specs/durable-slots.md "Lifecycle").
+          await untilSlotStreaming(admin, SLOT);
 
           const first = client.$disconnect();
           const second = client.$disconnect();
@@ -153,11 +149,11 @@ test('M12 client lifecycle', async (t) => {
             labels.count('destroy') === 1 && counts.count('destroy') === 1,
             'every subscription destroyed once',
           );
-          await until(
-            async () => (await slotState(SLOT))?.active_pid == null,
-            'slot released',
-          );
-          assert((await slotState(SLOT)) !== undefined, 'durable slot kept');
+          await until(async () => {
+            const state = await slot(SLOT);
+            assert(state !== undefined, 'durable slot kept');
+            return state.activePid == null;
+          }, 'slot released');
           assert(
             (await failureCode(client.label.count())) === 'CONNECTION_ENDED',
             "plain queries fail with the driver's own error",
@@ -208,10 +204,7 @@ test('M12 client lifecycle', async (t) => {
           });
           const labels = watch(client.label.findMany({ subscribe: true }), 'I');
           await labels.next('data');
-          await until(
-            async () => (await slotState(SLOT))?.active_pid != null,
-            'slot active',
-          );
+          await untilSlotStreaming(admin, SLOT);
           await client.$disconnect({ timeout: 100 }); // timeout: not ours
           assert(labels.count('destroy') === 1, 'destroyed');
           // The caller's pool still answers…
@@ -220,12 +213,12 @@ test('M12 client lifecycle', async (t) => {
           // …and the fork's stream is still theirs: the slot stays active
           // until they end the instance.
           assert(
-            (await slotState(SLOT))?.active_pid != null,
+            (await slot(SLOT))?.streaming === true,
             "stream still active under the caller's instance",
           );
           await sql.end();
           await until(
-            async () => (await slotState(SLOT))?.active_pid == null,
+            async () => (await slot(SLOT))?.activePid == null,
             "slot released by the caller's end()",
           );
 

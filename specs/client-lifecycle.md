@@ -93,7 +93,8 @@ Order of operations, always the same:
 
 A durable slot is never dropped: the stream ends (URL) or is left running
 (instance), and the slot keeps its position either way — that is the
-`durable-slots.md` contract, now with the method it anticipated.
+`durable-slots.md` contract, now with the method it anticipated. "Never dropped"
+is about slots that exist; the edge cases below say when one does.
 
 Resolution: after step 3 completes. Idempotent — a second call resolves at once
 with no effect.
@@ -156,7 +157,15 @@ with their actionable messages, and the next subscribe or reload retries.
 - **Outage with no registered subscriptions**: nothing to report; the outage
   flag still resets on `onsubscribe`.
 - **Durable slot after `$disconnect`**: present, inactive (URL) or still active
-  under the caller's stream (instance); `pg_replication_slots` shows which.
+  under the caller's stream (instance); `pg_replication_slots` shows which — for
+  a slot that exists. One is kept from the moment its holder streams, not from
+  the moment its row appears: a `$disconnect` while the fork's
+  `CREATE_REPLICATION_SLOT` is still in flight takes the still-ephemeral slot
+  with the session (`durable-slots.md` "Creation"), which is the case above one
+  step later. `$disconnect` does not wait for a transport to finish coming up —
+  slot creation waits on the server for every running transaction, and a
+  shutdown that can block for minutes is worse than a slot the next start
+  recreates.
 - **Deno test sanitizers**: a suite that ends its clients through `$disconnect`
   leaves no open resources — the reason the method exists.
 

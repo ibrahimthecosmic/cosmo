@@ -15,6 +15,7 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  untilSlotStreaming,
   withDatabase,
 } from './util.ts';
 
@@ -145,10 +146,7 @@ test('M11 durable slots', async (t) => {
         return {
           sql,
           make,
-          async end() {
-            await sleep(60);
-            await sql.end();
-          },
+          end: () => sql.end(),
         };
       }
 
@@ -170,11 +168,11 @@ test('M11 durable slots', async (t) => {
         }
         throw new Error(`timed out: ${why}`);
       };
-      const untilActive = () =>
-        until(
-          async () => (await slotRow())?.active_pid != null,
-          'slot became active',
-        );
+      /** Not just present and held but streaming: an `active_pid` gate can
+       * pass while `CREATE_REPLICATION_SLOT` is still in flight, and a slot
+       * that is still ephemeral dies with its session (backlog B10 —
+       * `untilSlotStreaming` carries the detail). */
+      const untilActive = () => untilSlotStreaming(admin, SLOT);
       const untilInactive = () =>
         until(
           async () => (await slotRow())?.active_pid == null,
