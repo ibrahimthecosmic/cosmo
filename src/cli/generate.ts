@@ -1,11 +1,11 @@
 // `cosmo generate` — models → metadata (specs/cli.md, specs/metadata.md):
 // extract the value-level schema from the final interfaces via the TS
-// checker, hash the model sources, and emit the artifact module. `--check`
-// re-derives and diffs instead of writing (CI's stale-metadata guard).
+// checker, fingerprint what was extracted, and emit the artifact module.
+// `--check` re-derives and diffs instead of writing (CI's stale-metadata
+// guard).
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, relative, resolve, sep } from 'node:path';
-import ts from 'typescript';
+import { dirname, relative, resolve } from 'node:path';
 import type { CosmoMetadata } from '../types/metadata.ts';
 import type { PullCache } from './cache.ts';
 import { CliError } from './config.ts';
@@ -41,7 +41,7 @@ export function generate(options: GenerateOptions): number {
   }
 
   const { models, enums } = extractModels(entryPath, cache);
-  const sourceHash = hashSources(entryPath, options.importSource);
+  const sourceHash = hashMetadata(models, enums);
   const metadata: CosmoMetadata = { version: 1, sourceHash, models, enums };
   const classesText = options.classesPath === undefined
     ? undefined
@@ -121,48 +121,35 @@ function loadCache(basePath: string): PullCache {
   );
 }
 
-/** Content hash over the model sources: entry + everything reachable through
- * relative imports (the base file included), excluding the cosmo type layer
- * itself (`importSource` may be spelled relative in tests). Paths enter the
- * digest relative to the entry file's directory, so the same tree hashes the
- * same wherever it is checked out — `--check` in CI must agree with the
- * artifact generated on a developer's machine. */
-export function hashSources(entryPath: string, importSource: string): string {
-  const files = new Map<string, string>();
-  const root = dirname(resolve(entryPath));
-  const queue = [resolve(entryPath)];
-  while (queue.length > 0) {
-    const path = queue.pop() as string;
-    if (files.has(path) || !existsSync(path)) continue;
-    const text = readFileSync(path, 'utf8');
-    files.set(path, text);
-    const source = ts.createSourceFile(
-      path,
-      text,
-      ts.ScriptTarget.ESNext,
-      false,
-    );
-    for (const statement of source.statements) {
-      if (
-        (ts.isImportDeclaration(statement) ||
-          ts.isExportDeclaration(statement)) &&
-        statement.moduleSpecifier !== undefined &&
-        ts.isStringLiteral(statement.moduleSpecifier)
-      ) {
-        const specifier = statement.moduleSpecifier.text;
-        if (!specifier.startsWith('.') || specifier === importSource) continue;
-        queue.push(resolve(dirname(path), specifier));
-      }
-    }
+/** The artifact's fingerprint: sha256 over the canonical JSON (keys sorted at
+ * every level, `undefined` members dropped as JSON does) of the extracted
+ * models and enums. It hashes what the runtime will see, not the source
+ * bytes — a formatter pass, a comment, or a compile-time-only edit (a narrowed
+ * `Json` shape) leaves it unchanged; a new column, kind or relation changes
+ * it (specs/cli.md, backlog B4). Canonical so that `--check` cannot flap on
+ * object insertion order. */
+export function hashMetadata(
+  models: CosmoMetadata['models'],
+  enums: CosmoMetadata['enums'],
+): string {
+  return createHash('sha256')
+    .update(canonicalJson({ models, enums }))
+    .digest('hex');
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(',')}]`;
   }
-  const hash = createHash('sha256');
-  for (const path of [...files.keys()].sort()) {
-    hash.update(relative(root, path).split(sep).join('/'));
-    hash.update('\0');
-    hash.update(files.get(path) as string);
-    hash.update('\0');
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const members = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
+    return `{${members.join(',')}}`;
   }
-  return hash.digest('hex');
+  return JSON.stringify(value);
 }
 
 // ------------------------------------------------------------ artifact text

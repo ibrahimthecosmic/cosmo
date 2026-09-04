@@ -76,10 +76,13 @@ type CosmoMetadata = {
 - `version` gates library ↔ artifact compatibility: the runtime throws at
   `createClient` on a version it doesn't support, with a "re-run cosmo generate"
   message.
-- `sourceHash` is the drift check: `generate` hashes the resolved model sources
-  (post-`extends` merge inputs — base file + user files). The dev-mode helper
-  `cosmo generate --check` compares hashes; the runtime itself cannot re-hash TS
-  in prod and does not try — its drift defense is the `version` gate.
+- `sourceHash` is the artifact's fingerprint: sha256 over the canonical JSON of
+  the extracted `models` + `enums` (definition in `cli.md`). It changes exactly
+  when something the runtime would see changes; formatting and compile-time-only
+  edits to the model sources do not move it. The dev-mode helper
+  `cosmo generate --check` re-derives the artifact and diffs it; the runtime
+  itself cannot re-derive in prod and does not try — its drift defense is the
+  `version` gate.
 
 ### Per-model contents
 

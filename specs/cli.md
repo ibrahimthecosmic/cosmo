@@ -175,14 +175,19 @@ side never needs to match DB spelling.
    replica identity) come from the introspection cache `pull` writes alongside
    the base file (`models.base.meta.json`, generated, committed) — `generate`
    itself **does not need a live DB**.
-3. Hash the source files (content hash over base + entry + transitively imported
-   model files) into `sourceHash`. File paths enter the digest **relative to the
-   entry file's directory**, so the artifact generated on one machine verifies
-   as current from any checkout path (CI's `--check`).
+3. Fingerprint what was extracted into `sourceHash`: sha256 over the canonical
+   JSON (keys sorted at every level, `undefined` members dropped) of the models
+   and enums. It hashes what the runtime will see, not the source bytes: a
+   formatter pass, a comment, or a compile-time-only edit (a narrowed `Json`
+   shape) leaves the artifact current; a new column, kind, relation or enum
+   member changes it. Nothing path- or machine-dependent enters the digest, so
+   an artifact generated on one machine verifies from any checkout.
 4. Emit the metadata module and the `Models`/`ModelsCombined` wiring (filling
    the reserved `base`/`unwrapped` slots).
-5. `--check`: re-derive and diff instead of writing; nonzero exit on drift (CI's
-   guard against stale metadata).
+5. `--check`: re-derive and diff the whole rendered module instead of writing;
+   nonzero exit on drift (CI's guard against stale metadata). The full-text diff
+   is deliberate: a cosmo upgrade that changes the emitted module (a new field,
+   a changed import) is drift too, and says "re-run generate" the same way.
 
 ### `cosmo subscription-setup`
 

@@ -11,21 +11,6 @@ Ordering within a section is by judged value, highest first.
 implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
-## CLI
-
-### B4 — `generate --check` goes stale after a formatter pass
-
-- **Found:** 2026-09-03, `examples/blog/` (twice, by the author).
-- **What a user hits:** `sourceHash` covers the bytes of the entry and base
-  files, so Prettier or `deno fmt` over them makes the committed artifact stale
-  even though nothing semantic changed.
-- **Spec state:** `specs/cli.md` — content hash, by design.
-- **Options:** hash a normalized form (the checker's view of the models — the
-  extracted metadata itself — rather than the source bytes), or keep the design
-  and document "run `generate` after formatting" (done in the example README).
-  Hashing the extracted metadata also makes `--check` report _semantic_ drift
-  only, which is what CI wants. Medium.
-
 ## Install and distribution
 
 ### B5 — Private repo: pnpm installs need SSH or a token

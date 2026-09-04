@@ -59,6 +59,24 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    would have to be re-opened. Both are scope additions and get an interview
    before any code.
 
+## `sourceHash` fingerprints the extracted metadata (backlog B4, 2026-09-04)
+
+`generate --check` went stale after Prettier or `deno fmt` touched the model
+files: `sourceHash` was a content hash over the source bytes (entry + base +
+imports), while `--check` already diffs the whole rendered artifact — so the
+hash added exactly one thing, byte sensitivity. Decided (interview) and landed:
+`sourceHash` is now sha256 over the canonical JSON (keys sorted, `undefined`
+dropped) of the extracted models + enums (`generate.ts#hashMetadata`). A
+formatter pass, a comment, or a compile-time-only edit (a narrowed `Json` shape
+— the runtime routes the column the same way) leaves the artifact
+byte-identical; a new column, relation, kind or enum member flips it stale.
+`--check` keeps the full-text diff on purpose: a cosmo upgrade that changes the
+emitted module is drift too. The field name and artifact version are unchanged
+(the runtime never read the hash). `hashSources` and its path-relativity rule
+(the 2026-09-03 CI fix) are gone — nothing path-dependent enters the digest.
+Pinned by the round-trip test's four `--check` steps and
+`tests/unit/generate_hash_test.ts` (insertion order, `undefined`, arrays).
+
 ## Relation targets at the type level (backlog B1, 2026-09-04)
 
 The first typed consumer found that authored semantics did not cross relations
@@ -105,9 +123,9 @@ file paths into `sourceHash`, so an artifact was only "current" in the directory
 it was generated in (`/home/ibrahim/…` vs `/home/runner/…`). Paths now enter the
 digest relative to the entry file's directory (`specs/cli.md`), pinned by the
 round-trip test's "--check agrees from a different checkout path" step. Backlog
-B4 (formatter-induced staleness) is a different, still-open cause. The fixed
-job's first green run (`09683f1`) also closed B8: the example's Deno leg now
-runs on upstream Deno in CI, not only on the local compatible runtime.
+B4 (formatter-induced staleness) was a different cause, closed 2026-09-04. The
+fixed job's first green run (`09683f1`) also closed B8: the example's Deno leg
+now runs on upstream Deno in CI, not only on the local compatible runtime.
 
 Landed the same day from the backlog: **B2** (`SubscriptionData<S>` /
 `SubscriptionQuery<S>` exported from the type layer, branched per surface
@@ -141,9 +159,9 @@ every step on the first run, on both runtimes; the friction was all at the edges
 the e2e suite cannot see (it drives the client untyped and never installs the
 package). The findings are tracked as items in **`plans/backlog.md`**: the
 type-level relation-target gap (B1, landed 2026-09-04), the private-repo install
-path (B5), plural scaffold names (B3), formatter-induced artifact staleness
-(B4), the subscription payload utility type (B2), and the Prisma-shaped guesses
-that need a guide (B6).
+path (B5), plural scaffold names (B3), formatter-induced artifact staleness (B4,
+landed 2026-09-04), the subscription payload utility type (B2), and the
+Prisma-shaped guesses that need a guide (B6).
 
 Confirmed good: `node src/main.ts` runs the Deno-style source unchanged (Node 26
 type stripping + `.ts` import extensions); `pull` is byte-for-byte idempotent;

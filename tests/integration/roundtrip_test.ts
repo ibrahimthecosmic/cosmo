@@ -387,38 +387,92 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       },
     );
 
-    await t.step('--check: green when current, red on drift', async () => {
-      const green = await runCli([
+    // `sourceHash` fingerprints the extracted metadata, not the source bytes
+    // (backlog B4): only a change the runtime would see is drift.
+    const check = () =>
+      runCli(['generate', ...flags, '--metadata', metadataPath, '--check']);
+    const regenerate = async () => {
+      const result = await runCli([
         'generate',
         ...flags,
         '--metadata',
         metadataPath,
-        '--check',
       ]);
+      assert(result.code === 0, `regenerate: ${result.err}\n${result.out}`);
+    };
+    const entrySource = readFileSync(entry, 'utf8');
+    const baseSource = readFileSync(base, 'utf8');
+
+    await t.step('--check: green when current', async () => {
+      const green = await check();
       assert(green.code === 0, `expected green --check: ${green.out}`);
       assertContains(green.out, 'is current');
+    });
+
+    await t.step('--check: a formatter pass is not drift', async () => {
+      const artifact = readFileSync(metadataPath, 'utf8');
+      // What Prettier or `deno fmt` with other settings would do: quotes,
+      // indentation, blank lines, comments — nothing the checker sees.
       writeFileSync(
         entry,
-        readFileSync(entry, 'utf8') + '\n// edited without regenerating\n',
+        '/* formatted */\n' +
+          entrySource.replace(/'([^']*)'/g, '"$1"').replace(/\n\n+/g, '\n'),
       );
-      const red = await runCli([
-        'generate',
-        ...flags,
-        '--metadata',
-        metadataPath,
-        '--check',
-      ]);
-      assert(red.code === 1, 'expected red --check');
-      assertContains(red.out, 'is stale');
-      // Regenerate to restore green for the steps below.
-      const regen = await runCli([
-        'generate',
-        ...flags,
-        '--metadata',
-        metadataPath,
-      ]);
-      assert(regen.code === 0, 'regenerate');
+      writeFileSync(
+        base,
+        baseSource.replace(/\n {2}/g, '\n    ') +
+          '\n// trailing comment\n',
+      );
+      const green = await check();
+      assert(green.code === 0, `expected green --check: ${green.out}`);
+      assertContains(green.out, 'is current');
+      await regenerate();
+      assert(
+        readFileSync(metadataPath, 'utf8') === artifact,
+        'formatting left the artifact byte-identical',
+      );
     });
+
+    await t.step('--check: a compile-time-only edit is not drift', async () => {
+      // A narrowed Json shape lives in the types only; the runtime routes
+      // the column the same way.
+      writeFileSync(
+        entry,
+        entrySource.replace(
+          'meta: Json<{ description: string; keywords: string[] }>;',
+          'meta: Json<{ description: string }>;',
+        ),
+      );
+      const green = await check();
+      assert(green.code === 0, `expected green --check: ${green.out}`);
+    });
+
+    await t.step(
+      '--check: a new column is drift, regenerating heals',
+      async () => {
+        writeFileSync(
+          entry,
+          entrySource.replace(
+            'export interface Profile extends ProfilesBase {}',
+            'export interface Profile extends ProfilesBase {\n' +
+              '  avatar: Custom<string>;\n}',
+          ),
+        );
+        const red = await check();
+        assert(red.code === 1, 'expected red --check');
+        assertContains(red.out, 'is stale');
+        await regenerate();
+        const healed = await check();
+        assert(
+          healed.code === 0,
+          `expected green after regenerate: ${healed.out}`,
+        );
+        // Back to the authored fixture for the steps below.
+        writeFileSync(entry, entrySource);
+        writeFileSync(base, baseSource);
+        await regenerate();
+      },
+    );
 
     await t.step('re-pull after a migration: append-only entry', async () => {
       const db = postgres(url, { prepare: false });
