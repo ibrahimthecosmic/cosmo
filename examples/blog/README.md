@@ -79,6 +79,7 @@ read may miss:
   pick. `ClientModel<Models, 'post'>` names what `client.post` is typed against,
   for annotations.
 
-`generate` hashes the entry and base files into the artifact, so a formatter
-pass over them (Prettier, `deno fmt`) makes the artifact stale: run
-`cosmo generate` after formatting, or put it in the same pre-commit step.
+`generate` fingerprints the extracted schema, not the source bytes, so a
+formatter pass over the model files leaves the committed artifact current;
+`cosmo generate --check` only goes red when something the runtime would see
+changed (a column, a relation, a Custom column, an enum).

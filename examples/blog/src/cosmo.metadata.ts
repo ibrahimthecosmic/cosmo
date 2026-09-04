@@ -4,7 +4,7 @@ import type { CosmoMetadata } from 'cosmo';
 export const metadata = {
   version: 1,
   sourceHash:
-    'f39e4182acd7925bb62a202cb347ecd516d58a5f6e49c1bed68b55a9259c9ca7',
+    'cc0b9a0fb394e59f7fb46c5e6353aef8bdb2fdc2a4830b95ecf012344693f1ef',
   models: {
     author: {
       table: 'authors',
