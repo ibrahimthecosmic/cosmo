@@ -7,6 +7,8 @@
 import type { Sql } from 'postgres';
 import { adoptQueryPromise } from './query-promise.ts';
 import type { SelfWriteContext, SelfWriteImages } from './execute.ts';
+import { mapError } from './errors.ts';
+import type { RuntimeSchema } from './schema.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -58,17 +60,42 @@ function quoteIdent(name: string): string {
  * flushes into at COMMIT. */
 export function makeTransaction(
   sql: Sql,
+  schema: RuntimeSchema,
   buildBase: (sql: Sql, selfWrite: SelfWriteContext | undefined) => Rec,
   selfWrite: SelfWriteContext | undefined,
 ): (first?: unknown, second?: unknown) => Promise<unknown> {
+  /** `sql.begin` with its own failures mapped (specs/errors.md "Where
+   * mapping happens"): a serialization failure raised at COMMIT reaches the
+   * caller as a ConcurrencyError. What the body threw was mapped where it
+   * happened (or is the caller's own error) and passes through as is. */
+  const begin = async <R>(
+    options: string,
+    body: (tx: Sql) => Promise<R>,
+  ): Promise<R> => {
+    let fromBody: unknown;
+    let threw = false;
+    try {
+      return await sql.begin(options, async (tx) => {
+        try {
+          return await body(tx as unknown as Sql);
+        } catch (error) {
+          fromBody = error;
+          threw = true;
+          throw error;
+        }
+      }) as R;
+    } catch (error) {
+      throw threw && error === fromBody ? error : mapError(schema, error);
+    }
+  };
   return async (first?: unknown, second?: unknown) => {
     if (typeof first === 'function') {
       const scope = transactionScope(selfWrite);
-      const result = await sql.begin(
+      const result = await begin(
         beginOptions(second as TransactionOptions | undefined),
         (tx) =>
           (first as (client: Rec) => Promise<unknown>)(
-            buildBase(tx as unknown as Sql, scope.context),
+            buildBase(tx, scope.context),
           ),
       );
       scope.flush();
@@ -78,18 +105,12 @@ export function makeTransaction(
       // Sequential, in order, all-or-nothing; each element re-routes onto
       // the transaction's connection.
       const scope = transactionScope(selfWrite);
-      const results = await sql.begin(
+      const results = await begin(
         beginOptions(second as TransactionOptions | undefined),
         async (tx) => {
           const results: unknown[] = [];
           for (const query of first) {
-            results.push(
-              await adoptQueryPromise(
-                query,
-                tx as unknown as Sql,
-                scope.context,
-              ),
-            );
+            results.push(await adoptQueryPromise(query, tx, scope.context));
           }
           return results;
         },
@@ -99,6 +120,7 @@ export function makeTransaction(
     }
     return await manualTransaction(
       sql,
+      schema,
       buildBase,
       first as TransactionOptions | undefined,
       selfWrite,
@@ -108,6 +130,7 @@ export function makeTransaction(
 
 async function manualTransaction(
   sql: Sql,
+  schema: RuntimeSchema,
   buildBase: (sql: Sql, selfWrite: SelfWriteContext | undefined) => Rec,
   options: TransactionOptions | undefined,
   selfWrite: SelfWriteContext | undefined,
@@ -117,12 +140,14 @@ async function manualTransaction(
     await reserved.unsafe(`begin ${beginOptions(options)}`);
   } catch (error) {
     reserved.release();
-    throw error;
+    throw mapError(schema, error);
   }
   let savepoints = 0;
   const finish = async (command: string): Promise<void> => {
     try {
       await reserved.unsafe(command);
+    } catch (error) {
+      throw mapError(schema, error);
     } finally {
       reserved.release();
     }

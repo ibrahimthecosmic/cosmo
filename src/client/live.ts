@@ -10,7 +10,9 @@ import type {
   SubscribeInfo,
   SubscriptionHandle,
   TransactionChange,
+  TransactionInfo,
 } from 'postgres';
+import type { Counters } from './metrics.ts';
 import { CosmoError } from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { SelfWriteImages } from './execute.ts';
@@ -78,6 +80,8 @@ export interface LiveOptions {
   /** Durable (named) replication slot, or null for the fork's temporary
    * slot (specs/durable-slots.md). */
   slot: string | null;
+  /** The client's counters (specs/observability.md). */
+  counters: Counters;
 }
 
 export const LIVE_DEFAULTS = {
@@ -291,6 +295,7 @@ export class LiveEngine {
     // destroy, which no e2e sequencing can time deterministically.
     if (state === undefined) return;
     // deno-coverage-ignore-stop
+    this.options.counters.live.marks++;
     if (state.running) {
       state.rerun = true;
       return;
@@ -493,7 +498,7 @@ export class LiveEngine {
     // marked. Nothing else is needed for that guarantee.
     const handle = await this.sql.subscribe(
       'transaction',
-      (changes) => this.consume(changes),
+      (changes, info) => this.consume(changes, info),
       (info) => this.onSubscribed(info),
       (error) => this.onStreamError(error),
       slot === null ? undefined : { slot },
@@ -550,6 +555,7 @@ export class LiveEngine {
     // data that follows (specs/client-lifecycle.md).
     if (this.outage) return;
     this.outage = true;
+    this.options.counters.live.outages++;
     const wrapped = new CosmoError(
       `cosmo: replication stream lost (${error.message}) — reconnecting; live results lag until the stream is back`,
       { cause: error },
@@ -568,6 +574,7 @@ export class LiveEngine {
    * Pure in-memory marking — no awaits beyond the iterator itself. */
   private async consume(
     changes: AsyncIterable<TransactionChange>,
+    info: TransactionInfo,
   ): Promise<void> {
     const buffers = new Map<number, Set<number>>();
     const bufferFor = (xid: number): Set<number> => {
@@ -597,6 +604,7 @@ export class LiveEngine {
         const key = tableKey(change.relation.schema, change.relation.table);
         const trie = this.byTable.get(key);
         if (trie === undefined) continue;
+        this.options.counters.live.changes++;
         // Trie-routed superset in, exact fan-out out: matchChange re-checks
         // the routed subset (specs/subscription-index.md).
         const info = this.infos.get(key);
@@ -613,6 +621,14 @@ export class LiveEngine {
       for (const buffer of buffers.values()) {
         for (const id of buffer) this.markStale(id);
       }
+      const { live } = this.options.counters;
+      live.transactions++;
+      // Iterator end is COMMIT, where the fork has the commit timestamp
+      // (specs/observability.md: `lagMs`).
+      // deno-coverage-ignore-start -- `date` is null only on the fork's
+      // pre-commit paths, which never reach iterator end.
+      if (info.date !== null) live.lagMs = Date.now() - info.date.getTime();
+      // deno-coverage-ignore-stop
     } catch {
       // Whole-transaction abort or connection loss: nothing committed —
       // discard. Connection loss additionally reaches onSubscribed() when

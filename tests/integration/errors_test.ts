@@ -1,0 +1,370 @@
+// specs/errors.md: real violations of every mapped kind against the fixture
+// database — unique (single, compound, primary key), foreign key (missing
+// parent, referenced parent), not-null, check, exclusion, a data exception,
+// a serialization failure across two connections, and the not-found cases —
+// outside and inside $transaction, and through a MutationStream. Everything
+// else passes through as the driver's error.
+import { test } from '../runtime.ts';
+import { rmSync } from 'node:fs';
+import postgres from 'postgres';
+import {
+  CheckViolationError,
+  ConcurrencyError,
+  CosmoError,
+  createClient,
+  DatabaseError,
+  DataError,
+  ExclusionViolationError,
+  ForeignKeyError,
+  NotFoundError,
+  NotNullViolationError,
+  UniqueViolationError,
+} from '../../src/mod.ts';
+import {
+  assert,
+  CACHE_OPTIONS,
+  generateFixtureArtifacts,
+  readFixtureSql,
+  readSeedSql,
+  withDatabase,
+} from './util.ts';
+import { assertSame } from './asserts.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const CUSTOM = {
+  user: {
+    resolvers: {
+      totalFBFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+      mutualFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+    },
+  },
+  place: {
+    expressions: {
+      distance: { sql: (s: Loose) => s`0` },
+      nameLength: { sql: (s: Loose) => s`length(name)` },
+    },
+  },
+};
+
+/** Run `fn`, return what it threw (fail when it did not throw). */
+async function thrown(fn: () => Promise<unknown>): Promise<Loose> {
+  try {
+    await fn();
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected an error, got none');
+}
+
+test('errors: typed database errors', async (t) => {
+  await withDatabase(
+    'errors',
+    `${readFixtureSql()}\n${readSeedSql()}`,
+    async (url) => {
+      const { dir, metadata } = await generateFixtureArtifacts(url);
+      const admin = postgres(url, { prepare: false });
+      const sql = postgres(url, { max: 1 });
+      const client: Loose = createClient({
+        cache: CACHE_OPTIONS,
+        connection: sql,
+        metadata,
+        defaultLang: 'en',
+        custom: CUSTOM as Loose,
+      });
+      const newUser = (email: string, extra: Loose = {}) => ({
+        name: 'N',
+        email,
+        tags: [],
+        settings: {},
+        ...extra,
+      });
+
+      await t.step('unique: single column', async () => {
+        const error = await thrown(() =>
+          client.user.create({ data: newUser('alice@example.com') })
+        );
+        assert(error instanceof UniqueViolationError, 'class');
+        assert(error instanceof DatabaseError, 'DatabaseError');
+        assert(error instanceof CosmoError, 'CosmoError');
+        assertSame(error.code, '23505', 'code');
+        assertSame(error.model, 'user', 'model');
+        assertSame(error.table, 'users', 'table');
+        assertSame(error.schema, 'public', 'schema');
+        assertSame(error.constraint, 'users_email_key', 'constraint');
+        assertSame(error.columns, ['email'], 'columns');
+        assertSame(error.props, ['email'], 'props');
+        assertSame(error.group, 'email', 'group');
+        assertSame(error.primaryKey, false, 'primaryKey');
+        assertSame((error.cause as Loose).code, '23505', 'cause is the driver');
+        assertSame(
+          error.message,
+          'cosmo: user.email must be unique (constraint users_email_key)',
+          'message',
+        );
+      });
+
+      await t.step('unique: compound group and primary key', async () => {
+        const compound = await thrown(() =>
+          client.video.create({
+            data: { authorId: 1, title: 'Sailing boats', url: 'u', meta: {} },
+          })
+        );
+        assert(compound instanceof UniqueViolationError, 'class');
+        assertSame(compound.props, ['authorId', 'title'], 'props');
+        assertSame(compound.group, 'authorTitle', 'group label');
+        assertSame(compound.constraint, 'author_title', 'constraint');
+        assert(
+          compound.message.includes('must be unique together'),
+          'together wording',
+        );
+        const pk = await thrown(() =>
+          client.profile.create({ data: { id: 1, age: 1 } })
+        );
+        assert(pk instanceof UniqueViolationError, 'pk class');
+        assertSame(pk.primaryKey, true, 'primaryKey');
+        assertSame(pk.group, undefined, 'no group');
+        assertSame(pk.constraint, 'profiles_pkey', 'constraint');
+      });
+
+      await t.step(
+        'foreign key: missing parent, referenced parent',
+        async () => {
+          const missing = await thrown(() =>
+            client.video.create({
+              data: { authorId: 999, title: 't', url: 'u', meta: {} },
+            })
+          );
+          assert(missing instanceof ForeignKeyError, 'class');
+          assertSame(missing.kind, 'missing', 'kind');
+          assertSame(missing.model, 'video', 'child model');
+          assertSame(missing.props, ['authorId'], 'props');
+          assertSame(missing.relation, 'Author', 'belongsTo relation');
+          assertSame(
+            missing.message,
+            'cosmo: video.authorId references a user row that does not exist (constraint videos_author_id_fkey)',
+            'message',
+          );
+          // Hard-deleting a user with children: the server names the child
+          // table; the parent's key columns come from the detail.
+          const referenced = await thrown(() =>
+            client.user.delete({ where: { id: 1 }, force: true })
+          );
+          assert(referenced instanceof ForeignKeyError, 'referenced class');
+          assertSame(referenced.kind, 'referenced', 'kind');
+          assertSame(referenced.columns, ['id'], 'parent key columns');
+          assertSame(referenced.props, [], 'not the child props');
+          assert(typeof referenced.model === 'string', 'child model named');
+          assert(
+            referenced.message.startsWith(
+              'cosmo: the row is still referenced by',
+            ),
+            'message',
+          );
+        },
+      );
+
+      await t.step('not-null, check, exclusion, data', async () => {
+        const notNull = await thrown(() =>
+          client.user.create({
+            data: { email: 'nn@example.com', tags: [], settings: {} },
+          })
+        );
+        assert(notNull instanceof NotNullViolationError, 'class');
+        assertSame([notNull.column, notNull.prop], ['name', 'name'], 'column');
+        assertSame(notNull.message, 'cosmo: user.name must not be null', 'msg');
+
+        await admin.unsafe(
+          `ALTER TABLE labels ADD CONSTRAINT labels_name_check CHECK (name <> 'bad'),
+             ADD CONSTRAINT labels_name_excl EXCLUDE USING btree (lower(name) WITH =)`,
+        );
+        const check = await thrown(() =>
+          client.label.create({ data: { name: 'bad' } })
+        );
+        assert(check instanceof CheckViolationError, 'check class');
+        assertSame(check.model, 'label', 'model');
+        assertSame(check.constraint, 'labels_name_check', 'constraint');
+        assertSame(
+          check.message,
+          'cosmo: check constraint "labels_name_check" violated on label',
+          'check message',
+        );
+        await client.label.create({ data: { name: 'Mixed' } });
+        const exclusion = await thrown(() =>
+          client.label.create({ data: { name: 'MIXED' } })
+        );
+        assert(exclusion instanceof ExclusionViolationError, 'exclusion class');
+        assertSame(exclusion.constraint, 'labels_name_excl', 'constraint');
+
+        // smallint out of range (a varchar(n) overflow would be truncated by
+        // the compiler's explicit cast, not rejected).
+        const data = await thrown(() =>
+          client.user.create({
+            data: newUser('range@example.com', { tiny: 40000 }),
+          })
+        );
+        assert(data instanceof DataError, 'data class');
+        assertSame(data.code, '22003', 'code');
+        assert(
+          data.message.startsWith('cosmo: invalid data for Postgres'),
+          'msg',
+        );
+      });
+
+      await t.step('not found: singular mutation and connect', async () => {
+        const update = await thrown(() =>
+          client.label.update({ where: { id: 999 }, data: { name: 'z' } })
+        );
+        assert(update instanceof NotFoundError, 'class');
+        assert(!(update instanceof DatabaseError), 'not a DatabaseError');
+        assertSame([update.model, update.verb], ['label', 'update'], 'fields');
+        const connect = await thrown(() =>
+          client.video.create({
+            data: {
+              title: 'c',
+              url: 'u',
+              meta: {},
+              Author: { connect: { where: { id: 999 } } },
+            },
+          })
+        );
+        assert(connect instanceof NotFoundError, 'connect class');
+        assertSame([connect.model, connect.verb], ['video', 'connect'], 'f');
+      });
+
+      await t.step(
+        'unlisted codes pass through as the driver error',
+        async () => {
+          const raw = await thrown(() =>
+            client.$execute`select * from no_such_table`
+          );
+          assert(raw.name === 'PostgresError', 'driver error');
+          assertSame(raw.code, '42P01', 'code');
+          // A bad expression inside a cosmo query: not a listed class either.
+          await admin.unsafe(`ALTER TABLE labels RENAME COLUMN name TO label`);
+          const drift = await thrown(() => client.label.findMany());
+          assert(drift.name === 'PostgresError', 'undefined column passes');
+          assertSame(drift.code, '42703', 'code');
+          await admin.unsafe(`ALTER TABLE labels RENAME COLUMN label TO name`);
+        },
+      );
+
+      await t.step('inside $transaction: callback, batch, manual', async () => {
+        const callback = await thrown(() =>
+          client.$transaction(async (tx: Loose) => {
+            await tx.label.create({ data: { name: 'in-tx' } });
+            await tx.user.create({ data: newUser('bob@example.com') });
+          })
+        );
+        assert(callback instanceof UniqueViolationError, 'callback mapped');
+        assertSame(
+          await client.label.count({ where: { name: 'in-tx' } }),
+          0,
+          'rolled back',
+        );
+        const batch = await thrown(() =>
+          client.$transaction([
+            client.label.create({ data: { name: 'in-batch' } }),
+            client.user.create({ data: newUser('bob@example.com') }),
+          ])
+        );
+        assert(batch instanceof UniqueViolationError, 'batch mapped');
+        const manual = await client.$transaction();
+        const inManual = await thrown(() =>
+          manual.user.create({ data: newUser('bob@example.com') })
+        );
+        assert(inManual instanceof UniqueViolationError, 'manual mapped');
+        await manual.$rollback();
+        // The caller's own error passes through the callback form untouched.
+        const own = new Error('mine');
+        const rethrown = await thrown(() =>
+          client.$transaction(() => Promise.reject(own))
+        );
+        assert(rethrown === own, 'caller error identity kept');
+      });
+
+      await t.step(
+        'COMMIT-time failures are mapped on the way out',
+        async () => {
+          // A deferred constraint raises at COMMIT, after every statement in
+          // the body succeeded — the one place `sql.begin` itself fails.
+          await admin.unsafe(
+            `CREATE TABLE deferred_pairs (k int,
+             CONSTRAINT deferred_pairs_k UNIQUE (k) DEFERRABLE INITIALLY DEFERRED)`,
+          );
+          const callback = await thrown(() =>
+            client.$transaction(async (tx: Loose) => {
+              await tx.$execute`insert into deferred_pairs values (1), (1)`;
+            })
+          );
+          assert(callback instanceof UniqueViolationError, 'callback COMMIT');
+          assertSame(callback.table, 'deferred_pairs', 'table outside models');
+          assertSame(callback.model, undefined, 'no model');
+          const manual = await client.$transaction();
+          await manual.$execute`insert into deferred_pairs values (2), (2)`;
+          const commit = await thrown(() => manual.$commit());
+          assert(commit instanceof UniqueViolationError, 'manual $commit');
+        },
+      );
+
+      await t.step('serialization failure is a ConcurrencyError', async () => {
+        // Write skew: two serializable transactions each read the same
+        // predicate, then each insert into it. SSI aborts one of them — at
+        // its insert or at its COMMIT; both surface as ConcurrencyError.
+        const other = postgres(url, { max: 1 });
+        const second: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: other,
+          metadata,
+          defaultLang: 'en',
+          custom: CUSTOM as Loose,
+        });
+        const a = await client.$transaction({ isolationLevel: 'serializable' });
+        const b = await second.$transaction({ isolationLevel: 'serializable' });
+        await a.label.count({ where: { name: { like: 'ser%' } } });
+        await b.label.count({ where: { name: { like: 'ser%' } } });
+        const errors: unknown[] = [];
+        for (
+          const [tx, name] of [[a, 'ser-a'], [b, 'ser-b']] as [Loose, string][]
+        ) {
+          try {
+            await tx.label.create({ data: { name } });
+            await tx.$commit();
+          } catch (error) {
+            errors.push(error);
+            await tx.$rollback().catch(() => {});
+          }
+        }
+        assertSame(errors.length, 1, 'exactly one transaction failed');
+        const [failure] = errors as Loose[];
+        assert(failure instanceof ConcurrencyError, 'class');
+        assertSame(failure.code, '40001', 'code');
+        assertSame(failure.retryable, true, 'retryable');
+        assert(failure.message.includes('serialization failure'), 'wording');
+        await second.$disconnect();
+        await other.end();
+      });
+
+      await t.step('MutationStream rows carry mapped errors', async () => {
+        const stream = client.label.createMany({
+          data: [{ name: 'ok-stream' }, { name: 'bad' }],
+          stream: true,
+        });
+        const failure = await new Promise<Loose>((resolve) => {
+          stream.on('error', (error: Loose, index: number) => {
+            resolve({ error, index });
+          });
+        });
+        assert(failure.error instanceof CheckViolationError, 'row error class');
+        assertSame(failure.index, 1, 'row index');
+        await new Promise<void>((resolve) => stream.on('finish', resolve));
+      });
+
+      await client.$disconnect();
+      await sql.end();
+      await admin.end();
+      rmSync(dir, { recursive: true });
+    },
+  );
+});

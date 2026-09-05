@@ -239,9 +239,9 @@ client.user.createMany({ data: a }); // bulk data must be an array
 ## Edge cases
 
 - **Singular no-match**: `update`/`delete`/`upsert`-update with a valid PK that
-  matches nothing → runtime throws (Prisma's `P2025` analogue). The types
-  promise `R`, not `R | null`, which is exactly the contract that makes the
-  throw mandatory.
+  matches nothing → runtime throws `NotFoundError` (`errors.md`; Prisma's
+  `P2025` analogue). The types promise `R`, not `R | null`, which is exactly the
+  contract that makes the throw mandatory.
 - **`skipDuplicates` under `stream: true`**: skipped conflict rows emit no
   `data` event and don't count toward `finish`'s `count`; their indices are
   simply absent from the emitted sequence (not errors).

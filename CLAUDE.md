@@ -81,6 +81,8 @@ src/
   client/       runtime client: mod (createClient), schema (metadata intake),
                 context/where/compile/agg (the read compiler), decode,
                 cache (statement cache), query-promise, model-client, errors
+                (typed classes + SQLSTATE mapping), execute (the statement
+                runner: timing, hook, error mapping), metrics ($metrics counters)
   cli/          main.ts, config.ts, introspect.ts, pull/emit/relations/
                 naming/cache, extract.ts + generate.ts, subscription.ts,
                 migrate/ (mod = commands, split = statement splitter, ledger)

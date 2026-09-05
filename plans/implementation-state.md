@@ -107,6 +107,55 @@ are choices. Smaller open items (friction, gaps, ideas) live in
   ledger's states table, adoption with `baseline`, CI); `docs/README.md`,
   `docs/from-prisma.md`, root README and CLAUDE.md updated.
 
+## Typed errors + observability (backlog B11/B12, 2026-09-05)
+
+Two specs written and closed the same day, the first two items of the 2026-09-05
+assessment (`plans/backlog.md`).
+
+- **`specs/errors.md`** — `src/client/errors.ts` grows from one class to the
+  hierarchy `CosmoError` → `NotFoundError` | `DatabaseError` → per-SQLSTATE
+  classes (`UniqueViolationError`, `ForeignKeyError`, `NotNullViolationError`,
+  `CheckViolationError`, `ExclusionViolationError`, `ConcurrencyError`,
+  `DataError`). `mapError(schema, error)` resolves the server's `table_name`
+  through a new `RuntimeSchema.tables` map (shadow tables → parent model),
+  parses the constraint's columns from the English `detail` line (the server
+  does not send them), and names unique groups / the primary key / the
+  `belongsTo` relation only when **every** column resolved to a property. In the
+  FK "referenced" direction the detail's columns are the parent's, so `props`
+  stays empty and the relation is found through the child's `belongsTo` targets.
+  Everything not in a listed class passes through unchanged (`unique.md`'s raw
+  pass-through bullet superseded; `client-lifecycle.md` cross-references
+  updated). Two facts the e2e suite taught: a `varchar(n)` overflow is
+  **truncated** by the compiler's explicit cast, not rejected (the
+  data-exception test uses a `smallint` overflow), and `sql.begin` rethrows the
+  callback's error by identity, which is how `transaction.ts` tells a body error
+  (already mapped, or the caller's own) from a `BEGIN`/`COMMIT` failure it must
+  map itself.
+- **`specs/observability.md`** — one statement runner,
+  `execute.ts#runStatement(core, op, statement)`, is now the only place a cosmo
+  statement is awaited: it times, counts into the per-client `Counters`
+  (`metrics.ts`), maps the error, and fires `createClient({ onQuery })`. Text
+  and params come from `cache.ts#describe`, which reads an `unsafe` dispatch's
+  own text or renders a tagged fragment (cache off), unwrapping typed-parameter
+  wrappers. `queryPromise(run, describe)` gives every lazy query `toSQL()`
+  (compiles through the cache — the driver's `Query` executes only on `then`, so
+  describing dispatches nothing). `client.$metrics()` snapshots statements, the
+  cache's stats and the live counters (transactions/changes/marks in `live.ts`,
+  refreshes/rides/suppressed in `subscription.ts`, outages, `lagMs` from the
+  fork's `TransactionInfo.date` at iterator end). Type layer:
+  `QueryPromise.toSQL()`, `CompiledSql`, `QueryEvent`, `Metrics`,
+  `Client.$metrics()`, pinned at the end of `type-tests.ts`.
+- Tests: `tests/unit/errors_test.ts` (every class and resolution branch over the
+  unit fixture, `describe`, `toSQL` laziness);
+  `tests/integration/errors_test.ts` (a real violation of each kind, in and out
+  of `$transaction`, a write-skew serialization failure across two connections,
+  a stream row error); `tests/integration/observability_test.ts` (hook events
+  for reads/mutations/failure/stream/live, `toSQL` vs the driver's debug hook,
+  `$metrics` including the live counters — which must wait for the temporary
+  slot to stream before the wire write it expects to see).
+- Docs: `docs/errors.md`, `docs/observability.md`; `from-prisma.md` gained the
+  error-code and logging rows.
+
 ## The flaky "durable slot kept" (backlog B10, 2026-09-05)
 
 `lifecycle_test.ts` failed `durable slot kept` about once in twelve runs

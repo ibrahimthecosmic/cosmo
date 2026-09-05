@@ -3,7 +3,7 @@
 // $transaction adopts the query, re-routing it onto the transaction's
 // connection (specs/transactions.md).
 import type { Sql } from 'postgres';
-import type { QueryPromise } from '../types/results.ts';
+import type { CompiledSql, QueryPromise } from '../types/results.ts';
 import { CosmoError } from './errors.ts';
 import type { SelfWriteContext } from './execute.ts';
 
@@ -15,14 +15,18 @@ interface Adoptable {
 
 /** `run` receives the adopting transaction's connection and self-write
  * sink when a batch $transaction dispatches the query
- * (specs/subscription-selfwrite.md: marks buffer until that COMMIT). */
+ * (specs/subscription-selfwrite.md: marks buffer until that COMMIT).
+ * `describe` compiles the statement without dispatching it — `toSQL()`
+ * (specs/observability.md). */
 export function queryPromise<R>(
   run: (sql?: Sql, selfWrite?: SelfWriteContext) => Promise<R>,
+  describe: () => CompiledSql,
 ): QueryPromise<R> {
   let started: Promise<R> | undefined;
   const start = () => (started ??= run());
   const promise = {
     __queryPromise: true,
+    toSQL: describe,
     then: (
       onFulfilled?: ((value: R) => unknown) | null,
       onRejected?: ((reason: unknown) => unknown) | null,

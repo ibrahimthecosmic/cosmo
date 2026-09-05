@@ -1,0 +1,206 @@
+# Observability — the query hook, `toSQL()`, `$metrics()`
+
+## Overview
+
+cosmo has had no window into what it does. The only way to see a statement was
+the driver's `debug` option, which reports every wire statement of the pool
+without cosmo's vocabulary (which model, which verb, was it a live refresh); the
+statement cache exposed its counters through a test-only registry; and the live
+engine — the part whose cost an operator most needs to watch — counted nothing.
+
+This spec adds three read-only surfaces: a per-statement **query hook** on the
+client, **`toSQL()`** on every lazy query promise, and a **`$metrics()`**
+snapshot. None of them can change a query — this is not the `$extends` /
+middleware surface `custom-columns.md` and `from-prisma.md` decline.
+
+## Goals
+
+- `createClient({ onQuery })` receives one event per statement cosmo dispatches,
+  after it settles, with the model, the verb, the SQL text and parameters, the
+  duration, the row count, and the (mapped, `errors.md`) error if it failed.
+- `client.user.findMany({ … }).toSQL()` returns the exact statement text and
+  parameter list the query would send, without connecting or executing.
+- `client.$metrics()` returns counters an operator can scrape: statements run,
+  cache hits and compiles, and for live queries the transactions and changes
+  consumed, stale marks, refreshes, shared rides, suppressed emits, outages and
+  replication lag.
+- Zero cost when unused: no text is rendered and no event object is built unless
+  a hook is set; counters are plain integer increments.
+
+## Non-goals
+
+- **No query rewriting.** The hook sees a statement after it ran; it cannot
+  alter, veto or replace one. (`$extends`/middleware: `from-prisma.md`.)
+- **No driver-level events.** `BEGIN`/`COMMIT`/`SAVEPOINT`, the replication
+  commands, connection setup and `$execute` are not reported — they are not
+  cosmo statements. The driver's `debug` option remains the wire-level view.
+- **No built-in exporter.** `$metrics()` is a snapshot; wiring it to Prometheus,
+  OpenTelemetry or a log line is the application's few lines.
+- **No histograms.** `statements.totalMs` and `count` give a mean; percentiles
+  belong in the application's metrics library, fed from the hook.
+- **No `toSQL()` on streams or subscriptions.** A `MutationStream` runs many
+  statements and a subscription's statement is the share group's superset; the
+  hook reports what actually ran.
+
+## Approach
+
+### The query hook
+
+```ts
+const client = createClient<Models>({
+  connection,
+  metadata,
+  onQuery(event) {
+    log.debug(
+      { model: event.model, verb: event.verb, ms: event.durationMs },
+      event.sql,
+    );
+  },
+});
+```
+
+`QueryEvent` (`src/types/client.ts`):
+
+| Field        | Type                  | Meaning                                                                                                                                                                                                                |
+| ------------ | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`      | `string`              | Model key (`user`).                                                                                                                                                                                                    |
+| `verb`       | `string`              | `findOne`, `findMany`, `count`, `aggregate`, `groupBy`, `create`, `update`, `upsert`, `delete`, `restore`, `createMany`, `updateMany`, `deleteMany`, `restoreMany`, `$translations`, `$deleteTranslation`, `$refresh`. |
+| `live`       | `boolean`             | The statement was a live-query refresh (initial run, window refresh, reload, navigation).                                                                                                                              |
+| `sql`        | `string`              | Statement text as dispatched (`$n` parameters).                                                                                                                                                                        |
+| `params`     | `readonly unknown[]`  | Parameter values in `$n` order, unwrapped from the driver's typed-parameter wrappers.                                                                                                                                  |
+| `durationMs` | `number`              | Wall time from dispatch to settle.                                                                                                                                                                                     |
+| `rows`       | `number \| undefined` | Rows the statement returned; `undefined` on failure.                                                                                                                                                                   |
+| `error`      | `Error \| undefined`  | The error the caller receives (already mapped by `errors.md`); `undefined` on success.                                                                                                                                 |
+
+Delivery: synchronously after the statement settles, before the result is
+decoded or the error rethrown, once per statement. A `MutationStream` reports
+its matched-keys read as `findMany` and one event per row statement under the
+bulk verb the caller invoked (`updateMany`). A shared live refresh reports one
+event, on the leader's model and read verb. Exceptions thrown by the hook
+propagate to the caller of the query — a broken hook is a bug, not something to
+swallow.
+
+Verb names are the model-client method names; live refreshes carry the surface's
+read verb (`findMany` for list and cursor surfaces) with `live: true`.
+
+### `toSQL()`
+
+`QueryPromise<R>` gains
+
+```ts
+toSQL(): { text: string; params: readonly unknown[] };
+```
+
+It compiles the query through the statement cache exactly as dispatch would (a
+cache miss populates the cache; shadow mode verifies as usual) and renders the
+statement the driver would send, without executing it. Calling `toSQL()` does
+not dispatch the query, and awaiting afterwards still dispatches once. It is
+available on every lazy query: reads, aggregates, singular and count-returning
+mutations, `restore`, `$translations`, `$deleteTranslation`.
+
+`params` are the bound values in `$n` order, unwrapped like the hook's.
+
+### `$metrics()`
+
+```ts
+const m = client.$metrics();
+```
+
+`Metrics` (`src/types/client.ts`):
+
+```ts
+{
+  statements: { count: number; errors: number; totalMs: number };
+  cache: { hits: number; compiles: number; bypasses: number; size: number } | null;
+  live: {
+    subscriptions: number;   // currently registered
+    transactions: number;    // committed transactions consumed from the stream
+    changes: number;         // row changes matched (watched tables only)
+    marks: number;           // stale marks placed (wire + self-write + reconnect)
+    refreshes: number;       // statements executed on behalf of live queries
+    refreshErrors: number;
+    rides: number;           // members served by another member's execution
+    suppressed: number;      // data emits skipped as unchanged
+    outages: number;         // replication stream losses
+    lagMs: number | null;    // now − commit time of the last consumed transaction
+  };
+}
+```
+
+Counters are cumulative since `createClient`; `subscriptions`, `cache.size` and
+`lagMs` are instantaneous. `cache` is `null` when the statement cache is off.
+`lagMs` is computed from the fork's `TransactionInfo.date` (the commit
+timestamp) at the moment the transaction's marks were placed; it is `null` until
+the first transaction is consumed and stays at its last value between
+transactions (an idle stream has no lag to report). The snapshot is a fresh
+object; mutating it changes nothing.
+
+### Implementation shape
+
+One runner, `execute.ts#runStatement(core, op, statement)`, is the single place
+a cosmo statement is awaited: it times, counts, maps the error (`errors.md`) and
+fires the hook. Every dispatch site (model client, mutation execution, streams,
+live refreshes) goes through it. The hook's text and params come from the
+dispatched query object: a cache dispatch is `sql.unsafe(text, values)` whose
+text is known; a cache-off dispatch is a tagged fragment rendered with the
+cache's own renderer (already pinned equal to the driver's serializer).
+Rendering happens only when a hook is set or `toSQL()` is called.
+
+Counters live in one per-client object shared by the core, the live engine and
+the subscriptions; `$metrics()` copies it and reads the cache's stats and the
+subscription set's size.
+
+## Decisions
+
+| Decision              | Choice                                  | Why                                                                                         |
+| --------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Hook shape            | One `onQuery` callback, read-only event | Logging/tracing need exactly this; anything that can rewrite is the declined middleware.    |
+| Delivery              | After settle, synchronous               | Duration and outcome are known; ordering relative to the caller's `await` is deterministic. |
+| Hook errors           | Propagate                               | Swallowing would hide a bug in the one place meant to make things visible.                  |
+| `toSQL()` compiles    | Through the cache, no dispatch          | The text must be what would run — the cached text is exactly that.                          |
+| `$metrics()` scope    | Statements, cache, live                 | The three cost centres; each counter names a specific tuning question.                      |
+| No histograms         | Mean only from `count`/`totalMs`        | Percentiles need the app's library; the hook feeds it per event.                            |
+| Wire-level statements | Not reported                            | They are the driver's; its `debug` hook already exists.                                     |
+
+## Edge cases
+
+- **Hook on a shared refresh**: one event, `live: true`, the leader's model and
+  verb, `rows` the superset's row count; riders report nothing (nothing ran for
+  them).
+- **`toSQL()` then `$transaction([q])`**: allowed — `toSQL()` does not dispatch,
+  so the query is still adoptable.
+- **`toSQL()` on a query with a Custom app resolver**: the statement text is
+  what runs before resolvers; resolvers are not SQL.
+- **CustomSql (uncacheable) queries**: `toSQL()` compiles fresh (the cache
+  bypasses them as always) and renders the fragment.
+- **Hook throws**: the query's caller sees the hook's exception; the statement
+  already ran (a mutation is committed if it was outside a transaction).
+  Counters were updated before the hook fired.
+- **`durationMs` under the concurrency cap**: measured from dispatch, not from
+  when the walker granted the refresh — waiting for a slot is not query time.
+- **`lagMs` on a client that never subscribed**: `null`.
+
+## Interactions
+
+- **`errors.md`**: the hook's `error` is the mapped error.
+- **`statement-cache.md`**: `toSQL()` and the hook read the cached text; the
+  cache's `stats` become public through `$metrics().cache`.
+- **`subscriptions.md` / `subscription-index.md`**: the live counters name the
+  spec's own concepts (marks, refreshes, rides, suppression, outages).
+- **`client-lifecycle.md`**: `$metrics()` keeps working after `$disconnect` (a
+  final scrape); `subscriptions` is then 0.
+- **`from-prisma.md`**: the `$extends`/middleware row gains the hook as the
+  logging answer.
+
+## Runtime notes
+
+- Type-layer changes: `QueryPromise.toSQL()`, `Client.$metrics()`,
+  `ClientOptions.onQuery`, the `QueryEvent`/`Metrics`/`CompiledSql` types —
+  probe → fix → pin in `tests/type-tests.ts`.
+- `queryPromise(run, describe)` takes the describer alongside the runner; every
+  construction site supplies one.
+- Acceptance: e2e — hook events for a read, a mutation, a failing statement
+  (mapped error), a stream and a live refresh; `toSQL()` text and params equal
+  what the driver's `debug` hook then sees executing, and `toSQL()` alone
+  executes nothing; `$metrics()` counters after a known sequence of operations,
+  with the cache on and off, and `lagMs` after a consumed transaction.

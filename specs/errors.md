@@ -1,0 +1,218 @@
+# Errors — typed failures from the database
+
+## Overview
+
+Every failure cosmo raises on purpose is a `CosmoError`; everything the driver
+raises has passed through untouched (`unique.md`, `client-lifecycle.md`). That
+left the most common runtime failures of an application — a duplicate email, a
+foreign key to a row that is gone, a serialization failure under `serializable`
+— as bare `PostgresError`s whose only handle is the SQLSTATE string and whose
+`detail` names database columns, not model properties. Code that wants to turn
+"duplicate email" into a form error has to know the constraint's name.
+
+This spec adds a small hierarchy of error classes for the failures an
+application is expected to handle, each carrying the model-level facts cosmo can
+recover from the driver's error and the metadata artifact, with the driver's
+error kept as `cause`. Everything else keeps passing through: connection loss,
+syntax errors, privilege errors, and anything raised through `$execute` are not
+cosmo's to reword.
+
+## Goals
+
+- `catch (e) { if (e instanceof UniqueViolationError) … e.props }` works for
+  every cosmo query and mutation, inside and outside transactions.
+- The mapped classes carry **model vocabulary**: model key and property names
+  next to the raw table, columns and constraint name.
+- Every mapped error keeps the driver's `PostgresError` as `cause` and exposes
+  the SQLSTATE as `code`, so nothing that worked on the raw error stops working.
+- One base per layer: `CosmoError` (all of cosmo), `DatabaseError` (anything
+  mapped from a SQLSTATE), then the specific classes — an application can catch
+  at the granularity it wants.
+- `NotFoundError` replaces the anonymous `CosmoError` a singular mutation throws
+  when it matches no row, and the one a `connect` throws for a missing target.
+
+## Non-goals
+
+- **No wrapping of unknown SQLSTATEs.** A `PostgresError` whose class is not
+  listed below passes through exactly as before. Wrapping everything would turn
+  the driver's own error surface (which has documentation and codes) into
+  cosmo's, for no gain.
+- **No mapping of `$execute` errors.** Raw SQL is the driver's tagged template
+  itself (`transactions.md`); cosmo never sees its statements or its errors.
+- **No retry.** `ConcurrencyError.retryable` says a retry is sound; performing
+  it is backlog B19.
+- **No parsing of values.** The driver's `detail` carries the offending values
+  (`Key (email)=(a@b) …`); cosmo does not extract them — they are user data,
+  already in the `cause`.
+- **No error codes of cosmo's own** (Prisma's `P2002` style). The classes are
+  the codes; `code` stays the SQLSTATE.
+
+## Approach
+
+### The classes
+
+All in `src/client/errors.ts`, exported from `cosmo`:
+
+```
+CosmoError                       every deliberate cosmo failure (unchanged)
+├── NotFoundError                a singular mutation or `connect` matched no row
+│     model, verb
+└── DatabaseError                a PostgresError cosmo mapped
+      code, model?, schema?, table?, constraint?, cause
+      ├── UniqueViolationError   23505   columns, props, group?, primaryKey
+      ├── ForeignKeyError        23503   columns, props, relation?, kind
+      ├── NotNullViolationError  23502   column?, prop?
+      ├── CheckViolationError    23514
+      ├── ExclusionViolationError 23P01
+      ├── ConcurrencyError       40001 | 40P01   retryable: true
+      └── DataError              22xxx (data exception class)
+```
+
+Field rules:
+
+- `code` is the SQLSTATE verbatim. `schema`/`table`/`constraint` are the
+  driver's `schema_name`/`table_name`/`constraint_name`, `undefined` when the
+  server did not send them.
+- `model` is the model key whose table (or i18n shadow table) the error names;
+  `undefined` when the table is not in the metadata (a table outside the models,
+  or no `table_name` at all).
+- `columns` are database column names, `props` the model property names they
+  resolve to on `model` (in the same order; a column with no property — a shadow
+  table's `lang`, say — is dropped from `props`, never from `columns`).
+- `UniqueViolationError.group` is the key of the model's `uniques` group whose
+  property set equals `props`; `primaryKey` is true when `props` is the model's
+  primary key. Both may be absent (a unique index the models never declared).
+  Group, primary-key and relation matching require **every** column to have
+  resolved to a property — a constraint spanning an undeclared column names
+  nothing narrower than its columns.
+- `ForeignKeyError.kind` is `'missing'` when a write referenced a parent row
+  that does not exist, `'referenced'` when a delete or key update left child
+  rows behind. In both cases the server names the **child** table (the one
+  carrying the constraint), so `model` is the child's. For `'missing'` the
+  detail's columns are the child's FK columns: `props` resolves them and
+  `relation` is the child's `belongsTo` over exactly those properties. For
+  `'referenced'` the detail's columns are the **parent's** key columns:
+  `columns` carries them, `props` is empty (they are not the child's
+  properties), and `relation` is the child's one `belongsTo` whose target owns
+  exactly those columns — undefined when none or several do.
+- `NotNullViolationError.column`/`prop` come from `column_name` — the one
+  constraint error where the server names the column directly.
+- `ConcurrencyError.code` is `'40001'` (serialization failure) or `'40P01'`
+  (deadlock detected); `retryable` is always `true`.
+
+### Recovering columns
+
+The server sends `constraint_name` but not the constraint's columns. cosmo
+recovers them from the driver's `detail` line, whose shape is fixed in the
+server sources:
+
+```
+Key (email)=(a@b) already exists.
+Key (author_id, title)=(1, x) already exists.
+Key (user_id)=(9) is not present in table "users".
+Key (id)=(1) is still referenced from table "articles".
+```
+
+`columns` is the parenthesised list before `=`; quoted identifiers are unquoted.
+The parse is on `detail` only, which the server emits in its message language:
+under a non-English `lc_messages` the `Key (…)` prefix is translated and the
+parse yields no columns — `columns` and `props` are then empty and
+`constraint`/`table` still identify the failure. `kind` for a foreign key falls
+back to the constraint's own table: `'missing'` when the error's table is the
+constraint's table and the detail says nothing, since a `'referenced'` error
+always carries the `still referenced` detail.
+
+### Messages
+
+Cosmo-worded, model vocabulary first, the raw handle in parentheses:
+
+| Class                        | Message                                                                                                                                        |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UniqueViolationError`       | `cosmo: user.email must be unique (constraint users_email_key)`; several props: `video.authorId, video.title must be unique together (…)`      |
+| `ForeignKeyError` missing    | `cosmo: article.userId references a user row that does not exist (constraint articles_user_id_fkey)`                                           |
+| `ForeignKeyError` referenced | `cosmo: the row is still referenced by article.Author (constraint articles_user_id_fkey)`; no relation resolved: `… referenced by article (…)` |
+| `NotNullViolationError`      | `cosmo: user.name must not be null`                                                                                                            |
+| `CheckViolationError`        | `cosmo: check constraint "users_age_check" violated on user`                                                                                   |
+| `ExclusionViolationError`    | `cosmo: exclusion constraint "rooms_no_overlap" violated on booking`                                                                           |
+| `ConcurrencyError`           | `cosmo: transaction failed on a concurrent write (serialization failure) — retry the transaction`; deadlock likewise                           |
+| `DataError`                  | `cosmo: invalid data for Postgres — smallint out of range (SQLSTATE 22003)`                                                                    |
+| `NotFoundError`              | unchanged text: `cosmo: user.update matched no row (missing, or hidden by soft-delete visibility)`                                             |
+
+When `model` could not be resolved the message falls back to the table name;
+when neither is known, to the driver's message.
+
+### Where mapping happens
+
+Every statement cosmo dispatches — reads, mutations, streams' per-row
+statements, live refreshes, `$translations`/`$deleteTranslation`, `$refresh` —
+goes through one runner (`execute.ts#runStatement`) that awaits the driver and
+maps a rejection through `mapError(schema, error)`. Transactions map the
+rejection of `BEGIN`/`COMMIT` too (a serialization failure is raised at `COMMIT`
+under `serializable`), so a `ConcurrencyError` reaches the caller of
+`$transaction` whichever statement raised it. `mapError` returns anything that
+is not a `PostgresError` of a listed class unchanged.
+
+## Decisions
+
+| Decision          | Choice                                    | Why                                                                                     |
+| ----------------- | ----------------------------------------- | --------------------------------------------------------------------------------------- |
+| Scope of wrapping | Listed SQLSTATE classes only              | The application-handled failures; everything else has a better owner in the driver.     |
+| Hierarchy         | `CosmoError` → `DatabaseError` → specific | Catch at any granularity; `instanceof CosmoError` keeps meaning "cosmo raised it".      |
+| Column recovery   | Parse `detail`, then metadata             | The server does not send constraint columns; the detail format is fixed in its sources. |
+| Constraint names  | Passed through, never interpreted         | Naming conventions are per-DBA; the columns are the stable fact.                        |
+| `code`            | SQLSTATE, not a cosmo code                | One vocabulary with the Postgres manual; the classes are the typed layer.               |
+| `NotFoundError`   | A `CosmoError`, not a `DatabaseError`     | No statement failed; cosmo decided the zero-row result is an error (`mutations.md`).    |
+| Concurrency       | One class, `code` discriminates           | A retry helper (B19) wants one thing to catch; the two codes have the same remedy.      |
+| `$execute`        | Untouched                                 | The tagged template is the driver's; wrapping it means proxying every helper.           |
+
+## Edge cases
+
+- **i18n shadow tables**: a violation on `articles_i18n` resolves to the
+  `article` model; `columns` keep the shadow's database names, `props` carry the
+  translated properties they map to (the `lang` and parent-FK columns have no
+  property and are dropped from `props`).
+- **Constraint on a table outside the models**: `model` undefined, `props`
+  empty, `table`/`constraint`/`columns` still filled; the message uses the table
+  name.
+- **`skipDuplicates`**: no error is raised in the first place
+  (`ON CONFLICT DO
+  NOTHING`); this spec changes nothing there.
+- **Upsert racing an insert**: `upsert` compiles to `INSERT … ON CONFLICT`, so a
+  duplicate on the upsert's own selector never raises; a duplicate on a
+  _different_ unique constraint raises `UniqueViolationError` naming that one.
+- **Errors inside `$transaction`**: mapped where they occur; the callback form
+  rolls back and rethrows the mapped error; the batch form likewise. A
+  `COMMIT`-time failure is mapped on its way out of `sql.begin`.
+- **`MutationStream`**: per-row errors emitted on `error` are mapped the same
+  way (the row loop uses the runner); the `finish` contract is unchanged.
+- **Live refresh failures**: the `error` event carries the mapped error when it
+  has a mapping (a refresh rarely hits a constraint; the class is the same).
+- **`PostgresError` without `code`** (should not happen): passes through.
+
+## Interactions
+
+- **`unique.md`**: its "pass through as the driver's raw error" bullet is
+  superseded — a 23505 is a `UniqueViolationError` with the driver's error as
+  `cause`.
+- **`client-lifecycle.md`**: `CONNECTION_ENDED` and every other non-listed error
+  still pass through; the reference there now points here.
+- **`mutations.md`**: the "matches nothing → runtime throws" rule now names
+  `NotFoundError`.
+- **`transactions.md`**: retry helpers stay out of scope (B19), but
+  `ConcurrencyError.retryable` is the hook they will use.
+- **`observability.md`**: the query hook's `error` field carries the mapped
+  error, so a log line sees the same class the caller catches.
+
+## Runtime notes
+
+- Exports: the classes from `src/mod.ts` (runtime values). No type-layer change;
+  `tests/type-tests.ts` pins that narrowing by `instanceof` exposes the class
+  fields.
+- `RuntimeSchema` gains `tables`: `schema.table` → model, shadow tables
+  included, built once in `buildSchema`.
+- Acceptance: unit — every class and every field-resolution branch over the unit
+  fixture with hand-built `PostgresError`-shaped objects; e2e — a real violation
+  of each kind against the fixture database (unique, compound unique, primary
+  key, missing parent, referenced parent, not-null, check, exclusion,
+  serialization failure across two clients, a data exception, not-found), inside
+  and outside `$transaction`, and through a `MutationStream`.

@@ -1,6 +1,377 @@
-// The client's error type. Every failure the runtime raises deliberately —
-// metadata validation, unsupported surfaces, misuse the type layer cannot
-// catch — is a CosmoError; driver errors pass through untouched.
+// The client's errors (specs/errors.md). Every failure the runtime raises
+// deliberately — metadata validation, unsupported surfaces, misuse the type
+// layer cannot catch — is a CosmoError. Driver errors of the SQLSTATE classes
+// an application is expected to handle (constraint violations, concurrency
+// failures, data exceptions) are mapped to DatabaseError subclasses carrying
+// model vocabulary, with the driver's error as `cause`; every other driver
+// error passes through untouched.
+import type { RuntimeModel, RuntimeSchema } from './schema.ts';
+
 export class CosmoError extends Error {
   override name = 'CosmoError';
+}
+
+/** A singular mutation, or a `connect`, matched no row
+ * (specs/mutations.md: Prisma's P2025 analogue). */
+export class NotFoundError extends CosmoError {
+  override name = 'NotFoundError';
+  readonly model: string;
+  readonly verb: string;
+  constructor(message: string, model: string, verb: string) {
+    super(message);
+    this.model = model;
+    this.verb = verb;
+  }
+}
+
+/** The facts every mapped driver error carries (specs/errors.md "The
+ * classes"). */
+export interface DatabaseErrorInfo {
+  /** SQLSTATE, verbatim. */
+  code: string;
+  /** Model key whose table (or i18n shadow table) the error names. */
+  model: string | undefined;
+  schema: string | undefined;
+  table: string | undefined;
+  constraint: string | undefined;
+  cause: Error;
+}
+
+export class DatabaseError extends CosmoError {
+  override name = 'DatabaseError';
+  readonly code: string;
+  readonly model: string | undefined;
+  readonly schema: string | undefined;
+  readonly table: string | undefined;
+  readonly constraint: string | undefined;
+  override readonly cause: Error;
+  constructor(message: string, info: DatabaseErrorInfo) {
+    super(message, { cause: info.cause });
+    this.code = info.code;
+    this.model = info.model;
+    this.schema = info.schema;
+    this.table = info.table;
+    this.constraint = info.constraint;
+    this.cause = info.cause;
+  }
+}
+
+/** SQLSTATE 23505. */
+export class UniqueViolationError extends DatabaseError {
+  override name = 'UniqueViolationError';
+  /** Database column names of the violated constraint (empty when the
+   * server's detail line could not be parsed). */
+  readonly columns: readonly string[];
+  /** The model properties `columns` resolve to, same order. */
+  readonly props: readonly string[];
+  /** The model's `uniques` group whose properties are exactly `props`. */
+  readonly group: string | undefined;
+  /** `props` is the model's primary key. */
+  readonly primaryKey: boolean;
+  constructor(
+    message: string,
+    info: DatabaseErrorInfo,
+    fields: {
+      columns: readonly string[];
+      props: readonly string[];
+      group: string | undefined;
+      primaryKey: boolean;
+    },
+  ) {
+    super(message, info);
+    this.columns = fields.columns;
+    this.props = fields.props;
+    this.group = fields.group;
+    this.primaryKey = fields.primaryKey;
+  }
+}
+
+/** SQLSTATE 23503. The server names the child table (the one carrying the
+ * constraint) in both directions, so `model`/`props` are the child's. */
+export class ForeignKeyError extends DatabaseError {
+  override name = 'ForeignKeyError';
+  readonly columns: readonly string[];
+  readonly props: readonly string[];
+  /** The child model's `belongsTo` relation over exactly `props`. */
+  readonly relation: string | undefined;
+  /** `missing`: a write referenced a parent row that does not exist;
+   * `referenced`: a delete or key update left child rows behind. */
+  readonly kind: 'missing' | 'referenced';
+  constructor(
+    message: string,
+    info: DatabaseErrorInfo,
+    fields: {
+      columns: readonly string[];
+      props: readonly string[];
+      relation: string | undefined;
+      kind: 'missing' | 'referenced';
+    },
+  ) {
+    super(message, info);
+    this.columns = fields.columns;
+    this.props = fields.props;
+    this.relation = fields.relation;
+    this.kind = fields.kind;
+  }
+}
+
+/** SQLSTATE 23502. */
+export class NotNullViolationError extends DatabaseError {
+  override name = 'NotNullViolationError';
+  readonly column: string | undefined;
+  readonly prop: string | undefined;
+  constructor(
+    message: string,
+    info: DatabaseErrorInfo,
+    column: string | undefined,
+    prop: string | undefined,
+  ) {
+    super(message, info);
+    this.column = column;
+    this.prop = prop;
+  }
+}
+
+/** SQLSTATE 23514. */
+export class CheckViolationError extends DatabaseError {
+  override name = 'CheckViolationError';
+}
+
+/** SQLSTATE 23P01. */
+export class ExclusionViolationError extends DatabaseError {
+  override name = 'ExclusionViolationError';
+}
+
+/** SQLSTATE 40001 (serialization failure) or 40P01 (deadlock detected):
+ * the transaction can be retried as is. */
+export class ConcurrencyError extends DatabaseError {
+  override name = 'ConcurrencyError';
+  readonly retryable = true;
+}
+
+/** SQLSTATE class 22 — a value Postgres rejected (too long, out of range,
+ * malformed). */
+export class DataError extends DatabaseError {
+  override name = 'DataError';
+}
+
+// ---------------------- mapping ----------------------
+
+/** The driver's PostgresError, structurally: the fields the server sent. */
+interface Wire {
+  name: string;
+  message: string;
+  code?: unknown;
+  detail?: string;
+  schema_name?: string;
+  table_name?: string;
+  column_name?: string;
+  constraint_name?: string;
+}
+
+/** `Key (a, "B c")=(…)` → `['a', 'B c']`; undefined when the detail is
+ * absent or not in the server's English shape (specs/errors.md "Recovering
+ * columns"). */
+export function keyColumns(detail: string | undefined): string[] | undefined {
+  const match = detail === undefined ? null : /^Key \((.+?)\)=\(/.exec(detail);
+  if (match === null) return undefined;
+  return match[1].split(', ').map((column) =>
+    column.startsWith('"') && column.endsWith('"')
+      ? column.slice(1, -1).replaceAll('""', '"')
+      : column
+  );
+}
+
+function propsOf(model: RuntimeModel, columns: readonly string[]): string[] {
+  const props: string[] = [];
+  for (const column of columns) {
+    for (const [prop, meta] of Object.entries(model.meta.columns)) {
+      if (meta.column === column) {
+        props.push(prop);
+        break;
+      }
+    }
+  }
+  return props;
+}
+
+function sameKeys(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((key) => b.includes(key));
+}
+
+function label(model: RuntimeModel | undefined, table: string | undefined) {
+  return model?.key ?? table ?? 'the database';
+}
+
+function propList(
+  model: RuntimeModel | undefined,
+  table: string | undefined,
+  props: readonly string[],
+  columns: readonly string[],
+): string {
+  const owner = label(model, table);
+  const names = model !== undefined && props.length > 0 ? props : columns;
+  return names.map((name) => `${owner}.${name}`).join(', ');
+}
+
+/** Map a driver error to its cosmo class, or return it unchanged: anything
+ * that is not a PostgresError of a listed SQLSTATE class passes through
+ * (specs/errors.md "Non-goals"). */
+export function mapError(schema: RuntimeSchema, error: unknown): unknown {
+  if (
+    typeof error !== 'object' || error === null ||
+    (error as Wire).name !== 'PostgresError' ||
+    typeof (error as Wire).code !== 'string'
+  ) return error;
+  const wire = error as Wire & Error;
+  const code = wire.code as string;
+  const table = wire.table_name;
+  const model = table === undefined
+    ? undefined
+    : schema.tables.get(`${wire.schema_name ?? 'public'}.${table}`);
+  const info: DatabaseErrorInfo = {
+    code,
+    model: model?.key,
+    schema: wire.schema_name,
+    table,
+    constraint: wire.constraint_name,
+    cause: wire,
+  };
+  const columns = keyColumns(wire.detail) ?? [];
+  const referenced = code === '23503' &&
+    wire.detail?.includes(' is still referenced from table ') === true;
+  // In the referenced direction the key columns are the parent's, not the
+  // named (child) table's — they resolve to no property of `model`.
+  const props = model === undefined || referenced
+    ? []
+    : propsOf(model, columns);
+  // Group / key / relation matching needs every column resolved: a partial
+  // resolution must not name a narrower constraint.
+  const complete = props.length > 0 && props.length === columns.length;
+  const constraint = `(constraint ${wire.constraint_name ?? '?'})`;
+  switch (code) {
+    case '23505': {
+      let group: string | undefined;
+      if (complete) {
+        for (const [name, keys] of Object.entries(model!.meta.uniques)) {
+          if (sameKeys(keys, props)) {
+            group = name;
+            break;
+          }
+        }
+      }
+      const primaryKey = complete && sameKeys(model!.meta.primaryKey, props);
+      const names = propList(model, table, props, columns);
+      const message = names === ''
+        ? `cosmo: unique constraint ${
+          JSON.stringify(wire.constraint_name ?? '?')
+        } violated on ${label(model, table)}`
+        : `cosmo: ${names} must be unique${
+          (props.length > 0 ? props : columns).length > 1 ? ' together' : ''
+        } ${constraint}`;
+      return new UniqueViolationError(message, info, {
+        columns,
+        props,
+        group,
+        primaryKey,
+      });
+    }
+    case '23503': {
+      const kind = referenced ? 'referenced' : 'missing';
+      let relation: string | undefined;
+      if (complete) {
+        // Missing parent: the child's belongsTo over exactly these props.
+        for (const [prop, rel] of Object.entries(model!.meta.relations)) {
+          if (
+            rel.kind === 'belongsTo' &&
+            sameKeys(rel.pairs.map((pair) => pair[0]), props)
+          ) {
+            relation = prop;
+            break;
+          }
+        }
+      } else if (referenced && model !== undefined && columns.length > 0) {
+        // Referenced parent: the child's one belongsTo whose target owns
+        // exactly these (parent) columns — ambiguity resolves to none.
+        const candidates: string[] = [];
+        for (const [prop, rel] of Object.entries(model.meta.relations)) {
+          if (rel.kind !== 'belongsTo') continue;
+          const target = schema.models[rel.target];
+          const targetProps = propsOf(target, columns);
+          if (
+            targetProps.length === columns.length &&
+            sameKeys(rel.pairs.map((pair) => pair[1]), targetProps)
+          ) candidates.push(prop);
+        }
+        if (candidates.length === 1) relation = candidates[0];
+      }
+      let message: string;
+      if (kind === 'missing') {
+        const names = propList(model, table, props, columns);
+        const owner = names === '' ? label(model, table) : names;
+        message = `cosmo: ${owner} references a ${
+          relation === undefined
+            ? 'row'
+            : `${model!.meta.relations[relation].target} row`
+        } that does not exist ${constraint}`;
+      } else {
+        const owner = relation === undefined
+          ? label(model, table)
+          : `${model!.key}.${relation}`;
+        message =
+          `cosmo: the row is still referenced by ${owner} ${constraint}`;
+      }
+      return new ForeignKeyError(message, info, {
+        columns,
+        props,
+        relation,
+        kind,
+      });
+    }
+    case '23502': {
+      const column = wire.column_name;
+      const prop = column === undefined || model === undefined
+        ? undefined
+        : propsOf(model, [column])[0];
+      const name = column === undefined
+        ? label(model, table)
+        : `${label(model, table)}.${prop ?? column}`;
+      return new NotNullViolationError(
+        `cosmo: ${name} must not be null`,
+        info,
+        column,
+        prop,
+      );
+    }
+    case '23514':
+      return new CheckViolationError(
+        `cosmo: check constraint ${
+          JSON.stringify(wire.constraint_name ?? '?')
+        } violated on ${label(model, table)}`,
+        info,
+      );
+    case '23P01':
+      return new ExclusionViolationError(
+        `cosmo: exclusion constraint ${
+          JSON.stringify(wire.constraint_name ?? '?')
+        } violated on ${label(model, table)}`,
+        info,
+      );
+    case '40001':
+    case '40P01':
+      return new ConcurrencyError(
+        `cosmo: transaction failed on a concurrent write (${
+          code === '40001' ? 'serialization failure' : 'deadlock detected'
+        }) — retry the transaction`,
+        info,
+      );
+    default:
+      if (code.startsWith('22')) {
+        return new DataError(
+          `cosmo: invalid data for Postgres — ${wire.message} (SQLSTATE ${code})`,
+          info,
+        );
+      }
+      return error;
+  }
 }

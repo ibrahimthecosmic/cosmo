@@ -9,7 +9,9 @@ import type {
   CosmoMetadata,
   CustomConfig,
   LangConfig,
+  Metrics,
   ModelsCombined,
+  QueryEvent,
 } from '../types/mod.ts';
 import { buildSchema, type RuntimeCustomConfig } from './schema.ts';
 import { buildBaseClient } from './model-client.ts';
@@ -21,8 +23,20 @@ import type { ClientCore, SelfWriteContext } from './execute.ts';
 import { tableKey } from './footprint.ts';
 import { attachCache, StatementCache } from './cache.ts';
 import { CosmoError } from './errors.ts';
+import { newCounters, snapshot } from './metrics.ts';
 
-export { CosmoError } from './errors.ts';
+export {
+  CheckViolationError,
+  ConcurrencyError,
+  CosmoError,
+  DatabaseError,
+  DataError,
+  ExclusionViolationError,
+  ForeignKeyError,
+  NotFoundError,
+  NotNullViolationError,
+  UniqueViolationError,
+} from './errors.ts';
 export { customFrom, defineCustom } from './custom.ts';
 
 /** Statement-cache knobs (specs/statement-cache.md). */
@@ -90,6 +104,11 @@ export interface ClientOptions<
    * with 512 entries; `{ statements: false }` turns it off, `shadow: true`
    * verifies every hit against a fresh compile. */
   cache?: CacheClientOptions;
+  /** The query hook (specs/observability.md): called once per statement
+   * cosmo dispatches, after it settles, with model, verb, SQL text,
+   * parameters, duration, row count and the (mapped) error. Read-only — it
+   * cannot alter a query. */
+  onQuery?: (event: QueryEvent) => void;
 }
 
 /** The fork's own rule for slot names — they are interpolated into
@@ -149,10 +168,13 @@ export function createClient<
     (options.custom ?? {}) as unknown as RuntimeCustomConfig,
   );
   const defaultLang = options.defaultLang;
+  const counters = newCounters();
+  const onQuery = options.onQuery;
   const engine = new LiveEngine(sql, schema, {
     publication,
     slot: resolveSlot(options.subscribe?.slot, sql),
     concurrency: options.subscribe?.concurrency ?? LIVE_DEFAULTS.concurrency,
+    counters,
   });
   // The client scope's self-write sink: images of a committed statement go
   // straight to the engine (specs/subscription-selfwrite.md).
@@ -165,7 +187,15 @@ export function createClient<
       }
       : undefined;
   const cache = buildCache(options.cache);
-  const core: ClientCore = { sql, schema, defaultLang, selfWrite, cache };
+  const core: ClientCore = {
+    sql,
+    schema,
+    defaultLang,
+    selfWrite,
+    cache,
+    counters,
+    onQuery,
+  };
   const live: LiveContext = {
     engine,
     core,
@@ -182,11 +212,23 @@ export function createClient<
   // changes (specs/statement-cache.md edge cases).
   const base = (connection: Sql, scope: SelfWriteContext | undefined) =>
     buildBaseClient(
-      { sql: connection, schema, defaultLang, selfWrite: scope, cache },
+      {
+        sql: connection,
+        schema,
+        defaultLang,
+        selfWrite: scope,
+        cache,
+        counters,
+        onQuery,
+      },
       live,
     );
   const client = base(sql, selfWrite);
-  client.$transaction = makeTransaction(sql, base, selfWrite);
+  client.$transaction = makeTransaction(sql, schema, base, selfWrite);
+  // $metrics (specs/observability.md): a fresh snapshot of the shared
+  // counters, the cache's stats and the live registration count.
+  client.$metrics = (): Metrics =>
+    snapshot(counters, cache?.stats, live.subscriptions.size);
   // $disconnect (specs/client-lifecycle.md): end what cosmo created — every
   // live subscription, the engine's consumer, and the pool only when it was
   // built here from a URL; a caller's instance is theirs to end. Idempotent

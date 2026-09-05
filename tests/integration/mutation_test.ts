@@ -643,7 +643,7 @@ test('M3 mutations', async (t) => {
                 },
               },
             }),
-          'duplicate key',
+          'video.authorId, video.title must be unique together',
           'nested unique violation',
         );
         assert(
@@ -2083,14 +2083,15 @@ test('M3 mutations', async (t) => {
           'hasOne connect-or-create fell back to create',
         );
 
-        // Disconnecting a NOT NULL FK is the database's honest error.
+        // Disconnecting a NOT NULL FK is the database's honest error, in
+        // cosmo's words (specs/errors.md).
         await assertThrows(
           () =>
             client.user.update({
               where: { id: 1 },
               data: { Articles: { disconnect: {} } },
             }),
-          'null value',
+          'article.userId must not be null',
           'NOT NULL disconnect',
         );
       });

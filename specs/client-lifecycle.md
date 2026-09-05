@@ -45,8 +45,8 @@ cause attached.
   does not.
 - **No reuse after `$disconnect`.** A disconnected client is finished; make a
   new one. Plain queries on a URL client fail with the driver's own
-  `CONNECTION_ENDED` — not wrapped, the same pass-through rule as
-  unique-violation errors (`unique.md`).
+  `CONNECTION_ENDED` — not wrapped: it is not one of the SQLSTATE classes
+  `errors.md` maps, so it passes through like every other driver error.
 - **No suppression of the first error.** An outage still degrades liveness
   (results lag until the stream is back), so it is still reported — once.
 
@@ -179,7 +179,7 @@ with their actionable messages, and the next subscribe or reload retries.
 - **`transactions.md`**: `TransactionClient` deliberately lacks `$disconnect`.
 - **`metadata.md`**: `createClient` samples may show the shutdown line; no
   artifact change.
-- **`unique.md`**: the pass-through rule for driver errors covers
+- **`errors.md`**: the pass-through rule for unmapped driver errors covers
   `CONNECTION_ENDED` after disconnect.
 
 ## Out of scope

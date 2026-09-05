@@ -17,6 +17,7 @@
 // text need a marker, and those are the numeric classes (`take` sign,
 // `page` one, `pageSize`/`skip` zero) and the lang decisions.
 import type { Fragment, Sql } from 'postgres';
+import type { CompiledSql } from '../types/results.ts';
 import { CosmoError } from './errors.ts';
 import {
   type Ctx,
@@ -281,6 +282,28 @@ function renderValue(x: unknown, params: unknown[], kinds: Kinds): string {
   }
   params.push(x);
   return `$${params.length}`;
+}
+
+/** The text and parameter values a dispatched query carries
+ * (specs/observability.md): a cache dispatch is `unsafe(text, values)` — an
+ * untagged query whose one string is the text — and a cache-off dispatch is
+ * a tagged fragment, rendered. Typed-parameter wrappers (`sql.json`) are
+ * unwrapped to their values. */
+export function describe(sql: Sql, statement: Fragment): CompiledSql {
+  const query = statement as unknown as Q & { tagged: boolean };
+  const rendered: Rendered = query.tagged
+    ? render(sql, statement)
+    : { text: query.strings[0], params: query.args };
+  const { parameter } = kindsOf(sql);
+  return {
+    text: rendered.text,
+    params: rendered.params.map((entry) =>
+      entry !== null && typeof entry === 'object' &&
+        Object.getPrototypeOf(entry) === parameter
+        ? (entry as { value: unknown }).value
+        : entry
+    ),
+  };
 }
 
 // ---------------------- extraction ----------------------

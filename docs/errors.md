@@ -1,0 +1,191 @@
+# Errors
+
+Every failure cosmo raises on purpose is a `CosmoError`. The database failures
+an application is expected to handle — a duplicate value, a foreign key to a
+missing row, a serialization failure under `serializable` — arrive as typed
+subclasses that name the model and properties involved, with the driver's error
+kept as `cause`. Everything else the driver raises (connection loss, a syntax
+error in `$execute`, a privilege problem) passes through untouched. The contract
+is [`specs/errors.md`](../specs/errors.md); the snippets run against
+[`examples/blog/`](../examples/blog/).
+
+```ts
+import process from 'node:process';
+import { createClient } from 'cosmo';
+import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
+
+const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+  },
+);
+```
+
+## The classes
+
+```
+CosmoError
+├── NotFoundError              a singular mutation, or a `connect`, matched no row
+└── DatabaseError              a driver error cosmo mapped; `code` is the SQLSTATE
+    ├── UniqueViolationError   23505
+    ├── ForeignKeyError        23503
+    ├── NotNullViolationError  23502
+    ├── CheckViolationError    23514
+    ├── ExclusionViolationError 23P01
+    ├── ConcurrencyError       40001 serialization failure, 40P01 deadlock
+    └── DataError              class 22: a value Postgres rejected
+```
+
+Catch at whichever level fits: `instanceof DatabaseError` for "the database said
+no", a specific class to react to one kind of failure, `CosmoError` for anything
+cosmo raised.
+
+## Reacting to a duplicate
+
+`UniqueViolationError` names the model, the database columns, the properties
+they map to, and the unique group the model declared for them. The message is
+already worded in model terms.
+
+```ts
+import { UniqueViolationError } from 'cosmo';
+
+try {
+  await client.author.create({
+    data: { email: 'ada@example.blog', name: 'Ada' },
+  });
+} catch (error) {
+  if (error instanceof UniqueViolationError) {
+    error.model; // 'author'
+    error.props; // ['email']
+    error.group; // 'email' — the Unique<> group label
+    error.primaryKey; // false
+    error.constraint; // 'authors_email_key'
+    error.code; // '23505'
+    error.message; // 'cosmo: author.email must be unique (constraint authors_email_key)'
+    error.cause; // the driver's PostgresError, untouched
+  } else {
+    throw error;
+  }
+}
+```
+
+Compound groups resolve the same way: `props` lists every property of the group
+and `group` is the label from `Unique<T, 'label'>`. A violation of the primary
+key sets `primaryKey: true` and leaves `group` undefined.
+
+## Foreign keys, in both directions
+
+The server names the **child** table (the one carrying the constraint) whether a
+write pointed at a missing parent or a delete left children behind. `kind` says
+which happened:
+
+```ts
+import { ForeignKeyError } from 'cosmo';
+
+try {
+  await client.post.create({
+    data: { authorId: 999, slug: 'orphan', title: 'x', body: 'y' },
+  });
+} catch (error) {
+  if (error instanceof ForeignKeyError) {
+    error.kind; // 'missing' — the parent row does not exist
+    error.model; // 'post'
+    error.props; // ['authorId']
+    error.relation; // 'Author' — the belongsTo over those props
+  }
+}
+
+try {
+  await client.author.delete({ where: { id: 1 } });
+} catch (error) {
+  if (error instanceof ForeignKeyError && error.kind === 'referenced') {
+    error.model; // the child model still pointing at the row ('post' or 'comment')
+    error.columns; // the parent's key columns, ['id']
+    error.props; // [] — those columns are not the child's properties
+    error.relation; // the child's belongsTo onto the parent, when unambiguous
+  }
+}
+```
+
+## Not found
+
+`update`, `delete`, `upsert`'s update branch and `restore` throw `NotFoundError`
+when their selector matches no row (or the row is hidden by soft-delete
+visibility). A `connect` to a missing target throws the same class with
+`verb: 'connect'`.
+
+```ts
+import { NotFoundError } from 'cosmo';
+
+try {
+  await client.post.update({ where: { id: 404 }, data: { tags: ['gone'] } });
+} catch (error) {
+  if (error instanceof NotFoundError) {
+    error.model; // 'post'
+    error.verb; // 'update'
+  }
+}
+```
+
+## Retrying a concurrency failure
+
+A serialization failure or a deadlock is raised wherever Postgres detects it,
+including at `COMMIT`. Both surface as `ConcurrencyError`, whose `retryable` is
+always `true` — the transaction can be run again as is.
+
+```ts
+import { ConcurrencyError } from 'cosmo';
+
+async function withRetry<T>(run: () => Promise<T>, attempts = 3): Promise<T> {
+  for (let attempt = 1;; attempt++) {
+    try {
+      return await run();
+    } catch (error) {
+      if (!(error instanceof ConcurrencyError) || attempt === attempts) {
+        throw error;
+      }
+    }
+  }
+}
+
+const moved = await withRetry(() =>
+  client.$transaction(async (tx) => {
+    const author = await tx.author.findOne({ where: { id: 1 } });
+    return tx.post.updateMany({
+      where: { authorId: author!.id },
+      data: { tags: { push: 'reviewed' } },
+    });
+  }, { isolationLevel: 'serializable' })
+);
+moved;
+```
+
+## What passes through
+
+- Anything raised by `$execute`: it is the driver's tagged template, cosmo never
+  sees its statements.
+- SQLSTATE classes not listed above — `42P01` undefined table, `42703` undefined
+  column after schema drift, `28000` authentication, the driver's own
+  `CONNECTION_ENDED` and `CONNECTION_CLOSED`.
+
+Those keep the driver's shape: `error.code` is the SQLSTATE or the driver's
+string code, `error.name` is `PostgresError` for server errors.
+
+## Columns and properties
+
+Postgres sends the constraint's name but not its columns; cosmo reads them from
+the error's `detail` line (`Key (author_id, title)=(…) already exists.`) and
+maps them to properties through the metadata. Under a non-English `lc_messages`
+that line is translated and the parse yields nothing: `columns` and `props` are
+then empty, and `constraint`, `table` and `model` still identify the failure.
+Column-to-property mapping needs every column to resolve before a unique group,
+the primary key or a relation is named — a constraint over a column the model
+does not declare reports the columns and nothing narrower.
+
+```ts
+await client.$disconnect();
+```

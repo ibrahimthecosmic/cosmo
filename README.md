@@ -94,8 +94,9 @@ transactions with savepoints, and raw `$execute` round out the surface — see
 type-checked against the example schema:
 [coming from Prisma](docs/from-prisma.md), [live queries](docs/live-queries.md),
 [translated columns](docs/i18n.md), [soft delete](docs/soft-delete.md),
-[durable slots](docs/durable-slots.md) and
-[custom columns](docs/custom-columns.md).
+[durable slots](docs/durable-slots.md),
+[custom columns](docs/custom-columns.md), [migrations](docs/migrations.md),
+[errors](docs/errors.md) and [observability](docs/observability.md).
 
 ## Install (from GitHub — not published to npm)
 

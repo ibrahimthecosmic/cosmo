@@ -33,31 +33,6 @@ Found by reading the specs, `docs/from-prisma.md` and the client against what
 Prisma and Drizzle ship. None is planned yet; each is a candidate for its own
 spec or a small change. To be picked up one at a time.
 
-### B11 — Typed errors
-
-- **What a user hits:** `src/client/errors.ts` is one `CosmoError`; driver
-  errors pass through raw, so `catch` blocks match on Postgres SQLSTATE strings.
-  Prisma users expect distinct classes (its `P2002`/`P2003`/`P2025`).
-- **Candidate fix:** map at the execute boundary using metadata: `23505` →
-  `UniqueViolationError` naming the model and the unique group's props, `23503`
-  → `ForeignKeyError` naming the relation, `23514` check, `23P01` exclusion,
-  `40001`/`40P01` serialization/deadlock, and the existing not-found throw as
-  `NotFoundError`. All extend `CosmoError`; the driver error stays as `cause`.
-
-### B12 — Observability: query hook, `toSQL()`, live-query metrics
-
-- **What a user hits:** no way to log statements, time them, or trace them; no
-  view into the live engine (how many refreshes, how often the trie floors).
-- **Candidate fix:** a read-only
-  `onQuery({ sql, params, durationMs, model,
-  verb })` client option (not
-  middleware — it cannot alter the query, so the `$extends` non-goal stands);
-  `toSQL()` on `QueryPromise` (the unit suite already renders fragments through
-  the driver's serializer); a `$metrics()` snapshot with stale marks, refreshes,
-  share ratio, suppression ratio, floor hits per table, and replication lag
-  (walEnd vs applied, from the fork). OpenTelemetry spans can sit on the same
-  hook.
-
 ### B13 — SQL fragments inside typed queries, typed raw reads
 
 - **What a user hits:** anything the operators do not express means leaving the
@@ -102,8 +77,8 @@ spec or a small change. To be picked up one at a time.
 - **Candidate fix:** `UpdatedAt<Date>` — the update compiler sets `now()` on
   every update touching the row; `Version<number>` — updates add
   `version = version + 1` and a `where version = $given` guard, throwing a typed
-  `ConflictError` (B11) when zero rows match. Both erase to tags the extractor
-  records.
+  `ConflictError` (an `errors.md` class) when zero rows match. Both erase to
+  tags the extractor records.
 
 ### B18 — Client-level default `omit`
 
@@ -245,6 +220,7 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: B11 + B12 first (small, and tuning needs the metrics), then
-B23 + B24 (measurable, no spec change), then the B22 relay spec (the only item
-that changes which deployments cosmo can serve).
+Suggested order: B23 + B24 first (measurable, no spec change), then the B22
+relay spec (the only item that changes which deployments cosmo can serve). B11
+(typed errors) and B12 (observability) landed 2026-09-05 — `specs/errors.md`,
+`specs/observability.md`.

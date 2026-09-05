@@ -27,15 +27,17 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 
 ## Schema and workflow
 
-| Prisma                          | cosmo                                                                                                                                                                                      |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `schema.prisma` DSL             | Plain TypeScript `interface`s; column semantics are type tags (`PKey`, `Nullable`, `Json<…>`, `HasMany<…>`).                                                                               |
-| `prisma db pull`                | `cosmo pull` introspects the database into generated base interfaces. The database is the source of truth.                                                                                 |
-| `prisma migrate dev` / `deploy` | `cosmo migrate`: hand-written SQL files applied in order with a checksummed ledger, then `pull` follows (see [Migrations](migrations.md)). No diffing from the models, no down migrations. |
-| `prisma generate`               | `cosmo generate` extracts the runtime metadata artifact from your entry file. Types need no generation step at all.                                                                        |
-| `new PrismaClient()`            | `createClient<Models>({ connection, metadata })`.                                                                                                                                          |
-| `$queryRaw` / `$executeRaw`     | `client.$execute` is the postgres.js tagged template itself: `` client.$execute`select 1` ``.                                                                                              |
-| `$extends`, middleware          | Not offered. Computed fields are declared on the model as [custom columns](custom-columns.md); there are no query hooks.                                                                   |
+| Prisma                                                            | cosmo                                                                                                                                                                                      |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `schema.prisma` DSL                                               | Plain TypeScript `interface`s; column semantics are type tags (`PKey`, `Nullable`, `Json<…>`, `HasMany<…>`).                                                                               |
+| `prisma db pull`                                                  | `cosmo pull` introspects the database into generated base interfaces. The database is the source of truth.                                                                                 |
+| `prisma migrate dev` / `deploy`                                   | `cosmo migrate`: hand-written SQL files applied in order with a checksummed ledger, then `pull` follows (see [Migrations](migrations.md)). No diffing from the models, no down migrations. |
+| `prisma generate`                                                 | `cosmo generate` extracts the runtime metadata artifact from your entry file. Types need no generation step at all.                                                                        |
+| `new PrismaClient()`                                              | `createClient<Models>({ connection, metadata })`.                                                                                                                                          |
+| `$queryRaw` / `$executeRaw`                                       | `client.$execute` is the postgres.js tagged template itself: `` client.$execute`select 1` ``.                                                                                              |
+| `$extends`, middleware                                            | Not offered. Computed fields are declared on the model as [custom columns](custom-columns.md); nothing can rewrite a query.                                                                |
+| `log: ['query']`, `$on('query')`                                  | `createClient({ onQuery })`: a read-only event per statement with model, verb, SQL, params, duration and error ([observability](observability.md)); `$metrics()` for counters.             |
+| `PrismaClientKnownRequestError` codes (`P2002`, `P2003`, `P2025`) | Classes: `UniqueViolationError`, `ForeignKeyError`, `NotFoundError`, `ConcurrencyError`, … with model-level fields; `code` is the SQLSTATE ([errors](errors.md)).                          |
 
 The base file is regenerated by `pull` and never edited; your entry file extends
 the base interfaces, renames models, narrows `Json` shapes, elects soft-delete
@@ -302,7 +304,8 @@ therefore never executes.
 - Generated migrations: `cosmo migrate` applies SQL you wrote; nothing is diffed
   from the models, and there are no down migrations.
 - `findUnique`, `findFirst`, `*OrThrow` variants (use `findOne`).
-- `$extends`, middleware, `$on`, `$use`.
+- `$extends`, middleware, `$use` (query rewriting). Logging is the read-only
+  `onQuery` hook ([observability](observability.md)).
 - `createManyAndReturn`, `updateManyAndReturn` (use `stream: true`).
 - Relation mode / emulated foreign keys; cosmo derives relations from real
   foreign keys.

@@ -897,4 +897,67 @@ export type Client<
    * never ended; a durable slot is kept. `timeout` (ms) bounds the wait for
    * in-flight statements. Idempotent. */
   $disconnect(options?: { timeout?: number }): Promise<void>;
+  /** A fresh snapshot of the client's counters (specs/observability.md). */
+  $metrics(): Metrics;
+};
+
+// ---------------------- Observability (specs/observability.md) -----------
+
+/** One statement cosmo dispatched, reported to `createClient`'s `onQuery`
+ * after it settled. Read-only: the hook cannot alter a query. */
+export type QueryEvent = {
+  /** Model key. */
+  model: string;
+  /** The model-client method the statement served (`findMany`, `create`,
+   * `updateMany`, `$translations`, …). */
+  verb: string;
+  /** The statement ran on behalf of a live query (initial run, window
+   * refresh, reload, navigation). */
+  live: boolean;
+  /** Statement text as dispatched, `$n` parameters. */
+  sql: string;
+  /** Parameter values in `$n` order. */
+  params: readonly unknown[];
+  /** Wall time from dispatch to settle. */
+  durationMs: number;
+  /** Rows the statement returned; `undefined` on failure. */
+  rows: number | undefined;
+  /** The error the caller receives (already mapped to its cosmo class);
+   * `undefined` on success. */
+  error: Error | undefined;
+};
+
+/** `client.$metrics()`: cumulative counters since `createClient`, plus the
+ * instantaneous `subscriptions`, `cache.size` and `lagMs`. */
+export type Metrics = {
+  statements: { count: number; errors: number; totalMs: number };
+  /** `null` when the statement cache is off. */
+  cache: {
+    hits: number;
+    compiles: number;
+    bypasses: number;
+    size: number;
+  } | null;
+  live: {
+    /** Currently registered live queries. */
+    subscriptions: number;
+    /** Committed transactions consumed from the replication stream. */
+    transactions: number;
+    /** Row changes on watched tables matched against the index. */
+    changes: number;
+    /** Stale marks placed (wire, self-write and reconnect alike). */
+    marks: number;
+    /** Statements executed on behalf of live queries. */
+    refreshes: number;
+    refreshErrors: number;
+    /** Members served by another member's shared execution. */
+    rides: number;
+    /** `data` emits skipped as unchanged. */
+    suppressed: number;
+    /** Replication stream losses. */
+    outages: number;
+    /** now − commit time of the last consumed transaction; `null` before
+     * the first. */
+    lagMs: number | null;
+  };
 };

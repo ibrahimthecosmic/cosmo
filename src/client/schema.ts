@@ -42,6 +42,9 @@ export interface RuntimeSchema {
   metadata: CosmoMetadata;
   models: Readonly<Record<string, RuntimeModel>>;
   custom: RuntimeCustomConfig;
+  /** `schema.table` → model, i18n shadow tables included — the lookup a
+   * driver error's `table_name` resolves through (specs/errors.md). */
+  tables: ReadonlyMap<string, RuntimeModel>;
 }
 
 function fail(message: string): never {
@@ -140,18 +143,24 @@ export function buildSchema(
     );
   }
   const models: Record<string, RuntimeModel> = {};
+  const tables = new Map<string, RuntimeModel>();
   for (const [modelKey, meta] of Object.entries(metadata.models)) {
     validateColumns(metadata, custom, modelKey, meta);
     for (const [prop, relation] of Object.entries(meta.relations)) {
       validateRelation(metadata, modelKey, prop, relation);
     }
-    models[modelKey] = {
+    const model: RuntimeModel = {
       key: modelKey,
       meta,
       shadowProps: shadowPropsOf(modelKey, meta),
     };
+    models[modelKey] = model;
+    tables.set(`${meta.schema}.${meta.table}`, model);
+    if (meta.i18n !== undefined) {
+      tables.set(`${meta.i18n.schema}.${meta.i18n.table}`, model);
+    }
   }
-  return { metadata, models, custom };
+  return { metadata, models, custom, tables };
 }
 
 /** Column lookup that names the model when a property does not exist —

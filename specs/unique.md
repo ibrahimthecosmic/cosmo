@@ -220,7 +220,8 @@ client.article.create({
 
 - Uniqueness itself is enforced by the database (`UNIQUE`/PK constraints from
   the tag + group label); the type layer only shapes the query surface.
-- Unique-violation errors on writes pass through as the driver's raw error
-  (SQLSTATE 23505) — deliberately unwrapped, the `errors.ts` pass-through
-  policy; a typed conflict error would be an additive change if ever wanted.
-  `skipDuplicates` semantics stay with specs/mutations.md.
+- Unique-violation errors on writes (SQLSTATE 23505) surface as
+  `UniqueViolationError` — model, props and the group label resolved from the
+  server's error, the driver's error as `cause` (`errors.md`; this superseded
+  the earlier raw pass-through). `skipDuplicates` semantics stay with
+  specs/mutations.md.

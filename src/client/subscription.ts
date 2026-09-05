@@ -8,7 +8,8 @@
 import { EventEmitter } from 'tseep';
 import { CosmoError } from './errors.ts';
 import type { RuntimeModel } from './schema.ts';
-import { type ClientCore, ctxFor } from './execute.ts';
+import { type ClientCore, ctxFor, runStatement } from './execute.ts';
+import type { Fragment } from 'postgres';
 import type { Ctx } from './context.ts';
 import { type Compiled, compileThrough } from './cache.ts';
 import { compileAggregate, compileGroupByLive } from './agg.ts';
@@ -38,6 +39,17 @@ import {
   type ShareScope,
   type SurfaceKind,
 } from './share.ts';
+
+/** The model-client read verb a live surface's statement reports under
+ * (specs/observability.md "The query hook"). */
+const READ_VERB: Record<SurfaceKind, string> = {
+  findOne: 'findOne',
+  list: 'findMany',
+  cursor: 'findMany',
+  count: 'count',
+  aggregate: 'aggregate',
+  groupBy: 'groupBy',
+};
 
 type Rec = Record<string, unknown>;
 
@@ -316,13 +328,20 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       // (specs/subscription-membership.md "The race").
       this.live.engine.expose(this.id);
       for (const rider of riders) this.live.engine.expose(rider.id);
-      raw = await (compiled.statement as PromiseLike<Rec[]>);
+      this.live.core.counters.live.refreshes++;
+      this.live.core.counters.live.rides += riders.length;
+      raw = await runStatement<Rec[]>(
+        this.live.core,
+        { model: this.model.key, verb: READ_VERB[this.kind], live: true },
+        compiled.statement as Fragment,
+      );
       // Cloned before ANY finish runs — finishes may mutate their rows.
       for (let i = 0; i < riders.length; i++) copies.push(structuredClone(raw));
       // Resync before any emit — key extraction reads the raw rows, which a
       // finish may mutate.
       this.resync(epoch, compiled, raw);
     } catch (error) {
+      this.live.core.counters.live.refreshErrors++;
       this.lastHash = null;
       if (!this.destroyed) this.emit('error', error as Error);
       for (const rider of riders) {
@@ -336,6 +355,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       const payload = this.projectPayload(await compiled.finish(raw));
       if (!this.destroyed) this.emitData(payload, settled());
     } catch (error) {
+      this.live.core.counters.live.refreshErrors++;
       this.lastHash = null;
       if (!this.destroyed) this.emit('error', error as Error);
       ok = false;
@@ -377,7 +397,10 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   protected emitData(payload: unknown, settled: boolean): void {
     if (!this.live.emitUnchanged) {
       const hash = payloadHash(payload);
-      if (hash !== null && hash === this.lastHash) return;
+      if (hash !== null && hash === this.lastHash) {
+        this.live.core.counters.live.suppressed++;
+        return;
+      }
       this.lastHash = settled ? hash : null;
     }
     this.emit('data', payload, settled);

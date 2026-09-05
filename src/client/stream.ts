@@ -13,6 +13,7 @@ import {
   ctxFor,
   executeSingular,
   mutationEnv,
+  runStatement,
   type SelfWriteImages,
 } from './execute.ts';
 import { compileThrough } from './cache.ts';
@@ -64,7 +65,11 @@ async function matchedKeys(
     () => ctxFor(core, query, sql),
     (ctx) => compileFindMany(ctx, model, find),
   );
-  const rows = await (compiled.statement as unknown as PromiseLike<Rec[]>);
+  const rows = await runStatement<Rec[]>(
+    core,
+    { model: model.key, verb: 'findMany' },
+    compiled.statement,
+  );
   return rows.map((row) => decodeRow(compiled.plan, row));
 }
 
@@ -141,7 +146,13 @@ export function runMutationStream(
           : compileRestore(ctx, model, rowQ),
       mutationEnv,
     );
-    const { row, images } = await executeSingular(compiled);
+    // Reported under the bulk verb the caller invoked (specs/observability.md
+    // edge cases).
+    const { row, images } = await executeSingular(
+      core,
+      { model: model.key, verb: `${kind}Many` },
+      compiled,
+    );
     selfWrite?.push(images);
     return row;
   };

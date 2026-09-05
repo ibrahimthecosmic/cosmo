@@ -1,13 +1,18 @@
-// Shared mutation execution: run a compiled mutation statement, validate its
-// connect checks, and decode the read-back row / count. Used by the
-// model-client verbs and the MutationStream row loop.
-import type { Sql } from 'postgres';
+// Shared statement execution: the one place a cosmo statement is awaited
+// (specs/observability.md "Implementation shape") — timed, counted, its
+// error mapped (specs/errors.md), the query hook fired — plus mutation
+// execution: run a compiled mutation statement, validate its connect
+// checks, and decode the read-back row / count. Used by the model-client
+// verbs, the MutationStream row loop and the live refreshes.
+import type { Fragment, Sql } from 'postgres';
+import type { QueryEvent } from '../types/client.ts';
 import type { Ctx } from './context.ts';
-import { CosmoError } from './errors.ts';
+import { mapError, NotFoundError } from './errors.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import type { CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, runCustoms } from './decode.ts';
-import type { EnvOf, StatementCache } from './cache.ts';
+import { describe, type EnvOf, type StatementCache } from './cache.ts';
+import type { Counters } from './metrics.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -38,6 +43,58 @@ export interface ClientCore {
    * every connection scope of the client; unset when `cache.statements` is
    * `false`. */
   cache?: StatementCache;
+  /** The client's counters (specs/observability.md), shared by every scope. */
+  counters: Counters;
+  /** The query hook, when the client set one. */
+  onQuery?: (event: QueryEvent) => void;
+}
+
+/** What a statement is, for the hook: the model, the model-client verb, and
+ * whether it ran on behalf of a live query. */
+export interface Op {
+  model: string;
+  verb: string;
+  live?: boolean;
+}
+
+/** Await one dispatched statement: time it, count it, map a rejection to
+ * its cosmo class, fire the hook, then return the rows or rethrow. Text
+ * and parameters are rendered only when a hook is set. */
+export async function runStatement<T extends unknown[]>(
+  core: ClientCore,
+  op: Op,
+  statement: Fragment,
+): Promise<T> {
+  const started = performance.now();
+  let rows: T | undefined;
+  let failed = false;
+  let error: unknown;
+  try {
+    rows = await (statement as unknown as PromiseLike<T>);
+  } catch (raised) {
+    failed = true;
+    error = mapError(core.schema, raised);
+  }
+  const durationMs = performance.now() - started;
+  const { statements } = core.counters;
+  statements.count++;
+  statements.totalMs += durationMs;
+  if (failed) statements.errors++;
+  if (core.onQuery !== undefined) {
+    const { text, params } = describe(core.sql, statement);
+    core.onQuery({
+      model: op.model,
+      verb: op.verb,
+      live: op.live ?? false,
+      sql: text,
+      params,
+      durationMs,
+      rows: failed ? undefined : rows!.length,
+      error: failed ? error as Error : undefined,
+    });
+  }
+  if (failed) throw error;
+  return rows!;
 }
 
 /** A mutation's cache environment (specs/statement-cache.md edge cases):
@@ -89,8 +146,11 @@ function imagesOf(compiled: CompiledMutation, row: Rec): SelfWriteImages[] {
 function validateChecks(compiled: CompiledMutation, row: Rec): void {
   for (const check of compiled.checks) {
     if (Number(row[check.alias]) !== check.expected) {
-      throw new CosmoError(
+      // The label is `model.relation` (mutate.ts): the connect's owner.
+      throw new NotFoundError(
         `cosmo: \`connect\` on ${check.label} matched no row (missing, or soft-deleted)`,
+        check.label.slice(0, check.label.indexOf('.')),
+        'connect',
       );
     }
   }
@@ -100,9 +160,11 @@ function validateChecks(compiled: CompiledMutation, row: Rec): void {
  * when the mutation matched/affected nothing (the caller decides between
  * not-found and skip semantics). */
 export async function executeSingular(
+  core: ClientCore,
+  op: Op,
   compiled: CompiledMutation,
 ): Promise<{ row: Rec | null; images: SelfWriteImages[] }> {
-  const rows = await (compiled.statement as unknown as PromiseLike<Rec[]>);
+  const rows = await runStatement<Rec[]>(core, op, compiled.statement);
   const row = rows[0];
   validateChecks(compiled, row);
   const images = imagesOf(compiled, row);
@@ -115,16 +177,20 @@ export async function executeSingular(
 
 /** Run a bulk (count-returning) mutation. */
 export async function executeCount(
+  core: ClientCore,
+  op: Op,
   compiled: CompiledMutation,
 ): Promise<{ count: number; images: SelfWriteImages[] }> {
-  const rows = await (compiled.statement as unknown as PromiseLike<Rec[]>);
+  const rows = await runStatement<Rec[]>(core, op, compiled.statement);
   const row = rows[0];
   validateChecks(compiled, row);
   return { count: Number(row.n), images: imagesOf(compiled, row) };
 }
 
 export function notFound(model: RuntimeModel, verb: string): never {
-  throw new CosmoError(
+  throw new NotFoundError(
     `cosmo: ${model.key}.${verb} matched no row (missing, or hidden by soft-delete visibility)`,
+    model.key,
+    verb,
   );
 }

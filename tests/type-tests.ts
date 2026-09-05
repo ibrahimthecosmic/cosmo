@@ -3992,3 +3992,75 @@ type _b1FixedOwner = Expect<
     UnwrapModel<ScalarPart<StripModelTags<typeof _b1Fixed[number]['Owner']>>>
   >
 >;
+
+// ---------------- Errors + observability (specs/errors.md, -----------------
+// ---------------- specs/observability.md; backlog B11/B12) -----------------
+// `toSQL()` on every lazy query, `$metrics()` on the client, the `onQuery`
+// option, and `instanceof` narrowing to the typed error classes.
+import {
+  ConcurrencyError,
+  createClient,
+  DatabaseError,
+  ForeignKeyError,
+  NotFoundError,
+  UniqueViolationError,
+} from '../src/mod.ts';
+import type { CompiledSql, Metrics, QueryEvent } from '../src/mod.ts';
+
+const _obsSql: CompiledSql = client.user.findMany({ where: { id: 1 } }).toSQL();
+const _obsText: string = _obsSql.text;
+const _obsParams: readonly unknown[] = _obsSql.params;
+client.user.count().toSQL();
+client.user.updateMany({ where: { id: 1 }, data: { name: 'y' } }).toSQL();
+// Subscriptions and streams are not lazy queries: no toSQL.
+// @ts-expect-error a live query has no toSQL
+client.user.findMany({ subscribe: true }).toSQL();
+const _obsStream = client.user.updateMany({
+  where: { id: 1 },
+  data: { name: 'y' },
+  stream: true,
+});
+// @ts-expect-error a stream has no toSQL
+_obsStream.toSQL();
+
+const _obsMetrics: Metrics = client.$metrics();
+const _obsLag: number | null = _obsMetrics.live.lagMs;
+const _obsCache: number | undefined = _obsMetrics.cache?.hits;
+// @ts-expect-error TransactionClient has no $metrics (client scope only)
+(await client.$transaction()).$metrics();
+
+declare const obsMetadata: CosmoMetadata;
+createClient<Models>({
+  connection: 'postgres://x',
+  metadata: obsMetadata,
+  onQuery(event: QueryEvent) {
+    const _model: string = event.model;
+    const _live: boolean = event.live;
+    const _rows: number | undefined = event.rows;
+    const _error: Error | undefined = event.error;
+    const _params: readonly unknown[] = event.params;
+  },
+});
+
+try {
+  await client.user.count();
+} catch (error) {
+  if (error instanceof UniqueViolationError) {
+    const _props: readonly string[] = error.props;
+    const _group: string | undefined = error.group;
+    const _pk: boolean = error.primaryKey;
+    const _code: string = error.code;
+    const _cause: Error = error.cause;
+  } else if (error instanceof ForeignKeyError) {
+    const _kind: 'missing' | 'referenced' = error.kind;
+    const _relation: string | undefined = error.relation;
+  } else if (error instanceof ConcurrencyError) {
+    const _retry: true = error.retryable;
+  } else if (error instanceof NotFoundError) {
+    const _verb: string = error.verb;
+    // @ts-expect-error NotFoundError is not a DatabaseError: no SQLSTATE
+    error.code;
+  } else if (error instanceof DatabaseError) {
+    const _table: string | undefined = error.table;
+  }
+}

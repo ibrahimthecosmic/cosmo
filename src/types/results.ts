@@ -35,7 +35,14 @@ import type {
 // queries.
 export interface QueryPromise<R> extends Promise<R> {
   readonly __queryPromise: true;
+  /** The statement this query would send — text with `$n` parameters and
+   * the parameter values in order — compiled without executing
+   * (specs/observability.md). */
+  toSQL(): CompiledSql;
 }
+
+/** What `toSQL()` returns and what the query hook reports. */
+export type CompiledSql = { text: string; params: readonly unknown[] };
 
 // The default (no `select`) row shape: every scalar column except `Custom<T>`
 // ones — computed / externally-sourced columns are opt-in via explicit

@@ -1,0 +1,51 @@
+// Per-client counters (specs/observability.md "$metrics()"): one mutable
+// object shared by the core (statements), the live engine (stream
+// consumption, marks, outages) and the subscriptions (refreshes, rides,
+// suppressed emits). `$metrics()` copies it into the public snapshot.
+import type { Metrics } from '../types/client.ts';
+import type { CacheStats } from './cache.ts';
+
+export interface Counters {
+  statements: { count: number; errors: number; totalMs: number };
+  live: {
+    transactions: number;
+    changes: number;
+    marks: number;
+    refreshes: number;
+    refreshErrors: number;
+    rides: number;
+    suppressed: number;
+    outages: number;
+    lagMs: number | null;
+  };
+}
+
+export function newCounters(): Counters {
+  return {
+    statements: { count: 0, errors: 0, totalMs: 0 },
+    live: {
+      transactions: 0,
+      changes: 0,
+      marks: 0,
+      refreshes: 0,
+      refreshErrors: 0,
+      rides: 0,
+      suppressed: 0,
+      outages: 0,
+      lagMs: null,
+    },
+  };
+}
+
+/** The public snapshot: a fresh object every call. */
+export function snapshot(
+  counters: Counters,
+  cache: CacheStats | undefined,
+  subscriptions: number,
+): Metrics {
+  return {
+    statements: { ...counters.statements },
+    cache: cache === undefined ? null : { ...cache },
+    live: { subscriptions, ...counters.live },
+  };
+}

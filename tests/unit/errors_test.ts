@@ -1,0 +1,395 @@
+// specs/errors.md: mapping driver errors to cosmo's classes over the unit
+// fixture — every class, every field-resolution branch, and the
+// pass-through rule for everything else. Errors are hand-built in the
+// driver's shape (`name: 'PostgresError'` + the server's fields).
+import { test } from '../runtime.ts';
+import { assert, assertEq, SCHEMA, sql } from './util.ts';
+import {
+  CheckViolationError,
+  ConcurrencyError,
+  CosmoError,
+  DatabaseError,
+  DataError,
+  ExclusionViolationError,
+  ForeignKeyError,
+  keyColumns,
+  mapError,
+  NotFoundError,
+  NotNullViolationError,
+  UniqueViolationError,
+} from '../../src/client/errors.ts';
+import { describe } from '../../src/client/cache.ts';
+import { queryPromise } from '../../src/client/query-promise.ts';
+
+function pg(fields: Record<string, unknown>): Error {
+  const error = new Error(String(fields.message ?? 'pg failure'));
+  Object.assign(error, { name: 'PostgresError' }, fields);
+  return error;
+}
+
+const map = (fields: Record<string, unknown>) => mapError(SCHEMA, pg(fields));
+
+test('errors: non-Postgres errors and unlisted codes pass through', () => {
+  const plain = new Error('x');
+  assert(mapError(SCHEMA, plain) === plain, 'plain Error');
+  assert(mapError(SCHEMA, null) === null, 'null');
+  assert(mapError(SCHEMA, 'boom') === 'boom', 'string');
+  const noCode = pg({ code: undefined });
+  assert(mapError(SCHEMA, noCode) === noCode, 'PostgresError without code');
+  const other = pg({ code: '42703', table_name: 'users' });
+  assert(mapError(SCHEMA, other) === other, 'undefined_column passes through');
+  const named = Object.assign(new Error('x'), { code: '23505' });
+  assert(mapError(SCHEMA, named) === named, 'a non-PostgresError with a code');
+});
+
+test('errors: keyColumns parses the server detail line', () => {
+  assertEq(keyColumns(undefined), undefined, 'no detail');
+  assertEq(keyColumns('Some other detail'), undefined, 'not a Key line');
+  assertEq(
+    keyColumns('Key (email)=(a@b) already exists.'),
+    ['email'],
+    'one column',
+  );
+  assertEq(
+    keyColumns('Key (author_id, title)=(1, x) already exists.'),
+    ['author_id', 'title'],
+    'two columns',
+  );
+  assertEq(
+    keyColumns('Key ("Weird ""Col""", plain)=(1, 2) already exists.'),
+    ['Weird "Col"', 'plain'],
+    'quoted identifiers unquote',
+  );
+});
+
+test('errors: unique violation resolves model, props, group, primary key', () => {
+  const single = map({
+    code: '23505',
+    message: 'duplicate key value violates unique constraint "users_email_key"',
+    detail: 'Key (email)=(a@b) already exists.',
+    schema_name: 'public',
+    table_name: 'users',
+    constraint_name: 'users_email_key',
+  }) as UniqueViolationError;
+  assert(single instanceof UniqueViolationError, 'class');
+  assert(single instanceof DatabaseError, 'DatabaseError');
+  assert(single instanceof CosmoError, 'CosmoError');
+  assertEq(single.name, 'UniqueViolationError', 'name');
+  assertEq(single.code, '23505', 'code');
+  assertEq(single.model, 'user', 'model');
+  assertEq(single.schema, 'public', 'schema');
+  assertEq(single.table, 'users', 'table');
+  assertEq(single.constraint, 'users_email_key', 'constraint');
+  assertEq(single.columns, ['email'], 'columns');
+  assertEq(single.props, ['email'], 'props');
+  assertEq(single.group, 'email', 'group');
+  assertEq(single.primaryKey, false, 'not the pk');
+  assert(single.cause.name === 'PostgresError', 'cause is the driver error');
+  assertEq(
+    single.message,
+    'cosmo: user.email must be unique (constraint users_email_key)',
+    'message',
+  );
+
+  // Compound primary key, schema omitted (defaults to public), no declared
+  // unique group.
+  const pk = map({
+    code: '23505',
+    detail: 'Key (post_id, tag_id)=(1, 2) already exists.',
+    table_name: 'post_tags',
+    constraint_name: 'post_tags_pkey',
+  }) as UniqueViolationError;
+  assertEq(pk.model, 'postTag', 'model via default schema');
+  assertEq(pk.props, ['postId', 'tagId'], 'props');
+  assertEq(pk.group, undefined, 'no group');
+  assertEq(pk.primaryKey, true, 'primary key');
+  assertEq(
+    pk.message,
+    'cosmo: postTag.postId, postTag.tagId must be unique together (constraint post_tags_pkey)',
+    'together',
+  );
+
+  // Table outside the models: columns known, props empty, table label.
+  const foreign = map({
+    code: '23505',
+    detail: 'Key (code)=(x) already exists.',
+    table_name: 'audit_log',
+    constraint_name: 'audit_log_code_key',
+  }) as UniqueViolationError;
+  assertEq(foreign.model, undefined, 'no model');
+  assertEq(foreign.columns, ['code'], 'columns');
+  assertEq(foreign.props, [], 'props');
+  assertEq(foreign.group, undefined, 'group');
+  assertEq(foreign.primaryKey, false, 'pk');
+  assertEq(
+    foreign.message,
+    'cosmo: audit_log.code must be unique (constraint audit_log_code_key)',
+    'table label',
+  );
+
+  // No detail (non-English server), no table, no constraint name.
+  const bare = map({ code: '23505', message: 'dup' }) as UniqueViolationError;
+  assertEq(bare.columns, [], 'columns');
+  assertEq(bare.model, undefined, 'model');
+  assertEq(
+    bare.message,
+    'cosmo: unique constraint "?" violated on the database',
+    'fallback message',
+  );
+
+  // A column the model does not declare drops from props, never from
+  // columns; the unique group then cannot match.
+  const undeclared = map({
+    code: '23505',
+    detail: 'Key (email, legacy)=(a, b) already exists.',
+    table_name: 'users',
+    constraint_name: 'users_email_legacy_key',
+  }) as UniqueViolationError;
+  assertEq(undeclared.columns, ['email', 'legacy'], 'columns');
+  assertEq(undeclared.props, ['email'], 'props');
+  assertEq(undeclared.group, undefined, 'group mismatch by length');
+});
+
+test('errors: unique violation on an i18n shadow table resolves the model', () => {
+  const shadow = map({
+    code: '23505',
+    detail: 'Key (article_id, lang)=(1, en) already exists.',
+    table_name: 'article_i18n',
+    constraint_name: 'article_i18n_pkey',
+  }) as UniqueViolationError;
+  assertEq(shadow.model, 'article', 'parent model');
+  assertEq(shadow.columns, ['article_id', 'lang'], 'shadow columns');
+  assertEq(shadow.props, [], 'no props for the wiring columns');
+  assertEq(
+    shadow.message,
+    'cosmo: article.article_id, article.lang must be unique together (constraint article_i18n_pkey)',
+    'falls back to column names under the model label',
+  );
+});
+
+test('errors: foreign key violations in both directions', () => {
+  const missing = map({
+    code: '23503',
+    detail: 'Key (author_id)=(9) is not present in table "users".',
+    table_name: 'posts',
+    constraint_name: 'posts_author_id_fkey',
+  }) as ForeignKeyError;
+  assert(missing instanceof ForeignKeyError, 'class');
+  assertEq(missing.kind, 'missing', 'kind');
+  assertEq(missing.model, 'post', 'child model');
+  assertEq(missing.props, ['authorId'], 'props');
+  assertEq(missing.relation, 'author', 'belongsTo relation');
+  assertEq(
+    missing.message,
+    'cosmo: post.authorId references a user row that does not exist (constraint posts_author_id_fkey)',
+    'message names the target',
+  );
+
+  const referenced = map({
+    code: '23503',
+    detail: 'Key (id)=(1) is still referenced from table "posts".',
+    table_name: 'posts',
+    constraint_name: 'posts_author_id_fkey',
+  }) as ForeignKeyError;
+  assertEq(referenced.kind, 'referenced', 'kind');
+  assertEq(referenced.columns, ['id'], 'the detail names the parent column');
+  assertEq(referenced.props, [], 'parent columns are not child props');
+  assertEq(referenced.relation, 'author', 'the one belongsTo onto users.id');
+  assertEq(
+    referenced.message,
+    'cosmo: the row is still referenced by post.author (constraint posts_author_id_fkey)',
+    'message',
+  );
+  // Ambiguous or unresolvable parent columns: no relation, label only.
+  const ambiguous = map({
+    code: '23503',
+    detail: 'Key (id)=(1) is still referenced from table "post_tags".',
+    table_name: 'post_tags',
+    constraint_name: 'post_tags_post_id_fkey',
+  }) as ForeignKeyError;
+  assertEq(ambiguous.relation, undefined, 'postTag declares no belongsTo');
+  assertEq(
+    ambiguous.message,
+    'cosmo: the row is still referenced by postTag (constraint post_tags_post_id_fkey)',
+    'label-only',
+  );
+  const twoTargets = map({
+    code: '23503',
+    detail: 'Key (id)=(1) is still referenced from table "notes".',
+    table_name: 'notes',
+  }) as ForeignKeyError;
+  // note.subject is a belongsTo onto user.id; the polymorphic arm is one
+  // relation, so it resolves.
+  assertEq(twoTargets.relation, 'subject', 'single candidate');
+  const unknownParentColumn = map({
+    code: '23503',
+    detail: 'Key (uuid)=(1) is still referenced from table "posts".',
+    table_name: 'posts',
+  }) as ForeignKeyError;
+  assertEq(unknownParentColumn.relation, undefined, 'no target owns uuid');
+  // Missing parent, every column resolved, but no belongsTo spans them.
+  const noMatch = map({
+    code: '23503',
+    detail: 'Key (id)=(1) is not present in table "legacy".',
+    table_name: 'posts',
+  }) as ForeignKeyError;
+  assertEq(noMatch.props, ['id'], 'resolved');
+  assertEq(noMatch.relation, undefined, 'author is over authorId, not id');
+
+  // No detail: kind defaults to missing, no relation, model label only.
+  const bare = map({
+    code: '23503',
+    table_name: 'posts',
+    constraint_name: 'posts_author_id_fkey',
+  }) as ForeignKeyError;
+  assertEq(bare.kind, 'missing', 'default kind');
+  assertEq(bare.relation, undefined, 'relation');
+  assertEq(
+    bare.message,
+    'cosmo: post references a row that does not exist (constraint posts_author_id_fkey)',
+    'label-only message',
+  );
+
+  // A resolvable column set with no belongsTo over it (through join
+  // table's near column).
+  const noRelation = map({
+    code: '23503',
+    detail: 'Key (post_id)=(1) is not present in table "posts".',
+    table_name: 'post_tags',
+  }) as ForeignKeyError;
+  assertEq(noRelation.relation, undefined, 'no relation');
+  assertEq(
+    noRelation.message,
+    'cosmo: postTag.postId references a row that does not exist (constraint ?)',
+    'generic row',
+  );
+});
+
+test('errors: not-null, check, exclusion, concurrency, data', () => {
+  const notNull = map({
+    code: '23502',
+    column_name: 'name',
+    table_name: 'users',
+  }) as NotNullViolationError;
+  assert(notNull instanceof NotNullViolationError, 'class');
+  assertEq(notNull.column, 'name', 'column');
+  assertEq(notNull.prop, 'name', 'prop');
+  assertEq(notNull.message, 'cosmo: user.name must not be null', 'message');
+  const unresolved = map({
+    code: '23502',
+    column_name: 'legacy',
+    table_name: 'users',
+  }) as NotNullViolationError;
+  assertEq(unresolved.prop, undefined, 'undeclared column');
+  assertEq(unresolved.message, 'cosmo: user.legacy must not be null', 'msg');
+  const noColumn = map({ code: '23502' }) as NotNullViolationError;
+  assertEq(noColumn.column, undefined, 'column');
+  assertEq(noColumn.prop, undefined, 'prop');
+  assertEq(noColumn.message, 'cosmo: the database must not be null', 'msg');
+  const noModel = map({
+    code: '23502',
+    column_name: 'code',
+    table_name: 'audit_log',
+  }) as NotNullViolationError;
+  assertEq(noModel.prop, undefined, 'no model, no prop');
+
+  const check = map({
+    code: '23514',
+    table_name: 'users',
+    constraint_name: 'users_age_check',
+  });
+  assert(check instanceof CheckViolationError, 'check class');
+  assertEq(
+    (check as Error).message,
+    'cosmo: check constraint "users_age_check" violated on user',
+    'check message',
+  );
+  const checkBare = map({ code: '23514' }) as Error;
+  assertEq(
+    checkBare.message,
+    'cosmo: check constraint "?" violated on the database',
+    'check without names',
+  );
+
+  const exclusion = map({
+    code: '23P01',
+    table_name: 'posts',
+    constraint_name: 'no_overlap',
+  });
+  assert(exclusion instanceof ExclusionViolationError, 'exclusion class');
+  assertEq(
+    (exclusion as Error).message,
+    'cosmo: exclusion constraint "no_overlap" violated on post',
+    'exclusion message',
+  );
+  const exclusionBare = map({ code: '23P01' }) as Error;
+  assertEq(
+    exclusionBare.message,
+    'cosmo: exclusion constraint "?" violated on the database',
+    'exclusion without names',
+  );
+
+  const serialization = map({ code: '40001' }) as ConcurrencyError;
+  assert(serialization instanceof ConcurrencyError, 'class');
+  assertEq(serialization.retryable, true, 'retryable');
+  assertEq(serialization.code, '40001', 'code');
+  assert(
+    serialization.message.includes('serialization failure'),
+    'serialization wording',
+  );
+  const deadlock = map({ code: '40P01' }) as ConcurrencyError;
+  assert(deadlock.message.includes('deadlock detected'), 'deadlock wording');
+
+  const data = map({
+    code: '22001',
+    message: 'value too long for type character varying(120)',
+  }) as DataError;
+  assert(data instanceof DataError, 'class');
+  assertEq(
+    data.message,
+    'cosmo: invalid data for Postgres — value too long for type character varying(120) (SQLSTATE 22001)',
+    'data message',
+  );
+});
+
+test('errors: NotFoundError carries model and verb', () => {
+  const error = new NotFoundError(
+    'cosmo: user.update matched no row',
+    'user',
+    'update',
+  );
+  assert(error instanceof CosmoError, 'CosmoError');
+  assert(!(error instanceof DatabaseError), 'not a DatabaseError');
+  assertEq(error.name, 'NotFoundError', 'name');
+  assertEq([error.model, error.verb], ['user', 'update'], 'fields');
+});
+
+test('observability: describe renders unsafe and tagged queries alike', () => {
+  const unsafe = describe(sql, sql.unsafe('select $1, $2', [1, 'x']));
+  assertEq(unsafe, { text: 'select $1, $2', params: [1, 'x'] }, 'unsafe');
+  const tagged = describe(sql, sql`select ${sql.json({ a: 1 })}, ${2}`);
+  assertEq(
+    tagged,
+    { text: 'select $1, $2', params: [{ a: 1 }, 2] },
+    'tagged, json parameter unwrapped',
+  );
+});
+
+test('observability: toSQL describes without dispatching', async () => {
+  let runs = 0;
+  let described = 0;
+  const query = queryPromise(
+    () => {
+      runs++;
+      return Promise.resolve(42);
+    },
+    () => {
+      described++;
+      return { text: 'select 42', params: [] };
+    },
+  );
+  assertEq(query.toSQL(), { text: 'select 42', params: [] }, 'toSQL');
+  assertEq([runs, described], [0, 1], 'nothing dispatched');
+  assertEq(await query, 42, 'still awaitable');
+  assertEq(runs, 1, 'dispatched once');
+});
