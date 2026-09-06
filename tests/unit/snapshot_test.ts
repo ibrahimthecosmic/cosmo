@@ -1,0 +1,79 @@
+// Snapshot + mark-set unit suite (src/client/snapshot.ts): the visibility
+// test a redundant wire mark is dropped by (specs/subscriptions.md
+// "Redundant marks"), including the 32-bit xid placed against a 64-bit
+// snapshot across an epoch boundary, and the Marks bookkeeping that decides
+// reruns and count reuse.
+import { test } from '../runtime.ts';
+import { assert, assertEq } from './util.ts';
+import { Marks, parseSnapshot, visibleIn } from '../../src/client/snapshot.ts';
+
+test('snapshot: parse reads xmin, xmax and the in-progress list', () => {
+  const snapshot = parseSnapshot('100:110:102,105');
+  assertEq(snapshot.xmin, 100n, 'xmin');
+  assertEq(snapshot.xmax, 110n, 'xmax');
+  assertEq([...snapshot.xip].sort(), [102n, 105n], 'xip');
+  assertEq(parseSnapshot('7:7:').xip.size, 0, 'empty xip list');
+});
+
+test('snapshot: visibility follows the MVCC rules', () => {
+  const snapshot = parseSnapshot('100:110:102,105');
+  assert(visibleIn(snapshot, 99), 'below xmin: completed');
+  assert(visibleIn(snapshot, 100), 'xmin itself is not in progress here');
+  assert(visibleIn(snapshot, 104), 'between, not in progress');
+  assert(!visibleIn(snapshot, 102), 'in progress at snapshot time');
+  assert(!visibleIn(snapshot, 105), 'in progress at snapshot time');
+  assert(!visibleIn(snapshot, 110), 'xmax: not yet assigned');
+  assert(!visibleIn(snapshot, 5000), 'assigned after the snapshot');
+});
+
+test('snapshot: wire xids are placed against the epoch by signed distance', () => {
+  // Epoch 1: xmax is 2^32 + 10; a wire xid of 4294967290 (2^32 − 6) is from
+  // the previous epoch, just before the boundary — behind xmax, visible.
+  const boundary = parseSnapshot(`${(1n << 32n) + 5n}:${(1n << 32n) + 10n}:`);
+  assert(visibleIn(boundary, 4294967290), 'previous-epoch xid is behind');
+  // xmax's own low bits and anything ahead of them are not visible.
+  assert(!visibleIn(boundary, 10), 'xmax itself');
+  assert(!visibleIn(boundary, 11), 'ahead of xmax');
+  // An in-progress xid straddling the boundary is still found in xip.
+  const straddle = parseSnapshot(
+    `${(1n << 32n) - 3n}:${(1n << 32n) + 4n}:${(1n << 32n) - 1n}`,
+  );
+  assert(!visibleIn(straddle, 4294967295), 'in progress across the boundary');
+  assert(visibleIn(straddle, 4294967294), 'completed across the boundary');
+});
+
+test('marks: empty, neutral and anonymous bookkeeping', () => {
+  const marks = new Marks();
+  assert(marks.empty, 'fresh set is empty');
+  marks.add(7, true);
+  assert(!marks.empty, 'one wire mark');
+  assert(marks.neutral, 'a neutral mark alone');
+  marks.add(7, false);
+  assert(!marks.neutral, 'the same transaction, one non-neutral change');
+  const anonymous = new Marks();
+  anonymous.add(null, true);
+  assert(anonymous.neutral && !anonymous.empty, 'neutral self-write mark');
+  anonymous.add(null, false);
+  assert(!anonymous.neutral, 'an unconditional mark spoils the set');
+});
+
+test('marks: prune drops the wire marks the snapshot saw, keeps the rest', () => {
+  const marks = new Marks();
+  marks.add(101, false); // visible: completed before the snapshot
+  marks.add(102, false); // in progress at snapshot time
+  marks.add(120, true); // assigned after the snapshot
+  marks.add(null, true); // no transaction to test
+  const dropped = marks.prune(parseSnapshot('100:110:102'));
+  assertEq(dropped, 1, 'one visible transaction dropped');
+  assert(!marks.empty, 'survivors remain');
+  assert(!marks.neutral, '102 was not neutral');
+  const neutral = new Marks();
+  neutral.add(101, false);
+  neutral.add(120, true);
+  neutral.prune(parseSnapshot('100:110:'));
+  assert(neutral.neutral, 'pruning the non-neutral mark leaves a neutral set');
+  const all = new Marks();
+  all.add(101, false);
+  all.prune(parseSnapshot('100:110:'));
+  assert(all.empty, 'everything seen ⇒ nothing pending');
+});

@@ -651,10 +651,20 @@ function buildRelationValue(
   if (query.pageSize === 0) {
     if (ctx.footprint !== undefined) {
       const target = modelOf(ctx, relation.target).meta;
-      recordTable(ctx.footprint, target.schema, target.table);
+      recordTable(
+        ctx.footprint,
+        target.schema,
+        target.table,
+        ctx.neutral === true,
+      );
       if (relation.through !== undefined) {
         const through = modelOf(ctx, relation.through).meta;
-        recordTable(ctx.footprint, through.schema, through.table);
+        recordTable(
+          ctx.footprint,
+          through.schema,
+          through.table,
+          ctx.neutral === true,
+        );
       }
     }
     return {
@@ -944,8 +954,15 @@ export function buildLevelCore(
 ): LevelCore {
   const { sql } = ctx;
   const selection = selectionOf(scope.model, query, at);
+  // The projection (include laterals and nested levels included) and the
+  // ordering shape rows without deciding which rows this level yields: a
+  // count-neutral footprint region (specs/subscriptions.md "Count reuse").
+  // Nested levels run inside the root's region, so the flag only widens.
+  const neutral = ctx.neutral;
+  ctx.neutral = true;
   const projection = buildProjection(ctx, scope, selection, transport, query);
   const order = buildOrder(ctx, scope, query.orderBy, [...at, 'orderBy']);
+  ctx.neutral = neutral;
   const preds = [...basePreds];
   const softDelete = softDeletePredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
@@ -1344,10 +1361,19 @@ export function liveListStatement(
   const items = [
     sql`coalesce((select ${agg} from (${slice}) as p), '[]'::jsonb) as data`,
     ...extras,
+    snapshotColumn(ctx),
   ];
   return sql`with q as (${core.query}) select ${
     joinFragments(ctx, items, ', ')
   }`;
+}
+
+/** The snapshot every live statement reports (specs/subscriptions.md
+ * "Redundant marks"): the MVCC snapshot the statement ran under, so the
+ * engine can tell which replicated transactions its result already
+ * reflects. `pg_current_snapshot()` is stable within the statement. */
+export function snapshotColumn(ctx: Ctx): Fragment {
+  return ctx.sql`pg_current_snapshot()::text as __snap`;
 }
 
 const numberDecoder: Decoder = (value) => Number(value);
@@ -1385,11 +1411,15 @@ export interface CompiledLiveList {
 
 /** Live offset findMany (the reactive PaginatedResult): rows and the total
  * count ride ONE statement — the page slice and `count(*)` both read the
- * same unlimited CTE, so an out-of-range page still reports the count. */
+ * same unlimited CTE, so an out-of-range page still reports the count.
+ * `count: false` is the count-reuse variant (specs/subscriptions.md "Count reuse"): the page
+ * slice alone, when the marks behind the refresh prove the total unchanged;
+ * its plan has no `count` prop. */
 export function compileLiveList(
   ctx: Ctx,
   model: RuntimeModel,
   query: Rec,
+  count = true,
 ): CompiledLiveList {
   const { sql } = ctx;
   const scope = newScope(ctx, model);
@@ -1405,22 +1435,54 @@ export function compileLiveList(
     ctx,
     core,
     pageLimit(ctx, page, pageSize),
-    [
-      sql`(select count(*) from q) as n`,
-    ],
+    count ? [sql`(select count(*) from q) as n`] : [],
   );
+  const props: RowPlan['props'] = {
+    data: { kind: 'row', alias: 'data', row: core.plan, many: true },
+  };
+  if (count) props.count = { kind: 'value', alias: 'n', decode: numberDecoder };
+  return {
+    statement,
+    plan: { props, customs: [], internals: [] },
+    level: core.plan,
+  };
+}
+
+/** Live findOne: the same one-row wrapper as the live list (`data` holds
+ * the row, or is empty) so a miss still reports the statement's snapshot;
+ * `limit 1` over the ordered set. Decodes to `{ data: Rec[] }`. */
+export function compileLiveOne(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+): CompiledLiveList {
+  const scope = newScope(ctx, model);
+  const level: LevelQuery = { ...(query as LevelQuery) };
+  const core = buildLevelCore(ctx, scope, level, 'json', []);
+  const statement = liveListStatement(ctx, core, { limit: ctx.sql`1` });
   return {
     statement,
     plan: {
       props: {
         data: { kind: 'row', alias: 'data', row: core.plan, many: true },
-        count: { kind: 'value', alias: 'n', decode: numberDecoder },
       },
       customs: [],
       internals: [],
     },
     level: core.plan,
   };
+}
+
+/** Live count: the plain count statement plus the snapshot column. */
+export function compileLiveCount(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+): Fragment {
+  const { sql } = ctx;
+  return sql`with q as (${compileCount(ctx, model, query)}) select q.n, ${
+    snapshotColumn(ctx)
+  } from q`;
 }
 
 /** Ensure the primary key rides the projection (the live cursor surface

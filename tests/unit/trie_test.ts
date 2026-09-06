@@ -70,6 +70,7 @@ function trieOf(...entries: [number, TableReg][]): TableTrie {
 
 function reg(eq: [string, string[]][] | null): TableReg {
   return {
+    count: 'all',
     columns: 'all',
     eq: eq === null
       ? null

@@ -24,6 +24,16 @@ export interface FootprintEntry {
    * scope (self-relation embed, cursor anchor, polymorphic self-arm) reads
    * rows the root predicates never filtered. */
   scopes: number;
+  /** The table takes part in deciding which rows the root level yields: it
+   * is the root source, or a where/having/distinct predicate reads it. A
+   * table read only by the projection, the ordering or an include lateral
+   * cannot move the root count however it changes (specs/subscriptions.md
+   * "Count reuse"). */
+  counted: boolean;
+  /** The subset of `columns` read outside the count-neutral regions
+   * (projection, ordering, includes): a change touching none of them leaves
+   * the root row set — and its count — where it was. */
+  count: ColumnSet;
 }
 
 /** table key (`schema.table`) → what the query reads there. Attached to Ctx
@@ -42,25 +52,39 @@ function entryFor(
   const key = tableKey(schema, table);
   const existing = footprint.get(key);
   if (existing !== undefined) return existing;
-  const created: FootprintEntry = { columns: new Set(), scopes: 0 };
+  const created: FootprintEntry = {
+    columns: new Set(),
+    scopes: 0,
+    counted: false,
+    count: new Set(),
+  };
   footprint.set(key, created);
   return created;
 }
 
+/** Every recorder takes `neutral`: true while the compile is inside a region
+ * that shapes rows without deciding which rows exist (Ctx.neutral) — such
+ * reads join `columns` but not `count`, and do not make the table
+ * `counted`. The default is the conservative side: an unmarked read counts. */
 export function recordTable(
   footprint: Footprint,
   schema: string,
   table: string,
+  neutral = false,
 ): void {
-  entryFor(footprint, schema, table);
+  const entry = entryFor(footprint, schema, table);
+  if (!neutral) entry.counted = true;
 }
 
 export function recordScope(
   footprint: Footprint,
   schema: string,
   table: string,
+  neutral = false,
 ): void {
-  entryFor(footprint, schema, table).scopes++;
+  const entry = entryFor(footprint, schema, table);
+  entry.scopes++;
+  if (!neutral) entry.counted = true;
 }
 
 export function recordColumn(
@@ -68,17 +92,26 @@ export function recordColumn(
   schema: string,
   table: string,
   column: string,
+  neutral = false,
 ): void {
   const entry = entryFor(footprint, schema, table);
   if (entry.columns !== 'all') entry.columns.add(column);
+  if (neutral) return;
+  entry.counted = true;
+  if (entry.count !== 'all') entry.count.add(column);
 }
 
 export function recordAllColumns(
   footprint: Footprint,
   schema: string,
   table: string,
+  neutral = false,
 ): void {
-  entryFor(footprint, schema, table).columns = 'all';
+  const entry = entryFor(footprint, schema, table);
+  entry.columns = 'all';
+  if (neutral) return;
+  entry.counted = true;
+  entry.count = 'all';
 }
 
 // ---------------------- equality predicates (level 3) ----------------------

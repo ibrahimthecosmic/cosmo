@@ -210,12 +210,14 @@ export function shareKey(
 
 /** What a group needs from a member. `rideFinish` runs the member's own
  * decode/customs/surface-state/projection over its own copy of the raw rows
- * and emits `data`; both callbacks skip destroyed members. */
+ * and emits `data` — `count` says whether the shared statement carried the
+ * paginated total or the leader reused it (specs/subscriptions.md "Count
+ * reuse"); both callbacks skip destroyed members. */
 export interface ShareMember {
   readonly id: number;
   readonly query: Rec;
   scope: ShareScope;
-  rideFinish(superset: Rec, rows: Rec[]): Promise<void>;
+  rideFinish(superset: Rec, rows: Rec[], count: boolean): Promise<void>;
   rideError(error: Error): void;
 }
 

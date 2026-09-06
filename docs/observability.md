@@ -106,6 +106,8 @@ m.live.refreshes; // statements run on behalf of live queries
 m.live.refreshErrors;
 m.live.rides; // members served by another member's shared execution
 m.live.suppressed; // data emits skipped as unchanged
+m.live.deduped; // stale marks dropped as already visible to a refresh
+m.live.countsReused; // paginated refreshes that skipped count(*)
 m.live.outages; // replication stream losses
 m.live.lagMs; // now − commit time of the last consumed transaction; null before the first
 ```

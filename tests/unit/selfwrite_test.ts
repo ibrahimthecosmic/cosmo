@@ -70,8 +70,9 @@ test('imageChanges: post/pre-images pair by key; a key change splits', () => {
 test('imageChanges + matchChange: an empty old side is doubt everywhere', () => {
   const info = buildTableInfos(SCHEMA).get('public.posts')!;
   const regs = new Map<number, TableReg>([
-    [1, { columns: new Set(['title']), eq: null }],
+    [1, { count: 'all', columns: new Set(['title']), eq: null }],
     [2, {
+      count: 'all',
       columns: 'all',
       eq: [{ column: 'author_id', keys: new Set(['n:5']) }],
     }],

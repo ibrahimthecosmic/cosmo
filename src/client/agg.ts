@@ -31,6 +31,7 @@ import {
   orderSuffix,
   pageLimit,
   pageLimits,
+  snapshotColumn,
   valueDecoder,
   valueExpr,
 } from './compile.ts';
@@ -211,6 +212,23 @@ export function compileAggregate(
   return { statement, assemble: (row) => assembleAgg(entries, row) };
 }
 
+/** Live aggregate: the plain statement plus the snapshot column
+ * (specs/subscriptions.md "Redundant marks"); one row either way. */
+export function compileLiveAggregate(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+): CompiledAggregate {
+  const { sql } = ctx;
+  const inner = compileAggregate(ctx, model, query);
+  return {
+    statement: sql`with q as (${inner.statement}) select q.*, ${
+      snapshotColumn(ctx)
+    } from q`,
+    assemble: inner.assemble,
+  };
+}
+
 // ---------------------- groupBy ----------------------
 
 function compileHaving(
@@ -382,6 +400,7 @@ export function compileGroupByLive(
   ctx: Ctx,
   model: RuntimeModel,
   query: Rec,
+  count = true,
 ): CompiledLiveGroupBy {
   const { sql } = ctx;
   const scope = newScope(ctx, model);
@@ -394,7 +413,12 @@ export function compileGroupByLive(
     expr: valueExpr(ctx, scope, prop, undefined, 'json'),
     decode: valueDecoder(columnOf(scope.model, prop), 'json'),
   }));
+  // Aggregate arguments shape the groups' values, never the set of groups:
+  // a count-neutral footprint region (specs/subscriptions.md "Count reuse").
+  // `by`, `where` and `having` decide which groups exist and stay counted.
+  ctx.neutral = true;
   const entries = aggEntries(ctx, scope, query, 'json');
+  ctx.neutral = undefined;
 
   const preds: Fragment[] = [];
   const softDelete = softDeletePredicate(ctx, scope, query);
@@ -408,7 +432,9 @@ export function compileGroupByLive(
     ? undefined
     : compileHaving(ctx, scope, query.having as Rec, ['having']);
 
+  ctx.neutral = true;
   const orderItems = groupOrder(ctx, scope, query);
+  ctx.neutral = undefined;
 
   const pairs = [
     ...byItems.map((item) => sql`${constant(item.prop)}::text, ${item.expr}`),
@@ -451,7 +477,7 @@ export function compileGroupByLive(
     ctx,
     { query: grouped, orderAliases },
     pageLimit(ctx, page, pageSize),
-    [sql`(select count(*) from q) as n`],
+    count ? [sql`(select count(*) from q) as n`] : [],
   );
 
   return {

@@ -70,7 +70,7 @@ function eq(column: string, ...keys: string[]): EqPredicate[] {
   return [{ column, keys: new Set(keys) }];
 }
 
-const LEVEL1: TableReg = { columns: 'all', eq: null };
+const LEVEL1: TableReg = { count: 'all', columns: 'all', eq: null };
 
 function noWarn(message: string): never {
   throw new Error(`unexpected drift warning: ${message}`);
@@ -78,7 +78,11 @@ function noWarn(message: string): never {
 
 test('matcher: a table without metadata stays at level 1 (all candidates)', () => {
   const ids = matchChange(
-    regs([1, LEVEL1], [2, { columns: new Set(['x']), eq: eq('x', 'n:1') }]),
+    regs([1, LEVEL1], [2, {
+      count: 'all',
+      columns: new Set(['x']),
+      eq: eq('x', 'n:1'),
+    }]),
     undefined,
     change('insert', relation('unknown', ['x'], ['x']), { x: 99 }),
     noWarn,
@@ -92,6 +96,7 @@ test('matcher: replica-identity drift warns once and degrades to level 1', () =>
   // The live stream reports only a key subset ⇒ not FULL any more.
   const rel = relation('posts', POST_COLUMNS, ['id']);
   const registered = regs([1, {
+    count: 'all',
     columns: new Set(['title']),
     eq: eq('id', 'n:1'),
   }]);
@@ -121,8 +126,8 @@ test('matcher: insert narrows by level-3 equality on the new row', () => {
   const info = INFOS().get('public.users')!;
   const rel = relation('users', USER_COLUMNS, ['id']);
   const registered = regs(
-    [1, { columns: 'all', eq: eq('age', 'n:30') }],
-    [2, { columns: 'all', eq: eq('age', 'n:31') }],
+    [1, { count: 'all', columns: 'all', eq: eq('age', 'n:30') }],
+    [2, { count: 'all', columns: 'all', eq: eq('age', 'n:31') }],
     [3, LEVEL1],
   );
   assertEq(
@@ -158,9 +163,9 @@ test('matcher: delete reads the old image, key columns only under default identi
   const info = INFOS().get('public.users')!;
   const rel = relation('users', USER_COLUMNS, ['id']);
   const registered = regs(
-    [1, { columns: 'all', eq: eq('id', 'n:1') }],
-    [2, { columns: 'all', eq: eq('id', 'n:2') }],
-    [3, { columns: 'all', eq: eq('age', 'n:30') }],
+    [1, { count: 'all', columns: 'all', eq: eq('id', 'n:1') }],
+    [2, { count: 'all', columns: 'all', eq: eq('id', 'n:2') }],
+    [3, { count: 'all', columns: 'all', eq: eq('age', 'n:30') }],
   );
   // The delivered row IS the old image; id is an identity column, age is not
   // visible ⇒ the age predicate cannot be disproved.
@@ -174,7 +179,11 @@ test('matcher: delete reads the old image, key columns only under default identi
 test('matcher: update is a candidate if either side matches', () => {
   const info = INFOS().get('public.users')!;
   const rel = relation('users', USER_COLUMNS, ['id']);
-  const registered = regs([1, { columns: 'all', eq: eq('id', 'n:1') }]);
+  const registered = regs([1, {
+    count: 'all',
+    columns: 'all',
+    eq: eq('id', 'n:1'),
+  }]);
   // Row moved out of the predicate: old image still matches ⇒ candidate
   // (the subscription must see the row leave).
   assertEq(
@@ -206,8 +215,8 @@ test('matcher: level 2 drops subscriptions reading only unchanged columns', () =
   const info = infos.get('public.posts')!; // FULL ⇒ complete old images
   const rel = relation('posts', POST_COLUMNS, POST_COLUMNS);
   const registered = regs(
-    [1, { columns: new Set(['title']), eq: null }],
-    [2, { columns: new Set(['views']), eq: null }],
+    [1, { count: 'all', columns: new Set(['title']), eq: null }],
+    [2, { count: 'all', columns: new Set(['views']), eq: null }],
     [3, LEVEL1],
   );
   const ids = matchChange(
@@ -227,7 +236,11 @@ test('matcher: level 2 drops subscriptions reading only unchanged columns', () =
 test('matcher: level 2 change detection normalizes values before comparing', () => {
   const info = INFOS().get('public.posts')!;
   const rel = relation('posts', POST_COLUMNS, POST_COLUMNS);
-  const registered = regs([1, { columns: new Set(['views']), eq: null }]);
+  const registered = regs([1, {
+    count: 'all',
+    columns: new Set(['views']),
+    eq: null,
+  }]);
   // '5' vs 5 is the same canonical key ⇒ verifiably unchanged.
   assertEq(
     matchChange(
@@ -248,7 +261,7 @@ test('matcher: level 2 change detection normalizes values before comparing', () 
   );
   assertEq(
     matchChange(
-      regs([1, { columns: new Set(['mystery']), eq: null }]),
+      regs([1, { count: 'all', columns: new Set(['mystery']), eq: null }]),
       info,
       change('update', drifted, { id: 1, mystery: 'a' }, {
         id: 1,
@@ -275,7 +288,11 @@ test('matcher: level 2 change detection normalizes values before comparing', () 
 test('matcher: level 2 never applies without a complete old image', () => {
   const info = INFOS().get('public.users')!; // default identity, not FULL
   const rel = relation('users', USER_COLUMNS, ['id']);
-  const registered = regs([1, { columns: new Set(['name']), eq: null }]);
+  const registered = regs([1, {
+    count: 'all',
+    columns: new Set(['name']),
+    eq: null,
+  }]);
   assertEq(
     matchChange(
       registered,
@@ -292,6 +309,7 @@ test('matcher: level 3 with several conjuncts requires all to hold', () => {
   const info = INFOS().get('public.users')!;
   const rel = relation('users', USER_COLUMNS, ['id']);
   const registered = regs([1, {
+    count: 'all',
     columns: 'all',
     eq: [
       { column: 'age', keys: new Set(['n:30']) },
@@ -332,4 +350,87 @@ test('matcher: buildTableInfos indexes by DB column name and records FULL', () =
     'indexed by DB spelling, not prop name',
   );
   assertEq(users.byDbColumn.has('createdAt'), false, 'prop name absent');
+});
+
+// ---------------------- count neutrality (specs/pagination.md) -------------
+
+/** The ids matchChange reports as count-neutral for one change. */
+function neutralIds(
+  registered: ReadonlyMap<number, TableReg>,
+  wire: WireRowChange,
+): number[] {
+  const neutral = new Set<number>();
+  const ids = matchChange(
+    registered,
+    INFOS().get(`public.${wire.relation.table}`),
+    wire,
+    noWarn,
+    neutral,
+  );
+  return ids.filter((id) => neutral.has(id)).sort();
+}
+
+test('matcher: an update touching no count column is count-neutral', () => {
+  const rel = relation('posts', POST_COLUMNS, POST_COLUMNS); // FULL
+  const registered = regs(
+    // Filters on `published`, projects `views`: a views bump moves no count.
+    [1, { count: new Set(['published']), columns: 'all', eq: null }],
+    // Filters on `views` (say `views: { gt: 10 }`): it may.
+    [2, { count: new Set(['views']), columns: 'all', eq: null }],
+    // Unknowable read set in a where clause (CustomSql): never provable.
+    [3, { count: 'all', columns: 'all', eq: null }],
+    // Included from another root: no change here moves that root's count.
+    [4, { count: null, columns: 'all', eq: null }],
+  );
+  const bump = change(
+    'update',
+    rel,
+    { id: 1, views: 6, published: true },
+    { id: 1, views: 5, published: true },
+  );
+  assertEq(neutralIds(registered, bump), [1, 4], 'views bump');
+  const flip = change(
+    'update',
+    rel,
+    { id: 1, views: 5, published: false },
+    { id: 1, views: 5, published: true },
+  );
+  assertEq(neutralIds(registered, flip), [2, 4], 'published flip');
+});
+
+test('matcher: inserts, deletes and incomplete identities are never neutral on a counted table', () => {
+  const full = relation('posts', POST_COLUMNS, POST_COLUMNS);
+  const counted = regs([1, {
+    count: new Set(['published']),
+    columns: 'all',
+    eq: null,
+  }]);
+  const included = regs([2, { count: null, columns: 'all', eq: null }]);
+  const insert = change('insert', full, { id: 9, views: 0, published: true });
+  assertEq(neutralIds(counted, insert), [], 'insert may move the count');
+  assertEq(neutralIds(included, insert), [2], 'an include table never does');
+  const remove = change('delete', full, { id: 9, views: 0, published: true });
+  assertEq(neutralIds(counted, remove), [], 'delete may move the count');
+  // users: replica identity default — the old image is key-only, so which
+  // columns changed is unknowable.
+  const partial = relation('users', USER_COLUMNS, ['id']);
+  const users = regs([1, {
+    count: new Set(['email']),
+    columns: 'all',
+    eq: null,
+  }]);
+  const update = change('update', partial, { id: 1, name: 'b' }, null);
+  assertEq(neutralIds(users, update), [], 'incomplete identity is doubt');
+});
+
+test('matcher: level 1 proves nothing about counts', () => {
+  const neutral = new Set<number>();
+  matchChange(
+    regs([1, { count: null, columns: 'all', eq: null }]),
+    undefined,
+    change('update', relation('unknown', ['x'], ['x']), { x: 1 }, { x: 2 }),
+    noWarn,
+    neutral,
+  );
+  assertEq([...neutral], [], 'no metadata ⇒ not provable');
 });

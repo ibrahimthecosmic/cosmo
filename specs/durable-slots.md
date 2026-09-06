@@ -40,8 +40,10 @@ transport upgrade behind the same stale-marking entry point, the same posture
 ## Non-goals
 
 - **No exactly-once.** Redelivery after a crash re-marks subscriptions that a
-  fresh process would refresh anyway; over-refresh is the safe direction and
-  costs one query per subscription.
+  fresh process would refresh anyway; over-refresh is the safe direction. In
+  practice the replayed marks are redundant — the initial run already read the
+  replayed transactions — and are dropped by snapshot visibility
+  (`subscriptions.md` "Redundant marks"), so the replay costs no query.
 - **No default slot name.** Deriving one (from the publication, the process, the
   host) would leak a WAL-pinning slot from every ad-hoc client and test run.
   Durability is a deliberate operator commitment.
@@ -157,10 +159,12 @@ with a durable slot those transactions were never acked and arrive again whole.
 
 **Process restart** is the first-connect row: the slot resumes from where the
 previous process confirmed, and every transaction committed since replays
-against the new process's registrations. That is over-refresh of subscriptions
-that just ran their initial query — safe, bounded by the throttle window, and it
-also closes the window between a subscription's initial query and the stream's
-establishment for every connect except the slot's very first creation.
+against the new process's registrations. For subscriptions that just ran their
+initial query those marks are redundant (the query's snapshot saw the replayed
+transactions) and are dropped; a transaction the initial query missed — one
+committing between it and the stream's establishment — marks as usual. The
+replay thus closes that window for every connect except the slot's very first
+creation, at no refresh cost when nothing was missed.
 
 ### Lifecycle
 

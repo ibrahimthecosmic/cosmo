@@ -171,6 +171,21 @@ test('M4 live queries', async (t) => {
         },
       };
 
+      // `custom` with a deliberately slow place.nameLength (~0.4s per
+      // refresh): keeps a refresh in flight while writes commit around it.
+      const slowCustom = {
+        ...custom,
+        place: {
+          expressions: {
+            distance: custom.place.expressions.distance,
+            nameLength: {
+              sql: (sql_: Loose) =>
+                sql_`case when pg_sleep(0.4) is null then char_length(name) end`,
+            },
+          },
+        },
+      };
+
       let statements = 0;
       let lastStatement = '';
       const sql = postgres(url, {
@@ -841,6 +856,190 @@ test('M4 live queries', async (t) => {
         w.sub.destroy();
         all.sub.destroy();
       });
+
+      await t.step(
+        'count reuse: count-neutral refreshes run the page slice alone',
+        async () => {
+          await syncStream();
+          // friend_ships is REPLICA IDENTITY FULL, so the wire says which
+          // columns an update changed. The query filters on user_id and
+          // orders by friend_id; `note` is projection only.
+          const TOTAL = '(select count(*) from q)';
+          const w = watch(
+            client.friendShip.findMany({
+              where: { userId: 1 },
+              orderBy: { friendId: 'asc' },
+              select: { userId: true, friendId: true, note: true },
+              pageSize: 2,
+              subscribe: true,
+            }),
+            'reuse',
+          );
+          const initial = await w.seen('data');
+          const total = initial.args[0].count as number;
+          assert(total >= 2, 'seeded friendships of user 1');
+          assert(lastStatement.includes(TOTAL), 'initial run counts');
+          const reusedBefore = client.$metrics().live.countsReused;
+
+          // A note change cannot move the total: the refresh runs without
+          // count(*) and reports the previous one.
+          await admin`update friend_ships set note = 'reuse-1'
+                      where user_id = 1 and friend_id = 2`;
+          const slim = await w.next('data');
+          assert(slim.args[0].count === total, 'total carried over');
+          assert(
+            slim.args[0].data.some((row: Loose) => row.note === 'reuse-1'),
+            'the page itself is fresh',
+          );
+          assert(
+            !lastStatement.includes(TOTAL),
+            `slice-only statement, got: ${lastStatement}`,
+          );
+          assert(
+            client.$metrics().live.countsReused === reusedBefore + 1,
+            'the reuse is counted',
+          );
+
+          // A delete may move the total: the full statement runs again and
+          // the count follows.
+          await admin`delete from friend_ships
+                      where user_id = 1 and friend_id = 2`;
+          const shrunk = await w.next('data');
+          assert(shrunk.args[0].count === total - 1, 'count re-counted');
+          assert(lastStatement.includes(TOTAL), 'full statement');
+          await admin`insert into friend_ships (user_id, friend_id, note)
+                      values (1, 2, 'reuse-1')`;
+          const restored = await w.next('data');
+          assert(restored.args[0].count === total, 'count back');
+
+          // A change on a filter column is never neutral, even as an update.
+          await admin`update friend_ships set user_id = 3
+                      where user_id = 1 and friend_id = 2`;
+          const moved = await w.next('data');
+          assert(moved.args[0].count === total - 1, 'row left the filter');
+          assert(lastStatement.includes(TOTAL), 'filter column ⇒ full');
+          await admin`update friend_ships set user_id = 1
+                      where user_id = 3 and friend_id = 2`;
+          const back = await w.next('data');
+          assert(back.args[0].count === total, 'row returned, re-counted');
+
+          // groupBy reuses its group total the same way: count(note) reads
+          // the column as an aggregate argument, so a note change reaches
+          // the subscription but cannot move the set of groups (by user_id).
+          const groups = watch(
+            client.friendShip.groupBy({
+              by: ['userId'],
+              _count: { _all: true, note: true },
+              orderBy: { userId: 'asc' },
+              pageSize: 5,
+              subscribe: true,
+            }),
+            'reuseGroups',
+          );
+          const initialGroups = await groups.seen('data');
+          const groupTotal = initialGroups.args[0].count as number;
+          const reusedBoth = client.$metrics().live.countsReused;
+          await admin`update friend_ships set note = 'reuse-2'
+                      where user_id = 1 and friend_id = 2`;
+          const [slimAgain, slimGroups] = await Promise.all([
+            w.next('data'),
+            groups.next('data'),
+          ]);
+          assert(slimAgain.args[0].count === total, 'list total kept');
+          assert(slimGroups.args[0].count === groupTotal, 'group total kept');
+          assert(
+            slimGroups.args[0].data.find((g: Loose) => g.userId === 1)._count
+              .note >= 1,
+            'group aggregates are fresh',
+          );
+          assert(
+            client.$metrics().live.countsReused === reusedBoth + 2,
+            'both paginated refreshes reused their totals',
+          );
+
+          w.sub.destroy();
+          groups.sub.destroy();
+        },
+      );
+
+      await t.step(
+        'redundant marks: a transaction the refresh already saw is dropped',
+        async () => {
+          await syncStream();
+          // concurrency: 1 with a slow hog keeps the target's refresh
+          // waiting for the slot while a second write commits; the target's
+          // eventual statement sees both writes, so the mark the second one
+          // placed mid-flight is redundant — no follow-up window.
+          const gated = createClient({
+            cache: CACHE_OPTIONS,
+            connection: url,
+            metadata,
+            custom: slowCustom as never,
+            subscribe: { throttle: 30, concurrency: 1, emitUnchanged: true },
+          }) as Loose;
+          const hog = watch(
+            gated.place.findOne({
+              where: { id: { gt: 0 } },
+              orderBy: { id: 'asc' },
+              select: { id: true, nameLength: true },
+              subscribe: true,
+            }),
+            'hog',
+          );
+          const target = watch(
+            gated.label.findMany({
+              where: { name: { startsWith: 'dedup-' } },
+              orderBy: { name: 'asc' },
+              subscribe: true,
+            }),
+            'target',
+          );
+          await Promise.all([hog.seen('data'), target.seen('data')]);
+          // This client's stream races the first write — poll until live.
+          {
+            const before = target.count('data');
+            let n = 0;
+            while (target.count('data') === before) {
+              await admin`insert into labels (name)
+                          values (${'dedup-warm-' + n++})`;
+              await sleep(250);
+              assert(n < 30, 'gated client never went live');
+            }
+            await sleep(500); // its follow-up windows settle
+          }
+          const dedupedBefore = gated.$metrics().live.deduped;
+          const before = target.count('data');
+          // Occupy the only slot for ~0.4s.
+          await admin`insert into places (name, location)
+                      values ('dedup-hog', ST_GeogFromText('POINT(0 0)'))`;
+          await sleep(60);
+          // Opens the target's window; its refresh then waits for the slot…
+          await admin`insert into labels (name) values ('dedup-a')`;
+          await sleep(80);
+          // …and this commits while it waits: visible to the statement's
+          // snapshot, so its mark must not schedule another refresh.
+          await admin`insert into labels (name) values ('dedup-b')`;
+          const emitted = await target.next('data', 10000);
+          const names = emitted.args[0].data.map((row: Loose) => row.name);
+          assert(
+            names.includes('dedup-a') && names.includes('dedup-b'),
+            `one refresh carries both rows, got ${names.join(',')}`,
+          );
+          assert(emitted.args[1] === true, 'settled: nothing left pending');
+          await target.quiet('data', 700, 'no follow-up refresh');
+          assert(
+            target.count('data') === before + 1,
+            'exactly one refresh for the two writes',
+          );
+          assert(
+            gated.$metrics().live.deduped > dedupedBefore,
+            'the redundant mark was counted as dropped',
+          );
+          hog.sub.destroy();
+          target.sub.destroy();
+          await gated.$execute.end();
+        },
+      );
 
       await t.step(
         'CursorPaginatedResult: window, peeks, re-anchoring',
@@ -1760,18 +1959,6 @@ test('M4 live queries', async (t) => {
         // A mark landing while its refresh runs schedules one more window
         // (bounded staleness): a deliberately slow CustomSql expression
         // keeps the refresh in flight while a second write commits.
-        const slowCustom = {
-          ...custom,
-          place: {
-            expressions: {
-              distance: custom.place.expressions.distance,
-              nameLength: {
-                sql: (sql_: Loose) =>
-                  sql_`case when pg_sleep(0.4) is null then char_length(name) end`,
-              },
-            },
-          },
-        };
         const slowClient = createClient({
           cache: CACHE_OPTIONS,
           connection: url,

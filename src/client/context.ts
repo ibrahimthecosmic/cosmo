@@ -39,6 +39,12 @@ export interface Ctx {
    * colRef record every table and column the compile touches. Ordinary
    * (non-subscription) compiles leave it unset. */
   footprint?: Footprint;
+  /** Footprint recording is inside a count-neutral region: reads that shape
+   * the rows (projection, ordering, include laterals, aggregate arguments)
+   * but cannot change which rows the root level yields. Such reads stay out
+   * of the footprint's `count` sets (specs/subscriptions.md "Count reuse").
+   * Unset ⇒ every read counts — the conservative default. */
+  neutral?: boolean;
   /** Mutation compiles under the self-write fast path
    * (specs/subscription-selfwrite.md): which written tables get image
    * columns, and the per-table row cap. Unset ⇒ mutation SQL is the plain
@@ -248,7 +254,12 @@ export function newScope(
   countScope = true,
 ): Scope {
   if (ctx.footprint !== undefined && countScope) {
-    recordScope(ctx.footprint, model.meta.schema, model.meta.table);
+    recordScope(
+      ctx.footprint,
+      model.meta.schema,
+      model.meta.table,
+      ctx.neutral === true,
+    );
   }
   const scope: Scope = { model, alias: nextAlias(ctx, 't') };
   if (model.meta.i18n !== undefined) {
@@ -258,7 +269,9 @@ export function newScope(
 }
 
 export function tableRef(ctx: Ctx, schema: string, table: string): Fragment {
-  if (ctx.footprint !== undefined) recordTable(ctx.footprint, schema, table);
+  if (ctx.footprint !== undefined) {
+    recordTable(ctx.footprint, schema, table, ctx.neutral === true);
+  }
   const override = ctx.tableOverrides?.get(`${schema}.${table}`);
   if (override !== undefined) return ctx.sql`(${override})`;
   return ctx.sql`${ctx.sql(schema)}.${ctx.sql(table)}`;
@@ -288,7 +301,12 @@ export function colRef(
     // The expression is raw SQL over the model's table — the read set is
     // unknowable, so level-2 narrowing is off for this table.
     if (ctx.footprint !== undefined) {
-      recordAllColumns(ctx.footprint, meta.schema, meta.table);
+      recordAllColumns(
+        ctx.footprint,
+        meta.schema,
+        meta.table,
+        ctx.neutral === true,
+      );
     }
     // A user-built fragment per call: no shape contract, so the statement
     // cache must not keep this compile (specs/statement-cache.md).
@@ -308,16 +326,28 @@ export function colRef(
       // The shadow table is one more scope per model scope that reads it —
       // its membership narrowing obeys the same single-scope rule as any
       // other table (specs/subscription-membership.md).
-      recordScope(ctx.footprint, i18n.schema, i18n.table);
+      recordScope(ctx.footprint, i18n.schema, i18n.table, ctx.neutral === true);
     }
     scope.i18n!.used = true;
     if (ctx.footprint !== undefined) {
-      recordColumn(ctx.footprint, i18n.schema, i18n.table, column.column);
+      recordColumn(
+        ctx.footprint,
+        i18n.schema,
+        i18n.table,
+        column.column,
+        ctx.neutral === true,
+      );
     }
     return ctx.sql`${ctx.sql(scope.i18n!.alias)}.${ctx.sql(column.column)}`;
   }
   if (ctx.footprint !== undefined) {
-    recordColumn(ctx.footprint, meta.schema, meta.table, column.column);
+    recordColumn(
+      ctx.footprint,
+      meta.schema,
+      meta.table,
+      column.column,
+      ctx.neutral === true,
+    );
   }
   return ctx.sql`${ctx.sql(scope.alias)}.${ctx.sql(column.column)}`;
 }
@@ -333,8 +363,20 @@ export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
   const i18n = scope.model.meta.i18n!;
   if (ctx.footprint !== undefined) {
     // The lateral's join and fallback-rank columns are reads too.
-    recordColumn(ctx.footprint, i18n.schema, i18n.table, i18n.langColumn);
-    recordColumn(ctx.footprint, i18n.schema, i18n.table, i18n.parentColumn);
+    recordColumn(
+      ctx.footprint,
+      i18n.schema,
+      i18n.table,
+      i18n.langColumn,
+      ctx.neutral === true,
+    );
+    recordColumn(
+      ctx.footprint,
+      i18n.schema,
+      i18n.table,
+      i18n.parentColumn,
+      ctx.neutral === true,
+    );
   }
   const shadow = sql`${sql(scope.i18n.alias)}`;
   const lang = sql`s.${sql(i18n.langColumn)}`;

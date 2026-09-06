@@ -36,11 +36,13 @@ later; the trailing-edge window coalesces the two marks in the common case.
 
 ## Non-goals
 
-- **No deduplication against replication.** Both sources mark; the throttle
-  window coalesces them when replication is within one window (the normal case),
-  and a second refresh under emit suppression costs a SELECT, never a render.
-  Dropping replicated changes for own transactions would make the wire path's
-  precision unavailable exactly where it is best (FULL identity), so it stays.
+- **No suppression of the replicated copy at the source.** Both sources mark;
+  the throttle window coalesces them when replication is within one window (the
+  normal case). When it is not, the copy is dropped by the general
+  redundant-mark rule (`subscriptions.md` "Redundant marks": its transaction was
+  visible to the refresh the fast-path mark caused) — nothing
+  self-write-specific, and the wire path's precision (FULL identity) is
+  untouched.
 - **No marks for raw SQL** (`$execute`) or for `$deleteTranslation` /
   `$translations` — replication covers them.
 - **No cross-client fan-out.** A write marks the subscriptions of the client
@@ -129,7 +131,7 @@ inert.
 | Identity for images      | All columns, always                    | Complete images ⇒ FULL semantics; never a spurious drift warning.                      |
 | Watched-tables predicate | Registration index at compile time     | Zero overhead for write-heavy processes with no live queries on those tables.          |
 | Cap                      | 256 rows per table per statement, knob | A bulk write past it is table-wide anyway; shipping 100k images would dwarf the write. |
-| Dedupe with replication  | None                                   | The window coalesces; replication keeps its precision; simpler proof.                  |
+| Dedupe with replication  | Generic snapshot rule, nothing here    | The window coalesces; past it, `subscriptions.md` "Redundant marks" drops the copy.    |
 | Transaction marks        | Buffered, flushed after COMMIT         | Pre-commit marks refresh into stale snapshots.                                         |
 | Savepoint rollback       | Marks stay                             | Over-routes; tracking savepoint scopes buys little.                                    |
 
@@ -156,14 +158,16 @@ inert.
   refresh their author's subscriptions — the acceptance suite runs on a client
   whose publication does not exist.
 - **The same client also receives the replicated change**: a second mark; if the
-  first refresh already ran, a second refresh whose payload is unchanged is
-  suppressed at emit.
+  first refresh already ran (or is in flight with a snapshot that saw the
+  transaction), the mark is redundant and dropped (`subscriptions.md` "Redundant
+  marks") — no second SELECT.
 
 ## Out of scope
 
 - Cross-process fast paths (a shared bus) — replication is that bus.
 - Marks from `$execute`.
-- Deduplicating the replicated copy of own transactions.
+- A self-write-specific dedup of the replicated copy — the general rule covers
+  it.
 
 ## Runtime notes
 

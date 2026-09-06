@@ -155,9 +155,14 @@ When the walker grants a member a refresh (window expiry, initial run,
    — then its `data` emit with its own settled flag.
 4. Failure of the shared execution emits `error` on the leader and every rider;
    all of them reschedule their own windows (retry by construction, per member).
-   A member invalidated mid-ride reschedules its own window afterwards (the
-   `rerun` semantics of `live.ts`, applied to riders too). A member destroyed
-   mid-ride is skipped at emit, like a destroyed leader.
+   A member invalidated mid-ride by a transaction the shared statement's
+   snapshot did not see reschedules its own window afterwards (the pending-mark
+   semantics of `live.ts`, applied to riders too — `subscriptions.md` "Redundant
+   marks"); the shared snapshot is observed for every participant. A member
+   destroyed mid-ride is skipped at emit, like a destroyed leader. For paginated
+   groups the leader runs the count-less statement only when its own marks and
+   every rider's are count-neutral (`subscriptions.md` "Count reuse"); riders
+   finish against the same variant.
 
 Per-subscription throttles are honored, not merged: sharing is opportunistic
 coalescing at the moment a refresh was going to run anyway. Two members with

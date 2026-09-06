@@ -21,6 +21,12 @@ export interface TableReg {
   columns: ColumnSet;
   /** Extracted equality conjuncts, or null — no level-3 narrowing. */
   eq: EqPredicate[] | null;
+  /** The columns whose change can move the query's root row count
+   * (specs/subscriptions.md "Count reuse"): the footprint's `count` set, or
+   * null when the table takes no part in deciding the root rows (read only
+   * through the projection, the ordering or an include) — then no change
+   * on it, inserts and deletes included, can move the count. */
+  count: ColumnSet | null;
 }
 
 /** Per-table metadata the matcher narrows with; tables without one (tables
@@ -165,15 +171,36 @@ function valueChanged(
   return beforeKey !== afterKey;
 }
 
+/** Whether a change provably left a query's root row count where it was
+ * (specs/subscriptions.md "Count reuse"): the table plays no part in the root
+ * row set, or the change is an update whose verifiably-changed columns
+ * (complete old image) miss every count column. Doubt — an insert, a
+ * delete, a truncate, an incomplete identity, an unknowable read set — is
+ * "may have moved". */
+function countNeutral(
+  reg: TableReg,
+  changed: ReadonlySet<string> | undefined,
+): boolean {
+  if (reg.count === null) return true;
+  if (changed === undefined || reg.count === 'all') return false;
+  for (const column of changed) {
+    if (reg.count.has(column)) return false;
+  }
+  return true;
+}
+
 /** Match one row change against a table's registrations, returning the
  * surviving candidate ids. `warn` fires once per table on replica-identity
  * drift between the artifact and the live stream (the matcher then degrades
- * the table to level 1 — `pull` + `generate` is the fix). */
+ * the table to level 1 — `pull` + `generate` is the fix). When `neutral` is
+ * given, every returned id whose count this change provably left unchanged
+ * is added to it (see countNeutral); at level 1 nothing is provable. */
 export function matchChange(
   regs: ReadonlyMap<number, TableReg>,
   info: TableInfo | undefined,
   change: WireRowChange,
   warn: (message: string) => void,
+  neutral?: Set<number>,
 ): number[] {
   if (info === undefined) return [...regs.keys()];
 
@@ -206,6 +233,10 @@ export function matchChange(
   }
 
   const candidates: number[] = [];
+  const accept = (id: number, reg: TableReg) => {
+    candidates.push(id);
+    if (neutral !== undefined && countNeutral(reg, changed)) neutral.add(id);
+  };
   for (const [id, reg] of regs) {
     if (changed !== undefined && reg.columns !== 'all') {
       let reads = false;
@@ -218,7 +249,7 @@ export function matchChange(
       if (!reads) continue;
     }
     if (reg.eq === null) {
-      candidates.push(id);
+      accept(id, reg);
       continue;
     }
     let candidate: boolean;
@@ -242,7 +273,7 @@ export function matchChange(
           (column) => oldValue(change, identity, column),
         );
     }
-    if (candidate) candidates.push(id);
+    if (candidate) accept(id, reg);
   }
   return candidates;
 }

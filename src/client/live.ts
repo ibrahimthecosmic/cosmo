@@ -27,6 +27,7 @@ import {
   type WireRowChange,
 } from './matcher.ts';
 import { TableTrie } from './trie.ts';
+import { Marks, type Snapshot, visibleIn } from './snapshot.ts';
 
 /** What the engine needs from a live subscription. The surface object owns
  * compilation and emission; the engine owns pacing and invalidation. */
@@ -52,9 +53,17 @@ interface QueryState {
   timer: ReturnType<typeof setTimeout> | undefined;
   /** A refresh is running or queued for a slot. */
   running: boolean;
-  /** Invalidated while running (or the refresh failed) — a new window
-   * starts when the current refresh finishes. */
-  rerun: boolean;
+  /** Stale marks not yet answered by a refresh: what the next window will
+   * answer, or — while running — marks that landed during the refresh,
+   * pruned against its snapshot when the rows arrive; whatever survives
+   * starts a new window (specs/subscriptions.md "Redundant marks"). */
+  pending: Marks;
+  /** The marks the in-flight refresh answers (moved out of `pending` when
+   * the refresh began): their neutrality decides count reuse. */
+  causes: Marks;
+  /** The snapshot of the last refresh statement that returned rows, or null
+   * before the first: a mark from a transaction it saw is redundant. */
+  snapshot: Snapshot | null;
   /** A refresh statement is in flight and its result has not yet resynced
    * the membership registrations (specs/subscription-membership.md "The
    * race"): changes on the tables where this query holds membership
@@ -186,7 +195,9 @@ export class LiveEngine {
       query,
       timer: undefined,
       running: false,
-      rerun: false,
+      pending: new Marks(),
+      causes: new Marks(),
+      snapshot: null,
       exposed: false,
     });
     this.index(query);
@@ -202,7 +213,6 @@ export class LiveEngine {
   unregister(query: LiveQuery): void {
     const state = this.byId.get(query.id)!;
     if (state.timer !== undefined) clearTimeout(state.timer);
-    state.rerun = false;
     this.byId.delete(query.id);
     this.deindex(query.id);
   }
@@ -288,7 +298,13 @@ export class LiveEngine {
 
   // ---------------------- the walker (trailing-edge throttle) --------------
 
-  markStale(id: number): void {
+  /** Place one stale mark. `xid` is the committed transaction behind a wire
+   * mark (null for self-writes, reconnect resets and matview refreshes);
+   * `neutral` says the change provably left the query's root row count
+   * alone (matcher.ts). A wire mark whose transaction the last refresh
+   * already saw is redundant and dropped; one landing mid-refresh waits for
+   * that refresh's snapshot to tell (observe()). */
+  markStale(id: number, xid: number | null, neutral: boolean): void {
     const state = this.byId.get(id);
     // deno-coverage-ignore-start -- a subscription destroyed between a change
     // being buffered and its transaction committing; needs a mid-consume
@@ -296,11 +312,20 @@ export class LiveEngine {
     if (state === undefined) return;
     // deno-coverage-ignore-stop
     this.options.counters.live.marks++;
-    if (state.running) {
-      state.rerun = true;
+    if (
+      !state.running && xid !== null && state.snapshot !== null &&
+      visibleIn(state.snapshot, xid)
+    ) {
+      this.options.counters.live.deduped++;
       return;
     }
+    state.pending.add(xid, neutral);
+    if (state.running) return; // decided when the refresh's snapshot lands
     if (state.timer !== undefined) return; // window already open — coalesce
+    this.schedule(state);
+  }
+
+  private schedule(state: QueryState): void {
     state.timer = setTimeout(() => {
       state.timer = undefined;
       void this.run(state);
@@ -308,18 +333,35 @@ export class LiveEngine {
   }
 
   /** Refresh outside the throttle window (initial run, reload(), patch(),
-   * page navigation). Still rides the concurrency cap. */
+   * page navigation). Still rides the concurrency cap. An explicit ask is
+   * an unconditional, count-moving mark: nothing about it is provable. */
   runNow(query: LiveQuery): void {
     const state = this.byId.get(query.id)!;
     if (state.timer !== undefined) {
       clearTimeout(state.timer);
       state.timer = undefined;
     }
-    if (state.running) {
-      state.rerun = true;
-      return;
-    }
+    state.pending.add(null, false);
+    if (state.running) return; // answered by the window after this refresh
     void this.run(state);
+  }
+
+  /** A refresh statement returned rows under `snapshot`: remember it for
+   * the query, and prune the marks that landed mid-refresh — those whose
+   * transaction the snapshot saw are already reflected in the rows about to
+   * be emitted (specs/subscriptions.md "Redundant marks"). */
+  observe(id: number, snapshot: Snapshot): void {
+    const state = this.byId.get(id);
+    if (state === undefined) return; // destroyed mid-refresh
+    state.snapshot = snapshot;
+    this.options.counters.live.deduped += state.pending.prune(snapshot);
+  }
+
+  /** Whether every mark the in-flight refresh answers is count-neutral —
+   * the paginated total cannot have moved since the last refresh
+   * (specs/subscriptions.md "Count reuse"). */
+  countNeutral(id: number): boolean {
+    return this.byId.get(id)!.causes.neutral;
   }
 
   /** A stale group mate with an open window joins a shared refresh
@@ -333,38 +375,49 @@ export class LiveEngine {
     }
     clearTimeout(state.timer);
     state.timer = undefined;
-    state.running = true;
+    this.begin(state);
     return true;
   }
 
   /** Close a ride opened by beginRide, mirroring run()'s bookkeeping: a
-   * failed shared execution or a mid-ride invalidation opens a fresh
-   * window; a rider destroyed mid-ride has no state left to close. */
+   * failed shared execution or a mid-ride invalidation the snapshot did not
+   * cover opens a fresh window; a rider destroyed mid-ride has no state
+   * left to close. */
   endRide(id: number, ok: boolean): void {
     const state = this.byId.get(id);
     if (state === undefined) return;
-    state.running = false;
-    state.exposed = false;
-    if (!ok || state.rerun) {
-      state.rerun = false;
-      state.timer = setTimeout(() => {
-        state.timer = undefined;
-        void this.run(state);
-      }, state.query.throttle);
-    }
+    this.end(state, ok);
   }
 
   /** No further refresh scheduled at this instant — the `last` flag of the
-   * emit contract. Read mid-refresh, a pending re-invalidation shows as
-   * `rerun`. */
+   * emit contract. Read mid-refresh (after the snapshot pruned them), the
+   * marks that still need a refresh show as pending. */
   settled(id: number): boolean {
     const state = this.byId.get(id);
     return state === undefined ||
-      (state.timer === undefined && !state.rerun);
+      (state.timer === undefined && state.pending.empty);
+  }
+
+  /** A refresh begins: it answers every mark pending so far; marks from
+   * here on wait for its snapshot. */
+  private begin(state: QueryState): void {
+    state.running = true;
+    state.causes = state.pending;
+    state.pending = new Marks();
+  }
+
+  /** A refresh ended: a failure is one more (unconditional) mark; anything
+   * still pending — survivors of the snapshot prune, or marks the
+   * statement never reported a snapshot for — starts a new window. */
+  private end(state: QueryState, ok: boolean): void {
+    state.running = false;
+    state.exposed = false;
+    if (!ok) state.pending.add(null, false);
+    if (!state.pending.empty) this.schedule(state);
   }
 
   private async run(state: QueryState): Promise<void> {
-    state.running = true;
+    this.begin(state);
     if (this.active >= this.options.concurrency) {
       await new Promise<void>((resolve) => this.waiters.push(resolve));
     }
@@ -375,18 +428,8 @@ export class LiveEngine {
     } finally {
       this.active--;
       this.waiters.shift()?.();
-      state.running = false;
-      state.exposed = false;
       // Gone mid-refresh (destroy() during the await) — nothing to reschedule.
-      if (this.byId.get(state.query.id) === state) {
-        if (!ok || state.rerun) {
-          state.rerun = false;
-          state.timer = setTimeout(() => {
-            state.timer = undefined;
-            void this.run(state);
-          }, state.query.throttle);
-        }
-      }
+      if (this.byId.get(state.query.id) === state) this.end(state, ok);
     }
   }
 
@@ -395,7 +438,7 @@ export class LiveEngine {
   markTableStale(schema: string, table: string): void {
     const trie = this.byTable.get(tableKey(schema, table));
     if (trie === undefined) return;
-    for (const id of trie.regs.keys()) this.markStale(id);
+    for (const id of trie.regs.keys()) this.markStale(id, null, false);
   }
 
   // ---------------------- self-writes ----------------------
@@ -422,7 +465,7 @@ export class LiveEngine {
       if (trie === undefined) continue; // nobody listens any more
       const info = this.infos.get(key);
       if (info === undefined || group.some((image) => image.rows === 'over')) {
-        for (const id of trie.regs.keys()) this.markStale(id);
+        for (const id of trie.regs.keys()) this.markStale(id, null, false);
         continue;
       }
       const wrap = (name: string) => ({ name, type: 0, atttypmod: -1 });
@@ -434,13 +477,15 @@ export class LiveEngine {
         keys: columns,
       } as unknown as RelationInfo;
       for (const change of imageChanges(group, relation)) {
+        const neutral = new Set<number>();
         const ids = matchChange(
           this.routed(key, trie, info, change),
           info,
           change,
           console.warn,
+          neutral,
         );
-        for (const id of ids) this.markStale(id);
+        for (const id of ids) this.markStale(id, null, neutral.has(id));
       }
     }
   }
@@ -545,7 +590,7 @@ export class LiveEngine {
     // registered query is stale (specs/durable-slots.md "Reconnect
     // semantics").
     if (info.resumed) return;
-    for (const id of this.byId.keys()) this.markStale(id);
+    for (const id of this.byId.keys()) this.markStale(id, null, false);
   }
 
   private onStreamError(error: Error): void {
@@ -568,22 +613,26 @@ export class LiveEngine {
   // ---------------------- the consumer ----------------------
 
   /** One committed transaction in, stale marks out. Buffers candidate ids
-   * per (sub)xid; an `abort` marker discards that subtransaction's
-   * contribution; iterator end (COMMIT) merges survivors; iterator
-   * rejection (whole-transaction abort or connection loss) discards all.
-   * Pure in-memory marking — no awaits beyond the iterator itself. */
+   * per (sub)xid, each with whether every change so far left that query's
+   * root count alone; an `abort` marker discards that subtransaction's
+   * contribution; iterator end (COMMIT) merges survivors into marks
+   * carrying the top-level xid; iterator rejection (whole-transaction abort
+   * or connection loss) discards all. Pure in-memory marking — no awaits
+   * beyond the iterator itself. */
   private async consume(
     changes: AsyncIterable<TransactionChange>,
     info: TransactionInfo,
   ): Promise<void> {
-    const buffers = new Map<number, Set<number>>();
-    const bufferFor = (xid: number): Set<number> => {
+    const buffers = new Map<number, Map<number, boolean>>();
+    const bufferFor = (xid: number): Map<number, boolean> => {
       const existing = buffers.get(xid);
       if (existing !== undefined) return existing;
-      const created = new Set<number>();
+      const created = new Map<number, boolean>();
       buffers.set(xid, created);
       return created;
     };
+    const mark = (buffer: Map<number, boolean>, id: number, neutral: boolean) =>
+      buffer.set(id, (buffer.get(id) ?? true) && neutral);
     try {
       for await (const change of changes) {
         if (change.command === 'abort') {
@@ -597,7 +646,7 @@ export class LiveEngine {
               tableKey(relation.schema, relation.table),
             );
             if (trie === undefined) continue;
-            for (const id of trie.regs.keys()) buffer.add(id);
+            for (const id of trie.regs.keys()) mark(buffer, id, false);
           }
           continue;
         }
@@ -608,18 +657,22 @@ export class LiveEngine {
         // Trie-routed superset in, exact fan-out out: matchChange re-checks
         // the routed subset (specs/subscription-index.md).
         const info = this.infos.get(key);
+        const neutral = new Set<number>();
         const ids = matchChange(
           this.routed(key, trie, info, change),
           info,
           change,
           console.warn,
+          neutral,
         );
         if (ids.length === 0) continue;
         const buffer = bufferFor(change.xid);
-        for (const id of ids) buffer.add(id);
+        for (const id of ids) mark(buffer, id, neutral.has(id));
       }
       for (const buffer of buffers.values()) {
-        for (const id of buffer) this.markStale(id);
+        for (const [id, neutral] of buffer) {
+          this.markStale(id, info.xid, neutral);
+        }
       }
       const { live } = this.options.counters;
       live.transactions++;

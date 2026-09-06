@@ -15,6 +15,8 @@ export interface Counters {
     refreshErrors: number;
     rides: number;
     suppressed: number;
+    deduped: number;
+    countsReused: number;
     outages: number;
     lagMs: number | null;
   };
@@ -31,6 +33,8 @@ export function newCounters(): Counters {
       refreshErrors: 0,
       rides: 0,
       suppressed: 0,
+      deduped: 0,
+      countsReused: 0,
       outages: 0,
       lagMs: null,
     },

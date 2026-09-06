@@ -142,30 +142,6 @@ index holds no rows" non-goal of `subscriptions.md`.
   serverless consumers subscribe); (3) later, move the trie into the relay so
   matching runs once per transaction for all instances. Own spec.
 
-### B23 — LSN dedup of redundant refreshes (spec-neutral)
-
-- **What a user hits:** a mark landing while a refresh runs always sets `rerun`,
-  even when its transaction committed before the refresh's snapshot and is
-  already visible in the result being emitted. The self-write fast path plus
-  replication is the common case: two marks, two refreshes when lag exceeds the
-  window (`subscription-selfwrite.md` "No deduplication").
-- **Candidate fix:** capture the WAL position at refresh start (one extra
-  `pg_current_wal_lsn()` column, or `pg_current_snapshot()`), carry the commit
-  LSN on each wire change (fork event field), and drop `rerun` for marks whose
-  commit LSN ≤ the in-flight refresh's position. Roughly halves refreshes under
-  sustained writes. The membership `exposed` window reasons about the same race
-  and can use the same fact.
-
-### B24 — Skip `count(*)` on paginated refreshes (spec-neutral)
-
-- **What a user hits:** every refresh of a `PaginatedResult` re-counts the whole
-  filtered table (`compile.ts` rides count and page in one statement).
-- **Candidate fix:** when every mark that caused the refresh was an update
-  touching no predicate column (column-level info the matcher already has), the
-  count cannot have moved — compile the page slice only and reuse the last
-  count. Add `count: 'estimate'` (planner estimate) as an opt-in for very large
-  tables.
-
 ### B25 — Dedup in-flight initial runs (spec-neutral)
 
 - **What a user hits:** a subscription created while its share-group twin's
@@ -220,7 +196,9 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: B23 + B24 first (measurable, no spec change), then the B22
-relay spec (the only item that changes which deployments cosmo can serve). B11
-(typed errors) and B12 (observability) landed 2026-09-05 — `specs/errors.md`,
-`specs/observability.md`.
+Suggested order: the B22 relay spec next (the only item that changes which
+deployments cosmo can serve), then B25–B27. B11 (typed errors) and B12
+(observability) landed 2026-09-05 — `specs/errors.md`, `specs/observability.md`;
+B23 (redundant-mark dedup, by snapshot visibility rather than LSN) and B24
+(count reuse) landed 2026-09-06 — `specs/subscriptions.md` "Redundant marks" /
+"Count reuse".

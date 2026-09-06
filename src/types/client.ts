@@ -954,6 +954,12 @@ export type Metrics = {
     rides: number;
     /** `data` emits skipped as unchanged. */
     suppressed: number;
+    /** Stale marks dropped because their transaction was already visible
+     * to a refresh of that subscription. */
+    deduped: number;
+    /** Paginated refreshes that ran the page slice alone, reusing the
+     * previous total: every mark behind them was count-neutral. */
+    countsReused: number;
     /** Replication stream losses. */
     outages: number;
     /** now − commit time of the last consumed transaction; `null` before

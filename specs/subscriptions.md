@@ -171,6 +171,53 @@ regardless of refresh load.
   hot table can't stampede the pool; excess stale queries wait for the next
   slot, still ordered by window expiry.
 
+### Redundant marks
+
+A stale mark is a claim that a refresh may be needed. Two marks are redundant by
+construction and are dropped instead of scheduling a refresh:
+
+- **A transaction the last refresh already saw.** Every live statement reports
+  the MVCC snapshot it ran under (`pg_current_snapshot()`, one extra column on
+  the one-row wrapper every live surface shares); every mark from the
+  replication stream carries its transaction's xid. A wire mark whose
+  transaction was visible to the subscription's last completed refresh is
+  already reflected in the result that refresh emitted — dropped. A mark that
+  lands while a refresh is in flight waits for that refresh's snapshot: those it
+  saw are dropped, the rest start the follow-up window (this replaces the older
+  "any mark mid-refresh reruns" rule). Visibility is the snapshot test itself
+  (xmin/xmax/xip, the wire's 32-bit xid placed against the 64-bit snapshot by
+  signed distance) — never an LSN or timestamp heuristic.
+- The main beneficiaries: the replicated copy of a **self-write** (the fast path
+  marked at commit; when replication lags past the window, the copy used to cost
+  a second refresh — `subscription-selfwrite.md`), a **durable-slot replay**
+  after a restart (`durable-slots.md`: the initial run already read the replayed
+  transactions), and any change committing just before a refresh whose mark
+  arrives just after it started.
+
+Marks without a transaction (self-writes, reconnect resets, matview refreshes,
+`reload()`/`patch()`/navigation) are never dropped. Dropped marks count under
+`$metrics().live.deduped` (`observability.md`).
+
+### Count reuse
+
+A `PaginatedResult` refresh normally re-runs the total with the page (one
+statement, `count(*)` over the unlimited CTE). It skips the count and carries
+the previous total forward when every mark behind the refresh is
+**count-neutral**: an update (complete old image, i.e. `REPLICA IDENTITY FULL`
+or a self-write pre-image) whose verifiably-changed columns miss every column
+that decides which root rows exist — or any change on a table the root row set
+never depends on (read only through an include, `_count`, or a relation
+ordering). The footprint records that column set per table (`count`) alongside
+the level-2 read set: the compiler marks the projection, the ordering, include
+laterals and aggregate arguments as **count-neutral regions**, and everything
+else (root `where`, relation predicates, `distinct`, soft-delete guards,
+groupBy's `by`/`having`) counts. Doubt — inserts, deletes, truncates, incomplete
+identities, an unknowable read set — re-counts. A shared refresh reuses the
+total only when the leader and every rider qualify; the count-less statement is
+a distinct cache operation. `groupBy` reuses its group total under the same rule
+(aggregate arguments are neutral; `by`, `where`, `having` are not). Reused
+counts show as `$metrics().live.countsReused`.
+
 ### Emit contract
 
 For plain `Subscription` (findOne and non-paginated shapes):
@@ -195,14 +242,15 @@ For plain `Subscription` (findOne and non-paginated shapes):
   reconnect.
 
 `PaginatedResult` refreshes the current page (`data` + `count` together — they
-ride one statement, `query-compilation.md`); page navigation
-(`jump`/`next`/`prev`) is an immediate query outside the throttle window, and
-re-registration follows the page. `CursorPaginatedResult` refreshes the current
-window and recomputes `hasNext`/`hasPrev`/cursors; a deleted cursor row surfaces
-as the spec'd null-cursor state (`pagination.md`), not an error.
-`count`/`aggregate` subscriptions are plain `Subscription`s over their result
-shapes; a live `groupBy` rides `PaginatedResult` (groups stay offset-only —
-`pagination.md`), degenerating to one page without `pageSize`.
+ride one statement, `query-compilation.md` — unless the refresh qualifies for
+"Count reuse" above, in which case the slice runs alone and `count` is carried
+over); page navigation (`jump`/`next`/`prev`) is an immediate query outside the
+throttle window, and re-registration follows the page. `CursorPaginatedResult`
+refreshes the current window and recomputes `hasNext`/`hasPrev`/cursors; a
+deleted cursor row surfaces as the spec'd null-cursor state (`pagination.md`),
+not an error. `count`/`aggregate` subscriptions are plain `Subscription`s over
+their result shapes; a live `groupBy` rides `PaginatedResult` (groups stay
+offset-only — `pagination.md`), degenerating to one page without `pageSize`.
 
 Two utility types read a surface's parameters back out: `SubscriptionData<S>` is
 the type of a `data` emission (`{ data; count }` for `PaginatedResult`,
@@ -253,6 +301,8 @@ of them now so later milestones add no spec work.
 | Reconnect         | Mark all stale (temporary slot)              | At-most-once transport makes this the only correct answer; cheap relative to its guarantee. Durable slots: `durable-slots.md`. |
 | `last` flag       | Settled marker (no refresh pending)          | Gives UIs a skip-render signal; "final before destroy" duplicated the `destroy` event.                                         |
 | Emissions         | Full results                                 | Matches existing typings; diffing is IVM creep.                                                                                |
+| Redundant marks   | Dropped by snapshot visibility               | The statement's own snapshot + the wire xid is an exact test; LSN/timestamp comparisons only approximate it.                   |
+| Paginated total   | Re-counted unless every mark is neutral      | Column-level facts the matcher already has; the count-less statement halves the work of the common "edit a row" refresh.       |
 | Publication setup | CLI provisions, runtime verifies lazily      | Privilege separation; loud failure with the fix in the message.                                                                |
 
 ## Edge cases
@@ -313,6 +363,12 @@ of them now so later milestones add no spec work.
   this spec induces; both go through the probe → fix → pin loop.
 - Internal walker/scheduler structure (timer wheel vs. sorted deadlines, refresh
   queue) is unconstrained; only the pacing contract is.
+- Live queries need Postgres 13 or newer (`pg_current_snapshot()`). Modules:
+  `snapshot.ts` (snapshot parse + visibility, the `Marks` set), `live.ts`
+  (`markStale(id, xid, neutral)`, `observe`, `countNeutral`), `footprint.ts`
+  (`counted`/`count` per entry, `Ctx.neutral` regions), `matcher.ts` (the
+  neutral collector), `compile.ts`/`agg.ts` (`__snap` column, count-less
+  variants, `compileLiveOne`/`compileLiveCount`/`compileLiveAggregate`).
 - M4's acceptance matrix: invalidation correctness per command ×
   replica-identity mode (default/FULL/index), streamed-transaction abort
   handling, reconnect reset, throttle bounds under sustained write load, and

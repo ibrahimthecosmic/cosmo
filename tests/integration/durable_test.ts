@@ -342,10 +342,24 @@ test('M11 durable slots', async (t) => {
             ),
             'the initial query reads the committed state',
           );
-          // The replayed transaction marks the new registration: a refresh
-          // (emitUnchanged) with no further writes — over-refresh, the safe
-          // direction.
-          await labels.next('data');
+          // The replayed transaction reaches the new registration, but the
+          // initial query already read it: its mark is redundant and dropped
+          // rather than refreshing again (specs/subscriptions.md "Redundant
+          // marks") — the replay costs nothing when nothing was missed.
+          const deadline = Date.now() + 8000;
+          while (next.$metrics().live.transactions < 1) {
+            assert(Date.now() < deadline, 'the replay was never consumed');
+            await sleep(50);
+          }
+          assert(
+            next.$metrics().live.deduped >= 1,
+            'the replayed mark was dropped as already visible',
+          );
+          await labels.quiet(
+            'data',
+            400,
+            'no refresh for a replay already seen',
+          );
           labels.sub.destroy();
           await restarted.end();
           await untilInactive();

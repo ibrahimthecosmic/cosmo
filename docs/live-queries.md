@@ -226,6 +226,13 @@ const hot = calm.comment.count({
 hot table cannot stampede the pool. Custom app resolvers re-run on every refresh
 of a query that selects them; the throttle window is the cost lever there.
 
+Two things cosmo does on its own to keep refreshes cheap: a change the last
+refresh already read (its transaction was visible to that statement's snapshot)
+never schedules another refresh, and a paginated refresh skips `count(*)` when
+every change behind it was an update to columns that cannot move the total — an
+edit to a row's body, for instance, when the list filters and sorts on other
+columns. `$metrics().live.deduped` and `countsReused` show both at work.
+
 ## Errors and reconnects
 
 Two kinds of failure reach the `error` event, and neither is terminal:

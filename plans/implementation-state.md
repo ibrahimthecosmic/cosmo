@@ -107,6 +107,64 @@ are choices. Smaller open items (friction, gaps, ideas) live in
   ledger's states table, adoption with `baseline`, CI); `docs/README.md`,
   `docs/from-prisma.md`, root README and CLAUDE.md updated.
 
+## Redundant marks + count reuse (backlog B23/B24, 2026-09-06)
+
+The two spec-neutral subscription-efficiency items of the 2026-09-05 assessment,
+landed together; both are documented as new sections of `specs/subscriptions.md`
+("Redundant marks", "Count reuse") rather than new specs.
+
+- **Redundant marks (B23).** The backlog sketched an LSN comparison; the
+  implementation uses the exact test instead — every live statement reports its
+  own MVCC snapshot (`pg_current_snapshot()::text as __snap`, one column on the
+  one-row wrapper every live surface now shares) and every wire mark carries the
+  fork's top-level xid (`TransactionInfo.xid`, already exposed; no fork change).
+  `snapshot.ts#visibleIn` places the 32-bit wire xid against the 64-bit snapshot
+  by signed distance (`(xid − xmax_low) | 0`), so epoch boundaries are handled
+  the way Postgres orders xids. `live.ts` replaced the `rerun` flag with two
+  `Marks` sets per query — `pending` (what the next window answers; while
+  running, marks that landed mid-flight) and `causes` (what the in-flight
+  refresh answers). `observe(id, snapshot)` runs right after the statement
+  returns, for the leader and every rider, and prunes `pending`; what survives
+  starts the follow-up window, and `settled()` reads the pruned set. An idle
+  query with a known snapshot drops a visible wire mark on arrival. Anonymous
+  marks (self-write, reconnect, matview, `runNow`) are never dropped. Why
+  exactness matters: `pg_current_wal_lsn()` at statement time is not ordered
+  against the snapshot (a commit record can be written before the transaction is
+  visible), so an LSN rule could under-invalidate; the snapshot cannot.
+  Consequence pinned in `durable_test.ts`: a durable-slot replay after a restart
+  no longer costs a refresh (the initial run already saw it) — the test used to
+  assert the over-refresh, it now asserts `deduped`.
+- **Count reuse (B24).** The footprint gained `counted`/`count` per table: reads
+  made while `Ctx.neutral` is set (root projection + include laterals + ordering
+  in `buildLevelCore`; aggregate arguments + group ordering in
+  `compileGroupByLive`) join the level-2 `columns` set but not `count`; an
+  unmarked read counts — conservative by default. `TableReg.count` is
+  `ColumnSet | null` (null: the table never decides the root rows, so nothing on
+  it moves the count). `matchChange` takes an optional `neutral` collector; the
+  engine folds it per (transaction, query) into the mark. `ListLive` and
+  `GroupByLive` compile a `slim` variant (a third cache operation next to
+  `reg`/`run`) when the leader's and every rider's `causes` are neutral, reusing
+  `this.count`. Failed refreshes, `runNow`, inserts/deletes/truncates,
+  incomplete identities and CustomSql-in-where are all non-neutral, so a reused
+  count always descends from a real one. A same-value update is neutral (the
+  wire's changed set is empty) — correct, and a test pitfall.
+- **Live findOne changed transport.** `FindOneLive` now compiles through
+  `compileLiveOne` (json transport, `with q … limit 1`, the list wrapper) so a
+  miss still reports a snapshot; `CountLive`/`AggregateLive` wrap their plain
+  statements (`compileLiveCount`, `compileLiveAggregate`). No emitted-shape
+  change; the M4 matrix passed unchanged.
+- Counters: `$metrics().live.deduped`, `countsReused` (type + spec + doc).
+- Tests: `tests/unit/snapshot_test.ts` (parse, visibility incl. epoch boundary,
+  `Marks`), `live_compile_test.ts` (SQL pins for every live wrapper and both
+  slim variants), matcher neutrality cases, footprint count-set cases
+  (projection/order/include neutral; relation filter, distinct, groupBy
+  by/having counted); `live_test.ts` steps "count reuse" (friend_ships, FULL
+  identity: note update → slice-only statement + carried total; delete /
+  filter-column update → re-count; groupBy under `count(note)`) and "redundant
+  marks" (`concurrency: 1` + the slow place hog keeps the target waiting for the
+  slot while a second write commits: one refresh, `last: true`, no follow-up,
+  `deduped` bumped). Requires Postgres 13+ for live queries.
+
 ## Typed errors + observability (backlog B11/B12, 2026-09-05)
 
 Two specs written and closed the same day, the first two items of the 2026-09-05

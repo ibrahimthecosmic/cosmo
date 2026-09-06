@@ -22,7 +22,12 @@ import {
   membershipSignature,
   normalizeEq,
 } from '../../src/client/footprint.ts';
-import { compileFindMany, compileFindOne } from '../../src/client/compile.ts';
+import {
+  compileFindMany,
+  compileFindOne,
+  compileLiveList,
+} from '../../src/client/compile.ts';
+import { compileGroupByLive } from '../../src/client/agg.ts';
 import type { RowPlan } from '../../src/client/decode.ts';
 import type { ColumnMeta, CosmoMetadata } from '../../src/types/metadata.ts';
 
@@ -746,4 +751,79 @@ test("compile: a resolver's relation dep is a hop too", () => {
     { [source.alias]: 4, [depAlias]: [] },
   ]);
   assertEq([...keys.get('public.posts')![0].keys!], ['n:4'], 'keys extract');
+});
+
+// ---------------------- count sets (specs/pagination.md "Count reuse") -----
+
+function countSets(footprint: Footprint) {
+  return [...footprint].map(([key, entry]) => [key, {
+    counted: entry.counted,
+    count: entry.count === 'all' ? 'all' : [...entry.count].sort(),
+  }]);
+}
+
+test('footprint: projection, ordering and includes are count-neutral regions', () => {
+  const footprint: Footprint = new Map();
+  compileLiveList(ctx({ footprint }), model('user'), {
+    select: { id: true, name: true, posts: { select: { title: true } } },
+    where: { email: 'a@x.com' },
+    orderBy: { age: 'asc' },
+    pageSize: 10,
+  });
+  assertEq(countSets(footprint), [
+    // `id`/`name` (projection) and `age` (ordering) are read but cannot
+    // move the count; `email` filters.
+    ['public.users', { counted: true, count: ['email'] }],
+    // Read only through the include lateral: no change here moves the
+    // users count, inserts and deletes included.
+    ['public.posts', { counted: false, count: [] }],
+  ], 'list footprint');
+  const counts: Footprint = new Map();
+  compileLiveList(ctx({ footprint: counts }), model('user'), {
+    select: { id: true, _count: { select: { posts: true } } },
+    orderBy: { posts: { _count: 'desc' } },
+    pageSize: 10,
+  });
+  assertEq(countSets(counts), [
+    // No where: only inserts and deletes on users move the count.
+    ['public.users', { counted: true, count: [] }],
+    ['public.posts', { counted: false, count: [] }],
+  ], '_count projection and relation ordering are neutral too');
+});
+
+test('footprint: relation filters and distinct keep their tables counted', () => {
+  const footprint: Footprint = new Map();
+  compileLiveList(ctx({ footprint }), model('user'), {
+    where: { posts: { some: { published: true } } },
+    distinct: ['name'],
+    pageSize: 10,
+  });
+  assertEq(countSets(footprint), [
+    // `id` is the join key the relation predicate reads; `name` decides
+    // which rows survive DISTINCT ON.
+    ['public.users', { counted: true, count: ['id', 'name'] }],
+    // The predicate's subquery: join key, soft-delete guard, the filter.
+    ['public.posts', {
+      counted: true,
+      count: ['author_id', 'deleted_at', 'published'],
+    }],
+  ], 'where-side tables');
+});
+
+test('footprint: groupBy counts by/where/having, not aggregate arguments', () => {
+  const footprint: Footprint = new Map();
+  compileGroupByLive(ctx({ footprint }), model('post'), {
+    by: ['authorId'],
+    _sum: { views: true },
+    where: { published: true },
+    having: { _count: { _all: { gt: 1 } } },
+    orderBy: { _sum: { views: 'desc' } },
+    pageSize: 5,
+  });
+  assertEq(countSets(footprint), [
+    ['public.posts', {
+      counted: true,
+      count: ['author_id', 'deleted_at', 'published'],
+    }],
+  ], 'views only feeds sum()');
 });
