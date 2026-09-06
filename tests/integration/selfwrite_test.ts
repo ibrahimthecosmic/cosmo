@@ -82,7 +82,7 @@ test('M8 self-write fast path', async (t) => {
     `${readFixtureSql()}\n${readSeedSql()}`,
     async (url) => {
       const admin = postgres(url, { prepare: false });
-      const { dir: _dir, metadata } = await generateFixtureArtifacts(url);
+      const { metadata, metadataPath } = await generateFixtureArtifacts(url);
       // A live user nobody's subscription selects: the outside parent
       // (Carol is soft-deleted, so `connect` cannot reach her).
       const [{ id: outsider }] =
@@ -659,6 +659,8 @@ test('M8 self-write fast path', async (t) => {
             url,
             '--publication',
             'cosmo',
+            '--metadata',
+            metadataPath,
           ]);
           assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
           const online = makeClient({ throttle: 300 });

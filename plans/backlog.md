@@ -125,22 +125,21 @@ Ordered by where the cost goes. Items marked **spec-neutral** fit the current
 contracts; the last group needs a product decision because it touches the "the
 index holds no rows" non-goal of `subscriptions.md`.
 
-### B22 — Transport scales per process: narrow the publication, relay
+### B22 — Transport scales per process: the relay (deferred)
 
-- **What a user hits:** every client instance holds its own slot on a
-  `FOR ALL TABLES` publication — N app instances are N logical decoders each
-  decoding the whole WAL and each receiving every row change of every table,
-  watched or not. This is the scaling ceiling; it also rules out serverless
-  (nothing can hold a slot).
-- **Candidate fix, in steps:** (1) `subscription-setup` creates the publication
-  over the tables models cover instead of `FOR ALL TABLES`, and the fork takes a
-  watched-table predicate so unregistered tables are not parsed; (2)
-  `cosmo relay` — one process owns the slot and fans committed transactions out
-  to app instances over a socket; `LiveEngine.consume()` already takes one async
-  iterable per transaction, so the relay reproduces that shape (self-hosted
-  Prisma Pulse; also removes head-of-line coupling between instances and lets
-  serverless consumers subscribe); (3) later, move the trie into the relay so
-  matching runs once per transaction for all instances. Own spec.
+- **What a user hits:** every client instance holds its own slot — N app
+  instances are N logical decoders; nothing serverless can subscribe; every app
+  role needs `REPLICATION`.
+- **Done (2026-09-06):** step 1 — `subscription-setup` reconciles a `FOR TABLE`
+  publication from the metadata artifact (`publish_via_partition_root` on, which
+  also fixed partitioned models never seeing leaf changes), and the runtime
+  checks membership at transport start (`specs/relay.md` "Step 1").
+- **Deferred:** step 2, `cosmo relay` — fully designed in `specs/relay.md`
+  (WebSocket fan-out, text+OID values decoded by the app, ack on fan-out,
+  bounded replay buffer, per-connection table filtering, two fork options).
+  Worth building once a deployment passes ~10 live-query instances per database,
+  needs serverless consumers, or must keep `REPLICATION` off app roles. Step 3
+  (matching inside the relay) stays future work in that spec.
 
 ### B25 — Dedup in-flight initial runs (spec-neutral)
 
@@ -196,9 +195,9 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: the B22 relay spec next (the only item that changes which
-deployments cosmo can serve), then B25–B27. B11 (typed errors) and B12
-(observability) landed 2026-09-05 — `specs/errors.md`, `specs/observability.md`;
-B23 (redundant-mark dedup, by snapshot visibility rather than LSN) and B24
-(count reuse) landed 2026-09-06 — `specs/subscriptions.md` "Redundant marks" /
-"Count reuse".
+Suggested order: B25–B27 (spec-neutral efficiency), with B14 / B13 the
+user-facing gaps most likely to bite first; the B22 relay waits for a deployment
+that needs it. B11 (typed errors) and B12 (observability) landed 2026-09-05 —
+`specs/errors.md`, `specs/observability.md`; B23 (redundant-mark dedup, by
+snapshot visibility rather than LSN) and B24 (count reuse) landed 2026-09-06 —
+`specs/subscriptions.md` "Redundant marks" / "Count reuse".

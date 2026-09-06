@@ -193,9 +193,20 @@ side never needs to match DB spelling.
 
 ### `cosmo subscription-setup`
 
-Creates the publication (`CREATE PUBLICATION <name> FOR ALL TABLES` — covers
-truncate by default) if missing, and applies replica identity changes the user
-requests (`--replica-identity-full <table>…`, and `--tenant-key <column>` /
+Reconciles the publication with the tables the models cover (`relay.md` "Step
+1"): reads the metadata artifact (`cosmo.json#metadata`), takes every model of
+kind table / partitioned table plus every i18n shadow table, and creates
+`CREATE PUBLICATION <name> FOR TABLE … WITH (publish_via_partition_root
+= true)`
+(truncate covered by default) when the publication is missing, or
+`ALTER PUBLICATION … ADD TABLE` / `DROP TABLE` it into agreement when it exists
+as a table list — re-run it after adding a model. Every change is logged; a
+table the database lacks is reported and skipped. An existing `FOR ALL TABLES`
+publication is reported and left alone; `--narrow` drops and recreates it as a
+table list (every consumer reconnects once), `--all-tables` creates the
+`FOR ALL TABLES` form without an artifact and skips reconciliation. It also
+applies replica identity changes the user requests
+(`--replica-identity-full <table>…`, and `--tenant-key <column>` /
 `cosmo.json#subscription.tenantKey`: for every table carrying that column and a
 primary key, create a unique index over `(pk…, <column>)` named
 `<table>_cosmo_ri` if absent and set `REPLICA IDENTITY USING INDEX` on it —
@@ -218,17 +229,18 @@ reuses the slot, never drops it).
 
 ## Decisions
 
-| Decision           | Choice                                        | Why                                                                                       |
-| ------------------ | --------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Round-trip         | Split files: generated base + user entry      | Zero merge logic; the type system itself flags conflicts; pull stays a sync tool forever. |
-| Model form         | Interfaces only                               | Matches the type layer; classes reverted after weighing hydration cost (interview).       |
-| Extraction         | TS checker, not syntax                        | Tags hide behind aliases; only semantic type identity is reliable.                        |
-| generate needs DB? | No — reads pull's introspection cache         | Metadata generation works offline/CI; only pull talks to Postgres.                        |
-| Entry-file stubs   | Append-only scaffold, `--no-scaffold` opt-out | New tables appear without hand-wiring, and pull still never modifies existing user lines. |
-| Pull layout        | Single file default, `--split` optional       | Simple diffs and one import for most schemas; per-model files when scale demands.         |
-| Config             | `cosmo.json`, flags override, `env:` URLs     | Shared paths across commands without repeated flags; no credentials in the file.          |
-| Publication setup  | Dedicated CLI command, runtime verifies only  | Elevated privileges belong to an explicit operator action, not client startup.            |
-| Naming             | Pascal/camel with mapping in metadata         | Idiomatic TS models; the mapping layer already exists for free in metadata.               |
+| Decision           | Choice                                        | Why                                                                                           |
+| ------------------ | --------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Round-trip         | Split files: generated base + user entry      | Zero merge logic; the type system itself flags conflicts; pull stays a sync tool forever.     |
+| Model form         | Interfaces only                               | Matches the type layer; classes reverted after weighing hydration cost (interview).           |
+| Extraction         | TS checker, not syntax                        | Tags hide behind aliases; only semantic type identity is reliable.                            |
+| generate needs DB? | No — reads pull's introspection cache         | Metadata generation works offline/CI; only pull talks to Postgres.                            |
+| Entry-file stubs   | Append-only scaffold, `--no-scaffold` opt-out | New tables appear without hand-wiring, and pull still never modifies existing user lines.     |
+| Pull layout        | Single file default, `--split` optional       | Simple diffs and one import for most schemas; per-model files when scale demands.             |
+| Config             | `cosmo.json`, flags override, `env:` URLs     | Shared paths across commands without repeated flags; no credentials in the file.              |
+| Publication setup  | Dedicated CLI command, runtime verifies only  | Elevated privileges belong to an explicit operator action, not client startup.                |
+| Publication form   | `FOR TABLE` from the artifact, reconciled     | The artifact is the exact model-covered set; unmodeled tables are never decoded (`relay.md`). |
+| Naming             | Pascal/camel with mapping in metadata         | Idiomatic TS models; the mapping layer already exists for free in metadata.                   |
 
 ## Edge cases
 

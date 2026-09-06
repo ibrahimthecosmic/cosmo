@@ -82,36 +82,309 @@ test('subscription-setup', async (t) => {
       `;
       return rows[0] as { ident: string; index: string | null };
     };
+    const artifactDir = makeProjectDir();
     try {
-      await t.step('creates the publication (FOR ALL TABLES)', async () => {
-        const result = await runCli(['subscription-setup', '--url', url]);
-        assert(result.code === 0, `setup failed: ${result.err}`);
-        assertContains(result.out, 'created publication "cosmo"');
-        const rows = await sql`
-          SELECT puballtables, pubtruncate FROM pg_publication
-          WHERE pubname = 'cosmo'
+      // A metadata artifact the reconcile reads (only `models[*].{kind,
+      // schema, table, i18n}` matter): two schemas, an i18n shadow table, a
+      // shadow that is also a model's table (dedup), a view (unpublishable)
+      // and a table the database does not have (metadata ahead of schema).
+      const artifact = (name: string, source: string) => {
+        const path = join(artifactDir, name);
+        writeFileSync(path, source);
+        return path;
+      };
+      const model = (
+        schema: string,
+        table: string,
+        kind = 'table',
+        extra = '',
+      ) =>
+        `{ schema: '${schema}', table: '${table}', kind: '${kind}'${extra} }`;
+      const artifactPath = artifact(
+        'cosmo.metadata.ts',
+        `export const metadata = { version: 1, models: {
+          user: ${model('public', 'users')},
+          authUser: ${model('auth', 'users')},
+          project: ${
+          model(
+            'public',
+            'projects',
+            'table',
+            ", i18n: { schema: 'auth', table: 'sessions' }",
+          )
+        },
+          org: ${
+          model(
+            'public',
+            'orgs',
+            'table',
+            ", i18n: { schema: 'public', table: 'users' }",
+          )
+        },
+          stats: ${model('public', 'stats', 'view')},
+          ghost: ${model('public', 'ghost', 'partitionedTable')},
+        } };\n`,
+      );
+      const MODEL_TABLES = [
+        'auth.sessions',
+        'auth.users',
+        'public.orgs',
+        'public.projects',
+        'public.users',
+      ];
+      const published = async (publication: string) => {
+        const rows = await sql<{ name: string }[]>`
+          SELECT n.nspname || '.' || c.relname AS name
+          FROM pg_publication_rel r
+            JOIN pg_publication p ON p.oid = r.prpubid
+            JOIN pg_class c ON c.oid = r.prrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE p.pubname = ${publication}
+          ORDER BY 1
         `;
-        assert(rows.length === 1, 'publication row exists');
-        assert(rows[0].puballtables === true, 'FOR ALL TABLES');
-        assert(rows[0].pubtruncate === true, 'truncate covered');
-      });
+        return rows.map((row) => row.name);
+      };
+      const publicationRow = async (publication: string) => {
+        const rows = await sql<
+          { allTables: boolean; viaRoot: boolean; truncate: boolean }[]
+        >`
+          SELECT puballtables AS "allTables", pubviaroot AS "viaRoot",
+                 pubtruncate AS "truncate"
+          FROM pg_publication WHERE pubname = ${publication}
+        `;
+        return rows[0];
+      };
 
-      await t.step('second run reports the existing publication', async () => {
-        const result = await runCli(['subscription-setup', '--url', url]);
-        assert(result.code === 0, `setup failed: ${result.err}`);
-        assertContains(result.out, 'publication "cosmo" exists');
-      });
+      await t.step(
+        '--all-tables creates a FOR ALL TABLES publication',
+        async () => {
+          const result = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--all-tables',
+          ]);
+          assert(result.code === 0, `setup failed: ${result.err}`);
+          assertContains(
+            result.out,
+            'created publication "cosmo" (FOR ALL TABLES)',
+          );
+          const row = await publicationRow('cosmo');
+          assert(row !== undefined, 'publication row exists');
+          assert(row.allTables === true, 'FOR ALL TABLES');
+          assert(row.truncate === true, 'truncate covered');
+        },
+      );
 
-      await t.step('--publication names the publication', async () => {
+      await t.step(
+        'an existing FOR ALL TABLES publication is left alone',
+        async () => {
+          const plain = await runCli(['subscription-setup', '--url', url]);
+          assert(plain.code === 0, `setup failed: ${plain.err}`);
+          assertContains(
+            plain.out,
+            'publication "cosmo" exists (FOR ALL TABLES; pass --narrow to publish only the model tables)',
+          );
+          const again = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--all-tables',
+          ]);
+          assert(again.code === 0, `setup failed: ${again.err}`);
+          assertContains(
+            again.out,
+            'publication "cosmo" exists — --all-tables applies only when creating',
+          );
+          assert((await publicationRow('cosmo')).allTables, 'still FOR ALL');
+        },
+      );
+
+      await t.step(
+        'a new publication needs the metadata artifact',
+        async () => {
+          const result = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--publication',
+            'live_queries',
+          ]);
+          assert(result.code === 1, 'no metadata is an error');
+          assertContains(result.err, 'no metadata artifact configured');
+          assertContains(result.err, '--all-tables');
+          assert(
+            (await publicationRow('live_queries')) === undefined,
+            'nothing created',
+          );
+        },
+      );
+
+      await t.step(
+        '--metadata creates a table list over the model tables',
+        async () => {
+          const result = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--publication',
+            'live_queries',
+            '--metadata',
+            artifactPath,
+          ]);
+          assert(result.code === 0, `setup failed: ${result.err}`);
+          assertContains(
+            result.out,
+            'public.ghost: skipped — not in the database',
+          );
+          assertContains(
+            result.out,
+            'created publication "live_queries" for 5 model tables',
+          );
+          const row = await publicationRow('live_queries');
+          assert(row.allTables === false, 'a table list');
+          assert(row.viaRoot === true, 'publish_via_partition_root');
+          assert(row.truncate === true, 'truncate covered');
+          assert(
+            JSON.stringify(await published('live_queries')) ===
+              JSON.stringify(MODEL_TABLES),
+            `published ${(await published('live_queries')).join(', ')}`,
+          );
+        },
+      );
+
+      await t.step(
+        '--narrow recreates FOR ALL TABLES as a table list',
+        async () => {
+          const result = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--narrow',
+            '--metadata',
+            artifactPath,
+          ]);
+          assert(result.code === 0, `setup failed: ${result.err}`);
+          assertContains(
+            result.out,
+            'dropped publication "cosmo" (FOR ALL TABLES) to recreate it as a table list',
+          );
+          assertContains(
+            result.out,
+            'created publication "cosmo" for 5 model tables',
+          );
+          assert((await publicationRow('cosmo')).allTables === false, 'narrow');
+        },
+      );
+
+      await t.step('a current publication is reported up to date', async () => {
         const result = await runCli([
           'subscription-setup',
           '--url',
           url,
-          '--publication',
-          'live_queries',
+          '--metadata',
+          artifactPath,
         ]);
         assert(result.code === 0, `setup failed: ${result.err}`);
-        assertContains(result.out, 'created publication "live_queries"');
+        assertContains(
+          result.out,
+          'publication "cosmo" is up to date (5 model tables)',
+        );
+      });
+
+      await t.step('reconcile: add, drop, partition root', async () => {
+        await sql`ALTER PUBLICATION cosmo DROP TABLE users`;
+        await sql`ALTER PUBLICATION cosmo ADD TABLE tokens`;
+        await sql`ALTER PUBLICATION cosmo SET (publish_via_partition_root = false)`;
+        const result = await runCli([
+          'subscription-setup',
+          '--url',
+          url,
+          '--metadata',
+          artifactPath,
+        ]);
+        assert(result.code === 0, `setup failed: ${result.err}`);
+        assertContains(result.out, 'public.users → added');
+        assertContains(
+          result.out,
+          'public.tokens → dropped (no model covers it)',
+        );
+        assertContains(
+          result.out,
+          'publication "cosmo" → publish_via_partition_root',
+        );
+        assert(!result.out.includes('up to date'), 'changes were reported');
+        assert(
+          JSON.stringify(await published('cosmo')) ===
+            JSON.stringify(MODEL_TABLES),
+          'membership restored',
+        );
+        assert((await publicationRow('cosmo')).viaRoot, 'root publishing on');
+      });
+
+      await t.step('a single model table reads singular', async () => {
+        const solo = artifact(
+          'solo.metadata.ts',
+          `export const metadata = { version: 1, models: { org: ${
+            model('public', 'orgs')
+          } } };\n`,
+        );
+        const flags = [
+          '--url',
+          url,
+          '--publication',
+          'solo',
+          '--metadata',
+          solo,
+        ];
+        const created = await runCli(['subscription-setup', ...flags]);
+        assert(created.code === 0, `setup failed: ${created.err}`);
+        assertContains(
+          created.out,
+          'created publication "solo" for 1 model table',
+        );
+        const again = await runCli(['subscription-setup', ...flags]);
+        assert(again.code === 0, `setup failed: ${again.err}`);
+        assertContains(
+          again.out,
+          'publication "solo" is up to date (1 model table)',
+        );
+      });
+
+      await t.step('unusable artifacts are errors', async () => {
+        const viewsOnly = artifact(
+          'views.metadata.ts',
+          `export const metadata = { version: 1, models: { stats: ${
+            model('public', 'stats', 'view')
+          } } };\n`,
+        );
+        const noExport = artifact(
+          'nothing.metadata.ts',
+          'export const other = 1;\n',
+        );
+        const missing = join(artifactDir, 'absent.metadata.ts');
+        const cases: [string, string][] = [
+          [viewsOnly, 'declares no table-backed model — nothing to publish'],
+          [noExport, 'does not export a cosmo metadata artifact'],
+          [missing, 'cannot load the metadata artifact'],
+        ];
+        for (const [path, message] of cases) {
+          const result = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--publication',
+            'unusable',
+            '--metadata',
+            path,
+          ]);
+          assert(result.code === 1, `${path} is an error`);
+          assertContains(result.err, message);
+        }
+        assert(
+          (await publicationRow('unusable')) === undefined,
+          'nothing created',
+        );
       });
 
       await t.step('--replica-identity-full applies (repeatable)', async () => {
@@ -119,6 +392,8 @@ test('subscription-setup', async (t) => {
           'subscription-setup',
           '--url',
           url,
+          '--metadata',
+          artifactPath,
           '--replica-identity-full',
           'users',
           '--replica-identity-full',
@@ -143,6 +418,8 @@ test('subscription-setup', async (t) => {
           'subscription-setup',
           '--url',
           url,
+          '--metadata',
+          artifactPath,
           '--tenant-key',
           'org_id',
         ]);
@@ -239,6 +516,8 @@ test('subscription-setup', async (t) => {
           'subscription-setup',
           '--url',
           url,
+          '--metadata',
+          artifactPath,
           '--tenant-key',
           'org_id',
         ]);
@@ -268,6 +547,8 @@ test('subscription-setup', async (t) => {
           'subscription-setup',
           '--url',
           url,
+          '--metadata',
+          artifactPath,
           '--tenant-key',
           'tenant_uuid',
         ]);
@@ -279,7 +560,10 @@ test('subscription-setup', async (t) => {
         const dir = makeProjectDir();
         writeFileSync(
           join(dir, 'cosmo.json'),
-          JSON.stringify({ subscription: { tenantKey: 'org_id' } }),
+          JSON.stringify({
+            metadata: artifactPath,
+            subscription: { tenantKey: 'org_id' },
+          }),
         );
         // Config-driven: the same provisioning report (already done).
         let result = await runCli(['subscription-setup', '--url', url], {
@@ -384,6 +668,7 @@ test('subscription-setup', async (t) => {
         rmSync(dir, { recursive: true });
       });
     } finally {
+      rmSync(artifactDir, { recursive: true });
       await sql.end();
     }
   });

@@ -31,8 +31,8 @@ Usage:
                                       base interfaces + introspection cache.
   cosmo generate [options]            Extract the metadata artifact from the
                                       final model interfaces.
-  cosmo subscription-setup [options]  Create the publication / set replica
-                                      identities for live queries.
+  cosmo subscription-setup [options]  Reconcile the publication with the
+                                      model tables / set replica identities.
   cosmo migrate [options]             Apply pending SQL migration files, then
                                       pull and report artifact drift.
   cosmo migrate status                List applied / pending / modified files
@@ -56,6 +56,10 @@ Options:
   --check                generate: verify the artifact is current; exit 1 on
                          drift instead of writing.
   --publication <name>   subscription-setup: publication name (default: cosmo).
+  --narrow               subscription-setup: recreate an existing FOR ALL
+                         TABLES publication as the model table list.
+  --all-tables           subscription-setup: create a FOR ALL TABLES
+                         publication instead (no metadata artifact needed).
   --replica-identity-full <table>
                          subscription-setup: set REPLICA IDENTITY FULL
                          (repeatable).
@@ -176,11 +180,17 @@ export async function main(args: string[]): Promise<number> {
         });
       }
       case 'subscription-setup': {
-        const { config } = loadConfig(getCwd(), values.config);
+        const { config, dir } = loadConfig(getCwd(), values.config);
         const url = requireUrl(resolveUrl(config, values.url));
         await subscriptionSetup({
           url,
           publication: values.publication ?? config.publication ?? 'cosmo',
+          metadataPath: values.metadata ??
+            (config.metadata !== undefined
+              ? resolvePath(dir, config.metadata)
+              : undefined),
+          narrow: values.narrow === true,
+          allTables: values['all-tables'] === true,
           replicaIdentityFull: values['replica-identity-full'] ?? [],
           tenantKey: values['tenant-key'] ?? config.subscription?.tenantKey,
           dropSlot: values['drop-slot'],
@@ -297,6 +307,8 @@ function parseCliArgs(args: string[]) {
       'no-scaffold': { type: 'boolean' },
       check: { type: 'boolean' },
       publication: { type: 'string' },
+      narrow: { type: 'boolean' },
+      'all-tables': { type: 'boolean' },
       'replica-identity-full': { type: 'string', multiple: true },
       'tenant-key': { type: 'string' },
       'drop-slot': { type: 'string' },

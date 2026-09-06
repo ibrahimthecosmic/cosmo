@@ -328,7 +328,7 @@ export function readSeedSql(): string {
 export async function generateFixtureArtifacts(
   url: string,
   entrySource: (importSource: string) => string = fixtureEntrySource,
-): Promise<{ dir: string; metadata: CosmoMetadata }> {
+): Promise<{ dir: string; metadataPath: string; metadata: CosmoMetadata }> {
   const dir = makeProjectDir();
   const importSource = importSourceFor(dir);
   const base = join(dir, 'models.base.ts');
@@ -358,7 +358,7 @@ export async function generateFixtureArtifacts(
     `generate failed: ${generate.err}\n${generate.out}`,
   );
   const metadata = (await import(`file://${metadataPath}`)).metadata;
-  return { dir, metadata };
+  return { dir, metadataPath, metadata };
 }
 
 export function assert(condition: boolean, message: string): asserts condition {

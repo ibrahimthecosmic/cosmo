@@ -38,6 +38,9 @@ export interface TableInfo {
   metaFull: boolean;
   /** Drift warning already emitted for this table. */
   warned: boolean;
+  /** A table (or partitioned parent) a publication can carry — what the
+   * engine verifies against the publication; views cannot be published. */
+  publishable: boolean;
 }
 
 export function buildTableInfos(schema: RuntimeSchema): Map<string, TableInfo> {
@@ -52,6 +55,8 @@ export function buildTableInfos(schema: RuntimeSchema): Map<string, TableInfo> {
       byDbColumn,
       metaFull: model.meta.replicaIdentity === 'full',
       warned: false,
+      publishable: model.meta.kind === 'table' ||
+        model.meta.kind === 'partitionedTable',
     });
     const i18n = model.meta.i18n;
     if (i18n === undefined) continue;
@@ -80,6 +85,7 @@ export function buildTableInfos(schema: RuntimeSchema): Map<string, TableInfo> {
       byDbColumn: shadow,
       metaFull: false,
       warned: false,
+      publishable: true,
     });
   }
   return infos;

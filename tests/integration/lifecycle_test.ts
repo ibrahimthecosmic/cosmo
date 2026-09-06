@@ -77,7 +77,14 @@ test('M12 client lifecycle', async (t) => {
     async (url) => {
       const admin = postgres(url, { prepare: false });
       const { metadata } = await generateFixtureArtifacts(url);
-      const setup = await runCli(['subscription-setup', '--url', url]);
+      // FOR ALL TABLES here: the one suite exercising the runtime's
+      // no-membership-check path (specs/relay.md "Step 1").
+      const setup = await runCli([
+        'subscription-setup',
+        '--url',
+        url,
+        '--all-tables',
+      ]);
       assert(setup.code === 0, `setup failed: ${setup.err}`);
       const custom = {
         user: {

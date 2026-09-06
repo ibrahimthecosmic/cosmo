@@ -49,6 +49,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`migrations.md`](migrations.md)                           | `cosmo migrate`: hand-written SQL files applied in order with a checksummed ledger, per-file transactions, `status`/`new`/`baseline`, then `pull`.                                     |
 | [`errors.md`](errors.md)                                   | typed errors: `DatabaseError` subclasses per SQLSTATE class with model vocabulary (unique, FK, not-null, check, exclusion, concurrency, data), `NotFoundError`; the pass-through rule. |
 | [`observability.md`](observability.md)                     | the read-only `onQuery` hook, `toSQL()` on every lazy query, `$metrics()` counters for statements, cache and the live engine.                                                          |
+| [`relay.md`](relay.md)                                     | narrow `FOR TABLE` publication reconciled from metadata (landed); `cosmo relay`, one durable slot per database fanned out over WebSocket (designed, deferred).                         |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a
 table" is the supported modeling — see `tests/models.ts`) and **RLS/session

@@ -99,8 +99,14 @@ test('M11 durable slots', async (t) => {
     `${readFixtureSql()}\n${readSeedSql()}`,
     async (url) => {
       const admin = postgres(url, { prepare: false });
-      const { metadata } = await generateFixtureArtifacts(url);
-      const setup = await runCli(['subscription-setup', '--url', url]);
+      const { metadata, metadataPath } = await generateFixtureArtifacts(url);
+      const setup = await runCli([
+        'subscription-setup',
+        '--url',
+        url,
+        '--metadata',
+        metadataPath,
+      ]);
       assert(setup.code === 0, `setup failed: ${setup.err}`);
       const custom = {
         user: {

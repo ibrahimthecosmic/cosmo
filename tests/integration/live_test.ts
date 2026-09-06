@@ -133,7 +133,7 @@ test('M4 live queries', async (t) => {
       await admin.unsafe(
         'CREATE TABLE big_refs (id serial PRIMARY KEY, user_id bigint NOT NULL REFERENCES users (id))',
       );
-      const { dir: _dir, metadata } = await generateFixtureArtifacts(
+      const { metadata, metadataPath } = await generateFixtureArtifacts(
         url,
         liveEntrySource,
       );
@@ -277,6 +277,8 @@ test('M4 live queries', async (t) => {
           url,
           '--publication',
           'cosmo',
+          '--metadata',
+          metadataPath,
         ]);
         assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
         sentinel = client.counter.count({ subscribe: true }) as Loose;
@@ -303,6 +305,101 @@ test('M4 live queries', async (t) => {
         counterRows = Math.max(counterRows, sentinelSeen);
         await sleep(150); // drain trailing sentinel windows
       });
+
+      // ---------------- the narrow publication (specs/relay.md "Step 1") --
+
+      await t.step(
+        'publication membership: a model the publication misses fails loudly',
+        async () => {
+          const [{ viaRoot, allTables }] = await admin`
+            select pubviaroot as "viaRoot", puballtables as "allTables"
+            from pg_publication where pubname = 'cosmo'
+          `;
+          assert(allTables === false, 'a table list, not FOR ALL TABLES');
+          assert(viaRoot === true, 'publish_via_partition_root is on');
+          // Membership is read when a client's transport starts: a model the
+          // publication misses at that point is the "added a model, forgot
+          // subscription-setup" case.
+          await admin`alter publication cosmo drop table labels`;
+          const fresh = createClient({
+            cache: CACHE_OPTIONS,
+            connection: url,
+            metadata,
+            custom: custom as never,
+            subscribe: { throttle: 30 },
+          }) as Loose;
+          const lonely = watch(fresh.label.findMany({ subscribe: true }));
+          // The initial answer is unconditional…
+          await lonely.next('data');
+          // …and the missing table is one actionable error.
+          const failure = await lonely.seen('error');
+          assertContains(
+            (failure.args[0] as Error).message,
+            'publication "cosmo" does not cover "public.labels"',
+          );
+          assertContains(
+            (failure.args[0] as Error).message,
+            'cosmo subscription-setup --publication cosmo',
+          );
+          // A model on a published table is unaffected.
+          const fine = watch(fresh.payment.count({ subscribe: true }));
+          await fine.next('data');
+          await fine.quiet('error', 200, 'published tables pass');
+          fine.sub.destroy();
+          lonely.sub.destroy();
+          // Reconciling puts the table back; the same client re-checks the
+          // doubtful table on the next subscribe and goes live.
+          const setup = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--metadata',
+            metadataPath,
+          ]);
+          assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
+          assertContains(setup.out, 'public.labels → added');
+          const again = watch(fresh.label.count({ subscribe: true }));
+          await again.next('data');
+          const before = again.count('data');
+          let n = 0;
+          while (again.count('data') === before) {
+            await admin`insert into labels (name) values (${
+              'republished-' + n++
+            })`;
+            await sleep(250);
+            assert(n < 30, 'republished table never went live');
+          }
+          await again.quiet('error', 200, 'no error once published');
+          again.sub.destroy();
+          await fresh.$disconnect();
+        },
+      );
+
+      await t.step(
+        'partitioned model: leaf changes arrive under the parent',
+        async () => {
+          const w = watch(client.pageView.count({ subscribe: true }));
+          const before = (await w.next('data')).args[0] as number;
+          await admin`insert into page_views (occurred_at, path)
+                    values ('2026-06-01', '/relay')`;
+          const after = await w.next('data');
+          assert(after.args[0] === before + 1, 'partition insert refreshed');
+          w.sub.destroy();
+        },
+      );
+
+      await t.step(
+        'materialized view: outside the publication, refreshed by $refresh',
+        async () => {
+          const w = watch(client.trendingArticle.count({ subscribe: true }));
+          await w.next('data');
+          // Not a publishable table: no membership check, no error.
+          await w.quiet('error', 200, 'matview needs no publication entry');
+          await client.trendingArticle.$refresh();
+          await w.next('data');
+          w.sub.destroy();
+        },
+      );
 
       // ---------------- statement cache (specs/statement-cache.md) --------
 

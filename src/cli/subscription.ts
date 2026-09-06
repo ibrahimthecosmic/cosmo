@@ -1,13 +1,24 @@
-// `cosmo subscription-setup` (specs/cli.md): create the publication if
-// missing and apply requested replica-identity changes. An explicit operator
-// action — the runtime only verifies, lazily, at first `subscribe()`.
+// `cosmo subscription-setup` (specs/cli.md, specs/relay.md "Step 1"):
+// reconcile the publication with the tables the models cover and apply
+// requested replica-identity changes. An explicit operator action — the
+// runtime only verifies, lazily, at first `subscribe()`.
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
+import { pathToFileURL } from 'node:url';
+import type { CosmoMetadata } from '../types/metadata.ts';
 import { CliError } from './config.ts';
 
 export interface SubscriptionSetupOptions {
   url: string;
   publication: string;
+  /** The metadata artifact (`cosmo.json#metadata`) — the source of the
+   * model table set the publication is reconciled with. */
+  metadataPath?: string;
+  /** Recreate an existing `FOR ALL TABLES` publication as a table list. */
+  narrow?: boolean;
+  /** Create the pre-relay `FOR ALL TABLES` publication (no metadata needed)
+   * and skip reconciliation. */
+  allTables?: boolean;
   /** Drop this durable replication slot and do nothing else
    * (specs/durable-slots.md "Lifecycle"). */
   dropSlot?: string;
@@ -30,20 +41,7 @@ export async function subscriptionSetup(
       await dropSlot(sql, options.dropSlot, options.log);
       return;
     }
-    const existing = await sql`
-      SELECT 1 FROM pg_publication WHERE pubname = ${options.publication}
-    `;
-    if (existing.length === 0) {
-      // FOR ALL TABLES — covers truncate by default (specs/cli.md).
-      await sql`CREATE PUBLICATION ${sql(options.publication)} FOR ALL TABLES`;
-      options.log(
-        `cosmo subscription-setup: created publication "${options.publication}"`,
-      );
-    } else {
-      options.log(
-        `cosmo subscription-setup: publication "${options.publication}" exists`,
-      );
-    }
+    await reconcilePublication(sql, options);
     for (const table of options.replicaIdentityFull) {
       await sql`ALTER TABLE ${sql(table)} REPLICA IDENTITY FULL`;
       options.log(
@@ -56,6 +54,202 @@ export async function subscriptionSetup(
   } finally {
     await sql.end();
   }
+}
+
+// ---------------------- the publication ----------------------
+
+interface PublicationRow {
+  allTables: boolean;
+  viaRoot: boolean;
+}
+
+/** Create or reconcile the publication (specs/relay.md "Step 1"): a table
+ * list over the models' tables, `publish_via_partition_root` on so leaf
+ * changes arrive under the parent's name; an existing `FOR ALL TABLES`
+ * publication is left alone unless `--narrow` recreates it. Every change is
+ * logged, nothing is silent. */
+async function reconcilePublication(
+  sql: Sql,
+  options: SubscriptionSetupOptions,
+): Promise<void> {
+  const { publication, log } = options;
+  const existing = await sql<PublicationRow[]>`
+    SELECT puballtables AS "allTables", pubviaroot AS "viaRoot"
+    FROM pg_publication WHERE pubname = ${publication}
+  `;
+  if (options.allTables === true) {
+    if (existing.length === 0) {
+      // Covers truncate by default (specs/cli.md).
+      await sql`CREATE PUBLICATION ${sql(publication)} FOR ALL TABLES`;
+      log(
+        `cosmo subscription-setup: created publication "${publication}" (FOR ALL TABLES)`,
+      );
+    } else {
+      log(
+        `cosmo subscription-setup: publication "${publication}" exists — --all-tables applies only when creating`,
+      );
+    }
+    return;
+  }
+  if (existing.length > 0 && existing[0].allTables) {
+    if (options.narrow !== true) {
+      log(
+        `cosmo subscription-setup: publication "${publication}" exists (FOR ALL TABLES; pass --narrow to publish only the model tables)`,
+      );
+      return;
+    }
+    // Postgres cannot alter between the two forms; every consumer of the
+    // publication reconnects once (a durable slot resumes).
+    await sql`DROP PUBLICATION ${sql(publication)}`;
+    log(
+      `cosmo subscription-setup: dropped publication "${publication}" (FOR ALL TABLES) to recreate it as a table list`,
+    );
+  }
+  const wanted = await modelTables(sql, options);
+  if (existing.length === 0 || existing[0].allTables) {
+    await sql`CREATE PUBLICATION ${sql(publication)} FOR TABLE ${
+      sql(wanted.map(qualified))
+    } WITH (publish_via_partition_root = true)`;
+    log(
+      `cosmo subscription-setup: created publication "${publication}" for ${wanted.length} model table${
+        wanted.length === 1 ? '' : 's'
+      }`,
+    );
+    return;
+  }
+  // The explicit membership list — what ADD/DROP TABLE manipulates
+  // (pg_publication_tables would expand partitions).
+  const published = await sql<{ schema: string; table: string }[]>`
+    SELECT n.nspname AS schema, c.relname AS table
+    FROM pg_publication_rel r
+      JOIN pg_publication p ON p.oid = r.prpubid
+      JOIN pg_class c ON c.oid = r.prrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE p.pubname = ${publication}
+    ORDER BY n.nspname, c.relname
+  `;
+  const have = new Set(published.map(qualified));
+  const want = new Set(wanted.map(qualified));
+  let changes = 0;
+  for (const table of wanted) {
+    if (have.has(qualified(table))) continue;
+    await sql`ALTER PUBLICATION ${sql(publication)} ADD TABLE ${
+      sql(qualified(table))
+    }`;
+    log(`cosmo subscription-setup: ${qualified(table)} → added`);
+    changes++;
+  }
+  for (const table of published) {
+    if (want.has(qualified(table))) continue;
+    await sql`ALTER PUBLICATION ${sql(publication)} DROP TABLE ${
+      sql(qualified(table))
+    }`;
+    log(
+      `cosmo subscription-setup: ${
+        qualified(table)
+      } → dropped (no model covers it)`,
+    );
+    changes++;
+  }
+  if (!existing[0].viaRoot) {
+    await sql`ALTER PUBLICATION ${
+      sql(publication)
+    } SET (publish_via_partition_root = true)`;
+    log(
+      `cosmo subscription-setup: publication "${publication}" → publish_via_partition_root`,
+    );
+    changes++;
+  }
+  if (changes === 0) {
+    log(
+      `cosmo subscription-setup: publication "${publication}" is up to date (${wanted.length} model table${
+        wanted.length === 1 ? '' : 's'
+      })`,
+    );
+  }
+}
+
+interface TableRef {
+  schema: string;
+  table: string;
+}
+
+function qualified(ref: TableRef): string {
+  return `${ref.schema}.${ref.table}`;
+}
+
+/** The tables the models cover, from the metadata artifact: models of kind
+ * table / partitionedTable plus every i18n shadow table (views cannot be
+ * published). A table the database does not have yet (metadata ahead of
+ * the schema) is reported and skipped. */
+async function modelTables(
+  sql: Sql,
+  options: SubscriptionSetupOptions,
+): Promise<TableRef[]> {
+  if (options.metadataPath === undefined) {
+    throw new CliError(
+      'cosmo subscription-setup: no metadata artifact configured — the publication covers the tables the models declare; run `cosmo generate` (set metadata in cosmo.json or pass --metadata), or pass --all-tables',
+    );
+  }
+  const metadata = await loadMetadata(options.metadataPath);
+  const seen = new Set<string>();
+  const wanted: TableRef[] = [];
+  const add = (ref: TableRef) => {
+    if (seen.has(qualified(ref))) return;
+    seen.add(qualified(ref));
+    wanted.push(ref);
+  };
+  for (const meta of Object.values(metadata.models)) {
+    if (meta.kind !== 'table' && meta.kind !== 'partitionedTable') continue;
+    add({ schema: meta.schema, table: meta.table });
+    if (meta.i18n !== undefined) {
+      add({ schema: meta.i18n.schema, table: meta.i18n.table });
+    }
+  }
+  wanted.sort((a, b) => qualified(a).localeCompare(qualified(b)));
+  if (wanted.length === 0) {
+    throw new CliError(
+      `cosmo subscription-setup: ${options.metadataPath} declares no table-backed model — nothing to publish (pass --all-tables for a FOR ALL TABLES publication)`,
+    );
+  }
+  const present = await sql<{ name: string }[]>`
+    SELECT n.nspname || '.' || c.relname AS name
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p')
+      AND n.nspname || '.' || c.relname = ANY(${wanted.map(qualified)})
+  `;
+  const exists = new Set(present.map((row) => row.name));
+  return wanted.filter((ref) => {
+    if (exists.has(qualified(ref))) return true;
+    options.log(
+      `cosmo subscription-setup: ${
+        qualified(ref)
+      }: skipped — not in the database (metadata ahead of the schema?)`,
+    );
+    return false;
+  });
+}
+
+/** The artifact is a TS module with type-only imports, so both runtimes
+ * load it as-is (Node strips the types). */
+async function loadMetadata(path: string): Promise<CosmoMetadata> {
+  let module: { metadata?: unknown };
+  try {
+    module = await import(pathToFileURL(path).href);
+  } catch (error) {
+    throw new CliError(
+      `cosmo subscription-setup: cannot load the metadata artifact ${path}: ${
+        (error as Error).message
+      }`,
+    );
+  }
+  const metadata = module.metadata as CosmoMetadata | undefined;
+  if (metadata === undefined || typeof metadata.models !== 'object') {
+    throw new CliError(
+      `cosmo subscription-setup: ${path} does not export a cosmo metadata artifact`,
+    );
+  }
+  return metadata;
 }
 
 // ---------------------- --drop-slot ----------------------

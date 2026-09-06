@@ -107,6 +107,51 @@ are choices. Smaller open items (friction, gaps, ideas) live in
   ledger's states table, adoption with `baseline`, CI); `docs/README.md`,
   `docs/from-prisma.md`, root README and CLAUDE.md updated.
 
+## Narrow publication (backlog B22 step 1, 2026-09-06); the relay deferred
+
+B22 was interviewed and written as `specs/relay.md` (two steps: a `FOR TABLE`
+publication reconciled from the metadata artifact; `cosmo relay`, one durable
+slot per database fanned out over WebSocket). Judged against cost, only step 1
+landed; step 2 is designed in full and **deferred** until a deployment passes
+roughly ten live-query instances per database, needs serverless consumers, or
+must keep `REPLICATION` off app roles (the spec carries the status note).
+
+- **CLI.** `subscription-setup` loads `cosmo.json#metadata` (dynamic import; the
+  artifact has type-only imports so both runtimes load it as-is), takes models
+  of kind table / partitionedTable plus i18n shadows, and reconciles: create
+  `FOR TABLE … WITH (publish_via_partition_root = true)`, or `ADD TABLE` /
+  `DROP TABLE` / set the root option against the explicit list in
+  `pg_publication_rel` (not `pg_publication_tables`, which expands partitions).
+  A table the database lacks is reported and skipped. An existing
+  `FOR ALL TABLES` publication is left alone; `--narrow` drops and recreates it;
+  `--all-tables` creates the old form without an artifact. Unusable artifacts
+  (missing, no `metadata` export, views only) are `CliError`s.
+- **Runtime.** `LiveEngine.start()` reads `puballtables`; for a table list it
+  reads once which publishable model tables (`TableInfo.publishable`: tables and
+  partitioned parents, i18n shadows; not views/matviews) the publication lacks.
+  A query on a missing table re-checks it (the operator may have run setup) and
+  fails with one `error` naming the command while it is still absent; queries on
+  published tables are unaffected. The first design checked per query and broke
+  the suites that count driver statements through the debug hook — the
+  start-time read costs no statement per subscription. `swap()` (patch / page
+  move) re-runs the per-query check for newly reached tables.
+- **Found on the way:** a live query on a partitioned model never saw leaf
+  changes under `FOR ALL TABLES` (pgoutput names the leaf; the trie keys by the
+  parent). `publish_via_partition_root` on the table-list publication fixes it;
+  pinned by the new live step.
+- **Tests.** `subscription_test.ts`: eight new steps over a hand-written
+  artifact (two schemas, i18n shadow, shadow that is also a model table, view,
+  missing table): `--all-tables`, left-alone / `--narrow`, no-artifact error,
+  create-as-list, up-to-date, add/drop/root reconcile, singular wording,
+  unusable artifacts. `live_test.ts`: membership error on a fresh client and
+  recovery after setup on the same client, partitioned delivery, matview outside
+  the publication. Every other live suite passes `--metadata`;
+  `lifecycle_test.ts` keeps `--all-tables` so the no-check path stays covered.
+- **Docs/specs.** `cli.md` (command + decision row), `subscriptions.md`
+  (verification bullet), `relay.md` (status note; start-time check),
+  `docs/live-queries.md`, root README; backlog B22 rewritten as deferred with
+  the trigger conditions.
+
 ## Redundant marks + count reuse (backlog B23/B24, 2026-09-06)
 
 The two spec-neutral subscription-efficiency items of the 2026-09-05 assessment,

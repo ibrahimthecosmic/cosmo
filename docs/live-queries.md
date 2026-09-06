@@ -17,19 +17,29 @@ Live queries ride Postgres logical replication through cosmo's driver fork.
 Three things have to be true before the first `subscribe`:
 
 1. The server runs with `wal_level = logical` (a restart setting).
-2. A publication exists. `cosmo subscription-setup` creates it (idempotent; the
-   name comes from `cosmo.json#publication`, default `cosmo`):
+2. A publication covers the model tables. `cosmo subscription-setup` reads the
+   metadata artifact (`cosmo.json#metadata`, so run `cosmo generate` first) and
+   creates the publication over every table a model declares, or brings an
+   existing one into agreement (`ADD TABLE` / `DROP TABLE`). Re-run it after
+   adding a model; the name comes from `cosmo.json#publication`, default
+   `cosmo`:
 
    ```sh
    npx cosmo subscription-setup --url "$DATABASE_URL"
    ```
 
+   Tables no model covers are never decoded for cosmo, and partitioned models
+   receive their changes under the parent's name. `--all-tables` creates a
+   `FOR ALL TABLES` publication instead (no artifact needed); `--narrow`
+   converts such a publication to the table list.
+
 3. The connecting role has the `REPLICATION` privilege (or is a superuser),
    because the client creates and streams from a replication slot itself.
 
 The client verifies the publication lazily, on the first live query, and fails
-with the exact command to run if it is missing. It never creates one: that needs
-privileges a runtime should not hold.
+with the exact command to run if it is missing or does not cover the model's
+table. It never creates or alters one: that needs privileges a runtime should
+not hold.
 
 ## Opening a live query
 

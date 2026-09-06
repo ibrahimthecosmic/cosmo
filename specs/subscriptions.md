@@ -277,9 +277,12 @@ of them now so later milestones add no spec work.
   attempts it takes; recovery is signalled by data, not by a second event
   (`client-lifecycle.md`).
 - First `subscribe()` on a client lazily verifies the publication exists (name
-  from metadata/config); failure is a loud error naming the exact
-  `cosmo subscription-setup` command (`cli.md`). No auto-create — that needs
-  privileges a runtime shouldn't hold.
+  from metadata/config) and, for a table-list publication (`relay.md` "Step 1"),
+  reads which publishable model tables it lacks; a live query on such a table
+  re-checks once and fails with a loud error naming the exact
+  `cosmo subscription-setup` command (`cli.md`) while it is still missing. Other
+  queries are unaffected. No auto-create — that needs privileges a runtime
+  shouldn't hold.
 - Parser parity: predicate matching compares replication-decoded values against
   query parameters — both sides must come from the same driver type
   configuration. Using the client's own `sql` instance for the subscribe

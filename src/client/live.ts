@@ -171,6 +171,9 @@ export class LiveEngine {
    * route to the exposed ones regardless of the trie. */
   private readonly floors = new Map<string, Map<number, TableReg>>();
   private transport: Promise<void> | undefined;
+  /** Publishable model tables the publication lacked when last checked
+   * (empty for `FOR ALL TABLES`) — specs/relay.md "Step 1". */
+  private missing = new Set<string>();
   private connected = false;
   /** The fork's handle for this engine's consumer; released by stop(). */
   private handle: SubscriptionHandle | undefined;
@@ -208,6 +211,7 @@ export class LiveEngine {
   swap(query: LiveQuery): void {
     this.deindex(query.id);
     this.index(query);
+    this.ensureTransport(query);
   }
 
   unregister(query: LiveQuery): void {
@@ -499,7 +503,50 @@ export class LiveEngine {
       this.transport = undefined;
       throw error;
     });
-    this.transport.catch((error: Error) => query.transportError(error));
+    this.transport
+      .then(() => this.verifyPublished(query))
+      .catch((error: Error) => query.transportError(error));
+  }
+
+  /** A model added after the last `subscription-setup` is not in a table-list
+   * publication and would never refresh (specs/relay.md "Step 1"). The
+   * membership of every publishable model table is read once, at transport
+   * start; a query on a table found missing re-checks (the operator may have
+   * reconciled since) and fails loudly with the command when it still is. The
+   * happy path costs no statement per subscription. */
+  private async verifyPublished(query: LiveQuery): Promise<void> {
+    const doubtful = [...query.tables.keys()].filter((key) =>
+      this.missing.has(key)
+    );
+    if (doubtful.length === 0) return;
+    const still = await this.unpublished(doubtful);
+    for (const key of doubtful) {
+      if (!still.has(key)) this.missing.delete(key);
+    }
+    if (still.size > 0) {
+      const { publication } = this.options;
+      throw new CosmoError(
+        `cosmo: publication "${publication}" does not cover ${
+          [...still].map((key) => `"${key}"`).join(', ')
+        } — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) after adding a model`,
+      );
+    }
+  }
+
+  /** Which of `keys` (schema.table) the publication's explicit table list
+   * lacks (pg_publication_rel — what ADD/DROP TABLE manipulates). */
+  private async unpublished(keys: readonly string[]): Promise<Set<string>> {
+    const rows = await this.sql<{ name: string }[]>`
+      select n.nspname || '.' || c.relname as name
+      from pg_publication_rel r
+        join pg_publication p on p.oid = r.prpubid
+        join pg_class c on c.oid = r.prrelid
+        join pg_namespace n on n.oid = c.relnamespace
+      where p.pubname = ${this.options.publication}
+        and n.nspname || '.' || c.relname = any(${keys})
+    `;
+    const found = new Set(rows.map((row) => row.name));
+    return new Set(keys.filter((key) => !found.has(key)));
   }
 
   private async start(): Promise<void> {
@@ -513,11 +560,20 @@ export class LiveEngine {
         }\` — construct it with \`publications: '${publication}'\`, or hand createClient the connection URL instead`,
       );
     }
-    const rows = await this
-      .sql`select 1 from pg_publication where pubname = ${publication}`;
+    const rows = await this.sql<{ allTables: boolean }[]>`
+      select puballtables as "allTables" from pg_publication
+      where pubname = ${publication}
+    `;
     if (rows.length === 0) {
       throw new CosmoError(
         `cosmo: publication "${publication}" does not exist in this database — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) once, with sufficient privileges`,
+      );
+    }
+    if (!rows[0].allTables) {
+      this.missing = await this.unpublished(
+        [...this.infos].filter(([, info]) => info.publishable).map(([key]) =>
+          key
+        ),
       );
     }
     const { slot } = this.options;

@@ -59,7 +59,9 @@ test('observability: query hook, toSQL, $metrics', async (t) => {
     'observability',
     `${readFixtureSql()}\n${readSeedSql()}`,
     async (url) => {
-      const { dir, metadata } = await generateFixtureArtifacts(url);
+      const { dir, metadata, metadataPath } = await generateFixtureArtifacts(
+        url,
+      );
       const admin = postgres(url, { prepare: false });
       const wire: { text: string; params: unknown[] }[] = [];
       const sql = postgres(url, {
@@ -244,7 +246,13 @@ test('observability: query hook, toSQL, $metrics', async (t) => {
       });
 
       await t.step('$metrics: live counters', async () => {
-        const setup = await runCli(['subscription-setup', '--url', url]);
+        const setup = await runCli([
+          'subscription-setup',
+          '--url',
+          url,
+          '--metadata',
+          metadataPath,
+        ]);
         assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
         events.length = 0;
         const first = client.label.findMany({

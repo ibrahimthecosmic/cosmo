@@ -145,7 +145,8 @@ npx cosmo pull --url postgres://… --base models.base.ts --entry models.ts
 npx cosmo generate --entry models.ts --metadata cosmo.metadata.ts
 npx cosmo generate --check          # CI: fail if the artifact is stale
 
-# 3. Live queries need a publication (and, optionally, replica identities)
+# 3. Live queries need a publication over the model tables (and, optionally,
+#    replica identities); re-run after adding a model
 npx cosmo subscription-setup --url postgres://… [--tenant-key org_id]
 npx cosmo subscription-setup --url postgres://… --drop-slot my_consumer
 

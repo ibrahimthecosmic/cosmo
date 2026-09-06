@@ -98,13 +98,15 @@ test('M7 dynamic membership', async (t) => {
       await admin.unsafe(
         'ALTER TABLE users REPLICA IDENTITY FULL; ALTER TABLE articles REPLICA IDENTITY FULL; ALTER TABLE comments REPLICA IDENTITY FULL; ALTER TABLE videos REPLICA IDENTITY FULL; ALTER TABLE labels REPLICA IDENTITY FULL; ALTER TABLE places REPLICA IDENTITY FULL',
       );
-      const { dir: _dir, metadata } = await generateFixtureArtifacts(url);
+      const { metadata, metadataPath } = await generateFixtureArtifacts(url);
       const setup = await runCli([
         'subscription-setup',
         '--url',
         url,
         '--publication',
         'cosmo',
+        '--metadata',
+        metadataPath,
       ]);
       assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
 

@@ -44,7 +44,8 @@ pnpm install
 #    the artifact is current
 pnpm exec cosmo migrate
 
-# 4. The publication live queries need (idempotent)
+# 4. The publication live queries need, over the model tables the committed
+#    artifact declares (idempotent; re-run after adding a model)
 pnpm exec cosmo subscription-setup
 
 # 5. Run
