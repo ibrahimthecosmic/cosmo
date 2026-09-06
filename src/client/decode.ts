@@ -119,7 +119,16 @@ export function decoderFor(
  * jsonb_agg); `count`: the `_count` pseudo-field assembled from per-relation
  * scalar aliases. */
 export type PropPlan =
-  | { kind: 'value'; alias: string; decode: Decoder | undefined }
+  | {
+    kind: 'value';
+    alias: string;
+    decode: Decoder | undefined;
+    /** The transported value is an object the plan hands through by
+     * reference (json, GeoJSON, an undecoded scalar list, a native Date or
+     * bytes): a decode that must not alias its source copies it. Absent on
+     * primitive carriers and on decoded values, which are fresh anyway. */
+    shared?: true;
+  }
   | { kind: 'row'; alias: string; row: RowPlan; many: boolean }
   | {
     kind: 'count';
@@ -172,19 +181,34 @@ export interface KeySource {
   path: string;
 }
 
-function decodeJsonValue(plan: PropPlan, value: unknown): unknown {
-  if (plan.kind === 'value') {
-    return plan.decode === undefined ? value : plan.decode(value);
-  }
+/** One projected value: decoded when its transport needs it, copied when
+ * the plan hands it through and the caller must not alias the source. */
+function decodeValue(
+  plan: Extract<PropPlan, { kind: 'value' }>,
+  value: unknown,
+  copy: boolean,
+): unknown {
+  if (plan.decode !== undefined) return plan.decode(value);
+  return copy && plan.shared === true && value !== null
+    ? structuredClone(value)
+    : value;
+}
+
+function decodeJsonValue(
+  plan: PropPlan,
+  value: unknown,
+  copy: boolean,
+): unknown {
+  if (plan.kind === 'value') return decodeValue(plan, value, copy);
   if (plan.kind === 'row') {
     if (plan.many) {
       return (value as unknown[]).map((entry) =>
-        decodeJsonRow(plan.row, entry as Record<string, unknown>)
+        decodeJsonRow(plan.row, entry as Record<string, unknown>, copy)
       );
     }
     return value === null
       ? null
-      : decodeJsonRow(plan.row, value as Record<string, unknown>);
+      : decodeJsonRow(plan.row, value as Record<string, unknown>, copy);
   }
   // kind === 'count': nested _count rides a pre-built jsonb object of
   // bigint counts, which jsonb carries as exact numbers.
@@ -199,13 +223,14 @@ function decodeJsonValue(plan: PropPlan, value: unknown): unknown {
 function decodeJsonRow(
   plan: RowPlan,
   source: Record<string, unknown>,
+  copy: boolean,
 ): Record<string, unknown> {
   const active = plan.arms === undefined
     ? plan
     : plan.arms[source['__arm'] as string];
   const row: Record<string, unknown> = {};
   for (const [prop, propPlan] of Object.entries(active.props)) {
-    row[prop] = decodeJsonValue(propPlan, source[prop]);
+    row[prop] = decodeJsonValue(propPlan, source[prop], copy);
   }
   if (plan.arms !== undefined) row['__arm'] = source['__arm'];
   return row;
@@ -213,20 +238,22 @@ function decodeJsonRow(
 
 /** Decode one driver row into the result shape (custom resolvers not yet
  * applied — see runCustoms). Top-level values are native; every `row` plan's
- * subtree is JSON transport. */
+ * subtree is JSON transport. Never mutates `source`; the decoded graph is
+ * fresh except for the object carriers a plan hands through (`shared`),
+ * which `copy` duplicates — what lets several live subscriptions decode one
+ * statement's rows without cloning them first (specs/subscription-index.md
+ * "Execution flow"). */
 export function decodeRow(
   plan: RowPlan,
   source: Record<string, unknown>,
+  copy = false,
 ): Record<string, unknown> {
   const row: Record<string, unknown> = {};
   for (const [prop, propPlan] of Object.entries(plan.props)) {
     if (propPlan.kind === 'value') {
-      const value = source[propPlan.alias];
-      row[prop] = propPlan.decode === undefined
-        ? value
-        : propPlan.decode(value);
+      row[prop] = decodeValue(propPlan, source[propPlan.alias], copy);
     } else if (propPlan.kind === 'row') {
-      row[prop] = decodeJsonValue(propPlan, source[propPlan.alias]);
+      row[prop] = decodeJsonValue(propPlan, source[propPlan.alias], copy);
     } else {
       const counts: Record<string, number> = {};
       for (const entry of propPlan.entries) {
@@ -239,6 +266,20 @@ export function decodeRow(
 }
 
 // ---------------------- custom resolvers ----------------------
+
+/** Whether any level of the plan tree runs an app resolver — then a result
+ * is not a pure function of its raw rows (specs/subscription-index.md "Emit
+ * suppression"). */
+export function hasCustoms(plan: RowPlan): boolean {
+  if (plan.customs.length > 0) return true;
+  for (const arm of Object.values(plan.arms ?? {})) {
+    if (hasCustoms(arm)) return true;
+  }
+  for (const propPlan of Object.values(plan.props)) {
+    if (propPlan.kind === 'row' && hasCustoms(propPlan.row)) return true;
+  }
+  return false;
+}
 
 function planFor(plan: RowPlan, row: Record<string, unknown>): RowPlan {
   return plan.arms === undefined ? plan : plan.arms[row['__arm'] as string];

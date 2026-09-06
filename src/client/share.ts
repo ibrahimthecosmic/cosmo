@@ -2,10 +2,13 @@
 // same-shape live queries coalesce into share groups keyed by everything
 // that picks rows — the query minus its scalar/custom projection — and a
 // group refresh executes ONE superset statement whose raw rows fan out to
-// every stale member. No rows are retained between refreshes, and no member
-// ever holds references into another member's emitted objects (riders
-// decode from clones).
+// every stale member, and to any member whose refresh starts while that
+// statement is still in flight. No rows are retained between refreshes, and
+// no member ever holds references into another member's emitted objects
+// (participants decode without mutating the rows and copy the object
+// carriers they would otherwise share).
 import type { RuntimeModel } from './schema.ts';
+import type { Snapshot } from './snapshot.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -208,22 +211,54 @@ export function shareKey(
 
 // ---------------------- groups ----------------------
 
+/** What one shared statement execution returned: the raw rows, the MVCC
+ * snapshot they were read under, and — when every participant's finish is
+ * a pure function of the rows (no app resolvers) — a content hash of the
+ * rows, which lets a participant whose last settled emit came from identical
+ * rows skip its finish (specs/subscription-index.md "Emit suppression"). */
+export interface Delivered {
+  raw: Rec[];
+  snapshot: Snapshot;
+  hash: string | null;
+}
+
+/** A group's statement between issue and delivery (specs/subscription-index.md
+ * "Late joiners"): what the leader compiled and ran, for members whose own
+ * refresh starts while it is in flight. */
+export interface InFlight {
+  leader: number;
+  superset: Rec;
+  /** The statement carries the paginated total (else the leader reused it). */
+  count: boolean;
+  /** Union groups: the props the superset projects; a member's own props
+   * must be covered for its finish to decode these rows. */
+  union: ReadonlySet<string> | undefined;
+  delivered: Promise<Delivered>;
+  /** Somebody attached mid-flight — every participant decodes with copies. */
+  late: boolean;
+}
+
 /** What a group needs from a member. `rideFinish` runs the member's own
- * decode/customs/surface-state/projection over its own copy of the raw rows
- * and emits `data` — `count` says whether the shared statement carried the
- * paginated total or the leader reused it (specs/subscriptions.md "Count
- * reuse"); both callbacks skip destroyed members. */
+ * decode/customs/surface-state/projection over the shared rows (copying the
+ * object carriers when `copy` says the rows have other readers) and emits
+ * `data`; `epoch` is the member's registration generation when the ride
+ * began, so a query patched mid-ride never resyncs stale rows. Both
+ * callbacks skip destroyed members. */
 export interface ShareMember {
   readonly id: number;
   readonly query: Rec;
+  /** Bumped by every (re)registration. */
+  readonly epoch: number;
   scope: ShareScope;
-  rideFinish(superset: Rec, rows: Rec[], count: boolean): Promise<void>;
+  rideFinish(flight: InFlight, epoch: number, copy: boolean): Promise<void>;
   rideError(error: Error): void;
 }
 
 export class ShareGroup {
   readonly key: string;
   readonly members = new Map<number, ShareMember>();
+  /** The statement a leader has issued and not yet received, if any. */
+  inflight: InFlight | undefined;
   private readonly model: RuntimeModel;
   private superset: Rec | undefined;
   /** Union groups: the superset's scalar/custom prop set. */
@@ -282,6 +317,12 @@ export class ShareGroup {
     return superset;
   }
 
+  /** The props the current superset projects (union groups; undefined for
+   * exact ones) — valid after `supersetQuery()`. */
+  get props(): ReadonlySet<string> | undefined {
+    return this.union;
+  }
+
   /** Whether the superset payload carries props this member must strip
    * before emitting. */
   needsProjection(member: ShareMember): boolean {
@@ -327,8 +368,9 @@ export class ShareRegistry {
 // ---------------------- payload projection ----------------------
 
 /** Narrow one emitted row to the member's keep-set. Shallow by design: the
- * kept values are the member's own decoded objects (riders decode from
- * clones), so nothing here can alias another member's emit. */
+ * kept values are the member's own decoded objects (shared rows decode with
+ * copies of their object carriers), so nothing here can alias another
+ * member's emit. */
 export function projectRow(
   row: Rec | null,
   keep: ReadonlySet<string>,

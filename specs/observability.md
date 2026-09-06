@@ -119,7 +119,7 @@ const m = client.$metrics();
     marks: number;           // stale marks placed (wire + self-write + reconnect)
     refreshes: number;       // statements executed on behalf of live queries
     refreshErrors: number;
-    rides: number;           // members served by another member's execution
+    rides: number;           // members served by another member's execution (riders, late joiners)
     suppressed: number;      // data emits skipped as unchanged
     deduped: number;         // marks dropped: transaction already visible to a refresh
     countsReused: number;    // paginated refreshes that skipped count(*)
@@ -167,8 +167,8 @@ subscription set's size.
 ## Edge cases
 
 - **Hook on a shared refresh**: one event, `live: true`, the leader's model and
-  verb, `rows` the superset's row count; riders report nothing (nothing ran for
-  them).
+  verb, `rows` the superset's row count; riders and late joiners report nothing
+  (nothing ran for them).
 - **`toSQL()` then `$transaction([q])`**: allowed — `toSQL()` does not dispatch,
   so the query is still adoptable.
 - **`toSQL()` on a query with a Custom app resolver**: the statement text is

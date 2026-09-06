@@ -8,6 +8,7 @@ import { test } from '../runtime.ts';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import { cacheOf } from '../../src/client/cache.ts';
+import { sameValue } from './asserts.ts';
 import {
   assert,
   assertContains,
@@ -181,6 +182,16 @@ test('M4 live queries', async (t) => {
             nameLength: {
               sql: (sql_: Loose) =>
                 sql_`case when pg_sleep(0.4) is null then char_length(name) end`,
+            },
+          },
+        },
+        // …and a slow friendShip.noteLength: the FULL-identity table whose
+        // wire updates can be count-neutral (the late-joiner step).
+        friendShip: {
+          expressions: {
+            noteLength: {
+              sql: (sql_: Loose) =>
+                sql_`case when pg_sleep(0.4) is null then coalesce(char_length(note), 0) end`,
             },
           },
         },
@@ -2626,6 +2637,340 @@ test('M4 live queries', async (t) => {
             for (const w of [fA, fB, fC, badA, badB]) w?.sub.destroy();
             await flaky.$execute.end();
           }
+        },
+      );
+
+      await t.step(
+        'share groups: late joiners ride the statement in flight',
+        async () => {
+          await syncStream();
+          // The slow place.nameLength (~0.4s per row) keeps a statement in
+          // flight long enough to subscribe into it; this client's own
+          // metrics count leaders (refreshes) and everyone served by another
+          // member's statement (rides) — specs/subscription-index.md "Late
+          // joiners".
+          const slow = createClient({
+            cache: CACHE_OPTIONS,
+            connection: url,
+            metadata,
+            custom: slowCustom as never,
+            subscribe: { throttle: 40, emitUnchanged: true },
+          }) as Loose;
+          const live = () => slow.$metrics().live;
+          const query = {
+            where: { id: { in: [1, 2] } },
+            orderBy: { id: 'asc' },
+            select: { id: true, nameLength: true },
+          };
+          const open: Loose[] = [];
+          const sub = (subscription: Loose, label: string) => {
+            const w = watch(subscription, label);
+            open.push(w);
+            return w;
+          };
+          // Wait for this client to go quiet: no refresh, ride or mark for a
+          // stretch longer than the slow statement — every timed scenario
+          // below assumes no flight is in progress when it starts.
+          const settle = async () => {
+            for (;;) {
+              const m = live();
+              await sleep(1200);
+              const n = live();
+              if (
+                n.refreshes === m.refreshes && n.rides === m.rides &&
+                n.marks === m.marks
+              ) return;
+            }
+          };
+          const expect = (
+            before: Loose,
+            refreshes: number,
+            rides: number,
+            what: string,
+          ) => {
+            const now = live();
+            assert(
+              now.refreshes - before.refreshes === refreshes &&
+                now.rides - before.rides === rides,
+              `${what}: expected +${refreshes} refreshes / +${rides} rides, got +${
+                now.refreshes - before.refreshes
+              } / +${now.rides - before.rides}`,
+            );
+          };
+          try {
+            // Page-load fan-in: a twin created while the first's initial
+            // statement is in flight rides it — one statement, two answers,
+            // no shared result objects.
+            let before = live();
+            const a = sub(
+              slow.place.findMany({ ...query, subscribe: true }),
+              'lateA',
+            );
+            const b = sub(
+              slow.place.findMany({ ...query, subscribe: { throttle: 400 } }),
+              'lateB',
+            );
+            const [dataA, dataB] = await Promise.all([
+              a.seen('data'),
+              b.seen('data'),
+            ]);
+            expect(before, 1, 1, 'initial fan-in');
+            assert(
+              sameValue(dataA.args[0], dataB.args[0]),
+              'both answered from the same rows',
+            );
+            assert(
+              dataA.args[0].data[0] !== dataB.args[0].data[0],
+              'each participant emits its own objects',
+            );
+            // Exact kinds join on the whole query.
+            before = live();
+            const cA = sub(
+              slow.place.count({ where: query.where, subscribe: true }),
+              'cntA',
+            );
+            const cB = sub(
+              slow.place.count({ where: query.where, subscribe: true }),
+              'cntB',
+            );
+            await Promise.all([cA.seen('data'), cB.seen('data')]);
+            expect(before, 1, 1, 'count twins');
+            cA.sub.destroy();
+            cB.sub.destroy();
+            // Aggregate and groupBy twins likewise (their finishes copy the
+            // wrapper row whole when the rows are shared).
+            before = live();
+            const aggQuery = { _count: true, where: query.where };
+            const groupQuery = {
+              by: ['name'],
+              _count: true,
+              where: query.where,
+              orderBy: { name: 'asc' },
+              pageSize: 5,
+            };
+            const kinds = [
+              sub(
+                slow.place.aggregate({ ...aggQuery, subscribe: true }),
+                'aggA',
+              ),
+              sub(
+                slow.place.aggregate({ ...aggQuery, subscribe: true }),
+                'aggB',
+              ),
+              sub(
+                slow.place.groupBy({ ...groupQuery, subscribe: true }),
+                'grpA',
+              ),
+              sub(
+                slow.place.groupBy({ ...groupQuery, subscribe: true }),
+                'grpB',
+              ),
+            ];
+            await Promise.all(kinds.map((w) => w.seen('data')));
+            expect(before, 2, 2, 'aggregate and groupBy twins');
+            const firstData = (w: Loose) =>
+              w.events.find((e: Watched) => e.type === 'data')!.args[0];
+            assert(
+              sameValue(firstData(kinds[2]), firstData(kinds[3])),
+              'groupBy twins agree',
+            );
+            for (const w of kinds) w.sub.destroy();
+
+            // A projection the in-flight superset does not cover runs its
+            // own statement — which is then the flight later arrivals join.
+            before = live();
+            a.sub.reload(); // {id, nameLength} in flight
+            const wide = sub(
+              slow.place.findMany({
+                ...query,
+                select: { ...query.select, name: true },
+                subscribe: { throttle: 400 },
+              }),
+              'wide',
+            );
+            const narrow = sub(
+              slow.place.findMany({
+                ...query,
+                select: { id: true },
+                subscribe: { throttle: 400 },
+              }),
+              'narrow',
+            );
+            const [, wideData, narrowData] = await Promise.all([
+              a.next('data'),
+              wide.seen('data'),
+              narrow.seen('data'),
+            ]);
+            expect(before, 2, 1, 'uncovered projection leads, covered joins');
+            assert(
+              typeof wideData.args[0].data[0].name === 'string',
+              'the wide member got its own column',
+            );
+            assert(
+              Object.keys(narrowData.args[0].data[0]).join() === 'id',
+              'the joiner is projected to its own select',
+            );
+            wide.sub.destroy();
+            narrow.sub.destroy();
+            await settle();
+
+            // A paginated member never joins a count-less statement.
+            // friend_ships is REPLICA IDENTITY FULL, so a `note` update
+            // (projection only) is count-neutral and the leader's refresh
+            // runs the slice alone (slim); `fresh` subscribes while that
+            // statement is in flight and leads its own, with the total.
+            const fsQuery = {
+              where: { userId: 1 },
+              orderBy: { friendId: 'asc' },
+              select: { userId: true, friendId: true, noteLength: true },
+              pageSize: 2,
+            };
+            before = live();
+            const fa = sub(
+              slow.friendShip.findMany({ ...fsQuery, subscribe: true }),
+              'fsA',
+            );
+            const fb = sub(
+              slow.friendShip.findMany({
+                ...fsQuery,
+                subscribe: { throttle: 400 },
+              }),
+              'fsB',
+            );
+            await Promise.all([fa.seen('data'), fb.seen('data')]);
+            expect(before, 1, 1, 'friendship twins fan in');
+            {
+              // This client's own replication stream races the first write.
+              const seen = fa.count('data');
+              let n = 0;
+              while (fa.count('data') === seen) {
+                await admin`update friend_ships set note = ${'late-' + n++}
+                            where user_id = 1 and friend_id = 2`;
+                await sleep(300);
+                assert(n < 30, 'slow client never went live');
+              }
+              await settle();
+            }
+            // How long the slow statement takes here, to place writes and
+            // subscriptions inside it.
+            const started = Date.now();
+            fa.sub.reload();
+            await fa.next('data', 20000);
+            const flight = Date.now() - started;
+            await settle();
+
+            before = live();
+            await admin`update friend_ships set note = 'late-slim'
+                        where user_id = 1 and friend_id = 2`;
+            await sleep(flight / 2); // fa's slim statement is in flight (fb rides)
+            const fresh = sub(
+              slow.friendShip.findMany({
+                ...fsQuery,
+                subscribe: { throttle: 100 },
+              }),
+              'fresh',
+            );
+            await Promise.all([
+              fa.next('data', 20000),
+              fb.next('data', 20000),
+              fresh.seen('data', 20000),
+            ]);
+            expect(before, 2, 1, 'fresh member leads despite the flight');
+            assert(
+              live().countsReused - before.countsReused === 1,
+              'the leader reused its total',
+            );
+            assert(fresh.sub.count >= 2, 'the fresh member counted for itself');
+            await settle();
+
+            // A leader destroyed mid-flight leaves nothing to join: the
+            // marks a joiner would inherit went with it.
+            before = live();
+            a.sub.reload();
+            const k = sub(
+              slow.place.findMany({ ...query, subscribe: { throttle: 400 } }),
+              'k',
+            );
+            a.sub.destroy();
+            const m = sub(
+              slow.place.findMany({ ...query, subscribe: { throttle: 400 } }),
+              'm',
+            );
+            await Promise.all([k.seen('data'), m.seen('data')]);
+            expect(before, 2, 1, 'joiner served, late arrival leads');
+
+            // A shared statement that fails fails its joiners too; each
+            // retries at its own window.
+            before = live();
+            const badQuery = {
+              where: { id: 1 },
+              select: { id: true, distance: { args: { from: 'junk' } } },
+            };
+            const badA = sub(
+              slow.place.findOne({ ...badQuery, subscribe: true }),
+              'badA',
+            );
+            const badB = sub(
+              slow.place.findOne({
+                ...badQuery,
+                subscribe: { throttle: 400 },
+              }),
+              'badB',
+            );
+            await Promise.all([badA.seen('error'), badB.seen('error')]);
+            assert(
+              live().rides - before.rides >= 1,
+              'the joiner shared the failure',
+            );
+            badA.sub.destroy();
+            badB.sub.destroy();
+          } finally {
+            for (const w of open) w.sub.destroy();
+            await slow.$execute.end();
+          }
+
+          // Participants of one execution never alias: json, array and
+          // GeoJSON values are copied per reader (decode.ts `shared`), so a
+          // consumer mutating its own payload cannot reach a twin's.
+          const jsonQuery = {
+            where: { id: 1 },
+            select: { id: true, settings: true, tags: true },
+          };
+          const jA = watch(
+            client.user.findOne({ ...jsonQuery, subscribe: true }),
+            'jsonA',
+          );
+          const jB = watch(
+            client.user.findOne({
+              ...jsonQuery,
+              subscribe: { throttle: 400 },
+            }),
+            'jsonB',
+          );
+          const [initialA, initialB] = await Promise.all([
+            jA.seen('data'),
+            jB.seen('data'),
+          ]);
+          assert(
+            sameValue(initialA.args[0], initialB.args[0]) &&
+              initialA.args[0].settings !== initialB.args[0].settings &&
+              initialA.args[0].tags !== initialB.args[0].tags,
+            'joiner decodes its own copies',
+          );
+          await admin`update users set nickname = nickname where id = 1`;
+          const [rideA, rideB] = await Promise.all([
+            jA.next('data'),
+            jB.next('data'),
+          ]);
+          rideA.args[0].settings.mutated = true;
+          rideA.args[0].tags.push('mutated');
+          assert(
+            !('mutated' in rideB.args[0].settings) &&
+              !rideB.args[0].tags.includes('mutated'),
+            'a rider decodes its own copies',
+          );
+          jA.sub.destroy();
+          jB.sub.destroy();
         },
       );
 

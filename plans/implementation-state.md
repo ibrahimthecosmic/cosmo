@@ -107,6 +107,64 @@ are choices. Smaller open items (friction, gaps, ideas) live in
   ledger's states table, adoption with `baseline`, CI); `docs/README.md`,
   `docs/from-prisma.md`, root README and CLAUDE.md updated.
 
+## Shared-refresh efficiency (backlog B25–B27, 2026-09-06)
+
+Three spec-neutral levers on the share-group refresh path
+(`specs/subscription-index.md`), landed together. `live_test.ts` gains one step
+("late joiners ride the statement in flight"); the observability step pins the
+new initial-run counters.
+
+- **Late joiners (B25).** A leader records its statement on the `ShareGroup`
+  from issue to delivery (`InFlight`: superset, count variant, projected props,
+  the `Delivered` promise). A member whose refresh starts in that interval joins
+  it instead of issuing its own — the page-load fan-in of N identical
+  subscriptions is one statement — when covered: exact groups always; union
+  groups when its props are among the flight's; a paginated member never takes a
+  count-less flight (its total was not among the ones the leader proved neutral
+  — unreachable in practice anyway: a slim statement follows neutral marks,
+  which mark every member at once, so a member arriving late is mid-flight
+  itself and the leader joins _its_ flight); the leader must still be
+  registered. Correctness: the flight's snapshot predates the joiner's marks, so
+  `LiveEngine.attach` re-queues the joiner's causes plus the leader's mid-flight
+  marks as pending, pruned by the delivered snapshot (the mid-flight rule of
+  "Redundant marks"); survivors open a window. Explicit asks became their own
+  kind of mark (`Marks.ask()`: initial run, reload/patch/navigation, failure
+  retry): answered by any execution, never inherited (`Marks.absorb`). Why the
+  leader's pending marks travel: a transaction committing after the snapshot may
+  have been consumed before the joiner registered, marking only the leader; same
+  group ⇒ same row-selecting query ⇒ the leader was marked too.
+- **Raw-hash fast path (B26).** When the superset plan has no app resolver
+  (`decode.ts#hasCustoms`; `CustomSql` is pure), the delivered wrapper row is
+  hashed once (minus `__snap`); a participant whose last settled emit came from
+  the same hash skips decode/finish/projection entirely and counts under
+  `suppressed`. The payload hash stays the arbiter otherwise (superset columns a
+  member does not keep, internal join keys). Both hashes reset together
+  (`forget()`).
+- **Copy-on-share decode (B27).** The per-rider `structuredClone(raw)` is gone.
+  `decodeRow` never mutated its source; the only aliasing was object carriers
+  handed through undecoded (json, GeoJSON, undecoded scalar lists, native
+  Date/bytes). The compiler flags those value plans `shared`, and
+  `decodeRow(…,
+  copy)` copies exactly them — only when the rows have more than
+  one reader. The aggregate/groupBy wrapper row is cloned whole when shared
+  (tiny). **Measured and dropped:** the timer wheel (`setTimeout`+`clearTimeout`
+  costs 0.3–1 µs on Node 26, ~3 µs on Deno per subscription; Node already
+  buckets timers by duration) and the waiter ring buffer (`Array.shift` on a 20k
+  queue: ~2 µs/op; the queue is only deep when thousands of refreshes wait on
+  the concurrency cap, each costing a SQL round trip). Neither would be
+  measurable.
+- **Found on the way:** self-write images on a table without FULL identity never
+  get a changed-column set (`identityOf` returns a key set, `matchChange` wants
+  the literal `'full'`), contradicting `subscription-selfwrite.md` — backlog
+  **B31**; the acceptance test moved its slim-flight scenario to `friend_ships`.
+- **Tests.** `snapshot_test.ts` (ask/absorb), new `decode_test.ts`
+  (copy-on-share, `hasCustoms`), `share_test.ts` (`props`), `live_test.ts`
+  late-joiner step (initial fan-in for list, count, aggregate and groupBy twins;
+  uncovered projection leads and is joined; paginated member leads past a slim
+  flight — timing self-calibrated against the slow `noteLength`; destroyed
+  leader; failing flight; per-participant copies of json/array values),
+  `observability_test.ts` (shared initial run: 1 refresh, 1 ride).
+
 ## Narrow publication (backlog B22 step 1, 2026-09-06); the relay deferred
 
 B22 was interviewed and written as `specs/relay.md` (two steps: a `FOR TABLE`

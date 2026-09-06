@@ -77,3 +77,47 @@ test('marks: prune drops the wire marks the snapshot saw, keeps the rest', () =>
   all.prune(parseSnapshot('100:110:'));
   assert(all.empty, 'everything seen ⇒ nothing pending');
 });
+
+test('marks: an explicit ask is unconditional and answered by any execution', () => {
+  const marks = new Marks();
+  marks.ask();
+  assert(!marks.empty, 'an ask is a pending mark');
+  assert(!marks.neutral, 'an ask moves the count');
+  assertEq(marks.prune(parseSnapshot('100:110:')), 0, 'nothing to prune');
+  assert(!marks.empty, 'an ask survives every snapshot');
+  const heir = new Marks();
+  heir.absorb(marks);
+  assert(heir.empty, 'an ask does not travel to a joiner');
+});
+
+test('marks: absorb takes over the marks that name a change', () => {
+  const causes = new Marks();
+  causes.add(101, true);
+  causes.add(102, false);
+  causes.add(null, true);
+  causes.ask();
+  const pending = new Marks();
+  pending.add(101, false);
+  pending.absorb(causes);
+  assert(!pending.neutral, 'the anonymous mark and 102 are not neutral');
+  assertEq(
+    pending.prune(parseSnapshot('100:110:')),
+    2,
+    'wire marks arrived as themselves: both visible ones drop',
+  );
+  assert(!pending.empty, 'the anonymous mark has no transaction to test');
+  const neutral = new Marks();
+  neutral.add(105, true);
+  const merged = new Marks();
+  merged.add(105, false);
+  merged.absorb(neutral);
+  assert(!merged.neutral, 'absorbing keeps the stricter neutrality');
+  const anonymousNeutral = new Marks();
+  anonymousNeutral.add(null, true);
+  const target = new Marks();
+  target.absorb(anonymousNeutral);
+  assert(
+    target.neutral && !target.empty,
+    'a neutral anonymous mark travels as neutral',
+  );
+});

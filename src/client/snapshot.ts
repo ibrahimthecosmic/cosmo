@@ -46,15 +46,17 @@ export function visibleIn(snapshot: Snapshot, xid: number): boolean {
 
 /** The stale marks a live query has accumulated: by transaction for wire
  * marks (one entry per xid — a transaction touching a query through several
- * rows is one mark), plus an anonymous bucket for marks without a
- * transaction (self-writes, reconnect resets, matview refreshes). Each mark
- * records whether it was count-neutral; the set is neutral only when every
- * mark in it is. */
+ * rows is one mark), an anonymous bucket for marks without a transaction
+ * (self-writes, reconnect resets, matview refreshes), and the explicit ask
+ * (initial run, `reload()`, `patch()`, navigation, a failed refresh's retry)
+ * — the one mark any execution answers. Each mark records whether it was
+ * count-neutral; the set is neutral only when every mark in it is. */
 export class Marks {
   /** xid → every mark of that transaction was count-neutral. */
   private readonly xids = new Map<number, boolean>();
   private anonymous = false;
   private anonymousNeutral = true;
+  private asked = false;
 
   add(xid: number | null, neutral: boolean): void {
     if (xid === null) {
@@ -65,14 +67,22 @@ export class Marks {
     this.xids.set(xid, (this.xids.get(xid) ?? true) && neutral);
   }
 
+  /** An explicit ask: unconditional, count-moving, and answered by whichever
+   * execution runs next — including one already in flight for the query's
+   * share group (specs/subscription-index.md "Late joiners"). */
+  ask(): void {
+    this.asked = true;
+  }
+
   get empty(): boolean {
-    return !this.anonymous && this.xids.size === 0;
+    return !this.asked && !this.anonymous && this.xids.size === 0;
   }
 
   /** Every mark in the set is count-neutral (vacuously true when empty —
    * callers ask only about the marks a refresh answers, never an empty
    * set). */
   get neutral(): boolean {
+    if (this.asked) return false;
     if (this.anonymous && !this.anonymousNeutral) return false;
     for (const neutral of this.xids.values()) {
       if (!neutral) return false;
@@ -92,5 +102,15 @@ export class Marks {
       }
     }
     return dropped;
+  }
+
+  /** Take on another set's marks that name a change — wire and anonymous;
+   * an explicit ask is not a change and does not travel. Used when a query
+   * joins an execution it did not choose: the marks it was refreshing for,
+   * and the leader's mid-flight marks, all wait for that statement's
+   * snapshot (specs/subscription-index.md "Late joiners"). */
+  absorb(other: Marks): void {
+    for (const [xid, neutral] of other.xids) this.add(xid, neutral);
+    if (other.anonymous) this.add(null, other.anonymousNeutral);
   }
 }

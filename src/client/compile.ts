@@ -3,7 +3,11 @@
 // subqueries projected as jsonb; soft-delete, i18n, polymorphic arms,
 // full-text and CustomSql compose into the same statement.
 import type { Fragment } from 'postgres';
-import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
+import type {
+  ColumnMeta,
+  DecodeFamily,
+  RelationMeta,
+} from '../types/metadata.ts';
 import { CosmoError } from './errors.ts';
 import {
   allOf,
@@ -152,6 +156,16 @@ export function valueDecoder(
   return decoderFor(family, transport);
 }
 
+/** Families whose transported value is an object rather than a primitive —
+ * handed through by reference when no decoder rebuilds it (decode.ts
+ * `shared`). `date`/`bytes` only reach this undecoded on the native
+ * transport; scalar lists always arrive as arrays. */
+function objectCarried(family: DecodeFamily): boolean {
+  return family === 'json' || family === 'geometry' ||
+    family === 'geography' || family === 'date' || family === 'bytes' ||
+    family.startsWith('scalarList:');
+}
+
 // ---------------------- projections ----------------------
 
 interface Projection {
@@ -197,11 +211,11 @@ function buildProjection(
         ? sql`${expr} as ${sql(alias)}`
         : sql`${constant(alias)}::text, ${expr}`,
     );
-    projection.plan.props[alias] = {
-      kind: 'value',
-      alias,
-      decode: valueDecoder(column, transport),
-    };
+    const decode = valueDecoder(column, transport);
+    projection.plan.props[alias] = decode === undefined &&
+        objectCarried(column.decode)
+      ? { kind: 'value', alias, decode, shared: true }
+      : { kind: 'value', alias, decode };
     projected.set(prop, alias);
   };
   // A scalar the caller already selected is reused; anything else rides the

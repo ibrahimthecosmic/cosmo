@@ -20,7 +20,7 @@ import {
   compileLiveOne,
 } from './compile.ts';
 import { parseSnapshot } from './snapshot.ts';
-import { decodeRow, runCustoms } from './decode.ts';
+import { decodeRow, hasCustoms, runCustoms } from './decode.ts';
 import {
   type EqPredicate,
   extractLiveEquality,
@@ -33,6 +33,8 @@ import type { TableReg } from './matcher.ts';
 import type { RowPlan } from './decode.ts';
 import {
   canonical,
+  type Delivered,
+  type InFlight,
   projectRow,
   type ShareGroup,
   type ShareMember,
@@ -87,7 +89,13 @@ interface CompiledRefresh {
   statement: unknown;
   /** The footprint a registration compile recorded (register mode only). */
   footprint?: Footprint;
-  finish(rows: Rec[]): Promise<unknown> | unknown;
+  /** Decode + resolvers + surface state over the raw rows, never mutating
+   * them; `copy` says other participants read the same rows, so object
+   * carriers are duplicated rather than aliased (decode.ts). */
+  finish(rows: Rec[], copy: boolean): Promise<unknown> | unknown;
+  /** The finish is a pure function of the raw rows (no app resolvers):
+   * identical rows give an identical payload. */
+  pure: boolean;
   /** The row level membership keys are extracted from: its plan and its raw
    * rows (pre-decode). Absent on the row-less surfaces (count, aggregate,
    * groupBy), which have no include hops. */
@@ -114,6 +122,17 @@ function payloadHash(payload: unknown): string | null {
   return `${a.toString(16)}:${b.toString(16)}`;
 }
 
+/** What a live statement delivered (share.ts `Delivered`): the one wrapper
+ * row, its snapshot, and — for pure finishes — the hash of the row without
+ * the snapshot column, which differs on every execution. */
+function deliver(raw: Rec[], pure: boolean): Delivered {
+  return {
+    raw,
+    snapshot: parseSnapshot(raw[0].__snap as string),
+    hash: pure ? payloadHash({ ...raw[0], __snap: undefined }) : null,
+  };
+}
+
 abstract class BaseLive extends EventEmitter implements ShareMember {
   readonly id = liveId++;
   query: Rec;
@@ -134,12 +153,16 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   private synced = new Map<string, string>();
   /** Bumped by every (re)registration so a refresh compiled against an
    * older query cannot resync the newer registration. */
-  private epoch = 0;
+  epoch = 0;
   private capWarned = false;
   /** Hash of the last *settled* `data` emit, or null when the next emit is
    * unconditional (initial run, reload/patch/navigation, after an error, or
    * after a non-settled emit — the settled-marker guarantee). */
   private lastHash: string | null = null;
+  /** Hash of the raw rows that emit was built from (pure finishes only):
+   * the same rows again mean the same payload — no finish needed. Reset
+   * with `lastHash`. */
+  private lastRaw: string | null = null;
 
   constructor(live: LiveContext, model: RuntimeModel, query: Rec) {
     super();
@@ -319,26 +342,37 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
 
   // ---------------------- LiveQuery (the engine's view) ----------------
 
-  /** One walker-granted refresh. The refreshing member leads its share
-   * group: stale group mates with open windows ride along, the superset
-   * statement executes once, and every participant runs its own finish over
-   * its own copy of the raw rows (specs/subscription-index.md). The total
-   * of a paginated surface is re-counted unless every participant's marks
-   * were count-neutral (specs/subscriptions.md "Count reuse"). */
+  /** One walker-granted refresh. A statement the share group's leader still
+   * has in flight answers it too, when that statement covers this member
+   * (specs/subscription-index.md "Late joiners"). Otherwise the refreshing
+   * member leads: stale group mates with open windows ride along, the
+   * superset statement executes once, and every participant runs its own
+   * finish over the shared raw rows. The total of a paginated surface is
+   * re-counted unless every participant's marks were count-neutral
+   * (specs/subscriptions.md "Count reuse"). */
   async refresh(settled: () => boolean): Promise<boolean> {
     const { engine, core } = this.live;
-    const riders: ShareMember[] = [];
-    for (const member of this.group.members.values()) {
-      if (member.id === this.id) continue;
-      if (engine.beginRide(member.id)) riders.push(member);
+    const group = this.group;
+    const flight = group.inflight;
+    if (flight !== undefined && this.covered(flight)) {
+      return this.join(flight, settled);
     }
-    const superset = this.group.supersetQuery();
+    const riders: ShareMember[] = [];
+    const epochs: number[] = [];
+    for (const member of group.members.values()) {
+      if (member.id === this.id) continue;
+      if (engine.beginRide(member.id)) {
+        riders.push(member);
+        epochs.push(member.epoch);
+      }
+    }
+    const superset = group.supersetQuery();
     const count = !this.reusesCount || !engine.countNeutral(this.id) ||
       riders.some((rider) => !engine.countNeutral(rider.id));
-    const copies: Rec[][] = [];
     const epoch = this.epoch;
-    let raw: Rec[];
     let compiled: CompiledRefresh;
+    let issued: InFlight;
+    let delivered: Delivered;
     try {
       compiled = this.compile(superset, count ? 'run' : 'slim');
       // From here until the rows resync the membership sets, a change on a
@@ -349,68 +383,160 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       core.counters.live.refreshes++;
       core.counters.live.rides += riders.length;
       if (!count) core.counters.live.countsReused++;
-      raw = await runStatement<Rec[]>(
-        core,
-        { model: this.model.key, verb: READ_VERB[this.kind], live: true },
-        compiled.statement as Fragment,
-      );
+      const { pure } = compiled;
+      issued = {
+        leader: this.id,
+        superset,
+        count,
+        union: group.props,
+        late: false,
+        delivered: runStatement<Rec[]>(
+          core,
+          { model: this.model.key, verb: READ_VERB[this.kind], live: true },
+          compiled.statement as Fragment,
+        ).then((raw) => deliver(raw, pure)),
+      };
+      group.inflight = issued;
+      try {
+        delivered = await issued.delivered;
+      } finally {
+        // A late joiner attaches to a statement still in flight only.
+        if (group.inflight === issued) group.inflight = undefined;
+      }
       // Every live statement is one row carrying its snapshot: marks that
       // landed mid-flight from transactions it saw are redundant
       // (specs/subscriptions.md "Redundant marks").
-      const snapshot = parseSnapshot(raw[0].__snap as string);
-      engine.observe(this.id, snapshot);
-      for (const rider of riders) engine.observe(rider.id, snapshot);
-      // Cloned before ANY finish runs — finishes may mutate their rows.
-      for (let i = 0; i < riders.length; i++) copies.push(structuredClone(raw));
-      // Resync before any emit — key extraction reads the raw rows, which a
-      // finish may mutate.
-      this.resync(epoch, compiled, raw);
+      engine.observe(this.id, delivered.snapshot);
+      for (const rider of riders) engine.observe(rider.id, delivered.snapshot);
+      // Resync before any finish — key extraction reads the raw rows.
+      this.resync(epoch, compiled, delivered.raw);
     } catch (error) {
-      this.live.core.counters.live.refreshErrors++;
-      this.lastHash = null;
+      core.counters.live.refreshErrors++;
+      this.forget();
       if (!this.destroyed) this.emit('error', error as Error);
       for (const rider of riders) {
         rider.rideError(error as Error);
-        this.live.engine.endRide(rider.id, false);
+        engine.endRide(rider.id, false);
       }
       return false;
     }
+    // Shared rows are never mutated; with more than one reader, each
+    // participant copies the object carriers it would otherwise alias.
+    const copy = riders.length > 0 || issued.late;
     let ok = true;
     try {
-      const payload = this.projectPayload(await compiled.finish(raw));
-      if (!this.destroyed) this.emitData(payload, settled());
+      await this.settle(compiled, delivered, copy, settled);
     } catch (error) {
-      this.live.core.counters.live.refreshErrors++;
-      this.lastHash = null;
+      core.counters.live.refreshErrors++;
+      this.forget();
       if (!this.destroyed) this.emit('error', error as Error);
       ok = false;
     }
     for (let i = 0; i < riders.length; i++) {
       let rideOk = true;
       try {
-        await riders[i].rideFinish(superset, copies[i], count);
+        await riders[i].rideFinish(issued, epochs[i], true);
       } catch (error) {
         riders[i].rideError(error as Error);
         rideOk = false;
       }
-      this.live.engine.endRide(riders[i].id, rideOk);
+      engine.endRide(riders[i].id, rideOk);
     }
     return ok;
   }
 
-  /** ShareMember: this member's own decode/customs/surface state +
-   * projection over its own copy of the shared raw rows, then its emit. */
-  async rideFinish(superset: Rec, rows: Rec[], count: boolean): Promise<void> {
-    const compiled = this.compile(superset, count ? 'run' : 'slim');
-    this.resync(this.epoch, compiled, rows);
-    const payload = this.projectPayload(await compiled.finish(rows));
-    if (!this.destroyed) {
-      this.emitData(payload, this.live.engine.settled(this.id));
+  /** Whether the statement in flight for the group answers this refresh:
+   * its leader is still registered (a leader destroyed mid-flight took the
+   * marks a joiner would inherit with it), it carries the total a paginated
+   * member needs (a count-less statement was chosen for the members the
+   * leader proved count-neutral — a joiner's total was not among them), and
+   * its projection covers this member's (always, in exact groups). */
+  private covered(flight: InFlight): boolean {
+    if (!this.live.engine.registered(flight.leader)) return false;
+    if (this.reusesCount && !flight.count) return false;
+    if (this.scope.mode === 'exact') return true;
+    for (const prop of this.scope.props) {
+      if (!flight.union!.has(prop)) return false;
+    }
+    return true;
+  }
+
+  /** Ride a statement another member issued before this refresh began
+   * (specs/subscription-index.md "Late joiners"): the rows answer this
+   * member's marks only as far as their snapshot proves (engine.attach); a
+   * failure of that statement is this member's failure too, followed by its
+   * own window. */
+  private async join(
+    flight: InFlight,
+    settled: () => boolean,
+  ): Promise<boolean> {
+    const { engine, core } = this.live;
+    flight.late = true;
+    engine.attach(this.id, flight.leader);
+    engine.expose(this.id);
+    core.counters.live.rides++;
+    const epoch = this.epoch;
+    try {
+      const delivered = await flight.delivered;
+      engine.observe(this.id, delivered.snapshot);
+      // A joinable flight always carries the total (covered()); the kinds
+      // without one compile `run` and `slim` alike.
+      const compiled = this.compile(flight.superset, 'run');
+      this.resync(epoch, compiled, delivered.raw);
+      await this.settle(compiled, delivered, true, settled);
+      return true;
+    } catch (error) {
+      this.rideError(error as Error);
+      return false;
     }
   }
 
+  /** ShareMember: this member's own decode/customs/surface state +
+   * projection over the shared raw rows, then its emit. */
+  async rideFinish(
+    flight: InFlight,
+    epoch: number,
+    copy: boolean,
+  ): Promise<void> {
+    const delivered = await flight.delivered;
+    const compiled = this.compile(
+      flight.superset,
+      flight.count ? 'run' : 'slim',
+    );
+    this.resync(epoch, compiled, delivered.raw);
+    await this.settle(
+      compiled,
+      delivered,
+      copy,
+      () => this.live.engine.settled(this.id),
+    );
+  }
+
+  /** This member's share of a delivered execution. Nothing at all when the
+   * finish is pure and the rows are the ones its last settled emit was built
+   * from — the payload would hash equal (specs/subscription-index.md "Emit
+   * suppression"); otherwise its own finish and projection, then the emit. */
+  private async settle(
+    compiled: CompiledRefresh,
+    delivered: Delivered,
+    copy: boolean,
+    settled: () => boolean,
+  ): Promise<void> {
+    if (
+      !this.live.emitUnchanged && delivered.hash !== null &&
+      delivered.hash === this.lastRaw
+    ) {
+      this.live.core.counters.live.suppressed++;
+      return;
+    }
+    const payload = this.projectPayload(
+      await compiled.finish(delivered.raw, copy),
+    );
+    if (!this.destroyed) this.emitData(payload, settled(), delivered.hash);
+  }
+
   rideError(error: Error): void {
-    this.lastHash = null;
+    this.forget();
     if (!this.destroyed) this.emit('error', error);
   }
 
@@ -419,7 +545,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * suppression") — over-invalidation costs a SELECT, never a render. A
    * non-settled emit leaves the next one unconditional so a UI waiting for
    * `last: true` always receives it; explicit refreshes and errors reset. */
-  protected emitData(payload: unknown, settled: boolean): void {
+  protected emitData(
+    payload: unknown,
+    settled: boolean,
+    rawHash: string | null,
+  ): void {
     if (!this.live.emitUnchanged) {
       const hash = payloadHash(payload);
       if (hash !== null && hash === this.lastHash) {
@@ -427,8 +557,15 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
         return;
       }
       this.lastHash = settled ? hash : null;
+      this.lastRaw = settled ? rawHash : null;
     }
     this.emit('data', payload, settled);
+  }
+
+  /** The next emit is unconditional. */
+  private forget(): void {
+    this.lastHash = null;
+    this.lastRaw = null;
   }
 
   /** Narrow a superset payload to this member's own projection — overridden
@@ -447,7 +584,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   }
 
   transportError(error: Error): void {
-    this.lastHash = null;
+    this.forget();
     if (!this.destroyed) this.emit('error', error);
   }
 
@@ -469,7 +606,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
 
   reload(): void {
     this.assertLive('reload');
-    this.lastHash = null; // an explicit ask always answers
+    this.forget(); // an explicit ask always answers
     this.live.engine.runNow(this);
   }
 
@@ -487,7 +624,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * the recompiled footprint (and re-key the share group — the query is the
    * key), then answer immediately outside the window. */
   protected move(query: Rec): void {
-    this.lastHash = null; // patch/navigation always answers
+    this.forget(); // patch/navigation always answers
     this.live.shares.leave(this.group, this.id);
     this.query = query;
     this.group = this.live.shares.join(this.model, this.kind, this);
@@ -522,8 +659,9 @@ class FindOneLive extends BaseLive {
     return {
       statement: compiled.statement,
       footprint: compiled.footprint,
-      finish: async (raw) => {
-        const row = decodeRow(compiled.plan, raw[0]);
+      pure: !hasCustoms(compiled.plan),
+      finish: async (raw, copy) => {
+        const row = decodeRow(compiled.plan, raw[0], copy);
         await runCustoms(compiled.plan, [row]);
         return (row.data as Rec[])[0] ?? null;
       },
@@ -549,6 +687,7 @@ class CountLive extends BaseLive {
     return {
       statement: compiled.statement,
       footprint: compiled.footprint,
+      pure: true,
       finish: (raw) => Number(raw[0].n),
     };
   }
@@ -568,7 +707,11 @@ class AggregateLive extends BaseLive {
     return {
       statement: compiled.statement,
       footprint: compiled.footprint,
-      finish: (raw) => compiled.assemble(raw[0]),
+      pure: true,
+      // The one-row aggregate is small: copying it whole is cheaper than
+      // knowing which of its values are object carriers.
+      finish: (raw, copy) =>
+        compiled.assemble(copy ? structuredClone(raw[0]) : raw[0]),
     };
   }
 
@@ -670,8 +813,9 @@ class ListLive extends PaginatedLive {
     return {
       statement: compiled.statement,
       footprint: compiled.footprint,
-      finish: async (raw) => {
-        const row = decodeRow(compiled.plan, raw[0]);
+      pure: !hasCustoms(compiled.plan),
+      finish: async (raw, copy) => {
+        const row = decodeRow(compiled.plan, raw[0], copy);
         await runCustoms(compiled.plan, [row]);
         // A slim refresh carries no total: the marks behind it proved the
         // previous one still holds (specs/subscriptions.md "Count reuse").
@@ -711,8 +855,10 @@ class GroupByLive extends PaginatedLive {
     return {
       statement: compiled.statement,
       footprint: compiled.footprint,
-      finish: (raw) => {
-        const row = raw[0];
+      pure: true,
+      finish: (raw, copy) => {
+        // A page of groups: copied whole when shared (see AggregateLive).
+        const row = copy ? structuredClone(raw[0]) : raw[0];
         const count = mode === 'slim' ? this.count : Number(row.n);
         const data = (row.data as Rec[]).map(compiled.assemble);
         this.updatePagination(count);
@@ -766,8 +912,9 @@ class CursorLive extends BaseLive {
     return {
       statement: compiled.statement,
       footprint: compiled.footprint,
-      finish: async (raw) => {
-        const row = decodeRow(compiled.plan, raw[0]);
+      pure: !hasCustoms(compiled.plan),
+      finish: async (raw, copy) => {
+        const row = decodeRow(compiled.plan, raw[0], copy);
         let rows = row.data as Rec[];
         const peek = rows.length > compiled.fetch;
         if (peek) rows = rows.slice(0, compiled.fetch);

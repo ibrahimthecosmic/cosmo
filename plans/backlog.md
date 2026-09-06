@@ -141,34 +141,6 @@ index holds no rows" non-goal of `subscriptions.md`.
   needs serverless consumers, or must keep `REPLICATION` off app roles. Step 3
   (matching inside the relay) stays future work in that spec.
 
-### B25 — Dedup in-flight initial runs (spec-neutral)
-
-- **What a user hits:** a subscription created while its share-group twin's
-  initial run is in flight executes its own statement (`subscription-index.md`
-  "Initial runs racing") — the page-load fan-in of many identical subscriptions
-  is N statements.
-- **Candidate fix:** share the in-flight execution's promise with a late joiner
-  whose superset projection is covered; it becomes a rider of that run.
-
-### B26 — Group-level raw hash before finish (spec-neutral)
-
-- **What a user hits:** emit suppression hashes the _final_ payload, so an
-  unchanged result still pays clone + decode + resolvers for every rider.
-- **Candidate fix:** hash the raw rows once per execution; a rider without app
-  resolvers whose raw hash and projection are unchanged skips its finish
-  entirely. The final-payload hash stays for resolver-bearing members.
-
-### B27 — Emit-path costs: per-rider `structuredClone`, timer per subscription
-
-- **What a user hits:** `refresh()` deep-clones the whole raw result once per
-  rider before any finish runs; with many riders of one large list this is the
-  dominant cost. `markStale` holds one `setTimeout` per subscription and the
-  concurrency waiters are an array with `shift()`.
-- **Candidate fix:** make decode/finish non-mutating (or flag plans that mutate
-  and clone only for those); a bucketed timer wheel keyed by window length (most
-  subscriptions share the 1000 ms default) and a ring-buffer waiter queue once
-  counts reach thousands.
-
 ### B28 — Keyed partial refresh (needs a decision)
 
 - **What it would give:** when every mark is an update to rows already in the
@@ -195,9 +167,34 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: B25–B27 (spec-neutral efficiency), with B14 / B13 the
-user-facing gaps most likely to bite first; the B22 relay waits for a deployment
-that needs it. B11 (typed errors) and B12 (observability) landed 2026-09-05 —
-`specs/errors.md`, `specs/observability.md`; B23 (redundant-mark dedup, by
-snapshot visibility rather than LSN) and B24 (count reuse) landed 2026-09-06 —
-`specs/subscriptions.md` "Redundant marks" / "Count reuse".
+Suggested order: B14 / B13 are the user-facing gaps most likely to bite first;
+the B22 relay waits for a deployment that needs it. Landed: B11 (typed errors)
+and B12 (observability) 2026-09-05 — `specs/errors.md`,
+`specs/observability.md`; B23 (redundant-mark dedup, by snapshot visibility
+rather than LSN) and B24 (count reuse) 2026-09-06 — `specs/subscriptions.md`
+"Redundant marks" / "Count reuse"; B25 (late joiners), B26 (raw-hash fast path)
+and B27 (copy-on-share decode instead of per-rider `structuredClone`) 2026-09-06
+— `specs/subscription-index.md` "Late joiners" / "Emit suppression" / "Execution
+flow". B27's timer-wheel and waiter-queue ideas were measured and dropped
+(`plans/implementation-state.md`).
+
+## Subscription correctness
+
+### B31 — Self-write images lose level 2 on tables without `REPLICA IDENTITY FULL`
+
+- **Found:** 2026-09-06, writing the late-joiner acceptance test: a self-write
+  `update` of a projection-only column on `places` (default identity) was never
+  count-neutral.
+- **What a user hits:** `subscription-selfwrite.md` promises that self-write
+  images "behave as REPLICA IDENTITY FULL regardless of the artifact's recorded
+  identity". `matcher.ts#identityOf` returns `'full'` only when the artifact
+  records FULL; for any other table it returns the key set — complete for a
+  self-write (every column), but `matchChange` computes the changed-column set
+  only for the literal `'full'`. So on a default-identity table a self-write
+  update skips level-2 read-set filtering (every subscription reading the table
+  is marked) and is never count-neutral (no slim refresh).
+- **Candidate fix:** `identityOf` returns `'full'` whenever `relation.keys`
+  covers every `relation.column` (which a wire relation does only under FULL,
+  and a self-write relation always does); pin with a selfwrite_test step on a
+  default-identity table: a projection-only self-write update leaves an
+  unrelated-column subscription silent and reuses the paginated total.

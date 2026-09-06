@@ -278,8 +278,15 @@ test('observability: query hook, toSQL, $metrics', async (t) => {
           'verb',
         );
         assertSame(client.$metrics().live.subscriptions, 2, 'registered');
-        const refreshes = client.$metrics().live.refreshes;
-        assert(refreshes >= 1, 'initial runs counted');
+        // The twin subscribed while the first's initial statement was in
+        // flight and joined it: one refresh, one ride
+        // (specs/subscription-index.md "Late joiners").
+        const initial = client.$metrics().live;
+        assertSame(
+          [initial.refreshes, initial.rides],
+          [1, 1],
+          'initial run shared',
+        );
 
         // The transport comes up after the initial answers; a temporary slot
         // starts at the current WAL position, so wait for it to stream before
@@ -300,7 +307,8 @@ test('observability: query hook, toSQL, $metrics', async (t) => {
           client,
           (m) =>
             m.live.transactions >= 1 && m.live.changes >= 1 &&
-            m.live.marks >= 2 && m.live.rides >= 1 && m.live.lagMs !== null,
+            m.live.marks >= 2 && m.live.refreshes >= 2 && m.live.rides >= 2 &&
+            m.live.lagMs !== null,
           'wire counters',
         );
         assert(client.$metrics().live.lagMs >= 0, 'lag is a duration');

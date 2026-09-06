@@ -145,14 +145,17 @@ When the walker grants a member a refresh (window expiry, initial run,
    because it was stale.
 2. The leader compiles the superset query and executes it **once** (one
    concurrency-cap slot).
-3. Each rider gets a `structuredClone` of the raw rows (cloned before any finish
-   runs — finishes may mutate); the leader uses the raw rows directly. Every
-   participant then runs its **own** finish on its own copy with its own plan
-   (compiled from the same superset query): decode, custom resolvers,
-   per-surface state (pagination counts, cursors), then **projection** — the
-   payload is narrowed to the member's own prop set (member-selected
-   scalars/customs plus every include-derived prop; identity for tier-1 members)
-   — then its `data` emit with its own settled flag.
+3. Every participant runs its **own** finish over the **shared** raw rows with
+   its own plan (compiled from the same superset query): decode, custom
+   resolvers, per-surface state (pagination counts, cursors), then
+   **projection** — the payload is narrowed to the member's own prop set
+   (member-selected scalars/customs plus every include-derived prop; identity
+   for tier-1 members) — then its `data` emit with its own settled flag. No
+   finish mutates the raw rows: decode builds a fresh result graph, and the only
+   values it would hand through by reference — object carriers such as json,
+   GeoJSON, an undecoded scalar list — are flagged in the plan and **copied per
+   participant** whenever the rows have more than one reader (never for a lone
+   refresh). Nothing is cloned wholesale.
 4. Failure of the shared execution emits `error` on the leader and every rider;
    all of them reschedule their own windows (retry by construction, per member).
    A member invalidated mid-ride by a transaction the shared statement's
@@ -166,14 +169,57 @@ When the walker grants a member a refresh (window expiry, initial run,
 
 Per-subscription throttles are honored, not merged: sharing is opportunistic
 coalescing at the moment a refresh was going to run anyway. Two members with
-different windows share only when both happen to be stale when one fires.
+different windows share only when both happen to be stale when one fires — or
+when one's refresh starts while the other's statement is still in flight:
+
+### Late joiners
+
+A leader's statement is recorded on the group from issue to delivery (the
+superset it compiled, whether it carried the paginated total, the props it
+projects, the promise of its rows). A member whose own refresh begins in that
+interval — the page-load fan-in of N identical subscriptions, a `reload()`
+racing a window, two windows of different lengths — **joins** the statement in
+flight instead of issuing its own, when the flight covers it:
+
+- its projection is covered — always, in exact groups; in union groups the
+  member's props must be among the ones the flight projects (a member that
+  selects a prop the flight lacks leads its own statement, which later arrivals
+  may join in turn);
+- a paginated member never takes a count-less statement: the leader chose it for
+  the members it proved count-neutral, and a joiner's total was not among them
+  (it leads a counting statement of its own);
+- the leader is still registered (a leader destroyed mid-flight took the marks a
+  joiner would inherit with it).
+
+A joiner is a rider that arrived late: `rides` counts it, it decodes the shared
+rows with copies, it fails when the shared statement fails and retries at its
+own window. What differs is what the rows _answer_. A regular rider was stale
+before the leader chose its statement, so the statement's snapshot follows its
+marks; a joiner's marks may postdate the snapshot. Its marks therefore fall back
+to the mid-flight rule of `subscriptions.md` "Redundant marks": the marks it was
+refreshing for and the leader's own mid-flight marks are re-queued as pending
+and pruned by the delivered snapshot — those the statement saw are answered, the
+rest open a fresh window. The one exception is the **explicit ask** (the initial
+run, `reload()`, `patch()`, navigation, a failed refresh's retry): it asks for
+the current state, which the statement in flight is — it is answered outright
+and does not travel. Anonymous marks (a self-write, a matview refresh, a
+reconnect reset) have no transaction to test and survive, costing at most one
+follow-up refresh when such a change raced the flight.
+
+Why the leader's mid-flight marks: a transaction that committed after the
+statement's snapshot may already have been consumed before the joiner
+registered, so only the leader was marked for it. Same group means same
+row-selecting query, so any change that matters to the joiner marked the leader
+too — either before its statement (answered by the snapshot) or after (in its
+pending set, now inherited).
 
 ### What sharing deliberately does not do
 
 - **No cross-shape sharing**: different `where`/`orderBy`/`take`/`cursor`/
   `page`/`by`/aggregate shapes are different questions — different groups.
-- **No emit-object sharing**: riders decode from clones; no two members ever
-  hold references into the same result graph.
+- **No emit-object sharing**: every participant decodes its own result graph and
+  copies the object carriers it would otherwise alias; no two members ever hold
+  references into the same result graph.
 - **No retained rows**: a group holds queries and member ids, never data.
 
 ## Include precision (M6)
@@ -245,12 +291,24 @@ payload (post decode, resolvers, projection) via the canonical serialization of
 `share.ts` — so over-invalidation degrades to one redundant SELECT, never to a
 redundant render.
 
+Before the finish even runs there is a cheaper test. A shared execution hashes
+its **raw rows** once (the snapshot column excluded — it differs on every run)
+whenever the participants' finish is a **pure function of the rows**: no app
+resolver anywhere in the plan (a `CustomSql` column is SQL, hence pure; decode,
+pagination totals, cursors and projection are deterministic). A participant
+whose last settled emit was built from rows with the same hash skips its finish
+entirely — same rows, same plan, same projection ⇒ same payload — and counts the
+skip under `suppressed`. The payload hash stays the arbiter for everything else:
+rows that differ (the superset may carry a column the member does not keep, an
+internal join key may have moved) still decode and still hash. Resolver-bearing
+members never take the fast path; their payload is not a function of the rows.
+
 Rules:
 
 - **Settled-marker guarantee**: suppression applies only when the previous emit
-  carried `last: true`. If the previous emit was non-settled (`last: false`),
-  the next refresh emits even when unchanged, so a UI that waits for the settled
-  marker always receives it.
+  carried `last: true`. Both hashes reset together. If the previous emit was
+  non-settled (`last: false`), the next refresh emits even when unchanged, so a
+  UI that waits for the settled marker always receives it.
 - **Explicit asks always emit**: the initial run, `reload()`, `patch()` and
   page/cursor navigation reset the hash — their `data` is unconditional.
 - **Errors reset the hash**: the first successful refresh after an `error`
@@ -274,7 +332,10 @@ Rules:
 | Update routing          | Per-column union of both images                       | Over-approximates either-side-matches; exact recheck restores precision.            |
 | Share key               | Query minus scalar/custom projection; else verbatim   | Row selection identity is what makes one execution answer many subscriptions.       |
 | Superset projection     | Union select / intersection omit                      | Every member's props ride one statement; extras stripped per member at emit.        |
-| Fan-out mechanics       | Riders clone raw, run own finish + plan               | Per-member surface state and resolver runs with zero cross-member aliasing.         |
+| Fan-out mechanics       | Shared raw rows, own finish + plan, copied carriers   | Decode never mutates; only json-like values could alias, so only they are copied.   |
+| Late joiners            | Join the flight when covered; marks wait for snapshot | Page-load fan-in becomes one statement; correctness rests on the snapshot rule.     |
+| Explicit asks           | Answered by any execution, never inherited            | An ask wants the current state; the flight is it. Inheriting one would re-run idly. |
+| Raw-hash fast path      | Pure finishes skip on identical rows                  | Unchanged rows cost one hash, not N decodes; resolvers keep the payload hash.       |
 | Scheduling              | Opportunistic ride-along, per-sub windows kept        | Honors per-subscription throttle contract; no group-level cadence.                  |
 | Unserializable keys     | Unshareable (group of one)                            | A wrong group could cross-talk results; a lonely group only loses an optimization.  |
 | Nested-where extraction | Per include target, same extractor                    | Predicates AND — any conjunct subset is a sound narrowing on the include table.     |
@@ -296,9 +357,17 @@ Rules:
   after navigation the cursor value re-keys the group, so only same-anchor
   windows share.
 - **Initial runs racing**: a subscription created while its twin's initial
-  refresh is already in flight runs its own initial statement (riders must be
-  stale-with-open-window; an in-flight run is not joinable). Same behavior as
-  v1.
+  refresh is already in flight joins it (late joiners): one statement, two
+  answers. A twin arriving after delivery leads its own.
+- **Two flights in one group**: a member the flight does not cover leads its own
+  statement, which replaces the recorded flight; each leader clears only the
+  record it made. Later arrivals join whichever is recorded.
+- **Joiner and a slim statement**: never joined — a paginated member whose
+  refresh finds only a count-less flight leads a counting statement of its own
+  (which later arrivals may join). Unreachable in practice anyway: a slim
+  statement follows count-neutral marks, which mark every group member at once;
+  a member that could arrive late is mid-flight itself, and the leader joins
+  that flight instead.
 - **Drift / unknown tables**: trie bypass keeps them level-1 exactly as v1.
 - **`in` fan-out**: one registration under several branches; routing may reach
   it through any of them; the id-set dedupes.
@@ -340,3 +409,10 @@ Rules:
   `--tenant-key` provisioning idempotent + pull records `index:`; emit
   suppression — unchanged refresh silent, settled-marker guarantee,
   reload/patch/navigation unconditional, error reset. Coverage gate unchanged.
+- Late-joiner acceptance (`live_test.ts`): initial fan-in of list and count
+  twins is one statement; an uncovered projection leads and is then joined; a
+  paginated member leads past a slim flight; a destroyed leader's flight is not
+  joined; a failing flight fails its joiner; json/array values of shared rows
+  are per-participant copies. `observability_test.ts` pins `refreshes`/`rides`
+  of a shared initial run; `decode_test.ts` pins copy-on-share and `hasCustoms`;
+  `snapshot_test.ts` pins asks and `absorb`.

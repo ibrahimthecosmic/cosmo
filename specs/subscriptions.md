@@ -194,9 +194,13 @@ construction and are dropped instead of scheduling a refresh:
   transactions), and any change committing just before a refresh whose mark
   arrives just after it started.
 
-Marks without a transaction (self-writes, reconnect resets, matview refreshes,
-`reload()`/`patch()`/navigation) are never dropped. Dropped marks count under
-`$metrics().live.deduped` (`observability.md`).
+Marks without a transaction (self-writes, reconnect resets, matview refreshes)
+are never dropped. An **explicit ask** (`reload()`/`patch()`/navigation, the
+initial run, a failed refresh's retry) is answered by whichever execution runs
+next — including a statement already in flight for the subscription's share
+group, which it may join instead of issuing its own (`subscription-index.md`
+"Late joiners"). Dropped marks count under `$metrics().live.deduped`
+(`observability.md`).
 
 ### Count reuse
 

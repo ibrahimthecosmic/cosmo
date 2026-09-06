@@ -33,6 +33,7 @@ function member(id: number, query: Rec): ShareMember {
   return {
     id,
     query,
+    epoch: 0,
     scope: { mode: 'exact' },
     rideFinish: () => Promise.resolve(),
     rideError: () => {},
@@ -199,6 +200,11 @@ test('share: groups build union supersets and flag projection needs', () => {
     'superset select is the sorted union',
   );
   assertEq(superset.where, { age: 30 }, 'base query carries over');
+  assertEq(
+    [...group.props!].sort(),
+    ['email', 'id', 'name'],
+    'the union is what a late joiner must be covered by',
+  );
   assertEq(group.needsProjection(narrow), true, 'narrow member strips email');
   assertEq(group.needsProjection(wide), true, 'wide member strips name');
 

@@ -287,4 +287,7 @@ is never ended.
   invalidation for every subscription on the client; keep handlers quick and
   push work onto your own queue.
 - **Two identical subscriptions** share one statement execution per refresh but
-  remain independent emitters; destroying one leaves the other live.
+  remain independent emitters; destroying one leaves the other live. A
+  subscription created while its twin's statement is still running joins that
+  statement instead of issuing its own, so a page mounting many identical live
+  queries costs one query.

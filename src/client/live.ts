@@ -345,9 +345,29 @@ export class LiveEngine {
       clearTimeout(state.timer);
       state.timer = undefined;
     }
-    state.pending.add(null, false);
+    state.pending.ask();
     if (state.running) return; // answered by the window after this refresh
     void this.run(state);
+  }
+
+  /** The query is still registered (a leader destroyed mid-flight took its
+   * marks with it — nothing left to attach to). */
+  registered(id: number): boolean {
+    return this.byId.has(id);
+  }
+
+  /** A refreshing query joins the statement its share group's leader has in
+   * flight instead of issuing its own (specs/subscription-index.md "Late
+   * joiners"). That statement was not chosen for this query's marks, so they
+   * are not answered outright: the changes it was refreshing for and the
+   * leader's own mid-flight marks all wait for the statement's snapshot
+   * (observe()), like marks landing mid-refresh; its explicit ask is
+   * answered by any execution and drops. */
+  attach(id: number, leader: number): void {
+    const state = this.byId.get(id)!;
+    state.pending.absorb(state.causes);
+    state.causes = new Marks();
+    state.pending.absorb(this.byId.get(leader)!.pending);
   }
 
   /** A refresh statement returned rows under `snapshot`: remember it for
@@ -410,13 +430,14 @@ export class LiveEngine {
     state.pending = new Marks();
   }
 
-  /** A refresh ended: a failure is one more (unconditional) mark; anything
-   * still pending — survivors of the snapshot prune, or marks the
-   * statement never reported a snapshot for — starts a new window. */
+  /** A refresh ended: a failure is one more ask (unconditional, answered by
+   * whatever runs next); anything still pending — survivors of the snapshot
+   * prune, or marks the statement never reported a snapshot for — starts a
+   * new window. */
   private end(state: QueryState, ok: boolean): void {
     state.running = false;
     state.exposed = false;
-    if (!ok) state.pending.add(null, false);
+    if (!ok) state.pending.ask();
     if (!state.pending.empty) this.schedule(state);
   }
 
