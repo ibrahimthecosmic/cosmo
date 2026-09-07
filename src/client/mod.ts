@@ -12,8 +12,13 @@ import type {
   Metrics,
   ModelsCombined,
   QueryEvent,
+  ScalarsOption,
 } from '../types/mod.ts';
-import { buildSchema, type RuntimeCustomConfig } from './schema.ts';
+import {
+  buildSchema,
+  type RuntimeCustomConfig,
+  type RuntimeScalarsConfig,
+} from './schema.ts';
 import { buildBaseClient } from './model-client.ts';
 import { makeTransaction } from './transaction.ts';
 import { LIVE_DEFAULTS, LiveEngine } from './live.ts';
@@ -51,7 +56,15 @@ export interface CacheClientOptions {
   shadow?: boolean;
 }
 
-export interface ClientOptions<
+/** `createClient`'s options. `scalars` (specs/extensible-scalars.md) is
+ * required exactly when a model narrows an `Opaque` column past `string` —
+ * see `ScalarsOption`; every other member is optional or documented below. */
+export type ClientOptions<
+  M extends ModelsCombined = ModelsCombined,
+  L extends LangConfig = LangConfig,
+> = ClientOptionsBase<M, L> & ScalarsOption<M>;
+
+export interface ClientOptionsBase<
   M extends ModelsCombined = ModelsCombined,
   L extends LangConfig = LangConfig,
 > {
@@ -166,6 +179,7 @@ export function createClient<
   const schema = buildSchema(
     options.metadata,
     (options.custom ?? {}) as unknown as RuntimeCustomConfig,
+    (options.scalars ?? {}) as unknown as RuntimeScalarsConfig,
   );
   const defaultLang = options.defaultLang;
   const counters = newCounters();

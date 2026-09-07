@@ -301,6 +301,9 @@ model in `tests/models.ts`.
   key-selection UUID exclusion noted above.
 - **`postgis.md` / `full-text-search.md` / `ranges.md`**: non-string carriers →
   each must join `Scalar` (the `Bytes` rule).
+- **`extensible-scalars.md`**: the pass-through family for every type with no
+  recipe instance (`Opaque`, carrier on the tag as a phantom so entries can
+  narrow it) and pgvector's `Vector` (an array carrier, the `Bytes` rule).
 - **`i18n.md`**: rides on whatever scalar family a translatable column carries;
   no coupling beyond the recipe.
 - **`mutation-payloads.md`**: no op-object families for these scalars (a

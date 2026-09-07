@@ -75,6 +75,12 @@ VALUES
   (NULL, 'Paris', ST_GeographyFromText('SRID=4326;POINT(2.35 48.85)'),
    NULL, NULL, NULL, NULL);
 
+INSERT INTO documents (user_id, handle, path, aliases, embedding, any_vec)
+VALUES
+  (1, 'Readme', 'docs.guide.intro', '{"README","Read-Me"}', '[1,0,0]', '[1]'),
+  (1, 'Api', 'docs.api', NULL, '[0,1,0]', '[1,2]'),
+  (NULL, 'Orphan', 'misc', NULL, NULL, '[0]');
+
 INSERT INTO bookings
   (user_id, period, seats, price, stay, ticket_block, local_window)
 VALUES

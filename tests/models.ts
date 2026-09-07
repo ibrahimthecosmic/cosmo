@@ -25,6 +25,7 @@ import type {
   Nullable,
   Numeric,
   NumRange,
+  Opaque,
   PartitionKey,
   PKey,
   ScalarList,
@@ -36,6 +37,7 @@ import type {
   Unique,
   UnwrapModel,
   UUID,
+  Vector,
   View,
 } from '../src/types/mod.ts';
 
@@ -325,6 +327,20 @@ interface PageView {
   userId: Nullable<Numeric<number>>;
 }
 
+// Extensible scalars (specs/extensible-scalars.md): Opaque columns of types
+// cosmo has no family for — text-carried, pull's default spelling (a codec-
+// narrowed carrier lives in a local model in type-tests.ts, so the shared
+// registry needs no `scalars`) — and pgvector columns, dimensioned and bare.
+interface Document {
+  id: PKey<Auto<Numeric<number>>>;
+  handle: Unique<Opaque<'citext'>>;
+  path: Opaque<'ltree'>;
+  blob: Nullable<Opaque<'xml'>>;
+  embedding: Nullable<Vector<3>>;
+  anyVec: Vector;
+  createdAt: Auto<Date>;
+}
+
 export type Models = {
   user: {
     base: ScalarPart<User>;
@@ -396,5 +412,10 @@ export type Models = {
     base: ScalarPart<PageView>;
     unwrapped: UnwrapModel<ScalarPart<PageView>>;
     withRelations: PageView;
+  };
+  document: {
+    base: ScalarPart<Document>;
+    unwrapped: UnwrapModel<ScalarPart<Document>>;
+    withRelations: Document;
   };
 };

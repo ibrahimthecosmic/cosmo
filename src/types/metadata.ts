@@ -22,6 +22,8 @@ export type DecodeFamily =
   | 'geometry'
   | 'geography'
   | 'tsvector'
+  | 'opaque'
+  | 'vector'
   | `scalarList:${string}`;
 
 export type ColumnMeta = {
@@ -37,6 +39,9 @@ export type ColumnMeta = {
   generated: boolean;
   /** Spatial reference id, for geometry/geography columns. */
   srid?: number;
+  /** Declared dimensions of a `vector(n)` column
+   * (specs/extensible-scalars.md); absent on a bare `vector`. */
+  dims?: number;
   /** Custom columns (specs/custom-columns.md): `app` never reaches SQL and
    * resolves via `CustomConfig`; `sql` interpolates the configured fragment. */
   custom?: 'app' | 'sql';

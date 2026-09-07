@@ -155,7 +155,9 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
      next `generate` run (`subscriptions.md` precision selection).
 2. Map PG types → tag spellings (`scalars.md` families, `Enum<T>` for emitted
    enum types, range flavors, PostGIS types with SRID from `geometry_columns`,
-   `ScalarList` for arrays, `Json` as `Json<unknown>` for the user to narrow).
+   `ScalarList` for arrays, `Json` as `Json<unknown>` for the user to narrow,
+   pgvector `Vector<n>`, and `Opaque<'<pgtype>'>` for everything else —
+   `extensible-scalars.md`).
 3. Derive relations from FKs: `BelongsTo` on the FK side, `HasMany`/`HasOne`
    (unique FK ⇒ `HasOne`) inverses, join-table detection for `HasManyThrough`
    pairs (two-FK tables; emitted alongside, not instead of, the direct
@@ -248,11 +250,11 @@ reuses the slot, never drops it).
   breaks only if the user referenced the removed member — a compile error at the
   exact site, which is the intended drift signal. The scaffold never deletes
   stale entry stubs; `generate` errors on entries whose base vanished.
-- **Tables cosmo can't model yet** (no PK and not a view, exotic types): `pull`
-  emits the interface with the unknown columns typed `unknown` + a
-  `// cosmo: unmapped type <pgtype>` comment rather than failing the whole run;
-  `generate` fails loudly if such a column is still `unknown` at metadata time —
-  the user either narrows it or excludes the model in the entry file.
+- **Tables cosmo can't model yet** (no PK and not a view). Column types are
+  never a blocker: a type with no family of its own is emitted as the
+  `Opaque<'<pgtype>'>` pass-through (`extensible-scalars.md`) — text-carried,
+  identity-filterable, usable as pulled, narrowable to a carrier in the entry
+  file with a client-side codec.
 - **User adds a property that shadows a future DB column**: next `pull` emits
   the column in base; the extends-compatibility check catches type clashes (see
   convention above).

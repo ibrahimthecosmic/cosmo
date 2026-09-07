@@ -16,6 +16,7 @@ import {
   buildSchema,
   type RuntimeCustomConfig,
   type RuntimeModel,
+  type RuntimeScalarsConfig,
   type RuntimeSchema,
 } from '../../src/client/schema.ts';
 
@@ -53,7 +54,8 @@ export function render(fragment: Fragment): Rendered {
   // The driver unwraps typed parameters (`sql.json`) as it renders; the
   // cache keeps them wrapped so `unsafe` sees the type — compare unwrapped.
   const unwrapped = ours.params.map((entry) =>
-    Object.getPrototypeOf(entry) === Object.getPrototypeOf(sql.json(null))
+    entry !== null && typeof entry === 'object' &&
+      Object.getPrototypeOf(entry) === Object.getPrototypeOf(sql.json(null))
       ? (entry as { value: unknown }).value
       : entry
   );
@@ -367,6 +369,61 @@ export const METADATA: CosmoMetadata = {
       },
       replicaIdentity: 'default',
     },
+    // Extensible scalars (specs/extensible-scalars.md): text-carried citext,
+    // an ltree the (unit) codec parses to string[], a dimensioned and a bare
+    // vector.
+    document: {
+      table: 'documents',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: {
+          column: 'id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        handle: {
+          column: 'handle',
+          pgType: 'citext',
+          decode: 'opaque',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        path: {
+          column: 'path',
+          pgType: 'ltree',
+          decode: 'opaque',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        embedding: {
+          column: 'embedding',
+          pgType: 'vector(3)',
+          decode: 'vector',
+          nullable: true,
+          auto: false,
+          generated: false,
+          dims: 3,
+        },
+        anyVec: {
+          column: 'any_vec',
+          pgType: 'vector',
+          decode: 'vector',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+      },
+      primaryKey: ['id'],
+      uniques: { handle: ['handle'] },
+      relations: {},
+      replicaIdentity: 'default',
+    },
   },
   enums: {
     role: {
@@ -378,11 +435,22 @@ export const METADATA: CosmoMetadata = {
   },
 };
 
+/** The unit codec for `ltree`: dot-separated labels ⇄ string[]. */
+export const LTREE_CODEC = {
+  parse: (text: string) => text.split('.'),
+  serialize: (value: unknown) => (value as string[]).join('.'),
+};
+
 export function schemaFor(
   metadata: CosmoMetadata = METADATA,
   custom: RuntimeCustomConfig = {},
+  // The fixture registers the ltree codec; a caller's own metadata has no
+  // Opaque column for it to apply to.
+  scalars: RuntimeScalarsConfig = metadata === METADATA
+    ? { ltree: LTREE_CODEC }
+    : {},
 ): RuntimeSchema {
-  return buildSchema(metadata, custom);
+  return buildSchema(metadata, custom, scalars);
 }
 
 export const SCHEMA: RuntimeSchema = schemaFor();

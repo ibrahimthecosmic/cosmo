@@ -123,8 +123,14 @@ test('generate error matrix', async (t) => {
       assertContains(baseText, 'export type FooBoxEnum =');
       // Zero-member enums are legal in Postgres and have no inhabitants.
       assertContains(baseText, 'export type EmptyStates = never;');
-      // Domain over an unmapped base type stays unknown, named by the domain.
-      assertContains(baseText, '// cosmo: unmapped type d_weird_xml');
+      // A domain over a type with no family is Opaque under the domain's
+      // own name (specs/extensible-scalars.md); the long line wraps.
+      assertContains(baseText, "Opaque<'d_weird_xml'>");
+      assertContains(baseText, "blob: Nullable<Opaque<'xml'>>;");
+      assert(
+        !baseText.includes('unknown'),
+        'no column is left unknown any more',
+      );
       // Weightless tsvector: every source gets weight D; the long line wraps.
       assertContains(baseText, 'search: TsVector<\n');
       assertContains(baseText, 'NotesForFullTextSearchBase');
@@ -223,14 +229,6 @@ export type Models = { user: ModelEntry<User> };
     );
 
     await expectError(
-      'column left `unknown` (unmapped pg type)',
-      `export interface Post extends PostsBase {}
-export type Models = { post: ModelEntry<Post> };
-`,
-      'cosmo: post.blob is still `unknown`',
-    );
-
-    await expectError(
       'i18n registered with no shadow table in the cache',
       `export interface User extends UsersBase {}
 export type UserI18n = I18nTable<User, 'email', 'userId'>;
@@ -241,9 +239,7 @@ export type Models = { user: ModelEntry<User, UserI18n> };
 
     await expectError(
       'i18n with an unidentifiable parent key',
-      `export interface Post extends PostsBase {
-  blob: Nullable<string>;
-}
+      `export interface Post extends PostsBase {}
 export type PostI18n = I18nTable<Post, 'title', 'id'>;
 export type Models = { post: ModelEntry<Post, PostI18n> };
 `,
@@ -253,7 +249,6 @@ export type Models = { post: ModelEntry<Post, PostI18n> };
     await expectError(
       'i18n translated column missing from the shadow table',
       `export interface Post extends PostsBase {
-  blob: Nullable<string>;
   category: string;
 }
 export type PostI18n = I18nTable<Post, 'title' | 'category', 'postId'>;
@@ -264,9 +259,7 @@ export type Models = { post: ModelEntry<Post, PostI18n> };
 
     await expectError(
       'authored relation to an unregistered model',
-      `export interface Post extends PostsBase {
-  blob: Nullable<string>;
-}
+      `export interface Post extends PostsBase {}
 export interface User extends UsersBase {
   Extra: HasMany<Post, 'Author'>;
 }
@@ -277,9 +270,7 @@ export type Models = { user: ModelEntry<User> };
 
     await expectError(
       'authored relation whose reverse does not exist',
-      `export interface Post extends PostsBase {
-  blob: Nullable<string>;
-}
+      `export interface Post extends PostsBase {}
 export interface User extends UsersBase {
   Extra: HasMany<Post, 'Nope'>;
 }
@@ -293,9 +284,7 @@ export type Models = {
 
     await expectError(
       'authored through relation with compound columns',
-      `export interface Post extends PostsBase {
-  blob: Nullable<string>;
-}
+      `export interface Post extends PostsBase {}
 export interface User extends UsersBase {
   Weird: HasOneThrough<User, 'id', 'Whatever', Post, 'authorId'>;
 }
@@ -310,9 +299,7 @@ export type Models = {
 
     await expectError(
       'authored through relation whose near column is not a BelongsTo',
-      `export interface Post extends PostsBase {
-  blob: Nullable<string>;
-}
+      `export interface Post extends PostsBase {}
 export interface User extends UsersBase {
   Weird: HasOneThrough<User, 'id', 'Whatever', Post, 'title' | 'blob'>;
 }
@@ -326,9 +313,7 @@ export type Models = {
 
     await expectError(
       'authored belongsTo with mismatched key counts',
-      `export interface Post extends PostsBase {
-  blob: Nullable<string>;
-}
+      `export interface Post extends PostsBase {}
 export interface User extends UsersBase {
   Bad: BelongsTo<Post, 'id', 'Posts', User, 'id' | 'email'>;
 }
@@ -344,7 +329,6 @@ export type Models = {
       'authored through with unregistered target',
       `export interface Box extends BoxBase {}
 export interface Post extends PostsBase {
-  blob: Nullable<string>;
 }
 export interface User extends UsersBase {
   T1: HasOneThrough<Box, 'id', 'X', Post, 'authorId'>;
@@ -393,13 +377,11 @@ export type Models = { user: ModelEntry<User> };
         writeFileSync(
           entry,
           header + `interface Mid extends PostsBase {
-  blob: Nullable<string>;
 }
 interface SharedA extends Mid {}
 interface SharedB extends Mid {}
 export interface DPost extends SharedA, SharedB {}
 export interface Post extends PostsBase {
-  blob: Nullable<string>;
   Author: BelongsTo<User, 'id', 'Posts', Post, 'authorId', 'kind', {
     legacy: User;
   }>;
@@ -518,9 +500,7 @@ export type Models = {
       async () => {
         writeFileSync(
           entry,
-          header + `export interface Post extends PostsBase {
-  blob: Nullable<string>;
-}
+          header + `export interface Post extends PostsBase {}
 export interface User extends UsersBase {}
 export type Models = {
   user: ModelEntry<User>;

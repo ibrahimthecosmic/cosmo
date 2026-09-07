@@ -65,6 +65,8 @@ import type {
   Nullable,
   Numeric,
   OffsetFindManyQuery,
+  Opaque,
+  OrderBy,
   OrderByScalar,
   PKey,
   QueryPromise,
@@ -75,6 +77,7 @@ import type {
   ScalarKey,
   ScalarList,
   ScalarPart,
+  ScalarsConfig,
   Select,
   StripModelTags,
   Subscription,
@@ -89,6 +92,7 @@ import type {
   UnwrapModel,
   UpdatePayload,
   UUID,
+  Vector,
   Where,
 } from '../src/types/mod.ts';
 
@@ -1713,6 +1717,193 @@ type _tx5 = Expect<Eq<Has<'$savepoint', typeof client.user>, false>>;
 void client.$transaction(async (tx) => {
   // @ts-expect-error the callback client has no $savepoint — its contract is throw-to-rollback
   await tx.$savepoint();
+});
+
+// ---------------- Extensible scalars (specs/extensible-scalars.md) --------
+
+type Document = Models['document']['withRelations'];
+
+// Both families classify as scalars (object/array carriers join Scalar via
+// their bare tags — the Bytes rule) and Unwrap strips the parameterized tags
+// down to the declared carrier, Nullable stacking included.
+type _xs1 = Expect<
+  Eq<
+    ScalarKey<Document>,
+    'id' | 'handle' | 'path' | 'blob' | 'embedding' | 'anyVec' | 'createdAt'
+  >
+>;
+type _xs2 = Expect<Eq<Unwrap<Document['handle']>, string>>;
+type _xs3 = Expect<Eq<Unwrap<Document['path']>, string>>;
+type _xs4 = Expect<Eq<Unwrap<Document['embedding']>, number[] | null>>;
+type _xs5 = Expect<Eq<Unwrap<Document['anyVec']>, number[]>>;
+type DocumentRow = Result<Document>;
+type _xs6 = Expect<Eq<DocumentRow['path'], string>>;
+type _xs7 = Expect<Eq<DocumentRow['embedding'], number[] | null>>;
+type _xs8 = Expect<Eq<DocumentRow['blob'], string | null>>;
+
+// Payloads take the carrier — the text form by default, the narrowed
+// carrier once the entry declares one (XsNarrow below).
+const _xsCreate: CreatePayload<Document> = {
+  handle: 'Readme',
+  path: 'docs.guide',
+  anyVec: [1],
+  embedding: [0.1, 0.2, 0.3],
+};
+const _xsCreateBad: CreatePayload<Document> = {
+  handle: 'Readme',
+  // @ts-expect-error the default carrier is the text form
+  path: ['docs', 'guide'],
+  anyVec: [1],
+};
+const _xsUpdate: UpdatePayload<Document> = { embedding: null, path: 'x' };
+
+// An entry narrowing the carrier: payloads, filters and the codec registry
+// all follow it, and the object carrier loses the plain-value shorthand.
+// Explicit `unknown` is the default: text.
+type _xs10 = Expect<Eq<Unwrap<Opaque<'x', unknown>>, string>>;
+type _xs11 = Expect<
+  Eq<Unwrap<Nullable<Opaque<'x', { a: 1 }>>>, { a: 1 } | null>
+>;
+interface XsNarrowBase {
+  id: PKey<Auto<Numeric<number>>>;
+  handle: Opaque<'citext'>;
+  path: Opaque<'ltree'>;
+}
+// The entry-file move the phantom carrier exists for: a pulled Opaque column
+// re-declared with a carrier through plain `extends`.
+interface XsNarrow extends XsNarrowBase {
+  path: Opaque<'ltree', string[]>;
+}
+type XsNarrowModels = { narrow: ModelEntry<XsNarrow> };
+type _xs9 = Expect<Eq<Result<XsNarrow>['path'], string[]>>;
+const _xsNarrowCreate: CreatePayload<XsNarrow> = {
+  handle: 'Readme',
+  path: ['docs', 'guide'],
+};
+const _xsNarrowCreateBad: CreatePayload<XsNarrow> = {
+  handle: 'Readme',
+  // @ts-expect-error the ltree carrier is string[], not its text form
+  path: 'docs.guide',
+};
+
+// Opaque filters by identity over the carrier; the plain-value shorthand
+// exists for primitive carriers only.
+const _xsWhere1: Where<Document> = {
+  handle: 'Readme',
+  path: { in: ['docs', 'api'] },
+  blob: { isNull: true },
+};
+const _xsWhere2: Where<Document> = {
+  handle: { eq: 'a', neq: 'b', NOT: { in: ['c'] } },
+};
+const _xsWhere3: Where<Document> = {
+  // @ts-expect-error identity operators only on Opaque
+  handle: { contains: 'Read' },
+};
+const _xsNarrowWhere1: Where<XsNarrow> = { path: { in: [['docs'], ['api']] } };
+const _xsWhere4: Where<XsNarrow> = {
+  // @ts-expect-error an object carrier has no shorthand
+  path: ['docs'],
+};
+// Vector filters by distance only.
+const _xsWhere5: Where<Document> = {
+  embedding: { dWithin: { from: [1, 2, 3], distance: 0.5, metric: 'cosine' } },
+  anyVec: { dWithin: { from: [1], distance: 1 } },
+};
+const _xsWhere6: Where<Document> = {
+  // @ts-expect-error no equality on vectors
+  embedding: { eq: [1, 2, 3] },
+};
+const _xsWhere7: Where<Document> = {
+  // @ts-expect-error no shorthand on vectors
+  embedding: [1, 2, 3],
+};
+const _xsWhere8: Where<Document> = {
+  // @ts-expect-error unknown metric
+  embedding: { dWithin: { from: [1], distance: 1, metric: 'dot' } },
+};
+
+// Vector orders by distance only (the geo stance); Opaque sorts plainly.
+const _xsOrder1: OrderBy<Document> = {
+  embedding: { distanceFrom: [1, 2, 3], dir: 'asc' },
+  handle: 'asc',
+};
+const _xsOrder2: OrderBy<Document> = {
+  anyVec: { distanceFrom: [1], dir: 'desc', metric: 'l1' },
+};
+const _xsOrder3: OrderBy<Document> = {
+  // @ts-expect-error plain sort on a vector
+  embedding: 'asc',
+};
+const _xsOrder4: OrderBy<Document> = {
+  // @ts-expect-error a Nullable vector: the null member must not reopen it
+  embedding: { dir: 'asc' },
+};
+
+// The scalars registry: ltree is required (a non-string carrier), citext
+// optional; codecs are typed on the declared carrier; unknown keys are
+// rejected.
+type NarrowScalars = ScalarsConfig<XsNarrowModels>;
+const ltreeCodec = {
+  parse: (text: string) => text.split('.'),
+  serialize: (path: string[]) => path.join('.'),
+};
+const _xsScalars1: NarrowScalars = { ltree: ltreeCodec };
+const _xsScalars2: NarrowScalars = {
+  ltree: ltreeCodec,
+  citext: { parse: (text) => text.toLowerCase(), serialize: (value) => value },
+};
+// @ts-expect-error ltree is required
+const _xsScalars3: NarrowScalars = {};
+const _xsScalars4: NarrowScalars = {
+  // @ts-expect-error parse must return the string[] carrier
+  ltree: { parse: (text) => text, serialize: (value) => value.join('.') },
+};
+const _xsScalars5: NarrowScalars = {
+  ltree: ltreeCodec,
+  // @ts-expect-error no model declares an hstore column
+  hstore: { parse: (text: string) => text, serialize: (v: string) => v },
+};
+// The option is required on ClientOptions exactly when a codec is required.
+declare const xsMetadata: CosmoMetadata;
+// @ts-expect-error scalars is required: ltree carries string[]
+const _xsOptions1: ClientOptions<XsNarrowModels> = {
+  connection: '',
+  metadata: xsMetadata,
+};
+const _xsOptions2: ClientOptions<XsNarrowModels> = {
+  connection: '',
+  metadata: xsMetadata,
+  scalars: { ltree: ltreeCodec },
+};
+// A registry whose Opaque columns are all text-carried needs no registry
+// (the shared Models: citext, ltree and xml all as text); one without Opaque
+// columns accepts only the empty object.
+interface XsNone {
+  id: PKey<Auto<Numeric<number>>>;
+  v: Vector<2>;
+}
+type XsNoneModels = { none: ModelEntry<XsNone> };
+const _xsOptions3: ClientOptions<Models> = {
+  connection: '',
+  metadata: xsMetadata,
+};
+const _xsScalars6: ScalarsConfig<Models> = {};
+const _xsScalars6b: ScalarsConfig<Models> = {
+  xml: { parse: (text) => text, serialize: (value) => value },
+};
+const _xsScalars7: ScalarsConfig<XsNoneModels> = {};
+const _xsScalars8: ScalarsConfig<XsNoneModels> = {
+  // @ts-expect-error no Opaque column at all
+  citext: { parse: (text: string) => text, serialize: (v: string) => v },
+};
+
+// End to end through the client: nearest-first with a radius.
+declare const xsClient: Client<Models>;
+const _xsQuery = xsClient.document.findMany({
+  where: { embedding: { dWithin: { from: [1, 2, 3], distance: 1 } } },
+  orderBy: { embedding: { distanceFrom: [1, 2, 3], dir: 'asc' } },
+  pageSize: 5,
 });
 
 // ---------------- PostGIS (specs/postgis.md) -------------------------------
@@ -4005,7 +4196,12 @@ import {
   NotFoundError,
   UniqueViolationError,
 } from '../src/mod.ts';
-import type { CompiledSql, Metrics, QueryEvent } from '../src/mod.ts';
+import type {
+  ClientOptions,
+  CompiledSql,
+  Metrics,
+  QueryEvent,
+} from '../src/mod.ts';
 
 const _obsSql: CompiledSql = client.user.findMany({ where: { id: 1 } }).toSQL();
 const _obsText: string = _obsSql.text;

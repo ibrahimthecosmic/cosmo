@@ -55,7 +55,7 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       assertContains(baseText, 'occurredAt: PKey<PartitionKey<Date>>;');
       assertContains(
         baseText,
-        'legacyBlob: unknown; // cosmo: unmapped type xml',
+        "legacyBlob: Nullable<Opaque<'xml'>>;",
       );
       assertContains(baseText, 'tags: ScalarList<string>;');
       assertContains(baseText, 'bigScores: Nullable<ScalarList<bigint>>;');
@@ -213,7 +213,8 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       );
       assert(columns.settings.decode === 'json', 'settings decode');
       assert(columns.balance.decode === 'decimal', 'domain decode');
-      assert(columns.legacyBlob.decode === 'string', 'narrowed xml decode');
+      assert(columns.legacyBlob.decode === 'opaque', 'xml is opaque');
+      assert(columns.legacyBlob.pgType === 'xml', 'xml pgType');
       assert(columns.legacyBlob.column === 'legacy_blob', 'column mapping');
       assert(columns.totalFBFriends.custom === 'app', 'custom app');
       assert(

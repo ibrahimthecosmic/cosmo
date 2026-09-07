@@ -11,13 +11,12 @@ import type {
 export interface CacheColumn {
   column: string;
   pgType: string;
-  /** `null` when the PG type had no mapping — the column was emitted as
-   * `unknown` and `generate` fails loudly if it is still `unknown`. */
-  decode: DecodeFamily | null;
+  decode: DecodeFamily;
   nullable: boolean;
   auto: boolean;
   generated: boolean;
   srid?: number;
+  dims?: number;
   /** TsVector facts parsed from the generated-column expression, when
    * recoverable. */
   sources?: string[];

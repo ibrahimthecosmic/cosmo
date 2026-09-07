@@ -27,6 +27,7 @@ import type {
   NullableKey,
   Numeric,
   NumericPure,
+  OpaqueTag,
   PartitionKeyKey,
   PGScalar,
   PKeyKey,
@@ -47,6 +48,7 @@ import type {
   UnwrapModel,
   UUID,
   UuidTag,
+  VectorTag,
 } from './core.ts';
 import type {
   BooleanOperators,
@@ -61,6 +63,7 @@ import type {
   JsonOperators,
   JsonUpdate,
   NumberOperators,
+  OpaqueOperators,
   RangeFilterElement,
   RangeOperators,
   ScalarListOperators,
@@ -69,6 +72,8 @@ import type {
   TimeOperators,
   TsVectorOperators,
   UuidOperators,
+  VectorMetric,
+  VectorOperators,
 } from './operators.ts';
 import type { OffsetFindManyQuery } from './query.ts';
 
@@ -239,6 +244,15 @@ export type WhereCondition<Model> = {
       // itself, so Till stops immediately. No shorthand — `{ query }` is the
       // only spelling.
     : [Unwrap<T, TsVectorTag>] extends [TsVectorTag] ? TsVectorOperators
+      // Extensible scalars (specs/extensible-scalars.md): Opaque filters by
+      // identity over the declared carrier — the plain-value shorthand only
+      // for primitive carriers, since an object literal would be read as the
+      // operator object at runtime. Vector filters by distance only.
+    : [Unwrap<T, OpaqueTag>] extends [OpaqueTag] ?
+        | OpaqueOperators<Unwrap<T>>
+        | (Unwrap<T> extends PGScalar ? Unwrap<T>
+          : never)
+    : [Unwrap<T, VectorTag>] extends [VectorTag] ? VectorOperators
       // Custom columns (specs/custom-columns.md): app-resolver values are
       // computed after the query runs — no SQL to filter on — so the key is
       // never-blocked, before the plain unwrap can leak the carrier's
@@ -426,6 +440,12 @@ export type OrderByScalar<Model, _ScalarPart = ScalarPart<Model>> = {
     // away like the geo bbox sort.
     : [Unwrap<NonNullable<_ScalarPart[Key]>, TsVectorTag>] extends [TsVectorTag]
       ? { rank: string; dir: SortDir }
+    // Vector columns order by distance ONLY (specs/extensible-scalars.md):
+    // the geo stance — a plain sort on an embedding looks meaningful and
+    // isn't. Opaque columns fall through to the plain sort (Postgres orders
+    // them by their own type's ordering).
+    : [Unwrap<NonNullable<_ScalarPart[Key]>, VectorTag>] extends [VectorTag]
+      ? { distanceFrom: number[]; dir: SortDir; metric?: VectorMetric }
     // Custom columns (specs/custom-columns.md): app-resolver values don't
     // exist in SQL — no ordering. CustomSql expressions order like any
     // column; args-bearing ones carry their args at the column key.

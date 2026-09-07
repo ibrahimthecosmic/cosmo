@@ -247,22 +247,15 @@ class Extractor {
           `re-run \`cosmo pull\`, or declare it Custom/CustomSql`,
       );
     }
-    // Checked on the declared type: `getNonNullableType` turns `unknown`
-    // into `{}`, which loses the Unknown flag.
-    if (type.flags & ts.TypeFlags.Unknown) {
-      // The unmapped-type edge (specs/cli.md): pull emitted `unknown`; the
-      // user narrows it in the entry file or drops the model from Models.
-      throw new CliError(
-        `cosmo: ${handle.key}.${name} is still \`unknown\` — narrow it in ` +
-          `the entry file (base emitted it for Postgres type '${cached.pgType}')`,
-      );
-    }
-    // A narrowed formerly-unknown column decodes by its narrowed carrier.
-    const decode = cached.decode ?? this.carrierDecode(nonNull);
+    // The family is pull's; an Opaque column's carrier (however the entry
+    // narrowed it) is the `scalars` codec's business
+    // (specs/extensible-scalars.md).
+    const decode = cached.decode;
     if (decode.startsWith('enum:')) {
       this.usedEnums.add(decode.slice('enum:'.length));
     }
     const srid = this.sridOf(nonNull) ?? cached.srid;
+    const dims = this.dimsOf(nonNull) ?? cached.dims;
     return {
       meta: {
         column: cached.column,
@@ -272,6 +265,7 @@ class Extractor {
         auto: cached.auto || hasProp(nonNull, '__auto'),
         generated: cached.generated,
         ...(srid !== undefined ? { srid } : {}),
+        ...(dims !== undefined ? { dims } : {}),
       },
     };
   }
@@ -370,6 +364,14 @@ class Extractor {
       if (type !== undefined && type.isNumberLiteral()) return type.value;
     }
     return undefined;
+  }
+
+  /** `Vector<3>`'s dimensions off the tag, when literal. */
+  private dimsOf(nonNull: ts.Type): number | undefined {
+    const type = this.propType(nonNull, '__vectorDims');
+    return type !== undefined && type.isNumberLiteral()
+      ? type.value
+      : undefined;
   }
 
   // ------------------------------------------------------------ relations
@@ -595,7 +597,7 @@ class Extractor {
     const shadowColumns: Record<string, ColumnMeta> = {};
     for (const prop of translated) {
       const cached = shadow.columns[prop];
-      if (cached === undefined || cached.decode === null) {
+      if (cached === undefined) {
         throw new CliError(
           `cosmo: ${handle.key}: translated column '${prop}' is not on ` +
             `'${shadowName}'`,

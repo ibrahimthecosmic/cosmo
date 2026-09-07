@@ -204,6 +204,7 @@ import type {
   MaterializedView,
   ModelEntry,
   Nullable,
+  Opaque,
   TsVector,
   Unique,
   View,
@@ -218,6 +219,7 @@ import type {
   BookingsBase,
   CommentsBase,
   CountersBase,
+  DocumentsBase,
   EdgeCasesBase,
   FriendShipsBase,
   LabelsBase,
@@ -234,8 +236,6 @@ import type {
 export interface User extends UsersBase {
   totalFBFriends: Custom<number>;
   mutualFriends: Custom<number, { withUserId: number }>;
-  legacyBlob: Nullable<string>;
-  legacyTimes: Nullable<Date[]>;
   nickname: Nullable<Unique<string, string>>;
   deletedAt: DeletedAt<Date>;
 }
@@ -292,6 +292,12 @@ export interface ApiKey extends ApiKeysBase {}
 export interface Counter extends CountersBase {}
 export interface Label extends LabelsBase {}
 export interface ArticleLabel extends ArticleLabelsBase {}
+// The ltree carrier narrowed past text: the client's scalars.ltree codec
+// turns 'docs.api' into ['docs', 'api'] and back
+// (specs/extensible-scalars.md).
+export interface Document extends DocumentsBase {
+  path: Opaque<'ltree', string[]>;
+}
 
 export type Models = {
   user: ModelEntry<User>;
@@ -314,6 +320,7 @@ export type Models = {
   counter: ModelEntry<Counter>;
   label: ModelEntry<Label>;
   articleLabel: ModelEntry<ArticleLabel>;
+  document: ModelEntry<Document>;
 };
 `;
 }

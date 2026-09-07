@@ -204,6 +204,39 @@ export interface GeographyOperators<Srid extends number = number> {
   OR?: GeographyOperators<Srid>[] | GeographyOperators<Srid>;
 }
 
+// Extensible scalars (specs/extensible-scalars.md). Opaque columns get the
+// identity quartet over the declared carrier — the only operators every
+// Postgres type defines; comparisons mean different things per type (ltree
+// `<` is lexical) and wait for families of their own.
+export interface OpaqueOperators<T> {
+  eq?: T;
+  neq?: T;
+  in?: T[];
+  notIn?: T[];
+  isNull?: boolean;
+
+  NOT?: Omit<OpaqueOperators<T>, 'NOT'>;
+  AND?: OpaqueOperators<T>[] | OpaqueOperators<T>;
+  OR?: OpaqueOperators<T>[] | OpaqueOperators<T>;
+}
+
+// pgvector distance operators: `<->` l2 (the default), `<=>` cosine distance,
+// `<#>` NEGATIVE inner product (pgvector's own definition — smaller is more
+// similar, values can be negative), `<+>` l1 (taxicab).
+export type VectorMetric = 'l2' | 'cosine' | 'innerProduct' | 'l1';
+
+// Vector columns filter by distance only (the postgis.md dWithin shape plus
+// the metric): float equality on an embedding is a trap, and `in` even more
+// so. No plain-value shorthand for the same reason.
+export interface VectorOperators {
+  dWithin?: { from: number[]; distance: number; metric?: VectorMetric }; // column <op> from <= distance
+  isNull?: boolean;
+
+  NOT?: Omit<VectorOperators, 'NOT'>;
+  AND?: VectorOperators[] | VectorOperators;
+  OR?: VectorOperators[] | VectorOperators;
+}
+
 // Full-text search (specs/full-text-search.md): one query flavor only —
 // websearch_to_tsquery semantics (safe on raw user input, never throws;
 // quoted phrases, OR, -negation come with it). Other tsquery constructors

@@ -6,7 +6,14 @@
 import type { Fragment } from 'postgres';
 import type { ColumnMeta } from '../types/metadata.ts';
 import { type Ctx, param, type Path } from './context.ts';
-import { arrayLiteral, geoExpr, jsonParam, rangeLiteral } from './where.ts';
+import {
+  arrayLiteral,
+  geoExpr,
+  jsonParam,
+  opaqueText,
+  rangeLiteral,
+  vectorLiteral,
+} from './where.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -43,9 +50,20 @@ export function writeValue(
       cast(ctx, column.pgType)
     }`;
   }
-  // Split on the physical type, not just the decode family: a `json`-carrier
-  // column can sit on a non-JSON pgType (an entry-authored array/exotic
-  // column), where the array/param spellings are the ones Postgres casts.
+  // Extensible scalars (specs/extensible-scalars.md): the codec's text form
+  // (before the array split — an opaque `x[]` carrier IS the literal text),
+  // and the checked vector literal.
+  if (family === 'opaque') {
+    return sql`${
+      param(ctx, at, value, { transform: opaqueText(ctx, column) })
+    }${cast(ctx, column.pgType)}`;
+  }
+  if (family === 'vector') {
+    return sql`${param(ctx, at, value, { transform: vectorLiteral(column) })}${
+      cast(ctx, column.pgType)
+    }`;
+  }
+  // Scalar lists render as array literals cast to the column's array type.
   if (column.pgType.endsWith('[]')) {
     return sql`${param(ctx, at, value, { transform: arrayParam })}${
       cast(ctx, column.pgType)

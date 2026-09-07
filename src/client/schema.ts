@@ -29,6 +29,14 @@ export type RuntimeCustomConfig = Readonly<
   }>
 >;
 
+/** One `scalars` codec as the runtime sees it (the typed surface is
+ * `ScalarCodec<T>` on `ScalarsConfig<M>`; the carrier has erased here). */
+export interface RuntimeScalarCodec {
+  parse(text: string): unknown;
+  serialize(value: unknown): string;
+}
+export type RuntimeScalarsConfig = Readonly<Record<string, RuntimeScalarCodec>>;
+
 export interface RuntimeModel {
   key: string;
   meta: ModelMeta;
@@ -45,6 +53,9 @@ export interface RuntimeSchema {
   /** `schema.table` → model, i18n shadow tables included — the lookup a
    * driver error's `table_name` resolves through (specs/errors.md). */
   tables: ReadonlyMap<string, RuntimeModel>;
+  /** Opaque-column codecs by the column's `pgType`
+   * (specs/extensible-scalars.md); a type with no entry passes as text. */
+  scalars: ReadonlyMap<string, RuntimeScalarCodec>;
 }
 
 function fail(message: string): never {
@@ -134,6 +145,7 @@ function validateColumns(
 export function buildSchema(
   metadata: CosmoMetadata,
   custom: RuntimeCustomConfig,
+  scalars: RuntimeScalarsConfig = {},
 ): RuntimeSchema {
   if (metadata?.version !== 1) {
     throw new CosmoError(
@@ -160,7 +172,37 @@ export function buildSchema(
       tables.set(`${meta.i18n.schema}.${meta.i18n.table}`, model);
     }
   }
-  return { metadata, models, custom, tables };
+  return {
+    metadata,
+    models,
+    custom,
+    tables,
+    scalars: validateScalars(metadata, scalars),
+  };
+}
+
+/** Index the codecs by pgType, rejecting a key no Opaque column carries
+ * (typo defense: a codec that never applies is a silent text pass-through). */
+function validateScalars(
+  metadata: CosmoMetadata,
+  scalars: RuntimeScalarsConfig,
+): ReadonlyMap<string, RuntimeScalarCodec> {
+  const opaqueTypes = new Set<string>();
+  for (const model of Object.values(metadata.models)) {
+    for (const column of Object.values(model.columns)) {
+      if (column.decode === 'opaque') opaqueTypes.add(column.pgType);
+    }
+  }
+  const codecs = new Map<string, RuntimeScalarCodec>();
+  for (const [pgType, codec] of Object.entries(scalars)) {
+    if (!opaqueTypes.has(pgType)) {
+      throw new CosmoError(
+        `cosmo: scalars['${pgType}'] matches no Opaque column in the metadata (keys are the column's Postgres type as pull spelled it)`,
+      );
+    }
+    codecs.set(pgType, codec);
+  }
+  return codecs;
 }
 
 /** Column lookup that names the model when a property does not exist —

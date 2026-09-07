@@ -90,6 +90,31 @@ export type TsVectorTag<Sources extends PropertyKey = PropertyKey> = {
   __tsVectorSources: Sources;
 };
 
+// Extensible scalars (specs/extensible-scalars.md). OpaqueTag marks a column
+// of a Postgres type cosmo has no family for. The carrier rides the tag as a
+// PHANTOM optional property rather than an intersection member, so an entry
+// file can narrow a pulled `Opaque<'ltree'>` to `Opaque<'ltree', string[]>`
+// through plain `extends` (an intersection carrier would make string[] fail
+// to override string). The phantom's default `unknown` means "the text
+// form": Unwrap resolves it to `string` (OpaqueCarrier) — a codec registered
+// under `PgType` (the format_type spelling pull saw) is what makes any other
+// carrier true at runtime. VectorTag is pgvector's `vector(Dims)` over a
+// number[] carrier; Dims feeds the runtime length check. Wide defaults so
+// concrete tags match the bare name in membership checks.
+export type OpaqueTag<PgType extends string = string, Carrier = unknown> = {
+  __opaque: true;
+  __opaqueType: PgType;
+  __opaqueCarrier?: Carrier;
+};
+/** The read/write type of an Opaque column: the declared carrier, or the
+ * Postgres text form when none was declared. */
+export type OpaqueCarrier<Carrier> = [unknown] extends [Carrier] ? string
+  : Carrier;
+export type VectorTag<Dims extends number = number> = {
+  __vector: true;
+  __vectorDims: Dims;
+};
+
 // Model-level brands (specs/views.md). Unlike column tags these mark the whole
 // model; BaseClient strips their keys before the model reaches the query
 // machinery so `__view` never surfaces in Select/Where/Result.
@@ -203,7 +228,9 @@ export type Tag =
   | GeometryTag
   | GeographyTag
   | RangeTag
-  | TsVectorTag;
+  | TsVectorTag
+  | OpaqueTag
+  | VectorTag;
 
 // Scalars
 export type NumericPure<Num extends number | bigint = number | bigint> = Num;
@@ -318,6 +345,18 @@ export type NumRange = RangeValue<string> & RangeTag<'num'>;
 export type TsRange = RangeValue<Date> & RangeTag<'ts'>;
 export type TstzRange = RangeValue<Date> & RangeTag<'tstz'>;
 export type DateRange = RangeValue<Date> & RangeTag<'date'>;
+// Extensible scalars (specs/extensible-scalars.md). Opaque: a column whose
+// Postgres type has no family here — `pull` emits `Opaque<'citext'>` (text
+// carrier); an entry narrows to `Opaque<'ltree', string[]>` and registers the
+// matching `scalars` codec. Identity operators only. Tag and tagger collapse
+// (the carrier is the tag's phantom). Vector: pgvector `vector(Dims)`,
+// number[]-carried, distance filters and ordering; a bare `Vector` is a
+// dimensionless column.
+export type Opaque<PgType extends string = string, Type = unknown> = OpaqueTag<
+  PgType,
+  Type
+>;
+export type Vector<Dims extends number = number> = number[] & VectorTag<Dims>;
 export type PartitionKey<Type> = Type & PartitionKeyTag;
 export type Unique<Type, Group extends string = ''> = Type & UniqueTag<Group>;
 // Nullability is built in: NULL is the live state, so a non-nullable
@@ -414,6 +453,10 @@ export type Scalar =
   // object-carried custom values classify as scalars, not relations.
   | CustomTag
   | CustomSqlTag
+  // Extensible scalars (specs/extensible-scalars.md): an Opaque carrier is
+  // arbitrary and a Vector carrier is an array — neither rides on JsonScalar.
+  | OpaqueTag
+  | VectorTag
   | Json<JsonPure>
   | ScalarList<PGScalar>;
 
@@ -591,6 +634,13 @@ export type Unwrap<Wrapped, Till = never> = [Wrapped] extends [Till] ? Wrapped
     : _Wrapped extends CustomSqlTag<infer A>
       ? _Wrapped extends infer U & CustomSqlTag<A> ? Unwrap<U, Till>
       : _Wrapped
+      // Extensible scalars (specs/extensible-scalars.md). Opaque's carrier
+      // is the tag's phantom, not an intersection member — a hard stop like
+      // TsVector, resolving the phantom (text by default). Vector is
+      // parameterized like UniqueTag: strip to the number[] carrier.
+    : _Wrapped extends OpaqueTag<string, infer C> ? OpaqueCarrier<C>
+    : _Wrapped extends VectorTag<infer D>
+      ? _Wrapped extends infer U & VectorTag<D> ? Unwrap<U, Till> : _Wrapped
     : _Wrapped extends infer U & Tag ? Unwrap<U, Till>
     : _Wrapped extends Array<infer U>
       ? U extends infer X & Tag ? Unwrap<X, Till>[]

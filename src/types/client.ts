@@ -13,6 +13,7 @@ import type {
   HasOneTag,
   HasOneThroughTag,
   MaterializedTag,
+  OpaqueTag,
   PKeyPart,
   RelationKey,
   RelationTag,
@@ -720,6 +721,79 @@ export type CustomConfig<M extends ModelsCombined> = {
     ] extends [never, never] ? never : Key
   ]: CustomEntry<RawModelOf<M, Key>, ModelOf<M, Key>>;
 };
+
+// ---------------------- Scalar codecs (specs/extensible-scalars.md) --------
+
+/** Text form ⇄ carrier for one Postgres type cosmo has no family for. */
+export interface ScalarCodec<T> {
+  /** Postgres output text → the declared carrier. */
+  parse(text: string): T;
+  /** The declared carrier → Postgres input text. */
+  serialize(value: T): string;
+}
+
+// The Opaque columns of one model: property → PgType key.
+type OpaqueKey<Model> = {
+  [Key in ScalarKey<Model>]:
+    [Unwrap<NonNullable<Model[Key]>, OpaqueTag>] extends [OpaqueTag] ? Key
+      : never;
+}[ScalarKey<Model>];
+type OpaquePgType<Model, Key extends keyof Model> = Unwrap<
+  NonNullable<Model[Key]>,
+  OpaqueTag
+> extends OpaqueTag<infer P, unknown> ? P : never;
+
+/** Every PgType the registry's Opaque columns name. */
+type OpaquePgTypes<M extends ModelsCombined> = {
+  [K in keyof M]: {
+    [Col in OpaqueKey<RawModelOf<M, K>>]: OpaquePgType<RawModelOf<M, K>, Col>;
+  }[OpaqueKey<RawModelOf<M, K>>];
+}[keyof M];
+
+/** The carrier declared for one PgType: the union over every column of that
+ * type (one Postgres type, one carrier — declare them alike). */
+type OpaqueCarrier<M extends ModelsCombined, P extends string> = {
+  [K in keyof M]: {
+    [Col in OpaqueKey<RawModelOf<M, K>>]: CarrierIf<RawModelOf<M, K>, Col, P>;
+  }[OpaqueKey<RawModelOf<M, K>>];
+}[keyof M];
+type CarrierIf<Model, Col extends keyof Model, P extends string> =
+  OpaquePgType<Model, Col> extends P ? Unwrap<NonNullable<Model[Col]>> : never;
+
+/** `createClient`'s `scalars` option: one codec per PgType the models declare
+ * `Opaque` columns for — required when any such column carries a non-string
+ * type (a declared parser the runtime does not have would make the type lie),
+ * optional text pass-through otherwise. */
+export type ScalarsConfig<M extends ModelsCombined> = [
+  OpaquePgTypes<M>,
+] extends [never] ? { [pgType: string]: never } // no Opaque column: only {}
+  : ScalarsEntries<M>;
+type ScalarsEntries<M extends ModelsCombined> =
+  & {
+    [
+      P in OpaquePgTypes<M> as [OpaqueCarrier<M, P>] extends [string] ? never
+        : P
+    ]: ScalarCodec<OpaqueCarrier<M, P>>;
+  }
+  & {
+    [
+      P in OpaquePgTypes<M> as [OpaqueCarrier<M, P>] extends [string] ? P
+        : never
+    ]?: ScalarCodec<OpaqueCarrier<M, P>>;
+  };
+
+/** The `scalars` member of `ClientOptions`: required as a whole exactly when
+ * some PgType needs a codec (a non-string carrier), so a missing registry is
+ * caught at `createClient`, not at the first decoded row. */
+export type ScalarsOption<M extends ModelsCombined> = [
+  keyof {
+    [
+      P in OpaquePgTypes<M> as [OpaqueCarrier<M, P>] extends [string] ? never
+        : P
+    ]: true;
+  },
+] extends [never] ? { scalars?: ScalarsConfig<M> }
+  : { scalars: ScalarsConfig<M> };
 
 // ---------------------- Class statics (specs/class-statics.md) ------------
 

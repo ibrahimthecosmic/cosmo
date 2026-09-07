@@ -339,7 +339,6 @@ function renderColumn(
 } {
   const imports: string[] = [];
   const enumRefs: string[] = [];
-  let comment = '';
 
   const mapped = mapPgType(column.type, registry);
   let source = mapped.source;
@@ -369,8 +368,6 @@ function renderColumn(
       ? `TsVector<${model}Base, { ${entries} }>`
       : `TsVector<${model}Base, Record<PropertyKey, never>>`;
     imports.push('TsVector');
-  } else if (mapped.decode === null) {
-    comment = ` // cosmo: unmapped type ${column.type}`;
   } else {
     imports.push(...mapped.imports);
     if (mapped.decode.startsWith('enum:')) {
@@ -384,10 +381,8 @@ function renderColumn(
 
   // Tag order (tests/models.ts house style):
   // PKey < Unique < PartitionKey < FKey < Auto < Nullable < carrier.
-  // Unmapped columns stay bare `unknown` — every tag would be noise on a
-  // column the user must narrow or exclude anyway.
   let type = source;
-  const skipTags = mapped.decode === 'tsvector' || mapped.decode === null;
+  const skipTags = mapped.decode === 'tsvector';
   const wrap = (tag: string) => {
     if (skipTags) return;
     imports.push(tag);
@@ -406,12 +401,12 @@ function renderColumn(
   }
   if (keys.pk.has(column.name)) wrap('PKey');
 
-  const line = `  ${prop}: ${type};${comment}`;
-  const lines = line.length <= 80 ? [line] : wrapPropType(prop, type, comment);
+  const line = `  ${prop}: ${type};`;
+  const lines = line.length <= 80 ? [line] : wrapPropType(prop, type);
 
   return {
     lines,
-    imports: mapped.decode === null ? [] : imports,
+    imports,
     enumRefs,
     cache: {
       column: column.name,
@@ -421,6 +416,7 @@ function renderColumn(
       auto,
       generated: column.generated === true,
       ...(mapped.srid !== undefined ? { srid: mapped.srid } : {}),
+      ...(mapped.dims !== undefined ? { dims: mapped.dims } : {}),
       ...(weights !== undefined && Object.keys(weights).length > 0
         ? { sources: Object.keys(weights), weights }
         : {}),
@@ -501,18 +497,16 @@ function renderRelation(
 
 /** Wrap an over-long column line the way dprint does: break the outermost
  * type args. */
-function wrapPropType(
-  prop: string,
-  type: string,
-  comment: string,
-): string[] {
-  const match = /^([A-Za-z]+)<(.+)>$/.exec(type);
-  if (match === null) return [`  ${prop}: ${type};${comment}`];
+function wrapPropType(prop: string, type: string): string[] {
+  // A line only runs past 80 columns through a tag stack: a bare carrier
+  // after a 63-character identifier (Postgres's maximum) still fits, so the
+  // outermost type is always `Tag<…>`.
+  const match = /^([A-Za-z]+)<(.+)>$/.exec(type) as RegExpExecArray;
   const args = splitTopLevel(match[2]);
   return [
     `  ${prop}: ${match[1]}<`,
     ...args.map((arg, i) => `    ${arg}${i < args.length - 1 ? ',' : ''}`),
-    `  >;${comment}`,
+    `  >;`,
   ];
 }
 

@@ -62,6 +62,51 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Extensible scalars (backlog B14, 2026-09-07)
+
+`specs/extensible-scalars.md`. Two families close the "unmapped type" class:
+
+- **`Opaque<PgType, T>`** — `pull` emits `Opaque<'citext'>` (text carrier) for
+  every type with no family, arrays of such elements (`Opaque<'citext[]'>`) and
+  domains over them (under the domain's own name); no more `unknown` + comment,
+  and `generate` never rejects a column type. Identity operators only; projected
+  as `::text` on both transports (uniform wire shape); parameters bind as text
+  cast to the column's `pgType`. The carrier rides the tag as a **phantom
+  optional property** (`__opaqueCarrier?: T`, default `unknown` ⇒ `string` via
+  `OpaqueCarrier`) rather than an intersection member: an entry can only
+  override a base property with a subtype, and `string[] & Tag` is not a subtype
+  of `string & Tag` — the phantom is the one spelling that lets
+  `path: Opaque<'ltree', string[]>` narrow the pulled `Opaque<'ltree'>` through
+  plain `extends`. `Unwrap` treats the tag as a hard stop (the TsVector
+  maneuver). The client's `scalars` option registers `{ parse, serialize }`
+  codecs by `pgType`; `ScalarsConfig<M>` computes the keys from the registry and
+  makes a codec **required** exactly when some column of that type carries
+  non-`string`, `ScalarsOption<M>` makes the whole option required in that case
+  (`ClientOptions` became an intersection alias over `ClientOptionsBase`), and
+  `buildSchema` rejects a key no Opaque column carries. Consequence recorded:
+  re-typing a pulled column as a plain carrier (`legacyBlob: Nullable<string>`
+  over xml — the old narrowed-unknown move) is no longer expressible; the e2e
+  entry dropped both such overrides and the fixture's `timestamptz[]` now reads
+  as its array-literal text.
+- **`Vector<Dims>`** — pgvector `vector(n)`: `number[] & VectorTag<Dims>`,
+  `dims` in the metadata (the `srid` precedent),
+  `dWithin: { from, distance,
+  metric? }` and
+  `orderBy: { distanceFrom, dir, metric? }` over `<->` `<=>` `<#>` `<+>` (plain
+  sort typed away like geo), values rendered `[a,b]` cast to `vector(n)`, and
+  the dimension check inside the parameter transform so cached statements
+  re-check every execution.
+
+Infrastructure: the test Postgres needs **pgvector** — installed from the PGDG
+repo into the `postgis/postgis:16-3.4` container
+(`apt-get install
+postgresql-16-pgvector`), which also refreshes the contrib
+libraries, so the container must be **restarted** afterwards or `ltree.so` fails
+to load against the older running postmaster. CI does install → restart → wait
+in both e2e jobs. `--classes` emits `unknown` for Opaque (the json precedent)
+and `number[]` for Vector. Guide: `docs/extensible-scalars.md` (self-contained
+schema; the blog example has no such columns).
+
 ## Self-write images on default-identity tables (backlog B31, 2026-09-07)
 
 `matcher.ts#identityOf` returned `'full'` only when the artifact recorded
@@ -1537,7 +1582,11 @@ by design — structural (the stream consumer has no awaits/SQL), documented in
   dedicated `cosmo-postgis` container (postgis/postgis:16-3.4, **port 5433**,
   password `postgres`, `wal_level=logical`):
   `COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres`.
-  If stopped: `docker start cosmo-postgis`.
+  If stopped: `docker start cosmo-postgis`. The fixture also needs **pgvector**
+  (plus contrib `citext`/`ltree`, which the image ships): on a fresh container
+  `docker exec cosmo-postgis apt-get install -y postgresql-16-pgvector`, then
+  `docker restart cosmo-postgis` (the install refreshes the contrib `.so`s and
+  the running postmaster cannot load the newer ones).
 - **deno**: any Deno ≥ 2.9 works (`npm i -g deno@2` was enough on a bare box).
 - **pnpm install** needs the git-hosted postgres fork's build script allowed —
   `pnpm-workspace.yaml` (`allowBuilds: postgres: true`) is committed. Stale

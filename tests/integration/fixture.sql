@@ -5,6 +5,11 @@
 -- PostGIS with SRID, all six ranges, partitioned tables, views, matviews,
 -- replica identities, join tables (incl. self-join + unique-FK through).
 CREATE EXTENSION IF NOT EXISTS postgis;
+-- Extensible scalars (specs/extensible-scalars.md): types with no family
+-- (citext, ltree — Opaque pass-through) and pgvector.
+CREATE EXTENSION IF NOT EXISTS citext;
+CREATE EXTENSION IF NOT EXISTS ltree;
+CREATE EXTENSION IF NOT EXISTS vector;
 
 -- Generated tsvectors carry explicit regconfigs (pull extracts them); the
 -- database default backs the non-generated `places.plain_search`, so pin
@@ -223,6 +228,20 @@ CREATE TABLE article_labels (
   article_id integer NOT NULL REFERENCES articles (id),
   label_id integer NOT NULL REFERENCES labels (id),
   PRIMARY KEY (article_id, label_id)
+);
+
+-- Extensible scalars (specs/extensible-scalars.md): Opaque columns (a
+-- case-insensitive unique handle, an ltree path, an array of an unmapped
+-- element type) and vectors (dimensioned + bare), owned by a user so the
+-- include path exercises the jsonb transport.
+CREATE TABLE documents (
+  id serial PRIMARY KEY,
+  user_id integer REFERENCES users (id),
+  handle citext NOT NULL UNIQUE,
+  path ltree NOT NULL,
+  aliases citext[],
+  embedding vector(3),
+  any_vec vector NOT NULL
 );
 
 -- Colliding belongsTo derivations (coach_id and "coachId" both strip to

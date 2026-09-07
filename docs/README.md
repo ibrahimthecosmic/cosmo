@@ -6,17 +6,18 @@ points at the spec that owns the contract. Read the [README](../README.md) first
 for install, the schema round trip and the CLI; read [`specs/`](../specs/) when
 you need the exact rule.
 
-| Guide                                | For                                                                                                               |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| [Coming from Prisma](from-prisma.md) | Where a Prisma reflex fails to compile, and the shape cosmo wants instead.                                        |
-| [Live queries](live-queries.md)      | `subscribe: true`: events, throttling, what triggers a refresh, errors and reconnects, shutdown.                  |
-| [Translated columns](i18n.md)        | Shadow tables, `lang`, the fallback chain, language-scoped writes, translation management.                        |
-| [Soft delete](soft-delete.md)        | `DeletedAt`: default exclusion, `withDeleted`/`onlyDeleted`, `force`, `restore`, uniqueness among live rows.      |
-| [Durable slots](durable-slots.md)    | Named replication slots for live queries: replay instead of reset, and the operational commitments.               |
-| [Custom columns](custom-columns.md)  | Batched app resolvers and SQL expressions: declaring, configuring, selecting, filtering, live-query cost.         |
-| [Migrations](migrations.md)          | `cosmo migrate`: SQL migration files, per-file transactions, the ledger's checks, adopting an existing DB.        |
-| [Errors](errors.md)                  | The typed error classes: unique and foreign-key violations, not-found, concurrency failures, what passes through. |
-| [Observability](observability.md)    | The `onQuery` hook, `toSQL()` on every query, `$metrics()` counters for statements, cache and live queries.       |
+| Guide                                               | For                                                                                                               |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| [Coming from Prisma](from-prisma.md)                | Where a Prisma reflex fails to compile, and the shape cosmo wants instead.                                        |
+| [Live queries](live-queries.md)                     | `subscribe: true`: events, throttling, what triggers a refresh, errors and reconnects, shutdown.                  |
+| [Translated columns](i18n.md)                       | Shadow tables, `lang`, the fallback chain, language-scoped writes, translation management.                        |
+| [Soft delete](soft-delete.md)                       | `DeletedAt`: default exclusion, `withDeleted`/`onlyDeleted`, `force`, `restore`, uniqueness among live rows.      |
+| [Durable slots](durable-slots.md)                   | Named replication slots for live queries: replay instead of reset, and the operational commitments.               |
+| [Custom columns](custom-columns.md)                 | Batched app resolvers and SQL expressions: declaring, configuring, selecting, filtering, live-query cost.         |
+| [Migrations](migrations.md)                         | `cosmo migrate`: SQL migration files, per-file transactions, the ledger's checks, adopting an existing DB.        |
+| [Errors](errors.md)                                 | The typed error classes: unique and foreign-key violations, not-found, concurrency failures, what passes through. |
+| [Observability](observability.md)                   | The `onQuery` hook, `toSQL()` on every query, `$metrics()` counters for statements, cache and live queries.       |
+| [Opaque columns and vectors](extensible-scalars.md) | Types cosmo has no family for: the `Opaque` pass-through, typed codecs, and pgvector `Vector` distance queries.   |
 
 ## The snippets are checked
 

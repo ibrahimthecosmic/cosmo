@@ -163,6 +163,102 @@ const booleanOps: Roster = {
   neq: identityOps.neq,
 };
 
+// ------------- Extensible scalars (specs/extensible-scalars.md) -------------
+
+/** The text form of an Opaque value: the registered codec's `serialize`, or
+ * the value's own string form for text-carried columns. */
+export function opaqueText(
+  ctx: Ctx,
+  column: ColumnMeta,
+): (value: unknown) => unknown {
+  const codec = ctx.schema.scalars.get(column.pgType);
+  return codec === undefined
+    ? (value) => String(value)
+    : (value) => codec.serialize(value);
+}
+
+/** The pgvector literal (`[1,2,3]`) of a number[] value, after the dimension
+ * check against the column's recorded `dims`. Runs inside the parameter
+ * transform, so a cached statement re-checks every execution. */
+export function vectorLiteral(column: ColumnMeta): (value: unknown) => unknown {
+  return (value) => {
+    const values = value as number[];
+    if (column.dims !== undefined && values.length !== column.dims) {
+      throw new CosmoError(
+        `cosmo: column '${column.column}' expects ${column.dims} dimensions, got ${values.length}`,
+      );
+    }
+    return `[${values.join(',')}]`;
+  };
+}
+
+/** Distance operator per metric (pgvector's own definitions — `<#>` is the
+ * NEGATIVE inner product). */
+const VECTOR_OPERATORS: Record<string, string> = {
+  l2: '<->',
+  cosine: '<=>',
+  innerProduct: '<#>',
+  l1: '<+>',
+};
+
+/** `column <op> $from::vector` for a metric (default l2). */
+export function vectorDistance(
+  ctx: Ctx,
+  column: ColumnMeta,
+  expr: Fragment,
+  from: unknown,
+  metric: unknown,
+  at: Path,
+): Fragment {
+  const operator = VECTOR_OPERATORS[(metric as string | undefined) ?? 'l2'];
+  if (operator === undefined) {
+    throw new CosmoError(`cosmo: unknown vector metric '${metric}'`);
+  }
+  return ctx.sql`${expr} ${ctx.sql.unsafe(operator)} ${
+    param(ctx, at, from, { transform: vectorLiteral(column) })
+  }${ctx.sql.unsafe(`::${column.pgType}`)}`;
+}
+
+/** Identity ops over the codec's text form, cast to the column's type — the
+ * parameter is text, and Postgres infers nothing for an unknown type in a
+ * CTE-fed position. */
+const opaqueOps: Roster = {
+  eq: (env, value, at) =>
+    env.ctx.sql`${env.expr} = ${
+      param(env.ctx, at, value, { transform: opaqueText(env.ctx, env.column) })
+    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`,
+  neq: (env, value, at) =>
+    env.ctx.sql`${env.expr} <> ${
+      param(env.ctx, at, value, { transform: opaqueText(env.ctx, env.column) })
+    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`,
+  in: (env, value, at) =>
+    anyList(
+      env,
+      value as unknown[],
+      at,
+      false,
+      opaqueText(env.ctx, env.column),
+    ),
+  notIn: (env, value, at) =>
+    anyList(env, value as unknown[], at, true, opaqueText(env.ctx, env.column)),
+};
+
+const vectorOps: Roster = {
+  dWithin: (env, value, at) => {
+    const { from, distance, metric } = value as {
+      from: unknown;
+      distance: number;
+      metric?: unknown;
+    };
+    return env.ctx.sql`${
+      vectorDistance(env.ctx, env.column, env.expr, from, metric, [
+        ...at,
+        'from',
+      ])
+    } <= ${param(env.ctx, [...at, 'distance'], distance)}`;
+  },
+};
+
 // ---------------------- PostGIS (specs/postgis.md) ----------------------
 
 /** The GeoJSON text of a geo carrier, `srid` stripped (it rides beside the
@@ -625,6 +721,8 @@ const FAMILY_ROSTERS: Record<string, Roster> = {
   geometry: geometryOps,
   geography: geographyOps,
   tsvector: tsVectorOps,
+  opaque: opaqueOps,
+  vector: vectorOps,
 };
 
 function rosterFor(column: ColumnMeta): Roster {
@@ -706,7 +804,12 @@ export function compileValueCondition(
     typeof condition !== 'object' || condition instanceof Date ||
     condition instanceof Uint8Array
   ) {
-    return identityOps.eq(env, condition, at);
+    // The plain-value shorthand: equality, through the codec for Opaque.
+    return (column.decode === 'opaque' ? opaqueOps : identityOps).eq(
+      env,
+      condition,
+      at,
+    );
   }
   if (column.decode === 'json') {
     return compileJsonOperators(env, condition as Record<string, unknown>);

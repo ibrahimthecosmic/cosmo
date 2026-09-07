@@ -5,15 +5,29 @@ import type { DecodeFamily } from '../types/metadata.ts';
 import type { IntrospectedType } from './introspect.ts';
 
 /** A mapped column type: the TS source spelling, the cosmo type-layer names
- * it needs imported, and the runtime decode family. `null` decode marks an
- * unmapped type (emitted `unknown` + comment; `generate` rejects it). */
+ * it needs imported, and the runtime decode family. Every type maps: one
+ * without a family of its own becomes the `Opaque` pass-through
+ * (specs/extensible-scalars.md). */
 export interface MappedType {
   /** TS source for the carrier, before tag wrapping (e.g. `Numeric<number>`). */
   source: string;
   /** Names to import from the cosmo type layer. */
   imports: string[];
-  decode: DecodeFamily | null;
+  decode: DecodeFamily;
   srid?: number;
+  /** `vector(n)` dimensions. */
+  dims?: number;
+}
+
+/** The pass-through spelling for a type with no family: text-carried,
+ * keyed by the exact format_type spelling (the `scalars` registry key). */
+function opaque(pgType: string): MappedType {
+  const literal = pgType.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
+  return {
+    source: `Opaque<'${literal}'>`,
+    imports: ['Opaque'],
+    decode: 'opaque',
+  };
 }
 
 /** Enum/domain lookup, keyed by `schema.typname` and bare `typname` (for
@@ -99,7 +113,9 @@ export function mapPgType(
         decode: `scalarList:${element.decode}` as DecodeFamily,
       };
     }
-    return { source: 'unknown', imports: [], decode: null };
+    // An array of an unmapped element type: ScalarList is bounded by
+    // PGScalar, so the whole array passes through as its literal text.
+    return opaque(pgType);
   }
 
   const base = baseName(pgType);
@@ -176,6 +192,20 @@ export function mapPgType(
     };
   }
 
+  // pgvector (specs/extensible-scalars.md): `vector(3)` / bare `vector`.
+  const vector = /^(?:[A-Za-z_][A-Za-z0-9_]*\.)?vector(?:\((\d+)\))?$/.exec(
+    pgType,
+  );
+  if (vector !== null) {
+    const dims = vector[1] !== undefined ? Number(vector[1]) : undefined;
+    return {
+      source: dims !== undefined ? `Vector<${dims}>` : 'Vector',
+      imports: ['Vector'],
+      decode: 'vector',
+      ...(dims !== undefined ? { dims } : {}),
+    };
+  }
+
   // User-defined enums and domains (schema-qualified or bare).
   const named = registry.byQualified.get(pgType) ??
     registry.byQualified.get(base);
@@ -188,15 +218,14 @@ export function mapPgType(
       };
     }
     // Domains map through their base type; the domain rides along in the
-    // artifact's enums record for reference.
+    // artifact's enums record for reference. A domain over an unmapped base
+    // is opaque under its own name — that is what the column casts to.
     // introspectTypes only nulls base_type for enums.
     const through = mapPgType(named.meta.base_type as string, registry);
-    return through.decode === null
-      ? { source: 'unknown', imports: [], decode: null }
-      : through;
+    return through.decode === 'opaque' ? opaque(pgType) : through;
   }
 
-  return { source: 'unknown', imports: [], decode: null };
+  return opaque(pgType);
 }
 
 /** Best-effort parse of a stored generated tsvector expression into

@@ -66,13 +66,25 @@ jobs:
             -p 5432:5432 \
             postgis/postgis:16-3.4 \
             -c wal_level=logical
-          for i in $(seq 1 60); do
-            if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
-              echo "postgres ready after ${i}s"; exit 0
-            fi
-            sleep 1
-          done
-          echo "postgres did not become ready"; docker logs cosmo-postgis; exit 1
+          wait_ready() {
+            for i in $(seq 1 60); do
+              if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+                echo "postgres ready after ${i}s"; return 0
+              fi
+              sleep 1
+            done
+            echo "postgres did not become ready"; docker logs cosmo-postgis; exit 1
+          }
+          wait_ready
+          # pgvector for the extensible-scalars fixture (specs/extensible-scalars.md);
+          # the image carries citext/ltree already. Installed from the PGDG repo
+          # the image is built from — the same package the local container uses.
+          # The install also refreshes the server's contrib libraries, which the
+          # running (older) postmaster cannot load — restart so binaries match.
+          docker exec cosmo-postgis bash -c \
+            'apt-get update -qq && apt-get install -y -qq postgresql-16-pgvector >/dev/null'
+          docker restart cosmo-postgis >/dev/null
+          wait_ready
 
       - name: Test with coverage gate
         run: deno task test:coverage
@@ -108,13 +120,25 @@ jobs:
             -p 5432:5432 \
             postgis/postgis:16-3.4 \
             -c wal_level=logical
-          for i in $(seq 1 60); do
-            if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
-              echo "postgres ready after ${i}s"; exit 0
-            fi
-            sleep 1
-          done
-          echo "postgres did not become ready"; docker logs cosmo-postgis; exit 1
+          wait_ready() {
+            for i in $(seq 1 60); do
+              if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+                echo "postgres ready after ${i}s"; return 0
+              fi
+              sleep 1
+            done
+            echo "postgres did not become ready"; docker logs cosmo-postgis; exit 1
+          }
+          wait_ready
+          # pgvector for the extensible-scalars fixture (specs/extensible-scalars.md);
+          # the image carries citext/ltree already. Installed from the PGDG repo
+          # the image is built from — the same package the local container uses.
+          # The install also refreshes the server's contrib libraries, which the
+          # running (older) postmaster cannot load — restart so binaries match.
+          docker exec cosmo-postgis bash -c \
+            'apt-get update -qq && apt-get install -y -qq postgresql-16-pgvector >/dev/null'
+          docker restart cosmo-postgis >/dev/null
+          wait_ready
 
       # `node --test` over the same files, type-stripping the source directly
       # (src/ is erasable-syntax-only; tsc pins that with erasableSyntaxOnly).

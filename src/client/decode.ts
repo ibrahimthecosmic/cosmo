@@ -67,7 +67,7 @@ function base64Bytes(value: string): Uint8Array {
   return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
 }
 
-function nullSafe(decode: (value: unknown) => unknown): Decoder {
+export function nullSafe(decode: (value: unknown) => unknown): Decoder {
   return (value) => value === null ? null : decode(value);
 }
 
@@ -104,10 +104,15 @@ export function decoderFor(
       // bytea rides JSON as base64 (the projection encodes it); natively the
       // driver hands back a Uint8Array already.
       return transport === 'json' ? nullSafe(base64Bytes as never) : undefined;
+    case 'vector':
+      // Projected as text (`[1,2,3]`) on both transports
+      // (specs/extensible-scalars.md).
+      return nullSafe((value) => JSON.parse(value as string));
     default:
       // number/string/boolean/json/uuid/decimal/interval/time/enum:* are
       // carried faithfully on both transports; geometry/geography project as
-      // GeoJSON jsonb on both, so they arrive parsed.
+      // GeoJSON jsonb on both, so they arrive parsed; opaque is text unless
+      // a codec applies (compile.ts valueDecoder owns the lookup).
       return undefined;
   }
 }

@@ -196,7 +196,7 @@ test('M3 mutations', async (t) => {
               scores: [7],
               bigScores: [123n],
               flags: [true, false],
-              legacyTimes: [new Date('2026-01-01T00:00:00Z')],
+              legacyTimes: '{"2026-01-01T00:00:00Z"}',
               settings: { theme: 'mono', level: 9 },
               plainJson: { a: [1, 2] },
               nickname: 'dv',
@@ -215,10 +215,11 @@ test('M3 mutations', async (t) => {
         );
         assertSame(user.tags, ['d1', 'd2'], 'text[] round-trip');
         assertSame(user.bigScores, [123n], 'bigint[] round-trip');
+        // An Opaque column: written and read as its Postgres text form.
         assertSame(
           user.legacyTimes,
-          [new Date('2026-01-01T00:00:00Z')],
-          'date[] round-trip',
+          '{"2026-01-01 00:00:00+00"}',
+          'opaque timestamptz[] round-trip as text',
         );
         assertSame(user.settings, { theme: 'mono', level: 9 }, 'jsonb');
         assertSame(user.plainJson, { a: [1, 2] }, 'json');

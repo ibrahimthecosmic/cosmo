@@ -31,6 +31,11 @@ const SCALAR_CARRIERS: Partial<Record<DecodeFamily, string>> = {
   decimal: 'string',
   interval: 'string',
   time: 'string',
+  // Extensible scalars (specs/extensible-scalars.md): the artifact does not
+  // carry an Opaque column's codec type (the json precedent); vectors are
+  // number arrays.
+  opaque: 'unknown',
+  vector: 'number[]',
 };
 
 const RANGE_ELEMENTS: Record<string, string> = {

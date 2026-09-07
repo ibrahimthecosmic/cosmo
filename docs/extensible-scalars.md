@@ -1,0 +1,193 @@
+# Opaque columns and vectors
+
+Postgres has more column types than any ORM has families for: `citext`, `ltree`,
+`hstore`, `xml`, `inet`, domains, composites, arrays of all of these — and
+pgvector's `vector`. cosmo handles the whole class two ways:
+
+- **`Opaque<PgType, T>`** is the pass-through. `pull` emits it for every type it
+  has no family for. The value crosses the wire as Postgres's own text form, the
+  only operators are identity (`eq`, `neq`, `in`, `notIn`, `isNull`), and a
+  codec registered on the client can turn the text into any carrier you declare.
+- **`Vector<Dims>`** is a real family for `vector(n)`: `number[]` in and out,
+  distance filters and distance ordering under pgvector's four metrics, and a
+  runtime check that every vector you pass has the declared dimensions.
+
+The contract is [`specs/extensible-scalars.md`](../specs/extensible-scalars.md).
+The snippets below declare their own small schema rather than the blog
+example's, because the blog has no such columns.
+
+## What `pull` emits
+
+Given a table with a case-insensitive handle, a label path and an embedding:
+
+<!-- docs-check: skip -->
+
+```sql
+CREATE EXTENSION citext; CREATE EXTENSION ltree; CREATE EXTENSION vector;
+CREATE TABLE documents (
+  id serial PRIMARY KEY,
+  handle citext NOT NULL UNIQUE,
+  path ltree NOT NULL,
+  aliases citext[],
+  embedding vector(3)
+);
+```
+
+`pull` writes the base interface with no `unknown` and no comment to act on:
+
+```ts
+import type {
+  Auto,
+  ModelEntry,
+  Nullable,
+  Numeric,
+  Opaque,
+  PKey,
+  Unique,
+  Vector,
+} from 'cosmo';
+
+export interface DocumentsBase {
+  id: PKey<Auto<Numeric<number>>>;
+  handle: Unique<Opaque<'citext'>>;
+  path: Opaque<'ltree'>;
+  aliases: Nullable<Opaque<'citext[]'>>; // an array of an unmapped type: whole
+  embedding: Nullable<Vector<3>>;
+}
+```
+
+The string inside `Opaque<…>` is the type exactly as Postgres spells it. It is
+what the column is cast to in SQL and the key the codec registry uses below. An
+`Opaque` column with no second parameter reads and writes `string` — the text
+form — so a freshly pulled schema is usable as is.
+
+## Declaring a carrier
+
+An entry file can give an `Opaque` column a real carrier by re-declaring it with
+a second type parameter. `path` becomes a `string[]`:
+
+```ts
+export interface Document extends DocumentsBase {
+  path: Opaque<'ltree', string[]>;
+}
+
+export type Models = { document: ModelEntry<Document> };
+```
+
+Once a column carries anything but `string`, `createClient` **requires** a codec
+for that Postgres type in its `scalars` option — a declared carrier with no
+parser behind it would make the type lie. Codecs are keyed by the type string
+and typed on the carrier you declared:
+
+```ts
+import { type Client, createClient } from 'cosmo';
+import type { CosmoMetadata } from 'cosmo';
+declare const metadata: CosmoMetadata;
+
+const client: Client<Models> = createClient<Models>({
+  connection: 'postgres://…',
+  metadata,
+  scalars: {
+    ltree: {
+      parse: (text) => text.split('.'), // Postgres text → string[]
+      serialize: (path) => path.join('.'), // string[] → Postgres text
+    },
+  },
+});
+```
+
+`citext` and `citext[]` need nothing: their carriers are still `string`. A codec
+for a type no model declares is rejected at `createClient`, so a typo in the key
+fails at startup rather than silently passing text through. Leaving out a
+required codec is a compile error on the options object.
+
+## Reading, writing and filtering Opaque columns
+
+Values round-trip through the codec, or as text where there is none:
+
+```ts
+const doc = await client.document.create({
+  data: {
+    handle: 'Readme',
+    path: ['docs', 'guide'], // the string[] carrier
+    aliases: '{README,Read-Me}', // text form: a Postgres array literal
+  },
+});
+doc.path satisfies string[];
+doc.handle satisfies string;
+doc.aliases satisfies string | null;
+```
+
+Filters are identity only, over the carrier. Primitive carriers keep the plain
+value shorthand; an object carrier does not (its literal would be read as an
+operator object):
+
+```ts
+await client.document.findMany({
+  where: {
+    handle: 'readme', // citext: Postgres compares case-insensitively
+    path: { in: [['docs', 'guide'], ['docs', 'api']] },
+    aliases: { isNull: false },
+  },
+});
+
+await client.document.findMany({
+  where: {
+    // @ts-expect-error identity operators only — the database decides what
+    // `citext` equality means; it does not have string operators here
+    handle: { contains: 'read' },
+  },
+});
+```
+
+`orderBy` on an `Opaque` column is a plain `'asc' | 'desc'`: Postgres sorts it
+by the type's own ordering.
+
+## Vectors
+
+A `Vector<3>` column reads and writes `number[]`. Filtering is by distance only
+(`dWithin`, the same shape PostGIS uses), and ordering is by distance only — a
+plain `asc`/`desc` on an embedding is typed away because it compares nothing
+meaningful:
+
+```ts
+const query = [0.1, 0.2, 0.3];
+
+const nearest = await client.document.findMany({
+  where: {
+    embedding: { dWithin: { from: query, distance: 0.5, metric: 'cosine' } },
+  },
+  orderBy: { embedding: { distanceFrom: query, dir: 'asc', metric: 'cosine' } },
+  pageSize: 10,
+});
+nearest[0].embedding satisfies number[] | null;
+
+await client.document.findMany({
+  // @ts-expect-error vectors order by distance only
+  orderBy: { embedding: 'asc' },
+});
+```
+
+The metric picks pgvector's operator: `'l2'` (`<->`, the default), `'cosine'`
+(`<=>`), `'innerProduct'` (`<#>`, which is the **negative** inner product, so
+ascending order is most similar first), `'l1'` (`<+>`). `dWithin.distance` is
+compared against that operator's value.
+
+The type layer cannot count the elements of a `number[]`, so the dimension check
+is a runtime one: a write or a filter argument whose length differs from the
+column's declared `n` throws a `CosmoError` before any SQL runs. A bare `vector`
+column (no `n`) skips the check and lets Postgres decide.
+
+## What this is not
+
+- **Not a family per contrib type.** `citext` stays `Opaque` because `eq` is the
+  only operator that means the same thing on it as on `text`; `ltree` path
+  operators or `hstore` key lookups would each be their own small spec.
+- **Not vector equality.** `=` on embeddings is a trap; reach for `$execute` if
+  you really mean it.
+- **Not a computed distance in results.** Select it as a `CustomSql<number>`
+  expression, the way the PostGIS guide handles `ST_Distance`.
+- **Not level-3 live-query narrowing.** Live queries filtering on `Opaque` or
+  `Vector` columns still refresh correctly; they just cannot use equality keys
+  to skip unrelated changes, so they behave like a table-level or column-level
+  subscription on those columns.

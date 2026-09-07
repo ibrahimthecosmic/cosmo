@@ -34,6 +34,7 @@ import {
   compileWhere,
   geoExpr,
   tsQuery,
+  vectorDistance,
 } from './where.ts';
 import { levelReadsShadow, recordTable, tableKey } from './footprint.ts';
 import {
@@ -41,6 +42,7 @@ import {
   type Decoder,
   decoderFor,
   type KeySource,
+  nullSafe,
   type PropPlan,
   type RowPlan,
   type Transport,
@@ -138,6 +140,10 @@ export function valueExpr(
     // carrier speaks `srid` instead.
     return sql`case when ${ref} is null then null else (ST_AsGeoJSON(${ref})::jsonb - 'crs') || jsonb_build_object('srid', ST_SRID(${ref}::geometry)) end`;
   }
+  // Extensible scalars (specs/extensible-scalars.md): the text form on both
+  // transports — to_jsonb would route through a type's own json cast (hstore
+  // has one) and a driver-side parser would change the native shape.
+  if (family === 'opaque' || family === 'vector') return sql`${ref}::text`;
   if (transport === 'native') return ref;
   if (family === 'bigint' || family === 'decimal') return sql`${ref}::text`;
   if (family.startsWith('range:')) return sql`${ref}::text`;
@@ -147,12 +153,19 @@ export function valueExpr(
 }
 
 export function valueDecoder(
+  ctx: Ctx,
   column: ColumnMeta,
   transport: Transport,
 ): Decoder | undefined {
   const family = column.decode;
   // Geo columns arrive as parsed GeoJSON on both transports.
   if (family === 'geometry' || family === 'geography') return undefined;
+  if (family === 'opaque') {
+    const codec = ctx.schema.scalars.get(column.pgType);
+    return codec === undefined
+      ? undefined
+      : nullSafe((value) => codec.parse(value as string));
+  }
   return decoderFor(family, transport);
 }
 
@@ -211,7 +224,7 @@ function buildProjection(
         ? sql`${expr} as ${sql(alias)}`
         : sql`${constant(alias)}::text, ${expr}`,
     );
-    const decode = valueDecoder(column, transport);
+    const decode = valueDecoder(ctx, column, transport);
     projection.plan.props[alias] = decode === undefined &&
         objectCarried(column.decode)
       ? { kind: 'value', alias, decode, shared: true }
@@ -862,6 +875,25 @@ export function buildOrder(
         expr: sql`${colRef(ctx, scope, prop)} <-> ${
           geoExpr(ctx, column, distanceFrom, [...at, prop, 'distanceFrom'])
         }`,
+        dir,
+      });
+    } else if (family === 'vector') {
+      // Distance ordering under the chosen metric
+      // (specs/extensible-scalars.md); no nulls placement on this shape.
+      const { distanceFrom, dir, metric } = value as {
+        distanceFrom: unknown;
+        dir: 'asc' | 'desc';
+        metric?: unknown;
+      };
+      items.push({
+        expr: vectorDistance(
+          ctx,
+          column,
+          colRef(ctx, scope, prop),
+          distanceFrom,
+          metric,
+          [...at, prop, 'distanceFrom'],
+        ),
         dir,
       });
     } else if (family === 'tsvector') {
