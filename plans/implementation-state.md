@@ -62,6 +62,20 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Self-write images on default-identity tables (backlog B31, 2026-09-07)
+
+`matcher.ts#identityOf` returned `'full'` only when the artifact recorded
+REPLICA IDENTITY FULL, so a self-write image on any other table — complete as it
+is — never reached level 2 or count neutrality: a projection-only update marked
+every subscription on the table and always re-counted. Now the relation decides:
+keys covering every column is `'full'` whatever the artifact says (a wire
+relation does that only under FULL or an all-columns primary key, both complete;
+a self-write relation always does), artifact-FULL with a narrower stream is
+still `'drift'`, anything else is the live key set. Pinned by a matcher unit
+test and a selfwrite_test step on `users` (identity USING INDEX): a name change
+leaves an `{ id, email }` subscription silent and reuses the paginated total; an
+email change refreshes both and re-counts.
+
 ## What M13 delivered (migrations, 2026-09-04)
 
 - Spec: `migrations.md` (binding). `cli.md`'s "No migrations" non-goal narrowed

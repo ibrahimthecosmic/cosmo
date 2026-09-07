@@ -244,6 +244,81 @@ test('M8 self-write fast path', async (t) => {
         },
       );
 
+      // ---------------- B31: images are complete on any identity ----------------
+
+      await t.step(
+        'self-write images carry level 2 and count reuse on a default-identity table',
+        async () => {
+          // users is REPLICA IDENTITY USING INDEX in the fixture; the
+          // self-write image is still a whole row, so a projection-only
+          // update must leave a subscription reading other columns alone
+          // and must not re-count a paginated one
+          // (specs/subscription-selfwrite.md "Routing").
+          const ann = await newUser('b31');
+          const emails = await live(
+            client.user.findMany({
+              where: { email: { endsWith: '@m8.test' } },
+              select: { id: true, email: true },
+              orderBy: { id: 'asc' },
+              subscribe: true,
+            }),
+            'b31-emails',
+          );
+          const paged = await live(
+            client.user.findMany({
+              where: { email: { endsWith: '@m8.test' } },
+              select: { id: true, name: true },
+              orderBy: { id: 'asc' },
+              pageSize: 50,
+              subscribe: true,
+            }),
+            'b31-paged',
+          );
+          const total = paged.events.findLast((e) => e.type === 'data')!
+            .args[0].count as number;
+          const reusedBefore = client.$metrics().live.countsReused;
+          // The name is projection-only for `paged` and unread by `emails`.
+          const pending = paged.next('data');
+          await quiet(
+            emails,
+            () =>
+              client.user.update({
+                where: { id: ann.id },
+                data: { name: 'b31-renamed' },
+              }),
+            'level 2: an unread column changed',
+          );
+          const slim = (await pending).args[0];
+          assert(slim.count === total, 'count carried over');
+          assert(
+            slim.data.some((row: Loose) => row.name === 'b31-renamed'),
+            'the page is fresh',
+          );
+          assert(
+            client.$metrics().live.countsReused === reusedBefore + 1,
+            'the slim refresh reused the count',
+          );
+          // A filtered column moves both: the email reader refreshes and the
+          // count is recomputed.
+          const [, recount] = await Promise.all([
+            emails.next('data'),
+            paged.next('data'),
+            client.user.update({
+              where: { id: ann.id },
+              data: { email: 'b31@elsewhere.test' },
+            }),
+          ]);
+          assert(recount.args[0].count === total - 1, 'count recomputed');
+          assert(
+            client.$metrics().live.countsReused === reusedBefore + 1,
+            'no reuse when a count column changed',
+          );
+          emails.sub.destroy();
+          paged.sub.destroy();
+          await client.user.delete({ where: { id: ann.id }, force: true });
+        },
+      );
+
       // ---------------- precision: routed like wire changes ----------------
 
       await t.step(

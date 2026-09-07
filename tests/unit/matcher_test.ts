@@ -233,6 +233,56 @@ test('matcher: level 2 drops subscriptions reading only unchanged columns', () =
   assertEq(ids, [1, 3], 'only title readers (and level 1) survive');
 });
 
+test('matcher: keys covering every column are a complete image whatever the artifact recorded (B31)', () => {
+  // users is 'default' in the fixture. A self-write relation lists every
+  // column as a key (specs/subscription-selfwrite.md "Routing"); so does an
+  // all-columns primary key on the wire. Either way the old image is whole,
+  // so level 2 and count neutrality apply exactly as under FULL.
+  const info = INFOS().get('public.users')!;
+  const rel = relation('users', USER_COLUMNS, USER_COLUMNS);
+  const registered = regs(
+    [1, { count: new Set(['email']), columns: new Set(['email']), eq: null }],
+    [2, { count: new Set(['email']), columns: new Set(['name']), eq: null }],
+    [3, LEVEL1],
+  );
+  const neutral = new Set<number>();
+  const ids = matchChange(
+    registered,
+    info,
+    change(
+      'update',
+      rel,
+      { id: 1, email: 'a@x', name: 'new' },
+      { id: 1, email: 'a@x', name: 'old' },
+    ),
+    noWarn,
+    neutral,
+  );
+  assertEq(ids, [2, 3], 'the email-only reader is dropped at level 2');
+  assertEq([...neutral], [2], 'a name change moves no email-filtered count');
+  // The self-write "no pre-image" shape keeps every doubt: an empty old
+  // object reads undefined for every column.
+  const doubt = new Set<number>();
+  const all = matchChange(
+    registered,
+    info,
+    change('update', rel, { id: 1, email: 'a@x', name: 'new' }, {}),
+    noWarn,
+    doubt,
+  );
+  assertEq(all, [1, 2, 3], 'no pre-image ⇒ every reader stays');
+  assertEq([...doubt], [], 'no pre-image ⇒ nothing is neutral');
+  // A key-only relation on the same table is still the live key set.
+  const partial = relation('users', USER_COLUMNS, ['id']);
+  const partialIds = matchChange(
+    registered,
+    info,
+    change('update', partial, { id: 1, name: 'new' }, null),
+    noWarn,
+  );
+  assertEq(partialIds, [1, 2, 3], 'default identity ⇒ level 2 off');
+});
+
 test('matcher: level 2 change detection normalizes values before comparing', () => {
   const info = INFOS().get('public.posts')!;
   const rel = relation('posts', POST_COLUMNS, POST_COLUMNS);

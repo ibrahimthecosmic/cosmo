@@ -97,7 +97,10 @@ sink**:
 routes it through `trie.route` + `matchChange` with a synthesized `RelationInfo`
 whose `columns` and `keys` are **every** column of the table's `TableInfo` — the
 images are complete, so the change behaves as REPLICA IDENTITY FULL regardless
-of the artifact's recorded identity:
+of the artifact's recorded identity. `identityOf` decides "full" from the
+relation alone (keys covering every column), never from the artifact, so level-2
+read-set filtering and count neutrality apply to self-write images on
+default-identity tables exactly as they do on FULL ones:
 
 - insert: `{ command: 'insert', row: new }`.
 - delete: `{ command: 'delete', row: old }`.

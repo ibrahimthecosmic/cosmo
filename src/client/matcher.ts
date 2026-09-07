@@ -105,20 +105,24 @@ export interface WireRowChange {
 
 /** The effective replica identity of one change: 'full' (complete old
  * images), the live key-column set, or 'drift' when the artifact recorded
- * FULL but the stream disagrees. Drift is detectable only in that downgrade
- * direction — an all-columns primary key is wire-indistinguishable from
- * REPLICA IDENTITY FULL, so a not-full artifact simply self-corrects to the
- * live key set (safe under either reading — level 2 stays off, old-side
- * reads use real keys). Shared by the matcher and the trie router
- * (specs/subscription-index.md) so the two can never disagree. */
+ * FULL but the stream disagrees. The live stream decides 'full': a relation
+ * whose keys cover every column carries complete old images whatever the
+ * artifact recorded — a wire relation does that only under REPLICA IDENTITY
+ * FULL (or an all-columns primary key, which is wire-indistinguishable and
+ * equally complete), and a self-write relation always does
+ * (specs/subscription-selfwrite.md "Routing"). Drift is detectable only in
+ * the downgrade direction (artifact FULL, stream not). Shared by the matcher
+ * and the trie router (specs/subscription-index.md) so the two can never
+ * disagree. */
 export function identityOf(
   info: TableInfo,
   relation: RelationInfo,
 ): 'full' | 'drift' | ReadonlySet<string> {
-  if (!info.metaFull) return new Set(relation.keys.map((key) => key.name));
   const liveFull = relation.keys.length > 0 &&
     relation.keys.length === relation.columns.length;
-  return liveFull ? 'full' : 'drift';
+  if (liveFull) return 'full';
+  if (info.metaFull) return 'drift';
+  return new Set(relation.keys.map((key) => key.name));
 }
 
 /** The old-side value of one column under the wire's identity rules, or

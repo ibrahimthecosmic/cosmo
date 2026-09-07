@@ -177,24 +177,3 @@ and B27 (copy-on-share decode instead of per-rider `structuredClone`) 2026-09-06
 — `specs/subscription-index.md` "Late joiners" / "Emit suppression" / "Execution
 flow". B27's timer-wheel and waiter-queue ideas were measured and dropped
 (`plans/implementation-state.md`).
-
-## Subscription correctness
-
-### B31 — Self-write images lose level 2 on tables without `REPLICA IDENTITY FULL`
-
-- **Found:** 2026-09-06, writing the late-joiner acceptance test: a self-write
-  `update` of a projection-only column on `places` (default identity) was never
-  count-neutral.
-- **What a user hits:** `subscription-selfwrite.md` promises that self-write
-  images "behave as REPLICA IDENTITY FULL regardless of the artifact's recorded
-  identity". `matcher.ts#identityOf` returns `'full'` only when the artifact
-  records FULL; for any other table it returns the key set — complete for a
-  self-write (every column), but `matchChange` computes the changed-column set
-  only for the literal `'full'`. So on a default-identity table a self-write
-  update skips level-2 read-set filtering (every subscription reading the table
-  is marked) and is never count-neutral (no slim refresh).
-- **Candidate fix:** `identityOf` returns `'full'` whenever `relation.keys`
-  covers every `relation.column` (which a wire relation does only under FULL,
-  and a self-write relation always does); pin with a selfwrite_test step on a
-  default-identity table: a projection-only self-write update leaves an
-  unrelated-column subscription silent and reuses the paginated total.
