@@ -193,6 +193,8 @@ subscription set's size.
   final scrape); `subscriptions` is then 0.
 - **`from-prisma.md`**: the `$extends`/middleware row gains the hook as the
   logging answer.
+- **`streaming-reads.md`**: a `findMany({ stream })` walk is one statement — one
+  `onQuery` event at close (`rows` = rows delivered) and one `statements` count.
 
 ## Runtime notes
 

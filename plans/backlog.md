@@ -33,15 +33,6 @@ Found by reading the specs, `docs/from-prisma.md` and the client against what
 Prisma and Drizzle ship. None is planned yet; each is a candidate for its own
 spec or a small change. To be picked up one at a time.
 
-### B15 — Streaming reads
-
-- **What a user hits:** a large `findMany` materializes every row; exports and
-  batch jobs have no cursor-based iteration (mutations have `stream: true`,
-  reads do not).
-- **Candidate fix:** `stream: true` on `findMany` returning an async iterable
-  (or the same emitter shape as `MutationStream`) over the driver's `.cursor()`;
-  same compiled statement, chunked decode. Exclusive with `subscribe`.
-
 ### B16 — Generated validators
 
 - **What a user hits:** Create/Update payloads have types but no runtime
@@ -128,6 +119,17 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** requires the previous payload retained per
   subscription; `subscriptions.md` "Emissions: full results".
 
+### B32 — Share-group live steps are timing-sensitive under the full gate
+
+- **What a user hits:** nothing — a test-suite friction. Under a full
+  `deno task test:coverage` run two `live_test.ts` share-group steps ("late
+  joiners ride the statement in flight", "failure isolation, mid-ride churn")
+  occasionally time out waiting for `data` (10 s budgets, ~14 s under load);
+  both pass solo every time. Seen 2026-09-07, twice in six gate runs.
+- **Candidate fix:** raise those steps' `next('data', …)` budgets or drive the
+  churn with explicit refresh awaits instead of wall-clock waits; until then
+  re-run the gate once before treating a failure there as real.
+
 ### B30 — Invalidation-backed read cache (needs a decision)
 
 - **What it would give:** `cache: { ttl }` on non-live reads whose entries are
@@ -136,8 +138,10 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: B15 next; the B22 relay waits for a deployment that needs it.
-Landed 2026-09-07: B17 (`UpdatedAt` / `Version` tags with `ifVersion`;
+Suggested order: the B22 relay waits for a deployment that needs it; B18/B19 are
+the next user-visible gaps. Landed 2026-09-07: B15 (streaming reads —
+`findMany({ stream })` over the driver's cursor; `specs/streaming-reads.md`),
+B17 (`UpdatedAt` / `Version` tags with `ifVersion`;
 `specs/timestamps-versions.md`), B14 (extensible scalars — `Opaque`
 pass-through + typed codecs, pgvector `Vector`; `specs/extensible-scalars.md`),
 B13 (raw SQL inside typed queries — `where.$sql` / `orderBy.$sql` builders and

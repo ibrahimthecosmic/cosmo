@@ -23,6 +23,8 @@ The row-by-row-inside-a-transaction execution model survives as an **opt-in**:
 `stream: true` on any bulk method switches its return type from
 `Promise<number>` to a `MutationStream<R>` emitter. The default bulk path fires
 the statement and returns an affected-row count without materializing rows.
+(Reads have their own `stream` since `streaming-reads.md`: an async iterable
+over a server-side cursor, not an emitter.)
 
 ## Goals
 

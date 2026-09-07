@@ -8,6 +8,7 @@
 // (specs/observability.md).
 import type { Fragment, Sql } from 'postgres';
 import type { RuntimeModel } from './schema.ts';
+import type { RowStream } from '../types/results.ts';
 import {
   compileCount,
   compileFindMany,
@@ -25,6 +26,7 @@ import {
   mutationEnv,
   notFound,
   type Op,
+  runCursor,
   runStatement,
   type SelfWriteContext,
 } from './execute.ts';
@@ -55,6 +57,19 @@ import {
 type Rec = Record<string, unknown>;
 
 export type { ClientCore };
+
+/** Rows per cursor fetch when `stream: true` (specs/streaming-reads.md). */
+const DEFAULT_CHUNK = 100;
+
+/** The object form's chunk, or undefined when the knob is malformed. */
+function streamChunk(knob: unknown): number | undefined {
+  if (typeof knob !== 'object' || knob === null) return undefined;
+  const chunk = (knob as { chunk?: unknown }).chunk;
+  if (chunk === undefined) return DEFAULT_CHUNK;
+  return Number.isInteger(chunk) && (chunk as number) > 0
+    ? chunk as number
+    : undefined;
+}
 
 async function fetchRows(
   core: ClientCore,
@@ -156,6 +171,50 @@ export function buildModelClient(
       mutationEnv,
     );
 
+  /** `findMany({ stream })` (specs/streaming-reads.md): the array form's
+   * statement — compiled without the `stream` key, so both forms share a
+   * cache entry — walked through the driver's cursor. The knobs the type
+   * layer never-blocks beside `stream` are rejected here for untyped
+   * callers. */
+  const rowStream = (query: Rec): RowStream<Rec> => {
+    const { stream, ...rest } = query;
+    const chunk = stream === true ? DEFAULT_CHUNK : streamChunk(stream);
+    if (chunk === undefined) {
+      throw new CosmoError(
+        `cosmo: ${model.key}.findMany: \`stream\` takes true or { chunk: <positive integer> }`,
+      );
+    }
+    for (
+      const key of ['subscribe', 'page', 'pageSize', 'cursor', 'take', 'skip']
+    ) {
+      if (rest[key] !== undefined) {
+        throw new CosmoError(
+          `cosmo: ${model.key}.findMany: \`stream\` cannot be combined with \`${key}\``,
+        );
+      }
+    }
+    const compile = () =>
+      compiled(
+        'findMany',
+        rest,
+        undefined,
+        (ctx) => compileFindMany(ctx, model, rest),
+      );
+    return {
+      [Symbol.asyncIterator]: () => {
+        const read = compile();
+        return runCursor(
+          core,
+          op('findMany'),
+          read.statement,
+          read.plan,
+          chunk,
+        );
+      },
+      toSQL: () => sqlOf(compile()),
+    };
+  };
+
   const client: Rec = {
     findOne: (query: Rec = {}) => {
       if (isSubscribeQuery(query)) {
@@ -181,6 +240,7 @@ export function buildModelClient(
     },
 
     findMany: (query: Rec = {}) => {
+      if (query.stream !== undefined) return rowStream(query);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'findMany');
       }

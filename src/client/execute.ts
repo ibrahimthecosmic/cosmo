@@ -10,7 +10,7 @@ import type { Ctx } from './context.ts';
 import { mapError, NotFoundError, VersionConflictError } from './errors.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import type { CompiledMutation, ImageColumn } from './mutate.ts';
-import { decodeRow, runCustoms } from './decode.ts';
+import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
 import { describe, type EnvOf, type StatementCache } from './cache.ts';
 import type { Counters } from './metrics.ts';
 
@@ -95,6 +95,65 @@ export async function runStatement<T extends unknown[]>(
   }
   if (failed) throw error;
   return rows!;
+}
+
+/** The driver's pending query, as far as streaming needs it. */
+interface Cursorable {
+  cursor(rows: number): AsyncIterable<Rec[]>;
+}
+
+/** Walk one statement through a server-side cursor
+ * (specs/streaming-reads.md): `chunk` raw rows per fetch, each chunk decoded
+ * and run through the Custom resolvers, rows yielded one at a time. One
+ * `onQuery` event and one `statements` count per walk, emitted when the
+ * iteration ends — exhausted, broken out of, or failed; a failure is mapped
+ * like any statement's and thrown from the consumer's `next()`. */
+export async function* runCursor(
+  core: ClientCore,
+  op: Op,
+  statement: Fragment,
+  plan: RowPlan,
+  chunk: number,
+): AsyncGenerator<Rec, void, undefined> {
+  const started = performance.now();
+  let delivered = 0;
+  let error: unknown;
+  try {
+    for await (
+      const raw of (statement as unknown as Cursorable).cursor(chunk)
+    ) {
+      const rows = raw.map((row) => decodeRow(plan, row));
+      await runCustoms(plan, rows);
+      for (const row of rows) {
+        // Counted before the hand-off: a consumer that breaks at this row
+        // received it.
+        delivered++;
+        yield row;
+      }
+    }
+  } catch (raised) {
+    error = mapError(core.schema, raised);
+    throw error;
+  } finally {
+    const durationMs = performance.now() - started;
+    const { statements } = core.counters;
+    statements.count++;
+    statements.totalMs += durationMs;
+    if (error !== undefined) statements.errors++;
+    if (core.onQuery !== undefined) {
+      const { text, params } = describe(core.sql, statement);
+      core.onQuery({
+        model: op.model,
+        verb: op.verb,
+        live: false,
+        sql: text,
+        params,
+        durationMs,
+        rows: error === undefined ? delivered : undefined,
+        error: error === undefined ? undefined : error as Error,
+      });
+    }
+  }
 }
 
 /** A mutation's cache environment (specs/statement-cache.md edge cases):

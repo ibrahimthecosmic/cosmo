@@ -44,6 +44,15 @@ export interface QueryPromise<R> extends Promise<R> {
 /** What `toSQL()` returns and what the query hook reports. */
 export type CompiledSql = { text: string; params: readonly unknown[] };
 
+/** A streaming read (specs/streaming-reads.md): the array form's rows one at
+ * a time over a server-side cursor. Lazy — nothing is dispatched until the
+ * first `next()`; `break`/`return` closes the cursor. Not a Promise, so a
+ * batch $transaction cannot adopt it (use the callback form). */
+export interface RowStream<R> extends AsyncIterable<R> {
+  /** The statement the stream walks — the array form's, verbatim. */
+  toSQL(): CompiledSql;
+}
+
 // The default (no `select`) row shape: every scalar column except `Custom<T>`
 // ones — computed / externally-sourced columns are opt-in via explicit
 // `select`, so a plain read never implies the external round-trip — and

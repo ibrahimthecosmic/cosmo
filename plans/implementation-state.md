@@ -62,47 +62,35 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
-## Work in flight (2026-09-07, session paused before compaction)
+## Streaming reads (backlog B15, 2026-09-07)
 
-User asked for B31 → B14 → B13 → B17 → B15, in that order. Done: B31
-(`8dbfdce`), B14 (`ad2bbc3`), B13 (`cbb7596`), B17 (this commit). State of the
-rest:
+`specs/streaming-reads.md`, guide `docs/streaming-reads.md`.
+`findMany({ stream: true | { chunk } })` on the offset form returns a
+`RowStream<R>` — an async iterable of the array form's rows with `toSQL()`:
 
-- **B13 — committed** (see the section below). Coverage gate green (41 gated
-  files). A live_test step ("share groups: late joiners ride the statement in
-  flight") is timing-flaky under a full run (passes alone at ~12 s vs a 10 s
-  budget); re-run the gate once before treating it as real.
-- **B17 — committed** (see the section below). Its original plan follows for the
-  record: `specs/timestamps-versions.md` (uncommitted; commit it with B17, add
-  its rows to `specs/README.md` and a guide to `docs/`). Design:
-  `UpdatedAt<Date>` / `Version<number>` taggers that include `AutoTag` (so an
-  entry can re-declare a pulled `Auto<…>` column via `extends`), excluded from
-  Create/UpdatePayload, `ModelMeta` gains `updatedAt?`/`version?` (extract.ts
-  collects like `deletedAt`; reject non-date / non-number decodes), mutate.ts:
-  inserts add `now()` / `1` when the model has the columns (`createRow` column
-  list ~line 380), `mutateRows` update-kind actions prepend `updated_at = now()`
-  / `version = version + 1` to the SET list (~line 1015; also makes
-  translation-only updates emit the root update), `ifVersion?: number` on
-  Update/Upsert/Delete/RestoreQuery (`VersionGuard`, the DeletedFilter
-  never-block pattern) joins `uniquePredicate` in the `sel` addressing, and
-  `closeSingular`'s spine gains `__present` (exists on the unique where +
-  visibility) so `executeSingular` can throw the new
-  `VersionConflictError extends CosmoError` (`model`, `verb`, `expected`) when
-  `!__found && __present`; upsert's create guard keys on `__present` when
-  `ifVersion` is given. Tests: type pins, mutate_test SQL pins, an e2e file
-  (fixture: add `updated_at`/`version` columns to a table — `labels` or a new
-  one — and elect them in `tests/integration/util.ts`'s entry).
-- **B15 — not started.** Plan: `findMany({ stream: true | { chunk? } })`
-  returning an async iterable of decoded rows over the driver's `.cursor()`
-  (`sql\`…\`.cursor(n)`on the compiled statement), decode + custom
-  resolvers per chunk, exclusive with`subscribe`/`page`/`cursor`(never-blocks), a`toSQL()`on the iterable; offset mode only. Spec first
-  (`specs/streaming-reads.md`), then`mutations.md`/`query-compilation.md`
-  cross-refs.
+- **Types.** `StreamKnob`, `StreamMode` (a never-block union like DeletedFilter:
+  `stream` excludes `subscribe`/`page`/`pageSize`; the cursor form tombstones
+  `stream`), `RowStream` in results.ts; the `findMany` overload discriminates on
+  `Q['stream']` before `Q['subscribe']`. `findOne`/`$raw` reject the key through
+  `Strict`.
+- **Runtime.** `model-client.ts#rowStream` strips `stream` from the query before
+  compiling through the cache (delivery is not shape — both forms share an
+  entry), validates the knob (default chunk 100) and rejects the never-blocked
+  knobs for untyped callers; `execute.ts#runCursor` is an async generator over
+  the driver's `.cursor(chunk)` — decode + `runCustoms` per chunk, rows yielded
+  singly, `delivered` counted before the yield so a break at a row counts it —
+  with one `onQuery` event and one `statements` count per walk in `finally`
+  (exhausted, broken, or failed; failures mapped through `mapError`). The
+  callback `$transaction` form streams on the transaction's connection; the
+  batch form rejects a stream as a non-QueryPromise.
+- **Tests.** `tests/integration/stream_test.ts` (7 steps: chunk parity with the
+  array form, includes + i18n + per-chunk resolvers, early exit releasing a
+  `max: 1` pool, hook/metrics accounting incl. break and no-hook client, mapped
+  error + toSQL parity, transactions, runtime guards), the streaming section in
+  `tests/type-tests.ts`.
 
-Environment reminders: `export PATH="$HOME/.flow/bin:$PATH"` before `deno`;
-`COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres`; run
-the e2e/coverage gate solo (shared scratch DB names). Delete this section when
-B15 closes.
+The 2026-09-07 run (B31 → B14 → B13 → B17 → B15) is complete; each item has its
+own commit and section here.
 
 ## `UpdatedAt` / `Version` columns (backlog B17, 2026-09-07)
 

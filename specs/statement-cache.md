@@ -200,6 +200,8 @@ defaults `512` and `false`.
   driver's json type) — but a JSON _filter path_ is a shape bit; the canonical
   form distinguishes the two by position.
 - **`lang`**: value; its presence a shape bit (fallback-chain arms).
+- **`stream`** (`streaming-reads.md`): not shape — stripped before the compile,
+  so the array and streaming forms of one query share an entry.
 - **Cache full**: evict least recently used; a miss is just a compile.
 - **`shadow: true` mismatch**: throws before executing anything — a wrong cache
   entry must never reach the database.

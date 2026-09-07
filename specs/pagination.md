@@ -11,7 +11,9 @@ by the reactive `PaginatedResult` — `pages`, `count`,
 anchoring at a known row via its primary key and walking forward/backward from
 it. Offset degrades on large or fast-moving tables (deep `OFFSET` scans, rows
 shifting between pages); cursor mode avoids both. Reference semantics are
-Prisma's `cursor`/`take`/`skip`.
+Prisma's `cursor`/`take`/`skip`. A third way to walk a large result — unbounded
+and forward-only, without holding it — is `findMany({ stream })`
+(`streaming-reads.md`); it excludes both pagination modes.
 
 ## Goals
 

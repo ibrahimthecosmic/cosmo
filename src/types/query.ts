@@ -47,6 +47,18 @@ export type QueryCommon<
 // throttle window (milliseconds) per subscription.
 export type SubscribeKnob = true | { throttle?: number };
 
+// The streaming knob (specs/streaming-reads.md): `true` walks the result
+// through a server-side cursor in chunks of the default size; the object form
+// sets the rows fetched per round trip.
+export type StreamKnob = true | { chunk?: number };
+
+// The offset form of findMany either streams or paginates/subscribes — never
+// both (the DeletedFilter never-block pattern): a stream is unbounded and
+// forward-only, and a live query has to hold the whole result to diff it.
+export type StreamMode =
+  | { stream?: never }
+  | { stream: StreamKnob; subscribe?: never; page?: never; pageSize?: never };
+
 // Every where-bearing operation carries PartitionPruning (specs/partitions.md)
 // and DeletedFilter (specs/soft-delete.md): `pruned: true` makes the
 // partition-key columns required in `where`; `withDeleted`/`onlyDeleted`
@@ -85,7 +97,7 @@ export type OffsetFindManyQuery<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
-> = FindOneQuery<Model, Lang, HasI18n> & {
+> = FindOneQuery<Model, Lang, HasI18n> & StreamMode & {
   page?: number;
   pageSize?: number;
   distinct?: DistinctKey<Model>[];
@@ -116,6 +128,7 @@ export type CursorFindManyQuery<
     skip?: number;
     page?: never;
     pageSize?: never;
+    stream?: never; // offset form only (specs/streaming-reads.md)
   };
 
 export type FindManyQuery<

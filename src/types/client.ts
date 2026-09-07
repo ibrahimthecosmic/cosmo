@@ -40,6 +40,7 @@ import type {
   RawSource,
   RestoreManyQuery,
   RestoreQuery,
+  StreamKnob,
   Strict,
   SubscribeKnob,
   UpdateManyQuery,
@@ -61,6 +62,7 @@ import type {
   PaginatedResult,
   QueryPromise,
   Result,
+  RowStream,
   Subscription,
 } from './results.ts';
 
@@ -254,7 +256,9 @@ export type ModelClient<
 
     // `subscribe` discriminates the return type (audit 2026-07 §4 point 2):
     // `true` yields the reactive Paginated/CursorPaginated surface
-    // (jump/next/prev); omitted yields a plain awaitable row array.
+    // (jump/next/prev); omitted yields a plain awaitable row array. `stream`
+    // (specs/streaming-reads.md) discriminates first: an async iterable of
+    // the same rows.
     findMany: {
       (): QueryPromise<Result<Model>[]>;
       <
@@ -267,14 +271,15 @@ export type ModelClient<
         >,
       >(
         query: Q & Strict<Q, FindManyQuery<Model, Lang, HasI18n>>,
-      ): Q['subscribe'] extends SubscribeKnob ? (
-          Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
-              Model,
-              CursorFindManyQuery<Model, Lang, HasI18n>,
-              R
-            >
-            : PaginatedResult<OffsetFindManyQuery<Model, Lang, HasI18n>, R>
-        )
+      ): Q['stream'] extends StreamKnob ? RowStream<R>
+        : Q['subscribe'] extends SubscribeKnob ? (
+            Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
+                Model,
+                CursorFindManyQuery<Model, Lang, HasI18n>,
+                R
+              >
+              : PaginatedResult<OffsetFindManyQuery<Model, Lang, HasI18n>, R>
+          )
         : QueryPromise<R[]>;
     };
 

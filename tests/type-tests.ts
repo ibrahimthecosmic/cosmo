@@ -74,6 +74,7 @@ import type {
   RestoreManyQuery,
   RestoreQuery,
   Result,
+  RowStream,
   ScalarKey,
   ScalarList,
   ScalarPart,
@@ -2391,6 +2392,61 @@ void client.user.$raw((sql) => sql`select * from users`, {
 });
 // Readonly clients (views) carry $raw as well.
 void client.articleStats.$raw((sql) => sql`select * from article_stats`);
+
+// ---------------- Streaming reads (specs/streaming-reads.md) ----------------
+
+// `stream` discriminates findMany's return type first: an async iterable of
+// the array form's rows, with toSQL(). The knobs that bound a result and
+// `subscribe` are never-blocked beside it.
+const _st1 = client.user.findMany({ stream: true });
+type _st1 = Expect<Eq<typeof _st1, RowStream<Result<User>>>>;
+const _st2 = client.user.findMany({
+  stream: { chunk: 50 },
+  select: { id: true, Articles: { select: { slug: true } } },
+  where: { name: { startsWith: 'a' } },
+  orderBy: { id: 'asc' },
+});
+type _st2 = Expect<
+  Eq<typeof _st2, RowStream<{ id: number; Articles: { slug: string }[] }>>
+>;
+type _st3 = Expect<
+  Eq<
+    ReturnType<typeof _st2.toSQL>,
+    { text: string; params: readonly unknown[] }
+  >
+>;
+// The soft-delete flags and pruning ride along as in the array form.
+void client.article.findMany({ stream: true, withDeleted: true });
+async function _streamConsumer() {
+  for await (const row of _st2) row.Articles[0].slug;
+}
+void _streamConsumer;
+void client.user.findMany({
+  stream: true,
+  // @ts-expect-error a stream is not live
+  subscribe: true,
+});
+// @ts-expect-error a stream is not a page
+void client.user.findMany({ stream: true, page: 2, pageSize: 10 });
+// @ts-expect-error no keyset on a stream
+void client.user.findMany({
+  stream: true,
+  cursor: { id: 1 },
+  take: 10,
+  orderBy: { id: 'asc' },
+});
+// @ts-expect-error findMany only
+void client.user.findOne({ where: { id: 1 }, stream: true });
+// @ts-expect-error not on raw sources either
+void client.user.$raw((sql) => sql`select * from users`, { stream: true });
+// Readonly clients (views) stream too; the array and live forms are unchanged.
+void client.articleStats.findMany({ stream: true });
+type _st4 = Expect<
+  Eq<
+    ReturnType<typeof client.user.findMany<{ page: 1 }>>,
+    QueryPromise<Result<User>[]>
+  >
+>;
 
 // ---------------- Full-text search (specs/full-text-search.md) --------------
 // (`Video` is aliased in the unique-columns section above.)
