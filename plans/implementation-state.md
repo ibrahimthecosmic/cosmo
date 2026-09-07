@@ -62,6 +62,75 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Work in flight (2026-09-07, session paused before compaction)
+
+User asked for B31 → B14 → B13 → B17 → B15, in that order. Done: B31
+(`8dbfdce`), B14 (`ad2bbc3`). State of the rest:
+
+- **B13 — committed** (see the section below). Coverage gate green (41 gated
+  files). A live_test step ("share groups: late joiners ride the statement in
+  flight") is timing-flaky under a full run (passes alone at ~12 s vs a 10 s
+  budget); re-run the gate once before treating it as real.
+- **B17 — spec written, not implemented.** `specs/timestamps-versions.md`
+  (uncommitted; commit it with B17, add its rows to `specs/README.md` and a
+  guide to `docs/`). Design: `UpdatedAt<Date>` / `Version<number>` taggers that
+  include `AutoTag` (so an entry can re-declare a pulled `Auto<…>` column via
+  `extends`), excluded from Create/UpdatePayload, `ModelMeta` gains
+  `updatedAt?`/`version?` (extract.ts collects like `deletedAt`; reject non-date
+  / non-number decodes), mutate.ts: inserts add `now()` / `1` when the model has
+  the columns (`createRow` column list ~line 380), `mutateRows` update-kind
+  actions prepend `updated_at = now()` / `version = version + 1` to the SET list
+  (~line 1015; also makes translation-only updates emit the root update),
+  `ifVersion?: number` on Update/Upsert/Delete/RestoreQuery (`VersionGuard`, the
+  DeletedFilter never-block pattern) joins `uniquePredicate` in the `sel`
+  addressing, and `closeSingular`'s spine gains `__present` (exists on the
+  unique where + visibility) so `executeSingular` can throw the new
+  `VersionConflictError extends CosmoError` (`model`, `verb`, `expected`) when
+  `!__found && __present`; upsert's create guard keys on `__present` when
+  `ifVersion` is given. Tests: type pins, mutate_test SQL pins, an e2e file
+  (fixture: add `updated_at`/`version` columns to a table — `labels` or a new
+  one — and elect them in `tests/integration/util.ts`'s entry).
+- **B15 — not started.** Plan: `findMany({ stream: true | { chunk? } })`
+  returning an async iterable of decoded rows over the driver's `.cursor()`
+  (`sql\`…\`.cursor(n)`on the compiled statement), decode + custom
+  resolvers per chunk, exclusive with`subscribe`/`page`/`cursor`(never-blocks), a`toSQL()`on the iterable; offset mode only. Spec first
+  (`specs/streaming-reads.md`), then`mutations.md`/`query-compilation.md`
+  cross-refs.
+
+Environment reminders: `export PATH="$HOME/.flow/bin:$PATH"` before `deno`;
+`COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres`; run
+the e2e/coverage gate solo (shared scratch DB names). Delete this section when
+B15 closes.
+
+## Raw SQL inside typed queries (backlog B13, 2026-09-07)
+
+`specs/raw-sql.md`, guide `docs/raw-sql.md`. Two escapes that stay inside the
+single statement:
+
+- **`where.$sql` / `orderBy.$sql`** — a fragment _builder_
+  `(col, sql) => sql\`…\``(or an array), never a prebuilt fragment: aliases
+  are the compiler's and translated props live on the i18n lateral, so only`colRef`can hand out a correct reference (`rawColumnRef`in where.ts —`col`returns the driver's`Fragment`so it interpolates into the tag;
+  Custom/CustomSql props are excluded at the type level).`
+  $sql` is one more
+  logical key beside AND/OR/NOT, so it reaches relation filters and the bulk
+  mutations' snapshot CTE for free; orderBy entries carry `dir`/`nulls`
+  through `orderDirOf`. Footprint: the scope's table goes to `columns: 'all'`
+  (the text may name columns without `col()`); level 3 ignores the key
+  (sound: ANDed conjuncts). Statement cache: no flag — a function inside the
+  query object is already uncanonical for the shape key. Cursor pagination:
+  `Omit<OrderBy, '$sql'>`at the type level,`hasRawOrder` walk at runtime for the
+  nested to-one spelling.
+- **`model.$raw(source, query?)`** — `compileRaw` puts the caller's fragment in
+  the root FROM through `buildLevelCore`'s `baseFrom` (only the root — the
+  mutation read-back's `tableOverrides` redirects every reference, which is not
+  wanted here), forces `withDeleted` (the source is the row set), and otherwise
+  compiles `select`/`include`/`omit`/`where`/`orderBy`/`page` as `findMany`
+  does. Not routed through the cache (the source is not in the query object),
+  never live; a lazy `QueryPromise` with `toSQL()`, adopted by `$transaction`.
+  On every client flavor (views included). `select.$sql` deliberately does not
+  exist — custom-columns.md's ad-hoc-field non-goal stands; `CustomSql` is the
+  declared form.
+
 ## Extensible scalars (backlog B14, 2026-09-07)
 
 `specs/extensible-scalars.md`. Two families close the "unmapped type" class:

@@ -169,6 +169,7 @@ defaults `512` and `false`.
 | Execution on hit         | `sql.unsafe(text, values)`                        | Same driver inference and serialization as interpolated values; no second code path.    |
 | Miss executes like a hit | Compile → text → `sql.unsafe`                     | One execution path; the compile is only ever a producer of cache entries.               |
 | CustomSql                | Bypass                                            | User-built fragments have no shape contract.                                            |
+| `$sql` / `$raw`          | Bypass                                            | The same: a fragment builder is user code per call (`raw-sql.md`).                      |
 | Key canonicalization     | `share.ts#canonical` leaf rules, insertion order  | Total and deterministic; key order is the compiler's traversal order, so it is shape.   |
 | Arrays                   | Values (one text parameter)                       | `arrayLiteral` already renders them as a single `$n::type[]`; length is not shape.      |
 | Proof                    | Shadow mode over the whole e2e suite              | Turns the existing corpus into thousands of equivalence checks at zero authoring cost.  |

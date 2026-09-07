@@ -1,5 +1,6 @@
 // Query INPUT types: selection (select / include / omit), filtering (where),
 // sorting (orderBy), and create / update payloads.
+import type { Fragment, Sql } from 'postgres';
 import type {
   AutoPart,
   BelongsToTag,
@@ -79,10 +80,32 @@ import type { OffsetFindManyQuery } from './query.ts';
 
 // AND/OR are single-or-array, matching the field-level operator closers
 // (audit B-7 — the array-only spelling was the odd one out).
+// Raw SQL inside a typed query (specs/raw-sql.md). A fragment BUILDER rather
+// than a fragment: table aliases are the compiler's and translated props live
+// on a lateral, so only the compiler can hand out a correct column reference.
+// `col` offers the model's real columns — Custom has no SQL, CustomSql needs
+// its args (spell it as a typed key instead). `col` returns the driver's
+// Fragment so it interpolates into the tag; the builder's own result stays
+// `unknown` for the CustomSqlResolver reason (the compiler consumes it).
+export type RawColumnRef<Model> = (
+  prop: Exclude<ScalarKey<Model>, CustomKey<Model> | CustomSqlKey<Model>>,
+) => Fragment;
+export type RawFragment<Model> = (
+  col: RawColumnRef<Model>,
+  sql: Sql,
+) => unknown;
+export type RawOrder<Model> = {
+  expr: RawFragment<Model>;
+  dir: SortDir;
+  nulls?: 'first' | 'last';
+};
+
 export type LogicalOperator<Model> = {
   AND?: Where<Model>[] | Where<Model>;
   OR?: Where<Model>[] | Where<Model>;
   NOT?: Where<Model>;
+  /** Raw predicate(s), ANDed with the rest (specs/raw-sql.md). */
+  $sql?: RawFragment<Model> | RawFragment<Model>[];
 };
 
 export type ArrayRelationOperator<Model> = {
@@ -467,6 +490,11 @@ export type OrderBy<
         _count?: SortDir;
       }
       : OrderBy<NonNullable<Unwrap<_RelationPart[Key]>>>;
+  }
+  & {
+    /** Raw order expression(s) (specs/raw-sql.md); cursor pagination omits
+     * this key — the keyset needs real columns. */
+    $sql?: RawOrder<Model> | RawOrder<Model>[];
   };
 
 // Each aggregate block orders by exactly the keys it can select, aligned with

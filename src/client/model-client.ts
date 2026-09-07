@@ -8,7 +8,12 @@
 // (specs/observability.md).
 import type { Fragment, Sql } from 'postgres';
 import type { RuntimeModel } from './schema.ts';
-import { compileCount, compileFindMany, compileFindOne } from './compile.ts';
+import {
+  compileCount,
+  compileFindMany,
+  compileFindOne,
+  compileRaw,
+} from './compile.ts';
 import { compileAggregate, compileGroupBy } from './agg.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
 import { queryPromise } from './query-promise.ts';
@@ -195,6 +200,19 @@ export function buildModelClient(
         );
         if (read.reversed) rows.reverse();
         return rows;
+      }, () => sqlOf(compile()));
+    },
+
+    // A raw row source (specs/raw-sql.md). Not routed through the statement
+    // cache: the source is not part of the query object the shape key sees.
+    $raw: (source: (sql: Sql) => Fragment, query: Rec = {}) => {
+      const compile = (sql?: Sql) => {
+        const ctx = ctxFor(core, query, sql);
+        return compileRaw(ctx, model, source(ctx.sql), query);
+      };
+      return queryPromise(async (sql?: Sql) => {
+        const read = compile(sql);
+        return await fetchRows(core, op('$raw'), read.statement, read.plan);
       }, () => sqlOf(compile()));
     },
 

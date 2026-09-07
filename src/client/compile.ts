@@ -33,6 +33,8 @@ import {
   compileFieldCondition,
   compileWhere,
   geoExpr,
+  type RawBuilder,
+  rawColumnRef,
   tsQuery,
   vectorDistance,
 } from './where.ts';
@@ -785,6 +787,23 @@ export interface OrderItem {
   nulls?: 'first' | 'last';
 }
 
+/** Whether an orderBy (at any to-one depth) carries a `$sql` key — cursor
+ * pagination cannot read an anchor value for a raw expression
+ * (specs/raw-sql.md). The top level is typed away; this catches the nested
+ * spelling. */
+function hasRawOrder(orderBy: Rec): boolean {
+  for (const [key, value] of Object.entries(orderBy)) {
+    if (key === '$sql') return true;
+    if (
+      typeof value === 'object' && value !== null && !Array.isArray(value) &&
+      hasRawOrder(value as Rec)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function orderDirOf(value: unknown): {
   dir: 'asc' | 'desc';
   nulls?: 'first' | 'last';
@@ -819,6 +838,25 @@ export function buildOrder(
   const items: OrderItem[] = [];
   for (const [prop, value] of Object.entries(orderBy)) {
     if (value === undefined) continue;
+    if (prop === '$sql') {
+      // Raw order expressions (specs/raw-sql.md): each builder runs once
+      // with the scope's column refs; direction and nulls as on any key.
+      const entries = (Array.isArray(value) ? value : [value]) as {
+        expr: RawBuilder;
+        dir: unknown;
+        nulls?: unknown;
+      }[];
+      if (entries.length === 0) continue;
+      const col = rawColumnRef(ctx, scope);
+      for (const entry of entries) {
+        const { dir, nulls } = orderDirOf({
+          dir: entry.dir,
+          nulls: entry.nulls,
+        });
+        items.push({ expr: sql`(${entry.expr(col, sql)})`, dir, nulls });
+      }
+      continue;
+    }
     const relation = scope.model.meta.relations[prop];
     if (relation !== undefined) {
       const many = relation.kind === 'hasMany' ||
@@ -1142,6 +1180,30 @@ export function compileFindMany(
   return { statement: core.query, plan: core.plan, reversed: false };
 }
 
+/** A raw row source (specs/raw-sql.md): the caller's fragment is the root
+ * FROM (`(…) as "t0"`) — only the root; includes, through tables and i18n
+ * laterals read their real tables. The soft-delete predicate is skipped: the
+ * source is the row set. Never cached (the source is not part of the query
+ * object) and never live. */
+export function compileRaw(
+  ctx: Ctx,
+  model: RuntimeModel,
+  source: Fragment,
+  query: Rec,
+): CompiledRead {
+  const scope = newScope(ctx, model);
+  const from = ctx.sql`(${source}) as ${ctx.sql(scope.alias)}`;
+  const core = buildLevelCore(
+    ctx,
+    scope,
+    { ...(query as LevelQuery), withDeleted: true },
+    'native',
+    [],
+    from,
+  );
+  return { statement: core.query, plan: core.plan, reversed: false };
+}
+
 export function compileFindOne(
   ctx: Ctx,
   model: RuntimeModel,
@@ -1243,6 +1305,11 @@ function compileCursorFind(
   }
   const reversed = take < 0;
   const orderBy = query.orderBy as Rec;
+  if (hasRawOrder(orderBy)) {
+    throw new CosmoError(
+      'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (specs/raw-sql.md)',
+    );
+  }
   const cursor = query.cursor as Rec;
 
   const scope = newScope(ctx, model);

@@ -57,7 +57,9 @@ implies an external round-trip or a hidden expression evaluation.
   `_min`/`_max`/`_avg`/`_sum`/`_count` pickers. For app resolvers the DB never
   sees the value; argless `CustomSql` aggregation waits for demand.
 - **No per-query ad-hoc computed fields** (Prisma `$extends`-style `addSelect`):
-  every custom column is declared in the model.
+  every custom column is declared in the model. (One-off raw _predicates_ and
+  _order expressions_ are `where.$sql` / `orderBy.$sql` — `raw-sql.md`; a
+  selectable expression is always a declared `CustomSql`.)
 - **No caching/memoization semantics** — a runtime may cache resolver output;
   the type layer doesn't constrain it.
 

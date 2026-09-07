@@ -33,17 +33,6 @@ Found by reading the specs, `docs/from-prisma.md` and the client against what
 Prisma and Drizzle ship. None is planned yet; each is a candidate for its own
 spec or a small change. To be picked up one at a time.
 
-### B13 — SQL fragments inside typed queries, typed raw reads
-
-- **What a user hits:** anything the operators do not express means leaving the
-  model for `$execute`, which is untyped and outside subscriptions.
-- **Candidate fix:** a `$sql` escape in `where` / `orderBy` / `select` taking a
-  postgres.js fragment; the footprint registers the table as `opaque` (the
-  matcher already has that concept), so live queries stay correct at the floor.
-  Plus `client.model.$raw` sql`…` decoding rows through the model's plan for a
-  typed `Result`. Needs a spec: `query-compilation.md` currently says raw SQL
-  never participates in subscriptions.
-
 ### B15 — Streaming reads
 
 - **What a user hits:** a large `findMany` materializes every row; exports and
@@ -157,15 +146,16 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: B13 is the user-facing gap most likely to bite next; the B22
-relay waits for a deployment that needs it. Landed: B14 (extensible scalars —
-`Opaque` pass-through + typed codecs, pgvector `Vector`) 2026-09-07 —
-`specs/extensible-scalars.md`; B31 (self-write images on default-identity
-tables) 2026-09-07. Landed: B11 (typed errors) and B12 (observability)
-2026-09-05 — `specs/errors.md`, `specs/observability.md`; B23 (redundant-mark
-dedup, by snapshot visibility rather than LSN) and B24 (count reuse) 2026-09-06
-— `specs/subscriptions.md` "Redundant marks" / "Count reuse"; B25 (late
-joiners), B26 (raw-hash fast path) and B27 (copy-on-share decode instead of
-per-rider `structuredClone`) 2026-09-06 — `specs/subscription-index.md` "Late
-joiners" / "Emit suppression" / "Execution flow". B27's timer-wheel and
-waiter-queue ideas were measured and dropped (`plans/implementation-state.md`).
+Suggested order: B17 and B15 next; the B22 relay waits for a deployment that
+needs it. Landed 2026-09-07: B14 (extensible scalars — `Opaque` pass-through +
+typed codecs, pgvector `Vector`; `specs/extensible-scalars.md`), B13 (raw SQL
+inside typed queries — `where.$sql` / `orderBy.$sql` builders and `$raw`
+sources; `specs/raw-sql.md`), B31 (self-write images on default-identity
+tables). Landed: B11 (typed errors) and B12 (observability) 2026-09-05 —
+`specs/errors.md`, `specs/observability.md`; B23 (redundant-mark dedup, by
+snapshot visibility rather than LSN) and B24 (count reuse) 2026-09-06 —
+`specs/subscriptions.md` "Redundant marks" / "Count reuse"; B25 (late joiners),
+B26 (raw-hash fast path) and B27 (copy-on-share decode instead of per-rider
+`structuredClone`) 2026-09-06 — `specs/subscription-index.md` "Late joiners" /
+"Emit suppression" / "Execution flow". B27's timer-wheel and waiter-queue ideas
+were measured and dropped (`plans/implementation-state.md`).

@@ -4,7 +4,7 @@
 // composes into the enclosing single statement. Every query value reaches
 // its fragment through `param` with its path in the query object
 // (specs/statement-cache.md "Values and shape").
-import type { Fragment } from 'postgres';
+import type { Fragment, Sql } from 'postgres';
 import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
 import { CosmoError } from './errors.ts';
 import {
@@ -23,6 +23,7 @@ import {
   softDeletePredicate,
 } from './context.ts';
 import { columnOf } from './schema.ts';
+import { recordAllColumns } from './footprint.ts';
 
 interface OpEnv {
   ctx: Ctx;
@@ -693,6 +694,50 @@ function compileJsonOperators(
 
 // ---------------------- dispatch ----------------------
 
+// ---------------------- raw fragments (specs/raw-sql.md) ----------------------
+
+/** A `$sql` builder as the runtime sees it (the typed surface is
+ * `RawFragment<Model>`). */
+export type RawBuilder = (
+  col: (prop: string) => Fragment,
+  sql: Sql,
+) => Fragment;
+
+/** The column-reference helper a raw builder receives: `colRef` over the
+ * current scope — qualified, i18n-routed, footprint-recording. Handing it out
+ * widens the table's read set to every column: the text may name columns
+ * without it. The builder itself is a function inside the query object,
+ * which the statement cache's shape key treats as uncanonical — the compile
+ * bypasses the cache without any flag here. */
+export function rawColumnRef(
+  ctx: Ctx,
+  scope: Scope,
+): (prop: string) => Fragment {
+  const meta = scope.model.meta;
+  if (ctx.footprint !== undefined) {
+    recordAllColumns(
+      ctx.footprint,
+      meta.schema,
+      meta.table,
+      ctx.neutral === true,
+    );
+  }
+  return (prop) => colRef(ctx, scope, prop);
+}
+
+/** One `$sql` entry — a builder or an array of them — as parenthesized
+ * fragments over the scope. */
+export function rawFragments(
+  ctx: Ctx,
+  scope: Scope,
+  value: unknown,
+): Fragment[] {
+  const builders = (Array.isArray(value) ? value : [value]) as RawBuilder[];
+  if (builders.length === 0) return [];
+  const col = rawColumnRef(ctx, scope);
+  return builders.map((build) => ctx.sql`(${build(col, ctx.sql)})`);
+}
+
 /** Compile the entries of an `AND`/`OR` value (one object or an array of
  * them) with each entry's own path. */
 function logicalParts<T>(
@@ -1005,6 +1050,8 @@ export function compileWhere(
         [...at, 'NOT'],
       );
       if (inner !== undefined) preds.push(sql`not (${inner})`);
+    } else if (key === '$sql') {
+      preds.push(...rawFragments(ctx, scope, value));
     } else if (scope.model.meta.relations[key] !== undefined) {
       preds.push(
         relationPredicate(

@@ -2226,6 +2226,89 @@ void client.booking.aggregate({
   },
 });
 
+// ---------------- Raw SQL (specs/raw-sql.md) --------------------------------
+
+// `$sql` is a logical key: a builder or an array of them, receiving the
+// model's real columns and the driver's tag.
+void client.user.findMany({
+  where: {
+    name: { startsWith: 'a' },
+    $sql: (col, sql) => sql`${col('name')} % ${'ada'}`,
+  },
+});
+void client.user.findMany({
+  where: {
+    OR: [
+      { $sql: [(col, sql) => sql`${col('createdAt')} > now()`] },
+      { Articles: { some: { $sql: (col, sql) => sql`${col('id')} > 1` } } },
+    ],
+  },
+});
+void client.user.updateMany({
+  where: { $sql: (col, sql) => sql`${col('email')} ~* ${'^a'}` },
+  data: { name: 'x' },
+});
+// Custom props are not columns; CustomSql needs args — both are off col().
+void client.user.findMany({
+  // @ts-expect-error an app resolver has no SQL to reference
+  where: { $sql: (col, sql) => sql`${col('totalFBFriends')} > 1` },
+});
+void client.place.findMany({
+  // @ts-expect-error a CustomSql expression needs its args — use the typed key
+  where: { $sql: (col, sql) => sql`${col('distance')} < 1` },
+});
+// Not in select: a computed field is a declared CustomSql column.
+void client.user.findMany({
+  // @ts-expect-error no raw select
+  select: { $sql: { total: (col: unknown, sql: unknown) => sql } },
+});
+
+// Order expressions carry a direction; cursor mode has no `$sql` key.
+void client.user.findMany({
+  orderBy: {
+    $sql: { expr: (col, sql) => sql`char_length(${col('name')})`, dir: 'desc' },
+    id: 'asc',
+  },
+  pageSize: 10,
+});
+void client.user.findMany({
+  orderBy: {
+    $sql: [{ expr: (_col, sql) => sql`random()`, dir: 'asc', nulls: 'last' }],
+  },
+});
+void client.user.findMany({
+  cursor: { id: 1 },
+  take: 10,
+  // @ts-expect-error the keyset needs real columns
+  orderBy: { $sql: { expr: (_col, sql) => sql`random()`, dir: 'asc' } },
+});
+
+// $raw: a source plus the findMany-shaped options; typed like findMany.
+const _rawAll = client.user.$raw((sql) => sql`select * from users`);
+type _raw1 = Expect<Eq<Awaited<typeof _rawAll>, Result<User>[]>>;
+const _rawSel = client.user.$raw((sql) => sql`select * from users`, {
+  select: { id: true, Articles: { select: { id: true } } },
+  where: { $sql: (col, sql) => sql`${col('name')} is not null` },
+  orderBy: { id: 'asc' },
+  pageSize: 5,
+});
+type _raw2 = Expect<
+  Eq<
+    Awaited<typeof _rawSel>[number],
+    { id: number; Articles: { id: number }[] }
+  >
+>;
+void client.user.$raw((sql) => sql`select * from users`, {
+  // @ts-expect-error raw sources do not subscribe
+  subscribe: true,
+});
+void client.user.$raw((sql) => sql`select * from users`, {
+  // @ts-expect-error no cursor mode on a raw source
+  cursor: { id: 1 },
+});
+// Readonly clients (views) carry $raw as well.
+void client.articleStats.$raw((sql) => sql`select * from article_stats`);
+
 // ---------------- Full-text search (specs/full-text-search.md) --------------
 // (`Video` is aliased in the unique-columns section above.)
 

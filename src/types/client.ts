@@ -36,6 +36,8 @@ import type {
   FindOneQuery,
   GroupByQuery,
   OffsetFindManyQuery,
+  RawQuery,
+  RawSource,
   RestoreManyQuery,
   RestoreQuery,
   Strict,
@@ -276,6 +278,26 @@ export type ModelClient<
         : QueryPromise<R[]>;
     };
 
+    // A raw row source (specs/raw-sql.md): the caller's SELECT as the root
+    // FROM, projected and decoded through the model's plan; select / include
+    // / where / orderBy / pagination compose on top. Lazy and adoptable like
+    // any read; never live.
+    $raw: {
+      (source: RawSource): QueryPromise<Result<Model>[]>;
+      <
+        Q extends RawQuery<Model, Lang, HasI18n>,
+        R = Result<
+          Model,
+          Q['select'] extends Select<Model> ? Q['select'] : undefined,
+          Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
+          Q['include'] extends Include<Model> ? Q['include'] : undefined
+        >,
+      >(
+        source: RawSource,
+        query: Q & Strict<Q, RawQuery<Model, Lang, HasI18n>>,
+      ): QueryPromise<R[]>;
+    };
+
     count: {
       (): QueryPromise<number>;
       <Q extends CountQuery<Model, Lang, HasI18n>>(
@@ -512,7 +534,7 @@ export type ReadonlyModelClient<
   HasI18n extends boolean = false,
 > = Pick<
   ModelClient<Model, Lang, HasI18n>,
-  'findOne' | 'findMany' | 'count' | 'aggregate' | 'groupBy'
+  'findOne' | 'findMany' | '$raw' | 'count' | 'aggregate' | 'groupBy'
 >;
 
 export type MaterializedViewClient<

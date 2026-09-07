@@ -33,8 +33,10 @@ invalidation index needs (`subscriptions.md`). One compiler, two consumers.
   statement _count_, not plan shape; Postgres owns the plan.
 - **No cross-query batching** — two `findMany` calls are two statements
   (`$transaction`'s tuple batch pipelines them but doesn't merge SQL).
-- **No raw-SQL analysis**: `$sql` escapes the contract entirely — its footprint
-  is unknown, and it never participates in subscriptions.
+- **No raw-SQL analysis**: `$execute` escapes the contract entirely. `$sql`
+  fragments and `$raw` sources (`raw-sql.md`) compile _inside_ the single
+  statement, but their text is never parsed — a `$sql` table's read set is every
+  column, and a `$raw` source has no footprint (not subscribable).
 - **No emulation of missing SQL features**: anything Postgres can't express in
   one statement is either an enumerated exception or unsupported.
 

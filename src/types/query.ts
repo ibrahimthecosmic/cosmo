@@ -1,5 +1,6 @@
 // Per-operation query shapes (findOne / findMany / count / aggregate /
 // groupBy / create / update / delete).
+import type { Sql } from 'postgres';
 import type {
   CustomKey,
   CustomSqlKey,
@@ -103,7 +104,9 @@ export type CursorFindManyQuery<
   & {
     where?: Where<Model>;
     // Required: without a stable order a cursor silently skips/repeats rows.
-    orderBy: OrderBy<Model>;
+    // No `$sql` key (specs/raw-sql.md): the keyset reads the anchor row's
+    // value of every order expression, which a raw one has no way to yield.
+    orderBy: Omit<OrderBy<Model>, '$sql'>;
     subscribe?: SubscribeKnob;
     distinct?: DistinctKey<Model>[];
     cursor: UniqueWhere<Model>;
@@ -121,6 +124,22 @@ export type FindManyQuery<
 > =
   | OffsetFindManyQuery<Model, Lang, HasI18n>
   | CursorFindManyQuery<Model, Lang, HasI18n>;
+
+// A raw row source (specs/raw-sql.md): the caller's SELECT becomes the root
+// FROM; everything else compiles as in findMany. No `subscribe` (a source
+// cosmo did not compile has no footprint), no soft-delete filter (the source
+// is the row set), no cursor mode (wait for demand).
+export type RawSource = (sql: Sql) => unknown;
+export type RawQuery<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> = QueryCommon<Model, Lang, HasI18n> & {
+  where?: Where<Model>;
+  orderBy?: OrderBy<Model>;
+  page?: number;
+  pageSize?: number;
+};
 
 export type CountQuery<
   Model,
