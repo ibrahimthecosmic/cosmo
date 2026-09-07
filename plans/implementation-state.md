@@ -65,26 +65,28 @@ are choices. Smaller open items (friction, gaps, ideas) live in
 ## Work in flight (2026-09-07, session paused before compaction)
 
 User asked for B31 → B14 → B13 → B17 → B15, in that order. Done: B31
-(`8dbfdce`), B14 (`ad2bbc3`). State of the rest:
+(`8dbfdce`), B14 (`ad2bbc3`), B13 (`cbb7596`), B17 (this commit). State of the
+rest:
 
 - **B13 — committed** (see the section below). Coverage gate green (41 gated
   files). A live_test step ("share groups: late joiners ride the statement in
   flight") is timing-flaky under a full run (passes alone at ~12 s vs a 10 s
   budget); re-run the gate once before treating it as real.
-- **B17 — spec written, not implemented.** `specs/timestamps-versions.md`
-  (uncommitted; commit it with B17, add its rows to `specs/README.md` and a
-  guide to `docs/`). Design: `UpdatedAt<Date>` / `Version<number>` taggers that
-  include `AutoTag` (so an entry can re-declare a pulled `Auto<…>` column via
-  `extends`), excluded from Create/UpdatePayload, `ModelMeta` gains
-  `updatedAt?`/`version?` (extract.ts collects like `deletedAt`; reject non-date
-  / non-number decodes), mutate.ts: inserts add `now()` / `1` when the model has
-  the columns (`createRow` column list ~line 380), `mutateRows` update-kind
-  actions prepend `updated_at = now()` / `version = version + 1` to the SET list
-  (~line 1015; also makes translation-only updates emit the root update),
-  `ifVersion?: number` on Update/Upsert/Delete/RestoreQuery (`VersionGuard`, the
-  DeletedFilter never-block pattern) joins `uniquePredicate` in the `sel`
-  addressing, and `closeSingular`'s spine gains `__present` (exists on the
-  unique where + visibility) so `executeSingular` can throw the new
+- **B17 — committed** (see the section below). Its original plan follows for the
+  record: `specs/timestamps-versions.md` (uncommitted; commit it with B17, add
+  its rows to `specs/README.md` and a guide to `docs/`). Design:
+  `UpdatedAt<Date>` / `Version<number>` taggers that include `AutoTag` (so an
+  entry can re-declare a pulled `Auto<…>` column via `extends`), excluded from
+  Create/UpdatePayload, `ModelMeta` gains `updatedAt?`/`version?` (extract.ts
+  collects like `deletedAt`; reject non-date / non-number decodes), mutate.ts:
+  inserts add `now()` / `1` when the model has the columns (`createRow` column
+  list ~line 380), `mutateRows` update-kind actions prepend `updated_at = now()`
+  / `version = version + 1` to the SET list (~line 1015; also makes
+  translation-only updates emit the root update), `ifVersion?: number` on
+  Update/Upsert/Delete/RestoreQuery (`VersionGuard`, the DeletedFilter
+  never-block pattern) joins `uniquePredicate` in the `sel` addressing, and
+  `closeSingular`'s spine gains `__present` (exists on the unique where +
+  visibility) so `executeSingular` can throw the new
   `VersionConflictError extends CosmoError` (`model`, `verb`, `expected`) when
   `!__found && __present`; upsert's create guard keys on `__present` when
   `ifVersion` is given. Tests: type pins, mutate_test SQL pins, an e2e file
@@ -101,6 +103,44 @@ Environment reminders: `export PATH="$HOME/.flow/bin:$PATH"` before `deno`;
 `COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres`; run
 the e2e/coverage gate solo (shared scratch DB names). Delete this section when
 B15 closes.
+
+## `UpdatedAt` / `Version` columns (backlog B17, 2026-09-07)
+
+`specs/timestamps-versions.md`, guide `docs/timestamps-versions.md`. Two taggers
+that make a column cosmo's:
+
+- **Types.** `UpdatedAt<Date> = Date & UpdatedAtTag & AutoTag`,
+  `Version<number> = Numeric<number> & VersionTag & AutoTag` — Auto is built in
+  so an entry can re-declare a pulled `Auto<…>` column through plain `extends`
+  (the subtype rule from extensible-scalars). Both keys join the
+  Create/UpdatePayload omission lists **and** are cut from the Auto half of
+  CreatePayload (they would otherwise resurface as optional). `VersionGuard`
+  (`ifVersion?: number`, never-blocked without a Version column) sits on
+  Update/Upsert/Delete/RestoreQuery; the bulk queries tombstone `ifVersion`.
+- **Metadata.** `ModelMeta.updatedAt?` / `version?` (extract.ts collects like
+  `deletedAt`; `generate` rejects a non-`date` / non-`number` decode).
+- **Mutations.** `ownedInserts` adds `now()` / `1` to every insert
+  (`createChain`, so nested creates and createMany too); `ownedSets` prepends
+  `updated_at = now()`, `version = <alias>.version + 1` to the SET of every
+  update-kind action in `mutateRows` (update, softDelete, restore, bulk; a
+  translations-only update now writes the parent row). `ifVersion` is a `param`
+  at path `['ifVersion']` ANDed into the sel addressing; `mutateRows` also emits
+  a `present` CTE (the addressing _without_ the guard) and `closeSingular`
+  reports it as `__present` beside `__found`; `executeSingular` takes the
+  query's `ifVersion` and throws `VersionConflictError(model, verb, expected)`
+  (a CosmoError; `!__found && __present`). The value must not ride on
+  `CompiledMutation`: everything but the statement is cached shape — the shadow
+  cache caught exactly that ("plan differs" between two guard values). Upsert's
+  create guard keys on `present ?? sel`. Passing `ifVersion` on an untagged
+  model is a CosmoError at compile time.
+- **Fixtures.** Unit: `memo` model (updatedAt + version + deletedAt) in
+  `tests/unit/util.ts`, pins in `tests/unit/versions_test.ts`. e2e: `articles`
+  gained `version integer NOT NULL DEFAULT 1`, the fixture entry elects both
+  columns on Article, `tests/integration/versions_test.ts` (7 steps), two
+  generate error-matrix cases. examples/blog: migration
+  `20260907000000_posts_versioning.sql`, Post elects both, main.ts asserts the
+  bump + a stale `ifVersion` rejection (the pin bump follows the usual
+  commit-then-repoint flow).
 
 ## Raw SQL inside typed queries (backlog B13, 2026-09-07)
 

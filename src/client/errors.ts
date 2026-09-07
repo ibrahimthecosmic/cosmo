@@ -24,6 +24,26 @@ export class NotFoundError extends CosmoError {
   }
 }
 
+/** `ifVersion` named a version the row no longer has
+ * (specs/timestamps-versions.md): the row exists, another writer moved it
+ * on. A CosmoError, not a DatabaseError — no statement failed — and not
+ * claimed retryable: a blind retry would clobber the other write. */
+export class VersionConflictError extends CosmoError {
+  override name = 'VersionConflictError';
+  readonly model: string;
+  readonly verb: string;
+  /** The `ifVersion` value the caller supplied. */
+  readonly expected: number;
+  constructor(model: string, verb: string, expected: number) {
+    super(
+      `cosmo: ${model}.${verb}: expected version ${expected} but the row has moved on — reload and retry`,
+    );
+    this.model = model;
+    this.verb = verb;
+    this.expected = expected;
+  }
+}
+
 /** The facts every mapped driver error carries (specs/errors.md "The
  * classes"). */
 export interface DatabaseErrorInfo {

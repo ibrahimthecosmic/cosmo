@@ -36,8 +36,10 @@ import type {
   TsVector,
   Unique,
   UnwrapModel,
+  UpdatedAt,
   UUID,
   Vector,
+  Version,
   View,
 } from '../src/types/mod.ts';
 
@@ -143,7 +145,11 @@ interface Article {
   search: TsVector<Article, { title: 'A'; content: 'B' }>;
 
   createdAt: Auto<Date>;
-  updatedAt: Auto<Date>;
+  // cosmo-maintained (specs/timestamps-versions.md): the stamp advances and
+  // the counter increments on every create/update cosmo compiles; `ifVersion`
+  // guards the singular verbs.
+  updatedAt: UpdatedAt<Date>;
+  version: Version<number>;
   // Soft-deletable (specs/soft-delete.md): reads exclude deleted rows by
   // default, delete is soft, restore/restoreMany appear on the client.
   deletedAt: DeletedAt<Date>;

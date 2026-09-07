@@ -44,6 +44,8 @@ export interface PostsBase {
   publishedAt: Nullable<Date>;
   deletedAt: Nullable<Date>;
   createdAt: Auto<Date>;
+  updatedAt: Auto<Date>;
+  version: Auto<Numeric<number>>;
 
   Author: BelongsTo<AuthorsBase, 'id', 'Posts', PostsBase, 'authorId'>;
   Comments: HasMany<CommentsBase, 'Post'>;

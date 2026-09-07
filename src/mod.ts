@@ -15,5 +15,6 @@ export {
   NotFoundError,
   NotNullViolationError,
   UniqueViolationError,
+  VersionConflictError,
 } from './client/mod.ts';
 export type { ClientOptions } from './client/mod.ts';

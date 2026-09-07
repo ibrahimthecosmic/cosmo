@@ -41,6 +41,7 @@ export {
   NotFoundError,
   NotNullViolationError,
   UniqueViolationError,
+  VersionConflictError,
 } from './errors.ts';
 export { customFrom, defineCustom } from './custom.ts';
 

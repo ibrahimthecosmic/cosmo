@@ -143,6 +143,8 @@ class Extractor {
     const uniqueGroups = new Map<string, string[]>();
     const partitionKey: string[] = [];
     let deletedAt: string | undefined;
+    let updatedAt: string | undefined;
+    let version: string | undefined;
 
     // i18n first: translated props resolve against the shadow table's cache
     // entries (specs/i18n.md — they are virtual on the parent).
@@ -172,6 +174,25 @@ class Extractor {
       if (hasProp(nonNull, '__pKey')) primaryKey.push(name);
       if (hasProp(nonNull, '__partitionKey')) partitionKey.push(name);
       if (hasProp(nonNull, '__deletedAt')) deletedAt = name;
+      // cosmo-maintained columns (specs/timestamps-versions.md): `now()`
+      // into a non-timestamp or `+ 1` into a non-number is a runtime error
+      // better caught here.
+      if (hasProp(nonNull, '__updatedAt')) {
+        if (column.meta.decode !== 'date') {
+          throw new CliError(
+            `cosmo: ${handle.key}.${name}: UpdatedAt needs a timestamp column, got '${column.meta.pgType}'`,
+          );
+        }
+        updatedAt = name;
+      }
+      if (hasProp(nonNull, '__version')) {
+        if (column.meta.decode !== 'number') {
+          throw new CliError(
+            `cosmo: ${handle.key}.${name}: Version needs an integer column, got '${column.meta.pgType}'`,
+          );
+        }
+        version = name;
+      }
       const uniqueGroup = this.uniqueGroupOf(nonNull);
       if (uniqueGroup !== undefined) {
         const label = uniqueGroup === '' ? name : uniqueGroup;
@@ -205,6 +226,8 @@ class Extractor {
       uniques,
       ...(partitionKey.length > 0 ? { partitionKey } : {}),
       ...(deletedAt !== undefined ? { deletedAt } : {}),
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
+      ...(version !== undefined ? { version } : {}),
       relations,
       ...(i18n !== undefined ? { i18n: i18n.meta } : {}),
       replicaIdentity: cacheModel.replicaIdentity,

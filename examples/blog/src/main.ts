@@ -7,7 +7,12 @@
 // as a smoke test of the installed package.
 import assert from 'node:assert/strict';
 import process from 'node:process';
-import { createClient, type Subscription, type SubscriptionData } from 'cosmo';
+import {
+  createClient,
+  type Subscription,
+  type SubscriptionData,
+  VersionConflictError,
+} from 'cosmo';
 import { metadata, type Models } from './cosmo.metadata.ts';
 import { custom } from './custom.ts';
 
@@ -208,6 +213,35 @@ assert.ok(trashed[0].deletedAt instanceof Date);
 await client.post.restore({ where: { slug: 'drafts-are-fine' } });
 assert.equal(await client.post.count(), 2);
 console.log('soft delete: excluded by default, restored');
+
+// ── Timestamps and versions ──────────────────────────────────────────────────
+
+// `updatedAt` and `version` are cosmo's: born at 1, bumped by every update
+// above — the soft delete and the restore included — and `ifVersion` fails
+// with a typed error when the row has moved on (specs/timestamps-versions.md).
+const versioned = await client.post.findOne({
+  where: { slug: 'drafts-are-fine' },
+  select: { id: true, version: true, updatedAt: true },
+});
+assert.equal(versioned!.version, 3);
+assert.ok(versioned!.updatedAt instanceof Date);
+await assert.rejects(
+  () =>
+    client.post.update({
+      where: { id: versioned!.id },
+      ifVersion: 2, // stale
+      data: { tags: { push: 'never' } },
+    }),
+  VersionConflictError,
+);
+const guarded = await client.post.update({
+  where: { id: versioned!.id },
+  ifVersion: 3,
+  data: { tags: { push: 'fresh' } },
+  select: { version: true },
+});
+assert.equal(guarded.version, 4);
+console.log('versions: stale writer rejected, guarded update at 4');
 
 // ── Transaction ──────────────────────────────────────────────────────────────
 

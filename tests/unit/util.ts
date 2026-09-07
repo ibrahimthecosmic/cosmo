@@ -424,6 +424,62 @@ export const METADATA: CosmoMetadata = {
       relations: {},
       replicaIdentity: 'default',
     },
+    // cosmo-maintained columns (specs/timestamps-versions.md) beside a
+    // soft-delete marker: every update-kind verb bumps both.
+    memo: {
+      table: 'memos',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: {
+          column: 'id',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        body: {
+          column: 'body',
+          pgType: 'text',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+        },
+        updatedAt: {
+          column: 'updated_at',
+          pgType: 'timestamp with time zone',
+          decode: 'date',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        version: {
+          column: 'version',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        deletedAt: {
+          column: 'deleted_at',
+          pgType: 'timestamp with time zone',
+          decode: 'date',
+          nullable: true,
+          auto: false,
+          generated: false,
+        },
+      },
+      primaryKey: ['id'],
+      uniques: {},
+      deletedAt: 'deletedAt',
+      updatedAt: 'updatedAt',
+      version: 'version',
+      relations: {},
+      replicaIdentity: 'default',
+    },
   },
   enums: {
     role: {

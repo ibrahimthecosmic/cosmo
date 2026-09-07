@@ -218,6 +218,22 @@
           "nullable": false,
           "auto": true,
           "generated": false
+        },
+        "updatedAt": {
+          "column": "updated_at",
+          "pgType": "timestamp with time zone",
+          "decode": "date",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        },
+        "version": {
+          "column": "version",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": true,
+          "generated": false
         }
       },
       "primaryKey": [

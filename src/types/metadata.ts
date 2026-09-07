@@ -101,6 +101,11 @@ export type ModelMeta = {
   partitionKey?: readonly string[];
   /** The soft-delete property key, when `DeletedAt` is tagged. */
   deletedAt?: string;
+  /** The cosmo-maintained timestamp key, when `UpdatedAt` is tagged
+   * (specs/timestamps-versions.md). */
+  updatedAt?: string;
+  /** The optimistic-lock counter key, when `Version` is tagged. */
+  version?: string;
   relations: Readonly<Record<string, RelationMeta>>;
   /** Shadow-table wiring for translated models (specs/i18n.md). */
   i18n?: {

@@ -76,7 +76,10 @@ CREATE TABLE articles (
   slug text NOT NULL UNIQUE,
   tags text[] NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
+  -- cosmo-maintained on the entry side (specs/timestamps-versions.md):
+  -- UpdatedAt stamps, Version counts and guards.
   updated_at timestamptz NOT NULL DEFAULT now(),
+  version integer NOT NULL DEFAULT 1,
   deleted_at timestamptz
 );
 

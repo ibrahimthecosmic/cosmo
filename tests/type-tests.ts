@@ -90,9 +90,11 @@ import type {
   UniqueWhere,
   Unwrap,
   UnwrapModel,
+  UpdatedAtKey,
   UpdatePayload,
   UUID,
   Vector,
+  VersionKey,
   Where,
 } from '../src/types/mod.ts';
 
@@ -2226,6 +2228,87 @@ void client.booking.aggregate({
   },
 });
 
+// ---------------- UpdatedAt / Version (specs/timestamps-versions.md) --------
+
+// Both taggers unwrap to their carriers; the columns read, filter and sort
+// like any other but vanish from both payloads — cosmo writes them.
+type _tv1 = Expect<Eq<Result<Article>['updatedAt'], Date>>;
+type _tv2 = Expect<Eq<Result<Article>['version'], number>>;
+type _tv3 = Expect<Eq<Has<'updatedAt', CreatePayload<Article>>, false>>;
+type _tv4 = Expect<Eq<Has<'version', CreatePayload<Article>>, false>>;
+type _tv5 = Expect<Eq<Has<'updatedAt', UpdatePayload<Article>>, false>>;
+type _tv6 = Expect<Eq<Has<'version', UpdatePayload<Article>>, false>>;
+type _tv7 = Expect<Eq<UpdatedAtKey<Article>, 'updatedAt'>>;
+type _tv8 = Expect<Eq<VersionKey<Article>, 'version'>>;
+type _tv9 = Expect<Eq<VersionKey<User>, never>>;
+void client.article.findMany({
+  where: { version: { gt: 1 }, updatedAt: { lt: new Date() } },
+  orderBy: { updatedAt: 'desc', version: 'asc' },
+  select: { version: true, updatedAt: true },
+});
+void client.article.create({
+  data: {
+    userId: 1,
+    slug: 'a',
+    tags: [],
+    title: 't',
+    meta: { description: '', keywords: [] },
+    content: '',
+    // @ts-expect-error cosmo owns version
+    version: 5,
+  },
+});
+void client.article.update({
+  where: { id: 1 },
+  // @ts-expect-error cosmo owns updatedAt
+  data: { updatedAt: new Date() },
+});
+
+// `ifVersion` guards the singular verbs on a Version-tagged model; the bulk
+// verbs and untagged models never-block it.
+void client.article.update({
+  where: { id: 1 },
+  ifVersion: 3,
+  data: { slug: 'b' },
+});
+void client.article.upsert({
+  where: { slug: 'a' },
+  ifVersion: 1,
+  update: { slug: 'b' },
+  create: {
+    userId: 1,
+    slug: 'a',
+    tags: [],
+    title: 't',
+    meta: { description: '', keywords: [] },
+    content: '',
+  },
+});
+void client.article.delete({ where: { id: 1 }, ifVersion: 2 });
+void client.article.restore({ where: { id: 1 }, ifVersion: 4 });
+void client.user.update({
+  where: { id: 1 },
+  // @ts-expect-error User has no Version column
+  ifVersion: 1,
+  data: { name: 'x' },
+});
+void client.article.updateMany({
+  where: {},
+  // @ts-expect-error singular verbs only
+  ifVersion: 1,
+  data: { slug: 'x' },
+});
+void client.article.deleteMany({
+  where: {},
+  // @ts-expect-error singular verbs only
+  ifVersion: 1,
+});
+void client.article.restoreMany({
+  where: {},
+  // @ts-expect-error singular verbs only
+  ifVersion: 1,
+});
+
 // ---------------- Raw SQL (specs/raw-sql.md) --------------------------------
 
 // `$sql` is a logical key: a builder or an array of them, receiving the
@@ -2260,7 +2343,7 @@ void client.place.findMany({
 // Not in select: a computed field is a declared CustomSql column.
 void client.user.findMany({
   // @ts-expect-error no raw select
-  select: { $sql: { total: (col: unknown, sql: unknown) => sql } },
+  select: { $sql: { total: (_col: unknown, sql: unknown) => sql } },
 });
 
 // Order expressions carry a direction; cursor mode has no `$sql` key.

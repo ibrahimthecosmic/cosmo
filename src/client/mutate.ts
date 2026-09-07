@@ -197,6 +197,40 @@ function requireLang(ctx: Ctx, model: RuntimeModel): never {
   return langParam(ctx);
 }
 
+// ---------------------- cosmo-owned columns ----------------------
+
+/** Insert values for the cosmo-maintained columns
+ * (specs/timestamps-versions.md): `now()` for UpdatedAt, `1` for Version.
+ * Payloads cannot carry either, so there is nothing to merge with. */
+function ownedInserts(ctx: Ctx, model: RuntimeModel): [string, Fragment][] {
+  const { sql } = ctx;
+  const out: [string, Fragment][] = [];
+  if (model.meta.updatedAt !== undefined) {
+    out.push([columnOf(model, model.meta.updatedAt).column, sql`now()`]);
+  }
+  if (model.meta.version !== undefined) {
+    out.push([columnOf(model, model.meta.version).column, sql`1`]);
+  }
+  return out;
+}
+
+/** SET items every update-kind action carries on a tagged model: the stamp
+ * advances and the counter increments before the caller's assignments — so
+ * a translations-only update still writes the parent row. */
+function ownedSets(ctx: Ctx, model: RuntimeModel, alias: string): Fragment[] {
+  const { sql } = ctx;
+  const out: Fragment[] = [];
+  if (model.meta.updatedAt !== undefined) {
+    const column = columnOf(model, model.meta.updatedAt).column;
+    out.push(sql`${sql(column)} = now()`);
+  }
+  if (model.meta.version !== undefined) {
+    const column = columnOf(model, model.meta.version).column;
+    out.push(sql`${sql(column)} = ${sql(alias)}.${sql(column)} + 1`);
+  }
+  return out;
+}
+
 // ---------------------- unique where ----------------------
 
 /** The AND of a UniqueWhere's entries. The type layer guarantees exactly one
@@ -400,6 +434,11 @@ function createChain(
       );
     }
   });
+
+  for (const [column, value] of ownedInserts(ctx, model)) {
+    columns.push(column);
+    values.push(value);
+  }
 
   const target = tableRef(ctx, model.meta.schema, model.meta.table);
   const conflict = options.onConflictNothing === true
@@ -890,6 +929,12 @@ interface RowMutation {
   /** Post-action rows (RETURNING), or `sel` when the action wrote nothing to
    * the parent table (a translated-columns-only update). */
   out: string;
+  /** With `ifVersion`: the rows the addressing matches *before* the version
+   * guard — the singular close reports `__present` off it, telling a
+   * conflict from a miss (specs/timestamps-versions.md). The guard's value
+   * itself stays out of the compiled shape: the executor reads it off the
+   * query, so a cached statement reports the caller's own `expected`. */
+  present?: string;
 }
 
 /** The universal row-mutation primitive: a `sel` CTE matches rows through
@@ -908,6 +953,8 @@ function mutateRows(
     whereAt?: Path;
     flags: Rec;
     action: RowAction;
+    /** The singular verbs' optimistic-lock guard. */
+    ifVersion?: number;
   },
 ): RowMutation {
   const { sql } = ctx;
@@ -965,6 +1012,21 @@ function mutateRows(
   }
   const where = compileWhere(ctx, scope, options.where, options.whereAt ?? []);
   if (where !== undefined) preds.push(where);
+  // The addressing without the version guard (unique where + visibility),
+  // kept for `__present`; the guard itself joins the sel predicates.
+  const presentPreds = [...preds];
+  if (options.ifVersion !== undefined) {
+    if (model.meta.version === undefined) {
+      throw new CosmoError(
+        `cosmo: ${model.key} has no Version column — \`ifVersion\` needs one (specs/timestamps-versions.md)`,
+      );
+    }
+    preds.push(
+      sql`${colRef(ctx, scope, model.meta.version)} = ${
+        param(ctx, ['ifVersion'], options.ifVersion)
+      }`,
+    );
+  }
   preds.push(...guards.splice(0));
 
   const transNeeded = model.meta.i18n === undefined
@@ -992,6 +1054,15 @@ function mutateRows(
   const wherePart = allOf(ctx, preds);
   if (wherePart !== undefined) selBody = sql`${selBody} where ${wherePart}`;
   const sel = addCte(ctx, chain, selBody);
+  // Only the singular verbs pass `ifVersion`, and their `extra` always
+  // carries the unique predicate — presentPreds is never empty here.
+  const present = options.ifVersion === undefined ? undefined : addCte(
+    ctx,
+    chain,
+    sql`select 1 from ${from} where ${
+      joinFragments(ctx, presentPreds, ' and ')
+    }`,
+  );
 
   // The parent-table action.
   const alias = nextAlias(ctx, 'u');
@@ -1014,7 +1085,7 @@ function mutateRows(
       keyColumns: keyColumnsOf(model),
     });
   } else {
-    const sets: Fragment[] = [];
+    const sets: Fragment[] = ownedSets(ctx, model, alias);
     if (action.kind === 'softDelete' || action.kind === 'restore') {
       const column = columnOf(model, model.meta.deletedAt!);
       sets.push(
@@ -1144,7 +1215,7 @@ function mutateRows(
       out,
     );
   }
-  return { sel, out };
+  return present === undefined ? { sel, out } : { sel, out, present };
 }
 
 /** `(child cols…) in (select parent cols… from cte)` — the multi-row-safe
@@ -1784,6 +1855,7 @@ function closeSingular(
   model: RuntimeModel,
   query: Rec,
   rootFrom: Fragment,
+  present?: string,
 ): CompiledMutation {
   const { sql } = ctx;
   buildOverrides(ctx, chain);
@@ -1807,6 +1879,9 @@ function closeSingular(
   const spine: Fragment[] = [
     sql`exists (select 1 from (${rootFrom}) as f) as __found`,
   ];
+  if (present !== undefined) {
+    spine.push(sql`exists (select 1 from ${sql(present)}) as __present`);
+  }
   for (const check of chain.checks) {
     spine.push(
       sql`(select count(*) from ${sql(check.cte)}) as ${sql(check.alias)}`,
@@ -1893,6 +1968,7 @@ export function compileUpdate(
     ],
     flags: query,
     action: { kind: 'update', data: query.data as Rec, at: ['data'] },
+    ifVersion: query.ifVersion as number | undefined,
   });
   return closeSingular(
     ctx,
@@ -1902,6 +1978,7 @@ export function compileUpdate(
     ctx.sql`select ${physicalColumns(ctx, model)} from ${
       ctx.sql(mutation.out)
     }`,
+    mutation.present,
   );
 }
 
@@ -1918,13 +1995,20 @@ export function compileUpsert(
     ],
     flags: query,
     action: { kind: 'update', data: query.update as Rec, at: ['update'] },
+    ifVersion: query.ifVersion as number | undefined,
   });
   // The create branch runs exactly when the (visibility-scoped) update
   // matched nothing — a soft-deleted row without withDeleted looks missing,
-  // so create runs (specs/soft-delete.md edge cases).
+  // so create runs (specs/soft-delete.md edge cases). With `ifVersion` it
+  // keys on the row's presence instead: a present row with another version
+  // creates nothing and the close reports the conflict.
   const created = createChain(ctx, chain, model, query.create as Rec, [
     'create',
-  ], { guards: [sql`not exists (select 1 from ${sql(mutation.sel)})`] });
+  ], {
+    guards: [
+      sql`not exists (select 1 from ${sql(mutation.present ?? mutation.sel)})`,
+    ],
+  });
   const cols = physicalColumns(ctx, model);
   return closeSingular(
     ctx,
@@ -1934,6 +2018,7 @@ export function compileUpsert(
     sql`select ${cols} from ${
       sql(mutation.out)
     } union all select ${cols} from ${sql(created)}`,
+    mutation.present,
   );
 }
 
@@ -1950,6 +2035,7 @@ export function compileDelete(
     ],
     flags: query,
     action: { kind: hard ? 'hardDelete' : 'softDelete' },
+    ifVersion: query.ifVersion as number | undefined,
   });
   return closeSingular(
     ctx,
@@ -1959,6 +2045,7 @@ export function compileDelete(
     ctx.sql`select ${physicalColumns(ctx, model)} from ${
       ctx.sql(mutation.out)
     }`,
+    mutation.present,
   );
 }
 
@@ -1974,6 +2061,7 @@ export function compileRestore(
     ],
     flags: {},
     action: { kind: 'restore' },
+    ifVersion: query.ifVersion as number | undefined,
   });
   return closeSingular(
     ctx,
@@ -1983,6 +2071,7 @@ export function compileRestore(
     ctx.sql`select ${physicalColumns(ctx, model)} from ${
       ctx.sql(mutation.out)
     }`,
+    mutation.present,
   );
 }
 

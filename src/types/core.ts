@@ -37,6 +37,12 @@ export type UniqueTag<Group extends string = string> = {
 // Soft delete (specs/soft-delete.md): the column's presence is the model's
 // opt-in — reads auto-exclude deleted rows, delete turns soft, restore appears.
 export type DeletedAtTag = { __deletedAt: true };
+// cosmo-maintained columns (specs/timestamps-versions.md): an `updated_at`
+// stamp and an optimistic-lock counter cosmo writes on every create and
+// update it compiles. The taggers below build Auto in — the caller never
+// writes them, and an entry re-declares a pulled `Auto<…>` column with them.
+export type UpdatedAtTag = { __updatedAt: true };
+export type VersionTag = { __version: true };
 // Scalar families (specs/scalars.md): unparameterized tags — there is no
 // useful narrowing to thread — so tag and tagger collapse into one alias
 // each (see the taggers below).
@@ -219,6 +225,8 @@ export type Tag =
   | PartitionKeyTag
   | UniqueTag
   | DeletedAtTag
+  | UpdatedAtTag
+  | VersionTag
   | DecimalTag
   | UuidTag
   | BytesTag
@@ -365,6 +373,16 @@ export type Unique<Type, Group extends string = ''> = Type & UniqueTag<Group>;
 export type DeletedAt<Type extends Date = Date> = Nullable<
   Type & DeletedAtTag
 >;
+// cosmo-maintained columns (specs/timestamps-versions.md). `UpdatedAt` is
+// set to now() on create and on every update-kind mutation; `Version` is 1 on
+// create and `+ 1` on every update, and gates the singular verbs through
+// `ifVersion`. Both include AutoTag: the caller never writes them, and the
+// entry's re-declaration must be a subtype of the pulled `Auto<…>` column.
+export type UpdatedAt<Type extends Date = Date> = Type & UpdatedAtTag & AutoTag;
+export type Version<Type extends number = number> =
+  & Numeric<Type>
+  & VersionTag
+  & AutoTag;
 
 // Full-text search (specs/full-text-search.md). A TsVector column is declared
 // over the model itself (self-reference is house style — relations do it), so
@@ -519,6 +537,11 @@ export type DeletedAtKey<Model> = {
     : never;
 }[keyof Model];
 
+// cosmo-owned columns (specs/timestamps-versions.md): excluded from payloads
+// like DeletedAt; `[VersionKey<M>] extends [never]` gates `ifVersion`.
+export type UpdatedAtKey<Model> = KeyOfType<Model, UpdatedAtTag>;
+export type VersionKey<Model> = KeyOfType<Model, VersionTag>;
+
 // ---- Unique key selection (specs/unique.md) ----
 // `NonNullable` rescues nullable/optional unique columns, which a plain
 // `extends` would drop (KeyOfType's `infer T | undefined` trick only handles
@@ -566,7 +589,9 @@ type UntranslatableTag =
   // (specs/custom-columns.md, specs/full-text-search.md).
   | CustomSqlTag
   | TsVectorTag
-  | DeletedAtTag;
+  | DeletedAtTag
+  | UpdatedAtTag
+  | VersionTag;
 
 // `NonNullable` rescue as usual (nullable translated columns stay legal).
 export type TranslatableKey<Model> = {

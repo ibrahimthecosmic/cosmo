@@ -57,6 +57,8 @@ All in `src/client/errors.ts`, exported from `cosmo`:
 CosmoError                       every deliberate cosmo failure (unchanged)
 ├── NotFoundError                a singular mutation or `connect` matched no row
 │     model, verb
+├── VersionConflictError         `ifVersion` given, the row exists, its version differs
+│     model, verb, expected      (timestamps-versions.md; not retryable blindly)
 └── DatabaseError                a PostgresError cosmo mapped
       code, model?, schema?, table?, constraint?, cause
       ├── UniqueViolationError   23505   columns, props, group?, primaryKey

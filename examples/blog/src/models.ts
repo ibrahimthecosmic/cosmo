@@ -9,6 +9,8 @@ import type {
   I18nTable,
   Json,
   ModelEntry,
+  UpdatedAt,
+  Version,
 } from 'cosmo';
 import type { AuthorsBase, CommentsBase, PostsBase } from './models.base.ts';
 
@@ -37,6 +39,11 @@ export interface Post extends PostsBase {
   // A SQL expression with a parameter: selectable, filterable and orderable,
   // the `asOf` argument required at every use site.
   ageDays: CustomSql<number, { asOf: Date }>;
+  // Columns cosmo maintains (specs/timestamps-versions.md): the stamp and the
+  // counter move on every create and update cosmo compiles; `ifVersion` turns
+  // the counter into an optimistic lock on the singular verbs.
+  updatedAt: UpdatedAt<Date>;
+  version: Version<number>;
 }
 export type PostI18n = I18nTable<Post, 'title' | 'body', 'postId'>;
 

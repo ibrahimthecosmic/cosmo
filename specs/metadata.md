@@ -104,7 +104,9 @@ type CosmoMetadata = {
 - **Keys**: `primaryKey` (ordered column list), `uniques` (labeled groups — the
   `Unique<T, Group>` labels; single-column uniques are singleton groups),
   `partitionKey` (when `PartitionKey` is tagged), `deletedAt` (the soft-delete
-  column key, when `DeletedAt` is tagged).
+  column key, when `DeletedAt` is tagged), `updatedAt` / `version` (the
+  cosmo-maintained column keys, when `UpdatedAt` / `Version` are tagged —
+  `timestamps-versions.md`).
 - **Relations** (`RelationMeta`, keyed by relation property name): `kind`
   (`hasOne | hasMany | belongsTo | hasOneThrough | hasManyThrough`), `target`
   model key, local/foreign column pairs, and for through-relations the join

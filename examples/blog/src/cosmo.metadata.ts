@@ -4,7 +4,7 @@ import type { CosmoMetadata } from 'cosmo';
 export const metadata = {
   version: 1,
   sourceHash:
-    '8133ab1833a79b75036eafc4314de387f4153dbe1f65a36b08995d8b52c22009',
+    '5ad7144a03655f8414d534bca708d10056d9e0ef1249951da315760926f71538',
   models: {
     author: {
       table: 'authors',
@@ -179,6 +179,22 @@ export const metadata = {
           generated: false,
           custom: 'sql',
         },
+        updatedAt: {
+          column: 'updated_at',
+          pgType: 'timestamp with time zone',
+          decode: 'date',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
+        version: {
+          column: 'version',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: false,
+          auto: true,
+          generated: false,
+        },
         id: {
           column: 'id',
           pgType: 'integer',
@@ -233,6 +249,8 @@ export const metadata = {
         slug: ['slug'],
       },
       deletedAt: 'deletedAt',
+      updatedAt: 'updatedAt',
+      version: 'version',
       relations: {
         Author: {
           kind: 'belongsTo',

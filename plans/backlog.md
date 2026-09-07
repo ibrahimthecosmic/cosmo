@@ -49,16 +49,6 @@ spec or a small change. To be picked up one at a time.
 - **Candidate fix:** `generate --validators` emitting Zod (or Standard Schema)
   objects per model from the metadata artifact, alongside `--classes`.
 
-### B17 — `UpdatedAt` and `Version` column tags
-
-- **What a user hits:** no `@updatedAt` analogue (the column must be trigger-
-  maintained); no optimistic locking.
-- **Candidate fix:** `UpdatedAt<Date>` — the update compiler sets `now()` on
-  every update touching the row; `Version<number>` — updates add
-  `version = version + 1` and a `where version = $given` guard, throwing a typed
-  `ConflictError` (an `errors.md` class) when zero rows match. Both erase to
-  tags the extractor records.
-
 ### B18 — Client-level default `omit`
 
 - **What a user hits:** columns like password hashes must be omitted on every
@@ -146,11 +136,12 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: B17 and B15 next; the B22 relay waits for a deployment that
-needs it. Landed 2026-09-07: B14 (extensible scalars — `Opaque` pass-through +
-typed codecs, pgvector `Vector`; `specs/extensible-scalars.md`), B13 (raw SQL
-inside typed queries — `where.$sql` / `orderBy.$sql` builders and `$raw`
-sources; `specs/raw-sql.md`), B31 (self-write images on default-identity
+Suggested order: B15 next; the B22 relay waits for a deployment that needs it.
+Landed 2026-09-07: B17 (`UpdatedAt` / `Version` tags with `ifVersion`;
+`specs/timestamps-versions.md`), B14 (extensible scalars — `Opaque`
+pass-through + typed codecs, pgvector `Vector`; `specs/extensible-scalars.md`),
+B13 (raw SQL inside typed queries — `where.$sql` / `orderBy.$sql` builders and
+`$raw` sources; `specs/raw-sql.md`), B31 (self-write images on default-identity
 tables). Landed: B11 (typed errors) and B12 (observability) 2026-09-05 —
 `specs/errors.md`, `specs/observability.md`; B23 (redundant-mark dedup, by
 snapshot visibility rather than LSN) and B24 (count reuse) 2026-09-06 —

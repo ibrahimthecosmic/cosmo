@@ -47,9 +47,11 @@ import type {
   UniqueGroupKeys,
   Unwrap,
   UnwrapModel,
+  UpdatedAtKey,
   UUID,
   UuidTag,
   VectorTag,
+  VersionKey,
 } from './core.ts';
 import type {
   BooleanOperators,
@@ -525,6 +527,8 @@ export type CreatePayload<
     | FKeyKey<Model>
     | DeletedAtKey<Model>
     | TsVectorKey<Model>
+    | UpdatedAtKey<Model>
+    | VersionKey<Model>
   >,
 > =
   // FKey columns are optional on create: supply the raw FK value, or omit it and
@@ -539,7 +543,13 @@ export type CreatePayload<
   & Partial<
     UnwrapModel<Pick<_ScalarPart, NullableKey<Model> & keyof _ScalarPart>>
   >
-  & Partial<UnwrapModel<AutoPart<Model>>>
+  // UpdatedAt / Version build Auto in, so they would resurface through the
+  // Auto half — cosmo owns them (specs/timestamps-versions.md).
+  & Partial<
+    UnwrapModel<
+      Omit<AutoPart<Model>, UpdatedAtKey<Model> | VersionKey<Model>>
+    >
+  >
   & Partial<UnwrapModel<FKeyPart<Model>>>
   & {
     [Key in keyof _RelPart]?: _RelPart[Key] extends infer X | undefined
@@ -652,6 +662,8 @@ export type UpdatePayload<
       | CustomSqlKey<Model>
       | DeletedAtKey<Model>
       | TsVectorKey<Model>
+      | UpdatedAtKey<Model>
+      | VersionKey<Model>
     >
   >,
 > =

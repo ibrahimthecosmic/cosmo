@@ -149,6 +149,8 @@ test('generate error matrix', async (t) => {
   Numeric,
   PKey,
   TsVector,
+  UpdatedAt,
+  Version,
   View,
 } from '${importSource}';
 import type {
@@ -216,6 +218,26 @@ export type Models = { user: { foo: number } };
 export type Models = { standalone: ModelEntry<Standalone> };
 `,
       "Models entry 'standalone' does not extend a pulled base interface",
+    );
+
+    await expectError(
+      'UpdatedAt on a non-timestamp column',
+      `export interface User extends UsersBase {
+  email: UpdatedAt<Date>;
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      "cosmo: user.email: UpdatedAt needs a timestamp column, got 'text'",
+    );
+
+    await expectError(
+      'Version on a non-integer column',
+      `export interface User extends UsersBase {
+  email: Version<number>;
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      "cosmo: user.email: Version needs an integer column, got 'text'",
     );
 
     await expectError(

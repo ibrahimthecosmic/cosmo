@@ -51,6 +51,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`observability.md`](observability.md)                     | the read-only `onQuery` hook, `toSQL()` on every lazy query, `$metrics()` counters for statements, cache and the live engine.                                                              |
 | [`extensible-scalars.md`](extensible-scalars.md)           | `Opaque<PgType, T>` pass-through for types with no family (text by default, typed `scalars` codecs), pgvector `Vector<Dims>` with distance filters/ordering and a runtime dimension check. |
 | [`raw-sql.md`](raw-sql.md)                                 | `where.$sql` / `orderBy.$sql` fragment builders with qualified column refs (cache bypass, table-level footprint), `model.$raw(source, query)` typed reads over a hand-written `SELECT`.    |
+| [`timestamps-versions.md`](timestamps-versions.md)         | `UpdatedAt<Date>` / `Version<number>`: cosmo-owned columns written on every create and update-kind mutation, `ifVersion` optimistic locking on the singular verbs, `VersionConflictError`. |
 | [`relay.md`](relay.md)                                     | narrow `FOR TABLE` publication reconciled from metadata (landed); `cosmo relay`, one durable slot per database fanned out over WebSocket (designed, deferred).                             |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a

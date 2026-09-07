@@ -110,6 +110,7 @@ export function buildModelClient(
         core,
         op(verb),
         mutation(verb, query, sql, compile, selfWrite),
+        query.ifVersion as number | undefined,
       );
       selfWrite?.push(images);
       if (row === null) notFound(model, verb);

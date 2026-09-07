@@ -207,6 +207,8 @@ import type {
   Opaque,
   TsVector,
   Unique,
+  UpdatedAt,
+  Version,
   View,
 } from '${importSource}';
 import type {
@@ -242,6 +244,8 @@ export interface User extends UsersBase {
 export interface Profile extends ProfilesBase {}
 export interface Article extends ArticlesBase {
   deletedAt: DeletedAt<Date>;
+  updatedAt: UpdatedAt<Date>;
+  version: Version<number>;
   title: string;
   meta: Json<{ description: string; keywords: string[] }>;
   content: string;

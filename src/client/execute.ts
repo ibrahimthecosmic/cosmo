@@ -7,7 +7,7 @@
 import type { Fragment, Sql } from 'postgres';
 import type { QueryEvent } from '../types/client.ts';
 import type { Ctx } from './context.ts';
-import { mapError, NotFoundError } from './errors.ts';
+import { mapError, NotFoundError, VersionConflictError } from './errors.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import type { CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, runCustoms } from './decode.ts';
@@ -158,17 +158,28 @@ function validateChecks(compiled: CompiledMutation, row: Rec): void {
 
 /** Run a singular mutation. Returns the decoded, projected row — or null
  * when the mutation matched/affected nothing (the caller decides between
- * not-found and skip semantics). */
+ * not-found and skip semantics). `ifVersion` is the query's guard, when
+ * given: a row that is present but not found then raises the conflict
+ * (specs/timestamps-versions.md). */
 export async function executeSingular(
   core: ClientCore,
   op: Op,
   compiled: CompiledMutation,
+  ifVersion?: number,
 ): Promise<{ row: Rec | null; images: SelfWriteImages[] }> {
   const rows = await runStatement<Rec[]>(core, op, compiled.statement);
   const row = rows[0];
   validateChecks(compiled, row);
   const images = imagesOf(compiled, row);
-  if (row.__found !== true) return { row: null, images };
+  if (row.__found !== true) {
+    // `__present` rides along only when `ifVersion` was given: the row is
+    // there, its version is not the expected one
+    // (specs/timestamps-versions.md).
+    if (row.__present === true) {
+      throw new VersionConflictError(op.model, op.verb, ifVersion!);
+    }
+    return { row: null, images };
+  }
   const plan = compiled.plan!;
   const decoded = decodeRow(plan, row);
   await runCustoms(plan, [decoded]);

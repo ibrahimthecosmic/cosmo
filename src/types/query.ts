@@ -8,6 +8,7 @@ import type {
   Numeric,
   ScalarKey,
   TsVectorKey,
+  VersionKey,
 } from './core.ts';
 import type {
   CreatePayload,
@@ -230,6 +231,15 @@ export type CreateQuery<
   continueOnError?: never;
 };
 
+// Optimistic locking (specs/timestamps-versions.md): the singular verbs take
+// `ifVersion`, ANDed into the row addressing; a present row with another
+// version raises VersionConflictError. Never-blocked on models without a
+// Version column (the DeletedFilter pattern); the bulk verbs tombstone it —
+// a set of rows has no single version to conflict on.
+export type VersionGuard<Model> = [VersionKey<Model>] extends [never]
+  ? { ifVersion?: never }
+  : { ifVersion?: number };
+
 // update/upsert/delete carry DeletedFilter too (specs/soft-delete.md):
 // soft-deleted rows are invisible to mutations by default; `withDeleted: true`
 // opts in (upsert's branch choice follows the same visibility).
@@ -242,6 +252,7 @@ export type UpdateQuery<
 > =
   & QueryCommon<Model, Lang, HasI18n>
   & DeletedFilter<Model>
+  & VersionGuard<Model>
   & {
     where: UniqueWhere<Model>;
     data: UpdatePayload<Model>;
@@ -257,6 +268,7 @@ export type UpsertQuery<
 > =
   & QueryCommon<Model, Lang, HasI18n>
   & DeletedFilter<Model>
+  & VersionGuard<Model>
   & {
     where: UniqueWhere<Model>;
     update: UpdatePayload<Model>;
@@ -277,6 +289,7 @@ export type DeleteQuery<
   & QueryCommon<Model, Lang, HasI18n>
   & DeletedFilter<Model>
   & HardDelete<Model>
+  & VersionGuard<Model>
   & {
     where: UniqueWhere<Model>;
     // Tombstone for the retired placeholder: without the never-block the old
@@ -325,6 +338,7 @@ export type UpdateManyQuery<
   & {
     where: Where<Model>;
     data: UpdatePayload<Model>;
+    ifVersion?: never; // singular verbs only (specs/timestamps-versions.md)
   };
 
 export type DeleteManyQuery<
@@ -340,6 +354,7 @@ export type DeleteManyQuery<
   & {
     where: Where<Model>;
     soft?: never; // retired placeholder — see DeleteQuery
+    ifVersion?: never;
   };
 
 // Restore (specs/soft-delete.md): the inverse verbs, addressing soft-deleted
@@ -353,7 +368,7 @@ export type RestoreQuery<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
-> = QueryCommon<Model, Lang, HasI18n> & {
+> = QueryCommon<Model, Lang, HasI18n> & VersionGuard<Model> & {
   where: UniqueWhere<Model>;
   withDeleted?: never;
   onlyDeleted?: never;
@@ -372,6 +387,7 @@ export type RestoreManyQuery<
     where: Where<Model>;
     withDeleted?: never;
     onlyDeleted?: never;
+    ifVersion?: never;
   };
 
 // ---------------------- Strict (exact-key) checking ------------------------
