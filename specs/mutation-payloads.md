@@ -93,6 +93,15 @@ export type JsonUpdate<Shape extends JsonPure> =
 discriminant, so a mismatched pair is rejected, and unknown paths don't exist as
 a type at all.
 
+**The Shape is the document, not the column**: a Json column is an intersection,
+and a column may carry other tags — `Auto<Json<Shape>>`, `Hidden<Json<Shape>>`.
+The inference that recovers `Shape` (`Unwrap<T, Json<JsonPure>>`) stops at the
+Json tag, so it hands back whatever else the column carries; both sides strip
+those tag members first (`core.ts#JsonShape`). Without that, `__auto` /
+`__hidden` is a patch path and a key of `JsonObjectFilter.filter`, and no object
+literal satisfies the whole-replacement arm at all — a tagged Json column can
+then only be patched (found while adding `Hidden`, backlog B18).
+
 **`patch` as a Shape key**: `JsonUpdate` discriminates whole-replacement from
 the op form by "has a `patch` key" — ambiguous if a declared `Shape`
 legitimately has one of its own. Rather than leave that to a runtime tie-break

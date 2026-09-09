@@ -7,8 +7,7 @@ came from, what a user hits, and the candidate fix. Remove an item when it lands
 or the relevant spec).
 
 Ordering within a section is by judged value, highest first.
-`plans/
-implementation-state.md` stays the milestone ledger; this file is what
+`plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
 ## Install and distribution

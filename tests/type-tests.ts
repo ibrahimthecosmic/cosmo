@@ -38,6 +38,7 @@ import type {
   AggregateQuery,
   AggregateResult,
   Auto,
+  AutoTag,
   BelongsTo,
   Client,
   ClientModel,
@@ -62,6 +63,7 @@ import type {
   Include,
   Json,
   JsonOperators,
+  JsonShape,
   ModelCustomConfig,
   ModelEntry,
   Nullable,
@@ -1631,6 +1633,47 @@ void client.user.create({
     tags: { push: 'a' },
   },
 });
+
+// The Shape that drives Json typing is the document, not the column
+// (specs/mutation-payloads.md "The Shape is the document"): a Json column is
+// an intersection and may carry other tags, which core.ts#JsonShape strips
+// before the shape reaches the operators. Untagged columns are pinned above;
+// `Auto<Json<…>>` is the combination that shipped broken — `__auto` was a
+// patch path and a document key, and the whole-replacement arm was
+// unsatisfiable, so a tagged Json column could only ever be patched.
+interface TaggedJson {
+  id: PKey<Auto<Numeric<number>>>;
+  meta: Auto<Json<{ readingMinutes?: number; cover?: string }>>;
+}
+const _tj1: UpdatePayload<TaggedJson> = { meta: { cover: 'x.png' } };
+const _tj2: UpdatePayload<TaggedJson> = {
+  meta: { patch: [{ path: '.cover', value: 'x.png' }] },
+};
+const _tj3: UpdatePayload<TaggedJson> = {
+  // @ts-expect-error `__auto` is a column fact, not a key of the document
+  meta: { patch: [{ path: '.__auto', value: true }] },
+};
+const _tj4: Where<TaggedJson> = {
+  meta: { as: 'object', where: { eq: { cover: 'x.png' } } },
+};
+const _tj5: Where<TaggedJson> = {
+  meta: {
+    as: 'object',
+    where: {
+      filter: {
+        // @ts-expect-error same on the filter side: no such document key
+        key: '__auto',
+        condition: { eq: true },
+      },
+    },
+  },
+};
+type _tj6 = Expect<
+  Eq<
+    JsonShape<{ readingMinutes?: number } & AutoTag>,
+    { readingMinutes?: number }
+  >
+>;
 
 // ---------------- Transactions (specs/transactions.md) ---------------------
 
