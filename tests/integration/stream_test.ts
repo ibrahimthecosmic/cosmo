@@ -8,7 +8,7 @@
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
-import { CosmoError, createClient } from '../../src/mod.ts';
+import { createClient } from '../../src/mod.ts';
 import {
   assert,
   CACHE_OPTIONS,
