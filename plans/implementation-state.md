@@ -62,6 +62,77 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Transaction ergonomics and cancellation (backlog B19, 2026-09-09)
+
+`specs/transactions.md` (revised), the new `specs/cancellation.md`,
+`docs/transactions.md`, `docs/cancellation.md`. B19 asked for three things —
+retry, per-transaction timeouts, an `AbortSignal` on a query. They landed as one
+change because the third one is what makes the other two coherent (a client-side
+deadline needs no cosmo knob; a server-side one is `statementTimeout`).
+
+- **`TransactionOptions` restructured.** The two-branch union (the `deferrable`
+  pin) is now intersected with the three members both branches share —
+  `statementTimeout`, `lockTimeout`, `signal`. Probed: the union stays weak, so
+  the batch form's array argument still cannot fall through to the options
+  overload, and every existing rejection still rejects.
+- **`retry` is on the callback overload's options type only**, so
+  `$transaction([q], { retry: true })` and `$transaction({ retry: true })` are
+  excess-property errors — no `never`-tombstone needed. The runtime rejects it
+  too, because an excess-property check does not fire on a pre-built options
+  variable.
+- **Retry semantics.** `attempts` counts the first attempt (so `attempts: 1` is
+  "no retry"), `delay` is a number or a function of the attempt number (default
+  0 — the transaction this one lost to has already ended), `on` defaults to
+  `error instanceof ConcurrencyError`. Every attempt is a whole transaction with
+  its own `BEGIN`, its own `BaseClient` and **its own self-write buffer**, so a
+  failed attempt's row images are dropped with its rollback and only the
+  committing attempt marks live queries.
+- **Timeouts are `SET LOCAL` after `BEGIN`**, milliseconds, interpolated (SET
+  takes no parameters) and therefore validated as non-negative integers first;
+  `0` is emitted, being Postgres's own spelling for "no limit". Their failures
+  join the mapped set: `QueryCancelledError` (57014) and `LockTimeoutError`
+  (55P03), named after the SQLSTATE rather than one of its causes.
+- **`signal` on every query shape** (`Cancellable` on `QueryCommon`, plus
+  `CountQuery`, the aggregate field set and `BulkMutationMode`), honored by one
+  helper in `execute.ts` that `runStatement` and `runCursor` both call. The
+  rejection is the signal's `reason`, verbatim — deliberately not a
+  `CosmoError`: cosmo did not fail, the caller withdrew. `mapError` already
+  passes a non-`PostgresError` through, so the reason needs no special case.
+- **Three details worth keeping.** (1) A `signal` cannot be an ordinary query
+  value: an `AbortSignal`'s interface members are enumerable on the prototype,
+  so the cache key walk would find functions there and every signalled query
+  would be uncacheable — the walk skips the key at the top level. (2) `Strict`
+  needed `AbortSignal` beside `Date` in its class-instance escape, or a signal
+  _subclass_'s own members would be rejected as unknown query keys. (3) The
+  driver dispatches on the first `then` (after a microtask), which is what makes
+  "an aborted signal costs no round trip" true — and what made the first draft
+  of the e2e test measure nothing until it forced dispatch.
+- **Two places already skipped a knob, and both needed the same for `signal`**:
+  the statement cache's key walk (above) and `share.ts#shareKey`, which skips
+  `subscribe` — a signal is the member's own lifetime, and leaving it in would
+  canonicalize to `{}` (no own enumerable members) and split a signalled
+  subscription off the identical unsignalled group.
+- **Two signals combine** with `AbortSignal.any`, in exactly one place:
+  `queryPromise` takes the query's own signal and hands `run` the effective one,
+  so batch adoption (where the query was built against the outer client) is the
+  same code path as a transaction-scoped client.
+- **Scope choices.** A statement that already succeeded resolves even if the
+  abort raced in — cosmo cannot un-commit a row. Control statements (`BEGIN`,
+  `COMMIT`, `ROLLBACK`, `SAVEPOINT`, the `SET LOCAL`s) are never cancelled; the
+  signal is checked before `BEGIN` instead. A subscription's `signal` is its
+  lifetime (abort → `destroy()`), read at subscribe time and not re-wired by
+  `patch`.
+- **`$metrics()` gained `transactions: { count, retries }`** — the retry loop's
+  only report (`specs/observability.md`).
+- **Tests.** `tests/unit/transaction_test.ts` (BEGIN suffix, the SET LOCAL
+  statements and their validation, the retry plan, `anySignal`), a cache-key
+  step in `cache_test.ts`, `tests/integration/cancel_test.ts` (11 steps,
+  including `pg_stat_activity` proving the CancelRequest reached the backend)
+  and seven new steps in `transaction_test.ts` — the serialization-failure retry
+  is deterministic: a `repeatable read` holder commits while attempt 1 is
+  blocked on its row lock, so attempt 1 always raises 40001 and attempt 2 always
+  succeeds.
+
 ## Hidden columns (backlog B18, 2026-09-09)
 
 `specs/hidden-columns.md`, `docs/hidden-columns.md`. B18 asked for Prisma's

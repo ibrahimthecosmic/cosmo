@@ -202,6 +202,12 @@ defaults `512` and `false`.
 - **`lang`**: value; its presence a shape bit (fallback-chain arms).
 - **`stream`** (`streaming-reads.md`): not shape — stripped before the compile,
   so the array and streaming forms of one query share an entry.
+- **`signal`** (`cancellation.md`): not shape — the key walk skips it at the top
+  level, so signalled and unsignalled queries of one shape share an entry. It
+  cannot be treated as an ordinary value either: an `AbortSignal`'s interface
+  members are enumerable on the prototype, so the walk would find functions
+  there and the query would have no canonical form at all (every such query a
+  fresh compile, counted as a bypass).
 - **Cache full**: evict least recently used; a miss is just a compile.
 - **`shadow: true` mismatch**: throws before executing anything — a wrong cache
   entry must never reach the database.

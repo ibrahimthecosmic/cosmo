@@ -19,6 +19,7 @@ import { compileAggregate, compileGroupBy } from './agg.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
 import { queryPromise } from './query-promise.ts';
 import {
+  anySignal,
   type ClientCore,
   ctxFor,
   executeCount,
@@ -76,8 +77,9 @@ async function fetchRows(
   op: Op,
   statement: Fragment,
   plan: RowPlan,
+  signal: AbortSignal | undefined,
 ): Promise<Rec[]> {
-  const raw = await runStatement<Rec[]>(core, op, statement);
+  const raw = await runStatement<Rec[]>(core, op, statement, signal);
   const rows = raw.map((row) => decodeRow(plan, row));
   await runCustoms(plan, rows);
   return rows;
@@ -89,6 +91,12 @@ export function buildModelClient(
   live: LiveContext,
 ): Rec {
   const op = (verb: string): Op => ({ model: model.key, verb });
+  /** The effective signal of one call (specs/cancellation.md): the query's
+   * own `signal` beside the connection scope's — a $transaction's `signal`
+   * option, when this client is a transaction's. A batch adoption ands in
+   * the adopting transaction's on top (query-promise.ts). */
+  const signalOf = (query: Rec) =>
+    anySignal(query.signal as AbortSignal | undefined, core.signal);
   /** `toSQL()`: the statement as it would dispatch on the client's own
    * connection, compiled through the cache and never awaited. */
   const sqlOf = (compiled: Compiled) => describe(core.sql, compiled.statement);
@@ -119,18 +127,23 @@ export function buildModelClient(
     compile: (ctx: Ctx) => CompiledMutation,
     query: Rec,
   ) =>
-    queryPromise(async (sql?: Sql, adopted?: SelfWriteContext) => {
-      const selfWrite = sql === undefined ? core.selfWrite : adopted;
-      const { row, images } = await executeSingular(
-        core,
-        op(verb),
-        mutation(verb, query, sql, compile, selfWrite),
-        query.ifVersion as number | undefined,
-      );
-      selfWrite?.push(images);
-      if (row === null) notFound(model, verb);
-      return row;
-    }, () => sqlOf(mutation(verb, query, undefined, compile, core.selfWrite)));
+    queryPromise(
+      async (sql?: Sql, adopted?: SelfWriteContext, signal?: AbortSignal) => {
+        const selfWrite = sql === undefined ? core.selfWrite : adopted;
+        const { row, images } = await executeSingular(
+          core,
+          op(verb),
+          mutation(verb, query, sql, compile, selfWrite),
+          query.ifVersion as number | undefined,
+          signal,
+        );
+        selfWrite?.push(images);
+        if (row === null) notFound(model, verb);
+        return row;
+      },
+      () => sqlOf(mutation(verb, query, undefined, compile, core.selfWrite)),
+      signalOf(query),
+    );
 
   const bulk = (
     kind: StreamKind,
@@ -141,16 +154,21 @@ export function buildModelClient(
       return runMutationStream(core, model, query, kind);
     }
     const verb = `${kind}Many`;
-    return queryPromise(async (sql?: Sql, adopted?: SelfWriteContext) => {
-      const selfWrite = sql === undefined ? core.selfWrite : adopted;
-      const { count, images } = await executeCount(
-        core,
-        op(verb),
-        mutation(verb, query, sql, compile, selfWrite),
-      );
-      selfWrite?.push(images);
-      return count;
-    }, () => sqlOf(mutation(verb, query, undefined, compile, core.selfWrite)));
+    return queryPromise(
+      async (sql?: Sql, adopted?: SelfWriteContext, signal?: AbortSignal) => {
+        const selfWrite = sql === undefined ? core.selfWrite : adopted;
+        const { count, images } = await executeCount(
+          core,
+          op(verb),
+          mutation(verb, query, sql, compile, selfWrite),
+          signal,
+        );
+        selfWrite?.push(images);
+        return count;
+      },
+      () => sqlOf(mutation(verb, query, undefined, compile, core.selfWrite)),
+      signalOf(query),
+    );
   };
 
   /** Mutations key on the watched written tables too (`mutationEnv`). */
@@ -209,6 +227,7 @@ export function buildModelClient(
           read.statement,
           read.plan,
           chunk,
+          signalOf(query),
         );
       },
       toSQL: () => sqlOf(compile()),
@@ -227,16 +246,25 @@ export function buildModelClient(
           sql,
           (ctx) => compileFindOne(ctx, model, query),
         );
-      return queryPromise(async (sql?: Sql) => {
-        const read = compile(sql);
-        const rows = await fetchRows(
-          core,
-          op('findOne'),
-          read.statement,
-          read.plan,
-        );
-        return rows[0] ?? null;
-      }, () => sqlOf(compile()));
+      return queryPromise(
+        async (
+          sql?: Sql,
+          _adopted?: SelfWriteContext,
+          signal?: AbortSignal,
+        ) => {
+          const read = compile(sql);
+          const rows = await fetchRows(
+            core,
+            op('findOne'),
+            read.statement,
+            read.plan,
+            signal,
+          );
+          return rows[0] ?? null;
+        },
+        () => sqlOf(compile()),
+        signalOf(query),
+      );
     },
 
     findMany: (query: Rec = {}) => {
@@ -251,17 +279,26 @@ export function buildModelClient(
           sql,
           (ctx) => compileFindMany(ctx, model, query),
         );
-      return queryPromise(async (sql?: Sql) => {
-        const read = compile(sql);
-        const rows = await fetchRows(
-          core,
-          op('findMany'),
-          read.statement,
-          read.plan,
-        );
-        if (read.reversed) rows.reverse();
-        return rows;
-      }, () => sqlOf(compile()));
+      return queryPromise(
+        async (
+          sql?: Sql,
+          _adopted?: SelfWriteContext,
+          signal?: AbortSignal,
+        ) => {
+          const read = compile(sql);
+          const rows = await fetchRows(
+            core,
+            op('findMany'),
+            read.statement,
+            read.plan,
+            signal,
+          );
+          if (read.reversed) rows.reverse();
+          return rows;
+        },
+        () => sqlOf(compile()),
+        signalOf(query),
+      );
     },
 
     // A raw row source (specs/raw-sql.md). Not routed through the statement
@@ -271,10 +308,24 @@ export function buildModelClient(
         const ctx = ctxFor(core, query, sql);
         return compileRaw(ctx, model, source(ctx.sql), query);
       };
-      return queryPromise(async (sql?: Sql) => {
-        const read = compile(sql);
-        return await fetchRows(core, op('$raw'), read.statement, read.plan);
-      }, () => sqlOf(compile()));
+      return queryPromise(
+        async (
+          sql?: Sql,
+          _adopted?: SelfWriteContext,
+          signal?: AbortSignal,
+        ) => {
+          const read = compile(sql);
+          return await fetchRows(
+            core,
+            op('$raw'),
+            read.statement,
+            read.plan,
+            signal,
+          );
+        },
+        () => sqlOf(compile()),
+        signalOf(query),
+      );
     },
 
     count: (query: Rec = {}) => {
@@ -288,14 +339,23 @@ export function buildModelClient(
           sql,
           (ctx) => ({ statement: compileCount(ctx, model, query) }),
         );
-      return queryPromise(async (sql?: Sql) => {
-        const [row] = await runStatement<Rec[]>(
-          core,
-          op('count'),
-          compile(sql).statement,
-        );
-        return Number(row.n);
-      }, () => sqlOf(compile()));
+      return queryPromise(
+        async (
+          sql?: Sql,
+          _adopted?: SelfWriteContext,
+          signal?: AbortSignal,
+        ) => {
+          const [row] = await runStatement<Rec[]>(
+            core,
+            op('count'),
+            compile(sql).statement,
+            signal,
+          );
+          return Number(row.n);
+        },
+        () => sqlOf(compile()),
+        signalOf(query),
+      );
     },
 
     aggregate: (query: Rec = {}) => {
@@ -309,15 +369,24 @@ export function buildModelClient(
           sql,
           (ctx) => compileAggregate(ctx, model, query),
         );
-      return queryPromise(async (sql?: Sql) => {
-        const agg = compile(sql);
-        const [row] = await runStatement<Rec[]>(
-          core,
-          op('aggregate'),
-          agg.statement,
-        );
-        return agg.assemble(row);
-      }, () => sqlOf(compile()));
+      return queryPromise(
+        async (
+          sql?: Sql,
+          _adopted?: SelfWriteContext,
+          signal?: AbortSignal,
+        ) => {
+          const agg = compile(sql);
+          const [row] = await runStatement<Rec[]>(
+            core,
+            op('aggregate'),
+            agg.statement,
+            signal,
+          );
+          return agg.assemble(row);
+        },
+        () => sqlOf(compile()),
+        signalOf(query),
+      );
     },
 
     groupBy: (query: Rec) => {
@@ -331,15 +400,24 @@ export function buildModelClient(
           sql,
           (ctx) => compileGroupBy(ctx, model, query),
         );
-      return queryPromise(async (sql?: Sql) => {
-        const grouped = compile(sql);
-        const rows = await runStatement<Rec[]>(
-          core,
-          op('groupBy'),
-          grouped.statement,
-        );
-        return rows.map(grouped.assemble);
-      }, () => sqlOf(compile()));
+      return queryPromise(
+        async (
+          sql?: Sql,
+          _adopted?: SelfWriteContext,
+          signal?: AbortSignal,
+        ) => {
+          const grouped = compile(sql);
+          const rows = await runStatement<Rec[]>(
+            core,
+            op('groupBy'),
+            grouped.statement,
+            signal,
+          );
+          return rows.map(grouped.assemble);
+        },
+        () => sqlOf(compile()),
+        signalOf(query),
+      );
     },
 
     create: (query: Rec) =>
@@ -376,14 +454,23 @@ export function buildModelClient(
             statement: compileTranslations(ctx, model, query.where as Rec),
           }),
         );
-      return queryPromise(async (sql?: Sql) => {
-        const rows = await runStatement<Rec[]>(
-          core,
-          op('$translations'),
-          compile(sql).statement,
-        );
-        return rows[0].langs;
-      }, () => sqlOf(compile()));
+      return queryPromise(
+        async (
+          sql?: Sql,
+          _adopted?: SelfWriteContext,
+          signal?: AbortSignal,
+        ) => {
+          const rows = await runStatement<Rec[]>(
+            core,
+            op('$translations'),
+            compile(sql).statement,
+            signal,
+          );
+          return rows[0].langs;
+        },
+        () => sqlOf(compile()),
+        signalOf(query),
+      );
     };
     client.$deleteTranslation = (query: Rec) => {
       const compile = (sql?: Sql) =>
@@ -400,32 +487,40 @@ export function buildModelClient(
             ),
           }),
         );
-      return queryPromise(async (sql?: Sql) => {
-        const rows = await runStatement<Rec[]>(
-          core,
-          op('$deleteTranslation'),
-          compile(sql).statement,
-        );
-        const row = rows[0] as {
-          parent_found: boolean;
-          existed: boolean;
-          deleted: unknown;
-          remaining: string[];
-        };
-        if (!row.parent_found || !row.existed) {
-          throw new NotFoundError(
-            `cosmo: ${model.key}.$deleteTranslation matched no translation row for lang '${query.lang}'`,
-            model.key,
-            '$deleteTranslation',
+      return queryPromise(
+        async (
+          sql?: Sql,
+          _adopted?: SelfWriteContext,
+          signal?: AbortSignal,
+        ) => {
+          const rows = await runStatement<Rec[]>(
+            core,
+            op('$deleteTranslation'),
+            compile(sql).statement,
+            signal,
           );
-        }
-        if (Number(row.deleted) === 0) {
-          throw new CosmoError(
-            `cosmo: cannot delete the last remaining translation of a ${model.key} row — remove the parent instead (specs/i18n.md)`,
-          );
-        }
-        return row.remaining;
-      }, () => sqlOf(compile()));
+          const row = rows[0] as {
+            parent_found: boolean;
+            existed: boolean;
+            deleted: unknown;
+            remaining: string[];
+          };
+          if (!row.parent_found || !row.existed) {
+            throw new NotFoundError(
+              `cosmo: ${model.key}.$deleteTranslation matched no translation row for lang '${query.lang}'`,
+              model.key,
+              '$deleteTranslation',
+            );
+          }
+          if (Number(row.deleted) === 0) {
+            throw new CosmoError(
+              `cosmo: cannot delete the last remaining translation of a ${model.key} row — remove the parent instead (specs/i18n.md)`,
+            );
+          }
+          return row.remaining;
+        },
+        () => sqlOf(compile()),
+      );
     };
   }
   if (model.meta.kind === 'materializedView') {

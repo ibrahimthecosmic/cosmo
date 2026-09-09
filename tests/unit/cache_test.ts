@@ -154,6 +154,30 @@ test('cache: structure key masks leaves, skips undefined, collapses leaf lists',
   );
 });
 
+test('cache: `signal` is skipped at the top level of both keys', () => {
+  // specs/cancellation.md: a per-call value, and a function-bearing object
+  // that would otherwise leave every signalled query uncacheable.
+  const signal = new AbortController().signal;
+  assertEq(
+    structureKey('user.findMany', { where: { name: 'a' }, signal }),
+    structureKey('user.findMany', { where: { name: 'a' } }),
+    'a signal does not fragment the bucket',
+  );
+  const values: ValueNode = { children: new Map() };
+  assertEq(
+    shapeKey({ where: { name: 'a' }, signal }, values),
+    shapeKey({ where: { name: 'a' } }, values),
+    '…nor the entry',
+  );
+  // Only at the top level: a `signal` key nested in a JSON write value is
+  // ordinary data.
+  assert(
+    structureKey('op', { data: { settings: { signal: 1 } } }) !==
+      structureKey('op', { data: { settings: {} } }),
+    'a nested `signal` key is data',
+  );
+});
+
 test('cache: structure key keeps insertion order — the compiler emits conjuncts in that order', () => {
   const ab = structureKey('op', { where: { a: 1, b: 2 } });
   const ba = structureKey('op', { where: { b: 2, a: 1 } });

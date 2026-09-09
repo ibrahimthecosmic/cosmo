@@ -7,6 +7,10 @@
 // statement dispatches through `sql.unsafe(text, values)` — the same path a
 // miss takes after compiling, so hits and misses cannot diverge.
 //
+// A query's `signal` (specs/cancellation.md) is skipped at the top level of
+// both keys: a per-call value, and a function-bearing object that would
+// otherwise leave every signalled query without a canonical form.
+//
 // Keys are two-stage. The *structure key* (every leaf masked) picks a
 // bucket; the *shape key* — computed per candidate entry from the value
 // paths that entry's compile recorded — masks exactly those subtrees (with
@@ -118,6 +122,7 @@ function walk(
   values: ValueNode | undefined,
   structure: boolean,
   seen: Set<object>,
+  top = false,
 ): string | undefined {
   if (values?.markers !== undefined) {
     let marker = markerOf(value);
@@ -164,6 +169,13 @@ function walk(
     for (const key in object) {
       const entry = (object as Rec)[key];
       if (entry === undefined) continue;
+      // `signal` is a per-call value, never part of a statement's shape
+      // (specs/cancellation.md): skipped so signalled and unsignalled
+      // queries of one shape share an entry — and because an AbortSignal's
+      // interface members are enumerable on the prototype, so walking one
+      // would find functions there and leave the query with no canonical
+      // form at all.
+      if (top && key === 'signal') continue;
       const part = walk(entry, values?.children.get(key), structure, seen);
       if (part === undefined) {
         out = undefined;
@@ -182,14 +194,14 @@ function walk(
  * when the query has no canonical form (a function or symbol inside it) —
  * such queries compile fresh every time. */
 export function structureKey(op: string, query: Rec): string | undefined {
-  const body = walk(query, undefined, true, new Set());
+  const body = walk(query, undefined, true, new Set(), true);
   return body === undefined ? undefined : `${op}|${body}`;
 }
 
 /** The entry key: the query with the recorded value subtrees masked by
  * their markers and every other leaf literal. */
 export function shapeKey(query: Rec, values: ValueNode): string {
-  return walk(query, values, false, new Set())!;
+  return walk(query, values, false, new Set(), true)!;
 }
 
 // ---------------------- rendering ----------------------

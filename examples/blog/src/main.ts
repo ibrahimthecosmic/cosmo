@@ -282,6 +282,38 @@ assert.equal(moved.post.authorId, lin.id);
 assert.equal(moved.count, 1);
 console.log('transaction: post reassigned');
 
+// ── Retry, timeouts, cancellation ────────────────────────────────────────────
+
+// The transaction knobs: a retry budget over a predicate of our own, and the
+// SET LOCAL timeouts (specs/transactions.md).
+class Flaky extends Error {}
+let attempts = 0;
+const retried = await client.$transaction(async (tx) => {
+  attempts++;
+  const count = await tx.post.count({});
+  if (attempts < 2) throw new Flaky('once');
+  return count;
+}, {
+  statementTimeout: 5000,
+  lockTimeout: 1000,
+  retry: { attempts: 3, delay: 5, on: (error) => error instanceof Flaky },
+});
+assert.equal(attempts, 2);
+assert.equal(retried, 2);
+assert.equal(client.$metrics().transactions.retries, 1);
+
+// A signal on any query: an aborted one never reaches the database, and its
+// own reason is the rejection (specs/cancellation.md).
+const withdrawn = new AbortController();
+withdrawn.abort(new Flaky('changed my mind'));
+await assert.rejects(
+  () => client.post.findMany({ signal: withdrawn.signal }),
+  (error: unknown) => error instanceof Flaky,
+);
+const deadline = await client.post.count({ signal: AbortSignal.timeout(5000) });
+assert.equal(deadline, 2);
+console.log('retry: two attempts; cancellation: withdrawn before dispatch');
+
 // ── Paginated result ─────────────────────────────────────────────────────────
 
 const page = client.post.findMany({

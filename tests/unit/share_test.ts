@@ -172,6 +172,17 @@ test('share: keys coalesce row-shape twins and separate the rest', () => {
     keyOf({ where: { id: 1 }, select: { name: true }, subscribe: true }),
     'scalar projections ride outside the key (tier 2)',
   );
+  // A signal is the member's own lifetime (specs/cancellation.md), not
+  // part of the query a group shares.
+  assertEq(
+    base,
+    keyOf({
+      where: { id: 1 },
+      subscribe: true,
+      signal: new AbortController().signal,
+    }),
+    'a signal never splits a group',
+  );
   assert(
     base !== keyOf({ where: { id: 2 }, subscribe: true }),
     'where values split',

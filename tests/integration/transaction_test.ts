@@ -1,11 +1,17 @@
 // M3 $transaction (specs/transactions.md): the callback form, the tuple
 // batch adopting lazy QueryPromises, the manual client with $commit /
 // $rollback / $savepoint, and TransactionOptions — against the fixture DB
-// with driver-level statement counting.
+// with driver-level statement counting. The B19 steps add the SET LOCAL
+// timeouts and their two error classes, callback-form retry (synthetic and
+// a real serialization failure), and the transaction counters.
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
-import { createClient } from '../../src/mod.ts';
+import {
+  createClient,
+  LockTimeoutError,
+  QueryCancelledError,
+} from '../../src/mod.ts';
 import {
   assert,
   CACHE_OPTIONS,
@@ -18,6 +24,21 @@ import { assertSame, assertThrows } from './asserts.ts';
 
 // deno-lint-ignore no-explicit-any
 type Loose = any;
+
+const CUSTOM: Loose = {
+  user: {
+    resolvers: {
+      totalFBFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+      mutualFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+    },
+  },
+  place: {
+    expressions: {
+      distance: { sql: (s: Loose) => s`0` },
+      nameLength: { sql: (s: Loose) => s`length(name)` },
+    },
+  },
+};
 
 test('M3 transactions', async (t) => {
   await withDatabase(
@@ -39,24 +60,7 @@ test('M3 transactions', async (t) => {
         connection: sql,
         metadata,
         defaultLang: 'en',
-        custom: {
-          user: {
-            resolvers: {
-              totalFBFriends: {
-                resolve: (rows: Loose[]) => rows.map(() => 0),
-              },
-              mutualFriends: {
-                resolve: (rows: Loose[]) => rows.map(() => 0),
-              },
-            },
-          },
-          place: {
-            expressions: {
-              distance: { sql: (s: Loose) => s`0` },
-              nameLength: { sql: (s: Loose) => s`length(name)` },
-            },
-          },
-        } as Loose,
+        custom: CUSTOM,
       });
       await client.user.findOne({ where: { id: 1 } }); // warm the connection
 
@@ -250,6 +254,255 @@ test('M3 transactions', async (t) => {
           'already-dispatched',
           're-adoption rejected',
         );
+      });
+
+      // ---- B19: timeouts, cancellation-free retry, the counters ----
+
+      /** A statement that sleeps once (an uncorrelated subquery is an
+       * InitPlan), through the typed surface. `on` matters: the pool is
+       * max: 1, so a transaction's own client is the only one that can run
+       * while that transaction is open. */
+      const slow = (on: Loose, seconds: number) =>
+        on.user.count({
+          where: {
+            $sql: (_col: Loose, s: Loose) =>
+              s`(select pg_sleep(${seconds})) is null`,
+          },
+        });
+
+      await t.step('timeouts ride SET LOCAL after BEGIN', async () => {
+        await client.$transaction((tx: Loose) => tx.user.count({}), {
+          statementTimeout: 5000,
+          lockTimeout: 1000,
+        });
+        const at = queries.indexOf('set local statement_timeout = 5000');
+        assert(at > 0, `the statement timeout was emitted (${queries.at(-1)})`);
+        assert(
+          queries[at - 1].startsWith('begin'),
+          `immediately after BEGIN (${queries[at - 1]})`,
+        );
+        assertSame(
+          queries[at + 1],
+          'set local lock_timeout = 1000',
+          'then the lock timeout',
+        );
+        // An expiring statement_timeout is a QueryCancelledError.
+        let raised: Loose;
+        try {
+          await client.$transaction((tx: Loose) => slow(tx, 2), {
+            statementTimeout: 60,
+          });
+        } catch (error) {
+          raised = error;
+        }
+        assert(
+          raised instanceof QueryCancelledError,
+          `statement timeout class (got ${String(raised)})`,
+        );
+        assertSame(raised.code, '57014', 'SQLSTATE');
+        assert(
+          raised.message.includes('statement timeout'),
+          'the server’s own wording rides along',
+        );
+        // SET LOCAL reverts at COMMIT: the same pooled connection (max: 1)
+        // runs a slower statement afterwards without a murmur.
+        assertSame(await slow(client, 0.2), 0, 'the knob did not leak out');
+        await assertThrows(
+          () =>
+            client.$transaction((tx: Loose) => tx.user.count({}), {
+              statementTimeout: 1.5,
+            }),
+          'statementTimeout must be a non-negative integer',
+          'interpolated, so validated first',
+        );
+      });
+
+      await t.step('lock timeout is a LockTimeoutError', async () => {
+        // The holder needs its own pool: this client's is max: 1.
+        const other = postgres(url, { max: 1 });
+        const holder: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: other,
+          metadata,
+          defaultLang: 'en',
+          custom: CUSTOM,
+        });
+        const held = await holder.$transaction();
+        await held.label.update({ where: { id: 3 }, data: { name: 'held' } });
+        let raised: Loose;
+        try {
+          await client.$transaction(
+            (tx: Loose) =>
+              tx.label.update({ where: { id: 3 }, data: { name: 'waiting' } }),
+            { lockTimeout: 100 },
+          );
+        } catch (error) {
+          raised = error;
+        }
+        assert(
+          raised instanceof LockTimeoutError,
+          `lock timeout class (got ${String(raised)})`,
+        );
+        assertSame(raised.code, '55P03', 'SQLSTATE');
+        await held.$rollback();
+        await holder.$disconnect();
+        await other.end();
+      });
+
+      await t.step('retry: budget, delay and predicate', async () => {
+        class Flaky extends Error {}
+        let calls = 0;
+        const started = Date.now();
+        const value = await client.$transaction(async (tx: Loose) => {
+          calls++;
+          await tx.user.count({});
+          if (calls < 3) throw new Flaky('again');
+          return 'committed';
+        }, {
+          // A signal that never fires: the delay is waited out with the
+          // listener attached, then removed.
+          signal: new AbortController().signal,
+          retry: {
+            attempts: 3,
+            delay: 10,
+            on: (error: Loose) => error instanceof Flaky,
+          },
+        });
+        assertSame(value, 'committed', 'the succeeding attempt resolves');
+        assertSame(calls, 3, 'attempts include the first');
+        assert(Date.now() - started >= 20, 'both delays were waited out');
+        // The budget is exhausted, and the last attempt’s error is thrown
+        // exactly as it was raised.
+        let calls2 = 0;
+        let raised: Loose;
+        try {
+          await client.$transaction(() => {
+            calls2++;
+            throw new Flaky('always');
+          }, { retry: { attempts: 2, on: (e: Loose) => e instanceof Flaky } });
+        } catch (error) {
+          raised = error;
+        }
+        assert(raised instanceof Flaky, 'the callback’s own error, unwrapped');
+        assertSame(raised.message, 'always', 'unchanged');
+        assertSame(calls2, 2, 'the budget bounds the loop');
+        // The default predicate is ConcurrencyError alone.
+        let calls3 = 0;
+        await assertThrows(
+          () =>
+            client.$transaction(() => {
+              calls3++;
+              throw new Flaky('not concurrent');
+            }, { retry: true }),
+          'not concurrent',
+          'a non-concurrency failure is not retried',
+        );
+        assertSame(calls3, 1, '…and ran once');
+        // attempts: 1 spells "no retry".
+        let calls4 = 0;
+        await assertThrows(
+          () =>
+            client.$transaction(() => {
+              calls4++;
+              throw new Flaky('once');
+            }, { retry: { attempts: 1, on: () => true } }),
+          'once',
+          'attempts: 1',
+        );
+        assertSame(calls4, 1, 'one attempt');
+      });
+
+      await t.step('retry: an abort during the delay', async () => {
+        // specs/transactions.md: the wait is interrupted, its timer cleared.
+        class Flaky extends Error {}
+        const controller = new AbortController();
+        let calls = 0;
+        const started = Date.now();
+        const timer = setTimeout(() => controller.abort(), 60);
+        await assertThrows(
+          () =>
+            client.$transaction(() => {
+              calls++;
+              throw new Flaky('retry me');
+            }, {
+              signal: controller.signal,
+              retry: {
+                attempts: 4,
+                delay: 30_000,
+                on: (e: Loose) => e instanceof Flaky,
+              },
+            }),
+          'aborted',
+          'the abort reason, not the callback error',
+        );
+        clearTimeout(timer);
+        assertSame(calls, 1, 'the second attempt never started');
+        assert(Date.now() - started < 5000, 'and the 30s timer was cleared');
+      });
+
+      await t.step('retry: a real serialization failure', async () => {
+        // Under repeatable read, a concurrent update committed after this
+        // transaction's snapshot raises 40001 at the update — the default
+        // predicate's case. The holder commits while attempt 1 is blocked on
+        // its row lock; attempt 2 sees the new row version and succeeds.
+        const other = postgres(url, { max: 1 });
+        const holder: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: other,
+          metadata,
+          defaultLang: 'en',
+          custom: CUSTOM,
+        });
+        const held = await holder.$transaction();
+        await held.label.update({ where: { id: 3 }, data: { name: 'first' } });
+        const before = client.$metrics().transactions;
+        let attempts = 0;
+        const commit = setTimeout(() => void held.$commit(), 100);
+        const name = await client.$transaction(async (tx: Loose) => {
+          attempts++;
+          const row = await tx.label.update({
+            where: { id: 3 },
+            data: { name: `second-${attempts}` },
+            select: { name: true },
+          });
+          return row.name;
+        }, { isolationLevel: 'repeatable read', retry: true });
+        clearTimeout(commit);
+        assertSame(attempts, 2, 'the serialization failure was retried');
+        assertSame(name, 'second-2', 'the second attempt’s row');
+        const after = client.$metrics().transactions;
+        assertSame(after.retries - before.retries, 1, 'one retry counted');
+        assertSame(after.count - before.count, 2, 'both attempts counted');
+        await holder.$disconnect();
+        await other.end();
+      });
+
+      await t.step('retry is the callback form’s alone', async () => {
+        // The type layer keeps `retry` off both option types; this is the
+        // untyped caller (a pre-built options object dodges the excess
+        // property check).
+        const options: Loose = { retry: true };
+        await assertThrows(
+          () => client.$transaction([client.user.count({})], options),
+          'the batch form has no callback to re-run',
+          'batch form',
+        );
+        await assertThrows(
+          () => client.$transaction(options),
+          'the manual form has no callback to re-run',
+          'manual form',
+        );
+      });
+
+      await t.step('$metrics().transactions counts every form', async () => {
+        const before = client.$metrics().transactions;
+        await client.$transaction((tx: Loose) => tx.user.count({}));
+        await client.$transaction([client.user.count({})]);
+        const manual = await client.$transaction({ statementTimeout: 1000 });
+        await manual.$commit();
+        const after = client.$metrics().transactions;
+        assertSame(after.count - before.count, 3, 'all three forms');
+        assertSame(after.retries - before.retries, 0, 'no retries here');
       });
 
       await sql.end();

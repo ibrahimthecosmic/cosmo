@@ -100,8 +100,9 @@ type-checked against the example schema:
 [raw SQL](docs/raw-sql.md),
 [opaque columns and vectors](docs/extensible-scalars.md),
 [timestamps and versions](docs/timestamps-versions.md),
-[streaming reads](docs/streaming-reads.md) and
-[hidden columns](docs/hidden-columns.md).
+[streaming reads](docs/streaming-reads.md),
+[hidden columns](docs/hidden-columns.md), [transactions](docs/transactions.md)
+and [cancelling queries](docs/cancellation.md).
 
 ## Install (from GitHub — not published to npm)
 

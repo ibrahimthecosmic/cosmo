@@ -1767,6 +1767,89 @@ void client.$transaction(async (tx) => {
   await tx.$savepoint();
 });
 
+// B19 (specs/transactions.md): `retry` rides the callback overload alone;
+// the timeouts and `signal` ride all three.
+declare const abortSignal: AbortSignal;
+void client.$transaction((t) => t.user.count(), { retry: true });
+void client.$transaction((t) => t.user.count(), {
+  retry: {
+    attempts: 5,
+    delay: (attempt) => 2 ** attempt * 25,
+    on: (error, attempt) => error instanceof Error && attempt < 3,
+  },
+  statementTimeout: 5000,
+  lockTimeout: 1000,
+  signal: abortSignal,
+});
+void client.$transaction((t) => t.user.count(), { retry: { delay: 50 } });
+// Both option branches carry the shared members (the intersection, not a
+// repeat in each branch).
+void client.$transaction((t) => t.user.count(), {
+  isolationLevel: 'serializable',
+  readOnly: true,
+  deferrable: true,
+  statementTimeout: 0,
+});
+void client.$transaction([client.user.count()], { statementTimeout: 250 });
+void client.$transaction({ lockTimeout: 250, signal: abortSignal });
+// @ts-expect-error retry is the callback form's alone — a batch dispatches once
+void client.$transaction([client.user.count()], { retry: true });
+// @ts-expect-error … and the manual form has no callback to re-run
+void client.$transaction({ retry: true });
+// @ts-expect-error attempts is a count, not a string
+void client.$transaction((t) => t.user.count(), { retry: { attempts: '5' } });
+// @ts-expect-error milliseconds, not a Postgres duration string
+void client.$transaction((t) => t.user.count(), { statementTimeout: '5s' });
+// @ts-expect-error no whole-transaction timeout knob (Non-goals)
+void client.$transaction((t) => t.user.count(), { timeout: 5000 });
+// @ts-expect-error no maxWait either — that is the driver's pool
+void client.$transaction((t) => t.user.count(), { maxWait: 5000 });
+
+// ---------------- Cancellation (specs/cancellation.md) ---------------------
+
+// `signal` on every query shape: reads, both findMany modes, the stream
+// forms, count/aggregate/groupBy, singular and bulk mutations, restore, $raw
+// — and beside `subscribe`, where it ends the subscription.
+void client.user.findOne({ where: { id: 1 }, signal: abortSignal });
+void client.user.findMany({ where: {}, signal: abortSignal });
+void client.user.findMany({
+  cursor: { id: 1 },
+  take: 5,
+  orderBy: { id: 'asc' },
+  signal: abortSignal,
+});
+void client.user.findMany({ stream: true, signal: abortSignal });
+void client.user.findOne({
+  where: { id: 1 },
+  subscribe: true,
+  signal: abortSignal,
+});
+void client.user.count({ signal: abortSignal });
+void client.user.aggregate({ _count: true, signal: abortSignal });
+void client.user.groupBy({ by: ['name'], signal: abortSignal });
+void client.user.$raw((sql) => sql`select * from users`, {
+  signal: abortSignal,
+});
+void client.user.create({ data: userPayload, signal: abortSignal });
+void client.user.update({ where: { id: 1 }, data: {}, signal: abortSignal });
+void client.user.upsert({
+  where: { id: 1 },
+  create: userPayload,
+  update: {},
+  signal: abortSignal,
+});
+void client.user.delete({ where: { id: 1 }, signal: abortSignal });
+void client.user.createMany({ data: [userPayload], signal: abortSignal });
+void client.user.updateMany({ where: {}, data: {}, signal: abortSignal });
+void client.user.deleteMany({ where: {}, signal: abortSignal });
+void client.user.deleteMany({ where: {}, stream: true, signal: abortSignal });
+void client.article.restore({ where: { id: 1 }, signal: abortSignal });
+void client.article.restoreMany({ where: {}, signal: abortSignal });
+void client.user.count({
+  // @ts-expect-error a signal is an AbortSignal, nothing else
+  signal: true,
+});
+
 // ---------------- Extensible scalars (specs/extensible-scalars.md) --------
 
 type Document = Models['document']['withRelations'];

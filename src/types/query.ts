@@ -36,11 +36,17 @@ import type {
 export type I18nLang<Lang extends string, HasI18n extends boolean> =
   HasI18n extends true ? { lang?: Lang } : { lang?: never };
 
+// Cancellation (specs/cancellation.md): an aborted signal keeps the statement
+// off the wire; an abort in flight cancels it through the driver and the query
+// rejects with the signal's own `reason`. A per-call value, never part of a
+// statement's shape — the cache key walk skips it.
+export type Cancellable = { signal?: AbortSignal };
+
 export type QueryCommon<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
-> = SelectOmitInclude<Model> & I18nLang<Lang, HasI18n>;
+> = SelectOmitInclude<Model> & I18nLang<Lang, HasI18n> & Cancellable;
 
 // The live-query knob (specs/subscriptions.md): `true` subscribes with the
 // client-level throttle; the object form overrides the trailing-edge
@@ -163,6 +169,7 @@ export type CountQuery<
   & PartitionPruning<Model>
   & DeletedFilter<Model>
   & I18nLang<Lang, HasI18n>
+  & Cancellable
   & {
     where?: Where<Model>;
     subscribe?: SubscribeKnob;
@@ -191,6 +198,7 @@ type AggregateFields<Model> = {
   page?: number;
   pageSize?: number;
   subscribe?: SubscribeKnob;
+  signal?: AbortSignal;
 };
 
 export type AggregateQuery<
@@ -316,17 +324,20 @@ export type DeleteQuery<
 // Bulk mutations default to a count; only `stream: true` unlocks a projection,
 // since a count can't be projected (specs/mutations.md).
 export type BulkMutationMode<Model> =
-  | {
-    stream?: never;
-    continueOnError?: never;
-    select?: never;
-    omit?: never;
-    include?: never;
-  }
-  | (SelectOmitInclude<Model> & {
-    stream: true;
-    continueOnError?: boolean; // default false: abort + roll back
-  });
+  & Cancellable
+  & (
+    | {
+      stream?: never;
+      continueOnError?: never;
+      select?: never;
+      omit?: never;
+      include?: never;
+    }
+    | (SelectOmitInclude<Model> & {
+      stream: true;
+      continueOnError?: boolean; // default false: abort + roll back
+    })
+  );
 
 export type CreateManyQuery<
   Model,
@@ -440,10 +451,12 @@ type StrictEach<V, C> = C extends object ? V extends C ? Strict<V, C> : never
 
 // The `[T] extends [V]` fast path skips identical types, so re-passing a
 // wide, already-typed query object costs nothing and cannot recurse into the
-// cyclic model graph. Date is the one class instance query values carry —
-// recursing into its methods would be noise.
+// cyclic model graph. Date and AbortSignal are the class instances query
+// values carry — recursing into their members would be noise, and would
+// reject a signal subclass's own properties as unknown query keys.
 type StrictValue<V, T> = [T] extends [V] ? unknown
   : [V] extends [Date] ? unknown
+  : [V] extends [AbortSignal] ? unknown
   : V extends readonly unknown[]
     ? [Extract<T, readonly unknown[]>] extends [never] ? unknown
     : Extract<T, readonly unknown[]> extends readonly (infer E)[]

@@ -227,6 +227,17 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       if (!this.destroyed) this.emit('loading');
     });
     this.live.engine.runNow(this);
+    // A `signal` on a subscribing query is the subscription's lifetime
+    // (specs/cancellation.md): an abort destroys it — an already-aborted one
+    // now, before the initial refresh can emit. The subscribe-time signal is
+    // the one that owns the lifetime; `patch` does not re-wire it.
+    const signal = this.query.signal as AbortSignal | undefined;
+    if (signal !== undefined) {
+      if (signal.aborted) this.destroy();
+      else {
+        signal.addEventListener('abort', () => this.destroy(), { once: true });
+      }
+    }
     return this;
   }
 

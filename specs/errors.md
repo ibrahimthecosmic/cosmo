@@ -39,8 +39,9 @@ cosmo's to reword.
   cosmo's, for no gain.
 - **No mapping of `$execute` errors.** Raw SQL is the driver's tagged template
   itself (`transactions.md`); cosmo never sees its statements or its errors.
-- **No retry.** `ConcurrencyError.retryable` says a retry is sound; performing
-  it is backlog B19.
+- **No retry here.** `ConcurrencyError.retryable` says a retry is sound;
+  performing it is `transactions.md`'s `retry` knob, which catches exactly this
+  class by default.
 - **No parsing of values.** The driver's `detail` carries the offending values
   (`Key (email)=(a@b) …`); cosmo does not extract them — they are user data,
   already in the `cause`.
@@ -67,6 +68,8 @@ CosmoError                       every deliberate cosmo failure (unchanged)
       ├── CheckViolationError    23514
       ├── ExclusionViolationError 23P01
       ├── ConcurrencyError       40001 | 40P01   retryable: true
+      ├── QueryCancelledError    57014   the server stopped the statement
+      ├── LockTimeoutError       55P03   a lock wait gave up
       └── DataError              22xxx (data exception class)
 ```
 
@@ -101,6 +104,17 @@ Field rules:
   constraint error where the server names the column directly.
 - `ConcurrencyError.code` is `'40001'` (serialization failure) or `'40P01'`
   (deadlock detected); `retryable` is always `true`.
+- `QueryCancelledError` (`57014`) is the server having stopped a statement:
+  `statementTimeout` expiring (`transactions.md`), a session or role
+  `statement_timeout`, another session's `pg_cancel_backend`, or a standby's
+  recovery conflict. The server's own message says which, and rides in the cosmo
+  message as well as in `cause`. A cancel **cosmo itself** performed for an
+  `AbortSignal` never surfaces as this class — the caller gets the signal's
+  reason instead (`cancellation.md`).
+- `LockTimeoutError` (`55P03`) is a lock wait that gave up: `lockTimeout`
+  expiring, or a session `lock_timeout`. Not marked `retryable` — the lock may
+  or may not still be held — but it is the obvious second member of a retry
+  predicate, and `transactions.md` shows that.
 
 ### Recovering columns
 
@@ -138,6 +152,8 @@ Cosmo-worded, model vocabulary first, the raw handle in parentheses:
 | `ExclusionViolationError`    | `cosmo: exclusion constraint "rooms_no_overlap" violated on booking`                                                                           |
 | `ConcurrencyError`           | `cosmo: transaction failed on a concurrent write (serialization failure) — retry the transaction`; deadlock likewise                           |
 | `DataError`                  | `cosmo: invalid data for Postgres — smallint out of range (SQLSTATE 22003)`                                                                    |
+| `QueryCancelledError`        | `cosmo: the server cancelled the statement — canceling statement due to statement timeout (SQLSTATE 57014)`                                    |
+| `LockTimeoutError`           | `cosmo: could not acquire a lock — canceling statement due to lock timeout (SQLSTATE 55P03)`                                                   |
 | `NotFoundError`              | unchanged text: `cosmo: user.update matched no row (missing, or hidden by soft-delete visibility)`                                             |
 
 When `model` could not be resolved the message falls back to the table name;
@@ -156,16 +172,17 @@ is not a `PostgresError` of a listed class unchanged.
 
 ## Decisions
 
-| Decision          | Choice                                    | Why                                                                                     |
-| ----------------- | ----------------------------------------- | --------------------------------------------------------------------------------------- |
-| Scope of wrapping | Listed SQLSTATE classes only              | The application-handled failures; everything else has a better owner in the driver.     |
-| Hierarchy         | `CosmoError` → `DatabaseError` → specific | Catch at any granularity; `instanceof CosmoError` keeps meaning "cosmo raised it".      |
-| Column recovery   | Parse `detail`, then metadata             | The server does not send constraint columns; the detail format is fixed in its sources. |
-| Constraint names  | Passed through, never interpreted         | Naming conventions are per-DBA; the columns are the stable fact.                        |
-| `code`            | SQLSTATE, not a cosmo code                | One vocabulary with the Postgres manual; the classes are the typed layer.               |
-| `NotFoundError`   | A `CosmoError`, not a `DatabaseError`     | No statement failed; cosmo decided the zero-row result is an error (`mutations.md`).    |
-| Concurrency       | One class, `code` discriminates           | A retry helper (B19) wants one thing to catch; the two codes have the same remedy.      |
-| `$execute`        | Untouched                                 | The tagged template is the driver's; wrapping it means proxying every helper.           |
+| Decision          | Choice                                                  | Why                                                                                                                                             |
+| ----------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Scope of wrapping | Listed SQLSTATE classes only                            | The application-handled failures; everything else has a better owner in the driver.                                                             |
+| Hierarchy         | `CosmoError` → `DatabaseError` → specific               | Catch at any granularity; `instanceof CosmoError` keeps meaning "cosmo raised it".                                                              |
+| Column recovery   | Parse `detail`, then metadata                           | The server does not send constraint columns; the detail format is fixed in its sources.                                                         |
+| Constraint names  | Passed through, never interpreted                       | Naming conventions are per-DBA; the columns are the stable fact.                                                                                |
+| `code`            | SQLSTATE, not a cosmo code                              | One vocabulary with the Postgres manual; the classes are the typed layer.                                                                       |
+| `NotFoundError`   | A `CosmoError`, not a `DatabaseError`                   | No statement failed; cosmo decided the zero-row result is an error (`mutations.md`).                                                            |
+| Concurrency       | One class, `code` discriminates                         | `transactions.md`'s `retry` wants one thing to catch; the two codes have the same remedy.                                                       |
+| Cancel vs timeout | `QueryCancelledError` names the SQLSTATE, not one cause | `57014` is raised by a timeout, a `pg_cancel_backend` and a recovery conflict alike; `code` is the vocabulary, the server's message the detail. |
+| `$execute`        | Untouched                                               | The tagged template is the driver's; wrapping it means proxying every helper.                                                                   |
 
 ## Edge cases
 
@@ -200,8 +217,12 @@ is not a `PostgresError` of a listed class unchanged.
   still pass through; the reference there now points here.
 - **`mutations.md`**: the "matches nothing → runtime throws" rule now names
   `NotFoundError`.
-- **`transactions.md`**: retry helpers stay out of scope (B19), but
-  `ConcurrencyError.retryable` is the hook they will use.
+- **`transactions.md`**: `retry` catches `ConcurrencyError` by default, and its
+  `statementTimeout` / `lockTimeout` are what raise the two classes added in the
+  B19 revision.
+- **`cancellation.md`**: a statement cosmo cancelled for an `AbortSignal`
+  rejects with the signal's `reason`, not with a mapped `57014` — the one place
+  a cosmo-raised failure is deliberately not a `CosmoError`.
 - **`observability.md`**: the query hook's `error` field carries the mapped
   error, so a log line sees the same class the caller catches.
 
@@ -217,4 +238,6 @@ is not a `PostgresError` of a listed class unchanged.
   of each kind against the fixture database (unique, compound unique, primary
   key, missing parent, referenced parent, not-null, check, exclusion,
   serialization failure across two clients, a data exception, not-found), inside
-  and outside `$transaction`, and through a `MutationStream`.
+  and outside `$transaction`, and through a `MutationStream`; a
+  `statementTimeout` and a `lockTimeout` expiring for the two classes the B19
+  revision added.

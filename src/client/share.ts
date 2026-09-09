@@ -189,8 +189,9 @@ export function scopeOf(
 
 const PROJECTION_KEYS = new Set(['select', 'omit']);
 
-/** The group key: model + kind + canonical(query minus the subscribe knob,
- * and minus select/omit for union scopes). Undefined ⇒ unshareable. */
+/** The group key: model + kind + canonical(query minus the subscribe knob
+ * and the cancellation signal, and minus select/omit for union scopes).
+ * Undefined ⇒ unshareable. */
 export function shareKey(
   model: RuntimeModel,
   kind: SurfaceKind,
@@ -200,6 +201,12 @@ export function shareKey(
   const rest: Rec = {};
   for (const [key, value] of Object.entries(query)) {
     if (key === 'subscribe') continue;
+    // `signal` is the subscription's own lifetime, not part of the query
+    // two members would share (specs/cancellation.md): an AbortSignal has
+    // no own enumerable members, so leaving it in would key every
+    // signalled subscription as `{}` and split it off the identical
+    // unsignalled group for nothing.
+    if (key === 'signal') continue;
     if (scope.mode === 'union' && PROJECTION_KEYS.has(key)) continue;
     rest[key] = value;
   }

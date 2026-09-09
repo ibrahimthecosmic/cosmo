@@ -9,6 +9,7 @@ import { EventEmitter } from 'tseep';
 import { CosmoError } from './errors.ts';
 import type { RuntimeModel } from './schema.ts';
 import {
+  anySignal,
   type ClientCore,
   ctxFor,
   executeSingular,
@@ -42,6 +43,7 @@ async function matchedKeys(
   model: RuntimeModel,
   query: Rec,
   kind: StreamKind,
+  signal: AbortSignal | undefined,
 ): Promise<Rec[]> {
   const keyProps = model.meta.primaryKey;
   const select: Rec = {};
@@ -69,6 +71,7 @@ async function matchedKeys(
     core,
     { model: model.key, verb: 'findMany' },
     compiled.statement,
+    signal,
   );
   return rows.map((row) => decodeRow(compiled.plan, row));
 }
@@ -117,6 +120,12 @@ export function runMutationStream(
     finish(count: number, committed: boolean): void;
   }>();
   const continueOnError = query.continueOnError === true;
+  // The stream's cancellation signal (specs/cancellation.md): the query's
+  // own beside the connection scope's.
+  const signal = anySignal(
+    query.signal as AbortSignal | undefined,
+    core.signal,
+  );
   let count = 0;
   // Self-write images buffer until the stream's transaction commits
   // (specs/subscription-selfwrite.md); a rolled-back stream marks nothing.
@@ -152,6 +161,8 @@ export function runMutationStream(
       core,
       { model: model.key, verb: `${kind}Many` },
       compiled,
+      undefined,
+      signal,
     );
     selfWrite?.push(images);
     return row;
@@ -163,7 +174,14 @@ export function runMutationStream(
       await core.sql.begin(async (tx) => {
         const items = kind === 'create'
           ? query.data as Rec[]
-          : await matchedKeys(core, tx as unknown as Sql, model, query, kind);
+          : await matchedKeys(
+            core,
+            tx as unknown as Sql,
+            model,
+            query,
+            kind,
+            signal,
+          );
         for (let index = 0; index < items.length; index++) {
           let row: Rec | null;
           if (continueOnError) {
@@ -173,6 +191,10 @@ export function runMutationStream(
               ) as Rec | null;
             } catch (error) {
               emitter.emit('error', error as Error, index);
+              // An abort ends the loop instead of failing every remaining
+              // row against the same signal; this mode's promise is that
+              // the survivors commit (specs/cancellation.md).
+              if (signal?.aborted === true) break;
               continue;
             }
           } else {

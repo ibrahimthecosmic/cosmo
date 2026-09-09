@@ -38,8 +38,10 @@ export {
   DataError,
   ExclusionViolationError,
   ForeignKeyError,
+  LockTimeoutError,
   NotFoundError,
   NotNullViolationError,
+  QueryCancelledError,
   UniqueViolationError,
   VersionConflictError,
 } from './errors.ts';
@@ -224,8 +226,14 @@ export function createClient<
   };
   // Every connection scope (transactions included) shares the client's
   // cache: extraction is connection-independent, only the dispatch target
-  // changes (specs/statement-cache.md edge cases).
-  const base = (connection: Sql, scope: SelfWriteContext | undefined) =>
+  // changes (specs/statement-cache.md edge cases). A transaction's scope
+  // also carries its `signal` option, which every statement of that scope
+  // honors beside the query's own (specs/cancellation.md).
+  const base = (
+    connection: Sql,
+    scope: SelfWriteContext | undefined,
+    signal?: AbortSignal,
+  ) =>
     buildBaseClient(
       {
         sql: connection,
@@ -235,11 +243,12 @@ export function createClient<
         cache,
         counters,
         onQuery,
+        signal,
       },
       live,
     );
   const client = base(sql, selfWrite);
-  client.$transaction = makeTransaction(sql, schema, base, selfWrite);
+  client.$transaction = makeTransaction(sql, schema, base, selfWrite, counters);
   // $metrics (specs/observability.md): a fresh snapshot of the shared
   // counters, the cache's stats and the live registration count.
   client.$metrics = (): Metrics =>

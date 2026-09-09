@@ -22,6 +22,8 @@ you need the exact rule.
 | [Timestamps and versions](timestamps-versions.md)   | `UpdatedAt` and `Version`: columns cosmo writes on every create and update, and `ifVersion` optimistic locking.                 |
 | [Hidden columns](hidden-columns.md)                 | `Hidden`: a column no default projection reads — declaring one, reaching it with `select`, what stays unchanged.                |
 | [Streaming reads](streaming-reads.md)               | `findMany({ stream: true })`: walk a large result with `for await`, chunk size, early exit, transactions, what it excludes.     |
+| [Transactions](transactions.md)                     | The three forms, isolation levels, `retry` on serialization failures, `statementTimeout`/`lockTimeout`, savepoints.             |
+| [Cancelling queries](cancellation.md)               | `signal` on any query: deadlines with `AbortSignal.timeout`, server-side cancels, streams, subscriptions, transactions.         |
 
 ## The snippets are checked
 

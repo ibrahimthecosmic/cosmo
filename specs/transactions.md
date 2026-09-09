@@ -1,4 +1,4 @@
-# Transactions — isolation typing, the batch form, savepoints
+# Transactions — isolation typing, the batch form, savepoints, retry
 
 ## Overview
 
@@ -16,6 +16,12 @@ prerequisite the batch form forces: **`QueryPromise<R>`**, the branded lazy
 promise every model query method returns, without which
 `$transaction([client.user.create(…)])` is a type-level lie.
 
+Revised 2026-09-09 (backlog B19) with the three knobs a production transaction
+needs and the first pass deferred: **`retry`** on the callback form (re-run the
+callback on `40001` / `40P01`), **`statementTimeout` / `lockTimeout`** emitted
+as `SET LOCAL` right after `BEGIN`, and **`signal`** — the transaction-wide half
+of `cancellation.md`.
+
 ## Goals
 
 - `TransactionOptions` on all three forms: `isolationLevel` (the three real
@@ -31,6 +37,15 @@ promise every model query method returns, without which
   not-yet-dispatched queries.
 - `$savepoint(name?)` on `TransactionClient`, returning a handle with
   `release()` / `rollback()`.
+- `retry` on the callback form: re-run the callback in a fresh transaction on a
+  failure a retry can fix — `true` for the defaults, or
+  `{ attempts, delay, on }` to set the budget, the backoff and the predicate.
+- `statementTimeout` / `lockTimeout` (milliseconds) on all three forms, emitted
+  as `SET LOCAL` after `BEGIN` so a pooled connection is handed back with the
+  session's own values.
+- `signal` on all three forms: every statement the transaction dispatches is
+  cancellable through the driver, and an abort stops the retry loop
+  (`cancellation.md`).
 
 ## Non-goals
 
@@ -42,8 +57,21 @@ promise every model query method returns, without which
   from a later argument; the ergonomic cost of options-first for every plain
   transaction outweighs catching writes the database rejects anyway. Revisit
   only with evidence.
-- No `maxWait`/`timeout` knobs (Prisma has them): runtime pool tuning, not
-  transaction semantics; can ride into `TransactionOptions` later.
+- **No `maxWait`, no whole-transaction `timeout`** (Prisma has both). `maxWait`
+  is pool-acquire tuning, which belongs to the driver's own pool settings; a
+  total-elapsed budget is `signal: AbortSignal.timeout(ms)`, which the platform
+  already spells and which cosmo honors. What cosmo emits instead is Postgres's
+  own pair — `statement_timeout` and `lock_timeout` — because those are server
+  side: they bound a statement that has stopped answering, which no client-side
+  timer can.
+- **No retry on the batch or manual form.** A batch's `QueryPromise`s dispatch
+  once by contract (re-adoption is already an error), and a manual transaction's
+  statements have left the caller's hands one at a time — there is no callback
+  to re-run. `retry` is absent from both option types and rejected at runtime.
+- **No retry bookkeeping for the caller**: cosmo does not report which attempt
+  succeeded, and does not roll back anything outside the database. A callback
+  with side effects (an email, a queue publish) must be idempotent or must move
+  those effects after the transaction.
 - No distributed/two-phase commit (`PREPARE TRANSACTION`), no nested
   `$transaction` on the transaction clients (see Edge cases — its absence is the
   design).
@@ -85,19 +113,96 @@ export type IsolationLevel =
   | 'serializable';
 
 export type TransactionOptions =
-  | { isolationLevel?: IsolationLevel; readOnly?: boolean; deferrable?: never }
-  | {
-    // SET TRANSACTION … DEFERRABLE only means anything on a serializable
-    // read-only transaction; every other spelling is unwritable.
-    isolationLevel: 'serializable';
-    readOnly: true;
-    deferrable: true;
+  & (
+    | {
+      isolationLevel?: IsolationLevel;
+      readOnly?: boolean;
+      deferrable?: never;
+    }
+    | {
+      // SET TRANSACTION … DEFERRABLE only means anything on a serializable
+      // read-only transaction; every other spelling is unwritable.
+      isolationLevel: 'serializable';
+      readOnly: true;
+      deferrable: true;
+    }
+  )
+  & {
+    /** SET LOCAL statement_timeout, milliseconds; 0 = no limit. */
+    statementTimeout?: number;
+    /** SET LOCAL lock_timeout, milliseconds; 0 = no limit. */
+    lockTimeout?: number;
+    /** Cancels every statement this transaction dispatches, and stops the
+     * retry loop (cancellation.md). */
+    signal?: AbortSignal;
   };
+
+// Callback form only — the batch and manual overloads take the options type
+// above, so a fresh literal carrying `retry` is a compile error there.
+export type RetryKnob = true | {
+  /** Total attempts including the first; integer ≥ 1, default 3. */
+  attempts?: number;
+  /** Milliseconds before the nth retry (1-based); default 0. */
+  delay?: number | ((attempt: number) => number);
+  /** Which failures to retry; default `error instanceof ConcurrencyError`. */
+  on?: (error: unknown, attempt: number) => boolean;
+};
 ```
 
 Lowercase spellings are the SQL ones (`BEGIN ISOLATION LEVEL REPEATABLE
 READ`),
-matching the repo's Postgres-native posture over Prisma's PascalCase enum.
+matching the repo's Postgres-native posture over Prisma's PascalCase enum. The
+three members shared by both branches sit in an intersection rather than being
+repeated: the union stays weak (every member of its first branch optional), so
+the batch form's array argument still cannot fall through to the options
+overload.
+
+### Retry (callback form)
+
+`retry: true` takes the defaults; the object form sets any of the three:
+
+- **`attempts`** — total attempts including the first, default 3. An integer ≥
+  1; `1` is a legal way to spell "no retry".
+- **`delay`** — milliseconds to wait before the *n*th retry (`delay(1)` runs
+  before the first one), a number or a function of the attempt number. Default
+  0: by the time Postgres raises `40001` or `40P01`, the transaction this one
+  lost to has already ended, so there is nothing to wait for. `delay` is for
+  contended workloads that want backoff — `(n) => 2 ** n * 25`.
+- **`on(error, attempt)`** — the predicate, default
+  `(error) => error instanceof ConcurrencyError`: exactly the two SQLSTATEs
+  `errors.md` marks `retryable`. `attempt` is the 1-based number of the attempt
+  that just failed, so a predicate can narrow with the budget it has left.
+
+Every attempt is a whole transaction: its own `BEGIN` with the same options, its
+own `SET LOCAL` timeouts, a fresh `BaseClient` over the connection `sql.begin`
+reserved for it, and its own self-write image buffer — a failed attempt's images
+are dropped with its rollback, so only the attempt that committed marks live
+queries (`subscription-selfwrite.md`). When the predicate says no, or the budget
+runs out, that attempt's error is thrown as is; cosmo never wraps it and never
+reports the retries in the error.
+
+### Timeouts
+
+`statementTimeout` and `lockTimeout` are milliseconds — every cosmo knob is, and
+`statement_timeout` / `lock_timeout` themselves take a bare integer as
+milliseconds. They are emitted immediately after `BEGIN`, before any statement
+of the transaction:
+
+```sql
+begin isolation level serializable;
+set local statement_timeout = 5000;
+set local lock_timeout = 1000;
+```
+
+`SET LOCAL` and not `SET`: the window Postgres reverts at COMMIT is exactly the
+transaction's, so the connection goes back to the pool carrying the session's
+own values — a plain `SET` would leak the knob into every later query on that
+connection. Each is validated as a non-negative integer and interpolated into
+the statement, because `SET` takes no parameters; `0` is Postgres's own spelling
+for "no limit" and is emitted when asked for (it overrides a session or role
+default). A statement that exceeds `statementTimeout` fails with `57014` →
+`QueryCancelledError`; a lock wait that exceeds `lockTimeout` fails with `55P03`
+→ `LockTimeoutError` (`errors.md`).
 
 ### The three overloads (`src/types/client.ts`)
 
@@ -105,7 +210,7 @@ matching the repo's Postgres-native posture over Prisma's PascalCase enum.
 export type Client<M extends ModelsCombined> = BaseClient<M> & {
   $transaction<R>(
     fn: (client: BaseClient<M>) => Promise<R>,
-    options?: TransactionOptions,
+    options?: TransactionOptions & { retry?: RetryKnob },
   ): Promise<R>;
   $transaction<P extends readonly QueryPromise<unknown>[]>(
     ops: [...P],
@@ -126,6 +231,11 @@ inherit it too (see edge cases).
 - A plain `Promise` in the ops array is rejected, and does not fall through to
   match the options overload — TypeScript's weak-type rule refuses an array
   against the all-optional options object. No `never`-blocking needed.
+- `retry` rides only the callback overload's options type, so
+  `$transaction([q], { retry: true })` and `$transaction({ retry: true })` are
+  excess-property errors. The runtime rejects it too, for the untyped caller:
+  the type layer's excess-property check does not fire on a pre-built options
+  variable.
 
 ### Savepoints (`src/types/client.ts`)
 
@@ -181,10 +291,44 @@ try {
 }
 await tx.$commit();
 
+// Retry: the serializable workhorse — read, decide, write, retry the lot
+const moved = await client.$transaction(async (tx) => {
+  const from = await tx.account.findOne({ where: { id: a } });
+  await tx.account.update({
+    where: { id: a },
+    data: { cents: { decrement: n } },
+  });
+  await tx.account.update({
+    where: { id: b },
+    data: { cents: { increment: n } },
+  });
+  return from!.cents - n;
+}, { isolationLevel: 'serializable', retry: true });
+
+// Retry with a budget, backoff and a wider predicate
+await client.$transaction(work, {
+  isolationLevel: 'serializable',
+  retry: {
+    attempts: 5,
+    delay: (attempt) => 2 ** attempt * 25,
+    on: (error) =>
+      error instanceof ConcurrencyError || error instanceof LockTimeoutError,
+  },
+});
+
+// Timeouts and a deadline for the whole thing
+await client.$transaction(work, {
+  statementTimeout: 5000,
+  lockTimeout: 1000,
+  signal: AbortSignal.timeout(30_000),
+});
+
 // Compile errors:
 client.$transaction(fn, { deferrable: true }); // deferrable needs serializable + readOnly
 client.$transaction(fn, { isolationLevel: 'read uncommitted' }); // not a real level
 client.$transaction([somePlainPromise]); // only undispatched QueryPromises are batchable
+client.$transaction([q], { retry: true }); // retry is callback-form only
+client.$transaction({ retry: true }); // …on the manual form too
 ```
 
 ## Decisions
@@ -201,6 +345,14 @@ client.$transaction([somePlainPromise]); // only undispatched QueryPromises are 
 | Savepoint scope       | Manual client only                                           | The callback form's throw-to-rollback is its contract; mixing partial retreat into it blurs both forms.                                           |
 | Nested `$transaction` | Still absent from both transaction clients                   | `BaseClient` not having `$transaction` already prevents it at the type level; savepoints are the honest Postgres spelling of "nested" anyway.     |
 | `$refresh` & co.      | Stay plain `Promise`                                         | Commands, not queries: nothing to adopt into a batch; keeps the brand meaningful ("undispatched query").                                          |
+| Retry scope           | Callback form only, opt-in                                   | The only form with something to re-run. Opt-in because a retry is sound only when the callback is idempotent, which cosmo cannot know.            |
+| Retry default set     | `ConcurrencyError` (`40001` / `40P01`)                       | The two failures Postgres itself says to retry unchanged; `errors.md` already marks them `retryable`. Anything wider is the caller's `on`.        |
+| Retry default delay   | None                                                         | The loser of a serialization conflict or a deadlock is raised only once the winner has ended — there is nothing to wait for. Backoff is a knob.   |
+| `attempts` counting   | Total attempts, not extra ones                               | "3 attempts" needs no arithmetic to read, and `attempts: 1` spells "no retry" without a second flag.                                              |
+| Timeout units         | Milliseconds, integers                                       | Every cosmo knob is ms, and both GUCs already take a bare integer as ms. `'5s'` strings would need a parser and a validation story.               |
+| Timeout emission      | `SET LOCAL` after `BEGIN`                                    | `SET LOCAL` reverts at COMMIT, so a pooled connection cannot inherit the knob; interpolated, since `SET` takes no parameters (validated integer). |
+| Timeout scope         | `TransactionOptions`, not per query                          | Outside a transaction there is no window Postgres reverts on its own; a per-query `SET` would mutate pooled connection state — `signal` is that.  |
+| `signal` scope        | All three forms, every statement inside                      | The transaction is the unit a caller abandons; threading one signal into every query of a callback by hand is exactly the noise it removes.       |
 
 ## Edge cases
 
@@ -235,12 +387,45 @@ client.$transaction([somePlainPromise]); // only undispatched QueryPromises are 
   compile-time one.
 - **`$execute` inside transactions**: lives on `BaseClient` itself, so both
   transaction clients (and the manual form) carry it — raw SQL can ride a typed
-  transaction.
+  transaction. It is the driver's own tagged template, so neither the mapped
+  errors nor `signal` reach it; `SET LOCAL` does, because the server applies it
+  to every statement of the transaction whoever wrote it.
+- **A retried callback sees a new client.** The `tx` of attempt 2 is not the
+  `tx` of attempt 1: a callback that closed over the first one (stashed it in a
+  variable outside) would write on a rolled-back connection. Use the parameter.
+- **Retry and `$metrics()`**: `transactions.count` counts every attempt that
+  reached `BEGIN`, `transactions.retries` every attempt after the first, so
+  `retries / count` is the contention rate (`observability.md`).
+- **A retried transaction's statement counters** likewise count every attempt —
+  the work really did happen twice.
+- **`attempts: 1`** runs the callback once and rethrows: legal, and the way to
+  turn retry off in a config object without a second flag.
+- **Timeout of 0** is emitted, not skipped: `statementTimeout: 0` is how a
+  caller overrides a session or role `statement_timeout` for one transaction.
+  Omitting the option emits nothing at all.
+- **A non-integer or negative timeout** (`5.5`, `-1`) is a `CosmoError` before
+  `BEGIN`, not a Postgres syntax error mid-transaction: the value is
+  interpolated, so it is validated first.
+- **`lockTimeout` and `statementTimeout` together**: both are emitted, lock
+  first at the wire level being irrelevant — they are independent GUCs. A lock
+  wait counts against `statement_timeout` too, so a `lockTimeout` above it never
+  fires.
+- **An abort mid-transaction** cancels the statement in flight; the callback
+  form then rolls back and rejects with the abort reason, and the manual form
+  leaves the transaction aborted for the caller's `$rollback()` (Postgres
+  refuses every further statement until then, as it does after any error).
+- **Control statements are never cancelled**: `BEGIN`, `COMMIT`, `ROLLBACK`,
+  `SAVEPOINT` and the `SET LOCAL`s ignore the signal. An abort is checked before
+  `BEGIN` — cheap, and it keeps a doomed transaction off the wire — but
+  cancelling a `COMMIT` in flight would leave the caller unable to say whether
+  the transaction committed, which is strictly worse than waiting for it.
+- **An abort during a retry delay** rejects immediately with the reason; the
+  timer is cleared.
 
 ## Runtime
 
-- Connection/pool mechanics, retry-on-serialization-failure helpers (`40001`),
-  advisory locks, `LOCK TABLE` are not modeled here.
+- Connection/pool mechanics, advisory locks and `LOCK TABLE` are not modeled
+  here. Retry-on-serialization-failure is, as of the B19 revision above.
 - RLS/session context (`$withContext`) is a future spec building on these
   transaction clients.
 - Dispatch (lazy `QueryPromise`, sequential batch execution, savepoint SQL) is

@@ -26,6 +26,26 @@ comes after the milestones.
   settings consumers must add), or ship a prebuilt `dist/` on a release branch
   so the tarball path works. Product decision.
 
+## The driver fork
+
+### B33 — `Query.cancel()` discards the CancelRequest's promise
+
+- **Found:** 2026-09-09, implementing B19's `signal` against
+  `PendingQuery.cancel()`.
+- **What a user hits:** nothing, until the cancel itself fails. The fork's
+  `Query.cancel()` is
+  `return this.canceller && (this.canceller(this), this.canceller = null)` — the
+  comma operator drops the promise `canceller` returns, and that promise rejects
+  when the second connection the CancelRequest needs cannot be opened. A
+  rejected promise with no handler is an `unhandledRejection`, which Node makes
+  fatal by default. Narrow (the main query is usually failing too), but the
+  failure mode is a crashed process.
+- **Candidate fix:** in `../postgres/src/query.js`, hold the promise in a local
+  and return it instead of dropping it on the comma operator — upstream types
+  `cancel()` as `void`, so returning a promise is compatible — then swallow it
+  with a `.catch()` in `src/client/execute.ts#awaitStatement`. Costs a fork
+  commit and a dependency bump.
+
 ## Feature gaps (assessment 2026-09-05, vs Prisma / Drizzle)
 
 Found by reading the specs, `docs/from-prisma.md` and the client against what
@@ -38,16 +58,6 @@ spec or a small change. To be picked up one at a time.
   validation for untrusted input; drizzle-zod / zod-prisma fill this elsewhere.
 - **Candidate fix:** `generate --validators` emitting Zod (or Standard Schema)
   objects per model from the metadata artifact, alongside `--classes`.
-
-### B19 — Transaction ergonomics: retry, timeouts, cancellation
-
-- **What a user hits:** no retry on `40001`/`40P01`, no per-transaction
-  statement or lock timeout, no `AbortSignal` on a query.
-- **Candidate fix:** `$transaction(fn, { retry: { attempts, on } })` re-running
-  the callback on serialization failure / deadlock; `statementTimeout` /
-  `lockTimeout` options emitted as `SET LOCAL` after `BEGIN`; `signal` on
-  `QueryCommon` cancelling through the driver. `transactions.md` lists retry as
-  out of scope today — reopen with a paragraph, not a new spec.
 
 ### B20 — Seeding, and Bun / Cloudflare Workers coverage
 
@@ -118,24 +128,26 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: the B22 relay waits for a deployment that needs it; B19 is the
-next user-visible gap. Landed 2026-09-09: B18 (hidden columns — a `Hidden<T>`
-column tag instead of a client-level `omit` map, which TypeScript cannot infer
-beside an explicit `Models`; `specs/hidden-columns.md`), B32 (the two
-share-group live steps wait on causes, not the clock — `atLeast()` count waits,
-the resolver hook as the in-flight signal, a metrics drain for the throttle
-windows). Landed 2026-09-07: B15 (streaming reads — `findMany({ stream })` over
-the driver's cursor; `specs/streaming-reads.md`), B17 (`UpdatedAt` / `Version`
-tags with `ifVersion`; `specs/timestamps-versions.md`), B14 (extensible scalars
-— `Opaque` pass-through + typed codecs, pgvector `Vector`;
-`specs/extensible-scalars.md`), B13 (raw SQL inside typed queries — `where.$sql`
-/ `orderBy.$sql` builders and `$raw` sources; `specs/raw-sql.md`), B31
-(self-write images on default-identity tables). Landed: B11 (typed errors) and
-B12 (observability) 2026-09-05 — `specs/errors.md`, `specs/observability.md`;
-B23 (redundant-mark dedup, by snapshot visibility rather than LSN) and B24
-(count reuse) 2026-09-06 — `specs/subscriptions.md` "Redundant marks" / "Count
-reuse"; B25 (late joiners), B26 (raw-hash fast path) and B27 (copy-on-share
-decode instead of per-rider `structuredClone`) 2026-09-06 —
-`specs/subscription-index.md` "Late joiners" / "Emit suppression" / "Execution
-flow". B27's timer-wheel and waiter-queue ideas were measured and dropped
-(`plans/implementation-state.md`).
+Suggested order: the B22 relay waits for a deployment that needs it; B16 is the
+next user-visible gap. Landed 2026-09-09: B19 (transaction retry / `SET LOCAL`
+statement + lock timeouts / `signal` on every query shape;
+`specs/transactions.md` revised, `specs/cancellation.md` added), B18 (hidden
+columns — a `Hidden<T>` column tag instead of a client-level `omit` map, which
+TypeScript cannot infer beside an explicit `Models`; `specs/hidden-columns.md`),
+B32 (the two share-group live steps wait on causes, not the clock — `atLeast()`
+count waits, the resolver hook as the in-flight signal, a metrics drain for the
+throttle windows). Landed 2026-09-07: B15 (streaming reads —
+`findMany({ stream })` over the driver's cursor; `specs/streaming-reads.md`),
+B17 (`UpdatedAt` / `Version` tags with `ifVersion`;
+`specs/timestamps-versions.md`), B14 (extensible scalars — `Opaque`
+pass-through + typed codecs, pgvector `Vector`; `specs/extensible-scalars.md`),
+B13 (raw SQL inside typed queries — `where.$sql` / `orderBy.$sql` builders and
+`$raw` sources; `specs/raw-sql.md`), B31 (self-write images on default-identity
+tables). Landed: B11 (typed errors) and B12 (observability) 2026-09-05 —
+`specs/errors.md`, `specs/observability.md`; B23 (redundant-mark dedup, by
+snapshot visibility rather than LSN) and B24 (count reuse) 2026-09-06 —
+`specs/subscriptions.md` "Redundant marks" / "Count reuse"; B25 (late joiners),
+B26 (raw-hash fast path) and B27 (copy-on-share decode instead of per-rider
+`structuredClone`) 2026-09-06 — `specs/subscription-index.md` "Late joiners" /
+"Emit suppression" / "Execution flow". B27's timer-wheel and waiter-queue ideas
+were measured and dropped (`plans/implementation-state.md`).

@@ -111,6 +111,7 @@ const m = client.$metrics();
 ```ts
 {
   statements: { count: number; errors: number; totalMs: number };
+  transactions: { count: number; retries: number };
   cache: { hits: number; compiles: number; bypasses: number; size: number } | null;
   live: {
     subscriptions: number;   // currently registered
@@ -128,6 +129,12 @@ const m = client.$metrics();
   };
 }
 ```
+
+`transactions.count` counts every `$transaction` that reached its `BEGIN` — all
+three forms, and every attempt of a retried callback; `transactions.retries`
+counts the attempts after the first, so `retries / count` is the contention rate
+of a `retry`-ing workload (`transactions.md`). A retried transaction's
+statements are counted per attempt too: the work really did happen twice.
 
 Counters are cumulative since `createClient`; `subscriptions`, `cache.size` and
 `lagMs` are instantaneous. `cache` is `null` when the statement cache is off.
@@ -187,6 +194,9 @@ subscription set's size.
 - **`errors.md`**: the hook's `error` is the mapped error.
 - **`statement-cache.md`**: `toSQL()` and the hook read the cached text; the
   cache's `stats` become public through `$metrics().cache`.
+- **`transactions.md`**: `transactions.count` / `transactions.retries` are the
+  retry loop's only report — the error an exhausted budget throws says nothing
+  about the attempts.
 - **`subscriptions.md` / `subscription-index.md`**: the live counters name the
   spec's own concepts (marks, refreshes, rides, suppression, outages).
 - **`client-lifecycle.md`**: `$metrics()` keeps working after `$disconnect` (a

@@ -1,0 +1,279 @@
+# Transactions
+
+cosmo has three transaction forms, and they exist because they answer three
+different questions. A **callback** is for work whose steps depend on each other
+— read, decide, write — and it is all-or-nothing: resolve and cosmo commits,
+throw and cosmo rolls back. A **batch** is for a list of independent queries you
+want committed together. The **manual** client is for a workflow whose shape the
+code decides as it goes, with savepoints for partial retreat.
+
+On top of the form, `TransactionOptions` carries the four things production asks
+for: the isolation level, a `retry` budget for serialization failures,
+`statementTimeout` / `lockTimeout` so one statement cannot hold a connection
+forever, and a `signal` to abandon the whole thing. The contract is
+[`specs/transactions.md`](../specs/transactions.md).
+
+```ts
+import process from 'node:process';
+import {
+  ConcurrencyError,
+  createClient,
+  LockTimeoutError,
+  QueryCancelledError,
+} from 'cosmo';
+import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
+
+const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+  },
+);
+```
+
+## The callback form
+
+The parameter is a client of its own — every model, every verb, on the
+transaction's connection. Use it, not the outer `client`: a query on the outer
+client runs outside the transaction (and on a small pool will simply wait for
+the connection the transaction is holding).
+
+```ts
+const moved = await client.$transaction(async (tx) => {
+  const post = await tx.post.findOne({
+    where: { slug: 'hello' },
+    select: { id: true, authorId: true },
+  });
+  if (post === null) throw new Error('no such post');
+  await tx.comment.create({
+    data: { postId: post.id, authorId: post.authorId, body: 'first' },
+  });
+  return post.id;
+});
+```
+
+Anything thrown rolls the transaction back and reaches the caller unchanged —
+your own error, or a typed one from a statement inside. There is no
+`$transaction` on the callback's client: a transaction does not nest, and
+savepoints are the honest Postgres spelling of what nesting would mean (the
+manual form has them).
+
+## Isolation, read-only, deferrable
+
+Lowercase SQL spellings, the three levels Postgres actually honors. The options
+land in the `BEGIN` itself.
+
+```ts
+await client.$transaction(async (tx) => {
+  await tx.post.count({ where: { publishedAt: { isNull: false } } });
+}, { isolationLevel: 'repeatable read' });
+
+// The safest consistent read Postgres offers: DEFERRABLE is typed to its one
+// meaningful combination, so nothing else compiles.
+await client.$transaction(async (tx) => {
+  await tx.author.findMany({ select: { email: true } });
+}, { isolationLevel: 'serializable', readOnly: true, deferrable: true });
+```
+
+```ts
+// @ts-expect-error deferrable needs serializable + readOnly
+await client.$transaction((tx) => tx.post.count(), { deferrable: true });
+// @ts-expect-error Postgres accepts the spelling but runs it as read committed
+await client.$transaction((tx) => tx.post.count(), {
+  isolationLevel: 'read uncommitted',
+});
+```
+
+`readOnly: true` does not hide the mutation methods — a write inside one fails
+with Postgres's own `cannot execute … in a read-only transaction`.
+
+## Retry
+
+Under `serializable` (and `repeatable read`), Postgres refuses to guess: when
+two transactions interleave in a way it cannot serialize, one of them is told to
+start over with `40001`, and a deadlock ends the same way with `40P01`. cosmo
+maps both to `ConcurrencyError`, and `retry` re-runs the callback for you:
+
+```ts
+const total = await client.$transaction(async (tx) => {
+  const posts = await tx.post.count({ where: { authorId: 1 } });
+  await tx.author.update({
+    where: { id: 1 },
+    data: { name: `author of ${posts}` },
+  });
+  return posts;
+}, { isolationLevel: 'serializable', retry: true });
+```
+
+`retry: true` means three attempts (the first plus two more), retried on a
+`ConcurrencyError` and nothing else, with no delay — by the time Postgres raises
+`40001`, the transaction this one lost to has already ended, so there is nothing
+to wait for. The object form sets any of the three:
+
+```ts
+await client.$transaction(async (tx) => {
+  await tx.post.updateMany({ where: { authorId: 1 }, data: { tags: [] } });
+}, {
+  isolationLevel: 'serializable',
+  retry: {
+    attempts: 5,
+    delay: (attempt) => 2 ** attempt * 25, // 50ms, 100ms, 200ms, …
+    on: (error) =>
+      error instanceof ConcurrencyError || error instanceof LockTimeoutError,
+  },
+});
+```
+
+Every attempt is a whole transaction: its own `BEGIN`, its own client, its own
+rollback. Two things follow. **Use the callback's parameter, never a `tx` you
+stashed** — attempt 2's client is not attempt 1's. And **the callback has to be
+idempotent**: cosmo can roll back the database, not the email you sent from
+inside it. Move side effects after the transaction, or make them safe to repeat.
+
+When the budget runs out, the last attempt's error is thrown as it was raised.
+`$metrics().transactions` reports the loop: `count` is every attempt that
+reached its `BEGIN`, `retries` every attempt after a first, so `retries / count`
+is your contention rate.
+
+`retry` is the callback form's alone — a batch's queries dispatch once by
+contract, and a manual transaction has no callback to re-run:
+
+```ts
+// @ts-expect-error retry is callback-form only
+await client.$transaction([client.post.count()], { retry: true });
+```
+
+## Timeouts
+
+`statementTimeout` and `lockTimeout` are milliseconds, emitted as `SET LOCAL`
+immediately after `BEGIN`:
+
+```sql
+begin isolation level serializable;
+set local statement_timeout = 5000;
+set local lock_timeout = 1000;
+```
+
+```ts
+await client.$transaction(async (tx) => {
+  await tx.post.update({
+    where: { slug: 'hello' },
+    data: { tags: { push: 'edited' } },
+  });
+}, { statementTimeout: 5000, lockTimeout: 1000 });
+```
+
+`SET LOCAL` reverts at `COMMIT`, so the connection goes back to the pool
+carrying your session's own values — a plain `SET` would leak the knob into
+every later query on it. A statement that runs past `statementTimeout` fails
+with `QueryCancelledError` (`57014`); a lock wait past `lockTimeout` fails with
+`LockTimeoutError` (`55P03`). Both are the server's decision, which is the
+point: a client-side timer cannot stop a backend that has stopped answering.
+
+```ts
+try {
+  await client.$transaction(async (tx) => {
+    await tx.post.findMany({ include: { Comments: true } });
+  }, { statementTimeout: 250 });
+} catch (error) {
+  if (error instanceof QueryCancelledError) {
+    error.code; // '57014'
+    error.cause.message; // 'canceling statement due to statement timeout'
+  }
+}
+```
+
+A lock wait counts against `statement_timeout` too, so a `lockTimeout` above it
+never fires. `0` means "no limit" and is emitted when you ask for it, which is
+how you override a session or role default for one transaction.
+
+## The batch form
+
+An array of not-yet-awaited queries, run sequentially in one transaction, with
+the results typed element by element:
+
+```ts
+const [posts, author, comment] = await client.$transaction([
+  client.post.count({ where: { authorId: 1 } }),
+  client.author.findOne({ where: { id: 1 }, select: { email: true } }),
+  client.comment.create({
+    data: { postId: 1, authorId: 1, body: 'batched' },
+    select: { id: true },
+  }),
+]);
+posts; // number
+author; // { email: string } | null
+comment; // { id: number }
+```
+
+This is what cosmo's lazy queries are for: a model method builds a query and
+dispatches it on the first `await`, so a batch can adopt one that has not run
+yet and re-route it onto the transaction's connection. A plain `Promise` has
+already started, so it cannot be batched:
+
+```ts
+declare const fetched: Promise<number>;
+// @ts-expect-error only undispatched cosmo queries are batchable
+await client.$transaction([fetched]);
+```
+
+Awaiting a query and then batching it is a runtime error for the same reason.
+Streams and subscriptions are excluded structurally — both outlive a
+transaction.
+
+## The manual form
+
+Options alone (or nothing) return a client with `$commit`, `$rollback` and
+`$savepoint`. You own the lifetime, including on the error paths:
+
+```ts
+const tx = await client.$transaction({ isolationLevel: 'repeatable read' });
+try {
+  await tx.author.update({ where: { id: 1 }, data: { name: 'renamed' } });
+  const savepoint = await tx.$savepoint('import');
+  try {
+    await tx.comment.createMany({
+      data: [{ postId: 1, authorId: 1, body: 'imported' }],
+    });
+    await savepoint.release(); // fold it into the transaction
+  } catch {
+    await savepoint.rollback(); // keep the rename, drop the import
+  }
+  await tx.$commit();
+} catch (error) {
+  await tx.$rollback();
+  throw error;
+}
+```
+
+Savepoints nest by creation order, and rolling back to an earlier one discards
+the later ones — Postgres's semantics, which a handle cannot encode. A handle
+used after an outer rollback, or after `$commit`, is dead.
+
+## Cancelling one
+
+`signal` covers every statement the transaction dispatches, in all three forms —
+see [Cancellation](cancellation.md):
+
+```ts
+await client.$transaction(async (tx) => {
+  await tx.post.findMany({ where: { authorId: 1 } });
+}, { signal: AbortSignal.timeout(30_000) });
+```
+
+An abort cancels the statement in flight and the callback form rolls back. The
+control statements — `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` — are never
+cancelled: an interrupted `COMMIT` would leave you unable to say whether the
+transaction committed.
+
+## What a transaction does not change
+
+Live queries still see the work exactly once, at `COMMIT`: a mutation inside a
+transaction buffers its row images and marks subscriptions when the transaction
+commits, so a rolled-back write never triggers a refresh. `$execute` lives on
+every client, transaction clients included, so raw SQL can ride a typed
+transaction — it is the driver's own tagged template, so the typed error classes
+and `signal` do not reach it, but `SET LOCAL` does.

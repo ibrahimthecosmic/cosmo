@@ -47,6 +47,10 @@ export interface ClientCore {
   counters: Counters;
   /** The query hook, when the client set one. */
   onQuery?: (event: QueryEvent) => void;
+  /** A connection scope's cancellation signal: a $transaction's `signal`
+   * option, which every statement of that transaction honors beside the
+   * query's own (specs/cancellation.md). Unset on the client's own scope. */
+  signal?: AbortSignal;
 }
 
 /** What a statement is, for the hook: the model, the model-client verb, and
@@ -59,18 +63,25 @@ export interface Op {
 
 /** Await one dispatched statement: time it, count it, map a rejection to
  * its cosmo class, fire the hook, then return the rows or rethrow. Text
- * and parameters are rendered only when a hook is set. */
+ * and parameters are rendered only when a hook is set. A `signal` cancels
+ * it (specs/cancellation.md); its `reason` is not a PostgresError, so it
+ * passes through `mapError` untouched and reaches the hook and the caller
+ * as it is. */
 export async function runStatement<T extends unknown[]>(
   core: ClientCore,
   op: Op,
   statement: Fragment,
+  signal?: AbortSignal,
 ): Promise<T> {
+  // Before dispatch, and before the counters: an aborted query never
+  // becomes a statement (specs/cancellation.md).
+  signal?.throwIfAborted();
   const started = performance.now();
   let rows: T | undefined;
   let failed = false;
   let error: unknown;
   try {
-    rows = await (statement as unknown as PromiseLike<T>);
+    rows = await awaitStatement<T>(statement, signal);
   } catch (raised) {
     failed = true;
     error = mapError(core.schema, raised);
@@ -102,26 +113,78 @@ interface Cursorable {
   cursor(rows: number): AsyncIterable<Rec[]>;
 }
 
+/** …and as far as cancellation needs it. */
+interface Cancelable {
+  cancel(): void;
+}
+
+/** The effective signal for one statement: the query's own, the scope's (a
+ * $transaction's), or an `any` of both — whichever fires first cancels, and
+ * the reason is that one's (specs/cancellation.md "Two signals"). */
+export function anySignal(
+  own: AbortSignal | undefined,
+  scope: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (own === undefined) return scope;
+  if (scope === undefined) return own;
+  return AbortSignal.any([own, scope]);
+}
+
+/** Await one dispatched statement under the caller's cancellation contract
+ * (specs/cancellation.md): an abort in flight cancels it through the driver
+ * — a queued query is dequeued, an active one gets a CancelRequest — and the
+ * rejection the caller sees is the signal's own `reason`, never the 57014 our
+ * own cancel caused. A statement that already succeeded resolves: a committed
+ * mutation is not reported as cancelled. The driver dispatches on the first
+ * `then` (after a microtask), so the caller's pre-dispatch check has already
+ * kept an aborted query off the wire. */
+async function awaitStatement<T>(
+  statement: Fragment,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  const pending = statement as unknown as PromiseLike<T>;
+  if (signal === undefined) return await pending;
+  const onAbort = () => (statement as unknown as Cancelable).cancel();
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await pending;
+  } catch (raised) {
+    signal.throwIfAborted();
+    throw raised;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 /** Walk one statement through a server-side cursor
  * (specs/streaming-reads.md): `chunk` raw rows per fetch, each chunk decoded
  * and run through the Custom resolvers, rows yielded one at a time. One
  * `onQuery` event and one `statements` count per walk, emitted when the
  * iteration ends — exhausted, broken out of, or failed; a failure is mapped
- * like any statement's and thrown from the consumer's `next()`. */
+ * like any statement's and thrown from the consumer's `next()`. A `signal`
+ * ends the walk the same way, with its `reason`
+ * (specs/cancellation.md). */
 export async function* runCursor(
   core: ClientCore,
   op: Op,
   statement: Fragment,
   plan: RowPlan,
   chunk: number,
+  signal?: AbortSignal,
 ): AsyncGenerator<Rec, void, undefined> {
   const started = performance.now();
   let delivered = 0;
   let error: unknown;
+  signal?.throwIfAborted();
+  const onAbort = () => (statement as unknown as Cancelable).cancel();
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
     for await (
       const raw of (statement as unknown as Cursorable).cursor(chunk)
     ) {
+      // An abort between fetches ends the walk even if the CancelRequest
+      // has not landed yet; breaking out closes the cursor.
+      signal?.throwIfAborted();
       const rows = raw.map((row) => decodeRow(plan, row));
       await runCustoms(plan, rows);
       for (const row of rows) {
@@ -132,9 +195,14 @@ export async function* runCursor(
       }
     }
   } catch (raised) {
-    error = mapError(core.schema, raised);
+    // An abort is the real cause of a cancelled fetch's rejection — and the
+    // one the hook and the caller both see.
+    error = signal?.aborted === true
+      ? signal.reason
+      : mapError(core.schema, raised);
     throw error;
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     const durationMs = performance.now() - started;
     const { statements } = core.counters;
     statements.count++;
@@ -225,8 +293,9 @@ export async function executeSingular(
   op: Op,
   compiled: CompiledMutation,
   ifVersion?: number,
+  signal?: AbortSignal,
 ): Promise<{ row: Rec | null; images: SelfWriteImages[] }> {
-  const rows = await runStatement<Rec[]>(core, op, compiled.statement);
+  const rows = await runStatement<Rec[]>(core, op, compiled.statement, signal);
   const row = rows[0];
   validateChecks(compiled, row);
   const images = imagesOf(compiled, row);
@@ -250,8 +319,9 @@ export async function executeCount(
   core: ClientCore,
   op: Op,
   compiled: CompiledMutation,
+  signal?: AbortSignal,
 ): Promise<{ count: number; images: SelfWriteImages[] }> {
-  const rows = await runStatement<Rec[]>(core, op, compiled.statement);
+  const rows = await runStatement<Rec[]>(core, op, compiled.statement, signal);
   const row = rows[0];
   validateChecks(compiled, row);
   return { count: Number(row.n), images: imagesOf(compiled, row) };

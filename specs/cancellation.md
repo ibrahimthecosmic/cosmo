@@ -1,0 +1,236 @@
+# Cancellation — `signal` on every query
+
+## Overview
+
+Every statement cosmo dispatches is awaited to completion. A request that was
+abandoned — the HTTP client hung up, a React effect was torn down, a user-facing
+search box moved on — keeps a connection busy and a backend working until the
+database answers, and a slow query on a small pool is how one abandoned request
+becomes a queue.
+
+This spec adds `signal?: AbortSignal` to every query shape and to
+`TransactionOptions` (`transactions.md`). An abort before dispatch keeps the
+statement off the wire; an abort in flight sends Postgres a **CancelRequest**
+through the driver, so the backend stops working, not just the client waiting.
+The rejection is the signal's own `reason`, which is what makes
+`AbortSignal.timeout(ms)` a per-query deadline with no cosmo knob at all.
+
+## Goals
+
+- `signal` on every query and mutation shape — reads, `count`/`aggregate`/
+  `groupBy`, singular and bulk mutations, `restore`, `$raw`, the `stream: true`
+  forms, and `subscribe: true` reads.
+- An already-aborted signal costs no round trip: the query rejects before the
+  statement is built.
+- An abort in flight **cancels server side** (the driver's
+  `PendingQuery.cancel()` → `CancelRequest` on a second connection), not just
+  client side.
+- The rejection is `signal.reason`, verbatim: a `DOMException` named
+  `AbortError` by default, `TimeoutError` from `AbortSignal.timeout`, or
+  whatever the caller passed to `controller.abort(reason)`.
+- `signal` on `TransactionOptions` covers every statement inside the
+  transaction, in all three forms, without the callback threading it by hand.
+- A `signal` never fragments the statement cache: it is a per-call value, not
+  part of a statement's shape.
+- `subscribe: true` + `signal`: the abort destroys the subscription — the
+  lifetime knob a component tear-down already has.
+
+## Non-goals
+
+- **No per-query server-side timeout knob.** `signal:
+  AbortSignal.timeout(ms)`
+  is the client-side deadline and needs nothing from cosmo; a server-side one
+  outside a transaction would mean `SET
+  statement_timeout` on a pooled
+  connection, which leaks into every later query on it. Inside a transaction it
+  exists and is called `statementTimeout` (`transactions.md`).
+- **No `CancelledError` class of cosmo's own.** Rejecting with the signal's
+  reason is the platform contract (`AbortSignal.throwIfAborted`), it is what
+  `fetch` does, and it is the only way `abort(myError)` and
+  `AbortSignal.timeout` stay distinguishable. `errors.md`'s "every deliberate
+  cosmo failure is a `CosmoError`" is untouched: cosmo did not fail here, the
+  caller withdrew the request.
+- **No cancellation of a committed mutation.** A statement that already
+  succeeded resolves, even if the abort raced in behind it — see Edge cases.
+  Nothing rolls back a `COMMIT` because a signal fired late.
+- **No `signal` on live refreshes.** The engine owns refresh statements
+  (`subscriptions.md`); a subscription's `signal` ends the subscription, it does
+  not reach into a refresh in flight.
+- **No `signal` on `$execute`**, `$disconnect`, `$refresh` or the savepoint /
+  commit / rollback commands. `$execute` is the driver's own tagged template,
+  which has `.cancel()` on it already; `$disconnect` has `timeout`; the rest are
+  control statements (`transactions.md`: never cancelled).
+- **No abort of the app-side work around a statement.** Custom resolvers
+  (`custom-columns.md`) receive no signal; they are the caller's own functions,
+  invoked between statements.
+
+## Approach
+
+### The type surface
+
+One optional member, on `QueryCommon` (which every read and singular-mutation
+shape already intersects) and on the four shapes that do not carry it —
+`CountQuery`, the aggregate field set, `GroupByQuery` and `BulkMutationMode`:
+
+```ts
+export type Cancellable = { signal?: AbortSignal };
+```
+
+`Strict` (`src/types/query.ts`) gets `AbortSignal` beside `Date` in its
+class-instance escape: without it, passing an `AbortSignal` **subclass** makes
+the strictness walker recurse into the instance's own members and reject them as
+unknown query keys.
+
+### What a cancel does
+
+```ts
+// In the runner, before the timer and the counters: an aborted query never
+// becomes a statement at all.
+signal?.throwIfAborted();
+// …then, around the await:
+const statement = compiled.statement; // a driver PendingQuery
+const onAbort = () => statement.cancel();
+signal.addEventListener('abort', onAbort, { once: true });
+try {
+  return await statement;
+} catch (error) {
+  signal.throwIfAborted(); // the abort is the real cause
+  throw mapError(schema, error);
+} finally {
+  signal.removeEventListener('abort', onAbort);
+}
+```
+
+The driver's `cancel()` is two behaviors in one call, both wanted: a query still
+queued (pool saturated, connection busy) is removed from the queue and rejected
+without ever being sent; a query already sent gets a `CancelRequest` on a fresh
+connection, and the backend raises `57014` on it. Either way the statement's
+promise rejects, and the `throwIfAborted` in the catch replaces that rejection
+with the caller's reason — `57014` never surfaces from a cancel cosmo asked for.
+
+### Where it is honored
+
+| Surface                                    | An abort…                                                                                       |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| Any awaited query or mutation              | cancels the statement; the `QueryPromise` rejects with the reason                               |
+| `findMany({ stream })`                     | cancels the fetch in flight and ends the iteration — `next()` rejects with the reason           |
+| bulk `{ stream: true }` (`MutationStream`) | cancels the row statement; default mode rolls back, `continueOnError` stops and keeps survivors |
+| `subscribe: true`                          | destroys the subscription (idempotent with `destroy()`); the `destroy` event fires as usual     |
+| `$transaction` (all three forms)           | cancels the statement in flight; the callback form rolls back (`transactions.md`)               |
+
+A `QueryPromise` that is never awaited never dispatches, so an abort on its
+signal is a no-op — as it is for an aborted signal on a query that was never
+built.
+
+### Two signals
+
+A query inside a `$transaction(fn, { signal })` can carry a `signal` of its own.
+Both are honored: the effective signal is `AbortSignal.any([own, scope])` —
+whichever fires first cancels, and the reason is that signal's. The same
+combination covers the batch form, where the adopted `QueryPromise` was built
+against the outer client: adoption hands the transaction's signal in beside the
+connection.
+
+### The statement cache
+
+`signal` is skipped at the top level of both cache keys (`statement-cache.md`).
+It is not merely value-like — an `AbortSignal`'s interface members are
+enumerable on the prototype, so a walk over the query object would find
+functions there, and a query containing a function has no canonical form: every
+signalled query would compile fresh and count as a bypass. Skipping the key
+keeps one cache entry per shape whether the caller passes a signal or not.
+
+## Decisions
+
+| Decision           | Choice                                                   | Why                                                                                                                                               |
+| ------------------ | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The knob           | `signal?: AbortSignal` on the query object               | The platform's cancellation type; already threaded through server frameworks, `fetch` and React tear-downs. No cosmo vocabulary to learn.         |
+| The rejection      | `signal.reason`, verbatim                                | `throwIfAborted()`'s contract. Preserves `TimeoutError` vs `AbortError` vs a caller's own error class, which a wrapper would flatten.             |
+| Server-side cancel | The driver's `CancelRequest`, not just an unhooked await | Freeing the client while the backend keeps scanning is the bug, not the fix.                                                                      |
+| Late success       | Resolve, do not reject                                   | A mutation that committed must not be reported as cancelled. The caller can ignore a result; it cannot un-commit a row.                           |
+| Cache key          | `signal` skipped                                         | A per-call value, and (being function-bearing) one that would otherwise make every signalled query uncacheable.                                   |
+| Subscriptions      | Abort → `destroy()`                                      | A live query's unit of cancellation is its lifetime; the alternative (cancel one refresh) leaves a subscription that immediately refreshes again. |
+| Streams            | Abort ends the iteration with the reason                 | An async iterable's cancellation is a rejected `next()`; `break` is the consumer's own spelling and already worked.                               |
+| Custom resolvers   | No signal                                                | They are app functions between statements, not statements. A resolver that wants a deadline closes over the signal it was given.                  |
+
+## Edge cases
+
+- **The abort races a successful statement**: the rows resolve. `cancel()` on a
+  settled query is a no-op in the driver, and the listener is removed in the
+  `finally`, so nothing leaks.
+- **The abort races an unrelated failure** (a unique violation raised at the
+  same moment): the caller sees the abort reason, because `throwIfAborted` runs
+  first in the catch. Unresolvable in principle — the platform makes the same
+  trade — and the driver's error is not lost, it just isn't the one thrown.
+- **The hook and the counters** (`observability.md`): a statement cancelled _in
+  flight_ fires `onQuery` like any failure, with the abort reason as `error` and
+  `rows: undefined`, and counts in `statements.count` / `statements.errors`; the
+  duration is real, being how long it ran before the cancel. A query aborted
+  _before_ dispatch fires nothing and counts nothing — it never became a
+  statement, and `statements.count` means statements cosmo dispatched.
+- **An abort while the pool is saturated**: the statement is dequeued, never
+  sent. This is the case a client-side-only timeout cannot fix at all, and the
+  one that matters most under load.
+- **A cancel that arrives after the statement's own failure** is a no-op; the
+  `CancelRequest` connection is opened only while the query is active.
+- **`57014` from anything but our own cancel** — a role-level
+  `statement_timeout`, another session's `pg_cancel_backend`, a recovery
+  conflict — is mapped to `QueryCancelledError` (`errors.md`), because no signal
+  aborted and the failure is the server's.
+- **An aborted signal on a `subscribe: true` read**: the subscription is created
+  and destroyed synchronously, so `data` never fires and the surface is already
+  dead (`reload()` throws) — the `destroy` event has no listener yet to hear it.
+  The alternative (throwing from a method whose return type is a `Subscription`,
+  not a promise) would be a synchronous throw where callers expect an object.
+- **A subscription's signal is read at subscribe time.** `patch({ signal })`
+  compiles a new query but does not re-wire the lifetime: the signal the
+  subscription was created with is the one that destroys it. Re-wiring would
+  mean either leaking the old listener or silently dropping a lifetime the
+  caller still holds.
+- **The same signal on many queries** is the normal case (one per request); each
+  registers and removes its own listener, so nothing accumulates on a long-lived
+  signal.
+- **`AbortSignal.any` with a transaction signal** produces a signal per
+  statement; it is garbage as soon as the statement settles.
+
+## Interactions
+
+- **`transactions.md`**: `signal` on `TransactionOptions`, and the rule that
+  control statements are never cancelled. An abort also stops the retry loop —
+  the default `on` predicate matches `ConcurrencyError` only, so an abort reason
+  ends it without a special case.
+- **`errors.md`**: two classes join the mapped set — `QueryCancelledError`
+  (`57014`) and `LockTimeoutError` (`55P03`) — for the cancels and lock waits
+  cosmo did _not_ ask for.
+- **`statement-cache.md`**: `signal` is skipped at the top level of the
+  structure and shape keys.
+- **`subscription-index.md`**: the share-group key skips `signal` the way it
+  skips `subscribe` — it is the member's own lifetime, not part of the query a
+  group shares. (An `AbortSignal` has no own enumerable members, so leaving it
+  in would canonicalize to `{}` and split a signalled subscription off the
+  identical unsignalled group for nothing.)
+- **`streaming-reads.md`** / **`mutations.md`**: the stream contracts gain the
+  abort row above; nothing else about them changes.
+- **`subscriptions.md`**: abort → `destroy()`, no new event.
+- **`observability.md`**: no new counter — a cancelled statement is a failed
+  statement.
+
+## Runtime notes
+
+- `src/client/execute.ts` owns both paths, which is where every statement
+  already goes (`errors.md` "Where mapping happens"): `runStatement` wraps its
+  await in one helper, and `runCursor` spells the same contract inline — being a
+  generator, it also re-checks the signal before each chunk, so a walk stops
+  promptly even if the CancelRequest has not landed.
+- `queryPromise` (`src/client/query-promise.ts`) takes the query's own signal
+  and hands `run` the effective one, so adoption is the single place the two
+  sources combine.
+- Acceptance: unit — `anySignal`'s three combinations, and both cache keys'
+  indifference to a signal; e2e (`tests/integration/cancel_test.ts`) — the
+  pre-dispatch throw counting no statement, a real `pg_sleep` cancelled
+  mid-flight with `pg_stat_activity` proving the backend stopped, the reason
+  preserved for `AbortController` / `AbortSignal.timeout` / a caller's own
+  class, an unrelated failure under a signal still being itself, the
+  late-success rule, a `stream` walk aborted between chunks, a `MutationStream`
+  aborted in both modes, a subscription destroyed by its signal, and the
+  transaction-wide signal in all three forms beside a query's own.

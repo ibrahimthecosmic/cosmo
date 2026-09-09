@@ -1,0 +1,487 @@
+// Cancellation e2e (specs/cancellation.md): `signal` before dispatch and in
+// flight — with pg_stat_activity proving the CancelRequest reached the
+// backend — the signal's own reason as the rejection, the hook and counters,
+// the statement cache's indifference, stream reads, MutationStreams in both
+// modes, a subscription's lifetime, and the transaction-wide signal beside a
+// query's own.
+import { test } from '../runtime.ts';
+import { rmSync } from 'node:fs';
+import postgres from 'postgres';
+import { createClient } from '../../src/mod.ts';
+import { cacheOf } from '../../src/client/cache.ts';
+import {
+  assert,
+  CACHE_OPTIONS,
+  generateFixtureArtifacts,
+  readFixtureSql,
+  readSeedSql,
+  runCli,
+  withDatabase,
+} from './util.ts';
+import { assertSame, assertThrows } from './asserts.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const CUSTOM: Loose = {
+  user: {
+    resolvers: {
+      totalFBFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+      mutualFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+    },
+  },
+  place: {
+    expressions: {
+      distance: { sql: (s: Loose) => s`0` },
+      nameLength: { sql: (s: Loose) => s`length(name)` },
+    },
+  },
+};
+
+test('cancellation: signal on every query', async (t) => {
+  await withDatabase(
+    'cancel',
+    `${readFixtureSql()}\n${readSeedSql()}`,
+    async (url) => {
+      const { dir, metadataPath, metadata } = await generateFixtureArtifacts(
+        url,
+      );
+      const setup = await runCli([
+        'subscription-setup',
+        '--url',
+        url,
+        '--publication',
+        'cosmo',
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
+      const events: Loose[] = [];
+      const sql = postgres(url, { max: 2, publications: 'cosmo' });
+      const client: Loose = createClient({
+        cache: CACHE_OPTIONS,
+        connection: sql,
+        metadata,
+        defaultLang: 'en',
+        custom: CUSTOM,
+        subscribe: { throttle: 40 },
+        onQuery: (event: Loose) => events.push(event),
+      });
+      await client.user.count({}); // warm the connection
+
+      /** A statement that sleeps once — an uncorrelated subquery is an
+       * InitPlan, so the sleep is not per row. */
+      const slow = (on: Loose, seconds: number, extra: Loose = {}) =>
+        on.user.count({
+          where: {
+            $sql: (_col: Loose, s: Loose) =>
+              s`(select pg_sleep(${seconds})) is null`,
+          },
+          ...extra,
+        });
+
+      await t.step(
+        'an aborted signal keeps the statement off the wire',
+        async () => {
+          const controller = new AbortController();
+          const reason = new Error('gone before it started');
+          controller.abort(reason);
+          const before = client.$metrics().statements.count;
+          const seen = events.length;
+          let raised: Loose;
+          try {
+            await client.user.findMany({
+              where: {},
+              signal: controller.signal,
+            });
+          } catch (error) {
+            raised = error;
+          }
+          assertSame(raised, reason, 'the signal’s reason, verbatim');
+          assertSame(
+            client.$metrics().statements.count,
+            before,
+            'no statement was dispatched',
+          );
+          assertSame(events.length, seen, '…and no hook event fired');
+        },
+      );
+
+      await t.step('an abort in flight cancels the backend', async () => {
+        const probe = postgres(url, { max: 1 });
+        const sleeping = async () =>
+          Number(
+            (await probe`
+              select count(*)::int as n from pg_stat_activity
+              where query like '%pg_sleep%' and state = 'active'
+                and pid <> pg_backend_pid()
+            `)[0].n,
+          );
+        const controller = new AbortController();
+        const started = Date.now();
+        // `.then` is what dispatches a QueryPromise (specs/transactions.md):
+        // the statement has to be in flight before the abort means anything.
+        const settled = slow(client, 5, { signal: controller.signal })
+          .then(() => undefined, (error: Loose) => error);
+        const errorsBefore = client.$metrics().statements.errors;
+        for (let i = 0; i < 40 && (await sleeping()) === 0; i++) {
+          await sleep(50);
+        }
+        assertSame(await sleeping(), 1, 'the backend is running the sleep');
+        controller.abort();
+        const raised: Loose = await settled;
+        const elapsed = Date.now() - started;
+        assertSame(raised?.name, 'AbortError', `default reason (${raised})`);
+        assert(
+          elapsed < 4000,
+          `rejected before the sleep ended (${elapsed}ms)`,
+        );
+        let stopped = false;
+        for (let i = 0; i < 40 && !stopped; i++) {
+          stopped = (await sleeping()) === 0;
+          if (!stopped) await sleep(50);
+        }
+        assert(stopped, 'the CancelRequest reached the server');
+        await probe.end();
+        const event = events.at(-1);
+        assertSame(event.verb, 'count', 'the hook saw the statement');
+        assertSame(event.error, raised, '…with the abort reason as its error');
+        assertSame(event.rows, undefined, '…and no row count');
+        assertSame(
+          client.$metrics().statements.errors - errorsBefore,
+          1,
+          'counted as a failed statement',
+        );
+      });
+
+      await t.step('the rejection is the signal’s reason', async () => {
+        let timeout: Loose;
+        try {
+          await slow(client, 5, { signal: AbortSignal.timeout(80) });
+        } catch (error) {
+          timeout = error;
+        }
+        assertSame(
+          timeout?.name,
+          'TimeoutError',
+          `AbortSignal.timeout surfaces a TimeoutError (${timeout})`,
+        );
+        class Withdrawn extends Error {}
+        const controller = new AbortController();
+        const reason = new Withdrawn('the reader navigated away');
+        const pending = slow(client, 5, { signal: controller.signal });
+        const timer = setTimeout(() => controller.abort(reason), 100);
+        let custom: Loose;
+        try {
+          await pending;
+        } catch (error) {
+          custom = error;
+        }
+        clearTimeout(timer);
+        assertSame(custom, reason, 'a caller’s own error class survives');
+      });
+
+      await t.step(
+        'a settled mutation is never reported as cancelled',
+        async () => {
+          const controller = new AbortController();
+          const row = await client.label.create({
+            data: { name: 'cancel-late' },
+            select: { name: true },
+            signal: controller.signal,
+          });
+          controller.abort(); // after the fact: a no-op on a settled query
+          assertSame(row, { name: 'cancel-late' }, 'the mutation resolved');
+          assertSame(
+            await client.label.count({
+              where: { name: { eq: 'cancel-late' } },
+            }),
+            1,
+            '…and stayed committed',
+          );
+        },
+      );
+
+      await t.step(
+        'an unrelated failure under a signal is still itself',
+        async () => {
+          const controller = new AbortController();
+          // The signal never fires: the driver's own error must survive the
+          // cancellation wrapper untouched, mapped as usual
+          // (specs/cancellation.md edge cases).
+          let raised: Loose;
+          try {
+            await client.label.create({
+              data: { name: 'news' }, // already seeded: a unique violation
+              signal: controller.signal,
+            });
+          } catch (error) {
+            raised = error;
+          }
+          assertSame(raised?.name, 'UniqueViolationError', `${raised}`);
+          assertSame(raised.code, '23505', 'the mapped class, not an abort');
+          // …and the same on a cursor walk.
+          let fromStream: Loose;
+          try {
+            for await (
+              const row of client.user.findMany({
+                where: {
+                  $sql: (_col: Loose, s: Loose) => s`no_such_column = 1`,
+                },
+                stream: true,
+                signal: controller.signal,
+              })
+            ) void row;
+          } catch (error) {
+            fromStream = error;
+          }
+          assert(
+            /no_such_column/.test(String(fromStream?.message)),
+            `the walk's own error surfaced (${fromStream})`,
+          );
+          assert(!controller.signal.aborted, 'the signal never fired');
+        },
+      );
+
+      await t.step(
+        'a signal does not fragment the statement cache',
+        async () => {
+          const cache = cacheOf(client)!;
+          const where = { name: { like: 'cache%' } };
+          await client.label.findMany({ where });
+          const before = { ...cache.stats };
+          await client.label.findMany({
+            where,
+            signal: new AbortController().signal,
+          });
+          assertSame(
+            cache.stats.compiles - before.compiles,
+            0,
+            'no new compile',
+          );
+          assertSame(
+            cache.stats.bypasses - before.bypasses,
+            0,
+            'and no bypass',
+          );
+          assertSame(
+            cache.stats.hits - before.hits,
+            1,
+            'the unsignalled entry served the signalled query',
+          );
+        },
+      );
+
+      await t.step('a stream walk ends at the abort', async () => {
+        const controller = new AbortController();
+        const rows: Loose[] = [];
+        let raised: Loose;
+        try {
+          for await (
+            const row of client.label.findMany({
+              orderBy: { id: 'asc' },
+              stream: { chunk: 1 },
+              signal: controller.signal,
+            })
+          ) {
+            rows.push(row);
+            controller.abort();
+          }
+        } catch (error) {
+          raised = error;
+        }
+        assertSame(rows.length, 1, 'the row already fetched was delivered');
+        assertSame(
+          raised?.name,
+          'AbortError',
+          'the walk ended with the reason',
+        );
+        const event = events.at(-1);
+        assertSame(event.error, raised, 'the walk reported the reason too');
+        assertSame(event.rows, undefined, '…as a failed walk');
+      });
+
+      await t.step('a MutationStream stops at the abort', async () => {
+        const finish = (stream: Loose) =>
+          new Promise<Loose>((resolve) =>
+            stream.on(
+              'finish',
+              (count: number, committed: boolean) =>
+                resolve({ count, committed }),
+            )
+          );
+        // Default mode: the abort rolls the whole stream back.
+        const controller = new AbortController();
+        const errors: Loose[] = [];
+        const applied: Loose[] = [];
+        const stream = client.label.createMany({
+          data: [{ name: 'ms-a' }, { name: 'ms-b' }, { name: 'ms-c' }],
+          stream: true,
+          signal: controller.signal,
+        });
+        stream.on('data', (row: Loose) => {
+          applied.push(row);
+          controller.abort();
+        });
+        stream.on('error', (error: Loose) => errors.push(error));
+        assertSame(
+          await finish(stream),
+          { count: 0, committed: false },
+          'the default mode rolled back',
+        );
+        assertSame(applied.length, 1, 'one row was applied before the abort');
+        assertSame(errors[0]?.name, 'AbortError', 'the reason was emitted');
+        assertSame(
+          await client.label.count({ where: { name: { like: 'ms-%' } } }),
+          0,
+          'nothing committed',
+        );
+        // continueOnError: the loop stops, the survivors commit.
+        const second = new AbortController();
+        const errors2: Loose[] = [];
+        const stream2 = client.label.createMany({
+          data: [{ name: 'ms2-a' }, { name: 'ms2-b' }, { name: 'ms2-c' }],
+          stream: true,
+          continueOnError: true,
+          signal: second.signal,
+        });
+        stream2.on('data', () => second.abort());
+        stream2.on('error', (error: Loose) => errors2.push(error));
+        assertSame(
+          await finish(stream2),
+          { count: 1, committed: true },
+          'the survivor committed',
+        );
+        assertSame(errors2.length, 1, 'one error, then the loop stopped');
+        assertSame(
+          await client.label.count({ where: { name: { like: 'ms2-%' } } }),
+          1,
+          'exactly the survivor is in the table',
+        );
+      });
+
+      await t.step('a subscription’s signal is its lifetime', async () => {
+        const controller = new AbortController();
+        const sub = client.label.count({
+          subscribe: true,
+          signal: controller.signal,
+        });
+        const destroyed = new Promise((resolve) => sub.on('destroy', resolve));
+        await new Promise((resolve) => sub.on('data', resolve));
+        assertSame(client.$metrics().live.subscriptions, 1, 'registered');
+        controller.abort();
+        await destroyed;
+        assertSame(
+          client.$metrics().live.subscriptions,
+          0,
+          'the abort destroyed it',
+        );
+        // An already-aborted signal: destroyed before the first refresh can
+        // emit, and the surface is dead.
+        const dead = new AbortController();
+        dead.abort();
+        const stillborn = client.label.count({
+          subscribe: true,
+          signal: dead.signal,
+        });
+        let sawData = false;
+        stillborn.on('data', () => {
+          sawData = true;
+        });
+        await sleep(150);
+        assert(!sawData, 'no data from a subscription that never lived');
+        assertSame(client.$metrics().live.subscriptions, 0, 'not registered');
+        assertThrows(
+          () => stillborn.reload(),
+          'destroyed',
+          'the surface is dead',
+        );
+      });
+
+      await t.step(
+        'a transaction’s signal reaches every statement inside',
+        async () => {
+          const controller = new AbortController();
+          await assertThrows(
+            () =>
+              client.$transaction(async (tx: Loose) => {
+                await tx.label.create({ data: { name: 'tx-cancel' } });
+                controller.abort();
+                await tx.label.count({});
+              }, { signal: controller.signal }),
+            'aborted',
+            'the callback’s next statement was cancelled',
+          );
+          assertSame(
+            await client.label.count({ where: { name: { eq: 'tx-cancel' } } }),
+            0,
+            'and the transaction rolled back',
+          );
+          // The batch form: adoption hands the transaction's signal in beside
+          // the connection.
+          let raised: Loose;
+          try {
+            await client.$transaction([slow(client, 5)], {
+              signal: AbortSignal.timeout(100),
+            });
+          } catch (error) {
+            raised = error;
+          }
+          assertSame(
+            raised?.name,
+            'TimeoutError',
+            `the adopted query saw the transaction’s signal (${raised})`,
+          );
+          // The manual form carries it too: its client's statements are
+          // cancellable, its control statements are not.
+          const manual = new AbortController();
+          const tx = await client.$transaction({ signal: manual.signal });
+          await tx.label.count({});
+          manual.abort(new Error('manual withdrawal'));
+          await assertThrows(
+            () => tx.label.count({}),
+            'manual withdrawal',
+            'the manual client honors the transaction’s signal',
+          );
+          await tx.$rollback(); // …and ROLLBACK still goes through
+          // Checked before BEGIN: a doomed transaction stays off the wire.
+          const dead = new AbortController();
+          dead.abort(new Error('never mind'));
+          await assertThrows(
+            () =>
+              client.$transaction((tx: Loose) => tx.label.count({}), {
+                signal: dead.signal,
+              }),
+            'never mind',
+            'no BEGIN for an aborted signal',
+          );
+        },
+      );
+
+      await t.step(
+        'a query’s own signal and the scope’s both apply',
+        async () => {
+          const own = new AbortController();
+          const reason = new Error('this query only');
+          let raised: Loose;
+          try {
+            await client.$transaction(async (tx: Loose) => {
+              const pending = slow(tx, 5, { signal: own.signal });
+              setTimeout(() => own.abort(reason), 100);
+              await pending;
+            }, { signal: new AbortController().signal });
+          } catch (error) {
+            raised = error;
+          }
+          assertSame(raised, reason, 'the query’s own signal fired first');
+        },
+      );
+
+      await client.$disconnect();
+      await sql.end();
+      rmSync(dir, { recursive: true });
+    },
+  );
+});

@@ -939,19 +939,54 @@ export type IsolationLevel =
 // spelling but runs it as 'read committed'; offering it would type-bless a
 // lie. The union branch pins DEFERRABLE to its one meaningful combination —
 // serializable + read-only — so every other spelling is unwritable.
+// The three members both branches share sit in an intersection rather than
+// being repeated: the union stays weak (every member of its first branch
+// optional), so the batch form's array argument still cannot fall through to
+// the options overload.
 export type TransactionOptions =
-  | {
-    isolationLevel?: IsolationLevel;
-    readOnly?: boolean;
-    deferrable?: never;
-  }
-  | {
-    // SET TRANSACTION … DEFERRABLE only means anything on a serializable
-    // read-only transaction; every other spelling is unwritable.
-    isolationLevel: 'serializable';
-    readOnly: true;
-    deferrable: true;
+  & (
+    | {
+      isolationLevel?: IsolationLevel;
+      readOnly?: boolean;
+      deferrable?: never;
+    }
+    | {
+      // SET TRANSACTION … DEFERRABLE only means anything on a serializable
+      // read-only transaction; every other spelling is unwritable.
+      isolationLevel: 'serializable';
+      readOnly: true;
+      deferrable: true;
+    }
+  )
+  & {
+    /** `SET LOCAL statement_timeout` for this transaction, in milliseconds;
+     * `0` is Postgres's own spelling for no limit. Omitted emits nothing
+     * (specs/transactions.md). */
+    statementTimeout?: number;
+    /** `SET LOCAL lock_timeout`, milliseconds; `0` = no limit. */
+    lockTimeout?: number;
+    /** Cancels every statement this transaction dispatches, and stops the
+     * retry loop (specs/cancellation.md). Control statements — BEGIN,
+     * COMMIT, ROLLBACK, SAVEPOINT, the SET LOCALs — are never cancelled. */
+    signal?: AbortSignal;
   };
+
+// Retry (specs/transactions.md) is the callback form's alone: a batch's
+// QueryPromises dispatch once by contract and a manual transaction has no
+// callback to re-run, so the other two overloads take TransactionOptions
+// itself and a fresh literal carrying `retry` fails there.
+export type RetryKnob = true | {
+  /** Total attempts including the first; an integer ≥ 1, default 3.
+   * `attempts: 1` spells "no retry". */
+  attempts?: number;
+  /** Milliseconds before the nth retry, 1-based (`delay(1)` runs before the
+   * first one). Default 0: the transaction this one lost to has already
+   * ended by the time Postgres raises 40001 / 40P01. */
+  delay?: number | ((attempt: number) => number);
+  /** Which failures to retry; `attempt` is the 1-based number of the one
+   * that just failed. Default: `error instanceof ConcurrencyError`. */
+  on?: (error: unknown, attempt: number) => boolean;
+};
 
 // A handle scopes the pair of legal follow-ups; string-keyed ROLLBACK TO
 // spellings on the client would allow rolling back to names never created.
@@ -982,7 +1017,7 @@ export type Client<
 > = BaseClient<M, L> & {
   $transaction<R>(
     fn: (client: BaseClient<M, L>) => Promise<R>,
-    options?: TransactionOptions,
+    options?: TransactionOptions & { retry?: RetryKnob },
   ): Promise<R>;
   // The variadic [...P] keeps per-element inference: [qNumber, qString]
   // resolves Promise<[number, string]>, not Promise<(number | string)[]>.
@@ -1032,6 +1067,11 @@ export type QueryEvent = {
  * instantaneous `subscriptions`, `cache.size` and `lagMs`. */
 export type Metrics = {
   statements: { count: number; errors: number; totalMs: number };
+  /** Every `$transaction` that reached its `BEGIN` — all three forms, and
+   * every attempt of a retried callback — and the attempts after the first,
+   * so `retries / count` is a retrying workload's contention rate
+   * (specs/transactions.md). */
+  transactions: { count: number; retries: number };
   /** `null` when the statement cache is off. */
   cache: {
     hits: number;

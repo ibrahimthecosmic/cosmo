@@ -12,8 +12,10 @@ export {
   defineCustom,
   ExclusionViolationError,
   ForeignKeyError,
+  LockTimeoutError,
   NotFoundError,
   NotNullViolationError,
+  QueryCancelledError,
   UniqueViolationError,
   VersionConflictError,
 } from './client/mod.ts';

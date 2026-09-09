@@ -169,6 +169,23 @@ export class ConcurrencyError extends DatabaseError {
   readonly retryable = true;
 }
 
+/** SQLSTATE 57014: the server stopped the statement — a `statementTimeout`
+ * expiring (specs/transactions.md), a session or role `statement_timeout`,
+ * another session's `pg_cancel_backend`, or a standby's recovery conflict.
+ * A cancel cosmo itself performed for an `AbortSignal` never surfaces as
+ * this class: the caller gets the signal's reason
+ * (specs/cancellation.md). */
+export class QueryCancelledError extends DatabaseError {
+  override name = 'QueryCancelledError';
+}
+
+/** SQLSTATE 55P03: a lock wait gave up — `lockTimeout` expiring, or a
+ * session `lock_timeout`. Not claimed retryable (the lock may still be
+ * held), but the obvious second member of a `retry` predicate. */
+export class LockTimeoutError extends DatabaseError {
+  override name = 'LockTimeoutError';
+}
+
 /** SQLSTATE class 22 — a value Postgres rejected (too long, out of range,
  * malformed). */
 export class DataError extends DatabaseError {
@@ -375,6 +392,16 @@ export function mapError(schema: RuntimeSchema, error: unknown): unknown {
         `cosmo: exclusion constraint ${
           JSON.stringify(wire.constraint_name ?? '?')
         } violated on ${label(model, table)}`,
+        info,
+      );
+    case '57014':
+      return new QueryCancelledError(
+        `cosmo: the server cancelled the statement — ${wire.message} (SQLSTATE 57014)`,
+        info,
+      );
+    case '55P03':
+      return new LockTimeoutError(
+        `cosmo: could not acquire a lock — ${wire.message} (SQLSTATE 55P03)`,
         info,
       );
     case '40001':
