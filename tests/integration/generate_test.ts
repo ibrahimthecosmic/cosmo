@@ -144,6 +144,7 @@ test('generate error matrix', async (t) => {
   HasManyThrough,
   HasOneThrough,
   I18nTable,
+  Hidden,
   ModelEntry,
   Nullable,
   Numeric,
@@ -238,6 +239,49 @@ export type Models = { user: ModelEntry<User> };
 export type Models = { user: ModelEntry<User> };
 `,
       "cosmo: user.email: Version needs an integer column, got 'text'",
+    );
+
+    await expectError(
+      'Hidden on a primary-key column',
+      `export interface User extends UsersBase {
+  id: PKey<Hidden<Numeric<number>>>;
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      'cosmo: user.id: a primary-key column cannot be Hidden',
+    );
+
+    await expectError(
+      'Hidden on a Custom column',
+      `export interface User extends UsersBase {
+  computed: Hidden<Custom<number>>;
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      'cosmo: user.computed: Hidden marks a scalar column',
+    );
+
+    await expectError(
+      'Hidden on a TsVector column',
+      `export interface Note extends NotesForFullTextSearchBase {
+  search: Hidden<TsVector<Note, { title: 'D' }>>;
+}
+export type Models = { note: ModelEntry<Note> };
+`,
+      'cosmo: note.search: Hidden marks a scalar column',
+    );
+
+    await expectError(
+      'Hidden on a relation',
+      `export interface User extends UsersBase {
+  Posts: Hidden<HasMany<Post, 'Author'>>;
+}
+export interface Post extends PostsBase {
+  Author: BelongsTo<User, 'id', 'Posts', Post, 'authorId'>;
+}
+export type Models = { user: ModelEntry<User>; post: ModelEntry<Post> };
+`,
+      'cosmo: user.Posts: Hidden marks a scalar column',
     );
 
     await expectError(

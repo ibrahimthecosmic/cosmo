@@ -40,6 +40,14 @@
           "nullable": false,
           "auto": true,
           "generated": false
+        },
+        "passwordHash": {
+          "column": "password_hash",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": true,
+          "auto": false,
+          "generated": false
         }
       },
       "primaryKey": [

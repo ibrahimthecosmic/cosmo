@@ -17,6 +17,8 @@ import {
 
 type Rec = Record<string, unknown>;
 
+// The projectionless prop set: `secret` is Hidden, so it is absent here as
+// it is absent from every default projection (specs/hidden-columns.md).
 const USER_DEFAULTS = [
   'id',
   'email',
@@ -134,6 +136,18 @@ test('share: scopeOf classifies projections', () => {
   );
   assertEq(omitted.keep.has('posts'), true, 'keep spans include keys');
   assertEq(omitted.keep.has('profile'), false, 'keep drops the omitted prop');
+  assertEq(
+    omitted.props.has('secret'),
+    false,
+    'a projectionless member never carries a hidden column',
+  );
+  // Selecting it is a member fact like any other prop: the superset carries
+  // it, and only that member keeps it.
+  const selected = scopeOf(user, 'list', {
+    select: { id: true, secret: true },
+  });
+  assert(selected.mode === 'union', 'selecting a hidden column still unions');
+  assertEq([...selected.props].sort(), ['id', 'secret'], 'props hold it');
 
   assertEq(
     scopeOf(user, 'list', { omit: { name: false } }).mode,

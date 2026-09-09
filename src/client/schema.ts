@@ -205,6 +205,16 @@ function validateScalars(
   return codecs;
 }
 
+/** Whether a projectionless query reads this column: Custom / CustomSql are
+ * opt-in, a TsVector is never in a result (specs/full-text-search.md), and a
+ * `Hidden<T>` column is reached only by naming it in `select`
+ * (specs/hidden-columns.md). The one rule behind every default projection —
+ * compile.ts#selectionOf and share.ts#defaultProps both ask it. */
+export function defaultProjected(column: ColumnMeta): boolean {
+  return column.custom === undefined && column.decode !== 'tsvector' &&
+    column.hidden !== true;
+}
+
 /** Column lookup that names the model when a property does not exist —
  * reachable from untyped (plain JS) callers the Strict types never saw. */
 export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {

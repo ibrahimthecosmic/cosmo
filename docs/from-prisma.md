@@ -35,6 +35,7 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 | `prisma generate`                                                 | `cosmo generate` extracts the runtime metadata artifact from your entry file. Types need no generation step at all.                                                                        |
 | `new PrismaClient()`                                              | `createClient<Models>({ connection, metadata })`.                                                                                                                                          |
 | `$queryRaw` / `$executeRaw`                                       | `client.$execute` is the postgres.js tagged template itself: `` client.$execute`select 1` ``.                                                                                              |
+| `omit` in client options                                          | A `Hidden<…>` column tag on the model: out of every default projection, back in on `select` ([hidden columns](hidden-columns.md)). Declared once with the column, not per client.          |
 | `$extends`, middleware                                            | Not offered. Computed fields are declared on the model as [custom columns](custom-columns.md); nothing can rewrite a query.                                                                |
 | `log: ['query']`, `$on('query')`                                  | `createClient({ onQuery })`: a read-only event per statement with model, verb, SQL, params, duration and error ([observability](observability.md)); `$metrics()` for counters.             |
 | `PrismaClientKnownRequestError` codes (`P2002`, `P2003`, `P2025`) | Classes: `UniqueViolationError`, `ForeignKeyError`, `NotFoundError`, `ConcurrencyError`, … with model-level fields; `code` is the SQLSTATE ([errors](errors.md)).                          |
@@ -145,8 +146,9 @@ A `findMany` is awaited as a plain array. Add `subscribe: true` and it becomes a
 ### `select` vs `include`, `omit`, `_count`
 
 These behave as in Prisma: `select` is exclusive with `include`/`omit`; `_count`
-counts list relations, optionally filtered. Custom columns are the one addition:
-they are never in a default read and must be selected explicitly.
+counts list relations, optionally filtered. Two additions are never in a default
+read and must be selected explicitly: custom columns, and columns tagged
+[`Hidden`](hidden-columns.md) — cosmo's answer to Prisma's client-level `omit`.
 
 ## Writing
 
@@ -260,9 +262,10 @@ client.comment.createMany({ data: [], select: { id: true } });
 ### Update payloads
 
 Numeric atomics have Prisma's names. Lists add `remove` and `set` next to
-`push`. JSON is updated by **typed patches**, never by a partial object: the
-declared shape is a closed contract, so a partial replacement is rejected and
-key deletion is not offered.
+`push`. A JSON column takes either the **whole declared shape** — a replacement,
+so keys the object leaves out are gone — or **typed patches**, which change one
+path in place (`jsonb_set`). The shape is a closed contract: an unknown key is
+rejected either way, and key deletion is not offered.
 
 ```ts
 await client.post.update({
@@ -272,8 +275,16 @@ await client.post.update({
     meta: { patch: [{ path: '.readingMinutes', value: 4 }] }, // jsonb_set, path typed from the shape
   },
 });
-// @ts-expect-error a partial object is not the shape; use `patch`
-client.post.update({ where: { id: 1 }, data: { meta: { cover: 'x.png' } } });
+// A whole-document replacement: `readingMinutes` is dropped, not kept.
+await client.post.update({
+  where: { id: 1 },
+  data: { meta: { cover: 'x.png' } },
+});
+client.post.update({
+  where: { id: 1 },
+  // @ts-expect-error the shape is closed — no such key to patch
+  data: { meta: { patch: [{ path: '.subtitle', value: 'x' }] } },
+});
 ```
 
 `upsert` keeps Prisma's shape (`where`, `update`, `create`). Soft-deletable

@@ -6,9 +6,11 @@ import type {
   Custom,
   CustomSql,
   DeletedAt,
+  Hidden,
   I18nTable,
   Json,
   ModelEntry,
+  Nullable,
   UpdatedAt,
   Version,
 } from 'cosmo';
@@ -23,6 +25,10 @@ export interface Author extends AuthorsBase {
   // the query runs, once per query for every row (specs/custom-columns.md).
   // Opt-in — never part of a default read.
   avatarUrl: Custom<string>;
+  // A column that is in the table but out of every default projection
+  // (specs/hidden-columns.md): it filters, sorts and writes like any other,
+  // and only a query that names it in `select` carries it.
+  passwordHash: Nullable<Hidden<string>>;
 }
 
 export interface Comment extends CommentsBase {}

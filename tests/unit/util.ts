@@ -138,6 +138,17 @@ export const METADATA: CosmoMetadata = {
           auto: false,
           generated: false,
         },
+        // A hidden column (specs/hidden-columns.md): physically present,
+        // never in a default projection.
+        secret: {
+          column: 'secret',
+          pgType: 'text',
+          decode: 'string',
+          nullable: false,
+          auto: false,
+          generated: false,
+          hidden: true,
+        },
         createdAt: {
           column: 'created_at',
           pgType: 'timestamp with time zone',

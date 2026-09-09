@@ -43,6 +43,10 @@ export type DeletedAtTag = { __deletedAt: true };
 // writes them, and an entry re-declares a pulled `Auto<…>` column with them.
 export type UpdatedAtTag = { __updatedAt: true };
 export type VersionTag = { __version: true };
+// Hidden columns (specs/hidden-columns.md): a first-class column no default
+// projection reads — orthogonal to every other tag, so it composes by
+// intersection and leaves the column's family, operators and carrier alone.
+export type HiddenTag = { __hidden: true };
 // Scalar families (specs/scalars.md): unparameterized tags — there is no
 // useful narrowing to thread — so tag and tagger collapse into one alias
 // each (see the taggers below).
@@ -227,6 +231,7 @@ export type Tag =
   | DeletedAtTag
   | UpdatedAtTag
   | VersionTag
+  | HiddenTag
   | DecimalTag
   | UuidTag
   | BytesTag
@@ -383,6 +388,10 @@ export type Version<Type extends number = number> =
   & Numeric<Type>
   & VersionTag
   & AutoTag;
+// Hidden columns (specs/hidden-columns.md): out of every default projection,
+// reachable by naming it in `select`. Nullability goes outside —
+// `Nullable<Hidden<T>>`, since a null arm would intersect away.
+export type Hidden<Type> = Type & HiddenTag;
 
 // Full-text search (specs/full-text-search.md). A TsVector column is declared
 // over the model itself (self-reference is house style — relations do it), so
@@ -542,6 +551,14 @@ export type DeletedAtKey<Model> = {
 export type UpdatedAtKey<Model> = KeyOfType<Model, UpdatedAtTag>;
 export type VersionKey<Model> = KeyOfType<Model, VersionTag>;
 
+// Hidden columns (specs/hidden-columns.md): subtracted from the default row
+// shape, nothing else. `NonNullable` rescue as usual — a nullable hidden
+// column is still hidden.
+export type HiddenKey<Model> = {
+  [Key in keyof Model]: NonNullable<Model[Key]> extends HiddenTag ? Key
+    : never;
+}[keyof Model];
+
 // ---- Unique key selection (specs/unique.md) ----
 // `NonNullable` rescues nullable/optional unique columns, which a plain
 // `extends` would drop (KeyOfType's `infer T | undefined` trick only handles
@@ -673,6 +690,15 @@ export type Unwrap<Wrapped, Till = never> = [Wrapped] extends [Till] ? Wrapped
     : _Wrapped extends infer X & Tag ? Unwrap<X, Till>
     : Wrapped
   : Wrapped;
+
+/** A Json column's document shape, with any tag members intersected onto it
+ * stripped. `Unwrap<T, Json<JsonPure>>` stops at the Json tag and so hands
+ * the operators whatever else the column carries — `Hidden<Json<Shape>>`
+ * would offer `__hidden` as a JSON key (specs/hidden-columns.md). The
+ * document is the shape alone. */
+export type JsonShape<Shape extends JsonPure> = Unwrap<Shape> extends
+  infer Stripped extends JsonPure ? Stripped
+  : Shape;
 
 export type UnwrapModel<Model, Nested = false> = {
   [Key in keyof Model]: Key extends ScalarKey<Model> ? Unwrap<Model[Key]>

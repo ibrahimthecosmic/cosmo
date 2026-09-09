@@ -28,7 +28,7 @@ import {
   scopeFrom,
   softDeletePredicate,
 } from './context.ts';
-import { columnOf, type RuntimeModel } from './schema.ts';
+import { columnOf, defaultProjected, type RuntimeModel } from './schema.ts';
 import {
   compileFieldCondition,
   compileWhere,
@@ -100,7 +100,7 @@ export function selectionOf(
   }
   const omit = query.omit as Rec | undefined;
   for (const [prop, column] of Object.entries(model.meta.columns)) {
-    if (column.custom !== undefined || column.decode === 'tsvector') continue;
+    if (!defaultProjected(column)) continue;
     if (omit?.[prop] === true) continue;
     selection.scalars.push({ prop });
   }

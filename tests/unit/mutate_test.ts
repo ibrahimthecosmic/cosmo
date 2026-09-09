@@ -118,11 +118,11 @@ test('mutate: update snapshots by ctid, updates through it, reads back', () => {
       '"w3" as (update "public"."users" as "u2" set "name" = $2::text ' +
       'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
       'select exists (select 1 from (select "id", "email", "name", "age", "active", "role", ' +
-      '"tags", "profile", "created_at" from "w3") as f) as __found, q.* from (select 1) as __one ' +
+      '"tags", "profile", "secret", "created_at" from "w3") as f) as __found, q.* from (select 1) as __one ' +
       'left join (select "t4"."id" as "id", "t4"."email" as "email", "t4"."name" as "name", ' +
       '"t4"."age" as "age", "t4"."active" as "active", "t4"."role" as "role", "t4"."tags" as "tags", ' +
       '"t4"."profile" as "profile", "t4"."created_at" as "createdAt" ' +
-      'from (select "id", "email", "name", "age", "active", "role", "tags", "profile", "created_at" ' +
+      'from (select "id", "email", "name", "age", "active", "role", "tags", "profile", "secret", "created_at" ' +
       'from "w3") as "t4") as q on true',
     [1, 'Bob'],
     'update',

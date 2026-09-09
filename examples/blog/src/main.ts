@@ -184,6 +184,30 @@ const olderThanAWeek = await client.post.count({
 assert.equal(olderThanAWeek, 1);
 console.log('custom columns: avatar resolved, posts ordered by age');
 
+// ── Hidden columns: written, filtered, never read by accident ────────────────
+
+// `passwordHash` is `Hidden<…>` in models.ts, so no default projection
+// carries it — the row type has no such property to read.
+await client.author.update({
+  where: { email: 'ada@example.blog' },
+  data: { passwordHash: 'argon2id$stub' },
+});
+const plain = await client.author.findOne({
+  where: { email: 'ada@example.blog' },
+});
+assert.ok(!('passwordHash' in plain!));
+// Naming it in `select` is the way to it, and it filters like any column.
+const secret = await client.author.findOne({
+  where: { email: 'ada@example.blog' },
+  select: { name: true, passwordHash: true },
+});
+assert.equal(secret!.passwordHash, 'argon2id$stub');
+assert.equal(
+  await client.author.count({ where: { passwordHash: { isNull: false } } }),
+  1,
+);
+console.log('hidden column: written and selectable, absent by default');
+
 // ── Updates: scalar-list ops, JSON patch ─────────────────────────────────────
 
 const retagged = await client.post.update({

@@ -56,6 +56,8 @@ import type {
   GroupByQuery,
   HasMany,
   HasOneThrough,
+  Hidden,
+  HiddenKey,
   I18nTable,
   Include,
   Json,
@@ -4482,3 +4484,121 @@ try {
     const _table: string | undefined = error.table;
   }
 }
+
+// ---------------- Hidden columns (specs/hidden-columns.md) -----------------
+
+// The tag subtracts a column from every default projection and changes
+// nothing else: `HiddenKey` finds it (nullable ones too — the NonNullable
+// rescue), the default row drops it, and `select` is the way back in.
+type _hid1 = Expect<Eq<HiddenKey<User>, 'resetToken'>>;
+type _hid2 = Expect<Eq<HiddenKey<ProfileM>, 'secretNote'>>;
+type _hid3 = Expect<Eq<HiddenKey<Article>, never>>;
+type _hid4 = Expect<Eq<Has<'resetToken', Result<User>>, false>>;
+type _hid5 = Expect<
+  Eq<
+    Result<User, { id: true; resetToken: true }>,
+    { id: number; resetToken: string | null }
+  >
+>;
+// Hidden columns stay scalars: the key selectors, payloads, filters and
+// ordering all keep them.
+type _hid6 = Expect<Eq<Has<'resetToken', ScalarPart<User>>, true>>;
+type _hid7 = Expect<Eq<Has<'resetToken', CreatePayload<User>>, true>>;
+type _hid8 = Expect<Eq<Has<'resetToken', UpdatePayload<User>>, true>>;
+void client.user.findMany({
+  where: { resetToken: { isNull: false } },
+  orderBy: { resetToken: 'desc' },
+  select: { id: true, resetToken: true },
+});
+void client.user.update({ where: { id: 1 }, data: { resetToken: null } });
+// A default row has no such property to read.
+const _hidRow = await client.user.findOne({ where: { id: 1 } });
+// @ts-expect-error no default projection reads a hidden column
+_hidRow?.resetToken;
+// Nor does an `omit` row (default minus omissions) or an include's default
+// shape on the far side of a relation.
+const _hidOmit = await client.user.findOne({
+  where: { id: 1 },
+  omit: { name: true },
+});
+// @ts-expect-error omit narrows the default row; hidden is already out
+_hidOmit?.resetToken;
+const _hidInclude = await client.user.findOne({
+  where: { id: 1 },
+  include: { Profile: true },
+});
+// @ts-expect-error the relation's default shape drops its hidden column
+_hidInclude?.Profile?.secretNote;
+type _hid9 = Expect<
+  Eq<
+    Has<
+      'secretNote',
+      NonNullable<
+        Result<User, undefined, undefined, { Profile: true }>['Profile']
+      >
+    >,
+    false
+  >
+>;
+// Selecting through the relation reaches it.
+const _hidNested = await client.user.findOne({
+  where: { id: 1 },
+  select: { id: true, Profile: { select: { secretNote: true } } },
+});
+const _hidNestedValue: string | null | undefined = _hidNested?.Profile
+  ?.secretNote;
+
+// Composition: Hidden is orthogonal, so the column keeps its family's
+// carrier and operators — and a non-nullable one is still required on
+// create (nullability goes outside: `Nullable<Hidden<T>>`).
+interface Vault {
+  id: PKey<Auto<Numeric<number>>>;
+  label: string;
+  token: Hidden<Unique<UUID>>;
+  digits: Hidden<Numeric<number>>;
+  payload: Hidden<Json<{ pin: string }>>;
+  rotatedAt: Nullable<Hidden<Date>>;
+}
+type _hid10 = Expect<Eq<Result<Vault>, { id: number; label: string }>>;
+type _hid11 = Expect<
+  Eq<
+    Result<Vault, { token: true; digits: true; payload: true }>,
+    { token: string; digits: number; payload: { pin: string } }
+  >
+>;
+type _hid12 = Expect<Eq<UniqueWhere<Vault>['token'], string | undefined>>;
+const _hidCreate: CreatePayload<Vault> = {
+  label: 'primary',
+  token: '0b8d1a1e-0000-4000-8000-000000000000',
+  digits: 4,
+  payload: { pin: '0000' },
+};
+// @ts-expect-error a hidden column is still a required column
+const _hidCreateMissing: CreatePayload<Vault> = {
+  label: 'primary',
+  digits: 4,
+  payload: { pin: '0000' },
+};
+// The Json shape drives the operators after the tag is stripped: `__hidden`
+// is a column fact, never a key of the document (core.ts#JsonShape).
+const _hidWhere: Where<Vault> = {
+  digits: { gte: 4 },
+  payload: {
+    as: 'object',
+    where: { filter: { key: 'pin', condition: { eq: '0000' } } },
+  },
+  rotatedAt: { isNull: true },
+};
+const _hidJsonEq: Where<Vault> = {
+  payload: { as: 'object', where: { eq: { pin: '0000' } } },
+};
+// The update side threads the same stripped shape: `patch` paths are the
+// document's keys, and whole replacement takes the document alone.
+const _hidJsonPatch: UpdatePayload<Vault> = {
+  payload: { patch: [{ path: '.pin', value: '1234' }] },
+};
+const _hidJsonWhole: UpdatePayload<Vault> = { payload: { pin: '1234' } };
+const _hidJsonBadPath: UpdatePayload<Vault> = {
+  // @ts-expect-error '__hidden' is a column fact, not a key of the document
+  payload: { patch: [{ path: '.__hidden', value: true }] },
+};

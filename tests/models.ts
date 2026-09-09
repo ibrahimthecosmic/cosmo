@@ -16,6 +16,7 @@ import type {
   HasManyThrough,
   HasOne,
   HasOneThrough,
+  Hidden,
   I18nTable,
   Int4Range,
   Int8Range,
@@ -57,6 +58,9 @@ interface User {
     theme: string;
     notifications: boolean;
   }>;
+  // A hidden column (specs/hidden-columns.md): filters, sorts and writes
+  // like any other, but no default projection reads it.
+  resetToken: Nullable<Hidden<string>>;
 
   createdAt: Auto<Date>;
   updatedAt: Auto<Date>;
@@ -115,6 +119,9 @@ interface Profile {
   age: Nullable<Numeric<number>>;
   bio: Nullable<string>;
   image: Nullable<string>;
+  // Hidden on the far side of a relation: `include: { Profile: true }` takes
+  // the default shape, so it drops this too.
+  secretNote: Nullable<Hidden<string>>;
 
   createdAt: Auto<Date>;
   updatedAt: Auto<Date>;

@@ -7,7 +7,7 @@
 // no member ever holds references into another member's emitted objects
 // (participants decode without mutating the rows and copy the object
 // carriers they would otherwise share).
-import type { RuntimeModel } from './schema.ts';
+import { defaultProjected, type RuntimeModel } from './schema.ts';
 import type { Snapshot } from './snapshot.ts';
 
 type Rec = Record<string, unknown>;
@@ -126,13 +126,12 @@ export type ShareScope =
     keep: ReadonlySet<string>;
   };
 
-/** Props a projectionless query selects (compile.ts#selectionOf): every
- * non-custom, non-tsvector column. */
+/** Props a projectionless query selects — schema.ts#defaultProjected, the
+ * same rule compile.ts#selectionOf applies. */
 function defaultProps(model: RuntimeModel): string[] {
   const props: string[] = [];
   for (const [prop, column] of Object.entries(model.meta.columns)) {
-    if (column.custom !== undefined || column.decode === 'tsvector') continue;
-    props.push(prop);
+    if (defaultProjected(column)) props.push(prop);
   }
   return props;
 }

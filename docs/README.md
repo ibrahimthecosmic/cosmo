@@ -20,6 +20,7 @@ you need the exact rule.
 | [Raw SQL](raw-sql.md)                               | `$sql` predicates and order expressions inside typed queries; `$raw` typed reads over your own `SELECT`; what stays `$execute`. |
 | [Opaque columns and vectors](extensible-scalars.md) | Types cosmo has no family for: the `Opaque` pass-through, typed codecs, and pgvector `Vector` distance queries.                 |
 | [Timestamps and versions](timestamps-versions.md)   | `UpdatedAt` and `Version`: columns cosmo writes on every create and update, and `ifVersion` optimistic locking.                 |
+| [Hidden columns](hidden-columns.md)                 | `Hidden`: a column no default projection reads — declaring one, reaching it with `select`, what stays unchanged.                |
 | [Streaming reads](streaming-reads.md)               | `findMany({ stream: true })`: walk a large result with `for await`, chunk size, early exit, transactions, what it excludes.     |
 
 ## The snippets are checked

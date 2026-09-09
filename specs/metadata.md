@@ -98,9 +98,10 @@ type CosmoMetadata = {
   | tsvector | scalarList:<inner>`),
   `nullable`, `auto` (DB-supplied: serial/identity/default — excluded from
   create requirements), `generated` (stored generated column — never in
-  payloads), plus per-family extras: `srid` for geo columns, `dims` for
-  `vector(n)` columns (`extensible-scalars.md`), `members` reference for enums,
-  `weights`/`sources` for tsvector.
+  payloads), `hidden` (declared `Hidden<T>` — out of every default projection,
+  `hidden-columns.md`), plus per-family extras: `srid` for geo columns, `dims`
+  for `vector(n)` columns (`extensible-scalars.md`), `members` reference for
+  enums, `weights`/`sources` for tsvector.
 - **Keys**: `primaryKey` (ordered column list), `uniques` (labeled groups — the
   `Unique<T, Group>` labels; single-column uniques are singleton groups),
   `partitionKey` (when `PartitionKey` is tagged), `deletedAt` (the soft-delete

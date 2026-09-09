@@ -45,6 +45,9 @@ export type ColumnMeta = {
   /** Custom columns (specs/custom-columns.md): `app` never reaches SQL and
    * resolves via `CustomConfig`; `sql` interpolates the configured fragment. */
   custom?: 'app' | 'sql';
+  /** Declared `Hidden<T>` (specs/hidden-columns.md): out of every default
+   * projection; an explicit `select` still reaches it. */
+  hidden?: boolean;
   /** TsVector source property keys (specs/full-text-search.md). */
   sources?: readonly string[];
   /** TsVector per-source weights, keyed by source property. */

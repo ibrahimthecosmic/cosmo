@@ -19,6 +19,7 @@ export interface AuthorsBase {
   email: Unique<string>;
   name: string;
   createdAt: Auto<Date>;
+  passwordHash: Nullable<string>;
 
   Comments: HasMany<CommentsBase, 'Author'>;
   Posts: HasMany<PostsBase, 'Author'>;

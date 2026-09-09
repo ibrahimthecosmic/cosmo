@@ -158,6 +158,24 @@ class Extractor {
       const type = this.typeOfSymbol(prop);
       const nonNull = type.getNonNullableType();
 
+      // Hidden (specs/hidden-columns.md) subtracts a column from every
+      // default projection, so it only means something on a column that
+      // would otherwise be in one.
+      if (hasProp(nonNull, '__hidden')) {
+        if (
+          hasProp(nonNull, '__tsVector') || hasProp(nonNull, '__custom') ||
+          hasProp(nonNull, '__customSql') || isRelation(nonNull)
+        ) {
+          throw new CliError(
+            `cosmo: ${handle.key}.${name}: Hidden marks a scalar column — relations, Custom / CustomSql and TsVector columns are already out of every default projection (specs/hidden-columns.md)`,
+          );
+        }
+        if (hasProp(nonNull, '__pKey')) {
+          throw new CliError(
+            `cosmo: ${handle.key}.${name}: a primary-key column cannot be Hidden — row identity rides every projection (specs/hidden-columns.md)`,
+          );
+        }
+      }
       if (hasProp(nonNull, '__tsVector')) {
         columns[name] = this.tsVectorColumn(name, prop, nonNull, handle, i18n);
         continue;
@@ -289,6 +307,7 @@ class Extractor {
         generated: cached.generated,
         ...(srid !== undefined ? { srid } : {}),
         ...(dims !== undefined ? { dims } : {}),
+        ...(hasProp(nonNull, '__hidden') ? { hidden: true } : {}),
       },
     };
   }

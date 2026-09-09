@@ -62,6 +62,57 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Hidden columns (backlog B18, 2026-09-09)
+
+`specs/hidden-columns.md`, `docs/hidden-columns.md`. B18 asked for Prisma's
+client-level `omit` map. It cannot be built as asked: cosmo's clients name their
+models explicitly (`createClient<Models, Lang>`), TypeScript has no partial
+type-argument inference (probed), so an options-borne omit map could only reach
+the type layer as a third written-out type argument on every call site.
+Interviewed the choice and landed the tag instead — the declaration belongs with
+the column, and the tag rides the path `Custom` / `CustomSql` / `TsVector`
+already use.
+
+- **Type layer.** `HiddenTag` / `Hidden<Type>` / `HiddenKey<Model>` in `core.ts`
+  (unparameterized, so `Unwrap`'s catch-all strips it and the tag composes:
+  `Hidden<Unique<UUID>>`, `Nullable<Hidden<Date>>`). The whole feature is one
+  subtraction: `DefaultResult` in `results.ts` omits `HiddenKey<Model>`
+  alongside the three exclusions already there, and every surface built on the
+  default row inherits it — reads, mutation returns, `omit` rows, relation
+  defaults, streams, live emissions.
+- **A Json bug the tag exposed.** `WhereCondition` / `UpdatePayload` infer a
+  Json column's shape with `Unwrap<T, Json<JsonPure>>`, which stops at the Json
+  tag and so kept every _other_ tag intersected onto the column — the shape
+  drove `JsonObjectFilter`'s `filter.key` and `JsonUpdate`'s whole replacement,
+  so `__hidden` (or `__auto`) showed up as a document key and no object literal
+  could satisfy the replacement arm. `core.ts#JsonShape` strips them at both
+  sites. That is what `docs/from-prisma.md`'s "a partial object is not the
+  shape" line was actually pinning; it now says the true thing (whole
+  replacement replaces, `patch` changes one path).
+- **Runtime.** One predicate, `schema.ts#defaultProjected`, is now the single
+  answer to "does a projectionless query read this column" —
+  `compile.ts#selectionOf` and `share.ts#defaultProps` both ask it, which is the
+  drift those two had been risking by spelling the rule twice.
+- **CLI.** `extract.ts` records `ColumnMeta.hidden` and rejects the tag where it
+  is a no-op or a hazard: primary keys (row identity rides every projection),
+  and `Custom` / `CustomSql` / `TsVector` columns and relations (already
+  opt-in). Artifact format version unchanged — the field is additive and the
+  source hash guards the pair.
+- **Free property worth knowing.** A hidden column is absent from the statement,
+  so it is absent from the footprint: a transaction touching only hidden columns
+  marks nothing and refreshes no default subscription. Pinned in
+  `tests/unit/compile_test.ts` (footprint) and e2e in `hidden_test.ts` against
+  the FULL-identity table (only FULL gives the matcher a verifiable
+  changed-column set).
+- **Tests.** `tests/type-tests.ts` "Hidden columns" (shared-fixture columns on
+  `User`/`Profile` plus a local `Vault` for composition and create
+  requiredness), unit pins in `compile_test.ts` / `share_test.ts`, four
+  rejection steps in `generate_test.ts`, and `tests/integration/hidden_test.ts`
+  (six steps, pull → generate → client, including the live step). The blog
+  example gained a migration, an `authors.password_hash` declared
+  `Nullable<Hidden<string>>` and a step in `main.ts`, so CI runs the feature on
+  both runtimes.
+
 ## Live-test stability (backlog B32, 2026-09-09)
 
 Two `live_test.ts` share-group steps timed out waiting for `data` in about one

@@ -24,6 +24,7 @@ import type {
   Interval,
   Json,
   JsonPure,
+  JsonShape,
   KeyOfType,
   NullableKey,
   Numeric,
@@ -237,7 +238,7 @@ export type WhereCondition<Model> = {
     ? Unwrap<T, ScalarList<PGScalar>> extends ScalarList<infer Type>
       ? ScalarListOperators<Unwrap<Type>>
     : Unwrap<T, Json<JsonPure>> extends Json<infer Shape extends JsonPure>
-      ? JsonOperators<Shape>
+      ? JsonOperators<JsonShape<Shape>>
       // The tag-check group — scalar families (specs/scalars.md) and Enum
       // (specs/enums.md). Must run before the plain-unwrap fallthrough: fully
       // unwrapped, these carriers are bare strings and would leak
@@ -686,7 +687,7 @@ export type UpdatePayload<
         NonNullable<Model[Key]>,
         Json<JsonPure>
       > extends Json<infer Shape extends JsonPure> ?
-          | JsonUpdate<Shape>
+          | JsonUpdate<JsonShape<Shape>>
           | Extract<_ScalarPart[Key], null>
       : _ScalarPart[Key] extends
         | infer X

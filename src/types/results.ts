@@ -7,6 +7,7 @@ import type {
   CustomKey,
   CustomSqlKey,
   DecimalTag,
+  HiddenKey,
   RelationPart,
   Scalar,
   ScalarPart,
@@ -55,13 +56,18 @@ export interface RowStream<R> extends AsyncIterable<R> {
 
 // The default (no `select`) row shape: every scalar column except `Custom<T>`
 // ones — computed / externally-sourced columns are opt-in via explicit
-// `select`, so a plain read never implies the external round-trip — and
-// TsVector columns, which are filter/order-only and never in any result
-// (specs/full-text-search.md).
+// `select`, so a plain read never implies the external round-trip — TsVector
+// columns, which are filter/order-only and never in any result
+// (specs/full-text-search.md), and `Hidden<T>` ones, which a read reaches
+// only by naming them (specs/hidden-columns.md). Every surface built on the
+// default row inherits all three exclusions.
 type DefaultResult<Model> = UnwrapModel<
   Omit<
     ScalarPart<Model>,
-    CustomKey<Model> | CustomSqlKey<Model> | TsVectorKey<Model>
+    | CustomKey<Model>
+    | CustomSqlKey<Model>
+    | TsVectorKey<Model>
+    | HiddenKey<Model>
   >
 >;
 

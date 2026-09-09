@@ -4,7 +4,7 @@ import type { CosmoMetadata } from 'cosmo';
 export const metadata = {
   version: 1,
   sourceHash:
-    '5ad7144a03655f8414d534bca708d10056d9e0ef1249951da315760926f71538',
+    '61125fc89787305cc543354e782538f6a7480c274241c3dd8bfc78e78eed66d4',
   models: {
     author: {
       table: 'authors',
@@ -19,6 +19,15 @@ export const metadata = {
           auto: false,
           generated: false,
           custom: 'app',
+        },
+        passwordHash: {
+          column: 'password_hash',
+          pgType: 'text',
+          decode: 'string',
+          nullable: true,
+          auto: false,
+          generated: false,
+          hidden: true,
         },
         id: {
           column: 'id',

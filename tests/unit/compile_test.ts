@@ -4,6 +4,7 @@
 // cursor keysets.
 import { test } from '../runtime.ts';
 import {
+  assert,
   assertEq,
   assertSql,
   assertThrowsMessage,
@@ -12,6 +13,7 @@ import {
   model,
   schemaFor,
 } from './util.ts';
+import type { Footprint } from '../../src/client/footprint.ts';
 import {
   compileCount,
   compileFindMany,
@@ -24,6 +26,66 @@ test('read: bare findMany projects every non-internal column', () => {
     'select "t0"."id" as "id", "t0"."label" as "label" from "public"."tags" as "t0"',
     [],
     'bare findMany',
+  );
+});
+
+test('read: a hidden column is out of the default projection, in on select', () => {
+  // specs/hidden-columns.md: the column is physically there (the update
+  // pin above lists it) but no default projection reads it — at the root,
+  // through `omit`, or inside a relation lateral.
+  const bare = compileFindMany(ctx(), model('user'), {}).statement;
+  assertEq(
+    (bare as unknown as { strings: string[] }).strings.join('?').includes(
+      '"secret"',
+    ),
+    false,
+    'bare findMany never reads the hidden column',
+  );
+  assertSql(
+    compileFindOne(ctx(), model('user'), {
+      where: { id: 1 },
+      select: { id: true, secret: true },
+    }).statement,
+    'select "t0"."id" as "id", "t0"."secret" as "secret" ' +
+      'from "public"."users" as "t0" where "t0"."id" = $1 limit 1',
+    [1],
+    'select reaches it',
+  );
+  // It filters and sorts like any column.
+  assertSql(
+    compileFindMany(ctx(), model('user'), {
+      where: { secret: { startsWith: 'sk_' } },
+      orderBy: { secret: 'desc' },
+      select: { id: true },
+    }).statement,
+    'select "t0"."id" as "id" from "public"."users" as "t0" ' +
+      'where "t0"."secret" like $1 order by "t0"."secret" desc',
+    ['sk\\_%'],
+    'where + orderBy',
+  );
+});
+
+test('read: a hidden column stays out of the footprint until selected', () => {
+  // specs/hidden-columns.md "Live queries": the statement never reads the
+  // column, so it is not in the read set a mark is matched against — a
+  // transaction touching only it leaves a default subscription alone.
+  const bare: Footprint = new Map();
+  compileFindMany(ctx({ footprint: bare }), model('user'), {});
+  const users = bare.get('public.users')!;
+  assert(users.columns !== 'all', 'the read set is knowable');
+  assertEq(
+    (users.columns as Set<string>).has('secret'),
+    false,
+    'a default projection never footprints the hidden column',
+  );
+  const selected: Footprint = new Map();
+  compileFindMany(ctx({ footprint: selected }), model('user'), {
+    select: { id: true, secret: true },
+  });
+  assertEq(
+    ((selected.get('public.users')!).columns as Set<string>).has('secret'),
+    true,
+    'selecting it puts it in the read set',
   );
 });
 

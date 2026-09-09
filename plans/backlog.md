@@ -40,14 +40,6 @@ spec or a small change. To be picked up one at a time.
 - **Candidate fix:** `generate --validators` emitting Zod (or Standard Schema)
   objects per model from the metadata artifact, alongside `--classes`.
 
-### B18 — Client-level default `omit`
-
-- **What a user hits:** columns like password hashes must be omitted on every
-  read by hand. Prisma offers a global `omit` in client options.
-- **Candidate fix:** `createClient({ omit: { user: { passwordHash: true } } })`
-  applied to every default projection; an explicit `select` still reaches the
-  column. Type-layer change: default `Result` drops the omitted keys.
-
 ### B19 — Transaction ergonomics: retry, timeouts, cancellation
 
 - **What a user hits:** no retry on `40001`/`40P01`, no per-transaction
@@ -128,20 +120,23 @@ index holds no rows" non-goal of `subscriptions.md`.
   live-query contract.
 
 Suggested order: the B22 relay waits for a deployment that needs it; B19 is the
-next user-visible gap. Landed 2026-09-09: B32 (the two share-group live steps
-wait on causes, not the clock — `atLeast()` count waits, the resolver hook as
-the in-flight signal, a metrics drain for the throttle windows). Landed
-2026-09-07: B15 (streaming reads — `findMany({ stream })` over the driver's
-cursor; `specs/streaming-reads.md`), B17 (`UpdatedAt` / `Version` tags with
-`ifVersion`; `specs/timestamps-versions.md`), B14 (extensible scalars — `Opaque`
-pass-through + typed codecs, pgvector `Vector`; `specs/extensible-scalars.md`),
-B13 (raw SQL inside typed queries — `where.$sql` / `orderBy.$sql` builders and
-`$raw` sources; `specs/raw-sql.md`), B31 (self-write images on default-identity
-tables). Landed: B11 (typed errors) and B12 (observability) 2026-09-05 —
-`specs/errors.md`, `specs/observability.md`; B23 (redundant-mark dedup, by
-snapshot visibility rather than LSN) and B24 (count reuse) 2026-09-06 —
-`specs/subscriptions.md` "Redundant marks" / "Count reuse"; B25 (late joiners),
-B26 (raw-hash fast path) and B27 (copy-on-share decode instead of per-rider
-`structuredClone`) 2026-09-06 — `specs/subscription-index.md` "Late joiners" /
-"Emit suppression" / "Execution flow". B27's timer-wheel and waiter-queue ideas
-were measured and dropped (`plans/implementation-state.md`).
+next user-visible gap. Landed 2026-09-09: B18 (hidden columns — a `Hidden<T>`
+column tag instead of a client-level `omit` map, which TypeScript cannot infer
+beside an explicit `Models`; `specs/hidden-columns.md`), B32 (the two
+share-group live steps wait on causes, not the clock — `atLeast()` count waits,
+the resolver hook as the in-flight signal, a metrics drain for the throttle
+windows). Landed 2026-09-07: B15 (streaming reads — `findMany({ stream })` over
+the driver's cursor; `specs/streaming-reads.md`), B17 (`UpdatedAt` / `Version`
+tags with `ifVersion`; `specs/timestamps-versions.md`), B14 (extensible scalars
+— `Opaque` pass-through + typed codecs, pgvector `Vector`;
+`specs/extensible-scalars.md`), B13 (raw SQL inside typed queries — `where.$sql`
+/ `orderBy.$sql` builders and `$raw` sources; `specs/raw-sql.md`), B31
+(self-write images on default-identity tables). Landed: B11 (typed errors) and
+B12 (observability) 2026-09-05 — `specs/errors.md`, `specs/observability.md`;
+B23 (redundant-mark dedup, by snapshot visibility rather than LSN) and B24
+(count reuse) 2026-09-06 — `specs/subscriptions.md` "Redundant marks" / "Count
+reuse"; B25 (late joiners), B26 (raw-hash fast path) and B27 (copy-on-share
+decode instead of per-rider `structuredClone`) 2026-09-06 —
+`specs/subscription-index.md` "Late joiners" / "Emit suppression" / "Execution
+flow". B27's timer-wheel and waiter-queue ideas were measured and dropped
+(`plans/implementation-state.md`).
