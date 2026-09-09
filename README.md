@@ -96,7 +96,11 @@ type-checked against the example schema:
 [translated columns](docs/i18n.md), [soft delete](docs/soft-delete.md),
 [durable slots](docs/durable-slots.md),
 [custom columns](docs/custom-columns.md), [migrations](docs/migrations.md),
-[errors](docs/errors.md) and [observability](docs/observability.md).
+[errors](docs/errors.md), [observability](docs/observability.md),
+[raw SQL](docs/raw-sql.md),
+[opaque columns and vectors](docs/extensible-scalars.md),
+[timestamps and versions](docs/timestamps-versions.md) and
+[streaming reads](docs/streaming-reads.md).
 
 ## Install (from GitHub — not published to npm)
 
