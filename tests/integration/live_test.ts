@@ -32,8 +32,10 @@ interface Watched {
 }
 
 /** Attach to every subscription event; `next()` resolves on the next event
- * of a type from the moment of the call, `quiet()` asserts none arrives. */
-function watch(sub: Loose, label = 'sub') {
+ * of a type from the moment of the call, `atLeast()` on a count reached,
+ * `quiet()` asserts none arrives. `budgetMs` is this watcher's default wait —
+ * raise it for a client whose statements are deliberately slow. */
+function watch(sub: Loose, label = 'sub', budgetMs = 8000) {
   const events: Watched[] = [];
   const waiters: {
     predicate: (event: Watched) => boolean;
@@ -54,7 +56,7 @@ function watch(sub: Loose, label = 'sub') {
   return {
     events,
     sub,
-    next(type: string, timeoutMs = 8000): Promise<Watched> {
+    next(type: string, timeoutMs = budgetMs): Promise<Watched> {
       return new Promise((resolve, reject) => {
         const timer = setTimeout(
           () =>
@@ -90,10 +92,25 @@ function watch(sub: Loose, label = 'sub') {
     },
     /** First event of `type`, past or future — for waits that race the
      * action that caused them (transport errors vs. the initial data). */
-    seen(type: string, timeoutMs = 8000): Promise<Watched> {
+    seen(type: string, timeoutMs = budgetMs): Promise<Watched> {
       const past = events.find((e) => e.type === type);
       if (past !== undefined) return Promise.resolve(past);
       return this.next(type, timeoutMs);
+    },
+    /** The `n`th event of `type`, past or future. Unlike `next()` this cannot
+     * miss an emission that landed before the wait was registered, so a wait
+     * that follows a sleep — or any await that lets the event loop run — says
+     * "reach this many" instead of "one more from now". */
+    async atLeast(
+      type: string,
+      n: number,
+      timeoutMs = budgetMs,
+    ): Promise<Watched> {
+      const deadline = Date.now() + timeoutMs;
+      while (this.count(type) < n) {
+        await this.next(type, Math.max(deadline - Date.now(), 0));
+      }
+      return events.filter((e) => e.type === type)[n - 1];
     },
   };
 }
@@ -2519,17 +2536,36 @@ test('M4 live queries', async (t) => {
             orderBy: { id: 'asc' },
             select: { id: true, totalFBFriends: true },
           };
+          // Every wait here rides a resolver that sleeps 300ms per call
+          // while armed; budget for that, not for a fast statement.
           const fA = watch(
             flaky.user.findMany({ ...query, subscribe: true }),
             'fA',
+            20000,
           );
           const fB = watch(
             flaky.user.findMany({ ...query, subscribe: { throttle: 400 } }),
             'fB',
+            20000,
           );
           let fC: Loose;
           let badA: Loose;
           let badB: Loose;
+          // Wait for this client to go quiet rather than for a fixed stretch:
+          // the windows here are 40ms and 400ms, and a refresh, ride or mark
+          // still in the pipe would land in the next scenario's counts.
+          const drain = async () => {
+            const live = () => flaky.$metrics().live;
+            for (;;) {
+              const m = live();
+              await sleep(600);
+              const n = live();
+              if (
+                n.refreshes === m.refreshes && n.rides === m.rides &&
+                n.marks === m.marks
+              ) return;
+            }
+          };
           await Promise.all([fA.seen('data'), fB.seen('data')]);
           try {
             // This client's own replication stream races the first write.
@@ -2545,7 +2581,7 @@ test('M4 live queries', async (t) => {
               await sleep(50);
               assert(n++ < 60, 'rider twin never caught up');
             }
-            await sleep(500); // drain both windows
+            await drain();
 
             // Rider-only finish failure: the leader's resolver call succeeds,
             // the rider's throws — leader data, rider error, and the rider
@@ -2561,7 +2597,7 @@ test('M4 live queries', async (t) => {
               fA.count('data') === fAData + 1,
               'leader unaffected by rider failure',
             );
-            await sleep(500);
+            await drain();
 
             // Leader finish failure: riders still get their data; the leader
             // emits error and its own next window retries.
@@ -2572,7 +2608,7 @@ test('M4 live queries', async (t) => {
             await fB.next('data');
             await fA.next('data'); // the walker's retry window
             assert(fA.count('data') === fAData + 1, 'leader recovered');
-            await sleep(500);
+            await drain();
 
             // Destroyed mid-ride: the leader's finish destroys the rider after
             // it was collected — its emit is skipped and its ride closes on a
@@ -2591,19 +2627,32 @@ test('M4 live queries', async (t) => {
             fC = watch(
               flaky.user.findMany({ ...query, subscribe: { throttle: 400 } }),
               'fC',
+              20000,
             );
             await fC.seen('data');
-            await sleep(500);
+            await drain();
             fAData = fA.count('data');
             const fCData = fC.count('data');
             slowUntil = Date.now() + 2000;
+            // The hook fires inside the resolver, so the first refresh is
+            // provably past dispatch when the second write commits: a
+            // wall-clock wait let a late mark coalesce into that refresh
+            // under load, and one refresh emits once, not twice.
+            const inFlight = new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(
+                () => reject(new Error('the churn refresh never dispatched')),
+                20000,
+              );
+              onCall = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+            });
             await admin`update users set nickname = nickname where id = 1`;
-            await sleep(200); // in flight (the resolver sleeps 300ms per call)
+            await inFlight;
             await admin`update users set nickname = nickname where id = 1`;
-            await fA.next('data', 10000);
-            await fC.next('data', 10000);
-            await fA.next('data', 10000);
-            await fC.next('data', 10000);
+            await fA.atLeast('data', fAData + 2);
+            await fC.atLeast('data', fCData + 2);
             slowUntil = 0;
             assert(
               fA.count('data') === fAData + 2 &&
@@ -2664,7 +2713,8 @@ test('M4 live queries', async (t) => {
           };
           const open: Loose[] = [];
           const sub = (subscription: Loose, label: string) => {
-            const w = watch(subscription, label);
+            // pg_sleep(0.4) per row per statement — every wait needs room.
+            const w = watch(subscription, label, 20000);
             open.push(w);
             return w;
           };
@@ -2680,6 +2730,13 @@ test('M4 live queries', async (t) => {
                 n.refreshes === m.refreshes && n.rides === m.rides &&
                 n.marks === m.marks
               ) return;
+            }
+          };
+          /** Poll a condition instead of guessing at it with the clock. */
+          const until = async (ready: () => boolean, what: string) => {
+            for (let n = 0; !ready(); n++) {
+              assert(n < 2000, what);
+              await sleep(10);
             }
           };
           const expect = (
@@ -2851,18 +2908,19 @@ test('M4 live queries', async (t) => {
               }
               await settle();
             }
-            // How long the slow statement takes here, to place writes and
-            // subscriptions inside it.
-            const started = Date.now();
-            fa.sub.reload();
-            await fa.next('data', 20000);
-            const flight = Date.now() - started;
-            await settle();
-
             before = live();
+            const faData = fa.count('data');
+            const fbData = fb.count('data');
             await admin`update friend_ships set note = 'late-slim'
                         where user_id = 1 and friend_id = 2`;
-            await sleep(flight / 2); // fa's slim statement is in flight (fb rides)
+            // Subscribe inside fa's slim statement: the counter is bumped at
+            // dispatch, so this waits for that flight rather than guessing at
+            // it with the clock — overshooting used to leave `fresh` leading
+            // a flight of its own with nothing to join.
+            await until(
+              () => live().refreshes > before.refreshes,
+              'fa never led the slim refresh',
+            );
             const fresh = sub(
               slow.friendShip.findMany({
                 ...fsQuery,
@@ -2871,9 +2929,9 @@ test('M4 live queries', async (t) => {
               'fresh',
             );
             await Promise.all([
-              fa.next('data', 20000),
-              fb.next('data', 20000),
-              fresh.seen('data', 20000),
+              fa.atLeast('data', faData + 1),
+              fb.atLeast('data', fbData + 1),
+              fresh.seen('data'),
             ]);
             expect(before, 2, 1, 'fresh member leads despite the flight');
             assert(

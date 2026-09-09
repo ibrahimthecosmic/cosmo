@@ -62,6 +62,34 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Live-test stability (backlog B32, 2026-09-09)
+
+Two `live_test.ts` share-group steps timed out waiting for `data` in about one
+in three full gate runs while passing solo every time. Both causes were
+wall-clock waits standing in for a cause, and both are gone:
+
+- `watch()` grew `atLeast(type, n)` — the `n`th event of a type, past or future.
+  `next()` only sees events that arrive after the call, so any wait that follows
+  a sleep can miss the emission it is waiting for and then block for its whole
+  budget. That was the late-joiner failure: `sleep(flight / 2)` (half of a
+  previously measured flight) overshot under load, fa/fb had already emitted,
+  and their `next('data', 20000)` waited for an emission that would never come.
+- "mid-ride churn" armed its slow resolver, wrote, slept 200ms and wrote again,
+  assuming the first refresh had dispatched. Under load the second mark could
+  arrive first, both marks coalesced into one refresh, and one refresh emits
+  once — so the second pair of waits timed out. The controllable resolver
+  already has a one-shot hook; the test now waits for it, which fires inside the
+  refresh and so proves dispatch. Either way the assertion holds: a mark landing
+  during the finish phase reschedules, a later one leads its own refresh, and
+  both paths emit twice.
+- The step's four `sleep(500)` "drain the windows" waits became a `drain()` that
+  polls `$metrics().live` until refreshes, rides and marks all hold still, and
+  the two slow clients' watchers carry 20 s default budgets (the resolver sleeps
+  300ms per call, `pg_sleep(0.4)` runs per row).
+
+Removing the flight measurement also cut the late-joiner step from ~14 s to 10
+s. Nothing in `src/` changed.
+
 ## Streaming reads (backlog B15, 2026-09-07)
 
 `specs/streaming-reads.md`, guide `docs/streaming-reads.md`.

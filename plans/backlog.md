@@ -119,17 +119,6 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** requires the previous payload retained per
   subscription; `subscriptions.md` "Emissions: full results".
 
-### B32 — Share-group live steps are timing-sensitive under the full gate
-
-- **What a user hits:** nothing — a test-suite friction. Under a full
-  `deno task test:coverage` run two `live_test.ts` share-group steps ("late
-  joiners ride the statement in flight", "failure isolation, mid-ride churn")
-  occasionally time out waiting for `data` (10 s budgets, ~14 s under load);
-  both pass solo every time. Seen 2026-09-07, twice in six gate runs.
-- **Candidate fix:** raise those steps' `next('data', …)` budgets or drive the
-  churn with explicit refresh awaits instead of wall-clock waits; until then
-  re-run the gate once before treating a failure there as real.
-
 ### B30 — Invalidation-backed read cache (needs a decision)
 
 - **What it would give:** `cache: { ttl }` on non-live reads whose entries are
@@ -138,11 +127,13 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: the B22 relay waits for a deployment that needs it; B18/B19 are
-the next user-visible gaps. Landed 2026-09-07: B15 (streaming reads —
-`findMany({ stream })` over the driver's cursor; `specs/streaming-reads.md`),
-B17 (`UpdatedAt` / `Version` tags with `ifVersion`;
-`specs/timestamps-versions.md`), B14 (extensible scalars — `Opaque`
+Suggested order: the B22 relay waits for a deployment that needs it; B19 is the
+next user-visible gap. Landed 2026-09-09: B32 (the two share-group live steps
+wait on causes, not the clock — `atLeast()` count waits, the resolver hook as
+the in-flight signal, a metrics drain for the throttle windows). Landed
+2026-09-07: B15 (streaming reads — `findMany({ stream })` over the driver's
+cursor; `specs/streaming-reads.md`), B17 (`UpdatedAt` / `Version` tags with
+`ifVersion`; `specs/timestamps-versions.md`), B14 (extensible scalars — `Opaque`
 pass-through + typed codecs, pgvector `Vector`; `specs/extensible-scalars.md`),
 B13 (raw SQL inside typed queries — `where.$sql` / `orderBy.$sql` builders and
 `$raw` sources; `specs/raw-sql.md`), B31 (self-write images on default-identity
