@@ -89,7 +89,7 @@ unknown query keys.
 signal?.throwIfAborted();
 // …then, around the await:
 const statement = compiled.statement; // a driver PendingQuery
-const onAbort = () => statement.cancel();
+const onAbort = () => cancelStatement(statement);
 signal.addEventListener('abort', onAbort, { once: true });
 try {
   return await statement;
@@ -107,6 +107,16 @@ without ever being sent; a query already sent gets a `CancelRequest` on a fresh
 connection, and the backend raises `57014` on it. Either way the statement's
 promise rejects, and the `throwIfAborted` in the catch replaces that rejection
 with the caller's reason — `57014` never surfaces from a cancel cosmo asked for.
+
+`cancel()` hands back the promise for that second connection (driver fork
+v3.7.4+), and cosmo swallows it — `cancelStatement` is
+`Promise.resolve(statement.cancel()).catch(() => {})`. It rejects when the
+CancelRequest's connection cannot be opened, and a dropped rejection is an
+`unhandledRejection`, fatal on Node by default: a cancel that could not be
+delivered would crash the process instead of surfacing as the abort the caller
+already gets. A failed CancelRequest is not reported separately — the abort is
+the caller's answer, and the statement it could not cancel still rejects or
+resolves on its own.
 
 ### Where it is honored
 

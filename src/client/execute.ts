@@ -113,9 +113,21 @@ interface Cursorable {
   cursor(rows: number): AsyncIterable<Rec[]>;
 }
 
-/** …and as far as cancellation needs it. */
+/** …and as far as cancellation needs it. The driver hands back the promise
+ * for the second connection a CancelRequest opens (fork v3.7.4+; earlier
+ * versions returned `null`). */
 interface Cancelable {
-  cancel(): void;
+  cancel(): Promise<void> | void;
+}
+
+/** Cancel one dispatched statement, swallowing the CancelRequest's own
+ * failure: that promise rejects when the second connection it needs cannot be
+ * opened, and an unhandled rejection is fatal on Node by default. The caller
+ * is already getting the abort as its rejection — a cancel that could not be
+ * delivered adds nothing but a crash. */
+function cancelStatement(statement: Fragment): void {
+  Promise.resolve((statement as unknown as Cancelable).cancel())
+    .catch(() => {});
 }
 
 /** The effective signal for one statement: the query's own, the scope's (a
@@ -144,7 +156,7 @@ async function awaitStatement<T>(
 ): Promise<T> {
   const pending = statement as unknown as PromiseLike<T>;
   if (signal === undefined) return await pending;
-  const onAbort = () => (statement as unknown as Cancelable).cancel();
+  const onAbort = () => cancelStatement(statement);
   signal.addEventListener('abort', onAbort, { once: true });
   try {
     return await pending;
@@ -176,7 +188,7 @@ export async function* runCursor(
   let delivered = 0;
   let error: unknown;
   signal?.throwIfAborted();
-  const onAbort = () => (statement as unknown as Cancelable).cancel();
+  const onAbort = () => cancelStatement(statement);
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
     for await (
