@@ -5,6 +5,7 @@
 // failures, data exceptions) are mapped to DatabaseError subclasses carrying
 // model vocabulary, with the driver's error as `cause`; every other driver
 // error passes through untouched.
+import type { ValidationIssue } from '../types/validators.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 
 export class CosmoError extends Error {
@@ -41,6 +42,34 @@ export class VersionConflictError extends CosmoError {
     this.model = model;
     this.verb = verb;
     this.expected = expected;
+  }
+}
+
+/** A payload that arrived did not match the model
+ * (specs/validators.md): `validator.parse` raises this, `safeParse` returns
+ * the same issues instead. A CosmoError — no statement ran, and nothing about
+ * it is the database's fault. Every issue for the payload is carried, not
+ * just the first: a form wants them all. */
+export class ValidationError extends CosmoError {
+  override name = 'ValidationError';
+  readonly model: string;
+  /** `create` or `update`. */
+  readonly verb: string;
+  readonly issues: readonly ValidationIssue[];
+  constructor(
+    model: string,
+    verb: string,
+    issues: readonly ValidationIssue[],
+  ) {
+    const first = issues[0].message.replace(/^cosmo: /, '');
+    super(
+      `cosmo: ${model}.${verb}: ${issues.length} validation issue${
+        issues.length === 1 ? '' : 's'
+      } — ${first}`,
+    );
+    this.model = model;
+    this.verb = verb;
+    this.issues = issues;
   }
 }
 

@@ -43,9 +43,11 @@ export {
   NotNullViolationError,
   QueryCancelledError,
   UniqueViolationError,
+  ValidationError,
   VersionConflictError,
 } from './errors.ts';
 export { customFrom, defineCustom } from './custom.ts';
+export { createValidators } from './validate.ts';
 
 /** Statement-cache knobs (specs/statement-cache.md). */
 export interface CacheClientOptions {

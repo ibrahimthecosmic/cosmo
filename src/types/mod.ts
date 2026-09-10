@@ -8,3 +8,4 @@ export * from './query.ts';
 export * from './results.ts';
 export * from './client.ts';
 export * from './metadata.ts';
+export * from './validators.ts';

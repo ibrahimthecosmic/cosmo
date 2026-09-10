@@ -24,6 +24,7 @@ you need the exact rule.
 | [Streaming reads](streaming-reads.md)               | `findMany({ stream: true })`: walk a large result with `for await`, chunk size, early exit, transactions, what it excludes.     |
 | [Transactions](transactions.md)                     | The three forms, isolation levels, `retry` on serialization failures, `statementTimeout`/`lockTimeout`, savepoints.             |
 | [Cancelling queries](cancellation.md)               | `signal` on any query: deadlines with `AbortSignal.timeout`, server-side cancels, streams, subscriptions, transactions.         |
+| [Validating payloads](validators.md)                | `createValidators`: Standard Schema validators for `create`/`update` payloads from the artifact — coercion, issues, nesting.    |
 
 ## The snippets are checked
 

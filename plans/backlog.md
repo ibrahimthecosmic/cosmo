@@ -28,36 +28,40 @@ comes after the milestones.
 
 ## The driver fork
 
-### B33 — `Query.cancel()` discards the CancelRequest's promise
+### B34 — `sql.end()` hangs after cancelling an undispatched query
 
-- **Found:** 2026-09-09, implementing B19's `signal` against
-  `PendingQuery.cancel()`.
-- **What a user hits:** nothing, until the cancel itself fails. The fork's
-  `Query.cancel()` is
-  `return this.canceller && (this.canceller(this), this.canceller = null)` — the
-  comma operator drops the promise `canceller` returns, and that promise rejects
-  when the second connection the CancelRequest needs cannot be opened. A
-  rejected promise with no handler is an `unhandledRejection`, which Node makes
-  fatal by default. Narrow (the main query is usually failing too), but the
-  failure mode is a crashed process.
-- **Candidate fix:** in `../postgres/src/query.js`, hold the promise in a local
-  and return it instead of dropping it on the comma operator — upstream types
-  `cancel()` as `void`, so returning a promise is compatible — then swallow it
-  with a `.catch()` in `src/client/execute.ts#awaitStatement`. Costs a fork
-  commit and a dependency bump.
+- **Found:** 2026-09-10, probing B33 in the fork.
+- **What a user hits:** `client.$disconnect()` (or `sql.end()`) never settles,
+  after a query was cancelled in the window between "enqueued" and "sent". The
+  pool opens a connection for it; `end()` called while that socket is still
+  connecting parks on a promise only `terminate()` resolves; the handshake then
+  completes, `execute()` returns early because `q.cancelled` is set, `initial`
+  is cleared, and the connection sits idle with nobody left to settle the
+  promise. Same family as v3.7.3's "settle a pending end() when a connecting
+  socket dies", different trigger (nothing left to do, rather than a dead
+  socket). Narrow for cosmo — the pre-dispatch `throwIfAborted` keeps an aborted
+  query off the wire, so it needs an abort inside the microtask between that
+  check and dispatch — but the failure mode is a hung shutdown.
+- **Repro (fork, standalone):**
+  ```js
+  const sql = postgres({ ...options, max: 1 });
+  const q = sql`select pg_sleep(2)`;
+  await q.cancel();
+  await q.catch(() => {});
+  await sql.end(); // never resolves; an open TCPSocketWrap keeps Node alive
+  ```
+- **Candidate fix:** in `../postgres/src/connection.js`, after the ready path's
+  `execute(initial)` / `initial = null`, terminate when an `end()` is parked
+  (`ended`) and nothing is left to run (`!query && sent.length === 0`) — the
+  `closed()` guard at line 461 already does the dead-socket half. Needs a
+  regression test with an explicit `max: 2` (the suite's shared options pin
+  `max: 1`) and a fork release.
 
 ## Feature gaps (assessment 2026-09-05, vs Prisma / Drizzle)
 
 Found by reading the specs, `docs/from-prisma.md` and the client against what
 Prisma and Drizzle ship. None is planned yet; each is a candidate for its own
 spec or a small change. To be picked up one at a time.
-
-### B16 — Generated validators
-
-- **What a user hits:** Create/Update payloads have types but no runtime
-  validation for untrusted input; drizzle-zod / zod-prisma fill this elsewhere.
-- **Candidate fix:** `generate --validators` emitting Zod (or Standard Schema)
-  objects per model from the metadata artifact, alongside `--classes`.
 
 ### B20 — Seeding, and Bun / Cloudflare Workers coverage
 
@@ -128,9 +132,14 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: the B22 relay waits for a deployment that needs it; B16 is the
-next user-visible gap. Landed 2026-09-09: B19 (transaction retry / `SET LOCAL`
-statement + lock timeouts / `signal` on every query shape;
+Suggested order: the B22 relay waits for a deployment that needs it; B20
+(seeding, Bun / Workers) is the next user-visible gap, then B21 (read replicas).
+Landed 2026-09-10: B16 (payload validators — `createValidators` over the
+metadata artifact, Standard Schema v1, no codegen and no Zod dependency;
+`specs/validators.md`, `docs/validators.md`), B33 (the fork's `query.cancel()`
+returns the CancelRequest's promise, release v3.7.4, and cosmo swallows it in
+`execute.ts`) — which opened B34 above. Landed 2026-09-09: B19 (transaction
+retry / `SET LOCAL` statement + lock timeouts / `signal` on every query shape;
 `specs/transactions.md` revised, `specs/cancellation.md` added), B18 (hidden
 columns — a `Hidden<T>` column tag instead of a client-level `omit` map, which
 TypeScript cannot infer beside an explicit `Models`; `specs/hidden-columns.md`),

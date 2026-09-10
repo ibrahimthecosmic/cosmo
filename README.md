@@ -101,8 +101,9 @@ type-checked against the example schema:
 [opaque columns and vectors](docs/extensible-scalars.md),
 [timestamps and versions](docs/timestamps-versions.md),
 [streaming reads](docs/streaming-reads.md),
-[hidden columns](docs/hidden-columns.md), [transactions](docs/transactions.md)
-and [cancelling queries](docs/cancellation.md).
+[hidden columns](docs/hidden-columns.md), [transactions](docs/transactions.md),
+[cancelling queries](docs/cancellation.md) and
+[validating untrusted payloads](docs/validators.md).
 
 ## Install (from GitHub — not published to npm)
 

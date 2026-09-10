@@ -33,7 +33,7 @@ import type {
   TieFixedModels,
   TieModels,
 } from './models.split.ts';
-import { customFrom, defineCustom } from '../src/mod.ts';
+import { createValidators, customFrom, defineCustom } from '../src/mod.ts';
 import type {
   AggregateQuery,
   AggregateResult,
@@ -84,6 +84,7 @@ import type {
   ScalarPart,
   ScalarsConfig,
   Select,
+  StandardSchemaV1,
   StripModelTags,
   Subscription,
   SubscriptionData,
@@ -98,6 +99,9 @@ import type {
   UpdatedAtKey,
   UpdatePayload,
   UUID,
+  ValidationCode,
+  ValidationIssue,
+  Validators,
   Vector,
   VersionKey,
   Where,
@@ -4728,3 +4732,81 @@ const _hidJsonBadPath: UpdatePayload<Vault> = {
   // @ts-expect-error '__hidden' is a column fact, not a key of the document
   payload: { patch: [{ path: '.__hidden', value: true }] },
 };
+
+// ---------------------------------------------------------------------------
+// Validators (specs/validators.md): one Standard Schema per model per write
+// verb, typed by the payload types themselves — and no key at all for models
+// that have no writable payload.
+// ---------------------------------------------------------------------------
+
+type UserValidators = Validators<Models>['user'];
+
+// `parse` hands back exactly the payload `create` / `update` accept.
+type _createOut = Expect<
+  Eq<
+    ReturnType<UserValidators['create']['parse']>,
+    CreatePayload<
+      ClientModel<Models, 'user'>
+    >
+  >
+>;
+type _updateOut = Expect<
+  Eq<
+    ReturnType<UserValidators['update']['parse']>,
+    UpdatePayload<
+      ClientModel<Models, 'user'>
+    >
+  >
+>;
+
+// The Standard Schema witness carries the same output type, so a consumer's
+// own `InferOutput` names it.
+type _standardOut = Expect<
+  Eq<
+    NonNullable<UserValidators['create']['~standard']['types']>['output'],
+    CreatePayload<ClientModel<Models, 'user'>>
+  >
+>;
+type _standardVersion = Expect<
+  Eq<UserValidators['create']['~standard']['version'], 1>
+>;
+
+// A view and a materialized view have no writable payload and no entry.
+type _noView = Expect<
+  Eq<'articleStats' extends keyof Validators<Models> ? true : false, false>
+>;
+type _noMatview = Expect<
+  Eq<'trendingArticle' extends keyof Validators<Models> ? true : false, false>
+>;
+type _tableKept = Expect<
+  Eq<'user' extends keyof Validators<Models> ? true : false, true>
+>;
+
+// `safeParse` discriminates on `ok`, so the success arm is the payload.
+declare const _parsed: ReturnType<UserValidators['create']['safeParse']>;
+if (_parsed.ok) {
+  const _value: CreatePayload<ClientModel<Models, 'user'>> = _parsed.value;
+} else {
+  const _issues: readonly ValidationIssue[] = _parsed.issues;
+  const _code: ValidationCode = _parsed.issues[0].code;
+}
+
+// A cosmo validator satisfies the vendored Standard Schema interface.
+const _standard: StandardSchemaV1<
+  unknown,
+  CreatePayload<
+    ClientModel<Models, 'user'>
+  >
+> = {} as UserValidators['create'];
+
+// `createValidators` is typed by the registry, not by the artifact value.
+declare const _metadata: CosmoMetadata;
+const _validators: Validators<Models> = createValidators<Models>(_metadata);
+const _withOptions: Validators<Models> = createValidators<Models>(_metadata, {
+  coerce: false,
+  unknownKeys: 'strip',
+});
+const _badOption: Validators<Models> = createValidators<Models>(_metadata, {
+  // @ts-expect-error 'drop' is not an unknownKeys mode
+  unknownKeys: 'drop',
+});

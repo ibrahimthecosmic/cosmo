@@ -62,6 +62,99 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Payload validators (backlog B16, 2026-09-10)
+
+`specs/validators.md`, `docs/validators.md`, `src/types/validators.ts`,
+`src/client/validate.ts`, `tests/unit/validate_test.ts`,
+`tests/integration/validate_test.ts`.
+
+- **The candidate fix was rejected, and the spec says why.** B16 asked for
+  `generate --validators` emitting Zod. What landed is
+  `createValidators<Models>(metadata)` — no codegen, no emitted file, no
+  `--check` surface, no peer dependency. The artifact already carries every fact
+  a check needs, and the interesting checks (int4 range, `numeric(p,s)` digits,
+  `varchar(n)` length, `vector(n)` dims, GeoJSON carriers, range bounds) are
+  `.refine()`s we would have had to emit anyway. A user who wants Zod types a
+  hand-written schema against `CreatePayload<Model>`.
+- **Standard Schema v1**, vendored not depended on (the spec ships types meant
+  to be copied). `~standard` carries `version: 1`, `vendor: 'cosmo'` and a
+  **synchronous** `validate`: `Validator` redeclares the props with the narrowed
+  signature, which is assignable to the interface's `Result | Promise<Result>` —
+  so a caller reaching through `~standard` gets a plain result to narrow. The
+  docs snippet is what found that; the wide type made the guide's own example
+  not compile.
+- **The `types` witness is type-only.** Nothing sets it at runtime; the
+  declaration is what lets a consumer's `InferOutput` name
+  `CreatePayload<Model>`.
+- **Views get no key at all** (`WritableModelKey<M>` drops every `ViewTag`;
+  `MaterializedView` is `ViewTag & MaterializedTag`, so one test covers both),
+  and the runtime builds no entry for `kind: 'view' | 'materializedView'`.
+- **The op discriminant is shared, not re-derived**: `payload.ts#isOpObject` is
+  now exported and validation calls it, so a validated payload takes the same
+  branch the compiler will take. Copying that rule would have been the obvious
+  place for the two to drift.
+- **Chain-supplied keys.** A nested create must not require the FK the mutation
+  chain writes: `supplied` names them per shape — a direct has\* child's FK
+  (`pairs[i][1]`), a through join row's two FKs (`pairs[i][1]` plus
+  `targetPairs[i][0]`). Found by a test: the join payload demanded `postId` and
+  `tagId`.
+- **Interpreter, not compiled schemas.** A validator walks the artifact per
+  call; only the per-model key plan is memoized. Nested payloads recurse on the
+  _input_, so a relation cycle needs no visited set — the spec's earlier claim
+  about memoizing validators per verb was wrong and was corrected.
+- **Two deliberate relaxations**, both on the accepting side: a nested payload's
+  back-reference key is not flagged (the artifact records no reverse pointer,
+  and reconstructing one is ambiguous with two relations to the same target),
+  and a `Where` inside a nested relation op is checked for objectness and passed
+  through (filters are a non-goal).
+- **The case that justifies the feature**: every payload value is cast to its
+  column type (`payload.ts#cast`), and a cast to `character varying(n)`
+  **truncates** — `'x'.repeat(121)` becomes a 120-character row instead of
+  raising 22001. Discovered by an e2e step written to assert the server would
+  reject it; it did not. The step now pins the truncation, and the validator's
+  `length` check is the only thing that catches it. Every other rejection in
+  that suite is paired with the server's own (`smallint` overflow, a label
+  outside an enum, a missing NOT NULL column all raise both ways).
+- **Coercion is on by default** for the spellings JSON has no type for (ISO
+  date, digit-string bigint, numeric string, `'true'`/`'1'`, base64/hex bytes,
+  numeric-string vector elements). `coerce: false` requires the exact JS type.
+  Unknown keys error by default, `unknownKeys: 'strip'` drops them.
+- **`domainFamily` is a table, not a switch**: a domain checks its base type,
+  and a lookup keyed by `format_type` spelling is one line of data instead of a
+  dozen branches only a dozen fixtures could have covered.
+- Coverage: `src/client/validate.ts` is at 100% line/branch/function; three
+  ranges are `deno-coverage-ignore` (a non-writable decode family, and two
+  artifact invariants the types cannot express — a through relation without a
+  join model or without far pairs).
+
+## Driver fork: `query.cancel()` returns its promise (backlog B33, 2026-09-10)
+
+Fork release **v3.7.4** (`edc64c4`) plus the cosmo side in
+`src/client/execute.ts` and `specs/cancellation.md`.
+
+- Upstream's `cancel()` was
+  `return this.canceller && (this.canceller(this), this.canceller = null)` — the
+  comma operator evaluates the canceller for its effect and returns `null`,
+  dropping the promise. That promise rejects when the second connection a
+  CancelRequest needs cannot be opened, and an unhandled rejection is fatal on
+  Node by default: a failed cancel could crash the process. The fork holds it in
+  a local and returns it; `types/index.d.ts` widens to `Promise<void> | void`.
+- cosmo swallows it: `cancelStatement` is
+  `Promise.resolve(statement.cancel()).catch(() => {})` — `Promise.resolve`
+  rather than `?.catch` so there is no version-dependent branch to cover, and it
+  works against v3.7.3's `null` too. The caller already has the abort as its
+  rejection; a cancel that could not be delivered adds nothing but a crash.
+- Fork regression tests: "Cancel returns the CancelRequest promise" (queued,
+  cancelled from inside a `begin()` — the shape the existing queued test proves
+  does not wedge the pool) and the running-query sibling. Both assert
+  `instanceof Promise` and await it; both fail on the old code with
+  `'57014 false'`.
+- **Found while probing, not fixed**: `sql.end()` hangs when the only query on a
+  connecting connection was cancelled before dispatch — the connection reaches
+  ready, `execute()` returns early on `q.cancelled`, and nobody settles the
+  promise `end()` parked on. Same family as v3.7.3's fix, different trigger.
+  Logged as backlog **B34** with the repro.
+
 ## Transaction ergonomics and cancellation (backlog B19, 2026-09-09)
 
 `specs/transactions.md` (revised), the new `specs/cancellation.md`,

@@ -6,6 +6,7 @@ export {
   ConcurrencyError,
   CosmoError,
   createClient,
+  createValidators,
   customFrom,
   DatabaseError,
   DataError,
@@ -17,6 +18,7 @@ export {
   NotNullViolationError,
   QueryCancelledError,
   UniqueViolationError,
+  ValidationError,
   VersionConflictError,
 } from './client/mod.ts';
 export type { ClientOptions } from './client/mod.ts';

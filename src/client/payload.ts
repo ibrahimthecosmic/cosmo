@@ -175,8 +175,10 @@ function jsonPatch(
 /** True when an update value is an op object rather than a replacement, per
  * the column's family: non-array objects on list/numeric columns, and the
  * `patch`-keyed object on JSON columns (`Json<T>` rejects shapes with an own
- * `patch` key, so the discriminant is unambiguous). */
-function isOpObject(column: ColumnMeta, value: unknown): boolean {
+ * `patch` key, so the discriminant is unambiguous). Exported so payload
+ * validation branches exactly where compilation does
+ * (specs/validators.md "Update ops"). */
+export function isOpObject(column: ColumnMeta, value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }

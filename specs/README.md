@@ -56,6 +56,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`hidden-columns.md`](hidden-columns.md)                   | `Hidden<T>`: a column out of every default projection, reachable by naming it in `select`; rejected on primary keys and already-opt-in columns.                                                |
 | [`relay.md`](relay.md)                                     | narrow `FOR TABLE` publication reconciled from metadata (landed); `cosmo relay`, one durable slot per database fanned out over WebSocket (designed, deferred).                                 |
 | [`cancellation.md`](cancellation.md)                       | `signal?: AbortSignal` on every query shape: no round trip once aborted, the driver's `CancelRequest` in flight, the signal's `reason` as the rejection, streams and subscriptions included.   |
+| [`validators.md`](validators.md)                           | `createValidators(metadata)`: Standard Schema v1 validators for create/update payloads derived from the artifact — PG-exact value checks, JSON coercion, update ops, nested writes.            |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a
 table" is the supported modeling — see `tests/models.ts`) and **RLS/session
