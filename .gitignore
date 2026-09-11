@@ -5,3 +5,4 @@ dist/
 .idea/
 .coverage/
 .docs-check/
+.claude/settings.local.json
