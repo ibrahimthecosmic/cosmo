@@ -44,6 +44,23 @@ export function visibleIn(snapshot: Snapshot, xid: number): boolean {
   return !snapshot.xip.has(full);
 }
 
+/** The strictest read barrier across a shared execution's participants
+ * (specs/read-replicas.md "Live refreshes"): the highest commit LSN among
+ * them, and null as soon as one of them has a cause replication never
+ * reported. The riders finish over the leader's rows, so the one statement
+ * must satisfy every requirement present. Empty (no participant at all) is
+ * null: nothing to prove means nothing proven. */
+export function mergeBarriers(
+  barriers: Iterable<bigint | null>,
+): bigint | null {
+  let merged: bigint | null = null;
+  for (const barrier of barriers) {
+    if (barrier === null) return null;
+    if (merged === null || barrier > merged) merged = barrier;
+  }
+  return merged;
+}
+
 /** The stale marks a live query has accumulated: by transaction for wire
  * marks (one entry per xid — a transaction touching a query through several
  * rows is one mark), an anonymous bucket for marks without a transaction
@@ -57,14 +74,36 @@ export class Marks {
   private anonymous = false;
   private anonymousNeutral = true;
   private asked = false;
+  /** The highest commit LSN among the wire marks (specs/read-replicas.md
+   * "Live refreshes"); null before the first. */
+  private lsn: bigint | null = null;
+  /** A wire mark arrived without a commit LSN, so the set cannot be proven
+   * replayed anywhere. */
+  private unproven = false;
 
-  add(xid: number | null, neutral: boolean): void {
+  /** `lsn` is the commit LSN of `xid`'s transaction, as the replication
+   * stream reported it — omitted by every caller that has no transaction to
+   * name, which is also every caller that has no LSN. */
+  add(xid: number | null, neutral: boolean, lsn: bigint | null = null): void {
     if (xid === null) {
       this.anonymous = true;
       this.anonymousNeutral = this.anonymousNeutral && neutral;
       return;
     }
     this.xids.set(xid, (this.xids.get(xid) ?? true) && neutral);
+    if (lsn === null) this.unproven = true;
+    else if (this.lsn === null || lsn > this.lsn) this.lsn = lsn;
+  }
+
+  /** The read barrier of the marks a refresh answers (specs/read-replicas.md
+   * "Live refreshes"): the highest commit LSN behind them, or null when the
+   * set holds anything replication did not report — an anonymous mark
+   * (self-write, reconnect reset, matview refresh) or an explicit ask. A
+   * null barrier is not "no wait": it means no standby can be proven to
+   * hold the change, so the refresh reads the primary. */
+  get barrier(): bigint | null {
+    if (this.asked || this.anonymous || this.unproven) return null;
+    return this.lsn;
   }
 
   /** An explicit ask: unconditional, count-moving, and answered by whichever
@@ -110,7 +149,8 @@ export class Marks {
    * and the leader's mid-flight marks, all wait for that statement's
    * snapshot (specs/subscription-index.md "Late joiners"). */
   absorb(other: Marks): void {
-    for (const [xid, neutral] of other.xids) this.add(xid, neutral);
+    for (const [xid, neutral] of other.xids) this.add(xid, neutral, other.lsn);
+    if (other.unproven) this.unproven = true;
     if (other.anonymous) this.add(null, other.anonymousNeutral);
   }
 }

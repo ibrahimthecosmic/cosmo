@@ -3,7 +3,7 @@
 // retries), the live engine (stream consumption, marks, outages) and the
 // subscriptions (refreshes, rides, suppressed emits). `$metrics()` copies it
 // into the public snapshot.
-import type { Metrics } from '../types/client.ts';
+import type { Metrics, ReplicaMetrics } from '../types/client.ts';
 import type { CacheStats } from './cache.ts';
 
 export interface Counters {
@@ -51,11 +51,13 @@ export function snapshot(
   counters: Counters,
   cache: CacheStats | undefined,
   subscriptions: number,
+  replicas: ReplicaMetrics | undefined,
 ): Metrics {
   return {
     statements: { ...counters.statements },
     transactions: { ...counters.transactions },
     cache: cache === undefined ? null : { ...cache },
     live: { subscriptions, ...counters.live },
+    replicas: replicas ?? null,
   };
 }

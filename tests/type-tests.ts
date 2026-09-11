@@ -4598,6 +4598,50 @@ createClient<Models>({
   },
 });
 
+// ---------------- read replicas (specs/read-replicas.md) ------------------
+
+// `connection` takes the { primary, replicas } form beside a URL / instance.
+createClient<Models>({
+  connection: {
+    primary: 'postgres://primary',
+    replicas: ['postgres://a', 'postgres://b'],
+    cooldown: 10_000,
+    lsnTimeout: 250,
+    lsnInterval: 20,
+  },
+  metadata: obsMetadata,
+});
+// `replicas` is required in that form — a lone `primary` is not the shape.
+createClient<Models>({
+  // @ts-expect-error the replicas list is not optional
+  connection: { primary: 'postgres://primary' },
+  metadata: obsMetadata,
+});
+
+// $primary is a BaseClient: the models, none of the client-scope members.
+const _repPrimary = client.$primary;
+const _repRows: { id: number; name: string }[] = await _repPrimary.user
+  .findMany({ select: { id: true, name: true } });
+// @ts-expect-error $primary is a BaseClient — no $transaction on it
+client.$primary.$transaction;
+// @ts-expect-error …and no $disconnect
+client.$primary.$disconnect;
+
+// The routing surfaces on both observability shapes.
+const _repMetrics: Metrics['replicas'] = _obsMetrics.replicas;
+const _repReads: number | undefined = _obsMetrics.replicas?.reads;
+const _repFallbacks: number | undefined = _obsMetrics.replicas?.lsnFallbacks;
+const _repNodes: readonly { parked: boolean }[] | undefined = _obsMetrics
+  .replicas?.nodes;
+createClient<Models>({
+  connection: 'postgres://x',
+  metadata: obsMetadata,
+  onQuery(event: QueryEvent) {
+    // The node that served it: a replica index, or null for the primary.
+    const _node: number | null = event.replica;
+  },
+});
+
 try {
   await client.user.count();
 } catch (error) {

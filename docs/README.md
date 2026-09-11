@@ -26,6 +26,7 @@ you need the exact rule.
 | [Cancelling queries](cancellation.md)               | `signal` on any query: deadlines with `AbortSignal.timeout`, server-side cancels, streams, subscriptions, transactions.         |
 | [Validating payloads](validators.md)                | `createValidators`: Standard Schema validators for `create`/`update` payloads from the artifact — coercion, issues, nesting.    |
 | [Seeding a database](seeding.md)                    | `cosmo seed`: a module run against a client cosmo builds — `defineSeed`, `options`, transactions, re-running.                   |
+| [Read replicas](read-replicas.md)                   | `connection: { primary, replicas }`: what routes where, `$primary`, the LSN barrier live refreshes wait on, failover.           |
 
 ## The snippets are checked
 

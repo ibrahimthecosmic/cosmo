@@ -13,6 +13,7 @@ import type { CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
 import { describe, type EnvOf, type StatementCache } from './cache.ts';
 import type { Counters } from './metrics.ts';
+import type { ReplicaRouter } from './replicas.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -51,14 +52,20 @@ export interface ClientCore {
    * option, which every statement of that transaction honors beside the
    * query's own (specs/cancellation.md). Unset on the client's own scope. */
   signal?: AbortSignal;
+  /** The read router (specs/read-replicas.md), when the client was given
+   * replicas. Unset on `$primary`'s scope and inside a transaction, which
+   * are the two scopes that must stay on the primary. */
+  readers?: ReplicaRouter;
 }
 
-/** What a statement is, for the hook: the model, the model-client verb, and
- * whether it ran on behalf of a live query. */
+/** What a statement is, for the hook: the model, the model-client verb,
+ * whether it ran on behalf of a live query, and which node served it — a
+ * replica's index, or undefined for the primary (specs/read-replicas.md). */
 export interface Op {
   model: string;
   verb: string;
   live?: boolean;
+  replica?: number;
 }
 
 /** Await one dispatched statement: time it, count it, map a rejection to
@@ -102,6 +109,7 @@ export async function runStatement<T extends unknown[]>(
       durationMs,
       rows: failed ? undefined : rows!.length,
       error: failed ? error as Error : undefined,
+      replica: op.replica ?? null,
     });
   }
   if (failed) throw error;
@@ -231,6 +239,7 @@ export async function* runCursor(
         durationMs,
         rows: error === undefined ? delivered : undefined,
         error: error === undefined ? undefined : error as Error,
+        replica: op.replica ?? null,
       });
     }
   }

@@ -8,8 +8,9 @@
 import { EventEmitter } from 'tseep';
 import { CosmoError } from './errors.ts';
 import type { RuntimeModel } from './schema.ts';
-import { type ClientCore, ctxFor, runStatement } from './execute.ts';
-import type { Fragment } from 'postgres';
+import { type ClientCore, ctxFor, type Op, runStatement } from './execute.ts';
+import type { ReplicaNode } from './replicas.ts';
+import type { Fragment, Sql } from 'postgres';
 import type { Ctx } from './context.ts';
 import { type Compiled, compileThrough } from './cache.ts';
 import { compileGroupByLive, compileLiveAggregate } from './agg.ts';
@@ -19,7 +20,7 @@ import {
   compileLiveList,
   compileLiveOne,
 } from './compile.ts';
-import { parseSnapshot } from './snapshot.ts';
+import { mergeBarriers, parseSnapshot } from './snapshot.ts';
 import { decodeRow, hasCustoms, runCustoms } from './decode.ts';
 import {
   type EqPredicate,
@@ -181,7 +182,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * its total. All go through the statement cache as distinct operations
    * (specs/statement-cache.md). Kinds without a total treat `slim` as
    * `run`; the leader only asks for it when `reusesCount` says so. */
-  protected abstract compile(query: Rec, mode: CompileMode): CompiledRefresh;
+  protected abstract compile(
+    query: Rec,
+    mode: CompileMode,
+    sql?: Sql,
+  ): CompiledRefresh;
 
   /** The cache dispatch behind `compile`: the registration compile's
    * footprint rides the entry as a byproduct, so a hit hands back the same
@@ -190,14 +195,15 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     query: Rec,
     mode: CompileMode,
     compile: (ctx: Ctx) => B,
+    sql?: Sql,
   ): B & { footprint?: Footprint } {
     return compileThrough(
       this.live.core.cache,
       `${this.model.key}.live:${this.kind}:${mode}`,
       query,
-      this.live.core.sql,
+      sql ?? this.live.core.sql,
       () => {
-        const ctx = this.ctx(query);
+        const ctx = this.ctx(query, sql);
         if (mode === 'reg') ctx.footprint = new Map();
         return ctx;
       },
@@ -243,8 +249,8 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
 
   /** A compile context for this query: membership key injection follows
    * the client knob (row surfaces only — the row-less kinds have no hops). */
-  protected ctx(query: Rec): Ctx {
-    const ctx = ctxFor(this.live.core, query);
+  protected ctx(query: Rec, sql?: Sql): Ctx {
+    const ctx = ctxFor(this.live.core, query, sql);
     if (this.live.membership && this.rowSurface) ctx.membership = true;
     return ctx;
   }
@@ -381,11 +387,20 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const count = !this.reusesCount || !engine.countNeutral(this.id) ||
       riders.some((rider) => !engine.countNeutral(rider.id));
     const epoch = this.epoch;
+    // Which node answers this execution (specs/read-replicas.md "Live
+    // refreshes"): a standby only once it is proven to have replayed past
+    // every participant's cause. The wait is bounded and happens before the
+    // statement is issued, so a change consumed during it still commits
+    // before the statement's snapshot and `expose` still covers it.
+    const node = core.readers === undefined
+      ? null
+      : await core.readers.pickFor(this.readBarrier(riders));
+    const mode: CompileMode = count ? 'run' : 'slim';
     let compiled: CompiledRefresh;
     let issued: InFlight;
     let delivered: Delivered;
     try {
-      compiled = this.compile(superset, count ? 'run' : 'slim');
+      compiled = this.compile(superset, mode, node?.sql);
       // From here until the rows resync the membership sets, a change on a
       // membership table routes to every participant at the floor
       // (specs/subscription-membership.md "The race").
@@ -401,11 +416,8 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
         count,
         union: group.props,
         late: false,
-        delivered: runStatement<Rec[]>(
-          core,
-          { model: this.model.key, verb: READ_VERB[this.kind], live: true },
-          compiled.statement as Fragment,
-        ).then((raw) => deliver(raw, pure)),
+        delivered: this.dispatch(node, compiled, superset, mode)
+          .then((raw) => deliver(raw, pure)),
       };
       group.inflight = issued;
       try {
@@ -454,6 +466,57 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       engine.endRide(riders[i].id, rideOk);
     }
     return ok;
+  }
+
+  /** The read barrier of one shared execution: every participant's, merged
+   * (specs/read-replicas.md "Live refreshes"). */
+  private readBarrier(riders: readonly ShareMember[]): bigint | null {
+    const { engine } = this.live;
+    return mergeBarriers(
+      [this.id, ...riders.map((rider) => rider.id)].map((id) =>
+        engine.barrier(id)
+      ),
+    );
+  }
+
+  /** The refresh statement, on the node the router chose, with one retry on
+   * the primary when that node could not be reached (specs/read-replicas.md
+   * "Failover"). The retry recompiles because a statement is bound to the
+   * connection it was compiled for; everything else about it is identical,
+   * so the caller finishes over the original compile either way. */
+  private async dispatch(
+    node: ReplicaNode | null,
+    compiled: CompiledRefresh,
+    superset: Rec,
+    mode: CompileMode,
+  ): Promise<Rec[]> {
+    const { core } = this.live;
+    const op: Op = {
+      model: this.model.key,
+      verb: READ_VERB[this.kind],
+      live: true,
+    };
+    if (node === null) {
+      return await runStatement<Rec[]>(
+        core,
+        op,
+        compiled.statement as Fragment,
+      );
+    }
+    try {
+      return await runStatement<Rec[]>(
+        core,
+        { ...op, replica: node.index },
+        compiled.statement as Fragment,
+      );
+    } catch (error) {
+      if (!core.readers!.failed(node, error)) throw error;
+      return await runStatement<Rec[]>(
+        core,
+        op,
+        this.compile(superset, mode).statement as Fragment,
+      );
+    }
   }
 
   /** Whether the statement in flight for the group answers this refresh:
@@ -661,11 +724,16 @@ class FindOneLive extends BaseLive {
     return true;
   }
 
-  protected compile(query: Rec, mode: CompileMode): CompiledRefresh {
+  protected compile(
+    query: Rec,
+    mode: CompileMode,
+    sql?: Sql,
+  ): CompiledRefresh {
     const compiled = this.cached(
       query,
       mode,
       (ctx) => compileLiveOne(ctx, this.model, query),
+      sql,
     );
     return {
       statement: compiled.statement,
@@ -691,10 +759,14 @@ class FindOneLive extends BaseLive {
 class CountLive extends BaseLive {
   protected override readonly kind = 'count';
 
-  protected compile(query: Rec, mode: CompileMode): CompiledRefresh {
+  protected compile(
+    query: Rec,
+    mode: CompileMode,
+    sql?: Sql,
+  ): CompiledRefresh {
     const compiled = this.cached(query, mode, (ctx) => ({
       statement: compileLiveCount(ctx, this.model, query),
-    }));
+    }), sql);
     return {
       statement: compiled.statement,
       footprint: compiled.footprint,
@@ -709,11 +781,16 @@ class CountLive extends BaseLive {
 class AggregateLive extends BaseLive {
   protected override readonly kind = 'aggregate';
 
-  protected compile(query: Rec, mode: CompileMode): CompiledRefresh {
+  protected compile(
+    query: Rec,
+    mode: CompileMode,
+    sql?: Sql,
+  ): CompiledRefresh {
     const compiled = this.cached(
       query,
       mode,
       (ctx) => compileLiveAggregate(ctx, this.model, query),
+      sql,
     );
     return {
       statement: compiled.statement,
@@ -815,11 +892,16 @@ class ListLive extends PaginatedLive {
     return true;
   }
 
-  protected compile(query: Rec, mode: CompileMode): CompiledRefresh {
+  protected compile(
+    query: Rec,
+    mode: CompileMode,
+    sql?: Sql,
+  ): CompiledRefresh {
     const compiled = this.cached(
       query,
       mode,
       (ctx) => compileLiveList(ctx, this.model, query, mode !== 'slim'),
+      sql,
     );
     return {
       statement: compiled.statement,
@@ -857,11 +939,16 @@ class GroupByLive extends PaginatedLive {
     return true;
   }
 
-  protected compile(query: Rec, mode: CompileMode): CompiledRefresh {
+  protected compile(
+    query: Rec,
+    mode: CompileMode,
+    sql?: Sql,
+  ): CompiledRefresh {
     const compiled = this.cached(
       query,
       mode,
       (ctx) => compileGroupByLive(ctx, this.model, query, mode !== 'slim'),
+      sql,
     );
     return {
       statement: compiled.statement,
@@ -914,11 +1001,16 @@ class CursorLive extends BaseLive {
     return { data: result.data.map((row) => projectRow(row, keep)) };
   }
 
-  protected compile(query: Rec, mode: CompileMode): CompiledRefresh {
+  protected compile(
+    query: Rec,
+    mode: CompileMode,
+    sql?: Sql,
+  ): CompiledRefresh {
     const compiled = this.cached(
       query,
       mode,
       (ctx) => compileLiveCursor(ctx, this.model, query),
+      sql,
     );
     return {
       statement: compiled.statement,

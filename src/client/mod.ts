@@ -29,6 +29,7 @@ import { tableKey } from './footprint.ts';
 import { attachCache, StatementCache } from './cache.ts';
 import { CosmoError } from './errors.ts';
 import { newCounters, snapshot } from './metrics.ts';
+import { type ReplicaOptions, ReplicaRouter } from './replicas.ts';
 
 export {
   CheckViolationError,
@@ -78,8 +79,14 @@ export interface ClientOptionsBase<
   /** Connection URL, or an existing postgres.js `Sql` instance to reuse.
    * Live queries ride the fork's replication stream on this instance — an
    * instance you construct yourself must carry
-   * `publications: '<publication>'` before its first `subscribe`. */
-  connection: string | Sql;
+   * `publications: '<publication>'` before its first `subscribe`.
+   *
+   * The `{ primary, replicas }` form routes reads to standbys
+   * (specs/read-replicas.md): every mutation, every `$transaction` and the
+   * replication stream stay on `primary`, ordinary reads round-robin across
+   * `replicas`, and a live refresh reads a standby only once that node is
+   * proven to have replayed past the commit that marked it. */
+  connection: string | Sql | ReplicaConnection;
   /** The artifact `cosmo generate` emitted. */
   metadata: CosmoMetadata;
   /** App resolvers and SQL expressions for Custom / CustomSql columns —
@@ -131,6 +138,22 @@ export interface ClientOptionsBase<
   onQuery?: (event: QueryEvent) => void;
 }
 
+/** `connection: { primary, replicas }` (specs/read-replicas.md). */
+export interface ReplicaConnection extends ReplicaOptions {
+  /** The writable node: every mutation, every transaction, the replication
+   * stream. */
+  primary: string | Sql;
+  /** Standbys reads round-robin across; an empty array is the same as no
+   * replicas at all. */
+  replicas: readonly (string | Sql)[];
+}
+
+function isReplicaConnection(
+  connection: string | Sql | ReplicaConnection,
+): connection is ReplicaConnection {
+  return typeof connection === 'object' && 'primary' in connection;
+}
+
 /** The fork's own rule for slot names — they are interpolated into
  * replication commands, which take no parameters. */
 const SLOT_NAME = /^[a-z0-9_]{1,63}$/;
@@ -180,9 +203,35 @@ export function createClient<
   L extends LangConfig = LangConfig,
 >(options: ClientOptions<M, L>): Client<M, L> {
   const publication = options.subscribe?.publication ?? 'cosmo';
-  const sql: Sql = typeof options.connection === 'string'
-    ? postgres(options.connection, { publications: publication })
-    : options.connection;
+  // Pools cosmo opens are the only ones it ever ends
+  // (specs/client-lifecycle.md); a caller's instance is theirs.
+  const owned: Sql[] = [];
+  const open = (target: string | Sql, primary: boolean): Sql => {
+    if (typeof target !== 'string') return target;
+    // Only the primary ever subscribes.
+    const built = postgres(
+      target,
+      primary ? { publications: publication } : {},
+    );
+    owned.push(built);
+    return built;
+  };
+  const configured = options.connection;
+  const replicated = isReplicaConnection(configured);
+  const sql: Sql = open(
+    replicated ? configured.primary : configured,
+    true,
+  );
+  const nodes = replicated
+    ? configured.replicas.map((target) => {
+      const before = owned.length;
+      const node = open(target, false);
+      return { sql: node, owned: owned.length > before };
+    })
+    : [];
+  const readers = nodes.length === 0
+    ? undefined
+    : new ReplicaRouter(nodes, configured as ReplicaConnection);
   const schema = buildSchema(
     options.metadata,
     (options.custom ?? {}) as unknown as RuntimeCustomConfig,
@@ -216,6 +265,7 @@ export function createClient<
     cache,
     counters,
     onQuery,
+    readers,
   };
   const live: LiveContext = {
     engine,
@@ -233,10 +283,14 @@ export function createClient<
   // changes (specs/statement-cache.md edge cases). A transaction's scope
   // also carries its `signal` option, which every statement of that scope
   // honors beside the query's own (specs/cancellation.md).
+  // `readers` is deliberately *not* threaded here: a transaction is one
+  // connection and may write, so every scope this builds stays on the
+  // primary (specs/read-replicas.md "Routing").
   const base = (
     connection: Sql,
     scope: SelfWriteContext | undefined,
     signal?: AbortSignal,
+    route?: ReplicaRouter,
   ) =>
     buildBaseClient(
       {
@@ -248,20 +302,29 @@ export function createClient<
         counters,
         onQuery,
         signal,
+        readers: route,
       },
       live,
     );
-  const client = base(sql, selfWrite);
+  const client = base(sql, selfWrite, undefined, readers);
+  // $primary (specs/read-replicas.md): the same models on the primary, for
+  // read-your-writes. Without replicas every read is already on the primary,
+  // so the client is its own.
+  client.$primary = readers === undefined ? client : base(sql, selfWrite);
   client.$transaction = makeTransaction(sql, schema, base, selfWrite, counters);
   // $metrics (specs/observability.md): a fresh snapshot of the shared
   // counters, the cache's stats and the live registration count.
   client.$metrics = (): Metrics =>
-    snapshot(counters, cache?.stats, live.subscriptions.size);
+    snapshot(
+      counters,
+      cache?.stats,
+      live.subscriptions.size,
+      readers?.metrics(),
+    );
   // $disconnect (specs/client-lifecycle.md): end what cosmo created — every
-  // live subscription, the engine's consumer, and the pool only when it was
-  // built here from a URL; a caller's instance is theirs to end. Idempotent
-  // through one shared promise.
-  const owned = typeof options.connection === 'string';
+  // live subscription, the engine's consumer, and every pool built here from
+  // a URL (the primary's and the replicas'); a caller's instance is theirs to
+  // end. Idempotent through one shared promise.
   let disconnected: Promise<void> | undefined;
   client.$disconnect = (opts?: { timeout?: number }): Promise<void> => {
     disconnected ??= (async () => {
@@ -269,14 +332,11 @@ export function createClient<
         subscription.destroy();
       }
       engine.stop();
-      if (owned) {
-        // The driver's timeout is in seconds; every cosmo knob is ms.
-        await sql.end(
-          opts?.timeout === undefined
-            ? undefined
-            : { timeout: opts.timeout / 1000 },
-        );
-      }
+      // The driver's timeout is in seconds; every cosmo knob is ms.
+      const ending = opts?.timeout === undefined
+        ? undefined
+        : { timeout: opts.timeout / 1000 };
+      await Promise.all(owned.map((pool) => pool.end(ending)));
     })();
     return disconnected;
   };

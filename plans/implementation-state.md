@@ -62,6 +62,64 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Read replicas (backlog B21, 2026-09-12)
+
+`specs/read-replicas.md`, `docs/read-replicas.md`, `src/client/replicas.ts`,
+plus routing in `model-client.ts` / `subscription.ts` and the intake in
+`mod.ts`. `connection: { primary, replicas }` beside today's `string | Sql`;
+reads round-robin across the standbys, and everything that writes or must
+observe a write stays on the primary.
+
+**The decision the feature is really about.** Routing reads is easy; a standby
+lagging is not. A live refresh served from a node that has not replayed the
+change that triggered it emits the **old** rows and then goes quiet — the mark
+has been answered — which is silent staleness, the failure this codebase treats
+as the worst available. So a refresh reads a standby only once cosmo can prove
+that node holds the change: every wire mark now carries its transaction's commit
+LSN (fork `TransactionInfo.lsn`, which B21's entry wrongly claimed needed a fork
+change), `Marks.barrier` is the highest across the marks a refresh answers, and
+the router waits for `pg_last_wal_replay_lsn()` to pass it (250ms default)
+before dispatching there. Timed out ⇒ the primary. A mark replication never
+reported — a self-write, a reconnect reset, an explicit ask, the initial run —
+has **no** barrier, which means the primary, not "no wait".
+
+- **Two questions went to the user** (both taken as recommended): failover on a
+  connection-level failure with a cooldown park, and `client.$primary` as the
+  read-your-writes escape hatch rather than a per-query `primary: true` knob —
+  which keeps the completed type layer's query shapes untouched and costs
+  `Client` one member.
+- **The failover discriminator was wrong on the first pass, and probing caught
+  it.** The spec said `CONNECT_TIMEOUT` / `CONNECTION_*`; a probe against the
+  fork showed a replica whose host is down raises a **raw Node socket error**
+  (`ECONNREFUSED` with `syscall: 'connect'`, `ENOTFOUND` with `getaddrinfo`),
+  passed through untouched — so the most common case would never have failed
+  over. `syscall` is the discriminator, and it also excludes what `mapError`
+  produces: a cosmo `DatabaseError` carries a SQLSTATE and no `syscall`, so a
+  server answer never fails over even though its `name` is no longer
+  `PostgresError`.
+- **A node reporting no replay LSN is not an error and is not parked.** A
+  primary listed by mistake, a pooler, or a promoted standby still answers reads
+  correctly; it just can never satisfy a barrier, so its refreshes fall back
+  (counted in `lsnFallbacks`) and the answer is remembered for one cooldown so a
+  rebuilt standby recovers without a restart.
+- **Testing a standby without a standby.** The scratch database is a primary,
+  which covers the fallback half for free. The other half — a refresh actually
+  running on a caught-up node — uses a `Proxy` over a real connection that
+  answers `pg_last_wal_replay_lsn()` like a replayed standby; `control.mode`
+  also routes the _dispatch_ to an ended pool (connection loss ⇒ failover) or to
+  a statement the server refuses (42P01 ⇒ reaches the caller). Two traps worth
+  keeping: the proxy must hijack **only** the cache's dispatch (three args, the
+  `UNSAFE` options object) — the compiler reaches for `unsafe` too, and
+  hijacking those calls fails shadow mode with a text mismatch; and a live e2e
+  must gate on `pg_stat_replication.state = 'streaming'` before writing, because
+  initial `data` does not mean the temporary slot is streaming yet and a write
+  that commits first is never delivered at all.
+- `mergeBarriers` (snapshot.ts) is a pure function precisely so the
+  one-unprovable-rider case is a unit test rather than a timing race.
+- **Green:** `deno task check`, `pnpm run build`, `fmt --check`, `lint`,
+  `check:docs` (135 snippets), `test:coverage` (gate OK, 46 gated files, 319
+  tests), `pnpm test` 718/718, `bun test tests/unit` 263/263, `test:workers`.
+
 ## Driver fork 3.8.0: the scope stall, and the relay's options (2026-09-12)
 
 Three issues filed against the fork and resolved there; the cosmo side is the

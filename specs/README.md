@@ -58,6 +58,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`cancellation.md`](cancellation.md)                       | `signal?: AbortSignal` on every query shape: no round trip once aborted, the driver's `CancelRequest` in flight, the signal's `reason` as the rejection, streams and subscriptions included.   |
 | [`validators.md`](validators.md)                           | `createValidators(metadata)`: Standard Schema v1 validators for create/update payloads derived from the artifact — PG-exact value checks, JSON coercion, update ops, nested writes.            |
 | [`seeding.md`](seeding.md)                                 | `cosmo seed`: one module run against a client the command builds from the config — `defineSeed` typing, `options` for models that need them, no implicit transaction.                          |
+| [`read-replicas.md`](read-replicas.md)                     | `connection: { primary, replicas }`: round-robin reads, `$primary`, the commit-LSN barrier a live refresh proves before reading a standby, connection-level failover.                          |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a
 table" is the supported modeling — see `tests/models.ts`) and **RLS/session

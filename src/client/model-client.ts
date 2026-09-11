@@ -98,8 +98,39 @@ export function buildModelClient(
   const signalOf = (query: Rec) =>
     anySignal(query.signal as AbortSignal | undefined, core.signal);
   /** `toSQL()`: the statement as it would dispatch on the client's own
-   * connection, compiled through the cache and never awaited. */
+   * connection, compiled through the cache and never awaited. Always the
+   * primary's instance — the text is node-independent, and a describer must
+   * not depend on which replica a round-robin would have picked
+   * (specs/read-replicas.md "Lifecycle"). */
   const sqlOf = (compiled: Compiled) => describe(core.sql, compiled.statement);
+
+  /** One read, routed (specs/read-replicas.md "Routing"). Inside a
+   * transaction the scope's connection is the only choice; outside one the
+   * router picks a replica, and a connection-level failure there parks that
+   * node and retries the read once on the primary. `run` receives the node's
+   * connection (undefined for the primary) and the `Op` naming it. */
+  const routed = async <R>(
+    verb: string,
+    scope: Sql | undefined,
+    run: (sql: Sql | undefined, op: Op) => Promise<R>,
+  ): Promise<R> => {
+    const router = core.readers;
+    if (scope !== undefined || router === undefined) {
+      return await run(scope, op(verb));
+    }
+    const node = router.pick();
+    if (node === null) return await run(undefined, op(verb));
+    try {
+      return await run(node.sql, {
+        model: model.key,
+        verb,
+        replica: node.index,
+      });
+    } catch (error) {
+      if (!router.failed(node, error)) throw error;
+      return await run(undefined, op(verb));
+    }
+  };
 
   /** Compile `verb` over `query` through the statement cache
    * (specs/statement-cache.md), on the dispatching connection. */
@@ -211,25 +242,57 @@ export function buildModelClient(
         );
       }
     }
-    const compile = () =>
+    const compile = (sql?: Sql) =>
       compiled(
         'findMany',
         rest,
-        undefined,
+        sql,
         (ctx) => compileFindMany(ctx, model, rest),
       );
+    const walk = (sql: Sql | undefined, on: Op) => {
+      const read = compile(sql);
+      return runCursor(
+        core,
+        on,
+        read.statement,
+        read.plan,
+        chunk,
+        signalOf(query),
+      );
+    };
+    /** A routed walk (specs/read-replicas.md "Failover"): a replica that
+     * could not be reached restarts on the primary, but **only before the
+     * first row** — a cursor that has already delivered rows cannot be
+     * rerun without delivering them twice, so that loss surfaces to the
+     * consumer instead. */
+    async function* routedWalk(): AsyncGenerator<Rec, void, undefined> {
+      const router = core.readers;
+      const node = router === undefined ? null : router.pick();
+      if (node !== null) {
+        let delivered = false;
+        try {
+          for await (
+            const row of walk(node.sql, {
+              model: model.key,
+              verb: 'findMany',
+              replica: node.index,
+            })
+          ) {
+            delivered = true;
+            yield row;
+          }
+          return;
+        } catch (error) {
+          // A cursor that has already handed rows over cannot be restarted
+          // without delivering them twice: that loss is the consumer's.
+          if (delivered) throw error;
+          if (!router!.failed(node, error)) throw error;
+        }
+      }
+      yield* walk(undefined, op('findMany'));
+    }
     return {
-      [Symbol.asyncIterator]: () => {
-        const read = compile();
-        return runCursor(
-          core,
-          op('findMany'),
-          read.statement,
-          read.plan,
-          chunk,
-          signalOf(query),
-        );
-      },
+      [Symbol.asyncIterator]: () => routedWalk(),
       toSQL: () => sqlOf(compile()),
     };
   };
@@ -247,21 +310,18 @@ export function buildModelClient(
           (ctx) => compileFindOne(ctx, model, query),
         );
       return queryPromise(
-        async (
-          sql?: Sql,
-          _adopted?: SelfWriteContext,
-          signal?: AbortSignal,
-        ) => {
-          const read = compile(sql);
-          const rows = await fetchRows(
-            core,
-            op('findOne'),
-            read.statement,
-            read.plan,
-            signal,
-          );
-          return rows[0] ?? null;
-        },
+        (sql?: Sql, _adopted?: SelfWriteContext, signal?: AbortSignal) =>
+          routed('findOne', sql, async (target, on) => {
+            const read = compile(target);
+            const rows = await fetchRows(
+              core,
+              on,
+              read.statement,
+              read.plan,
+              signal,
+            );
+            return rows[0] ?? null;
+          }),
         () => sqlOf(compile()),
         signalOf(query),
       );
@@ -280,22 +340,19 @@ export function buildModelClient(
           (ctx) => compileFindMany(ctx, model, query),
         );
       return queryPromise(
-        async (
-          sql?: Sql,
-          _adopted?: SelfWriteContext,
-          signal?: AbortSignal,
-        ) => {
-          const read = compile(sql);
-          const rows = await fetchRows(
-            core,
-            op('findMany'),
-            read.statement,
-            read.plan,
-            signal,
-          );
-          if (read.reversed) rows.reverse();
-          return rows;
-        },
+        (sql?: Sql, _adopted?: SelfWriteContext, signal?: AbortSignal) =>
+          routed('findMany', sql, async (target, on) => {
+            const read = compile(target);
+            const rows = await fetchRows(
+              core,
+              on,
+              read.statement,
+              read.plan,
+              signal,
+            );
+            if (read.reversed) rows.reverse();
+            return rows;
+          }),
         () => sqlOf(compile()),
         signalOf(query),
       );
@@ -309,20 +366,11 @@ export function buildModelClient(
         return compileRaw(ctx, model, source(ctx.sql), query);
       };
       return queryPromise(
-        async (
-          sql?: Sql,
-          _adopted?: SelfWriteContext,
-          signal?: AbortSignal,
-        ) => {
-          const read = compile(sql);
-          return await fetchRows(
-            core,
-            op('$raw'),
-            read.statement,
-            read.plan,
-            signal,
-          );
-        },
+        (sql?: Sql, _adopted?: SelfWriteContext, signal?: AbortSignal) =>
+          routed('$raw', sql, async (target, on) => {
+            const read = compile(target);
+            return await fetchRows(core, on, read.statement, read.plan, signal);
+          }),
         () => sqlOf(compile()),
         signalOf(query),
       );
@@ -340,19 +388,16 @@ export function buildModelClient(
           (ctx) => ({ statement: compileCount(ctx, model, query) }),
         );
       return queryPromise(
-        async (
-          sql?: Sql,
-          _adopted?: SelfWriteContext,
-          signal?: AbortSignal,
-        ) => {
-          const [row] = await runStatement<Rec[]>(
-            core,
-            op('count'),
-            compile(sql).statement,
-            signal,
-          );
-          return Number(row.n);
-        },
+        (sql?: Sql, _adopted?: SelfWriteContext, signal?: AbortSignal) =>
+          routed('count', sql, async (target, on) => {
+            const [row] = await runStatement<Rec[]>(
+              core,
+              on,
+              compile(target).statement,
+              signal,
+            );
+            return Number(row.n);
+          }),
         () => sqlOf(compile()),
         signalOf(query),
       );
@@ -370,20 +415,17 @@ export function buildModelClient(
           (ctx) => compileAggregate(ctx, model, query),
         );
       return queryPromise(
-        async (
-          sql?: Sql,
-          _adopted?: SelfWriteContext,
-          signal?: AbortSignal,
-        ) => {
-          const agg = compile(sql);
-          const [row] = await runStatement<Rec[]>(
-            core,
-            op('aggregate'),
-            agg.statement,
-            signal,
-          );
-          return agg.assemble(row);
-        },
+        (sql?: Sql, _adopted?: SelfWriteContext, signal?: AbortSignal) =>
+          routed('aggregate', sql, async (target, on) => {
+            const agg = compile(target);
+            const [row] = await runStatement<Rec[]>(
+              core,
+              on,
+              agg.statement,
+              signal,
+            );
+            return agg.assemble(row);
+          }),
         () => sqlOf(compile()),
         signalOf(query),
       );
@@ -401,20 +443,17 @@ export function buildModelClient(
           (ctx) => compileGroupBy(ctx, model, query),
         );
       return queryPromise(
-        async (
-          sql?: Sql,
-          _adopted?: SelfWriteContext,
-          signal?: AbortSignal,
-        ) => {
-          const grouped = compile(sql);
-          const rows = await runStatement<Rec[]>(
-            core,
-            op('groupBy'),
-            grouped.statement,
-            signal,
-          );
-          return rows.map(grouped.assemble);
-        },
+        (sql?: Sql, _adopted?: SelfWriteContext, signal?: AbortSignal) =>
+          routed('groupBy', sql, async (target, on) => {
+            const grouped = compile(target);
+            const rows = await runStatement<Rec[]>(
+              core,
+              on,
+              grouped.statement,
+              signal,
+            );
+            return rows.map(grouped.assemble);
+          }),
         () => sqlOf(compile()),
         signalOf(query),
       );

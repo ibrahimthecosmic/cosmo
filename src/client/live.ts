@@ -28,6 +28,7 @@ import {
 } from './matcher.ts';
 import { TableTrie } from './trie.ts';
 import { Marks, type Snapshot, visibleIn } from './snapshot.ts';
+import { parseLsn } from './replicas.ts';
 
 /** What the engine needs from a live subscription. The surface object owns
  * compilation and emission; the engine owns pacing and invalidation. */
@@ -307,8 +308,15 @@ export class LiveEngine {
    * `neutral` says the change provably left the query's root row count
    * alone (matcher.ts). A wire mark whose transaction the last refresh
    * already saw is redundant and dropped; one landing mid-refresh waits for
-   * that refresh's snapshot to tell (observe()). */
-  markStale(id: number, xid: number | null, neutral: boolean): void {
+   * that refresh's snapshot to tell (observe()). `lsn` is the transaction's
+   * commit LSN, which decides whether a refresh answering this mark may read
+   * a standby (specs/read-replicas.md "Live refreshes"). */
+  markStale(
+    id: number,
+    xid: number | null,
+    neutral: boolean,
+    lsn: bigint | null = null,
+  ): void {
     const state = this.byId.get(id);
     // deno-coverage-ignore-start -- a subscription destroyed between a change
     // being buffered and its transaction committing; needs a mid-consume
@@ -323,7 +331,7 @@ export class LiveEngine {
       this.options.counters.live.deduped++;
       return;
     }
-    state.pending.add(xid, neutral);
+    state.pending.add(xid, neutral, lsn);
     if (state.running) return; // decided when the refresh's snapshot lands
     if (state.timer !== undefined) return; // window already open — coalesce
     this.schedule(state);
@@ -386,6 +394,14 @@ export class LiveEngine {
    * (specs/subscriptions.md "Count reuse"). */
   countNeutral(id: number): boolean {
     return this.byId.get(id)!.causes.neutral;
+  }
+
+  /** The read barrier of the marks this query's in-flight refresh answers
+   * (specs/read-replicas.md "Live refreshes"): the highest commit LSN behind
+   * them, or null when any of them is one replication never reported — so
+   * the refresh must read the primary. */
+  barrier(id: number): bigint | null {
+    return this.byId.get(id)!.causes.barrier;
   }
 
   /** A stale group mate with an open window joins a shared refresh
@@ -746,9 +762,16 @@ export class LiveEngine {
         const buffer = bufferFor(change.xid);
         for (const id of ids) mark(buffer, id, neutral.has(id));
       }
+      // Iterator end is COMMIT, so the fork has the commit LSN: a refresh
+      // answering these marks can prove a standby holds them
+      // (specs/read-replicas.md).
+      // deno-coverage-ignore-start -- `lsn` is null only on the fork's
+      // pre-commit paths, which never reach iterator end.
+      const lsn = info.lsn === null ? null : parseLsn(info.lsn);
+      // deno-coverage-ignore-stop
       for (const buffer of buffers.values()) {
         for (const [id, neutral] of buffer) {
-          this.markStale(id, info.xid, neutral);
+          this.markStale(id, info.xid, neutral, lsn);
         }
       }
       const { live } = this.options.counters;

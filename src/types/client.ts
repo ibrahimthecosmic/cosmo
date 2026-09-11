@@ -1035,6 +1035,10 @@ export type Client<
   $disconnect(options?: { timeout?: number }): Promise<void>;
   /** A fresh snapshot of the client's counters (specs/observability.md). */
   $metrics(): Metrics;
+  /** The same models, dispatching on the primary (specs/read-replicas.md):
+   * read-your-writes after a mutation. Identical to the client itself when
+   * no replicas are configured. */
+  $primary: BaseClient<M, L>;
 };
 
 // ---------------------- Observability (specs/observability.md) -----------
@@ -1061,6 +1065,30 @@ export type QueryEvent = {
   /** The error the caller receives (already mapped to its cosmo class);
    * `undefined` on success. */
   error: Error | undefined;
+  /** Which node served it (specs/read-replicas.md): the replica's index in
+   * `connection.replicas`, or `null` for the primary — always `null` when
+   * no replicas are configured. */
+  replica: number | null;
+};
+
+/** Read-replica routing (specs/read-replicas.md), `null` when no replicas
+ * are configured. */
+export type ReplicaMetrics = {
+  /** Statements served by a replica. */
+  reads: number;
+  /** Reads that hit a connection-level failure and were retried on the
+   * primary. */
+  failovers: number;
+  /** Live refreshes that waited for a replica to replay past their cause. */
+  lsnWaits: number;
+  /** Total ms spent in those waits. */
+  lsnWaitMs: number;
+  /** Live refreshes sent to the primary because no replica could be proven
+   * caught up in time — a node reporting no replay LSN (not a standby)
+   * included. */
+  lsnFallbacks: number;
+  /** Per replica, in `connection.replicas` order. */
+  nodes: readonly { reads: number; failovers: number; parked: boolean }[];
 };
 
 /** `client.$metrics()`: cumulative counters since `createClient`, plus the
@@ -1107,4 +1135,7 @@ export type Metrics = {
      * the first. */
     lagMs: number | null;
   };
+  /** Read-replica routing; `null` when no replicas are configured
+   * (specs/read-replicas.md). */
+  replicas: ReplicaMetrics | null;
 };

@@ -5,7 +5,12 @@
 // reruns and count reuse.
 import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
-import { Marks, parseSnapshot, visibleIn } from '../../src/client/snapshot.ts';
+import {
+  Marks,
+  mergeBarriers,
+  parseSnapshot,
+  visibleIn,
+} from '../../src/client/snapshot.ts';
 
 test('snapshot: parse reads xmin, xmax and the in-progress list', () => {
   const snapshot = parseSnapshot('100:110:102,105');
@@ -55,6 +60,74 @@ test('marks: empty, neutral and anonymous bookkeeping', () => {
   assert(anonymous.neutral && !anonymous.empty, 'neutral self-write mark');
   anonymous.add(null, false);
   assert(!anonymous.neutral, 'an unconditional mark spoils the set');
+});
+
+test('marks: the read barrier is the highest commit LSN, and only that', () => {
+  // A wire mark carries its transaction's commit LSN; the barrier is the
+  // highest, and it is what a refresh must see replayed on a standby
+  // (specs/read-replicas.md "Live refreshes").
+  const marks = new Marks();
+  assertEq(marks.barrier, null, 'no marks, nothing to prove');
+  marks.add(101, true, 0x100n);
+  assertEq(marks.barrier, 0x100n, 'one wire mark');
+  marks.add(102, true, 0x80n);
+  assertEq(marks.barrier, 0x100n, 'an older commit does not lower it');
+  marks.add(103, true, 0x300n);
+  assertEq(marks.barrier, 0x300n, 'a newer one raises it');
+
+  // Anything replication did not report poisons the set: there is no LSN
+  // that proves a standby holds it.
+  const selfWrite = new Marks();
+  selfWrite.add(101, true, 0x100n);
+  selfWrite.add(null, true);
+  assertEq(selfWrite.barrier, null, 'an anonymous mark ⇒ the primary');
+
+  const asked = new Marks();
+  asked.add(101, true, 0x100n);
+  asked.ask();
+  assertEq(asked.barrier, null, 'an explicit ask ⇒ the primary');
+
+  const partial = new Marks();
+  partial.add(101, true, 0x100n);
+  partial.add(102, true); // a wire mark with no LSN
+  assertEq(partial.barrier, null, 'one unproven wire mark ⇒ the primary');
+});
+
+test('marks: the barrier travels with absorb', () => {
+  const causes = new Marks();
+  causes.add(101, true, 0x500n);
+  const joiner = new Marks();
+  joiner.add(102, true, 0x200n);
+  joiner.absorb(causes);
+  assertEq(joiner.barrier, 0x500n, 'the joiner waits for the stricter one');
+
+  const poisoned = new Marks();
+  poisoned.add(101, true); // no LSN
+  const target = new Marks();
+  target.add(102, true, 0x900n);
+  target.absorb(poisoned);
+  assertEq(target.barrier, null, 'an unproven set poisons the one it joins');
+
+  const anonymous = new Marks();
+  anonymous.add(null, true);
+  const heir = new Marks();
+  heir.add(103, true, 0x10n);
+  heir.absorb(anonymous);
+  assertEq(heir.barrier, null, 'and so does an absorbed anonymous mark');
+});
+
+test('marks: a shared execution merges its participants’ barriers', () => {
+  // One statement answers the leader and every rider, so it must satisfy the
+  // strictest requirement present (specs/read-replicas.md).
+  assertEq(mergeBarriers([]), null, 'no participants, nothing proven');
+  assertEq(mergeBarriers([0x10n]), 0x10n, 'a lone leader');
+  assertEq(mergeBarriers([0x10n, 0x90n, 0x40n]), 0x90n, 'the highest wins');
+  assertEq(mergeBarriers([null]), null, 'an unprovable leader ⇒ the primary');
+  assertEq(
+    mergeBarriers([0x90n, null, 0x10n]),
+    null,
+    'and one unprovable rider takes the whole execution with it',
+  );
 });
 
 test('marks: prune drops the wire marks the snapshot saw, keeps the rest', () => {

@@ -29,20 +29,9 @@ comes after the milestones.
 ## Feature gaps (assessment 2026-09-05, vs Prisma / Drizzle)
 
 Found by reading the specs, `docs/from-prisma.md` and the client against what
-Prisma and Drizzle ship. None is planned yet; each is a candidate for its own
-spec or a small change. To be picked up one at a time.
-
-### B21 — Read replicas
-
-- **What a user hits:** every read, including live refreshes, hits the primary.
-- **Candidate fix:** `connection: { primary, replicas }` routing reads (not
-  transactions, not mutations) to replicas. For live refreshes, wait until the
-  replica's `pg_last_wal_replay_lsn()` passes the marking transaction's commit
-  LSN, so a refresh never reads a snapshot older than the change that triggered
-  it. **No fork change needed** (checked 2026-09-12): `TransactionInfo.lsn` is
-  already the commit LSN as `'X/XXXXXXXX'`, set on the same object the handler
-  holds before its change iterator ends, and it compares against
-  `pg_last_wal_replay_lsn()` as a `pg_lsn` directly.
+Prisma and Drizzle ship. **Empty as of 2026-09-12** — B21 (read replicas) was
+the last one open, and it landed. A fresh assessment is what refills this
+section, not an idle list.
 
 Cut by decision, not gaps (users will still ask): RLS / session context,
 `findFirst` / `*OrThrow`, `$extends` / middleware, generated migrations, a split
@@ -121,32 +110,40 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: the B22 relay waits for a deployment that needs it; B21 (read
-replicas) is the next user-visible gap — and it needs nothing from the fork.
-Landed 2026-09-12: **B35** (a query cancelled while parked in a `begin` /
-`reserve` scope's local queue stalled that scope forever — reproduced from a
-cursor inside the scope, which is all it takes to park the connection in `full`;
-fixed in the fork as `8f173fe` and released as **v3.8.0** with the relay's two
-subscribe options, no cosmo code change, [issues #3–#5][fork-issues]), and with
-it the fork half of the relay. Landed 2026-09-10: B16 (payload validators —
-`createValidators` over the metadata artifact, Standard Schema v1, no codegen
-and no Zod dependency; `specs/validators.md`, `docs/validators.md`), B33 (the
-fork's `query.cancel()` returns the CancelRequest's promise, release v3.7.4, and
-cosmo swallows it in `execute.ts`) — which opened B34. Landed 2026-09-11: B20
-(`cosmo seed` — a module run against a client the command builds from
-`cosmo.json`, `defineSeed` typing, no implicit transaction; `specs/seeding.md`,
-`docs/seeding.md` — plus Bun and Cloudflare Workers coverage: the example and
-`cosmo seed` run on Bun unchanged, the unit suite runs there too as a CI job,
-and a workerd smoke worker in `tests/workers/` bundles `src/mod.ts` for the
-`workerd` condition and executes it over the fork's `cf/` build. The backlog's
-"unit suite on Workers" was ruled out with cause — `tests/unit/util.ts` imports
-the driver's `types.js` **by path**, bypassing the export map, so the suite
-cannot exercise the `cf/` build at all), B34 (a query cancelled while its
-connection was still handshaking stranded that connection — a lost pool slot per
-occurrence and a hung `sql.end()`; upstream behaviour, fixed in the fork as
-`27ff466` / **v3.7.5** and pinned here, no cosmo code change), which in turn
-recorded B35 — landed a day later, above. Landed 2026-09-09: B19 (transaction
-retry / `SET LOCAL` statement + lock timeouts / `signal` on every query shape;
+Suggested order: the B22 relay waits for a deployment that needs it; **B36**
+(direct-mode `subscribe_tables`) is the next spec-neutral win, and B28–B30 need
+a product decision before anything can be built. Landed 2026-09-12: **B21**
+(read replicas — `connection: { primary, replicas }`, round-robin reads,
+`client.$primary` for read-your-writes, connection-level failover with a
+cooldown park, and the commit-LSN barrier a live refresh proves before it will
+read a standby; `specs/read-replicas.md`, `docs/read-replicas.md`,
+`src/client/replicas.ts`. The failover discriminator is `syscall`, not the
+driver's `CONNECTION_*` codes — a host that is down raises a raw Node socket
+error, which a probe caught and the first draft would have missed), **B35** (a
+query cancelled while parked in a `begin` / `reserve` scope's local queue
+stalled that scope forever — reproduced from a cursor inside the scope, which is
+all it takes to park the connection in `full`; fixed in the fork as `8f173fe`
+and released as **v3.8.0** with the relay's two subscribe options, no cosmo code
+change, [issues #3–#5][fork-issues]), and with it the fork half of the relay.
+Landed 2026-09-10: B16 (payload validators — `createValidators` over the
+metadata artifact, Standard Schema v1, no codegen and no Zod dependency;
+`specs/validators.md`, `docs/validators.md`), B33 (the fork's `query.cancel()`
+returns the CancelRequest's promise, release v3.7.4, and cosmo swallows it in
+`execute.ts`) — which opened B34. Landed 2026-09-11: B20 (`cosmo seed` — a
+module run against a client the command builds from `cosmo.json`, `defineSeed`
+typing, no implicit transaction; `specs/seeding.md`, `docs/seeding.md` — plus
+Bun and Cloudflare Workers coverage: the example and `cosmo seed` run on Bun
+unchanged, the unit suite runs there too as a CI job, and a workerd smoke worker
+in `tests/workers/` bundles `src/mod.ts` for the `workerd` condition and
+executes it over the fork's `cf/` build. The backlog's "unit suite on Workers"
+was ruled out with cause — `tests/unit/util.ts` imports the driver's `types.js`
+**by path**, bypassing the export map, so the suite cannot exercise the `cf/`
+build at all), B34 (a query cancelled while its connection was still handshaking
+stranded that connection — a lost pool slot per occurrence and a hung
+`sql.end()`; upstream behaviour, fixed in the fork as `27ff466` / **v3.7.5** and
+pinned here, no cosmo code change), which in turn recorded B35 — landed a day
+later, above. Landed 2026-09-09: B19 (transaction retry / `SET LOCAL`
+statement + lock timeouts / `signal` on every query shape;
 `specs/transactions.md` revised, `specs/cancellation.md` added), B18 (hidden
 columns — a `Hidden<T>` column tag instead of a client-level `omit` map, which
 TypeScript cannot infer beside an explicit `Models`; `specs/hidden-columns.md`),
