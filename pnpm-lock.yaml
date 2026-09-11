@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       postgres:
-        specifier: github:ibrahimthecosmic/postgres#v3.7.5
-        version: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/27ff466c9ebc6adc9f38eb2f76bd0833952a5ea0
+        specifier: github:ibrahimthecosmic/postgres#v3.8.0
+        version: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/4ff036647d6a7d44b0b3d83939fbe527cfdede40
       tseep:
         specifier: ^1.3.1
         version: 1.3.1
@@ -30,9 +30,9 @@ packages:
   '@types/node@26.1.1':
     resolution: {integrity: sha512-nxAkRSVkN1Y0JC1W8ky/fTfkGsMmcrRsbx+3XoZE+rMOX71kLYTV7fLXpqud1GpbpP5TuffXFqfX7fH2GgZREw==}
 
-  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/27ff466c9ebc6adc9f38eb2f76bd0833952a5ea0:
-    resolution: {gitHosted: true, integrity: sha512-4AcTZ8fmkB3++yf2jUnnFXWsQVLlgSRe5nE3L+8LkY5plS6rm4humS4h+Ub/xVmVzmV81IKFDxxUt/xlGE9O7Q==, tarball: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/27ff466c9ebc6adc9f38eb2f76bd0833952a5ea0}
-    version: 3.7.5
+  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/4ff036647d6a7d44b0b3d83939fbe527cfdede40:
+    resolution: {gitHosted: true, integrity: sha512-dhZ6wjOyOPGaHDFnMaIR2V7AjThSLV6HO7PUP0LQWZwdYSdPQs/OXoK+l6BOD/VOlhxvHeIhocuuHLxWso2+vg==, tarball: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/4ff036647d6a7d44b0b3d83939fbe527cfdede40}
+    version: 3.8.0
     engines: {node: '>=12'}
 
   tseep@1.3.1:
@@ -56,7 +56,7 @@ snapshots:
     dependencies:
       undici-types: 8.3.0
 
-  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/27ff466c9ebc6adc9f38eb2f76bd0833952a5ea0: {}
+  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/4ff036647d6a7d44b0b3d83939fbe527cfdede40: {}
 
   tseep@1.3.1: {}
 

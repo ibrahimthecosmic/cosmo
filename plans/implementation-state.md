@@ -62,6 +62,58 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Driver fork 3.8.0: the scope stall, and the relay's options (2026-09-12)
+
+Three issues filed against the fork and resolved there; the cosmo side is the
+`package.json` pin (`v3.7.5` → **`v3.8.0`**) and the lockfile — no client
+change.
+
+- **B35 — a cancel stalled a `begin` / `reserve` scope** (fork
+  [#3](https://github.com/ibrahimthecosmic/postgres/issues/3), `8f173fe`). A
+  statement cancelled while parked in a scope's **local** queue left that scope
+  hung forever: it never committed, never rolled back, held its connection and
+  its server-side locks, and every statement it issued afterwards queued behind
+  the cancelled one. `cancel()` has no `query.state` for a query parked there,
+  so it rejects it in place (the pool's queue is a different `Queue`), and the
+  drain then spends its one `execute()` per `ReadyForQuery` on a query that
+  writes nothing.
+- **Reaching it needs nothing exotic**, which is why B34's session was wrong to
+  file it as unreachable: `execute()` returns falsy for `q.cursorFn`, not only
+  for a full socket, so **any cursor inside the scope** parks its connection in
+  `full` for the cursor's whole run and anything dispatched alongside it lands
+  in the local queue. All three shapes stall on v3.7.5 _and_ on upstream master
+  (callback cursor, iterator cursor, `sql.reserve`). cosmo has every ingredient
+  — `runCursor` walks the iterator form, `src/client/stream.ts` and
+  `$transaction` run inside `sql.begin` / `sql.reserve`, and `signal` calls the
+  driver's `cancel()`.
+- **Worth keeping:** "two attempts could not reproduce it from our shapes" is
+  not evidence of unreachability. Both earlier attempts went through
+  `c.execute()` with `state` already set and concluded the local queue needed
+  socket backpressure; the cursor path was sitting in the same `execute()`
+  return expression the whole time. The fix is a shared `drain(c, queue)` that
+  skips cancelled entries at both drains and returns `true` once it has
+  dispatched — so a cursor dispatched _from_ the drain does not fall through to
+  `move(c, reserved)`.
+- **B22's fork half is done** — `subscribe_tables` and `subscribe_raw` (fork
+  [#4](https://github.com/ibrahimthecosmic/postgres/issues/4),
+  [#5](https://github.com/ibrahimthecosmic/postgres/issues/5), `07cb542`), filed
+  because `specs/relay.md` says that contract is tracked in the fork. Two
+  details beyond what the spec asked for: the filter decision is taken once per
+  relation when the `R` message arrives (a rejected relation's columns are never
+  read, so `I`/`D`/`U` drop on the lookup), and unqualified names throw at
+  `postgres()` time instead of silently matching nothing. The semantic the issue
+  flagged — a transaction whose changes were all filtered still fires, empty
+  iterator then commit, so position and ack still advance — is implemented.
+  `specs/relay.md` now says the relay has no driver work in front of it.
+- **B21 needs nothing from the fork.** The backlog claimed exposing the commit
+  LSN was a fork change; `TransactionInfo.lsn` has carried it all along
+  (`'X/XXXXXXXX'`, set on the object the handler holds before its change
+  iterator ends). Checked against a live subscription and compared to
+  `pg_current_wal_lsn()` as a `pg_lsn`. Read replicas are unblocked.
+- **Green on v3.8.0:** `deno task check`, `pnpm run build`, `fmt --check`,
+  `lint`, `check:docs` (126 snippets), `test:coverage` (gate OK, 45 gated
+  files), `pnpm test` 673/673, `bun test tests/unit` 242/242, `test:workers`.
+
 ## Seeding, and the Bun / Workers runtimes (backlog B20, 2026-09-11)
 
 `specs/seeding.md`, `docs/seeding.md`, `src/cli/seed.ts`, `src/client/seed.ts`,

@@ -127,10 +127,13 @@ statement per client at start, none per subscription; `FOR ALL TABLES`
 publications skip it. Both direct and relay-mode clients run it against their
 own pool.
 
-### The fork's contract (fork 3.8.0, tracked there)
+### The fork's contract (**shipped in fork 3.8.0**, tracked there)
 
 Two additions to `sql.subscribe('transaction')`, both instance options, both
-used by the relay only:
+used by the relay only. Both landed in fork 3.8.0 — issues
+[#4](https://github.com/ibrahimthecosmic/postgres/issues/4) and
+[#5](https://github.com/ibrahimthecosmic/postgres/issues/5) — and cosmo pins
+that release, so nothing in this section waits on the driver any more:
 
 1. **`subscribe_tables`**: an array of `schema.table` names or a predicate
    `(schema, table) => boolean`. Insert/update/delete messages whose relation
@@ -472,5 +475,5 @@ const client = createClient<Models>({
   (`reset`), backlog cap close, `401` on a bad token, `/healthz` states,
   publication reconcile (add, drop, `--narrow`, `--all-tables`, partitioned
   model receiving leaf changes), the widened table check.
-- The fork's two options are gated behind a fork release (3.8.0); cosmo pins it
-  in `package.json` before the relay lands.
+- The fork's two options shipped in fork 3.8.0 and cosmo already pins that
+  release, so the relay has no driver work in front of it.
