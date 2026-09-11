@@ -9,6 +9,7 @@
     "pull": "cosmo pull",
     "generate": "cosmo generate",
     "check": "tsc --noEmit -p tsconfig.json && cosmo generate --check",
+    "seed": "cosmo seed",
     "start": "node src/main.ts"
   },
   "dependencies": {

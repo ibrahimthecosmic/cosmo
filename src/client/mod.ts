@@ -47,6 +47,8 @@ export {
   VersionConflictError,
 } from './errors.ts';
 export { customFrom, defineCustom } from './custom.ts';
+export { defineSeed } from './seed.ts';
+export type { SeedClientOptions, SeedModule } from './seed.ts';
 export { createValidators } from './validate.ts';
 
 /** Statement-cache knobs (specs/statement-cache.md). */

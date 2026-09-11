@@ -1,0 +1,4 @@
+# Isolated from the repo root's install, like examples/blog.
+allowBuilds:
+  esbuild: true # wrangler's bundler
+  workerd: true # the Workers runtime binary

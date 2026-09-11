@@ -62,6 +62,85 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Seeding, and the Bun / Workers runtimes (backlog B20, 2026-09-11)
+
+`specs/seeding.md`, `docs/seeding.md`, `src/cli/seed.ts`, `src/client/seed.ts`,
+`tests/integration/seed_test.ts`, `examples/blog/src/seed.ts`, three CI changes.
+Two halves of one backlog item: the missing command, and the two runtimes
+nothing was testing.
+
+### `cosmo seed`
+
+- **The command** resolves the module (positional > `cosmo.json#seed`), imports
+  it, loads the metadata artifact, builds the client, runs the default export
+  and disconnects. The URL chain is every other command's (`--url` > config >
+  `$DATABASE_URL`).
+- **Two default-export forms**, both accepted: a bare function (a seed with
+  nothing to configure imports nothing from cosmo), and
+  `defineSeed({ run,
+  options })`. `defineSeed` is an identity function; it
+  exists so `run`'s parameter is inferred as `Client<M, L>` instead of
+  annotated.
+- **`options` is not optional in practice for some schemas**: `buildSchema`
+  refuses an artifact whose `Custom`/`CustomSql` columns have no configuration,
+  and `ScalarsOption` requires `scalars` for a narrowed `Opaque` column. Those
+  are unknowable from `cosmo.json`, so the module carries them —
+  `createClient`'s options minus `connection` and `metadata`.
+- **No implicit transaction.** A wrapper would hand `run` a `BaseClient` and
+  take `$transaction`, savepoints and `retry` off the surface; the one-line
+  `client.$transaction(…)` inside `run` is strictly more capable. Recorded in
+  the spec's decision table because it is the decision most likely to be
+  second-guessed.
+- **The artifact loader moved** to `src/cli/metadata.ts` (shared with
+  `subscription-setup`, which had it privately) and takes the command name for
+  its two messages.
+- **Verified through the installed-package path**, not just the source: the
+  local-checkout symlink recipe, `node dist/cli/main.js seed` in `examples/blog`
+  — twice, since the example's seed is written to be re-runnable.
+
+### Bun
+
+- **The whole example runs on Bun unchanged** — including the live query over
+  logical replication — and so does `cosmo seed`, from both `dist/` and the TS
+  source. The fork's `"bun"` export condition resolves to its plain ESM build;
+  nothing needed changing on either side. CI runs `bun src/main.ts` as a third
+  runtime in the `example` job.
+- **The unit suite runs on Bun too** (242/242), so CI gets a `bun` job: a third
+  engine (JavaScriptCore) and a third module resolver over the compiler,
+  matcher, decode and cache suites, with no Postgres.
+- **Two tests had to stop being V8-specific** to get there, both fairly: a
+  frozen-plan test pinned V8's wording of the `TypeError` ("object is not
+  extensible"; JSC phrases it differently) and now asserts the throw and the
+  absent property instead; and the statement-cache hit/miss ratio, calibrated at
+  10% on V8, lands near 20% on JSC with enough spread to sit on a 20% bar — it
+  gets 0.3 with headroom (`isJsc` in `tests/runtime.ts`), because the property
+  under test is "a hit is several times cheaper", not the constant.
+
+### Cloudflare Workers
+
+- **The unit suite is the wrong vehicle**, and this is the "if the driver
+  allows" answer the backlog asked for. Two blockers, one of them decisive:
+  `tests/runtime.ts` needs `node:test`, which workerd does not have (fixable
+  with a third branch), and `tests/unit/util.ts` renders SQL through
+  `node_modules/postgres/src/types.js` **imported by path** — bypassing the
+  export map, so the suite would exercise the node build under workerd and prove
+  nothing about the `cf/` one.
+- **What shipped instead** is a smoke worker (`tests/workers/`) that bundles
+  `src/mod.ts` for the `workerd` condition and runs it: `createClient` over a
+  metadata fixture, then `toSQL()` on a `findMany`, compared against the pinned
+  statement. That covers the three things only workerd can show — no `node:`
+  import anywhere under `src/client`/`src/types` (the bundle carries zero, and
+  one would fail it), `postgres` resolving to the fork's `cf/` build (the bundle
+  carries `cloudflare:sockets`), and the client actually executing there.
+- **Connecting is out of scope**: workerd reaches TCP only through Hyperdrive or
+  a bound socket, which is a deployment story, not a compiler one.
+- **wrangler lives in `tests/workers/package.json`**, its own pnpm workspace
+  like `examples/blog`. A git install of cosmo runs `prepare`, which installs
+  the root devDependencies — wrangler's workerd binary is ~100 MB and has no
+  business in a consumer's install. `deno task test:workers` /
+  `pnpm run
+  test:workers` drive it; both runtimes work.
+
 ## Driver fork: a cancelled query stranded its connection (backlog B34, 2026-09-11)
 
 Fork release **v3.7.5** (`27ff466`, closing

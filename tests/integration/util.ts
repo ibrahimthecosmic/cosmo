@@ -177,6 +177,14 @@ export function importSourceFor(dir: string): string {
   return rel.startsWith('.') ? rel : `./${rel}`;
 }
 
+/** The specifier reaching the repo's public entry (`src/mod.ts`) from `dir`
+ * — what an emitted file needs for the runtime exports (`defineSeed`). */
+export function clientSourceFor(dir: string): string {
+  const target = new URL('../../src/mod.ts', import.meta.url).pathname;
+  const rel = relative(dir, target).replaceAll('\\', '/');
+  return rel.startsWith('.') ? rel : `./${rel}`;
+}
+
 /** Run a deno subcommand (check / fmt --check) on files, returning success.
  * Used to assert emitted code type-checks and is fmt-clean untouched — on
  * both runtimes, since Deno is the checker of record for emitted files. */

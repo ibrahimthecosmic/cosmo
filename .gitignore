@@ -5,4 +5,5 @@ dist/
 .idea/
 .coverage/
 .docs-check/
+.wrangler/
 .claude/settings.local.json

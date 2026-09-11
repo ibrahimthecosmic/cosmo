@@ -26,10 +26,14 @@ type Host = {
     test(name: string, fn: (t: DenoStep) => void | Promise<void>): void;
     execPath(): string;
   };
+  Bun?: unknown;
 };
 
 const host = globalThis as Host;
 export const isDeno = host.Deno !== undefined;
+/** Bun, i.e. JavaScriptCore rather than V8. Only two unit tests care —
+ * an engine-worded error message and a timing ratio — and both say why. */
+export const isJsc = host.Bun !== undefined;
 
 function denoContext(t: DenoStep): TestContext {
   return {

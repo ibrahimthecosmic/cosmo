@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // cosmo CLI (specs/cli.md): `pull` (DB → base interfaces), `generate`
 // (models → metadata artifact), `subscription-setup` (publication + replica
-// identity), `migrate` (SQL migration files, specs/migrations.md). One config
+// identity), `migrate` (SQL migration files, specs/migrations.md), `seed`
+// (a module run against a client, specs/seeding.md). One config
 // (`cosmo.json`), flags override.
 import { parseArgs } from 'node:util';
 import { exit, getArgs, getCwd, isMain } from '../runtime/env.ts';
@@ -17,6 +18,7 @@ import {
 import { pull, type PullOptions } from './pull.ts';
 import { generate } from './generate.ts';
 import { subscriptionSetup } from './subscription.ts';
+import { seed } from './seed.ts';
 import {
   migrate,
   migrateBaseline,
@@ -40,13 +42,16 @@ Usage:
   cosmo migrate new <name>            Scaffold a timestamped migration file.
   cosmo migrate baseline [--force]    Record every file as applied without
                                       running it (adopting an existing DB).
+  cosmo seed [file]                   Run a seed module against a client built
+                                      from the config (config: seed).
 
 Options:
   --url <postgres-url>   Connection URL (default: config url, $DATABASE_URL).
   --config <path>        Config file (default: cosmo.json, searched upward).
   --base <path>          Generated base file (config: models.base).
   --entry <path>         User-owned entry file (config: models.entry).
-  --metadata <path>      Metadata artifact output (config: metadata).
+  --metadata <path>      Metadata artifact (config: metadata) — generate
+                         writes it; subscription-setup and seed read it.
   --classes <path>       generate: also emit framework-neutral shape classes
                          (config: classes).
   --import <specifier>   Import specifier for cosmo types (default: cosmo).
@@ -178,6 +183,30 @@ export async function main(args: string[]): Promise<number> {
             ? undefined
             : () => afterMigrate(url, values, config, dir),
         });
+      }
+      case 'seed': {
+        const { config, dir } = loadConfig(getCwd(), values.config);
+        const url = requireUrl(resolveUrl(config, values.url));
+        const seedPath = positionals[1] !== undefined
+          ? resolvePath(getCwd(), positionals[1])
+          : (config.seed !== undefined
+            ? resolvePath(dir, config.seed)
+            : undefined);
+        if (seedPath === undefined) {
+          throw new CliError(
+            'cosmo seed: no seed module (pass the file, or set seed in cosmo.json)',
+          );
+        }
+        const metadataPath = values.metadata ??
+          (config.metadata !== undefined
+            ? resolvePath(dir, config.metadata)
+            : undefined);
+        if (metadataPath === undefined) {
+          throw new CliError(
+            'cosmo seed: no metadata artifact (pass --metadata or set metadata in cosmo.json)',
+          );
+        }
+        return await seed({ url, seedPath, metadataPath, log: console.log });
       }
       case 'subscription-setup': {
         const { config, dir } = loadConfig(getCwd(), values.config);

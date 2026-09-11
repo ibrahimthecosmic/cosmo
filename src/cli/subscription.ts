@@ -4,9 +4,8 @@
 // runtime only verifies, lazily, at first `subscribe()`.
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
-import { pathToFileURL } from 'node:url';
-import type { CosmoMetadata } from '../types/metadata.ts';
 import { CliError } from './config.ts';
+import { loadMetadata } from './metadata.ts';
 
 export interface SubscriptionSetupOptions {
   url: string;
@@ -191,7 +190,10 @@ async function modelTables(
       'cosmo subscription-setup: no metadata artifact configured — the publication covers the tables the models declare; run `cosmo generate` (set metadata in cosmo.json or pass --metadata), or pass --all-tables',
     );
   }
-  const metadata = await loadMetadata(options.metadataPath);
+  const metadata = await loadMetadata(
+    options.metadataPath,
+    'subscription-setup',
+  );
   const seen = new Set<string>();
   const wanted: TableRef[] = [];
   const add = (ref: TableRef) => {
@@ -228,28 +230,6 @@ async function modelTables(
     );
     return false;
   });
-}
-
-/** The artifact is a TS module with type-only imports, so both runtimes
- * load it as-is (Node strips the types). */
-async function loadMetadata(path: string): Promise<CosmoMetadata> {
-  let module: { metadata?: unknown };
-  try {
-    module = await import(pathToFileURL(path).href);
-  } catch (error) {
-    throw new CliError(
-      `cosmo subscription-setup: cannot load the metadata artifact ${path}: ${
-        (error as Error).message
-      }`,
-    );
-  }
-  const metadata = module.metadata as CosmoMetadata | undefined;
-  if (metadata === undefined || typeof metadata.models !== 'object') {
-    throw new CliError(
-      `cosmo subscription-setup: ${path} does not export a cosmo metadata artifact`,
-    );
-  }
-  return metadata;
 }
 
 // ---------------------- --drop-slot ----------------------

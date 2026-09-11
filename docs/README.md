@@ -25,6 +25,7 @@ you need the exact rule.
 | [Transactions](transactions.md)                     | The three forms, isolation levels, `retry` on serialization failures, `statementTimeout`/`lockTimeout`, savepoints.             |
 | [Cancelling queries](cancellation.md)               | `signal` on any query: deadlines with `AbortSignal.timeout`, server-side cancels, streams, subscriptions, transactions.         |
 | [Validating payloads](validators.md)                | `createValidators`: Standard Schema validators for `create`/`update` payloads from the artifact — coercion, issues, nesting.    |
+| [Seeding a database](seeding.md)                    | `cosmo seed`: a module run against a client cosmo builds — `defineSeed`, `options`, transactions, re-running.                   |
 
 ## The snippets are checked
 

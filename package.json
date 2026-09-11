@@ -1,7 +1,7 @@
 {
   "name": "cosmo",
   "version": "0.1.0",
-  "description": "Type-first, Postgres-native ORM for TypeScript \u2014 runs on Node.js and Deno",
+  "description": "Type-first, Postgres-native ORM for TypeScript — runs on Node.js and Deno",
   "type": "module",
   "private": true,
   "exports": {
@@ -23,6 +23,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "test": "COSMO_SHADOW_CACHE=1 node --test --test-concurrency=1 --test-timeout=300000 'tests/unit/*_test.ts' 'tests/integration/*_test.ts'",
+    "test:workers": "WRANGLER_SEND_METRICS=false node tests/workers/run.ts",
     "prepare": "pnpm run build"
   },
   "packageManager": "pnpm@11.5.2",

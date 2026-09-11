@@ -6,6 +6,7 @@
     "fmt": "deno fmt",
     "lint": "deno lint",
     "test": "COSMO_SHADOW_CACHE=1 deno test --allow-all tests/",
+    "test:workers": "WRANGLER_SEND_METRICS=false deno run --allow-all tests/workers/run.ts",
     "test:coverage": "rm -rf .coverage && COSMO_SHADOW_CACHE=1 COSMO_COVERAGE_DIR=$PWD/.coverage deno test --allow-all --coverage=.coverage tests/ && deno coverage .coverage --lcov --output=.coverage/lcov.info && deno run --allow-read tests/coverage_gate.ts .coverage/lcov.info"
   },
   "fmt": {
@@ -24,9 +25,12 @@
   "exclude": [
     "dist/",
     "node_modules/",
+    ".wrangler/",
     ".coverage/",
     "examples/*/node_modules/",
     "examples/*/pnpm-lock.yaml",
+    "tests/workers/node_modules/",
+    "tests/workers/pnpm-lock.yaml",
     "pnpm-lock.yaml"
   ],
   "compilerOptions": {

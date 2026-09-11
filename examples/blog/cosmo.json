@@ -5,5 +5,6 @@
     "entry": "src/models.ts"
   },
   "metadata": "src/cosmo.metadata.ts",
+  "seed": "src/seed.ts",
   "publication": "cosmo"
 }

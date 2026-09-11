@@ -26,7 +26,7 @@ first‑class:
 > **Status: v0.1.0 — feature‑complete against the specs.** The type layer, the
 > runtime client (reads, mutations, transactions, live queries with durable
 > replication slots, statement cache), and the schema CLI (`pull`, `generate`,
-> `subscription-setup`, `migrate`) are implemented and gated at 100 %
+> `subscription-setup`, `migrate`, `seed`) are implemented and gated at 100 %
 > line/branch e2e coverage against a real Postgres. Every feature's contract
 > lives in [`specs/`](specs/README.md); milestone history in
 > [`plans/implementation-state.md`](plans/implementation-state.md). Not yet on
@@ -140,8 +140,8 @@ on Node and Deno — lives in [`examples/blog/`](examples/blog/README.md).
 
 ## CLI
 
-Four commands, driven by flags or a `cosmo.json` (`specs/cli.md`,
-`specs/migrations.md`):
+Five commands, driven by flags or a `cosmo.json` (`specs/cli.md`,
+`specs/migrations.md`, `specs/seeding.md`):
 
 ```sh
 # 1. Introspect the database → generated base interfaces + introspection cache
@@ -163,6 +163,10 @@ npx cosmo migrate new add_tags      # scaffold migrations/<timestamp>_add_tags.s
 npx cosmo migrate                   # apply pending files, then pull + generate --check
 npx cosmo migrate status            # CI: exit 1 if anything is pending or modified
 
+# 5. Rows: run a module against a client cosmo builds from the config
+npx cosmo seed                      # the module cosmo.json#seed names
+npx cosmo seed dev/demo.ts          # or any module
+
 # Deno: same commands from the source
 deno run -A node_modules/cosmo/src/cli/main.ts pull --url postgres://…
 ```
@@ -173,7 +177,9 @@ tsvector details; `generate` emits the `CosmoMetadata` artifact that
 `createClient` consumes (and, with `--classes`, framework‑neutral shape classes
 for GraphQL/NestJS); `migrate` runs hand‑written SQL files one transaction each
 (`-- cosmo: no-transaction` opts a file out), checksums them into a ledger, and
-refuses edited or out‑of‑order history ([guide](docs/migrations.md)).
+refuses edited or out‑of‑order history ([guide](docs/migrations.md)); `seed`
+imports a module and hands its default export the client — URL, artifact and
+`$disconnect` included ([guide](docs/seeding.md)).
 
 ## Repository layout
 
@@ -183,13 +189,14 @@ cosmo/
 │   ├── mod.ts       # public entry point
 │   ├── types/       # the type layer
 │   ├── client/      # runtime client: compiler, decode, mutations, live engine
-│   ├── cli/         # pull / generate / subscription-setup / migrate
+│   ├── cli/         # pull / generate / subscription-setup / migrate / seed
 │   └── runtime/     # Node/Deno adapters (env, args, exit)
 ├── specs/           # per-feature contracts; README.md = index + reading guide
 ├── docs/            # user guides; every snippet type-checked by `deno task check:docs`
 ├── plans/           # implementation plan + the milestone ledger
 ├── examples/blog/   # a consumer installed from GitHub; runs on Node and Deno
-├── tests/           # type-level suite, unit SQL pins, e2e against Postgres (Deno + Node)
+├── tests/           # type-level suite, unit SQL pins, e2e against Postgres (Deno + Node),
+│                   #   workers/ = the workerd smoke test
 └── CLAUDE.md        # working guide: toolchain, conventions, module map
 ```
 

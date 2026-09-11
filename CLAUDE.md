@@ -18,6 +18,7 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
    base interfaces + cache), `cosmo generate` (entry models → metadata
    artifact), `cosmo subscription-setup` (publication / replica identities),
    `cosmo migrate` (SQL migration files + ledger; `src/cli/migrate/`),
+   `cosmo seed` (a module run against a client the command builds),
 4. `specs/` — per‑feature contracts (`specs/README.md` is the roadmap),
 5. `docs/` — user-facing guides, snippets type-checked (`deno task check:docs`).
 
@@ -41,7 +42,9 @@ deno task check   # deno check src/mod.ts, src/cli/main.ts, tests/type-tests.ts
 deno task check:docs  # type-check every ```ts snippet in docs/*.md (docs/check.ts)
 deno task test    # runtime + e2e tests (deno test; needs Postgres, see below)
 deno task test:coverage  # same + enforce 100% line/branch on src/cli, src/runtime
+deno task test:workers   # the client under workerd (tests/workers; no Postgres)
 pnpm test         # the same suite on Node (node --test over the .ts sources)
+bun test tests/unit/  # the unit suite on Bun — a third engine, no Postgres
 deno fmt          # format
 deno lint         # lint
 pnpm run build    # tsc → dist/ (the Node artifact; also runs on git install)
@@ -85,6 +88,7 @@ src/
                 runner: timing, hook, error mapping), metrics ($metrics counters)
   cli/          main.ts, config.ts, introspect.ts, pull/emit/relations/
                 naming/cache, extract.ts + generate.ts, subscription.ts,
+                metadata.ts (the artifact as a value), seed.ts,
                 migrate/ (mod = commands, split = statement splitter, ledger)
   runtime/      env/args/exit adapters — the only runtime-specific code
 specs/          per-feature contracts; README.md = roadmap + reading guide
@@ -93,12 +97,15 @@ docs/           user guides (README.md = index); check.ts concatenates each
                 schema and `deno check`s it — a guide cannot drift from the
                 types; rejected shapes carry `// @ts-expect-error`
 examples/blog/  a consumer project installed from GitHub (own pnpm workspace,
-                own deno.json); CI runs its script on Node and Deno
+                own deno.json); CI runs its script on Node, Deno and Bun, and
+                `cosmo seed` over its src/seed.ts
 tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
                 pins + matcher/footprint suites; no Postgres — fragments render
                 through the driver's own serializer), integration/ (e2e:
-                fixture.sql + in-process CLI harness), runtime.ts (the
-                test/step shim over Deno.test and node:test), coverage_gate.ts
+                fixture.sql + in-process CLI harness), workers/ (the workerd
+                smoke test; its own pnpm workspace for wrangler), runtime.ts
+                (the test/step shim over Deno.test and node:test),
+                coverage_gate.ts
 ````
 
 ### The e2e suite and its Postgres

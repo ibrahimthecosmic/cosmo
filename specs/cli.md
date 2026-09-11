@@ -37,6 +37,9 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
 
 ## Non-goals
 
+- **No seeding here.** `cosmo seed` is its own command with its own contract
+  (`seeding.md`); it shares this file's config and URL resolution and nothing
+  else.
 - **No models → DB flow.** The database is the source of structural truth;
   schema changes flow DB → models, never models → DB. Schema changes themselves
   are hand-written SQL files applied by `cosmo migrate` (`migrations.md`), which
@@ -63,6 +66,7 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
     "entry": "src/models.ts" // user-owned; what generate reads
   },
   "metadata": "src/cosmo.metadata.ts", // generate's output
+  "seed": "src/seed.ts", // what `cosmo seed` runs (seeding.md)
   "publication": "cosmo" // subscriptions publication name
 }
 ```
@@ -271,6 +275,8 @@ reuses the slot, never drops it).
 
 - **`metadata.md`**: generate's output contract; the introspection cache and
   `sourceHash` definitions live here, the artifact shape there.
+- **`seeding.md`**: `cosmo seed`, the fifth command — same config, same URL
+  chain; it loads the artifact as a value and hands a client to one module.
 - **`subscriptions.md`**: `subscription-setup` provisions; `pull` records
   replica identity; runtime verifies lazily.
 - **`unique.md`/`full-text-search.md`**: unblock their emissions via the

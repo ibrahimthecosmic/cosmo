@@ -33,7 +33,13 @@ import type {
   TieFixedModels,
   TieModels,
 } from './models.split.ts';
-import { createValidators, customFrom, defineCustom } from '../src/mod.ts';
+import {
+  createValidators,
+  customFrom,
+  defineCustom,
+  defineSeed,
+} from '../src/mod.ts';
+import type { SeedModule } from '../src/mod.ts';
 import type {
   AggregateQuery,
   AggregateResult,
@@ -4810,3 +4816,67 @@ const _badOption: Validators<Models> = createValidators<Models>(_metadata, {
   // @ts-expect-error 'drop' is not an unknownKeys mode
   unknownKeys: 'drop',
 });
+
+// ---------------- Seeding (specs/seeding.md) -----------------------------
+
+// `defineSeed<Models>` is an identity function whose point is inference:
+// `run`'s parameter comes out as the full `Client<Models>` — not a
+// transaction client — so `$transaction` and the rest stay reachable.
+declare const _seedCustom: CustomConfig<Models>;
+const _seed = defineSeed<Models>({
+  options: { custom: _seedCustom },
+  run: async (c) => {
+    type _ClientIsFull = Expect<Eq<typeof c, Client<Models>>>;
+    await c.$transaction(async (tx) => {
+      await tx.user.create({
+        data: {
+          name: 'Ada',
+          email: 'ada@example.com',
+          tags: [],
+          settings: { theme: 'dark', notifications: true },
+        },
+      });
+    });
+  },
+});
+type _SeedModule = Expect<Eq<typeof _seed, SeedModule<Models>>>;
+
+// `run` may be sync, and `options` may be absent entirely.
+const _bareSeed: SeedModule<Models> = defineSeed<Models>({
+  run: (c) => void c.user.findMany({}),
+});
+
+// The two members the command supplies are not the module's to set.
+defineSeed<Models>({
+  options: {
+    custom: _seedCustom,
+    // @ts-expect-error the connection comes from cosmo.json / --url
+    connection: 'postgres://…',
+  },
+  run: () => {},
+});
+defineSeed<Models>({
+  options: {
+    custom: _seedCustom,
+    // @ts-expect-error the artifact comes from cosmo.json#metadata
+    metadata: _metadata,
+  },
+  run: () => {},
+});
+
+// `options` is checked like `createClient`'s: a model's custom columns must
+// all be configured, and unknown members are rejected.
+defineSeed<Models>({
+  // @ts-expect-error user's resolvers are missing
+  options: { custom: { place: _seedCustom.place } },
+  run: () => {},
+});
+defineSeed<Models>({
+  // @ts-expect-error no such client option
+  options: { custom: _seedCustom, nope: true },
+  run: () => {},
+});
+
+// A seed module with no `run` is not one.
+// @ts-expect-error run is required
+defineSeed<Models>({ options: { custom: _seedCustom } });

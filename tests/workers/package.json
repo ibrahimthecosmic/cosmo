@@ -1,0 +1,12 @@
+{
+  "name": "cosmo-workers-smoke",
+  "private": true,
+  "type": "module",
+  "description": "Its own package so wrangler (and the ~100 MB workerd binary) stays out of cosmo's dependency tree: a git install of cosmo runs `prepare`, which installs the root devDependencies.",
+  "scripts": {
+    "smoke": "WRANGLER_SEND_METRICS=false node run.ts"
+  },
+  "devDependencies": {
+    "wrangler": "^4.130.0"
+  }
+}

@@ -21,6 +21,7 @@ snippets against this schema.
 | `src/models.ts`             | you              | Entry file: public names + the semantics the DB cannot know.  |
 | `src/cosmo.metadata.ts`     | `cosmo generate` | The artifact `createClient` consumes — commit it.             |
 | `src/custom.ts`             | you              | Resolver + SQL expression behind the two custom columns.      |
+| `src/seed.ts`               | you              | The module `cosmo seed` runs — rows, not client wiring.       |
 | `src/main.ts`               | you              | The app.                                                      |
 | `pnpm-workspace.yaml`       | you              | The two pnpm settings a git install of cosmo needs.           |
 
@@ -48,7 +49,10 @@ pnpm exec cosmo migrate
 #    artifact declares (idempotent; re-run after adding a model)
 pnpm exec cosmo subscription-setup
 
-# 5. Run
+# 5. Rows to start from: runs src/seed.ts against a client cosmo builds
+pnpm exec cosmo seed
+
+# 6. Run
 pnpm start          # node src/main.ts
 deno task start     # the same file under Deno
 ```

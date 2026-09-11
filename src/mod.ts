@@ -11,6 +11,7 @@ export {
   DatabaseError,
   DataError,
   defineCustom,
+  defineSeed,
   ExclusionViolationError,
   ForeignKeyError,
   LockTimeoutError,
@@ -21,4 +22,8 @@ export {
   ValidationError,
   VersionConflictError,
 } from './client/mod.ts';
-export type { ClientOptions } from './client/mod.ts';
+export type {
+  ClientOptions,
+  SeedClientOptions,
+  SeedModule,
+} from './client/mod.ts';

@@ -1,8 +1,8 @@
 # The milestone-close checklist from plans/implementation-state.md, run on every
 # push and pull request: static checks + the Node build, the e2e suite under
 # the 100 % line/branch coverage gate against Postgres 16 with PostGIS (Deno),
-# the same suite on Node, and the consumer example installed from GitHub and
-# run on Node and Deno.
+# the same suite on Node, the unit suite on Bun and the client under workerd,
+# and the consumer example installed from GitHub and run on Node, Deno and Bun.
 name: CI
 
 on:
@@ -149,8 +149,55 @@ jobs:
         if: failure()
         run: docker logs cosmo-postgis
 
+  bun:
+    name: unit suite on Bun
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: pnpm install --frozen-lockfile
+
+      # `bun test` over the same files: a third engine (JavaScriptCore) and a
+      # third module resolver for the compiler, matcher and decode suites.
+      # Only the e2e half needs Postgres, and it is covered on Deno and Node.
+      - name: Unit suite on Bun
+        run: bun test tests/unit/
+
+  workers:
+    name: client under workerd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # wrangler (and the workerd binary it ships) lives in its own package
+      # so a git install of cosmo never downloads it: `prepare` installs the
+      # root devDependencies.
+      - name: Install the workers harness
+        run: pnpm install --frozen-lockfile
+        working-directory: tests/workers
+
+      # Bundles src/mod.ts for the `workerd` condition and runs it: a node
+      # builtin anywhere under src/client or src/types fails the bundle, and
+      # the fetch proves createClient + the read compiler work over the
+      # driver fork's cf build. No database — workerd reaches TCP only
+      # through Hyperdrive or a bound socket.
+      - name: Workers smoke test
+        run: pnpm run test:workers
+
   example:
-    name: example · install from GitHub · Node + Deno
+    name: example · install from GitHub · Node + Deno + Bun
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -166,6 +213,9 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
 
       # The repo is private, and because cosmo builds on install (`prepare`)
       # pnpm clones it with git — over SSH, which the runner cannot do. Route
@@ -217,10 +267,19 @@ jobs:
           pnpm run check
           deno task check
 
+      # `cosmo seed` runs src/seed.ts against a client it builds from the
+      # config — the installed package's CLI, not the repo's source.
+      - name: Seed
+        run: pnpm exec cosmo seed
+
       - name: Run on Node
         run: pnpm start
       - name: Run on Deno
         run: deno task start
+      # Bun resolves the driver fork through its own export condition; the
+      # example is the end-to-end proof that the condition works.
+      - name: Run on Bun
+        run: bun src/main.ts
 
       - name: Postgres logs on failure
         if: failure()

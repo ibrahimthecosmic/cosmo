@@ -20,6 +20,8 @@ export interface CosmoConfig {
   /** `generate`'s optional shape-classes output
    * (specs/decorated-classes.md). */
   classes?: string;
+  /** The module `cosmo seed` runs (specs/seeding.md), config-relative. */
+  seed?: string;
   /** Subscriptions publication name (default `cosmo`). */
   publication?: string;
   /** `subscription-setup` provisioning knobs (specs/cli.md). */
@@ -73,6 +75,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       'url',
       'metadata',
       'classes',
+      'seed',
       'publication',
       'import',
     ] as const

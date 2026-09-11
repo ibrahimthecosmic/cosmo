@@ -55,14 +55,6 @@ Found by reading the specs, `docs/from-prisma.md` and the client against what
 Prisma and Drizzle ship. None is planned yet; each is a candidate for its own
 spec or a small change. To be picked up one at a time.
 
-### B20 — Seeding, and Bun / Cloudflare Workers coverage
-
-- **What a user hits:** no `cosmo seed`; Node and Deno are the only tested
-  runtimes although the fork ships a `cf/` build.
-- **Candidate fix:** `cosmo seed` running a configured TS file with a client
-  (`cosmo.json#seed`); CI jobs running the example on Bun and, if the driver
-  allows, the unit suite on Workers (`workerd`).
-
 ### B21 — Read replicas
 
 - **What a user hits:** every read, including live refreshes, hits the primary.
@@ -124,18 +116,26 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: the B22 relay waits for a deployment that needs it; B20
-(seeding, Bun / Workers) is the next user-visible gap, then B21 (read replicas).
-Landed 2026-09-10: B16 (payload validators — `createValidators` over the
-metadata artifact, Standard Schema v1, no codegen and no Zod dependency;
-`specs/validators.md`, `docs/validators.md`), B33 (the fork's `query.cancel()`
-returns the CancelRequest's promise, release v3.7.4, and cosmo swallows it in
-`execute.ts`) — which opened B34. Landed 2026-09-11: B34 (a query cancelled
-while its connection was still handshaking stranded that connection — a lost
-pool slot per occurrence and a hung `sql.end()`; upstream behaviour, fixed in
-the fork as `27ff466` / **v3.7.5** and pinned here, no cosmo code change), which
-in turn recorded B35 above. Landed 2026-09-09: B19 (transaction retry /
-`SET LOCAL` statement + lock timeouts / `signal` on every query shape;
+Suggested order: the B22 relay waits for a deployment that needs it; B21 (read
+replicas) is the next user-visible gap. Landed 2026-09-10: B16 (payload
+validators — `createValidators` over the metadata artifact, Standard Schema v1,
+no codegen and no Zod dependency; `specs/validators.md`, `docs/validators.md`),
+B33 (the fork's `query.cancel()` returns the CancelRequest's promise, release
+v3.7.4, and cosmo swallows it in `execute.ts`) — which opened B34. Landed
+2026-09-11: B20 (`cosmo seed` — a module run against a client the command builds
+from `cosmo.json`, `defineSeed` typing, no implicit transaction;
+`specs/seeding.md`, `docs/seeding.md` — plus Bun and Cloudflare Workers
+coverage: the example and `cosmo seed` run on Bun unchanged, the unit suite runs
+there too as a CI job, and a workerd smoke worker in `tests/workers/` bundles
+`src/mod.ts` for the `workerd` condition and executes it over the fork's `cf/`
+build. The backlog's "unit suite on Workers" was ruled out with cause —
+`tests/unit/util.ts` imports the driver's `types.js` **by path**, bypassing the
+export map, so the suite cannot exercise the `cf/` build at all), B34 (a query
+cancelled while its connection was still handshaking stranded that connection —
+a lost pool slot per occurrence and a hung `sql.end()`; upstream behaviour,
+fixed in the fork as `27ff466` / **v3.7.5** and pinned here, no cosmo code
+change), which in turn recorded B35 above. Landed 2026-09-09: B19 (transaction
+retry / `SET LOCAL` statement + lock timeouts / `signal` on every query shape;
 `specs/transactions.md` revised, `specs/cancellation.md` added), B18 (hidden
 columns — a `Hidden<T>` column tag instead of a client-level `omit` map, which
 TypeScript cannot infer beside an explicit `Models`; `specs/hidden-columns.md`),
