@@ -62,6 +62,49 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Driver fork: a cancelled query stranded its connection (backlog B34, 2026-09-11)
+
+Fork release **v3.7.5** (`27ff466`, closing
+<https://github.com/ibrahimthecosmic/postgres/issues/2>). The cosmo side is the
+`package.json` pin and the lockfile — no client change was needed.
+
+- **What it was.** `execute()` returns without writing when `q.cancelled` is
+  already set, but both of its callers assume it wrote and that another
+  `ReadyForQuery` will arrive to release the connection. `ReadyForQuery`'s
+  `if (initial)` block returned straight after `execute(initial)`, so a query
+  cancelled while its connection was still handshaking left that connection in
+  the `connecting` queue for good: a lost pool slot per occurrence — every query
+  hangs after `max` of them, 10 by default, 3 on Workers, immediately at
+  `max: 1` — and an `end()` awaited meanwhile parked on a promise only
+  `terminate()` settles. Separately, `cancel()` on a never-dispatched query
+  rejected it but left it dispatchable, so a later `then()`/`catch()` still
+  handed it to the pool and `go()`/`onopen()` parked that connection in `full`.
+- **Both halves were needed**: `if (query || sent.length) return` in
+  `connection.js` (the connection's own state, not a `cancelled` flag — the same
+  early return also hung `sql.reserve()` under `fetch_types: false`, since
+  `initial` is never executed for a reserve) and a `!this.cancelled` guard in
+  `query.js`'s `handle()`. Neither covers the other's cases.
+- **Upstream behaviour**, reproduced on pristine 3.4.9 as well as on the fork —
+  not something the fork introduced. Five regression tests in the fork, each of
+  which hangs to the harness timeout on `edc64c4`; full suite 279/279 on ESM,
+  CJS and Deno.
+- **The report's candidate diff was incomplete**, which is worth remembering the
+  next time a fix is proposed from repros alone: a single `initial.cancelled`
+  guard fixes both shapes the issue led with, and misses the `reserve` case and
+  the whole `full`-queue family — an idle pooled connection, or a `sql.begin`
+  scope that then never commits. Neither of those needs a cold connection, so
+  they are the likelier shapes in an app. Confirmed here: both hang on v3.7.4
+  and pass on v3.7.5.
+- **Cosmo's exposure** was real but timing-bound. `awaitStatement`
+  (`src/client/execute.ts`) keeps its abort listener live for the whole flight,
+  so an abort landing after dispatch reached the driver's `cancel()`; the
+  pre-dispatch `throwIfAborted` only stops an already-aborted query. Verified
+  against the installed v3.7.5: every repro from the issue plus the two extra
+  shapes now pass.
+- **Residual gap** recorded as backlog **B35** — a cancel of a query already in
+  a `begin`/`reserve` local queue. Two attempts to reach it from cosmo's shapes
+  failed; it needs `c.queue === full`.
+
 ## Payload validators (backlog B16, 2026-09-10)
 
 `specs/validators.md`, `docs/validators.md`, `src/types/validators.ts`,

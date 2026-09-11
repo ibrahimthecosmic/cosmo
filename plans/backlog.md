@@ -28,34 +28,26 @@ comes after the milestones.
 
 ## The driver fork
 
-### B34 — `sql.end()` hangs after cancelling an undispatched query
+### B35 — a cancel can still stall a `begin` / `reserve` scope
 
-- **Found:** 2026-09-10, probing B33 in the fork.
-- **What a user hits:** `client.$disconnect()` (or `sql.end()`) never settles,
-  after a query was cancelled in the window between "enqueued" and "sent". The
-  pool opens a connection for it; `end()` called while that socket is still
-  connecting parks on a promise only `terminate()` resolves; the handshake then
-  completes, `execute()` returns early because `q.cancelled` is set, `initial`
-  is cleared, and the connection sits idle with nobody left to settle the
-  promise. Same family as v3.7.3's "settle a pending end() when a connecting
-  socket dies", different trigger (nothing left to do, rather than a dead
-  socket). Narrow for cosmo — the pre-dispatch `throwIfAborted` keeps an aborted
-  query off the wire, so it needs an abort inside the microtask between that
-  check and dispatch — but the failure mode is a hung shutdown.
-- **Repro (fork, standalone):**
-  ```js
-  const sql = postgres({ ...options, max: 1 });
-  const q = sql`select pg_sleep(2)`;
-  await q.cancel();
-  await q.catch(() => {});
-  await sql.end(); // never resolves; an open TCPSocketWrap keeps Node alive
-  ```
-- **Candidate fix:** in `../postgres/src/connection.js`, after the ready path's
-  `execute(initial)` / `initial = null`, terminate when an `end()` is parked
-  (`ended`) and nothing is left to run (`!query && sent.length === 0`) — the
-  `closed()` guard at line 461 already does the dead-socket half. Needs a
-  regression test with an explicit `max: 2` (the suite's shared options pin
-  `max: 1`) and a fork release.
+- **Found:** 2026-09-11, recorded by the fork while fixing B34
+  ([ibrahimthecosmic/postgres#2][b34-issue]) — documented there, deliberately
+  not fixed.
+- **What a user hits:** a query already sitting in a `begin` / `reserve`
+  **local** queue when it is cancelled still reaches `c.execute()`, which writes
+  nothing, so no `ReadyForQuery` arrives and that scope never finishes.
+  `cancel()`'s `queries.remove(query)` only knows the pool's queue.
+- **Reachability from cosmo is unproven.** Two attempts against v3.7.5 both
+  failed to get a query into that local queue: concurrent statements inside one
+  `sql.begin` scope, and a 32 MB parameter to force socket backpressure — each
+  went through `c.execute()` with `state` set (so the cancel takes the
+  `{ resolve, reject }` path the `sent[]` drain already handles). Reaching it
+  needs `c.queue === full` at the moment the query is handled.
+- **Candidate fix** (fork side): skip cancelled entries at the two local drains
+  — `sql.begin`'s `c.reserved` and `reserve()`'s handler in
+  `../postgres/src/index.js`. Low priority until something reaches it.
+
+[b34-issue]: https://github.com/ibrahimthecosmic/postgres/issues/2
 
 ## Feature gaps (assessment 2026-09-05, vs Prisma / Drizzle)
 
@@ -138,8 +130,12 @@ Landed 2026-09-10: B16 (payload validators — `createValidators` over the
 metadata artifact, Standard Schema v1, no codegen and no Zod dependency;
 `specs/validators.md`, `docs/validators.md`), B33 (the fork's `query.cancel()`
 returns the CancelRequest's promise, release v3.7.4, and cosmo swallows it in
-`execute.ts`) — which opened B34 above. Landed 2026-09-09: B19 (transaction
-retry / `SET LOCAL` statement + lock timeouts / `signal` on every query shape;
+`execute.ts`) — which opened B34. Landed 2026-09-11: B34 (a query cancelled
+while its connection was still handshaking stranded that connection — a lost
+pool slot per occurrence and a hung `sql.end()`; upstream behaviour, fixed in
+the fork as `27ff466` / **v3.7.5** and pinned here, no cosmo code change), which
+in turn recorded B35 above. Landed 2026-09-09: B19 (transaction retry /
+`SET LOCAL` statement + lock timeouts / `signal` on every query shape;
 `specs/transactions.md` revised, `specs/cancellation.md` added), B18 (hidden
 columns — a `Hidden<T>` column tag instead of a client-level `omit` map, which
 TypeScript cannot infer beside an explicit `Models`; `specs/hidden-columns.md`),
