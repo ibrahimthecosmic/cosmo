@@ -40,7 +40,16 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    `docker run` because service containers cannot pass server flags). ~5 min per
    run. Note: the `gh` CLI's active account on ibrahim's machine is not the repo
    owner — address the runs with
-   `GH_TOKEN=$(gh auth token --user ibrahimthecosmic)`.
+   `GH_TOKEN=$(gh auth token --user ibrahimthecosmic)`. **Drift, 2026-09-12:**
+   the first run after 2026-09-07 failed in both e2e jobs before a test ran —
+   the `postgis/postgis:16-3.x` images are Debian bullseye, whose LTS ended
+   2026-08-31, and `bullseye-security`'s Release file expired a week later, so
+   `apt-get update` (for pgvector) exits 100. The jobs now drop that source
+   first; the main repo must stay because the install upgrades the server
+   package from it (probed: a PGDG-only index cannot resolve pgvector). The Bun
+   job's first run also failed: the raw-interpolation gate exceeds Bun's 5 s
+   per-test default on a shared runner (`--timeout 30000`), and the cache
+   hit-cost bar on JavaScriptCore is now 50 %, since a runner measured 38 %.
 2. ~~**Dogfood with a real consumer**~~ — landed 2026-09-03: `examples/blog/`,
    installed from GitHub the way the README describes, runs one script unchanged
    on Node 26 and Deno; the CI `example` job installs the commit under test

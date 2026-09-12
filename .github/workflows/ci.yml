@@ -79,10 +79,16 @@ jobs:
           # pgvector for the extensible-scalars fixture (specs/extensible-scalars.md);
           # the image carries citext/ltree already. Installed from the PGDG repo
           # the image is built from — the same package the local container uses.
+          # The image is Debian bullseye, whose security repo stopped being
+          # signed when its LTS ended (2026-08-31): `apt-get update` fails on the
+          # expired Release file, so that source is dropped first. The main repo
+          # stays — the install upgrades the server package from it.
           # The install also refreshes the server's contrib libraries, which the
           # running (older) postmaster cannot load — restart so binaries match.
           docker exec cosmo-postgis bash -c \
-            'apt-get update -qq && apt-get install -y -qq postgresql-16-pgvector >/dev/null'
+            'sed -i "/bullseye-security/d" /etc/apt/sources.list \
+             && apt-get update -qq \
+             && apt-get install -y -qq postgresql-16-pgvector >/dev/null'
           docker restart cosmo-postgis >/dev/null
           wait_ready
 
@@ -133,10 +139,16 @@ jobs:
           # pgvector for the extensible-scalars fixture (specs/extensible-scalars.md);
           # the image carries citext/ltree already. Installed from the PGDG repo
           # the image is built from — the same package the local container uses.
+          # The image is Debian bullseye, whose security repo stopped being
+          # signed when its LTS ended (2026-08-31): `apt-get update` fails on the
+          # expired Release file, so that source is dropped first. The main repo
+          # stays — the install upgrades the server package from it.
           # The install also refreshes the server's contrib libraries, which the
           # running (older) postmaster cannot load — restart so binaries match.
           docker exec cosmo-postgis bash -c \
-            'apt-get update -qq && apt-get install -y -qq postgresql-16-pgvector >/dev/null'
+            'sed -i "/bullseye-security/d" /etc/apt/sources.list \
+             && apt-get update -qq \
+             && apt-get install -y -qq postgresql-16-pgvector >/dev/null'
           docker restart cosmo-postgis >/dev/null
           wait_ready
 
@@ -167,8 +179,10 @@ jobs:
       # `bun test` over the same files: a third engine (JavaScriptCore) and a
       # third module resolver for the compiler, matcher and decode suites.
       # Only the e2e half needs Postgres, and it is covered on Deno and Node.
+      # The raw-interpolation gate type-checks six compiler modules through the
+      # TypeScript API, ~6 s on a shared runner — past Bun's 5 s per-test default.
       - name: Unit suite on Bun
-        run: bun test tests/unit/
+        run: bun test --timeout 30000 tests/unit/
 
   workers:
     name: client under workerd
