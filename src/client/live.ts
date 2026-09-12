@@ -76,6 +76,14 @@ interface QueryState {
  * registration to index, and the registration the query falls back to
  * while exposed (its static conjuncts only) — null when the table carries
  * no membership conjunct any more. */
+/** One (sub)transaction's pending verdict for one query: whether every change
+ * so far left its count alone, and the rows they named while every one of
+ * them named a row (specs/subscriptions.md "Keyed refresh"). */
+interface Buffered {
+  neutral: boolean;
+  keys: Set<string> | null;
+}
+
 export interface RegChange {
   reg: TableReg;
   floor: TableReg | null;
@@ -99,6 +107,7 @@ export const LIVE_DEFAULTS = {
   concurrency: 8,
   membershipCap: 256,
   selfWriteCap: 256,
+  keyedRefreshCap: 1000,
 };
 
 /** Turn one committed statement's images for one table into wire-shaped
@@ -310,12 +319,16 @@ export class LiveEngine {
    * already saw is redundant and dropped; one landing mid-refresh waits for
    * that refresh's snapshot to tell (observe()). `lsn` is the transaction's
    * commit LSN, which decides whether a refresh answering this mark may read
-   * a standby (specs/read-replicas.md "Live refreshes"). */
+   * a standby (specs/read-replicas.md "Live refreshes"). `keys` names the rows
+   * the change touched when the query proved it moved none of them — a
+   * refresh may then re-read those rows alone (specs/subscriptions.md "Keyed
+   * refresh"); null is a mark that names no row. */
   markStale(
     id: number,
     xid: number | null,
     neutral: boolean,
     lsn: bigint | null = null,
+    keys: ReadonlySet<string> | null = null,
   ): void {
     const state = this.byId.get(id);
     // deno-coverage-ignore-start -- a subscription destroyed between a change
@@ -331,7 +344,7 @@ export class LiveEngine {
       this.options.counters.live.deduped++;
       return;
     }
-    state.pending.add(xid, neutral, lsn);
+    state.pending.add(xid, neutral, lsn, keys);
     if (state.running) return; // decided when the refresh's snapshot lands
     if (state.timer !== undefined) return; // window already open — coalesce
     this.schedule(state);
@@ -381,12 +394,26 @@ export class LiveEngine {
   /** A refresh statement returned rows under `snapshot`: remember it for
    * the query, and prune the marks that landed mid-refresh — those whose
    * transaction the snapshot saw are already reflected in the rows about to
-   * be emitted (specs/subscriptions.md "Redundant marks"). */
-  observe(id: number, snapshot: Snapshot): void {
+   * be emitted (specs/subscriptions.md "Redundant marks"). `counted` is
+   * false for a refresh that carried its total forward instead of
+   * recomputing it: its rows reflect the snapshot but its total does not, so
+   * a count-moving mark it saw stays pending and recounts in the next
+   * window. */
+  observe(id: number, snapshot: Snapshot, counted = true): void {
     const state = this.byId.get(id);
     if (state === undefined) return; // destroyed mid-refresh
     state.snapshot = snapshot;
-    this.options.counters.live.deduped += state.pending.prune(snapshot);
+    this.options.counters.live.deduped += state.pending.prune(
+      snapshot,
+      !counted,
+    );
+  }
+
+  /** The rows every mark the in-flight refresh answers named, or null when
+   * one of them named none — then the refresh must run the full statement
+   * (specs/subscriptions.md "Keyed refresh"). */
+  keyedMarks(id: number): string[] | null {
+    return this.byId.get(id)!.causes.keyed;
   }
 
   /** Whether every mark the in-flight refresh answers is count-neutral —
@@ -519,14 +546,25 @@ export class LiveEngine {
       } as unknown as RelationInfo;
       for (const change of imageChanges(group, relation)) {
         const neutral = new Set<number>();
+        const keyed = new Map<number, string>();
         const ids = matchChange(
           this.routed(key, trie, info, change),
           info,
           change,
           console.warn,
           neutral,
+          keyed,
         );
-        for (const id of ids) this.markStale(id, null, neutral.has(id));
+        for (const id of ids) {
+          const row = keyed.get(id);
+          this.markStale(
+            id,
+            null,
+            neutral.has(id),
+            null,
+            row === undefined ? null : new Set([row]),
+          );
+        }
       }
     }
   }
@@ -716,16 +754,32 @@ export class LiveEngine {
     changes: AsyncIterable<TransactionChange>,
     info: TransactionInfo,
   ): Promise<void> {
-    const buffers = new Map<number, Map<number, boolean>>();
-    const bufferFor = (xid: number): Map<number, boolean> => {
+    const buffers = new Map<number, Map<number, Buffered>>();
+    const bufferFor = (xid: number): Map<number, Buffered> => {
       const existing = buffers.get(xid);
       if (existing !== undefined) return existing;
-      const created = new Map<number, boolean>();
+      const created = new Map<number, Buffered>();
       buffers.set(xid, created);
       return created;
     };
-    const mark = (buffer: Map<number, boolean>, id: number, neutral: boolean) =>
-      buffer.set(id, (buffer.get(id) ?? true) && neutral);
+    const mark = (
+      buffer: Map<number, Buffered>,
+      id: number,
+      neutral: boolean,
+      key?: string,
+    ) => {
+      const entry = buffer.get(id);
+      if (entry === undefined) {
+        buffer.set(id, {
+          neutral,
+          keys: key === undefined ? null : new Set([key]),
+        });
+        return;
+      }
+      entry.neutral = entry.neutral && neutral;
+      if (key === undefined) entry.keys = null;
+      else entry.keys?.add(key);
+    };
     try {
       for await (const change of changes) {
         if (change.command === 'abort') {
@@ -751,16 +805,18 @@ export class LiveEngine {
         // the routed subset (specs/subscription-index.md).
         const info = this.infos.get(key);
         const neutral = new Set<number>();
+        const keyed = new Map<number, string>();
         const ids = matchChange(
           this.routed(key, trie, info, change),
           info,
           change,
           console.warn,
           neutral,
+          keyed,
         );
         if (ids.length === 0) continue;
         const buffer = bufferFor(change.xid);
-        for (const id of ids) mark(buffer, id, neutral.has(id));
+        for (const id of ids) mark(buffer, id, neutral.has(id), keyed.get(id));
       }
       // Iterator end is COMMIT, so the fork has the commit LSN: a refresh
       // answering these marks can prove a standby holds them
@@ -770,8 +826,8 @@ export class LiveEngine {
       const lsn = info.lsn === null ? null : parseLsn(info.lsn);
       // deno-coverage-ignore-stop
       for (const buffer of buffers.values()) {
-        for (const [id, neutral] of buffer) {
-          this.markStale(id, info.xid, neutral, lsn);
+        for (const [id, entry] of buffer) {
+          this.markStale(id, info.xid, entry.neutral, lsn, entry.keys);
         }
       }
       const { live } = this.options.counters;

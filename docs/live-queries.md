@@ -299,12 +299,88 @@ const hot = calm.comment.count({
 hot table cannot stampede the pool. Custom app resolvers re-run on every refresh
 of a query that selects them; the throttle window is the cost lever there.
 
-Two things cosmo does on its own to keep refreshes cheap: a change the last
+Three things cosmo does on its own to keep refreshes cheap: a change the last
 refresh already read (its transaction was visible to that statement's snapshot)
-never schedules another refresh, and a paginated refresh skips `count(*)` when
-every change behind it was an update to columns that cannot move the total — an
-edit to a row's body, for instance, when the list filters and sorts on other
-columns. `$metrics().live.deduped` and `countsReused` show both at work.
+never schedules another refresh; a paginated refresh skips `count(*)` when every
+change behind it was an update to columns that cannot move the total — an edit
+to a row's body, for instance, when the list filters and sorts on other columns;
+and when those columns cannot move the row's _position_ either, the refresh
+re-reads just that row instead of the whole page (see
+[keyed refreshes](#keyed-refreshes) below). `$metrics().live.deduped`,
+`countsReused` and `keyed` show all three at work.
+
+## Keyed refreshes
+
+When a live query is invalidated, cosmo normally re-runs its whole statement.
+For the most common write in a live application — editing a row the result
+already shows — it does something cheaper instead. If every change behind the
+refresh was an update to a row the last emission held, and none of the columns
+that changed decide **which** rows the query returns or **in what order**, then
+the row set cannot have moved. cosmo re-reads just those rows by primary key and
+splices them into the result it already had.
+
+You do not ask for this; it happens when it is provably safe. What you see is a
+much smaller statement:
+
+```sql
+-- instead of the whole page, its includes and its count(*):
+select … from "posts" as "t0" … where ("t0"."author_id" = $1) and "t0"."id" = any($2)
+```
+
+`$metrics().live.keyed` counts the refreshes that took this path.
+
+### When it applies
+
+- **The surface is `findOne` or an offset `findMany`.** Cursor windows are
+  excluded, because `hasNext` and the window edges depend on rows just outside
+  the window that a splice never sees. `count`, `aggregate` and `groupBy` have
+  no rows to splice.
+- **The changed columns are display columns.** A column your query filters on,
+  sorts by, or counts through is a _placing_ column; changing one may move the
+  row, so the full statement runs. Editing a title while the list filters on
+  `authorId` and sorts by `createdAt` is the case this was built for.
+- **cosmo can see what changed.** That needs both row images, which replication
+  carries only under `REPLICA IDENTITY FULL`:
+
+  ```sh
+  npx cosmo subscription-setup --replica-identity-full posts comments
+  ```
+
+  Writes through this client ship whole images of their own, but replication
+  delivers the same transaction moments later and a refresh answers every change
+  pending when it starts — so on a table without a full identity that second
+  copy still forces the whole statement. In practice this is a full-identity
+  feature.
+
+- **The row is on the current page.** A marked row the result did not hold falls
+  back to the full statement rather than guessing whether it could enter.
+- **The query has no `distinct`**, where which row represents a group is not a
+  property of that row alone.
+
+Anything else — an insert, a delete, a truncate, a change on an included table,
+a `reload()`, a reconnect — runs the full statement, as before.
+
+### What it costs
+
+cosmo holds the rows of the last emission for a query that could use this path.
+That is the one place the live machinery keeps rows, and it is bounded:
+
+```ts
+const bounded = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+    subscribe: { keyedRefreshCap: 200 }, // rows; 0 turns keyed refreshes off
+  },
+);
+bounded.$metrics().live.keyed;
+```
+
+The default is 1000 rows per subscription. A result larger than the cap is not
+retained and always refreshes in full, so an unbounded `findMany` over a big
+table costs nothing extra.
 
 ## Errors and reconnects
 

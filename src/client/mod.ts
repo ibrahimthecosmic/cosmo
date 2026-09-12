@@ -106,7 +106,13 @@ export interface ClientOptionsBase<
    * `membership` (default true) registers each include hop's parent keys as
    * equality conjuncts on the child table after every refresh, and
    * `membershipCap` (default 256) is the most keys one such registration
-   * may hold before the hop falls back to table level. `selfWrite` (default
+   * may hold before the hop falls back to table level.
+   * `keyedRefreshCap` (default 1000) is the most rows a subscription holds
+   * for a keyed refresh — one that re-reads only the rows a change touched
+   * and splices them, instead of re-running the whole statement
+   * (specs/subscriptions.md "Keyed refresh"); a result over the cap is not
+   * held and always refreshes in full, and `0` turns the path off.
+   * `selfWrite` (default
    * true) marks this client's own subscriptions at each mutation's commit
    * from the statement's row images, independent of replication
    * (specs/subscription-selfwrite.md); `selfWriteCap` (default 256) is the
@@ -124,6 +130,7 @@ export interface ClientOptionsBase<
     emitUnchanged?: boolean;
     membership?: boolean;
     membershipCap?: number;
+    keyedRefreshCap?: number;
     selfWrite?: boolean;
     selfWriteCap?: number;
   };
@@ -293,6 +300,8 @@ export function createClient<
     membership: options.subscribe?.membership ?? true,
     membershipCap: options.subscribe?.membershipCap ??
       LIVE_DEFAULTS.membershipCap,
+    keyedCap: options.subscribe?.keyedRefreshCap ??
+      LIVE_DEFAULTS.keyedRefreshCap,
     subscriptions: new Set(),
   };
   // Every connection scope (transactions included) shares the client's

@@ -27,6 +27,15 @@ export interface TableReg {
    * through the projection, the ordering or an include) — then no change
    * on it, inserts and deletes included, can move the count. */
   count: ColumnSet | null;
+  /** The columns whose change can move which rows the query's page holds, or
+   * where they sit (specs/subscriptions.md "Keyed refresh"): `count`'s
+   * columns plus the ordering's, or null when the table decides neither. */
+  place: ColumnSet | null;
+  /** Set only on the query's root-table registration, and only when the
+   * surface can splice rows by key: the root table's primary-key columns in
+   * metadata order. A change this reg proves placement-neutral then names the
+   * row it touched, and the refresh can re-read that row alone. */
+  rootPk?: readonly string[];
 }
 
 /** Per-table metadata the matcher narrows with; tables without one (tables
@@ -181,6 +190,54 @@ function valueChanged(
   return beforeKey !== afterKey;
 }
 
+/** The key of the row a change touched, as the matcher and the result side
+ * both spell it: each primary-key column's `normalizeEq` form, in metadata
+ * order, joined by NUL. Undefined when any of them has no canonical form —
+ * doubt, so the change names no row. */
+export function rowKey(
+  read: (column: string) => unknown,
+  metaOf: (column: string) => ColumnMeta | undefined,
+  columns: readonly string[],
+): string | undefined {
+  const parts: string[] = [];
+  for (const column of columns) {
+    const meta = metaOf(column);
+    // deno-coverage-ignore-start -- the primary key is in the metadata by
+    // construction on both sides; the guard is doubt, not a reachable state.
+    if (meta === undefined) return undefined;
+    // deno-coverage-ignore-stop
+    const key = normalizeEq(meta, read(column));
+    if (key === undefined) return undefined;
+    parts.push(key);
+  }
+  return parts.join('\u0000');
+}
+
+/** Whether a change leaves every row of the query's page where it is, and so
+ * names the one row a refresh would have to re-read (specs/subscriptions.md
+ * "Keyed refresh"). Only an update qualifies — an insert or a delete moves the
+ * row set by construction — and `changed`, the verifiably-changed column set,
+ * exists only under a complete old image: without one, nothing is provable. */
+function keyedRow(
+  reg: TableReg,
+  info: TableInfo,
+  change: WireRowChange,
+  changed: ReadonlySet<string> | undefined,
+): string | undefined {
+  if (reg.rootPk === undefined || change.command !== 'update') return undefined;
+  if (changed === undefined || reg.place === null || reg.place === 'all') {
+    return undefined;
+  }
+  for (const column of changed) {
+    if (reg.place.has(column)) return undefined;
+  }
+  return rowKey(
+    (column) => change.row?.[column],
+    (column) => info.byDbColumn.get(column),
+    reg.rootPk,
+  );
+}
+
 /** Whether a change provably left a query's root row count where it was
  * (specs/subscriptions.md "Count reuse"): the table plays no part in the root
  * row set, or the change is an update whose verifiably-changed columns
@@ -204,13 +261,17 @@ function countNeutral(
  * drift between the artifact and the live stream (the matcher then degrades
  * the table to level 1 — `pull` + `generate` is the fix). When `neutral` is
  * given, every returned id whose count this change provably left unchanged
- * is added to it (see countNeutral); at level 1 nothing is provable. */
+ * is added to it (see countNeutral); at level 1 nothing is provable. When
+ * `keyed` is given, every returned id whose registration proves the change
+ * moved no row of its page is mapped to the key of the row it touched (see
+ * keyedRow). */
 export function matchChange(
   regs: ReadonlyMap<number, TableReg>,
   info: TableInfo | undefined,
   change: WireRowChange,
   warn: (message: string) => void,
   neutral?: Set<number>,
+  keyed?: Map<number, string>,
 ): number[] {
   if (info === undefined) return [...regs.keys()];
 
@@ -246,6 +307,9 @@ export function matchChange(
   const accept = (id: number, reg: TableReg) => {
     candidates.push(id);
     if (neutral !== undefined && countNeutral(reg, changed)) neutral.add(id);
+    if (keyed === undefined) return;
+    const key = keyedRow(reg, info, change, changed);
+    if (key !== undefined) keyed.set(id, key);
   };
   for (const [id, reg] of regs) {
     if (changed !== undefined && reg.columns !== 'all') {

@@ -108,6 +108,7 @@ m.live.rides; // members served by another member's statement (riders and late j
 m.live.suppressed; // data emits skipped as unchanged
 m.live.deduped; // stale marks dropped as already visible to a refresh
 m.live.countsReused; // paginated refreshes that skipped count(*)
+m.live.keyed; // refreshes that re-read only the rows a change touched
 m.live.outages; // replication stream losses
 m.live.lagMs; // now − commit time of the last consumed transaction; null before the first
 ```

@@ -21,6 +21,7 @@ export interface Counters {
     suppressed: number;
     deduped: number;
     countsReused: number;
+    keyed: number;
     outages: number;
     lagMs: number | null;
   };
@@ -40,6 +41,7 @@ export function newCounters(): Counters {
       suppressed: 0,
       deduped: 0,
       countsReused: 0,
+      keyed: 0,
       outages: 0,
       lagMs: null,
     },

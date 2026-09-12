@@ -194,3 +194,81 @@ test('marks: absorb takes over the marks that name a change', () => {
     'a neutral anonymous mark travels as neutral',
   );
 });
+
+// ---------------------- keyed marks (specs/subscriptions.md) ---------------
+
+test('marks: a set is keyed only while every mark names a row', () => {
+  const both = new Marks();
+  both.add(1, true, 10n, new Set(['a']));
+  both.add(2, true, 11n, new Set(['b', 'c']));
+  assertEq(both.keyed?.sort(), ['a', 'b', 'c'], 'the union of both rows');
+
+  // One mark that names no row makes the whole set unkeyable.
+  const mixed = new Marks();
+  mixed.add(1, true, 10n, new Set(['a']));
+  mixed.add(2, true, 11n);
+  assertEq(mixed.keyed, null, 'an insert or a delete forces the full run');
+
+  // Two changes of one transaction on one query: the rows accumulate, and
+  // one of them without a row still poisons the transaction.
+  const same = new Marks();
+  same.add(1, true, 10n, new Set(['a']));
+  same.add(1, true, 10n, new Set(['b']));
+  assertEq(same.keyed?.sort(), ['a', 'b'], 'both rows of the transaction');
+  same.add(1, false, 10n);
+  assertEq(same.keyed, null, 'and one unkeyed change ends it');
+
+  // Anonymous marks (self-writes) key the same way.
+  const own = new Marks();
+  own.add(null, true, null, new Set(['a']));
+  assertEq(own.keyed, ['a'], 'a self-write names its row');
+  own.add(null, true);
+  assertEq(own.keyed, null, 'a reconnect reset does not');
+
+  // An explicit ask asks for the current state, and an empty set has
+  // nothing to re-read.
+  const asked = new Marks();
+  asked.add(1, true, 10n, new Set(['a']));
+  asked.ask();
+  assertEq(asked.keyed, null, 'an ask always runs in full');
+  assertEq(new Marks().keyed, null, 'an empty set names nothing');
+});
+
+test('marks: a count-reusing refresh retires only the neutral marks it saw', () => {
+  // Its rows reflect the snapshot; its total reflects only the marks it
+  // answered, so a count-moving mark it happened to see must survive
+  // (specs/subscriptions.md "Count reuse").
+  const marks = new Marks();
+  marks.add(102, true, 10n); // count-neutral, visible
+  marks.add(104, false, 11n); // count-moving, visible
+  const snapshot = parseSnapshot('100:110:105');
+  assertEq(marks.prune(snapshot, true), 1, 'only the neutral one goes');
+  assertEq(marks.empty, false, 'the count-moving mark still needs a refresh');
+  assertEq(marks.prune(snapshot), 1, 'a counting refresh retires it');
+  assertEq(marks.empty, true, 'and the set is answered');
+});
+
+test('marks: rows travel with absorb, and the snapshot prunes them', () => {
+  const leader = new Marks();
+  leader.add(1, true, 10n, new Set(['a']));
+  leader.add(null, true, null, new Set(['b']));
+  const joiner = new Marks();
+  joiner.add(2, true, 11n, new Set(['c']));
+  joiner.absorb(leader);
+  assertEq(joiner.keyed?.sort(), ['a', 'b', 'c'], 'every row inherited');
+
+  // An unkeyable leader makes the joiner unkeyable too.
+  const poisoned = new Marks();
+  poisoned.add(3, true, 12n, new Set(['d']));
+  const unkeyed = new Marks();
+  unkeyed.add(4, true, 13n);
+  poisoned.absorb(unkeyed);
+  assertEq(poisoned.keyed, null, 'doubt travels');
+
+  // Pruning a transaction the refresh saw drops its rows with it.
+  const pruned = new Marks();
+  pruned.add(102, true, 10n, new Set(['a']));
+  pruned.add(104, true, 11n, new Set(['b']));
+  assertEq(pruned.prune(parseSnapshot('100:110:102,105')), 1, 'one dropped');
+  assertEq(pruned.keyed, ['a'], 'the visible transaction took its row');
+});

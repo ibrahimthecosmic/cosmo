@@ -12,6 +12,7 @@ import {
   recordScope,
   recordTable,
 } from './footprint.ts';
+import type { Region } from './footprint.ts';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel, type RuntimeSchema } from './schema.ts';
 
@@ -39,12 +40,14 @@ export interface Ctx {
    * colRef record every table and column the compile touches. Ordinary
    * (non-subscription) compiles leave it unset. */
   footprint?: Footprint;
-  /** Footprint recording is inside a count-neutral region: reads that shape
-   * the rows (projection, ordering, include laterals, aggregate arguments)
-   * but cannot change which rows the root level yields. Such reads stay out
-   * of the footprint's `count` sets (specs/subscriptions.md "Count reuse").
-   * Unset ⇒ every read counts — the conservative default. */
-  neutral?: boolean;
+  /** Which footprint region the compile is recording into
+   * (footprint.ts#Region): `true` for reads that shape rows without deciding
+   * which exist or where they sit (projection, include laterals, aggregate
+   * arguments), `'order'` for the ORDER BY — count-neutral, but it decides
+   * which rows land on a page (specs/subscriptions.md "Count reuse",
+   * "Keyed refresh"). Unset ⇒ every read decides rows, the conservative
+   * default. */
+  neutral?: Region;
   /** Mutation compiles under the self-write fast path
    * (specs/subscription-selfwrite.md): which written tables get image
    * columns, and the per-table row cap. Unset ⇒ mutation SQL is the plain
@@ -258,7 +261,7 @@ export function newScope(
       ctx.footprint,
       model.meta.schema,
       model.meta.table,
-      ctx.neutral === true,
+      ctx.neutral,
     );
   }
   const scope: Scope = { model, alias: nextAlias(ctx, 't') };
@@ -270,7 +273,7 @@ export function newScope(
 
 export function tableRef(ctx: Ctx, schema: string, table: string): Fragment {
   if (ctx.footprint !== undefined) {
-    recordTable(ctx.footprint, schema, table, ctx.neutral === true);
+    recordTable(ctx.footprint, schema, table, ctx.neutral);
   }
   const override = ctx.tableOverrides?.get(`${schema}.${table}`);
   if (override !== undefined) return ctx.sql`(${override})`;
@@ -305,7 +308,7 @@ export function colRef(
         ctx.footprint,
         meta.schema,
         meta.table,
-        ctx.neutral === true,
+        ctx.neutral,
       );
     }
     // A user-built fragment per call: no shape contract, so the statement
@@ -326,7 +329,7 @@ export function colRef(
       // The shadow table is one more scope per model scope that reads it —
       // its membership narrowing obeys the same single-scope rule as any
       // other table (specs/subscription-membership.md).
-      recordScope(ctx.footprint, i18n.schema, i18n.table, ctx.neutral === true);
+      recordScope(ctx.footprint, i18n.schema, i18n.table, ctx.neutral);
     }
     scope.i18n!.used = true;
     if (ctx.footprint !== undefined) {
@@ -335,7 +338,7 @@ export function colRef(
         i18n.schema,
         i18n.table,
         column.column,
-        ctx.neutral === true,
+        ctx.neutral,
       );
     }
     return ctx.sql`${ctx.sql(scope.i18n!.alias)}.${ctx.sql(column.column)}`;
@@ -346,7 +349,7 @@ export function colRef(
       meta.schema,
       meta.table,
       column.column,
-      ctx.neutral === true,
+      ctx.neutral,
     );
   }
   return ctx.sql`${ctx.sql(scope.alias)}.${ctx.sql(column.column)}`;
@@ -368,14 +371,14 @@ export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
       i18n.schema,
       i18n.table,
       i18n.langColumn,
-      ctx.neutral === true,
+      ctx.neutral,
     );
     recordColumn(
       ctx.footprint,
       i18n.schema,
       i18n.table,
       i18n.parentColumn,
-      ctx.neutral === true,
+      ctx.neutral,
     );
   }
   const shadow = sql`${sql(scope.i18n.alias)}`;

@@ -235,8 +235,17 @@ test('M4 live queries', async (t) => {
         // (specs/subscription-index.md; suppress_test.ts pins the default).
         // It also pins the static (M6) floors on include tables, so dynamic
         // membership is off here (specs/subscription-membership.md;
-        // membership_test.ts pins the default).
-        subscribe: { throttle: 40, emitUnchanged: true, membership: false },
+        // membership_test.ts pins the default), and keyed refreshes are off
+        // so every invalidation is answered by the whole statement — the
+        // share groups, slim flights and late joiners this matrix is about
+        // (specs/subscriptions.md "Keyed refresh"; keyed_test.ts pins the
+        // default and its interaction with sharing).
+        subscribe: {
+          throttle: 40,
+          emitUnchanged: true,
+          membership: false,
+          keyedRefreshCap: 0,
+        },
       }) as Loose;
       // Warm the connection (array-type catalog fetch happens once).
       await client.user.count();
@@ -2703,7 +2712,14 @@ test('M4 live queries', async (t) => {
             connection: url,
             metadata,
             custom: slowCustom as never,
-            subscribe: { throttle: 40, emitUnchanged: true },
+            // Whole-statement refreshes, like the matrix's main client:
+            // slim flights and late joiners are what these steps pin
+            // (keyed_test.ts owns the keyed path).
+            subscribe: {
+              throttle: 40,
+              emitUnchanged: true,
+              keyedRefreshCap: 0,
+            },
           }) as Loose;
           const live = () => slow.$metrics().live;
           const query = {

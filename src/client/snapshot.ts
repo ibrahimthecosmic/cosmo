@@ -8,6 +8,17 @@
 // re-count (specs/subscriptions.md "Count reuse"): a set of count-neutral
 // marks cannot have moved the total.
 
+/** Union two key sets, where null means "a mark that named no row" and wins
+ * — one unkeyable mark makes the whole set unkeyable. */
+function merge(
+  into: Set<string> | null,
+  keys: ReadonlySet<string> | null,
+): Set<string> | null {
+  if (into === null || keys === null) return null;
+  for (const key of keys) into.add(key);
+  return into;
+}
+
 /** A parsed `pg_current_snapshot()`: 64-bit (epoch-qualified) xids. */
 export interface Snapshot {
   xmin: bigint;
@@ -68,11 +79,22 @@ export function mergeBarriers(
  * (initial run, `reload()`, `patch()`, navigation, a failed refresh's retry)
  * — the one mark any execution answers. Each mark records whether it was
  * count-neutral; the set is neutral only when every mark in it is. */
+/** What one transaction's marks on a query amount to: whether all of them
+ * were count-neutral, and — when every one of them named a row the refresh
+ * could re-read alone — those rows' keys (specs/subscriptions.md "Keyed
+ * refresh"). `keys: null` is a mark that named no row, which is what makes
+ * the whole set unkeyable. */
+interface MarkSet {
+  neutral: boolean;
+  keys: Set<string> | null;
+}
+
 export class Marks {
-  /** xid → every mark of that transaction was count-neutral. */
-  private readonly xids = new Map<number, boolean>();
+  /** xid → that transaction's marks on this query. */
+  private readonly xids = new Map<number, MarkSet>();
   private anonymous = false;
   private anonymousNeutral = true;
+  private anonymousKeys: Set<string> | null = new Set();
   private asked = false;
   /** The highest commit LSN among the wire marks (specs/read-replicas.md
    * "Live refreshes"); null before the first. */
@@ -84,13 +106,28 @@ export class Marks {
   /** `lsn` is the commit LSN of `xid`'s transaction, as the replication
    * stream reported it — omitted by every caller that has no transaction to
    * name, which is also every caller that has no LSN. */
-  add(xid: number | null, neutral: boolean, lsn: bigint | null = null): void {
+  add(
+    xid: number | null,
+    neutral: boolean,
+    lsn: bigint | null = null,
+    keys: ReadonlySet<string> | null = null,
+  ): void {
     if (xid === null) {
       this.anonymous = true;
       this.anonymousNeutral = this.anonymousNeutral && neutral;
+      this.anonymousKeys = merge(this.anonymousKeys, keys);
       return;
     }
-    this.xids.set(xid, (this.xids.get(xid) ?? true) && neutral);
+    const existing = this.xids.get(xid);
+    if (existing === undefined) {
+      this.xids.set(xid, {
+        neutral,
+        keys: keys === null ? null : new Set(keys),
+      });
+    } else {
+      existing.neutral = existing.neutral && neutral;
+      existing.keys = merge(existing.keys, keys);
+    }
     if (lsn === null) this.unproven = true;
     else if (this.lsn === null || lsn > this.lsn) this.lsn = lsn;
   }
@@ -104,6 +141,25 @@ export class Marks {
   get barrier(): bigint | null {
     if (this.asked || this.anonymous || this.unproven) return null;
     return this.lsn;
+  }
+
+  /** The rows every mark in this set named, or null when any of them named
+   * none — a mark with no row (an insert, a delete, a truncate, a change on
+   * an include table, a reconnect reset, an explicit ask) is what forces the
+   * full statement (specs/subscriptions.md "Keyed refresh"). Null for an
+   * empty set too: there is nothing to re-read. */
+  get keyed(): string[] | null {
+    if (this.asked) return null;
+    const keys = new Set<string>();
+    if (this.anonymous) {
+      if (this.anonymousKeys === null) return null;
+      for (const key of this.anonymousKeys) keys.add(key);
+    }
+    for (const set of this.xids.values()) {
+      if (set.keys === null) return null;
+      for (const key of set.keys) keys.add(key);
+    }
+    return keys.size === 0 ? null : [...keys];
   }
 
   /** An explicit ask: unconditional, count-moving, and answered by whichever
@@ -123,22 +179,26 @@ export class Marks {
   get neutral(): boolean {
     if (this.asked) return false;
     if (this.anonymous && !this.anonymousNeutral) return false;
-    for (const neutral of this.xids.values()) {
-      if (!neutral) return false;
+    for (const set of this.xids.values()) {
+      if (!set.neutral) return false;
     }
     return true;
   }
 
   /** Drop every wire mark whose transaction the snapshot saw; returns how
    * many were dropped. Anonymous marks have no transaction to test and
-   * stay. */
-  prune(snapshot: Snapshot): number {
+   * stay. `neutralOnly` is the refresh that carried its total forward rather
+   * than recounting (specs/subscriptions.md "Count reuse"): its rows reflect
+   * everything the snapshot saw, but its total reflects only the marks it
+   * answered — so a count-moving mark it happened to see is NOT answered and
+   * must survive to force the recount. */
+  prune(snapshot: Snapshot, neutralOnly = false): number {
     let dropped = 0;
-    for (const xid of [...this.xids.keys()]) {
-      if (visibleIn(snapshot, xid)) {
-        this.xids.delete(xid);
-        dropped++;
-      }
+    for (const [xid, set] of [...this.xids]) {
+      if (!visibleIn(snapshot, xid)) continue;
+      if (neutralOnly && !set.neutral) continue;
+      this.xids.delete(xid);
+      dropped++;
     }
     return dropped;
   }
@@ -149,8 +209,12 @@ export class Marks {
    * and the leader's mid-flight marks, all wait for that statement's
    * snapshot (specs/subscription-index.md "Late joiners"). */
   absorb(other: Marks): void {
-    for (const [xid, neutral] of other.xids) this.add(xid, neutral, other.lsn);
+    for (const [xid, set] of other.xids) {
+      this.add(xid, set.neutral, other.lsn, set.keys);
+    }
     if (other.unproven) this.unproven = true;
-    if (other.anonymous) this.add(null, other.anonymousNeutral);
+    if (other.anonymous) {
+      this.add(null, other.anonymousNeutral, null, other.anonymousKeys);
+    }
   }
 }

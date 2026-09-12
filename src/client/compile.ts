@@ -684,7 +684,7 @@ function buildRelationValue(
         ctx.footprint,
         target.schema,
         target.table,
-        ctx.neutral === true,
+        ctx.neutral,
       );
       if (relation.through !== undefined) {
         const through = modelOf(ctx, relation.through).meta;
@@ -692,7 +692,7 @@ function buildRelationValue(
           ctx.footprint,
           through.schema,
           through.table,
-          ctx.neutral === true,
+          ctx.neutral,
         );
       }
     }
@@ -1038,13 +1038,17 @@ export function buildLevelCore(
 ): LevelCore {
   const { sql } = ctx;
   const selection = selectionOf(scope.model, query, at);
-  // The projection (include laterals and nested levels included) and the
-  // ordering shape rows without deciding which rows this level yields: a
-  // count-neutral footprint region (specs/subscriptions.md "Count reuse").
-  // Nested levels run inside the root's region, so the flag only widens.
+  // The projection (include laterals and nested levels included) shapes rows
+  // without deciding which rows this level yields, nor where they sit: fully
+  // neutral. The ordering is count-neutral too — it cannot change how many
+  // rows there are — but it decides which of them a page holds, so it records
+  // into `place` (specs/subscriptions.md "Count reuse", "Keyed refresh").
+  // Nested levels run inside the root's region, so the region only widens: a
+  // nested order cannot move a root row either.
   const neutral = ctx.neutral;
   ctx.neutral = true;
   const projection = buildProjection(ctx, scope, selection, transport, query);
+  ctx.neutral = neutral === true ? true : 'order';
   const order = buildOrder(ctx, scope, query.orderBy, [...at, 'orderBy']);
   ctx.neutral = neutral;
   const preds = [...basePreds];
@@ -1641,7 +1645,12 @@ export function compileLiveOne(
 ): CompiledLiveList {
   const scope = newScope(ctx, model);
   const level: LevelQuery = { ...(query as LevelQuery) };
+  // The key rides the row whatever the caller selected, as on the live list:
+  // a keyed refresh addresses the row by it (specs/subscriptions.md "Keyed
+  // refresh").
+  const injected = injectPk(model, level);
   const core = buildLevelCore(ctx, scope, level, 'json', []);
+  core.plan.internals.push(...injected);
   const statement = liveListStatement(ctx, core, { limit: ctx.sql`1` });
   return {
     statement,

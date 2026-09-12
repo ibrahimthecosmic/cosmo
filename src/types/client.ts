@@ -1148,6 +1148,9 @@ export type Metrics = {
     /** Paginated refreshes that ran the page slice alone, reusing the
      * previous total: every mark behind them was count-neutral. */
     countsReused: number;
+    /** Refreshes answered by re-reading the marked rows and splicing them
+     * into the rows held, instead of re-running the whole statement. */
+    keyed: number;
     /** Replication stream losses. */
     outages: number;
     /** now − commit time of the last consumed transaction; `null` before

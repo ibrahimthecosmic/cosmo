@@ -117,16 +117,6 @@ index holds no rows" non-goal of `subscriptions.md`.
 [relay-tables]: https://github.com/ibrahimthecosmic/postgres/issues/4
 [relay-raw]: https://github.com/ibrahimthecosmic/postgres/issues/5
 
-### B28 — Keyed partial refresh (needs a decision)
-
-- **What it would give:** when every mark is an update to rows already in the
-  result (identity visible) and nothing could enter or leave (no insert, no
-  delete, no predicate-column change), refetch only those rows by primary key
-  and splice — instead of re-running the whole statement.
-- **Why it is a decision:** it retains the last result's key set across
-  refreshes; the spec's "index holds no rows" and "no IVM" non-goals draw the
-  line at key sets (membership already keeps them) — this keeps rows.
-
 ### B30 — Invalidation-backed read cache (needs a decision)
 
 - **What it would give:** `cache: { ttl }` on non-live reads whose entries are
@@ -137,46 +127,60 @@ index holds no rows" non-goal of `subscriptions.md`.
 
 Suggested order: the B22 relay waits for a deployment that needs it, and B30
 needs a product decision before anything can be built. Landed 2026-09-13:
-**B29** (delta emissions — the two row surfaces emit a `delta` beside every
-`data`: `{ added, changed, removed }`, rows for the first two and primary keys
-for the third, with the same settled flag. Opt-in by listener, so a consumer
-that never asks pays one boolean per emit; what is retained is one key and one
-payload hash per row, never rows, which is what keeps the "index holds no rows"
-non-goal intact. Live list statements now project the primary key whether or not
-the caller selected it — injected under the plan's internals and stripped after
-resolvers, as the cursor surface always did — so the key never depends on the
-projection. A suppressed `data` reports no delta and moves no baseline;
-navigation reads as a swap. Surfaces with no row membership (`findOne`, `count`,
-`aggregate`, `groupBy`) carry no event at all, and neither does a model with no
-primary key: the delta key is `PrimaryKeyWhere<Model>`, which is `never` there.
-`specs/subscriptions.md` "Delta emissions", `docs/live-queries.md`. Probed
-rather than assumed: threading the key type through the surfaces made
-`SubscriptionData` an excessively deep instantiation on the cursor branch, so
-the extractor now guards each branch on a member only that surface has). Landed
-2026-09-12: **B36** (direct-mode `subscribe_tables` — cosmo narrows its own
-replication connection to the trie's table set, so a change to an unwatched
-table is dropped before its row is parsed; `specs/subscriptions.md` "Transport
-filtering". The candidate fix's hazard was real and was confirmed by probe: the
-fork took a relation's verdict when pgoutput announced it and remembered it, so
-a table registered later could never be decoded again on that connection —
-silent staleness. Rather than reconnect on every widen, the fork now asks a
-_predicate_ per change and remembers only the array form's verdict, which is
-what its own README already promised ("change what you watch at runtime"); fixed
-as `43737f1` / **v3.8.1**), **B21** (read replicas —
-`connection: { primary, replicas }`, round-robin reads, `client.$primary` for
-read-your-writes, connection-level failover with a cooldown park, and the
-commit-LSN barrier a live refresh proves before it will read a standby;
-`specs/read-replicas.md`, `docs/read-replicas.md`, `src/client/replicas.ts`. The
-failover discriminator is `syscall`, not the driver's `CONNECTION_*` codes — a
-host that is down raises a raw Node socket error, which a probe caught and the
-first draft would have missed), **B35** (a query cancelled while parked in a
-`begin` / `reserve` scope's local queue stalled that scope forever — reproduced
-from a cursor inside the scope, which is all it takes to park the connection in
-`full`; fixed in the fork as `8f173fe` and released as **v3.8.0** with the
-relay's two subscribe options, no cosmo code change,
-[issues #3–#5][fork-issues]), and with it the fork half of the relay. Landed
-2026-09-10: B16 (payload validators — `createValidators` over the metadata
-artifact, Standard Schema v1, no codegen and no Zod dependency;
+**B28** (keyed refresh — when every mark behind a refresh is an update to a root
+row the last result held, and none of the changed columns decide which rows the
+page holds or where they sit, the refresh re-reads those rows alone and splices
+them into the rows it kept. The footprint gained a _placement_ region for this:
+`count`'s columns plus the ordering's, so an order column is count-neutral but
+not placement-neutral. The retained rows are the one place the live machinery
+keeps rows — a member's own, read by nothing else, bounded by
+`subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed refresh
+deliberately never observes its snapshot (a partial read proves nothing about
+the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
+`docs/live-queries.md`, `$metrics().live.keyed`. Found by building it: a
+self-write ships whole images, but replication delivers the same transaction
+moments later and a refresh answers every pending mark — so on a table without a
+complete identity that second copy still forces the full statement, and the path
+is in practice a FULL-identity feature), **B29** (delta emissions — the two row
+surfaces emit a `delta` beside every `data`: `{ added, changed, removed }`, rows
+for the first two and primary keys for the third, with the same settled flag.
+Opt-in by listener, so a consumer that never asks pays one boolean per emit;
+what is retained is one key and one payload hash per row, never rows, which is
+what keeps the "index holds no rows" non-goal intact. Live list statements now
+project the primary key whether or not the caller selected it — injected under
+the plan's internals and stripped after resolvers, as the cursor surface always
+did — so the key never depends on the projection. A suppressed `data` reports no
+delta and moves no baseline; navigation reads as a swap. Surfaces with no row
+membership (`findOne`, `count`, `aggregate`, `groupBy`) carry no event at all,
+and neither does a model with no primary key: the delta key is
+`PrimaryKeyWhere<Model>`, which is `never` there. `specs/subscriptions.md`
+"Delta emissions", `docs/live-queries.md`. Probed rather than assumed: threading
+the key type through the surfaces made `SubscriptionData` an excessively deep
+instantiation on the cursor branch, so the extractor now guards each branch on a
+member only that surface has). Landed 2026-09-12: **B36** (direct-mode
+`subscribe_tables` — cosmo narrows its own replication connection to the trie's
+table set, so a change to an unwatched table is dropped before its row is
+parsed; `specs/subscriptions.md` "Transport filtering". The candidate fix's
+hazard was real and was confirmed by probe: the fork took a relation's verdict
+when pgoutput announced it and remembered it, so a table registered later could
+never be decoded again on that connection — silent staleness. Rather than
+reconnect on every widen, the fork now asks a _predicate_ per change and
+remembers only the array form's verdict, which is what its own README already
+promised ("change what you watch at runtime"); fixed as `43737f1` / **v3.8.1**),
+**B21** (read replicas — `connection: { primary, replicas }`, round-robin reads,
+`client.$primary` for read-your-writes, connection-level failover with a
+cooldown park, and the commit-LSN barrier a live refresh proves before it will
+read a standby; `specs/read-replicas.md`, `docs/read-replicas.md`,
+`src/client/replicas.ts`. The failover discriminator is `syscall`, not the
+driver's `CONNECTION_*` codes — a host that is down raises a raw Node socket
+error, which a probe caught and the first draft would have missed), **B35** (a
+query cancelled while parked in a `begin` / `reserve` scope's local queue
+stalled that scope forever — reproduced from a cursor inside the scope, which is
+all it takes to park the connection in `full`; fixed in the fork as `8f173fe`
+and released as **v3.8.0** with the relay's two subscribe options, no cosmo code
+change, [issues #3–#5][fork-issues]), and with it the fork half of the relay.
+Landed 2026-09-10: B16 (payload validators — `createValidators` over the
+metadata artifact, Standard Schema v1, no codegen and no Zod dependency;
 `specs/validators.md`, `docs/validators.md`), B33 (the fork's `query.cancel()`
 returns the CancelRequest's promise, release v3.7.4, and cosmo swallows it in
 `execute.ts`) — which opened B34. Landed 2026-09-11: B20 (`cosmo seed` — a

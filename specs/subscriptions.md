@@ -37,8 +37,11 @@ below resolves to "mark stale".
 - **No incremental view maintenance / result caching.** Queries sharing a table
   (or a whole predicate) share index nodes, not result rows. Same-shape
   subscriptions may share one statement _execution_ per refresh
-  (`subscription-index.md`), but no rows are ever retained between refreshes and
-  no subscription reads another's emitted objects.
+  (`subscription-index.md`), and no subscription ever reads another's emitted
+  objects. One subscription does hold its **own** last rows, for its own next
+  refresh ("Keyed refresh" below) — a bounded, per-subscription buffer that no
+  matching decision and no other subscription ever reads. The invalidation index
+  itself still holds no rows, which is the part correctness rests on.
 - **No per-row events.** The fork disables them (`../postgres/FORK.md`); the
   transaction stream is the only transport.
 - **Self-writes are not a second contract.** Writes through this client reach
@@ -262,6 +265,15 @@ a distinct cache operation. `groupBy` reuses its group total under the same rule
 (aggregate arguments are neutral; `by`, `where`, `having` are not). Reused
 counts show as `$metrics().live.countsReused`.
 
+A refresh that reused its total also prunes **less**. "Redundant marks" drops a
+mark whose transaction the statement's snapshot saw, on the grounds that the
+result about to be emitted already reflects it — true of the rows, but not of a
+total the statement never recomputed. So a count-reusing refresh retires only
+the count-neutral marks it saw; a count-moving one that committed mid-flight
+survives and recounts in the next window. Without that, a delete landing between
+such a refresh's start and its snapshot would leave the total one too high until
+the next count-moving change happened along.
+
 ### Emit contract
 
 For plain `Subscription` (findOne and non-paginated shapes):
@@ -307,6 +319,80 @@ invariant, so ad-hoc `S extends Subscription<unknown, infer R>` never matches.
 Implementation order (product decision): findMany/findOne/count first,
 paginate/cursor second, groupBy/aggregate last — the contract above covers all
 of them now so later milestones add no spec work.
+
+### Keyed refresh
+
+A refresh re-runs the whole compiled statement because, in general, a change
+could have moved which rows the query yields. Sometimes it provably could not:
+every mark behind the refresh is an **update to a root-table row already in the
+result**, delivered with a complete old image, whose verifiably-changed columns
+are read only where they shape rows rather than choose them. Then the row set
+and its order are unmoved, and the only thing that can differ is the content of
+those rows — so the refresh **re-reads exactly them, by key, and splices**.
+
+The eligibility test is the conjunction of six facts, and any doubt falls back
+to the full statement:
+
+1. **The surface holds rows with identity** — `findOne` and the offset
+   `findMany`. Cursor windows are excluded: `hasNext`/`hasPrev` and the window
+   edges are decided by rows _beyond_ the window, which a splice never sees. The
+   row-less kinds (`count`, `aggregate`, `groupBy`) have nothing to splice.
+2. **The query has no `distinct`** — `DISTINCT ON` picks one row per group by
+   the ordering, so which row represents a group is not a property of that row
+   alone.
+3. **The last emitted rows are still held** — the raw rows the previous
+   statement returned, with their keys, under `subscribe.keyedRefreshCap` rows
+   (default 1000; `0` turns keyed refresh off).
+4. **Every mark is keyed.** An explicit ask, a reconnect reset, a matview
+   refresh, a truncate, an insert, a delete, a change on any table but the
+   query's root, or a root update whose old image is incomplete — each is a mark
+   that names no row, and one of them is enough to force the full statement.
+5. **No changed column places a row.** The footprint records, per table, the
+   columns read outside the _placement_-neutral regions: `count`'s columns (root
+   `where`, relation predicates, soft-delete guards, partition pruning) plus the
+   ordering's. A change touching none of them leaves both the row set and its
+   order alone. Reads inside the projection, the include laterals and the
+   aggregate arguments are placement-neutral — which is what lets an edit to a
+   displayed column take this path.
+6. **Every key is in the result.** A keyed mark whose row the last emission did
+   not hold is a row the page does not show; rather than reason about whether it
+   could enter, the refresh falls back.
+
+Fact 4 carries the same replica-identity requirement "Count reuse" already has,
+for the same reason: "verifiably changed" needs both images, so a wire update
+qualifies only under `REPLICA IDENTITY FULL` (or an all-columns primary key) —
+`cosmo subscription-setup --replica-identity-full <tables>` provisions it. A
+**self-write** always qualifies without it: the mutation compiler ships whole
+row images, so this client's own edits take the keyed path on any table.
+
+The statement is the query's own compiled shape with the `where` ANDed against
+the keys (`{ AND: [<original where>, <pk in>] }`) and the page bounds dropped —
+the same builder, so the projection, the include laterals and the decode plan
+are identical and the rows splice in place. Keeping the original `where` is the
+safety net: a row that comes back missing means the prediction was wrong, and
+the refresh re-runs in full rather than emitting a spliced result.
+
+What follows the splice is the ordinary finish: the spliced raw rows decode
+through the same plan, resolvers re-run, membership resyncs from them
+(`subscription-membership.md` — an FK that moved is placement-neutral, so the
+hop's parent keys must be re-extracted, and the spliced rows are exactly the
+right input), emit suppression applies, and the delta reports the change.
+
+Two things a keyed refresh deliberately does **not** do:
+
+- **It does not observe its snapshot.** A full statement's snapshot proves what
+  the whole result reflects; a keyed one read only some rows, so a mark landing
+  mid-flight from a transaction that snapshot saw is _not_ answered by it
+  (`subscriptions.md` "Redundant marks" would otherwise drop it). Such marks
+  stay pending and open a new window — one extra refresh, never staleness.
+- **It does not share.** The keys, the retained rows and the splice are a
+  member's own; a keyed refresh takes no riders and records no in-flight
+  statement for late joiners. Group mates keep their windows and refresh
+  normally.
+
+The total of a paginated surface is carried over unconditionally: placement
+neutrality implies count neutrality, so "Count reuse" is subsumed here.
+`$metrics().live.keyed` counts the refreshes that took this path.
 
 ### Delta emissions
 
@@ -390,6 +476,10 @@ alone, as a unique selector.
 | Emissions         | Full results, plus a `delta` describing the move | `data` stays the contract; the diff is derived from two payloads cosmo already built, so it imports none of IVM's problems.    |
 | Delta cost        | Opt-in by listener; keys + hashes, never rows    | A consumer that never asks pays nothing, and what is kept cannot become a result cache.                                        |
 | Delta key         | The primary-key branch of `UniqueWhere` alone    | The runtime keys rows by the primary key; a wider type would promise an identity it cannot produce.                            |
+| Keyed refresh     | Re-read the marked rows, splice, keep the order  | The row set is provably unmoved, so the page is the old page with fresh rows — the DB work collapses to the rows that changed. |
+| Keyed eligibility | Six conjoined facts; any doubt runs in full      | Under-invalidation is permanent staleness, a wasted full statement costs one query.                                            |
+| Keyed snapshot    | Never observed                                   | A partial read proves nothing about the rest of the result, so its snapshot must not retire another transaction's mark.        |
+| Keyed retention   | The member's own last rows, capped               | Bounded by `keyedRefreshCap`; a result over the cap refreshes in full, so a large list costs nothing extra.                    |
 | Redundant marks   | Dropped by snapshot visibility                   | The statement's own snapshot + the wire xid is an exact test; LSN/timestamp comparisons only approximate it.                   |
 | Paginated total   | Re-counted unless every mark is neutral          | Column-level facts the matcher already has; the count-less statement halves the work of the common "edit a row" refresh.       |
 | Publication setup | CLI provisions, runtime verifies lazily          | Privilege separation; loud failure with the fix in the message.                                                                |
@@ -421,6 +511,13 @@ alone, as a unique selector.
 - **A delta listener attached mid-stream**: its first delta lists the whole
   current result as `added` — the baseline starts at the moment somebody asks,
   not at the subscription's first emit.
+- **A keyed refresh whose statement returns fewer rows than it asked for**: the
+  prediction was wrong (a row left the `where` after all), so nothing is spliced
+  and the full statement runs instead.
+- **A keyed refresh on a query whose root table plays two roles** (a
+  self-relation include, a polymorphic self-arm): the root registration carries
+  no key, because a mark there may name an include row rather than a root row.
+  Full statement, as before.
 - **A `changed` row whose payload has no canonical form** (an app resolver
   returned something unserializable): reported changed on every emit, the same
   doubt-favouring stance emit suppression takes.

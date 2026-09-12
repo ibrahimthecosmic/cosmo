@@ -17,6 +17,14 @@ type Rec = Record<string, unknown>;
  * raw SQL — specs/custom-columns.md). */
 export type ColumnSet = Set<string> | 'all';
 
+/** Where in a compile a read happened, as far as the root row set is
+ * concerned (`Ctx.neutral`). `undefined` — the predicates — decides which
+ * rows exist and therefore also where they sit; `'order'` — the ORDER BY —
+ * cannot change how many rows there are but does decide which of them land
+ * on a page; `true` — the projection, the include laterals, the aggregate
+ * arguments — shapes rows without touching either. */
+export type Region = undefined | 'order' | true;
+
 export interface FootprintEntry {
   columns: ColumnSet;
   /** How many query scopes read this table. Equality narrowing on the root
@@ -34,6 +42,14 @@ export interface FootprintEntry {
    * (projection, ordering, includes): a change touching none of them leaves
    * the root row set — and its count — where it was. */
   count: ColumnSet;
+  /** The table takes part in deciding which rows the root level yields *or
+   * where they sit*: `counted`, or the ordering reads it
+   * (specs/subscriptions.md "Keyed refresh"). */
+  placed: boolean;
+  /** `count`'s columns plus the ordering's: a change touching none of them
+   * leaves both the root row set and its order alone, so the rows a page
+   * holds — and their positions — are unmoved. */
+  place: ColumnSet;
 }
 
 /** table key (`schema.table`) → what the query reads there. Attached to Ctx
@@ -57,34 +73,41 @@ function entryFor(
     scopes: 0,
     counted: false,
     count: new Set(),
+    placed: false,
+    place: new Set(),
   };
   footprint.set(key, created);
   return created;
 }
 
-/** Every recorder takes `neutral`: true while the compile is inside a region
- * that shapes rows without deciding which rows exist (Ctx.neutral) — such
- * reads join `columns` but not `count`, and do not make the table
- * `counted`. The default is the conservative side: an unmarked read counts. */
+/** Every recorder takes the compile's current `Region` (Ctx.neutral): a read
+ * inside the projection joins `columns` alone, one inside the ORDER BY joins
+ * `place` too, and one outside both joins `count` as well. The default is the
+ * conservative side — an unmarked read decides rows. */
+function mark(entry: FootprintEntry, region: Region): void {
+  if (region === true) return;
+  entry.placed = true;
+  if (region === undefined) entry.counted = true;
+}
+
 export function recordTable(
   footprint: Footprint,
   schema: string,
   table: string,
-  neutral = false,
+  region?: Region,
 ): void {
-  const entry = entryFor(footprint, schema, table);
-  if (!neutral) entry.counted = true;
+  mark(entryFor(footprint, schema, table), region);
 }
 
 export function recordScope(
   footprint: Footprint,
   schema: string,
   table: string,
-  neutral = false,
+  region?: Region,
 ): void {
   const entry = entryFor(footprint, schema, table);
   entry.scopes++;
-  if (!neutral) entry.counted = true;
+  mark(entry, region);
 }
 
 export function recordColumn(
@@ -92,11 +115,14 @@ export function recordColumn(
   schema: string,
   table: string,
   column: string,
-  neutral = false,
+  region?: Region,
 ): void {
   const entry = entryFor(footprint, schema, table);
   if (entry.columns !== 'all') entry.columns.add(column);
-  if (neutral) return;
+  if (region === true) return;
+  entry.placed = true;
+  if (entry.place !== 'all') entry.place.add(column);
+  if (region !== undefined) return;
   entry.counted = true;
   if (entry.count !== 'all') entry.count.add(column);
 }
@@ -105,11 +131,14 @@ export function recordAllColumns(
   footprint: Footprint,
   schema: string,
   table: string,
-  neutral = false,
+  region?: Region,
 ): void {
   const entry = entryFor(footprint, schema, table);
   entry.columns = 'all';
-  if (neutral) return;
+  if (region === true) return;
+  entry.placed = true;
+  entry.place = 'all';
+  if (region !== undefined) return;
   entry.counted = true;
   entry.count = 'all';
 }

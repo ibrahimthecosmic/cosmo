@@ -10,7 +10,7 @@
 // emissions"); `data` stays the full result.
 import { EventEmitter } from 'tseep';
 import { CosmoError } from './errors.ts';
-import type { RuntimeModel } from './schema.ts';
+import { columnOf, type RuntimeModel } from './schema.ts';
 import { type ClientCore, ctxFor, type Op, runStatement } from './execute.ts';
 import type { ReplicaNode } from './replicas.ts';
 import type { Fragment, Sql } from 'postgres';
@@ -31,9 +31,10 @@ import {
   extractMembership,
   type Footprint,
   membershipSignature,
+  tableKey,
 } from './footprint.ts';
 import type { LiveEngine, RegChange } from './live.ts';
-import type { TableReg } from './matcher.ts';
+import { rowKey, type TableReg } from './matcher.ts';
 import type { RowPlan } from './decode.ts';
 import {
   canonical,
@@ -78,6 +79,9 @@ export interface LiveContext {
    * (specs/subscription-membership.md) and the per-registration key cap. */
   membership: boolean;
   membershipCap: number;
+  /** The most rows a subscription holds for a keyed refresh to splice into
+   * (specs/subscriptions.md "Keyed refresh"); 0 turns keyed refreshes off. */
+  keyedCap: number;
   /** This client's live subscriptions — what `$disconnect` destroys
    * (specs/client-lifecycle.md). */
   subscriptions: Set<{ destroy(): void }>;
@@ -177,6 +181,14 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * Captured before `runCustoms` strips the injected key props, so a
    * projection that left the key out still has one. */
   private keys: Rec[] | null = null;
+  /** The rows of the last emission, as the statement returned them, with
+   * their keys and where each sits (specs/subscriptions.md "Keyed refresh").
+   * The one place the live machinery holds rows: a member's own, for its own
+   * next refresh, bounded by `subscribe.keyedRefreshCap`, and read by nothing
+   * else. Undefined whenever a keyed refresh could not use it. */
+  private retained:
+    | { raw: Rec; keys: Rec[]; index: Map<string, number> }
+    | undefined;
 
   constructor(live: LiveContext, model: RuntimeModel, query: Rec) {
     super();
@@ -272,6 +284,23 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     return false;
   }
 
+  /** Whether this surface can answer a refresh by re-reading the marked rows
+   * and splicing them into the last result (specs/subscriptions.md "Keyed
+   * refresh"): it holds rows with identity, and `distinct` is not deciding
+   * which row represents a group. The cursor surface is excluded — its window
+   * edges are decided by rows a splice never sees. */
+  protected get keyable(): boolean {
+    return false;
+  }
+
+  /** The root table's primary-key columns, in metadata order — the spelling
+   * both the wire side and the result side key rows by. */
+  protected get pkColumns(): string[] {
+    return this.model.meta.primaryKey.map((prop) =>
+      columnOf(this.model, prop).column
+    );
+  }
+
   /** One row's primary key as a unique selector — the identity a delta names
    * a departed row by, and the cursor surface's anchor. */
   protected pkOf(row: Rec): Rec {
@@ -289,12 +318,55 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     this.keys = rows.map((row) => this.pkOf(row));
   }
 
-  /** Whether this emit should report (and so retain) a delta: a row surface
-   * with a key to name rows by, and somebody listening. */
+  /** The emitted rows a delta diffs, or null on a surface that holds no row
+   * membership (one row, a number, a page of groups). */
+  protected deltaRows(_payload: unknown): Rec[] | null {
+    return null;
+  }
+
+  /** Whether this emit should report (and so retain) a delta: keys to name
+   * rows by, and somebody listening. */
   private get wantsDelta(): boolean {
     // tseep answers an unlistened event with `undefined`, not `false`.
     return this.keys !== null && this.model.meta.primaryKey.length > 0 &&
       this.hasListeners('delta') === true;
+  }
+
+  /** One row's key, in the spelling the wire side uses (matcher.ts#rowKey).
+   * Reads by prop — raw rows, decoded rows and key objects are all
+   * prop-shaped — while the matcher reads by DB column; `normalizeEq` keys
+   * off the column's metadata, so both sides land on the same string. */
+  private keyOf(row: Rec): string | undefined {
+    return rowKey(
+      (prop) => row[prop],
+      (prop) => columnOf(this.model, prop),
+      this.model.meta.primaryKey,
+    );
+  }
+
+  /** Hold this emission's rows for a keyed refresh to splice into, or drop
+   * what is held when it could not serve one (the surface cannot splice, the
+   * result is over the cap, or a key has no canonical form). */
+  private retain(raw: Rec): void {
+    const keys = this.keys;
+    const cap = this.live.keyedCap;
+    if (!this.keyable || keys === null || cap === 0 || keys.length > cap) {
+      this.retained = undefined;
+      return;
+    }
+    const index = new Map<string, number>();
+    for (let i = 0; i < keys.length; i++) {
+      const key = this.keyOf(keys[i]);
+      // deno-coverage-ignore-start -- a primary key is a scalar column, so it
+      // always has a canonical form; holding nothing is the safe answer.
+      if (key === undefined) {
+        this.retained = undefined;
+        return;
+      }
+      // deno-coverage-ignore-stop
+      index.set(key, i);
+    }
+    this.retained = { raw, keys, index };
   }
 
   /** The `delta` that follows one `data` emit: rows whose key is new to the
@@ -303,12 +375,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * *reported* emission, so the first delta a listener sees lists every row
    * as added; a suppressed `data` reports no delta and moves no baseline. */
   private emitDelta(payload: unknown, settled: boolean): void {
-    if (!this.wantsDelta) {
-      this.deltaBase = null; // nobody listens — retain nothing
+    const rows = this.deltaRows(payload);
+    if (rows === null || !this.wantsDelta) {
+      this.deltaBase = null; // no membership, or nobody listens — retain nothing
       return;
     }
-    // Only the row surfaces capture keys, and both emit `{ data }`.
-    const rows = (payload as { data: Rec[] }).data;
     const keys = this.keys!;
     const previous = this.deltaBase;
     const current = new Map<string, { key: Rec; hash: string | null }>();
@@ -355,18 +426,30 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       this.model,
       this.query,
     );
+    // Keyed refresh (specs/subscriptions.md): a change is only ever traced
+    // back to one result row on the query's ROOT table, and only while that
+    // table plays exactly one role — a second scope on it (a self-relation
+    // include, a polymorphic self-arm) means a mark there may name an
+    // include row instead.
+    const rootKey = tableKey(this.model.meta.schema, this.model.meta.table);
     const tables = new Map<string, TableReg>();
     for (const [key, entry] of footprint) {
       // Equality narrowing is sound only while a table plays exactly one
       // role — a second scope on it (self-relation embed, cursor anchor,
       // polymorphic self-arm, an include plus its `_count`) reads rows the
       // indexed conjuncts never filtered (footprint.ts).
-      tables.set(key, {
+      const single = entry.scopes === 1;
+      const reg: TableReg = {
         columns: entry.columns,
-        eq: entry.scopes === 1 ? equality.get(key) ?? null : null,
+        eq: single ? equality.get(key) ?? null : null,
         count: entry.counted ? entry.count : null,
-      });
-      if (entry.scopes === 1) this.eligible.add(key);
+        place: entry.placed ? entry.place : null,
+      };
+      if (key === rootKey && single && this.keyable) {
+        reg.rootPk = this.pkColumns;
+      }
+      tables.set(key, reg);
+      if (single) this.eligible.add(key);
     }
     return tables;
   }
@@ -451,6 +534,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * (specs/subscriptions.md "Count reuse"). */
   async refresh(settled: () => boolean): Promise<boolean> {
     const { engine, core } = this.live;
+    const plan = this.keyedPlan();
+    if (plan !== undefined) {
+      const outcome = await this.runKeyed(plan, settled);
+      if (outcome !== 'fallback') return outcome;
+    }
     const group = this.group;
     const flight = group.inflight;
     if (flight !== undefined && this.covered(flight)) {
@@ -511,8 +599,13 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       // Every live statement is one row carrying its snapshot: marks that
       // landed mid-flight from transactions it saw are redundant
       // (specs/subscriptions.md "Redundant marks").
-      engine.observe(this.id, delivered.snapshot);
-      for (const rider of riders) engine.observe(rider.id, delivered.snapshot);
+      // A slim statement's total is the previous one: a count-moving mark it
+      // happened to see is not answered by it (specs/subscriptions.md).
+      const counted = count || !this.reusesCount;
+      engine.observe(this.id, delivered.snapshot, counted);
+      for (const rider of riders) {
+        engine.observe(rider.id, delivered.snapshot, counted);
+      }
       // Resync before any finish — key extraction reads the raw rows.
       this.resync(epoch, compiled, delivered.raw);
     } catch (error) {
@@ -548,6 +641,107 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       engine.endRide(riders[i].id, rideOk);
     }
     return ok;
+  }
+
+  /** Whether this refresh can be answered by re-reading the marked rows
+   * alone (specs/subscriptions.md "Keyed refresh"): rows are held, every mark
+   * named a row, and every one of those rows is in them. Returns the keys to
+   * re-read with the slots they occupy. */
+  private keyedPlan(): { pks: Rec[]; slots: number[] } | undefined {
+    const retained = this.retained;
+    if (retained === undefined) return undefined;
+    const marks = this.live.engine.keyedMarks(this.id);
+    if (marks === null) return undefined;
+    const pks: Rec[] = [];
+    const slots: number[] = [];
+    for (const key of marks) {
+      const slot = retained.index.get(key);
+      if (slot === undefined) return undefined; // not on this page — run in full
+      pks.push(retained.keys[slot]);
+      slots.push(slot);
+    }
+    return { pks, slots };
+  }
+
+  /** The query behind a keyed statement: this query's own shape with the
+   * page bounds and the ordering dropped (a splice keeps the order it had)
+   * and the `where` ANDed against the keys. Keeping the original `where` is
+   * the safety net — a row that comes back missing means the prediction was
+   * wrong, and the refresh falls back to the full statement. */
+  private keyedQuery(pks: Rec[]): Rec {
+    const props = this.model.meta.primaryKey;
+    const keys: Rec = props.length === 1
+      ? { [props[0]]: { in: pks.map((pk) => pk[props[0]]) } }
+      : { OR: pks };
+    const where = this.query.where === undefined
+      ? keys
+      : { AND: [this.query.where, keys] };
+    const query: Rec = { ...this.query, where };
+    delete query.page;
+    delete query.pageSize;
+    delete query.orderBy;
+    return query;
+  }
+
+  /** Re-read the marked rows, splice them into the rows held, and finish as
+   * usual over the result. `'fallback'` means the splice could not be trusted
+   * and the caller should run the full statement. */
+  private async runKeyed(
+    plan: { pks: Rec[]; slots: number[] },
+    settled: () => boolean,
+  ): Promise<boolean | 'fallback'> {
+    const { engine, core } = this.live;
+    const retained = this.retained!;
+    const epoch = this.epoch;
+    const mode: CompileMode = this.reusesCount ? 'slim' : 'run';
+    try {
+      const statement = this.compile(this.keyedQuery(plan.pks), mode)
+        .statement as Fragment;
+      // From here until the rows resync the membership sets, a change on a
+      // membership table routes at the floor, exactly as a full refresh does.
+      engine.expose(this.id);
+      core.counters.live.refreshes++;
+      const raw = await runStatement<Rec[]>(core, {
+        model: this.model.key,
+        verb: READ_VERB[this.kind],
+        live: true,
+      }, statement);
+      const fresh = raw[0].data as Rec[];
+      if (fresh.length !== plan.pks.length) return 'fallback';
+      const data = [...(retained.raw.data as Rec[])];
+      for (const row of fresh) {
+        // deno-coverage-ignore-start -- the statement filtered on these very
+        // keys, so a row it returns is one that was asked for, and a primary
+        // key always has a canonical form; falling back is the safe answer
+        // to a shape nobody can produce.
+        const key = this.keyOf(row);
+        const slot = key === undefined ? undefined : retained.index.get(key);
+        if (slot === undefined) return 'fallback';
+        // deno-coverage-ignore-stop
+        data[slot] = row;
+      }
+      core.counters.live.keyed++;
+      // A keyed refresh carries the previous total forward too: placement
+      // neutrality implies count neutrality, so it is a count reuse as well
+      // (specs/subscriptions.md "Count reuse").
+      if (this.reusesCount) core.counters.live.countsReused++;
+      const compiled = this.compile(this.query, mode);
+      const delivered = deliver(
+        [{ ...retained.raw, data, __snap: raw[0].__snap }],
+        compiled.pure,
+      );
+      // Deliberately no `engine.observe`: this statement read some rows, so
+      // its snapshot proves nothing about the rest of the result and must not
+      // retire another transaction's mark (specs/subscriptions.md).
+      this.resync(epoch, compiled, delivered.raw);
+      await this.settle(compiled, delivered, false, settled);
+    } catch (error) {
+      core.counters.live.refreshErrors++;
+      this.forget();
+      if (!this.destroyed) this.emit('error', error as Error);
+      return false;
+    }
+    return true;
   }
 
   /** The read barrier of one shared execution: every participant's, merged
@@ -634,9 +828,12 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const epoch = this.epoch;
     try {
       const delivered = await flight.delivered;
+      // A joinable flight always carries the total — covered() refuses a
+      // count-less one to a paginated member, and a leader without a total
+      // to reuse always counts — so its result reflects everything its
+      // snapshot saw and prunes without the count-reuse caveat.
       engine.observe(this.id, delivered.snapshot);
-      // A joinable flight always carries the total (covered()); the kinds
-      // without one compile `run` and `slim` alike.
+      // The kinds without a total compile `run` and `slim` alike.
       const compiled = this.compile(flight.superset, 'run');
       this.resync(epoch, compiled, delivered.raw);
       await this.settle(compiled, delivered, true, settled);
@@ -689,6 +886,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       await compiled.finish(delivered.raw, copy),
     );
     if (!this.destroyed) this.emitData(payload, settled(), delivered.hash);
+    this.retain(delivered.raw[0]);
   }
 
   rideError(error: Error): void {
@@ -807,6 +1005,10 @@ class FindOneLive extends BaseLive {
     return true;
   }
 
+  protected override get keyable(): boolean {
+    return true;
+  }
+
   protected compile(
     query: Rec,
     mode: CompileMode,
@@ -824,6 +1026,7 @@ class FindOneLive extends BaseLive {
       pure: !hasCustoms(compiled.plan),
       finish: async (raw, copy) => {
         const row = decodeRow(compiled.plan, raw[0], copy);
+        this.captureKeys(row.data as Rec[]);
         await runCustoms(compiled.plan, [row]);
         return (row.data as Rec[])[0] ?? null;
       },
@@ -961,6 +1164,16 @@ class ListLive extends PaginatedLive {
     return true;
   }
 
+  protected override deltaRows(payload: unknown): Rec[] {
+    return (payload as { data: Rec[] }).data;
+  }
+
+  /** `DISTINCT ON` picks one row per group by the ordering, so which row
+   * represents a group is not a property of that row alone — no splice. */
+  protected override get keyable(): boolean {
+    return this.query.distinct === undefined;
+  }
+
   protected override projectPayload(payload: unknown): unknown {
     const keep = this.keepSet();
     if (keep === null) return payload;
@@ -1070,6 +1283,10 @@ class CursorLive extends BaseLive {
 
   protected override get rowSurface(): boolean {
     return true;
+  }
+
+  protected override deltaRows(payload: unknown): Rec[] {
+    return (payload as { data: Rec[] }).data;
   }
 
   protected override projectPayload(payload: unknown): unknown {

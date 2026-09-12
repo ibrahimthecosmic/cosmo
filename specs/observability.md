@@ -124,6 +124,7 @@ const m = client.$metrics();
     suppressed: number;      // data emits skipped as unchanged
     deduped: number;         // marks dropped: transaction already visible to a refresh
     countsReused: number;    // paginated refreshes that skipped count(*)
+    keyed: number;           // refreshes that re-read only the rows a change touched
     outages: number;         // replication stream losses
     lagMs: number | null;    // now − commit time of the last consumed transaction
   };

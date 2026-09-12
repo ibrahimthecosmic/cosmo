@@ -71,6 +71,60 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Keyed refresh (backlog B28, 2026-09-13)
+
+`specs/subscriptions.md` "Keyed refresh". A refresh whose every mark is an
+update to a root-table row the last result held — delivered with a complete old
+image, and touching no column that decides which rows the page holds or where
+they sit — re-reads exactly those rows and splices them into the rows it kept,
+instead of re-running the whole statement. Eligibility is a conjunction of six
+facts and any doubt falls back; the statement is the query's own compiled shape
+with the page bounds and ordering dropped and the `where` ANDed against the
+keys, so the projection, the include laterals and the decode plan are identical
+and the rows splice in place. What follows is the ordinary finish — decode,
+resolvers, membership resync, emit suppression, delta — over the spliced rows,
+which is why includes need no special handling.
+
+The footprint gained a **placement** region to make this decidable.
+`Ctx.neutral` is now `undefined | 'order' | true`: the predicates decide which
+rows exist _and_ where they sit, the ORDER BY cannot change the count but does
+decide which rows a page holds, and the projection/includes/aggregate arguments
+touch neither. `FootprintEntry` carries `place`/`placed` beside
+`count`/`counted`, and `TableReg` carries `place` plus `rootPk` — the latter set
+only on the root table's registration, only while that table plays exactly one
+role, and only for a surface that can splice (`findOne` and the offset list; the
+cursor window's edges are decided by rows a splice never sees).
+
+Two deliberate refusals, both in the decisions table. A keyed refresh **never
+observes its snapshot**: it read some rows, so that snapshot proves nothing
+about the rest, and letting it retire another transaction's mark would be silent
+staleness. And it **never shares**: the keys, the retained rows and the splice
+are one member's, so it takes no riders and records no in-flight statement.
+
+The retained rows are the one place the live machinery holds rows — a member's
+own, for its own next refresh, read by no matching decision and no other
+subscription, bounded by `subscribe.keyedRefreshCap` (default 1000 rows, `0`
+disables). The non-goal in the spec was reworded to own that precisely.
+
+Building it also turned up a **pre-existing bug in count reuse**, which the
+fallback e2e step exposed: `observe` retired every mark whose transaction the
+statement's snapshot saw, but a count-reusing statement never recomputed the
+total — so a delete committing between such a refresh's start and its snapshot
+left the count one too high until the next count-moving change happened along.
+`Marks.prune` now takes `neutralOnly`, and a count-reusing refresh retires only
+the count-neutral marks it saw. Independent of B28, and now pinned in
+`snapshot_test`.
+
+Found by building it, and worth remembering: a **self-write is not enough on its
+own**. It ships whole row images and names its row on any table, but replication
+delivers the same transaction moments later and a refresh answers every mark
+pending when it starts — so on a table without a complete identity the
+replicated copy names no row and forces the full statement. The path is in
+practice a `REPLICA IDENTITY FULL` feature; the first draft of the spec claimed
+otherwise and the e2e disproved it. Second lesson from the same suite: assert on
+the last statement _for a given table_, never on the last statement — the stream
+barrier's own counter refreshes interleave with everything.
+
 ## Delta emissions (backlog B29, 2026-09-13)
 
 `specs/subscriptions.md` "Delta emissions". The two row surfaces — offset and

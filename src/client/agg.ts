@@ -432,7 +432,9 @@ export function compileGroupByLive(
     ? undefined
     : compileHaving(ctx, scope, query.having as Rec, ['having']);
 
-  ctx.neutral = true;
+  // The ordering decides which groups a page holds, never which groups exist
+  // (specs/subscriptions.md "Count reuse", "Keyed refresh").
+  ctx.neutral = 'order';
   const orderItems = groupOrder(ctx, scope, query);
   ctx.neutral = undefined;
 

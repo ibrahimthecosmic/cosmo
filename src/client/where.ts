@@ -719,7 +719,7 @@ export function rawColumnRef(
       ctx.footprint,
       meta.schema,
       meta.table,
-      ctx.neutral === true,
+      ctx.neutral,
     );
   }
   return (prop) => colRef(ctx, scope, prop);
