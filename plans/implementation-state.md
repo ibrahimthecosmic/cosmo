@@ -71,6 +71,37 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## The typing and testing guides (backlog B39, 2026-09-12)
+
+`docs/typing.md` and `docs/testing.md`, indexed in `docs/README.md`, every block
+checked by `deno task check:docs` against `examples/blog` like the other guides.
+The typing guide exists mostly for one fact the probes made unmissable:
+`client.post` is typed against `ClientModel<Models, 'post'>`, the entry
+interface with every relation re-pointed at the registered model, so a
+`Where<Post>`, `OrderBy<Post>` or `CreatePayload<Post>` built off the bare entry
+interface is **rejected** by the client (relation filters and nested writes
+point at `AuthorsBase`, which lacks the entry model's `Custom` column), and
+`Result<Post, …, { Author: true }>` shows the related author's `Hidden` password
+hash that the real row does not carry. The guide names the aliases once
+(`type PostModel = ClientModel<Models, 'post'>`) and pins both the accepted and
+the rejected direction with `@ts-expect-error`. Also pinned:
+`BaseClient<Models, Lang>` accepts the client, `$primary`, the callback's
+transaction client and the manual `TransactionClient`, which is what makes the
+testing guide's transaction-per-test pattern typecheck against real code.
+
+The testing guide's snippets are a complete `node:test` file, and they were run
+as one: the blocks concatenated into `examples/blog/src/` with the package
+linked to the checkout, `TEST_ADMIN_URL` at the PostGIS container —
+`cosmo migrate --no-pull` applied the blog's four files to the scratch database,
+the seed module's `run` seeded it in-process, and the four tests passed (the
+savepoint around an expected `UniqueViolationError` leaves the transaction
+usable; `toSQL()` on a client with an unreachable URL renders without
+connecting, `$1` being the i18n lateral's language). Closing the count-filter
+gap it surfaced: `where.ts`'s count subquery joins the translation lateral only
+when the inner `where` names a translated column, and no test did — the coverage
+gate had that arm at zero hits (so B38 did not in fact close at 100 %);
+`count_filter_test` now pins it in `en` and `bn`.
+
 ## Database comments as JSDoc (backlog B40, 2026-09-12)
 
 `specs/cli.md` "pull" step 4. `introspect.ts` already read `obj_description` /

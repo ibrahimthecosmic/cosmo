@@ -27,6 +27,8 @@ you need the exact rule.
 | [Validating payloads](validators.md)                | `createValidators`: Standard Schema validators for `create`/`update` payloads from the artifact — coercion, issues, nesting.    |
 | [Seeding a database](seeding.md)                    | `cosmo seed`: a module run against a client cosmo builds — `defineSeed`, `options`, transactions, re-running.                   |
 | [Read replicas](read-replicas.md)                   | `connection: { primary, replicas }`: what routes where, `$primary`, the LSN barrier live refreshes wait on, failover.           |
+| [Typing application code](typing.md)                | `ClientModel`, `Result`, `CreatePayload`, `Where`, the client types: naming rows, payloads and query pieces outside a query.    |
+| [Testing](testing.md)                               | A scratch database per suite, a rolled-back transaction per test, seeds as fixtures, expected errors, `toSQL()` without a DB.   |
 
 ## The snippets are checked
 

@@ -39,14 +39,22 @@ caller-supplied `Sql`. Checked and found decided: bulk and nested `upsert`,
 `maxWait` / whole-transaction timeout, aggregates over relation columns,
 `$connect` / health checks, `$raw` with `subscribe`.
 
-Landed 2026-09-12: **B40** (database comments as JSDoc — `pull` renders
-`COMMENT ON TABLE / COLUMN / TYPE` as `/** … */` above the base interface, the
-property and the enum alias, `*/` escaped; `generate --classes` re-emits every
-JSDoc the checker sees on the entry file's interfaces onto the class and its
-fields, the database comments inherited through `extends` and the user's own
-alike, through a `docs` side channel of the extraction that never touches the
-artifact or `sourceHash`; `specs/cli.md` "pull" step 4, `decorated-classes.md`),
-**B38** (relation `_count` in `where` —
+Landed 2026-09-12: **B39** (two guides — `docs/typing.md`: the rule that
+everything handed to the client or crossing a relation is typed through
+`ClientModel<Models, K>`, then `Result` / `CreatePayload` / `UpdatePayload` /
+`Where` / `OrderBy` / `Select` / `FindManyQuery` and the three client types;
+`docs/testing.md`: a scratch database per suite via `cosmo migrate --no-pull`,
+the seed module run in-process as the fixture, a manual transaction per test
+rolled back in `finally`, savepoints around expected errors, factories over
+`CreatePayload`, `toSQL()` against an unreachable URL; the testing guide's
+blocks were also run as a real `node --test` file against Postgres), **B40**
+(database comments as JSDoc — `pull` renders `COMMENT ON TABLE / COLUMN / TYPE`
+as `/** … */` above the base interface, the property and the enum alias, `*/`
+escaped; `generate --classes` re-emits every JSDoc the checker sees on the entry
+file's interfaces onto the class and its fields, the database comments inherited
+through `extends` and the user's own alike, through a `docs` side channel of the
+extraction that never touches the artifact or `sourceHash`; `specs/cli.md`
+"pull" step 4, `decorated-classes.md`), **B38** (relation `_count` in `where` —
 `Comments: { _count: { gte: 3, where?, withDeleted? } }` or a plain number,
 compiled as the `some` join geometry with `count(*)` in place of `exists` and
 compared through the `having` compiler's number roster; the footprint and the
@@ -62,22 +70,6 @@ Probed against Postgres rather than assumed: `for update` inside the snapshot
 CTE, after `limit … offset`, beside `left join lateral` includes and through the
 driver's cursor all execute; `nowait` raises 55P03, so it is
 `LockTimeoutError`).
-
-### B39 — Two missing guides: testing, and typing app code
-
-- **What a user hits:** no guide covers testing an application that uses cosmo —
-  the transaction-per-test pattern (`$transaction()` manual form, `$rollback` at
-  the end, so no commit ever reaches the live engine), fixtures through
-  `cosmo seed`, a scratch database per suite the way `tests/integration/` does
-  it, or asserting SQL with `toSQL()` instead of a database. Nor does one show
-  how to type app code around queries: `Result`, `CreatePayload`, `Where` are
-  exported (`src/types/results.ts`, `inputs.ts`) and `CreatePayload` appears
-  once (`docs/validators.md`), but a component prop typed as "the row
-  `findMany({ include })` returns" — Prisma's `PostGetPayload`, Drizzle's
-  `$inferSelect` — is demonstrated nowhere.
-- **Candidate fix:** `docs/testing.md` and `docs/typing.md` (or one section in
-  `from-prisma.md` for the payload types), snippets checked against
-  `examples/blog/` by `deno task check:docs` like every other guide.
 
 ### B41 — `groupBy` offset pagination
 

@@ -1,0 +1,265 @@
+# Typing application code
+
+The interfaces in the entry file are declarations. Everything a query touches —
+the row `findMany` returns, the object `create` accepts, the filter `where`
+allows — is a type derived from them, and every one of those types is exported
+from `cosmo` with the model as its first parameter. This guide is about which
+model to hand them, the handful of aliases worth naming once, and the shapes a
+component prop or a service signature should carry. Prisma's `PostGetPayload`
+and Drizzle's `$inferSelect` live here.
+
+```ts
+import process from 'node:process';
+import {
+  type BaseClient,
+  type Client,
+  type ClientModel,
+  createClient,
+  type CreatePayload,
+  type FindManyQuery,
+  type OrderBy,
+  type Result,
+  type Select,
+  type TransactionClient,
+  type UpdatePayload,
+  type Where,
+} from 'cosmo';
+import { metadata, type Models } from './cosmo.metadata.ts';
+import type { Author, Post } from './models.ts';
+import { custom } from './custom.ts';
+
+type Lang = { langs: 'en' | 'bn'; defaultLang: 'en' };
+const client = createClient<Models, Lang>({
+  connection: process.env.DATABASE_URL!,
+  metadata,
+  custom,
+  defaultLang: 'en',
+});
+```
+
+## The model the client sees
+
+`Post` is what you wrote. `client.post` is typed against something slightly
+different: `ClientModel<Models, 'post'>`, the same interface with every relation
+re-pointed at the registered model that extends its target. A pulled base file
+can only point `Post.Author` at `AuthorsBase`; the client resolves it to your
+`Author`, with its `Hidden` password hash, its `Custom` avatar and whatever else
+the entry file declares. Name these once, in a module next to the entry file:
+
+```ts
+type PostModel = ClientModel<Models, 'post'>;
+type AuthorModel = ClientModel<Models, 'author'>;
+```
+
+The rule that follows: **anything handed to the client, or anything that crosses
+a relation, is typed with `ClientModel`**. The bare entry interface is fine for
+scalar-only facts about one model, and wrong as soon as a relation is involved:
+
+```ts
+type EntryView = Result<Post, undefined, undefined, { Author: true }>;
+type ClientView = Result<PostModel, undefined, undefined, { Author: true }>;
+
+// Through the entry interface the related author is the pulled base
+// interface, password hash included …
+const leaked: EntryView['Author']['passwordHash'] = null;
+// … through the client model it is your Author, where the column is Hidden —
+// and that is the row the query returns.
+// @ts-expect-error passwordHash is Hidden on Author
+const hidden: ClientView['Author']['passwordHash'] = null;
+```
+
+## Rows
+
+`Result` mirrors the query: model, then `select`, `omit` and `include` in that
+order, each `undefined` when the query does not use it. The default row is
+`Result<Model>`.
+
+```ts
+type PostRow = Result<PostModel>;
+type PostCard = Result<PostModel, { id: true; slug: true; title: true }>;
+type PostWithAuthor = Result<
+  PostModel,
+  undefined,
+  undefined,
+  { Author: true; Comments: true }
+>;
+
+function renderCard(post: PostCard): string {
+  return `${post.slug}: ${post.title}`;
+}
+function byline(post: PostWithAuthor): string {
+  return `${post.Author.name}, ${post.Comments.length} comment(s)`;
+}
+
+async function cards(): Promise<string[]> {
+  const rows = await client.post.findMany({
+    select: { id: true, slug: true, title: true },
+  });
+  return rows.map(renderCard);
+}
+```
+
+When the query lives in one place, let it name its own row. Every query is lazy,
+so a function that builds one is a free type source:
+
+```ts
+const feed = () =>
+  client.post.findMany({
+    include: { Author: true },
+    orderBy: { publishedAt: 'desc' },
+    pageSize: 20,
+  });
+type FeedRow = Awaited<ReturnType<typeof feed>>[number];
+
+function feedItem(post: FeedRow): string {
+  return `${post.title} — ${post.Author.name}`;
+}
+```
+
+Columns that are out of the default projection stay out of the default row.
+`Custom` and `CustomSql` columns and `Hidden` ones appear only in the `Result`
+of a `select` that names them:
+
+```ts
+type AuthorRow = Result<AuthorModel>;
+type AuthorWithAvatar = Result<AuthorModel, { name: true; avatarUrl: true }>;
+
+const avatar: AuthorWithAvatar['avatarUrl'] = 'https://…';
+// @ts-expect-error avatarUrl is Custom: not in the default row
+const missing: AuthorRow['avatarUrl'] = 'https://…';
+// @ts-expect-error passwordHash is Hidden: not in the default row
+const alsoMissing: AuthorRow['passwordHash'] = null;
+```
+
+## Payloads
+
+`CreatePayload` and `UpdatePayload` are what `create` and `update` take as
+`data`. A service signature or a form's submit type carries them directly:
+
+```ts
+async function publish(data: CreatePayload<PostModel>) {
+  return await client.post.create({ data });
+}
+async function edit(id: number, patch: UpdatePayload<PostModel>) {
+  return await client.post.update({ where: { id }, data: patch });
+}
+```
+
+What is in `CreatePayload`: every scalar the database needs from you is
+required; columns with a default (`Auto`), nullable columns and foreign keys are
+optional — a foreign key can also arrive as the relation's `connect`. Columns
+cosmo maintains (`UpdatedAt`, `Version`, `DeletedAt`) and computed ones
+(`Custom`, `CustomSql`) are not there at all:
+
+```ts
+const minimal: CreatePayload<PostModel> = {
+  slug: 'typing',
+  title: 'Typing application code',
+  body: '…',
+  Author: { connect: { where: { email: 'ada@example.blog' } } },
+};
+const rejected: CreatePayload<PostModel> = {
+  slug: 'typing',
+  title: 'Typing application code',
+  body: '…',
+  // @ts-expect-error version is cosmo's to write
+  version: 1,
+};
+```
+
+These are compile-time shapes. A request body typed as one is a cast, not a
+check — [Validating payloads](validators.md) derives the runtime validator from
+the same artifact.
+
+## Filters and query pieces
+
+`Where`, `OrderBy` and `Select` type the pieces a query is assembled from, so a
+filter can be built in one place and combined in another:
+
+```ts
+const live: Where<PostModel> = { publishedAt: { isNull: false } };
+const newestFirst: OrderBy<PostModel> = { publishedAt: 'desc' };
+const card = { id: true, slug: true, title: true } satisfies Select<PostModel>;
+
+async function recent(extra: Where<PostModel>) {
+  return await client.post.findMany({
+    where: { AND: [live, extra] },
+    orderBy: newestFirst,
+    select: card,
+  });
+}
+```
+
+A whole query object is a `FindManyQuery` (`FindOneQuery`, `CountQuery`,
+`CreateQuery`, … for the other verbs). Its second parameter is the client's
+`langs` union and its third is whether `lang` is live on the model — `true` when
+the model, or one it reaches through relations, is translated:
+
+```ts
+function pageOf(n: number): FindManyQuery<PostModel, Lang['langs'], true> {
+  return {
+    where: live,
+    orderBy: newestFirst,
+    page: n,
+    pageSize: 20,
+    lang: 'bn',
+  };
+}
+async function secondPage() {
+  const rows = await client.post.findMany(pageOf(2));
+  return rows.map((post) => post.title);
+}
+```
+
+The same rule as for rows applies, and here the compiler enforces it: a piece
+typed off the entry interface points its relation filters at the pulled base
+interfaces, and the client does not take it.
+
+```ts
+const entryWhere: Where<Post> = { publishedAt: { isNull: false } };
+async function notAccepted() {
+  // @ts-expect-error Where<Post> is the entry view; the client wants Where<PostModel>
+  await client.post.findMany({ where: entryWhere });
+}
+```
+
+## Clients
+
+Three client types cover dependency injection:
+
+- `Client<Models, Lang>` is what `createClient` returns — the models plus
+  `$transaction`, `$disconnect`, `$metrics` and `$primary`. Type the app's
+  singleton with it.
+- `BaseClient<Models, Lang>` is the models alone. It is what a `$transaction`
+  callback receives, what `$primary` is, and what a manual transaction client
+  extends — so a function typed against it runs unchanged inside or outside a
+  transaction, on the primary or a replica. Type the code under test with it
+  ([Testing](testing.md) leans on this).
+- `TransactionClient<Models, Lang>` is the manual form's handle: a `BaseClient`
+  with `$commit`, `$rollback` and `$savepoint`.
+
+```ts
+async function slugs(db: BaseClient<Models, Lang>): Promise<string[]> {
+  const rows = await db.post.findMany({ select: { slug: true } });
+  return rows.map((post) => post.slug);
+}
+
+await slugs(client);
+await slugs(client.$primary);
+await client.$transaction((tx) => slugs(tx));
+const manual: TransactionClient<Models, Lang> = await client.$transaction();
+await slugs(manual);
+await manual.$rollback();
+
+function app(db: Client<Models, Lang>) {
+  return db.$transaction((tx) => slugs(tx));
+}
+function narrow(db: BaseClient<Models, Lang>) {
+  // @ts-expect-error a BaseClient has no $transaction: compose transactions at the edge
+  return db.$transaction((tx) => slugs(tx));
+}
+```
+
+The `Lang` parameter is the same object you pass to `createClient`'s generics;
+declaring it once as a type alias, as this guide does, keeps the three client
+types and the query types in step.
