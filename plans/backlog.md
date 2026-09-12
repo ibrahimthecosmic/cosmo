@@ -21,10 +21,17 @@ comes after the milestones.
   pnpm falls back to — and records in the lockfile — `git@github.com:`.
 - **Done:** README states the requirement; the CI `example` job routes GitHub
   over HTTPS with the workflow token via three `insteadOf` rewrites.
-- **Open:** decide the distribution story — make the repo public, publish to npm
-  (which also removes the `prepare`-at-install build and the two pnpm workspace
-  settings consumers must add), or ship a prebuilt `dist/` on a release branch
-  so the tarball path works. Product decision.
+- **Decided 2026-09-12:** cosmo stays private. Both public options are out — no
+  public repository, no npm publish — so a consumer needing git access to the
+  repo (an SSH key on a developer machine, HTTPS + a token in CI) is a property
+  of the distribution story rather than a defect, and the README's requirement
+  stands as written.
+- **Open (narrowed):** one lever is left — a prebuilt `dist/` on a release
+  branch. With no `prepare` there is nothing to build at install, which removes
+  the two `pnpm-workspace.yaml` settings consumers must add today and lets pnpm
+  take the tarball path instead of a git clone. Unprobed: whether a private
+  repo's tarball resolves for pnpm with a token alone. Worth doing when a second
+  consumer appears; nothing is blocked on it today.
 
 ## Feature gaps (assessment 2026-09-12, vs Prisma / Drizzle)
 
