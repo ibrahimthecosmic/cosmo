@@ -28,7 +28,12 @@ import {
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import { compileFieldCondition, compileWhere } from './where.ts';
-import { buildLevelCore } from './compile.ts';
+import {
+  buildLevelCore,
+  buildOrder,
+  lockWait,
+  orderSuffix,
+} from './compile.ts';
 import { updateValue, writeValue } from './payload.ts';
 import type { RowPlan } from './decode.ts';
 
@@ -937,6 +942,50 @@ interface RowMutation {
   present?: string;
 }
 
+/** The claim form of a bulk verb (specs/row-locking.md), appended to the
+ * sel CTE: `order by … limit $n for update [skip locked | nowait]`. With a
+ * bound the pick is always locked — two claimants must not pick the same
+ * rows before the action reaches them — and `lock` only chooses the wait
+ * policy; without one, `lock` alone still locks the pick, so `skipLocked`
+ * can skip rows another transaction holds. Neither knob given: today's
+ * SQL, unchanged. `limit` is a value (specs/statement-cache.md); the rest
+ * is shape. */
+function claimClause(ctx: Ctx, scope: Scope, query: Rec): Fragment {
+  const { sql } = ctx;
+  const limit = query.limit;
+  const lock = query.lock as Rec | undefined;
+  if (query.orderBy !== undefined && limit === undefined) {
+    throw new CosmoError(
+      'cosmo: `orderBy` on a bulk mutation needs `limit` — an order without a bound changes nothing (specs/row-locking.md)',
+    );
+  }
+  if (limit === undefined && lock === undefined) return sql``;
+  let clause = sql``;
+  if (limit !== undefined) {
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1) {
+      throw new CosmoError('cosmo: `limit` must be a positive integer');
+    }
+    const order = buildOrder(ctx, scope, query.orderBy as Rec | undefined, [
+      'orderBy',
+    ]);
+    if (order.length > 0) {
+      clause = sql` order by ${
+        joinFragments(
+          ctx,
+          order.map((item) =>
+            sql`${item.expr} ${sql.unsafe(orderSuffix(item))}`
+          ),
+          ', ',
+        )
+      }`;
+    }
+    clause = sql`${clause} limit ${param(ctx, ['limit'], limit)}`;
+  }
+  return sql`${clause} for update of ${sql(scope.alias)}${
+    lockWait(ctx, lock ?? {})
+  }`;
+}
+
 /** The universal row-mutation primitive: a `sel` CTE matches rows through
  * the full read machinery (soft-delete visibility, i18n laterals, relation
  * predicates), the action addresses them by (tableoid, ctid), and update
@@ -955,6 +1004,9 @@ function mutateRows(
     action: RowAction;
     /** The singular verbs' optimistic-lock guard. */
     ifVersion?: number;
+    /** The bulk verbs' claim form (specs/row-locking.md): the query's
+     * `limit` / `orderBy` / `lock`, applied to the sel CTE. */
+    claim?: Rec;
   },
 ): RowMutation {
   const { sql } = ctx;
@@ -1053,6 +1105,9 @@ function mutateRows(
   } from ${from}`;
   const wherePart = allOf(ctx, preds);
   if (wherePart !== undefined) selBody = sql`${selBody} where ${wherePart}`;
+  if (options.claim !== undefined) {
+    selBody = sql`${selBody}${claimClause(ctx, scope, options.claim)}`;
+  }
   const sel = addCte(ctx, chain, selBody);
   // Only the singular verbs pass `ifVersion`, and their `extra` always
   // carries the unique predicate — presentPreds is never empty here.
@@ -2106,6 +2161,7 @@ export function compileUpdateMany(
     where: query.where as Rec,
     whereAt: ['where'],
     flags: query,
+    claim: query,
     action: { kind: 'update', data: query.data as Rec, at: ['data'] },
   });
   return closeCount(
@@ -2126,6 +2182,7 @@ export function compileDeleteMany(
     where: query.where as Rec,
     whereAt: ['where'],
     flags: query,
+    claim: query,
     action: { kind: hard ? 'hardDelete' : 'softDelete' },
   });
   return closeCount(

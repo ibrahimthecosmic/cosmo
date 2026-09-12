@@ -22,7 +22,7 @@ you need the exact rule.
 | [Timestamps and versions](timestamps-versions.md)   | `UpdatedAt` and `Version`: columns cosmo writes on every create and update, and `ifVersion` optimistic locking.                 |
 | [Hidden columns](hidden-columns.md)                 | `Hidden`: a column no default projection reads — declaring one, reaching it with `select`, what stays unchanged.                |
 | [Streaming reads](streaming-reads.md)               | `findMany({ stream: true })`: walk a large result with `for await`, chunk size, early exit, transactions, what it excludes.     |
-| [Transactions](transactions.md)                     | The three forms, isolation levels, `retry` on serialization failures, `statementTimeout`/`lockTimeout`, savepoints.             |
+| [Transactions](transactions.md)                     | The three forms, isolation levels, `retry`, timeouts, savepoints, row locks (`lock`) and the bulk verbs' claim form.            |
 | [Cancelling queries](cancellation.md)               | `signal` on any query: deadlines with `AbortSignal.timeout`, server-side cancels, streams, subscriptions, transactions.         |
 | [Validating payloads](validators.md)                | `createValidators`: Standard Schema validators for `create`/`update` payloads from the artifact — coercion, issues, nesting.    |
 | [Seeding a database](seeding.md)                    | `cosmo seed`: a module run against a client cosmo builds — `defineSeed`, `options`, transactions, re-running.                   |

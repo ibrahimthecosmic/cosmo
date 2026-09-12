@@ -330,6 +330,9 @@ therefore never executes.
 - [Soft delete](soft-delete.md) as a first-class verb set.
 - [Custom columns](custom-columns.md): batched app resolvers and SQL
   expressions.
+- Row locks: `lock` on reads inside a transaction (`FOR UPDATE` / `SHARE`,
+  `skipLocked`, `nowait`) and a claim form on `updateMany` / `deleteMany`
+  (`limit`, `orderBy`, `lock`) — see [Transactions](transactions.md).
 - Typed PostGIS, ranges, full-text search, views and materialized views,
   partition pruning; see [`specs/`](../specs/README.md).
 

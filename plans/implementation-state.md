@@ -71,6 +71,41 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Row locking (backlog B37, 2026-09-12)
+
+`specs/row-locking.md`. Two spellings. **`lock` on `findOne` / `findMany`**: the
+bare mode (`'update'`, `'no key update'`, `'share'`, `'key share'`) or
+`{ mode, skipLocked | nowait }`, compiled as `for <mode> of "t0"` after the
+statement's limits (`compile.ts#lockClause`) — root alias only, because every
+include and the i18n fallback are `left join lateral` subqueries, the nullable
+side of an outer join, which Postgres refuses to lock. **The claim form** of
+`updateMany` / `deleteMany`: `limit` (a cache _value_) with an optional
+`orderBy`, and `lock` for the wait policy, appended to the bulk verbs' existing
+`sel` CTE (`mutate.ts#claimClause`); a bounded pick is always `for update`, so
+two claimants never agree on a row, and `stream: true` reports exactly the rows
+taken.
+
+**Where the knob is typed** was the design question. A lock outside a
+transaction ends with its statement, so `BaseClient` gained a third parameter
+`InTx` (default `false`), threaded into `ModelClient` and intersected with the
+read shapes at the method (`Lockable<InTx>`); `TransactionClient` and the
+callback's parameter are `BaseClient<M, L, true>`, the client and `$primary`
+stay `false`. The runtime mirrors it with `ClientCore.transaction`, set by the
+scopes `$transaction` builds, and the model client refuses `lock` at
+construction elsewhere — so a batch adoption cannot rescue a lock the plain
+client was handed. Exclusive with `subscribe` (a live query never locks) and
+`distinct` (Postgres refuses `FOR UPDATE` with `DISTINCT`, and the distinct
+form's outer layer has no root to name); allowed with `stream`.
+
+Probed on Postgres 16, not assumed: `for update` after `limit … offset`, inside
+the snapshot CTE, beside lateral includes and through the driver's cursor all
+execute; `nowait` on a held row is SQLSTATE 55P03, the `lock_timeout` code, so
+it surfaces as `LockTimeoutError`. Two lessons from the e2e run: a failing
+assertion that leaves a manual transaction and the pool open makes `deno test`
+hang without a report — the new test releases both in a `finally`; and the
+cursor form includes the anchor row (as in Prisma), which the first expectation
+forgot.
+
 ## Transport filtering (backlog B36, 2026-09-12)
 
 `specs/subscriptions.md` gained "Transport filtering"; the change in cosmo is

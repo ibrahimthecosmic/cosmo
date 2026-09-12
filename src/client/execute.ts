@@ -56,6 +56,10 @@ export interface ClientCore {
    * replicas. Unset on `$primary`'s scope and inside a transaction, which
    * are the two scopes that must stay on the primary. */
   readers?: ReplicaRouter;
+  /** Set on a $transaction's scope: reads may `lock` their rows
+   * (specs/row-locking.md) — outside one the lock would end with the
+   * statement, so the model clients refuse it. */
+  transaction?: boolean;
 }
 
 /** What a statement is, for the hook: the model, the model-client verb,

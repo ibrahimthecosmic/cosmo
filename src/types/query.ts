@@ -65,6 +65,39 @@ export type StreamMode =
   | { stream?: never }
   | { stream: StreamKnob; subscribe?: never; page?: never; pageSize?: never };
 
+// Row locking (specs/row-locking.md): the locking clause a read appends —
+// `for <mode> of <root>` — with at most one wait policy. `skipLocked` and
+// `nowait` never-block each other: Postgres rejects the pair.
+export type LockMode = 'update' | 'no key update' | 'share' | 'key share';
+export type LockWait =
+  | { skipLocked?: boolean; nowait?: never }
+  | { nowait?: boolean; skipLocked?: never };
+/** The bare mode locks and waits; the object form adds the wait policy. */
+export type LockKnob = LockMode | ({ mode: LockMode } & LockWait);
+
+// A lock outside a transaction is released when the statement ends, so the
+// knob exists only on a transaction's clients (`InTx`, threaded from
+// `BaseClient`); elsewhere it is never-blocked like every dead knob. A
+// locked read cannot `subscribe` (a live query never locks) and cannot
+// `distinct` (Postgres refuses FOR UPDATE with DISTINCT — the outer layer
+// the distinct form wraps the statement in has no root to lock).
+export type Lockable<InTx extends boolean> = InTx extends true ?
+    | { lock?: never }
+    | { lock: LockKnob; subscribe?: never; distinct?: never }
+  : { lock?: never };
+
+// The claim form of the bulk verbs (specs/row-locking.md): `limit` bounds
+// the matched rows, picked in `orderBy` order when one is given (an order
+// without a bound is a dead knob), and `lock` sets the wait policy on the
+// pick — `for update` is implied, the mutation locks its rows regardless;
+// `skipLocked` is what makes a queue of workers claim disjoint rows.
+export type BulkClaim<Model> =
+  & ({ limit?: never; orderBy?: never } | {
+    limit: number;
+    orderBy?: OrderBy<Model>;
+  })
+  & { lock?: LockWait };
+
 // Every where-bearing operation carries PartitionPruning (specs/partitions.md)
 // and DeletedFilter (specs/soft-delete.md): `pruned: true` makes the
 // partition-key columns required in `where`; `withDeleted`/`onlyDeleted`
@@ -356,6 +389,7 @@ export type UpdateManyQuery<
   HasI18n extends boolean = false,
 > =
   & BulkMutationMode<Model>
+  & BulkClaim<Model>
   & PartitionPruning<Model>
   & DeletedFilter<Model>
   & I18nLang<Lang, HasI18n>
@@ -371,6 +405,7 @@ export type DeleteManyQuery<
   HasI18n extends boolean = false,
 > =
   & BulkMutationMode<Model>
+  & BulkClaim<Model>
   & PartitionPruning<Model>
   & DeletedFilter<Model>
   & HardDelete<Model>

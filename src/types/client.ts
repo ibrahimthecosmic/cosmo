@@ -35,6 +35,7 @@ import type {
   FindManyQuery,
   FindOneQuery,
   GroupByQuery,
+  Lockable,
   OffsetFindManyQuery,
   RawQuery,
   RawSource,
@@ -226,6 +227,7 @@ export type ModelClient<
   Lang extends string = string,
   HasI18n extends boolean = false,
   Translated extends boolean = HasI18n,
+  InTx extends boolean = false,
 > =
   & {
     // The optional-query reads are no-arg + required-arg overload pairs, not
@@ -235,10 +237,12 @@ export type ModelClient<
     // make every wide, re-passed query object union-typed. A required
     // parameter keeps inference whole (and keeps rejections pinned to the
     // offending property); the no-arg overload restores the bare call.
+    // `lock` (specs/row-locking.md) is live only on a transaction's clients
+    // (`InTx`): a row lock outside one ends with the statement.
     findOne: {
       (): QueryPromise<Result<Model> | null>;
       <
-        Q extends FindOneQuery<Model, Lang, HasI18n>,
+        Q extends FindOneQuery<Model, Lang, HasI18n> & Lockable<InTx>,
         R =
           | Result<
             Model,
@@ -248,7 +252,9 @@ export type ModelClient<
           >
           | null,
       >(
-        query: Q & Strict<Q, FindOneQuery<Model, Lang, HasI18n>>,
+        query:
+          & Q
+          & Strict<Q, FindOneQuery<Model, Lang, HasI18n> & Lockable<InTx>>,
       ): Q['subscribe'] extends SubscribeKnob
         ? Subscription<FindOneQuery<Model, Lang, HasI18n>, R>
         : QueryPromise<R>;
@@ -262,7 +268,7 @@ export type ModelClient<
     findMany: {
       (): QueryPromise<Result<Model>[]>;
       <
-        Q extends FindManyQuery<Model, Lang, HasI18n>,
+        Q extends FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>,
         R = Result<
           Model,
           Q['select'] extends Select<Model> ? Q['select'] : undefined,
@@ -270,7 +276,9 @@ export type ModelClient<
           Q['include'] extends Include<Model> ? Q['include'] : undefined
         >,
       >(
-        query: Q & Strict<Q, FindManyQuery<Model, Lang, HasI18n>>,
+        query:
+          & Q
+          & Strict<Q, FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>>,
       ): Q['stream'] extends StreamKnob ? RowStream<R>
         : Q['subscribe'] extends SubscribeKnob ? (
             Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
@@ -601,9 +609,13 @@ type LangLive<M extends ModelsCombined, K extends keyof M> = K extends
 
 // StripModelTags removes the view brand keys before the model reaches the
 // query machinery, so `__view` never surfaces in Select/Where/Result.
+// `InTx` (specs/row-locking.md): true on the clients a $transaction hands
+// out, where reads may `lock` their rows; false on the client itself and on
+// `$primary`.
 export type BaseClient<
   M extends ModelsCombined,
   L extends LangConfig = DefaultLangConfig,
+  InTx extends boolean = false,
 > =
   & {
     [Key in keyof M]: M[Key]['withRelations'] extends MaterializedTag
@@ -621,7 +633,8 @@ export type BaseClient<
         ClientModel<M, Key>,
         L['langs'],
         LangLive<M, Key>,
-        HasI18nEntry<M[Key]>
+        HasI18nEntry<M[Key]>,
+        InTx
       >;
   }
   // Raw SQL, available on every client flavor including both transaction
@@ -1001,7 +1014,7 @@ export type Savepoint = {
 export type TransactionClient<
   M extends ModelsCombined,
   L extends LangConfig = DefaultLangConfig,
-> = BaseClient<M, L> & {
+> = BaseClient<M, L, true> & {
   $commit: () => Promise<void>;
   $rollback: () => Promise<void>;
   $savepoint: (name?: string) => Promise<Savepoint>;
@@ -1016,7 +1029,7 @@ export type Client<
   L extends LangConfig = DefaultLangConfig,
 > = BaseClient<M, L> & {
   $transaction<R>(
-    fn: (client: BaseClient<M, L>) => Promise<R>,
+    fn: (client: BaseClient<M, L, true>) => Promise<R>,
     options?: TransactionOptions & { retry?: RetryKnob },
   ): Promise<R>;
   // The variadic [...P] keeps per-element inference: [qNumber, qString]

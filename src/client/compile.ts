@@ -1157,6 +1157,55 @@ export function buildLevelCore(
   return { query: statement, plan: projection.plan, orderAliases, scope };
 }
 
+// ---------------------- row locking (specs/row-locking.md) ----------------
+
+const LOCK_MODES = new Set(['update', 'no key update', 'share', 'key share']);
+
+/** The locking clause of a read — `for <mode> of <root alias>` plus the
+ * wait policy — or undefined without `lock`. Only the root is named:
+ * includes are `left join lateral` subqueries, the nullable side of an
+ * outer join, which Postgres refuses to lock. Every part is shape, not
+ * value: the text changes with the knob, so the statement cache keys on
+ * it. The guards are for untyped callers — the type layer confines the
+ * knob to a transaction's clients and never-blocks `distinct` beside it. */
+export function lockClause(
+  ctx: Ctx,
+  scope: Scope,
+  query: Rec,
+): Fragment | undefined {
+  const lock = query.lock;
+  if (lock === undefined) return undefined;
+  const { sql } = ctx;
+  const knob = (typeof lock === 'string' ? { mode: lock } : lock) as Rec;
+  const mode = knob.mode;
+  if (typeof mode !== 'string' || !LOCK_MODES.has(mode)) {
+    throw new CosmoError(
+      'cosmo: `lock` mode must be one of update, no key update, share, key share',
+    );
+  }
+  if (((query.distinct as unknown[] | undefined) ?? []).length > 0) {
+    throw new CosmoError(
+      'cosmo: `lock` cannot be combined with `distinct` — Postgres does not allow FOR UPDATE with DISTINCT',
+    );
+  }
+  const clause = sql`for ${sql.unsafe(mode)} of ${sql(scope.alias)}`;
+  return sql`${clause}${lockWait(ctx, knob)}`;
+}
+
+/** ` skip locked` / ` nowait` / nothing — shared by the read clause and the
+ * bulk verbs' claim (specs/row-locking.md). */
+export function lockWait(ctx: Ctx, knob: Rec): Fragment {
+  const { sql } = ctx;
+  if (knob.skipLocked === true && knob.nowait === true) {
+    throw new CosmoError(
+      'cosmo: `lock` takes `skipLocked` or `nowait`, not both',
+    );
+  }
+  if (knob.skipLocked === true) return sql` skip locked`;
+  if (knob.nowait === true) return sql` nowait`;
+  return sql``;
+}
+
 // ---------------------- top-level reads ----------------------
 
 export interface CompiledRead {
@@ -1177,7 +1226,12 @@ export function compileFindMany(
   }
   const scope = newScope(ctx, model);
   const core = buildLevelCore(ctx, scope, query as LevelQuery, 'native', []);
-  return { statement: core.query, plan: core.plan, reversed: false };
+  const lock = lockClause(ctx, scope, query);
+  return {
+    statement: lock === undefined ? core.query : ctx.sql`${core.query} ${lock}`,
+    plan: core.plan,
+    reversed: false,
+  };
 }
 
 /** A raw row source (specs/raw-sql.md): the caller's fragment is the root
@@ -1191,6 +1245,11 @@ export function compileRaw(
   source: Fragment,
   query: Rec,
 ): CompiledRead {
+  if (query.lock !== undefined) {
+    throw new CosmoError(
+      'cosmo: `lock` is not available on $raw — the source is a subquery with no root row to lock (specs/row-locking.md)',
+    );
+  }
   const scope = newScope(ctx, model);
   const from = ctx.sql`(${source}) as ${ctx.sql(scope.alias)}`;
   const core = buildLevelCore(
@@ -1212,8 +1271,10 @@ export function compileFindOne(
   const scope = newScope(ctx, model);
   const level: LevelQuery = { ...(query as LevelQuery) };
   const core = buildLevelCore(ctx, scope, level, 'native', []);
+  const lock = lockClause(ctx, scope, query);
+  const statement = ctx.sql`${core.query} limit 1`;
   return {
-    statement: ctx.sql`${core.query} limit 1`,
+    statement: lock === undefined ? statement : ctx.sql`${statement} ${lock}`,
     plan: core.plan,
     reversed: false,
   };
@@ -1343,9 +1404,11 @@ function compileCursorFind(
   );
   const skip = (query.skip as number | undefined) ?? 0;
   const limit = param(ctx, ['take'], take, { transform: absOf });
-  const statement = skip === 0
+  const bounded = skip === 0
     ? sql`${core.query} limit ${limit}`
     : sql`${core.query} limit ${limit} offset ${param(ctx, ['skip'], skip)}`;
+  const lock = lockClause(ctx, scope, query);
+  const statement = lock === undefined ? bounded : sql`${bounded} ${lock}`;
   return { statement, plan: core.plan, reversed };
 }
 

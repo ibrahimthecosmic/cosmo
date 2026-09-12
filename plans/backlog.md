@@ -39,28 +39,15 @@ caller-supplied `Sql`. Checked and found decided: bulk and nested `upsert`,
 `maxWait` / whole-transaction timeout, aggregates over relation columns,
 `$connect` / health checks, `$raw` with `subscribe`.
 
-### B37 — Row locking: `lock` on reads inside a transaction
-
-- **What a user hits:** the claim-a-job pattern
-  (`SELECT … FOR UPDATE SKIP LOCKED`) and read-then-write consistency
-  (`FOR UPDATE` / `FOR SHARE`, `NOWAIT`) have no spelling; the only way is
-  `$execute`, which loses the typed result and the include tree. Drizzle ships
-  `.for('update', { skipLocked })`; Prisma users write raw SQL for it. Nothing
-  in `transactions.md` or `query-compilation.md` rules it out.
-- **Candidate fix:**
-  `lock?: { mode: 'update' | 'no key update' | 'share' | 'key share'; skipLocked?: boolean; nowait?: boolean }`
-  on `FindOneQuery` / `FindManyQuery` (`src/types/query.ts`), accepted only on a
-  `TransactionClient` — a lock outside a transaction is released at statement
-  end, so the plain client rejects it at the type level the way `stream` +
-  `subscribe` is rejected. Compiles to `FOR <mode> OF <root alias>` on the outer
-  statement: includes are `LEFT JOIN LATERAL` subqueries and Postgres refuses
-  `FOR UPDATE` on the nullable side of an outer join, so the clause names the
-  root only; `distinct` and `subscribe` are exclusive with it. The claim form
-  for bulk mutations (`updateMany({ where, limit, lock })` →
-  `WHERE pk IN (SELECT pk … ORDER BY … LIMIT n FOR UPDATE SKIP LOCKED)`) is the
-  second half — Prisma 6 added `limit` on `updateMany` / `deleteMany` without
-  the lock, which is the less useful half. Own spec (`specs/row-locking.md`); a
-  live query never locks.
+Landed 2026-09-12: **B37** (row locking — `lock` on `findOne` / `findMany`,
+typed onto a transaction's clients through an `InTx` parameter on `BaseClient`,
+compiled as a root-only `for <mode> of "t0"` after the limits; and the claim
+form of `updateMany` / `deleteMany`: `limit` + `orderBy` + `lock` on the sel
+CTE, always `for update` when bounded; `specs/row-locking.md`, the Transactions
+guide. Probed against Postgres rather than assumed: `for update` inside the
+snapshot CTE, after `limit … offset`, beside `left join lateral` includes and
+through the driver's cursor all execute; `nowait` raises 55P03, so it is
+`LockTimeoutError`).
 
 ### B38 — Filtering by a relation's count
 

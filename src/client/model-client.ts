@@ -297,8 +297,27 @@ export function buildModelClient(
     };
   };
 
+  /** `lock` (specs/row-locking.md) for untyped callers: the type layer
+   * confines it to a transaction's clients and never-blocks `subscribe`
+   * beside it. Checked at construction — a batch adoption onto a
+   * transaction does not rescue a lock the plain client was handed. */
+  const lockGuard = (verb: string, query: Rec) => {
+    if (query.lock === undefined) return;
+    if (core.transaction !== true) {
+      throw new CosmoError(
+        `cosmo: ${model.key}.${verb}: \`lock\` needs a transaction — a row lock outside one is released when the statement ends (specs/row-locking.md)`,
+      );
+    }
+    if (isSubscribeQuery(query)) {
+      throw new CosmoError(
+        `cosmo: ${model.key}.${verb}: \`lock\` cannot be combined with \`subscribe\` — a live query never locks`,
+      );
+    }
+  };
+
   const client: Rec = {
     findOne: (query: Rec = {}) => {
+      lockGuard('findOne', query);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'findOne');
       }
@@ -328,6 +347,7 @@ export function buildModelClient(
     },
 
     findMany: (query: Rec = {}) => {
+      lockGuard('findMany', query);
       if (query.stream !== undefined) return rowStream(query);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'findMany');

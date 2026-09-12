@@ -11,6 +11,7 @@ import {
   ctx,
   METADATA,
   model,
+  render,
   schemaFor,
 } from './util.ts';
 import type { Footprint } from '../../src/client/footprint.ts';
@@ -18,6 +19,7 @@ import {
   compileCount,
   compileFindMany,
   compileFindOne,
+  compileRaw,
 } from '../../src/client/compile.ts';
 
 test('read: bare findMany projects every non-internal column', () => {
@@ -398,5 +400,96 @@ test('read: invalid sort direction is rejected', () => {
       }),
     'invalid sort direction',
     'bad direction',
+  );
+});
+
+// ---------------------- row locking (specs/row-locking.md) ----------------
+
+test('lock: a read appends the locking clause after its limits, naming the root only', () => {
+  assertSql(
+    compileFindMany(ctx(), model('tag'), { where: { id: 1 }, lock: 'update' })
+      .statement,
+    'select "t0"."id" as "id", "t0"."label" as "label" from "public"."tags" as "t0" ' +
+      'where "t0"."id" = $1 for update of "t0"',
+    [1],
+    'bare mode',
+  );
+  assertSql(
+    compileFindMany(ctx(), model('tag'), {
+      orderBy: { id: 'asc' },
+      page: 2,
+      pageSize: 5,
+      lock: { mode: 'no key update', skipLocked: true },
+    }).statement,
+    'select "t0"."id" as "id", "t0"."label" as "label" from "public"."tags" as "t0" ' +
+      'order by "t0"."id" asc limit $1 offset $2 for no key update of "t0" skip locked',
+    [5, 5],
+    'skip locked after the page limits',
+  );
+  assertSql(
+    compileFindOne(ctx(), model('tag'), {
+      where: { id: 1 },
+      lock: { mode: 'share', nowait: true },
+    }).statement,
+    'select "t0"."id" as "id", "t0"."label" as "label" from "public"."tags" as "t0" ' +
+      'where "t0"."id" = $1 limit 1 for share of "t0" nowait',
+    [1],
+    'findOne nowait',
+  );
+  // Includes are the nullable side of a LEFT JOIN LATERAL, which Postgres
+  // refuses to lock — the clause names the root alone.
+  const included = render(
+    compileFindMany(ctx(), model('user'), {
+      include: { posts: { select: { id: true } } },
+      lock: 'key share',
+    }).statement,
+  ).text;
+  assert(
+    included.includes('left join lateral') &&
+      included.endsWith('for key share of "t0"'),
+    `root-only lock: ${included}`,
+  );
+  const cursor = render(
+    compileFindMany(ctx(), model('tag'), {
+      cursor: { id: 3 },
+      take: 2,
+      orderBy: { id: 'asc' },
+      lock: 'update',
+    }).statement,
+  ).text;
+  assert(
+    cursor.endsWith('order by "t0"."id" asc limit $4 for update of "t0"'),
+    `cursor form: ${cursor}`,
+  );
+});
+
+test('lock: the guards the type layer never-blocks are runtime errors', () => {
+  assertThrowsMessage(
+    () => compileFindMany(ctx(), model('tag'), { lock: 'exclusive' }),
+    'mode must be one of',
+    'unknown mode',
+  );
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('tag'), {
+        lock: 'update',
+        distinct: ['label'],
+      }),
+    'cannot be combined with `distinct`',
+    'distinct',
+  );
+  assertThrowsMessage(
+    () =>
+      compileFindOne(ctx(), model('tag'), {
+        lock: { mode: 'update', skipLocked: true, nowait: true },
+      }),
+    'not both',
+    'both wait policies',
+  );
+  assertThrowsMessage(
+    () =>
+      compileRaw(ctx(), model('tag'), ctx().sql`select 1`, { lock: 'update' }),
+    'not available on $raw',
+    '$raw',
   );
 });

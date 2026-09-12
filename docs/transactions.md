@@ -253,6 +253,65 @@ Savepoints nest by creation order, and rolling back to an earlier one discards
 the later ones — Postgres's semantics, which a handle cannot encode. A handle
 used after an outer rollback, or after `$commit`, is dead.
 
+## Locking rows
+
+Inside a transaction, a read can lock the rows it returns with `lock`: the bare
+mode (`'update'`, `'no key update'`, `'share'`, `'key share'`), or an object
+adding one wait policy — `skipLocked` to leave out rows another transaction
+holds, `nowait` to fail instead of waiting. The knob exists only on the clients
+a transaction hands out; on the client itself it does not compile, because a
+lock outside a transaction ends with the statement.
+
+```ts
+await client.$transaction(async (tx) => {
+  const post = await tx.post.findOne({ where: { id: 1 }, lock: 'update' });
+  if (post !== null) {
+    await tx.post.update({
+      where: { id: 1 },
+      data: { tags: [...post.tags, 'reviewed'] },
+    });
+  }
+});
+
+// A worker takes the next unclaimed row without blocking on other workers.
+await client.$transaction(async (tx) => {
+  const next = await tx.comment.findOne({
+    where: { body: { startsWith: 'todo:' } },
+    orderBy: { id: 'asc' },
+    lock: { mode: 'update', skipLocked: true },
+  });
+  next?.id;
+});
+
+// @ts-expect-error a lock needs a transaction client
+client.post.findMany({ lock: 'update' });
+```
+
+`nowait` on a row another session holds raises `LockTimeoutError`, the same
+class a `lockTimeout` produces. Includes ride along — only the root rows are
+locked, never the related rows a lateral join reads — and a locked read can
+`stream`. It cannot `subscribe` (a live query never locks) or `distinct`.
+
+The **claim form** does the whole pick-lock-write in one statement, on any
+client: `limit` bounds the rows `updateMany` or `deleteMany` touch, `orderBy`
+says which ones, and `lock` sets the wait policy on the pick — the pick is
+always `for update`, so two claimants never take the same rows.
+
+```ts
+const claimed: number = await client.comment.updateMany({
+  where: { body: { startsWith: 'todo:' } },
+  data: { body: 'in progress' },
+  limit: 10,
+  orderBy: { id: 'asc' },
+  lock: { skipLocked: true },
+});
+claimed;
+// @ts-expect-error orderBy on a bulk verb needs limit
+client.comment.deleteMany({ where: {}, orderBy: { id: 'asc' } });
+```
+
+See [`specs/row-locking.md`](../specs/row-locking.md) for the exact rules.
+
 ## Cancelling one
 
 `signal` covers every statement the transaction dispatches, in all three forms —

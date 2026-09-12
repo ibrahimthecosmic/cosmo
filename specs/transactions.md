@@ -22,6 +22,10 @@ callback on `40001` / `40P01`), **`statementTimeout` / `lockTimeout`** emitted
 as `SET LOCAL` right after `BEGIN`, and **`signal`** — the transaction-wide half
 of `cancellation.md`.
 
+Row locks inside a transaction (`lock` on `findOne` / `findMany`) are
+`row-locking.md`'s: the clients this spec hands out are
+`BaseClient<M, L, true>`, which is where that knob is live.
+
 ## Goals
 
 - `TransactionOptions` on all three forms: `isolationLevel` (the three real

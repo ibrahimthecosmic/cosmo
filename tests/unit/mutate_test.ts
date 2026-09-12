@@ -3,7 +3,15 @@
 // soft-delete routing, connect checks, upsert's guarded create branch, and
 // the i18n translation statements.
 import { test } from '../runtime.ts';
-import { assert, assertEq, assertSql, ctx, model, render } from './util.ts';
+import {
+  assert,
+  assertEq,
+  assertSql,
+  assertThrowsMessage,
+  ctx,
+  model,
+  render,
+} from './util.ts';
 import {
   compileCreate,
   compileCreateMany,
@@ -370,4 +378,80 @@ test('mutate: self-write images ride the closer for watched tables only', () => 
   assertEq(plain.images, [], 'no context, no images');
   assertEq(plain.cap, 0, 'no cap either');
   assert(!render(plain.statement).text.includes('__sw'), 'plain SQL');
+});
+
+// ---------------------- the claim form (specs/row-locking.md) -------------
+
+test('mutate: the claim form orders, bounds and locks the snapshot', () => {
+  assertSql(
+    compileUpdateMany(ctx(), model('post'), {
+      where: { published: false },
+      data: { published: true },
+      limit: 10,
+      orderBy: { id: 'asc' },
+      lock: { skipLocked: true },
+    }).statement,
+    POST_SNAPSHOT(
+      '"t0"."deleted_at" is null and "t0"."published" = $1 ' +
+        'order by "t0"."id" asc limit $2 for update of "t0" skip locked',
+    ) +
+      ', "w3" as (update "public"."posts" as "u2" set "published" = $3::boolean ' +
+      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
+      'select (select count(*) from "w1") as n',
+    [false, 10, true],
+    'order + limit + skip locked',
+  );
+  // A bound alone still locks its pick: two claimants must not agree on
+  // the same rows before the update reaches them.
+  assertSql(
+    compileUpdateMany(ctx(), model('tag'), {
+      where: {},
+      data: { label: 'x' },
+      limit: 3,
+    }).statement,
+    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
+      'from "public"."tags" as "t0" limit $1 for update of "t0"), ' +
+      '"w3" as (update "public"."tags" as "u2" set "label" = $2::text ' +
+      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
+      'select (select count(*) from "w1") as n',
+    [3, 'x'],
+    'limit only',
+  );
+  assertSql(
+    compileDeleteMany(ctx(), model('tag'), {
+      where: { label: 'x' },
+      lock: { nowait: true },
+    }).statement,
+    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
+      'from "public"."tags" as "t0" where "t0"."label" = $1 for update of "t0" nowait), ' +
+      '"w3" as (delete from "public"."tags" as "u2" ' +
+      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
+      'select (select count(*) from "w1") as n',
+    ['x'],
+    'lock only',
+  );
+  assertThrowsMessage(
+    () =>
+      compileUpdateMany(ctx(), model('tag'), {
+        where: {},
+        data: { label: 'x' },
+        orderBy: { id: 'asc' },
+      }),
+    'needs `limit`',
+    'orderBy without limit',
+  );
+  assertThrowsMessage(
+    () => compileDeleteMany(ctx(), model('tag'), { where: {}, limit: 0 }),
+    'positive integer',
+    'limit 0',
+  );
+  assertThrowsMessage(
+    () =>
+      compileDeleteMany(ctx(), model('tag'), {
+        where: {},
+        lock: { skipLocked: true, nowait: true },
+      }),
+    'not both',
+    'both wait policies',
+  );
 });

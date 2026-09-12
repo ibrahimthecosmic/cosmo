@@ -308,6 +308,7 @@ export function createClient<
     scope: SelfWriteContext | undefined,
     signal?: AbortSignal,
     route?: ReplicaRouter,
+    transaction?: boolean,
   ) =>
     buildBaseClient(
       {
@@ -320,6 +321,7 @@ export function createClient<
         onQuery,
         signal,
         readers: route,
+        transaction,
       },
       live,
     );
@@ -328,7 +330,16 @@ export function createClient<
   // read-your-writes. Without replicas every read is already on the primary,
   // so the client is its own.
   client.$primary = readers === undefined ? client : base(sql, selfWrite);
-  client.$transaction = makeTransaction(sql, schema, base, selfWrite, counters);
+  // A transaction's scopes are marked (specs/row-locking.md): `lock` on a
+  // read is accepted there and nowhere else.
+  client.$transaction = makeTransaction(
+    sql,
+    schema,
+    (connection, scope, signal) =>
+      base(connection, scope, signal, undefined, true),
+    selfWrite,
+    counters,
+  );
   // $metrics (specs/observability.md): a fresh snapshot of the shared
   // counters, the cache's stats and the live registration count.
   client.$metrics = (): Metrics =>

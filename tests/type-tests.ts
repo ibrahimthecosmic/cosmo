@@ -4924,3 +4924,90 @@ defineSeed<Models>({
 // A seed module with no `run` is not one.
 // @ts-expect-error run is required
 defineSeed<Models>({ options: { custom: _seedCustom } });
+
+// ---------------- Row locking (specs/row-locking.md) ---------------------
+
+// `lock` is live on a transaction's clients only — the callback's parameter
+// and the manual client — with the bare mode or the object form carrying one
+// wait policy. It rides every read shape: findOne, both findMany modes, a
+// stream.
+void tx.user.findMany({ where: { id: 1 }, lock: 'update' });
+void tx.user.findMany({
+  lock: { mode: 'no key update', skipLocked: true },
+  orderBy: { id: 'asc' },
+  page: 1,
+  pageSize: 5,
+});
+void tx.user.findOne({
+  where: { id: 1 },
+  lock: { mode: 'share', nowait: true },
+});
+void tx.user.findMany({
+  cursor: { id: 1 },
+  take: 5,
+  orderBy: { id: 'asc' },
+  lock: 'key share',
+});
+void tx.user.findMany({ lock: 'update', stream: true });
+void client.$transaction(async (t) => {
+  await t.user.findMany({ lock: 'key share' });
+});
+const lockedRows = await tx.user.findMany({
+  lock: 'update',
+  select: { id: true },
+});
+type _lock1 = Expect<Eq<typeof lockedRows, { id: number }[]>>;
+
+// @ts-expect-error lock needs a transaction client
+void client.user.findMany({ lock: 'update' });
+// @ts-expect-error lock needs a transaction client
+void client.user.findOne({ where: { id: 1 }, lock: 'update' });
+// @ts-expect-error $primary is not a transaction client either
+void client.$primary.user.findMany({ lock: 'update' });
+// @ts-expect-error a live query never locks
+void tx.user.findMany({ lock: 'update', subscribe: true });
+// @ts-expect-error FOR UPDATE and DISTINCT do not mix
+void tx.user.findMany({ lock: 'update', distinct: ['id'] });
+void tx.user.findMany({
+  // @ts-expect-error one wait policy
+  lock: { mode: 'update', skipLocked: true, nowait: true },
+});
+// @ts-expect-error unknown mode
+void tx.user.findMany({ lock: 'exclusive' });
+// @ts-expect-error unknown lock key
+void tx.user.findMany({ lock: { mode: 'update', skip: true } });
+
+// The claim form of the bulk verbs, on any client: `limit` (with an optional
+// `orderBy`) and `lock` for the wait policy; the count is still a number,
+// and `stream: true` still unlocks a projection.
+const claimed: number = await client.user.updateMany({
+  where: {},
+  data: { name: 'x' },
+  limit: 10,
+  orderBy: { id: 'asc' },
+  lock: { skipLocked: true },
+});
+void claimed;
+void client.user.deleteMany({ where: {}, limit: 5, lock: { nowait: true } });
+void client.user.deleteMany({ where: {}, lock: { skipLocked: true } });
+void tx.user.updateMany({ where: {}, data: { name: 'x' }, limit: 1 });
+void client.user.updateMany({
+  where: {},
+  data: { name: 'x' },
+  limit: 2,
+  stream: true,
+  select: { id: true },
+});
+void client.user.updateMany({
+  where: {},
+  data: { name: 'x' },
+  // @ts-expect-error orderBy on a bulk verb needs limit
+  orderBy: { id: 'asc' },
+});
+void client.user.deleteMany({
+  where: {},
+  // @ts-expect-error one wait policy
+  lock: { skipLocked: true, nowait: true },
+});
+// @ts-expect-error the bulk pick is always FOR UPDATE — no mode
+void client.user.deleteMany({ where: {}, lock: { mode: 'update' } });

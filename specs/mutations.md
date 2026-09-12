@@ -49,6 +49,8 @@ over a server-side cursor, not an emitter.)
 - No `createManyAndReturn`-style row-returning bulk Promise forms —
   `stream: true` is this ORM's one row-returning bulk spelling.
 - No bulk upsert.
+- The bulk verbs' claim form (`limit` / `orderBy` / `lock` on `updateMany` /
+  `deleteMany`) is `row-locking.md`'s; the singular verbs take none of it.
 - No nested-write changes (relation `create`/`connect`/`set` branches inside
   payloads stay exactly as they are).
 
