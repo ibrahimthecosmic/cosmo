@@ -71,6 +71,30 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Database comments as JSDoc (backlog B40, 2026-09-12)
+
+`specs/cli.md` "pull" step 4. `introspect.ts` already read `obj_description` /
+`col_description` (now the two-argument forms, `'pg_class'` / `'pg_type'`, the
+one Postgres documents as non-deprecated); `emit.ts#renderDoc` turns the text
+into a JSDoc block — one line as `/** … */`, several as a starred block with
+inner blank lines kept as `*`, edges trimmed, `*/` broken as `*\/` — above the
+base interface, each property and each enum alias. Every shape was probed
+against `deno fmt` before the renderer was written, and the split-mode e2e still
+runs `fmt --check` + `deno check` over the emitted files, so the escape is
+proven, not assumed. Comments stay out of the introspection cache, so
+`generate`'s artifact and `sourceHash` never see them (a pin in `pull_test`
+checks the cache, one in `classes_test` the artifact).
+
+`--classes` gets the same hover: `extract.ts` returns a `docs` side channel
+beside `models` / `enums` — per model, `symbol.getDocumentationComment()` on
+each property of the `withRelations` type and on the interface (the entry
+interface's own block, else the directly-extended `XBase`'s). Inherited
+properties resolve to the base declaration's symbol, so the database comments
+arrive without any heritage walk, and a block the user writes in the entry file
+(on a Custom column, on the interface) rides along the same way.
+`renderClassesModule` takes `docs` as a required parameter, so a caller cannot
+forget it. Nothing reached `src/types/` or the runtime.
+
 ## Relation `_count` in `where` (backlog B38, 2026-09-12)
 
 `specs/aggregates.md` "Filtering by a relation's count". A list relation's

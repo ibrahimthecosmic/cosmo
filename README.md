@@ -172,8 +172,9 @@ deno run -A node_modules/cosmo/src/cli/main.ts pull --url postgres://…
 ```
 
 `pull` reads tables, views, materialized views, partitions, primary/foreign
-keys, unique constraints, enums, domains, replica identities and PostGIS /
-tsvector details; `generate` emits the `CosmoMetadata` artifact that
+keys, unique constraints, enums, domains, replica identities, PostGIS / tsvector
+details and `COMMENT ON` text (emitted as JSDoc, so hover shows the schema's own
+documentation); `generate` emits the `CosmoMetadata` artifact that
 `createClient` consumes (and, with `--classes`, framework‑neutral shape classes
 for GraphQL/NestJS); `migrate` runs hand‑written SQL files one transaction each
 (`-- cosmo: no-transaction` opts a file out), checksums them into a ledger, and

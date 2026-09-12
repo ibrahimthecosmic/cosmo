@@ -69,7 +69,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                WHEN 'p' THEN 'partitionedTable'
                ELSE 'table'
              END,
-             'description', pg_catalog.obj_description(c.oid),
+             'description', pg_catalog.obj_description(c.oid, 'pg_class'),
              'schema', n.nspname,
              'primaryKey', COALESCE(pk_info.primary_key, '[]'::json),
              'columns', COALESCE(col_info.columns, '[]'::json),
@@ -229,7 +229,7 @@ export async function introspectTypes(sql: Sql): Promise<IntrospectedType[]> {
                        WHEN 'e' THEN 'enum'
                        WHEN 'd' THEN 'domain'
                      END,
-             'description', pg_catalog.obj_description(t.oid),
+             'description', pg_catalog.obj_description(t.oid, 'pg_type'),
              'values', CASE
                          WHEN t.typtype = 'e'
                            THEN (SELECT array_to_json(

@@ -55,6 +55,35 @@ test('pull modes', async (t) => {
           !files.includes('models.base.ts') && !statSync(splitDir).isFile(),
           'no single-file base in split mode',
         );
+        // Database comments become JSDoc: on the interface (multi-line, a
+        // blank line kept), on a property, on an enum alias; a `*/` inside
+        // the text is escaped. The fmt / check pass below proves the blocks
+        // are well-formed.
+        const usersText = readFileSync(join(splitDir, 'Users.ts'), 'utf8');
+        assertContains(
+          usersText,
+          '/**\n * Registered accounts.\n *\n' +
+            ' * Soft-deleted rows keep their e-mail.\n */\n' +
+            'export interface UsersBase {',
+        );
+        assertContains(
+          usersText,
+          '  /** Login identity; unique, case-sensitive. */\n  email:',
+        );
+        assertContains(
+          readFileSync(join(splitDir, 'Profiles.ts'), 'utf8'),
+          '  /** Free text; a stray *\\/ must not close the block. */\n  bio:',
+        );
+        assertContains(
+          readFileSync(join(splitDir, 'enums.ts'), 'utf8'),
+          '/** Lifecycle of a payment. */\nexport type PaymentStatus',
+        );
+        // Comments never enter the cache (nor, downstream, the artifact).
+        assert(
+          !readFileSync(join(splitDir, 'models.base.meta.json'), 'utf8')
+            .includes('Registered accounts'),
+          'comment leaked into the cache',
+        );
         // Emitted split files are fmt-clean and check-clean untouched.
         const tsFiles = files.filter((name) => name.endsWith('.ts'))
           .map((name) => join(splitDir, name));

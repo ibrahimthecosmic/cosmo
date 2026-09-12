@@ -89,11 +89,42 @@ test('classes: full-fixture emission, health, and --check', async (t) => {
         // The one non-erased member: the model key, first in every class.
         assertContains(
           text,
-          "export class User {\n  static readonly cosmoModel = 'user' as const;\n\n  declare ",
+          "export class User {\n  static readonly cosmoModel = 'user' as const;\n\n  /** ",
         );
         assertContains(
           text,
-          "export class Payment {\n  static readonly cosmoModel = 'payment' as const;",
+          "export class Payment {\n  static readonly cosmoModel = 'payment' as const;\n\n  declare ",
+        );
+        // JSDoc: the database comments pull rendered onto the base
+        // interfaces (inherited through `extends`), and the entry file's own
+        // — on the class and on fields; the metadata artifact carries none.
+        assertContains(
+          text,
+          '/**\n * Registered accounts.\n *\n' +
+            ' * Soft-deleted rows keep their e-mail.\n */\nexport class User {',
+        );
+        assertContains(
+          text,
+          '  /** Login identity; unique, case-sensitive. */\n' +
+            '  declare email: string;',
+        );
+        assertContains(
+          text,
+          "  /** Resolved in the app; counts the user's friends on Facebook. */\n" +
+            '  declare totalFBFriends: number;',
+        );
+        assertContains(
+          text,
+          "/** A user's public profile (entry-file doc). */\nexport class Profile {",
+        );
+        assertContains(
+          text,
+          '  /** Free text; a stray *\\/ must not close the block. */\n' +
+            '  declare bio: string | null;',
+        );
+        assert(
+          !readFileSync(metadataPath, 'utf8').includes('Registered accounts'),
+          'comment leaked into the metadata artifact',
         );
         assertContains(text, 'declare tags: string[];');
         assertContains(text, 'declare totalFBFriends: number;');

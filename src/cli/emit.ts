@@ -122,7 +122,10 @@ export function emitPull(
 
   const enumBlocks = new Map<string, string>();
   for (const [type, tsName] of enumNames) {
-    enumBlocks.set(tsName, renderEnumType(tsName, type.values ?? []));
+    enumBlocks.set(
+      tsName,
+      renderEnumType(tsName, type.values ?? [], type.description),
+    );
   }
 
   const modelBlocks = new Map<string, ModelBlock>();
@@ -223,7 +226,10 @@ function renderModel(
   const imports = new Set<string>();
   const enumRefs = new Set<string>();
   const modelRefs = new Set<string>();
-  const lines: string[] = [`export interface ${name}Base {`];
+  const lines: string[] = [
+    ...renderDoc(table.description),
+    `export interface ${name}Base {`,
+  ];
 
   const pk = new Set(table.primaryKey);
   const partitionKey = new Set(table.partitionKey);
@@ -402,7 +408,10 @@ function renderColumn(
   if (keys.pk.has(column.name)) wrap('PKey');
 
   const line = `  ${prop}: ${type};`;
-  const lines = line.length <= 80 ? [line] : wrapPropType(prop, type);
+  const lines = [
+    ...renderDoc(column.description, '  '),
+    ...(line.length <= 80 ? [line] : wrapPropType(prop, type)),
+  ];
 
   return {
     lines,
@@ -529,16 +538,44 @@ function splitTopLevel(text: string): string[] {
   return parts;
 }
 
-export function renderEnumType(name: string, members: string[]): string {
+export function renderEnumType(
+  name: string,
+  members: string[],
+  description?: string | null,
+): string {
+  const doc = renderDoc(description).map((line) => `${line}\n`).join('');
   // A zero-member enum (legal in Postgres) has no inhabitants.
-  if (members.length === 0) return `export type ${name} = never;\n`;
+  if (members.length === 0) return `${doc}export type ${name} = never;\n`;
   const union = members.map((member) => `'${member.replaceAll("'", "\\'")}'`);
   const oneLine = `export type ${name} = ${union.join(' | ')};`;
-  if (oneLine.length <= 80) return `${oneLine}\n`;
-  return [
+  if (oneLine.length <= 80) return `${doc}${oneLine}\n`;
+  return doc + [
     `export type ${name} =`,
     ...union.map((member) => `  | ${member}`),
   ].join('\n') + ';\n';
+}
+
+// A database comment (`COMMENT ON TABLE / COLUMN / TYPE`) as a JSDoc block at
+// `indent`, so editors show it on hover. A `*/` inside the text would close
+// the block early and is broken as `*\/`; trailing whitespace and leading /
+// trailing blank lines go (the output must stay fmt-clean). Nothing for an
+// absent or blank comment.
+export function renderDoc(
+  text: string | null | undefined,
+  indent = '',
+): string[] {
+  if (text === undefined || text === null) return [];
+  const lines = text.replaceAll('*/', '*\\/').split('\n')
+    .map((line) => line.trimEnd());
+  while (lines.length > 0 && lines[0] === '') lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  if (lines.length === 0) return [];
+  if (lines.length === 1) return [`${indent}/** ${lines[0]} */`];
+  return [
+    `${indent}/**`,
+    ...lines.map((line) => line === '' ? `${indent} *` : `${indent} * ${line}`),
+    `${indent} */`,
+  ];
 }
 
 export function renderImport(rawNames: string[], from: string): string {

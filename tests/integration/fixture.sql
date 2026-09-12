@@ -70,6 +70,17 @@ CREATE TABLE profiles (
 );
 ALTER TABLE profiles REPLICA IDENTITY NOTHING;
 
+-- Database comments (specs/cli.md "pull", step 4): pull renders them as JSDoc
+-- on the base interfaces, generate --classes carries them onto the classes.
+-- One multi-line with a blank line, one with a `*/` that must not close the
+-- block, one on an enum type.
+COMMENT ON TABLE users IS 'Registered accounts.
+
+Soft-deleted rows keep their e-mail.';
+COMMENT ON COLUMN users.email IS 'Login identity; unique, case-sensitive.';
+COMMENT ON COLUMN profiles.bio IS 'Free text; a stray */ must not close the block.';
+COMMENT ON TYPE payment_status IS 'Lifecycle of a payment.';
+
 CREATE TABLE articles (
   id serial PRIMARY KEY,
   user_id integer NOT NULL REFERENCES users (id),

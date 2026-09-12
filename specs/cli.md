@@ -166,7 +166,13 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
    (unique FK ⇒ `HasOne`) inverses, join-table detection for `HasManyThrough`
    pairs (two-FK tables; emitted alongside, not instead of, the direct
    relations).
-4. Emit base file (+ entry-file scaffold stubs), `deno fmt`-clean.
+4. Emit base file (+ entry-file scaffold stubs), `deno fmt`-clean. Database
+   comments (`COMMENT ON TABLE / COLUMN / TYPE`, read as `obj_description` /
+   `col_description`) become `/** … */` JSDoc on the interface, the property and
+   the enum alias, so hover shows the team's own documentation; a `*/` inside a
+   comment is escaped (`*\/`). Comments live in the emitted text only — never in
+   the introspection cache, the metadata artifact or `sourceHash` (step 3 of
+   `generate`) — so a re-worded comment is a base-file diff and nothing else.
 
 Naming: tables → PascalCase interfaces, columns → camelCase properties, with the
 original names preserved in the mapping `generate` writes into metadata — the TS

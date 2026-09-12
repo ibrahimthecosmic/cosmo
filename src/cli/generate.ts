@@ -40,12 +40,12 @@ export function generate(options: GenerateOptions): number {
     throw new CliError(`cosmo: entry file not found: ${entryPath}`);
   }
 
-  const { models, enums } = extractModels(entryPath, cache);
+  const { models, enums, docs } = extractModels(entryPath, cache);
   const sourceHash = hashMetadata(models, enums);
   const metadata: CosmoMetadata = { version: 1, sourceHash, models, enums };
   const classesText = options.classesPath === undefined
     ? undefined
-    : renderClassesModule(metadata, options.importSource);
+    : renderClassesModule(metadata, options.importSource, docs);
 
   if (options.metadataPath === undefined) {
     if (options.check) {

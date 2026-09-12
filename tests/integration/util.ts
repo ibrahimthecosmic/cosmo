@@ -244,11 +244,13 @@ import type {
 } from './models.base.ts';
 
 export interface User extends UsersBase {
+  /** Resolved in the app; counts the user's friends on Facebook. */
   totalFBFriends: Custom<number>;
   mutualFriends: Custom<number, { withUserId: number }>;
   nickname: Nullable<Unique<string, string>>;
   deletedAt: DeletedAt<Date>;
 }
+/** A user's public profile (entry-file doc). */
 export interface Profile extends ProfilesBase {}
 export interface Article extends ArticlesBase {
   deletedAt: DeletedAt<Date>;

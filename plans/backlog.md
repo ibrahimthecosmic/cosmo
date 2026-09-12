@@ -39,7 +39,14 @@ caller-supplied `Sql`. Checked and found decided: bulk and nested `upsert`,
 `maxWait` / whole-transaction timeout, aggregates over relation columns,
 `$connect` / health checks, `$raw` with `subscribe`.
 
-Landed 2026-09-12: **B38** (relation `_count` in `where` —
+Landed 2026-09-12: **B40** (database comments as JSDoc — `pull` renders
+`COMMENT ON TABLE / COLUMN / TYPE` as `/** … */` above the base interface, the
+property and the enum alias, `*/` escaped; `generate --classes` re-emits every
+JSDoc the checker sees on the entry file's interfaces onto the class and its
+fields, the database comments inherited through `extends` and the user's own
+alike, through a `docs` side channel of the extraction that never touches the
+artifact or `sourceHash`; `specs/cli.md` "pull" step 4, `decorated-classes.md`),
+**B38** (relation `_count` in `where` —
 `Comments: { _count: { gte: 3, where?, withDeleted? } }` or a plain number,
 compiled as the `some` join geometry with `count(*)` in place of `exists` and
 compared through the `having` compiler's number roster; the footprint and the
@@ -71,18 +78,6 @@ driver's cursor all execute; `nowait` raises 55P03, so it is
 - **Candidate fix:** `docs/testing.md` and `docs/typing.md` (or one section in
   `from-prisma.md` for the payload types), snippets checked against
   `examples/blog/` by `deno task check:docs` like every other guide.
-
-### B40 — Comments from the database as JSDoc
-
-- **What a user hits:** `COMMENT ON TABLE` / `COMMENT ON COLUMN` is where teams
-  document a schema; `pull` already reads both (`obj_description` /
-  `col_description` in `src/cli/introspect.ts`,
-  `IntrospectedColumn.description`) and then drops them — the emitted base
-  interfaces carry no doc comments, so hover in an editor shows only the tag.
-- **Candidate fix:** render `description` as a `/** … */` block above the
-  interface and each property in `src/cli/emit.ts` (and on `--classes` output),
-  escaped for `*/`. A changed comment shows up in the re-pull diff like any
-  other change and never reaches the metadata artifact or `sourceHash`. Small.
 
 ### B41 — `groupBy` offset pagination
 

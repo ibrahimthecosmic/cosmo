@@ -17,6 +17,17 @@ import { CliError } from './config.ts';
 export interface ExtractResult {
   models: Record<string, ModelMeta>;
   enums: CosmoMetadata['enums'];
+  /** JSDoc per model key — the database comments `pull` rendered onto the
+   * base interfaces, and anything the entry file adds — for the `--classes`
+   * emitter. Never part of the artifact or its `sourceHash`. */
+  docs: Record<string, ModelDocs>;
+}
+
+export interface ModelDocs {
+  /** The entry interface's own JSDoc, else the base interface's. */
+  model?: string;
+  /** Keyed by property name; absent when the property has no JSDoc. */
+  fields: Record<string, string>;
 }
 
 export function extractModels(
@@ -62,6 +73,8 @@ interface ModelHandle {
   /** The plain interface symbol under any view brand. */
   symbol: ts.Symbol;
   cacheModel: CacheModel;
+  /** The `XBase` symbol the entry interface directly extends, when it does. */
+  baseSymbol?: ts.Symbol;
   /** The i18n slot's type, when registered. */
   i18nType?: ts.Type;
 }
@@ -107,23 +120,26 @@ class Extractor {
         );
       }
       const cacheModel = this.findCacheModel(symbol, key);
+      // Relation refs in pulled base files point at `XBase`; map those too.
+      const baseSymbol = this.baseSymbolOf(symbol);
       const handle: ModelHandle = {
         key,
         type: withRelations,
         symbol,
         cacheModel,
+        baseSymbol,
         i18nType: this.propType(entryType, 'i18n'),
       };
       this.handles.push(handle);
       this.modelBySymbol.set(symbol, key);
-      // Relation refs in pulled base files point at `XBase`; map those too.
-      const baseSymbol = this.baseSymbolOf(symbol);
       if (baseSymbol !== undefined) this.modelBySymbol.set(baseSymbol, key);
     }
 
     const models: Record<string, ModelMeta> = {};
+    const docs: Record<string, ModelDocs> = {};
     for (const handle of this.handles) {
       models[handle.key] = this.extractModel(handle);
+      docs[handle.key] = this.extractDocs(handle);
     }
 
     // Enums: every referenced `enum:<name>` plus all domains (reference
@@ -132,7 +148,28 @@ class Extractor {
     for (const [key, meta] of Object.entries(this.cache.enums)) {
       if (meta.kind === 'domain' || this.usedEnums.has(key)) enums[key] = meta;
     }
-    return { models, enums };
+    return { models, enums, docs };
+  }
+
+  /** The JSDoc the checker sees on the model and each of its properties —
+   * inherited from the pulled base interface (where `pull` put the database
+   * comments) or written in the entry file, whichever the declaration carries.
+   * An entry interface's own doc shadows the base's; a property's doc rides
+   * its declaring symbol, so `extends` inherits it for free. */
+  private extractDocs(handle: ModelHandle): ModelDocs {
+    const fields: Record<string, string> = {};
+    for (const prop of handle.type.getProperties()) {
+      const doc = this.docOf(prop);
+      if (doc !== '') fields[prop.getName()] = doc;
+    }
+    const model = this.docOf(handle.symbol) || this.docOf(handle.baseSymbol);
+    return { ...(model !== '' ? { model } : {}), fields };
+  }
+
+  private docOf(symbol: ts.Symbol | undefined): string {
+    if (symbol === undefined) return '';
+    return ts.displayPartsToString(symbol.getDocumentationComment(this.checker))
+      .trim();
   }
 
   private extractModel(handle: ModelHandle): ModelMeta {
