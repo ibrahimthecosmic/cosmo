@@ -111,13 +111,14 @@ outlives any transaction).
 
 ## The events
 
-| Event     | Payload                          | When                                                                                                        |
-| --------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `loading` | –                                | Before the initial run, and after `patch()`.                                                                |
-| `data`    | the full result, `last: boolean` | After the initial run, after every refresh whose result changed, after `reload()`/`patch()`/page navigation |
-| `error`   | `Error`                          | A refresh failed, or the replication stream was lost (once per outage; see below).                          |
-| `patch`   | the new query                    | After `patch()` swapped the query.                                                                          |
-| `destroy` | –                                | After `destroy()`; no further events.                                                                       |
+| Event     | Payload                               | When                                                                                                        |
+| --------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `loading` | –                                     | Before the initial run, and after `patch()`.                                                                |
+| `data`    | the full result, `last: boolean`      | After the initial run, after every refresh whose result changed, after `reload()`/`patch()`/page navigation |
+| `error`   | `Error`                               | A refresh failed, or the replication stream was lost (once per outage; see below).                          |
+| `patch`   | the new query                         | After `patch()` swapped the query.                                                                          |
+| `destroy` | –                                     | After `destroy()`; no further events.                                                                       |
+| `delta`   | `{ added, changed, removed }`, `last` | Right after every `data`, on the two row surfaces, while a `delta` listener is attached.                    |
 
 Two details of `data` matter for a UI:
 
@@ -130,6 +131,58 @@ Two details of `data` matter for a UI:
   `reload()`, `patch()` and page navigation always emit.
   `createClient({ subscribe: { emitUnchanged: true } })` turns suppression off
   for a client, which is useful when counting refreshes in tests.
+
+## What moved: the `delta` event
+
+`data` always carries the whole result. When you are forwarding that result to
+your own clients, what you usually want next is the difference. The two row
+surfaces — offset and cursor `findMany` — emit a `delta` right after every
+`data`:
+
+```ts
+const feed = client.comment.findMany({
+  where: { postId: 1 },
+  orderBy: { createdAt: 'desc' },
+  pageSize: 20,
+  subscribe: true,
+});
+
+feed.on('delta', ({ added, changed, removed }, last) => {
+  for (const comment of added) console.log('new', comment.body);
+  for (const comment of changed) console.log('edited', comment.body);
+  for (const key of removed) console.log('gone', key.id);
+  if (last) console.log('settled');
+});
+```
+
+`added` and `changed` carry whole rows, typed exactly like the ones in `data`.
+`removed` carries primary keys only, because the row is gone. The key is always
+there even when your projection leaves it out:
+
+```ts
+const names = client.post.findMany({
+  select: { title: true }, // no `id` in the payload
+  pageSize: 20,
+  subscribe: true,
+});
+names.on('delta', ({ removed }) => removed.map((key) => key.id)); // still keyed
+```
+
+Four things are worth knowing:
+
+- **It costs nothing until you listen.** cosmo tracks the previous result only
+  while a `delta` listener is attached, and it keeps primary keys and content
+  hashes, never rows. The first delta a listener sees lists every current row as
+  `added`, since there is no earlier baseline.
+- **A suppressed emission reports nothing.** A refresh whose payload is
+  unchanged emits neither `data` nor `delta`.
+- **Navigation reads as a swap.** `jump()`, `next()`, `patch()` and `reload()`
+  always emit, so moving to page 2 reports page 1's keys as `removed` and page
+  2's rows as `added` — apply it and your copy is correct.
+- **Only row lists have it.** `findOne`, `count`, `aggregate` and `groupBy`
+  carry no `delta`; a single row, a number and a page of groups have no row
+  identity to diff. The event is absent from those types, so reaching for it is
+  a compile error rather than a silent no-op.
 
 ## Controlling a subscription
 
@@ -291,7 +344,8 @@ is never ended.
 - **Materialized views** are outside logical replication. A subscription on one
   refreshes when `$refresh()` is called through this client and is blind to
   refreshes from elsewhere.
-- **No deltas.** Every `data` carries the whole result. For a feed, use cursor
+- **Deltas describe, they do not replace.** Every `data` still carries the whole
+  result; the `delta` beside it says what moved. For a large feed, use cursor
   pagination and keep the window small.
 - **One stream per client.** A consumer that stalls in a `data` handler delays
   invalidation for every subscription on the client; keep handlers quick and

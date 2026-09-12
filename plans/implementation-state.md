@@ -71,6 +71,49 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Delta emissions (backlog B29, 2026-09-13)
+
+`specs/subscriptions.md` "Delta emissions". The two row surfaces — offset and
+cursor `findMany` — emit a `delta` right after every `data`, carrying
+`{ added, changed, removed }` with the `data` event's settled flag: whole rows
+for the first two buckets, primary keys alone for the third. `data` is unchanged
+and still the contract; the delta describes a move between two payloads cosmo
+already produced, which is why it imports none of IVM's problems.
+
+Three decisions made the feature cheap enough to ship on by default. It is
+**opt-in by listener**: `wantsDelta` is false until something calls
+`on('delta')`, so a subscription nobody asked pays one boolean per emit, and a
+listener that detaches drops the baseline with it (its first delta then lists
+every row as `added` — documented, and pinned). What it **retains is not rows**:
+one primary key and one payload hash per row of the last reported emission,
+which is what makes `changed` decidable without the previous rows and what keeps
+the "index holds no rows" non-goal true. And the **key never depends on the
+projection**: `compileLiveList` now calls the cursor surface's existing
+`injectPk`, so the key rides as a plan internal and is stripped after resolvers
+— `select: { name: true }` still yields keyed `removed` entries while the
+emitted rows carry only `name`.
+
+Type layer: `Delta` / `DeltaEvents` in `results.ts`, and `PrimaryKeyWhere` in
+`inputs.ts` (the primary-key branch of `UniqueWhere`, which `UniqueWhere` now
+reuses). `Subscription` gained a third parameter for extra events; the two row
+surfaces pass `DeltaEvents<Row, PrimaryKeyWhere<Model>>`, which is an empty
+object for a model with no primary key, so the event disappears exactly where
+the runtime has no key. Probed, not assumed: with the delta event in the map,
+`SubscriptionData` became an **excessively deep instantiation** on the cursor
+branch (inferring through `CursorPaginatedResult<any, any, infer R>` while the
+key rode the `Model` slot). Two fixes together: the cursor surface takes the key
+as its own fourth parameter, and each `SubscriptionData` branch is guarded on a
+member only that surface has (`jump`, `startCursor`) before anything is
+inferred.
+
+Suppression composes as it should: an unchanged payload emits neither `data` nor
+`delta` and moves no baseline, while explicit asks (`reload`, `patch`,
+navigation) always emit — so a page move reads as the old page `removed` and the
+new page `added`, which is the splice a consumer applies. A row whose payload
+has no canonical form (an app resolver returned a function) is reported
+`changed` every time, the same doubt-favouring stance emit suppression takes.
+`tests/integration/delta_test.ts` drives all of it against the stream.
+
 ## `groupBy` offset pagination (backlog B41, closed 2026-09-13, no code)
 
 The second gap assessment listed `page` / `pageSize` on `groupBy` as the one

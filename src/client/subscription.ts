@@ -4,7 +4,10 @@
 // object compiles its query with a footprint, registers with the
 // LiveEngine, answers immediately (loading → initial data), and re-runs its
 // single compiled statement on every refresh the walker grants — full
-// results every time, never deltas.
+// results every time. The row surfaces additionally report how each emission
+// differs from the one before it, by primary key, on a `delta` event that
+// costs nothing until somebody listens (specs/subscriptions.md "Delta
+// emissions"); `data` stays the full result.
 import { EventEmitter } from 'tseep';
 import { CosmoError } from './errors.ts';
 import type { RuntimeModel } from './schema.ts';
@@ -164,6 +167,16 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * the same rows again mean the same payload — no finish needed. Reset
    * with `lastHash`. */
   private lastRaw: string | null = null;
+  /** The identity and content hash of every row of the last *delta-reported*
+   * emission (specs/subscriptions.md "Delta emissions") — keys and hashes,
+   * never rows. Null while nobody listens for deltas, so a subscription
+   * whose consumer never asked retains nothing. */
+  private deltaBase: Map<string, { key: Rec; hash: string | null }> | null =
+    null;
+  /** The primary keys of the rows the running finish decoded, positionally.
+   * Captured before `runCustoms` strips the injected key props, so a
+   * projection that left the key out still has one. */
+  private keys: Rec[] | null = null;
 
   constructor(live: LiveContext, model: RuntimeModel, query: Rec) {
     super();
@@ -257,6 +270,75 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
 
   protected get rowSurface(): boolean {
     return false;
+  }
+
+  /** One row's primary key as a unique selector — the identity a delta names
+   * a departed row by, and the cursor surface's anchor. */
+  protected pkOf(row: Rec): Rec {
+    const pk: Rec = {};
+    for (const prop of this.model.meta.primaryKey) pk[prop] = row[prop];
+    return pk;
+  }
+
+  /** Remember the decoded rows' keys for the delta this finish may emit.
+   * Called by the row surfaces alone, and before `runCustoms` strips the
+   * injected key props — picking scalars out of rows already in hand, so it
+   * stays cheap enough not to need the listener gate that guards the
+   * retention below. */
+  protected captureKeys(rows: Rec[]): void {
+    this.keys = rows.map((row) => this.pkOf(row));
+  }
+
+  /** Whether this emit should report (and so retain) a delta: a row surface
+   * with a key to name rows by, and somebody listening. */
+  private get wantsDelta(): boolean {
+    // tseep answers an unlistened event with `undefined`, not `false`.
+    return this.keys !== null && this.model.meta.primaryKey.length > 0 &&
+      this.hasListeners('delta') === true;
+  }
+
+  /** The `delta` that follows one `data` emit: rows whose key is new to the
+   * result are `added`, rows whose content hash moved are `changed`, and the
+   * keys the result lost are `removed`. The baseline is the previous
+   * *reported* emission, so the first delta a listener sees lists every row
+   * as added; a suppressed `data` reports no delta and moves no baseline. */
+  private emitDelta(payload: unknown, settled: boolean): void {
+    if (!this.wantsDelta) {
+      this.deltaBase = null; // nobody listens — retain nothing
+      return;
+    }
+    // Only the row surfaces capture keys, and both emit `{ data }`.
+    const rows = (payload as { data: Rec[] }).data;
+    const keys = this.keys!;
+    const previous = this.deltaBase;
+    const current = new Map<string, { key: Rec; hash: string | null }>();
+    const added: Rec[] = [];
+    const changed: Rec[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const key = keys[i];
+      const id = canonical(key);
+      // deno-coverage-ignore-start -- a primary key is a scalar column, so it
+      // always has a canonical form; the guard keeps a row with none out of
+      // the baseline (reported added every time) rather than dropping it.
+      if (id === undefined) {
+        added.push(rows[i]);
+        continue;
+      }
+      // deno-coverage-ignore-stop
+      const hash = payloadHash(rows[i]);
+      current.set(id, { key, hash });
+      const before = previous?.get(id);
+      if (before === undefined) added.push(rows[i]);
+      else if (hash === null || before.hash !== hash) changed.push(rows[i]);
+    }
+    const removed: Rec[] = [];
+    if (previous !== null) {
+      for (const [id, entry] of previous) {
+        if (!current.has(id)) removed.push(entry.key);
+      }
+    }
+    this.deltaBase = current;
+    this.emit('delta', { added, changed, removed }, settled);
   }
 
   protected buildTables(): Map<string, TableReg> {
@@ -634,6 +716,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       this.lastRaw = settled ? rawHash : null;
     }
     this.emit('data', payload, settled);
+    this.emitDelta(payload, settled);
   }
 
   /** The next emit is unconditional. */
@@ -909,6 +992,7 @@ class ListLive extends PaginatedLive {
       pure: !hasCustoms(compiled.plan),
       finish: async (raw, copy) => {
         const row = decodeRow(compiled.plan, raw[0], copy);
+        this.captureKeys(row.data as Rec[]);
         await runCustoms(compiled.plan, [row]);
         // A slim refresh carries no total: the marks behind it proved the
         // previous one still holds (specs/subscriptions.md "Count reuse").
@@ -982,12 +1066,6 @@ class CursorLive extends BaseLive {
   startCursor: Rec | null = null;
   endCursor: Rec | null = null;
 
-  private pkOf(row: Rec): Rec {
-    const pk: Rec = {};
-    for (const prop of this.model.meta.primaryKey) pk[prop] = row[prop];
-    return pk;
-  }
-
   protected override readonly kind = 'cursor';
 
   protected override get rowSurface(): boolean {
@@ -1033,6 +1111,7 @@ class CursorLive extends BaseLive {
         this.endCursor = rows.length > 0
           ? this.pkOf(rows[rows.length - 1])
           : null;
+        this.captureKeys(rows);
         row.data = rows; // resolvers see (and internals strip from) the window
         await runCustoms(compiled.plan, [row]);
         return { data: rows };

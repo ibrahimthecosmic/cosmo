@@ -55,6 +55,8 @@ import type {
   CustomResolver,
   CustomSqlResolver,
   CustomStatics,
+  Delta,
+  DeltaEvents,
   Enum,
   FindOneQuery,
   FKey,
@@ -79,6 +81,7 @@ import type {
   OrderBy,
   OrderByScalar,
   PKey,
+  PrimaryKeyWhere,
   QueryPromise,
   RangeValue,
   RestoreManyQuery,
@@ -4370,6 +4373,98 @@ type _sdGroupsIsPage = Expect<
 const _sdPlain = client.user.findOne({ where: { id: 1 } });
 type _sdPlainData = Expect<Eq<SubscriptionData<typeof _sdPlain>, never>>;
 type _sdPlainQuery = Expect<Eq<SubscriptionQuery<typeof _sdPlain>, never>>;
+
+// ---------------- Delta emissions (backlog B29) ------------------------------
+// The two row surfaces carry a `delta` beside `data`: rows in, rows changed,
+// and the primary keys of rows gone. Surfaces without a row membership — a
+// single row, a number, an aggregate, a page of groups — carry no such event,
+// and neither does a model with no primary key to name a departed row by.
+
+const _dtList = client.comment.findMany({
+  select: { id: true, content: true },
+  pageSize: 10,
+  subscribe: true,
+});
+_dtList.on('delta', (delta, last) => {
+  type _added = Expect<
+    Eq<typeof delta.added, { id: number; content: string }[]>
+  >;
+  type _changed = Expect<
+    Eq<typeof delta.changed, { id: number; content: string }[]>
+  >;
+  // `removed` names rows by key alone — every other column is never-blocked,
+  // exactly as a unique selector is.
+  type _removedId = Expect<Eq<typeof delta.removed[0]['id'], number>>;
+  type _settled = Expect<Eq<typeof last, boolean>>;
+});
+// @ts-expect-error the delta payload is not the data payload
+_dtList.on('delta', (delta: { data: unknown[] }) => delta);
+
+const _dtCursor = client.comment.findMany({
+  cursor: { id: 1 },
+  take: 5,
+  orderBy: { id: 'asc' },
+  select: { id: true },
+  subscribe: true,
+});
+_dtCursor.on('delta', (delta) => {
+  type _cursorAdded = Expect<Eq<typeof delta.added, { id: number }[]>>;
+  type _cursorRemoved = Expect<Eq<typeof delta.removed[0]['id'], number>>;
+});
+
+// A compound key rides whole.
+const _dtPairs = client.friendShip.findMany({ pageSize: 5, subscribe: true });
+_dtPairs.on('delta', (delta) => {
+  type _bothColumns = Expect<
+    Eq<
+      [typeof delta.removed[0]['userId'], typeof delta.removed[0]['friendId']],
+      [number, number]
+    >
+  >;
+});
+
+const _dtGroups = client.payment.groupBy({ by: ['status'], subscribe: true });
+const _dtOne = client.user.findOne({ where: { id: 1 }, subscribe: true });
+const _dtCount = client.user.count({ subscribe: true });
+const _dtAgg = client.user.aggregate({ _count: true, subscribe: true });
+const _dtStream = client.user.findMany({ stream: true });
+// @ts-expect-error: a page of groups has no row identity
+_dtGroups.on('delta', () => {});
+// @ts-expect-error: one row is not a membership
+_dtOne.on('delta', () => {});
+// @ts-expect-error: a count is a number
+_dtCount.on('delta', () => {});
+// @ts-expect-error: an aggregate is one row of totals
+_dtAgg.on('delta', () => {});
+// @ts-expect-error: a streamed read is not reactive at all
+_dtStream.on('delta', () => {});
+
+// The key type is the primary-key branch of UniqueWhere alone: a model keyed
+// only by a Unique column has no delta key, so the event goes with it.
+interface B29NoPk {
+  email: Unique<string>;
+  note: string;
+}
+type _dtNoPk = Expect<Eq<PrimaryKeyWhere<B29NoPk>, never>>;
+type _dtNoEvent = Expect<Eq<keyof DeltaEvents<B29NoPk, never>, never>>;
+type _dtEvent = Expect<
+  Eq<keyof DeltaEvents<{ id: number }, { id: number }>, 'delta'>
+>;
+// Nameable in application code, like every other payload type.
+type _dtNamed = Expect<
+  Eq<Delta<{ id: number }, { id: number }>['removed'], { id: number }[]>
+>;
+
+// The payload extractors are unmoved by the added event.
+type _dtListData = Expect<
+  Eq<
+    SubscriptionData<typeof _dtList>,
+    { data: { id: number; content: string }[]; count: number }
+  >
+>;
+type _dtCursorData = Expect<
+  Eq<SubscriptionData<typeof _dtCursor>, { data: { id: number }[] }>
+>;
 
 // ---------------- Relation targets resolve to entry models (backlog B1) ------
 //

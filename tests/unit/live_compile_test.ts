@@ -51,6 +51,38 @@ test('live list: the count-less variant drops the total and its plan prop', () =
   assertEq(Object.keys(compiled.plan.props), ['data'], 'no count prop');
 });
 
+test('live list: the primary key rides the projection that left it out', () => {
+  // A delta names a departed row by its key (specs/subscriptions.md "Delta
+  // emissions"), so the key cannot depend on the caller's select; the
+  // injected prop is an internal, stripped after resolvers ran.
+  const compiled = compileLiveList(ctx(), model('user'), {
+    select: { name: true },
+    pageSize: 5,
+  });
+  assertSql(
+    compiled.statement,
+    'with q as (select jsonb_build_object($1::text, "t0"."name", $2::text, "t0"."id") as j ' +
+      'from "public"."users" as "t0") select coalesce((select jsonb_agg(p.j) from ' +
+      "(select * from q limit $3) as p), '[]'::jsonb) as data, " +
+      '(select count(*) from q) as n, pg_current_snapshot()::text as __snap',
+    ['name', 'id', 5],
+    'injected key',
+  );
+  assertEq(compiled.level.internals, ['id'], 'stripped as an internal');
+  // Already selected ⇒ nothing injected, nothing stripped.
+  assertEq(
+    compileLiveList(ctx(), model('user'), LIST_QUERY).level.internals,
+    [],
+    'no injection when the key is selected',
+  );
+  // omit-mode: the key is put back and stripped again.
+  const omitted = compileLiveList(ctx(), model('user'), {
+    omit: { id: true },
+    pageSize: 5,
+  });
+  assertEq(omitted.level.internals, ['id'], 'omit-mode injection');
+});
+
 test('live findOne: the one-row wrapper reports a snapshot even on a miss', () => {
   assertSql(
     compileLiveOne(ctx(), model('user'), {

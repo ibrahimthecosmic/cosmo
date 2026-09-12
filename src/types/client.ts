@@ -51,6 +51,7 @@ import type {
 import type {
   Having,
   Include,
+  PrimaryKeyWhere,
   Select,
   SelectScalarFields,
   UniqueWhere,
@@ -284,9 +285,14 @@ export type ModelClient<
             Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
                 Model,
                 CursorFindManyQuery<Model, Lang, HasI18n>,
-                R
+                R,
+                PrimaryKeyWhere<Model>
               >
-              : PaginatedResult<OffsetFindManyQuery<Model, Lang, HasI18n>, R>
+              : PaginatedResult<
+                OffsetFindManyQuery<Model, Lang, HasI18n>,
+                R,
+                PrimaryKeyWhere<Model>
+              >
           )
         : QueryPromise<R[]>;
     };

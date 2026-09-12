@@ -127,15 +127,6 @@ index holds no rows" non-goal of `subscriptions.md`.
   refreshes; the spec's "index holds no rows" and "no IVM" non-goals draw the
   line at key sets (membership already keeps them) — this keeps rows.
 
-### B29 — Delta emissions (needs a decision)
-
-- **What it would give:** `{ added, removed, changed }` by primary key next to
-  (or instead of) the full result. With cosmo backend-only (decided 2026-09-13),
-  the consumer is the application's own fan-out to its clients; the case for
-  deltas is the size of each emission over that hop, not a UI framework's needs.
-- **Why it is a decision:** requires the previous payload retained per
-  subscription; `subscriptions.md` "Emissions: full results".
-
 ### B30 — Invalidation-backed read cache (needs a decision)
 
 - **What it would give:** `cache: { ttl }` on non-live reads whose entries are
@@ -144,18 +135,34 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: the B22 relay waits for a deployment that needs it, and B28–B30
-need a product decision before anything can be built — nothing here is buildable
-today. Landed 2026-09-12: **B36** (direct-mode `subscribe_tables` — cosmo
-narrows its own replication connection to the trie's table set, so a change to
-an unwatched table is dropped before its row is parsed; `specs/subscriptions.md`
-"Transport filtering". The candidate fix's hazard was real and was confirmed by
-probe: the fork took a relation's verdict when pgoutput announced it and
-remembered it, so a table registered later could never be decoded again on that
-connection — silent staleness. Rather than reconnect on every widen, the fork
-now asks a _predicate_ per change and remembers only the array form's verdict,
-which is what its own README already promised ("change what you watch at
-runtime"); fixed as `43737f1` / **v3.8.1**), **B21** (read replicas —
+Suggested order: the B22 relay waits for a deployment that needs it, and B30
+needs a product decision before anything can be built. Landed 2026-09-13:
+**B29** (delta emissions — the two row surfaces emit a `delta` beside every
+`data`: `{ added, changed, removed }`, rows for the first two and primary keys
+for the third, with the same settled flag. Opt-in by listener, so a consumer
+that never asks pays one boolean per emit; what is retained is one key and one
+payload hash per row, never rows, which is what keeps the "index holds no rows"
+non-goal intact. Live list statements now project the primary key whether or not
+the caller selected it — injected under the plan's internals and stripped after
+resolvers, as the cursor surface always did — so the key never depends on the
+projection. A suppressed `data` reports no delta and moves no baseline;
+navigation reads as a swap. Surfaces with no row membership (`findOne`, `count`,
+`aggregate`, `groupBy`) carry no event at all, and neither does a model with no
+primary key: the delta key is `PrimaryKeyWhere<Model>`, which is `never` there.
+`specs/subscriptions.md` "Delta emissions", `docs/live-queries.md`. Probed
+rather than assumed: threading the key type through the surfaces made
+`SubscriptionData` an excessively deep instantiation on the cursor branch, so
+the extractor now guards each branch on a member only that surface has). Landed
+2026-09-12: **B36** (direct-mode `subscribe_tables` — cosmo narrows its own
+replication connection to the trie's table set, so a change to an unwatched
+table is dropped before its row is parsed; `specs/subscriptions.md` "Transport
+filtering". The candidate fix's hazard was real and was confirmed by probe: the
+fork took a relation's verdict when pgoutput announced it and remembered it, so
+a table registered later could never be decoded again on that connection —
+silent staleness. Rather than reconnect on every widen, the fork now asks a
+_predicate_ per change and remembers only the array form's verdict, which is
+what its own README already promised ("change what you watch at runtime"); fixed
+as `43737f1` / **v3.8.1**), **B21** (read replicas —
 `connection: { primary, replicas }`, round-robin reads, `client.$primary` for
 read-your-writes, connection-level failover with a cooldown park, and the
 commit-LSN barrier a live refresh proves before it will read a standby;

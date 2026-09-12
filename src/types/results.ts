@@ -1,7 +1,7 @@
 // Result types: the shape returned for a query (select / include / omit),
 // aggregate and group-by results, plus subscription / paginated-result surfaces.
 import type { NonUndefined } from 'utility-types';
-import type { IEventEmitter } from 'tseep';
+import type { IEventEmitter, Listener } from 'tseep';
 import type {
   BelongsToTag,
   CustomKey,
@@ -219,6 +219,23 @@ export type SubscriptionEvents<Q, R> = {
   loading: () => void;
   destroy: () => void;
 };
+
+// Delta emissions (specs/subscriptions.md "Delta emissions"): the row
+// surfaces (offset and cursor `findMany`) also report how each `data` differs
+// from the previous one, by primary key — rows that entered, rows whose
+// content changed, and the keys of rows that left. Fired right after `data`
+// whenever a `delta` listener is attached; the first delta a listener sees
+// lists every row as `added`. Groups have no row identity, so a live
+// `groupBy` carries the `PaginatedResult` surface without the event
+// (`Key = never`).
+export interface Delta<Row, Key> {
+  added: Row[];
+  changed: Row[];
+  removed: Key[];
+}
+
+export type DeltaEvents<Row, Key> = [Key] extends [never] ? Record<never, never>
+  : { delta: (delta: Delta<Row, Key>, last: boolean) => void };
 // Bulk mutations with `stream: true` (specs/mutations.md): the runtime mutates
 // row-by-row inside one transaction, emitting each applied row. On a row
 // failure the default is error → rollback → finish(0, false); with
@@ -233,8 +250,11 @@ export type MutationStreamEvents<R> = {
 
 export type MutationStream<R> = IEventEmitter<MutationStreamEvents<R>>;
 
-export interface Subscription<Query, Result>
-  extends IEventEmitter<SubscriptionEvents<Query, Result>> {
+export interface Subscription<
+  Query,
+  Result,
+  Events extends Record<string, Listener> = Record<never, never>,
+> extends IEventEmitter<SubscriptionEvents<Query, Result> & Events> {
   readonly query: Query;
 
   patch(query: Omit<Query, 'select' | 'include' | 'omit' | 'subscribe'>): void;
@@ -244,8 +264,13 @@ export interface Subscription<Query, Result>
   destroy(): void;
 }
 
-export interface PaginatedResult<Query, Result>
-  extends Subscription<Query, { data: Result[]; count: number }> {
+export interface PaginatedResult<Query, Result, Key = never>
+  extends
+    Subscription<
+      Query,
+      { data: Result[]; count: number },
+      DeltaEvents<Result, Key>
+    > {
   readonly pageSize: number;
   readonly page: number;
 
@@ -270,8 +295,8 @@ export interface PaginatedResult<Query, Result>
 // Deliberately no `count`/`pages`/`jump`/`first`/`last`: cursor pagination
 // exists to avoid total counts and random access. `hasNext`/`hasPrev` oblige
 // the runtime to peek one row beyond the window.
-export interface CursorPaginatedResult<Model, Query, Result>
-  extends Subscription<Query, { data: Result[] }> {
+export interface CursorPaginatedResult<Model, Query, Result, Key = never>
+  extends Subscription<Query, { data: Result[] }, DeltaEvents<Result, Key>> {
   readonly hasNext: boolean;
   readonly hasPrev: boolean;
 
@@ -288,20 +313,26 @@ export interface CursorPaginatedResult<Model, Query, Result>
 
 // Payload / query extractors for a reactive surface (specs/subscriptions.md):
 // `SubscriptionData<typeof sub>` is the type of a `data` emission,
-// `SubscriptionQuery<typeof sub>` the query it was opened with. Branched by
-// surface because TS infers `unknown` for the result slot when it matches a
-// PaginatedResult against the bare `Subscription<_, infer R>` shape (probed;
-// pinned in tests/type-tests.ts). `any` is required in the infer positions:
-// the query slot is invariant (`patch()` takes it, `query` returns it), so
-// `unknown` never matches.
-export type SubscriptionData<S> =
+// `SubscriptionQuery<typeof sub>` the query it was opened with. Each branch
+// is guarded by a member only that surface has (`jump`, `startCursor`)
+// before anything is inferred: TS infers `unknown` for the result slot when
+// it matches a PaginatedResult against the bare `Subscription<_, infer R>`
+// shape, and relating a plain Subscription to the paginated shape (whose
+// event map carries the delta event) is an excessively deep instantiation
+// (both probed; pinned in tests/type-tests.ts). `any` is required in the
+// infer positions: the query slot is invariant (`patch()` takes it, `query`
+// returns it), so `unknown` never matches.
+export type SubscriptionData<S> = S extends { jump(page: number): void }
   // deno-lint-ignore no-explicit-any
-  S extends PaginatedResult<any, infer R> ? { data: R[]; count: number }
-    // deno-lint-ignore no-explicit-any
-    : S extends CursorPaginatedResult<any, any, infer R> ? { data: R[] }
-    // deno-lint-ignore no-explicit-any
-    : S extends Subscription<any, infer R> ? R
-    : never;
+  ? S extends PaginatedResult<any, infer R, any> ? { data: R[]; count: number }
+  : never
+  : S extends { startCursor: unknown }
+  // deno-lint-ignore no-explicit-any
+    ? S extends CursorPaginatedResult<any, any, infer R, any> ? { data: R[] }
+    : never
+  // deno-lint-ignore no-explicit-any
+  : S extends Subscription<any, infer R> ? R
+  : never;
 
 // deno-lint-ignore no-explicit-any
 export type SubscriptionQuery<S> = S extends Subscription<infer Q, any> ? Q

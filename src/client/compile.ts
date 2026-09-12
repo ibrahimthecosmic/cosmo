@@ -1606,7 +1606,14 @@ export function compileLiveList(
   if (pageSize === undefined && page !== undefined) {
     throw new CosmoError('cosmo: `page` requires `pageSize`');
   }
+  // The primary key rides every live list row (specs/subscriptions.md
+  // "Delta emissions"): a delta names a departed row by its key, so the key
+  // cannot depend on the caller's projection. Injected props are stripped
+  // with the plan's internals after resolvers ran, exactly as the cursor
+  // surface has always done.
+  const injected = injectPk(model, level);
   const core = buildLevelCore(ctx, scope, level, 'json', []);
+  core.plan.internals.push(...injected);
   const statement = liveListStatement(
     ctx,
     core,

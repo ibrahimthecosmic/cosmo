@@ -50,8 +50,11 @@ below resolves to "mark stale".
   (at-most-once); we build correctness on "reset on doubt", not on replay. A
   named slot (`durable-slots.md`, opt-in) makes delivery at-least-once and
   shrinks the reset to the genuinely lost cases; nothing below changes for it.
-- **No diffing**: emissions carry the full result (the existing
-  `SubscriptionEvents` contract), not deltas.
+- **No delta-only emissions.** `data` always carries the full result (the
+  existing `SubscriptionEvents` contract). The row surfaces additionally
+  _describe_ the move on a second event ("Delta emissions" below) — a
+  description of two payloads cosmo already produced, never a replacement for
+  either, and never a reason to retain rows.
 
 ## Approach
 
@@ -305,6 +308,46 @@ Implementation order (product decision): findMany/findOne/count first,
 paginate/cursor second, groupBy/aggregate last — the contract above covers all
 of them now so later milestones add no spec work.
 
+### Delta emissions
+
+`data` is the whole result; what a consumer fanning that result out to its own
+clients wants next is what _moved_. The two row surfaces — offset `findMany` and
+cursor `findMany` — therefore emit a **`delta`** right after every `data`:
+
+```ts
+{ added: Row[]; changed: Row[]; removed: PrimaryKeyWhere<Model>[] }
+```
+
+with the same settled flag as the `data` it follows. Rows are the member's own
+emitted objects (post projection); `removed` names departed rows by primary key
+alone, as a unique selector.
+
+- **Opt-in by listener.** Nothing is computed or retained until something calls
+  `on('delta')`; a subscription whose consumer never asked pays one boolean per
+  emit. The first delta a listener sees therefore lists every row as `added` —
+  there is no earlier baseline to diff against — and a listener that detaches
+  drops the baseline with it.
+- **What is retained is not rows.** Per reported emission the surface keeps one
+  entry per row: its primary key, and a hash of its emitted payload
+  (`subscription-index.md` "Emit suppression" builds the same hash). That is
+  what makes `changed` decidable without the previous rows, and it is why the
+  "index holds no rows" non-goal still stands.
+- **The key never depends on the projection.** Live list statements project the
+  primary key whether or not the caller selected it — injected under the plan's
+  internals and stripped after resolvers, exactly as the cursor surface has
+  always done — so `select: { name: true }` still yields keyed `removed`
+  entries, and the emitted rows still carry only `name`.
+- **A suppressed `data` reports no delta and moves no baseline.** An unchanged
+  payload is not a move. Explicit asks (`reload()`, `patch()`, navigation) emit
+  unconditionally, so they report a delta: a page move reads as the old page
+  `removed` and the new page `added`, which is exactly the splice a consumer
+  must apply.
+- **Surfaces without a row membership carry no event at all**, at the type
+  level: `findOne` (one row), `count`, `aggregate`, and `groupBy` (groups have
+  no row identity — `pagination.md` keeps cursors off them for the same reason).
+  A model with no primary key has no key to name a departed row by, so
+  `PrimaryKeyWhere<Model>` is `never` and the event disappears with it.
+
 ### Reconnect and verification
 
 - On replication-stream loss: every in-flight buffer is discarded, **every
@@ -332,22 +375,24 @@ of them now so later milestones add no spec work.
 
 ## Decisions
 
-| Decision          | Choice                                       | Why                                                                                                                            |
-| ----------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Architecture      | Invalidate + re-query, DB re-answers         | IVM is a research project; re-query is correct by construction and rides the single-statement compiler.                        |
-| The tree          | Index over queries, holds no rows            | Sharing results couples subscriptions and imports IVM's hardest problems for marginal wins.                                    |
-| Safety invariant  | Never under-invalidate; doubt ⇒ candidate    | Over-refresh costs a query; under-refresh shows stale data forever.                                                            |
-| Precision levels  | Table floor → column → equality index        | Ships correct at level 1; levels 2–3 are proof-gated optimizations, `REPLICA IDENTITY FULL` the opt-in for full precision.     |
-| Pacing            | Trailing-edge throttle, 1s default           | Pure debounce starves under sustained writes; throttle bounds staleness with one knob.                                         |
-| Knob surface      | Per-client default + per-subscription object | `subscribe: { throttle }` — one obvious place at each scope.                                                                   |
-| Commit discipline | Buffer per (sub)xid, apply at iterator end   | Streamed transactions deliver pre-commit; invalidating early acts on data that may roll back.                                  |
-| Self-writes       | Replication + commit-time fast path (M8)     | One matching path; the fast path only feeds it earlier (`subscription-selfwrite.md`).                                          |
-| Reconnect         | Mark all stale (temporary slot)              | At-most-once transport makes this the only correct answer; cheap relative to its guarantee. Durable slots: `durable-slots.md`. |
-| `last` flag       | Settled marker (no refresh pending)          | Gives UIs a skip-render signal; "final before destroy" duplicated the `destroy` event.                                         |
-| Emissions         | Full results                                 | Matches existing typings; diffing is IVM creep.                                                                                |
-| Redundant marks   | Dropped by snapshot visibility               | The statement's own snapshot + the wire xid is an exact test; LSN/timestamp comparisons only approximate it.                   |
-| Paginated total   | Re-counted unless every mark is neutral      | Column-level facts the matcher already has; the count-less statement halves the work of the common "edit a row" refresh.       |
-| Publication setup | CLI provisions, runtime verifies lazily      | Privilege separation; loud failure with the fix in the message.                                                                |
+| Decision          | Choice                                           | Why                                                                                                                            |
+| ----------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| Architecture      | Invalidate + re-query, DB re-answers             | IVM is a research project; re-query is correct by construction and rides the single-statement compiler.                        |
+| The tree          | Index over queries, holds no rows                | Sharing results couples subscriptions and imports IVM's hardest problems for marginal wins.                                    |
+| Safety invariant  | Never under-invalidate; doubt ⇒ candidate        | Over-refresh costs a query; under-refresh shows stale data forever.                                                            |
+| Precision levels  | Table floor → column → equality index            | Ships correct at level 1; levels 2–3 are proof-gated optimizations, `REPLICA IDENTITY FULL` the opt-in for full precision.     |
+| Pacing            | Trailing-edge throttle, 1s default               | Pure debounce starves under sustained writes; throttle bounds staleness with one knob.                                         |
+| Knob surface      | Per-client default + per-subscription object     | `subscribe: { throttle }` — one obvious place at each scope.                                                                   |
+| Commit discipline | Buffer per (sub)xid, apply at iterator end       | Streamed transactions deliver pre-commit; invalidating early acts on data that may roll back.                                  |
+| Self-writes       | Replication + commit-time fast path (M8)         | One matching path; the fast path only feeds it earlier (`subscription-selfwrite.md`).                                          |
+| Reconnect         | Mark all stale (temporary slot)                  | At-most-once transport makes this the only correct answer; cheap relative to its guarantee. Durable slots: `durable-slots.md`. |
+| `last` flag       | Settled marker (no refresh pending)              | Gives UIs a skip-render signal; "final before destroy" duplicated the `destroy` event.                                         |
+| Emissions         | Full results, plus a `delta` describing the move | `data` stays the contract; the diff is derived from two payloads cosmo already built, so it imports none of IVM's problems.    |
+| Delta cost        | Opt-in by listener; keys + hashes, never rows    | A consumer that never asks pays nothing, and what is kept cannot become a result cache.                                        |
+| Delta key         | The primary-key branch of `UniqueWhere` alone    | The runtime keys rows by the primary key; a wider type would promise an identity it cannot produce.                            |
+| Redundant marks   | Dropped by snapshot visibility                   | The statement's own snapshot + the wire xid is an exact test; LSN/timestamp comparisons only approximate it.                   |
+| Paginated total   | Re-counted unless every mark is neutral          | Column-level facts the matcher already has; the count-less statement halves the work of the common "edit a row" refresh.       |
+| Publication setup | CLI provisions, runtime verifies lazily          | Privilege separation; loud failure with the fix in the message.                                                                |
 
 ## Edge cases
 
@@ -373,6 +418,12 @@ of them now so later milestones add no spec work.
 - **Two subscriptions, identical query objects**: independent registrations and
   emit streams, but coalesced refreshes execute one shared statement
   (`subscription-index.md`).
+- **A delta listener attached mid-stream**: its first delta lists the whole
+  current result as `added` — the baseline starts at the moment somebody asks,
+  not at the subscription's first emit.
+- **A `changed` row whose payload has no canonical form** (an app resolver
+  returned something unserializable): reported changed on every emit, the same
+  doubt-favouring stance emit suppression takes.
 
 ## Interactions
 
@@ -407,6 +458,12 @@ of them now so later milestones add no spec work.
   this spec induces; both go through the probe → fix → pin loop.
 - Internal walker/scheduler structure (timer wheel vs. sorted deadlines, refresh
   queue) is unconstrained; only the pacing contract is.
+- Delta emissions add no statement and no round trip: the diff is computed from
+  the payload the finish just produced and the keys captured before `runCustoms`
+  stripped the injected ones. `src/client/subscription.ts` owns it
+  (`captureKeys`/`emitDelta` on `BaseLive`, `deltaSurface` on the two row
+  surfaces); `compile.ts#compileLiveList` injects the key; the type layer adds
+  `Delta`/`DeltaEvents` (`results.ts`) and `PrimaryKeyWhere` (`inputs.ts`).
 - Live queries need Postgres 13 or newer (`pg_current_snapshot()`). Modules:
   `snapshot.ts` (snapshot parse + visibility, the `Marks` set), `live.ts`
   (`markStale(id, xid, neutral)`, `observe`, `countNeutral`), `footprint.ts`

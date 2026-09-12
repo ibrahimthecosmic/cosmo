@@ -334,6 +334,13 @@ type UniqueBranch<Model, Keys extends keyof Model> =
   & { [Key in Keys]-?: NonNullable<Unwrap<Model[Key]>> }
   & { [Key in Exclude<keyof Model, Keys>]?: never };
 
+// The primary-key branch of UniqueWhere on its own: the row identity a live
+// delta names a departed row by (specs/subscriptions.md "Delta emissions").
+// `never` for a model with no PKey — which is exactly when the runtime has no
+// key to report, so the delta event disappears from that surface with it.
+export type PrimaryKeyWhere<Model> = [PKeyKey<Model>] extends [never] ? never
+  : UniqueBranch<Model, PKeyKey<Model>>;
+
 // Exactly one unique selector (specs/unique.md): the full PK, one
 // single-column Unique, or all columns of one compound group. Deliberately
 // narrower than Prisma's WhereUniqueInput (no operators, no extra filters,
@@ -343,8 +350,7 @@ type UniqueBranch<Model, Keys extends keyof Model> =
 // `never` here disables those surfaces, instead of letting `{}` pass as a
 // "unique" anchor.
 export type UniqueWhere<Model> =
-  | ([PKeyKey<Model>] extends [never] ? never
-    : UniqueBranch<Model, PKeyKey<Model>>)
+  | PrimaryKeyWhere<Model>
   | (SingleUniqueKey<Model> extends infer Key
     ? Key extends keyof Model ? UniqueBranch<Model, Key> : never
     : never)
