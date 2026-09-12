@@ -71,6 +71,24 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## `groupBy` offset pagination (backlog B41, closed 2026-09-13, no code)
+
+The second gap assessment listed `page` / `pageSize` on `groupBy` as the one
+Prisma `groupBy` knob missing. It was not: `GroupByQuery` keeps both through
+`AggregateFields` (the `Omit` drops only `orderBy`, re-added as
+`OrderByGroupBy`), `specs/aggregates.md` says so in its non-goals, the plain
+compiler appends `pageLimits` after `having` and the live form threads
+`pageLimit` into `liveListStatement` (the reactive `PaginatedResult` over
+groups), and the pins were already there — `agg_test` "page requires pageSize",
+`live_compile_test`'s grouped page, `read_test` "grouped paging", `live_test`'s
+live `groupBy` page, and the type suite's "pagination over groups stays legal"
+block. The entry's "orderBy required to paginate" rule does not exist on the
+offset form of `findMany` either — only cursor mode requires an order — so
+nothing was added there. The only change is `docs/from-prisma.md`, whose
+pagination section now shows the `groupBy` page form. Lesson for the next
+assessment: check the type by probe, not by reading the declaration — the `Omit`
+line hid the inherited knobs.
+
 ## The typing and testing guides (backlog B39, 2026-09-12)
 
 `docs/typing.md` and `docs/testing.md`, indexed in `docs/README.md`, every block

@@ -159,6 +159,17 @@ second.length + after.length;
 
 // @ts-expect-error `take` without `cursor`
 client.post.findMany({ take: 20 });
+
+// groupBy pages the same way — Prisma's groupBy `take`/`skip`. Groups have no
+// row identity, so there is no cursor form.
+const topAuthors = await client.post.groupBy({
+  by: ['authorId'],
+  _count: true,
+  orderBy: { _count: { authorId: 'desc' } },
+  page: 1,
+  pageSize: 10,
+});
+topAuthors[0]?._count;
 ```
 
 A `findMany` is awaited as a plain array. Add `subscribe: true` and it becomes a

@@ -39,6 +39,15 @@ caller-supplied `Sql`. Checked and found decided: bulk and nested `upsert`,
 `maxWait` / whole-transaction timeout, aggregates over relation columns,
 `$connect` / health checks, `$raw` with `subscribe`.
 
+Closed 2026-09-13 without code: **B41** (`groupBy` offset pagination) was filed
+in error — the assessment read `GroupByQuery` as lacking `page` / `pageSize`,
+but the type inherits both through `AggregateFields` (only `orderBy` is omitted
+and re-added), `agg.ts` renders `limit` / `offset` after `having` in the plain
+and the live form, and unit, e2e (`read_test` "grouped paging", the live
+`groupBy` page) and type pins already cover it. The one gap was documentation:
+the Prisma guide's pagination section now shows the `groupBy` page form beside
+`findMany`'s.
+
 Landed 2026-09-12: **B39** (two guides — `docs/typing.md`: the rule that
 everything handed to the client or crossing a relation is typed through
 `ClientModel<Models, K>`, then `Result` / `CreatePayload` / `UpdatePayload` /
@@ -70,17 +79,6 @@ Probed against Postgres rather than assumed: `for update` inside the snapshot
 CTE, after `limit … offset`, beside `left join lateral` includes and through the
 driver's cursor all execute; `nowait` raises 55P03, so it is
 `LockTimeoutError`).
-
-### B41 — `groupBy` offset pagination
-
-- **What a user hits:** a `groupBy` over a high-cardinality key (per-author
-  totals) returns every group; Prisma's `groupBy` takes `take` / `skip`.
-  `GroupByQuery` (`src/types/query.ts`) has `orderBy` and `having` but no `page`
-  / `pageSize`; `pagination.md` rules out cursors on `groupBy`, not the offset
-  spelling.
-- **Candidate fix:** `page` / `pageSize` on `GroupByQuery` with the `findMany`
-  rule (`orderBy` required to paginate), `LIMIT` / `OFFSET` after `HAVING`. Low
-  value; listed because it is the one Prisma `groupBy` knob missing.
 
 Needs a decision, not buildable as written: **live-query framework bindings** (a
 `useLiveQuery` for React, a store for Svelte / Vue). A `Subscription` is an
