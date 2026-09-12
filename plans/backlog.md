@@ -26,12 +26,103 @@ comes after the milestones.
   settings consumers must add), or ship a prebuilt `dist/` on a release branch
   so the tarball path works. Product decision.
 
-## Feature gaps (assessment 2026-09-05, vs Prisma / Drizzle)
+## Feature gaps (assessment 2026-09-12, vs Prisma / Drizzle)
 
-Found by reading the specs, `docs/from-prisma.md` and the client against what
-Prisma and Drizzle ship. **Empty as of 2026-09-12** — B21 (read replicas) was
-the last one open, and it landed. A fresh assessment is what refills this
-section, not an idle list.
+Second pass, after the 2026-09-05 list (B11–B21) landed in full. Found by
+reading the specs' non-goals, `docs/from-prisma.md`, `src/types/query.ts` /
+`inputs.ts` and the guides against what Prisma and Drizzle ship. Each item below
+was checked absent in the type layer **and** absent from every spec's non-goals,
+so none re-opens a decision. Checked and found present (not gaps): `distinct`,
+multi-schema `pull`, compound keys, `generate --check`, `migrate --dry-run`,
+defaulted columns optional on `create` (`Auto`), driver options through a
+caller-supplied `Sql`. Checked and found decided: bulk and nested `upsert`,
+`maxWait` / whole-transaction timeout, aggregates over relation columns,
+`$connect` / health checks, `$raw` with `subscribe`.
+
+### B37 — Row locking: `lock` on reads inside a transaction
+
+- **What a user hits:** the claim-a-job pattern
+  (`SELECT … FOR UPDATE SKIP LOCKED`) and read-then-write consistency
+  (`FOR UPDATE` / `FOR SHARE`, `NOWAIT`) have no spelling; the only way is
+  `$execute`, which loses the typed result and the include tree. Drizzle ships
+  `.for('update', { skipLocked })`; Prisma users write raw SQL for it. Nothing
+  in `transactions.md` or `query-compilation.md` rules it out.
+- **Candidate fix:**
+  `lock?: { mode: 'update' | 'no key update' | 'share' | 'key share'; skipLocked?: boolean; nowait?: boolean }`
+  on `FindOneQuery` / `FindManyQuery` (`src/types/query.ts`), accepted only on a
+  `TransactionClient` — a lock outside a transaction is released at statement
+  end, so the plain client rejects it at the type level the way `stream` +
+  `subscribe` is rejected. Compiles to `FOR <mode> OF <root alias>` on the outer
+  statement: includes are `LEFT JOIN LATERAL` subqueries and Postgres refuses
+  `FOR UPDATE` on the nullable side of an outer join, so the clause names the
+  root only; `distinct` and `subscribe` are exclusive with it. The claim form
+  for bulk mutations (`updateMany({ where, limit, lock })` →
+  `WHERE pk IN (SELECT pk … ORDER BY … LIMIT n FOR UPDATE SKIP LOCKED)`) is the
+  second half — Prisma 6 added `limit` on `updateMany` / `deleteMany` without
+  the lock, which is the less useful half. Own spec (`specs/row-locking.md`); a
+  live query never locks.
+
+### B38 — Filtering by a relation's count
+
+- **What a user hits:** "posts with at least three comments" has no `where`
+  spelling. `some` / `every` / `none` (`src/types/inputs.ts`) test existence;
+  `_count` exists only in `select` / `include` and `orderBy`. The escape is a
+  `$sql` predicate with a hand-written correlated subquery, which also widens
+  the live footprint to the whole child table. Prisma cannot do it either;
+  Drizzle does it with a subquery.
+- **Candidate fix:** `Comments: { _count: { gte: 3 }, where? }` inside a
+  relation filter, compiled as
+  `(SELECT count(*) FROM comments c WHERE c.post_id = root.id AND <where>) >= 3`
+  — the same correlated shape `some` already emits with `EXISTS`. The inner
+  `where` is the filtered count `_count` in `include` already accepts.
+  Footprint: a child-table predicate, which the membership machinery already
+  handles for `some` / `none`. `specs/aggregates.md` gains the operator and its
+  live-query rule.
+
+### B39 — Two missing guides: testing, and typing app code
+
+- **What a user hits:** no guide covers testing an application that uses cosmo —
+  the transaction-per-test pattern (`$transaction()` manual form, `$rollback` at
+  the end, so no commit ever reaches the live engine), fixtures through
+  `cosmo seed`, a scratch database per suite the way `tests/integration/` does
+  it, or asserting SQL with `toSQL()` instead of a database. Nor does one show
+  how to type app code around queries: `Result`, `CreatePayload`, `Where` are
+  exported (`src/types/results.ts`, `inputs.ts`) and `CreatePayload` appears
+  once (`docs/validators.md`), but a component prop typed as "the row
+  `findMany({ include })` returns" — Prisma's `PostGetPayload`, Drizzle's
+  `$inferSelect` — is demonstrated nowhere.
+- **Candidate fix:** `docs/testing.md` and `docs/typing.md` (or one section in
+  `from-prisma.md` for the payload types), snippets checked against
+  `examples/blog/` by `deno task check:docs` like every other guide.
+
+### B40 — Comments from the database as JSDoc
+
+- **What a user hits:** `COMMENT ON TABLE` / `COMMENT ON COLUMN` is where teams
+  document a schema; `pull` already reads both (`obj_description` /
+  `col_description` in `src/cli/introspect.ts`,
+  `IntrospectedColumn.description`) and then drops them — the emitted base
+  interfaces carry no doc comments, so hover in an editor shows only the tag.
+- **Candidate fix:** render `description` as a `/** … */` block above the
+  interface and each property in `src/cli/emit.ts` (and on `--classes` output),
+  escaped for `*/`. A changed comment shows up in the re-pull diff like any
+  other change and never reaches the metadata artifact or `sourceHash`. Small.
+
+### B41 — `groupBy` offset pagination
+
+- **What a user hits:** a `groupBy` over a high-cardinality key (per-author
+  totals) returns every group; Prisma's `groupBy` takes `take` / `skip`.
+  `GroupByQuery` (`src/types/query.ts`) has `orderBy` and `having` but no `page`
+  / `pageSize`; `pagination.md` rules out cursors on `groupBy`, not the offset
+  spelling.
+- **Candidate fix:** `page` / `pageSize` on `GroupByQuery` with the `findMany`
+  rule (`orderBy` required to paginate), `LIMIT` / `OFFSET` after `HAVING`. Low
+  value; listed because it is the one Prisma `groupBy` knob missing.
+
+Needs a decision, not buildable as written: **live-query framework bindings** (a
+`useLiveQuery` for React, a store for Svelte / Vue). A `Subscription` is an
+emitter of full results (`docs/live-queries.md`), enough to write a hook in ten
+lines, but shipping one means a second package, an SSR story and a position on
+B29 (deltas) — ask before building.
 
 Cut by decision, not gaps (users will still ask): RLS / session context,
 `findFirst` / `*OrThrow`, `$extends` / middleware, generated migrations, a split
