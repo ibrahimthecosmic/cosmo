@@ -122,12 +122,14 @@ allowBuilds:
   postgres: true # the fork regenerates its cjs/deno/cf outputs
 ```
 
-The repository is private, and because cosmo builds on install (`prepare`), pnpm
-clones it with git rather than downloading a tarball — over SSH by default. Your
-git therefore needs access to the repo: an SSH key on a developer machine; in
-CI, route GitHub over HTTPS with a token instead (the `example` job in
+The repository is private, so pnpm cannot take the codeload tarball path it uses
+for public git dependencies — it sends no credentials to that URL — and clones
+with git instead, over SSH by default. Your git therefore needs access to the
+repo: an SSH key, or GitHub routed over HTTPS with a token, which works the same
+on a developer machine as it does in CI (the `example` job in
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) shows the three
-`insteadOf` rewrites).
+`insteadOf` rewrites). Committing a prebuilt `dist/` would not change this: the
+clone follows from the repo being private, not from the `prepare` script.
 
 The `prepare` script compiles `dist/` at install time, so git installs work
 directly on Node (≥ 26). Deno projects use the same `package.json` dependency

@@ -12,26 +12,36 @@ comes after the milestones.
 
 ## Install and distribution
 
-### B5 — Private repo: pnpm installs need SSH or a token
+Closed 2026-09-12: **B5** (private-repo installs). The distribution story is
+decided — cosmo stays private, so the two public options (a public repository,
+an npm publish) are out, and a consumer needing git access to the repo is a
+property of the distribution rather than a defect. The third option, a prebuilt
+`dist/` on a release branch, was **measured and dropped**: B5's premise was
+wrong. It read pnpm's git clone as a consequence of the `prepare` script ("no
+codeload tarball"), but a probe against pnpm 11.5.2 shows the determinant is
+public vs private, not `prepare` and not the kind of ref:
 
-- **Found:** 2026-09-03, isolated install with SSH disabled.
-- **What a user hits:** `pnpm add cosmo@github:…` fails on any machine without
-  GitHub credentials: cosmo's `prepare` script forces pnpm to clone with git (no
-  codeload tarball), the private repo rejects the anonymous HTTPS probe, and
-  pnpm falls back to — and records in the lockfile — `git@github.com:`.
-- **Done:** README states the requirement; the CI `example` job routes GitHub
-  over HTTPS with the workflow token via three `insteadOf` rewrites.
-- **Decided 2026-09-12:** cosmo stays private. Both public options are out — no
-  public repository, no npm publish — so a consumer needing git access to the
-  repo (an SSH key on a developer machine, HTTPS + a token in CI) is a property
-  of the distribution story rather than a defect, and the README's requirement
-  stands as written.
-- **Open (narrowed):** one lever is left — a prebuilt `dist/` on a release
-  branch. With no `prepare` there is nothing to build at install, which removes
-  the two `pnpm-workspace.yaml` settings consumers must add today and lets pnpm
-  take the tarball path instead of a git clone. Unprobed: whether a private
-  repo's tarball resolves for pnpm with a token alone. Worth doing when a second
-  consumer appears; nothing is blocked on it today.
+- The **private** repo on a branch with `dist/` committed and no `prepare` still
+  resolved to `git+https://…` — a clone. Removing `prepare` moved nothing.
+- The **public** driver fork resolved to
+  `https://codeload.github.com/…/tar.gz/<sha>` — a tarball — on a tag _and_ on a
+  branch ref, **despite having its own `prepare`**, which pnpm simply runs after
+  extracting.
+
+So while cosmo is private the codeload path is unreachable whatever the package
+looks like: pnpm does not send credentials to that URL, and git is the only
+fetch it can authenticate. A release branch would therefore buy no credential
+simplification at all — only the install-time `tsc` (a cold install measured
+21.2 s with the build, 9.2 s from a prebuilt branch) and one of the three
+`pnpm-workspace.yaml` lines consumers add. The other two are the driver fork's,
+not cosmo's: it is a git-hosted subdependency that builds on install, so
+`blockExoticSubdeps: false` and `allowBuilds: postgres: true` stay regardless.
+Not worth a release process that commits build output per tag and can go stale;
+reopen if cold-install time ever matters. Also verified in the same probe: a
+token over HTTPS (three `insteadOf` rewrites, no SSH key) installs the private
+repo on a developer machine exactly as it does in CI — the credential
+requirement is a token _or_ a key, not a key, and the README now says why the
+clone happens.
 
 ## Feature gaps (assessment 2026-09-12, vs Prisma / Drizzle)
 
