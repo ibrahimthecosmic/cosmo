@@ -62,6 +62,71 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Transport filtering (backlog B36, 2026-09-12)
+
+`specs/subscriptions.md` gained "Transport filtering"; the change in cosmo is
+one option on the instance `createClient` builds
+(`subscribe_tables: (schema, table) => engine.watches(tableKey(schema, table))`,
+`src/client/mod.ts`). The client's replication connection now decodes only the
+tables its live queries are watching: a change to anything else is dropped as
+its relation id is read, before a tuple is parsed. The publication stays the
+whole model set — it is shared server state — and the trie is usually a fraction
+of it.
+
+**It changes no behaviour, by construction.** The predicate is the test
+`consume()` already applied to every change (routed through `byTable`, or
+dropped), moved ahead of decoding. The fork still fires a transaction whose
+changes were all filtered, with an empty iterator, so commit LSN, `xid` and the
+durable slot's ack are untouched. One nuance, probed on both servers rather than
+assumed: **PG 16 sends nothing for a transaction with no changes for the
+publication, PG 14 sends `BEGIN`/`COMMIT`** (15 added the skip), and the fork
+fires those as empty events whenever a filter is set — so on PG ≤ 14 the
+`transactions` / `lagMs` counters widen to include transactions that touched
+nothing published. Counting empty iterators is the right side to err on: the
+alternative (skip empty ones) would stop counting the transactions whose changes
+were filtered, which is a real undercount on every server.
+
+**The hazard the backlog flagged was real, and a probe confirmed it.** The fork
+took a relation's verdict when pgoutput announced it (`R`) and remembered it —
+and pgoutput announces each relation once per walsender session. A table
+registered _after_ its `R` went by (the normal case: live queries come and go)
+could never be decoded again on that connection. The mark would never arrive and
+the query would sit on the rows it first read: silent staleness, the worst
+failure this codebase has. The backlog offered two ways out — reconnect on every
+widen, or fix the fork.
+
+**Reconnect-on-widen was rejected once the cost was clear**, and it was not
+cheap after all: cosmo shares one instance between queries and replication, so
+there is no way to re-establish just the stream without `sql.close()` on the
+whole pool; and with the default temporary slot every reconnect reports
+`resumed: false`, which marks _every_ registered query stale — a refresh storm
+per newly watched table, exactly during an app's warm-up burst.
+
+**So the fork was fixed** (`43737f1`, **v3.8.1**): an array is a constant and
+keeps its remembered verdict (the relay's zero-cost path), a **predicate is
+asked per change** in the relation lookup I/D/U/T already do — still before a
+single tuple is decoded — and the relation's columns are kept instead of
+skipped, so a table can become interesting later. This is what the fork's own
+README already promised ("the place to narrow a stream per connection, or to
+change what you watch at runtime"); the implementation just never delivered the
+second half. Fork regression test: widen the set after the relation has been
+announced, then narrow it again.
+
+- **Only instances cosmo builds are narrowed** — `connection: '<url>'` and the
+  `{ primary }` of a replica set. A caller's own `Sql` may carry subscribers of
+  its own and `subscribe_tables` narrows the whole stream, so cosmo leaves it
+  alone (documented in `docs/live-queries.md`).
+- **Test**: `live_test.ts` "the transport decodes only the tables the trie
+  watches" — the predicate's answers before/after registering and after
+  destroying, plus the end-to-end widen: write to `big_refs` while unwatched
+  (that is where its relation is announced), then subscribe to it and write
+  again. Against fork 3.8.0 that step times out; the same check in the fork's
+  own suite fails without the fix.
+- **Green:** `deno task check`, `pnpm run build`, `fmt --check`, `lint`,
+  `check:docs` (135 snippets), `test:coverage` (gate OK, 46 gated files, 319
+  tests), `pnpm test` 719/719, `bun test tests/unit` 263/263, `test:workers`.
+  The fork's own suite: 277 ✅ / 0 failed (9 locally impossible tests skipped).
+
 ## Read replicas (backlog B21, 2026-09-12)
 
 `specs/read-replicas.md`, `docs/read-replicas.md`, `src/client/replicas.ts`,

@@ -209,6 +209,16 @@ Writes through the same client are additionally marked at commit time from the
 statement's own row images, so a self-write reaches its subscriptions without
 waiting for replication. Writes from anywhere else arrive through the stream.
 
+The publication covers every model table, but a client decodes only the tables
+its live queries are actually watching right now: cosmo narrows its own
+replication connection to the footprint tables, so a change to anything else is
+dropped before its row is parsed, and a table starts being decoded the moment a
+subscription registers it. Nothing about refreshes changes — it is the same
+test, applied earlier and more cheaply. This applies to the connection cosmo
+opens for you (`connection: '<url>'`); hand `createClient` a driver instance you
+built yourself and the whole publication is decoded, because that stream may
+carry subscribers of your own.
+
 ## Throttling
 
 A stale subscription refreshes at most once per **throttle window** and at least

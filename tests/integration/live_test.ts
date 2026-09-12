@@ -3077,6 +3077,69 @@ test('M4 live queries', async (t) => {
         },
       );
 
+      // ---------------- transport filtering (plans/backlog.md B36) -------
+
+      await t.step(
+        'the transport decodes only the tables the trie watches',
+        async () => {
+          const filtered = createClient({
+            cache: CACHE_OPTIONS,
+            connection: url,
+            metadata,
+            custom: custom as never,
+            subscribe: { throttle: 30 },
+          }) as Loose;
+          // What cosmo hands the fork (specs/subscriptions.md "Transport
+          // filtering"): the trie's table set, asked per change.
+          const decodes = (filtered.$execute.options as Loose)
+            .subscribe_tables as (schema: string, table: string) => boolean;
+          assert(!decodes('public', 'labels'), 'nothing watched yet');
+          const labels = watch(
+            filtered.label.count({ subscribe: true }),
+            'filtered',
+          );
+          await labels.seen('data');
+          assert(decodes('public', 'labels'), 'a registered table decodes');
+          assert(
+            !decodes('public', 'big_refs'),
+            'an unregistered one does not',
+          );
+          // This client's own stream races the first write — poll.
+          const before = labels.count('data');
+          let n = 0;
+          while (labels.count('data') === before) {
+            await admin`insert into labels (name) values (${'b36-' + n++})`;
+            await sleep(250);
+            assert(n < 30, 'filtered client never went live');
+          }
+          // pgoutput announces each relation once per session: big_refs is
+          // announced *here*, while the predicate still says no.
+          await admin`insert into big_refs (user_id) values (1)`;
+          await sleep(300);
+          // Registering it now must be honored from its very next change. A
+          // verdict remembered at announcement time (fork < 3.8.1) is silent
+          // staleness: the mark never arrives and this query sits on the rows
+          // it first read, forever.
+          const refs = watch(
+            filtered.bigRef.count({ subscribe: true }),
+            'widened',
+          );
+          await refs.seen('data');
+          assert(decodes('public', 'big_refs'), 'the set widened');
+          const widened = refs.next('data');
+          await admin`insert into big_refs (user_id) values (1)`;
+          await widened;
+          // …and destroying the last query on a table narrows it again.
+          refs.sub.destroy();
+          assert(!decodes('public', 'big_refs'), 'the set narrowed');
+          labels.sub.destroy();
+          await filtered.$execute.end();
+          // Leave later steps' data untouched.
+          await admin`delete from big_refs`;
+          await admin`delete from labels where name like 'b36-%'`;
+        },
+      );
+
       // ---------------- M6: include precision ----------------
 
       await t.step(

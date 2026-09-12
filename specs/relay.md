@@ -129,11 +129,13 @@ own pool.
 
 ### The fork's contract (**shipped in fork 3.8.0**, tracked there)
 
-Two additions to `sql.subscribe('transaction')`, both instance options, both
-used by the relay only. Both landed in fork 3.8.0 — issues
+Two additions to `sql.subscribe('transaction')`, both instance options. Both
+landed in fork 3.8.0 — issues
 [#4](https://github.com/ibrahimthecosmic/postgres/issues/4) and
 [#5](https://github.com/ibrahimthecosmic/postgres/issues/5) — and cosmo pins
-that release, so nothing in this section waits on the driver any more:
+that release, so nothing in this section waits on the driver any more.
+`subscribe_raw` is the relay's alone; `subscribe_tables` is already used in
+direct mode (`subscriptions.md` "Transport filtering"):
 
 1. **`subscribe_tables`**: an array of `schema.table` names or a predicate
    `(schema, table) => boolean`. Insert/update/delete messages whose relation
@@ -142,7 +144,11 @@ that release, so nothing in this section waits on the driver any more:
    of whose changes were skipped still fires (empty iterator, then COMMIT) so
    the relay's position watermark advances. The relay derives the list from the
    watch sets of its connections (union), so the fork never decodes a tuple no
-   app wants even if the publication is broader than the model set.
+   app wants even if the publication is broader than the model set. That union
+   moves as connections come and go, which is why the predicate form is asked
+   **per change** rather than once per relation (fork ≥ 3.8.1): pgoutput
+   announces a relation once per session, so a remembered verdict would freeze
+   the relay's watch set at whatever it was when each table first changed.
 2. **`subscribe_raw: true`**: rows are delivered undecoded — each column value
    is the pgoutput text (`string`), SQL `null`, or `undefined` for an unchanged
    TOASTed column — and `relation.columns[i].type` / `.atttypmod` carry the type
@@ -475,5 +481,6 @@ const client = createClient<Models>({
   (`reset`), backlog cap close, `401` on a bad token, `/healthz` states,
   publication reconcile (add, drop, `--narrow`, `--all-tables`, partitioned
   model receiving leaf changes), the widened table check.
-- The fork's two options shipped in fork 3.8.0 and cosmo already pins that
-  release, so the relay has no driver work in front of it.
+- The fork's two options shipped in fork 3.8.0, and 3.8.1 made the predicate
+  form a per-change question (which a moving watch-set union needs); cosmo pins
+  3.8.1, so the relay has no driver work in front of it.

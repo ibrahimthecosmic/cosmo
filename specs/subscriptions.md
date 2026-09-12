@@ -78,6 +78,43 @@ on:
 - One slow consumer pauses the single replication stream for all (head-of-line
   blocking).
 
+### Transport filtering
+
+The publication is server state shared by every consumer of the slot: it covers
+every model table, which on a write-heavy database is far more than the tables
+any one process is watching. The stream is narrowed **per connection** instead,
+with the fork's `subscribe_tables` — cosmo hands it a predicate over the
+registration index (`byTable`, the trie's table set), so a change to a table no
+live query watches is dropped as its relation id is read, before a single tuple
+is decoded.
+
+- **It changes no behaviour.** The predicate is exactly the test the consumer
+  already applies to every change ("routed through the trie, or dropped"), moved
+  ahead of decoding. A transaction whose changes were all filtered still fires
+  with an empty iterator, so commit `lsn`, `xid` and the durable slot's ack are
+  unaffected; `changes` counts trie hits either way. One measured nuance: from
+  **PostgreSQL 15** the server drops a transaction with no changes for the
+  publication before it reaches the wire, but **14 and older send every
+  `BEGIN`/`COMMIT`**, and the fork surfaces those as empty events whenever a
+  filter is set — so on such a server `transactions` and `lagMs` also count
+  transactions that touched nothing cosmo publishes. A counter widening, not a
+  behaviour change.
+- **The predicate is asked per change, not once per relation.** pgoutput
+  announces each relation once per walsender session. A verdict taken at
+  announcement time and remembered would mean a table registered _later_ — the
+  normal case, since live queries come and go as an app runs — could never be
+  decoded again on that connection: the mark would never arrive and the query
+  would sit on the rows it first read. That is silent staleness, so it is a
+  requirement on the driver, not an optimization: fork **≥ 3.8.1**, where an
+  array is a constant (resolved once per relation) and a predicate is a live
+  question. Narrowing, when the last query on a table is destroyed, is free and
+  equally immediate.
+- **Only instances cosmo builds are narrowed** — the `connection: '<url>'` form
+  and the `{ primary }` of a replica set. A caller's own `Sql` may carry
+  subscribers of its own, and `subscribe_tables` narrows the whole stream; on
+  such an instance the transport decodes everything the publication sends, as
+  before, and the consumer drops what the trie does not route.
+
 ### Registration
 
 Creating a subscription compiles the query (`query-compilation.md`) and

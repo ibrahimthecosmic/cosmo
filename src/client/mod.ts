@@ -206,12 +206,28 @@ export function createClient<
   // Pools cosmo opens are the only ones it ever ends
   // (specs/client-lifecycle.md); a caller's instance is theirs.
   const owned: Sql[] = [];
+  // The engine fills this in below — before anything can subscribe, which is
+  // the only thing that ever asks the predicate.
+  const transport: { engine?: LiveEngine } = {};
   const open = (target: string | Sql, primary: boolean): Sql => {
     if (typeof target !== 'string') return target;
     // Only the primary ever subscribes.
     const built = postgres(
       target,
-      primary ? { publications: publication } : {},
+      primary
+        ? {
+          publications: publication,
+          // The transport decodes only what the trie watches
+          // (specs/subscriptions.md "Transport filtering"): exactly the
+          // test consume() applies to every change, moved ahead of tuple
+          // decoding. The fork asks a predicate per change, so a table
+          // registered later is honored from its next change on. An
+          // instance cosmo did not build is left alone — it may carry
+          // subscribers of its own, and this narrows the whole stream.
+          subscribe_tables: (schema: string, table: string) =>
+            transport.engine!.watches(tableKey(schema, table)),
+        }
+        : {},
     );
     owned.push(built);
     return built;
@@ -246,6 +262,7 @@ export function createClient<
     concurrency: options.subscribe?.concurrency ?? LIVE_DEFAULTS.concurrency,
     counters,
   });
+  transport.engine = engine;
   // The client scope's self-write sink: images of a committed statement go
   // straight to the engine (specs/subscription-selfwrite.md).
   const selfWrite: SelfWriteContext | undefined =

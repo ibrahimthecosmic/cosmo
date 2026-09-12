@@ -56,33 +56,15 @@ index holds no rows" non-goal of `subscriptions.md`.
   (WebSocket fan-out, text+OID values decoded by the app, ack on fan-out,
   bounded replay buffer, per-connection table filtering). **Its fork half is
   done**: `subscribe_tables` and `subscribe_raw` shipped in fork **3.8.0**
-  (issues [#4][relay-tables] / [#5][relay-raw], pinned here 2026-09-12), so step
-  2 waits only on a deployment that needs it — one that passes ~10 live-query
-  instances per database, needs serverless consumers, or must keep `REPLICATION`
-  off app roles. Step 3 (matching inside the relay) stays future work in that
-  spec.
+  (issues [#4][relay-tables] / [#5][relay-raw], pinned here 2026-09-12) and
+  **3.8.1** made the predicate form a per-change question, which the relay's
+  moving watch-set union needs as much as B36 did, so step 2 waits only on a
+  deployment that needs it — one that passes ~10 live-query instances per
+  database, needs serverless consumers, or must keep `REPLICATION` off app
+  roles. Step 3 (matching inside the relay) stays future work in that spec.
 
 [relay-tables]: https://github.com/ibrahimthecosmic/postgres/issues/4
 [relay-raw]: https://github.com/ibrahimthecosmic/postgres/issues/5
-
-### B36 — Direct mode could filter decode with `subscribe_tables` (candidate)
-
-- **Found:** 2026-09-12, reading what fork 3.8.0 shipped for the relay.
-- **What a user hits:** a client's transport decodes every change of every
-  published table, even tables no live query is watching — the publication is
-  the whole model-covered set, the trie is usually a fraction of it. On a
-  write-heavy database that is the transport's main cost, spent on rows the
-  matcher drops immediately.
-- **Candidate fix:** pass the trie's table set as `subscribe_tables` (a
-  predicate, so it reads current state) when the transport starts.
-- **Why it is not just a switch:** the fork decides per relation when the `R`
-  message arrives and remembers the verdict; pgoutput sends `R` once per
-  relation per walsender session. A table that becomes watched _after_ its `R`
-  went by would stay filtered — silently stale live queries, the worst failure
-  this codebase can have. So it needs either a reconnect whenever the set widens
-  (cheap and safe: the slot resumes, `resumed: true`), or a fork follow-up that
-  re-evaluates a remembered relation when the set changes. Narrowing is always
-  safe and needs nothing.
 
 ### B28 — Keyed partial refresh (needs a decision)
 
@@ -110,23 +92,32 @@ index holds no rows" non-goal of `subscriptions.md`.
 - **Why it is a decision:** a cache holds rows; own spec, separate from the
   live-query contract.
 
-Suggested order: the B22 relay waits for a deployment that needs it; **B36**
-(direct-mode `subscribe_tables`) is the next spec-neutral win, and B28–B30 need
-a product decision before anything can be built. Landed 2026-09-12: **B21**
-(read replicas — `connection: { primary, replicas }`, round-robin reads,
-`client.$primary` for read-your-writes, connection-level failover with a
-cooldown park, and the commit-LSN barrier a live refresh proves before it will
-read a standby; `specs/read-replicas.md`, `docs/read-replicas.md`,
-`src/client/replicas.ts`. The failover discriminator is `syscall`, not the
-driver's `CONNECTION_*` codes — a host that is down raises a raw Node socket
-error, which a probe caught and the first draft would have missed), **B35** (a
-query cancelled while parked in a `begin` / `reserve` scope's local queue
-stalled that scope forever — reproduced from a cursor inside the scope, which is
-all it takes to park the connection in `full`; fixed in the fork as `8f173fe`
-and released as **v3.8.0** with the relay's two subscribe options, no cosmo code
-change, [issues #3–#5][fork-issues]), and with it the fork half of the relay.
-Landed 2026-09-10: B16 (payload validators — `createValidators` over the
-metadata artifact, Standard Schema v1, no codegen and no Zod dependency;
+Suggested order: the B22 relay waits for a deployment that needs it, and B28–B30
+need a product decision before anything can be built — nothing here is buildable
+today. Landed 2026-09-12: **B36** (direct-mode `subscribe_tables` — cosmo
+narrows its own replication connection to the trie's table set, so a change to
+an unwatched table is dropped before its row is parsed; `specs/subscriptions.md`
+"Transport filtering". The candidate fix's hazard was real and was confirmed by
+probe: the fork took a relation's verdict when pgoutput announced it and
+remembered it, so a table registered later could never be decoded again on that
+connection — silent staleness. Rather than reconnect on every widen, the fork
+now asks a _predicate_ per change and remembers only the array form's verdict,
+which is what its own README already promised ("change what you watch at
+runtime"); fixed as `43737f1` / **v3.8.1**), **B21** (read replicas —
+`connection: { primary, replicas }`, round-robin reads, `client.$primary` for
+read-your-writes, connection-level failover with a cooldown park, and the
+commit-LSN barrier a live refresh proves before it will read a standby;
+`specs/read-replicas.md`, `docs/read-replicas.md`, `src/client/replicas.ts`. The
+failover discriminator is `syscall`, not the driver's `CONNECTION_*` codes — a
+host that is down raises a raw Node socket error, which a probe caught and the
+first draft would have missed), **B35** (a query cancelled while parked in a
+`begin` / `reserve` scope's local queue stalled that scope forever — reproduced
+from a cursor inside the scope, which is all it takes to park the connection in
+`full`; fixed in the fork as `8f173fe` and released as **v3.8.0** with the
+relay's two subscribe options, no cosmo code change,
+[issues #3–#5][fork-issues]), and with it the fork half of the relay. Landed
+2026-09-10: B16 (payload validators — `createValidators` over the metadata
+artifact, Standard Schema v1, no codegen and no Zod dependency;
 `specs/validators.md`, `docs/validators.md`), B33 (the fork's `query.cancel()`
 returns the CancelRequest's promise, release v3.7.4, and cosmo swallows it in
 `execute.ts`) — which opened B34. Landed 2026-09-11: B20 (`cosmo seed` — a
