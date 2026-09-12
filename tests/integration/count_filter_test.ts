@@ -209,6 +209,67 @@ test('relation _count in where', async (t) => {
         });
 
         await t.step(
+          'the inner where reaches translated columns in the query lang',
+          async () => {
+            // Article 1 is 'Hello' in en and 'Halo' in bn; the count
+            // subquery joins the shadow table the way a read does, in the
+            // query's language.
+            assertSame(
+              ids(
+                await client.user.findMany({
+                  where: {
+                    Articles: {
+                      _count: {
+                        gte: 1,
+                        where: { title: { contains: 'Hello' } },
+                      },
+                    },
+                  },
+                  select: { id: true },
+                }),
+              ),
+              [1],
+              'default language',
+            );
+            assertSame(
+              ids(
+                await client.user.findMany({
+                  where: {
+                    Articles: {
+                      _count: {
+                        gte: 1,
+                        where: { title: { contains: 'Halo' } },
+                      },
+                    },
+                  },
+                  select: { id: true },
+                  lang: 'bn',
+                }),
+              ),
+              [1],
+              'bn',
+            );
+            assertSame(
+              ids(
+                await client.user.findMany({
+                  where: {
+                    Articles: {
+                      _count: {
+                        gte: 1,
+                        where: { title: { contains: 'Halo' } },
+                      },
+                    },
+                  },
+                  select: { id: true },
+                }),
+              ),
+              [],
+              'the bn title is not visible in en',
+            );
+          },
+        );
+
+        await t.step(
           'live: a change on the counted table moves membership',
           async () => {
             const events: Loose[] = [];
