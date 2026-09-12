@@ -76,15 +76,16 @@ client.post.findMany({ where: { publishedAt: null } });
 
 ### Operator names
 
-| Prisma                                          | cosmo                                                                                                     |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `equals`, `not`                                 | `eq`, `neq` (`NOT: { … }` negates a whole operator object)                                                |
-| `contains` + `mode: 'insensitive'`              | `iLike: '%x%'` (`contains` stays case-sensitive)                                                          |
-| `has`, `hasEvery`, `hasSome`, `isEmpty` (lists) | `contains: [x]`, `contains: [...]`, `overlap: [...]`, `length: { eq: 0 }`                                 |
-| `path: ['a', 'b'], equals: 1` (JSON)            | `{ as: 'object', where: { filter: { key: 'a', condition: … } } }`, typed from the column's declared shape |
-| `is` / `isNot` on a to-one relation             | nest the filter directly; `null` tests absence                                                            |
-| `some` / `every` / `none`                       | same                                                                                                      |
-| `AND` / `OR` / `NOT`                            | same; `AND`/`OR` take one object or an array                                                              |
+| Prisma                                          | cosmo                                                                                                                        |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `equals`, `not`                                 | `eq`, `neq` (`NOT: { … }` negates a whole operator object)                                                                   |
+| `contains` + `mode: 'insensitive'`              | `iLike: '%x%'` (`contains` stays case-sensitive)                                                                             |
+| `has`, `hasEvery`, `hasSome`, `isEmpty` (lists) | `contains: [x]`, `contains: [...]`, `overlap: [...]`, `length: { eq: 0 }`                                                    |
+| `path: ['a', 'b'], equals: 1` (JSON)            | `{ as: 'object', where: { filter: { key: 'a', condition: … } } }`, typed from the column's declared shape                    |
+| `is` / `isNot` on a to-one relation             | nest the filter directly; `null` tests absence                                                                               |
+| `some` / `every` / `none`                       | same                                                                                                                         |
+| (no equivalent)                                 | `Comments: { _count: { gte: 3 } }` filters by how many related rows match — a number, the number operators, an inner `where` |
+| `AND` / `OR` / `NOT`                            | same; `AND`/`OR` take one object or an array                                                                                 |
 
 ```ts
 await client.post.findMany({
@@ -99,6 +100,24 @@ await client.post.findMany({
     Comments: { none: { body: { contains: 'spam' } } },
   },
 });
+```
+
+### Filtering by a relation's count
+
+Prisma can test that related rows exist (`some`) or do not (`none`); it cannot
+say "at least three". cosmo's relation filter takes `_count`: a number for
+exactly that many, the number operators otherwise, and an inner `where` to count
+only the rows that match it.
+
+```ts
+await client.post.findMany({
+  where: {
+    Comments: { _count: { gte: 3, where: { body: { contains: '?' } } } },
+  },
+});
+await client.author.findMany({ where: { Posts: { _count: 0 } } }); // no posts at all
+// @ts-expect-error a count is never null
+client.post.findMany({ where: { Comments: { _count: { isNull: true } } } });
 ```
 
 ### Ordering is one object

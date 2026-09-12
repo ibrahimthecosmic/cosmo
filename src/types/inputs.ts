@@ -111,10 +111,24 @@ export type LogicalOperator<Model> = {
   $sql?: RawFragment<Model> | RawFragment<Model>[];
 };
 
+// Filtering by a relation's count (specs/aggregates.md): a number is
+// "exactly n"; the operator form takes the number operators, an inner
+// `where` so only matching related rows count, and the counted relation's
+// soft-delete flags. A count is never null and needs no nested logic — the
+// parent filter's AND/OR/NOT do that — so those keys are omitted.
+export type RelationCountFilter<Model> =
+  | number
+  | (
+    & Omit<NumberOperators<number>, 'isNull' | 'AND' | 'OR' | 'NOT'>
+    & { where?: Where<Model> }
+    & DeletedFilter<Model>
+  );
+
 export type ArrayRelationOperator<Model> = {
   some?: Where<Model>;
   none?: Where<Model>;
   every?: Where<Model>;
+  _count?: RelationCountFilter<Model>;
 };
 
 // ---------------------- Selection -------------------------

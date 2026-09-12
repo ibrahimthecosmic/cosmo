@@ -415,3 +415,44 @@ test('where: JSON rejects unknown operators and empty filter conditions', () => 
     'vacuous json filter',
   );
 });
+
+test('where: a relation _count is a correlated count compared through the number roster', () => {
+  // specs/aggregates.md: the `some` join geometry with count(*) in place of
+  // exists; a plain number is equality; the counted relation keeps its
+  // soft-delete guard unless the filter's flags say otherwise.
+  assertSql(
+    whereSql('user', { posts: { _count: { gte: 3 } } }),
+    '(select count(*) from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
+      '"t1"."deleted_at" is null) >= $1',
+    [3],
+    'gte',
+  );
+  assertSql(
+    whereSql('user', { posts: { _count: 2 } }),
+    '(select count(*) from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
+      '"t1"."deleted_at" is null) = $1',
+    [2],
+    'plain number is equality',
+  );
+  assertSql(
+    whereSql('user', {
+      posts: {
+        _count: { lt: 5, where: { published: true }, withDeleted: true },
+        some: { title: 'x' },
+      },
+    }),
+    '(select count(*) from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
+      '"t1"."published" = $1) < $2 and ' +
+      'exists (select 1 from "public"."posts" as "t2" where "t0"."id" = "t2"."author_id" and ' +
+      '"t2"."deleted_at" is null and "t2"."title" = $3)',
+    [true, 5, 'x'],
+    'inner where, withDeleted, beside some',
+  );
+  assertSql(
+    whereSql('post', { tags: { _count: { gt: 0 } } }),
+    '(select count(*) from "public"."post_tags" as "t2" join "public"."tags" as "t1" on ' +
+      '"t2"."tag_id" = "t1"."id" where "t0"."id" = "t2"."post_id") > $1',
+    [0],
+    'through relation',
+  );
+});

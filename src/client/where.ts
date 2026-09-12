@@ -924,6 +924,57 @@ function existsRelation(
   return options.negate === true ? sql`not ${exists}` : exists;
 }
 
+/** `_count` on a list relation (specs/aggregates.md): the `some` join
+ * geometry with `count(*)` in place of `exists`, compared through the
+ * number roster the `having` compiler uses — a plain number is equality.
+ * The filter object's own `where` narrows the counted rows; its soft-delete
+ * flags apply to the counted relation. */
+function countRelation(
+  ctx: Ctx,
+  scope: Scope,
+  relation: RelationMeta,
+  filter: unknown,
+  at: Path,
+): Fragment {
+  const { sql } = ctx;
+  const object = typeof filter === 'object' && filter !== null
+    ? filter as Record<string, unknown>
+    : undefined;
+  const { where: innerWhere, withDeleted, onlyDeleted, ...condition } =
+    object ?? {};
+  const { target, from, joined } = relationJoin(
+    ctx,
+    scope,
+    relation,
+    relation.target,
+  );
+  const preds: Fragment[] = [joined];
+  const softDelete = softDeletePredicate(ctx, target, {
+    withDeleted,
+    onlyDeleted,
+  });
+  if (softDelete !== undefined) preds.push(softDelete);
+  const inner = compileWhere(
+    ctx,
+    target,
+    innerWhere as Record<string, unknown> | undefined,
+    [...at, 'where'],
+  );
+  if (inner !== undefined) preds.push(inner);
+  const i18n = i18nLateral(ctx, target);
+  const source = i18n === undefined ? from : sql`${from} ${i18n}`;
+  const count = sql`(select count(*) from ${source} where ${
+    joinFragments(ctx, preds, ' and ')
+  })`;
+  return compileValueCondition(
+    ctx,
+    count,
+    NUMBER_COLUMN,
+    object === undefined ? filter : condition,
+    at,
+  );
+}
+
 function relationPredicate(
   ctx: Ctx,
   scope: Scope,
@@ -984,6 +1035,8 @@ function relationPredicate(
             { negate: true, negateInner: true },
           ),
         );
+      } else if (key === '_count') {
+        preds.push(countRelation(ctx, scope, relation, inner, innerAt));
       } else {
         throw new CosmoError(`cosmo: unknown relation filter '${key}'`);
       }

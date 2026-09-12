@@ -39,32 +39,22 @@ caller-supplied `Sql`. Checked and found decided: bulk and nested `upsert`,
 `maxWait` / whole-transaction timeout, aggregates over relation columns,
 `$connect` / health checks, `$raw` with `subscribe`.
 
-Landed 2026-09-12: **B37** (row locking — `lock` on `findOne` / `findMany`,
-typed onto a transaction's clients through an `InTx` parameter on `BaseClient`,
-compiled as a root-only `for <mode> of "t0"` after the limits; and the claim
-form of `updateMany` / `deleteMany`: `limit` + `orderBy` + `lock` on the sel
-CTE, always `for update` when bounded; `specs/row-locking.md`, the Transactions
-guide. Probed against Postgres rather than assumed: `for update` inside the
-snapshot CTE, after `limit … offset`, beside `left join lateral` includes and
-through the driver's cursor all execute; `nowait` raises 55P03, so it is
+Landed 2026-09-12: **B38** (relation `_count` in `where` —
+`Comments: { _count: { gte: 3, where?, withDeleted? } }` or a plain number,
+compiled as the `some` join geometry with `count(*)` in place of `exists` and
+compared through the `having` compiler's number roster; the footprint and the
+live matcher needed nothing new, as predicted: the subquery reads the counted
+table through the same scope machinery, and a live e2e shows membership moving
+when the counted table changes; `specs/aggregates.md`, the Prisma guide),
+**B37** (row locking — `lock` on `findOne` / `findMany`, typed onto a
+transaction's clients through an `InTx` parameter on `BaseClient`, compiled as a
+root-only `for <mode> of "t0"` after the limits; and the claim form of
+`updateMany` / `deleteMany`: `limit` + `orderBy` + `lock` on the sel CTE, always
+`for update` when bounded; `specs/row-locking.md`, the Transactions guide.
+Probed against Postgres rather than assumed: `for update` inside the snapshot
+CTE, after `limit … offset`, beside `left join lateral` includes and through the
+driver's cursor all execute; `nowait` raises 55P03, so it is
 `LockTimeoutError`).
-
-### B38 — Filtering by a relation's count
-
-- **What a user hits:** "posts with at least three comments" has no `where`
-  spelling. `some` / `every` / `none` (`src/types/inputs.ts`) test existence;
-  `_count` exists only in `select` / `include` and `orderBy`. The escape is a
-  `$sql` predicate with a hand-written correlated subquery, which also widens
-  the live footprint to the whole child table. Prisma cannot do it either;
-  Drizzle does it with a subquery.
-- **Candidate fix:** `Comments: { _count: { gte: 3 }, where? }` inside a
-  relation filter, compiled as
-  `(SELECT count(*) FROM comments c WHERE c.post_id = root.id AND <where>) >= 3`
-  — the same correlated shape `some` already emits with `EXISTS`. The inner
-  `where` is the filtered count `_count` in `include` already accepts.
-  Footprint: a child-table predicate, which the membership machinery already
-  handles for `some` / `none`. `specs/aggregates.md` gains the operator and its
-  live-query rule.
 
 ### B39 — Two missing guides: testing, and typing app code
 

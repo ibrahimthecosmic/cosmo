@@ -71,6 +71,27 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Relation `_count` in `where` (backlog B38, 2026-09-12)
+
+`specs/aggregates.md` "Filtering by a relation's count". A list relation's
+filter object takes `_count` beside `some` / `none` / `every`
+(`RelationCountFilter`, `src/types/inputs.ts`): a number is "exactly n", the
+operator form is `NumberOperators` minus `isNull` and the nested logic keys,
+plus an inner `where` on the target and the target's soft-delete flags. The
+compile (`where.ts#countRelation`) is `existsRelation`'s join geometry —
+`relationJoin`, the target's soft-delete guard, the inner `where`, the i18n
+lateral — with `(select count(*) …)` in place of `exists (select 1 …)`, then
+`compileValueCondition` over `NUMBER_COLUMN`, the descriptor the `having`
+compiler already uses, so every operator and the plain-value shorthand behave as
+in `having._count._all`.
+
+Nothing changed for live queries, and the pin proves why: the count subquery
+reads the counted table through `colRef` / `scopeFrom`, so the footprint records
+its join key and soft-delete column as counted (the same sets `some` records),
+and the equality-pin walker skips relation predicates as it always did. The e2e
+subscribes to "articles with two or more comments", inserts comments on a third
+article and sees it join, deletes them and sees it leave.
+
 ## Row locking (backlog B37, 2026-09-12)
 
 `specs/row-locking.md`. Two spellings. **`lock` on `findOne` / `findMany`**: the

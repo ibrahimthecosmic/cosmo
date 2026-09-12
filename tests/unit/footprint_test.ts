@@ -827,3 +827,17 @@ test('footprint: groupBy counts by/where/having, not aggregate arguments', () =>
     }],
   ], 'views only feeds sum()');
 });
+
+test('footprint: a relation _count filter reads the counted table like some', () => {
+  const footprint: Footprint = new Map();
+  compileLiveList(ctx({ footprint }), model('user'), {
+    where: { posts: { _count: { gte: 1 } } },
+    pageSize: 10,
+  });
+  assertEq(countSets(footprint), [
+    ['public.users', { counted: true, count: ['id'] }],
+    // The count subquery: join key and soft-delete guard, both counted —
+    // a post appearing or vanishing moves the parent in or out.
+    ['public.posts', { counted: true, count: ['author_id', 'deleted_at'] }],
+  ], 'count filter tables');
+});

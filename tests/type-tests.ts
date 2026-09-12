@@ -5011,3 +5011,53 @@ void client.user.deleteMany({
 });
 // @ts-expect-error the bulk pick is always FOR UPDATE — no mode
 void client.user.deleteMany({ where: {}, lock: { mode: 'update' } });
+
+// ---------------- Relation _count in where (specs/aggregates.md) ---------
+
+// A list relation's filter takes `_count`: a number is "exactly n", the
+// operator form takes the number operators, an inner `where` on the target
+// and the target's soft-delete flags; it composes with some/none/every.
+void client.user.findMany({ where: { Articles: { _count: 3 } } });
+void client.user.findMany({ where: { Articles: { _count: { gte: 3 } } } });
+void client.user.findMany({
+  where: {
+    Articles: {
+      _count: {
+        gte: 3,
+        lt: 10,
+        where: { title: { contains: 'a' } },
+        withDeleted: true,
+      },
+    },
+  },
+});
+void client.user.findMany({
+  where: { Articles: { _count: { eq: 0 }, some: { title: 'x' } } },
+});
+void client.article.findMany({
+  where: { Comments: { _count: { in: [1, 2] } } },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error a count is never null
+    Articles: { _count: { isNull: true } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error no nested logic inside the count — the parent's AND/OR/NOT do that
+    Articles: { _count: { OR: [{ gt: 1 }] } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error unknown key
+    Articles: { _count: { gte: 3, bogus: 1 } },
+  },
+});
+void client.article.findMany({
+  where: {
+    // @ts-expect-error a to-one relation has no count
+    User: { _count: 1 },
+  },
+});

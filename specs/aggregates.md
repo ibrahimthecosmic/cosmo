@@ -41,6 +41,12 @@ has at least one row) unless the column itself is nullable.
 - `aggregate()` results are nullable for `_avg`/`_sum`/`_min`/`_max` (empty set
   ⇒ SQL NULL); `groupBy()` results are non-null unless the column is `Nullable`
   (a group exists only if it has rows). `_count` is never null.
+- A **relation filter takes `_count`** (added 2026-09-12, backlog B38): "posts
+  with at least three comments" is `where: { Comments: { _count: { gte: 3 } } }`
+  — a plain number for equality, the number operators otherwise, an inner
+  `where` to count only matching rows, and the counted relation's soft-delete
+  flags. Compiled as a correlated `(select count(*) …) >= $n`, the shape `some`
+  already emits with `exists`.
 
 ## Non-goals
 
@@ -88,6 +94,47 @@ export type Include<Model, Part = RelationPart<Model>> =
 `_count` obeys the existing `select` XOR `include` rule by living inside both:
 in `select` it is one of the picked fields; in `include` it augments the default
 selection. No new combination rules.
+
+### Filtering by a relation's count (`inputs.ts`, `where.ts`)
+
+`ArrayRelationOperator` — the filter object a list relation takes in `where`,
+beside `some` / `none` / `every` — gains the pseudo-operator:
+
+```ts
+export type RelationCountFilter<Ref> =
+  | number // exactly n
+  | (
+    & Omit<NumberOperators<number>, 'isNull' | 'AND' | 'OR' | 'NOT'>
+    & { where?: Where<Ref> } // count only the related rows matching this
+    & DeletedFilter<Ref> // live rows by default, as everywhere
+  );
+
+export type ArrayRelationOperator<Model> = {
+  some?: Where<Model>;
+  none?: Where<Model>;
+  every?: Where<Model>;
+  _count?: RelationCountFilter<Model>;
+};
+```
+
+A count is never null and needs no nested logic (`AND`/`OR`/`NOT` on the
+relation filter's parent do that), so those keys are omitted. `_count` composes
+with the existence operators in one object: `{ some: P, _count: { lt: 10 } }` is
+"has a P row and fewer than ten rows".
+
+**Compile** (`where.ts#relationPredicate`): the same join geometry as `some` —
+`relationJoin` for the target (or the through table and target), the target's
+soft-delete predicate unless the flags say otherwise, the inner `where` — but
+`(select count(*) from … where …)` instead of `exists (select 1 …)`, then the
+condition through `compileValueCondition` with the count column descriptor the
+`having` compiler uses, so every number operator and the plain-value shorthand
+behave exactly as in `having._count._all`. Polymorphic `BelongsTo` is to-one and
+does not take it.
+
+**Live queries**: the subquery reads the target table through the same scope
+machinery, so the footprint records its table and columns as it does for `some`,
+and the equality-pin walker skips it like every relation predicate — a change on
+the counted table marks the subscription; nothing new to index.
 
 ### `_count` in results (`results.ts`)
 
@@ -337,6 +384,11 @@ The assertions live in the "Aggregates" section of `tests/type-tests.ts`:
 | `_sum` value           | The column's unwrapped type                                                 | `sum(bigint)` overflows `number` silently; keep `bigint` columns `bigint`.                                                                             |
 | `by` arity             | Non-empty tuple, `const`-inferred                                           | `GROUP BY ()` is meaningless here (that's `aggregate()`); the literal tuple powers both `having` and the result's grouped-key half.                    |
 | `aggregate()` `having` | Not added                                                                   | No GROUP BY, no HAVING.                                                                                                                                |
+
+| Relation `_count` in `where` | A pseudo-operator beside `some`/`none`/`every`,
+a correlated `count(*)` | Existence operators cannot say "at least three"; the
+escape was a `$sql` subquery that also widened the live footprint to the whole
+child table. Prisma cannot do it; Drizzle needs a subquery. |
 
 ## Edge cases
 
