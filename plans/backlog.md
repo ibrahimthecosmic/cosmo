@@ -80,11 +80,9 @@ CTE, after `limit … offset`, beside `left join lateral` includes and through t
 driver's cursor all execute; `nowait` raises 55P03, so it is
 `LockTimeoutError`).
 
-Needs a decision, not buildable as written: **live-query framework bindings** (a
-`useLiveQuery` for React, a store for Svelte / Vue). A `Subscription` is an
-emitter of full results (`docs/live-queries.md`), enough to write a hook in ten
-lines, but shipping one means a second package, an SSR story and a position on
-B29 (deltas) — ask before building.
+Decided against 2026-09-13: **live-query framework bindings** — cosmo is
+backend-only (`specs/README.md` "Settled decisions" 4); a `Subscription` is an
+emitter the application adapts to its own UI transport.
 
 Cut by decision, not gaps (users will still ask): RLS / session context,
 `findFirst` / `*OrThrow`, `$extends` / middleware, generated migrations, a split
@@ -132,8 +130,9 @@ index holds no rows" non-goal of `subscriptions.md`.
 ### B29 — Delta emissions (needs a decision)
 
 - **What it would give:** `{ added, removed, changed }` by primary key next to
-  (or instead of) the full result — what browser and React consumers want for
-  large lists over the network.
+  (or instead of) the full result. With cosmo backend-only (decided 2026-09-13),
+  the consumer is the application's own fan-out to its clients; the case for
+  deltas is the size of each emission over that hop, not a UI framework's needs.
 - **Why it is a decision:** requires the previous payload retained per
   subscription; `subscriptions.md` "Emissions: full results".
 

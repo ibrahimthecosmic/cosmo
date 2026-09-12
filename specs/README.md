@@ -108,6 +108,12 @@ the milestone roadmap:
    (surfaces land findMany/findOne/count → paginate/cursor → groupBy/aggregate).
 3. **Introspection SQL gaps** (unique constraints/indexes, generated columns,
    replica identity) are obligations of `pull` in `cli.md`.
+4. **Backend only** (2026-09-13). cosmo runs where the database connection lives
+   — Node, Deno, Bun, workerd — and nowhere else. No browser build, no
+   UI-framework bindings (`useLiveQuery`, Svelte / Vue stores): a `Subscription`
+   is an emitter of full results, and how an application turns that into a UI
+   update is the application's concern. `relay.md`'s "no browser consumers"
+   non-goal is the same decision seen from the transport.
 
 ## Writing a new spec
 
