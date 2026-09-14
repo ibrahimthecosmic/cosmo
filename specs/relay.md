@@ -56,11 +56,13 @@ as future work, not built.
 
 ## Non-goals
 
-- **No matching in the relay.** Registrations, the trie, footprints and share
-  groups stay per client. Table-level filtering is the relay's whole knowledge
-  of what apps want. (Step 3 of the backlog item — "move the trie into the
-  relay" — would ship registrations upstream and is deferred; see "Future
-  work".)
+- **No matching in the relay** — in this spec. Registrations, the trie,
+  footprints and share groups stay per client, and table-level filtering is the
+  relay's whole knowledge of what apps want. Step 3 of the backlog item — the
+  trie in the relay, registrations on the wire, stale marks instead of rows — is
+  designed as a second, opt-in fan-out mode in
+  [`relay-matching.md`](relay-matching.md); everything this spec describes is
+  what that mode is built on and is unchanged by it.
 - **No rows retained, no result state.** The relay buffers _changes_ (recent
   transactions, bounded by bytes) for reconnect replay; it never holds query
   results, and the app never applies replayed changes to rows
@@ -633,12 +635,13 @@ kick.
 
 ## Out of scope / future work
 
-- **Matching in the relay** (backlog B22 step 3): apps register footprints with
-  the relay, which runs one trie per database and sends stale marks
-  (subscription ids + xid + neutrality) instead of transactions. Requires the
-  trie's registration protocol on the wire and a relay-side story for share
-  groups and membership conjuncts. The `tx` frame stays the fallback for apps
-  that opt out.
+- **Matching in the relay** (backlog B22 step 3): designed in
+  [`relay-matching.md`](relay-matching.md) — apps register self-describing
+  footprints, the relay runs one trie per database and sends stale marks
+  (subscription ids + neutrality + keyed rows) instead of rows, opt-in per
+  client. Share groups stay per app; tables carrying dynamic membership
+  conjuncts ride "rows mode" and are matched by the app as today. The `tx` frame
+  stays the default and the fallback.
 - **Relay HA**: a standby that takes the slot when the leader's `active_pid`
   clears; apps with two relay URLs.
 - **Persistent replay buffer** across relay restarts (a file-backed ring), so a
