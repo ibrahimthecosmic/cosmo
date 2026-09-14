@@ -27,6 +27,19 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.4.0 — 2026-09-14.** The invalidation-backed read cache (backlog **B30**,
+  the last open item): `cache: { reads: { ttl, models } }` holds a non-live
+  read's rows per client and evicts them by the same marks the live trie
+  produces. `CHANGELOG.md` has the entry; the contract is `specs/read-cache.md`,
+  the guide `docs/read-cache.md`, and "The read cache" below records what the
+  build settled. **The backlog is now empty** — what remains lives in the specs'
+  own future-work sections (`relay.md`, `relay-matching.md`, `read-cache.md`).
+  Released from a clean checklist: `deno fmt --check`, `deno lint`,
+  `deno task check`, `deno task check:docs` (166 snippets in 22 guides),
+  `pnpm run build`, `deno task test:coverage` (405 passed, 0 failed; 55 gated
+  files fully covered) and `pnpm test` on Node (882 passed, 0 failed), with CI
+  green on `55ca4d3`. `examples/blog` is re-pinned to the tag in the commit that
+  follows.
 - **v0.3.0 — 2026-09-14.** Relay matching (backlog B22 step 3): the trie moves
   into the relay, opt-in per client and negotiated on the wire. `CHANGELOG.md`
   has the entry; the design and what the build settled are in

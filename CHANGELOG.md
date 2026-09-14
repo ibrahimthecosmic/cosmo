@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 — 2026-09-14
+
+One feature: an invalidation-backed read cache (backlog B30, the last open
+item). The gate is unchanged — 100 % line/branch e2e coverage against a real
+Postgres, on Deno and on Node, plus the Bun unit suite and the workerd smoke
+test.
 
 ### Client
 
