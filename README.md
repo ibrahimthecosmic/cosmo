@@ -23,14 +23,16 @@ first‑class:
 - **🔔 Live queries** — `subscribe: true` turns any query into a subscription;
   paginated results are first‑class objects with `next()` / `prev()`.
 
-> **Status: v0.1.0 — feature‑complete against the specs.** The type layer, the
-> runtime client (reads, mutations, transactions, live queries with durable
-> replication slots, statement cache), and the schema CLI (`pull`, `generate`,
-> `subscription-setup`, `migrate`, `seed`, `relay`) are implemented and gated at
-> 100 % line/branch e2e coverage against a real Postgres. Every feature's
-> contract lives in [`specs/`](specs/README.md); milestone history in
-> [`plans/implementation-state.md`](plans/implementation-state.md). Not yet on
-> npm — install from GitHub (below).
+> **Status: v0.2.0 — feature‑complete against the specs.** The type layer, the
+> runtime client (reads, mutations, transactions, streaming, read replicas, live
+> queries with durable replication slots and a fan‑out relay, statement cache),
+> and the schema CLI (`pull`, `generate`, `subscription-setup`, `migrate`,
+> `seed`, `relay`) are implemented and gated at 100 % line/branch e2e coverage
+> against a real Postgres, on Node and Deno alike. Every feature's contract
+> lives in [`specs/`](specs/README.md); milestone history in
+> [`plans/implementation-state.md`](plans/implementation-state.md), and what
+> changed in [`CHANGELOG.md`](CHANGELOG.md). Not yet on npm — install from
+> GitHub (below).
 
 ## Schema as plain TypeScript
 
@@ -108,7 +110,7 @@ type-checked against the example schema:
 ## Install (from GitHub — not published to npm)
 
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.1.0'   # or npm/yarn
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.2.0'   # or npm/yarn
 ```
 
 Pin a tag; `main` moves. Two pnpm settings are needed in the consuming project's

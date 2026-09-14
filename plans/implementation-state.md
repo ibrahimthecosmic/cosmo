@@ -25,6 +25,22 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 | M12 — client lifecycle    | ✅ closed 2026-09-03                         |
 | M13 — migrations          | ✅ closed 2026-09-04                         |
 
+## Releases
+
+- **v0.2.0 — 2026-09-14.** Everything the two post-v0.1.0 assessments turned up
+  (`plans/backlog.md` B1–B41), plus M13 (migrations), `cosmo seed` and the
+  relay; `CHANGELOG.md` has the grouped summary. After it the backlog holds one
+  open item — **B30** (invalidation-backed read cache), parked on a product
+  decision because a cache holds rows — and the deferred work in
+  `specs/relay.md` "Future work", chiefly **step 3** (matching inside the
+  relay). Released from a clean checklist: `deno fmt --check`, `deno lint`,
+  `deno task check`, `deno task check:docs`, `pnpm run build`,
+  `deno task test:coverage`, `pnpm test`, and CI green on `92bec4e`.
+  `examples/blog` is re-pinned to the tag in the commit that follows it (a pin
+  can only resolve once the tag is pushed).
+- **v0.1.0 — 2026-09-03.** First tagged release: M1–M12, every spec implemented
+  and gated at 100 % coverage.
+
 ## What's next (recorded 2026-09-03, after v0.1.0)
 
 Every milestone is closed and the plan's Deferred list is empty; the next steps

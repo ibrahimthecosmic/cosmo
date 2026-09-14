@@ -1,12 +1,108 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 — 2026-09-14
 
-- Docs: `docs/` — task-oriented guides (coming from Prisma, live queries,
-  translated columns, soft delete, durable slots, custom columns) whose snippets
-  are type-checked against `examples/blog/` by `deno task check:docs`.
-- Example: `examples/blog/` gains a `Custom` and a `CustomSql` column
-  (`src/custom.ts`), exercised on Node and Deno.
+Everything two assessments turned up after v0.1.0 — the feature gaps against
+Prisma and Drizzle, and the subscription-efficiency levers (`plans/backlog.md`
+B1–B41) — plus migrations, seeding and the relay. The gate is unchanged: 100 %
+line/branch e2e coverage against a real Postgres, now with the suite running on
+Node as well as Deno, the unit suite on Bun, and a workerd smoke test.
+
+### CLI
+
+- **`cosmo migrate`** — hand-written SQL files applied in order against a
+  checksummed ledger, one transaction per file (`-- cosmo: no-transaction` opts
+  out), with `new` / `status` / `baseline`, `--dry-run`, and an automatic `pull`
+  plus reported `generate --check` afterwards. `status` exits non-zero when
+  anything is pending or modified, so CI can gate on it.
+- **`cosmo seed`** — a module run against a client the command builds from
+  `cosmo.json`, typed through `defineSeed<Models>`; no implicit transaction.
+- **`cosmo relay`** — one durable replication slot per database, fanned out to
+  many app instances (below).
+- **`cosmo subscription-setup`** now reconciles a `FOR TABLE` publication from
+  the metadata artifact (`--all-tables` keeps the old `FOR ALL TABLES` form,
+  `--narrow` converts one), and the runtime checks membership when the transport
+  starts.
+- **`cosmo pull`** renders `COMMENT ON TABLE / COLUMN / TYPE` as JSDoc above the
+  base interface, the property and the enum alias; `generate --classes` re-emits
+  every JSDoc the checker sees onto the class and its fields.
+- **`cosmo generate`**'s `sourceHash` fingerprints the extracted metadata and no
+  longer depends on the checkout path, so the artifact stops churning.
+
+### Types
+
+- **Relation targets resolve to entry models**, so a relation reaches the entry
+  file's model (tags, custom columns and all) without redeclaring it.
+- **`lang` is live on any model that reaches a translated one** through
+  relations, not only on the translated model itself.
+- **New column tags**: `Hidden<T>` (no default projection reads it),
+  `UpdatedAt<T>` / `Version<T>` (optimistic locking through `ifVersion`),
+  `Opaque<T>` and typed codecs for extensible scalars, `Vector<Dims>` for
+  pgvector.
+- The `Json` shape rule — tags strip before a shape drives its operators — is
+  written into the spec and pinned.
+
+### Client
+
+- **Typed errors**: `DatabaseError` subclasses mapped from SQLSTATE
+  (`UniqueViolationError`, `LockTimeoutError`, …) on every surface.
+- **Observability**: an `onQuery` hook, `toSQL()` on any query, and `$metrics()`
+  counters for statements, cache and live queries.
+- **Transactions** gained retry with backoff, `SET LOCAL` statement and lock
+  timeouts, and an `AbortSignal` on every query shape.
+- **Streaming reads**: `findMany({ stream })` over the driver's cursor.
+- **Raw SQL inside typed queries**: `$sql` builders in `where` / `orderBy` and
+  `model.$raw` sources.
+- **Payload validators**: `createValidators` over the metadata artifact,
+  Standard Schema v1, no codegen and no Zod dependency.
+- **Read replicas**: `connection: { primary, replicas }` with round-robin reads,
+  `client.$primary` for read-your-writes, failover with a cooldown park, and a
+  commit-LSN barrier a live refresh proves before it reads a standby.
+- **Row locking**: `lock` on `findOne` / `findMany` inside a transaction, and
+  the claim form of `updateMany` / `deleteMany` (`limit` + `orderBy` + `lock`).
+- **Filter by a relation's count**: `Comments: { _count: { gte: 3 } }`.
+
+### Live queries
+
+- **The relay** — `cosmo relay` holds one durable slot per database, decodes the
+  stream once and fans it out over WebSocket to clients configured with
+  `subscribe.relay`, which hold no slot and need no `REPLICATION` grant. Bounded
+  replay keyed by the commit record's end LSN, per-connection table filtering, a
+  position watermark, `/healthz` and `/metrics`, a bearer token.
+- **Delta emissions**: a `delta` of `{ added, changed, removed }` beside every
+  `data` on the row surfaces, opt-in per listener; what is retained is one key
+  and one payload hash per row, never rows.
+- **Keyed refresh**: when every mark behind a refresh is an update to a root row
+  the last result held and no changed column decides membership or placement,
+  the refresh re-reads those rows alone and splices them into the rows it kept
+  (`subscribe.keyedRefreshCap`).
+- **Transport filtering**: the replication connection decodes only the tables
+  the trie watches, in direct mode as well as through the relay.
+- **Cheaper invalidation**: redundant marks deduped by snapshot visibility,
+  count reuse on paginated results, late joiners riding an in-flight refresh, a
+  raw-hash fast path, copy-on-share decode instead of per-rider clones, and
+  self-write images treated as complete on any replica identity.
+
+### Docs, example, CI
+
+- **`docs/`** — 21 task-oriented guides whose 161 snippets are type-checked
+  against `examples/blog`'s schema by `deno task check:docs`, so a guide cannot
+  drift from the types.
+- **`examples/blog/`** — a consumer project installed from GitHub, whose schema
+  arrives through migration files and whose script runs unchanged on Node, Deno
+  and Bun in CI, `cosmo seed` included.
+- **CI** runs the whole milestone-close checklist on every push, tag and PR:
+  format, lint, type-check, the Node build, the coverage gate on Deno and on
+  Node, the Bun unit suite, the workerd smoke test and the example.
+
+### Driver
+
+- The postgres.js fork moves **v3.7.2 → v3.8.2**: `sql.end()` settles after a
+  refused connection, `query.cancel()` returns the CancelRequest's promise, a
+  query cancelled mid-handshake no longer strands its connection, a query
+  cancelled while parked in a scope's queue no longer stalls that scope, a
+  `subscribe_tables` predicate that can widen at runtime, and — for the relay —
+  `subscribe_raw`, `TransactionInfo.end` and `SubscriptionHandle.position`.
 
 ## v0.1.0 — 2026-09-03
 
