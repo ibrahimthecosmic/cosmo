@@ -32,12 +32,13 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
   relay; `CHANGELOG.md` has the grouped summary. After it the backlog holds one
   open item — **B30** (invalidation-backed read cache), parked on a product
   decision because a cache holds rows — and the deferred work in
-  `specs/relay.md` "Future work", chiefly **step 3** (matching inside the
-  relay). Released from a clean checklist: `deno fmt --check`, `deno lint`,
-  `deno task check`, `deno task check:docs`, `pnpm run build`,
-  `deno task test:coverage`, `pnpm test`, and CI green on `92bec4e`.
-  `examples/blog` is re-pinned to the tag in the commit that follows it (a pin
-  can only resolve once the tag is pushed).
+  `specs/relay.md` "Future work", chiefly **step 3** (matching inside the relay)
+  — which landed the same day, unreleased at this writing (below). Released from
+  a clean checklist: `deno fmt --check`, `deno lint`, `deno task check`,
+  `deno task check:docs`, `pnpm run build`, `deno task test:coverage`,
+  `pnpm test`, and CI green on `92bec4e`. `examples/blog` is re-pinned to the
+  tag in the commit that follows it (a pin can only resolve once the tag is
+  pushed).
 - **v0.1.0 — 2026-09-03.** First tagged release: M1–M12, every spec implemented
   and gated at 100 % coverage.
 

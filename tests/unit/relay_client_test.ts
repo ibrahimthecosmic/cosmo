@@ -482,7 +482,7 @@ test('relay client: a relay that declines matching is said once', async () => {
   }
 });
 
-test('relay client: a caller-supplied driver with its own types declares them', async () => {
+test('relay client: a caller-supplied driver with its own types declares them', () => {
   (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
   try {
     const { transport, sink: s } = makeMatching({

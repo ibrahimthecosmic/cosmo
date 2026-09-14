@@ -1,9 +1,10 @@
 # Relay matching — the trie in the relay
 
-> **Status (2026-09-14).** Designed, not built. This is step 3 of backlog B22,
+> **Status (2026-09-14).** **Implemented.** This is step 3 of backlog B22,
 > deferred by `relay.md` ("Out of scope / future work"). It adds a second
 > fan-out mode to the shipped relay; step 2's `tx` frame stays the default and
-> the fallback.
+> the fallback. This spec describes the shipped contract; the paragraphs marked
+> _built_ record where the build settled a detail differently from the design.
 
 ## Overview
 
