@@ -33,7 +33,7 @@ import {
   membershipSignature,
   tableKey,
 } from './footprint.ts';
-import type { LiveEngine, RegChange } from './live.ts';
+import { type LiveEngine, nextLiveId, type RegChange } from './live.ts';
 import { rowKey, type TableReg } from './matcher.ts';
 import type { RowPlan } from './decode.ts';
 import {
@@ -110,8 +110,6 @@ interface CompiledRefresh {
   rows?(raw: Rec[]): { plan: RowPlan; rows: Rec[] };
 }
 
-let liveId = 1;
-
 /** Content hash of an emitted payload (specs/subscription-index.md "Emit
  * suppression"): two independent 32-bit FNV-style passes over the canonical
  * serialization, so a subscription remembers 16 hex chars, not its last
@@ -142,7 +140,7 @@ function deliver(raw: Rec[], pure: boolean): Delivered {
 }
 
 abstract class BaseLive extends EventEmitter implements ShareMember {
-  readonly id = liveId++;
+  readonly id = nextLiveId();
   query: Rec;
   tables: ReadonlyMap<string, TableReg> = new Map();
   readonly throttle: number;

@@ -12,6 +12,7 @@ import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import type { CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
 import { describe, type EnvOf, type StatementCache } from './cache.ts';
+import type { ReadCache } from './read-cache.ts';
 import type { Counters } from './metrics.ts';
 import type { ReplicaRouter } from './replicas.ts';
 
@@ -60,6 +61,10 @@ export interface ClientCore {
    * (specs/row-locking.md) — outside one the lock would end with the
    * statement, so the model clients refuse it. */
   transaction?: boolean;
+  /** The read cache (specs/read-cache.md), when `cache.reads` configured
+   * one. Shared by every scope of the client; the model clients skip it
+   * inside a transaction, which has its own snapshot. */
+  readCache?: ReadCache;
 }
 
 /** What a statement is, for the hook: the model, the model-client verb,

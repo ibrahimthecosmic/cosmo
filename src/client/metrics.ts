@@ -5,6 +5,7 @@
 // into the public snapshot.
 import type { Metrics, ReplicaMetrics } from '../types/client.ts';
 import type { CacheStats } from './cache.ts';
+import type { ReadCacheStats } from './read-cache.ts';
 import type { RelayCounters } from './relay.ts';
 
 export interface Counters {
@@ -58,11 +59,13 @@ export function snapshot(
   cache: CacheStats | undefined,
   subscriptions: number,
   replicas: ReplicaMetrics | undefined,
+  readCache: ReadCacheStats | undefined,
 ): Metrics {
   return {
     statements: { ...counters.statements },
     transactions: { ...counters.transactions },
     cache: cache === undefined ? null : { ...cache },
+    readCache: readCache === undefined ? null : { ...readCache },
     live: {
       subscriptions,
       ...counters.live,

@@ -1,7 +1,9 @@
 # Read cache — the invalidation index pointed at a second consumer
 
-> **Status (2026-09-14).** Designed, not built. Backlog **B30**, unparked: the
-> product decisions this spec records are what it was waiting on.
+> **Status (2026-09-14).** **Implemented.** Backlog **B30**, unparked: the
+> product decisions this spec records are what it was waiting on. The paragraphs
+> marked _built_ record where the build settled a detail differently from the
+> design.
 
 ## Overview
 
@@ -144,6 +146,29 @@ Doubt refuses admission. The asymmetry is the same one the whole live layer is
 built on: refusing to cache costs one future round trip, admitting wrongly shows
 stale rows until the TTL expires.
 
+_Built: no snapshot rides a cached read, and clause 3 is enforced by ordering
+instead._ The footprint is registered **before** the statement is dispatched,
+and any mark reaching that registration while the read is in flight refuses it —
+with no `unless`. What made the weaker rule worth taking is what the plain rule
+buys: a cached read runs **exactly the statement an uncached one runs**. Asking
+the compiler for a footprint was probed to change no SQL at all (text and
+parameters identical, includes included), where projecting
+`pg_current_snapshot()` the way a live refresh does would have made caching
+change the statement, and `toSQL()` with it. What it costs is a refusal where
+the snapshot would have proved the mark redundant — a read that raced a commit
+it already saw — which costs one round trip on the next read and nothing else.
+The snapshot refinement stays available; it is an admission-rate optimization,
+not a correctness one.
+
+_Built: clause 2 is met by routing, not by proving._ A cacheable read runs on
+the primary even when the client has replicas. The barrier `read-replicas.md`
+gives a live refresh is keyed to the LSN of the mark it answers, and a cache
+admission has no mark to key on — proving a standby is current enough would need
+a "caught up to now" probe per admission, which is its own design. Routing these
+reads to the primary is sound by construction and nearly free: they reach the
+database once per TTL or per invalidation, which is the whole point of caching
+them.
+
 ### Doubt clears the store
 
 A transport outage, a slot reset, history gone from a relay's buffer, a
@@ -154,6 +179,15 @@ a store answers it by being empty.
 
 Reads keep working throughout, uncached. The cache is a latency feature, and it
 switches itself off rather than lower its promise.
+
+_Built: "requires a transport" cannot be a configuration error._ `subscribe` is
+optional and defaulted (`publication: 'cosmo'`), so no config shape means "no
+transport" — live queries work on a client that never spelled the key. What
+configuring `cache.reads` does instead is **open the stream with the client**
+rather than at the first subscription, and a stream that cannot be established
+(no publication, no `REPLICATION`, no relay) empties the store, says so once on
+`console.warn`, and leaves every read running uncached. The promise is kept by
+admitting nothing, which is the same rule as an outage.
 
 ### Single flight
 
@@ -204,18 +238,18 @@ a `reserve` scope.
 
 ## Decisions
 
-| Decision           | Choice                                                    | Why                                                                                                                                                                   |
-| ------------------ | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Placement          | In-process, per client, bounded LRU                       | No serialization contract, no second system to operate, and the admission rule stays a local ordering question. A shared store needs a distributed one — future work. |
-| The promise        | Marks evict; doubt refuses or clears; TTL is the ceiling  | "Never knowingly stale" is the only promise worth the machinery; TTL alone would be a different, weaker product.                                                      |
-| Requires transport | Yes — `cache.reads` without `subscribe` is a config error | The feature _is_ the invalidation index. Degrading silently to TTL-only would hand back a staleness story the caller never chose.                                     |
-| Transport start    | Eager when `cache.reads` is configured                    | Entries are only admitted while the stream is live; waiting for a first subscription would mean a cache that does nothing until one exists.                           |
-| Opt-in surface     | Client default, opt-in per model                          | A hot catalogue caches without touching call sites; the accounts table cannot start caching because someone changed a default.                                        |
-| Entry contents     | Raw driver rows; decode and resolvers run per hit         | Decode-per-consumer already measured cheaper than clone-per-consumer (B27); every caller gets a fresh mutable result; resolver semantics are unchanged.               |
-| Eviction           | Throw the entry away; never patch it                      | Nobody is waiting on a cache entry, so a re-read is strictly cheaper than maintaining one.                                                                            |
-| On doubt           | Clear the store, suspend admission                        | The store's form of "every registered query is stale". Reads keep working, uncached.                                                                                  |
-| Misses             | Single-flight per key                                     | An expiring hot key must not start N identical statements.                                                                                                            |
-| `onQuery`          | Does not fire on a hit                                    | No statement ran; `$metrics().statements` must stay a count of statements. Hits are visible in `$metrics().readCache`.                                                |
+| Decision           | Choice                                                                                                               | Why                                                                                                                                                                   |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Placement          | In-process, per client, bounded LRU                                                                                  | No serialization contract, no second system to operate, and the admission rule stays a local ordering question. A shared store needs a distributed one — future work. |
+| The promise        | Marks evict; doubt refuses or clears; TTL is the ceiling                                                             | "Never knowingly stale" is the only promise worth the machinery; TTL alone would be a different, weaker product.                                                      |
+| Requires transport | Yes, operationally: the stream opens with the client, and a transport it cannot establish leaves every read uncached | The feature _is_ the invalidation index. Degrading silently to TTL-only would hand back a staleness story the caller never chose.                                     |
+| Transport start    | Eager when `cache.reads` is configured                                                                               | Entries are only admitted while the stream is live; waiting for a first subscription would mean a cache that does nothing until one exists.                           |
+| Opt-in surface     | Client default, opt-in per model                                                                                     | A hot catalogue caches without touching call sites; the accounts table cannot start caching because someone changed a default.                                        |
+| Entry contents     | Raw driver rows; decode and resolvers run per hit                                                                    | Decode-per-consumer already measured cheaper than clone-per-consumer (B27); every caller gets a fresh mutable result; resolver semantics are unchanged.               |
+| Eviction           | Throw the entry away; never patch it                                                                                 | Nobody is waiting on a cache entry, so a re-read is strictly cheaper than maintaining one.                                                                            |
+| On doubt           | Clear the store, suspend admission                                                                                   | The store's form of "every registered query is stale". Reads keep working, uncached.                                                                                  |
+| Misses             | Single-flight per key                                                                                                | An expiring hot key must not start N identical statements.                                                                                                            |
+| `onQuery`          | Does not fire on a hit                                                                                               | No statement ran; `$metrics().statements` must stay a count of statements. Hits are visible in `$metrics().readCache`.                                                |
 
 ## Edge cases
 
@@ -278,14 +312,22 @@ a `reserve` scope.
 ## Runtime notes
 
 - New: `src/client/read-cache.ts` (the store, the key, admission, single
-  flight). Hooks: the read path in `execute.ts` / `model-client.ts`, footprint
-  registration through `live.ts` (a registration with no `refresh`), counters in
-  `metrics.ts`, config intake in `mod.ts`.
-- The `LiveQuery` seam is nearly the right shape already: `tables` and an
-  identity, with `refresh()`/`transportError()` the only members a cache entry
-  has no use for. Either narrow the engine's registration interface to what
-  matching needs, or give the entry a `refresh()` that evicts and returns true —
-  the former is cleaner and touches more.
+  flight). Hooks: the read path in `model-client.ts` (`cached()` beside
+  `routed()`, and `shapeRows` — decode plus resolvers — shared by both),
+  footprint registration through `live.ts`, counters in `metrics.ts`, config
+  intake in `mod.ts`. The key is `literalKey` in `cache.ts`: the statement
+  cache's own canonicalizing walk with nothing masked.
+- _Built: the engine's registration interface was narrowed_, which the design
+  called the cleaner of the two options. `LiveQuery` now extends a
+  `Registration` (`id` + `tables`) that the trie, the transport's watch set and
+  a matching relay's registration all take; a cache entry is a `Registration`
+  and nothing more, so there is no `refresh()` that never runs. `markStale`
+  checks the cache registrations first and evicts synchronously — an eviction
+  deferred to a throttle window would serve stale rows for the length of it.
+- _Built: a hit decodes with `copy: true`_, the flag B27 added for riders on a
+  shared refresh. A cached row set has exactly that shape — many readers over
+  one raw result — so object carriers are cloned per hit and no caller can reach
+  into another's rows.
 - Coverage: `src/client/` is gated at 100 % line and branch; the new module
   joins it.
 - Tests. Unit: key canonicalization across value families, the admission rule

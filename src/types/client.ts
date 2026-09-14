@@ -1054,6 +1054,11 @@ export type Client<
   $disconnect(options?: { timeout?: number }): Promise<void>;
   /** A fresh snapshot of the client's counters (specs/observability.md). */
   $metrics(): Metrics;
+  /** The read cache's escape hatch (specs/read-cache.md): drop every entry.
+   * Marks already evict what a write touched, so this is for the cases the
+   * stream cannot see — a restore from a backup, a migration run out of
+   * band. A no-op when `cache.reads` was not configured. */
+  $cache: { clear(): void };
   /** The same models, dispatching on the primary (specs/read-replicas.md):
    * read-your-writes after a mutation. Identical to the client itself when
    * no replicas are configured. */
@@ -1125,6 +1130,28 @@ export type Metrics = {
     compiles: number;
     bypasses: number;
     size: number;
+  } | null;
+  /** The read cache (specs/read-cache.md); `null` when `cache.reads` was
+   * not configured. A hit costs no statement, so it appears here and
+   * nowhere in `statements`. */
+  readCache: {
+    entries: number;
+    hits: number;
+    misses: number;
+    /** Reads whose rows were stored. */
+    admitted: number;
+    /** Reads the admission rule turned away: a mark landed while they ran,
+     * or the stream was not live enough to vouch for them. */
+    refused: number;
+    /** Entries a stale mark killed. */
+    evicted: number;
+    /** Entries that reached their TTL. */
+    expired: number;
+    /** Times the store was emptied wholesale — `$cache.clear()`, or doubt
+     * about the stream. */
+    cleared: number;
+    /** Reads that joined an identical read already in flight. */
+    inflight: number;
   } | null;
   live: {
     /** Currently registered live queries. */

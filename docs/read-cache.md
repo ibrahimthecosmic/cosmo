@@ -1,0 +1,156 @@
+# Caching reads
+
+A dashboard asks the same five questions on every page load. A product page
+reads the same row for every visitor. The rows behind them change a few times an
+hour, and your database answers the question thousands of times in between.
+
+The usual fix is a TTL cache in front of the ORM, and the usual price is
+staleness: pick 30 seconds and every edit is invisible for 30 seconds, pick one
+second and the cache stops paying for itself. cosmo already knows, per committed
+transaction, which queries a change concerns — that is what makes live queries
+work — so it can do better. Turn on `cache.reads` and a read's result is held
+until a write actually touches it.
+
+The contract is [`specs/read-cache.md`](../specs/read-cache.md).
+
+## Turning it on
+
+```ts
+import process from 'node:process';
+import { createClient } from 'cosmo';
+import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
+
+const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+    cache: {
+      reads: {
+        // The ceiling on an entry's life. Not the freshness you get — the
+        // freshness you are guaranteed if invalidation somehow cannot reach
+        // it.
+        ttl: 30_000,
+        // Only these models cache. Nothing else does, ever.
+        models: ['post'],
+      },
+    },
+  },
+);
+
+// One statement.
+await client.post.findMany({
+  where: { publishedAt: { isNull: false } },
+  orderBy: { publishedAt: 'desc' },
+});
+// None.
+await client.post.findMany({
+  where: { publishedAt: { isNull: false } },
+  orderBy: { publishedAt: 'desc' },
+});
+```
+
+`cache` is the same option the compiled-statement cache uses (`statements`,
+`shadow`); `reads` is this one. They are independent, and a hit here skips both
+the compile and the round trip.
+
+## What a hit promises
+
+An entry is served only while no commit cosmo has seen touches it. In practice
+that means a write is reflected about as fast as a live query would see it —
+replication lag, typically milliseconds — not after `ttl`.
+
+Four things end an entry's life:
+
+- **A write that touches it.** A change to a row the read's tables hold, in a
+  column the read actually looked at. Eviction is immediate: there is no window
+  to wait out, because nothing is going to re-read it.
+- **Your own write, at commit.** A mutation through this client marks its own
+  rows before replication delivers the copy, so read-your-writes holds.
+- **The TTL.** The ceiling.
+- **Doubt.** If the replication stream drops, resets, or loses history, the
+  whole store is emptied and nothing is admitted until the stream is healthy
+  again. Reads keep working; they just run.
+
+That last one is the rule worth internalizing: the cache would rather serve
+nothing than serve something it cannot vouch for.
+
+## Choosing what caches
+
+`models` is a list, or a record when a model wants its own TTL:
+
+```ts
+const perModel = {
+  ttl: 30_000,
+  models: {
+    post: { ttl: 5 * 60_000 }, // rarely edited; hold it longer
+    author: true, // the shared ttl
+    comment: false, // never (the same as leaving it out)
+  },
+  maxEntries: 5_000, // LRU beyond this; default 1000
+};
+```
+
+Cache what is read far more often than it is written. A model whose rows change
+on nearly every read gains nothing and pays an eviction per write.
+
+## What never caches
+
+None of these are errors — the read just runs, as it did before:
+
+- **Anything inside `$transaction`**, which has its own snapshot.
+- **A model you did not name.**
+- **Reads carrying a `$sql` fragment or `$raw`**, which have no canonical key.
+- **Streaming reads** (`stream: true`) and **locking reads** (`lock`).
+- **`ttl: 0`** on a model, which is how you turn one off without editing the
+  list.
+
+Cacheable reads run on the primary even when you have replicas configured: a
+standby can be behind a commit cosmo has already marked, and an entry read there
+could be stale in a way no later mark would fix. These are the reads that hit
+the database once per write, so the primary carries them cheaply.
+
+## Watching it
+
+```ts
+const stats = client.$metrics().readCache;
+if (stats !== null) {
+  const rate = stats.hits / (stats.hits + stats.misses);
+  console.log(`hit rate ${(rate * 100).toFixed(1)}%, ${stats.entries} entries`);
+  console.log(`evicted ${stats.evicted}, expired ${stats.expired}`);
+}
+```
+
+`evicted` climbing far faster than `hits` means the models you picked are
+write-heavy — cache something else. `expired` dominating means your TTL is
+shorter than the read interval, and the entries are dying of old age before
+anyone uses them. `refused` counts reads the admission rule turned away: a write
+landed while they ran, or the stream was not live.
+
+A cache hit runs no statement, so it appears in `readCache` and nowhere in
+`$metrics().statements` — a sudden drop in statement count with steady traffic
+is the cache working.
+
+## Clearing it by hand
+
+```ts
+client.$cache.clear();
+```
+
+Writes evict themselves, so this is for changes the replication stream cannot
+see: a restore from backup, a migration run out of band, a bulk load applied
+with replication off. It is a no-op when `cache.reads` was not configured.
+
+## Requirements
+
+The cache is the invalidation index pointed at a second consumer, so it needs
+the same things live queries need: `wal_level = logical`, a publication covering
+the tables (`cosmo subscription-setup`), and a role that may replicate — or a
+[relay](relay.md), which needs neither of the last two on the app's own role.
+Configuring `cache.reads` opens that stream with the client rather than waiting
+for a first subscription.
+
+If the stream cannot be established, cosmo says so once on `console.warn` and
+every read runs uncached. You lose the latency, never the correctness.

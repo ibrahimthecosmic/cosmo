@@ -592,6 +592,61 @@ test('B22 step 3 relay matching', async (t) => {
           },
         );
 
+        await t.step(
+          'the read cache rides the same registrations',
+          async () => {
+            // specs/read-cache.md "Interactions": a cache entry is a
+            // registration like any other, so a matching relay evicts it
+            // without knowing a cache is behind it.
+            const withCache = createClient({
+              cache: {
+                ...CACHE_OPTIONS,
+                reads: { ttl: 60_000, models: ['article'] },
+              },
+              connection: url,
+              metadata,
+              custom: custom as never,
+              subscribe: {
+                relay: { url: wsUrl, token: TOKEN, matching: true },
+                throttle: 40,
+              },
+            }) as Loose;
+            try {
+              const stats = () => withCache.$metrics().readCache;
+              const statements = () =>
+                withCache.$metrics().statements.count as number;
+              const query = { where: { userId: 1 }, orderBy: { id: 'asc' } };
+              for (let attempt = 0; attempt < 400; attempt++) {
+                await withCache.article.findMany(query);
+                if (stats().admitted > 0) break;
+                await sleep(25);
+              }
+              assert(stats().admitted > 0, 'the relay-mode client admitted');
+              const spent = statements();
+              await withCache.article.findMany(query);
+              assert(statements() === spent, 'and served a hit');
+
+              const evicted = stats().evicted;
+              await admin`update articles set slug = slug || '-r' where id = 1`;
+              for (let attempt = 0; attempt < 400; attempt++) {
+                if (stats().evicted > evicted) break;
+                await sleep(25);
+              }
+              assert(
+                stats().evicted > evicted,
+                'a mark the relay matched evicted the entry',
+              );
+              const after = statements();
+              await withCache.article.findMany(query);
+              assert(statements() > after, 'so the next read ran');
+            } finally {
+              // $disconnect deregisters the cache's registrations with the
+              // relay, which is the half a direct-mode client never exercises.
+              await withCache.$disconnect();
+            }
+          },
+        );
+
         await t.step('the relay reports what it matched', () => {
           const m = relay.relay.metrics().matching;
           assert(m.connections >= 1, 'matching connections');

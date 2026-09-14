@@ -33,10 +33,17 @@ import { parseLsn } from './replicas.ts';
 
 /** What the engine needs from a live subscription. The surface object owns
  * compilation and emission; the engine owns pacing and invalidation. */
-export interface LiveQuery {
+/** What the engine needs to index something and tell it a change landed:
+ * a subscription and a read-cache entry (specs/read-cache.md) are both
+ * this, and the trie, the transport's watch set and a matching relay's
+ * registration are shared between them. */
+export interface Registration {
   readonly id: number;
   /** Registration by table key — swapped wholesale on patch()/page moves. */
   tables: ReadonlyMap<string, TableReg>;
+}
+
+export interface LiveQuery extends Registration {
   /** Trailing-edge window in ms (per-subscription override or the client
    * default). */
   readonly throttle: number;
@@ -101,6 +108,14 @@ export interface LiveOptions {
   transport: Transport;
   /** The client's counters (specs/observability.md). */
   counters: Counters;
+}
+
+/** Registration ids. Subscriptions and read-cache entries share one space:
+ * the engine indexes both in the same tries, and a mark names an id. */
+let liveId = 1;
+
+export function nextLiveId(): number {
+  return liveId++;
 }
 
 export const LIVE_DEFAULTS = {
@@ -198,6 +213,12 @@ export class LiveEngine {
    * lifecycle the relay cannot see (specs/relay-matching.md "Rows
    * mode"). */
   private readonly rowsMode = new Map<number, Set<string>>();
+  /** Read-cache registrations (specs/read-cache.md): a footprint indexed
+   * for eviction, with none of the refresh machinery — a mark on one of
+   * these throws an entry away instead of scheduling a read. */
+  private readonly cacheRegs = new Map<number, () => void>();
+  /** The store to empty when the stream leaves doubt behind. */
+  private readCache: { clear(): void } | undefined;
   /** Set by stop(): no registrations, no consumer, no marks. */
   private stopped = false;
   /** Between a stream loss and the next successful onsubscribe
@@ -226,7 +247,7 @@ export class LiveEngine {
     });
     this.watch(this.index(query), []);
     this.publish(query, true);
-    this.ensureTransport(query);
+    this.ensureTransport(query, (error) => query.transportError(error));
   }
 
   /** Re-index after the query's `tables` were replaced (patch, page move).
@@ -243,7 +264,7 @@ export class LiveEngine {
       added.filter((key) => !removed.includes(key)),
       removed.filter((key) => !added.includes(key)),
     );
-    this.ensureTransport(query);
+    this.ensureTransport(query, (error) => query.transportError(error));
   }
 
   /** Publish the table set change to the transport; an acknowledgement it
@@ -270,12 +291,61 @@ export class LiveEngine {
     this.watch([], this.deindex(query.id));
   }
 
+  // ---------------------- the read cache ----------------------
+
+  /** The store this engine empties when it cannot vouch for what it has
+   * seen (specs/read-cache.md "Doubt clears the store"). */
+  attachReadCache(cache: { clear(): void }): void {
+    this.readCache = cache;
+  }
+
+  /** Index one read-cache footprint: the trie, the transport's watch set
+   * and a matching relay's registration, exactly as a subscription's — and
+   * nothing else. Registration happens before the read it vouches for is
+   * dispatched, which is what makes admission sound. */
+  registerCache(
+    tables: ReadonlyMap<string, TableReg>,
+    evict: () => void,
+  ): number {
+    const reg: Registration = { id: nextLiveId(), tables };
+    this.cacheRegs.set(reg.id, evict);
+    this.watch(this.index(reg), []);
+    // No gate: nothing waits on a cache registration, and a read that
+    // raced the relay's acknowledgement is refused admission rather than
+    // delayed.
+    this.publish(reg, false);
+    // A publication that does not cover these tables is doubt like any
+    // other: the store empties and reads go on uncached.
+    this.ensureTransport(reg, () => this.readCache?.clear());
+    return reg.id;
+  }
+
+  /** Open the stream without a registration (specs/read-cache.md
+   * "Transport start"): a client configured for the read cache admits
+   * nothing until the stream is live, so it starts with the client rather
+   * than on the first miss. */
+  warm(onError: (error: Error) => void): void {
+    this.ensureTransport({ id: 0, tables: new Map() }, onError);
+  }
+
+  deregisterCache(id: number): void {
+    this.cacheRegs.delete(id);
+    this.options.transport.deregister?.(id);
+    this.watch([], this.deindex(id));
+  }
+
+  /** Whether an entry read now can be vouched for: the stream is
+   * established and no outage is open (specs/read-cache.md "Admission"). */
+  admits(): boolean {
+    return this.connected && !this.outage && !this.stopped;
+  }
+
   /** Publish the query's registration to a matching transport
    * (specs/relay-matching.md). `gate` holds the subscription's first read
    * until the relay acknowledges it; a resync's swap needs no gate — both
    * directions of the swap can only over-invalidate while it is in
    * flight. */
-  private publish(query: LiveQuery, gate: boolean): void {
+  private publish(query: Registration, gate: boolean): void {
     const { transport } = this.options;
     if (transport.register === undefined) return;
     const rows = this.rowsMode.get(query.id);
@@ -293,7 +363,7 @@ export class LiveEngine {
   }
 
   /** Index the query's registrations; returns the tables new to the engine. */
-  private index(query: LiveQuery): string[] {
+  private index(query: Registration): string[] {
     const added: string[] = [];
     for (const [key, reg] of query.tables) {
       let trie = this.byTable.get(key);
@@ -431,6 +501,16 @@ export class LiveEngine {
     lsn: bigint | null = null,
     keys: ReadonlySet<string> | null = null,
   ): void {
+    // A read-cache registration (specs/read-cache.md): the entry dies here
+    // and now. There is no window to wait out — nothing is going to re-read
+    // it — and an eviction deferred to a timer would serve stale rows in
+    // the meantime.
+    const evict = this.cacheRegs.get(id);
+    if (evict !== undefined) {
+      this.options.counters.live.marks++;
+      evict();
+      return;
+    }
     const state = this.byId.get(id);
     // deno-coverage-ignore-start -- a subscription destroyed between a change
     // being buffered and its transaction committing; needs a mid-consume
@@ -689,7 +769,10 @@ export class LiveEngine {
 
   // ---------------------- transport ----------------------
 
-  private ensureTransport(query: LiveQuery): void {
+  private ensureTransport(
+    query: Registration,
+    onError: (error: Error) => void,
+  ): void {
     this.transport ??= this.start().catch((error: Error) => {
       // Loud, actionable, and retriable: the next subscribe (or reload)
       // attempts the setup again.
@@ -698,7 +781,7 @@ export class LiveEngine {
     });
     this.transport
       .then(() => this.verifyPublished(query))
-      .catch((error: Error) => query.transportError(error));
+      .catch(onError);
   }
 
   /** A model added after the last `subscription-setup` is not in a table-list
@@ -707,7 +790,7 @@ export class LiveEngine {
    * start; a query on a table found missing re-checks (the operator may have
    * reconciled since) and fails loudly with the command when it still is. The
    * happy path costs no statement per subscription. */
-  private async verifyPublished(query: LiveQuery): Promise<void> {
+  private async verifyPublished(query: Registration): Promise<void> {
     const doubtful = [...query.tables.keys()].filter((key) =>
       this.missing.has(key)
     );
@@ -807,9 +890,11 @@ export class LiveEngine {
     this.markAllStale();
   }
 
-  /** History is gone: every registered query is stale. */
+  /** History is gone: every registered query is stale, and the read cache
+   * holds rows it can no longer vouch for (specs/read-cache.md). */
   private markAllStale(): void {
     for (const id of this.byId.keys()) this.markStale(id, null, false);
+    this.readCache?.clear();
   }
 
   private onStreamError(error: Error): void {
@@ -820,6 +905,9 @@ export class LiveEngine {
     if (this.outage) return;
     this.outage = true;
     this.options.counters.live.outages++;
+    // Nothing can be vouched for while the stream is down: the store empties
+    // and admits nothing until it is back (specs/read-cache.md).
+    this.readCache?.clear();
     const wrapped = new CosmoError(
       `cosmo: ${this.options.transport.kind} lost (${error.message}) — reconnecting; live results lag until the stream is back`,
       { cause: error },

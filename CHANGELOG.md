@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Client
+
+- **An invalidation-backed read cache** (`cache: { reads: { ttl, models } }`,
+  backlog B30, `specs/read-cache.md`, [guide](docs/read-cache.md)): a non-live
+  read's rows are held per client and evicted the moment a write touches them,
+  using the same footprints, trie and marks that drive live queries. Opt-in per
+  model; `ttl` is the ceiling on what invalidation could not prove, not the
+  freshness you get.
+  - A hit is never knowingly stale: marks evict immediately, an outage or reset
+    empties the store, and a read that raced a commit is refused rather than
+    stored. The store switches itself off rather than lower the promise.
+  - Your own writes evict at commit through the self-write path, so
+    read-your-writes holds without waiting for replication.
+  - `findOne` / `findMany` / `count` / `aggregate` / `groupBy` participate;
+    transactions, `$sql` / `$raw`, streams and locking reads never do, and a
+    cacheable read runs on the primary.
+  - An entry holds the raw driver rows: decode and custom resolvers run per hit,
+    so every caller gets its own mutable result and resolver semantics are
+    unchanged.
+  - `$metrics().readCache` reports entries, hits, misses, admissions, refusals,
+    evictions, expiries and single-flight rides; `client.$cache.clear()` is the
+    escape hatch for changes replication cannot see.
+
 ## v0.3.0 — 2026-09-14
 
 Relay matching — the trie moves into the relay. Backlog B22's third and last

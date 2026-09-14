@@ -103,6 +103,64 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## The read cache (backlog B30, 2026-09-14)
+
+`specs/read-cache.md`, built. `cache: { reads: { ttl, models } }` holds a
+non-live read's **raw driver rows** per client; the footprint the compiler
+already records is registered in the same tries a subscription uses, and a mark
+that reaches it evicts the entry there and then. B30 had been parked since
+2026-09-12 on product decisions, not on code — those are in the spec's table and
+`plans/backlog.md`.
+
+What the build settled, beyond the spec's design:
+
+- **A cached read runs exactly the statement an uncached one runs.** Probed
+  before building anything: asking the compiler for a footprint
+  (`ctx.footprint = new Map()`) changes no SQL — identical text and parameters
+  for `findMany`, `findOne`, `count`, and for an include that brings a second
+  table into the footprint. That is what made it possible to drop the snapshot
+  column a live refresh carries, and with it any divergence between a cached
+  read and `toSQL()`.
+- **Admission is an ordering argument, not a snapshot test.** The registration
+  goes in **before** the statement dispatches, so every commit after the read's
+  snapshot either lands as a mark while it runs (refused) or evicts the entry
+  after it is admitted. The spec's "unless the snapshot saw that transaction"
+  escape is an admission-rate optimization and is not built.
+- **Cacheable reads go to the primary.** A standby can be behind a commit the
+  engine has already marked, and the barrier `read-replicas.md` gives a live
+  refresh is keyed to the LSN of the mark it answers — an admission has no mark
+  to key on. These reads reach the database once per invalidation, so the
+  primary carries them cheaply.
+- **"Requires a transport" could not be a config error**, because `subscribe` is
+  optional and defaulted: there is no config shape that means "no transport".
+  Configuring `cache.reads` instead opens the stream with the client
+  (`LiveEngine.warm`), and a stream that cannot be established empties the
+  store, warns once, and leaves every read uncached.
+- **The engine's registration interface was narrowed**, the cleaner of the two
+  options the spec offered: `LiveQuery` now extends `Registration` (`id` +
+  `tables`), which is all the trie, the watch set and a relay registration need
+  — so a cache entry has no `refresh()` that never runs. `markStale` checks
+  cache registrations first and evicts synchronously; a throttle window would
+  serve stale rows for its length.
+- **A hit decodes with `copy: true`** — B27's flag for riders on a shared
+  refresh, which is exactly a cache hit's shape (many readers, one raw result).
+  Every caller gets its own mutable rows and resolvers run per hit, so a
+  resolver reading request-scoped state behaves as it always did.
+
+E2e lesson: the gate is an **admission**, not a `data` event — the store admits
+nothing until the stream is live, so the suite reads in a loop until
+`$metrics().readCache.admitted` moves. And the cache opens the stream with the
+client, so a suite passing its own `Sql` must end that pool in teardown or the
+scratch database cannot be dropped.
+
+Files: `src/client/read-cache.ts` (the store), `literalKey` in
+`src/client/cache.ts`, `cached()` + `shapeRows()` in
+`src/client/model-client.ts`, `registerCache` / `deregisterCache` / `admits` /
+`warm` in `src/client/live.ts`, intake and `$cache` in `src/client/mod.ts`,
+`readCache` in `src/client/metrics.ts` and `src/types/client.ts`. Tests:
+`tests/unit/read_cache_test.ts`, `tests/integration/read_cache_test.ts`. Guide:
+`docs/read-cache.md`.
+
 ## Relay matching (backlog B22 step 3, 2026-09-14)
 
 `specs/relay-matching.md`, built. A relay-mode client that passes

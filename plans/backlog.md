@@ -142,38 +142,42 @@ index holds no rows" non-goal of `subscriptions.md`.
   include precision. `specs/relay-matching.md`, `docs/relay.md`,
   `plans/implementation-state.md` "Relay matching".
 
-### B30 — Invalidation-backed read cache (unparked 2026-09-14, spec written, not built)
+### B30 — Invalidation-backed read cache (closed 2026-09-14)
 
-- **What it gives:** `cache: { reads: { ttl, models } }` on non-live reads whose
-  entries are evicted by the same stale marks the trie produces — Prisma
-  Accelerate's paid feature, using machinery cosmo already owns.
-- **Why it was parked:** a cache holds rows, so it needed its own spec and four
-  product decisions the backlog could not take on its own. Taken 2026-09-14 and
-  written up as `specs/read-cache.md`:
-  - **Opt-in per model** under a client default (`cache.reads`, beside the
-    statement cache's `statements` / `shadow` on the same option) — a hot
-    catalogue caches without touching call sites, and no default can start
-    caching a table whose staleness matters.
-  - **In-process, per client, bounded LRU.** A shared store is future work: the
-    blocker is admission, not the adapter (instance A's pre-commit rows written
-    back after instance B evicted them stay stale for a full TTL, and no mark
-    will evict them again — the fix is LSN-stamped entries and evictions, a spec
-    of its own).
-  - **A hit is never knowingly stale.** Marks evict immediately, doubt refuses
-    admission, an outage or reset clears the store and suspends admission, and
-    `ttl` is only the ceiling on what invalidation could not prove.
-  - **It requires a transport**, and configuring `cache` starts one: the feature
-    _is_ the invalidation index, and degrading silently to TTL-only would hand
-    back a staleness story the caller never chose.
-- **What the build is:** `src/client/read-cache.ts` plus hooks in the read path,
-  a registration with no refresh through `live.ts`, counters, and the
-  `live_test.ts` invalidation matrix re-run against a cached client as the
-  acceptance. Entries hold raw driver rows — decode and resolvers run per hit,
-  which B27 already measured as the cheaper half to keep.
+Built as `specs/read-cache.md`. `cache: { reads: { ttl, models } }` holds a
+non-live read's raw rows per client and evicts the entry the moment a mark
+touches it — Prisma Accelerate's paid feature, on machinery cosmo already owned.
 
-Suggested order: B30 is the only open item and is now ready to build. Landed
-2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is an
-update to a root row the last result held, and none of the changed columns
+The four product decisions the item was parked on, taken the same day the build
+landed (the spec's table carries the reasoning):
+
+- **Opt-in per model** under a client default, on the existing `cache` option
+  beside the statement cache's `statements` / `shadow`.
+- **In-process, per client, bounded LRU.** A shared store stays future work, and
+  the blocker is admission rather than the adapter: one instance's pre-commit
+  rows written back after another evicted them stay stale for a full TTL with no
+  mark left to evict them. LSN-stamped entries and evictions would fix it.
+- **A hit is never knowingly stale.** Marks evict immediately, doubt refuses
+  admission, an outage or reset clears the store, and `ttl` is only the ceiling
+  on what invalidation could not prove.
+- **It needs a transport**, and configuring it opens one with the client.
+
+Three things the build settled differently, all recorded as _built_ paragraphs
+in the spec: admission is enforced by **ordering** (the footprint registers
+before the statement dispatches; any mark while it runs refuses it) rather than
+by a snapshot on the wire, which keeps a cached read running _exactly_ the
+statement an uncached one runs — probed, including includes; a cacheable read
+**runs on the primary**, because the standby barrier is keyed to a mark's LSN
+and an admission has none; and "requires a transport" **cannot be a config
+error**, since `subscribe` is optional and defaulted — instead a stream that
+cannot be established empties the store, warns once, and leaves reads uncached.
+
+Suggested order: nothing is open. What remains is named in the specs' own
+future-work sections — `relay-matching.md` (membership in the relay, relay-side
+coalescing, registration compression, cross-app share groups) and
+`read-cache.md` (a shared store, a relay-hosted cache, stale-while-revalidate).
+Landed 2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is
+an update to a root row the last result held, and none of the changed columns
 decide which rows the page holds or where they sit, the refresh re-reads those
 rows alone and splices them into the rows it kept. The footprint gained a
 _placement_ region for this: `count`'s columns plus the ordering's, so an order

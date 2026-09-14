@@ -27,6 +27,11 @@ import type { LiveContext } from './subscription.ts';
 import type { ClientCore, SelfWriteContext } from './execute.ts';
 import { tableKey } from './footprint.ts';
 import { attachCache, StatementCache } from './cache.ts';
+import {
+  ReadCache,
+  type ReadCacheClientOptions,
+  resolveReadCache,
+} from './read-cache.ts';
 import { CosmoError } from './errors.ts';
 import { newCounters, snapshot } from './metrics.ts';
 import { type ReplicaOptions, ReplicaRouter } from './replicas.ts';
@@ -68,6 +73,10 @@ export interface CacheClientOptions {
    * `CosmoError` on any difference in text, parameters or plan. For
    * staging and the test corpus; default off. */
   shadow?: boolean;
+  /** The read cache (specs/read-cache.md): results of non-live reads held
+   * per client and evicted by the marks the live index produces. Off unless
+   * configured, and then only for the models it names. */
+  reads?: ReadCacheClientOptions;
 }
 
 /** `createClient`'s options. `scalars` (specs/extensible-scalars.md) is
@@ -289,6 +298,25 @@ export function createClient<
     counters,
   });
   transport.engine = engine;
+  // The read cache (specs/read-cache.md): registrations go into the same
+  // tries the engine already owns, so it needs nothing but the engine.
+  const reads = options.cache?.reads;
+  let readCache: ReadCache | undefined;
+  if (reads !== undefined) {
+    readCache = new ReadCache(
+      resolveReadCache(reads, Object.keys(schema.models)),
+      {
+        registerCache: (tables, evict) => engine.registerCache(tables, evict),
+        deregisterCache: (id) => engine.deregisterCache(id),
+        admits: () => engine.admits(),
+      },
+    );
+    engine.attachReadCache(readCache);
+    // Entries are only admitted while the stream is live, so the stream
+    // opens with the client rather than on the first miss
+    // (specs/read-cache.md "Transport start").
+    engine.warm((error) => readCache!.fault(error));
+  }
   // The client scope's self-write sink: images of a committed statement go
   // straight to the engine (specs/subscription-selfwrite.md).
   const selfWrite: SelfWriteContext | undefined =
@@ -350,6 +378,7 @@ export function createClient<
         signal,
         readers: route,
         transaction,
+        readCache,
       },
       live,
     );
@@ -376,7 +405,12 @@ export function createClient<
       cache?.stats,
       live.subscriptions.size,
       readers?.metrics(),
+      readCache?.stats,
     );
+  // $cache (specs/read-cache.md): the one escape hatch — empty the store.
+  // Present whether or not the read cache is configured, so calling it is
+  // never a type error that depends on configuration.
+  client.$cache = { clear: () => readCache?.clear() };
   // $disconnect (specs/client-lifecycle.md): end what cosmo created — every
   // live subscription, the engine's consumer, and every pool built here from
   // a URL (the primary's and the replicas'); a caller's instance is theirs to

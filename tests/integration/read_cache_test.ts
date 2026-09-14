@@ -1,0 +1,377 @@
+// The read cache (specs/read-cache.md) end to end: a hit costs no
+// statement, a write evicts what it touched, and everything the contract
+// refuses to cache stays uncached. Driven through the full pipeline
+// (pull → generate → createClient) against the fork's transaction stream,
+// so the marks doing the evicting are the ones a live query would get.
+import { test } from '../runtime.ts';
+import postgres from 'postgres';
+import { createClient } from '../../src/mod.ts';
+import {
+  assert,
+  CACHE_OPTIONS,
+  generateFixtureArtifacts,
+  readFixtureSql,
+  readSeedSql,
+  runCli,
+  withDatabase,
+} from './util.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const CUSTOM = {
+  user: {
+    resolvers: {
+      totalFBFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+      mutualFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+    },
+  },
+  place: {
+    expressions: {
+      distance: { sql: (s: Loose) => s`0` },
+      nameLength: { sql: (s: Loose) => s`length(name)` },
+    },
+  },
+};
+
+test('read cache', async (t) => {
+  await withDatabase(
+    'read_cache',
+    `${readFixtureSql()}\n${readSeedSql()}`,
+    async (url) => {
+      const admin = postgres(url, { prepare: false });
+      const { metadata, metadataPath } = await generateFixtureArtifacts(url);
+      const setup = await runCli([
+        'subscription-setup',
+        '--url',
+        url,
+        '--publication',
+        'cosmo',
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
+
+      const sql = postgres(url, { max: 2, publications: 'cosmo' });
+      const client = createClient({
+        cache: {
+          ...CACHE_OPTIONS,
+          reads: { ttl: 60_000, models: ['article', 'user'], maxEntries: 8 },
+        },
+        connection: sql,
+        metadata,
+        custom: CUSTOM as Loose,
+        defaultLang: 'en',
+        subscribe: { throttle: 40 },
+      }) as Loose;
+
+      const stats = () => client.$metrics().readCache;
+      const statements = () => client.$metrics().statements.count as number;
+
+      /** The cache admits nothing until the stream is live, and the stream
+       * opens with the client rather than on the first miss — so the gate
+       * is an admission, not a `data` event (the relay suite learned the
+       * same lesson the other way round). */
+      async function untilAdmitting(): Promise<void> {
+        for (let attempt = 0; attempt < 400; attempt++) {
+          await client.user.findMany({ where: { id: -1 } });
+          if (stats().admitted > 0) return;
+          await sleep(25);
+        }
+        throw new Error('the read cache never admitted an entry');
+      }
+
+      /** Wait for a mark to arrive over replication (a write nobody on this
+       * client made). */
+      async function untilEvicted(from: number): Promise<void> {
+        for (let attempt = 0; attempt < 400; attempt++) {
+          if (stats().evicted > from) return;
+          await sleep(25);
+        }
+        throw new Error('no mark ever evicted the entry');
+      }
+
+      try {
+        await untilAdmitting();
+
+        await t.step('a hit answers without a statement', async () => {
+          const query = { where: { userId: 1 }, orderBy: { id: 'asc' } };
+          const before = statements();
+          const first = await client.article.findMany(query);
+          const spent = statements() - before;
+          assert(spent === 1, `a miss runs one statement, ran ${spent}`);
+          const hits = stats().hits;
+          const second = await client.article.findMany(query);
+          assert(
+            statements() === before + 1,
+            'the second read ran no statement at all',
+          );
+          assert(stats().hits === hits + 1, 'and counted as a hit');
+          assert(
+            JSON.stringify(first) === JSON.stringify(second),
+            'the hit is the same answer',
+          );
+          assert(
+            first !== second,
+            'and its own object: a caller may mutate what it was given',
+          );
+        });
+
+        await t.step('every read surface caches', async (t2) => {
+          for (
+            const [name, run] of [
+              ['count', () => client.article.count({ where: { id: 1 } })],
+              [
+                'aggregate',
+                () => client.article.aggregate({ _count: { id: true } }),
+              ],
+              [
+                'groupBy',
+                () =>
+                  client.article.groupBy({
+                    by: ['userId'],
+                    _count: { id: true },
+                  }),
+              ],
+              ['findOne', () => client.article.findOne({ where: { id: 1 } })],
+            ] as [string, () => Promise<unknown>][]
+          ) {
+            await t2.step(name, async () => {
+              const first = await run();
+              const before = statements();
+              const second = await run();
+              assert(
+                statements() === before,
+                `${name} hit ran a statement`,
+              );
+              assert(
+                JSON.stringify(first) === JSON.stringify(second),
+                `${name} answered differently from the cache`,
+              );
+            });
+          }
+        });
+
+        await t.step("this client's own write evicts at commit", async () => {
+          const query = { where: { id: 1 }, select: { slug: true } };
+          const before = await client.article.findOne(query);
+          assert(before !== null, 'the fixture row is there');
+          const evicted = stats().evicted;
+          await client.article.update({
+            where: { id: 1 },
+            data: { slug: 'cached-and-then-not' },
+          });
+          assert(
+            stats().evicted > evicted,
+            'the self-write path marked it at commit',
+          );
+          const spent = statements();
+          const after = await client.article.findOne(query);
+          assert(statements() > spent, 'so the next read went to the database');
+          assert(
+            (after as Loose).slug === 'cached-and-then-not',
+            `the new slug, got ${JSON.stringify(after)}`,
+          );
+        });
+
+        await t.step(
+          "somebody else's write evicts over the stream",
+          async () => {
+            const query = { where: { userId: 1 }, take: 5 };
+            await client.article.findMany(query);
+            const evicted = stats().evicted;
+            await admin`update articles set slug = slug || '-x' where id = 3`;
+            await untilEvicted(evicted);
+            const spent = statements();
+            await client.article.findMany(query);
+            assert(statements() > spent, 'the entry was gone, so the read ran');
+          },
+        );
+
+        await t.step(
+          'a change the read never touches leaves it alone',
+          async () => {
+            const query = { where: { id: 1 }, select: { slug: true } };
+            await client.article.findOne(query);
+            // `users` is not in this read's footprint at all. (The count of
+            // evictions is the whole store's, and this client caches `user`
+            // too, so the claim is about this entry: it is still served.)
+            await admin`update users set name = name || '.' where id = 1`;
+            await sleep(400);
+            const spent = statements();
+            await client.article.findOne(query);
+            assert(
+              statements() === spent,
+              'an unrelated table must not evict this entry',
+            );
+          },
+        );
+
+        await t.step(
+          'an include brings its table into the footprint',
+          async () => {
+            const query = {
+              where: { id: 1 },
+              include: { Comments: true },
+            };
+            await client.article.findOne(query);
+            const evicted = stats().evicted;
+            await admin`update comments set content = content || '?' where article_id = 1`;
+            await untilEvicted(evicted);
+            const spent = statements();
+            await client.article.findOne(query);
+            assert(
+              statements() > spent,
+              'a change to an included table evicts the entry',
+            );
+          },
+        );
+
+        await t.step('a cursor page caches, backwards included', async () => {
+          // A cursor anchor is a second scope on the root table, so the
+          // registration drops its equality narrowing and sits at the
+          // table's column set — and `take: -n` returns the rows reversed,
+          // which the cached path has to do for itself.
+          const query = {
+            cursor: { id: 3 },
+            take: -2,
+            orderBy: { id: 'asc' },
+            select: { id: true, slug: true },
+          };
+          const first = await client.article.findMany(query);
+          assert(
+            first.length > 1 && first[0].id < first[first.length - 1].id,
+            `a backward page comes back ascending: ${
+              JSON.stringify(first.map((r: Loose) => r.id))
+            }`,
+          );
+          const spent = statements();
+          const second = await client.article.findMany(query);
+          assert(statements() === spent, 'the page was served from the store');
+          assert(
+            JSON.stringify(first) === JSON.stringify(second),
+            'and in the same order as the read that filled it',
+          );
+        });
+
+        await t.step(
+          'a model the client never named does not cache',
+          async () => {
+            const query = { where: { id: 1 } };
+            await client.comment.findMany(query);
+            const spent = statements();
+            await client.comment.findMany(query);
+            assert(
+              statements() > spent,
+              'comment was not in `models`, so every read is a read',
+            );
+          },
+        );
+
+        await t.step(
+          "reads inside a transaction are nobody's to cache",
+          async () => {
+            const query = { where: { userId: 1 }, take: 3 };
+            await client.article.findMany(query); // warm
+            const hits = stats().hits;
+            await client.$transaction(async (tx: Loose) => {
+              const spent = statements();
+              await tx.article.findMany(query);
+              assert(
+                statements() > spent,
+                'a transaction reads in its own snapshot',
+              );
+            });
+            assert(stats().hits === hits, 'and takes nothing from the store');
+          },
+        );
+
+        await t.step('a $sql fragment has no key, so no entry', async () => {
+          const query = {
+            where: {
+              $sql: (col: Loose, s: Loose) => s`${col('slug')} is not null`,
+            },
+          };
+          await client.article.findMany(query);
+          const spent = statements();
+          await client.article.findMany(query);
+          assert(
+            statements() > spent,
+            'an uncanonical query is never served from the store',
+          );
+        });
+
+        await t.step('$cache.clear() empties it', async () => {
+          const query = { where: { id: 1 } };
+          await client.article.findOne(query);
+          assert(stats().entries > 0, 'something is held');
+          client.$cache.clear();
+          assert(stats().entries === 0, 'and then nothing is');
+          const spent = statements();
+          await client.article.findOne(query);
+          assert(statements() > spent, 'so the next read runs');
+        });
+
+        await t.step('the cap bounds what is held', async () => {
+          client.$cache.clear();
+          for (let id = 1; id <= 12; id++) {
+            await client.article.findOne({ where: { id } });
+          }
+          assert(
+            stats().entries <= 8,
+            `maxEntries bounds the store, held ${stats().entries}`,
+          );
+        });
+
+        await t.step('doubt about the stream empties the store', async () => {
+          const query = { where: { id: 1 }, select: { slug: true } };
+          await client.article.findOne(query);
+          assert(stats().entries > 0, 'something is held');
+          const cleared = stats().cleared;
+          // Killing the walsender is both an outage and, on a temporary
+          // slot, a reconnect that lost history: everything the store holds
+          // becomes unvouchable (specs/read-cache.md "Doubt clears the
+          // store").
+          await admin`select pg_terminate_backend(pid)
+                      from pg_stat_activity where backend_type = 'walsender'`;
+          for (let attempt = 0; attempt < 400; attempt++) {
+            if (stats().cleared > cleared) break;
+            await sleep(25);
+          }
+          assert(stats().cleared > cleared, 'the store was emptied');
+          const spent = statements();
+          await client.article.findOne(query);
+          assert(statements() > spent, 'and the read went to the database');
+          // And it comes back: once the stream is live again, entries are
+          // admitted as before.
+          const admitted = stats().admitted;
+          for (let attempt = 0; attempt < 400; attempt++) {
+            await client.article.findOne({ where: { id: attempt % 3 + 1 } });
+            if (stats().admitted > admitted) break;
+            await sleep(25);
+          }
+          assert(
+            stats().admitted > admitted,
+            'the cache resumes once the stream is back',
+          );
+        });
+
+        await t.step('a hit runs no statement, and says so in metrics', () => {
+          const metrics = client.$metrics();
+          assert(metrics.readCache !== null, 'the block is reported');
+          assert(metrics.readCache.hits > 0, 'hits accrued');
+          assert(metrics.readCache.admitted > 0, 'and admissions');
+        });
+      } finally {
+        // The read cache opens the stream with the client, so the slot is
+        // this suite's to close before the database can be dropped.
+        await client.$disconnect();
+        await sleep(100);
+        await sql.end();
+        await admin.end();
+      }
+    },
+  );
+});

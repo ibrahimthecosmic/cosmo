@@ -22,14 +22,16 @@ first‑class:
   the type system, not bolted on.
 - **🔔 Live queries** — `subscribe: true` turns any query into a subscription;
   paginated results are first‑class objects with `next()` / `prev()`.
+- **⚡ An invalidation‑backed read cache** — `cache.reads` holds a read's result
+  until a write actually touches it, off the same index live queries use.
 
 > **Status: v0.3.0 — feature‑complete against the specs.** The type layer, the
 > runtime client (reads, mutations, transactions, streaming, read replicas, live
 > queries with durable replication slots and a fan‑out relay that can do the
-> matching for every instance at once, statement cache), and the schema CLI
-> (`pull`, `generate`, `subscription-setup`, `migrate`, `seed`, `relay`) are
-> implemented and gated at 100 % line/branch e2e coverage against a real
-> Postgres, on Node and Deno alike. Every feature's contract lives in
+> matching for every instance at once, statement and read caches), and the
+> schema CLI (`pull`, `generate`, `subscription-setup`, `migrate`, `seed`,
+> `relay`) are implemented and gated at 100 % line/branch e2e coverage against a
+> real Postgres, on Node and Deno alike. Every feature's contract lives in
 > [`specs/`](specs/README.md); milestone history in
 > [`plans/implementation-state.md`](plans/implementation-state.md), and what
 > changed in [`CHANGELOG.md`](CHANGELOG.md). Not yet on npm — install from

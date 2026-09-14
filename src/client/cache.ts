@@ -204,6 +204,17 @@ export function shapeKey(query: Rec, values: ValueNode): string {
   return walk(query, values, false, new Set(), true)!;
 }
 
+/** The read cache's key body (specs/read-cache.md "The key"): the same walk
+ * with nothing masked at all, so two reads differing only in a bound value
+ * are two keys — which is what a cache of results, rather than of compiled
+ * shapes, has to distinguish. Undefined when the query has no canonical
+ * form, which is how a `$sql` fragment (a function in the query object)
+ * takes itself out of the cache. */
+export function literalKey(op: string, query: Rec): string | undefined {
+  const body = walk(query, undefined, false, new Set(), true);
+  return body === undefined ? undefined : `${op}|${body}`;
+}
+
 // ---------------------- rendering ----------------------
 
 /** The driver's fragment classes, learnt from instances rather than
