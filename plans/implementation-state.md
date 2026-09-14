@@ -27,6 +27,21 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.3.0 — 2026-09-14.** Relay matching (backlog B22 step 3): the trie moves
+  into the relay, opt-in per client and negotiated on the wire. `CHANGELOG.md`
+  has the entry; the design and what the build settled are in
+  `specs/relay-matching.md` and "Relay matching" below. After it the backlog
+  holds one open item — **B30** (invalidation-backed read cache), still parked
+  on a product decision because a cache holds rows — and `relay-matching.md`'s
+  own future work (membership in the relay, relay-side coalescing, registration
+  compression, cross-app share groups). Released from a clean checklist:
+  `deno fmt --check`, `deno lint`, `deno task check`, `deno task check:docs`
+  (162 snippets in 21 guides), `pnpm run build`, `deno task test:coverage` (388
+  passed, 0 failed; 54 gated files fully covered) and `pnpm test` on Node (846
+  passed, 0 failed). `deno lint` is what the build itself had left red — a
+  `require-await` slip in a unit test, fixed in `c8a0db4` with three stale
+  status lines. `examples/blog` is re-pinned to the tag in the commit that
+  follows.
 - **v0.2.0 — 2026-09-14.** Everything the two post-v0.1.0 assessments turned up
   (`plans/backlog.md` B1–B41), plus M13 (migrations), `cosmo seed` and the
   relay; `CHANGELOG.md` has the grouped summary. After it the backlog holds one

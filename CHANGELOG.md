@@ -1,5 +1,44 @@
 # Changelog
 
+## v0.3.0 — 2026-09-14
+
+Relay matching — the trie moves into the relay. Backlog B22's third and last
+step, opt-in per client and negotiated on the wire, so a shipped relay's
+invalidation path does not change under anyone on upgrade.
+`specs/relay-matching.md` is the contract; `docs/relay.md` gains "Letting the
+relay do the matching".
+
+### Live queries
+
+- **`subscribe.relay.matching`** — a relay-mode client registers its
+  subscriptions' footprints instead of a bare table list, and the relay runs one
+  trie per table for the whole database, sending **stale marks** (subscription
+  ids, count neutrality, the keyed-refresh rows) in place of row images.
+  Matching cost stops scaling with app instances: registrations dedupe by
+  content hash, so twelve instances of one dashboard query cost one trie path
+  and one match. An app that watches a hot table but subscribes to nothing it
+  touches now receives an empty mark list instead of every row.
+- **Nothing above the transport changes.** The throttle windows, share groups,
+  refreshes, the snapshot test that drops redundant marks, count reuse, keyed
+  refresh, self-writes, emit suppression and every event a consumer sees are
+  untouched — the acceptance is the whole live invalidation matrix passing
+  unchanged against a matching-mode client.
+- **One matcher, one implementation.** The relay imports the client's own
+  `TableTrie` and `matchChange`, and canonicalizes with the client's own
+  `parseValue` + `normalizeEq` over the driver's parser table, so the two sides
+  cannot reach different verdicts.
+- **It degrades loudly, never silently.** An older relay answers
+  `matching: false` and the client matches in-process after one `console.warn`.
+  So does a client that built its own `postgres()` instance with custom `types`:
+  that driver parses those OIDs its own way, so the connection keeps full
+  precision in transport mode rather than risk a different verdict.
+- **Include tables with dynamic membership stay in rows mode**, decided per
+  table and per epoch rather than up front — their key sets turn over on every
+  refresh, which the relay cannot see — so M7's include precision is unchanged.
+- **Metrics**: `$metrics().live.relay` gains `marksIn`, `marked` and
+  `registrations`; the relay's `/metrics` gains a `matching` block (connections,
+  tables, registrations, subscriptions, matched, marks, floored).
+
 ## v0.2.0 — 2026-09-14
 
 Everything two assessments turned up after v0.1.0 — the feature gaps against
