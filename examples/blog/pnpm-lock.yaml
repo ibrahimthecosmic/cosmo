@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       cosmo:
-        specifier: github:ibrahimthecosmic/cosmo#d749340300d98d8a672e6315b28da704cac20ac5
-        version: git+https://git@github.com:ibrahimthecosmic/cosmo.git#d749340300d98d8a672e6315b28da704cac20ac5
+        specifier: github:ibrahimthecosmic/cosmo#v0.2.0
+        version: git+https://git@github.com:ibrahimthecosmic/cosmo.git#39ac6e8030d7415a27737d72e04115c75a70d3f0
     devDependencies:
       '@types/node':
         specifier: ^26.4.1
@@ -24,15 +24,15 @@ packages:
   '@types/node@26.4.1':
     resolution: {integrity: sha512-k97ENvZWtvA6yqz5/FS6a7duDgOPEeOQOc2iKS/nY6mX6qJUKtLnWzQS+Xj6tXweyj6ZcTAK2Qecetnvi9nCLA==}
 
-  cosmo@git+https://git@github.com:ibrahimthecosmic/cosmo.git#d749340300d98d8a672e6315b28da704cac20ac5:
-    resolution: {commit: d749340300d98d8a672e6315b28da704cac20ac5, repo: git@github.com:ibrahimthecosmic/cosmo.git, type: git}
-    version: 0.1.0
+  cosmo@git+https://git@github.com:ibrahimthecosmic/cosmo.git#39ac6e8030d7415a27737d72e04115c75a70d3f0:
+    resolution: {commit: 39ac6e8030d7415a27737d72e04115c75a70d3f0, repo: git@github.com:ibrahimthecosmic/cosmo.git, type: git}
+    version: 0.2.0
     engines: {node: '>=26.0.0'}
     hasBin: true
 
-  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/0aa3dda3b589e0d0b7b4ea753b7035e384ab1619:
-    resolution: {gitHosted: true, tarball: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/0aa3dda3b589e0d0b7b4ea753b7035e384ab1619}
-    version: 3.7.3
+  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/81e0f70c643239469ca10eee98d4725e5ff9baf3:
+    resolution: {gitHosted: true, tarball: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/81e0f70c643239469ca10eee98d4725e5ff9baf3}
+    version: 3.8.2
     engines: {node: '>=12'}
 
   tseep@1.3.1:
@@ -50,20 +50,36 @@ packages:
     resolution: {integrity: sha512-6Z7Ma2aVEWisaL6TvBCy7P8rm2LQoPv6dJ7ecIaIixHcwfbJ0x7mWdbcwlIM5IGQxPZSFYeqRCqlOOeKoJYMkw==}
     engines: {node: '>= 4'}
 
+  ws@8.21.3:
+    resolution: {integrity: sha512-201TZ/kPWxoPr/OKWjquZR1SWKXcvxdH+e1xrx89b3YbmzLMFCLfnaG1HFIgWzJOEWZ7MvpK++odZufgYR50Rw==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
+
 snapshots:
 
   '@types/node@26.4.1':
     dependencies:
       undici-types: 8.3.0
 
-  cosmo@git+https://git@github.com:ibrahimthecosmic/cosmo.git#d749340300d98d8a672e6315b28da704cac20ac5:
+  cosmo@git+https://git@github.com:ibrahimthecosmic/cosmo.git#39ac6e8030d7415a27737d72e04115c75a70d3f0:
     dependencies:
-      postgres: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/0aa3dda3b589e0d0b7b4ea753b7035e384ab1619
+      postgres: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/81e0f70c643239469ca10eee98d4725e5ff9baf3
       tseep: 1.3.1
       typescript: 5.9.3
       utility-types: 3.11.0
+      ws: 8.21.3
+    transitivePeerDependencies:
+      - bufferutil
+      - utf-8-validate
 
-  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/0aa3dda3b589e0d0b7b4ea753b7035e384ab1619: {}
+  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/81e0f70c643239469ca10eee98d4725e5ff9baf3: {}
 
   tseep@1.3.1: {}
 
@@ -72,3 +88,5 @@ snapshots:
   undici-types@8.3.0: {}
 
   utility-types@3.11.0: {}
+
+  ws@8.21.3: {}
