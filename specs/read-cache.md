@@ -29,7 +29,7 @@ It is **opt-in per model**, per client:
 const client = createClient<Models>({
   connection: process.env.DATABASE_URL,
   subscribe: { publication: 'cosmo' },
-  cache: { ttl: 30_000, models: ['Post', 'Tag'] },
+  cache: { reads: { ttl: 30_000, models: ['Post', 'Tag'] } },
 });
 
 await client.post.findMany({ where: { published: true } }); // miss: one statement
@@ -171,12 +171,19 @@ waiting on the stream.
 
 ### Knobs
 
+`cache` is the client's existing cache key (`statement-cache.md` owns
+`statements` and `shadow` there); the read cache is its `reads` member, so one
+option names both caches and neither has to be spelled to get the other:
+
 ```ts
 cache: {
-  ttl: 30_000,                 // ceiling, ms; required
-  models: ['Post', 'Tag'],     // or per-model overrides:
-  // models: { Post: { ttl: 60_000 }, Tag: true },
-  maxEntries: 1000,            // default; LRU beyond it
+  // statements: 512, shadow: false   — the compile cache, unchanged
+  reads: {
+    ttl: 30_000,                 // ceiling, ms; required
+    models: ['Post', 'Tag'],     // or per-model overrides:
+    // models: { Post: { ttl: 60_000 }, Tag: true },
+    maxEntries: 1000,            // default; LRU beyond it
+  },
 }
 ```
 
@@ -197,18 +204,18 @@ a `reserve` scope.
 
 ## Decisions
 
-| Decision           | Choice                                                   | Why                                                                                                                                                                   |
-| ------------------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Placement          | In-process, per client, bounded LRU                      | No serialization contract, no second system to operate, and the admission rule stays a local ordering question. A shared store needs a distributed one — future work. |
-| The promise        | Marks evict; doubt refuses or clears; TTL is the ceiling | "Never knowingly stale" is the only promise worth the machinery; TTL alone would be a different, weaker product.                                                      |
-| Requires transport | Yes — `cache` without `subscribe` is a config error      | The feature _is_ the invalidation index. Degrading silently to TTL-only would hand back a staleness story the caller never chose.                                     |
-| Transport start    | Eager when `cache` is configured                         | Entries are only admitted while the stream is live; waiting for a first subscription would mean a cache that does nothing until one exists.                           |
-| Opt-in surface     | Client default, opt-in per model                         | A hot catalogue caches without touching call sites; the accounts table cannot start caching because someone changed a default.                                        |
-| Entry contents     | Raw driver rows; decode and resolvers run per hit        | Decode-per-consumer already measured cheaper than clone-per-consumer (B27); every caller gets a fresh mutable result; resolver semantics are unchanged.               |
-| Eviction           | Throw the entry away; never patch it                     | Nobody is waiting on a cache entry, so a re-read is strictly cheaper than maintaining one.                                                                            |
-| On doubt           | Clear the store, suspend admission                       | The store's form of "every registered query is stale". Reads keep working, uncached.                                                                                  |
-| Misses             | Single-flight per key                                    | An expiring hot key must not start N identical statements.                                                                                                            |
-| `onQuery`          | Does not fire on a hit                                   | No statement ran; `$metrics().statements` must stay a count of statements. Hits are visible in `$metrics().readCache`.                                                |
+| Decision           | Choice                                                    | Why                                                                                                                                                                   |
+| ------------------ | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Placement          | In-process, per client, bounded LRU                       | No serialization contract, no second system to operate, and the admission rule stays a local ordering question. A shared store needs a distributed one — future work. |
+| The promise        | Marks evict; doubt refuses or clears; TTL is the ceiling  | "Never knowingly stale" is the only promise worth the machinery; TTL alone would be a different, weaker product.                                                      |
+| Requires transport | Yes — `cache.reads` without `subscribe` is a config error | The feature _is_ the invalidation index. Degrading silently to TTL-only would hand back a staleness story the caller never chose.                                     |
+| Transport start    | Eager when `cache.reads` is configured                    | Entries are only admitted while the stream is live; waiting for a first subscription would mean a cache that does nothing until one exists.                           |
+| Opt-in surface     | Client default, opt-in per model                          | A hot catalogue caches without touching call sites; the accounts table cannot start caching because someone changed a default.                                        |
+| Entry contents     | Raw driver rows; decode and resolvers run per hit         | Decode-per-consumer already measured cheaper than clone-per-consumer (B27); every caller gets a fresh mutable result; resolver semantics are unchanged.               |
+| Eviction           | Throw the entry away; never patch it                      | Nobody is waiting on a cache entry, so a re-read is strictly cheaper than maintaining one.                                                                            |
+| On doubt           | Clear the store, suspend admission                        | The store's form of "every registered query is stale". Reads keep working, uncached.                                                                                  |
+| Misses             | Single-flight per key                                     | An expiring hot key must not start N identical statements.                                                                                                            |
+| `onQuery`          | Does not fire on a hit                                    | No statement ran; `$metrics().statements` must stay a count of statements. Hits are visible in `$metrics().readCache`.                                                |
 
 ## Edge cases
 
@@ -238,9 +245,12 @@ a `reserve` scope.
 
 ## Interactions
 
-- **Statement cache** (`statement-cache.md`): orthogonal and complementary. That
-  cache removes the compile; this one removes the round trip. A hit here skips
-  both.
+- **Statement cache** (`statement-cache.md`): orthogonal and complementary, and
+  they share the `cache` option — `statements` / `shadow` are the compile
+  cache's, `reads` is this one's. That cache removes the compile; this one
+  removes the round trip. A hit here skips both. A read compiled for the cache
+  asks for a footprint, so it keys into the statement cache under its own mode,
+  exactly as a live registration compile does.
 - **Live queries**: a subscription and a cache entry over the same query are two
   registrations of one footprint, deduplicated in the trie exactly as two
   subscriptions are. The subscription refreshes; the entry dies.

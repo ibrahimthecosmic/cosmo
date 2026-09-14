@@ -144,14 +144,15 @@ index holds no rows" non-goal of `subscriptions.md`.
 
 ### B30 — Invalidation-backed read cache (unparked 2026-09-14, spec written, not built)
 
-- **What it gives:** `cache: { ttl, models }` on non-live reads whose entries
-  are evicted by the same stale marks the trie produces — Prisma Accelerate's
-  paid feature, using machinery cosmo already owns.
+- **What it gives:** `cache: { reads: { ttl, models } }` on non-live reads whose
+  entries are evicted by the same stale marks the trie produces — Prisma
+  Accelerate's paid feature, using machinery cosmo already owns.
 - **Why it was parked:** a cache holds rows, so it needed its own spec and four
   product decisions the backlog could not take on its own. Taken 2026-09-14 and
   written up as `specs/read-cache.md`:
-  - **Opt-in per model** under a client default (`cache: { ttl, models }`) — a
-    hot catalogue caches without touching call sites, and no default can start
+  - **Opt-in per model** under a client default (`cache.reads`, beside the
+    statement cache's `statements` / `shadow` on the same option) — a hot
+    catalogue caches without touching call sites, and no default can start
     caching a table whose staleness matters.
   - **In-process, per client, bounded LRU.** A shared store is future work: the
     blocker is admission, not the adapter (instance A's pre-commit rows written
