@@ -1,0 +1,287 @@
+# Read cache — the invalidation index pointed at a second consumer
+
+> **Status (2026-09-14).** Designed, not built. Backlog **B30**, unparked: the
+> product decisions this spec records are what it was waiting on.
+
+## Overview
+
+A live query is an invalidation index plus a re-query. The index — the trie of
+`subscription-index.md`, the matcher of `subscriptions.md`, the marks they
+produce — answers one question per committed transaction: _which registered
+queries does this change concern?_ Every piece of it is already built, gated and
+running in two places (in-process, and inside the relay since
+`relay-matching.md`).
+
+This spec points that index at a second consumer. A **read cache** holds the
+result of a non-live read and serves it again; an entry dies the moment a mark
+touches it. The cache issues no queries of its own, emits no events and keeps no
+windows — it registers a footprint, waits to be told the answer changed, and
+throws the entry away when it is.
+
+`ttl` is the ceiling, not the contract. In normal operation an entry's staleness
+is one replication lag, not one TTL; the TTL bounds only what invalidation could
+not prove — the window before the transport is live, a read the admission rule
+refused to vouch for, an entry nobody ever read again.
+
+It is **opt-in per model**, per client:
+
+```ts
+const client = createClient<Models>({
+  connection: process.env.DATABASE_URL,
+  subscribe: { publication: 'cosmo' },
+  cache: { ttl: 30_000, models: ['Post', 'Tag'] },
+});
+
+await client.post.findMany({ where: { published: true } }); // miss: one statement
+await client.post.findMany({ where: { published: true } }); // hit: no statement
+await client.post.update({ where: { id }, data: { title } }); // both entries die
+```
+
+## Goals
+
+- **A hit answers a read with no database round trip** — no statement, no
+  network, no planning, no execution.
+- **A hit is never knowingly stale.** An entry is served only while no commit
+  the client has seen touches it. Anything else — a doubtful mark, a gap in the
+  stream, a read the client cannot place against the marks it has applied — is a
+  miss, never a hedge.
+- **Bounded and in-process.** A known cap on entries, per client, with no new
+  dependency, no serialization contract and no second store to operate.
+- **Opt-in, and narrow by default.** A model caches because it was named. No
+  client-wide default turns caching on for a table whose staleness matters.
+- **It composes rather than special-cases.** Direct transport or relay, matching
+  mode on or off, primary or replica, statement cache warm or cold: the cache
+  registers the footprint the compiler already produced and reads the marks the
+  engine already delivers.
+
+## Non-goals
+
+- **No shared or fleet-wide cache.** Entries live in one process. A shared store
+  is future work and needs an admission rule this spec does not have: two
+  instances racing a read against each other's evictions can write back rows
+  that were stale before they landed ("Out of scope").
+- **No stale-while-revalidate.** Serving rows known to be stale while a refresh
+  runs is a different contract; this one says a hit is as good as a read.
+- **No incremental maintenance.** Entries are evicted, never patched. Keyed
+  refresh (`subscriptions.md`) splices rows because a subscription owns its
+  result and will re-read anyway; a cache entry has no owner waiting on it, so
+  the cheapest correct thing is to forget it.
+- **Not a subscription.** No events, no throttle window, no refresh, no share
+  group. The cache never issues a statement the caller did not ask for.
+- **Nothing cached inside a transaction.** A transaction has its own snapshot;
+  see "Edge cases".
+
+## Approach
+
+### What an entry holds
+
+The **raw rows the driver returned**, plus the statement's snapshot and the
+footprint it registered — not decoded rows, and not the objects a caller
+received.
+
+A hit decodes those rows through the same plan and runs the custom resolvers
+exactly as a fresh read does. Three things follow, and they are the reason for
+the choice:
+
+- **It is the cheaper half to keep.** `subscription-index.md`'s execution flow
+  records the measurement: when N consumers share one statement's rows, decoding
+  per consumer beat one decode plus per-consumer `structuredClone`. A cache hit
+  is that same shape — one stored row set, many consumers over time — so it
+  inherits the same answer.
+- **Every caller gets its own mutable result.** No frozen objects, no shared
+  graph, no rule about not mutating what a read returned. The cache is invisible
+  in the shape of what comes back.
+- **Resolver semantics do not change.** `CustomExec.resolve` runs once per read
+  with that read's own arguments, cached or not, so a resolver that reads
+  request-scoped state or hits another service behaves as it always did. The
+  cache never replays one caller's resolver output to another.
+
+### The key
+
+An entry is keyed by everything that can change the rows the statement returns:
+the compiled statement text, its parameter values, the decode plan's identity,
+the model and operation, the client's `lang` (`i18n.md`), and the soft-delete
+disposition (`withDeleted`). Parameter values canonicalize through the statement
+cache's own value discipline (`markerOf`), so the two caches agree about when
+two queries are the same query.
+
+Because the statement text already encodes the shape — `query-compilation.md`
+pins that same shape yields the same SQL — the key needs no separate walk of the
+query object.
+
+### Registration and eviction
+
+An admitted entry registers its footprint in the trie the way a live query does,
+minus everything a live query does afterwards: no throttle, no refresh, no
+emission. One registration per key, deduplicated; the registration is dropped
+when the entry is.
+
+Any mark that reaches the entry **evicts it, immediately**. There are no windows
+to wait out, because there is nothing to re-read: the next caller pays a normal
+read. This is also why the cache needs no precision beyond what the matcher
+already gives — an over-eager mark costs one round trip, which is exactly what
+the cache was saving, and never shows stale rows.
+
+In relay-matching mode the registration rides the same wire as any other
+(`relay-matching.md`): the relay matches it and sends a mark, and never needs to
+know a cache is behind it.
+
+### Admission
+
+A result is admitted only when all three hold:
+
+1. **The transport is live.** Not connecting, not resyncing after a reset —
+   live, with a position the client trusts.
+2. **The read's snapshot is at or past every mark the client has already applied
+   to that entry's tables.** On the primary this is free. On a replica
+   (`read-replicas.md`) it is the same commit-LSN barrier a live refresh proves
+   before it will read a standby.
+3. **No mark touching the entry arrived between the statement's start and its
+   rows landing** — unless the statement's own snapshot saw that transaction,
+   which is the redundant-mark test `subscriptions.md` already defines.
+
+Doubt refuses admission. The asymmetry is the same one the whole live layer is
+built on: refusing to cache costs one future round trip, admitting wrongly shows
+stale rows until the TTL expires.
+
+### Doubt clears the store
+
+A transport outage, a slot reset, history gone from a relay's buffer, a
+publication that stopped covering a table — every case where `subscriptions.md`
+marks every registered query stale — **clears the cache and suspends admission**
+until the stream is live again. A subscription answers that rule with a refresh;
+a store answers it by being empty.
+
+Reads keep working throughout, uncached. The cache is a latency feature, and it
+switches itself off rather than lower its promise.
+
+### Single flight
+
+Concurrent misses on one key share one execution: the first read runs the
+statement, the others wait on it, and all of them decode their own rows from the
+one result. A cache that lets a hot key start N identical statements the moment
+it expires has given back what it saved.
+
+### Self-writes
+
+A mutation through this client marks at commit through the M8 path
+(`subscription-selfwrite.md`), so entries it touches die before the replication
+copy arrives. Read-your-writes holds for this client's own writes without
+waiting on the stream.
+
+### Knobs
+
+```ts
+cache: {
+  ttl: 30_000,                 // ceiling, ms; required
+  models: ['Post', 'Tag'],     // or per-model overrides:
+  // models: { Post: { ttl: 60_000 }, Tag: true },
+  maxEntries: 1000,            // default; LRU beyond it
+}
+```
+
+`client.$cache.clear()` empties it; `$metrics().readCache` reports `entries`,
+`hits`, `misses`, `admitted`, `refused`, `evicted`, `expired`, `cleared` and
+`inflight`.
+
+### Which reads cache
+
+`findOne`, `findMany` (offset and cursor pages alike), `count`, `aggregate` and
+`groupBy`, on a model named in `models`.
+
+Never: a streaming read (`streaming-reads.md` — there is no result to hold), a
+locking read (`row-locking.md` — it exists for its side effect), `$raw` or any
+query carrying a `$sql` fragment (`raw-sql.md` — uncanonical for a key, the same
+reason the statement cache bypasses them), and any read inside `$transaction` or
+a `reserve` scope.
+
+## Decisions
+
+| Decision           | Choice                                                   | Why                                                                                                                                                                   |
+| ------------------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Placement          | In-process, per client, bounded LRU                      | No serialization contract, no second system to operate, and the admission rule stays a local ordering question. A shared store needs a distributed one — future work. |
+| The promise        | Marks evict; doubt refuses or clears; TTL is the ceiling | "Never knowingly stale" is the only promise worth the machinery; TTL alone would be a different, weaker product.                                                      |
+| Requires transport | Yes — `cache` without `subscribe` is a config error      | The feature _is_ the invalidation index. Degrading silently to TTL-only would hand back a staleness story the caller never chose.                                     |
+| Transport start    | Eager when `cache` is configured                         | Entries are only admitted while the stream is live; waiting for a first subscription would mean a cache that does nothing until one exists.                           |
+| Opt-in surface     | Client default, opt-in per model                         | A hot catalogue caches without touching call sites; the accounts table cannot start caching because someone changed a default.                                        |
+| Entry contents     | Raw driver rows; decode and resolvers run per hit        | Decode-per-consumer already measured cheaper than clone-per-consumer (B27); every caller gets a fresh mutable result; resolver semantics are unchanged.               |
+| Eviction           | Throw the entry away; never patch it                     | Nobody is waiting on a cache entry, so a re-read is strictly cheaper than maintaining one.                                                                            |
+| On doubt           | Clear the store, suspend admission                       | The store's form of "every registered query is stale". Reads keep working, uncached.                                                                                  |
+| Misses             | Single-flight per key                                    | An expiring hot key must not start N identical statements.                                                                                                            |
+| `onQuery`          | Does not fire on a hit                                   | No statement ran; `$metrics().statements` must stay a count of statements. Hits are visible in `$metrics().readCache`.                                                |
+
+## Edge cases
+
+- **A hit and `toSQL()`.** `toSQL()` reports the statement the query _would_
+  run, cached or not — it is a compile-time surface and never consults the
+  cache.
+- **An empty result is a result.** Zero rows is cached like any other answer; a
+  query whose answer is "nothing yet" is exactly the one worth not re-asking.
+- **A failed statement admits nothing.** An error is not an answer.
+- **Includes and polymorphic arms.** The footprint already spans every table the
+  read touched, including each arm's (`polymorphic-relations.md`); a change to
+  any of them evicts. Coarse by construction, and correct.
+- **Cursor pages** are separate entries with separate parameters. A write in the
+  middle of a paged walk evicts the pages it touches and no others.
+- **A model with no primary key** caches normally: eviction is whole-entry, so
+  nothing here needs a key.
+- **Two clients in one process** hold two caches. Entries never cross a client,
+  because `lang`, resolvers and the connection can all differ.
+- **`ttl: 0`** on a model disables caching for it — the same shape as
+  `keyedRefreshCap: 0`.
+- **A read on a replica that has not caught up** is served normally and simply
+  not admitted; the barrier decides, and a lagging standby costs cache
+  admissions rather than correctness.
+- **`$cache.clear()` during an in-flight miss** clears what exists; the
+  in-flight read is admitted or refused on its own merits when it lands, since
+  its admission rule already accounts for marks that arrived while it ran.
+
+## Interactions
+
+- **Statement cache** (`statement-cache.md`): orthogonal and complementary. That
+  cache removes the compile; this one removes the round trip. A hit here skips
+  both.
+- **Live queries**: a subscription and a cache entry over the same query are two
+  registrations of one footprint, deduplicated in the trie exactly as two
+  subscriptions are. The subscription refreshes; the entry dies.
+- **Relay matching**: registrations are already the wire format; the relay
+  matches a cache's footprint without knowing it is one.
+- **Read replicas**: admission rides the existing barrier.
+- **Validators, soft delete, i18n**: all upstream of the key, all part of it.
+
+## Out of scope / future work
+
+- **A shared store** (Redis, Memcached, a KV). The blocker is not the adapter,
+  it is admission: instance A reads at T₀, a write commits at T₁, instance B
+  evicts at T₂, and A writes its pre-T₁ rows back at T₃ — an entry stale for a
+  full TTL that no mark will ever evict again. The fix is to stamp every entry
+  with the read's snapshot LSN and every eviction with the commit's, and refuse
+  a write back that is older than the last eviction for those tables; that is a
+  spec of its own.
+- **A relay-hosted cache.** The relay already decodes once and matches once; it
+  could hold rows and serve them. It would stop being a control plane, which is
+  a product decision, not an optimization.
+- **Stale-while-revalidate**, and negative caching with a shorter TTL.
+- **Byte-accounted bounds.** `maxEntries` is a count; a row-size estimate would
+  bound memory better and needs measurement first.
+
+## Runtime notes
+
+- New: `src/client/read-cache.ts` (the store, the key, admission, single
+  flight). Hooks: the read path in `execute.ts` / `model-client.ts`, footprint
+  registration through `live.ts` (a registration with no `refresh`), counters in
+  `metrics.ts`, config intake in `mod.ts`.
+- The `LiveQuery` seam is nearly the right shape already: `tables` and an
+  identity, with `refresh()`/`transportError()` the only members a cache entry
+  has no use for. Either narrow the engine's registration interface to what
+  matching needs, or give the entry a `refresh()` that evicts and returns true —
+  the former is cleaner and touches more.
+- Coverage: `src/client/` is gated at 100 % line and branch; the new module
+  joins it.
+- Tests. Unit: key canonicalization across value families, the admission rule
+  (each of its three clauses refused in isolation), LRU and cap, eviction on a
+  mark, single flight, clear-on-doubt. E2e: **the invalidation matrix of
+  `live_test.ts` re-run against a cached client**, asserting through
+  `$metrics().statements.count` that a hit issued no statement and that every
+  write which should evict did — the same acceptance relay matching used, for
+  the same reason.

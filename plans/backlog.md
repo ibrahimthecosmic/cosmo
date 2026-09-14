@@ -142,70 +142,89 @@ index holds no rows" non-goal of `subscriptions.md`.
   include precision. `specs/relay-matching.md`, `docs/relay.md`,
   `plans/implementation-state.md` "Relay matching".
 
-### B30 — Invalidation-backed read cache (needs a decision)
+### B30 — Invalidation-backed read cache (unparked 2026-09-14, spec written, not built)
 
-- **What it would give:** `cache: { ttl }` on non-live reads whose entries are
-  evicted by the same stale marks the trie produces — Prisma Accelerate's paid
-  feature, using machinery cosmo already owns.
-- **Why it is a decision:** a cache holds rows; own spec, separate from the
-  live-query contract.
+- **What it gives:** `cache: { ttl, models }` on non-live reads whose entries
+  are evicted by the same stale marks the trie produces — Prisma Accelerate's
+  paid feature, using machinery cosmo already owns.
+- **Why it was parked:** a cache holds rows, so it needed its own spec and four
+  product decisions the backlog could not take on its own. Taken 2026-09-14 and
+  written up as `specs/read-cache.md`:
+  - **Opt-in per model** under a client default (`cache: { ttl, models }`) — a
+    hot catalogue caches without touching call sites, and no default can start
+    caching a table whose staleness matters.
+  - **In-process, per client, bounded LRU.** A shared store is future work: the
+    blocker is admission, not the adapter (instance A's pre-commit rows written
+    back after instance B evicted them stay stale for a full TTL, and no mark
+    will evict them again — the fix is LSN-stamped entries and evictions, a spec
+    of its own).
+  - **A hit is never knowingly stale.** Marks evict immediately, doubt refuses
+    admission, an outage or reset clears the store and suspends admission, and
+    `ttl` is only the ceiling on what invalidation could not prove.
+  - **It requires a transport**, and configuring `cache` starts one: the feature
+    _is_ the invalidation index, and degrading silently to TTL-only would hand
+    back a staleness story the caller never chose.
+- **What the build is:** `src/client/read-cache.ts` plus hooks in the read path,
+  a registration with no refresh through `live.ts`, counters, and the
+  `live_test.ts` invalidation matrix re-run against a cached client as the
+  acceptance. Entries hold raw driver rows — decode and resolvers run per hit,
+  which B27 already measured as the cheaper half to keep.
 
-Suggested order: B30 needs a product decision before anything can be built;
-nothing else is open. Landed 2026-09-13: **B28** (keyed refresh — when every
-mark behind a refresh is an update to a root row the last result held, and none
-of the changed columns decide which rows the page holds or where they sit, the
-refresh re-reads those rows alone and splices them into the rows it kept. The
-footprint gained a _placement_ region for this: `count`'s columns plus the
-ordering's, so an order column is count-neutral but not placement-neutral. The
-retained rows are the one place the live machinery keeps rows — a member's own,
-read by nothing else, bounded by `subscribe.keyedRefreshCap` (default 1000, `0`
-disables). A keyed refresh deliberately never observes its snapshot (a partial
-read proves nothing about the rest) and never shares. `specs/subscriptions.md`
-"Keyed refresh", `docs/live-queries.md`, `$metrics().live.keyed`. Found by
-building it: a self-write ships whole images, but replication delivers the same
-transaction moments later and a refresh answers every pending mark — so on a
-table without a complete identity that second copy still forces the full
-statement, and the path is in practice a FULL-identity feature), **B29** (delta
-emissions — the two row surfaces emit a `delta` beside every `data`:
-`{ added, changed, removed }`, rows for the first two and primary keys for the
-third, with the same settled flag. Opt-in by listener, so a consumer that never
-asks pays one boolean per emit; what is retained is one key and one payload hash
-per row, never rows, which is what keeps the "index holds no rows" non-goal
-intact. Live list statements now project the primary key whether or not the
-caller selected it — injected under the plan's internals and stripped after
-resolvers, as the cursor surface always did — so the key never depends on the
-projection. A suppressed `data` reports no delta and moves no baseline;
-navigation reads as a swap. Surfaces with no row membership (`findOne`, `count`,
-`aggregate`, `groupBy`) carry no event at all, and neither does a model with no
-primary key: the delta key is `PrimaryKeyWhere<Model>`, which is `never` there.
-`specs/subscriptions.md` "Delta emissions", `docs/live-queries.md`. Probed
-rather than assumed: threading the key type through the surfaces made
-`SubscriptionData` an excessively deep instantiation on the cursor branch, so
-the extractor now guards each branch on a member only that surface has). Landed
-2026-09-12: **B36** (direct-mode `subscribe_tables` — cosmo narrows its own
-replication connection to the trie's table set, so a change to an unwatched
-table is dropped before its row is parsed; `specs/subscriptions.md` "Transport
-filtering". The candidate fix's hazard was real and was confirmed by probe: the
-fork took a relation's verdict when pgoutput announced it and remembered it, so
-a table registered later could never be decoded again on that connection —
-silent staleness. Rather than reconnect on every widen, the fork now asks a
-_predicate_ per change and remembers only the array form's verdict, which is
-what its own README already promised ("change what you watch at runtime"); fixed
-as `43737f1` / **v3.8.1**), **B21** (read replicas —
-`connection: { primary, replicas }`, round-robin reads, `client.$primary` for
-read-your-writes, connection-level failover with a cooldown park, and the
-commit-LSN barrier a live refresh proves before it will read a standby;
-`specs/read-replicas.md`, `docs/read-replicas.md`, `src/client/replicas.ts`. The
-failover discriminator is `syscall`, not the driver's `CONNECTION_*` codes — a
-host that is down raises a raw Node socket error, which a probe caught and the
-first draft would have missed), **B35** (a query cancelled while parked in a
-`begin` / `reserve` scope's local queue stalled that scope forever — reproduced
-from a cursor inside the scope, which is all it takes to park the connection in
-`full`; fixed in the fork as `8f173fe` and released as **v3.8.0** with the
-relay's two subscribe options, no cosmo code change,
-[issues #3–#5][fork-issues]), and with it the fork half of the relay. Landed
-2026-09-10: B16 (payload validators — `createValidators` over the metadata
-artifact, Standard Schema v1, no codegen and no Zod dependency;
+Suggested order: B30 is the only open item and is now ready to build. Landed
+2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is an
+update to a root row the last result held, and none of the changed columns
+decide which rows the page holds or where they sit, the refresh re-reads those
+rows alone and splices them into the rows it kept. The footprint gained a
+_placement_ region for this: `count`'s columns plus the ordering's, so an order
+column is count-neutral but not placement-neutral. The retained rows are the one
+place the live machinery keeps rows — a member's own, read by nothing else,
+bounded by `subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed
+refresh deliberately never observes its snapshot (a partial read proves nothing
+about the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
+`docs/live-queries.md`, `$metrics().live.keyed`. Found by building it: a
+self-write ships whole images, but replication delivers the same transaction
+moments later and a refresh answers every pending mark — so on a table without a
+complete identity that second copy still forces the full statement, and the path
+is in practice a FULL-identity feature), **B29** (delta emissions — the two row
+surfaces emit a `delta` beside every `data`: `{ added, changed, removed }`, rows
+for the first two and primary keys for the third, with the same settled flag.
+Opt-in by listener, so a consumer that never asks pays one boolean per emit;
+what is retained is one key and one payload hash per row, never rows, which is
+what keeps the "index holds no rows" non-goal intact. Live list statements now
+project the primary key whether or not the caller selected it — injected under
+the plan's internals and stripped after resolvers, as the cursor surface always
+did — so the key never depends on the projection. A suppressed `data` reports no
+delta and moves no baseline; navigation reads as a swap. Surfaces with no row
+membership (`findOne`, `count`, `aggregate`, `groupBy`) carry no event at all,
+and neither does a model with no primary key: the delta key is
+`PrimaryKeyWhere<Model>`, which is `never` there. `specs/subscriptions.md`
+"Delta emissions", `docs/live-queries.md`. Probed rather than assumed: threading
+the key type through the surfaces made `SubscriptionData` an excessively deep
+instantiation on the cursor branch, so the extractor now guards each branch on a
+member only that surface has). Landed 2026-09-12: **B36** (direct-mode
+`subscribe_tables` — cosmo narrows its own replication connection to the trie's
+table set, so a change to an unwatched table is dropped before its row is
+parsed; `specs/subscriptions.md` "Transport filtering". The candidate fix's
+hazard was real and was confirmed by probe: the fork took a relation's verdict
+when pgoutput announced it and remembered it, so a table registered later could
+never be decoded again on that connection — silent staleness. Rather than
+reconnect on every widen, the fork now asks a _predicate_ per change and
+remembers only the array form's verdict, which is what its own README already
+promised ("change what you watch at runtime"); fixed as `43737f1` / **v3.8.1**),
+**B21** (read replicas — `connection: { primary, replicas }`, round-robin reads,
+`client.$primary` for read-your-writes, connection-level failover with a
+cooldown park, and the commit-LSN barrier a live refresh proves before it will
+read a standby; `specs/read-replicas.md`, `docs/read-replicas.md`,
+`src/client/replicas.ts`. The failover discriminator is `syscall`, not the
+driver's `CONNECTION_*` codes — a host that is down raises a raw Node socket
+error, which a probe caught and the first draft would have missed), **B35** (a
+query cancelled while parked in a `begin` / `reserve` scope's local queue
+stalled that scope forever — reproduced from a cursor inside the scope, which is
+all it takes to park the connection in `full`; fixed in the fork as `8f173fe`
+and released as **v3.8.0** with the relay's two subscribe options, no cosmo code
+change, [issues #3–#5][fork-issues]), and with it the fork half of the relay.
+Landed 2026-09-10: B16 (payload validators — `createValidators` over the
+metadata artifact, Standard Schema v1, no codegen and no Zod dependency;
 `specs/validators.md`, `docs/validators.md`), B33 (the fork's `query.cancel()`
 returns the CancelRequest's promise, release v3.7.4, and cosmo swallows it in
 `execute.ts`) — which opened B34. Landed 2026-09-11: B20 (`cosmo seed` — a
