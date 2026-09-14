@@ -2,7 +2,8 @@
 // cosmo CLI (specs/cli.md): `pull` (DB → base interfaces), `generate`
 // (models → metadata artifact), `subscription-setup` (publication + replica
 // identity), `migrate` (SQL migration files, specs/migrations.md), `seed`
-// (a module run against a client, specs/seeding.md). One config
+// (a module run against a client, specs/seeding.md), `relay` (one slot per
+// database fanned out to app instances, specs/relay.md). One config
 // (`cosmo.json`), flags override.
 import { parseArgs } from 'node:util';
 import { exit, getArgs, getCwd, isMain } from '../runtime/env.ts';
@@ -12,6 +13,7 @@ import {
   DEFAULT_MIGRATIONS_DIR,
   DEFAULT_MIGRATIONS_TABLE,
   loadConfig,
+  resolveEnvRef,
   resolvePath,
   resolveUrl,
 } from './config.ts';
@@ -19,6 +21,7 @@ import { pull, type PullOptions } from './pull.ts';
 import { generate } from './generate.ts';
 import { subscriptionSetup } from './subscription.ts';
 import { seed } from './seed.ts';
+import { relay, RELAY_DEFAULTS } from './relay.ts';
 import {
   migrate,
   migrateBaseline,
@@ -44,6 +47,9 @@ Usage:
                                       running it (adopting an existing DB).
   cosmo seed [file]                   Run a seed module against a client built
                                       from the config (config: seed).
+  cosmo relay [options]               Own one replication slot and fan its
+                                      transactions out to app instances over
+                                      WebSocket (config: relay).
 
 Options:
   --url <postgres-url>   Connection URL (default: config url, $DATABASE_URL).
@@ -81,6 +87,18 @@ Options:
                          applied one.
   --no-pull              migrate: skip the pull + generate --check hand-off.
   --force                migrate baseline: allow a non-empty ledger.
+  --listen <host:port>   relay: listen address (config: relay.listen;
+                         default 127.0.0.1:7433).
+  --slot <name>          relay: the durable slot (config: relay.slot;
+                         default cosmo_relay_<publication>).
+  --token env:<NAME>     relay: the shared secret's environment variable
+                         (config: relay.token). Required unless
+                         --insecure-no-auth, which needs a loopback --listen.
+  --temporary            relay: a temporary slot (development).
+  --replay-bytes <n>     relay: replay buffer cap (config: relay.replayBytes;
+                         default 64 MiB).
+  --socket-bytes <n>     relay: per-connection backlog cap (config:
+                         relay.socketBytes; default 8 MiB).
   -h, --help             Show this help.
 `;
 
@@ -208,6 +226,36 @@ export async function main(args: string[]): Promise<number> {
         }
         return await seed({ url, seedPath, metadataPath, log: console.log });
       }
+      case 'relay': {
+        const { config } = loadConfig(getCwd(), values.config);
+        const url = requireUrl(resolveUrl(config, values.url));
+        const publication = values.publication ?? config.publication ??
+          'cosmo';
+        const tokenRef = values.token ?? config.relay?.token;
+        if (tokenRef !== undefined && !tokenRef.startsWith('env:')) {
+          throw new CliError(
+            'cosmo relay: --token takes an env: reference (--token env:COSMO_RELAY_TOKEN), never the secret itself',
+          );
+        }
+        return await relay({
+          url,
+          publication,
+          listen: values.listen ?? config.relay?.listen ??
+            RELAY_DEFAULTS.listen,
+          slot: values.slot ?? config.relay?.slot ??
+            `cosmo_relay_${publication}`,
+          temporary: values.temporary === true,
+          token: tokenRef === undefined
+            ? null
+            : resolveEnvRef(tokenRef, 'relay.token'),
+          insecureNoAuth: values['insecure-no-auth'] === true,
+          replayBytes: byteFlag(values['replay-bytes'], '--replay-bytes') ??
+            config.relay?.replayBytes ?? RELAY_DEFAULTS.replayBytes,
+          socketBytes: byteFlag(values['socket-bytes'], '--socket-bytes') ??
+            config.relay?.socketBytes ?? RELAY_DEFAULTS.socketBytes,
+          log: console.error,
+        });
+      }
       case 'subscription-setup': {
         const { config, dir } = loadConfig(getCwd(), values.config);
         const url = requireUrl(resolveUrl(config, values.url));
@@ -319,6 +367,16 @@ async function afterMigrate(
   }
 }
 
+/** A positive integer flag, or undefined when absent. */
+function byteFlag(value: string | undefined, flag: string): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new CliError(`cosmo relay: ${flag} must be a positive integer`);
+  }
+  return parsed;
+}
+
 function parseCliArgs(args: string[]) {
   return parseArgs({
     args,
@@ -347,6 +405,13 @@ function parseCliArgs(args: string[]) {
       'allow-out-of-order': { type: 'boolean' },
       'no-pull': { type: 'boolean' },
       force: { type: 'boolean' },
+      listen: { type: 'string' },
+      slot: { type: 'string' },
+      token: { type: 'string' },
+      'insecure-no-auth': { type: 'boolean' },
+      temporary: { type: 'boolean' },
+      'replay-bytes': { type: 'string' },
+      'socket-bytes': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });

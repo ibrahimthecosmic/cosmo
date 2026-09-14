@@ -125,6 +125,12 @@ test('config: wrongly-typed keys error by name', async () => {
     [{ subscription: 'org_id' }, '"subscription"'],
     [{ subscription: null }, '"subscription"'],
     [{ subscription: { tenantKey: 5 } }, '"subscription.tenantKey"'],
+    [{ relay: 'yes' }, '"relay"'],
+    [{ relay: { listen: 7433 } }, '"relay.listen"'],
+    [{ relay: { slot: {} } }, '"relay.slot"'],
+    [{ relay: { token: 5 } }, '"relay.token"'],
+    [{ relay: { replayBytes: '64M' } }, '"relay.replayBytes"'],
+    [{ relay: { socketBytes: 0 } }, '"relay.socketBytes"'],
   ];
   for (const [config, needle] of cases) {
     writeConfig(dir, config);

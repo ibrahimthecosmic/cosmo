@@ -1,0 +1,450 @@
+// The relay wire (specs/relay.md "The wire"): JSON text frames over a
+// WebSocket, shared by `cosmo relay` (src/relay/) and the client's relay
+// transport (src/client/relay.ts). Values travel as pgoutput text plus the
+// column's type OID; the app decodes them through its own driver instance's
+// parsers, so replication-decoded values and query parameters come from the
+// same type configuration by construction ("Parser parity"). Runtime-agnostic
+// and pure — the unit suite pins the round trip.
+import type { ColumnInfo, RelationInfo, TransactionChange } from 'postgres';
+import { parseLsn } from './replicas.ts';
+
+export { parseLsn };
+
+/** The WebSocket subprotocol every frame below belongs to. */
+export const SUBPROTOCOL = 'cosmo-relay.1';
+
+/** The bearer token rides the upgrade request as a second subprotocol entry
+ * (`cosmo-relay-token.<base64url>`): the one header every WebSocket client
+ * — Node's, Deno's, a worker's — lets a caller set. HTTP endpoints take the
+ * same token as `Authorization: Bearer`. */
+export const TOKEN_PROTOCOL_PREFIX = 'cosmo-relay-token.';
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function base64url(bytes: Uint8Array): string {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(
+    /=+$/,
+    '',
+  );
+}
+
+function fromBase64url(text: string): string | null {
+  const padded = text.replaceAll('-', '+').replaceAll('_', '/') +
+    '='.repeat((4 - text.length % 4) % 4);
+  try {
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    return decoder.decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/** The subprotocol entry carrying `token`. */
+export function tokenProtocol(token: string): string {
+  return TOKEN_PROTOCOL_PREFIX + base64url(encoder.encode(token));
+}
+
+/** The token a `Sec-WebSocket-Protocol` list carries, or null. */
+export function tokenFromProtocols(
+  protocols: readonly string[],
+): string | null {
+  for (const entry of protocols) {
+    if (entry.startsWith(TOKEN_PROTOCOL_PREFIX)) {
+      return fromBase64url(entry.slice(TOKEN_PROTOCOL_PREFIX.length));
+    }
+  }
+  return null;
+}
+
+/** `X/XXXXXXXX`, the server's spelling. */
+export function formatLsn(lsn: bigint): string {
+  const high = (lsn >> 32n).toString(16).toUpperCase();
+  const low = (lsn & 0xffffffffn).toString(16).toUpperCase();
+  return `${high}/${low}`;
+}
+
+// ---------------------- frames ----------------------
+
+export interface HelloFrame {
+  t: 'hello';
+  /** Commit LSN of the last frame applied, null for a first connect. */
+  since: string | null;
+  /** `schema.table` names the app watches now. */
+  watch: string[];
+}
+export interface WatchFrame {
+  t: 'watch';
+  add: string[];
+  remove: string[];
+}
+export type ClientFrame = HelloFrame | WatchFrame;
+
+export interface ReadyFrame {
+  t: 'ready';
+  /** Every frame after `since` is about to be replayed; false when the app
+   * has to treat everything it holds as stale. */
+  resumed: boolean;
+  slot: string;
+  position: string;
+}
+export interface WatchingFrame {
+  t: 'watching';
+  /** The position at which the new watch set took effect. */
+  position: string;
+}
+export interface PositionFrame {
+  t: 'position';
+  lsn: string;
+}
+export interface ResetFrame {
+  t: 'reset';
+  reason: string;
+  /** Where history restarts — the app's next `since`. */
+  position: string;
+}
+
+/** pgoutput text, SQL null; an unchanged TOASTed column is null here and
+ * listed by index in `unchanged`. */
+export type WireValue = string | null;
+
+export interface WireRelation {
+  schema: string;
+  table: string;
+  columns: { name: string; type: number; atttypmod: number }[];
+  /** Replica-identity column names. */
+  keys: string[];
+}
+
+export type WireChange =
+  | { c: 'i'; r: string; xid: number; row: WireValue[]; unchanged?: number[] }
+  | {
+    c: 'u';
+    r: string;
+    xid: number;
+    row: WireValue[];
+    old: WireValue[] | null;
+    unchanged?: number[];
+  }
+  | { c: 'd'; r: string; xid: number; old: WireValue[] | null }
+  | { c: 't'; r: string[]; xid: number }
+  | { c: 'a'; xid: number }
+  /** "Changes to this table may be missing from this frame": the relay's
+   * watch set widened onto the table while this (streamed) transaction was
+   * already in flight, so its earlier changes were never decoded. The app
+   * marks every query on the table stale, as it would for a truncate. */
+  | { c: 'm'; schema: string; table: string; xid: number };
+
+export interface TxFrame {
+  t: 'tx';
+  /** The top-level xid — what the snapshot test compares. */
+  xid: number;
+  /** Commit end LSN, the resume key. */
+  lsn: string;
+  /** Commit timestamp, ms since the epoch. */
+  date: number;
+  /** Per frame, keyed by an id local to the frame. */
+  relations: Record<string, WireRelation>;
+  changes: WireChange[];
+}
+
+export type ServerFrame =
+  | ReadyFrame
+  | WatchingFrame
+  | PositionFrame
+  | ResetFrame
+  | TxFrame;
+
+/** A frame off the wire, or null when the text is not one. */
+export function parseFrame<F extends { t: string }>(text: string): F | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (
+    parsed === null || typeof parsed !== 'object' ||
+    typeof (parsed as { t?: unknown }).t !== 'string'
+  ) {
+    return null;
+  }
+  return parsed as F;
+}
+
+// ---------------------- encoding (relay side) ----------------------
+
+/** What a committed transaction needs to become a frame. */
+export interface TxHeader {
+  xid: number;
+  lsn: string;
+  date: Date;
+}
+
+type RawRow = Record<string, unknown>;
+
+function values(
+  relation: RelationInfo,
+  row: RawRow,
+): { row: WireValue[]; unchanged: number[] } {
+  const out: WireValue[] = [];
+  const unchanged: number[] = [];
+  relation.columns.forEach((column, index) => {
+    const value = row[column.name];
+    if (value === undefined) {
+      unchanged.push(index);
+      out.push(null);
+    } else {
+      out.push(value === null ? null : String(value));
+    }
+  });
+  return { row: out, unchanged };
+}
+
+/** Build the frame for one committed transaction from the fork's raw
+ * (`subscribe_raw`) changes. `doubtful` names tables whose changes may be
+ * missing (see `WireChange` 'm'). */
+export function encodeTx(
+  header: TxHeader,
+  changes: readonly TransactionChange[],
+  doubtful: Iterable<{ schema: string; table: string }> = [],
+): TxFrame {
+  const ids = new Map<RelationInfo, string>();
+  const relations: Record<string, WireRelation> = {};
+  const idOf = (relation: RelationInfo): string => {
+    let id = ids.get(relation);
+    if (id === undefined) {
+      id = String(ids.size + 1);
+      ids.set(relation, id);
+      relations[id] = {
+        schema: relation.schema,
+        table: relation.table,
+        columns: relation.columns.map(({ name, type, atttypmod }) => ({
+          name,
+          type,
+          atttypmod,
+        })),
+        keys: relation.keys.map((column) => column.name),
+      };
+    }
+    return id;
+  };
+  const out: WireChange[] = [];
+  for (const change of changes) {
+    switch (change.command) {
+      case 'abort':
+        out.push({ c: 'a', xid: change.xid });
+        break;
+      case 'truncate':
+        out.push({
+          c: 't',
+          r: change.relations.map(idOf),
+          xid: change.xid,
+        });
+        break;
+      case 'insert': {
+        const r = idOf(change.relation);
+        const { row, unchanged } = values(change.relation, change.row);
+        out.push(
+          unchanged.length === 0
+            ? { c: 'i', r, xid: change.xid, row }
+            : { c: 'i', r, xid: change.xid, row, unchanged },
+        );
+        break;
+      }
+      case 'update': {
+        const r = idOf(change.relation);
+        const { row, unchanged } = values(change.relation, change.row);
+        const old = change.old === null
+          ? null
+          : values(change.relation, change.old).row;
+        out.push(
+          unchanged.length === 0
+            ? { c: 'u', r, xid: change.xid, row, old }
+            : { c: 'u', r, xid: change.xid, row, old, unchanged },
+        );
+        break;
+      }
+      case 'delete': {
+        const r = idOf(change.relation);
+        out.push({
+          c: 'd',
+          r,
+          xid: change.xid,
+          old: change.row === null
+            ? null
+            : values(change.relation, change.row).row,
+        });
+        break;
+      }
+    }
+  }
+  for (const { schema, table } of doubtful) {
+    out.push({ c: 'm', schema, table, xid: header.xid });
+  }
+  return {
+    t: 'tx',
+    xid: header.xid,
+    lsn: header.lsn,
+    date: header.date.getTime(),
+    relations,
+    changes: out,
+  };
+}
+
+/** The `schema.table` names a frame touches — what per-connection filtering
+ * intersects with a watch set. */
+export function frameTables(frame: TxFrame): Set<string> {
+  const tables = new Set<string>();
+  for (const relation of Object.values(frame.relations)) {
+    tables.add(`${relation.schema}.${relation.table}`);
+  }
+  for (const change of frame.changes) {
+    if (change.c === 'm') tables.add(`${change.schema}.${change.table}`);
+  }
+  return tables;
+}
+
+// ---------------------- decoding (app side) ----------------------
+
+/** A driver parser as `sql.options.parsers` holds it: array parsers are
+ * flagged and take the text without its leading brace, exactly as the
+ * driver's own row decoding hands it to them. */
+export type Parser = ((text: string) => unknown) & { array?: boolean };
+
+export function parseValue(
+  parsers: Readonly<Record<number, Parser>>,
+  oid: number,
+  text: string,
+): unknown {
+  const parser = parsers[oid];
+  if (parser === undefined) return text;
+  return parser.array === true ? parser(text.slice(1)) : parser(text);
+}
+
+function decodeRow(
+  parsers: Readonly<Record<number, Parser>>,
+  relation: RelationInfo,
+  row: readonly WireValue[],
+  unchanged: readonly number[] | undefined,
+): RawRow {
+  const out: RawRow = {};
+  const toasted = unchanged === undefined ? undefined : new Set(unchanged);
+  relation.columns.forEach((column, index) => {
+    if (toasted?.has(index)) {
+      out[column.name] = undefined;
+      return;
+    }
+    const value = row[index];
+    out[column.name] = value === null
+      ? null
+      : parseValue(parsers, column.type, value);
+  });
+  return out;
+}
+
+/** The fork's `TransactionChange` shapes back out of a frame, values parsed
+ * through `parsers` — what `LiveEngine.consume` takes. */
+export function decodeTx(
+  frame: TxFrame,
+  parsers: Readonly<Record<number, Parser>>,
+): TransactionChange[] {
+  const relations = new Map<string, RelationInfo>();
+  for (const [id, wire] of Object.entries(frame.relations)) {
+    const keys = new Set(wire.keys);
+    const columns: ColumnInfo[] = wire.columns.map((column) => ({
+      key: keys.has(column.name) ? 1 : 0,
+      name: column.name,
+      type: column.type,
+      atttypmod: column.atttypmod,
+    }));
+    relations.set(id, {
+      schema: wire.schema,
+      table: wire.table,
+      columns,
+      keys: columns.filter((column) => column.key === 1),
+    });
+  }
+  const relation = (id: string): RelationInfo => {
+    const found = relations.get(id);
+    if (found === undefined) {
+      throw new Error(`cosmo relay: frame references unknown relation ${id}`);
+    }
+    return found;
+  };
+  const out: TransactionChange[] = [];
+  for (const change of frame.changes) {
+    switch (change.c) {
+      case 'a':
+        out.push({ command: 'abort', xid: change.xid });
+        break;
+      case 't':
+        out.push({
+          command: 'truncate',
+          relations: change.r.map(relation),
+          cascade: false,
+          restartIdentity: false,
+          xid: change.xid,
+        });
+        break;
+      case 'm':
+        // Doubt on a whole table travels as a truncate of a relation with no
+        // columns: the engine's truncate path marks every query on the table
+        // and reads nothing else.
+        out.push({
+          command: 'truncate',
+          relations: [{
+            schema: change.schema,
+            table: change.table,
+            columns: [],
+            keys: [],
+          }],
+          cascade: false,
+          restartIdentity: false,
+          xid: change.xid,
+        });
+        break;
+      case 'i': {
+        const rel = relation(change.r);
+        out.push({
+          command: 'insert',
+          row: decodeRow(parsers, rel, change.row, change.unchanged),
+          old: null,
+          relation: rel,
+          xid: change.xid,
+        });
+        break;
+      }
+      case 'u': {
+        const rel = relation(change.r);
+        out.push({
+          command: 'update',
+          row: decodeRow(parsers, rel, change.row, change.unchanged),
+          old: change.old === null
+            ? null
+            : decodeRow(parsers, rel, change.old, undefined),
+          relation: rel,
+          xid: change.xid,
+        });
+        break;
+      }
+      case 'd': {
+        const rel = relation(change.r);
+        out.push({
+          command: 'delete',
+          row: change.old === null
+            ? null
+            : decodeRow(parsers, rel, change.old, undefined),
+          old: null,
+          relation: rel,
+          xid: change.xid,
+        });
+        break;
+      }
+    }
+  }
+  return out;
+}

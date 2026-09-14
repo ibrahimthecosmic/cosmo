@@ -46,7 +46,9 @@ transport upgrade behind the same stale-marking entry point, the same posture
   (`subscriptions.md` "Redundant marks"), so the replay costs no query.
 - **No default slot name.** Deriving one (from the publication, the process, the
   host) would leak a WAL-pinning slot from every ad-hoc client and test run.
-  Durability is a deliberate operator commitment.
+  Durability is a deliberate operator commitment. The rule is for clients:
+  `cosmo relay` (`relay.md`) defaults its slot to `cosmo_relay_<publication>`,
+  because exactly one operator-run process owns it and the leak cannot happen.
 - **No slot pre-provisioning in the CLI.** The runtime creates the slot on first
   connect — `CREATE_REPLICATION_SLOT` needs the same `REPLICATION` privilege the
   temporary slot and `START_REPLICATION` already require, so a CLI step would
@@ -54,7 +56,9 @@ transport upgrade behind the same stale-marking entry point, the same posture
 - **No result-level replay.** The replayed transactions feed the matcher; they
   are never applied to cached rows (there are none — `subscriptions.md`).
 - **No cross-client slot sharing.** A slot is one consumer's position; two
-  clients on one slot is a configuration error, not a feature.
+  clients on one slot is a configuration error, not a feature. The sanctioned
+  way to share one slot's stream is the relay (`relay.md`): one process owns the
+  slot and fans its transactions out; the apps hold no slot at all.
 
 ## Approach
 
@@ -249,6 +253,11 @@ creation, at no refresh cost when nothing was missed.
 - **`subscription-index.md`** / **`subscription-membership.md`**: unchanged —
   replayed transactions route through the same trie and matcher.
 - **`cli.md`**: `subscription-setup` gains `--drop-slot <name>`.
+- **`relay.md`**: the relay's slot is durable by default and the one exception
+  to the no-default-name rule; a relay-mode client keeps this spec's reconnect
+  table with the relay's `ready.resumed` in place of the fork's
+  `onsubscribe.resumed`, and the frame key is the commit record's end LSN — the
+  position this spec's ack discipline confirms (fork 3.8.2 `info.end`).
 - **`client-lifecycle.md`**: `$disconnect` keeps the slot; a stream loss is one
   `error` per subscription per outage, resumed or not.
 - **`metadata.md`**: no artifact change; the slot is client configuration, not

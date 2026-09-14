@@ -11,7 +11,9 @@ the client is away, the stream resumes where it left off, and the transactions
 committed during the gap arrive and invalidate exactly the subscriptions they
 affect. Nothing else about live queries changes. This guide covers when to opt
 in and what you take on; the contract is
-[`specs/durable-slots.md`](../specs/durable-slots.md).
+[`specs/durable-slots.md`](../specs/durable-slots.md). Many instances on one
+database want [the relay](relay.md) instead: one durable slot for all of them,
+and no replication privilege on the apps.
 
 ## Opting in
 

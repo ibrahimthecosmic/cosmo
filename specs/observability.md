@@ -127,6 +127,13 @@ const m = client.$metrics();
     keyed: number;           // refreshes that re-read only the rows a change touched
     outages: number;         // replication stream losses
     lagMs: number | null;    // now − commit time of the last consumed transaction
+    relay: {                 // relay mode only (relay.md); null on a direct stream
+      reconnects: number;    // relay connections re-established after the first
+      resumed: number;       // reconnects the relay resumed from its replay buffer
+      resets: number;        // `reset` frames: the relay lost history, everything marked
+      framesIn: number;      // transaction frames received
+      positionLsn: string | null; // the stream position the client would resume from
+    } | null;
   };
 }
 ```
@@ -200,6 +207,9 @@ subscription set's size.
   about the attempts.
 - **`subscriptions.md` / `subscription-index.md`**: the live counters name the
   spec's own concepts (marks, refreshes, rides, suppression, outages).
+- **`relay.md`**: `live.relay` is the client's half; the relay process itself
+  answers `/metrics` (transactions, frames, bytes, connections, disconnects by
+  reason, replay buffer, the decode union, per-connection backlog).
 - **`client-lifecycle.md`**: `$metrics()` keeps working after `$disconnect` (a
   final scrape); `subscriptions` is then 0.
 - **`from-prisma.md`**: the `$extends`/middleware row gains the hook as the

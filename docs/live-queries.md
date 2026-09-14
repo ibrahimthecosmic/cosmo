@@ -34,7 +34,10 @@ Three things have to be true before the first `subscribe`:
    converts such a publication to the table list.
 
 3. The connecting role has the `REPLICATION` privilege (or is a superuser),
-   because the client creates and streams from a replication slot itself.
+   because the client creates and streams from a replication slot itself —
+   unless it runs in **relay mode**, where one `cosmo relay` process holds the
+   only slot and the apps need no replication privilege at all
+   ([The relay](relay.md)).
 
 The client verifies the publication lazily, on the first live query, and fails
 with the exact command to run if it is missing or does not cover the model's
@@ -397,7 +400,10 @@ Two kinds of failure reach the `error` event, and neither is terminal:
 What happens after a reconnect depends on the replication slot. By default the
 slot is temporary, so transactions committed during the outage are gone and
 **every** subscription is marked stale and refreshed. A named slot keeps them
-and replays only what was missed; see [Durable slots](durable-slots.md).
+and replays only what was missed; see [Durable slots](durable-slots.md). A
+client in relay mode gets the same two outcomes from the relay — replay from its
+buffer, or a reset when history is gone — with the error worded
+`cosmo: relay connection lost (…)`; see [The relay](relay.md).
 
 Setup failures are different: a missing publication, a slot another client
 holds, or a subscribe on a disconnected client throw or emit with an actionable

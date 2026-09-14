@@ -5,6 +5,7 @@
 // into the public snapshot.
 import type { Metrics, ReplicaMetrics } from '../types/client.ts';
 import type { CacheStats } from './cache.ts';
+import type { RelayCounters } from './relay.ts';
 
 export interface Counters {
   statements: { count: number; errors: number; totalMs: number };
@@ -24,6 +25,8 @@ export interface Counters {
     keyed: number;
     outages: number;
     lagMs: number | null;
+    /** Relay-mode counters (specs/relay.md); null on a direct stream. */
+    relay: RelayCounters | null;
   };
 }
 
@@ -44,6 +47,7 @@ export function newCounters(): Counters {
       keyed: 0,
       outages: 0,
       lagMs: null,
+      relay: null,
     },
   };
 }
@@ -59,7 +63,11 @@ export function snapshot(
     statements: { ...counters.statements },
     transactions: { ...counters.transactions },
     cache: cache === undefined ? null : { ...cache },
-    live: { subscriptions, ...counters.live },
+    live: {
+      subscriptions,
+      ...counters.live,
+      relay: counters.live.relay === null ? null : { ...counters.live.relay },
+    },
     replicas: replicas ?? null,
   };
 }

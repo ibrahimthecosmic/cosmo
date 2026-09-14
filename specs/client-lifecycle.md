@@ -177,6 +177,12 @@ with their actionable messages, and the next subscribe or reload retries.
   rule; the `error` event's semantics in `results.ts` are unchanged (never
   terminal).
 - **`transactions.md`**: `TransactionClient` deliberately lacks `$disconnect`.
+- **`relay.md`**: in relay mode the stream is the app↔relay WebSocket. One error
+  per outage covers it with the same flag (`relay connection lost`, the socket
+  close as `cause`); `$disconnect` closes the socket — cosmo opened it — and the
+  relay drops the connection's watch set. A first connect that fails is a setup
+  failure, not an outage: one error to the registering query, retried by the
+  next `subscribe()`.
 - **`metadata.md`**: `createClient` samples may show the shutdown line; no
   artifact change.
 - **`errors.md`**: the pass-through rule for unmapped driver errors covers

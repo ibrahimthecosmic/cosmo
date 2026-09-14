@@ -1,0 +1,131 @@
+// The live engine's transport seam (specs/relay.md "The client in relay
+// mode"): where committed transactions come from. `DirectTransport` is the
+// fork's replication stream on the client's own slot (specs/subscriptions.md
+// "Transport"); `RelayTransport` (relay.ts) is a WebSocket to `cosmo relay`.
+// The engine sees one shape — per-transaction change iterables, one
+// `subscribed` per (re)connect, one `lost` per failure, and `watch` for the
+// tables it indexes — and does not know which it has.
+import type {
+  Sql,
+  SubscriptionHandle,
+  TransactionChange,
+  TransactionInfo,
+} from 'postgres';
+import { CosmoError } from './errors.ts';
+
+/** What a transport calls back into. */
+export interface TransportSink {
+  /** One committed transaction (specs/subscriptions.md "Transport"). */
+  consume(
+    changes: AsyncIterable<TransactionChange>,
+    info: TransactionInfo,
+  ): Promise<void>;
+  /** The stream is (re-)established; `resumed` says whether history was
+   * kept across a reconnect (specs/durable-slots.md "Reconnect semantics"). */
+  subscribed(info: { resumed: boolean }): void;
+  /** The stream failed; reported once per outage by the sink. */
+  lost(error: Error): void;
+  /** History is gone without a reconnect (the relay's `reset` frame). */
+  reset(): void;
+}
+
+export interface Transport {
+  /** Wording for the sink's outage message. */
+  readonly kind: 'replication stream' | 'relay connection';
+  /** Synchronous configuration checks, run before anything touches the
+   * database; throws a CosmoError naming the fix. */
+  check(): void;
+  /** Establish the stream the first time; rejects on a configuration error
+   * (the sink reports it and retries the setup on the next subscribe). */
+  start(sink: TransportSink): Promise<void>;
+  /** The engine's table set changed. Returns a promise when the caller must
+   * wait before a first read on `added` can trust the stream (the relay's
+   * `watching` acknowledgement), null when nothing needs waiting for. */
+  watch(
+    added: readonly string[],
+    removed: readonly string[],
+  ): Promise<void> | null;
+  stop(): void;
+}
+
+/** The fork's stream on this client's own slot. */
+export class DirectTransport implements Transport {
+  readonly kind = 'replication stream';
+  private readonly sql: Sql;
+  private readonly publication: string;
+  private readonly slot: string | null;
+  private handle: SubscriptionHandle | undefined;
+  private stopped = false;
+
+  constructor(sql: Sql, publication: string, slot: string | null) {
+    this.sql = sql;
+    this.publication = publication;
+    this.slot = slot;
+  }
+
+  /** A hand-constructed postgres() instance must carry the publication the
+   * stream reads. */
+  check(): void {
+    const { publication } = this;
+    const configured =
+      (this.sql.options as unknown as { publications?: unknown }).publications;
+    if (configured !== publication) {
+      throw new CosmoError(
+        `cosmo: live queries need the replication stream to read publication "${publication}", but the postgres() instance was configured with \`publications: ${
+          JSON.stringify(configured)
+        }\` — construct it with \`publications: '${publication}'\`, or hand createClient the connection URL instead`,
+      );
+    }
+  }
+
+  async start(sink: TransportSink): Promise<void> {
+    const { slot } = this;
+    if (slot !== null) {
+      // One consumer per slot (specs/durable-slots.md "Lifecycle"): the
+      // fork would hit the server's "slot is active" on START_REPLICATION
+      // and retry it forever — say it once, here, with the holder.
+      const holders = await this.sql`
+        select active_pid from pg_replication_slots
+        where slot_name = ${slot} and active_pid is not null
+      `;
+      if (holders.length > 0) {
+        throw new CosmoError(
+          `cosmo: replication slot "${slot}" is already streaming to pid ${
+            String(holders[0].active_pid)
+          } — each client instance needs its own slot; stop that consumer or configure a different subscribe.slot (specs/durable-slots.md)`,
+        );
+      }
+    }
+    // The consumer's promise is the fork's ack (specs/durable-slots.md "Ack
+    // discipline"): consume() places every stale mark before it resolves,
+    // so a durable slot never advances past a transaction we have not
+    // marked. Nothing else is needed for that guarantee.
+    const handle = await this.sql.subscribe(
+      'transaction',
+      (changes, info) => sink.consume(changes, info),
+      (info) => sink.subscribed(info),
+      (error) => sink.lost(error),
+      slot === null ? undefined : { slot },
+    );
+    // stop() ran while the transport was coming up (an instance client that
+    // disconnected at once): release the consumer the fork just registered.
+    if (this.stopped) {
+      handle.unsubscribe();
+      return;
+    }
+    this.handle = handle;
+  }
+
+  /** The fork asks the engine's `watches` predicate per change
+   * (`subscribe_tables`), so a table registered later is honored from its
+   * next change on — nothing to send, nothing to wait for. */
+  watch(): null {
+    return null;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.handle?.unsubscribe();
+    this.handle = undefined;
+  }
+}

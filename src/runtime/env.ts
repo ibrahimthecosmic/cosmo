@@ -7,18 +7,24 @@
 // and each ignored range names that reason (plans/implementation-plan.md
 // "Testing & coverage").
 
+type Signal = 'SIGINT' | 'SIGTERM';
+
 type EnvHost = {
   Deno?: {
     env: { get(name: string): string | undefined };
     args: string[];
     cwd(): string;
     exit(code: number): never;
+    addSignalListener(signal: Signal, handler: () => void): void;
+    removeSignalListener(signal: Signal, handler: () => void): void;
   };
   process?: {
     env: Record<string, string | undefined>;
     argv: string[];
     cwd(): string;
     exit(code: number): never;
+    on(signal: Signal, handler: () => void): unknown;
+    off(signal: Signal, handler: () => void): unknown;
   };
 };
 
@@ -52,6 +58,32 @@ export function getCwd(): string {
  * not declare `main`. */
 export function isMain(meta: ImportMeta): boolean {
   return (meta as ImportMeta & { main?: boolean }).main === true;
+}
+
+/** Resolves with the first SIGINT or SIGTERM — a long-running command's
+ * cue to shut down in order instead of dying mid-write. */
+export function onTerminate(): Promise<Signal> {
+  const signals: Signal[] = ['SIGINT', 'SIGTERM'];
+  return new Promise((resolve) => {
+    const handlers = new Map<Signal, () => void>();
+    const fire = (signal: Signal) => {
+      for (const [name, handler] of handlers) {
+        // deno-coverage-ignore-start -- Node-only path; the coverage gate runs under Deno
+        if (!host.Deno) host.process?.off(name, handler);
+        // deno-coverage-ignore-stop
+        else host.Deno.removeSignalListener(name, handler);
+      }
+      resolve(signal);
+    };
+    for (const signal of signals) {
+      const handler = () => fire(signal);
+      handlers.set(signal, handler);
+      // deno-coverage-ignore-start -- Node-only path; the coverage gate runs under Deno
+      if (!host.Deno) host.process?.on(signal, handler);
+      // deno-coverage-ignore-stop
+      else host.Deno.addSignalListener(signal, handler);
+    }
+  });
 }
 
 export function exit(code: number): never {

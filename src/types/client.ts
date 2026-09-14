@@ -1156,6 +1156,20 @@ export type Metrics = {
     /** now − commit time of the last consumed transaction; `null` before
      * the first. */
     lagMs: number | null;
+    /** Relay-mode counters (specs/relay.md "The client in relay mode");
+     * `null` when the client streams from its own slot. */
+    relay: {
+      /** Relay connections re-established after the first. */
+      reconnects: number;
+      /** Reconnects the relay resumed from its replay buffer. */
+      resumed: number;
+      /** `reset` frames: the relay lost history; everything was marked. */
+      resets: number;
+      /** Transaction frames received. */
+      framesIn: number;
+      /** The stream position the client would resume from. */
+      positionLsn: string | null;
+    } | null;
   };
   /** Read-replica routing; `null` when no replicas are configured
    * (specs/read-replicas.md). */

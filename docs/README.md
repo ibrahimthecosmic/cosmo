@@ -6,29 +6,30 @@ points at the spec that owns the contract. Read the [README](../README.md) first
 for install, the schema round trip and the CLI; read [`specs/`](../specs/) when
 you need the exact rule.
 
-| Guide                                               | For                                                                                                                             |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| [Coming from Prisma](from-prisma.md)                | Where a Prisma reflex fails to compile, and the shape cosmo wants instead.                                                      |
-| [Live queries](live-queries.md)                     | `subscribe: true`: events, throttling, what triggers a refresh, errors and reconnects, shutdown.                                |
-| [Translated columns](i18n.md)                       | Shadow tables, `lang`, the fallback chain, language-scoped writes, translation management.                                      |
-| [Soft delete](soft-delete.md)                       | `DeletedAt`: default exclusion, `withDeleted`/`onlyDeleted`, `force`, `restore`, uniqueness among live rows.                    |
-| [Durable slots](durable-slots.md)                   | Named replication slots for live queries: replay instead of reset, and the operational commitments.                             |
-| [Custom columns](custom-columns.md)                 | Batched app resolvers and SQL expressions: declaring, configuring, selecting, filtering, live-query cost.                       |
-| [Migrations](migrations.md)                         | `cosmo migrate`: SQL migration files, per-file transactions, the ledger's checks, adopting an existing DB.                      |
-| [Errors](errors.md)                                 | The typed error classes: unique and foreign-key violations, not-found, concurrency failures, what passes through.               |
-| [Observability](observability.md)                   | The `onQuery` hook, `toSQL()` on every query, `$metrics()` counters for statements, cache and live queries.                     |
-| [Raw SQL](raw-sql.md)                               | `$sql` predicates and order expressions inside typed queries; `$raw` typed reads over your own `SELECT`; what stays `$execute`. |
-| [Opaque columns and vectors](extensible-scalars.md) | Types cosmo has no family for: the `Opaque` pass-through, typed codecs, and pgvector `Vector` distance queries.                 |
-| [Timestamps and versions](timestamps-versions.md)   | `UpdatedAt` and `Version`: columns cosmo writes on every create and update, and `ifVersion` optimistic locking.                 |
-| [Hidden columns](hidden-columns.md)                 | `Hidden`: a column no default projection reads — declaring one, reaching it with `select`, what stays unchanged.                |
-| [Streaming reads](streaming-reads.md)               | `findMany({ stream: true })`: walk a large result with `for await`, chunk size, early exit, transactions, what it excludes.     |
-| [Transactions](transactions.md)                     | The three forms, isolation levels, `retry`, timeouts, savepoints, row locks (`lock`) and the bulk verbs' claim form.            |
-| [Cancelling queries](cancellation.md)               | `signal` on any query: deadlines with `AbortSignal.timeout`, server-side cancels, streams, subscriptions, transactions.         |
-| [Validating payloads](validators.md)                | `createValidators`: Standard Schema validators for `create`/`update` payloads from the artifact — coercion, issues, nesting.    |
-| [Seeding a database](seeding.md)                    | `cosmo seed`: a module run against a client cosmo builds — `defineSeed`, `options`, transactions, re-running.                   |
-| [Read replicas](read-replicas.md)                   | `connection: { primary, replicas }`: what routes where, `$primary`, the LSN barrier live refreshes wait on, failover.           |
-| [Typing application code](typing.md)                | `ClientModel`, `Result`, `CreatePayload`, `Where`, the client types: naming rows, payloads and query pieces outside a query.    |
-| [Testing](testing.md)                               | A scratch database per suite, a rolled-back transaction per test, seeds as fixtures, expected errors, `toSQL()` without a DB.   |
+| Guide                                               | For                                                                                                                                |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| [Coming from Prisma](from-prisma.md)                | Where a Prisma reflex fails to compile, and the shape cosmo wants instead.                                                         |
+| [Live queries](live-queries.md)                     | `subscribe: true`: events, throttling, what triggers a refresh, errors and reconnects, shutdown.                                   |
+| [Translated columns](i18n.md)                       | Shadow tables, `lang`, the fallback chain, language-scoped writes, translation management.                                         |
+| [Soft delete](soft-delete.md)                       | `DeletedAt`: default exclusion, `withDeleted`/`onlyDeleted`, `force`, `restore`, uniqueness among live rows.                       |
+| [Durable slots](durable-slots.md)                   | Named replication slots for live queries: replay instead of reset, and the operational commitments.                                |
+| [The relay](relay.md)                               | `cosmo relay`: one replication slot per database fanned out to app instances; running it, pointing clients at it, resume vs reset. |
+| [Custom columns](custom-columns.md)                 | Batched app resolvers and SQL expressions: declaring, configuring, selecting, filtering, live-query cost.                          |
+| [Migrations](migrations.md)                         | `cosmo migrate`: SQL migration files, per-file transactions, the ledger's checks, adopting an existing DB.                         |
+| [Errors](errors.md)                                 | The typed error classes: unique and foreign-key violations, not-found, concurrency failures, what passes through.                  |
+| [Observability](observability.md)                   | The `onQuery` hook, `toSQL()` on every query, `$metrics()` counters for statements, cache and live queries.                        |
+| [Raw SQL](raw-sql.md)                               | `$sql` predicates and order expressions inside typed queries; `$raw` typed reads over your own `SELECT`; what stays `$execute`.    |
+| [Opaque columns and vectors](extensible-scalars.md) | Types cosmo has no family for: the `Opaque` pass-through, typed codecs, and pgvector `Vector` distance queries.                    |
+| [Timestamps and versions](timestamps-versions.md)   | `UpdatedAt` and `Version`: columns cosmo writes on every create and update, and `ifVersion` optimistic locking.                    |
+| [Hidden columns](hidden-columns.md)                 | `Hidden`: a column no default projection reads — declaring one, reaching it with `select`, what stays unchanged.                   |
+| [Streaming reads](streaming-reads.md)               | `findMany({ stream: true })`: walk a large result with `for await`, chunk size, early exit, transactions, what it excludes.        |
+| [Transactions](transactions.md)                     | The three forms, isolation levels, `retry`, timeouts, savepoints, row locks (`lock`) and the bulk verbs' claim form.               |
+| [Cancelling queries](cancellation.md)               | `signal` on any query: deadlines with `AbortSignal.timeout`, server-side cancels, streams, subscriptions, transactions.            |
+| [Validating payloads](validators.md)                | `createValidators`: Standard Schema validators for `create`/`update` payloads from the artifact — coercion, issues, nesting.       |
+| [Seeding a database](seeding.md)                    | `cosmo seed`: a module run against a client cosmo builds — `defineSeed`, `options`, transactions, re-running.                      |
+| [Read replicas](read-replicas.md)                   | `connection: { primary, replicas }`: what routes where, `$primary`, the LSN barrier live refreshes wait on, failover.              |
+| [Typing application code](typing.md)                | `ClientModel`, `Result`, `CreatePayload`, `Where`, the client types: naming rows, payloads and query pieces outside a query.       |
+| [Testing](testing.md)                               | A scratch database per suite, a rolled-back transaction per test, seeds as fixtures, expected errors, `toSQL()` without a DB.      |
 
 ## The snippets are checked
 

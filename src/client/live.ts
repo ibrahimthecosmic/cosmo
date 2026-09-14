@@ -7,8 +7,6 @@
 import type {
   RelationInfo,
   Sql,
-  SubscribeInfo,
-  SubscriptionHandle,
   TransactionChange,
   TransactionInfo,
 } from 'postgres';
@@ -17,6 +15,7 @@ import { CosmoError } from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { SelfWriteImages } from './execute.ts';
 import { tableKey } from './footprint.ts';
+import type { Transport } from './transport.ts';
 
 type Rec = Record<string, unknown>;
 import {
@@ -95,9 +94,9 @@ export interface LiveOptions {
   concurrency: number;
   /** Publication name the CLI provisioned (specs/cli.md). */
   publication: string;
-  /** Durable (named) replication slot, or null for the fork's temporary
-   * slot (specs/durable-slots.md). */
-  slot: string | null;
+  /** Where committed transactions come from: the fork's stream on this
+   * client's own slot, or a relay (specs/relay.md). */
+  transport: Transport;
   /** The client's counters (specs/observability.md). */
   counters: Counters;
 }
@@ -185,8 +184,9 @@ export class LiveEngine {
    * (empty for `FOR ALL TABLES`) — specs/relay.md "Step 1". */
   private missing = new Set<string>();
   private connected = false;
-  /** The fork's handle for this engine's consumer; released by stop(). */
-  private handle: SubscriptionHandle | undefined;
+  /** Per table the transport is still acknowledging (specs/relay.md "Watch
+   * acknowledgement"): a first read on it waits. Empty in direct mode. */
+  private readonly acks = new Map<string, Promise<void>>();
   /** Set by stop(): no registrations, no consumer, no marks. */
   private stopped = false;
   /** Between a stream loss and the next successful onsubscribe
@@ -213,44 +213,74 @@ export class LiveEngine {
       snapshot: null,
       exposed: false,
     });
-    this.index(query);
+    this.watch(this.index(query), []);
     this.ensureTransport(query);
   }
 
-  /** Re-index after the query's `tables` were replaced (patch, page move). */
+  /** Re-index after the query's `tables` were replaced (patch, page move).
+   * The transport learns the net change only — a table kept across the swap
+   * is neither dropped nor re-acknowledged. */
   swap(query: LiveQuery): void {
-    this.deindex(query.id);
-    this.index(query);
+    const removed = this.deindex(query.id);
+    const added = this.index(query);
+    this.watch(
+      added.filter((key) => !removed.includes(key)),
+      removed.filter((key) => !added.includes(key)),
+    );
     this.ensureTransport(query);
+  }
+
+  /** Publish the table set change to the transport; an acknowledgement it
+   * returns gates first reads on the added tables until it lands. */
+  private watch(added: string[], removed: string[]): void {
+    if (added.length === 0 && removed.length === 0) return;
+    const ack = this.options.transport.watch(added, removed);
+    if (ack === null) return;
+    const settled = ack.then(() => {
+      for (const key of added) {
+        if (this.acks.get(key) === settled) this.acks.delete(key);
+      }
+    });
+    for (const key of added) this.acks.set(key, settled);
   }
 
   unregister(query: LiveQuery): void {
     const state = this.byId.get(query.id)!;
     if (state.timer !== undefined) clearTimeout(state.timer);
     this.byId.delete(query.id);
-    this.deindex(query.id);
+    this.watch([], this.deindex(query.id));
   }
 
-  private index(query: LiveQuery): void {
+  /** Index the query's registrations; returns the tables new to the engine. */
+  private index(query: LiveQuery): string[] {
+    const added: string[] = [];
     for (const [key, reg] of query.tables) {
       let trie = this.byTable.get(key);
       if (trie === undefined) {
         trie = new TableTrie();
         this.byTable.set(key, trie);
+        added.push(key);
       }
       trie.set(query.id, reg);
     }
+    return added;
   }
 
-  private deindex(id: number): void {
+  /** Drop the query's registrations; returns the tables nobody reads now. */
+  private deindex(id: number): string[] {
+    const removed: string[] = [];
     for (const [key, trie] of this.byTable) {
       trie.delete(id);
-      if (trie.regs.size === 0) this.byTable.delete(key);
+      if (trie.regs.size === 0) {
+        this.byTable.delete(key);
+        removed.push(key);
+      }
     }
     for (const [key, holders] of this.floors) {
       holders.delete(id);
       if (holders.size === 0) this.floors.delete(key);
     }
+    return removed;
   }
 
   // ---------------------- dynamic membership ----------------------
@@ -359,8 +389,23 @@ export class LiveEngine {
 
   /** Refresh outside the throttle window (initial run, reload(), patch(),
    * page navigation). Still rides the concurrency cap. An explicit ask is
-   * an unconditional, count-moving mark: nothing about it is provable. */
+   * an unconditional, count-moving mark: nothing about it is provable. A
+   * table the transport has not yet acknowledged watching defers the run
+   * until it has (specs/relay.md "Watch acknowledgement"); in direct mode
+   * nothing is ever pending and the run is synchronous. */
   runNow(query: LiveQuery): void {
+    const pending: Promise<void>[] = [];
+    for (const key of query.tables.keys()) {
+      const ack = this.acks.get(key);
+      if (ack !== undefined) pending.push(ack);
+    }
+    if (pending.length === 0) return this.runNowUnblocked(query);
+    void Promise.all(pending).then(() => {
+      if (this.byId.has(query.id)) this.runNowUnblocked(query);
+    });
+  }
+
+  private runNowUnblocked(query: LiveQuery): void {
     const state = this.byId.get(query.id)!;
     if (state.timer !== undefined) {
       clearTimeout(state.timer);
@@ -625,16 +670,8 @@ export class LiveEngine {
   }
 
   private async start(): Promise<void> {
-    const { publication } = this.options;
-    const configured =
-      (this.sql.options as unknown as { publications?: unknown }).publications;
-    if (configured !== publication) {
-      throw new CosmoError(
-        `cosmo: live queries need the replication stream to read publication "${publication}", but the postgres() instance was configured with \`publications: ${
-          JSON.stringify(configured)
-        }\` — construct it with \`publications: '${publication}'\`, or hand createClient the connection URL instead`,
-      );
-    }
+    const { publication, transport } = this.options;
+    transport.check();
     const rows = await this.sql<{ allTables: boolean }[]>`
       select puballtables as "allTables" from pg_publication
       where pubname = ${publication}
@@ -651,41 +688,15 @@ export class LiveEngine {
         ),
       );
     }
-    const { slot } = this.options;
-    if (slot !== null) {
-      // One consumer per slot (specs/durable-slots.md "Lifecycle"): the
-      // fork would hit the server's "slot is active" on START_REPLICATION
-      // and retry it forever — say it once, here, with the holder.
-      const holders = await this.sql`
-        select active_pid from pg_replication_slots
-        where slot_name = ${slot} and active_pid is not null
-      `;
-      if (holders.length > 0) {
-        throw new CosmoError(
-          `cosmo: replication slot "${slot}" is already streaming to pid ${
-            String(holders[0].active_pid)
-          } — each client instance needs its own slot; stop that consumer or configure a different subscribe.slot (specs/durable-slots.md)`,
-        );
-      }
-    }
-    // The consumer's promise is the fork's ack (specs/durable-slots.md "Ack
-    // discipline"): consume() places every stale mark before it resolves,
-    // so a durable slot never advances past a transaction we have not
-    // marked. Nothing else is needed for that guarantee.
-    const handle = await this.sql.subscribe(
-      'transaction',
-      (changes, info) => this.consume(changes, info),
-      (info) => this.onSubscribed(info),
-      (error) => this.onStreamError(error),
-      slot === null ? undefined : { slot },
-    );
+    await transport.start({
+      consume: (changes, info) => this.consume(changes, info),
+      subscribed: (info) => this.onSubscribed(info.resumed),
+      lost: (error) => this.onStreamError(error),
+      reset: () => this.markAllStale(),
+    });
     // stop() ran while the transport was coming up (an instance client that
-    // disconnected at once): release the consumer the fork just registered.
-    if (this.stopped) {
-      handle.unsubscribe();
-      return;
-    }
-    this.handle = handle;
+    // disconnected at once): the transport releases what it just opened.
+    if (this.stopped) transport.stop();
   }
 
   // ---------------------- lifecycle ----------------------
@@ -704,11 +715,10 @@ export class LiveEngine {
    * ended when cosmo constructed them, left alone when the caller did. */
   stop(): void {
     this.stopped = true;
-    this.handle?.unsubscribe();
-    this.handle = undefined;
+    this.options.transport.stop();
   }
 
-  private onSubscribed(info: SubscribeInfo): void {
+  private onSubscribed(resumed: boolean): void {
     this.outage = false;
     if (!this.connected) {
       this.connected = true;
@@ -720,7 +730,12 @@ export class LiveEngine {
     // were away), lost everything between loss and re-establish: every
     // registered query is stale (specs/durable-slots.md "Reconnect
     // semantics").
-    if (info.resumed) return;
+    if (resumed) return;
+    this.markAllStale();
+  }
+
+  /** History is gone: every registered query is stale. */
+  private markAllStale(): void {
     for (const id of this.byId.keys()) this.markStale(id, null, false);
   }
 
@@ -733,7 +748,7 @@ export class LiveEngine {
     this.outage = true;
     this.options.counters.live.outages++;
     const wrapped = new CosmoError(
-      `cosmo: replication stream lost (${error.message}) — reconnecting; live results lag until the stream is back`,
+      `cosmo: ${this.options.transport.kind} lost (${error.message}) — reconnecting; live results lag until the stream is back`,
       { cause: error },
     );
     for (const state of this.byId.values()) {

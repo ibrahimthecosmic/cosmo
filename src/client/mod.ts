@@ -30,6 +30,12 @@ import { attachCache, StatementCache } from './cache.ts';
 import { CosmoError } from './errors.ts';
 import { newCounters, snapshot } from './metrics.ts';
 import { type ReplicaOptions, ReplicaRouter } from './replicas.ts';
+import { DirectTransport } from './transport.ts';
+import {
+  type RelayClientOptions,
+  RelayTransport,
+  validateRelayOptions,
+} from './relay.ts';
 
 export {
   CheckViolationError,
@@ -121,10 +127,14 @@ export interface ClientOptionsBase<
    * (specs/durable-slots.md): delivery becomes at-least-once and a
    * reconnect no longer resets every subscription; the slot survives the
    * process and is removed with `cosmo subscription-setup --drop-slot`.
-   * Default: the fork's temporary slot. */
+   * Default: the fork's temporary slot. `relay` (specs/relay.md) takes the
+   * transactions from a `cosmo relay` process over WebSocket instead — the
+   * client then holds no slot, needs no `REPLICATION` privilege, and
+   * `slot` may not be set. */
   subscribe?: {
     publication?: string;
     slot?: string;
+    relay?: RelayClientOptions;
     throttle?: number;
     concurrency?: number;
     emitUnchanged?: boolean;
@@ -210,6 +220,8 @@ export function createClient<
   L extends LangConfig = LangConfig,
 >(options: ClientOptions<M, L>): Client<M, L> {
   const publication = options.subscribe?.publication ?? 'cosmo';
+  const relay = options.subscribe?.relay;
+  if (relay !== undefined) validateRelayOptions(relay, options.subscribe?.slot);
   // Pools cosmo opens are the only ones it ever ends
   // (specs/client-lifecycle.md); a caller's instance is theirs.
   const owned: Sql[] = [];
@@ -218,10 +230,11 @@ export function createClient<
   const transport: { engine?: LiveEngine } = {};
   const open = (target: string | Sql, primary: boolean): Sql => {
     if (typeof target !== 'string') return target;
-    // Only the primary ever subscribes.
+    // Only the primary ever subscribes — and in relay mode not even it: the
+    // relay holds the slot, so the instance carries no publication.
     const built = postgres(
       target,
-      primary
+      primary && relay === undefined
         ? {
           publications: publication,
           // The transport decodes only what the trie watches
@@ -265,7 +278,13 @@ export function createClient<
   const onQuery = options.onQuery;
   const engine = new LiveEngine(sql, schema, {
     publication,
-    slot: resolveSlot(options.subscribe?.slot, sql),
+    transport: relay === undefined
+      ? new DirectTransport(
+        sql,
+        publication,
+        resolveSlot(options.subscribe?.slot, sql),
+      )
+      : new RelayTransport(relay, sql, counters.live),
     concurrency: options.subscribe?.concurrency ?? LIVE_DEFAULTS.concurrency,
     counters,
   });

@@ -39,6 +39,19 @@ export interface CosmoConfig {
     /** Ledger table name, an identifier (default `cosmo_migrations`). */
     table?: string;
   };
+  /** `cosmo relay` (specs/relay.md "Step 2"). */
+  relay?: {
+    /** `host:port` to listen on (default `127.0.0.1:7433`). */
+    listen?: string;
+    /** The relay's durable slot (default `cosmo_relay_<publication>`). */
+    slot?: string;
+    /** The shared secret, `env:<NAME>` only — never a literal. */
+    token?: string;
+    /** Replay buffer cap in bytes (default 64 MiB). */
+    replayBytes?: number;
+    /** Per-connection backlog cap in bytes (default 8 MiB). */
+    socketBytes?: number;
+  };
 }
 
 export const DEFAULT_MIGRATIONS_DIR = 'migrations';
@@ -126,6 +139,35 @@ function parseConfig(text: string, path: string): CosmoConfig {
       bad('migrations.table');
     }
   }
+  if (config.relay !== undefined) {
+    const relay = config.relay;
+    if (relay === null || typeof relay !== 'object' || Array.isArray(relay)) {
+      bad('relay');
+    }
+    const r = relay as Record<string, unknown>;
+    for (const key of ['listen', 'slot'] as const) {
+      if (r[key] !== undefined && typeof r[key] !== 'string') {
+        bad(`relay.${key}`);
+      }
+    }
+    if (r.token !== undefined) {
+      if (typeof r.token !== 'string') bad('relay.token');
+      if (!(r.token as string).startsWith('env:')) {
+        throw new CliError(
+          `cosmo: ${path}: relay.token must be an env: reference — credentials never live in the config file`,
+        );
+      }
+    }
+    for (const key of ['replayBytes', 'socketBytes'] as const) {
+      if (
+        r[key] !== undefined &&
+        (typeof r[key] !== 'number' || !Number.isInteger(r[key]) ||
+          (r[key] as number) < 1)
+      ) {
+        bad(`relay.${key}`);
+      }
+    }
+  }
   return config as CosmoConfig;
 }
 
@@ -178,6 +220,19 @@ export function resolveUrl(
     return config.url;
   }
   return getEnv('DATABASE_URL');
+}
+
+/** Resolve an `env:<NAME>` reference the caller has already recognized
+ * (`what` names the setting in the error). */
+export function resolveEnvRef(value: string, what: string): string {
+  const name = value.slice(4);
+  const resolved = getEnv(name);
+  if (resolved === undefined) {
+    throw new CliError(
+      `cosmo: ${what} points at env:${name}, which is not set`,
+    );
+  }
+  return resolved;
 }
 
 /** Resolve a config-relative path against the config's directory; flags and

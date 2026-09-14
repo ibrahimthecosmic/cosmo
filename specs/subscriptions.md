@@ -84,6 +84,18 @@ on:
 - One slow consumer pauses the single replication stream for all (head-of-line
   blocking).
 
+**Two sources, one shape.** The engine consumes this shape through a transport
+seam (`src/client/transport.ts`): the **direct transport** is the fork's stream
+on the client's own slot, described above; the **relay transport** (`relay.md`)
+is a WebSocket to a `cosmo relay` process, whose frames the client decodes back
+into the fork's own `TransactionChange` objects — values parsed by the client's
+driver instance, so parser parity holds in both modes. The engine does not know
+which transport it has; it publishes its table set through the seam (`watch`)
+and, in relay mode, defers the first read on a newly watched table until the
+relay acknowledges it. Everything below the transport — matching, walker, emit,
+redundant marks, count reuse — is identical in both modes, and the relay mode's
+own pins live in `relay_test.ts`.
+
 ### Transport filtering
 
 The publication is server state shared by every consumer of the slot: it covers
@@ -120,6 +132,10 @@ is decoded.
   subscribers of its own, and `subscribe_tables` narrows the whole stream; on
   such an instance the transport decodes everything the publication sends, as
   before, and the consumer drops what the trie does not route.
+- **In relay mode the same narrowing happens once, relay-side**: the relay's
+  predicate is the union of its connections' watch sets, and each connection
+  receives only the transactions touching its tables (`relay.md` "Filtering").
+  The client's instance carries no `publications` and no predicate.
 
 ### Registration
 
@@ -445,7 +461,10 @@ alone, as a unique selector.
   reaches each registered subscription as **one** `error` (cosmo-worded, the
   driver's error as `cause`) for the whole outage, however many reconnect
   attempts it takes; recovery is signalled by data, not by a second event
-  (`client-lifecycle.md`).
+  (`client-lifecycle.md`). In relay mode the same rules apply to the app↔relay
+  link: one `error` per outage (`relay connection lost`), reset only when the
+  relay reports history gone (`ready.resumed: false`, or a `reset` frame),
+  replay otherwise (`relay.md` "Resumability").
 - First `subscribe()` on a client lazily verifies the publication exists (name
   from metadata/config) and, for a table-list publication (`relay.md` "Step 1"),
   reads which publishable model tables it lacks; a live query on such a table
@@ -457,7 +476,9 @@ alone, as a unique selector.
   query parameters — both sides must come from the same driver type
   configuration. Using the client's own `sql` instance for the subscribe
   connection makes this hold by construction; custom type parsers apply to both
-  or neither.
+  or neither. In relay mode values cross the wire as pgoutput text with the type
+  OID and the client parses them with the same instance's parsers — the same
+  guarantee, the same way.
 
 ## Decisions
 
@@ -528,6 +549,9 @@ alone, as a unique selector.
   predicate trie) and shared refresh execution across same-shape subscriptions.
 - **`durable-slots.md`**: the opt-in named replication slot — at-least-once
   delivery, the consumer's promise as the ack, reset only on a recreated slot.
+- **`relay.md`**: the second transport — one slot per database, fanned out to
+  relay-mode clients over WebSocket through the transport seam; the narrow
+  publication `subscription-setup` reconciles.
 - **`client-lifecycle.md`**: `$disconnect` destroys every live subscription and
   ends what cosmo created; one `error` per outage.
 - **`query-compilation.md`**: footprints in, compiled statements re-run on

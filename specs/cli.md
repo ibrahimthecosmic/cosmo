@@ -67,12 +67,20 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
   },
   "metadata": "src/cosmo.metadata.ts", // generate's output
   "seed": "src/seed.ts", // what `cosmo seed` runs (seeding.md)
-  "publication": "cosmo" // subscriptions publication name
+  "publication": "cosmo", // subscriptions publication name
+  "relay": { // `cosmo relay` (relay.md)
+    "listen": "127.0.0.1:7433",
+    "slot": "cosmo_relay_cosmo",
+    "token": "env:COSMO_RELAY_TOKEN", // env: reference only
+    "replayBytes": 67108864,
+    "socketBytes": 8388608
+  }
 }
 ```
 
 - `url` accepts `env:<NAME>` indirection so the config file never holds
-  credentials; `--url` overrides.
+  credentials; `--url` overrides. `relay.token` is `env:` **only** — a literal
+  is a config error.
 - All commands search for `cosmo.json` upward from cwd; `--config` overrides.
 - Missing config + missing flags = the current behavior (`$DATABASE_URL`,
   stdout) so the CLI stays usable ad hoc.
@@ -239,20 +247,40 @@ invocation — a missing slot is reported and not an error, an active one is an
 error naming the holder's pid (`durable-slots.md`; the runtime creates and
 reuses the slot, never drops it).
 
+### `cosmo relay`
+
+One process per database that owns one durable replication slot and fans its
+transactions out to app instances over WebSocket (`relay.md` "Step 2"). Flags,
+each overriding the matching `cosmo.json#relay` key: `--listen host:port`
+(default `127.0.0.1:7433`; port 0 binds a free one), `--slot name` (default
+`cosmo_relay_<publication>`), `--token env:NAME` (the shared secret's
+environment variable — a literal is refused), `--temporary` (the fork's
+temporary slot, for development), `--replay-bytes n` / `--socket-bytes n`
+(positive integers; the replay buffer and per-connection backlog caps), and
+`--insecure-no-auth` (run without a token; only on a loopback `listen`).
+`--publication` / `cosmo.json#publication` name the publication as for
+`subscription-setup`. The command runs until `SIGINT` or `SIGTERM` and then
+shuts down in order; it exits non-zero only on a configuration error, a missing
+publication (the error names `subscription-setup`), a held slot (another relay
+is running), or a bind failure — never on stream loss. Lifecycle events go to
+stderr one line each. The slot is removed with `subscription-setup --drop-slot`,
+like any durable slot.
+
 ## Decisions
 
-| Decision           | Choice                                        | Why                                                                                           |
-| ------------------ | --------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Round-trip         | Split files: generated base + user entry      | Zero merge logic; the type system itself flags conflicts; pull stays a sync tool forever.     |
-| Model form         | Interfaces only                               | Matches the type layer; classes reverted after weighing hydration cost (interview).           |
-| Extraction         | TS checker, not syntax                        | Tags hide behind aliases; only semantic type identity is reliable.                            |
-| generate needs DB? | No — reads pull's introspection cache         | Metadata generation works offline/CI; only pull talks to Postgres.                            |
-| Entry-file stubs   | Append-only scaffold, `--no-scaffold` opt-out | New tables appear without hand-wiring, and pull still never modifies existing user lines.     |
-| Pull layout        | Single file default, `--split` optional       | Simple diffs and one import for most schemas; per-model files when scale demands.             |
-| Config             | `cosmo.json`, flags override, `env:` URLs     | Shared paths across commands without repeated flags; no credentials in the file.              |
-| Publication setup  | Dedicated CLI command, runtime verifies only  | Elevated privileges belong to an explicit operator action, not client startup.                |
-| Publication form   | `FOR TABLE` from the artifact, reconciled     | The artifact is the exact model-covered set; unmodeled tables are never decoded (`relay.md`). |
-| Naming             | Pascal/camel with mapping in metadata         | Idiomatic TS models; the mapping layer already exists for free in metadata.                   |
+| Decision           | Choice                                         | Why                                                                                                    |
+| ------------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Round-trip         | Split files: generated base + user entry       | Zero merge logic; the type system itself flags conflicts; pull stays a sync tool forever.              |
+| Model form         | Interfaces only                                | Matches the type layer; classes reverted after weighing hydration cost (interview).                    |
+| Extraction         | TS checker, not syntax                         | Tags hide behind aliases; only semantic type identity is reliable.                                     |
+| generate needs DB? | No — reads pull's introspection cache          | Metadata generation works offline/CI; only pull talks to Postgres.                                     |
+| Entry-file stubs   | Append-only scaffold, `--no-scaffold` opt-out  | New tables appear without hand-wiring, and pull still never modifies existing user lines.              |
+| Pull layout        | Single file default, `--split` optional        | Simple diffs and one import for most schemas; per-model files when scale demands.                      |
+| Config             | `cosmo.json`, flags override, `env:` URLs      | Shared paths across commands without repeated flags; no credentials in the file.                       |
+| Publication setup  | Dedicated CLI command, runtime verifies only   | Elevated privileges belong to an explicit operator action, not client startup.                         |
+| Publication form   | `FOR TABLE` from the artifact, reconciled      | The artifact is the exact model-covered set; unmodeled tables are never decoded (`relay.md`).          |
+| Relay as a command | `cosmo relay`, config under `relay`, env token | One slot per database is an operator's process, not a client mode; it shares the config and URL chain. |
+| Naming             | Pascal/camel with mapping in metadata          | Idiomatic TS models; the mapping layer already exists for free in metadata.                            |
 
 ## Edge cases
 
@@ -283,6 +311,8 @@ reuses the slot, never drops it).
   `sourceHash` definitions live here, the artifact shape there.
 - **`seeding.md`**: `cosmo seed`, the fifth command — same config, same URL
   chain; it loads the artifact as a value and hands a client to one module.
+- **`relay.md`**: `cosmo relay`, the sixth command — same config and URL chain,
+  plus the `relay` block; `subscription-setup --drop-slot` removes its slot.
 - **`subscriptions.md`**: `subscription-setup` provisions; `pull` records
   replica identity; runtime verifies lazily.
 - **`unique.md`/`full-text-search.md`**: unblock their emissions via the

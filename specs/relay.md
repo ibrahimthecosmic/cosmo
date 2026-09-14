@@ -1,21 +1,20 @@
 # Relay — one replication slot per database, fanned out to app instances
 
-> **Status (2026-09-06).** Step 1 (the narrow publication, the widened runtime
-> check) is **implemented**. Step 2 (`cosmo relay`) is **deferred**: designed
-> here, not built — it pays off only past roughly ten live-query instances per
-> database, for serverless consumers, or where app roles must not hold
-> `REPLICATION`. Everything from "The fork's contract" down is the plan for when
-> one of those arrives.
+> **Status (2026-09-14).** Both steps are **implemented**. Step 1 (the narrow
+> publication, the widened runtime check) landed 2026-09-06; step 2
+> (`cosmo relay`, the relay-mode client) landed 2026-09-14 on driver fork
+> **3.8.2**. This spec describes the shipped contract; the paragraphs marked
+> _built_ record where the build settled a detail differently from the design.
 
 ## Overview
 
-Every cosmo client that runs a live query holds its own logical replication slot
-on a `FOR ALL TABLES` publication (`subscriptions.md` "Transport"). That is the
+Every cosmo client that runs a live query on its own holds a logical replication
+slot on the publication (`subscriptions.md` "Transport"). That is the
 transport's scaling ceiling: N app instances are N logical decoders on the
 server, each decoding the whole WAL and each receiving every row change of every
-table, watched or not. It also excludes any deployment that cannot hold a
-long-lived replication connection — serverless functions and edge workers — and
-it makes every app's database role need `REPLICATION`.
+published table, watched or not. It also excludes any deployment that cannot
+hold a long-lived replication connection — serverless functions and edge workers
+— and it makes every app's database role need `REPLICATION`.
 
 This spec changes the transport in two steps that leave the matching, throttle,
 emit and durable-slot contracts untouched:
@@ -75,9 +74,13 @@ as future work, not built.
 - **No browser consumers.** The wire is WebSocket so serverless and edge
   runtimes can consume later without a wire change, but only Node and Deno are
   shipped and tested; a browser would need a per-user authorization story this
-  spec does not have.
+  spec does not have (`README.md` settled decision 4: cosmo is backend-only).
 - **No TLS termination in the relay.** It listens on plain HTTP behind a
   TLS-terminating proxy (or on loopback).
+- **No persistent relay state.** The replay buffer, the watch sets and the
+  per-table decode history live in the process; what survives a restart is the
+  durable slot's position, and the protocol is built so that is enough for an
+  orderly restart.
 - **No per-row events, no deltas** — unchanged from `subscriptions.md`.
 
 ## Approach
@@ -127,32 +130,36 @@ statement per client at start, none per subscription; `FOR ALL TABLES`
 publications skip it. Both direct and relay-mode clients run it against their
 own pool.
 
-### The fork's contract (**shipped in fork 3.8.0**, tracked there)
+### The fork's contract (shipped in fork 3.8.0 – 3.8.2, tracked there)
 
-Two additions to `sql.subscribe('transaction')`, both instance options. Both
-landed in fork 3.8.0 — issues
-[#4](https://github.com/ibrahimthecosmic/postgres/issues/4) and
-[#5](https://github.com/ibrahimthecosmic/postgres/issues/5) — and cosmo pins
-that release, so nothing in this section waits on the driver any more.
-`subscribe_raw` is the relay's alone; `subscribe_tables` is already used in
-direct mode (`subscriptions.md` "Transport filtering"):
+Four additions to `sql.subscribe('transaction')`, all in the fork and pinned:
 
-1. **`subscribe_tables`**: an array of `schema.table` names or a predicate
-   `(schema, table) => boolean`. Insert/update/delete messages whose relation
-   fails the predicate are skipped **before tuple decode**; `truncate` keeps
-   only the passing relations and is skipped when none pass. A transaction all
-   of whose changes were skipped still fires (empty iterator, then COMMIT) so
-   the relay's position watermark advances. The relay derives the list from the
-   watch sets of its connections (union), so the fork never decodes a tuple no
-   app wants even if the publication is broader than the model set. That union
-   moves as connections come and go, which is why the predicate form is asked
-   **per change** rather than once per relation (fork ≥ 3.8.1): pgoutput
-   announces a relation once per session, so a remembered verdict would freeze
-   the relay's watch set at whatever it was when each table first changed.
-2. **`subscribe_raw: true`**: rows are delivered undecoded — each column value
-   is the pgoutput text (`string`), SQL `null`, or `undefined` for an unchanged
-   TOASTed column — and `relation.columns[i].type` / `.atttypmod` carry the type
-   OIDs as today. No parser runs in the fork.
+1. **`subscribe_tables`** (3.8.0, predicate asked per change from 3.8.1): an
+   array of `schema.table` names or a predicate `(schema, table) => boolean`.
+   Insert/update/delete messages whose relation fails the predicate are skipped
+   **before tuple decode**; `truncate` keeps only the passing relations and is
+   skipped when none pass. A transaction all of whose changes were skipped still
+   fires (empty iterator, then COMMIT) so the relay's position advances. The
+   relay's predicate is the union of its connections' watch sets, which moves as
+   connections come and go — the reason it is asked per change rather than once
+   per relation: pgoutput announces a relation once per session, so a remembered
+   verdict would freeze the relay's watch set at whatever it was when each table
+   first changed.
+2. **`subscribe_raw: true`** (3.8.0): rows are delivered undecoded — each column
+   value is the pgoutput text (`string`), SQL `null`, or `undefined` for an
+   unchanged TOASTed column — and `relation.columns[i].type` / `.atttypmod`
+   carry the type OIDs as today. No parser runs in the fork.
+3. **`TransactionInfo.end`** (3.8.2): the commit record's **end LSN** — the
+   position a durable slot confirms for the transaction. `info.lsn` stays the
+   commit LSN. _Built:_ the design keyed frames by the commit LSN; a slot never
+   resumes _there_, it resumes at the end LSN, so a resume point spelled as a
+   commit LSN was always behind what the slot would honor after a restart.
+4. **`SubscriptionHandle.position`** (3.8.2): the LSN the stream will report as
+   flushed and applied on its next status update — the durable slot's resume
+   point, keepalive advances included. _Built:_ the design wanted a `position`
+   frame "on every keepalive"; the fork exposes no keepalive hook, and polling
+   `pg_replication_slots` would cost a statement and still lag the pong. The
+   handle's position is exactly what the slot confirms, read for free.
 
 Everything else (`slot`, `onsubscribe({ resumed })`, the promise-as-ack, lost
 slot recreation, keepalive advance, backpressure) is used as `durable-slots.md`
@@ -162,7 +169,8 @@ describes.
 
 ```sh
 cosmo relay                              # reads cosmo.json#relay + url
-cosmo relay --listen 0.0.0.0:7433 --slot cosmo_relay_cosmo
+cosmo relay --listen 0.0.0.0:7433 --slot cosmo_relay_cosmo --token env:COSMO_RELAY_TOKEN
+cosmo relay --temporary --insecure-no-auth   # development, loopback only
 ```
 
 ```jsonc
@@ -173,7 +181,7 @@ cosmo relay --listen 0.0.0.0:7433 --slot cosmo_relay_cosmo
   "relay": {
     "listen": "127.0.0.1:7433", // default
     "slot": "cosmo_relay_cosmo", // default: cosmo_relay_<publication>
-    "token": "env:COSMO_RELAY_TOKEN", // required unless --insecure-no-auth
+    "token": "env:COSMO_RELAY_TOKEN", // env: reference only; required unless --insecure-no-auth
     "replayBytes": 67108864, // 64 MiB replay buffer, default
     "socketBytes": 8388608 // 8 MiB per-connection backlog cap, default
   }
@@ -182,15 +190,19 @@ cosmo relay --listen 0.0.0.0:7433 --slot cosmo_relay_cosmo
 
 The relay process, on start:
 
-1. Resolves config; flags override file keys. The token is `env:`-indirected
-   like `url`; a literal token in `cosmo.json` is rejected (credentials never
+1. Resolves config; flags override file keys (`--listen`, `--slot`,
+   `--token env:NAME`, `--temporary`, `--replay-bytes`, `--socket-bytes`,
+   `--insecure-no-auth`). The token is `env:`-indirected like `url`; a literal
+   token in `cosmo.json` or on the command line is rejected (credentials never
    live in the file — `cli.md`). Without a token the process refuses to start
    unless `--insecure-no-auth` is passed, and then it refuses any `listen`
-   address that is not loopback.
-2. Connects with `max: 1`, verifies the publication exists, verifies the slot is
-   not held (`pg_replication_slots.active_pid`, the `durable-slots.md` check,
-   worded for a relay: "another relay is running"), and subscribes with
-   `{ slot, subscribe_raw: true, subscribe_tables: <union of watch sets> }`. The
+   address that is not loopback (`127.0.0.0/8`, `::1`, `localhost`).
+2. Connects with `max: 1`, verifies the publication exists (the error names the
+   `subscription-setup` command), verifies the slot is not held
+   (`pg_replication_slots.active_pid` — "another relay is running on it"), reads
+   the slot's confirmed position (`pg_current_wal_lsn()` for a new or temporary
+   slot) as the position history begins after, and subscribes with
+   `{ slot, subscribe_raw: true, subscribe_tables: <the decode union> }`. The
    slot is durable by default — exactly one relay owns it, so the "no default
    slot name" rule of `durable-slots.md` (which exists to stop every ad-hoc
    client from leaking a WAL-pinning slot) does not apply; the name is
@@ -198,8 +210,13 @@ The relay process, on start:
    temporary slot for development. Removal stays
    `cosmo subscription-setup --drop-slot <name>`.
 3. Listens. Logs one line per lifecycle event (started, slot resumed/created,
-   connection opened/closed with reason, stream lost/restored) to stderr as
-   structured text; never per transaction.
+   connection opened/ready/closed with reason, stream lost/restored, shutting
+   down, stopped) to stderr as structured text; never per transaction.
+4. Runs until `SIGINT` or `SIGTERM`, then shuts down in order: a final
+   `position` frame to every connection, sockets closed, listener closed,
+   consumer released, pool ended. It exits non-zero only on configuration
+   errors, a missing publication, a held slot, or a listener bind failure —
+   never on stream loss.
 
 **Ack.** The relay's consume handler, per transaction: reads the iterator to
 COMMIT, encodes one frame, appends it to the replay buffer, writes it to every
@@ -208,26 +225,81 @@ resolves. **Resolution is the slot ack** (`durable-slots.md` "Ack discipline"):
 written-to-socket is delivery. A connection that cannot take the frame is closed
 (below), never waited for, so no app instance can stall the slot. Streamed
 transactions (`info.streaming`) are buffered relay-side and forwarded whole at
-COMMIT; a transaction aborted before commit is dropped.
+COMMIT; a transaction aborted before commit is dropped. A transaction the fork
+filtered wholesale (no watched table) still lands, empty, and only moves the
+position.
+
+**Two positions.** _Built._ The relay keeps the stream position apart from the
+decode history, because keepalives move one and not the other:
+
+- **`head`** — the stream position: the end LSN of the last consumed
+  transaction, or the confirm position the CLI reads from `handle.position` on
+  the watermark cadence (`Relay.advance`), whichever is later. `ready`,
+  `watching` and `position` frames carry it; it is what an app hands back as
+  `since`.
+- **`decoded`** — the end LSN of the last consumed transaction. A table that
+  joins the decode union is complete for every transaction after `decoded` (and
+  for no earlier one: its changes in those were skipped before tuple decode).
 
 **Replay buffer.** The relay keeps the most recent committed frames, oldest
-evicted first, bounded by `replayBytes`, each keyed by its commit LSN. A
-connecting app sends the LSN of the last frame it applied; if that LSN is at or
-after the buffer's floor, the relay replays the frames after it (filtered by the
-new watch set) and reports `resumed: true`; if it is older than the floor, or
-the app has none, `resumed: false`. The buffer holds changes, not results, and
-is lost with the process: after a relay restart every app resets once.
+evicted first, bounded by `replayBytes`, each keyed by its end LSN. Its **base**
+is the position history starts after: the last evicted frame's LSN, else the
+stream's start position. The buffer holds changes, not results, and is lost with
+the process.
+
+**Resumability.** _Built._ A connecting app sends the LSN of the last position
+it learned (`since`, null for a first connect) and the tables it watches. The
+relay answers `resumed: true` when **both** hold, else `resumed: false`:
+
+1. `since >= base` — every frame after `since` is still retained. A `since`
+   **ahead of the head** is accepted: it means the previous relay died between
+   fan-out and ack, the slot re-delivers those transactions, and the app dedups
+   them by snapshot; it is logged, not reset. _(The design treated this
+   defensively as a reset; on a durable slot it is provably nothing lost.)_
+2. For every table in the hello's watch set, the table has been decoded
+   continuously since a position at or before `since` — the relay tracks per
+   table the position it is **complete from**: the `decoded` position when it
+   joined the union (the start position during the grace, below). A table absent
+   from the union counts as joining now, so it is complete from `decoded`, which
+   qualifies only when nothing was consumed past `since` — a relay freshly
+   resumed at the app's own position.
+
+On `resumed: true` the relay replays every retained frame after `since` whose
+tables intersect the watch set, in commit order, before any live frame; a
+connection still behind the head after the replay gets a `position` through the
+watermark. On `resumed: false` nothing is replayed and the app marks everything
+stale (a first connect never resets — the app has no state).
+
+Two mechanisms keep the per-table rule from resetting more than it must:
+
+- **Linger.** _Built._ When the last watcher of a table disconnects, the table
+  stays in the decode union for `lingerMs` (default 30 s) with its "complete
+  from" position intact, so the connection that comes straight back (the
+  client's backoff caps at 1 s) resumes instead of resetting. Without it a
+  `backlog` close would reset every app that was the sole watcher of a table.
+- **Start-up grace.** _Built._ For `graceMs` (default 2000 — twice the client
+  backoff cap) after start the relay decodes and buffers **every** table,
+  whoever is connected: a durable slot's retained transactions stream in the
+  moment the relay subscribes, while the apps take their backoff to reconnect
+  and say what they watch. A table joining during the grace is complete from the
+  start position. Without the grace an orderly restart with anything retained
+  would reset every app.
 
 **Filtering and the position watermark.** An app declares the tables it watches
 (the trie's table set, `schema.table` names) and updates the declaration as the
 trie gains or loses tables. A transaction goes to a connection only if it
-touches one of that connection's tables — `truncate` and `abort` markers follow
-the transaction. Because filtered-out transactions still advance the slot, the
-relay sends a **`position`** frame (the LSN alone) whenever a transaction was
-withheld from a connection and no frame has been sent to it for 5 seconds, and
-on every keepalive: the app's resume point tracks the stream even when nothing
-it watches changes, so a reconnect after a quiet hour resumes instead of
-resetting.
+touches one of that connection's tables — `truncate`, `abort` markers and the
+`m` marker (below) follow the transaction. Because filtered-out transactions and
+keepalives still move the stream, the relay sends a **`position`** frame (the
+head alone) to a connection that had a transaction withheld, or fell behind an
+`advance`, once no frame has been sent to it for `positionDelayMs` (default 5
+s): the app's resume point tracks the stream even when nothing it watches
+changes, so a reconnect after a quiet hour resumes instead of resetting.
+_Built:_ the confirm position comes from the fork's `handle.position`, read on
+the same cadence by the CLI; on shutdown the relay sends every connection the
+final confirm position first, so an orderly restart resumes every app. A crash
+within one watermark interval of a keepalive advance can still leave an app's
+`since` behind the slot's confirmed point — that app resets once.
 
 **Watch acknowledgement.** The relay answers every `watch` frame with `watching`
 carrying the position at which the new set took effect. The client waits for
@@ -236,36 +308,56 @@ table new to the connection; subscriptions on already-watched tables run at
 once. This closes the one race the extra hop adds — a transaction committing
 after the initial run's snapshot but reaching the relay before the watch update
 — at the cost of one round trip per newly watched table per connection, i.e. a
-handful per process lifetime.
+handful per process lifetime. _Built:_ the wait applies only while connected;
+disconnected, the pending `hello` carries the whole table set and `ready`
+acknowledges it, so no query ever hangs on a relay that is down.
+
+**Streamed transactions and the `m` marker.** _Built._ A large (streamed)
+transaction's changes are parsed before its commit, so a table that joins the
+union while one is open has had its earlier changes in that transaction skipped.
+The relay records the table as doubtful for every open streamed transaction and
+appends `{ "c": "m", "schema", "table", "xid" }` — "changes to this table may be
+missing" — to that transaction's frame at commit. The app turns it into a
+truncate-shaped change and marks every query on the table. Never emitted during
+the grace, when everything is being decoded whole.
 
 **Slow connections.** Each connection's unsent backlog is capped at
-`socketBytes`; exceeding it closes the socket with reason `backlog`. The app
-reconnects and resumes from the buffer or resets. The relay never applies
+`socketBytes`; exceeding it closes the socket (code 1013, reason `backlog`). The
+app reconnects and resumes from the buffer or resets. The relay never applies
 backpressure to the walsender on behalf of one app; the fork's own high-water
 mark still bounds the relay's memory against the server.
 
 **Relay-side stream loss.** When the relay's own replication stream drops, it
-keeps its sockets open. If the slot resumes (`resumed: true`) nothing is sent —
-the gap arrives as ordinary transactions. If the slot was recreated
-(`resumed: false`, lost history), the relay sends a **`reset`** frame to every
-connection and clears the replay buffer; each app marks everything stale once.
-Only lost history reaches the apps as an event; a plain relay↔Postgres reconnect
-is invisible to them.
+keeps its sockets open, logs the outage once and answers `/healthz` with 503. If
+the slot resumes (`resumed: true`) nothing is sent — the gap arrives as ordinary
+transactions. If the slot was recreated (`resumed: false`, lost history), the
+relay clears the replay buffer, restarts every table's history at the head and
+sends a **`reset`** frame carrying that position to every connection; each app
+marks everything stale once. Only lost history reaches the apps as an event; a
+plain relay↔Postgres reconnect is invisible to them.
 
 **Endpoints**, all on the listener, all requiring the token:
 
-- `GET /v1/stream` → WebSocket upgrade (the transport).
+- `GET /v1/stream` → WebSocket upgrade (the transport). Any other path on an
+  upgrade is 404; an upgrade without the `cosmo-relay.1` subprotocol is 400.
 - `GET /healthz` → `200 {"slot":"…","streaming":true,"connections":3}` while the
   slot is streaming, `503` otherwise (a supervisor's readiness probe).
-- `GET /metrics` → JSON: `transactions`, `bytesOut`, `frames`, `connections`,
-  `disconnects` (by reason), `replay: { bytes, floorLsn, headLsn }`, `outages`,
-  and per connection `{ id, watched, lagMs, backlogBytes, sinceLsn }`.
+- `GET /metrics` → JSON, the shape under "Observability" below.
+- Anything else is 404; a non-GET is 405; a missing or wrong token is 401 with
+  `{"error":"unauthorized"}`.
 
 ### The wire
 
-WebSocket, text frames carrying JSON, subprotocol `cosmo-relay.1`. The token
-travels in the `Authorization: Bearer` header of the upgrade request. Every
-frame has a `t` tag.
+WebSocket, text frames carrying JSON, subprotocol `cosmo-relay.1`. Every frame
+has a `t` tag.
+
+**The token.** _Built._ The design put the bearer token in an `Authorization`
+header on the upgrade request; a browser-shaped `WebSocket` client cannot set
+headers, and Deno's cannot. The token therefore rides the one header every
+WebSocket client lets a caller set — the subprotocol list — as a second entry
+`cosmo-relay-token.<base64url(token)>` beside `cosmo-relay.1`; the relay selects
+`cosmo-relay.1` on accept. The upgrade also accepts `Authorization: Bearer` for
+clients that can send it; `/healthz` and `/metrics` take the header only.
 
 App → relay:
 
@@ -280,11 +372,11 @@ Relay → app:
 { "t": "ready", "resumed": true, "slot": "cosmo_relay_cosmo", "position": "0/…" }
 { "t": "watching", "position": "0/…" }
 { "t": "position", "lsn": "0/…" }
-{ "t": "reset", "reason": "slot recreated" }
+{ "t": "reset", "reason": "slot recreated", "position": "0/…" }
 {
   "t": "tx",
   "xid": 12345,
-  "lsn": "0/1A2B3C4E", // commit end LSN — the resume key
+  "lsn": "0/1A2B3C4E", // the commit record's end LSN — the resume key
   "date": 1757203200000, // commit timestamp, ms
   "relations": {
     "1": {
@@ -299,30 +391,40 @@ Relay → app:
     { "c": "u", "r": "1", "xid": 12346, "row": [ … ], "old": null, "unchanged": [2] },
     { "c": "d", "r": "1", "xid": 12345, "old": ["7", null, null] },
     { "c": "t", "r": ["1", "2"], "xid": 12345 },
-    { "c": "a", "xid": 12346 }
+    { "c": "a", "xid": 12346 },
+    { "c": "m", "schema": "public", "table": "posts", "xid": 12345 }
   ]
 }
 ```
 
 - **Values are pgoutput text**, `null`, or — for unchanged TOASTed columns —
-  omitted from the array and listed by index in `unchanged`. The app decodes
-  each value through **its own driver instance's parser** for the column's type
-  OID (`sql.options.parsers[oid]`, text otherwise), so replication-decoded
-  values and query parameters come from the same type configuration by
-  construction (`subscriptions.md` "Parser parity"). JSON never carries a Date,
-  bigint or byte value it would have to tag; `undefined` survives as the index
-  list.
-- **Relations are per frame**, keyed by the pgoutput relation id, so a frame is
+  `null` in the array and listed by index in `unchanged`. The app decodes each
+  value through **its own driver instance's parser** for the column's type OID
+  (`sql.options.parsers[oid]`, text otherwise; array parsers take the text
+  without its leading brace, as the driver's own row decoding hands it to them),
+  so replication-decoded values and query parameters come from the same type
+  configuration by construction (`subscriptions.md` "Parser parity"). JSON never
+  carries a Date, bigint or byte value it would have to tag; `undefined`
+  survives as the index list.
+- **Relations are per frame**, keyed by an id local to the frame (`"1"`, `"2"`,
+  … in order of first use — _built:_ the fork does not expose pgoutput's
+  relation oid, and a frame-local id serves the same purpose), so a frame is
   self-describing and the app keeps no relation cache across frames (columns can
   change between transactions after DDL). `keys` is names only — the matcher
   reads `relation.keys[].name` and `relation.columns[].name` and compares their
   lengths for FULL detection (`subscription-index.md`), nothing more.
+- **A delete's image travels as `old`** — the key (or, under FULL, the whole)
+  image pgoutput ships with the delete; the app restores the fork's shape (`row`
+  = that image, `old` = null).
 - **xids are the database's**: the frame's `xid` is the top-level xid the
   snapshot test compares (`subscriptions.md` "Redundant marks"); each change
   carries its own (sub)xid so `abort` markers discard the right buffer. The
   relay and its apps share one database, so the xid space is the same.
 - **Order** is commit order per connection, always; a replay is delivered before
   any live frame. `position` and `watching` frames interleave in stream order.
+- A frame the relay cannot parse, a second `hello`, a `watch` before `hello`, or
+  a table name that is not `schema.table` closes the connection (code 1008,
+  reason `protocol`). Binary frames close it with 1003.
 - Frames are text, not compressed; `permessage-deflate` is left to the WebSocket
   implementation's defaults.
 
@@ -342,63 +444,130 @@ const client = createClient<Models>({
 ```
 
 - `subscribe.relay` and `subscribe.slot` together are a `CosmoError` at
-  `createClient` (a relay-mode client holds no slot). `publication` is still
-  used for the widened table verification. The `postgres()` instance no longer
-  needs `publications` in relay mode — the engine's `publications` assertion is
-  skipped — and a URL connection is built without it.
-- The engine gets its transactions from a **relay transport** in `src/client/`
-  that presents the exact shape `LiveEngine.consume` takes today: one async
-  iterable per transaction yielding `WireRowChange`-compatible objects with
-  driver-parsed values, `onsubscribe({ resumed })`, one `onerror` per outage,
-  `unsubscribe()`. The engine does not know which transport it has; the only
-  engine change is publishing its table set (from the trie's index/deindex) to
-  the transport and awaiting the `watching` acknowledgement for a subscription
-  that introduced a new table.
-- **Reconnect** uses the same backoff schedule as the fork (`50 << attempt`,
-  capped at 1 s), sends `hello` with the last applied LSN, and applies the
+  `createClient` (a relay-mode client holds no slot); so is a `url` that is not
+  a `ws://` or `wss://` URL. `publication` is still used for the widened table
+  verification, which runs against the client's own pool. The `postgres()`
+  instance cosmo builds carries no `publications` in relay mode, and the
+  engine's `publications` assertion is skipped.
+- The engine takes its transactions from a **transport seam**
+  (`src/client/transport.ts`): the direct transport (the fork's stream on the
+  client's own slot) and the relay transport present one shape — an async
+  iterable per transaction of the fork's own `TransactionChange` objects with
+  driver-parsed values, `subscribed({ resumed })` per (re)connect, one `lost`
+  per failure, `reset` for lost history, and `watch(added, removed)` for the
+  table set. The engine does not know which transport it has; its only changes
+  are publishing the trie's table set through `watch` and deferring the first
+  read on an added table until the returned acknowledgement settles (the direct
+  transport returns none, so direct mode stays synchronous).
+- **Reconnect** uses the fork's backoff schedule (`50 << attempt`, capped at 1
+  s), sends `hello` with the last position learned, and applies the
   `durable-slots.md` reconnect table with `ready.resumed` in place of the fork's
   `onsubscribe.resumed`: resumed → nothing; not resumed → mark all stale. A
   `reset` frame marks all stale without a reconnect. The first connect is never
-  a reset.
+  a reset. The first connect **failing** (the relay is down, the token is wrong)
+  rejects the transport's start: the registering query gets one `error` worded
+  `cosmo: cannot reach the relay at <url> (…) — is \`cosmo relay\` running, and
+  does subscribe.relay.token match its
+  token?`, and the next`subscribe()`retries the setup — the same shape a missing publication has.
+  Every later loss is an outage: one`error`per outage per subscription,
+  worded`cosmo:
+  relay connection lost (…) — reconnecting; live results lag until the stream is
+  back`, then reconnects until the relay is back.
+- The client's resume point advances monotonically: to a `tx` frame's `lsn` once
+  the engine has consumed it, to every `position`, to `ready.position` on a
+  connect that did not resume, to `reset.position`.
 - `client.$disconnect()` closes the socket (`client-lifecycle.md`: cosmo ends
-  what it created); the relay drops the connection's watch set.
+  what it created); the relay drops the connection's watch set (into the
+  linger).
 - The global `WebSocket` client is used (Node ≥ 22, Deno), so the transport
   itself is runtime-agnostic; the relay's _server_ is the runtime-specific half
-  and lives in `src/runtime/` (Node: `node:http` + the `ws` package as a new
-  dependency; Deno: `Deno.serve` + `Deno.upgradeWebSocket`).
-- `$metrics().live` gains
-  `relay: { reconnects, resumed, resets, framesIn,
-  positionLsn }`.
+  and lives in `src/runtime/serve.ts` (Node: `node:http` + the `ws` package, a
+  new dependency; Deno: `Deno.serve` + `Deno.upgradeWebSocket`).
+- `$metrics().live.relay` is
+  `{ reconnects, resumed, resets, framesIn,
+  positionLsn }` in relay mode and
+  `null` on a direct stream (`observability.md`).
+
+### Observability
+
+`GET /metrics` returns:
+
+```jsonc
+{
+  "slot": "cosmo_relay_cosmo",
+  "streaming": true,
+  "transactions": 1204, // consumed (filtered-empty ones included)
+  "frames": 3880, // frames written to sockets, of every kind
+  "bytesOut": 5120334,
+  "connections": 3,
+  "disconnects": { "closed": 2, "backlog": 1 }, // by reason: closed | protocol | backlog | shutdown | kicked
+  "outages": 0, // relay-side stream losses
+  "lagMs": 12, // now − commit time of the last consumed transaction; null before the first
+  "replay": {
+    "bytes": 81920,
+    "frames": 41,
+    "baseLsn": "0/…",
+    "floorLsn": "0/…",
+    "headLsn": "0/…"
+  },
+  "watched": [{ "table": "public.posts", "connections": 2 }], // the decode union, lingering tables included
+  "clients": [
+    {
+      "id": 7,
+      "watched": ["public.posts"],
+      "backlogBytes": 0,
+      "sinceLsn": "0/…",
+      "sentLsn": "0/…",
+      "connectedAt": 1757203200000
+    }
+  ]
+}
+```
+
+_Built:_ the design listed a per-connection `lagMs`; fan-out is a synchronous
+write to every socket inside the consume handler, so every connection is either
+at the head or closed and the number would always be zero. `backlogBytes` (the
+socket's unsent bytes) is the meaningful per-connection figure. `disconnects` is
+keyed by reason; `kicked` comes from `Relay.disconnect(id)`, an in-process admin
+primitive (a supervisor's kick; the e2e suite's way to provoke a reconnect) with
+no endpoint. Close codes: 1013 `backlog`, 1001 `shutdown`, 1008 `protocol` /
+kick.
 
 ## Decisions
 
-| Decision                | Choice                                                        | Why                                                                                                                                                 |
-| ----------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Scope                   | Narrow publication + relay; matching stays in the app         | The trie-in-relay step ships registrations upstream and collides with per-client share groups; the two steps here remove the scaling ceiling alone. |
-| Publication form        | `FOR TABLE` from the metadata artifact, reconciled every run  | The artifact is the exact model-covered set; diffing makes `subscription-setup` re-runnable after adding a model instead of create-once.            |
-| `FOR ALL TABLES` legacy | Left alone; `--narrow` recreates, `--all-tables` opts back in | Recreating a publication interrupts every consumer once; that is an operator's call, not a side effect of re-running setup.                         |
-| Partition root          | `publish_via_partition_root = true`                           | Leaves publish under the parent's name — the name the trie keys by. Fixes a latent miss for partitioned models.                                     |
-| Transport               | WebSocket, JSON text frames                                   | Serverless and edge runtimes can consume without a wire change; the global `WebSocket` client makes the app side runtime-agnostic.                  |
-| Values on the wire      | pgoutput text + type OID; the app parses                      | Parser parity with query parameters holds by construction; no tagged encoding for Date/bigint/bytes; TOAST `undefined` survives as an index list.   |
-| Ack                     | On fan-out (written to every connected socket)                | A dead or slow app must never pin WAL for everyone; the app-side replay buffer restores at-least-once within its horizon.                           |
-| Reconnect gaps          | Bounded replay buffer keyed by commit LSN, else reset         | Changes, not results — inside the "holds no rows" line; turns most app reconnects into ordinary invalidation.                                       |
-| Filtering               | Dynamic per-connection table sets, acknowledged               | Forwards only what an app can use; the `watching` round trip closes the only race the extra hop adds, once per new table.                           |
-| Slow apps               | Per-connection byte cap, then close                           | Head-of-line blocking across app instances is the coupling the relay exists to remove.                                                              |
-| Relay slot              | Durable, default `cosmo_relay_<publication>`                  | Exactly one relay owns it, so the leak the no-default rule prevents cannot happen; a relay restart resumes instead of resetting every app.          |
-| Auth                    | Bearer token from env; TLS by proxy; loopback-only without    | The relay carries every row change of the database; a shared secret is the minimum, and TLS belongs to the infrastructure layer the proxy provides. |
-| Topology                | One relay; apps degrade loudly; no direct-slot fallback       | HA is the supervisor's job in v1; a fallback would silently re-create per-instance slots.                                                           |
-| Consumer code           | In cosmo's `src/client/`, fork changes minimal                | The fork stays a Postgres driver (two options: table predicate, raw rows); cosmo owns the wire and the engine adapter.                              |
-| Observability           | `/healthz`, `/metrics` JSON, client relay counters            | A supervisor needs readiness; operators need lag per connection; JSON matches `$metrics()`. Prometheus exposition is a formatter away if wanted.    |
+| Decision                | Choice                                                               | Why                                                                                                                                                                               |
+| ----------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Scope                   | Narrow publication + relay; matching stays in the app                | The trie-in-relay step ships registrations upstream and collides with per-client share groups; the two steps here remove the scaling ceiling alone.                               |
+| Publication form        | `FOR TABLE` from the metadata artifact, reconciled every run         | The artifact is the exact model-covered set; diffing makes `subscription-setup` re-runnable after adding a model instead of create-once.                                          |
+| `FOR ALL TABLES` legacy | Left alone; `--narrow` recreates, `--all-tables` opts back in        | Recreating a publication interrupts every consumer once; that is an operator's call, not a side effect of re-running setup.                                                       |
+| Partition root          | `publish_via_partition_root = true`                                  | Leaves publish under the parent's name — the name the trie keys by. Fixes a latent miss for partitioned models.                                                                   |
+| Transport               | WebSocket, JSON text frames                                          | Serverless and edge runtimes can consume without a wire change; the global `WebSocket` client makes the app side runtime-agnostic.                                                |
+| Token on the upgrade    | Subprotocol entry `cosmo-relay-token.<base64url>`; Bearer also taken | Deno's and any browser-shaped `WebSocket` cannot set headers; the subprotocol list is the one header every client controls. HTTP endpoints keep the Bearer header.                |
+| Values on the wire      | pgoutput text + type OID; the app parses                             | Parser parity with query parameters holds by construction; no tagged encoding for Date/bigint/bytes; TOAST `undefined` survives as an index list.                                 |
+| Frame key               | The commit record's end LSN (fork 3.8.2 `info.end`)                  | It is the position a durable slot confirms and resumes from; a commit-LSN key was always behind the slot after a restart, so no restart could resume.                             |
+| Ack                     | On fan-out (written to every connected socket)                       | A dead or slow app must never pin WAL for everyone; the replay buffer restores at-least-once within its horizon.                                                                  |
+| Reconnect gaps          | Bounded replay buffer keyed by end LSN, else reset                   | Changes, not results — inside the "holds no rows" line; turns most app reconnects into ordinary invalidation.                                                                     |
+| Resume rule             | `since >= base` and every watched table complete since ≤ `since`     | The decode union skips unwatched tables before tuple decode, so a frame is complete only for tables in the union when it was consumed; per-table history is what makes that safe. |
+| Linger and grace        | 30 s decode linger per table; 2 s decode-everything at start         | Both close reset storms the per-table rule would otherwise cause: the sole watcher's blip, and a restart with retained transactions streaming in before anyone reconnected.       |
+| Streamed transactions   | `m` marker for a table that joined mid-transaction                   | Its earlier changes were skipped before decode; a table-wide mark is the smallest over-invalidation that still never under-invalidates.                                           |
+| Position watermark      | `handle.position` on a 5 s cadence; final position on shutdown       | The fork exposes no keepalive hook; its handle reports exactly what the slot confirms, for free. The final frame makes an orderly restart resume every app.                       |
+| Filtering               | Dynamic per-connection table sets, acknowledged                      | Forwards only what an app can use; the `watching` round trip closes the only race the extra hop adds, once per new table — and only while connected, so nothing hangs.            |
+| Slow apps               | Per-connection byte cap, then close                                  | Head-of-line blocking across app instances is the coupling the relay exists to remove.                                                                                            |
+| Relay slot              | Durable, default `cosmo_relay_<publication>`                         | Exactly one relay owns it, so the leak the no-default rule prevents cannot happen; a relay restart resumes instead of resetting every app.                                        |
+| Auth                    | Token from env; TLS by proxy; loopback-only without                  | The relay carries every row change of the database; a shared secret is the minimum, and TLS belongs to the infrastructure layer the proxy provides.                               |
+| Topology                | One relay; apps degrade loudly; no direct-slot fallback              | HA is the supervisor's job in v1; a fallback would silently re-create per-instance slots.                                                                                         |
+| Consumer code           | In cosmo's `src/client/`, fork changes minimal                       | The fork stays a Postgres driver (four small additions); cosmo owns the wire, the core and the engine adapter.                                                                    |
+| Observability           | `/healthz`, `/metrics` JSON, client relay counters                   | A supervisor needs readiness; operators need backlog per connection and the decode union; JSON matches `$metrics()`. Prometheus exposition is a formatter away if wanted.         |
 
 ## Edge cases
 
 - **App connects before the relay has ever seen a transaction**: `ready` carries
-  the slot's current position; `since` on the next reconnect is that position,
-  so a quiet start still resumes.
+  the relay's start position (the slot's confirmed point); `since` on the next
+  reconnect is that position, so a quiet start still resumes.
 - **App's `since` is newer than the relay's head** (the relay restarted and its
-  slot resumed behind where the app was): impossible on a durable slot — the
-  relay acked those transactions, so the slot is at or past them; the relay
-  treats it as `resumed: false` defensively and logs it.
+  slot resumed behind where the app was): the previous relay died between
+  fan-out and ack. The slot re-delivers those transactions, the app dedups them
+  by snapshot; the relay logs it and resumes.
 - **Watch set shrinks while a replay is in flight**: replay filters by the set
   current at each frame; a table removed mid-replay stops arriving, which is
   correct — no query watches it.
@@ -406,13 +575,19 @@ const client = createClient<Models>({
   dropped changes the next frame's relation entry and nothing is cached.
 - **Two relays started for one slot**: the second fails at the `active_pid`
   check naming the first's pid, before it listens.
+- **Two relays on one port**: the second fails at bind (`cannot listen on …`)
+  and releases the consumer it had registered.
 - **Relay loses Postgres for longer than `max_slot_wal_keep_size` allows**: the
   fork recreates the slot, `resumed: false` → `reset` to every app, replay
-  buffer cleared.
+  buffer cleared, every table's history restarted at the head.
+- **Relay on a temporary slot restarts**: the new slot starts at the current
+  position, so every reconnecting app's `since` is behind the base and every app
+  resets once — the temporary slot's contract, as in direct mode.
 - **Token rotation**: the relay reads its token at start; apps that fail the
-  upgrade get `401` and surface one `error` per outage with the reason, and keep
-  retrying with backoff (the operator restarts the relay with the new token;
-  both sides re-read env on their own restart).
+  upgrade surface one `error` per outage (the first connect: the "cannot reach
+  the relay" setup error; later: an outage) and keep retrying with backoff (the
+  operator restarts the relay with the new token; both sides re-read env on
+  their own restart).
 - **`--insecure-no-auth` with a non-loopback `listen`**: refused at start.
 - **`hello` without `watch`** is legal (an app with no live query yet keeps the
   connection warm and receives `position` frames only).
@@ -423,13 +598,20 @@ const client = createClient<Models>({
   `subscribe_tables` union still keeps decode to watched tables.
 - **`truncate` of a partitioned parent** arrives as the parent under
   `publish_via_partition_root`; the matcher's truncate path is unchanged.
+- **A relay-mode client while the relay is down at first subscribe**: the live
+  query still answers first (the initial read is unconditional), then emits the
+  setup error; a later `subscribe()` or `reload()` retries the connection.
+- **An update on a table without a FULL identity**: unchanged from direct mode —
+  the old image names the key columns only, so an equality predicate on a
+  non-key column is doubtful and refreshes (the e2e suite pins parity on a
+  primary-key predicate for that reason).
 
 ## Interactions
 
 - `subscriptions.md`: the transport section gains the relay as a second source
-  of the same per-transaction shape; "Reconnect and verification" gains the
-  table-membership check. Nothing in matching, walker, emit, redundant marks or
-  count reuse changes.
+  of the same per-transaction shape through the transport seam; "Reconnect and
+  verification" gains the table-membership check. Nothing in matching, walker,
+  emit, redundant marks or count reuse changes.
 - `durable-slots.md`: the "No cross-client slot sharing" non-goal is amended — a
   relay is the sanctioned way to share one slot's stream; clients still never
   share a slot directly. Its "No default slot name" rule stays for clients and
@@ -437,12 +619,15 @@ const client = createClient<Models>({
 - `client-lifecycle.md`: `$disconnect` closes the relay socket; one `error` per
   outage now covers the app↔relay link.
 - `cli.md`: `subscription-setup` reads the metadata artifact; new flags
-  `--narrow`, `--all-tables`; new command `relay`; new `cosmo.json#relay` keys.
-  The "Publication setup" decision row's wording ("creates if missing") becomes
-  "reconciles".
+  `--narrow`, `--all-tables`; new command `relay` with its flags; new
+  `cosmo.json#relay` keys. The "Publication setup" decision row's wording
+  ("creates if missing") becomes "reconciles".
 - `subscription-selfwrite.md`: unaffected — self-writes mark at commit through
   the same entry point in both modes.
 - `observability.md`: `$metrics().live.relay`.
+- `read-replicas.md`: a relay-mode refresh's barrier is the frame's end LSN — a
+  standby past it has replayed the whole commit record, so the barrier is if
+  anything stricter than the commit LSN direct mode uses.
 - `metadata.md`: no artifact change; `subscription-setup` becomes its second CLI
   consumer (after `generate --check`).
 
@@ -457,30 +642,54 @@ const client = createClient<Models>({
 - **Relay HA**: a standby that takes the slot when the leader's `active_pid`
   clears; apps with two relay URLs.
 - **Persistent replay buffer** across relay restarts (a file-backed ring), so a
-  relay upgrade does not reset every app.
+  relay upgrade with more retained than the grace covers does not reset.
 - **Browser consumers**: a per-user authorization layer (which tables, which
   rows) that a shared bearer token cannot provide.
 - **Prometheus exposition** on `/metrics` behind an `Accept` header.
+- **A kick endpoint** over `Relay.disconnect`.
 
 ## Runtime notes
 
-- New source: `src/relay/` (server logic: replay buffer, connection registry,
-  frame codec — runtime-agnostic, unit-tested) and `src/runtime/serve.ts` (the
-  Node/Deno HTTP + WebSocket listener adapters). `src/client/relay.ts` is the
-  app-side transport; `src/client/wire.ts` the codec both sides share. All join
-  the coverage gate.
+- Modules: `src/relay/mod.ts` (the runtime-agnostic core — `ReplayBuffer`,
+  `Relay`: connection registry, decode union with linger and grace, replay,
+  watermark, routes, metrics), `src/client/wire.ts` (the codec both sides share:
+  frame types, `encodeTx`/`decodeTx`, the token subprotocol, LSN formatting),
+  `src/client/transport.ts` (the `Transport` seam and `DirectTransport`),
+  `src/client/relay.ts` (`RelayTransport`, the relay counters,
+  `validateRelayOptions`), `src/runtime/serve.ts` (the listener adapters:
+  `Deno.serve` + `Deno.upgradeWebSocket`; `node:http` + `ws`),
+  `src/cli/relay.ts` (`startRelay` — checks, subscription, listener, the
+  watermark poll, ordered shutdown — and the `relay` command over
+  `onTerminate`), `src/runtime/env.ts#onTerminate` (SIGINT/SIGTERM on either
+  runtime), `src/cli/config.ts` (`relay` keys, `resolveEnvRef`),
+  `src/client/live.ts` (`LiveOptions.transport`, `watch` on index/deindex/swap
+  with the net change, the acknowledgement gate on `runNow`, `markAllStale`),
+  `src/client/mod.ts` (`subscribe.relay`, the transport choice, no
+  `publications` on the instance in relay mode), `src/client/metrics.ts` +
+  `src/types/client.ts` (`live.relay`). All join the coverage gate
+  (`tests/coverage_gate.ts` gates `src/relay/` too); the Node listener and the
+  Node signal path are `deno-coverage-ignore` ranges exercised by `pnpm test`.
+- Dependencies: `ws` (+ `@types/ws`) for the Node listener only — loaded by
+  dynamic import on the Node path, never under Deno or in the client. The fork
+  is pinned at **3.8.2** (`TransactionInfo.end`, `SubscriptionHandle.position`).
 - `cosmo relay` never exits on stream loss; it exits non-zero only on
   configuration errors, a held slot, a missing publication, or a listener bind
   failure.
-- Tests: unit — codec round trip incl. `unchanged`, replay buffer eviction and
-  floor arithmetic, filtering incl. truncate/abort, watermark timing; e2e — the
-  relay started in-process against the scratch database with two clients:
-  commit-order barrier (`live_test.ts`'s `syncStream` pattern), watch
-  acknowledgement race, socket kill → resume from buffer vs reset past the
-  floor, `pg_terminate_backend` on the relay's walsender → resumed vs recreated
-  (`reset`), backlog cap close, `401` on a bad token, `/healthz` states,
-  publication reconcile (add, drop, `--narrow`, `--all-tables`, partitioned
-  model receiving leaf changes), the widened table check.
-- The fork's two options shipped in fork 3.8.0, and 3.8.1 made the predicate
-  form a per-change question (which a moving watch-set union needs); cosmo pins
-  3.8.1, so the relay has no driver work in front of it.
+- Tests. Unit (no Postgres): `tests/unit/wire_test.ts` — codec round trip
+  including `unchanged`/TOAST, delete images, truncate, abort and `m`, the token
+  subprotocol, LSN formatting; `tests/unit/relay_test.ts` — the core with fake
+  sockets and a fake stream: replay buffer eviction and floor arithmetic,
+  filtering including truncate/abort/`m`, watermark timing, protocol errors,
+  routes and the token, backlog close, stream loss and the `reset` frame, linger
+  and grace. E2e (`tests/integration/relay_test.ts`, the relay started
+  in-process against the scratch database, on Deno and Node): start-time checks
+  (no token, non-loopback without auth, bad listen, bad slot name, missing
+  publication), a held slot and a taken port, endpoints and the token, relay ×
+  slot exclusivity and URL validation, a wrong token as one loud error, two
+  clients with disjoint watch sets, parser parity on a primary-key predicate,
+  position frames on a quiet connection, a kicked connection resuming from the
+  buffer, a relay restart on a durable slot resuming (with a transaction
+  committed while it was down), `$disconnect`, a temporary slot's restart and
+  recreation (`pg_terminate_backend` on its walsender → `reset`) both resetting,
+  and the CLI command running until `SIGTERM` (config and flag validation, the
+  ordered shutdown log).

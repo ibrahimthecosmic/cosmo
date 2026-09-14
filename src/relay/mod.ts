@@ -1,0 +1,748 @@
+// The relay core (specs/relay.md "Step 2"): one durable slot's transaction
+// stream, decoded once, fanned out to the app instances whose watch sets a
+// transaction touches. Knows tables, never queries — the trie, share groups
+// and refresh logic stay in each app. Runtime-agnostic: the listener that
+// feeds it sockets and HTTP requests lives in src/runtime/serve.ts, the
+// replication stream in src/cli/relay.ts, and the unit suite drives it with
+// fakes of both.
+import type {
+  SubscribeInfo,
+  TransactionChange,
+  TransactionInfo,
+} from 'postgres';
+import {
+  encodeTx,
+  formatLsn,
+  frameTables,
+  type HelloFrame,
+  parseFrame,
+  parseLsn,
+  type PositionFrame,
+  type ReadyFrame,
+  type ResetFrame,
+  SUBPROTOCOL,
+  tokenFromProtocols,
+  type WatchFrame,
+  type WatchingFrame,
+} from '../client/wire.ts';
+
+/** What the core needs from a WebSocket, on either runtime. */
+export interface RelaySocket {
+  send(text: string): void;
+  close(code: number, reason: string): void;
+  /** Bytes queued for the wire and not yet written — the backlog. */
+  readonly bufferedAmount: number;
+}
+
+/** The core's half of one accepted socket: the adapter forwards text frames
+ * and the close. */
+export interface SocketHandlers {
+  message(text: string): void;
+  closed(): void;
+}
+
+export interface RelayOptions {
+  /** The slot's name, reported in `ready` and `/healthz`. */
+  slot: string;
+  /** The shared secret; null runs without authentication (loopback only —
+   * the CLI enforces that). */
+  token: string | null;
+  /** Replay buffer cap in bytes of frame text. */
+  replayBytes: number;
+  /** Per-connection unsent backlog cap in bytes. */
+  socketBytes: number;
+  /** Quiet time after a withheld transaction before a `position` frame
+   * tells a connection where the stream is (default 5000). */
+  positionDelayMs?: number;
+  /** How long a table nobody watches any more keeps being decoded, so a
+   * connection that comes straight back resumes instead of resetting
+   * (default 30000). */
+  lingerMs?: number;
+  /** How long after start every table is decoded and buffered, whoever is
+   * connected: the slot's retained transactions stream in at once, while
+   * the apps take their reconnect backoff to come back and say what they
+   * watch (default 2000 — twice the client's backoff cap). */
+  graceMs?: number;
+  /** One line per lifecycle event, never per transaction. */
+  log: (line: string) => void;
+}
+
+export interface HttpRequest {
+  method: string;
+  path: string;
+  /** The `Authorization` header, if any. */
+  authorization: string | null;
+  /** `Sec-WebSocket-Protocol` entries of an upgrade request. */
+  protocols: readonly string[];
+  upgrade: boolean;
+}
+
+export type Route =
+  | { kind: 'response'; status: number; body: string }
+  /** Accept the upgrade, selecting `protocol`. */
+  | { kind: 'upgrade'; protocol: string };
+
+interface Connection {
+  id: number;
+  socket: RelaySocket;
+  watch: Set<string>;
+  /** `hello` received. */
+  ready: boolean;
+  since: bigint | null;
+  /** Commit LSN of the last `tx` frame written. */
+  sent: bigint | null;
+  /** When the last frame of any kind was written (ms). */
+  lastSent: number;
+  /** A transaction was withheld since the last frame. */
+  behind: boolean;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  connectedAt: number;
+}
+
+/** One table's place in the decode union: how many connections watch it,
+ * and the position from which every committed transaction has carried its
+ * changes (a frame after `since` is complete for the table). */
+interface Watched {
+  count: number;
+  since: bigint;
+  /** Nobody watches it any more; decoding stops when this fires. */
+  linger: ReturnType<typeof setTimeout> | undefined;
+}
+
+interface Entry {
+  lsn: bigint;
+  text: string;
+  tables: Set<string>;
+}
+
+/** The most recent committed frames, oldest evicted first, bounded by
+ * bytes. `base` is the position history starts after: the last evicted
+ * frame's LSN, else the stream's start position. */
+export class ReplayBuffer {
+  private readonly entries: Entry[] = [];
+  private readonly cap: number;
+  bytes = 0;
+  base: bigint;
+
+  constructor(cap: number, base: bigint) {
+    this.cap = cap;
+    this.base = base;
+  }
+
+  get floor(): bigint | null {
+    return this.entries.length === 0 ? null : this.entries[0].lsn;
+  }
+
+  get head(): bigint | null {
+    return this.entries.length === 0
+      ? null
+      : this.entries[this.entries.length - 1].lsn;
+  }
+
+  get frames(): number {
+    return this.entries.length;
+  }
+
+  push(entry: Entry): void {
+    this.entries.push(entry);
+    this.bytes += entry.text.length;
+    while (this.bytes > this.cap && this.entries.length > 0) {
+      const evicted = this.entries.shift()!;
+      this.bytes -= evicted.text.length;
+      this.base = evicted.lsn;
+    }
+  }
+
+  /** Every retained frame committed after `since`, in commit order. */
+  after(since: bigint): Entry[] {
+    let start = this.entries.length;
+    while (start > 0 && this.entries[start - 1].lsn > since) start--;
+    return this.entries.slice(start);
+  }
+
+  /** History restarts at `base` (the slot was recreated). */
+  clear(base: bigint): void {
+    this.entries.length = 0;
+    this.bytes = 0;
+    this.base = base;
+  }
+}
+
+export interface RelayMetrics {
+  slot: string;
+  streaming: boolean;
+  transactions: number;
+  frames: number;
+  bytesOut: number;
+  connections: number;
+  disconnects: Record<string, number>;
+  outages: number;
+  /** now − commit time of the last consumed transaction; null before the
+   * first. */
+  lagMs: number | null;
+  replay: {
+    bytes: number;
+    frames: number;
+    baseLsn: string;
+    floorLsn: string | null;
+    headLsn: string;
+  };
+  /** The decode union: every table some connection watches (or watched a
+   * moment ago), with its watcher count. */
+  watched: { table: string; connections: number }[];
+  clients: {
+    id: number;
+    watched: string[];
+    backlogBytes: number;
+    sinceLsn: string | null;
+    sentLsn: string | null;
+    connectedAt: number;
+  }[];
+}
+
+const TABLE_NAME = /^[^.\s]+\.[^.\s]+$/;
+
+function intersects(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const item of a) if (b.has(item)) return true;
+  return false;
+}
+
+/** Constant-time-ish equality for the shared secret. */
+function sameToken(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export class Relay {
+  private readonly options: RelayOptions;
+  private readonly positionDelay: number;
+  private readonly lingerMs: number;
+  private readonly graceMs: number;
+  /** The start-up grace: decode everything (see `graceMs`). */
+  private everything = false;
+  private grace: ReturnType<typeof setTimeout> | undefined;
+  /** Where this relay's stream began — what a table joining during the
+   * grace is complete from. */
+  private startPosition = 0n;
+  private buffer: ReplayBuffer | undefined;
+  /** The stream position: the last consumed transaction or the slot's
+   * confirmed point (`advance`), whichever is later — what `ready`,
+   * `watching` and `position` frames carry. */
+  private head = 0n;
+  /** The last consumed transaction's end LSN: a table joining the decode
+   * union is complete for every transaction after it. Never ahead of a
+   * keepalive-only `head`, which no transaction moved. */
+  private decoded = 0n;
+  private headDate: number | null = null;
+  private readonly union = new Map<string, Watched>();
+  private readonly connections = new Map<number, Connection>();
+  /** Streamed (in-progress) transactions being buffered: a table joining
+   * the union while one is open may have had changes skipped in it. */
+  private readonly open = new Set<Set<string>>();
+  private nextId = 1;
+  private streaming = false;
+  private connected = false;
+  private closed = false;
+  private readonly counters = {
+    transactions: 0,
+    frames: 0,
+    bytesOut: 0,
+    outages: 0,
+    disconnects: {} as Record<string, number>,
+  };
+
+  constructor(options: RelayOptions) {
+    this.options = options;
+    this.positionDelay = options.positionDelayMs ?? 5000;
+    this.lingerMs = options.lingerMs ?? 30_000;
+    this.graceMs = options.graceMs ?? 2000;
+  }
+
+  /** The stream is subscribed at `position` (the slot's confirmed point):
+   * history the relay can replay begins after it. Called once, before the
+   * first transaction and before any socket is accepted. */
+  start(position: string): void {
+    this.head = parseLsn(position);
+    this.decoded = this.head;
+    this.startPosition = this.head;
+    this.buffer = new ReplayBuffer(this.options.replayBytes, this.head);
+    this.everything = true;
+    this.grace = setTimeout(() => {
+      this.grace = undefined;
+      this.everything = false;
+    }, this.graceMs);
+  }
+
+  /** The position a table absent from the decode union is complete from:
+   * everything since the start during the grace, nothing before the last
+   * consumed transaction after it. */
+  private completeFrom(): bigint {
+    return this.everything ? this.startPosition : this.decoded;
+  }
+
+  // ---------------------- the fork's side ----------------------
+
+  /** The `subscribe_tables` predicate: decode a table while any connection
+   * watches it, or watched it a moment ago. */
+  watches(schema: string, table: string): boolean {
+    return this.everything || this.union.has(`${schema}.${table}`);
+  }
+
+  /** The consume handler: one transaction read to COMMIT, one frame,
+   * written to every connection it concerns; resolution is the slot ack
+   * (specs/durable-slots.md "Ack discipline" — written to the socket is
+   * delivery, a connection that cannot take it is closed, never waited
+   * for). A transaction the fork filtered wholesale still lands here empty
+   * and only moves the position. */
+  async consume(
+    changes: AsyncIterable<TransactionChange>,
+    info: TransactionInfo,
+  ): Promise<void> {
+    const buffered: TransactionChange[] = [];
+    const doubtful = new Set<string>();
+    if (info.streaming) this.open.add(doubtful);
+    try {
+      for await (const change of changes) buffered.push(change);
+    } catch {
+      // Whole-transaction abort or stream loss: nothing committed.
+      this.open.delete(doubtful);
+      return;
+    }
+    this.open.delete(doubtful);
+    // deno-coverage-ignore-start -- `end`/`date` are null only on the fork's
+    // pre-commit paths, which never reach iterator end.
+    if (info.end === null || info.date === null) return;
+    // deno-coverage-ignore-stop
+    // The frame is keyed by the commit record's end LSN: the position the
+    // slot confirms for this transaction, so a client's `since` is exactly a
+    // point the slot itself can resume from after a relay restart.
+    const lsn = parseLsn(info.end);
+    this.decoded = lsn;
+    if (lsn > this.head) this.head = lsn;
+    this.headDate = info.date.getTime();
+    this.counters.transactions++;
+    if (buffered.length === 0 && doubtful.size === 0) {
+      for (const conn of this.connections.values()) this.withheld(conn);
+      return;
+    }
+    const frame = encodeTx(
+      { xid: info.xid, lsn: info.end, date: info.date },
+      buffered,
+      [...doubtful].map((name) => {
+        const dot = name.indexOf('.');
+        return { schema: name.slice(0, dot), table: name.slice(dot + 1) };
+      }),
+    );
+    const text = JSON.stringify(frame);
+    const tables = frameTables(frame);
+    this.buffer!.push({ lsn, text, tables });
+    for (const conn of [...this.connections.values()]) {
+      if (!conn.ready) continue;
+      if (intersects(tables, conn.watch)) this.write(conn, text, lsn);
+      else this.withheld(conn);
+    }
+  }
+
+  /** The position the stream confirms (the fork's `handle.position`), read
+   * on the CLI's watermark cadence: keepalives move it past the last
+   * transaction on a quiet stream, and a connection whose `since` stayed
+   * behind it would reset after a relay restart. Every ready connection
+   * behind the new head learns it (through the watermark). */
+  advance(position: string): void {
+    const lsn = parseLsn(position);
+    if (lsn <= this.head) return;
+    this.head = lsn;
+    for (const conn of this.connections.values()) this.withheld(conn);
+  }
+
+  /** `onsubscribe`: the first time, nothing; a reconnect that resumed the
+   * slot needs nothing either (the gap arrives as ordinary transactions); a
+   * recreated slot lost history — every connection resets once and the
+   * replay buffer restarts. */
+  streamUp(info: SubscribeInfo): void {
+    this.streaming = true;
+    if (!this.connected) {
+      this.connected = true;
+      this.options.log(
+        `cosmo relay: slot ${info.slot} ${
+          info.resumed ? 'resumed' : 'created'
+        } at ${formatLsn(this.head)}`,
+      );
+      return;
+    }
+    this.options.log(
+      `cosmo relay: stream restored, slot ${info.slot} ${
+        info.resumed ? 'resumed — nothing lost' : 'recreated — history lost'
+      }`,
+    );
+    if (info.resumed) return;
+    this.buffer!.clear(this.head);
+    this.decoded = this.head;
+    for (const entry of this.union.values()) entry.since = this.head;
+    const frame: ResetFrame = {
+      t: 'reset',
+      reason: 'slot recreated',
+      position: formatLsn(this.head),
+    };
+    const text = JSON.stringify(frame);
+    for (const conn of [...this.connections.values()]) {
+      if (conn.ready) this.write(conn, text, null);
+    }
+  }
+
+  /** `onerror`: the fork reports one loss several times; log the outage
+   * once, keep every socket open, and let `/healthz` say 503 until the
+   * stream is back. */
+  streamLost(error: Error): void {
+    if (!this.streaming) return;
+    this.streaming = false;
+    this.counters.outages++;
+    this.options.log(
+      `cosmo relay: replication stream lost (${error.message}) — reconnecting`,
+    );
+  }
+
+  // ---------------------- HTTP ----------------------
+
+  private authorized(request: HttpRequest): boolean {
+    const { token } = this.options;
+    if (token === null) return true;
+    const header = request.authorization;
+    if (header !== null && header.startsWith('Bearer ')) {
+      return sameToken(header.slice(7), token);
+    }
+    const offered = tokenFromProtocols(request.protocols);
+    return offered !== null && sameToken(offered, token);
+  }
+
+  route(request: HttpRequest): Route {
+    if (!this.authorized(request)) {
+      return {
+        kind: 'response',
+        status: 401,
+        body: '{"error":"unauthorized"}',
+      };
+    }
+    if (request.upgrade) {
+      if (request.path !== '/v1/stream') {
+        return { kind: 'response', status: 404, body: '{"error":"not found"}' };
+      }
+      if (!request.protocols.includes(SUBPROTOCOL)) {
+        return {
+          kind: 'response',
+          status: 400,
+          body: `{"error":"subprotocol ${SUBPROTOCOL} required"}`,
+        };
+      }
+      return { kind: 'upgrade', protocol: SUBPROTOCOL };
+    }
+    if (request.method !== 'GET') {
+      return { kind: 'response', status: 405, body: '{"error":"GET only"}' };
+    }
+    if (request.path === '/healthz') {
+      const body = JSON.stringify({
+        slot: this.options.slot,
+        streaming: this.streaming,
+        connections: this.connections.size,
+      });
+      return { kind: 'response', status: this.streaming ? 200 : 503, body };
+    }
+    if (request.path === '/metrics') {
+      return {
+        kind: 'response',
+        status: 200,
+        body: JSON.stringify(this.metrics()),
+      };
+    }
+    return { kind: 'response', status: 404, body: '{"error":"not found"}' };
+  }
+
+  metrics(): RelayMetrics {
+    const buffer = this.buffer!;
+    return {
+      slot: this.options.slot,
+      streaming: this.streaming,
+      transactions: this.counters.transactions,
+      frames: this.counters.frames,
+      bytesOut: this.counters.bytesOut,
+      connections: this.connections.size,
+      disconnects: { ...this.counters.disconnects },
+      outages: this.counters.outages,
+      lagMs: this.headDate === null ? null : Date.now() - this.headDate,
+      replay: {
+        bytes: buffer.bytes,
+        frames: buffer.frames,
+        baseLsn: formatLsn(buffer.base),
+        floorLsn: buffer.floor === null ? null : formatLsn(buffer.floor),
+        headLsn: formatLsn(this.head),
+      },
+      watched: [...this.union].map(([table, entry]) => ({
+        table,
+        connections: entry.count,
+      })),
+      clients: [...this.connections.values()].map((conn) => ({
+        id: conn.id,
+        watched: [...conn.watch],
+        backlogBytes: conn.socket.bufferedAmount,
+        sinceLsn: conn.since === null ? null : formatLsn(conn.since),
+        sentLsn: conn.sent === null ? null : formatLsn(conn.sent),
+        connectedAt: conn.connectedAt,
+      })),
+    };
+  }
+
+  // ---------------------- connections ----------------------
+
+  /** An upgraded socket: the returned handlers take its text frames and its
+   * close. Nothing is sent before the connection's `hello`. */
+  connect(socket: RelaySocket): SocketHandlers {
+    const conn: Connection = {
+      id: this.nextId++,
+      socket,
+      watch: new Set(),
+      ready: false,
+      since: null,
+      sent: null,
+      lastSent: Date.now(),
+      behind: false,
+      timer: undefined,
+      connectedAt: Date.now(),
+    };
+    this.connections.set(conn.id, conn);
+    this.options.log(`cosmo relay: connection ${conn.id} opened`);
+    return {
+      message: (text) => this.message(conn, text),
+      closed: () => this.forget(conn, 'closed'),
+    };
+  }
+
+  private message(conn: Connection, text: string): void {
+    if (!this.connections.has(conn.id)) return;
+    const frame = parseFrame<HelloFrame | WatchFrame>(text);
+    if (frame === null) return this.drop(conn, 'protocol');
+    if (frame.t === 'hello') {
+      if (conn.ready || !validTables(frame.watch)) {
+        return this.drop(conn, 'protocol');
+      }
+      return this.hello(conn, frame);
+    }
+    if (frame.t === 'watch') {
+      if (
+        !conn.ready || !validTables(frame.add) || !validTables(frame.remove)
+      ) {
+        return this.drop(conn, 'protocol');
+      }
+      for (const table of frame.remove) {
+        if (conn.watch.delete(table)) this.unwatch(table);
+      }
+      for (const table of frame.add) {
+        if (!conn.watch.has(table)) {
+          conn.watch.add(table);
+          this.watch(table);
+        }
+      }
+      const ack: WatchingFrame = {
+        t: 'watching',
+        position: formatLsn(this.head),
+      };
+      return this.write(conn, JSON.stringify(ack), null);
+    }
+    this.drop(conn, 'protocol');
+  }
+
+  private hello(conn: Connection, frame: HelloFrame): void {
+    const buffer = this.buffer!;
+    let since: bigint | null = null;
+    if (frame.since !== null) {
+      try {
+        since = parseLsn(frame.since);
+      } catch {
+        return this.drop(conn, 'protocol');
+      }
+    }
+    // Resumable when every frame after `since` is retained and, for every
+    // table the app watches, was complete for it — the table has been in the
+    // decode union (kept there by another connection, or lingering) since a
+    // position at or before `since`. Decided before this connection's own
+    // tables join, which they do at the head. A `since` ahead of the head is
+    // a relay that died between fan-out and ack: the slot re-delivers those
+    // transactions and the app dedups them, so nothing is missing.
+    let resumed = since !== null && since >= buffer.base;
+    if (since !== null && since > this.head) {
+      this.options.log(
+        `cosmo relay: connection ${conn.id} is ahead of the stream (since ${frame.since}, head ${
+          formatLsn(this.head)
+        }) — the slot re-delivers the difference`,
+      );
+    }
+    if (resumed) {
+      for (const table of frame.watch) {
+        // A table not in the union joins at the head: complete from here on,
+        // and complete over (since, head] only when nothing was decoded in
+        // between — a relay freshly resumed at the app's position qualifies.
+        const from = this.union.get(table)?.since ?? this.completeFrom();
+        if (from > since!) {
+          resumed = false;
+          break;
+        }
+      }
+    }
+    for (const table of frame.watch) {
+      if (!conn.watch.has(table)) {
+        conn.watch.add(table);
+        this.watch(table);
+      }
+    }
+    conn.ready = true;
+    conn.since = since;
+    const ready: ReadyFrame = {
+      t: 'ready',
+      resumed,
+      slot: this.options.slot,
+      position: formatLsn(this.head),
+    };
+    this.write(conn, JSON.stringify(ready), null);
+    if (resumed) {
+      for (const entry of buffer.after(since!)) {
+        if (!this.connections.has(conn.id)) return; // closed mid-replay
+        if (intersects(entry.tables, conn.watch)) {
+          this.write(conn, entry.text, entry.lsn);
+        }
+      }
+      // Frames it did not need still moved the stream past its `since`.
+      if ((conn.sent ?? since!) < this.head) this.withheld(conn);
+    }
+    this.options.log(
+      `cosmo relay: connection ${conn.id} ready (${
+        resumed ? 'resumed' : 'reset'
+      }, since ${frame.since ?? 'none'}, watching ${frame.watch.length})`,
+    );
+  }
+
+  /** A table gains a watcher. New to the union: decoding starts at the
+   * head, and any streamed transaction already in flight is marked doubtful
+   * for it (its earlier changes were skipped). */
+  private watch(table: string): void {
+    const entry = this.union.get(table);
+    if (entry === undefined) {
+      this.union.set(table, {
+        count: 1,
+        since: this.completeFrom(),
+        linger: undefined,
+      });
+      // During the grace every open transaction is being decoded whole.
+      if (!this.everything) {
+        for (const doubtful of this.open) doubtful.add(table);
+      }
+      return;
+    }
+    entry.count++;
+    if (entry.linger !== undefined) {
+      clearTimeout(entry.linger);
+      entry.linger = undefined;
+    }
+  }
+
+  /** A table loses a watcher; the last one leaving starts the linger. */
+  private unwatch(table: string): void {
+    const entry = this.union.get(table)!;
+    entry.count--;
+    if (entry.count > 0) return;
+    entry.linger = setTimeout(() => {
+      if (this.union.get(table) === entry && entry.count === 0) {
+        this.union.delete(table);
+      }
+    }, this.lingerMs);
+  }
+
+  private write(conn: Connection, text: string, lsn: bigint | null): void {
+    conn.socket.send(text);
+    this.counters.frames++;
+    this.counters.bytesOut += text.length;
+    conn.lastSent = Date.now();
+    conn.behind = false;
+    if (lsn !== null) conn.sent = lsn;
+    if (conn.socket.bufferedAmount > this.options.socketBytes) {
+      this.drop(conn, 'backlog');
+    }
+  }
+
+  /** A transaction this connection did not need still moved the stream:
+   * after `positionDelay` of silence it learns the position, so a reconnect
+   * after a quiet stretch resumes instead of resetting. */
+  private withheld(conn: Connection): void {
+    if (!conn.ready) return;
+    conn.behind = true;
+    if (conn.timer !== undefined) return;
+    const wait = Math.max(0, this.positionDelay - (Date.now() - conn.lastSent));
+    conn.timer = setTimeout(() => {
+      conn.timer = undefined;
+      if (!conn.behind || !this.connections.has(conn.id)) return;
+      const frame: PositionFrame = { t: 'position', lsn: formatLsn(this.head) };
+      this.write(conn, JSON.stringify(frame), null);
+    }, wait);
+  }
+
+  private drop(conn: Connection, reason: string): void {
+    if (!this.connections.has(conn.id)) return;
+    this.forget(conn, reason);
+    conn.socket.close(
+      reason === 'backlog' ? 1013 : reason === 'shutdown' ? 1001 : 1008,
+      reason,
+    );
+  }
+
+  private forget(conn: Connection, reason: string): void {
+    if (!this.connections.delete(conn.id)) return;
+    if (conn.timer !== undefined) clearTimeout(conn.timer);
+    for (const table of conn.watch) this.unwatch(table);
+    this.counters.disconnects[reason] =
+      (this.counters.disconnects[reason] ?? 0) + 1;
+    this.options.log(`cosmo relay: connection ${conn.id} closed (${reason})`);
+  }
+
+  /** Close one connection (a supervisor's kick; the e2e suite's way to
+   * provoke a reconnect). False when no such connection. */
+  disconnect(id: number, reason = 'kicked'): boolean {
+    const conn = this.connections.get(id);
+    if (conn === undefined) return false;
+    this.drop(conn, reason);
+    return true;
+  }
+
+  /** Shutdown: every connection learns the final position first (`position`
+   * is what the stream confirms as it ends, so an orderly restart resumes
+   * every app), then every socket is closed and every timer cleared. */
+  close(position: string | null = null): void {
+    if (this.closed) return;
+    this.closed = true;
+    if (position !== null) this.advance(position);
+    const frame: PositionFrame = {
+      t: 'position',
+      lsn: formatLsn(this.head),
+    };
+    const text = JSON.stringify(frame);
+    for (const conn of [...this.connections.values()]) {
+      if (conn.ready && this.connections.has(conn.id)) {
+        this.write(conn, text, null);
+      }
+      this.drop(conn, 'shutdown');
+    }
+    for (const entry of this.union.values()) {
+      if (entry.linger !== undefined) clearTimeout(entry.linger);
+    }
+    this.union.clear();
+    if (this.grace !== undefined) clearTimeout(this.grace);
+    this.grace = undefined;
+    this.everything = false;
+  }
+}
+
+function validTables(names: unknown): names is string[] {
+  return Array.isArray(names) &&
+    names.every((name) => typeof name === 'string' && TABLE_NAME.test(name));
+}

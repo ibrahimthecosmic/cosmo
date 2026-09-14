@@ -1,10 +1,11 @@
 // Coverage gate (plans/implementation-plan.md): the e2e/integration suite
-// must cover 100% of lines and branches under src/cli/ and src/runtime/.
+// must cover 100% of lines and branches under src/cli/, src/runtime/,
+// src/client/ and src/relay/.
 // Parses the lcov `deno coverage` writes, prints every miss, exits 1 on any.
 // Sanctioned exceptions live in the sources as deno-coverage-ignore ranges
 // with reasons — never here.
 
-const GATED = ['src/cli/', 'src/runtime/', 'src/client/'];
+const GATED = ['src/cli/', 'src/runtime/', 'src/client/', 'src/relay/'];
 
 // Type-only modules compile to nothing, so `deno coverage` never lists them;
 // their absence from the lcov is not a miss.

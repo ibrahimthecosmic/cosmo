@@ -71,6 +71,68 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## The relay (backlog B22 step 2, 2026-09-14)
+
+`cosmo relay` and the relay-mode client, as `specs/relay.md` designed them, with
+the deviations the build forced recorded there as _built_ paragraphs. Landed on
+driver fork **3.8.2**, which added two things the design had not asked for:
+`TransactionInfo.end` (the commit record's end LSN) and
+`SubscriptionHandle.position` (what the stream confirms on its next status
+update). Both exist because of what the e2e suite found:
+
+- **The resume key must be what the slot confirms.** The first build keyed
+  frames by `info.lsn` (the commit LSN). After a relay restart the slot resumed
+  at its `confirmed_flush_lsn` — the commit record's _end_ LSN, always past the
+  commit LSN — so every reconnecting app was behind the buffer's base and reset.
+  Frames now carry `info.end`; a client's `since` is exactly a point the slot
+  resumes from.
+- **Keepalives move the confirmed position without a transaction.** The fork
+  confirms the server's `walEnd` on an idle stream, so a quiet hour puts the
+  slot far past the last frame anyone received — and a restart would reset
+  everyone again. The relay reads `handle.position` on the watermark cadence
+  (`Relay.advance`) and sends it as `position` frames; on shutdown it sends the
+  final confirm position to every connection before closing, so an orderly
+  restart resumes every app. A crash within one watermark interval of a
+  keepalive advance still resets — documented.
+- **Two positions, not one.** `head` (stream position: last consumed transaction
+  or the confirm position) and `decoded` (the last _consumed_ transaction's end
+  LSN). A table joining the decode union is complete from `decoded`, not `head`
+  — a keepalive-only head moved nothing.
+- **After a restart nobody watches anything yet.** A durable slot's retained
+  transactions stream in immediately, while the apps take their reconnect
+  backoff (≤ 1 s) to come back and say what they watch; with the union empty
+  every one of them was skipped and every app reset — correctly, by the rule,
+  and uselessly. The start-up **grace** (`graceMs`, default 2 s) decodes and
+  buffers every table, so a table joining during it is complete from the start.
+- **A table nobody watches lingers** (`lingerMs`, default 30 s) in the decode
+  union, so a connection kicked for backlog or blipped off the network resumes
+  instead of resetting when it is the only watcher of its tables.
+- **A `since` ahead of the head is a resume**, not the defensive reset the
+  design proposed: it is the relay-died-between-fan-out-and-ack case, and the
+  slot re-delivers exactly the difference (the app dedups by snapshot).
+- **The token rides a subprotocol entry.** Deno's `WebSocket` cannot set
+  headers; `cosmo-relay-token.<base64url>` beside `cosmo-relay.1` works on every
+  client. HTTP endpoints take `Authorization: Bearer`.
+- **Streamed transactions and a widening union.** A table joining while a
+  streamed (in-progress) transaction is open may have had its earlier changes
+  skipped; the frame gains an `m` ("may be missing") change for it, which the
+  client turns into a truncate-shaped mark.
+
+Other facts worth keeping: `users` in the fixture carries a `USING INDEX`
+identity, so an update's old image hides `id` and any update is doubtful for an
+`id` predicate — the parity step pins routing on `labels` (primary-key
+identity); `findMany`'s `data` payload is `{ data: rows, … }`; `Deno.serve`'s
+`onListen` fires synchronously inside the call (read the address from its
+argument, not from the not-yet-assigned server); the Node listener is
+`node:http` + `ws` (a new dependency, Node only — Deno never loads it); the CLI
+command is pinned end to end by sending the test process `SIGTERM` (works under
+both runners' harnesses). Files: `src/relay/mod.ts`, `src/client/wire.ts`,
+`src/client/transport.ts` (the `Transport` seam; `DirectTransport` is the old
+in-engine code), `src/client/relay.ts`, `src/runtime/serve.ts`,
+`src/cli/relay.ts`; tests `tests/integration/relay_test.ts`,
+`tests/unit/wire_test.ts`, `tests/unit/relay_test.ts`; the gate now covers
+`src/relay/`.
+
 ## Keyed refresh (backlog B28, 2026-09-13)
 
 `specs/subscriptions.md` "Keyed refresh". A refresh whose every mark is an
