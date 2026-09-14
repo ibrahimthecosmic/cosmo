@@ -6,6 +6,7 @@
 // same type configuration by construction ("Parser parity"). Runtime-agnostic
 // and pure — the unit suite pins the round trip.
 import type { ColumnInfo, RelationInfo, TransactionChange } from 'postgres';
+import type { WireRegistration } from './registration.ts';
 import { parseLsn } from './replicas.ts';
 
 export { parseLsn };
@@ -75,13 +76,39 @@ export interface HelloFrame {
   since: string | null;
   /** `schema.table` names the app watches now. */
   watch: string[];
+  /** Asks the relay to match this connection's registrations and send marks
+   * instead of rows (specs/relay-matching.md); absent is `tx` mode. */
+  matching?: boolean;
+  /** Type OIDs the app's driver parses with the caller's own `types`. Any
+   * entry refuses matching for this connection — the two sides would
+   * canonicalize values differently ("The one way parity could break"). */
+  overrides?: number[];
+  /** Every registration the app holds, by subscription id: a reconnecting
+   * relay holds nothing for it, and `ready` acknowledges the lot. */
+  regs?: Record<string, WireRegistration>;
 }
 export interface WatchFrame {
   t: 'watch';
   add: string[];
   remove: string[];
 }
-export type ClientFrame = HelloFrame | WatchFrame;
+/** A subscription's registration, new or swapped. `epoch` increases per
+ * subscription; the relay ignores a stale one. */
+export interface RegisterFrame {
+  t: 'register';
+  sub: number;
+  epoch: number;
+  tables: WireRegistration;
+}
+export interface DeregisterFrame {
+  t: 'deregister';
+  sub: number;
+}
+export type ClientFrame =
+  | HelloFrame
+  | WatchFrame
+  | RegisterFrame
+  | DeregisterFrame;
 
 export interface ReadyFrame {
   t: 'ready';
@@ -89,6 +116,18 @@ export interface ReadyFrame {
    * has to treat everything it holds as stale. */
   resumed: boolean;
   slot: string;
+  position: string;
+  /** The relay matches this connection's registrations (it asked, and the
+   * relay can). False or absent means `tx` mode: the app matches. */
+  matching?: boolean;
+}
+/** A registration took effect at `position`; the subscription's first read
+ * waits for it (specs/relay-matching.md "the registration
+ * acknowledgement"). */
+export interface RegisteredFrame {
+  t: 'registered';
+  sub: number;
+  epoch: number;
   position: string;
 }
 export interface WatchingFrame {
@@ -151,12 +190,50 @@ export interface TxFrame {
   changes: WireChange[];
 }
 
+/** One subscription's verdict on one transaction: it may need a refresh,
+ * whether the change provably left its root count alone, and — when every
+ * change behind the mark named a row its page holds — the keys of those
+ * rows (specs/subscriptions.md "Keyed refresh"). */
+export interface WireMark {
+  s: number;
+  n: boolean;
+  k?: string[];
+}
+
+/** One committed transaction as a matching-mode connection sees it: the
+ * marks the relay computed, plus the row images of any table this
+ * connection registered in rows mode, so the app's own matcher can finish
+ * the job in the same per-xid buffer. */
+export interface MarksFrame {
+  t: 'marks';
+  xid: number;
+  lsn: string;
+  date: number;
+  marks: WireMark[];
+  relations?: Record<string, WireRelation>;
+  changes?: WireChange[];
+}
+
 export type ServerFrame =
   | ReadyFrame
+  | RegisteredFrame
   | WatchingFrame
   | PositionFrame
   | ResetFrame
-  | TxFrame;
+  | TxFrame
+  | MarksFrame;
+
+/** The `tx`-shaped half of a marks frame — what `decodeTx` takes. */
+export function rowsOf(frame: MarksFrame): TxFrame {
+  return {
+    t: 'tx',
+    xid: frame.xid,
+    lsn: frame.lsn,
+    date: frame.date,
+    relations: frame.relations ?? {},
+    changes: frame.changes ?? [],
+  };
+}
 
 /** A frame off the wire, or null when the text is not one. */
 export function parseFrame<F extends { t: string }>(text: string): F | null {

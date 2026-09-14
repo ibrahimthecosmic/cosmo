@@ -341,9 +341,12 @@ client — so an app can see its own share of the above.
 - **A subscription registered while a transaction is mid-match**: registrations
   apply between transactions; the app's `registered` position tells it which
   transaction it is covered from, and its initial run waits for exactly that.
-- **An app registers a table the relay does not watch yet**: the decode union
-  widens as it does today (registrations imply the watch set), `watching` and
-  `registered` both land, and the start-up grace / linger rules are unchanged.
+- **An app registers a table the relay does not watch yet**: the decode union is
+  still driven by the `watch` frames of `relay.md` — registrations add detail
+  about tables, they do not replace the set — so `watching` and `registered`
+  both land and the start-up grace / linger rules are unchanged. _Built:_ the
+  design left this implicit; keeping one channel for the union means the linger,
+  grace and resumability machinery needed no changes at all.
 - **Two apps, one table, different `full`**: the relay takes `full: true` and
   floors the table when the wire disagrees — the conservative resolution, logged
   once.

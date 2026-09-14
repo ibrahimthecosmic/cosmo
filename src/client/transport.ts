@@ -12,13 +12,20 @@ import type {
   TransactionInfo,
 } from 'postgres';
 import { CosmoError } from './errors.ts';
+import type { WireRegistration } from './registration.ts';
+import type { WireMark } from './wire.ts';
 
 /** What a transport calls back into. */
 export interface TransportSink {
-  /** One committed transaction (specs/subscriptions.md "Transport"). */
+  /** One committed transaction (specs/subscriptions.md "Transport").
+   * `marks` are the verdicts a matching relay already reached for this
+   * transaction (specs/relay-matching.md); the changes are then only the
+   * ones it left for the app to match, and both merge into one per-xid
+   * buffer. */
   consume(
     changes: AsyncIterable<TransactionChange>,
     info: TransactionInfo,
+    marks?: readonly WireMark[],
   ): Promise<void>;
   /** The stream is (re-)established; `resumed` says whether history was
    * kept across a reconnect (specs/durable-slots.md "Reconnect semantics"). */
@@ -45,6 +52,15 @@ export interface Transport {
     added: readonly string[],
     removed: readonly string[],
   ): Promise<void> | null;
+  /** Publish one subscription's registration (specs/relay-matching.md).
+   * Returns a promise the first read waits for — the relay must hold the
+   * registration before a transaction it should mark can arrive — or null
+   * when there is nothing to wait for (a transport that does not match, a
+   * relay that declined, a disconnected socket whose `hello` will carry
+   * it). Absent on transports that never match. */
+  register?(sub: number, tables: WireRegistration): Promise<void> | null;
+  /** The subscription is gone. */
+  deregister?(sub: number): void;
   stop(): void;
 }
 

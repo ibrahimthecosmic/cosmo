@@ -1,0 +1,240 @@
+// Wire registrations (specs/relay-matching.md "Registrations are
+// self-describing"): a subscription's footprint in the shape the relay can
+// match with. The relay loads no metadata artifact — everything
+// `matchChange` reads about a table comes from the registrations the apps
+// send, so two apps on different artifacts each describe their own view and
+// a disagreement is data rather than a silent resolution.
+//
+// Shared by both sides and pure: the client encodes (registration.ts is
+// imported by src/client/relay.ts), the relay decodes (src/relay/match.ts).
+import type { ColumnMeta, DecodeFamily } from '../types/metadata.ts';
+import type { ColumnSet } from './footprint.ts';
+import type { TableInfo, TableReg } from './matcher.ts';
+
+/** What the relay needs to canonicalize one column's values: the family and
+ * the Postgres type name `normalizeEq` switches on. Everything else a
+ * `ColumnMeta` carries is about writing, which the relay never does. */
+export interface WireColumnMeta {
+  column: string;
+  pgType: string;
+  decode: string;
+}
+
+export interface WireEq {
+  column: string;
+  /** `normalizeEq` output, as the app computed it from the query value. */
+  keys: string[];
+}
+
+/** One subscription's registration on one table. `marks` asks the relay to
+ * match the table; `rows` asks for the row images and nothing else — the
+ * app matches those itself (membership tables, tables outside its
+ * artifact). */
+export interface WireTableReg {
+  mode: 'marks' | 'rows';
+  /** The app's artifact recorded REPLICA IDENTITY FULL for this table. */
+  full?: boolean;
+  columns: string[] | 'all';
+  count?: string[] | 'all' | null;
+  place?: string[] | 'all' | null;
+  /** Root primary key, in metadata order — the keyed-refresh row key. */
+  pk?: string[];
+  eq?: WireEq[];
+  /** Metas for every column `eq` and `pk` name; nothing else needs one. */
+  metas?: WireColumnMeta[];
+}
+
+/** `schema.table` → the registration on it. */
+export type WireRegistration = Record<string, WireTableReg>;
+
+function columnsOut(set: ColumnSet): string[] | 'all' {
+  return set === 'all' ? 'all' : [...set].sort();
+}
+
+/** Encode one table's registration. `mode` is the caller's decision (the
+ * client keeps membership tables in rows mode); a marks-mode entry with no
+ * `TableInfo` is impossible by construction — the caller checks. */
+export function encodeTableReg(
+  reg: TableReg,
+  info: TableInfo | undefined,
+  mode: 'marks' | 'rows',
+): WireTableReg {
+  if (mode === 'rows' || info === undefined) {
+    return { mode: 'rows', columns: 'all' };
+  }
+  const metas = new Map<string, WireColumnMeta>();
+  const meta = (column: string): boolean => {
+    const found = info.byDbColumn.get(column);
+    // deno-coverage-ignore-start -- a conjunct or primary-key column always
+    // has a meta: both are built from `byDbColumn` in the first place. The
+    // guard is doubt, and doubt drops the narrowing rather than shipping a
+    // column the relay cannot canonicalize.
+    if (found === undefined) return false;
+    // deno-coverage-ignore-stop
+    metas.set(column, {
+      column: found.column,
+      pgType: found.pgType,
+      decode: found.decode,
+    });
+    return true;
+  };
+  const out: WireTableReg = { mode, columns: columnsOut(reg.columns) };
+  if (info.metaFull) out.full = true;
+  if (reg.count !== null) out.count = columnsOut(reg.count);
+  if (reg.place !== null) out.place = columnsOut(reg.place);
+  if (reg.rootPk !== undefined && reg.rootPk.every(meta)) {
+    out.pk = [...reg.rootPk];
+  }
+  if (reg.eq !== null) {
+    const eq: WireEq[] = [];
+    for (const pred of reg.eq) {
+      // deno-coverage-ignore-start -- `meta` is false only for a column the
+      // registration was not built from, which cannot happen; dropping the
+      // conjunct is what doubt would do if it ever did.
+      if (!meta(pred.column)) continue;
+      // deno-coverage-ignore-stop
+      eq.push({ column: pred.column, keys: [...pred.keys].sort() });
+    }
+    if (eq.length > 0) out.eq = eq.sort((a, b) => a.column < b.column ? -1 : 1);
+  }
+  if (metas.size > 0) {
+    out.metas = [...metas.values()].sort((a, b) =>
+      a.column < b.column ? -1 : 1
+    );
+  }
+  return out;
+}
+
+/** The whole registration for one subscription. */
+export function encodeRegistration(
+  tables: ReadonlyMap<string, TableReg>,
+  infos: ReadonlyMap<string, TableInfo>,
+  rows: (key: string) => boolean,
+): WireRegistration {
+  const out: WireRegistration = {};
+  for (const key of [...tables.keys()].sort()) {
+    out[key] = encodeTableReg(
+      tables.get(key)!,
+      infos.get(key),
+      rows(key) ? 'rows' : 'marks',
+    );
+  }
+  return out;
+}
+
+// ---------------------- the relay side ----------------------
+
+/** A registration as the relay holds it: what `matchChange` takes, plus the
+ * column metas the entry described. */
+export interface DecodedTableReg {
+  mode: 'marks' | 'rows';
+  full: boolean;
+  reg: TableReg;
+  metas: Map<string, ColumnMeta>;
+}
+
+function isStrings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === 'string');
+}
+
+function columnSet(value: unknown, orNull: boolean): ColumnSet | null | false {
+  if (value === undefined || value === null) return orNull ? null : false;
+  if (value === 'all') return 'all';
+  return isStrings(value) ? new Set(value) : false;
+}
+
+/** Decode one table entry, or null when the frame is malformed (the relay
+ * closes such a connection — a client never sends one). */
+export function decodeTableReg(value: unknown): DecodedTableReg | null {
+  if (value === null || typeof value !== 'object') return null;
+  const entry = value as Record<string, unknown>;
+  if (entry.mode !== 'marks' && entry.mode !== 'rows') return null;
+  if (entry.mode === 'rows') {
+    return {
+      mode: 'rows',
+      full: false,
+      reg: { columns: 'all', eq: null, count: 'all', place: null },
+      metas: new Map(),
+    };
+  }
+  const columns = columnSet(entry.columns, false);
+  if (columns === false || columns === null) return null;
+  const count = columnSet(entry.count, true);
+  if (count === false) return null;
+  const place = columnSet(entry.place, true);
+  if (place === false) return null;
+
+  const metas = new Map<string, ColumnMeta>();
+  if (entry.metas !== undefined) {
+    if (!Array.isArray(entry.metas)) return null;
+    for (const raw of entry.metas) {
+      if (raw === null || typeof raw !== 'object') return null;
+      const meta = raw as Record<string, unknown>;
+      if (
+        typeof meta.column !== 'string' || typeof meta.pgType !== 'string' ||
+        typeof meta.decode !== 'string'
+      ) {
+        return null;
+      }
+      metas.set(meta.column, {
+        column: meta.column,
+        pgType: meta.pgType,
+        decode: meta.decode as DecodeFamily,
+        nullable: true,
+        auto: false,
+        generated: false,
+      });
+    }
+  }
+
+  let eq: TableReg['eq'] = null;
+  if (entry.eq !== undefined && entry.eq !== null) {
+    if (!Array.isArray(entry.eq)) return null;
+    const preds: { column: string; keys: Set<string> }[] = [];
+    for (const raw of entry.eq) {
+      if (raw === null || typeof raw !== 'object') return null;
+      const pred = raw as Record<string, unknown>;
+      if (typeof pred.column !== 'string' || !isStrings(pred.keys)) return null;
+      // A conjunct the relay cannot canonicalize is a conjunct it must not
+      // narrow on: the sender described no meta for the column.
+      if (!metas.has(pred.column)) return null;
+      preds.push({ column: pred.column, keys: new Set(pred.keys) });
+    }
+    if (preds.length > 0) eq = preds;
+  }
+
+  let pk: readonly string[] | undefined;
+  if (entry.pk !== undefined) {
+    if (!isStrings(entry.pk) || entry.pk.length === 0) return null;
+    if (!entry.pk.every((column) => metas.has(column))) return null;
+    pk = entry.pk;
+  }
+
+  const reg: TableReg = { columns, eq, count, place };
+  if (pk !== undefined) reg.rootPk = pk;
+  return { mode: 'marks', full: entry.full === true, reg, metas };
+}
+
+/** Decode a whole registration, or null when any entry is malformed. */
+export function decodeRegistration(
+  value: unknown,
+): Map<string, DecodedTableReg> | null {
+  if (value === null || typeof value !== 'object') return null;
+  const out = new Map<string, DecodedTableReg>();
+  for (const [key, entry] of Object.entries(value)) {
+    // `schema.table`, the one shape every table name on this wire has.
+    if (!/^[^.]+\.[^.]+$/.test(key)) return null;
+    const decoded = decodeTableReg(entry);
+    if (decoded === null) return null;
+    out.set(key, decoded);
+  }
+  return out;
+}
+
+/** A content hash for dedup (specs/relay-matching.md "Cost: one
+ * registration for N apps"): identical registrations from different apps
+ * share one trie entry and one match. The encoder sorts every array, so
+ * JSON in key order is already canonical. */
+export function registrationKey(table: string, entry: WireTableReg): string {
+  return `${table}\u0000${JSON.stringify(entry)}`;
+}

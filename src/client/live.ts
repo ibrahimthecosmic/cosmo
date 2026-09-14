@@ -15,6 +15,8 @@ import { CosmoError } from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { SelfWriteImages } from './execute.ts';
 import { tableKey } from './footprint.ts';
+import { encodeRegistration } from './registration.ts';
+import type { WireMark } from './wire.ts';
 import type { Transport } from './transport.ts';
 
 type Rec = Record<string, unknown>;
@@ -187,6 +189,15 @@ export class LiveEngine {
   /** Per table the transport is still acknowledging (specs/relay.md "Watch
    * acknowledgement"): a first read on it waits. Empty in direct mode. */
   private readonly acks = new Map<string, Promise<void>>();
+  /** Registration acknowledgements, per subscription: a matching relay must
+   * hold the registration before a transaction it should mark can arrive,
+   * so the first read waits for it (specs/relay-matching.md). */
+  private readonly regAcks = new Map<number, Promise<void>>();
+  /** Tables a query wants row images for rather than relay marks: the ones
+   * where it holds dynamic membership conjuncts, which are refresh
+   * lifecycle the relay cannot see (specs/relay-matching.md "Rows
+   * mode"). */
+  private readonly rowsMode = new Map<number, Set<string>>();
   /** Set by stop(): no registrations, no consumer, no marks. */
   private stopped = false;
   /** Between a stream loss and the next successful onsubscribe
@@ -214,6 +225,7 @@ export class LiveEngine {
       exposed: false,
     });
     this.watch(this.index(query), []);
+    this.publish(query, true);
     this.ensureTransport(query);
   }
 
@@ -223,6 +235,10 @@ export class LiveEngine {
   swap(query: LiveQuery): void {
     const removed = this.deindex(query.id);
     const added = this.index(query);
+    // A new shape: its registration is new too, and its first read waits
+    // for the relay to hold it, exactly as a fresh subscription's does.
+    this.rowsMode.delete(query.id);
+    this.publish(query, true);
     this.watch(
       added.filter((key) => !removed.includes(key)),
       removed.filter((key) => !added.includes(key)),
@@ -248,7 +264,32 @@ export class LiveEngine {
     const state = this.byId.get(query.id)!;
     if (state.timer !== undefined) clearTimeout(state.timer);
     this.byId.delete(query.id);
+    this.regAcks.delete(query.id);
+    this.rowsMode.delete(query.id);
+    this.options.transport.deregister?.(query.id);
     this.watch([], this.deindex(query.id));
+  }
+
+  /** Publish the query's registration to a matching transport
+   * (specs/relay-matching.md). `gate` holds the subscription's first read
+   * until the relay acknowledges it; a resync's swap needs no gate — both
+   * directions of the swap can only over-invalidate while it is in
+   * flight. */
+  private publish(query: LiveQuery, gate: boolean): void {
+    const { transport } = this.options;
+    if (transport.register === undefined) return;
+    const rows = this.rowsMode.get(query.id);
+    const wire = encodeRegistration(
+      query.tables,
+      this.infos,
+      (key) => this.infos.get(key) === undefined || rows?.has(key) === true,
+    );
+    const ack = transport.register(query.id, wire);
+    if (ack === null || !gate) return;
+    const settled = ack.then(() => {
+      if (this.regAcks.get(query.id) === settled) this.regAcks.delete(query.id);
+    });
+    this.regAcks.set(query.id, settled);
   }
 
   /** Index the query's registrations; returns the tables new to the engine. */
@@ -317,6 +358,36 @@ export class LiveEngine {
         holders.set(query.id, change.floor);
       }
     }
+    if (changes.size > 0) this.remode(query, changes);
+  }
+
+  /** Membership conjuncts are what a relay cannot match for this query, so
+   * a table that gains them asks for row images instead and one that loses
+   * them goes back to marks (specs/relay-matching.md "Rows mode"). Both
+   * swaps are safe in flight: the registration the relay still holds can
+   * only over-invalidate. */
+  private remode(
+    query: LiveQuery,
+    changes: ReadonlyMap<string, RegChange>,
+  ): void {
+    if (this.options.transport.register === undefined) return;
+    const rows = this.rowsMode.get(query.id) ?? new Set<string>();
+    let moved = false;
+    for (const [key, change] of changes) {
+      // A table only reports losing membership if it had it — which is
+      // what put it in rows mode.
+      if (change.floor === null) {
+        rows.delete(key);
+        moved = true;
+      } else if (!rows.has(key)) {
+        rows.add(key);
+        moved = true;
+      }
+    }
+    if (!moved) return;
+    if (rows.size === 0) this.rowsMode.delete(query.id);
+    else this.rowsMode.set(query.id, rows);
+    this.publish(query, false);
   }
 
   /** The trie's routed subset, plus every exposed membership holder on the
@@ -399,6 +470,8 @@ export class LiveEngine {
       const ack = this.acks.get(key);
       if (ack !== undefined) pending.push(ack);
     }
+    const registered = this.regAcks.get(query.id);
+    if (registered !== undefined) pending.push(registered);
     if (pending.length === 0) return this.runNowUnblocked(query);
     void Promise.all(pending).then(() => {
       if (this.byId.has(query.id)) this.runNowUnblocked(query);
@@ -689,7 +762,7 @@ export class LiveEngine {
       );
     }
     await transport.start({
-      consume: (changes, info) => this.consume(changes, info),
+      consume: (changes, info, marks) => this.consume(changes, info, marks),
       subscribed: (info) => this.onSubscribed(info.resumed),
       lost: (error) => this.onStreamError(error),
       reset: () => this.markAllStale(),
@@ -768,6 +841,7 @@ export class LiveEngine {
   private async consume(
     changes: AsyncIterable<TransactionChange>,
     info: TransactionInfo,
+    relayed?: readonly WireMark[],
   ): Promise<void> {
     const buffers = new Map<number, Map<number, Buffered>>();
     const bufferFor = (xid: number): Map<number, Buffered> => {
@@ -832,6 +906,19 @@ export class LiveEngine {
         if (ids.length === 0) continue;
         const buffer = bufferFor(change.xid);
         for (const id of ids) mark(buffer, id, neutral.has(id), keyed.get(id));
+      }
+      // The relay matched the rest of this transaction for us
+      // (specs/relay-matching.md): its verdicts merge into the same per-xid
+      // buffer as the changes it left us, so neutrality and keyed rows
+      // compose across both halves exactly as they do across changes. The
+      // relay already resolved its own abort markers, so these marks belong
+      // to the top-level xid.
+      if (relayed !== undefined) {
+        const buffer = bufferFor(info.xid);
+        for (const relay of relayed) {
+          if (relay.k === undefined) mark(buffer, relay.s, relay.n);
+          else for (const key of relay.k) mark(buffer, relay.s, relay.n, key);
+        }
       }
       // Iterator end is COMMIT, so the fork has the commit LSN: a refresh
       // answering these marks can prove a standby holds them

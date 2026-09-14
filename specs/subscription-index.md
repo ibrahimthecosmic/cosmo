@@ -388,6 +388,10 @@ Rules:
   caveat above.
 - **`pagination.md`**: pagination/cursor state is computed per member in its own
   finish; navigation re-keys.
+- **`relay-matching.md`**: the trie and `matchChange` gain a second host — a
+  relay that matches for many apps at once runs these exact modules over
+  registrations sent on the wire. Share groups stay per client; nothing in this
+  spec changes.
 
 ## Runtime notes
 

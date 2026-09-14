@@ -11,20 +11,27 @@ import type {
   TransactionInfo,
 } from 'postgres';
 import {
+  type DeregisterFrame,
   encodeTx,
   formatLsn,
   frameTables,
   type HelloFrame,
+  type MarksFrame,
   parseFrame,
   parseLsn,
+  type Parser,
   type PositionFrame,
   type ReadyFrame,
+  type RegisteredFrame,
+  type RegisterFrame,
   type ResetFrame,
   SUBPROTOCOL,
   tokenFromProtocols,
   type WatchFrame,
   type WatchingFrame,
 } from '../client/wire.ts';
+import { decodeRegistration } from '../client/registration.ts';
+import { type MatchCounters, MatchRegistry } from './match.ts';
 
 /** What the core needs from a WebSocket, on either runtime. */
 export interface RelaySocket {
@@ -65,6 +72,11 @@ export interface RelayOptions {
   graceMs?: number;
   /** One line per lifecycle event, never per transaction. */
   log: (line: string) => void;
+  /** The driver's parser table, for relay-side matching: a wire value is
+   * canonicalized through the same `parseValue` + `normalizeEq` the app
+   * uses (specs/relay-matching.md). Absent refuses matching, which is what
+   * the unit fakes want. */
+  parsers?: Readonly<Record<number, Parser>>;
 }
 
 export interface HttpRequest {
@@ -88,6 +100,9 @@ interface Connection {
   watch: Set<string>;
   /** `hello` received. */
   ready: boolean;
+  /** The relay matches this connection's registrations and sends marks
+   * (specs/relay-matching.md); false is the `tx` mode of relay.md. */
+  matching: boolean;
   since: bigint | null;
   /** Commit LSN of the last `tx` frame written. */
   sent: bigint | null;
@@ -190,6 +205,9 @@ export interface RelayMetrics {
   /** The decode union: every table some connection watches (or watched a
    * moment ago), with its watcher count. */
   watched: { table: string; connections: number }[];
+  /** Relay-side matching (specs/relay-matching.md), zeroed when nobody
+   * uses it. */
+  matching: MatchCounters & { connections: number; tables: number };
   clients: {
     id: number;
     watched: string[];
@@ -240,6 +258,9 @@ export class Relay {
   private headDate: number | null = null;
   private readonly union = new Map<string, Watched>();
   private readonly connections = new Map<number, Connection>();
+  /** Relay-side matching, when the process was given a parser table
+   * (specs/relay-matching.md); connections opt in through `hello`. */
+  private readonly match: MatchRegistry | undefined;
   /** Streamed (in-progress) transactions being buffered: a table joining
    * the union while one is open may have had changes skipped in it. */
   private readonly open = new Set<Set<string>>();
@@ -260,6 +281,9 @@ export class Relay {
     this.positionDelay = options.positionDelayMs ?? 5000;
     this.lingerMs = options.lingerMs ?? 30_000;
     this.graceMs = options.graceMs ?? 2000;
+    this.match = options.parsers === undefined
+      ? undefined
+      : new MatchRegistry(options.parsers, (message) => options.log(message));
   }
 
   /** The stream is subscribed at `position` (the slot's confirmed point):
@@ -339,12 +363,60 @@ export class Relay {
     );
     const text = JSON.stringify(frame);
     const tables = frameTables(frame);
+    // The buffer holds transactions, not per-connection verdicts: a replay
+    // is delivered as `tx` frames and matched by the app, in both modes
+    // (specs/relay-matching.md "Reconnect, replay and resets").
     this.buffer!.push({ lsn, text, tables });
+    // One match for the whole database, however many apps are connected.
+    const marks = this.matchers()
+      ? this.match!.match(buffered, doubtful, info.xid)
+      : undefined;
     for (const conn of [...this.connections.values()]) {
       if (!conn.ready) continue;
+      if (conn.matching) {
+        const produced = marks?.get(conn.id);
+        const touched = [...tables].some((table) =>
+          this.match!.registers(conn.id, table)
+        );
+        if (produced === undefined && !touched) {
+          this.withheld(conn);
+          continue;
+        }
+        const out: MarksFrame = {
+          t: 'marks',
+          xid: info.xid,
+          lsn: info.end,
+          date: info.date.getTime(),
+          marks: produced?.marks ?? [],
+        };
+        const rows = produced?.rows ?? [];
+        const uncertain = produced?.doubtful ?? [];
+        if (rows.length > 0 || uncertain.length > 0) {
+          const encoded = encodeTx(
+            { xid: info.xid, lsn: info.end, date: info.date },
+            rows,
+            uncertain,
+          );
+          out.relations = encoded.relations;
+          out.changes = encoded.changes;
+        }
+        this.write(conn, JSON.stringify(out), lsn);
+        continue;
+      }
       if (intersects(tables, conn.watch)) this.write(conn, text, lsn);
       else this.withheld(conn);
     }
+  }
+
+  /** Whether any connection is in matching mode (the registry exists and
+   * someone opted in) — the match runs once for all of them or not at
+   * all. */
+  private matchers(): boolean {
+    if (this.match === undefined) return false;
+    for (const conn of this.connections.values()) {
+      if (conn.matching && conn.ready) return true;
+    }
+    return false;
   }
 
   /** The position the stream confirms (the fork's `handle.position`), read
@@ -484,6 +556,15 @@ export class Relay {
         table,
         connections: entry.count,
       })),
+      matching: {
+        connections: this.match?.matchingConnections ?? 0,
+        tables: this.match?.tableCount ?? 0,
+        registrations: this.match?.counters.registrations ?? 0,
+        subscriptions: this.match?.counters.subscriptions ?? 0,
+        matched: this.match?.counters.matched ?? 0,
+        marks: this.match?.counters.marks ?? 0,
+        floored: this.match?.counters.floored ?? 0,
+      },
       clients: [...this.connections.values()].map((conn) => ({
         id: conn.id,
         watched: [...conn.watch],
@@ -505,6 +586,7 @@ export class Relay {
       socket,
       watch: new Set(),
       ready: false,
+      matching: false,
       since: null,
       sent: null,
       lastSent: Date.now(),
@@ -522,8 +604,30 @@ export class Relay {
 
   private message(conn: Connection, text: string): void {
     if (!this.connections.has(conn.id)) return;
-    const frame = parseFrame<HelloFrame | WatchFrame>(text);
+    const frame = parseFrame<
+      HelloFrame | WatchFrame | RegisterFrame | DeregisterFrame
+    >(text);
     if (frame === null) return this.drop(conn, 'protocol');
+    if (frame.t === 'register' || frame.t === 'deregister') {
+      // Registrations belong to a matching connection and only after
+      // `hello` said so; anything else is a client bug, loudly.
+      if (!conn.ready || !conn.matching || typeof frame.sub !== 'number') {
+        return this.drop(conn, 'protocol');
+      }
+      if (frame.t === 'deregister') {
+        this.match!.deregister(conn.id, frame.sub);
+        return;
+      }
+      if (typeof frame.epoch !== 'number') return this.drop(conn, 'protocol');
+      if (!this.registerOne(conn, frame)) return this.drop(conn, 'protocol');
+      const ack: RegisteredFrame = {
+        t: 'registered',
+        sub: frame.sub,
+        epoch: frame.epoch,
+        position: formatLsn(this.head),
+      };
+      return this.write(conn, JSON.stringify(ack), null);
+    }
     if (frame.t === 'hello') {
       if (conn.ready || !validTables(frame.watch)) {
         return this.drop(conn, 'protocol');
@@ -599,12 +703,39 @@ export class Relay {
     }
     conn.ready = true;
     conn.since = since;
+    // Matching is negotiated: the app asks, and the relay agrees only when
+    // it can match — it has a parser table, and the app's own driver parses
+    // nothing the relay would parse differently (specs/relay-matching.md
+    // "The one way parity could break").
+    const overrides = frame.overrides ?? [];
+    if (frame.matching === true && this.match !== undefined) {
+      if (overrides.length > 0) {
+        this.options.log(
+          `cosmo relay: connection ${conn.id} asked for matching but parses ${overrides.length} type(s) with its own parsers — sending transactions instead`,
+        );
+      } else {
+        conn.matching = true;
+        this.match.enable(conn.id);
+      }
+    }
     const ready: ReadyFrame = {
       t: 'ready',
       resumed,
       slot: this.options.slot,
       position: formatLsn(this.head),
     };
+    if (frame.matching === true) ready.matching = conn.matching;
+    if (conn.matching && frame.regs !== undefined) {
+      for (const [sub, tables] of Object.entries(frame.regs)) {
+        const ok = this.registerOne(conn, {
+          t: 'register',
+          sub: Number(sub),
+          epoch: 1,
+          tables,
+        });
+        if (!ok) return this.drop(conn, 'protocol');
+      }
+    }
     this.write(conn, JSON.stringify(ready), null);
     if (resumed) {
       for (const entry of buffer.after(since!)) {
@@ -621,6 +752,22 @@ export class Relay {
         resumed ? 'resumed' : 'reset'
       }, since ${frame.since ?? 'none'}, watching ${frame.watch.length})`,
     );
+  }
+
+  /** Take one subscription's registration; false when the frame is
+   * malformed (the caller drops the connection). */
+  private registerOne(conn: Connection, frame: RegisterFrame): boolean {
+    if (frame.tables === null || typeof frame.tables !== 'object') return false;
+    const decoded = decodeRegistration(frame.tables);
+    if (decoded === null || !Number.isInteger(frame.sub)) return false;
+    this.match!.register(
+      conn.id,
+      frame.sub,
+      frame.epoch,
+      decoded,
+      frame.tables as Record<string, unknown>,
+    );
+    return true;
   }
 
   /** A table gains a watcher. New to the union: decoding starts at the
@@ -698,6 +845,7 @@ export class Relay {
 
   private forget(conn: Connection, reason: string): void {
     if (!this.connections.delete(conn.id)) return;
+    if (conn.matching) this.match?.dropConnection(conn.id);
     if (conn.timer !== undefined) clearTimeout(conn.timer);
     for (const table of conn.watch) this.unwatch(table);
     this.counters.disconnects[reason] =

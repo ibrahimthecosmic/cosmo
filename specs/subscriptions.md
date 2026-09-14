@@ -96,6 +96,13 @@ relay acknowledges it. Everything below the transport — matching, walker, emit
 redundant marks, count reuse — is identical in both modes, and the relay mode's
 own pins live in `relay_test.ts`.
 
+A relay-mode client may also hand the **matching** itself upstream
+(`relay-matching.md`): the transport then delivers the relay's stale marks
+alongside whatever changes the app still matches for itself, and they merge into
+one per-transaction buffer. That is opt-in, and it changes nothing below this
+seam either — the marks a relay produces are the marks this engine's own matcher
+would have produced from the same transaction, because it is the same matcher.
+
 ### Transport filtering
 
 The publication is server state shared by every consumer of the slot: it covers

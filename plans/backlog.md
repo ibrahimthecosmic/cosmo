@@ -111,7 +111,7 @@ Ordered by where the cost goes. Items marked **spec-neutral** fit the current
 contracts; the last group needs a product decision because it touches the "the
 index holds no rows" non-goal of `subscriptions.md`.
 
-### B22 — Transport scales per process: the relay (closed 2026-09-14)
+### B22 — Transport scales per process: the relay (closed 2026-09-14, all three steps)
 
 - **What a user hit:** every client instance held its own slot — N app instances
   were N logical decoders; nothing serverless could subscribe; every app role
@@ -129,8 +129,18 @@ index holds no rows" non-goal of `subscriptions.md`.
   `/healthz` + `/metrics`, a bearer token. Fork **3.8.2** added
   `TransactionInfo.end` and `SubscriptionHandle.position` for it. Details and
   the build-time deviations: `specs/relay.md`; the guide: `docs/relay.md`;
-  `plans/implementation-state.md` "The relay". Step 3 (matching inside the
-  relay) stays future work in that spec.
+  `plans/implementation-state.md` "The relay".
+- **Step 3 (2026-09-14):** matching in the relay — `subscribe.relay.matching`
+  registers each subscription's footprint, the relay runs one trie per table for
+  the whole database and sends stale marks (ids + neutrality + keyed rows)
+  instead of rows, deduplicated so N instances of one query cost one match.
+  Opt-in and negotiated, so `tx` mode is untouched for everyone else. The relay
+  runs the client's own `TableTrie`/`matchChange` and canonicalizes with the
+  client's own `parseValue` + `normalizeEq` on the driver's parser table —
+  parity by construction, probed per family. Tables carrying dynamic membership
+  conjuncts ride "rows mode" and are matched in-process, so opting in costs no
+  include precision. `specs/relay-matching.md`, `docs/relay.md`,
+  `plans/implementation-state.md` "Relay matching".
 
 ### B30 — Invalidation-backed read cache (needs a decision)
 

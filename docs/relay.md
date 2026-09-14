@@ -134,6 +134,58 @@ relay and waits for the acknowledgement before the first read — one round trip
 per newly watched table per process, so no change committed between that read
 and the relay learning about the table can be missed.
 
+## Letting the relay do the matching
+
+By default the relay is a transport: it forwards every transaction that touches
+a table your app watches, and your app decides which of its live queries each
+change concerns. With `matching: true` the app registers its queries' footprints
+instead, and the relay answers the question once for everybody — sending stale
+marks (which subscriptions, what it proved about the change) rather than row
+images.
+
+```ts
+// `subscribe.relay`, with one key added:
+const matchedRelay = {
+  url: 'wss://relay.internal/v1/stream',
+  token: process.env.COSMO_RELAY_TOKEN,
+  matching: true,
+};
+```
+
+What you get: row images stop crossing the wire, and matching cost stops scaling
+with instances — twelve app instances running the same dashboard query cost the
+relay one trie path and one match. An app that watches a hot table but
+subscribes to nothing it touches receives a frame with an empty mark list
+instead of every row.
+
+What it does not change: the throttle windows, share groups, refreshes, the
+snapshot test that drops redundant marks, count reuse, keyed refresh,
+self-writes, emit suppression and every event your code sees. The same writes
+move the same subscriptions.
+
+Three things are worth knowing before you turn it on:
+
+- **It is negotiated, and it degrades loudly.** An older relay — or one your
+  client cannot safely share a canonical form with — answers "no" and the client
+  runs as it does today, matching in-process, after one `console.warn` saying
+  why. You never silently lose precision.
+- **A client that builds its own `postgres()` instance with custom `types` runs
+  in transport mode.** Its driver parses those types its own way, so the relay
+  could reach a different verdict on an equality predicate; rather than risk it,
+  the whole connection keeps matching in-process. A client cosmo built the
+  instance for — a connection URL, the usual case — is never affected. Cosmo's
+  own `scalars` codecs sit above the driver and never matter here.
+- **Include tables with dynamic membership keep matching in-process.** Their key
+  sets change on every refresh (`docs/live-queries.md`), which is lifecycle the
+  relay cannot see, so those tables' rows still travel and your app still
+  matches them — the precision M7 gave you is unchanged. Everything else —
+  root-table predicates, nested `where`, join-key propagation — matches in the
+  relay.
+
+`$metrics().live.relay` gains `marksIn`, `marked` and `registrations`, and the
+relay's `/metrics` gains a `matching` block (registrations, the subscriptions
+behind them, changes routed, marks produced, and how many reached the floor).
+
 ## Reconnects, resume and reset
 
 The relay keeps a bounded buffer of recent transactions (`replayBytes`). When a

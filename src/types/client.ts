@@ -1169,6 +1169,13 @@ export type Metrics = {
       framesIn: number;
       /** The stream position the client would resume from. */
       positionLsn: string | null;
+      /** Mark frames received — the relay matched them for this client
+       * (specs/relay-matching.md); zero throughout in `tx` mode. */
+      marksIn: number;
+      /** Stale marks those frames carried. */
+      marked: number;
+      /** Registrations the relay currently holds for this client. */
+      registrations: number;
     } | null;
   };
   /** Read-replica routing; `null` when no replicas are configured

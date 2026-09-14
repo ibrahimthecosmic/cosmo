@@ -8,6 +8,7 @@
 import postgres from 'postgres';
 import { CliError } from './config.ts';
 import { Relay } from '../relay/mod.ts';
+import type { Parser } from '../client/wire.ts';
 import { type Listener, serve } from '../runtime/serve.ts';
 import { onTerminate } from '../runtime/env.ts';
 
@@ -99,6 +100,23 @@ export async function startRelay(
       `cosmo relay: slot "${options.slot}" is not a valid replication slot name — use lowercase letters, digits and underscores, 1–63 characters`,
     );
   }
+  // The instance comes first so the relay can borrow its parser table: a
+  // matching connection's values are canonicalized with the very functions
+  // the app uses (specs/relay-matching.md). The decode-union closure reads
+  // `relay` lazily — it is only called once the stream runs.
+  // The union predicate is installed once the relay exists; nothing calls
+  // it before the stream runs.
+  let watches: (schema: string, table: string) => boolean = () => false;
+  const sql = postgres(options.url, {
+    max: 1,
+    prepare: false,
+    publications: options.publication,
+    subscribe_raw: true,
+    // The decode union: only what some connection watches is ever decoded;
+    // asked per change, so a table joining the union counts from its next
+    // change on.
+    subscribe_tables: (schema: string, table: string) => watches(schema, table),
+  });
   const relay = new Relay({
     slot: options.temporary ? '(temporary)' : options.slot,
     token: options.token,
@@ -108,18 +126,11 @@ export async function startRelay(
     lingerMs: options.lingerMs,
     graceMs: options.graceMs,
     log: options.log,
+    parsers: (sql.options as unknown as {
+      parsers: Readonly<Record<number, Parser>>;
+    }).parsers,
   });
-  const sql = postgres(options.url, {
-    max: 1,
-    prepare: false,
-    publications: options.publication,
-    subscribe_raw: true,
-    // The decode union: only what some connection watches is ever decoded;
-    // asked per change, so a table joining the union counts from its next
-    // change on.
-    subscribe_tables: (schema: string, table: string) =>
-      relay.watches(schema, table),
-  });
+  watches = (schema, table) => relay.watches(schema, table);
   try {
     const publications = await sql`
       select 1 from pg_publication where pubname = ${options.publication}

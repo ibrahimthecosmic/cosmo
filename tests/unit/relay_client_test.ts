@@ -15,7 +15,9 @@ import {
   encodeTx,
   SUBPROTOCOL,
   tokenProtocol,
+  type WireMark,
 } from '../../src/client/wire.ts';
+import type { WireRegistration } from '../../src/client/registration.ts';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -62,7 +64,11 @@ class FakeWebSocket {
 const originalWebSocket = globalThis.WebSocket;
 
 interface Recorded {
-  consumed: { changes: TransactionChange[]; info: TransactionInfo }[];
+  consumed: {
+    changes: TransactionChange[];
+    info: TransactionInfo;
+    marks?: readonly WireMark[];
+  }[];
   subscribed: boolean[];
   lost: string[];
   resets: number;
@@ -73,11 +79,11 @@ function sink(): { sink: TransportSink; seen: Recorded } {
   return {
     seen,
     sink: {
-      async consume(changes, info) {
+      async consume(changes, info, marks) {
         const list: TransactionChange[] = [];
         for await (const change of changes) list.push(change);
         info.ack(); // the fork's per-transaction ack: a no-op here
-        seen.consumed.push({ changes: list, info });
+        seen.consumed.push({ changes: list, info, marks });
       },
       subscribed: (info) => seen.subscribed.push(info.resumed),
       lost: (error) => seen.lost.push(error.message),
@@ -101,6 +107,26 @@ function make(token: string | null = 'secret') {
   transport.check();
   return { transport, counters, ...sink() };
 }
+
+/** A matching-mode transport, optionally over a driver instance whose
+ * caller installed its own `types` (specs/relay-matching.md). */
+function makeMatching(types?: Record<string, { from: number | number[] }>) {
+  FakeWebSocket.instances = [];
+  const counters = newCounters().live;
+  const instance = {
+    options: { parsers: { 23: (text: string) => Number(text) }, types },
+  } as unknown as Sql;
+  const transport = new RelayTransport(
+    { url: 'ws://relay.test/v1/stream', token: 'secret', matching: true },
+    instance,
+    counters,
+  );
+  return { transport, counters, ...sink() };
+}
+
+const REG: WireRegistration = {
+  'public.posts': { mode: 'marks', columns: ['id'] },
+};
 
 const posts = {
   schema: 'public',
@@ -129,6 +155,9 @@ test('relay client: handshake, frames, watches, reconnect', async () => {
       resets: 0,
       framesIn: 0,
       positionLsn: null,
+      marksIn: 0,
+      marked: 0,
+      registrations: 0,
     }, 'counters start empty');
     // Tables registered before the connection ride the hello.
     assertEq(
@@ -295,6 +324,181 @@ test('relay client: a first connect that fails rejects start()', async () => {
     again.transport.stop();
     await sleep(70);
     assertEq(FakeWebSocket.instances.length, 1, 'no reconnect after stop');
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: matching mode — negotiation, registrations, marks', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  const warnings: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (...parts: unknown[]) => warnings.push(parts.join(' '));
+  try {
+    const { transport, counters, sink: s, seen } = makeMatching();
+    // Registrations placed before the socket is up ride the hello and need
+    // no acknowledgement of their own.
+    assertEq(
+      transport.register(7, REG),
+      null,
+      'disconnected: nothing to wait for',
+    );
+    const started = transport.start(s);
+    const socket = FakeWebSocket.last();
+    socket.open();
+    const hello = socket.sent[0] as unknown as Record<string, unknown>;
+    assertEq(hello.t, 'hello', 'hello first');
+    assertEq(hello.matching, true, 'it asks for matching');
+    assertEq(hello.overrides, [], 'and declares no parser overrides');
+    assertEq(hello.regs, { '7': REG }, 'carrying every registration held');
+
+    socket.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 'cosmo_relay_test',
+      position: '0/100',
+      matching: true,
+    });
+    await started;
+    assertEq(
+      counters.relay!.registrations,
+      1,
+      'ready acknowledges the registrations the hello carried',
+    );
+
+    // Registered while connected: a frame goes out and the first read waits
+    // for `registered`.
+    const ack = transport.register(9, REG);
+    assert(ack !== null, 'connected: the first read waits');
+    const sent = socket.sent[1] as unknown as {
+      t: string;
+      sub: number;
+      epoch: number;
+    };
+    assertEq(sent.t, 'register', 'a register frame');
+    assertEq([sent.sub, sent.epoch], [9, 1], 'subscription and epoch');
+    let settled = false;
+    void ack!.then(() => settled = true);
+    await sleep(1);
+    assert(!settled, 'not yet');
+    socket.frame({ t: 'registered', sub: 9, epoch: 1, position: '0/110' });
+    await sleep(1);
+    assert(settled, 'the acknowledgement releases the read');
+
+    // A marks frame: the relay's verdicts, plus the rows it left to us.
+    const rows = tx('0/120', 3);
+    socket.frame({
+      t: 'marks',
+      xid: rows.xid,
+      lsn: rows.lsn,
+      date: rows.date,
+      marks: [{ s: 7, n: true, k: ['n:3'] }],
+      relations: rows.relations,
+      changes: rows.changes,
+    });
+    await sleep(1);
+    const consumed = seen.consumed[seen.consumed.length - 1];
+    assertEq(consumed.marks, [{ s: 7, n: true, k: ['n:3'] }], 'marks arrive');
+    assertEq(consumed.changes.length, 1, 'and the rows-mode change with them');
+    assertEq(counters.relay!.marksIn, 1, 'counted as a mark frame');
+    assertEq(counters.relay!.marked, 1, 'and its marks');
+    assertEq(counters.relay!.framesIn, 0, 'not as a transaction frame');
+
+    // Deregistering while its acknowledgement is still outstanding releases
+    // the waiter — a subscription destroyed before the relay answered must
+    // not leave a read gated forever.
+    const pending = transport.register(11, REG);
+    let released = false;
+    void pending!.then(() => released = true);
+    transport.deregister(11);
+    await sleep(1);
+    assert(released, 'the pending acknowledgement was released');
+
+    // Deregistering sends the frame and drops the registration.
+    transport.deregister(9);
+    const gone = socket.sent[socket.sent.length - 1] as unknown as {
+      t: string;
+    };
+    assertEq(gone.t, 'deregister', 'a deregister frame');
+    assertEq(counters.relay!.registrations, 1, 'one registration left');
+    transport.stop();
+  } finally {
+    console.warn = realWarn;
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: a relay that declines matching is said once', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  const warnings: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (...parts: unknown[]) => warnings.push(parts.join(' '));
+  try {
+    const { transport, counters, sink: s } = makeMatching();
+    const started = transport.start(s);
+    const socket = FakeWebSocket.last();
+    socket.open();
+    socket.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 'x',
+      position: '0/100',
+      matching: false,
+    });
+    await started;
+    assertEq(warnings.length, 1, 'warned once');
+    assert(
+      warnings[0].includes('registrations'),
+      `named the reason: ${warnings[0]}`,
+    );
+    assertEq(counters.relay!.registrations, 0, 'the relay holds none');
+    // It keeps the registration for a later relay, but sends nothing and
+    // never makes a read wait.
+    assertEq(transport.register(1, REG), null, 'no gate while declined');
+    assertEq(
+      socket.sent.filter((f) => f.t === 'register').length,
+      0,
+      'and no register frame',
+    );
+    transport.deregister(1);
+    // A reconnect to the same relay does not repeat the warning.
+    socket.drop();
+    await sleep(80);
+    const next = FakeWebSocket.last();
+    next.open();
+    next.frame({
+      t: 'ready',
+      resumed: true,
+      slot: 'x',
+      position: '0/100',
+      matching: false,
+    });
+    await sleep(1);
+    assertEq(warnings.length, 1, 'still once');
+    transport.stop();
+  } finally {
+    console.warn = realWarn;
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: a caller-supplied driver with its own types declares them', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const { transport, sink: s } = makeMatching({
+      big: { from: 20 },
+      pair: { from: [1082, 1114] },
+    });
+    void transport.start(s);
+    const socket = FakeWebSocket.last();
+    socket.open();
+    const hello = socket.sent[0] as unknown as { overrides: number[] };
+    assertEq(
+      hello.overrides,
+      [20, 1082, 1114],
+      'every OID the caller claims — the relay answers matching: false',
+    );
+    transport.stop();
   } finally {
     (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
   }

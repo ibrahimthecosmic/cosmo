@@ -87,6 +87,76 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Relay matching (backlog B22 step 3, 2026-09-14)
+
+`specs/relay-matching.md`, built. A relay-mode client that passes
+`subscribe.relay.matching` registers its footprints; the relay runs one trie per
+table for the whole database and sends `marks` frames — subscription ids, count
+neutrality, keyed rows — instead of row images. Opt-in and negotiated in
+`hello`, so a shipped relay's invalidation path does not change under anyone on
+upgrade.
+
+What the build settled, beyond the spec's design:
+
+- **The relay runs the client's own matcher.** `src/relay/match.ts` imports
+  `TableTrie` and `matchChange` from `src/client/` unchanged — the two sides
+  cannot disagree about a verdict because there is only one implementation. The
+  registry around them is the new code: dedup by content hash, the per-table
+  metas merged out of registrations, the abort-marker discipline, per-connection
+  assembly.
+- **Canonicalization parity is by construction, and probed.** The relay
+  canonicalizes with `parseValue(parsers, oid, text)` + `normalizeEq` — the
+  app's two functions, on the driver's own parser table, which the CLI hands the
+  relay from its `postgres()` instance. The probe (`subscribe_raw` against a
+  scratch database) is what settled it: bigint/numeric/text/uuid/enum arrive as
+  text the driver leaves alone; `bool` arrives as `t`/`f`; and the timestamp
+  pair agrees **only** through the driver's parser — `new Date` reads a naive
+  `timestamp` as local time where the driver reads UTC. Hence: parse, never
+  re-implement.
+- **Columns the registration never described get a string-family meta.** The
+  effective `TableInfo` per relation shape is the registrations' metas plus a
+  synthesized `string` meta for every other column, so `valueChanged` compares
+  those two images by canonical text: equal text is provably the same value, and
+  an object carrier (`normalizeEq` returns undefined for those) counts as
+  changed. That keeps level-2 narrowing without shipping a meta per column.
+- **The one parity hazard is refused per connection, not per column.** A
+  caller-supplied `Sql` with custom `types` installs real driver parsers, and an
+  app cannot map its columns to those OIDs (metadata records a `pgType` name).
+  So `hello` carries `overrides` (from `sql.options.types`) and any entry is
+  answered `matching: false` — full precision in `tx` mode, one warning. A
+  cosmo-built instance declares none (probed: `types` is `{}` there).
+- **Rows mode is decided dynamically, not guessed at.** A table registers in
+  marks mode until a membership resync puts conjuncts on it, then swaps to rows
+  mode at the next epoch (and back when they go). Both directions are safe in
+  flight — the registration the relay still holds can only over-invalidate — so
+  the swap needs no acknowledgement, only the initial registration does.
+- **Replay stays `tx` frames.** The buffer holds transactions, not
+  per-connection verdicts; a resumed reconnect replays them and the app matches
+  them with its own registrations, which is both simpler and more precise than
+  re-matching old transactions against today's registrations.
+
+E2e lessons worth keeping. **Wait for the transport, not for the first `data`**
+— the relay-mode twin of gating on a streaming walsender: a live query's initial
+read is unconditional, so a write issued between that read and the client's
+`ready` commits before the relay knows the connection exists and is never
+delivered. The suite waits on `$metrics().live.relay.positionLsn !== null`
+before its first write; the single-file run hid this and the full gate (which
+runs the file earlier, under coverage) exposed it. Also: the resume-after-kick
+step is only deterministic while the table stays in the relay's decode union — a
+subscription destroyed between steps takes its table out (after `lingerMs`), and
+the table rejoins at the current decoded position, so the reconnect correctly
+resets. The suite now keeps one long-lived subscription on the table for the
+run. Also: a fixture client needs `custom` resolvers or `createClient` refuses
+the artifact, and a durable relay slot must be dropped in the test's own
+teardown or the next run cannot drop the database.
+
+Files: `src/client/registration.ts` (the codec, eligibility, dedup key),
+`src/relay/match.ts` (the registry), frames in `src/client/wire.ts`,
+negotiation + `register`/`deregister` in `src/client/relay.ts`, the publish and
+gate in `src/client/live.ts`, `parsers` through `src/cli/relay.ts`. Tests:
+`tests/unit/registration_test.ts`, `tests/unit/relay_match_test.ts`,
+`tests/integration/relay_match_test.ts`.
+
 ## The relay (backlog B22 step 2, 2026-09-14)
 
 `cosmo relay` and the relay-mode client, as `specs/relay.md` designed them, with
