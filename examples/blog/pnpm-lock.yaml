@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       cosmo:
-        specifier: github:ibrahimthecosmic/cosmo#v0.2.0
-        version: git+https://git@github.com:ibrahimthecosmic/cosmo.git#39ac6e8030d7415a27737d72e04115c75a70d3f0
+        specifier: github:ibrahimthecosmic/cosmo#v0.3.0
+        version: git+https://git@github.com:ibrahimthecosmic/cosmo.git#e474e2c61c44a62715ef3b18b42ef6c46ad69902
     devDependencies:
       '@types/node':
         specifier: ^26.4.1
@@ -24,9 +24,9 @@ packages:
   '@types/node@26.4.1':
     resolution: {integrity: sha512-k97ENvZWtvA6yqz5/FS6a7duDgOPEeOQOc2iKS/nY6mX6qJUKtLnWzQS+Xj6tXweyj6ZcTAK2Qecetnvi9nCLA==}
 
-  cosmo@git+https://git@github.com:ibrahimthecosmic/cosmo.git#39ac6e8030d7415a27737d72e04115c75a70d3f0:
-    resolution: {commit: 39ac6e8030d7415a27737d72e04115c75a70d3f0, repo: git@github.com:ibrahimthecosmic/cosmo.git, type: git}
-    version: 0.2.0
+  cosmo@git+https://git@github.com:ibrahimthecosmic/cosmo.git#e474e2c61c44a62715ef3b18b42ef6c46ad69902:
+    resolution: {commit: e474e2c61c44a62715ef3b18b42ef6c46ad69902, repo: git@github.com:ibrahimthecosmic/cosmo.git, type: git}
+    version: 0.3.0
     engines: {node: '>=26.0.0'}
     hasBin: true
 
@@ -68,7 +68,7 @@ snapshots:
     dependencies:
       undici-types: 8.3.0
 
-  cosmo@git+https://git@github.com:ibrahimthecosmic/cosmo.git#39ac6e8030d7415a27737d72e04115c75a70d3f0:
+  cosmo@git+https://git@github.com:ibrahimthecosmic/cosmo.git#e474e2c61c44a62715ef3b18b42ef6c46ad69902:
     dependencies:
       postgres: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/81e0f70c643239469ca10eee98d4725e5ff9baf3
       tseep: 1.3.1
