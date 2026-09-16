@@ -26,8 +26,11 @@ import {
 } from './wire.ts';
 
 export interface RelayClientOptions {
-  /** `ws://` or `wss://…/v1/stream`. */
-  url: string;
+  /** `ws://` or `wss://…/v1/stream`. A list is a relay pair or group
+   * (specs/relay-ha.md "The client: a list of relay URLs"): one attempt
+   * tries each in order — a standby answers `503 not leader` before the
+   * handshake — and only a whole round of failures takes the backoff. */
+  url: string | string[];
   /** The relay's shared secret; omitted for a relay started with
    * `--insecure-no-auth`. */
   token?: string;
@@ -43,6 +46,15 @@ export interface RelayCounters {
   reconnects: number;
   resumed: number;
   resets: number;
+  /** The relay URL currently connected; null while disconnected. */
+  url: string | null;
+  /** Connects that landed on a different URL than the one before —
+   * failovers, as the client saw them (specs/relay-ha.md). */
+  failovers: number;
+  /** The relay's own replication stream went down under this connection
+   * (`stalled`): live results lag and the read cache stops admitting
+   * until it is back. */
+  stalls: number;
   framesIn: number;
   positionLsn: string | null;
   /** Relay-side matching (specs/relay-matching.md): `marks` frames in,
@@ -73,18 +85,26 @@ export function validateRelayOptions(
       'cosmo: subscribe.relay and subscribe.slot are exclusive — a relay-mode client holds no replication slot (specs/relay.md)',
     );
   }
-  let url: URL;
-  try {
-    url = new URL(options.url);
-  } catch {
+  const urls = typeof options.url === 'string' ? [options.url] : options.url;
+  if (urls.length === 0) {
     throw new CosmoError(
-      `cosmo: subscribe.relay.url "${options.url}" is not a URL`,
+      "cosmo: subscribe.relay.url is an empty list — give the relay's URL, or every relay of an --ha pair (specs/relay-ha.md)",
     );
   }
-  if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
-    throw new CosmoError(
-      `cosmo: subscribe.relay.url must be a ws:// or wss:// URL, got "${options.url}"`,
-    );
+  for (const entry of urls) {
+    let url: URL;
+    try {
+      url = new URL(entry);
+    } catch {
+      throw new CosmoError(
+        `cosmo: subscribe.relay.url "${entry}" is not a URL`,
+      );
+    }
+    if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
+      throw new CosmoError(
+        `cosmo: subscribe.relay.url must be a ws:// or wss:// URL, got "${entry}"`,
+      );
+    }
   }
 }
 
@@ -101,6 +121,24 @@ export class RelayTransport implements Transport {
   private ever = false;
   private stopped = false;
   private attempt = 0;
+  /** The URLs in preference order, and the one being tried. No favourite:
+   * after a failover the old leader is the standby, so the list is walked
+   * from wherever it worked last (specs/relay-ha.md). */
+  private readonly urls: string[];
+  private index = 0;
+  /** Failures since the last connect: a full round takes the backoff. */
+  private round = 0;
+  /** Why each URL refused, for the setup error's one message. */
+  private readonly refusals = new Map<string, string>();
+  /** A `stalled` frame is latched until the relay's stream is back, so the
+   * close that a demotion brings is not a second outage. */
+  private stalled = false;
+  /** The settlers of `start()`'s promise, until the first `ready` or a
+   * whole round of refusals. */
+  private pending: {
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   /** Commit LSN of the last frame applied (or position learned). */
   private since: bigint | null = null;
@@ -129,10 +167,16 @@ export class RelayTransport implements Transport {
     this.options = options;
     this.sql = sql;
     this.counters = counters;
+    this.urls = typeof options.url === 'string' ? [options.url] : [
+      ...options.url,
+    ];
     counters.relay = {
       reconnects: 0,
       resumed: 0,
       resets: 0,
+      url: null,
+      failovers: 0,
+      stalls: 0,
       framesIn: 0,
       positionLsn: null,
       marksIn: 0,
@@ -151,31 +195,24 @@ export class RelayTransport implements Transport {
   start(sink: TransportSink): Promise<void> {
     this.sink = sink;
     return new Promise<void>((resolve, reject) => {
-      this.connect(resolve, reject);
+      this.pending = { resolve, reject };
+      this.connect();
     });
   }
 
-  private connect(
-    resolve?: () => void,
-    reject?: (error: Error) => void,
-  ): void {
+  private connect(): void {
+    const url = this.urls[this.index];
     const protocols = [SUBPROTOCOL];
     if (this.options.token !== undefined) {
       protocols.push(tokenProtocol(this.options.token));
     }
     let socket: WebSocketLike;
     try {
-      socket = new WebSocket(
-        this.options.url,
-        protocols,
-      ) as unknown as WebSocketLike;
+      socket = new WebSocket(url, protocols) as unknown as WebSocketLike;
       // deno-coverage-ignore-start -- the URL was validated at createClient;
       // a synchronous constructor failure is a runtime without WebSocket
     } catch (error) {
-      this.failed(
-        error instanceof Error ? error : new Error(String(error)),
-        reject,
-      );
+      this.failed(error instanceof Error ? error : new Error(String(error)));
       return;
     }
     // deno-coverage-ignore-stop
@@ -200,7 +237,7 @@ export class RelayTransport implements Transport {
     };
     socket.onmessage = (event) => {
       if (this.socket !== socket) return;
-      this.frame(String(event.data), socket, resolve);
+      this.frame(String(event.data), socket, url);
     };
     socket.onerror = () => {}; // the close follows
     socket.onclose = (event) => {
@@ -216,24 +253,44 @@ export class RelayTransport implements Transport {
             event.reason ? `, ${event.reason}` : ''
           })`,
         ),
-        reject,
       );
     };
   }
 
-  /** A connect attempt or an established connection failed. */
-  private failed(error: Error, reject?: (error: Error) => void): void {
+  /** A connect attempt or an established connection failed: try the next
+   * URL at once, and take the backoff only when the whole round has
+   * refused (specs/relay-ha.md "The client: a list of relay URLs"). */
+  private failed(error: Error): void {
+    this.refusals.set(this.urls[this.index], error.message);
+    this.index = (this.index + 1) % this.urls.length;
+    const spent = ++this.round >= this.urls.length;
     if (!this.ever) {
-      reject?.(
+      if (!spent) {
+        this.connect();
+        return;
+      }
+      const pending = this.pending;
+      this.pending = undefined;
+      pending?.reject(
         new CosmoError(
-          `cosmo: cannot reach the relay at ${this.options.url} (${error.message}) — is \`cosmo relay\` running, and does subscribe.relay.token match its token? (specs/relay.md)`,
+          `cosmo: cannot reach the relay at ${
+            [...this.refusals].map(([url, why]) => `${url} (${why})`).join(', ')
+          } — is \`cosmo relay\` running, does subscribe.relay.token match its token, and (with \`--ha\`) does subscribe.relay.url list the leader's address? (specs/relay.md, specs/relay-ha.md)`,
           { cause: error },
         ),
       );
       return;
     }
-    this.sink.lost(error);
-    const delay = Math.min(1000, 50 << this.attempt++);
+    if (!this.stalled) this.sink.lost(error);
+    this.stalled = false;
+    if (!spent) {
+      this.connect();
+      return;
+    }
+    // The fork's schedule, with the shift bounded: `50 << 26` overflows
+    // int32 to a negative delay, which turns a long outage into a hot
+    // reconnect loop.
+    const delay = Math.min(1000, 50 << Math.min(this.attempt++, 5));
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.connect();
@@ -243,7 +300,7 @@ export class RelayTransport implements Transport {
   private frame(
     text: string,
     socket: WebSocketLike,
-    resolve?: () => void,
+    url: string,
   ): void {
     const frame = parseFrame<ServerFrame>(text);
     if (frame === null) {
@@ -282,8 +339,14 @@ export class RelayTransport implements Transport {
           if (frame.resumed) relay.resumed++;
         }
         this.ever = true;
+        this.round = 0;
+        this.stalled = false;
+        if (relay.url !== null && relay.url !== url) relay.failovers++;
+        relay.url = url;
         this.sink.subscribed({ resumed: frame.resumed });
-        resolve?.();
+        const pending = this.pending;
+        this.pending = undefined;
+        pending?.resolve();
         return;
       }
       case 'watching':
@@ -298,9 +361,31 @@ export class RelayTransport implements Transport {
       case 'position':
         this.advance(parseLsn(frame.lsn));
         return;
+      case 'stalled':
+        // The socket is fine; the relay's own stream is not, so nothing it
+        // watches can be invalidated. One outage — the close a demotion
+        // brings is the same event (specs/relay-ha.md "Demotion").
+        relay.stalls++;
+        this.stalled = true;
+        this.advance(parseLsn(frame.position));
+        this.sink.lost(
+          new Error(frame.reason),
+          `cosmo: the relay's replication stream is down (${frame.reason}) — live results lag until it is back, or until the relay hands over (specs/relay-ha.md)`,
+        );
+        return;
+      case 'streaming':
+        // The stall ended with history intact: the gap arrives as ordinary
+        // transactions, and the app's outage closes.
+        this.stalled = false;
+        this.advance(parseLsn(frame.position));
+        this.sink.subscribed({ resumed: true });
+        return;
       case 'reset':
         relay.resets++;
+        this.stalled = false;
         this.advance(parseLsn(frame.position));
+        // A reset only ever follows a stream that came back, so it ends a
+        // stall as well as marking everything stale.
         this.sink.reset();
         return;
       case 'marks':

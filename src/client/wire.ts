@@ -145,6 +145,23 @@ export interface ResetFrame {
   /** Where history restarts — the app's next `since`. */
   position: string;
 }
+/** The relay's own replication stream is down (specs/relay-ha.md
+ * "Demotion"): nothing it watches can be invalidated until the stream is
+ * back, so the app reports one outage and its read cache stops admitting.
+ * `position` is the head at the stall — everything up to it was decoded and
+ * fanned out, so it advances the resume point like a `position` frame. */
+export interface StalledFrame {
+  t: 'stalled';
+  reason: string;
+  position: string;
+}
+/** The stall ended with history intact: an ordinary reconnect's `resumed:
+ * true`, without a reconnect. A stall that ended with history *lost* sends
+ * `reset` instead. */
+export interface StreamingFrame {
+  t: 'streaming';
+  position: string;
+}
 
 /** pgoutput text, SQL null; an unchanged TOASTed column is null here and
  * listed by index in `unchanged`. */
@@ -220,6 +237,8 @@ export type ServerFrame =
   | WatchingFrame
   | PositionFrame
   | ResetFrame
+  | StalledFrame
+  | StreamingFrame
   | TxFrame
   | MarksFrame;
 

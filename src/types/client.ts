@@ -1192,6 +1192,17 @@ export type Metrics = {
       resumed: number;
       /** `reset` frames: the relay lost history; everything was marked. */
       resets: number;
+      /** The relay URL currently connected; `null` while disconnected.
+       * With a list of URLs it says which relay is leading
+       * (specs/relay-ha.md). */
+      url: string | null;
+      /** Connects that landed on a different URL than the one before —
+       * failovers, as this client saw them. */
+      failovers: number;
+      /** `stalled` frames: the relay's own replication stream went down,
+       * so live results lag and the read cache stops admitting until it is
+       * back. */
+      stalls: number;
       /** Transaction frames received. */
       framesIn: number;
       /** The stream position the client would resume from. */

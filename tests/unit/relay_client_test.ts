@@ -7,7 +7,10 @@
 import type { Sql, TransactionChange, TransactionInfo } from 'postgres';
 import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
-import { RelayTransport } from '../../src/client/relay.ts';
+import {
+  RelayTransport,
+  validateRelayOptions,
+} from '../../src/client/relay.ts';
 import type { TransportSink } from '../../src/client/transport.ts';
 import { newCounters } from '../../src/client/metrics.ts';
 import {
@@ -86,7 +89,7 @@ function sink(): { sink: TransportSink; seen: Recorded } {
         seen.consumed.push({ changes: list, info, marks });
       },
       subscribed: (info) => seen.subscribed.push(info.resumed),
-      lost: (error) => seen.lost.push(error.message),
+      lost: (error, message) => seen.lost.push(message ?? error.message),
       reset: () => seen.resets++,
     },
   };
@@ -101,6 +104,19 @@ function make(token: string | null = 'secret') {
   const counters = newCounters().live;
   const transport = new RelayTransport(
     { url: 'ws://relay.test/v1/stream', token: token ?? undefined },
+    sql,
+    counters,
+  );
+  transport.check();
+  return { transport, counters, ...sink() };
+}
+
+/** A transport over an --ha pair (specs/relay-ha.md). */
+function makePair(urls: string[]) {
+  FakeWebSocket.instances = [];
+  const counters = newCounters().live;
+  const transport = new RelayTransport(
+    { url: urls, token: 'secret' },
     sql,
     counters,
   );
@@ -153,6 +169,9 @@ test('relay client: handshake, frames, watches, reconnect', async () => {
       reconnects: 0,
       resumed: 0,
       resets: 0,
+      url: null,
+      failovers: 0,
+      stalls: 0,
       framesIn: 0,
       positionLsn: null,
       marksIn: 0,
@@ -502,4 +521,155 @@ test('relay client: a caller-supplied driver with its own types declares them', 
   } finally {
     (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
   }
+});
+
+test('relay client: a stalled relay is one outage, ended by streaming', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const { transport, counters, sink: s, seen } = make();
+    const started = transport.start(s);
+    const ws = FakeWebSocket.last();
+    ws.open();
+    ws.frame({ t: 'ready', resumed: false, slot: 's', position: '0/100' });
+    await started;
+
+    // The relay's own stream is down: the socket is fine, but nothing it
+    // watches can be invalidated until the stream is back.
+    ws.frame({ t: 'stalled', reason: 'walsender gone', position: '0/200' });
+    assertEq(seen.lost.length, 1, 'one outage');
+    assert(
+      seen.lost[0].includes("the relay's replication stream is down") &&
+        seen.lost[0].includes('walsender gone'),
+      `the relay's own stream, in its own words: ${seen.lost[0]}`,
+    );
+    assertEq(counters.relay!.stalls, 1, 'counted');
+    assertEq(counters.relay!.positionLsn, '0/200', 'the head still advances');
+
+    // The demotion that follows closes the socket — the same outage, not a
+    // second error (specs/relay-ha.md "Demotion").
+    ws.drop(1012, 'failover');
+    assertEq(seen.lost.length, 1, 'still one outage');
+    await sleep(70);
+    const next = FakeWebSocket.last();
+    assert(next !== ws, 'reconnected');
+    next.open();
+    next.frame({ t: 'ready', resumed: true, slot: 's', position: '0/200' });
+
+    // A stall that heals instead ends with `streaming`: the outage closes
+    // without a reconnect, so the read cache admits again.
+    next.frame({ t: 'stalled', reason: 'again', position: '0/300' });
+    assertEq(counters.relay!.stalls, 2, 'counted again');
+    next.frame({ t: 'streaming', position: '0/400' });
+    assertEq(seen.subscribed, [false, true, true], 'the stream is back');
+    assertEq(counters.relay!.positionLsn, '0/400', 'and the position with it');
+    // …and the next loss is heard, because the latch was released: the
+    // two stalls and this close are three outages, not one.
+    next.drop(1006, '');
+    assertEq(seen.lost.length, 3, 'a real close after a healed stall');
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: a URL list is walked once per attempt', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const a = 'ws://relay-a.test/v1/stream';
+    const b = 'ws://relay-b.test/v1/stream';
+    const { transport, counters, sink: s, seen } = makePair([a, b]);
+    const started = transport.start(s);
+    // The first URL is a standby: it refuses before the handshake, and the
+    // next is tried at once — no backoff inside a round.
+    assertEq(FakeWebSocket.last().url, a, 'first in the list');
+    FakeWebSocket.last().drop(1006, '');
+    assertEq(FakeWebSocket.instances.length, 2, 'straight to the next');
+    assertEq(FakeWebSocket.last().url, b, 'the second');
+    FakeWebSocket.last().open();
+    FakeWebSocket.last().frame({
+      t: 'ready',
+      resumed: false,
+      slot: 's',
+      position: '0/100',
+    });
+    await started;
+    assertEq(counters.relay!.url, b, 'connected to the leader');
+    assertEq(counters.relay!.failovers, 0, 'the first connect is not one');
+
+    // The leader hands over: the round starts where it left off, so the
+    // other URL is tried first and the failover is counted.
+    FakeWebSocket.last().drop(1012, 'failover');
+    assertEq(seen.lost.length, 1, 'one outage');
+    assertEq(FakeWebSocket.last().url, a, 'the other one, at once');
+    FakeWebSocket.last().open();
+    FakeWebSocket.last().frame({
+      t: 'ready',
+      resumed: true,
+      slot: 's',
+      position: '0/200',
+    });
+    assertEq(counters.relay!.url, a, 'the new leader');
+    assertEq(counters.relay!.failovers, 1, 'counted');
+
+    // Both refusing spends the round, and only then is there a backoff.
+    FakeWebSocket.last().drop(1006, '');
+    const spent = FakeWebSocket.instances.length;
+    FakeWebSocket.last().drop(1006, '');
+    assertEq(FakeWebSocket.instances.length, spent, 'the round is spent');
+    await sleep(70);
+    assert(FakeWebSocket.instances.length > spent, 'after the backoff');
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: a whole round of refusals is one setup error', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const a = 'ws://relay-a.test/v1/stream';
+    const b = 'ws://relay-b.test/v1/stream';
+    const { transport, sink: s } = makePair([a, b]);
+    const started = transport.start(s);
+    FakeWebSocket.last().drop(1006, 'boom');
+    FakeWebSocket.last().drop(1006, 'not leader');
+    const error = await started.then(() => null, (e: Error) => e);
+    assert(error !== null, 'rejected');
+    const message = error!.message;
+    assert(
+      message.includes(a) && message.includes(b),
+      `every URL and its reason: ${message}`,
+    );
+    assert(
+      message.includes('does subscribe.relay.url list'),
+      `names the --ha misconfiguration: ${message}`,
+    );
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: the URL list is validated like a single URL', () => {
+  const cases: [string | string[], string][] = [
+    [[], 'empty list'],
+    [['ws://ok/v1/stream', 'nope'], 'is not a URL'],
+    [['http://relay/v1/stream'], 'ws:// or wss://'],
+  ];
+  for (const [url, needle] of cases) {
+    try {
+      validateRelayOptions({ url }, undefined);
+      throw new Error(`expected ${JSON.stringify(url)} to be refused`);
+    } catch (error) {
+      assert(
+        (error as Error).message.includes(needle),
+        `${JSON.stringify(url)}: ${(error as Error).message}`,
+      );
+    }
+  }
+  // …and a good pair passes.
+  validateRelayOptions(
+    { url: ['ws://a/v1/stream', 'wss://b/v1/stream'] },
+    undefined,
+  );
 });

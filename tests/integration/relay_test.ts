@@ -600,6 +600,13 @@ test('B22 relay', async (t) => {
               token: 'env:COSMO_RELAY_TOKEN',
               replayBytes: 1024,
               socketBytes: 1024,
+              // specs/relay-ha.md, read from the file here and overridden
+              // by flags in the run below.
+              ha: false,
+              acquireIntervalMs: 1000,
+              graceMs: 500,
+              takeoverGraceMs: 2000,
+              stallTimeoutMs: 30000,
             },
           }),
         );
@@ -670,6 +677,15 @@ test('B22 relay', async (t) => {
           '4096',
           '--socket-bytes',
           '2048',
+          '--ha',
+          '--acquire-interval',
+          '200',
+          '--grace',
+          '300',
+          '--takeover-grace',
+          '1000',
+          '--stall-timeout',
+          '5000',
         ], { cwd: dir, env });
         await untilSlotStreaming(admin, 'cosmo_relay_cli');
         process.kill(process.pid, 'SIGTERM');
@@ -677,6 +693,7 @@ test('B22 relay', async (t) => {
         assert(result.code === 0, `relay exit: ${result.code}\n${result.err}`);
         assertContains(result.err, 'cosmo relay: started listen=127.0.0.1:');
         assertContains(result.err, 'slot=cosmo_relay_cli');
+        assertContains(result.err, 'ha=on');
         assertContains(result.err, 'SIGTERM — shutting down');
         assertContains(result.err, 'cosmo relay: stopped');
         const drop = await runCli([

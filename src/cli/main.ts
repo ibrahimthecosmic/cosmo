@@ -99,6 +99,19 @@ Options:
                          default 64 MiB).
   --socket-bytes <n>     relay: per-connection backlog cap (config:
                          relay.socketBytes; default 8 MiB).
+  --ha                   relay: stand by when the slot is held and take it
+                         over when it clears, instead of exiting (config:
+                         relay.ha; specs/relay-ha.md).
+  --acquire-interval <ms>
+                         relay: how often a standby polls for the slot
+                         (config: relay.acquireIntervalMs; default 1000).
+  --grace <ms>           relay: decode-everything window at start (config:
+                         relay.graceMs; default 2000).
+  --takeover-grace <ms>  relay: the same window after taking over (config:
+                         relay.takeoverGraceMs; default 10000).
+  --stall-timeout <ms>   relay: how long a leader with no stream keeps
+                         serving before it demotes (config:
+                         relay.stallTimeoutMs; default 30000).
   -h, --help             Show this help.
 `;
 
@@ -253,6 +266,17 @@ export async function main(args: string[]): Promise<number> {
             config.relay?.replayBytes ?? RELAY_DEFAULTS.replayBytes,
           socketBytes: byteFlag(values['socket-bytes'], '--socket-bytes') ??
             config.relay?.socketBytes ?? RELAY_DEFAULTS.socketBytes,
+          ha: values.ha === true || config.relay?.ha === true,
+          acquireIntervalMs:
+            byteFlag(values['acquire-interval'], '--acquire-interval') ??
+              config.relay?.acquireIntervalMs,
+          graceMs: byteFlag(values.grace, '--grace') ?? config.relay?.graceMs,
+          takeoverGraceMs:
+            byteFlag(values['takeover-grace'], '--takeover-grace') ??
+              config.relay?.takeoverGraceMs,
+          stallTimeoutMs:
+            byteFlag(values['stall-timeout'], '--stall-timeout') ??
+              config.relay?.stallTimeoutMs,
           log: console.error,
         });
       }
@@ -412,6 +436,11 @@ function parseCliArgs(args: string[]) {
       temporary: { type: 'boolean' },
       'replay-bytes': { type: 'string' },
       'socket-bytes': { type: 'string' },
+      ha: { type: 'boolean' },
+      'acquire-interval': { type: 'string' },
+      grace: { type: 'string' },
+      'takeover-grace': { type: 'string' },
+      'stall-timeout': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });

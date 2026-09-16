@@ -131,6 +131,9 @@ const m = client.$metrics();
       reconnects: number;    // relay connections re-established after the first
       resumed: number;       // reconnects the relay resumed from its replay buffer
       resets: number;        // `reset` frames: the relay lost history, everything marked
+      url: string | null;    // the relay URL connected (relay-ha.md); null while down
+      failovers: number;     // connects that landed on a different URL than the last
+      stalls: number;        // `stalled` frames: the relay's own stream went down
       framesIn: number;      // transaction frames received
       positionLsn: string | null; // the stream position the client would resume from
       marksIn: number;       // mark frames received (relay-matching.md); 0 in tx mode
@@ -213,6 +216,10 @@ subscription set's size.
 - **`relay.md`**: `live.relay` is the client's half; the relay process itself
   answers `/metrics` (transactions, frames, bytes, connections, disconnects by
   reason, replay buffer, the decode union, per-connection backlog).
+- **`relay-ha.md`**: `live.relay.url` says which relay of a pair is leading,
+  `failovers` counts the handovers this client followed, and `stalls` counts the
+  times its relay reported its own replication stream down — the one outage an
+  app cannot see from the socket.
 - **`relay-matching.md`**: `live.relay`'s last three counters are the matching
   half — mark frames in, marks they carried, registrations held; the relay's
   `/metrics` gains a `matching` block (connections, tables, deduplicated

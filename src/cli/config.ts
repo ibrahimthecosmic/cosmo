@@ -51,6 +51,18 @@ export interface CosmoConfig {
     replayBytes?: number;
     /** Per-connection backlog cap in bytes (default 8 MiB). */
     socketBytes?: number;
+    /** Stand by when the slot is held, and take it over when it clears,
+     * instead of exiting (specs/relay-ha.md). */
+    ha?: boolean;
+    /** How often a standby polls for the slot (default 1000). */
+    acquireIntervalMs?: number;
+    /** Decode-everything window at start (default 2000). */
+    graceMs?: number;
+    /** The same window after taking the slot over (default 10000). */
+    takeoverGraceMs?: number;
+    /** How long a leader with no stream keeps serving before it demotes
+     * (default 30000). */
+    stallTimeoutMs?: number;
   };
 }
 
@@ -158,7 +170,17 @@ function parseConfig(text: string, path: string): CosmoConfig {
         );
       }
     }
-    for (const key of ['replayBytes', 'socketBytes'] as const) {
+    if (r.ha !== undefined && typeof r.ha !== 'boolean') bad('relay.ha');
+    for (
+      const key of [
+        'replayBytes',
+        'socketBytes',
+        'acquireIntervalMs',
+        'graceMs',
+        'takeoverGraceMs',
+        'stallTimeoutMs',
+      ] as const
+    ) {
       if (
         r[key] !== undefined &&
         (typeof r[key] !== 'number' || !Number.isInteger(r[key]) ||

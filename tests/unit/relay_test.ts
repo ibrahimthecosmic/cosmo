@@ -221,7 +221,13 @@ test('relay: routes need the token and answer health and metrics', async () => {
   assert(health.kind === 'response' && health.status === 200, 'healthy');
   assertEq(
     JSON.parse(health.body),
-    { slot: 'cosmo_relay_test', streaming: true, connections: 0 },
+    {
+      role: 'leader',
+      slot: 'cosmo_relay_test',
+      streaming: true,
+      connections: 0,
+      leaderPid: null,
+    },
     'health body',
   );
   const metrics = relay.route(request({ path: '/metrics' }));
@@ -525,14 +531,25 @@ test('relay: the start-up grace decodes everything for reconnecting apps', async
   relay.close();
 });
 
-test('relay: stream loss is silent to apps, a recreated slot resets them', async () => {
+test('relay: a stalled stream tells apps, a recreated slot resets them', async () => {
   const { relay, logs } = await make();
   const a = hello(relay, ['public.posts']);
   await commit(relay, '0/200', [insert(posts, 1)]);
   relay.streamLost(new Error('walsender gone'));
-  assertEq(a.socket.sent.length, 2, 'nothing sent on loss');
+  // The socket is fine; the stream is not, and an app that was not told
+  // would keep serving cached reads no mark can evict (specs/relay-ha.md).
+  assertEq(a.socket.last(), {
+    t: 'stalled',
+    reason: 'walsender gone',
+    position: '0/200',
+  }, 'stalled frame');
+  relay.streamLost(new Error('and again'));
+  assertEq(a.socket.sent.length, 3, 'one stall per outage, not per error');
   relay.streamUp({ slot: 'cosmo_relay_test', resumed: true });
-  assertEq(a.socket.sent.length, 2, 'nothing sent on a resumed reconnect');
+  assertEq(a.socket.last(), {
+    t: 'streaming',
+    position: '0/200',
+  }, 'the stall ended with history intact');
   assert(logs.some((l) => l.includes('resumed — nothing lost')), 'logged');
   relay.streamLost(new Error('again'));
   relay.streamUp({ slot: 'cosmo_relay_test', resumed: false });
@@ -549,6 +566,7 @@ test('relay: stream loss is silent to apps, a recreated slot resets them', async
     headLsn: '0/200',
   }, 'buffer cleared, history restarts at the head');
   assertEq(relay.metrics().outages, 2, 'two outages');
+  assertEq(relay.metrics().stalls, 2, 'each told the apps once');
   relay.close();
 });
 
@@ -654,4 +672,138 @@ test('relay: disconnect kicks, close tells everyone where the stream is', async 
   assertEq(relay.metrics().connections, 0, 'none left');
   relay.close(); // idempotent
   assert(logs.some((l) => l.includes('closed (kicked)')), 'kick logged');
+});
+
+// ---------------------- roles (specs/relay-ha.md) ----------------------
+
+test('relay: a standby serves probes and refuses upgrades', () => {
+  const logs: string[] = [];
+  // Never started: the process is standing by for the slot.
+  const relay = new Relay({
+    slot: 'cosmo_relay_test',
+    token: 'secret',
+    replayBytes: 1 << 20,
+    socketBytes: 1 << 20,
+    log: (line) => logs.push(line),
+  });
+  assert(relay.standby, 'standing by until it holds the slot');
+  relay.observeLeader(4242);
+
+  const health = relay.route(request({}));
+  assert(health.kind === 'response' && health.status === 503, 'not ready');
+  assertEq(
+    JSON.parse(health.body),
+    {
+      role: 'standby',
+      slot: 'cosmo_relay_test',
+      streaming: false,
+      connections: 0,
+      leaderPid: 4242,
+    },
+    'health names the leader, so a probe routes past this process',
+  );
+  // Metrics answer in either role — an operator wants the standby's too.
+  const metrics = relay.route(request({ path: '/metrics' }));
+  assert(metrics.kind === 'response' && metrics.status === 200, 'metrics');
+  const body = JSON.parse(metrics.body);
+  assertEq(body.role, 'standby', 'role');
+  assertEq(body.leaderPid, 4242, 'the pid it is waiting on');
+  assertEq(body.replay, {
+    bytes: 0,
+    frames: 0,
+    baseLsn: '0/0',
+    floorLsn: null,
+    headLsn: '0/0',
+  }, 'no buffer while standing by');
+
+  // The upgrade is refused before the handshake, so the app moves on.
+  const upgrade = relay.route(
+    request({ path: '/v1/stream', upgrade: true, protocols: [SUBPROTOCOL] }),
+  );
+  assert(upgrade.kind === 'response' && upgrade.status === 503, 'not leader');
+  assertEq(
+    JSON.parse(upgrade.body),
+    { error: 'not leader' },
+    'in so many words',
+  );
+  // …but a bad token is still 401: a rotated secret never reads as a role.
+  assertEq(
+    status(relay.route(request({
+      path: '/v1/stream',
+      upgrade: true,
+      protocols: [SUBPROTOCOL],
+      authorization: 'Bearer wrong',
+    }))),
+    401,
+    'authorization first',
+  );
+  // A wrong path is still a wrong path.
+  assertEq(
+    status(relay.route(request({ path: '/nope', upgrade: true }))),
+    404,
+    'path before role',
+  );
+});
+
+test('relay: an acquisition that never led demotes silently', () => {
+  const logs: string[] = [];
+  const relay = new Relay({
+    slot: 'cosmo_relay_test',
+    token: null,
+    replayBytes: 1 << 20,
+    socketBytes: 1 << 20,
+    log: (line) => logs.push(line),
+  });
+  // `start` prepares the buffers before `subscribe` is called; losing the
+  // race undoes it through the same door, but nothing was ever led.
+  relay.start('0/100');
+  relay.demote('acquisition failed');
+  assert(relay.standby, 'back to standing by');
+  assertEq(relay.metrics().demotions, 0, 'it never demoted — it never led');
+  assertEq(
+    relay.metrics().promotions,
+    0,
+    'nor promoted: the stream never came up',
+  );
+  assertEq(logs, [], 'and it says nothing');
+});
+
+test('relay: demote closes connections and leaves nothing behind', async () => {
+  const { relay, logs } = await make();
+  const a = hello(relay, ['public.posts']);
+  await commit(relay, '0/200', [insert(posts, 1)]);
+  assertEq(relay.metrics().role, 'leader', 'leading');
+
+  relay.demote('the slot is now held by pid 7');
+  assertEq(
+    a.socket.closed,
+    { code: 1012, reason: 'failover' },
+    'closed as a service restart: an outage, and the app looks for the leader',
+  );
+  assert(relay.standby, 'standing by again');
+  const after = relay.metrics();
+  assertEq(after.role, 'standby', 'role');
+  assertEq(after.demotions, 1, 'counted');
+  assertEq(after.connections, 0, 'nobody left');
+  assertEq(after.watched, [], 'the decode union is gone');
+  assertEq(after.streaming, false, 'no stream');
+  assertEq(after.replay.headLsn, '0/0', 'no head from a stream it lost');
+  assert(!relay.watches('public', 'posts'), 'and it decodes nothing');
+  assert(
+    logs.some((l) => l.includes('demoted (the slot is now held by pid 7)')),
+    'logged with its reason',
+  );
+
+  // Promotion rebuilds from the slot — a takeover holds the grace longer,
+  // and a connection whose `since` the base covers still resumes.
+  relay.start('0/200', 50);
+  relay.streamUp({ slot: 'cosmo_relay_test', resumed: true });
+  assertEq(relay.metrics().role, 'leader', 'leading again');
+  assertEq(relay.metrics().promotions, 2, 'counted');
+  const b = hello(relay, ['public.posts'], '0/200');
+  assert(b.socket.of('ready')[0].resumed, 'resumed through the handover');
+  assert(relay.watches('public.anything' as string, 'x'), 'the grace is open');
+  await sleep(60);
+  assert(!relay.watches('public', 'other'), 'and it ends on the new clock');
+  relay.close();
 });

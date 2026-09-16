@@ -109,7 +109,9 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 
 `url` must be `ws://` or `wss://`; `token` matches the relay's.
 `subscribe.relay` and `subscribe.slot` are exclusive — a relay-mode client holds
-no slot, so naming one is a `CosmoError` at `createClient`.
+no slot, so naming one is a `CosmoError` at `createClient`. `url` also takes a
+**list**, which is how an app follows a relay pair — see
+[Running a pair](#running-a-pair-failover).
 
 Everything else about live queries is unchanged: `subscribe: true` on any read,
 the same events, the same throttle, self-writes, keyed refreshes, count reuse.
@@ -212,24 +214,118 @@ A quiet app is not left behind: when transactions it does not watch move the
 stream, the relay sends it a position every few seconds, so a reconnect after an
 idle hour still resumes.
 
+## Running a pair (failover)
+
+One relay per slot is a single point of failure: while it is down, every app's
+live results lag. Start two with `--ha` and they take turns instead.
+
+```sh
+# both machines, the same command
+cosmo relay --ha --listen 0.0.0.0:7433 --token env:COSMO_RELAY_TOKEN
+```
+
+The **replication slot is the lock** — Postgres allows exactly one walsender on
+it, so exactly one process can lead and the other waits. The standby holds no
+slot and no stream: it answers `/healthz` with `503` and `{"role":"standby"}`,
+refuses WebSocket upgrades with `503 {"error":"not leader"}`, and polls the slot
+once a second. When the leader lets go, it takes over.
+
+Point apps at both:
+
+```ts
+import process from 'node:process';
+import { createClient } from 'cosmo';
+import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
+
+const paired = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+    subscribe: {
+      relay: {
+        url: [
+          'wss://relay-a.internal/v1/stream',
+          'wss://relay-b.internal/v1/stream',
+        ],
+        token: process.env.COSMO_RELAY_TOKEN,
+      },
+    },
+  },
+);
+```
+
+One attempt tries each URL in order — a standby refuses before the handshake, so
+moving on costs a round trip — and only a whole round of failures waits out the
+backoff. There is no preferred relay: after a failover the old leader is the
+standby, and leadership does not move back on its own. Behind a load balancer
+you can keep a single URL instead and let the readiness probe on `/healthz` do
+the routing; the standby fails it by design.
+
+**A handover keeps history.** The relay acknowledges the slot when it has
+written a transaction to its sockets, so everything an app has not seen is still
+WAL the slot retains. The next leader resumes exactly there, decodes that gap
+under a longer takeover grace (`takeoverGraceMs`, 10 s) and replays it to each
+app from where it was. An app that was connected and current at the failover
+resumes without a reset — watch `$metrics().live.relay.resets` stay put while
+`reconnects` and `failovers` move.
+
+**A leader that goes blind stops serving.** If its own replication stream drops,
+it tells every connected app at once (one `error` per subscription, and the read
+cache stops admitting, since no invalidation can arrive). Then it fences itself:
+as soon as its reconnect finds the slot held by another process — or after
+`stallTimeoutMs` (30 s) with no stream at all — it closes every connection with
+`failover`, ends its pool and goes back to standby. Which signal fires depends
+on how the database went away: a refused connection is reported and the relay
+learns it was replaced within a second, while a connection that is accepted and
+then dropped (a partition) leaves the driver retrying in silence, and the
+timeout is the only signal there is. Nobody is left attached to a relay that
+cannot invalidate anything.
+
+| Flag                 | Config key                | Default | What it sets                                            |
+| -------------------- | ------------------------- | ------- | ------------------------------------------------------- |
+| `--ha`               | `relay.ha`                | off     | Stand by when the slot is held, instead of exiting      |
+| `--acquire-interval` | `relay.acquireIntervalMs` | 1000    | How often a standby asks whether the slot is free       |
+| `--grace`            | `relay.graceMs`           | 2000    | Decode-everything window at start                       |
+| `--takeover-grace`   | `relay.takeoverGraceMs`   | 10000   | The same window after taking over                       |
+| `--stall-timeout`    | `relay.stallTimeoutMs`    | 30000   | How long a leader with no stream serves before demoting |
+
+Two things to know before you rely on it:
+
+- **`wal_sender_timeout` is the failover bound, not the poll interval.** A relay
+  that stops or crashes releases the slot with its TCP connection — tens of
+  milliseconds — but a machine that vanishes without closing the connection
+  holds it until the server times the walsender out, **60 s by default**. Lower
+  `wal_sender_timeout` on the database if you want faster failover.
+- **Both processes must name the same database, publication and slot.** Two
+  relays on two slots are not a pair: they both lead, and the server decodes
+  twice.
+
 ## Health and metrics
 
 Both endpoints take the token as `Authorization: Bearer <token>`.
 
-- `GET /healthz` answers `200 {"slot":"…","streaming":true,"connections":3}`
-  while the relay's replication stream is up and `503` while it is reconnecting
-  — a supervisor's readiness probe.
-- `GET /metrics` answers JSON: `transactions`, `frames`, `bytesOut`,
+- `GET /healthz` answers
+  `200 {"role":"leader","slot":"…","streaming":true,"connections":3,"leaderPid":null}`
+  while the relay's replication stream is up, and `503` while it is reconnecting
+  or while this process is a standby (`"role":"standby"`, with `leaderPid`
+  naming the process that holds the slot) — a supervisor's readiness probe, and
+  the routing signal for a load balancer in front of a pair.
+- `GET /metrics` answers JSON in either role: `role`, `roleSince`, `leaderPid`,
+  `promotions`, `demotions`, `stalls`, `transactions`, `frames`, `bytesOut`,
   `connections`, `disconnects` by reason (`closed`, `protocol`, `backlog`,
-  `shutdown`), `outages`, `lagMs`, `replay` (`bytes`, `frames`, `baseLsn`,
-  `floorLsn`, `headLsn`), `watched` (the tables being decoded, with how many
-  connections watch each) and `clients` (per connection: `watched`,
+  `shutdown`, `failover`), `outages`, `lagMs`, `replay` (`bytes`, `frames`,
+  `baseLsn`, `floorLsn`, `headLsn`), `watched` (the tables being decoded, with
+  how many connections watch each) and `clients` (per connection: `watched`,
   `backlogBytes`, `sinceLsn`, `sentLsn`, `connectedAt`).
 
 `disconnects.backlog` counting up means an app is not draining its socket: the
 relay closes a connection whose unsent bytes exceed `socketBytes` rather than
 let it hold the slot for everyone. On the client, `$metrics().live.relay` has
-`reconnects`, `resumed`, `resets`, `framesIn` and `positionLsn` (see
+`reconnects`, `resumed`, `resets`, `framesIn`, `positionLsn`, and — for a pair —
+`url` (the relay currently connected), `failovers` and `stalls` (see
 [Observability](observability.md)).
 
 ## What you take on
@@ -238,7 +334,8 @@ let it hold the slot for everyone. On the client, `$metrics().live.relay` has
   run it under a supervisor that restarts it. While it is down, every app's live
   results lag and each subscription reports one `error`; when it is back they
   resume. There is no failover to a direct slot — that would quietly bring back
-  the per-instance cost the relay removes.
+  the per-instance cost the relay removes. For failover without waiting for a
+  restart, run two with `--ha` ([Running a pair](#running-a-pair-failover)).
 - **The slot's WAL retention**, as for any durable slot: while the relay is down
   the server keeps WAL for it. Drop it with `subscription-setup
   --drop-slot`

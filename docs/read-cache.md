@@ -153,4 +153,8 @@ Configuring `cache.reads` opens that stream with the client rather than waiting
 for a first subscription.
 
 If the stream cannot be established, cosmo says so once on `console.warn` and
-every read runs uncached. You lose the latency, never the correctness.
+every read runs uncached. You lose the latency, never the correctness. The same
+holds while a stream that was established is down — including when it is the
+_relay's_ own replication stream rather than the app's connection to it: the
+relay reports that outage, so the store empties and admits nothing until
+invalidation can reach it again ([the relay](relay.md)).

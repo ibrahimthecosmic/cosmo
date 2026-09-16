@@ -25,6 +25,8 @@ import {
   type RegisteredFrame,
   type RegisterFrame,
   type ResetFrame,
+  type StalledFrame,
+  type StreamingFrame,
   SUBPROTOCOL,
   tokenFromProtocols,
   type WatchFrame,
@@ -184,6 +186,19 @@ export class ReplayBuffer {
 }
 
 export interface RelayMetrics {
+  /** `standby` until this process takes the slot, and again after it loses
+   * it (specs/relay-ha.md). Without `--ha` it is `leader` from start. */
+  role: 'leader' | 'standby';
+  /** When the current role began (ms). */
+  roleSince: number;
+  /** The pid the acquisition poll last saw holding the slot; null when the
+   * slot is free, unknown, or this process holds it. */
+  leaderPid: number | null;
+  promotions: number;
+  demotions: number;
+  /** Times this relay's own stream dropped under connections that were
+   * told (`stalled`). */
+  stalls: number;
   slot: string;
   streaming: boolean;
   transactions: number;
@@ -268,11 +283,23 @@ export class Relay {
   private streaming = false;
   private connected = false;
   private closed = false;
+  /** Leader once the stream is up (`streamUp`) until `demote()`; a process
+   * that has not taken the slot serves nothing (specs/relay-ha.md "Roles").
+   * Without `--ha` the CLI takes the slot at start and never demotes, so
+   * the standby answers below are unreachable there. */
+  private role: 'leader' | 'standby' = 'standby';
+  private roleSince = Date.now();
+  /** The pid the acquisition poll last saw on the slot, for `/healthz` and
+   * `/metrics`; null when the slot is free or unknown. */
+  private leaderPid: number | null = null;
   private readonly counters = {
     transactions: 0,
     frames: 0,
     bytesOut: 0,
     outages: 0,
+    stalls: 0,
+    promotions: 0,
+    demotions: 0,
     disconnects: {} as Record<string, number>,
   };
 
@@ -287,9 +314,13 @@ export class Relay {
   }
 
   /** The stream is subscribed at `position` (the slot's confirmed point):
-   * history the relay can replay begins after it. Called once, before the
-   * first transaction and before any socket is accepted. */
-  start(position: string): void {
+   * history the relay can replay begins after it. Called before the first
+   * transaction, and — without `--ha` — before any socket is accepted. A
+   * promoted standby calls it again with `graceMs` overridden
+   * (`takeoverGraceMs`, specs/relay-ha.md "Promotion"): a failover's
+   * reconnect is slower than a restart's, and every table is complete from
+   * the base only while the grace lasts. */
+  start(position: string, graceMs = this.graceMs): void {
     this.head = parseLsn(position);
     this.decoded = this.head;
     this.startPosition = this.head;
@@ -298,7 +329,52 @@ export class Relay {
     this.grace = setTimeout(() => {
       this.grace = undefined;
       this.everything = false;
-    }, this.graceMs);
+    }, graceMs);
+  }
+
+  /** This process no longer holds the slot (specs/relay-ha.md "Demotion"):
+   * every connection is closed so its app looks for the new leader, and
+   * every structure the stream filled is dropped. Promotion rebuilds all of
+   * it from the slot, which is why the two roles share nothing — a buffer
+   * or a head from before the gap would replay a hole. */
+  demote(reason: string): void {
+    // An acquisition that lost the race never led: it undoes its `start`
+    // through here, but it did not demote and says nothing.
+    const led = this.role === 'leader';
+    this.role = 'standby';
+    this.roleSince = Date.now();
+    this.streaming = false;
+    this.connected = false;
+    for (const conn of [...this.connections.values()]) {
+      this.drop(conn, 'failover');
+    }
+    for (const entry of this.union.values()) {
+      if (entry.linger !== undefined) clearTimeout(entry.linger);
+    }
+    this.union.clear();
+    this.open.clear();
+    if (this.grace !== undefined) clearTimeout(this.grace);
+    this.grace = undefined;
+    this.everything = false;
+    this.buffer = undefined;
+    this.head = 0n;
+    this.decoded = 0n;
+    this.startPosition = 0n;
+    this.headDate = null;
+    if (!led) return;
+    this.counters.demotions++;
+    this.options.log(`cosmo relay: demoted (${reason}) — standing by`);
+  }
+
+  /** What the acquisition poll saw on the slot (specs/relay-ha.md
+   * "Acquisition"): reported by `/healthz` and `/metrics` so an operator
+   * can see which process leads without reading two logs. */
+  observeLeader(pid: number | null): void {
+    this.leaderPid = pid;
+  }
+
+  get standby(): boolean {
+    return this.role === 'standby';
   }
 
   /** The position a table absent from the decode union is complete from:
@@ -437,6 +513,13 @@ export class Relay {
    * replay buffer restarts. */
   streamUp(info: SubscribeInfo): void {
     this.streaming = true;
+    if (this.role === 'standby') {
+      // The subscribe resolved: this process holds the slot now, and only
+      // now does it serve apps (specs/relay-ha.md "Roles").
+      this.role = 'leader';
+      this.roleSince = Date.now();
+      this.counters.promotions++;
+    }
     if (!this.connected) {
       this.connected = true;
       this.options.log(
@@ -451,7 +534,21 @@ export class Relay {
         info.resumed ? 'resumed — nothing lost' : 'recreated — history lost'
       }`,
     );
-    if (info.resumed) return;
+    // The stall is over. Resumed: the gap arrives as ordinary transactions,
+    // and the app only needs to know it can trust the stream again (its
+    // outage closes, its read cache admits again — specs/relay-ha.md
+    // "Demotion"). Not resumed: `reset` says both at once.
+    if (info.resumed) {
+      const frame: StreamingFrame = {
+        t: 'streaming',
+        position: formatLsn(this.head),
+      };
+      const text = JSON.stringify(frame);
+      for (const conn of [...this.connections.values()]) {
+        if (conn.ready) this.write(conn, text, null);
+      }
+      return;
+    }
     this.buffer!.clear(this.head);
     this.decoded = this.head;
     for (const entry of this.union.values()) entry.since = this.head;
@@ -468,14 +565,27 @@ export class Relay {
 
   /** `onerror`: the fork reports one loss several times; log the outage
    * once, keep every socket open, and let `/healthz` say 503 until the
-   * stream is back. */
+   * stream is back. Every connection is told once (`stalled`): until the
+   * stream is back nothing it watches can be invalidated, and an app that
+   * is not told would keep serving cached reads no mark can evict
+   * (specs/relay-ha.md "Demotion: the stall frame, then the fence"). */
   streamLost(error: Error): void {
     if (!this.streaming) return;
     this.streaming = false;
     this.counters.outages++;
+    this.counters.stalls++;
     this.options.log(
       `cosmo relay: replication stream lost (${error.message}) — reconnecting`,
     );
+    const frame: StalledFrame = {
+      t: 'stalled',
+      reason: error.message,
+      position: formatLsn(this.head),
+    };
+    const text = JSON.stringify(frame);
+    for (const conn of [...this.connections.values()]) {
+      if (conn.ready) this.write(conn, text, null);
+    }
   }
 
   // ---------------------- HTTP ----------------------
@@ -503,6 +613,16 @@ export class Relay {
       if (request.path !== '/v1/stream') {
         return { kind: 'response', status: 404, body: '{"error":"not found"}' };
       }
+      // A standby holds no slot and no stream, so it has nothing to fan
+      // out: refuse before the handshake and let the app try the next URL
+      // it was given (specs/relay-ha.md "Roles").
+      if (this.role === 'standby') {
+        return {
+          kind: 'response',
+          status: 503,
+          body: '{"error":"not leader"}',
+        };
+      }
       if (!request.protocols.includes(SUBPROTOCOL)) {
         return {
           kind: 'response',
@@ -517,9 +637,11 @@ export class Relay {
     }
     if (request.path === '/healthz') {
       const body = JSON.stringify({
+        role: this.role,
         slot: this.options.slot,
         streaming: this.streaming,
         connections: this.connections.size,
+        leaderPid: this.leaderPid,
       });
       return { kind: 'response', status: this.streaming ? 200 : 503, body };
     }
@@ -534,8 +656,14 @@ export class Relay {
   }
 
   metrics(): RelayMetrics {
-    const buffer = this.buffer!;
+    const buffer = this.buffer;
     return {
+      role: this.role,
+      roleSince: this.roleSince,
+      leaderPid: this.leaderPid,
+      promotions: this.counters.promotions,
+      demotions: this.counters.demotions,
+      stalls: this.counters.stalls,
       slot: this.options.slot,
       streaming: this.streaming,
       transactions: this.counters.transactions,
@@ -546,10 +674,12 @@ export class Relay {
       outages: this.counters.outages,
       lagMs: this.headDate === null ? null : Date.now() - this.headDate,
       replay: {
-        bytes: buffer.bytes,
-        frames: buffer.frames,
-        baseLsn: formatLsn(buffer.base),
-        floorLsn: buffer.floor === null ? null : formatLsn(buffer.floor),
+        bytes: buffer?.bytes ?? 0,
+        frames: buffer?.frames ?? 0,
+        baseLsn: formatLsn(buffer?.base ?? 0n),
+        floorLsn: buffer === undefined || buffer.floor === null
+          ? null
+          : formatLsn(buffer.floor),
         headLsn: formatLsn(this.head),
       },
       watched: [...this.union].map(([table, entry]) => ({
@@ -838,7 +968,13 @@ export class Relay {
     if (!this.connections.has(conn.id)) return;
     this.forget(conn, reason);
     conn.socket.close(
-      reason === 'backlog' ? 1013 : reason === 'shutdown' ? 1001 : 1008,
+      reason === 'backlog' ? 1013 : reason === 'shutdown'
+        ? 1001
+        // 1012 Service Restart: the app treats it as an outage and looks
+        // for the leader (specs/relay-ha.md "Demotion").
+        : reason === 'failover'
+        ? 1012
+        : 1008,
       reason,
     );
   }

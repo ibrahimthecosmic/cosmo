@@ -111,7 +111,7 @@ m.live.countsReused; // paginated refreshes that skipped count(*)
 m.live.keyed; // refreshes that re-read only the rows a change touched
 m.live.outages; // replication stream losses
 m.live.lagMs; // now − commit time of the last consumed transaction; null before the first
-m.live.relay; // relay mode only, else null: { reconnects, resumed, resets, framesIn, positionLsn }
+m.live.relay; // relay mode only, else null: { reconnects, resumed, resets, url, failovers, stalls, framesIn, positionLsn }
 ```
 
 Two ratios are worth watching on a live-query deployment: `rides / refreshes`

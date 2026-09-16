@@ -116,6 +116,106 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Relay HA (specs/relay-ha.md, 2026-09-15)
+
+`cosmo relay --ha`: two relay processes take turns on one slot, and a relay-mode
+client takes a list of URLs. Not a backlog item — the backlog was empty; it is
+`relay.md`'s own future work, chosen over a persistent replay buffer, which the
+same pass **closed** rather than deferred.
+
+Why the buffer is closed (the argument the whole design rests on): the relay
+acks the slot on fan-out, so `confirmed_flush_lsn` never runs ahead of what
+every connected app has received. Everything an app has not seen is therefore
+WAL the slot still retains, the next leader resumes exactly there, and the
+start-up grace — when every table is decoded whoever is watching — makes that
+gap complete for every table before it is replayed. Nothing has to cross between
+processes: no shared volume, no file, no mirror. A file would rescue only apps
+that were **already behind** at the failover.
+
+The decisions taken in the interview, all recorded in the spec's table: a cold
+slot-race standby (Postgres allows one walsender per slot, so that is the lock
+and split brain is impossible); clients take a URL list **and** the standby
+refuses upgrades, so a pair works with or without a load balancer; a `stalled`
+frame then a fence, on either `55006` or a stall timeout; a symmetric `--ha`
+flag rather than a new default; a separate, longer takeover grace; a round per
+attempt with no favourite URL.
+
+Probed before the design was fixed (`fork` 3.8.2, the PostGIS container):
+
+- A held slot **rejects the initial `subscribe`** with `55006` in ~13 ms — the
+  fork's backoff loop only runs after an established stream drops.
+- A second `subscribe` **on the same instance** returns the memoized rejection
+  in 0 ms without contacting the server, so acquisition needs a **fresh
+  `postgres()` per attempt** — a standby that reused its instance could never
+  promote.
+- `active_pid` cleared **51 ms** after SIGKILL, and the successor resumed at
+  exactly the dead leader's position. `wal_sender_timeout` (60 s by default) is
+  the real failover bound when a host vanishes without closing TCP.
+- `sql.end()` sets the fork's `ended` flag and stops its reconnect loop — which
+  is why a demotion ends the instance: otherwise the fork would re-acquire the
+  slot behind the new leader and stream into stale in-memory state.
+
+Two hangs the build found, both real outside the tests:
+
+- **A poll must be cancellable.** A connection that is _accepted and then
+  dropped_ (a partition, not a refusal) leaves the driver queueing the query and
+  retrying forever — `connect_timeout` never fires, so a standby waits in
+  silence and blocks its own shutdown. Each poll is now a cancellable query,
+  abandoned after `max(2000, acquireIntervalMs × 3)`; `cancel()` ends it with
+  57014. Ending the pool instead — the first fix tried — raises an unhandled
+  rejection from inside the driver's connect retry, which is fatal on Node. The
+  same asymmetry decides the fence: against a _refused_ database the fork
+  reports every reconnect and the `55006` arrives within a second, while in a
+  partition it reports nothing at all and the stall timeout is the only signal
+  there is. The e2e drives both shapes through one TCP proxy (`cut` for the
+  black hole, `refuse` for the closed port).
+- **The client's backoff overflowed.** `50 << attempt` goes negative at attempt
+  26 (~25 s of outage), so `Math.min(1000, …)` returned a negative delay and the
+  reconnect became a hot loop. The shift is now bounded. Found by a
+  `TimeoutNegativeWarning` in the e2e log, not by a test.
+
+What the build settled beyond the design (all _built_ paragraphs in the spec):
+
+- **A `streaming` frame had to join `stalled`.** Without it an app's outage
+  never closes when the relay's own stream simply comes back, and an open outage
+  means its read cache never admits again.
+- **The `stalled` frame fixes a v0.4 bug in both modes**: a relay whose stream
+  was down told nobody, so a client kept admitting read-cache entries no mark
+  could evict and served them for a full TTL. That is why it is not gated behind
+  `--ha`.
+- **The role flips when the stream is up, not when the attempt begins** — an e2e
+  caught a process reporting itself leader while another still held the slot.
+- **Shutdown waits for an acquisition in flight**; a `subscribe` that resolved
+  after `close()` held the slot for a process that was already gone (found the
+  same way).
+- **The listener now binds before the slot in both modes**, so a bind failure
+  precedes any subscription and the held-slot error closes the listener.
+- The client cannot see a refused upgrade's 503 through the `WebSocket` API, so
+  the setup error names every URL tried and asks the third question — does the
+  list include the leader's address — instead of claiming to detect a standby.
+
+Files: `src/cli/relay.ts` (the `Supervisor` role machine: acquisition loop,
+promotion, the fence, ordered shutdown), `src/relay/mod.ts` (`role`, `demote()`,
+standby routes, the stall/streaming frames, the new counters),
+`src/client/wire.ts` (`StalledFrame`, `StreamingFrame`), `src/client/relay.ts`
+(URL round-robin, stall latch, `url`/`failovers`/`stalls`),
+`src/client/transport.ts` + `src/client/live.ts` (the sink's `message` override,
+and the outage closing on `reset`), `src/cli/config.ts` + `src/cli/main.ts`
+(`ha`, `acquireIntervalMs`, `graceMs`, `takeoverGraceMs`, `stallTimeoutMs`),
+`src/types/client.ts`. Tests: `tests/unit/relay_test.ts` (standby routes,
+demote/promote hygiene), `tests/unit/relay_client_test.ts` (the stall latch, the
+URL round, the one setup error), `tests/integration/relay_ha_test.ts` (a real
+pair: the handover with `resets === 0`, both fences behind a TCP proxy the test
+cuts and resumes). Guide: `docs/relay.md` "Running a pair (failover)".
+
+E2e lesson: the partition cases are only deterministic with the leader's
+Postgres connection behind a **proxy the test controls** — cutting it takes the
+stream and the acquisition polls away without touching the standby, and resuming
+it lets the old leader's own reconnect discover `55006`. Two other traps: a live
+query always answers before the transport connects (wait for
+`$metrics().live.relay.url`, not for the first `data`), and `deno fmt` between
+edits silently un-matches later anchors — format last.
+
 ## The read cache (backlog B30, 2026-09-14)
 
 `specs/read-cache.md`, built. `cache: { reads: { ttl, models } }` holds a

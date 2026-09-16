@@ -5,7 +5,19 @@
 // core (src/relay/mod.ts) is runtime-agnostic; this file is the wiring:
 // config, the start-time checks, the replication subscription, the
 // listener, and an orderly shutdown.
+//
+// With `--ha` (specs/relay-ha.md) it is also the role machine: a process
+// that finds the slot held stands by, polls for it, and takes over when it
+// clears — the slot itself is the lock, since Postgres allows exactly one
+// walsender on it. A leader that loses the stream tells its apps, and then
+// stops serving them rather than leaving them attached to a relay that
+// cannot invalidate anything.
 import postgres from 'postgres';
+import type {
+  SubscribeInfo,
+  TransactionChange,
+  TransactionInfo,
+} from 'postgres';
 import { CliError } from './config.ts';
 import { Relay } from '../relay/mod.ts';
 import type { Parser } from '../client/wire.ts';
@@ -16,6 +28,17 @@ export const RELAY_DEFAULTS = {
   listen: '127.0.0.1:7433',
   replayBytes: 64 * 1024 * 1024,
   socketBytes: 8 * 1024 * 1024,
+  /** How often a standby asks whether the slot is free (specs/relay-ha.md
+   * "Acquisition"). */
+  acquireIntervalMs: 1000,
+  /** Decode-everything window at start (specs/relay.md "Start-up grace"). */
+  graceMs: 2000,
+  /** The same window after a takeover, where the apps' reconnect also has
+   * to notice a dead socket and walk their URL list. */
+  takeoverGraceMs: 10_000,
+  /** How long a leader with no stream keeps serving before it demotes,
+   * when it cannot reach Postgres to learn that it was replaced. */
+  stallTimeoutMs: 30_000,
 };
 
 export interface RelayCommandOptions {
@@ -33,18 +56,25 @@ export interface RelayCommandOptions {
   insecureNoAuth: boolean;
   replayBytes: number;
   socketBytes: number;
+  /** Stand by instead of exiting when the slot is held, and take it over
+   * when it clears (specs/relay-ha.md). */
+  ha?: boolean;
+  acquireIntervalMs?: number;
+  graceMs?: number;
+  takeoverGraceMs?: number;
+  stallTimeoutMs?: number;
   log: (line: string) => void;
   /** Test knobs (specs/relay.md "Filtering and the position watermark"). */
   positionDelayMs?: number;
   lingerMs?: number;
-  graceMs?: number;
 }
 
 export interface RelayHandle {
   hostname: string;
   port: number;
-  /** The slot streaming (the fork's temporary name when `temporary`). */
-  slot: string;
+  /** The slot streaming (the fork's temporary name when `temporary`), or
+   * the configured name while standing by. */
+  readonly slot: string;
   relay: Relay;
   /** Sockets closed, listener down, consumer released, pool ended. */
   close(): Promise<void>;
@@ -75,10 +105,331 @@ function isLoopback(hostname: string): boolean {
     /^127\.\d+\.\d+\.\d+$/.test(hostname);
 }
 
-/** Start the relay: every check the spec lists, then the stream, then the
- * listener. Rejects (CliError) on configuration errors, a missing
- * publication, a held slot, or a bind failure; never exits on stream loss
- * afterwards. */
+type Sql = ReturnType<typeof postgres>;
+
+/** Seconds a connection attempt may take before it fails, on the probe and
+ * on every acquisition: a standby polls a database that may be gone, and a
+ * refused connection should be an answer, not a wait. It does not cover the
+ * connection that is accepted and then dropped — see `abandon`. */
+const CONNECT_TIMEOUT = 5;
+
+/** The driver's query handle, as far as abandoning one needs it (the same
+ * shape `src/client/execute.ts` cancels with). */
+interface Cancelable {
+  cancel(): Promise<void> | void;
+}
+
+/** `55006 object_in_use`: the slot is streaming to another walsender —
+ * the whole verdict a standby needs, and the signal that fences a leader
+ * whose stream is gone (specs/relay-ha.md "Demotion"). */
+function isHeld(error: unknown): boolean {
+  return (error as { code?: string })?.code === '55006';
+}
+
+async function currentPosition(sql: Sql): Promise<string> {
+  const rows = await sql<{ lsn: string }[]>`
+    select pg_current_wal_lsn()::text as lsn
+  `;
+  return rows[0].lsn;
+}
+
+/** The role machine: one process, standby until it holds the slot. Without
+ * `--ha` it promotes once at start or the command fails, and never
+ * demotes — every behaviour of specs/relay.md is unchanged there. */
+class Supervisor {
+  private readonly options: RelayCommandOptions;
+  private readonly probe: Sql;
+  private readonly relay: Relay;
+  private readonly acquireInterval: number;
+  private readonly takeoverGrace: number;
+  private readonly stallTimeout: number;
+  private readonly graceMs: number;
+  private readonly attemptTimeout: number;
+  private stream:
+    | {
+      sql: Sql;
+      unsubscribe: () => void;
+      position: () => string | null;
+      watermark: ReturnType<typeof setInterval>;
+      slot: string;
+    }
+    | undefined;
+  private acquireTimer: ReturnType<typeof setTimeout> | undefined;
+  private stallTimer: ReturnType<typeof setTimeout> | undefined;
+  private closing = false;
+  /** The first attempt of a process that starts with a free slot is a cold
+   * start; every promotion after that is a takeover. */
+  private first = true;
+  /** The pid last logged as holding the slot — the wait is one line per
+   * leader, not one per poll. */
+  private announced = 0;
+  /** A failing poll is logged once, not every interval. */
+  private polling = true;
+  /** The pid the last poll saw holding the slot. */
+  private held = 0;
+  /** An acquisition in flight. Shutdown waits for it: a subscribe that
+   * resolved after `close()` would hold the slot for a process that is
+   * already gone. */
+  private inflight: Promise<unknown> | undefined;
+
+  constructor(options: RelayCommandOptions, probe: Sql, relay: Relay) {
+    this.options = options;
+    this.probe = probe;
+    this.relay = relay;
+    this.acquireInterval = options.acquireIntervalMs ??
+      RELAY_DEFAULTS.acquireIntervalMs;
+    this.graceMs = options.graceMs ?? RELAY_DEFAULTS.graceMs;
+    this.takeoverGrace = options.takeoverGraceMs ??
+      RELAY_DEFAULTS.takeoverGraceMs;
+    this.stallTimeout = options.stallTimeoutMs ?? RELAY_DEFAULTS.stallTimeoutMs;
+    this.attemptTimeout = Math.max(2000, this.acquireInterval * 3);
+  }
+
+  get slot(): string {
+    return this.stream?.slot ?? this.options.slot;
+  }
+
+  /** One acquisition attempt. `held` when someone else has the slot (the
+   * standby's normal answer); anything else throws. */
+  async attempt(): Promise<'promoted' | 'held'> {
+    const grace = this.first ? this.graceMs : this.takeoverGrace;
+    this.first = false;
+    let position: string;
+    if (this.options.temporary) {
+      position = await currentPosition(this.probe);
+    } else {
+      const query = this.probe<
+        { activePid: number | null; lsn: string | null }[]
+      >`
+        select active_pid as "activePid",
+               coalesce(confirmed_flush_lsn, restart_lsn)::text as lsn
+        from pg_replication_slots where slot_name = ${this.options.slot}
+      `;
+      // _Probed:_ a connection that is accepted and then dies — a
+      // partition, or a firewall dropping an established connection —
+      // leaves the driver queueing the query and retrying the connection
+      // forever, so `connect_timeout` never fires and a standby would wait
+      // in silence instead of reporting and retrying. Cancelling the query
+      // rejects it (57014) at once; the CancelRequest's own promise is
+      // swallowed, as everywhere else an unhandled rejection would be fatal
+      // on Node (specs/cancellation.md).
+      const hung = setTimeout(() => {
+        Promise.resolve((query as unknown as Cancelable).cancel()).catch(
+          () => {},
+        );
+      }, this.attemptTimeout);
+      let slots: { activePid: number | null; lsn: string | null }[];
+      try {
+        slots = await query;
+      } finally {
+        clearTimeout(hung);
+      }
+      if (slots.length > 0 && slots[0].activePid !== null) {
+        this.held = slots[0].activePid;
+        this.relay.observeLeader(this.held);
+        return 'held';
+      }
+      this.relay.observeLeader(null);
+      // deno-coverage-ignore-start -- a slot row without a position exists
+      // only for the instant between CREATE_REPLICATION_SLOT and its first
+      // confirmation, which no sequencing can time
+      position = slots.length > 0 && slots[0].lsn !== null
+        ? slots[0].lsn
+        : await currentPosition(this.probe);
+      // deno-coverage-ignore-stop
+    }
+    // A fresh instance per attempt: the fork memoizes its first connect, so
+    // a reused one answers every later subscribe with the same rejection
+    // and could never promote (specs/relay-ha.md "Acquisition", probed).
+    const sql = this.instance();
+    this.relay.start(position, grace);
+    try {
+      const handle = await sql.subscribe(
+        'transaction',
+        (changes: AsyncIterable<TransactionChange>, info: TransactionInfo) =>
+          this.relay.consume(changes, info),
+        (info: SubscribeInfo) => this.up(info),
+        (error: Error) => this.down(error),
+        this.options.temporary ? undefined : { slot: this.options.slot },
+      );
+      const watermark = setInterval(() => {
+        if (handle.position !== null) this.relay.advance(handle.position);
+      }, this.options.positionDelayMs ?? 5000);
+      this.stream = {
+        sql,
+        unsubscribe: () => handle.unsubscribe(),
+        position: () => handle.position,
+        watermark,
+        slot: handle.slot,
+      };
+      return 'promoted';
+    } catch (error) {
+      // The start is undone: nothing was consumed, and a standby must hold
+      // no buffer or head from a stream it never had.
+      this.relay.demote('acquisition failed');
+      await sql.end({ timeout: 1 }).catch(() => {});
+      // deno-coverage-ignore-start -- the slot was free at the pre-check and
+      // taken before START_REPLICATION: a race no sequencing can time. The
+      // standby's ordinary answer comes from the pre-check above.
+      if (isHeld(error)) return 'held';
+      // deno-coverage-ignore-stop
+      throw error;
+    }
+  }
+
+  /** Stand by: poll for the slot, take it when it is free. */
+  schedule(): void {
+    // deno-coverage-ignore-start -- both guards are shutdown races: a timer
+    // whose callback was already queued when `close()` cleared it, and a
+    // demotion landing on a tick's own reschedule. No sequencing can time
+    // either; without them a closing process could take the slot it is
+    // about to abandon.
+    if (this.closing || this.acquireTimer !== undefined) return;
+    // deno-coverage-ignore-stop
+    this.acquireTimer = setTimeout(() => {
+      this.acquireTimer = undefined;
+      void this.tick();
+    }, this.acquireInterval);
+  }
+
+  private async tick(): Promise<void> {
+    // deno-coverage-ignore-start -- the same race, seen from the callback.
+    if (this.closing || this.stream !== undefined) return;
+    // deno-coverage-ignore-stop
+    const attempt = this.attempt();
+    this.inflight = attempt;
+    try {
+      const result = await attempt;
+      this.polling = true;
+      if (result === 'promoted') {
+        this.announced = 0;
+        return;
+      }
+      if (this.held !== this.announced) {
+        this.announced = this.held;
+        this.options.log(this.waiting());
+      }
+    } catch (error) {
+      // A standby never exits on a database error: it is the process that
+      // exists for when something is wrong (specs/relay-ha.md).
+      if (this.polling) {
+        this.polling = false;
+        this.options.log(
+          `cosmo relay: standing by — cannot take the slot (${
+            (error as Error).message
+          })`,
+        );
+      }
+    } finally {
+      this.inflight = undefined;
+    }
+    this.schedule();
+  }
+
+  /** The standby's one-line status, shared by the start and the poll. */
+  waiting(): string {
+    return `cosmo relay: standing by — slot ${this.options.slot} is held by pid ${this.held}`;
+  }
+
+  private up(info: SubscribeInfo): void {
+    this.disarm();
+    this.relay.streamUp(info);
+  }
+
+  /** The fork reports the loss, then every failed reconnect. The first
+   * tells the apps (the core's `stalled`); under `--ha` each one is also a
+   * chance to learn that the slot has moved. */
+  private down(error: Error): void {
+    this.relay.streamLost(error);
+    if (this.options.ha !== true || this.stream === undefined) return;
+    if (isHeld(error)) {
+      // Which process has it is the next poll's news; this one only needs
+      // to stop serving.
+      this.demote('the slot is now held by another process');
+      return;
+    }
+    if (this.stallTimer !== undefined) return;
+    this.stallTimer = setTimeout(() => {
+      this.stallTimer = undefined;
+      this.demote(
+        `no replication stream for ${Math.round(this.stallTimeout / 1000)}s`,
+      );
+    }, this.stallTimeout);
+  }
+
+  private disarm(): void {
+    if (this.stallTimer === undefined) return;
+    clearTimeout(this.stallTimer);
+    this.stallTimer = undefined;
+  }
+
+  /** Stop serving and go back to standby. Ending the instance is the fence
+   * (probed): it sets the fork's `ended` flag, so its reconnect loop stops
+   * instead of re-acquiring the slot behind the new leader's back. */
+  private demote(reason: string): void {
+    const dying = this.stream!;
+    this.stream = undefined;
+    this.disarm();
+    clearInterval(dying.watermark);
+    this.relay.demote(reason);
+    dying.unsubscribe();
+    void dying.sql.end({ timeout: 1 }).catch(() => {});
+    this.schedule();
+  }
+
+  private instance(): Sql {
+    return postgres(this.options.url, {
+      max: 1,
+      prepare: false,
+      connect_timeout: CONNECT_TIMEOUT,
+      publications: this.options.publication,
+      subscribe_raw: true,
+      // The decode union: only what some connection watches is ever
+      // decoded; asked per change, so a table joining the union counts
+      // from its next change on.
+      subscribe_tables: (schema: string, table: string) =>
+        this.relay.watches(schema, table),
+    });
+  }
+
+  /** Shutdown step one: no more acquiring, every connection learns the
+   * final position and is closed. Any attempt in flight is waited for
+   * first, so the stream it may have just taken is one `release()` tears
+   * down rather than one that outlives the process. */
+  async shutdown(): Promise<void> {
+    this.closing = true;
+    clearTimeout(this.acquireTimer);
+    this.acquireTimer = undefined;
+    this.disarm();
+    // An attempt in flight is bounded by its own cancel timer, so this
+    // waits seconds at worst even when the database is gone.
+    await this.inflight?.catch(() => {});
+    this.inflight = undefined;
+    this.relay.close(this.stream?.position() ?? null);
+  }
+
+  /** Shutdown step two, after the listener is down: consumer released,
+   * pools ended. */
+  async release(): Promise<void> {
+    const dying = this.stream;
+    this.stream = undefined;
+    if (dying !== undefined) {
+      clearInterval(dying.watermark);
+      dying.unsubscribe();
+      await dying.sql.end();
+    }
+    // Destroyed rather than drained: a standby's pool may be retrying
+    // against a database that accepts and drops connections, where a
+    // graceful `end()` never returns (probed). Nothing is in flight —
+    // `shutdown()` settled the acquisition first.
+    await this.probe.end({ timeout: 0 });
+  }
+}
+
+/** Start the relay: every check the spec lists, then the listener, then the
+ * slot. Rejects (CliError) on configuration errors, a missing publication,
+ * a held slot (without `--ha`), or a bind failure; never exits on stream
+ * loss afterwards. */
 export async function startRelay(
   options: RelayCommandOptions,
 ): Promise<RelayHandle> {
@@ -100,22 +451,18 @@ export async function startRelay(
       `cosmo relay: slot "${options.slot}" is not a valid replication slot name — use lowercase letters, digits and underscores, 1–63 characters`,
     );
   }
-  // The instance comes first so the relay can borrow its parser table: a
+  if (options.ha === true && options.temporary) {
+    throw new CliError(
+      'cosmo relay: --ha needs a durable slot — a temporary slot dies with the process that made it, so there is nothing for a standby to take over (specs/relay-ha.md)',
+    );
+  }
+  // The probe instance runs the start-time checks, the acquisition polls
+  // and the start position, and lends the relay its parser table: a
   // matching connection's values are canonicalized with the very functions
-  // the app uses (specs/relay-matching.md). The decode-union closure reads
-  // `relay` lazily — it is only called once the stream runs.
-  // The union predicate is installed once the relay exists; nothing calls
-  // it before the stream runs.
-  let watches: (schema: string, table: string) => boolean = () => false;
-  const sql = postgres(options.url, {
+  // the app uses (specs/relay-matching.md).
+  const probe = postgres(options.url, {
     max: 1,
-    prepare: false,
-    publications: options.publication,
-    subscribe_raw: true,
-    // The decode union: only what some connection watches is ever decoded;
-    // asked per change, so a table joining the union counts from its next
-    // change on.
-    subscribe_tables: (schema: string, table: string) => watches(schema, table),
+    connect_timeout: CONNECT_TIMEOUT,
   });
   const relay = new Relay({
     slot: options.temporary ? '(temporary)' : options.slot,
@@ -126,13 +473,14 @@ export async function startRelay(
     lingerMs: options.lingerMs,
     graceMs: options.graceMs,
     log: options.log,
-    parsers: (sql.options as unknown as {
+    parsers: (probe.options as unknown as {
       parsers: Readonly<Record<number, Parser>>;
     }).parsers,
   });
-  watches = (schema, table) => relay.watches(schema, table);
+  let listener: Listener | undefined;
+  const supervisor = new Supervisor(options, probe, relay);
   try {
-    const publications = await sql`
+    const publications = await probe`
       select 1 from pg_publication where pubname = ${options.publication}
     `;
     if (publications.length === 0) {
@@ -140,41 +488,9 @@ export async function startRelay(
         `cosmo relay: publication "${options.publication}" does not exist in this database — run \`cosmo subscription-setup --publication ${options.publication}\` once`,
       );
     }
-    let position: string;
-    if (options.temporary) {
-      position = await currentPosition(sql);
-    } else {
-      const slots = await sql<
-        { activePid: number | null; lsn: string | null }[]
-      >`
-        select active_pid as "activePid",
-               coalesce(confirmed_flush_lsn, restart_lsn)::text as lsn
-        from pg_replication_slots where slot_name = ${options.slot}
-      `;
-      if (slots.length > 0 && slots[0].activePid !== null) {
-        throw new CliError(
-          `cosmo relay: replication slot "${options.slot}" is already streaming to pid ${
-            slots[0].activePid
-          } — another relay is running on it; stop it, or configure a different relay.slot`,
-        );
-      }
-      // deno-coverage-ignore-start -- a slot row without a position exists
-      // only for the instant between CREATE_REPLICATION_SLOT and its first
-      // confirmation, which no sequencing can time
-      position = slots.length > 0 && slots[0].lsn !== null
-        ? slots[0].lsn
-        : await currentPosition(sql);
-      // deno-coverage-ignore-stop
-    }
-    relay.start(position);
-    const handle = await sql.subscribe(
-      'transaction',
-      (changes, info) => relay.consume(changes, info),
-      (info) => relay.streamUp(info),
-      (error) => relay.streamLost(error),
-      options.temporary ? undefined : { slot: options.slot },
-    );
-    let listener: Listener;
+    // The listener comes up in either role, so a readiness probe works from
+    // the first second and a promotion never rebinds the port
+    // (specs/relay-ha.md "Roles").
     try {
       listener = await serve({
         hostname,
@@ -183,56 +499,51 @@ export async function startRelay(
         accept: (socket) => relay.connect(socket),
       });
     } catch (error) {
-      handle.unsubscribe();
       throw new CliError(
         `cosmo relay: cannot listen on ${options.listen}: ${
           (error as Error).message
         }`,
       );
     }
+    const state = await supervisor.attempt();
+    if (state === 'held') {
+      if (options.ha !== true) {
+        throw new CliError(
+          `cosmo relay: replication slot "${options.slot}" is already streaming to pid ${relay.metrics().leaderPid} — another relay is running on it; stop it, configure a different relay.slot, or pass --ha to stand by and take over when it clears`,
+        );
+      }
+      options.log(supervisor.waiting());
+      supervisor.schedule();
+    }
     options.log(
-      `cosmo relay: started listen=${listener.hostname}:${listener.port} slot=${handle.slot} publication=${options.publication} auth=${
+      `cosmo relay: started listen=${listener.hostname}:${listener.port} slot=${supervisor.slot} publication=${options.publication} auth=${
         options.token === null ? 'none' : 'token'
-      }`,
+      }${options.ha === true ? ' ha=on' : ''}`,
     );
-    // The position the stream confirms moves without a transaction (the
-    // fork confirms keepalives on a quiet stream); connections learn it on
-    // the watermark cadence so their resume points stay valid across a relay
-    // restart. No statement: the fork's handle reports it.
-    const poll = setInterval(() => {
-      if (handle.position !== null) relay.advance(handle.position);
-    }, options.positionDelayMs ?? 5000);
     let closing: Promise<void> | undefined;
+    const done = listener;
     return {
-      hostname: listener.hostname,
-      port: listener.port,
-      slot: handle.slot,
+      hostname: done.hostname,
+      port: done.port,
+      get slot() {
+        return supervisor.slot;
+      },
       relay,
       close: () => {
         closing ??= (async () => {
-          clearInterval(poll);
-          relay.close(handle.position);
-          await listener.close();
-          handle.unsubscribe();
-          await sql.end();
+          await supervisor.shutdown();
+          await done.close();
+          await supervisor.release();
           options.log('cosmo relay: stopped');
         })();
         return closing;
       },
     };
   } catch (error) {
-    await sql.end();
+    await listener?.close();
+    await probe.end().catch(() => {});
     throw error;
   }
-}
-
-async function currentPosition(
-  sql: ReturnType<typeof postgres>,
-): Promise<string> {
-  const rows = await sql<{ lsn: string }[]>`
-    select pg_current_wal_lsn()::text as lsn
-  `;
-  return rows[0].lsn;
 }
 
 /** The command: run until SIGINT/SIGTERM, then shut down in order. */

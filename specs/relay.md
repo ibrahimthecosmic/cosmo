@@ -69,7 +69,10 @@ as future work, not built.
   (`subscriptions.md` "The tree holds no rows").
 - **No high availability in v1.** Exactly one relay per slot; if it is down,
   apps degrade loudly and recover when it returns. A supervisor restarts it;
-  leader election is not built.
+  leader election is not built. _Amended 2026-09-15:_ a pair of relays that take
+  turns on one slot is designed in [`relay-ha.md`](relay-ha.md) as an opt-in
+  `--ha` mode — the slot stays owned by exactly one process at a time, which is
+  what this non-goal was protecting.
 - **No fallback to a direct slot.** A relay-mode client that cannot reach the
   relay does not open its own replication connection — that would silently
   reintroduce the per-instance cost this spec removes.
@@ -375,6 +378,8 @@ Relay → app:
 { "t": "watching", "position": "0/…" }
 { "t": "position", "lsn": "0/…" }
 { "t": "reset", "reason": "slot recreated", "position": "0/…" }
+{ "t": "stalled", "reason": "walsender gone", "position": "0/…" } // relay-ha.md
+{ "t": "streaming", "position": "0/…" }                           // relay-ha.md
 {
   "t": "tx",
   "xid": 12345,
@@ -496,6 +501,12 @@ const client = createClient<Models>({
 
 ```jsonc
 {
+  "role": "leader", // relay-ha.md; "standby" before this process takes the slot
+  "roleSince": 1757203200000,
+  "leaderPid": null, // the pid holding the slot, while standing by
+  "promotions": 1,
+  "demotions": 0,
+  "stalls": 0, // times this relay's own stream dropped under its apps
   "slot": "cosmo_relay_cosmo",
   "streaming": true,
   "transactions": 1204, // consumed (filtered-empty ones included)
@@ -642,10 +653,22 @@ kick.
   client. Share groups stay per app; tables carrying dynamic membership
   conjuncts ride "rows mode" and are matched by the app as today. The `tx` frame
   stays the default and the fallback.
-- **Relay HA**: a standby that takes the slot when the leader's `active_pid`
-  clears; apps with two relay URLs.
-- **Persistent replay buffer** across relay restarts (a file-backed ring), so a
-  relay upgrade with more retained than the grace covers does not reset.
+- ~~**Relay HA**~~ — **landed 2026-09-15** as [`relay-ha.md`](relay-ha.md): a
+  standby that takes the slot when the leader's `active_pid` clears, apps with a
+  list of relay URLs, and a `stalled` frame plus a fence so a leader that lost
+  the stream stops serving. The `stalled` frame ships in both modes.
+- ~~**Persistent replay buffer** across relay restarts (a file-backed ring)~~ —
+  **closed 2026-09-15**, not deferred. The durable slot already re-delivers what
+  a current app is missing: the ack is fan-out, so `confirmed_flush_lsn` never
+  runs ahead of what every connected app received, and the next leader (or the
+  restarted one) re-decodes that gap under the start-up grace and replays it. A
+  file would rescue only apps that were **already behind** when the process went
+  away — disconnected, or closed for `backlog` — and only where both processes
+  share a volume; the other residual reset, a `since` lagging a keepalive
+  advance inside the watermark interval, is not a buffering problem at all. A
+  reset is correct over-invalidation, so the trade is a crash-safe on-disk ring
+  against one refresh burst for apps that were already behind. Reopen if a
+  deployment shows those resets mattering (`relay-ha.md` "Out of scope").
 - **Browser consumers**: a per-user authorization layer (which tables, which
   rows) that a shared bearer token cannot provide.
 - **Prometheus exposition** on `/metrics` behind an `Accept` header.

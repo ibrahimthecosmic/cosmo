@@ -847,8 +847,13 @@ export class LiveEngine {
     await transport.start({
       consume: (changes, info, marks) => this.consume(changes, info, marks),
       subscribed: (info) => this.onSubscribed(info.resumed),
-      lost: (error) => this.onStreamError(error),
-      reset: () => this.markAllStale(),
+      lost: (error, message) => this.onStreamError(error, message),
+      reset: () => {
+        // The relay's stream is back (it recreated the slot): the outage
+        // closes with the reset that reports it (specs/relay-ha.md).
+        this.outage = false;
+        this.markAllStale();
+      },
     });
     // stop() ran while the transport was coming up (an instance client that
     // disconnected at once): the transport releases what it just opened.
@@ -897,7 +902,7 @@ export class LiveEngine {
     this.readCache?.clear();
   }
 
-  private onStreamError(error: Error): void {
+  private onStreamError(error: Error, message?: string): void {
     // The fork reports one loss several times — the stream's own error, then
     // every failed reestablish attempt. A subscription hears the outage once,
     // in cosmo's words, with the driver's error attached; the recovery is the
@@ -909,7 +914,8 @@ export class LiveEngine {
     // and admits nothing until it is back (specs/read-cache.md).
     this.readCache?.clear();
     const wrapped = new CosmoError(
-      `cosmo: ${this.options.transport.kind} lost (${error.message}) — reconnecting; live results lag until the stream is back`,
+      message ??
+        `cosmo: ${this.options.transport.kind} lost (${error.message}) — reconnecting; live results lag until the stream is back`,
       { cause: error },
     );
     for (const state of this.byId.values()) {

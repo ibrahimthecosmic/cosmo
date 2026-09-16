@@ -131,6 +131,12 @@ test('config: wrongly-typed keys error by name', async () => {
     [{ relay: { token: 5 } }, '"relay.token"'],
     [{ relay: { replayBytes: '64M' } }, '"relay.replayBytes"'],
     [{ relay: { socketBytes: 0 } }, '"relay.socketBytes"'],
+    // specs/relay-ha.md keys
+    [{ relay: { ha: 'yes' } }, '"relay.ha"'],
+    [{ relay: { acquireIntervalMs: 0 } }, '"relay.acquireIntervalMs"'],
+    [{ relay: { graceMs: 1.5 } }, '"relay.graceMs"'],
+    [{ relay: { takeoverGraceMs: '10s' } }, '"relay.takeoverGraceMs"'],
+    [{ relay: { stallTimeoutMs: null } }, '"relay.stallTimeoutMs"'],
   ];
   for (const [config, needle] of cases) {
     writeConfig(dir, config);

@@ -30,8 +30,12 @@ export interface TransportSink {
   /** The stream is (re-)established; `resumed` says whether history was
    * kept across a reconnect (specs/durable-slots.md "Reconnect semantics"). */
   subscribed(info: { resumed: boolean }): void;
-  /** The stream failed; reported once per outage by the sink. */
-  lost(error: Error): void;
+  /** The stream failed; reported once per outage by the sink. `message`
+   * replaces the sink's own wording, for an outage that is not this
+   * transport's connection — a relay whose own replication stream is down
+   * (specs/relay-ha.md "Demotion"), where the socket is fine and nothing
+   * is reconnecting. */
+  lost(error: Error, message?: string): void;
   /** History is gone without a reconnect (the relay's `reset` frame). */
   reset(): void;
 }
