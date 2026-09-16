@@ -269,6 +269,48 @@ from the slot. That is why the two states share no structures.
 Without `--ha` nothing above the stall frame happens: sockets stay open,
 `/healthz` says 503, and the process waits for its own stream, as today.
 
+### Step-down: a planned handover
+
+Every demotion so far has one trigger: something went wrong. A planned move —
+draining a node, rolling a config change, upgrading one process at a time — has
+no reason to wait for a stall, and SIGTERM is a blunt instrument for it: it
+takes the listener down with the slot, so an app pointed at that URL alone has
+nowhere to go until the process comes back.
+
+```sh
+curl -fsS -XPOST -H "Authorization: Bearer $COSMO_RELAY_TOKEN" \
+  http://relay-a.internal:7433/v1/step-down
+# {"role":"standby","slot":"cosmo_relay_cosmo","position":"0/1A2B3C4D"}
+```
+
+`POST /v1/step-down` runs exactly the demotion the fence runs — no `stalled`
+frame (nothing stalled), every connection closed with 1012 `failover`, the
+subscription released and the instance ended, which is what frees `active_pid` —
+and then **holds off**: for `stepDownHoldMs` (default 10 s) this process does
+not attempt the slot again, so the standby's poll is the one that takes it.
+After the hold it polls like any other standby, so a "pair" of one takes its own
+slot back rather than leaving the database unrelayed.
+
+The listener stays up throughout, in the standby's role: `/healthz` answers
+`503`, `/metrics` reports `role: "standby"`, and `/v1/stream` refuses upgrades
+with `503 not leader` — so an app holding both URLs finds the other process on
+its first reconnect, which is the same path a failover takes. The response body
+carries the position this leader was at: what the next one resumes from, and
+what an operator can watch appear in the other process's log.
+
+Two refusals, both `409`, because both mean "this changes nothing":
+
+- **`{"error":"step-down needs --ha"}`** — a process without the flag has no
+  acquisition loop, so stepping it down would leave the database with no relay
+  at all. Stopping it is the operation that process supports.
+- **`{"error":"not leader","leaderPid":…}`** — it is already standing by. An
+  operator can therefore POST to every process in the pair and read which one
+  acted, without knowing beforehand which leads.
+
+It is a `POST`, not a `GET`: it changes who serves. Like every other endpoint it
+takes the token, and it is on the same listener — a second admin port would be a
+second thing to secure for one call an operator makes by hand.
+
 ### The client: a list of relay URLs
 
 ```ts
@@ -304,11 +346,12 @@ subscribe: {
 
 ### Endpoints, health and metrics
 
-| Endpoint     | Leader streaming | Leader stalled | Standby                                     |
-| ------------ | ---------------- | -------------- | ------------------------------------------- |
-| `/healthz`   | `200`            | `503`          | `503`                                       |
-| `/metrics`   | `200`            | `200`          | `200` (role, leaderPid, counters)           |
-| `/v1/stream` | upgrade          | upgrade        | `503 {"error":"not leader"}` — no handshake |
+| Endpoint             | Leader streaming | Leader stalled | Standby                                     |
+| -------------------- | ---------------- | -------------- | ------------------------------------------- |
+| `/healthz`           | `200`            | `503`          | `503`                                       |
+| `/metrics`           | `200`            | `200`          | `200` (role, leaderPid, counters)           |
+| `/v1/stream`         | upgrade          | upgrade        | `503 {"error":"not leader"}` — no handshake |
+| `POST /v1/step-down` | `200`            | `200`          | `409 {"error":"not leader"}`                |
 
 `/healthz`'s body is the same shape in every cell —
 `{"role","slot","streaming","connections","leaderPid"}` — so one probe tells a
@@ -332,14 +375,15 @@ URL than the previous one.
     "acquireIntervalMs": 1000,
     "graceMs": 2000, // was a test knob; now configurable
     "takeoverGraceMs": 10000,
-    "stallTimeoutMs": 30000
+    "stallTimeoutMs": 30000,
+    "stepDownHoldMs": 10000 // after a step-down, leave the slot alone this long
   }
 }
 ```
 
 Flags mirror them: `--ha`, `--acquire-interval`, `--grace`, `--takeover-grace`,
-`--stall-timeout`. `lingerMs` and `positionDelayMs` stay test knobs — nothing in
-this spec moves them.
+`--stall-timeout`, `--step-down-hold`. `lingerMs` and `positionDelayMs` stay
+test knobs — nothing in this spec moves them.
 
 `--ha --temporary` is refused at start: a temporary slot dies with the session
 that made it, so there is nothing for a standby to take over.
@@ -359,6 +403,9 @@ that made it, so there is nothing for a standby to take over.
 - **Both relays must point at the same database, publication and slot.** Two
   relays on two slots are not a pair — they are two decoders, each correct, each
   costing what the relay exists to save.
+- **Move leadership on purpose with `POST /v1/step-down`** (above) rather than
+  by stopping the leader: the listener stays up to answer `503 not leader`,
+  which is how an app holding one URL still gets told to look elsewhere.
 
 ## Decisions
 
@@ -379,6 +426,8 @@ that made it, so there is nothing for a standby to take over.
 | Standby errors          | Never exit; keep polling                             | A standby exists for the case where something is wrong. Only start-time configuration is fatal, as it is for a leader.                                    |
 | Hung polls              | Cancelled after `max(2 s, interval × 3)`             | _Probed:_ a connection accepted and then dropped leaves the driver queueing forever, so a poll that cannot be cancelled is a standby that never reports.  |
 | Persistent buffer       | Not built — see "Out of scope"                       | The slot re-delivers everything a current app is missing; a file would rescue only apps already behind, and only when both relays share a volume.         |
+| Step-down               | `POST /v1/step-down`, the fence's own teardown       | A planned handover and a fence differ in the trigger, not the work; reusing the path means one demotion to reason about and one to test.                  |
+| Step-down hold-off      | `stepDownHoldMs`, default 10 s, then poll again      | Without it the stepping-down process races the standby for the slot it just released. After the hold a lone process takes its own slot back.              |
 
 ## Edge cases
 
@@ -398,6 +447,14 @@ that made it, so there is nothing for a standby to take over.
 - **Postgres down for everyone**: the leader stalls and demotes; both processes
   poll; apps report one outage each and retry. When the database returns, one
   wins the race and the other logs its pid.
+- **Step-down with no standby running**: the process holds the slot off for
+  `stepDownHoldMs` and then takes it back. Apps see one outage instead of
+  waiting for an operator — the same shape as a relay restart.
+- **Step-down on a process that is not leading**: `409` naming the pid its last
+  poll saw; nothing moves, and the operator's script can POST to both.
+- **Step-down between `onsubscribe` and the role machine recording the stream**:
+  `409`, because there is no stream to release yet; the caller retries. The
+  window is one `await` wide.
 - **The standby's own connection drops**: it keeps polling; a failed poll is
   logged once, not per interval, and is not an exit.
 - **A demoted leader re-acquires later**: allowed and safe — promotion rebuilds
@@ -458,9 +515,10 @@ that made it, so there is nothing for a standby to take over.
   problem at all. A reset is correct over-invalidation, so the trade is a
   crash-safe on-disk ring against one refresh burst for apps that were already
   behind. Reopen if a deployment shows those resets mattering.
-- **A step-down endpoint** (`POST /v1/step-down`) for planned maintenance, over
-  the existing `Relay.disconnect` primitive. Today the move is to SIGTERM the
-  leader.
+- ~~**A step-down endpoint** (`POST /v1/step-down`) for planned maintenance~~ —
+  **landed 2026-09-16** ("Step-down: a planned handover", above): the fence's
+  own teardown behind an authenticated `POST`, followed by a hold-off so the
+  standby is the process that takes the slot.
 - **Failback and preference**: pinning leadership to a particular process or
   zone once it is healthy again.
 - **Three or more relays**: nothing prevents it — all but one stand by — but
@@ -470,9 +528,12 @@ that made it, so there is nothing for a standby to take over.
 
 - Modules. `src/cli/relay.ts` grows the role machine: a `Supervisor` that owns
   the probe instance, the acquisition loop (cancellable, bounded), promotion,
-  the fence and an ordered shutdown, and wires the fork's `onerror` to both
-  `relay.streamLost` and that fence. `src/relay/mod.ts` gains `role`,
-  `demote()`, `observeLeader()`, the standby route answers and the new counters;
+  the fence, the step-down (`stepDown()`: the same `demote()`, plus a
+  `holdUntil` the acquisition timer reads) and an ordered shutdown, and wires
+  the fork's `onerror` to both `relay.streamLost` and that fence. The core
+  reaches the step-down through `RelayOptions.stepDown`, which `startRelay`
+  passes only under `--ha`. `src/relay/mod.ts` gains `role`, `demote()`,
+  `observeLeader()`, the standby route answers and the new counters;
   `streamLost` sends the `stalled` frames and `streamUp` the `streaming` one,
   and `start(position, graceMs)` takes the grace to use, so promotion differs
   from a cold start by one argument. `src/client/wire.ts` gains the two frame
@@ -485,6 +546,8 @@ that made it, so there is nothing for a standby to take over.
 - The two roles share no structures, so `demote()` must leave the core in the
   state a fresh process has — the unit suite asserts that by promoting a demoted
   core and comparing `/metrics` against a fresh one.
+- The step-down endpoint builds its response body **before** calling the
+  handler: the demotion resets the head it reports.
 - Tests. **Unit** (no Postgres): the standby route table (503 shapes, health and
   metrics by role, 401 before 503, 404 before the role); demote closing every
   connection with 1012 and leaving the state a fresh process has, then promoting
@@ -505,7 +568,12 @@ that made it, so there is nothing for a standby to take over.
   leader's own reconnect find `55006` and demote; then a second leader with a
   short `stallTimeoutMs` demoting on the timeout alone, its app closed with 1012
   `failover`, the failing poll reported once, and the demoted process
-  re-acquiring the slot when the database comes back.
+  re-acquiring the slot when the database comes back. **Step-down**: the
+  endpoint's two refusals (no `--ha`, and a standby) in the unit route table,
+  and in the pair's e2e a `POST /v1/step-down` that hands leadership over with
+  `resets === 0` on a connected client — the same acceptance the fence has —
+  while the stepped-down process stands by for its hold and the standby's
+  `/metrics` reports the promotion.
 - Coverage: `src/relay/` and `src/cli/` are gated at 100 % line and branch; the
   new paths join it. The Node listener halves stay `deno-coverage-ignore` ranges
   exercised by `pnpm test`, as today.

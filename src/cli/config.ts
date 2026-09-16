@@ -63,6 +63,9 @@ export interface CosmoConfig {
     /** How long a leader with no stream keeps serving before it demotes
      * (default 30000). */
     stallTimeoutMs?: number;
+    /** How long a process that stepped down leaves the slot alone, so the
+     * standby takes it (default 10000). */
+    stepDownHoldMs?: number;
   };
 }
 
@@ -179,6 +182,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
         'graceMs',
         'takeoverGraceMs',
         'stallTimeoutMs',
+        'stepDownHoldMs',
       ] as const
     ) {
       if (

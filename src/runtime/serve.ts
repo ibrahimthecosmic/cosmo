@@ -29,7 +29,9 @@ export interface Listener {
   close(): Promise<void>;
 }
 
-const JSON_HEADERS = { 'content-type': 'application/json' };
+function headersOf(route: Extract<Route, { kind: 'response' }>) {
+  return { 'content-type': route.contentType ?? 'application/json' };
+}
 
 function protocolsOf(header: string | null | undefined): string[] {
   if (header === null || header === undefined) return [];
@@ -80,6 +82,7 @@ function requestOf(
     method,
     path: new URL(url, 'http://relay').pathname,
     authorization: header('authorization') ?? null,
+    accept: header('accept') ?? null,
     protocols: protocolsOf(header('sec-websocket-protocol')),
     upgrade: (header('upgrade') ?? '').toLowerCase() === 'websocket',
   };
@@ -127,7 +130,7 @@ function serveDeno(
           if (route.kind === 'response') {
             return new Response(route.body, {
               status: route.status,
-              headers: JSON_HEADERS,
+              headers: headersOf(route),
             });
           }
           const { socket, response } = deno.upgradeWebSocket(request, {
@@ -186,9 +189,9 @@ async function serveNode(options: ServeOptions): Promise<Listener> {
       ),
     );
     // A non-upgrade request never routes to an upgrade.
-    const { status, body } = route as Extract<Route, { kind: 'response' }>;
-    response.writeHead(status, JSON_HEADERS);
-    response.end(body);
+    const answer = route as Extract<Route, { kind: 'response' }>;
+    response.writeHead(answer.status, headersOf(answer));
+    response.end(answer.body);
   });
   server.on('upgrade', (request, socket, head) => {
     const route = options.route(
@@ -204,7 +207,7 @@ async function serveNode(options: ServeOptions): Promise<Listener> {
     if (route.kind === 'response') {
       socket.write(
         `HTTP/1.1 ${route.status} ${STATUS_CODES[route.status] ?? ''}\r\n` +
-          `Content-Type: application/json\r\n` +
+          `Content-Type: ${route.contentType ?? 'application/json'}\r\n` +
           `Content-Length: ${Buffer.byteLength(route.body)}\r\n` +
           `Connection: close\r\n\r\n${route.body}`,
       );

@@ -224,6 +224,10 @@ test('relay HA', async (t) => {
         acquireIntervalMs: 100,
         takeoverGraceMs: 5000,
         stallTimeoutMs: 30_000,
+        // Long enough that the other process is certainly the one that takes
+        // the slot (it polls every 100 ms), short enough to hand it back
+        // inside one step.
+        stepDownHoldMs: 1000,
       };
       const wsUrl = (handle: { hostname: string; port: number }) =>
         `ws://${handle.hostname}:${handle.port}/v1/stream`;
@@ -340,6 +344,84 @@ test('relay HA', async (t) => {
         );
 
         await t.step(
+          'a step-down hands the slot over, and takes it back',
+          async () => {
+            const post = (handle: { hostname: string; port: number }) =>
+              fetch(`http://${handle.hostname}:${handle.port}/v1/step-down`, {
+                method: 'POST',
+                headers: { authorization: `Bearer ${TOKEN}` },
+              });
+            const before = client.$metrics().live.relay;
+            const stepped = await post(a);
+            assert(stepped.status === 200, `step-down → ${stepped.status}`);
+            const body = await stepped.json();
+            assert(body.role === 'standby', `body role ${body.role}`);
+            assert(
+              typeof body.position === 'string' && body.slot === SLOT,
+              `body names the slot and position: ${JSON.stringify(body)}`,
+            );
+            assert(a.relay.standby, 'it stands by at once, before the reply');
+            // Its listener stays up in the standby's role, so an app pointed
+            // at that URL alone is told to look elsewhere.
+            const refused = await upgrade(a.hostname, a.port, TOKEN);
+            assertContains(refused, 'not leader');
+            const again = await post(a);
+            assert(again.status === 409, `second step-down → ${again.status}`);
+            assertContains((await again.json()).error, 'not leader');
+
+            // The hold-off is what makes the *standby* the one that takes it.
+            await until(() => !b.relay.standby, 'the standby takes the slot');
+            assert(
+              a.relay.metrics().demotions === 1 &&
+                b.relay.metrics().promotions === 1,
+              'one demotion here, one promotion there',
+            );
+            await admin`insert into labels (name) values ('ha-stepdown')`;
+            await sub.until(
+              (rows) => rows.some((row: Loose) => row.name === 'ha-stepdown'),
+              'the new leader invalidates',
+            );
+            const moved = client.$metrics().live.relay;
+            assert(
+              moved.url === wsUrl(b) && moved.failovers === 1,
+              `the app followed: ${moved.url}, ${moved.failovers} failover(s)`,
+            );
+            assert(
+              moved.resets === before.resets,
+              `a planned handover keeps history (resets: ${moved.resets})`,
+            );
+
+            // And back: b steps down while a is already out of its hold, so
+            // a is the one that takes the slot and the pair is as it began.
+            const back = await post(b);
+            assert(back.status === 200, `step-down back → ${back.status}`);
+            await admin`insert into labels (name) values ('ha-stepback')`;
+            await until(
+              () => !a.relay.standby,
+              'the first process leads again',
+            );
+            await sub.until(
+              (rows) => rows.some((row: Loose) => row.name === 'ha-stepback'),
+              'the write committed during the second handover still lands',
+            );
+            const home = client.$metrics().live.relay;
+            assert(
+              home.url === wsUrl(a) && home.failovers === 2,
+              `back on the first relay: ${home.url}`,
+            );
+            assert(
+              home.resets === before.resets,
+              `and still no reset (${home.resets})`,
+            );
+            assert(
+              a.relay.metrics().promotions === 2 &&
+                b.relay.metrics().demotions === 1,
+              "the counters tell the same story from the relays' side",
+            );
+          },
+        );
+
+        await t.step(
           'the leader stops, the standby takes over, nothing resets',
           async () => {
             const before = client.$metrics().live.relay;
@@ -362,12 +444,15 @@ test('relay HA', async (t) => {
               after.url === wsUrl(b),
               `moved to the new leader: ${after.url}`,
             );
-            assert(after.failovers === 1, `counted once: ${after.failovers}`);
+            assert(
+              after.failovers === before.failovers + 1,
+              `counted once more than the step-down's two: ${after.failovers}`,
+            );
             assert(after.reconnects >= 1, 'and it did reconnect');
             assert(
-              b.relay.metrics().promotions === 1 &&
+              b.relay.metrics().promotions === 2 &&
                 b.relay.metrics().role === 'leader',
-              'the standby is the leader now',
+              'the standby is the leader now (its second promotion)',
             );
           },
         );

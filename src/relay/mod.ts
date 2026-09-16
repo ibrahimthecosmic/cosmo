@@ -34,6 +34,11 @@ import {
 } from '../client/wire.ts';
 import { decodeRegistration } from '../client/registration.ts';
 import { type MatchCounters, MatchRegistry } from './match.ts';
+import {
+  PROMETHEUS_CONTENT_TYPE,
+  renderPrometheus,
+  wantsPrometheus,
+} from './prometheus.ts';
 
 /** What the core needs from a WebSocket, on either runtime. */
 export interface RelaySocket {
@@ -79,6 +84,12 @@ export interface RelayOptions {
    * uses (specs/relay-matching.md). Absent refuses matching, which is what
    * the unit fakes want. */
   parsers?: Readonly<Record<number, Parser>>;
+  /** Hand the slot back and stand by (specs/relay-ha.md "Step-down"): what
+   * `POST /v1/step-down` calls. Absent — no `--ha` — makes the endpoint a
+   * 409, because a process with no acquisition loop that stepped down
+   * would leave the database with no relay at all. False answers the same
+   * 409: the caller found no stream to give up after all. */
+  stepDown?: (reason: string) => boolean;
 }
 
 export interface HttpRequest {
@@ -86,15 +97,28 @@ export interface HttpRequest {
   path: string;
   /** The `Authorization` header, if any. */
   authorization: string | null;
+  /** The `Accept` header, if any: a scraper asking for `text/plain` gets
+   * `/metrics` as a Prometheus exposition instead of JSON. */
+  accept?: string | null;
   /** `Sec-WebSocket-Protocol` entries of an upgrade request. */
   protocols: readonly string[];
   upgrade: boolean;
 }
 
 export type Route =
-  | { kind: 'response'; status: number; body: string }
+  | {
+    kind: 'response';
+    status: number;
+    body: string;
+    /** `application/json` when absent. */
+    contentType?: string;
+  }
   /** Accept the upgrade, selecting `protocol`. */
   | { kind: 'upgrade'; protocol: string };
+
+/** `POST /v1/clients/<id>/disconnect` — the kick endpoint over
+ * `Relay.disconnect`. */
+const KICK = /^\/v1\/clients\/(\d+)\/disconnect$/;
 
 interface Connection {
   id: number;
@@ -234,6 +258,16 @@ export interface RelayMetrics {
 }
 
 const TABLE_NAME = /^[^.\s]+\.[^.\s]+$/;
+
+/** The one method a path takes; the body names it so a script that used the
+ * wrong verb reads the answer rather than guessing. */
+function methodNotAllowed(allowed: string): Route {
+  return {
+    kind: 'response',
+    status: 405,
+    body: `{"error":"${allowed} only"}`,
+  };
+}
 
 function intersects(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   for (const item of a) if (b.has(item)) return true;
@@ -632,10 +666,8 @@ export class Relay {
       }
       return { kind: 'upgrade', protocol: SUBPROTOCOL };
     }
-    if (request.method !== 'GET') {
-      return { kind: 'response', status: 405, body: '{"error":"GET only"}' };
-    }
     if (request.path === '/healthz') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
       const body = JSON.stringify({
         role: this.role,
         slot: this.options.slot,
@@ -646,13 +678,75 @@ export class Relay {
       return { kind: 'response', status: this.streaming ? 200 : 503, body };
     }
     if (request.path === '/metrics') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
+      const metrics = this.metrics();
+      // A scraper that asked for text gets the exposition; everyone else —
+      // curl, an operator's fetch, `$metrics()`-shaped tooling — keeps the
+      // JSON this endpoint has always answered with.
+      if (wantsPrometheus(request.accept ?? null)) {
+        return {
+          kind: 'response',
+          status: 200,
+          body: renderPrometheus(metrics),
+          contentType: PROMETHEUS_CONTENT_TYPE,
+        };
+      }
+      return { kind: 'response', status: 200, body: JSON.stringify(metrics) };
+    }
+    if (request.path === '/v1/step-down') {
+      if (request.method !== 'POST') return methodNotAllowed('POST');
+      return this.stepDown();
+    }
+    const kick = KICK.exec(request.path);
+    if (kick !== null) {
+      if (request.method !== 'POST') return methodNotAllowed('POST');
+      const id = Number(kick[1]);
+      if (!this.disconnect(id)) {
+        return {
+          kind: 'response',
+          status: 404,
+          body: '{"error":"no such connection"}',
+        };
+      }
       return {
         kind: 'response',
         status: 200,
-        body: JSON.stringify(this.metrics()),
+        body: JSON.stringify({ disconnected: id }),
       };
     }
     return { kind: 'response', status: 404, body: '{"error":"not found"}' };
+  }
+
+  /** Planned handover (specs/relay-ha.md "Step-down"): give the slot up so
+   * the standby takes it, rather than SIGTERMing the leader. Refused where
+   * it would leave nobody serving — a process with no acquisition loop, or
+   * one that is already standing by. */
+  private stepDown(): Route {
+    if (this.options.stepDown === undefined) {
+      return {
+        kind: 'response',
+        status: 409,
+        body:
+          '{"error":"step-down needs --ha","detail":"without it this process has no acquisition loop, so stepping down would leave the database with no relay"}',
+      };
+    }
+    // The position before the demotion clears it: what the next leader
+    // resumes from, and what an operator watches move on the other process.
+    const body = JSON.stringify({
+      role: 'standby',
+      slot: this.options.slot,
+      position: formatLsn(this.head),
+    });
+    if (
+      this.role === 'standby' || !this.options.stepDown('step-down requested')
+    ) {
+      return {
+        kind: 'response',
+        status: 409,
+        body: `{"error":"not leader","leaderPid":${this.leaderPid}}`,
+      };
+    }
+    return { kind: 'response', status: 200, body };
   }
 
   metrics(): RelayMetrics {

@@ -39,6 +39,9 @@ export const RELAY_DEFAULTS = {
   /** How long a leader with no stream keeps serving before it demotes,
    * when it cannot reach Postgres to learn that it was replaced. */
   stallTimeoutMs: 30_000,
+  /** How long a process that stepped down leaves the slot alone, so the
+   * standby is the one that takes it (specs/relay-ha.md "Step-down"). */
+  stepDownHoldMs: 10_000,
 };
 
 export interface RelayCommandOptions {
@@ -63,6 +66,7 @@ export interface RelayCommandOptions {
   graceMs?: number;
   takeoverGraceMs?: number;
   stallTimeoutMs?: number;
+  stepDownHoldMs?: number;
   log: (line: string) => void;
   /** Test knobs (specs/relay.md "Filtering and the position watermark"). */
   positionDelayMs?: number;
@@ -143,6 +147,7 @@ class Supervisor {
   private readonly acquireInterval: number;
   private readonly takeoverGrace: number;
   private readonly stallTimeout: number;
+  private readonly stepDownHold: number;
   private readonly graceMs: number;
   private readonly attemptTimeout: number;
   private stream:
@@ -171,6 +176,9 @@ class Supervisor {
    * resolved after `close()` would hold the slot for a process that is
    * already gone. */
   private inflight: Promise<unknown> | undefined;
+  /** Until when this process leaves the slot alone after stepping down —
+   * the window in which the standby takes it. */
+  private holdUntil = 0;
 
   constructor(options: RelayCommandOptions, probe: Sql, relay: Relay) {
     this.options = options;
@@ -182,6 +190,8 @@ class Supervisor {
     this.takeoverGrace = options.takeoverGraceMs ??
       RELAY_DEFAULTS.takeoverGraceMs;
     this.stallTimeout = options.stallTimeoutMs ?? RELAY_DEFAULTS.stallTimeoutMs;
+    this.stepDownHold = options.stepDownHoldMs ??
+      RELAY_DEFAULTS.stepDownHoldMs;
     this.attemptTimeout = Math.max(2000, this.acquireInterval * 3);
   }
 
@@ -289,7 +299,7 @@ class Supervisor {
     this.acquireTimer = setTimeout(() => {
       this.acquireTimer = undefined;
       void this.tick();
-    }, this.acquireInterval);
+    }, Math.max(this.acquireInterval, this.holdUntil - Date.now()));
   }
 
   private async tick(): Promise<void> {
@@ -361,6 +371,27 @@ class Supervisor {
     if (this.stallTimer === undefined) return;
     clearTimeout(this.stallTimer);
     this.stallTimer = undefined;
+  }
+
+  /** A planned handover (specs/relay-ha.md "Step-down"): stop serving, and
+   * leave the slot alone for `stepDownHoldMs` so the standby's poll is the
+   * one that takes it. False when this process is not leading after all —
+   * then the endpoint answers 409 and nothing moves. */
+  stepDown(reason: string): boolean {
+    // deno-coverage-ignore-start -- the relay turns leader when the
+    // subscribe's `onsubscribe` fires, a moment before `attempt()` records
+    // the stream; a request landing inside that window is a race no
+    // sequencing can time. Refusing it is what a standby's answer is.
+    if (this.stream === undefined) return false;
+    // deno-coverage-ignore-stop
+    this.holdUntil = Date.now() + this.stepDownHold;
+    this.options.log(
+      `cosmo relay: ${reason} — handing the slot over, leaving it alone for ${
+        Math.round(this.stepDownHold / 1000)
+      }s`,
+    );
+    this.demote(reason);
+    return true;
   }
 
   /** Stop serving and go back to standby. Ending the instance is the fence
@@ -464,6 +495,10 @@ export async function startRelay(
     max: 1,
     connect_timeout: CONNECT_TIMEOUT,
   });
+  // The supervisor owns the role machine and is built from the relay, so
+  // the step-down endpoint reaches it through this binding — assigned on
+  // the next line, long before a listener exists to call it.
+  let supervisor: Supervisor;
   const relay = new Relay({
     slot: options.temporary ? '(temporary)' : options.slot,
     token: options.token,
@@ -476,9 +511,14 @@ export async function startRelay(
     parsers: (probe.options as unknown as {
       parsers: Readonly<Record<number, Parser>>;
     }).parsers,
+    // Only an `--ha` process has somewhere to step down to; without the
+    // acquisition loop the endpoint refuses (specs/relay-ha.md).
+    stepDown: options.ha === true
+      ? (reason: string) => supervisor.stepDown(reason)
+      : undefined,
   });
   let listener: Listener | undefined;
-  const supervisor = new Supervisor(options, probe, relay);
+  supervisor = new Supervisor(options, probe, relay);
   try {
     const publications = await probe`
       select 1 from pg_publication where pubname = ${options.publication}

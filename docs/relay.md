@@ -284,6 +284,28 @@ then dropped (a partition) leaves the driver retrying in silence, and the
 timeout is the only signal there is. Nobody is left attached to a relay that
 cannot invalidate anything.
 
+**Moving leadership on purpose.** To drain a machine or roll a config change,
+ask the leader to hand over rather than stopping it:
+
+```sh
+curl -fsS -XPOST -H "Authorization: Bearer $COSMO_RELAY_TOKEN" \
+  http://relay-a.internal:7433/v1/step-down
+# {"role":"standby","slot":"cosmo_relay_cosmo","position":"0/1A2B3C4D"}
+```
+
+It runs the same handover a failover does — apps are closed and find the other
+relay on their next connect, history intact — and then leaves the slot alone for
+`stepDownHoldMs` (10 s) so the standby is the process that takes it. Afterwards
+it polls like any standby, so if you step down the only relay you have, it takes
+its own slot back after the hold instead of leaving the database unrelayed. The
+listener stays up throughout, answering `503 {"error":"not leader"}`, which is
+how an app that knows only that URL is told to look elsewhere.
+
+Stepping down a process started without `--ha` is refused (`409`) — it has no
+way back to leading, so stopping it is the operation it supports — and so is
+stepping down a standby, which answers `409 {"error":"not leader"}` and the pid
+it last saw. Point the call at both processes and read which one acted.
+
 | Flag                 | Config key                | Default | What it sets                                            |
 | -------------------- | ------------------------- | ------- | ------------------------------------------------------- |
 | `--ha`               | `relay.ha`                | off     | Stand by when the slot is held, instead of exiting      |
@@ -291,6 +313,7 @@ cannot invalidate anything.
 | `--grace`            | `relay.graceMs`           | 2000    | Decode-everything window at start                       |
 | `--takeover-grace`   | `relay.takeoverGraceMs`   | 10000   | The same window after taking over                       |
 | `--stall-timeout`    | `relay.stallTimeoutMs`    | 30000   | How long a leader with no stream serves before demoting |
+| `--step-down-hold`   | `relay.stepDownHoldMs`    | 10000   | How long a stepped-down process leaves the slot alone   |
 
 Two things to know before you rely on it:
 
@@ -305,7 +328,7 @@ Two things to know before you rely on it:
 
 ## Health and metrics
 
-Both endpoints take the token as `Authorization: Bearer <token>`.
+Every endpoint takes the token as `Authorization: Bearer <token>`.
 
 - `GET /healthz` answers
   `200 {"role":"leader","slot":"…","streaming":true,"connections":3,"leaderPid":null}`
@@ -320,6 +343,33 @@ Both endpoints take the token as `Authorization: Bearer <token>`.
   `baseLsn`, `floorLsn`, `headLsn`), `watched` (the tables being decoded, with
   how many connections watch each) and `clients` (per connection: `watched`,
   `backlogBytes`, `sinceLsn`, `sentLsn`, `connectedAt`).
+
+**Scraping it.** Send an `Accept` naming a text format and the same numbers come
+back as a Prometheus exposition instead:
+
+```sh
+curl -fsS -H "Authorization: Bearer $COSMO_RELAY_TOKEN" \
+     -H 'Accept: text/plain' http://relay:7433/metrics
+# cosmo_relay_leader 1
+# cosmo_relay_connections 3
+# cosmo_relay_disconnects_total{reason="backlog"} 1
+# cosmo_relay_watchers{table="public.posts"} 2
+# …
+```
+
+Every name is prefixed `cosmo_relay_`, counters end in `_total`, and a
+Prometheus scrape config needs nothing but the bearer token. Anything that does
+not ask for text — curl's own `*/*`, a dashboard reading JSON — gets the JSON
+above, unchanged. Two things are only in the JSON: the LSNs (a 64-bit position
+is not a float; `cosmo_relay_replay_span_bytes` is the part you can alert on)
+and the per-connection rows, whose ids churn —
+`cosmo_relay_client_backlog_bytes_max` carries what a backlog alert needs.
+
+**Kicking a connection.** `POST /v1/clients/<id>/disconnect` (the `id` from
+`clients` in `/metrics`) closes one socket. The app reconnects within a second
+and resumes from the replay buffer, so nothing is invalidated — it is the way to
+force a re-handshake, after a token rotation or for a connection stuck behind a
+proxy, without restarting the relay under everyone else.
 
 `disconnects.backlog` counting up means an app is not draining its socket: the
 relay closes a connection whose unsent bytes exceed `socketBytes` rather than

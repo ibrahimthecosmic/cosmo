@@ -12,10 +12,16 @@ import { assert, assertEq } from './util.ts';
 import {
   type HttpRequest,
   Relay,
+  type RelayMetrics,
   type RelaySocket,
   ReplayBuffer,
   type SocketHandlers,
 } from '../../src/relay/mod.ts';
+import {
+  PROMETHEUS_CONTENT_TYPE,
+  renderPrometheus,
+  wantsPrometheus,
+} from '../../src/relay/prometheus.ts';
 import { parseListen } from '../../src/cli/relay.ts';
 import {
   parseFrame,
@@ -162,6 +168,7 @@ function request(over: Partial<HttpRequest>): HttpRequest {
     method: 'GET',
     path: '/healthz',
     authorization: 'Bearer secret',
+    accept: null,
     protocols: [],
     upgrade: false,
     ...over,
@@ -807,3 +814,263 @@ test('relay: demote closes connections and leaves nothing behind', async () => {
   assert(!relay.watches('public', 'other'), 'and it ends on the new clock');
   relay.close();
 });
+
+// ------------- admin endpoints and the exposition (specs/relay.md) -------
+
+test('relay: the kick endpoint closes one connection by id', async () => {
+  const { relay } = await make();
+  const peer = hello(relay, ['public.posts']);
+  assertEq(
+    status(relay.route(request({ path: '/v1/clients/1/disconnect' }))),
+    405,
+    'a kick is not a GET',
+  );
+  assertEq(
+    JSON.parse(
+      (relay.route(request({ path: '/v1/clients/1/disconnect' })) as {
+        body: string;
+      }).body,
+    ),
+    { error: 'POST only' },
+    'the 405 names the method it takes',
+  );
+  const kicked = relay.route(
+    request({ method: 'POST', path: '/v1/clients/1/disconnect' }),
+  );
+  assert(kicked.kind === 'response' && kicked.status === 200, 'kicked');
+  assertEq(JSON.parse(kicked.body), { disconnected: 1 }, 'the body names it');
+  assertEq(
+    peer.socket.closed,
+    { code: 1008, reason: 'kicked' },
+    'the same close Relay.disconnect has always sent',
+  );
+  assertEq(
+    relay.metrics().disconnects,
+    { kicked: 1 },
+    'counted by reason, like every other close',
+  );
+  assertEq(
+    status(relay.route(
+      request({ method: 'POST', path: '/v1/clients/1/disconnect' }),
+    )),
+    404,
+    'kicking it twice finds nothing',
+  );
+  assertEq(
+    status(relay.route(
+      request({ method: 'POST', path: '/v1/clients/none/disconnect' }),
+    )),
+    404,
+    'an id that is not a number is not a route at all',
+  );
+});
+
+test('relay: step-down needs --ha, a leader, and a stream', async () => {
+  const { relay } = await make();
+  assertEq(
+    status(relay.route(request({ path: '/v1/step-down' }))),
+    405,
+    'a step-down is not a GET either',
+  );
+  const noHa = relay.route(request({ method: 'POST', path: '/v1/step-down' }));
+  assert(noHa.kind === 'response' && noHa.status === 409, 'no --ha');
+  assertEq(
+    JSON.parse(noHa.body).error,
+    'step-down needs --ha',
+    'because stepping down with no acquisition loop leaves no relay at all',
+  );
+
+  const asked: string[] = [];
+  const { relay: pair } = await make({
+    stepDown: (reason: string) => {
+      asked.push(reason);
+      return true;
+    },
+  });
+  const done = pair.route(request({ method: 'POST', path: '/v1/step-down' }));
+  assert(done.kind === 'response' && done.status === 200, 'leader steps down');
+  assertEq(
+    JSON.parse(done.body),
+    { role: 'standby', slot: 'cosmo_relay_test', position: '0/100' },
+    'the body carries the position the next leader resumes from',
+  );
+  assertEq(asked, ['step-down requested'], 'the supervisor was asked once');
+
+  // A supervisor that finds no stream to release (the subscribe resolved
+  // but the role machine has not recorded it) reads as "not leader".
+  const { relay: racing } = await make({ stepDown: () => false });
+  racing.observeLeader(77);
+  const refused = racing.route(
+    request({ method: 'POST', path: '/v1/step-down' }),
+  );
+  assert(refused.kind === 'response' && refused.status === 409, 'refused');
+  assertEq(
+    JSON.parse(refused.body),
+    { error: 'not leader', leaderPid: 77 },
+    'and names the pid it last saw',
+  );
+
+  // A standby never reaches the handler.
+  const standby = new Relay({
+    slot: 'cosmo_relay_test',
+    token: 'secret',
+    replayBytes: 1 << 20,
+    socketBytes: 1 << 20,
+    log: () => {},
+    stepDown: () => {
+      throw new Error('a standby must not be asked to step down');
+    },
+  });
+  assertEq(
+    status(standby.route(request({ method: 'POST', path: '/v1/step-down' }))),
+    409,
+    'standing by already',
+  );
+});
+
+test('relay: /metrics answers Prometheus only when asked', async () => {
+  const { relay } = await make();
+  const json = relay.route(request({ path: '/metrics', accept: '*/*' }));
+  assert(json.kind === 'response' && json.contentType === undefined, 'JSON');
+  JSON.parse(json.body); // a wildcard accept is still the JSON it always was
+  const text = relay.route(request({
+    path: '/metrics',
+    accept:
+      'application/openmetrics-text;version=1.0.0,text/plain;version=0.0.4;q=0.5,*/*;q=0.1',
+  }));
+  assert(text.kind === 'response' && text.status === 200, 'exposition');
+  assertEq(text.contentType, PROMETHEUS_CONTENT_TYPE, 'content type');
+  assert(
+    text.body.includes('# TYPE cosmo_relay_leader gauge\ncosmo_relay_leader 1'),
+    `the leader gauge is in:\n${text.body}`,
+  );
+  assertEq(
+    [
+      wantsPrometheus(null),
+      wantsPrometheus('*/*'),
+      wantsPrometheus('application/json'),
+      wantsPrometheus('TEXT/PLAIN'),
+      wantsPrometheus('application/openmetrics-text'),
+    ],
+    [false, false, false, true, true],
+    'only a named text format asks for the exposition',
+  );
+});
+
+test('relay: the exposition renders every family and skips the empty', () => {
+  const full: RelayMetrics = {
+    role: 'leader',
+    roleSince: 1757203200000,
+    leaderPid: 4242,
+    promotions: 1,
+    demotions: 0,
+    stalls: 2,
+    slot: 'cosmo_relay_cosmo',
+    streaming: true,
+    transactions: 1204,
+    frames: 3880,
+    bytesOut: 5120334,
+    connections: 2,
+    disconnects: { closed: 2, backlog: 1 },
+    outages: 3,
+    lagMs: 12,
+    replay: {
+      bytes: 81920,
+      frames: 41,
+      baseLsn: '0/100',
+      floorLsn: '0/120',
+      headLsn: '0/900',
+    },
+    watched: [{ table: 'public.posts', connections: 2 }, {
+      // Nothing in Postgres produces such a name, but the exposition must
+      // not be able to emit a label that breaks the parser.
+      table: 'weird."sch\\ema".t',
+      connections: 1,
+    }],
+    matching: {
+      connections: 1,
+      tables: 3,
+      registrations: 48,
+      subscriptions: 120,
+      matched: 88102,
+      marks: 12043,
+      floored: 17,
+    },
+    clients: [
+      {
+        id: 1,
+        watched: ['public.posts'],
+        backlogBytes: 16,
+        sinceLsn: null,
+        sentLsn: null,
+        connectedAt: 1757203200000,
+      },
+      {
+        id: 2,
+        watched: [],
+        backlogBytes: 4096,
+        sinceLsn: null,
+        sentLsn: null,
+        connectedAt: 1757203200000,
+      },
+    ],
+  };
+  const doc = renderPrometheus(full);
+  const has = (line: string) =>
+    assert(doc.includes(`\n${line}\n`), `missing ${line} in:\n${doc}`);
+  assert(doc.startsWith('# HELP cosmo_relay_leader '), 'starts with a family');
+  assert(doc.endsWith('\n'), 'ends with a newline');
+  has('cosmo_relay_role_since_seconds 1757203200');
+  has('cosmo_relay_leader_pid 4242');
+  has('cosmo_relay_streaming 1');
+  has('cosmo_relay_stalls_total 2');
+  has('cosmo_relay_outages_total 3');
+  has('cosmo_relay_transactions_total 1204');
+  has('cosmo_relay_bytes_out_total 5120334');
+  has('cosmo_relay_disconnects_total{reason="closed"} 2');
+  has('cosmo_relay_disconnects_total{reason="backlog"} 1');
+  has('cosmo_relay_lag_ms 12');
+  has('cosmo_relay_replay_frames 41');
+  // 0x900 − 0x100: the WAL a reconnecting app can still be replayed.
+  has('cosmo_relay_replay_span_bytes 2048');
+  has('cosmo_relay_watched_tables 2');
+  has('cosmo_relay_watchers{table="public.posts"} 2');
+  has('cosmo_relay_watchers{table="weird.\\"sch\\\\ema\\".t"} 1');
+  has('cosmo_relay_client_backlog_bytes_max 4096');
+  has('cosmo_relay_matching_connections 1');
+  has('cosmo_relay_matching_tables 3');
+  has('cosmo_relay_registrations 48');
+  has('cosmo_relay_subscriptions 120');
+  has('cosmo_relay_matched_total 88102');
+  has('cosmo_relay_marks_total 12043');
+  has('cosmo_relay_floored_total 17');
+
+  const bare = renderPrometheus({
+    ...full,
+    role: 'standby',
+    streaming: false,
+    leaderPid: null,
+    lagMs: null,
+    disconnects: {},
+    watched: [],
+    clients: [],
+  });
+  has0(bare, 'cosmo_relay_leader 0');
+  has0(bare, 'cosmo_relay_streaming 0');
+  has0(bare, 'cosmo_relay_watched_tables 0');
+  has0(bare, 'cosmo_relay_client_backlog_bytes_max 0');
+  for (
+    const absent of [
+      'cosmo_relay_leader_pid',
+      'cosmo_relay_lag_ms',
+      'cosmo_relay_disconnects_total',
+      'cosmo_relay_watchers{',
+    ]
+  ) {
+    assert(!bare.includes(absent), `${absent} must not be declared empty`);
+  }
+});
+
+function has0(doc: string, line: string): void {
+  assert(doc.includes(`\n${line}\n`), `missing ${line} in:\n${doc}`);
+}

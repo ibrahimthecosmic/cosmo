@@ -285,6 +285,26 @@ test('B22 relay', async (t) => {
         });
         assert(post.status === 405, 'POST refused');
         await post.body?.cancel();
+        // A scraper asks for text and gets the exposition, with the content
+        // type a Prometheus server requires (specs/relay.md "Prometheus").
+        const scraped = await fetch(`${httpUrl}/metrics`, {
+          headers: { ...headers, accept: 'text/plain;version=0.0.4' },
+        });
+        assert(scraped.status === 200, 'exposition status');
+        assertContains(
+          scraped.headers.get('content-type') ?? '',
+          'text/plain',
+        );
+        const exposition = await scraped.text();
+        assertContains(exposition, '# TYPE cosmo_relay_leader gauge');
+        assertContains(exposition, 'cosmo_relay_streaming 1');
+        // …and `fetch`'s own wildcard accept still gets the JSON above.
+        const stepDown = await fetch(`${httpUrl}/v1/step-down`, {
+          method: 'POST',
+          headers,
+        });
+        assert(stepDown.status === 409, 'step-down without --ha');
+        assertContains((await stepDown.json()).error, 'needs --ha');
       });
 
       await t.step('a binary frame is refused by the listener', async () => {
@@ -465,6 +485,44 @@ test('B22 relay', async (t) => {
           'disconnect reason counted',
         );
         assert(relay.relay.disconnect(99999) === false, 'unknown id');
+      });
+
+      await t.step('the kick endpoint reaches the same primitive', async () => {
+        const headers = { authorization: `Bearer ${TOKEN}` };
+        const idB = relay.relay.metrics().clients.find((c) =>
+          c.watched.includes('public.labels')
+        )!.id;
+        const errors = subB.count('error');
+        const kicked = await fetch(
+          `${httpUrl}/v1/clients/${idB}/disconnect`,
+          { method: 'POST', headers },
+        );
+        assert(kicked.status === 200, `kick → ${kicked.status}`);
+        assert(
+          (await kicked.json()).disconnected === idB,
+          'the body names the connection',
+        );
+        await subB.after('error', errors);
+        await admin`insert into labels (name) values ('after-http-kick')`;
+        await subB.until((rows) =>
+          rows.some((r: Loose) =>
+            r.name === 'after-http-kick'
+          )
+        );
+        const b = clientB.$metrics().live.relay;
+        assert(b.reconnects === 1 && b.resets === 0, 'B resumed, nothing lost');
+        const gone = await fetch(`${httpUrl}/v1/clients/99999/disconnect`, {
+          method: 'POST',
+          headers,
+        });
+        assert(gone.status === 404, 'no such connection');
+        await gone.body?.cancel();
+        const wrongVerb = await fetch(
+          `${httpUrl}/v1/clients/${idB}/disconnect`,
+          { headers },
+        );
+        assert(wrongVerb.status === 405, 'a kick is not a GET');
+        await wrongVerb.body?.cancel();
       });
 
       await t.step('a relay restart on a durable slot resumes', async () => {

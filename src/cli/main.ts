@@ -112,6 +112,9 @@ Options:
   --stall-timeout <ms>   relay: how long a leader with no stream keeps
                          serving before it demotes (config:
                          relay.stallTimeoutMs; default 30000).
+  --step-down-hold <ms>  relay: how long a process that stepped down leaves
+                         the slot alone (config: relay.stepDownHoldMs;
+                         default 10000).
   -h, --help             Show this help.
 `;
 
@@ -277,6 +280,9 @@ export async function main(args: string[]): Promise<number> {
           stallTimeoutMs:
             byteFlag(values['stall-timeout'], '--stall-timeout') ??
               config.relay?.stallTimeoutMs,
+          stepDownHoldMs:
+            byteFlag(values['step-down-hold'], '--step-down-hold') ??
+              config.relay?.stepDownHoldMs,
           log: console.error,
         });
       }
@@ -441,6 +447,7 @@ function parseCliArgs(args: string[]) {
       grace: { type: 'string' },
       'takeover-grace': { type: 'string' },
       'stall-timeout': { type: 'string' },
+      'step-down-hold': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
