@@ -21,25 +21,26 @@ cannot rot unnoticed while nobody is looking at the timings.
 
 ## What it measures, and which claim it answers
 
-| File               | Group                  | Claim                                                                                                      |
-| ------------------ | ---------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `compile_bench.ts` | `compile`              | `query-compilation.md` — one statement per query, whatever the include depth. This is what depth costs.    |
-|                    | `cache`                | `statement-cache.md` — a hit is several times cheaper than the compile it replaces.                        |
-|                    | `footprint`            | `subscriptions.md` — the footprint walk rides along with a live compile.                                   |
-| `decode_bench.ts`  | `decode`               | The per-row decode, by shape.                                                                              |
-|                    | `share`                | `read-cache.md` — decode-per-consumer against the per-rider `structuredClone` B27 removed.                 |
-|                    | `carrier`              | What one copy costs by carrier kind — `structuredClone` against the `copyShared` that replaced it (B42).   |
-|                    | `suppress`             | `subscription-index.md` — "unchanged rows cost one hash, not N decodes".                                   |
-| `live_bench.ts`    | `route`                | `subscription-index.md` — the trie is a pre-filter. This is what it buys, at three population sizes.       |
-|                    | `match`                | The exact recheck, by change kind.                                                                         |
-|                    | `maintain`             | `subscription-membership.md` — a membership resync is a branch edit, not a rebuild.                        |
-| `relay_bench.ts`   | `fanout`               | `relay.md` — the stream is decoded once and fanned out.                                                    |
-|                    | `mode`                 | `relay-matching.md` — what the relay pays to match on the apps' behalf.                                    |
-|                    | `dedup`                | `relay-matching.md` — "N instances of one query cost one match".                                           |
-| `sizes.ts`         | Registrations          | `relay-matching.md`, `relay-membership.md` — the dictionary that lost, and the **B43** delta that shipped. |
-|                    | Frames per transaction | `relay-matching.md` — relay-side coalescing, "the saving is frames, not matching".                         |
-|                    | Read-cache entries     | `read-cache.md` — the 437× spread that opened **B44**, and the calibration of the `maxBytes` estimator.    |
-|                    | …, by carrier          | The same, one carrier kind at a time: where serialized size stops being a proxy at all.                    |
+| File               | Group                  | Claim                                                                                                       |
+| ------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `compile_bench.ts` | `compile`              | `query-compilation.md` — one statement per query, whatever the include depth. This is what depth costs.     |
+|                    | `cache`                | `statement-cache.md` — a hit is several times cheaper than the compile it replaces.                         |
+|                    | `footprint`            | `subscriptions.md` — the footprint walk rides along with a live compile.                                    |
+| `decode_bench.ts`  | `decode`               | The per-row decode, by shape.                                                                               |
+|                    | `share`                | `read-cache.md` — decode-per-consumer against the per-rider `structuredClone` B27 removed.                  |
+|                    | `carrier`              | What one copy costs by carrier kind — `structuredClone` against the `copyShared` that replaced it (B42).    |
+|                    | `suppress`             | `subscription-index.md` — "unchanged rows cost one hash, not N decodes", against what an emit really costs. |
+|                    | `hash`                 | The hash folded in place against the serialize-then-fold it replaced (**B45**).                             |
+| `live_bench.ts`    | `route`                | `subscription-index.md` — the trie is a pre-filter. This is what it buys, at three population sizes.        |
+|                    | `match`                | The exact recheck, by change kind.                                                                          |
+|                    | `maintain`             | `subscription-membership.md` — a membership resync is a branch edit, not a rebuild.                         |
+| `relay_bench.ts`   | `fanout`               | `relay.md` — the stream is decoded once and fanned out.                                                     |
+|                    | `mode`                 | `relay-matching.md` — what the relay pays to match on the apps' behalf.                                     |
+|                    | `dedup`                | `relay-matching.md` — "N instances of one query cost one match".                                            |
+| `sizes.ts`         | Registrations          | `relay-matching.md`, `relay-membership.md` — the dictionary that lost, and the **B43** delta that shipped.  |
+|                    | Frames per transaction | `relay-matching.md` — relay-side coalescing, "the saving is frames, not matching".                          |
+|                    | Read-cache entries     | `read-cache.md` — the 437× spread that opened **B44**, and the calibration of the `maxBytes` estimator.     |
+|                    | …, by carrier          | The same, one carrier kind at a time: where serialized size stops being a proxy at all.                     |
 
 ## What it found
 
@@ -58,8 +59,14 @@ a `bytea`'s real cost. **B43** landed with it: the "Compression candidates"
 tables dropped the shared dictionary (1.2% on the case that matters, against
 80.7% for plain deflate) and the membership **delta** shipped instead — the last
 row of that section is now the frame as built, at 150 bytes against 11,428.
-Still open: **B45** (emit suppression's hash, whose break-even moved once decode
-got cheap). Relay-side coalescing was closed on its numbers.
+**B45** closed the other way: the measurement it asked for — what a member that
+is _not_ suppressed actually pays, which is its decode _and_ the payload hash it
+then computes — says the raw hash pays from one member up (1.33×) and 10.7× at
+eight, so the break-even had not moved at all. The `suppress` group now carries
+`decode + emit hash` beside `decode` so its floor cannot be read as the whole
+cost again, and the new `hash` groups justify the one change that did land: the
+hash folds the canonical walk in place instead of building the string,
+1.25–1.36×. Relay-side coalescing was closed on its numbers.
 
 Two claims came through confirmed and opened nothing: the trie's pre-filter
 (15×/44×/64× at 100/1,000/10,000 registrations) and the relay's flat fan-out (13

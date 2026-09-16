@@ -301,6 +301,15 @@ payload (post decode, resolvers, projection) via the canonical serialization of
 `share.ts` — so over-invalidation degrades to one redundant SELECT, never to a
 redundant render.
 
+That comparison is **not** the raw hash's competition, which is worth being
+precise about because the arithmetic looks the other way at first. A member the
+raw hash does not suppress pays its decode _and then hashes its own payload
+anyway_ — measured over 50 rows at **198 µs** and **865 µs**. So one raw hash
+(**813 µs**) replaces both, and pays from **one member up**: 1.33× against a
+single member, **10.7×** against eight (`bench/decode_bench.ts`, "suppress").
+Reading the decode alone as what suppression saves is what made the claim look
+like it needed four members to break even (B45); it does not.
+
 Before the finish even runs there is a cheaper test. A shared execution hashes
 its **raw rows** once (the snapshot column excluded — it differs on every run)
 whenever the participants' finish is a **pure function of the rows**: no app
@@ -325,6 +334,17 @@ Rules:
   emits.
 - Per member: riders and leaders hash their own payloads; the hash lives on the
   subscription, not the share group.
+- **The hash never builds the string.** Both hashes fold two 32-bit FNV
+  accumulators over `share.ts`'s canonical walk in place. Serializing first and
+  folding the characters was what shipped, and on a payload the serialization
+  _is_ the payload again in characters: `bench/decode_bench.ts` ("hash") puts
+  the in-place walk at **1.25–1.36×** faster on a 50-row wrapper, its decoded
+  payload and a single row alike. The digest is compared only against another
+  digest this client computed — never persisted, never sent — so it is free to
+  use a cheaper encoding than `canonical`, which has to produce readable text
+  for the share key. Where `canonical` has no form, the hash is null and the
+  subscription simply never suppresses; the two walks can only disagree in that
+  direction, which is why the duplication is safe.
 - **Per-client opt-out**: `createClient({ subscribe: { emitUnchanged: true } })`
   disables suppression for that client — every refresh emits `data` again,
   restoring the per-refresh observable that tests, debugging and
@@ -334,24 +354,25 @@ Rules:
 
 ## Decisions
 
-| Decision                | Choice                                                | Why                                                                                 |
-| ----------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Trie exactness          | Route ⊇ v1, then re-run matchChange on the subset     | Fan-out stays byte-identical to v1; the trie needs no proof beyond "superset".      |
-| Discriminant order      | Adaptive: frequency desc, name asc; rebuild on change | Order affects cost only, never correctness; observed workload beats static guesses. |
-| Early membership        | Store at deepest constrained column                   | No trailing-wildcard chains; members collected on the way down.                     |
-| Update routing          | Per-column union of both images                       | Over-approximates either-side-matches; exact recheck restores precision.            |
-| Share key               | Query minus scalar/custom projection; else verbatim   | Row selection identity is what makes one execution answer many subscriptions.       |
-| Superset projection     | Union select / intersection omit                      | Every member's props ride one statement; extras stripped per member at emit.        |
-| Fan-out mechanics       | Shared raw rows, own finish + plan, copied carriers   | Decode never mutates; only json-like values could alias, so only they are copied.   |
-| Late joiners            | Join the flight when covered; marks wait for snapshot | Page-load fan-in becomes one statement; correctness rests on the snapshot rule.     |
-| Explicit asks           | Answered by any execution, never inherited            | An ask wants the current state; the flight is it. Inheriting one would re-run idly. |
-| Raw-hash fast path      | Pure finishes skip on identical rows                  | Unchanged rows cost one hash, not N decodes; resolvers keep the payload hash.       |
-| Scheduling              | Opportunistic ride-along, per-sub windows kept        | Honors per-subscription throttle contract; no group-level cadence.                  |
-| Unserializable keys     | Unshareable (group of one)                            | A wrong group could cross-talk results; a lonely group only loses an optimization.  |
-| Nested-where extraction | Per include target, same extractor                    | Predicates AND — any conjunct subset is a sound narrowing on the include table.     |
-| Join-key propagation    | First hop only, near column pinned by eq              | Statically known far value; deeper hops are sets (dynamic membership, later).       |
-| Tenant identity         | `USING INDEX (pk…, tenant)` via the CLI               | Old-side visibility without FULL's write amplification; runtime unchanged.          |
-| Emit suppression        | Hash of final payload; settled-guarded                | Over-invalidation costs a SELECT, not a render; UIs still get `last: true`.         |
+| Decision                | Choice                                                | Why                                                                                                                        |
+| ----------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Trie exactness          | Route ⊇ v1, then re-run matchChange on the subset     | Fan-out stays byte-identical to v1; the trie needs no proof beyond "superset".                                             |
+| Discriminant order      | Adaptive: frequency desc, name asc; rebuild on change | Order affects cost only, never correctness; observed workload beats static guesses.                                        |
+| Early membership        | Store at deepest constrained column                   | No trailing-wildcard chains; members collected on the way down.                                                            |
+| Update routing          | Per-column union of both images                       | Over-approximates either-side-matches; exact recheck restores precision.                                                   |
+| Share key               | Query minus scalar/custom projection; else verbatim   | Row selection identity is what makes one execution answer many subscriptions.                                              |
+| Superset projection     | Union select / intersection omit                      | Every member's props ride one statement; extras stripped per member at emit.                                               |
+| Fan-out mechanics       | Shared raw rows, own finish + plan, copied carriers   | Decode never mutates; only json-like values could alias, so only they are copied.                                          |
+| Late joiners            | Join the flight when covered; marks wait for snapshot | Page-load fan-in becomes one statement; correctness rests on the snapshot rule.                                            |
+| Explicit asks           | Answered by any execution, never inherited            | An ask wants the current state; the flight is it. Inheriting one would re-run idly.                                        |
+| Raw-hash fast path      | Pure finishes skip on identical rows                  | Unchanged rows cost one hash, not N decodes; resolvers keep the payload hash.                                              |
+| Scheduling              | Opportunistic ride-along, per-sub windows kept        | Honors per-subscription throttle contract; no group-level cadence.                                                         |
+| Unserializable keys     | Unshareable (group of one)                            | A wrong group could cross-talk results; a lonely group only loses an optimization.                                         |
+| Nested-where extraction | Per include target, same extractor                    | Predicates AND — any conjunct subset is a sound narrowing on the include table.                                            |
+| Join-key propagation    | First hop only, near column pinned by eq              | Statically known far value; deeper hops are sets (dynamic membership, later).                                              |
+| Tenant identity         | `USING INDEX (pk…, tenant)` via the CLI               | Old-side visibility without FULL's write amplification; runtime unchanged.                                                 |
+| Emit suppression        | Hash of final payload; settled-guarded                | Over-invalidation costs a SELECT, not a render; UIs still get `last: true`.                                                |
+| The hash itself         | FNV folded over the canonical walk, no string built   | The digest is per-process, so it need not be readable; on a payload the string is the payload again. 1.25–1.36×, measured. |
 
 ## Edge cases
 

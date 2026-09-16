@@ -107,6 +107,135 @@ function canon(value: unknown, seen: Set<object>): string | undefined {
   return out;
 }
 
+// ---------------------- canonical hashing ----------------------
+//
+// Emit suppression compares a content hash, and it used to get one by
+// serializing the payload with `canonical` and folding the string. For a
+// query value that is nothing; for a *payload* — a wrapper row holding the
+// whole result — the string is the payload again, in characters, and
+// `bench/decode_bench.ts` measured the allocation costing more than the
+// decode it exists to avoid (B45).
+//
+// The walk below is `canon`'s, with the two FNV accumulators fed in place
+// of a string builder. Nothing is materialized, and the same values that
+// have no canonical form still have no hash.
+
+/** Two independent 32-bit FNV-style accumulators. */
+interface Fnv {
+  a: number;
+  b: number;
+}
+
+function feed(state: Fnv, text: string): void {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    state.a = Math.imul(state.a ^ code, 0x01000193) >>> 0;
+    state.b = Math.imul(state.b ^ code, 0x5bd1e995) >>> 0;
+  }
+}
+
+/** A string, length-prefixed rather than quoted: `canonical` escapes with
+ * `JSON.stringify` because its output has to be re-readable text, and a
+ * hash does not — a length says where the value ends just as unambiguously
+ * and allocates nothing. */
+function feedText(state: Fnv, text: string): void {
+  feed(state, `s${text.length}:`);
+  feed(state, text);
+}
+
+/** False when the value has no canonical form, exactly where `canon`
+ * returns undefined. The accumulators are then meaningless, and the caller
+ * throws them away. */
+function fold(state: Fnv, value: unknown, seen: Set<object>): boolean {
+  if (value === null) {
+    feed(state, 'null');
+    return true;
+  }
+  switch (typeof value) {
+    case 'string':
+      feedText(state, value);
+      return true;
+    case 'number':
+      feed(state, `n:${value}`);
+      return true;
+    case 'boolean':
+      feed(state, `b:${value}`);
+      return true;
+    case 'bigint':
+      feed(state, `big:${value}`);
+      return true;
+    case 'undefined':
+      feed(state, 'u');
+      return true;
+    case 'object':
+      break;
+    // Functions and symbols: unhashable, as they are uncanonical.
+    default:
+      return false;
+  }
+  const object = value as object;
+  if (object instanceof Date) {
+    feed(state, `date:${object.getTime()}`);
+    return true;
+  }
+  if (object instanceof Uint8Array) {
+    // The bytes themselves, not their hex: two characters of allocation per
+    // byte is the whole cost this walk exists to remove.
+    feed(state, `bytes${object.length}:`);
+    for (let i = 0; i < object.length; i++) {
+      state.a = Math.imul(state.a ^ object[i], 0x01000193) >>> 0;
+      state.b = Math.imul(state.b ^ object[i], 0x5bd1e995) >>> 0;
+    }
+    return true;
+  }
+  // deno-coverage-ignore-start -- a reference cycle cannot come from the
+  // typed surface, the same stance `canon` takes.
+  if (seen.has(object)) return false;
+  // deno-coverage-ignore-stop
+  seen.add(object);
+  let ok = true;
+  if (Array.isArray(object)) {
+    feed(state, '[');
+    for (const element of object) {
+      if (!fold(state, element, seen)) {
+        ok = false;
+        break;
+      }
+      feed(state, ',');
+    }
+    if (ok) feed(state, ']');
+  } else {
+    feed(state, '{');
+    for (const key of Object.keys(object as Record<string, unknown>).sort()) {
+      const entry = (object as Record<string, unknown>)[key];
+      if (entry === undefined) continue;
+      feedText(state, key);
+      feed(state, ':');
+      if (!fold(state, entry, seen)) {
+        ok = false;
+        break;
+      }
+      feed(state, ',');
+    }
+    if (ok) feed(state, '}');
+  }
+  seen.delete(object);
+  return ok;
+}
+
+/** A content hash over the canonical form of a value, computed without
+ * building it (specs/subscription-index.md "Emit suppression"). Null where
+ * `canonical` returns undefined — such a payload is never suppressed.
+ *
+ * The digest is per-process: it is compared against another digest this
+ * client computed, never persisted and never sent, so the encoding here is
+ * free to be cheaper than the one `canonical` has to produce. */
+export function hashCanonical(value: unknown): string | null {
+  const state: Fnv = { a: 0x811c9dc5, b: 0x050c5d1f };
+  if (!fold(state, value, new Set())) return null;
+  return `${state.a.toString(16)}:${state.b.toString(16)}`;
+}
+
 // ---------------------- member scopes ----------------------
 
 /** How one member relates to its group's superset statement. `exact`: the

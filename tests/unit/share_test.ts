@@ -7,6 +7,7 @@ import { test } from '../runtime.ts';
 import { assert, assertEq, model } from './util.ts';
 import {
   canonical,
+  hashCanonical,
   projectRow,
   scopeOf,
   shareKey,
@@ -318,4 +319,101 @@ test('share: scope type narrows', () => {
   // Compile-time sanity that ShareScope discriminates on mode.
   const scope: ShareScope = { mode: 'exact' };
   assertEq(scope.mode, 'exact', 'exact scope');
+});
+
+test('share: the hash folds the same walk, without building the string', () => {
+  // The digest is per-process and never compared against `canonical`'s
+  // text, so what is pinned here is not the encoding — it is that the two
+  // agree on which values *have* a form, and that the hash separates the
+  // values the serialization separates.
+  const values: [string, unknown][] = [
+    ['null', null],
+    ['a string', 'x'],
+    ['an empty string', ''],
+    ['a number', 7],
+    ['a negative number', -7],
+    ['a boolean', true],
+    ['the other boolean', false],
+    ['a bigint', 2n],
+    ['a date', new Date(1700000000000)],
+    ['bytes', new Uint8Array([0, 15, 255])],
+    ['other bytes', new Uint8Array([0, 15, 254])],
+    ['an empty array', []],
+    ['an array', [1, 2, 3]],
+    ['a nested array', [[1, 2], [3]]],
+    ['an object', { a: 1, b: 'two' }],
+    ['the same object, other order', { b: 'two', a: 1 }],
+    ['an object with an undefined entry', { a: 1, b: 'two', c: undefined }],
+    ['a deep object', { a: { b: { c: [1, { d: 2n }] } } }],
+    ['undefined in an array', [undefined, 1]],
+  ];
+  const digests = new Map<string, string>();
+  for (const [label, value] of values) {
+    const hash = hashCanonical(value);
+    assert(hash !== null, `${label} has a hash`);
+    assert(
+      canonical(value) !== undefined,
+      `${label} has a canonical form too`,
+    );
+    const seen = digests.get(hash!);
+    // Two labels may legitimately describe one value — key order and a
+    // skipped `undefined` entry are the same object by both rules.
+    const same = canonical(value) === canonical(
+      values.find(([other]) => other === seen)?.[1],
+    );
+    assert(
+      seen === undefined || same,
+      `${label} collides with ${seen}`,
+    );
+    if (seen === undefined) digests.set(hash!, label);
+  }
+
+  // Equal values hash equal, whatever route they arrived by.
+  assertEq(
+    hashCanonical({ b: 'two', a: 1 }),
+    hashCanonical({ a: 1, b: 'two' }),
+    'key order is not content',
+  );
+  assertEq(
+    hashCanonical({ a: 1, b: undefined }),
+    hashCanonical({ a: 1 }),
+    'nor is an undefined entry',
+  );
+
+  // And the values with no canonical form have no hash — the two walks
+  // must agree here, because disagreeing means a payload that is hashed
+  // but ungroupable, or grouped but never suppressed.
+  for (
+    const [label, value] of [
+      ['a function', () => 1],
+      ['a symbol', Symbol('x')],
+      ['a function in an array', [1, () => 1]],
+      ['a function in an object', { a: () => 1 }],
+      ['a function deep inside', { a: [{ b: () => 1 }] }],
+    ] as [string, unknown][]
+  ) {
+    assertEq(hashCanonical(value), null, `${label}: no hash`);
+    assertEq(canonical(value), undefined, `${label}: no canonical form`);
+  }
+});
+
+test('share: a string cannot be confused with the structure around it', () => {
+  // The serialization escapes with `JSON.stringify` because its output has
+  // to be re-readable; the hash length-prefixes instead. Both have to keep
+  // a string carrying punctuation out of the structure's own.
+  const pairs: [unknown, unknown][] = [
+    [{ a: 'b,c' }, { a: 'b', c: '' }],
+    [['a,b'], ['a', 'b']],
+    [{ 'a:1': 2 }, { a: { 1: 2 } }],
+    [['[1]'], [[1]]],
+    [{ a: '1' }, { a: 1 }],
+    [{ a: 'true' }, { a: true }],
+    [{ a: '2' }, { a: 2n }],
+  ];
+  for (const [index, [left, right]] of pairs.entries()) {
+    assert(
+      hashCanonical(left) !== hashCanonical(right),
+      `pair ${index}: ${canonical(left)} is not ${canonical(right)}`,
+    );
+  }
 });

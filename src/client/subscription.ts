@@ -39,6 +39,7 @@ import type { RowPlan } from './decode.ts';
 import {
   canonical,
   type Delivered,
+  hashCanonical,
   type InFlight,
   projectRow,
   type ShareGroup,
@@ -111,23 +112,14 @@ interface CompiledRefresh {
 }
 
 /** Content hash of an emitted payload (specs/subscription-index.md "Emit
- * suppression"): two independent 32-bit FNV-style passes over the canonical
- * serialization, so a subscription remembers 16 hex chars, not its last
- * result. Null when the payload has no canonical form (a resolver produced
- * something unserializable) — such subscriptions emit on every refresh.
- * Exported for `bench/decode_bench.ts` (the "suppress" group); `mod.ts` does
- * not re-export it, so it is not public surface. */
+ * suppression"): two independent 32-bit FNV-style accumulators folded over
+ * the canonical walk, so a subscription remembers 16 hex chars, not its
+ * last result. Null when the payload has no canonical form (a resolver
+ * produced something unserializable) — such subscriptions emit on every
+ * refresh. Exported for `bench/decode_bench.ts` (the "suppress" group);
+ * `mod.ts` does not re-export it, so it is not public surface. */
 export function payloadHash(payload: unknown): string | null {
-  const text = canonical(payload);
-  if (text === undefined) return null;
-  let a = 0x811c9dc5;
-  let b = 0x050c5d1f;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    a = Math.imul(a ^ code, 0x01000193) >>> 0;
-    b = Math.imul(b ^ code, 0x5bd1e995) >>> 0;
-  }
-  return `${a.toString(16)}:${b.toString(16)}`;
+  return hashCanonical(payload);
 }
 
 /** What a live statement delivered (share.ts `Delivered`): the one wrapper

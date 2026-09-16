@@ -933,6 +933,11 @@ export class Relay {
     if (membershipHash(base) !== frame.base) return resend('base mismatch');
     const tables = applyMembership(held.entries, frame.tables);
     if (tables === null) return resend('delta does not fit');
+    // deno-coverage-ignore-start -- the reconstruction cannot be malformed:
+    // every entry came from a registration this relay already decoded, and
+    // `applyMembership` changes only `eqDyn` keys, having checked they are
+    // strings on a conjunct the base declares. The guard is doubt, and doubt
+    // drops the connection rather than register something half-understood.
     if (
       !this.registerOne(conn, {
         t: 'register',
@@ -943,6 +948,7 @@ export class Relay {
     ) {
       return this.drop(conn, 'protocol');
     }
+    // deno-coverage-ignore-stop
     this.match!.counters.deltas++;
     const ack: RegisteredFrame = {
       t: 'registered',

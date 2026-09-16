@@ -9,7 +9,12 @@
 //     riders, and so what a read-cache entry holds.
 //   - `specs/subscription-index.md` "Emit suppression" — "unchanged rows
 //     cost one hash, not N decodes". The "suppress" group is the hash of a
-//     raw wrapper row against decoding it for N members.
+//     raw wrapper row against what a member that is *not* suppressed pays:
+//     the decode and the payload hash it then computes for its own emit.
+//     Reading the decode alone as the whole of it is what made the claim
+//     look shaky (B45); it is not.
+//   - The "hash" groups are that hash against the serialize-then-fold it
+//     replaced.
 //
 // The plans are real: each comes from compiling a corpus shape, so the row
 // shapes are the ones the statements beside them actually return.
@@ -17,6 +22,7 @@ import { ctx, model, queryNamed, rng } from './util.ts';
 import { compileFindMany } from '../src/client/compile.ts';
 import { copyShared, decodeRow, type RowPlan } from '../src/client/decode.ts';
 import { payloadHash } from '../src/client/subscription.ts';
+import { canonical, hashCanonical } from '../src/client/share.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -182,6 +188,11 @@ const WRAPPER_ROWS = Array.from(
 );
 const WRAPPER: Rec = { rows: WRAPPER_ROWS, count: 50, __snap: '1234:5678:' };
 
+/** The decoded payload a member emits — what `emitData` hashes when the
+ * raw hash did *not* suppress. Built once so the emit-path benchmark is
+ * not measuring the decode twice. */
+const DECODED = WRAPPER_ROWS.map((raw) => decodeRow(WRAPPER_PLAN, raw, true));
+
 Deno.bench({
   name: 'hash the raw wrapper',
   group: 'suppress',
@@ -190,8 +201,10 @@ Deno.bench({
   payloadHash(WRAPPER);
 });
 
-// The decode is the floor of what a suppressed emit skips — the finish,
-// the projection and the emit itself go with it.
+// What a member that is *not* suppressed actually pays. The decode alone
+// is the floor — reading it as the whole of it is what made the raw hash
+// look expensive (B45). A member that emits also hashes its own payload,
+// which the raw hash suppressed too.
 for (const members of [1, 8]) {
   Deno.bench({
     name: `decode for ${members} member(s)`,
@@ -200,5 +213,57 @@ for (const members of [1, 8]) {
     for (let m = 0; m < members; m++) {
       for (const raw of WRAPPER_ROWS) decodeRow(WRAPPER_PLAN, raw, true);
     }
+  });
+  Deno.bench({
+    name: `decode + emit hash, ${members} member(s)`,
+    group: 'suppress',
+  }, () => {
+    for (let m = 0; m < members; m++) {
+      const rows = WRAPPER_ROWS.map((raw) =>
+        decodeRow(WRAPPER_PLAN, raw, true)
+      );
+      payloadHash(rows);
+    }
+  });
+}
+
+// ---------------------- the hash itself ----------------------
+//
+// The hash used to serialize the value with `canonical` and fold the
+// string. On a query value that is nothing; on a payload the string is the
+// payload again, in characters. `hashCanonical` folds the same walk in
+// place, and this group is what says the allocation was worth removing
+// (B45) — and what would say so again if the walk ever grew one back.
+
+/** The hash as it was: serialize, then fold the characters. */
+function serializeThenFold(value: unknown): string | null {
+  const text = canonical(value);
+  if (text === undefined) return null;
+  let a = 0x811c9dc5;
+  let b = 0x050c5d1f;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    a = Math.imul(a ^ code, 0x01000193) >>> 0;
+    b = Math.imul(b ^ code, 0x5bd1e995) >>> 0;
+  }
+  return `${a.toString(16)}:${b.toString(16)}`;
+}
+
+for (
+  const [name, value] of [
+    ['a 50-row wrapper', WRAPPER],
+    ['its decoded payload', DECODED],
+    ['one decoded row', DECODED[0]],
+  ] as [string, unknown][]
+) {
+  Deno.bench({
+    name: 'canonical + fold',
+    group: `hash: ${name}`,
+    baseline: true,
+  }, () => {
+    serializeThenFold(value);
+  });
+  Deno.bench({ name: 'fold in place (built)', group: `hash: ${name}` }, () => {
+    hashCanonical(value);
   });
 }

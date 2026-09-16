@@ -224,25 +224,38 @@ fan-out it cannot remove.
   plan-shape change, and dispatching on the value cannot be wrong about a family
   the way a mis-mapped table could.
 
-### B45 — emit suppression's hash is no longer obviously cheap
+### B45 — emit suppression's hash is no longer obviously cheap (closed 2026-09-16: the break-even had not moved)
 
 - **Where it came from:** `bench/decode_bench.ts` group `suppress`, re-read
   after **B42** landed.
-- **What a user hits:** nothing yet — this is a break-even that moved. The claim
-  is `subscription-index.md`'s "unchanged rows cost one hash, not N decodes",
-  and it was comfortable when a decode cost 2.5 ms. It no longer is: hashing a
-  50-row wrapper costs **825 µs** against **217 µs** to decode it for one
-  member, so on decode alone the hash only pays from about **four members** up,
-  and every pure subscription pays it on every refresh whether or not it
-  suppresses. The cost is `share.ts#canonical` — serializing the whole payload
-  to a string before the two FNV passes.
-- **Why it is not urgent:** a suppressed emit skips more than the decode — the
-  finish, the projection, the emit and whatever the consumer does with it — and
-  the benchmark measures only the decode floor. The honest next step is to
-  measure the rest of what suppression skips before touching anything.
-- **Candidate fix, if it proves out:** hash without materializing the string
-  (fold the FNV passes into the walk `canonical` already does), which removes
-  the allocation rather than the traversal.
+- **What it claimed:** that `subscription-index.md`'s "unchanged rows cost one
+  hash, not N decodes" had stopped being comfortable — hashing a 50-row wrapper
+  costs **813 µs** against **198 µs** to decode it for one member, so "on decode
+  alone the hash only pays from about **four members** up".
+- **It was measuring the wrong side, and said so:** "a suppressed emit skips
+  more than the decode… the honest next step is to measure the rest of what
+  suppression skips before touching anything." Measured, and it settles the
+  item. A member the raw hash does **not** suppress computes `payloadHash` over
+  its own finished payload in `emitData` — **865 µs** for the same 50 rows — so
+  the raw hash does not _add_ a hash to the decode, it _replaces_ both. The
+  comparison is 813 µs against **1.1 ms** at one member and **8.7 ms** at eight:
+  **1.33× and 10.7×**. The claim holds from one member up, which is where it
+  always was. The bench now carries `decode + emit hash` beside `decode` so the
+  floor cannot be read as the whole cost again.
+- **The candidate fix landed anyway, on its own merits.** Folding the two FNV
+  accumulators over `share.ts`'s canonical walk in place, instead of building
+  the serialization and folding the characters, is **1.25–1.36×** faster across
+  a 50-row wrapper, its decoded payload and a single row
+  (`bench/decode_bench.ts` group `hash`, which keeps the old form as its
+  baseline). `share.ts#hashCanonical`; `payloadHash` is now a one-line call to
+  it.
+- **Why the duplicated walk is safe:** the digest is compared only against
+  another digest the same process computed — never persisted, never sent — so it
+  needs no readable encoding (strings are length-prefixed rather than escaped,
+  and `bytea` folds its bytes rather than its hex). And where the two walks
+  could drift, they drift in one direction only: a value `canonical` accepts but
+  `hashCanonical` rejects simply never suppresses, and the reverse makes a group
+  of one. A unit test pins the correspondence in both directions.
 
 ### B43 — registration compression: the dictionary is out, the delta is in (landed 2026-09-16)
 
@@ -341,35 +354,36 @@ Suggested order (revised 2026-09-16): **B42 landed** the day it was filed — it
 was a measured regression on a hot path and the fix was fifteen lines, and **B44
 landed the same day**, for the reason it was ordered first: a bound that means
 anything from 3 MB to 1,151 MB is a bound in name only. **B43** landed the same
-day too. Left: **B45**, once someone has measured the rest of what emit
-suppression skips. What remains beyond them is named in the specs' own
-future-work sections, and **v0.5.0 and v0.6.0 closed most of what was there** —
-relay HA, the persistent replay buffer (closed rather than deferred), the
-Prometheus exposition, the kick endpoint, the step-down endpoint, and membership
-in the relay. Still open: `relay.md` (browser consumers, which need a per-user
-authorization story cosmo does not have), `relay-ha.md` (a warm mirror standby,
-failback and leadership preference, three or more relays), `relay-matching.md`
-(cross-app share groups — relay-side coalescing and registration compression are
-answered in **Measured** above), `relay-membership.md` (suppressing exposure
-marks with an unacknowledged hint, membership for relation filters and
-aggregates, a cross-app key-set union) and `read-cache.md` (a shared store —
-blocked on an admission rule, not an adapter — a relay-hosted cache,
-stale-while-revalidate; byte-accounted bounds are now **B44**). Nothing there is
-load-bearing. The two compression items, and the honest gap behind them — the
-repo had **no benchmark suite**, so every performance claim in the specs was an
-argument rather than a number — are closed as of 2026-09-16: `bench/` landed,
-and what it found is the **Measured** section above (B42–B44, plus relay-side
-coalescing closed on its numbers). Landed 2026-09-13: **B28** (keyed refresh —
-when every mark behind a refresh is an update to a root row the last result
-held, and none of the changed columns decide which rows the page holds or where
-they sit, the refresh re-reads those rows alone and splices them into the rows
-it kept. The footprint gained a _placement_ region for this: `count`'s columns
-plus the ordering's, so an order column is count-neutral but not
-placement-neutral. The retained rows are the one place the live machinery keeps
-rows — a member's own, read by nothing else, bounded by
-`subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed refresh
-deliberately never observes its snapshot (a partial read proves nothing about
-the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
+day too, and so did **B45** — the measurement it asked for closed the doubt
+rather than confirming it, and its candidate fix landed on separate evidence.
+**The Measured section is now empty of open items.** What remains beyond them is
+named in the specs' own future-work sections, and **v0.5.0 and v0.6.0 closed
+most of what was there** — relay HA, the persistent replay buffer (closed rather
+than deferred), the Prometheus exposition, the kick endpoint, the step-down
+endpoint, and membership in the relay. Still open: `relay.md` (browser
+consumers, which need a per-user authorization story cosmo does not have),
+`relay-ha.md` (a warm mirror standby, failback and leadership preference, three
+or more relays), `relay-matching.md` (cross-app share groups — relay-side
+coalescing and registration compression are answered in **Measured** above),
+`relay-membership.md` (suppressing exposure marks with an unacknowledged hint,
+membership for relation filters and aggregates, a cross-app key-set union) and
+`read-cache.md` (a shared store — blocked on an admission rule, not an adapter —
+a relay-hosted cache, stale-while-revalidate; byte-accounted bounds are now
+**B44**). Nothing there is load-bearing. The two compression items, and the
+honest gap behind them — the repo had **no benchmark suite**, so every
+performance claim in the specs was an argument rather than a number — are closed
+as of 2026-09-16: `bench/` landed, and what it found is the **Measured** section
+above (B42–B44, plus relay-side coalescing closed on its numbers). Landed
+2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is an
+update to a root row the last result held, and none of the changed columns
+decide which rows the page holds or where they sit, the refresh re-reads those
+rows alone and splices them into the rows it kept. The footprint gained a
+_placement_ region for this: `count`'s columns plus the ordering's, so an order
+column is count-neutral but not placement-neutral. The retained rows are the one
+place the live machinery keeps rows — a member's own, read by nothing else,
+bounded by `subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed
+refresh deliberately never observes its snapshot (a partial read proves nothing
+about the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
 `docs/live-queries.md`, `$metrics().live.keyed`. Found by building it: a
 self-write ships whole images, but replication delivers the same transaction
 moments later and a refresh answers every pending mark — so on a table without a
