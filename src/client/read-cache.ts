@@ -23,6 +23,10 @@ export interface ReadCacheClientOptions {
   models: readonly string[] | Record<string, boolean | { ttl?: number }>;
   /** Entry cap (LRU), default 1000. */
   maxEntries?: number;
+  /** Ceiling on the estimated bytes the store holds, default 64 MiB. The
+   * count is the cheap bound; this is the one that means the same thing
+   * for every row shape. `0` removes it and leaves `maxEntries` alone. */
+  maxBytes?: number;
 }
 
 /** Resolved and validated form. */
@@ -31,11 +35,16 @@ export interface ReadCacheOptions {
   /** Per-model TTL; a model absent from it does not cache. */
   models: ReadonlyMap<string, number>;
   maxEntries: number;
+  /** `0` when the byte bound is off. */
+  maxBytes: number;
 }
 
 export interface ReadCacheStats {
   /** Entries held right now. */
   entries: number;
+  /** Estimated bytes those entries retain (specs/read-cache.md
+   * "Bounds") — the gauge `maxBytes` is compared against. */
+  bytes: number;
   hits: number;
   misses: number;
   /** Reads whose rows were stored. */
@@ -43,8 +52,11 @@ export interface ReadCacheStats {
   /** Reads the admission rule turned away (a mark landed while they ran, or
    * the transport was not live). */
   refused: number;
-  /** Entries a mark killed. */
+  /** Entries a mark killed, plus entries the bounds pushed out. */
   evicted: number;
+  /** Reads whose rows alone exceeded `maxBytes`, so holding them would
+   * have emptied the store to store one answer. */
+  oversized: number;
   /** Entries that reached their TTL. */
   expired: number;
   /** Entries dropped wholesale — `$cache.clear()`, or doubt about the
@@ -72,6 +84,9 @@ export interface CacheHost {
 interface Entry {
   id: number;
   rows: Rec[];
+  /** `estimateBytes(rows)`, taken once at admission: the rows are never
+   * mutated afterwards (a hit copies), so the figure cannot go stale. */
+  bytes: number;
   /** Epoch ms; `performance.now()`-independent so a long-lived client's
    * entries expire against wall time the same way a TTL is written. */
   expires: number;
@@ -85,7 +100,10 @@ interface Flight {
   dirty: boolean;
 }
 
-export const READ_CACHE_DEFAULTS = { maxEntries: 1000 };
+export const READ_CACHE_DEFAULTS = {
+  maxEntries: 1000,
+  maxBytes: 64 * 1024 * 1024,
+};
 
 /** Validate `cache.reads` and resolve it against the schema's model keys.
  * Throws `CosmoError` on anything malformed — a cache that silently did
@@ -107,6 +125,14 @@ export function resolveReadCache(
     throw new CosmoError(
       `cosmo: cache.reads.maxEntries must be a positive integer, got ${
         String(maxEntries)
+      }`,
+    );
+  }
+  const maxBytes = options.maxBytes ?? READ_CACHE_DEFAULTS.maxBytes;
+  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
+    throw new CosmoError(
+      `cosmo: cache.reads.maxBytes must be a non-negative integer, got ${
+        String(maxBytes)
       }`,
     );
   }
@@ -137,7 +163,94 @@ export function resolveReadCache(
       add(key, entry as boolean | { ttl?: number });
     }
   }
-  return { ttl, models, maxEntries };
+  return { ttl, models, maxEntries, maxBytes };
+}
+
+/** Rows sampled to size an entry: a result set is homogeneous by
+ * construction — one statement, one projection — so a stride across it
+ * prices the whole thing without walking it. The stride (rather than the
+ * head) is what keeps a page whose last rows carry the big jsonb honest. */
+const SAMPLE_ROWS = 16;
+
+/** What holding a value costs, in bytes, by kind. These are V8's own sizes
+ * under pointer compression, calibrated against measured retained heap in
+ * `bench/sizes.ts` ("Read-cache entries"): every shape there — ints, text,
+ * dates, bigints, bytea, json, arrays, nulls — lands within 0.88–1.15× of
+ * what holding it actually costs, and the estimate errs high on most of
+ * them, which is the safe direction for a bound.
+ *
+ * Property *keys* are not charged: a result set's rows share one hidden
+ * class, so the names are paid for once by the shape, not per row. That is
+ * what `PROPERTY` (a slot, not a slot plus a name) is. */
+const OBJECT_BASE = 64;
+const PROPERTY = 8;
+const ARRAY_BASE = 72;
+const SLOT = 8;
+const STRING_BASE = 16;
+const HEAP_NUMBER = 16;
+const BIG_INT = 24;
+const DATE = 80;
+/** A view plus its backing store's own header. The store itself lives
+ * outside the JS heap, which is exactly why a count-based bound never saw
+ * it: `bytea` is the column that makes `maxEntries` meaningless. */
+const TYPED_ARRAY = 224;
+
+/** The largest integer V8 keeps inline as a Smi (31-bit, pointer
+ * compression). Above it a number is a heap allocation like any other. */
+const SMI_MAX = 2 ** 30;
+
+const align8 = (n: number): number => (n + 7) & ~7;
+
+/** The retained cost of one driver value. Driver rows come off the wire —
+ * primitives, `Date`, byte arrays, and json through `JSON.parse` — so the
+ * walk is over an acyclic structure by construction and needs no seen-set. */
+function sizeOf(value: unknown): number {
+  if (value === null || value === undefined) return 0;
+  switch (typeof value) {
+    // A boolean is a singleton the slot already points at.
+    case 'boolean':
+      return 0;
+    case 'number':
+      return Number.isInteger(value) && value >= -SMI_MAX && value < SMI_MAX
+        ? 0
+        : HEAP_NUMBER;
+    case 'bigint':
+      return BIG_INT;
+    case 'string':
+      return align8(STRING_BASE + value.length);
+    case 'object':
+      break;
+    // Nothing the driver parses lands here; a caller's own fake might.
+    default:
+      return HEAP_NUMBER;
+  }
+  if (value instanceof Date) return DATE;
+  if (ArrayBuffer.isView(value)) return TYPED_ARRAY + value.byteLength;
+  if (Array.isArray(value)) {
+    let total = ARRAY_BASE + SLOT * value.length;
+    for (const element of value) total += sizeOf(element);
+    return total;
+  }
+  let total = OBJECT_BASE;
+  for (const key of Object.keys(value)) {
+    total += PROPERTY + sizeOf((value as Record<string, unknown>)[key]);
+  }
+  return total;
+}
+
+/** What an entry's rows cost to hold (specs/read-cache.md "Bounds"). */
+export function estimateBytes(rows: Record<string, unknown>[]): number {
+  const count = rows.length;
+  const spine = ARRAY_BASE + SLOT * count;
+  if (count === 0) return spine;
+  const stride = Math.ceil(count / SAMPLE_ROWS);
+  let sampled = 0;
+  let total = 0;
+  for (let i = 0; i < count; i += stride) {
+    total += sizeOf(rows[i]);
+    sampled++;
+  }
+  return spine + Math.round((total / sampled) * count);
 }
 
 export class ReadCache {
@@ -150,13 +263,18 @@ export class ReadCache {
   private readonly byId = new Map<number, string>();
   /** One warning per client, not one per read. */
   private faulted = false;
+  /** The sum of the held entries' estimates; mirrored into `stats.bytes`
+   * so a metrics read costs nothing. */
+  private bytes = 0;
   readonly stats: ReadCacheStats = {
     entries: 0,
+    bytes: 0,
     hits: 0,
     misses: 0,
     admitted: 0,
     refused: 0,
     evicted: 0,
+    oversized: 0,
     expired: 0,
     cleared: 0,
     inflight: 0,
@@ -242,15 +360,28 @@ export class ReadCache {
       throw error;
     }
     this.flights.delete(key);
+    const bytes = estimateBytes(result);
     if (flight.dirty || !this.host.admits()) {
       this.stats.refused++;
       this.release(id);
+    } else if (this.overBytes(bytes)) {
+      // Holding it would evict every other entry and still not fit, so
+      // the store would end up empty and holding one answer. Refuse it and
+      // say which bound did it; the read itself is unaffected.
+      this.stats.oversized++;
+      this.release(id);
     } else {
-      this.store(key, { id, rows: result, expires: Date.now() + ttl });
+      this.store(key, { id, rows: result, bytes, expires: Date.now() + ttl });
       this.stats.admitted++;
     }
     settle(result);
     return result;
+  }
+
+  /** Whether one entry's estimate alone is more than the byte bound
+   * allows the whole store to hold. */
+  private overBytes(bytes: number): boolean {
+    return this.options.maxBytes > 0 && bytes > this.options.maxBytes;
   }
 
   private store(key: string, entry: Entry): void {
@@ -261,8 +392,16 @@ export class ReadCache {
     if (previous !== undefined) this.drop(key, previous);
     // deno-coverage-ignore-stop
     this.entries.set(key, entry);
-    this.stats.entries = this.entries.size;
-    while (this.entries.size > this.options.maxEntries) {
+    this.bytes += entry.bytes;
+    this.account();
+    // Both bounds evict the same way — least recently used first. The
+    // entry just stored can never be the victim: `overBytes` refused it if
+    // it could not fit, so the loop reaches the bound before it reaches
+    // the newest key (specs/read-cache.md "Bounds").
+    while (
+      this.entries.size > this.options.maxEntries ||
+      (this.options.maxBytes > 0 && this.bytes > this.options.maxBytes)
+    ) {
       const oldest = this.entries.keys().next().value!;
       const victim = this.entries.get(oldest)!;
       this.drop(oldest, victim);
@@ -270,11 +409,18 @@ export class ReadCache {
     }
   }
 
+  /** Mirror the store's size into the stats object. */
+  private account(): void {
+    this.stats.entries = this.entries.size;
+    this.stats.bytes = this.bytes;
+  }
+
   /** Forget one entry and its registration. */
   private drop(key: string, entry: Entry): void {
     this.entries.delete(key);
     this.release(entry.id);
-    this.stats.entries = this.entries.size;
+    this.bytes -= entry.bytes;
+    this.account();
   }
 
   private release(id: number): void {
@@ -314,6 +460,7 @@ export class ReadCache {
     for (const [key, entry] of this.entries) this.drop(key, entry);
     for (const flight of this.flights.values()) flight.dirty = true;
     this.stats.cleared++;
-    this.stats.entries = 0;
+    this.bytes = 0;
+    this.account();
   }
 }

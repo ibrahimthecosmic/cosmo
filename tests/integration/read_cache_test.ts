@@ -364,6 +364,19 @@ test('read cache', async (t) => {
           assert(metrics.readCache.hits > 0, 'hits accrued');
           assert(metrics.readCache.admitted > 0, 'and admissions');
         });
+
+        // The byte gauge over rows the driver really produced — the unit
+        // suite prices fakes, this prices whatever came off the wire.
+        await t.step('the byte gauge tracks what is actually held', () => {
+          const held = stats()!;
+          assert(held.entries > 0, 'entries are held at this point');
+          assert(
+            held.bytes > held.entries * 64,
+            `and the gauge prices them (${held.bytes} bytes over ${held.entries})`,
+          );
+          client.$cache.clear();
+          assert(stats()!.bytes === 0, 'clearing the store zeroes it');
+        });
       } finally {
         // The read cache opens the stream with the client, so the slot is
         // this suite's to close before the database can be dropped.

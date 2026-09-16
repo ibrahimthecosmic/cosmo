@@ -13,13 +13,15 @@
 //     app per throttle window instead of per transaction… the saving is
 //     frames, not matching"): the "Frames" section counts frames and bytes
 //     per transaction per app, in both modes.
-//   - **Byte-accounted cache bounds** (`read-cache.md` — "`maxEntries` is a
-//     count; a row-size estimate would bound memory better and needs
-//     measurement first"): the "Read-cache entries" section.
+//   - **Byte-accounted cache bounds** (`read-cache.md` "Bounds", B44): the
+//     "Read-cache entries" sections measure what an entry retains, and hold
+//     `estimateBytes` — the estimator `maxBytes` is enforced with — against
+//     it, shape by shape and carrier by carrier.
 //
 // Run it with `deno task bench:sizes`.
 import type { RelationInfo, TransactionChange } from 'postgres';
-import { rng, saving, SCHEMA, section, wireBytes } from './util.ts';
+import { rng, type Row, saving, SCHEMA, section, wireBytes } from './util.ts';
+import { estimateBytes } from '../src/client/read-cache.ts';
 import { buildTableInfos, type TableReg } from '../src/client/matcher.ts';
 import {
   encodeTableReg,
@@ -434,21 +436,30 @@ function collect(): void {
   gc!();
 }
 
+/** Heap *and* external: a `bytea` column's backing store lives outside the
+ * JS heap, and a bound that could not see it is exactly what B44 was. */
+function retained(): number {
+  const usage = Deno.memoryUsage();
+  return usage.heapUsed + usage.external;
+}
+
 function heapPerEntry(rows: Rec[], copies: number): number | undefined {
   if (gc === undefined) return undefined;
   let best = Infinity;
   for (let round = 0; round < 3; round++) {
     sink.length = 0;
     collect();
-    const before = Deno.memoryUsage().heapUsed;
+    const before = retained();
     for (let i = 0; i < copies; i++) sink.push(structuredClone(rows));
     collect();
-    best = Math.min(best, (Deno.memoryUsage().heapUsed - before) / copies);
+    best = Math.min(best, (retained() - before) / copies);
   }
   sink.length = 0;
   return Math.round(best);
 }
 
+/** Text-only shapes, by size — the spread that made a count-based bound
+ * meaningless. */
 const SHAPES: [string, number, number][] = [
   ['10 rows × 5 columns', 10, 5],
   ['100 rows × 5 columns', 100, 5],
@@ -456,32 +467,103 @@ const SHAPES: [string, number, number][] = [
   ['1,000 rows × 20 columns', 1000, 20],
 ];
 
+/** One column of each carrier, so the estimator is calibrated against the
+ * kinds a text corpus never shows: a `bytea`'s buffer is not on the JS heap
+ * at all, a `Date` costs far more than the string it prints as, and a
+ * `bigint` costs more than the integer beside it. */
+const CARRIERS: [string, () => Rec[]][] = [
+  ['100 rows × 5 int', () => carrierRows(100, 5, (i) => i * 7)],
+  ['100 rows × 5 float', () => carrierRows(100, 5, (i) => i / 7)],
+  ['100 rows × 5 bigint', () => carrierRows(100, 5, (i) => BigInt(i))],
+  ['100 rows × 5 timestamptz', () => carrierRows(100, 5, (i) => new Date(i))],
+  ['100 rows × 5 null', () => carrierRows(100, 5, () => null)],
+  [
+    '100 rows × 1 bytea(4 KiB)',
+    () => carrierRows(100, 1, () => new Uint8Array(4096)),
+  ],
+  [
+    '100 rows × 1 jsonb(10 keys)',
+    () =>
+      carrierRows(100, 1, (i) =>
+        Object.fromEntries(
+          Array.from({ length: 10 }, (_, k) => [`k${k}`, `value ${i + k}`]),
+        )),
+  ],
+  [
+    '100 rows × 1 text[20]',
+    () =>
+      carrierRows(
+        100,
+        1,
+        (i) => Array.from({ length: 20 }, (_, k) => `element ${i + k}`),
+      ),
+  ],
+];
+
+/** `count` rows of `width` columns, every column carrying `make(i)`. */
+function carrierRows(
+  count: number,
+  width: number,
+  make: (i: number) => unknown,
+): Rec[] {
+  return Array.from({ length: count }, (_, i) => {
+    const row: Rec = {};
+    for (let c = 0; c < width; c++) row[`column_${c}`] = make(i + c);
+    return row;
+  });
+}
+
+/** One row of the table: what it costs, what the cache thinks it costs. */
+function entryRow(name: string, rows: Rec[], withCap: boolean): Row {
+  const estimate = estimateBytes(rows);
+  // Hold ~32 MB of copies whatever the shape: a small entry measured in
+  // tens of copies sits under the collector's own noise floor. The
+  // estimate itself picks the count — `wireBytes` would do here for text
+  // and throw on the `bigint` row two lines down, which is the short
+  // version of why serialized size was never the right basis.
+  const copies = Math.max(50, Math.ceil((32 << 20) / Math.max(estimate, 1)));
+  const heap = heapPerEntry(rows, copies);
+  const row: Row = {
+    shape: name,
+    'heap bytes': heap ?? 0,
+    estimate,
+    'est/heap': heap === undefined
+      ? 'needs --expose-gc'
+      : `${(estimate / heap).toFixed(2)}×`,
+  };
+  if (withCap) {
+    row['at maxEntries: 1000'] = heap === undefined
+      ? 'needs --expose-gc'
+      : `${(heap / 1024 / 1024 * 1000).toFixed(0)} MB`;
+  }
+  return row;
+}
+
 section(
   'Read-cache entries',
-  'An entry is `{ id, rows, expires }` over the raw driver rows. The default\n' +
-    'bound is `maxEntries: 1000` — a count, so what a full cache holds is the\n' +
-    'row shape times a thousand, and that is the spread this table shows: three\n' +
-    'orders of magnitude between the smallest shape and the largest, under one\n' +
-    'number. Heap is the retained cost of holding the rows, collected either\n' +
-    'side; `at maxEntries` is that times the default bound.',
-  SHAPES.map(([name, count, width]) => {
-    const rows = rawRows(count, width);
-    // Hold ~32 MB of copies whatever the shape: a small entry measured in
-    // tens of copies sits under the collector's own noise floor.
-    const copies = Math.max(
-      50,
-      Math.ceil((32 << 20) / Math.max(wireBytes(rows), 1)),
-    );
-    const heap = heapPerEntry(rows, copies);
-    return {
-      shape: name,
-      'JSON bytes': wireBytes(rows),
-      'heap bytes': heap ?? 0,
-      'at maxEntries: 1000': heap === undefined
-        ? 'needs --expose-gc'
-        : `${(heap / 1024 / 1024 * 1000).toFixed(0)} MB`,
-    };
-  }),
+  'An entry is `{ id, rows, bytes, expires }` over the raw driver rows. This\n' +
+    'is the table that opened **B44**: `maxEntries` is a count, so what a full\n' +
+    'cache holds is the row shape times a thousand — three orders of magnitude\n' +
+    'between the smallest shape here and the largest, under one number. Heap is\n' +
+    'the retained cost of holding the rows (JS heap **plus** external, so a\n' +
+    "`bytea`'s backing store counts), collected either side; `at maxEntries` is\n" +
+    'that times the default count bound.\n\n' +
+    '`estimate` is what `read-cache.ts#estimateBytes` charges the entry, and\n' +
+    "`est/heap` is this section's real job now that `maxBytes` exists: the\n" +
+    'estimator samples 16 rows and prices each value by kind, and these are the\n' +
+    'numbers that say whether those constants still describe the runtime.',
+  SHAPES.map(([name, count, width]) =>
+    entryRow(name, rawRows(count, width), true)
+  ),
+);
+
+section(
+  'Read-cache entries, by carrier',
+  'The same measurement over one carrier kind at a time. A text-only corpus\n' +
+    'is what made the *serialized* size look like a usable proxy — it is not:\n' +
+    "JSON is 150× a `bytea`'s real cost and a fifth of a `bigint`'s. Pricing\n" +
+    'each kind by what V8 actually allocates for it holds across all of them.',
+  CARRIERS.map(([name, make]) => entryRow(name, make(), false)),
 );
 
 console.log('');

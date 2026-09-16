@@ -96,6 +96,37 @@ const perModel = {
 Cache what is read far more often than it is written. A model whose rows change
 on nearly every read gains nothing and pays an eviction per write.
 
+## How much memory it may use
+
+Two bounds, both evicting least-recently-used first, whichever binds first:
+
+```ts
+const bounded = {
+  ttl: 30_000,
+  models: ['post'],
+  maxEntries: 1_000, // the default
+  maxBytes: 64 * 1024 * 1024, // the default
+};
+```
+
+`maxEntries` is the cheap one, and on its own it says very little: a thousand
+entries is 3 MB of ten-row pages or 1.2 GB of thousand-row ones — the same
+number bounding memory that differs by 437×. `maxBytes` is the one that means
+the same thing for every shape. Cosmo estimates what an entry retains by pricing
+each value the way the runtime does — a string by its length, a `bytea` by its
+buffer, a `Date` and a `bigint` by their own allocations — and holds the total
+under the bound.
+
+A single result larger than `maxBytes` is never held at all (it would empty the
+store to keep one answer); `$metrics().readCache.oversized` counts those, and
+raising `maxBytes` is the fix. Set `maxBytes: 0` to remove the byte bound and go
+back to the count alone.
+
+```ts
+const { bytes, entries } = client.$metrics().readCache!;
+console.log(`${(bytes / 1024 / 1024).toFixed(1)} MB across ${entries} entries`);
+```
+
 ## What never caches
 
 None of these are errors — the read just runs, as it did before:
@@ -127,7 +158,10 @@ if (stats !== null) {
 write-heavy — cache something else. `expired` dominating means your TTL is
 shorter than the read interval, and the entries are dying of old age before
 anyone uses them. `refused` counts reads the admission rule turned away: a write
-landed while they ran, or the stream was not live.
+landed while they ran, or the stream was not live. `bytes` is what the held
+entries are estimated to retain, and `oversized` counts results too large for
+`maxBytes` to hold at all — if that is climbing, the bound is below the size of
+the answers you are asking it to keep.
 
 A cache hit runs no statement, so it appears in `readCache` and nowhere in
 `$metrics().statements` — a sudden drop in statement count with steady traffic

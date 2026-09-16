@@ -271,21 +271,40 @@ fan-out it cannot remove.
   one line and not at all on the Deno one, which is an argument for the delta on
   its merits rather than for compression instead of it.
 
-### B44 — byte-accounted read-cache bounds
+### B44 — byte-accounted read-cache bounds (landed 2026-09-16)
 
 - **Where it came from:** `bench/sizes.ts`, "Read-cache entries". This closes
   `read-cache.md`'s "`maxEntries` is a count; a row-size estimate would bound
   memory better and needs measurement first".
-- **What a user hits:** one number bounds wildly different amounts of memory.
+- **What a user hit:** one number bounded wildly different amounts of memory.
   Retained heap per entry runs from **2,764 bytes** (10 rows × 5 columns) to
   **1,207,420 bytes** (1,000 rows × 20 columns) — a **437× spread**, so the
-  default `maxEntries: 1000` is a 3 MB cache for one application and a **1,151
+  default `maxEntries: 1000` was a 3 MB cache for one application and a **1,151
   MB** one for another, with nothing in the configuration to say which.
-- **Candidate fix:** bound on estimated bytes beside the count, the count
-  staying as the cheap ceiling. The estimate need not walk the objects: across
-  every shape measured, retained heap ran **1.3–1.6× the entry's JSON size**, so
-  a sampled serialization on admission (or a running average per model) is
-  accurate enough for a bound whose job is to stop unbounded growth.
+- **The fix:** `cache.reads.maxBytes`, default **64 MiB**, beside the count;
+  both bounds evict LRU, whichever binds first. A result whose own estimate
+  exceeds the bound is never admitted (storing it would empty the store to hold
+  one answer) and is counted as `oversized`; `$metrics().readCache.bytes` is the
+  gauge. `maxBytes: 0` removes it. `specs/read-cache.md` "Bounds",
+  `docs/read-cache.md` "How much memory it may use".
+- **The filed fix was wrong, and the benchmark that filed it is why.** "Retained
+  heap ran 1.3–1.6× the entry's JSON size" held only for the text-only corpus it
+  was measured on. Across carriers, JSON is **0.01×** a `bytea`'s real cost (the
+  backing store is outside the JS heap _and_ outside the serialization),
+  **4.8×** a `bigint`'s — and `JSON.stringify` throws on a `bigint` outright, so
+  a sampled serialization would have crashed the admission path on the first
+  `int8` column. `estimateBytes` prices each value by kind instead, the same
+  move `copyShared` made in B42: a string by length, a `bytea` by `byteLength`,
+  a `Date` / `bigint` / non-Smi number by their own allocations, `null` and
+  booleans at nothing, lists and json structurally. Sampled at 16 rows on a
+  **stride**, not the head — a page whose heavy rows are last must not be priced
+  as though they were not there.
+- **What keeps it honest:** the constants are V8's under pointer compression,
+  which is exactly the kind of thing that rots. `bench/sizes.ts` now measures
+  retained heap (JS heap **plus external** — the old column could not see a
+  `bytea` at all) and prints `est/heap` beside it for every shape and every
+  carrier kind: **0.88–1.10×** today, and visibly wrong the day a runtime
+  changes underneath it.
 
 ### Not worth building, on the numbers: relay-side coalescing
 
@@ -300,24 +319,24 @@ frame count itself the bottleneck; the numbers to re-check are in
 `bench/sizes.ts`, "Frames per transaction".
 
 Suggested order (revised 2026-09-16): **B42 landed** the day it was filed — it
-was a measured regression on a hot path and the fix was fifteen lines. Of what
-is left, **B44** first (a bound that means anything from 3 MB to 1,151 MB is a
-bound in name only), then **B43**'s delta, then **B45** once someone has
-measured the rest of what emit suppression skips. What remains beyond them is
-named in the specs' own future-work sections, and **v0.5.0 and v0.6.0 closed
-most of what was there** — relay HA, the persistent replay buffer (closed rather
-than deferred), the Prometheus exposition, the kick endpoint, the step-down
-endpoint, and membership in the relay. Still open: `relay.md` (browser
-consumers, which need a per-user authorization story cosmo does not have),
-`relay-ha.md` (a warm mirror standby, failback and leadership preference, three
-or more relays), `relay-matching.md` (cross-app share groups — relay-side
-coalescing and registration compression are answered in **Measured** above),
-`relay-membership.md` (suppressing exposure marks with an unacknowledged hint,
-membership for relation filters and aggregates, a cross-app key-set union) and
-`read-cache.md` (a shared store — blocked on an admission rule, not an adapter —
-a relay-hosted cache, stale-while-revalidate; byte-accounted bounds are now
-**B44**). Nothing there is load-bearing. The two compression items, and the
-honest gap behind them — the repo had **no benchmark suite**, so every
+was a measured regression on a hot path and the fix was fifteen lines, and **B44
+landed the same day**, for the reason it was ordered first: a bound that means
+anything from 3 MB to 1,151 MB is a bound in name only. Left: **B43**'s delta,
+then **B45** once someone has measured the rest of what emit suppression skips.
+What remains beyond them is named in the specs' own future-work sections, and
+**v0.5.0 and v0.6.0 closed most of what was there** — relay HA, the persistent
+replay buffer (closed rather than deferred), the Prometheus exposition, the kick
+endpoint, the step-down endpoint, and membership in the relay. Still open:
+`relay.md` (browser consumers, which need a per-user authorization story cosmo
+does not have), `relay-ha.md` (a warm mirror standby, failback and leadership
+preference, three or more relays), `relay-matching.md` (cross-app share groups —
+relay-side coalescing and registration compression are answered in **Measured**
+above), `relay-membership.md` (suppressing exposure marks with an unacknowledged
+hint, membership for relation filters and aggregates, a cross-app key-set union)
+and `read-cache.md` (a shared store — blocked on an admission rule, not an
+adapter — a relay-hosted cache, stale-while-revalidate; byte-accounted bounds
+are now **B44**). Nothing there is load-bearing. The two compression items, and
+the honest gap behind them — the repo had **no benchmark suite**, so every
 performance claim in the specs was an argument rather than a number — are closed
 as of 2026-09-16: `bench/` landed, and what it found is the **Measured** section
 above (B42–B44, plus relay-side coalescing closed on its numbers). Landed

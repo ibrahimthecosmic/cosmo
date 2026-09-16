@@ -1136,6 +1136,9 @@ export type Metrics = {
    * nowhere in `statements`. */
   readCache: {
     entries: number;
+    /** What those entries are estimated to retain, in bytes — the gauge
+     * `cache.reads.maxBytes` bounds (specs/read-cache.md "Bounds"). */
+    bytes: number;
     hits: number;
     misses: number;
     /** Reads whose rows were stored. */
@@ -1143,8 +1146,11 @@ export type Metrics = {
     /** Reads the admission rule turned away: a mark landed while they ran,
      * or the stream was not live enough to vouch for them. */
     refused: number;
-    /** Entries a stale mark killed. */
+    /** Entries a stale mark killed, plus entries a bound pushed out. */
     evicted: number;
+    /** Reads whose rows alone exceeded `maxBytes`, so no entry was kept:
+     * holding one would have emptied the store for a single answer. */
+    oversized: number;
     /** Entries that reached their TTL. */
     expired: number;
     /** Times the store was emptied wholesale — `$cache.clear()`, or doubt

@@ -38,7 +38,8 @@ cannot rot unnoticed while nobody is looking at the timings.
 |                    | `dedup`                | `relay-matching.md` — "N instances of one query cost one match".                                         |
 | `sizes.ts`         | Registrations          | `relay-matching.md`, `relay-membership.md` — registration compression, "measure first".                  |
 |                    | Frames per transaction | `relay-matching.md` — relay-side coalescing, "the saving is frames, not matching".                       |
-|                    | Read-cache entries     | `read-cache.md` — byte-accounted bounds, "needs measurement first".                                      |
+|                    | Read-cache entries     | `read-cache.md` — the 437× spread that opened **B44**, and the calibration of the `maxBytes` estimator.  |
+|                    | …, by carrier          | The same, one carrier kind at a time: where serialized size stops being a proxy at all.                  |
 
 ## What it found
 
@@ -47,10 +48,16 @@ cannot rot unnoticed while nobody is looking at the timings.
 measured regression on the live-query hot path and **landed the same day**; the
 `carrier` group is now its witness (5–45× per carrier), and the `share` group
 records the turnaround (1.4–2.3× slower than the clone it replaced, to 1.7–2.6×
-faster). Still open: **B43** (registration compression: the dictionary is out,
-the delta is in), **B44** (byte-accounted read-cache bounds) and **B45** (emit
-suppression's hash, whose break-even moved once decode got cheap). Relay-side
-coalescing was closed on its numbers.
+faster). **B44** landed next: the read cache gained `maxBytes`, and the two
+"Read-cache entries" sections changed job — they opened the item by measuring a
+437× spread under one count, and they now hold the estimator that enforces the
+bound against measured retained heap, shape by shape and carrier by carrier
+(0.88–1.10×). That second table is also where the item's _filed_ fix died: a
+text-only corpus made serialized size look like a usable proxy, and it is 0.01×
+a `bytea`'s real cost. Still open: **B43** (registration compression: the
+dictionary is out, the delta is in) and **B45** (emit suppression's hash, whose
+break-even moved once decode got cheap). Relay-side coalescing was closed on its
+numbers.
 
 Two claims came through confirmed and opened nothing: the trie's pre-filter
 (15×/44×/64× at 100/1,000/10,000 registrations) and the relay's flat fan-out (13

@@ -8,6 +8,8 @@ import { literalKey } from '../../src/client/cache.ts';
 import type { TableReg } from '../../src/client/matcher.ts';
 import {
   type CacheHost,
+  estimateBytes,
+  READ_CACHE_DEFAULTS,
   ReadCache,
   type ReadCacheOptions,
   resolveReadCache,
@@ -64,6 +66,7 @@ function store(
     ttl: 1000,
     models: new Map([['post', 1000]]),
     maxEntries: 3,
+    maxBytes: 0,
     ...overrides,
   }, host);
   return { cache, host };
@@ -138,6 +141,18 @@ test('read cache: malformed options are refused, loudly', () => {
       resolveReadCache({ ttl: 1, models: ['post'], maxEntries: 1.5 }, ['post']),
     'cache.reads.maxEntries',
     'a fractional cap',
+  );
+  assertThrowsMessage(
+    () =>
+      resolveReadCache({ ttl: 1, models: ['post'], maxBytes: -1 }, ['post']),
+    'cache.reads.maxBytes',
+    'a negative byte bound',
+  );
+  assertThrowsMessage(
+    () =>
+      resolveReadCache({ ttl: 1, models: ['post'], maxBytes: 1.5 }, ['post']),
+    'cache.reads.maxBytes',
+    'a fractional byte bound',
   );
   assertThrowsMessage(
     () => resolveReadCache({ ttl: 1, models: ['pots'] }, ['post']),
@@ -370,4 +385,130 @@ test('read cache: ttlFor answers only for the models it was given', () => {
   const { cache } = store();
   assertEq(cache.ttlFor('post'), 1000, 'a named model caches');
   assertEq(cache.ttlFor('user'), undefined, 'an unnamed one never does');
+});
+
+// ---------------------- byte-accounted bounds ----------------------
+
+test('read cache: the estimate prices each carrier by its own kind', () => {
+  const empty = estimateBytes([]);
+  const base = (value: unknown) =>
+    estimateBytes([{ v: value }]) - estimateBytes([{ v: null }]);
+  assert(empty > 0, 'an empty result still costs its spine');
+  assertEq(base(null), 0, 'a null is the slot the row already paid for');
+  assertEq(base(true), 0, 'so is a boolean');
+  assertEq(base(7), 0, 'a small integer is inline');
+  assert(base(2 ** 40) > 0, 'an integer past the inline range is not');
+  assert(base(1.5) > 0, 'nor is a double');
+  assert(base(10n) > 0, 'a bigint costs its own allocation');
+  assert(base(new Date()) > 0, 'a date costs its own allocation');
+  assert(
+    base('x'.repeat(1000)) > base('x'.repeat(100)),
+    'a string is priced by its length',
+  );
+  // The carrier a count-based bound could never see: the backing store
+  // lives outside the JS heap.
+  const bytes = base(new Uint8Array(64 * 1024));
+  assert(bytes > 64 * 1024, 'a byte array carries its buffer');
+  assert(
+    base([1, 2, 3]) > base([]),
+    'a list is priced by its elements',
+  );
+  assert(
+    base({ a: 'one', b: 'two' }) > base({}),
+    'json is walked structurally',
+  );
+  assert(base(Symbol('x')) > 0, 'anything else still costs something');
+});
+
+test('read cache: the estimate scales with the rows, sampling as it goes', () => {
+  const row = () => ({ id: 1, title: 'a title of ordinary length' });
+  const ten = estimateBytes(Array.from({ length: 10 }, row));
+  const thousand = estimateBytes(Array.from({ length: 1000 }, row));
+  const ratio = thousand / ten;
+  assert(
+    ratio > 90 && ratio < 110,
+    `a hundred times the rows is about a hundred times the bytes (${
+      ratio.toFixed(1)
+    }×)`,
+  );
+  // The sample strides across the array rather than taking the head, so a
+  // page whose heavy rows are at the end is not priced as if they were not
+  // there.
+  const tail = Array.from({ length: 200 }, (_, i) => ({
+    v: i < 100 ? 'small' : 'x'.repeat(4000),
+  }));
+  assert(
+    estimateBytes(tail) > 200 * 1000,
+    'the rows at the end are priced too',
+  );
+});
+
+test('read cache: the byte bound evicts where the count would not', async () => {
+  const big = () => [{ blob: new Uint8Array(32 * 1024) }];
+  // Room for ten entries by count, but only about two by bytes.
+  const { cache } = store({ maxEntries: 10, maxBytes: 80 * 1024 });
+  await cache.read('a', 1000, tablesOf, source(big()).exec);
+  await cache.read('b', 1000, tablesOf, source(big()).exec);
+  assertEq(cache.stats.entries, 2, 'two fit');
+  await cache.read('c', 1000, tablesOf, source(big()).exec);
+  assertEq(cache.stats.entries, 2, 'the third pushed the first out');
+  assert(
+    cache.stats.bytes <= 80 * 1024,
+    `the gauge stays under the bound (${cache.stats.bytes})`,
+  );
+  const a = source(big());
+  await cache.read('a', 1000, tablesOf, a.exec);
+  assertEq(a.runs(), 1, 'the least recently used was the one that went');
+});
+
+test('read cache: an entry bigger than the whole bound is never held', async () => {
+  const { cache } = store({ maxEntries: 10, maxBytes: 16 * 1024 });
+  await cache.read('small', 1000, tablesOf, source([{ n: 1 }]).exec);
+  const huge = source([{ blob: new Uint8Array(64 * 1024) }]);
+  const rows = await cache.read('huge', 1000, tablesOf, huge.exec);
+  assertEq(rows.length, 1, 'the caller still gets its answer');
+  assertEq(cache.stats.oversized, 1, 'and the store says why it kept none');
+  assertEq(
+    cache.stats.entries,
+    1,
+    'the entry that fits was not evicted for it',
+  );
+  const again = source([{ blob: new Uint8Array(64 * 1024) }]);
+  await cache.read('huge', 1000, tablesOf, again.exec);
+  assertEq(again.runs(), 1, 'so the oversized read runs every time');
+});
+
+test('read cache: `maxBytes: 0` leaves the count as the only bound', async () => {
+  const { cache } = store({ maxEntries: 2, maxBytes: 0 });
+  const huge = () => [{ blob: new Uint8Array(4 * 1024 * 1024) }];
+  await cache.read('a', 1000, tablesOf, source(huge()).exec);
+  await cache.read('b', 1000, tablesOf, source(huge()).exec);
+  assertEq(cache.stats.entries, 2, 'nothing is too big when the bound is off');
+  assertEq(cache.stats.oversized, 0, 'and nothing is refused for its size');
+  assert(cache.stats.bytes > 8 * 1024 * 1024, 'the gauge still reports');
+});
+
+test('read cache: the gauge falls with every way an entry leaves', async () => {
+  const { cache, host } = store({ maxEntries: 10, maxBytes: 1 << 20 });
+  await cache.read('a', 1000, tablesOf, source([{ n: 1 }]).exec);
+  const admitted = cache.stats.bytes;
+  assert(admitted > 0, 'an admission raises it');
+  await cache.read('b', 0, tablesOf, source([{ n: 2 }]).exec);
+  await cache.read('b', 1000, tablesOf, source([{ n: 2 }]).exec);
+  host.mark();
+  assertEq(cache.stats.entries, 0, 'a mark took the rest');
+  assertEq(cache.stats.bytes, 0, 'and the gauge went with them');
+  await cache.read('c', 1000, tablesOf, source([{ n: 3 }]).exec);
+  cache.clear();
+  assertEq(cache.stats.bytes, 0, 'clear() zeroes it too');
+});
+
+test('read cache: the byte bound has a default, and it is not the count', () => {
+  const resolved = resolveReadCache({ ttl: 1, models: ['post'] }, ['post']);
+  assertEq(
+    resolved.maxBytes,
+    READ_CACHE_DEFAULTS.maxBytes,
+    'a client that names neither bound gets both',
+  );
+  assert(READ_CACHE_DEFAULTS.maxBytes > 0, 'and the byte one is on');
 });

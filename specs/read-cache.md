@@ -222,13 +222,49 @@ cache: {
     models: ['Post', 'Tag'],     // or per-model overrides:
     // models: { Post: { ttl: 60_000 }, Tag: true },
     maxEntries: 1000,            // default; LRU beyond it
+    maxBytes: 64 * 1024 * 1024,  // default; LRU beyond it. `0` disables
   },
 }
 ```
 
 `client.$cache.clear()` empties it; `$metrics().readCache` reports `entries`,
-`hits`, `misses`, `admitted`, `refused`, `evicted`, `expired`, `cleared` and
-`inflight`.
+`bytes`, `hits`, `misses`, `admitted`, `refused`, `evicted`, `oversized`,
+`expired`, `cleared` and `inflight`.
+
+### Bounds
+
+Two bounds, both LRU, whichever binds first. `maxEntries` is the cheap one and
+on its own it bounds nothing anyone can reason about: `bench/sizes.ts` measured
+retained heap per entry from **2,764 bytes** (10 rows × 5 columns) to
+**1,207,420** (1,000 × 20), a **437× spread**, so one default is a 3 MB cache
+for one application and a 1,151 MB one for another. `maxBytes` is the bound that
+means the same thing for every row shape.
+
+An entry's size is **estimated, not measured**: `estimateBytes` samples up to 16
+rows at a stride across the result and prices each value by kind — a string by
+its length, a `bytea` by its buffer, a `Date`, a `bigint` and a non-Smi number
+by their own allocations, a `null` or a boolean at nothing beyond the slot the
+row already paid for, lists and json structurally. The constants are V8's under
+pointer compression, and `bench/sizes.ts` holds them against measured retained
+heap shape by shape and carrier by carrier: every one lands within
+**0.88–1.10×** of what holding it costs. The stride matters — a page whose heavy
+rows are last must not be priced as if they were not there.
+
+Serialized size was the candidate the item was filed with (a measured 1.3–1.6×
+of JSON), and it is **wrong**: that ratio held only for the text-only corpus it
+was measured on. JSON is **0.01×** a `bytea`'s real cost — the backing store is
+not on the JS heap and not in the serialization either — and **4.8×** a
+`bigint`'s, and `JSON.stringify` throws on a `bigint` outright. The estimator
+prices carriers instead, for the same reason `copyShared` copies them (B42).
+
+The estimate is taken **once, at admission**, and held on the entry: the rows
+are never mutated afterwards (a hit copies), so the figure cannot go stale.
+
+A result whose own estimate exceeds `maxBytes` is **not admitted at all**.
+Storing it would evict every other entry and still not fit, leaving the store
+empty and holding one answer; `oversized` counts these, and the read is
+otherwise unaffected. `maxBytes: 0` removes the byte bound and leaves
+`maxEntries` alone.
 
 ### Which reads cache
 
@@ -311,8 +347,10 @@ a `reserve` scope.
   could hold rows and serve them. It would stop being a control plane, which is
   a product decision, not an optimization.
 - **Stale-while-revalidate**, and negative caching with a shorter TTL.
-- **Byte-accounted bounds.** `maxEntries` is a count; a row-size estimate would
-  bound memory better and needs measurement first.
+- **Per-model byte bounds.** `maxBytes` bounds the store; one runaway model can
+  still crowd out every other. Bounding per model needs a policy for what
+  happens when one model's share is free and another's is full, which is a spec
+  of its own.
 
 ## Runtime notes
 
