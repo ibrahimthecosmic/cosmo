@@ -25,14 +25,14 @@ first‑class:
 - **⚡ An invalidation‑backed read cache** — `cache.reads` holds a read's result
   until a write actually touches it, off the same index live queries use.
 
-> **Status: v0.4.0 — feature‑complete against the specs.** The type layer, the
+> **Status: v0.5.0 — feature‑complete against the specs.** The type layer, the
 > runtime client (reads, mutations, transactions, streaming, read replicas, live
 > queries with durable replication slots and a fan‑out relay that can do the
-> matching for every instance at once, statement and read caches), and the
-> schema CLI (`pull`, `generate`, `subscription-setup`, `migrate`, `seed`,
-> `relay`) are implemented and gated at 100 % line/branch e2e coverage against a
-> real Postgres, on Node and Deno alike. Every feature's contract lives in
-> [`specs/`](specs/README.md); milestone history in
+> matching for every instance at once and run as a failover pair, statement and
+> read caches), and the schema CLI (`pull`, `generate`, `subscription-setup`,
+> `migrate`, `seed`, `relay`) are implemented and gated at 100 % line/branch e2e
+> coverage against a real Postgres, on Node and Deno alike. Every feature's
+> contract lives in [`specs/`](specs/README.md); milestone history in
 > [`plans/implementation-state.md`](plans/implementation-state.md), and what
 > changed in [`CHANGELOG.md`](CHANGELOG.md). Not yet on npm — install from
 > GitHub (below).
@@ -113,7 +113,7 @@ type-checked against the example schema:
 ## Install (from GitHub — not published to npm)
 
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.4.0'   # or npm/yarn
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.5.0'   # or npm/yarn
 ```
 
 Pin a tag; `main` moves. Two pnpm settings are needed in the consuming project's

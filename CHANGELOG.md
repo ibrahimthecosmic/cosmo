@@ -1,5 +1,73 @@
 # Changelog
 
+## v0.5.0 — 2026-09-16
+
+Relay HA — two relay processes take turns on one replication slot, so the relay
+stops being the one component a deployment cannot lose. The slot _is_ the lock:
+Postgres allows exactly one walsender on it and refuses the second with `55006`,
+so one process leads, the other stands by, and split brain is impossible by
+construction — no coordinator, no quorum, no lease. `specs/relay-ha.md` is the
+contract; the guide is [docs/relay.md](docs/relay.md) "Running a pair
+(failover)". The gate is unchanged — 100 % line/branch e2e coverage against a
+real Postgres, on Deno and on Node, plus the Bun unit suite and the workerd
+smoke test.
+
+### Relay
+
+- **`cosmo relay --ha`** (`specs/relay-ha.md`, [guide](docs/relay.md)) — a
+  process that finds the slot held becomes a **standby**: it polls for the slot,
+  serves probes, and promotes itself the moment the slot clears. Two processes
+  with the same config are interchangeable, and neither needs to know the other
+  exists.
+  - **A handover keeps history.** The relay acks the slot on fan-out, so
+    `confirmed_flush_lsn` never runs ahead of what every connected app has
+    received: the gap is WAL the slot still retains, which the new leader
+    re-decodes under `takeoverGraceMs` and replays from each app's own `since`.
+    A client that was connected and current **does not reset** — that is the e2e
+    acceptance, asserted alongside a write committed during the gap still
+    invalidating.
+  - **A blind leader stops serving.** Losing the stream sends every app a
+    `stalled` frame, and then the fence — the `55006` its own reconnect hits, or
+    `stallTimeoutMs` with no stream at all — closes every connection with close
+    code 1012 `failover`, ends the driver instance and returns the process to
+    standby, where it competes for the slot again. A `streaming` frame ends a
+    stall that healed without a demotion.
+  - **A standby is visibly not the leader.** `/healthz` answers `503` with
+    `role` and the leader's pid, `/v1/stream` is refused with
+    `503 {"error":"not leader"}` **after** authentication, and a database error
+    never exits the process. A pair therefore works behind one load-balanced URL
+    as well as behind two.
+  - New config keys and flags: `relay.ha` / `--ha`, `acquireIntervalMs`,
+    `graceMs`, `takeoverGraceMs`, `stallTimeoutMs`. `--ha` requires a durable
+    slot and is refused with `--temporary`.
+  - `/metrics` and `/healthz` gain `role`, `roleSince`, `leaderPid`,
+    `promotions`, `demotions` and `stalls`.
+  - The real failover bound is Postgres's `wal_sender_timeout` (60 s by
+    default), not the poll interval: a host that vanishes without closing TCP
+    holds `active_pid` until the walsender times out.
+
+### Live queries
+
+- **`subscribe.relay.url` takes a list.** Every attempt walks the whole list
+  once, in order, with no favourite and no stickiness, and backs off only after
+  a full round — so a client survives the leader moving whether or not the pair
+  sits behind a load balancer. A single string still works unchanged.
+- **`stalled` reaches the app as one outage**, not a reconnect storm: the error
+  says the relay's replication stream is down, the latch holds until `streaming`
+  or a reconnect, and the read cache stops admitting for its duration.
+- `$metrics().live.relay` gains `url` (the entry currently connected),
+  `failovers` and `stalls`.
+
+### Fixed
+
+- **A relay whose own stream was down told nobody.** An app could not tell "no
+  writes" from "no invalidation", so its read cache kept admitting entries that
+  no mark could ever evict and served them for a full TTL. The `stalled` frame
+  ships in **both** modes, HA or not, because of this.
+- **The relay client's reconnect backoff overflowed.** `50 << attempt` goes
+  negative at attempt 26, so roughly 25 s of outage turned the reconnect into a
+  hot loop; the shift is now bounded.
+
 ## v0.4.0 — 2026-09-14
 
 One feature: an invalidation-backed read cache (backlog B30, the last open

@@ -27,6 +27,27 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.5.0 — 2026-09-16.** Relay HA (`specs/relay-ha.md`, the first of
+  `relay.md`'s own future work): `cosmo relay --ha` makes two relay processes
+  interchangeable, with the replication slot itself as the lock — Postgres
+  allows exactly one walsender on it and refuses the second with `55006`, so one
+  leads, the other polls, and split brain is impossible by construction. A
+  handover keeps history because the ack is fan-out: the gap is WAL the slot
+  still retains, re-decoded under `takeoverGraceMs` and replayed from each app's
+  `since`, so a client that was connected and current does not reset. A blind
+  leader fences itself — a `stalled` frame, then `55006` or `stallTimeoutMs` —
+  and goes back to standby. `CHANGELOG.md` has the entry, the guide is
+  `docs/relay.md` "Running a pair (failover)", and "Relay HA" below records what
+  the build settled, including the probed driver asymmetry the whole feature
+  turns on. The **persistent replay buffer** listed beside HA in `relay.md` was
+  closed rather than deferred, with the reasoning in that spec's future work.
+  Released from a clean checklist: `deno fmt --check`, `deno lint`,
+  `deno task check`, `deno task check:docs` (167 snippets in 22 guides),
+  `pnpm run build`, `bun test tests/unit/`, `deno task test:workers`,
+  `deno task test:coverage` (413 passed, 0 failed; 55 gated files fully covered)
+  and `pnpm test` on Node (898 passed, 0 failed), all on `bd22b74`, which this
+  commit does not touch. `examples/blog` is re-pinned to the tag in the commit
+  that follows.
 - **v0.4.0 — 2026-09-14.** The invalidation-backed read cache (backlog **B30**,
   the last open item): `cache: { reads: { ttl, models } }` holds a non-live
   read's rows per client and evicts them by the same marks the live trie
