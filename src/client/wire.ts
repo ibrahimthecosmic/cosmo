@@ -6,7 +6,7 @@
 // same type configuration by construction ("Parser parity"). Runtime-agnostic
 // and pure — the unit suite pins the round trip.
 import type { ColumnInfo, RelationInfo, TransactionChange } from 'postgres';
-import type { WireRegistration } from './registration.ts';
+import type { WireMembershipDelta, WireRegistration } from './registration.ts';
 import { parseLsn } from './replicas.ts';
 
 export { parseLsn };
@@ -88,6 +88,15 @@ export interface HelloFrame {
    * keeps those tables in rows mode, which is what relay-matching.md
    * shipped. */
   membership?: boolean;
+  /** Asks the relay to take `register-delta` frames — a membership swap
+   * expressed as the keys that moved (specs/relay-membership.md "The
+   * delta", B43). Unanswered means every swap re-sends the key set.
+   *
+   * The wire is uncompressed and cannot uniformly be otherwise: `ws` has
+   * `perMessageDeflate` (off by default since ws 7) and Deno's
+   * `upgradeWebSocket` has no equivalent, so a saving available on one
+   * listener and not the other is not a saving cosmo can rely on. */
+  deltas?: boolean;
   /** Every registration the app holds, by subscription id: a reconnecting
    * relay holds nothing for it, and `ready` acknowledges the lot. */
   regs?: Record<string, WireRegistration>;
@@ -105,6 +114,18 @@ export interface RegisterFrame {
   epoch: number;
   tables: WireRegistration;
 }
+/** The same swap, said as what moved (specs/relay-membership.md "The
+ * delta"). `base` is the hash of the key sets it was diffed against; the
+ * relay applies it only against exactly those, and asks for the whole
+ * registration otherwise. Everything but the keys is unchanged by
+ * construction — the app sends a full `register` when anything else moves. */
+export interface RegisterDeltaFrame {
+  t: 'register-delta';
+  sub: number;
+  epoch: number;
+  base: string;
+  tables: WireMembershipDelta;
+}
 export interface DeregisterFrame {
   t: 'deregister';
   sub: number;
@@ -113,6 +134,7 @@ export type ClientFrame =
   | HelloFrame
   | WatchFrame
   | RegisterFrame
+  | RegisterDeltaFrame
   | DeregisterFrame;
 
 export interface ReadyFrame {
@@ -129,6 +151,9 @@ export interface ReadyFrame {
    * (specs/relay-membership.md). Absent — an older relay, or one not
    * matching at all — keeps those tables in rows mode. */
   membership?: boolean;
+  /** The relay takes `register-delta` frames. Absent — an older relay —
+   * means every membership swap carries its whole key set. */
+  deltas?: boolean;
 }
 /** A registration took effect at `position`; the subscription's first read
  * waits for it (specs/relay-matching.md "the registration
@@ -138,6 +163,16 @@ export interface RegisteredFrame {
   sub: number;
   epoch: number;
   position: string;
+}
+/** A delta did not fit what the relay holds, so it holds nothing new for
+ * this subscription and the app must send the registration in full. The
+ * app is still inside its exposure window when this arrives — the window
+ * closes on `registered`, which this frame is not — so the interval is
+ * over-invalidated, never under. */
+export interface ResendFrame {
+  t: 'resend';
+  sub: number;
+  reason: string;
 }
 export interface WatchingFrame {
   t: 'watching';
@@ -248,6 +283,7 @@ export interface MarksFrame {
 export type ServerFrame =
   | ReadyFrame
   | RegisteredFrame
+  | ResendFrame
   | WatchingFrame
   | PositionFrame
   | ResetFrame

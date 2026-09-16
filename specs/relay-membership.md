@@ -265,6 +265,70 @@ gives the first two; the built note above gives the third.
   match, as `relay-matching.md` "Cost" describes; their exposure marks are
   addressed per connection.
 
+### The delta
+
+A resync re-sends the whole registration to move one key, and `bench/sizes.ts`
+says what that costs: a registration carrying 1,000 membership keys is **11,428
+bytes**, of which **96.7%** is the key set, at a flat 11 bytes a key. So a
+subscription whose parents shift by one sends 11 KB to say 11 bytes, on every
+refresh (B43).
+
+`register-delta` says the movement instead:
+
+```jsonc
+{
+  "t": "register-delta",
+  "sub": 7,
+  "epoch": 3,
+  "base": "1a2b3c4d", // the key sets this was diffed against
+  "tables": {
+    "public.comments": [
+      { "column": "author_id", "add": ["n:901"], "remove": ["n:900"] }
+    ]
+  }
+}
+```
+
+**150 bytes for the same swap — 98.7%.** For comparison, in the same measurement
+a shared dictionary over repeated column names gets 1.2% (it never touches the
+keys, which is where the bytes are) and `deflate-raw` over the whole frame gets
+80.7%. The dictionary is dropped on those numbers. Compression is not the
+alternative it looks like either: `ws` has `perMessageDeflate` (off by default
+since ws 7) and Deno's `upgradeWebSocket` has no equivalent, so it is a saving
+available on one listener and not the other.
+
+The rules, all of which fall back rather than guess:
+
+- **Negotiated**, `hello.deltas` / `ready.deltas`, like everything else here. An
+  older relay closes a connection that sends a frame it does not know, so the
+  app sends one only after the relay has said it takes them.
+- **Only the keys may move.** The app builds the delta against the last
+  registration the relay _acknowledged_, and only when everything but `eqDyn` is
+  byte-identical — same tables, same projection, same static conjuncts, same
+  conjunct columns. Anything else is a whole `register`, which is always
+  correct.
+- **Only when it is smaller.** A swap that keeps nothing names every key twice,
+  once removed and once added; the app sends whichever of the two frames is
+  shorter.
+- **`base` is a hash of the key sets, not an epoch.** An epoch is a statement
+  about bookkeeping (and the two sides number a reconnect's registrations
+  differently, since `hello` carries them and `ready` acknowledges the lot); a
+  hash is a statement about content. The relay applies a delta only against
+  exactly the sets it holds.
+- **A delta that does not fit is a `resend`, never a guess.** Nothing held, a
+  base mismatch, a table or a conjunct the base does not have: the relay sends
+  `{ t: 'resend', sub, reason }` and the app answers with the whole registration
+  at a new epoch. This is sound because the app is still _inside its exposure
+  window_ when it happens — the window closes on `registered`, which a `resend`
+  is not — so the interval is over-invalidated, never under. A stale epoch is
+  ignored exactly as a stale `register` is; asking for a resend there would undo
+  the newer registration that already landed.
+
+The relay applies the delta to **the deduplicated entry**, which is where it
+already holds the wire registration: N apps running one query hold one copy, so
+taking deltas costs the relay no per-connection memory beyond a pointer per
+table.
+
 ### Metrics
 
 `/metrics`'s `matching` block gains two keys:
@@ -278,25 +342,33 @@ gives the first two; the built note above gives the third.
 }
 ```
 
+plus `membership_deltas_total` and `membership_resends_total` for the delta path
+— a resend count that climbs means the two sides disagree about what is held,
+which is sound (the fallback is the whole registration) but worth a look.
+
 and `$metrics().live.relay` gains `exposed` — exposure marks this client
-**applied** because a subscription was in its window. The difference between the
-relay's `exposures` and the apps' `exposed` is what the window costs; both being
-zero on a busy include table means membership is doing its job.
+**applied** because a subscription was in its window — and `deltas` /
+`deltaBytes` / `resends`, the swaps this client sent as a delta, the bytes that
+saved against the frame it replaced, and the times it was asked for the
+registration in full. The difference between the relay's `exposures` and the
+apps' `exposed` is what the window costs; both being zero on a busy include
+table means membership is doing its job.
 
 ## Decisions
 
-| Decision           | Choice                                                  | Why                                                                                                                                                                         |
-| ------------------ | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Exposure           | App-side, from the relay's floor marks                  | The window must open before the statement is issued, so a relay-side window needs an acknowledged `expose` in front of every refresh. Marks cost bytes; that costs latency. |
-| The floor          | Derived by the relay from `eqDyn`, registered beside it | One entry on the wire, two in the trie. Deriving it guarantees floor ≡ full-minus-membership, which is what the soundness argument assumes.                                 |
-| Exposure mark      | A flag on an ordinary mark, not a frame of its own      | It merges into the same per-xid buffer by the same rule, so neutrality and keyed rows compose without a second code path.                                                   |
-| Window close       | The `registered` acknowledgement, in frame order        | The app may stop flooring only when the relay is matching with the new set; anything earlier is a hole exactly the width of the round trip.                                 |
-| `eqDyn` as a field | Separate from `eq`, ignored by older relays             | An older relay must land on the floor, not on a narrower registration it will never widen. The wire shape is the compatibility story.                                       |
-| Negotiation        | `hello.membership` / `ready.membership`, pessimistic    | Never a silent precision loss: unconfirmed means rows mode, which is what shipped. The first membership registration is always after `ready`, so the pessimism is free.     |
-| Key extraction     | Stays in the app, unchanged                             | It reads raw result rows through the compile plan; the relay has no result and no artifact. Only the outcome travels.                                                       |
-| Cap                | `membershipCap`, unchanged, enforced app-side           | What may be registered bounds what may be sent; a second cap in the relay would be a second answer to the same question.                                                    |
-| Rows mode          | Kept, for tables with no `TableInfo`                    | Out-of-artifact tables have no metas to canonicalize with; their floor rules are the app's own.                                                                             |
-| Replay             | Still `tx` frames, matched by the app                   | Unchanged from `relay-matching.md`: the app's matcher holds the current sets and its own exposure state, which is what makes replay precise.                                |
+| Decision           | Choice                                                     | Why                                                                                                                                                                                                                             |
+| ------------------ | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Exposure           | App-side, from the relay's floor marks                     | The window must open before the statement is issued, so a relay-side window needs an acknowledged `expose` in front of every refresh. Marks cost bytes; that costs latency.                                                     |
+| The floor          | Derived by the relay from `eqDyn`, registered beside it    | One entry on the wire, two in the trie. Deriving it guarantees floor ≡ full-minus-membership, which is what the soundness argument assumes.                                                                                     |
+| Exposure mark      | A flag on an ordinary mark, not a frame of its own         | It merges into the same per-xid buffer by the same rule, so neutrality and keyed rows compose without a second code path.                                                                                                       |
+| Window close       | The `registered` acknowledgement, in frame order           | The app may stop flooring only when the relay is matching with the new set; anything earlier is a hole exactly the width of the round trip.                                                                                     |
+| `eqDyn` as a field | Separate from `eq`, ignored by older relays                | An older relay must land on the floor, not on a narrower registration it will never widen. The wire shape is the compatibility story.                                                                                           |
+| Negotiation        | `hello.membership` / `ready.membership`, pessimistic       | Never a silent precision loss: unconfirmed means rows mode, which is what shipped. The first membership registration is always after `ready`, so the pessimism is free.                                                         |
+| Key extraction     | Stays in the app, unchanged                                | It reads raw result rows through the compile plan; the relay has no result and no artifact. Only the outcome travels.                                                                                                           |
+| Cap                | `membershipCap`, unchanged, enforced app-side              | What may be registered bounds what may be sent; a second cap in the relay would be a second answer to the same question.                                                                                                        |
+| Rows mode          | Kept, for tables with no `TableInfo`                       | Out-of-artifact tables have no metas to canonicalize with; their floor rules are the app's own.                                                                                                                                 |
+| Swap encoding      | `register-delta`, negotiated, hashed against the held sets | 98.7% of a 1,000-key registration, measured. A hash says what an epoch cannot: that the relay holds exactly the sets the app diffed against. A mismatch asks for the whole thing, which the exposure window already makes safe. |
+| Replay             | Still `tx` frames, matched by the app                      | Unchanged from `relay-matching.md`: the app's matcher holds the current sets and its own exposure state, which is what makes replay precise.                                                                                    |
 
 ## Edge cases
 
@@ -359,9 +431,10 @@ zero on a busy include table means membership is doing its job.
 - **Membership for relation filters and relation aggregates** (`some` / `none` /
   `every`, `_count`): out of scope app-side too (`subscription-membership.md`),
   and for the same reason.
-- **Registration compression** (`relay-matching.md`): a key set is where the
-  bytes now are, so a shared dictionary or a delta encoding of successive swaps
-  would pay off here first. Measure first.
+- **A cross-app key-set union.** Twelve instances whose parents _nearly_ agree
+  hold twelve registrations; a union with per-app narrowing would hold one and
+  over-invalidate the difference. The delta above makes the resyncs cheap, not
+  the registrations few.
 - **Cross-app key-set union**: the relay could notice that two apps' sets differ
   by one key and match the union once. Speculative, and it trades precision for
   a match.

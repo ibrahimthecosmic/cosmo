@@ -7,12 +7,16 @@ import { assert, assertEq } from './util.ts';
 import type { ColumnMeta } from '../../src/types/metadata.ts';
 import type { TableInfo, TableReg } from '../../src/client/matcher.ts';
 import {
+  applyMembership,
   decodeRegistration,
   decodeTableReg,
+  diffMembership,
   encodeRegistration,
   encodeTableReg,
   floorEntry,
+  membershipHash,
   registrationKey,
+  type WireRegistration,
   type WireTableReg,
 } from '../../src/client/registration.ts';
 
@@ -340,5 +344,196 @@ test('registration: the dedup key is the table plus the canonical entry', () => 
     registrationKey('public.posts', a) !==
       registrationKey('public.posts', { mode: 'marks', columns: ['id', 'x'] }),
     'a different read set is a different registration',
+  );
+});
+
+// ---------------------- membership deltas (B43) ----------------------
+
+/** A registration on one table carrying a static conjunct and a membership
+ * key set — the shape a swap moves. */
+function dynReg(keys: string[], statics = ['n:1']): WireRegistration {
+  return {
+    'public.posts': {
+      mode: 'marks',
+      columns: ['author_id', 'id', 'title'],
+      count: ['author_id'],
+      place: ['author_id'],
+      pk: ['id'],
+      eq: [{ column: 'id', keys: statics }],
+      eqDyn: [{ column: 'author_id', keys: [...keys].sort() }],
+      metas: [
+        { column: 'author_id', pgType: 'int4', decode: 'number' },
+        { column: 'id', pgType: 'int4', decode: 'number' },
+      ],
+    },
+  };
+}
+
+const entriesOf = (reg: WireRegistration): Map<string, WireTableReg> =>
+  new Map(Object.entries(reg));
+
+test('registration: a swap of membership keys is the keys that moved', () => {
+  const base = dynReg(['n:1', 'n:2', 'n:3']);
+  const next = dynReg(['n:2', 'n:3', 'n:4']);
+  const delta = diffMembership(base, next);
+  assertEq(
+    delta,
+    {
+      'public.posts': [{ column: 'author_id', add: ['n:4'], remove: ['n:1'] }],
+    },
+    'one key in, one key out — not the set',
+  );
+  // And the relay reconstructs exactly what the app holds.
+  assertEq(
+    applyMembership(entriesOf(base), delta),
+    next,
+    'applying it lands on the registration the app sent',
+  );
+});
+
+test('registration: a delta says nothing when nothing moved', () => {
+  const base = dynReg(['n:1', 'n:2']);
+  assertEq(diffMembership(base, dynReg(['n:2', 'n:1'])), {}, 'an empty delta');
+  assertEq(
+    applyMembership(entriesOf(base), {}),
+    base,
+    'and applying it changes nothing',
+  );
+});
+
+test('registration: a table with no membership keys diffs to nothing', () => {
+  // Not every table in a registration carries a key set; the walk must
+  // treat "no conjuncts either side" as no movement, not as a mismatch.
+  const plain = dynReg(['n:1']);
+  delete plain['public.posts'].eqDyn;
+  assertEq(
+    diffMembership(plain, structuredClone(plain)),
+    {},
+    'nothing moved, and nothing is a delta',
+  );
+});
+
+test('registration: only the keys may move, or the delta declines', () => {
+  const base = dynReg(['n:1']);
+  assertEq(
+    diffMembership(base, {
+      ...dynReg(['n:1']),
+      'public.tags': dynReg(['n:1'])['public.posts'],
+    }),
+    null,
+    'a table appearing is a whole registration',
+  );
+  assertEq(
+    diffMembership(
+      { 'public.tags': dynReg(['n:1'])['public.posts'] },
+      dynReg(['n:1']),
+    ),
+    null,
+    'and so is a table changing identity',
+  );
+  assertEq(
+    diffMembership(base, dynReg(['n:1'], ['n:2'])),
+    null,
+    'a static conjunct moving is not a membership swap',
+  );
+  const noDyn = dynReg(['n:1']);
+  delete noDyn['public.posts'].eqDyn;
+  assertEq(
+    diffMembership(base, noDyn),
+    null,
+    'a conjunct disappearing is not one either',
+  );
+  const otherColumn = dynReg(['n:1']);
+  otherColumn['public.posts'].eqDyn = [{ column: 'id', keys: ['n:1'] }];
+  assertEq(
+    diffMembership(base, otherColumn),
+    null,
+    'nor is the same conjunct count on a different column',
+  );
+});
+
+test('registration: the hash is the key sets and nothing else', () => {
+  const base = dynReg(['n:1', 'n:2']);
+  assertEq(
+    membershipHash(base),
+    membershipHash(dynReg(['n:2', 'n:1'])),
+    'the same keys hash the same however they were ordered',
+  );
+  assert(
+    membershipHash(base) !== membershipHash(dynReg(['n:1', 'n:3'])),
+    'different keys do not',
+  );
+  // The hash exists to prove what the relay holds, so it must not move for
+  // a change the delta does not carry.
+  assertEq(
+    membershipHash(base),
+    membershipHash(dynReg(['n:1', 'n:2'], ['n:9'])),
+    'a static conjunct is not part of it',
+  );
+  const none: WireRegistration = {
+    'public.posts': { mode: 'rows', columns: 'all' },
+  };
+  assertEq(membershipHash(none), membershipHash({}), 'no keys, no content');
+});
+
+test('registration: a delta that does not fit is refused, never guessed at', () => {
+  const base = entriesOf(dynReg(['n:1']));
+  const cases: [string, unknown][] = [
+    ['not an object', 'delta'],
+    ['null', null],
+    ['a table the base does not have', { 'public.tags': [] }],
+    ['a table entry that is not a list', { 'public.posts': { add: [] } }],
+    ['an entry that is not an object', { 'public.posts': [7] }],
+    ['a column with no conjunct', {
+      'public.posts': [{ column: 'title', add: ['x'] }],
+    }],
+    ['keys that are not strings', {
+      'public.posts': [{ column: 'author_id', add: [7] }],
+    }],
+    ['removals that are not strings', {
+      'public.posts': [{ column: 'author_id', remove: [7] }],
+    }],
+  ];
+  for (const [label, delta] of cases) {
+    assertEq(applyMembership(base, delta), null, `refused: ${label}`);
+  }
+  // A table with no membership keys at all cannot take one either.
+  const statics = entriesOf(dynReg(['n:1']));
+  const entry = { ...statics.get('public.posts')! };
+  delete entry.eqDyn;
+  assertEq(
+    applyMembership(new Map([['public.posts', entry]]), {
+      'public.posts': [{ column: 'author_id', add: ['n:2'] }],
+    }),
+    null,
+    'refused: a base with no membership conjunct',
+  );
+});
+
+test('registration: applying a delta leaves the base alone', () => {
+  const base = dynReg(['n:1', 'n:2']);
+  const held = entriesOf(base);
+  const next = applyMembership(held, {
+    'public.posts': [{ column: 'author_id', add: ['n:3'], remove: ['n:1'] }],
+  });
+  assertEq(
+    base['public.posts'].eqDyn,
+    [{ column: 'author_id', keys: ['n:1', 'n:2'] }],
+    'the registration the relay holds is untouched',
+  );
+  assertEq(
+    next!['public.posts'].eqDyn,
+    [{ column: 'author_id', keys: ['n:2', 'n:3'] }],
+    'and the new one is sorted, as the encoder would have sent it',
+  );
+  // A key added twice, or removed when it was never there, is not an error:
+  // the result is a set either way.
+  const twice = applyMembership(held, {
+    'public.posts': [{ column: 'author_id', add: ['n:2'], remove: ['n:9'] }],
+  });
+  assertEq(
+    twice!['public.posts'].eqDyn,
+    [{ column: 'author_id', keys: ['n:1', 'n:2'] }],
+    'a redundant delta is still the set it describes',
   );
 });

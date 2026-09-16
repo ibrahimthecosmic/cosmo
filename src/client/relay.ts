@@ -8,7 +8,11 @@ import type { Sql, TransactionInfo } from 'postgres';
 import type { Counters } from './metrics.ts';
 import { CosmoError } from './errors.ts';
 import type { Transport, TransportSink } from './transport.ts';
-import type { WireRegistration } from './registration.ts';
+import {
+  diffMembership,
+  membershipHash,
+  type WireRegistration,
+} from './registration.ts';
 import {
   decodeTx,
   type DeregisterFrame,
@@ -17,6 +21,7 @@ import {
   parseFrame,
   parseLsn,
   type Parser,
+  type RegisterDeltaFrame,
   type RegisterFrame,
   rowsOf,
   type ServerFrame,
@@ -67,6 +72,13 @@ export interface RelayCounters {
    * relay's copy of a key set rejected, counted because that key set was
    * in flight. Zero unless the relay holds membership keys. */
   exposed: number;
+  /** Membership swaps sent as a delta rather than a whole key set, the
+   * bytes they saved against the frame they replaced, and the times the
+   * relay could not apply one and asked for the registration in full
+   * (specs/relay-membership.md "The delta"). */
+  deltas: number;
+  deltaBytes: number;
+  resends: number;
 }
 
 interface WebSocketLike {
@@ -156,8 +168,16 @@ export class RelayTransport implements Transport {
   private readonly regAcks = new Map<number, (() => void)[]>();
   /** Epoch per subscription — a swap the relay may receive out of order. */
   private readonly epochs = new Map<number, number>();
+  /** The registration the relay is known to hold for each subscription, on
+   * this socket: what a delta may be expressed against
+   * (specs/relay-membership.md "The delta"). Set when the relay
+   * acknowledges one, and dropped the moment anything is in flight — a
+   * delta against a registration the relay has not confirmed is a guess. */
+  private readonly held = new Map<number, WireRegistration>();
   /** The relay agreed to match (answered in `ready`). */
   private matching = false;
+  /** The relay takes `register-delta` frames (answered in `ready`). */
+  private deltas = false;
   /** The "it declined" line is said once per client, not per reconnect. */
   private declined = false;
   /** Transactions are handed to the engine strictly in stream order. */
@@ -187,6 +207,9 @@ export class RelayTransport implements Transport {
       marked: 0,
       registrations: 0,
       exposed: 0,
+      deltas: 0,
+      deltaBytes: 0,
+      resends: 0,
     };
   }
 
@@ -232,6 +255,7 @@ export class RelayTransport implements Transport {
       if (this.options.matching === true) {
         hello.matching = true;
         hello.membership = true;
+        hello.deltas = true;
         hello.overrides = this.overrides();
         if (this.regs.size > 0) {
           const regs: Record<string, WireRegistration> = {};
@@ -356,6 +380,13 @@ export class RelayTransport implements Transport {
         relay.url = url;
         // Before the stale marks `subscribed` may place: what the engine
         // encodes from here on depends on this answer.
+        this.deltas = this.matching && frame.deltas === true;
+        // `hello` carried every registration and `ready` acknowledges the
+        // lot, so this is exactly what the relay holds now.
+        this.held.clear();
+        if (this.matching) {
+          for (const [sub, tables] of this.regs) this.held.set(sub, tables);
+        }
         this.sink.negotiated({
           membership: this.matching && frame.membership === true,
         });
@@ -368,6 +399,23 @@ export class RelayTransport implements Transport {
       case 'watching':
         this.acks.shift()?.();
         return;
+      case 'resend': {
+        // The relay holds no new registration for this subscription, so the
+        // app is still inside its exposure window; sending the whole thing
+        // closes it (specs/relay-membership.md "The delta").
+        const tables = this.regs.get(frame.sub);
+        this.held.delete(frame.sub);
+        if (tables === undefined) return;
+        const frame_: RegisterFrame = {
+          t: 'register',
+          sub: frame.sub,
+          epoch: this.nextEpoch(frame.sub),
+          tables,
+        };
+        this.socket?.send(JSON.stringify(frame_));
+        relay.resends++;
+        return;
+      }
       case 'registered': {
         // Released on the transaction chain, so that every frame the relay
         // produced before it applied this registration has been consumed
@@ -375,6 +423,10 @@ export class RelayTransport implements Transport {
         // (specs/relay-membership.md "The exposure window").
         const waiting = this.regAcks.get(frame.sub)?.splice(0) ?? [];
         this.regAcks.delete(frame.sub);
+        // Nothing else is in flight for this subscription, so what it holds
+        // is what this client last sent: the base a delta may name.
+        const sent = this.regs.get(frame.sub);
+        if (sent !== undefined) this.held.set(frame.sub, sent);
         relay.registrations = this.regs.size;
         this.chain = this.chain.then(() => {
           for (const ack of waiting) ack();
@@ -491,12 +543,16 @@ export class RelayTransport implements Transport {
    * that is down. */
   register(sub: number, tables: WireRegistration): Promise<void> | null {
     if (this.options.matching !== true) return null;
+    const base = this.held.get(sub);
     this.regs.set(sub, tables);
+    // Anything in flight makes the base unknowable until it is acknowledged.
+    this.held.delete(sub);
     if (!this.ready || this.socket === undefined || !this.matching) return null;
-    const epoch = (this.epochs.get(sub) ?? 0) + 1;
-    this.epochs.set(sub, epoch);
-    const frame: RegisterFrame = { t: 'register', sub, epoch, tables };
-    this.socket.send(JSON.stringify(frame));
+    const epoch = this.nextEpoch(sub);
+    const full = JSON.stringify(
+      { t: 'register', sub, epoch, tables } as RegisterFrame,
+    );
+    this.socket.send(this.swap(sub, epoch, base, tables, full));
     return new Promise<void>((resolve) => {
       const waiting = this.regAcks.get(sub) ?? [];
       waiting.push(resolve);
@@ -504,10 +560,49 @@ export class RelayTransport implements Transport {
     });
   }
 
+  /** The next epoch for a subscription. Epochs climb per subscription and
+   * never reset: the relay ignores one it has already passed, which is how
+   * a swap overtaken on the wire is discarded rather than applied late. */
+  private nextEpoch(sub: number): number {
+    const epoch = (this.epochs.get(sub) ?? 0) + 1;
+    this.epochs.set(sub, epoch);
+    return epoch;
+  }
+
+  /** The frame to send for a swap: the delta when the relay takes one, it
+   * can express the change, and it is actually smaller — a swap that moves
+   * more keys than it keeps is better said outright (B43). Falling back is
+   * always correct, so every condition here is an optimization and none is
+   * a correctness rule. */
+  private swap(
+    sub: number,
+    epoch: number,
+    base: WireRegistration | undefined,
+    tables: WireRegistration,
+    full: string,
+  ): string {
+    if (!this.deltas || base === undefined) return full;
+    const moved = diffMembership(base, tables);
+    if (moved === null) return full;
+    const frame: RegisterDeltaFrame = {
+      t: 'register-delta',
+      sub,
+      epoch,
+      base: membershipHash(base),
+      tables: moved,
+    };
+    const text = JSON.stringify(frame);
+    if (text.length >= full.length) return full;
+    this.counters.relay!.deltas++;
+    this.counters.relay!.deltaBytes += full.length - text.length;
+    return text;
+  }
+
   deregister(sub: number): void {
     if (this.options.matching !== true) return;
     this.regs.delete(sub);
     this.epochs.delete(sub);
+    this.held.delete(sub);
     this.regAcks.get(sub)?.splice(0).forEach((ack) => ack());
     this.regAcks.delete(sub);
     if (!this.ready || this.socket === undefined || !this.matching) return;

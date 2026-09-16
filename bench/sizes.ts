@@ -22,6 +22,7 @@
 import type { RelationInfo, TransactionChange } from 'postgres';
 import { rng, type Row, saving, SCHEMA, section, wireBytes } from './util.ts';
 import { estimateBytes } from '../src/client/read-cache.ts';
+import { diffMembership, membershipHash } from '../src/client/registration.ts';
 import { buildTableInfos, type TableReg } from '../src/client/matcher.ts';
 import {
   encodeTableReg,
@@ -166,13 +167,19 @@ function dictionaryEncoded(regs: WireRegistration[]): unknown {
   return { dictionary, body };
 }
 
-/** The delta candidate: a key-set swap sends what moved, not the set. */
-function deltaEncoded(before: string[], after: string[]): unknown {
-  const had = new Set(before);
-  const has = new Set(after);
+/** The delta, as built (B43): the frame `src/client/relay.ts` actually
+ * sends for a key-set swap, envelope included — `diffMembership` decides
+ * what moved and `membershipHash` names the sets it was diffed against. */
+function deltaFrame(
+  before: WireRegistration,
+  after: WireRegistration,
+): unknown {
   return {
-    add: after.filter((key) => !had.has(key)),
-    remove: before.filter((key) => !has.has(key)),
+    t: 'register-delta',
+    sub: 1,
+    epoch: 2,
+    base: membershipHash(before),
+    tables: diffMembership(before, after),
   };
 }
 
@@ -205,20 +212,31 @@ section(
   ],
 );
 
-const bigKeys = [...keySet(1_000)[0].keys];
-const movedOne = [...bigKeys.slice(1), 'n:999999'];
 const bigReg: WireRegistration[] = [{ 'public.posts': encoded(1_000) }];
 const bigBytes = wireBytes(bigReg);
 const bigDict = wireBytes(dictionaryEncoded(bigReg));
 const bigGzip = await gzipped(bigReg);
-const deltaBytes = wireBytes(deltaEncoded(bigKeys, movedOne));
+// The same registration with one key swapped out for another — a
+// membership resync after a refresh moved one parent.
+const swapped: WireRegistration = { 'public.posts': encoded(1_000) };
+const keys = swapped['public.posts'].eqDyn![0].keys;
+swapped['public.posts'].eqDyn = [{
+  column: swapped['public.posts'].eqDyn![0].column,
+  keys: [...keys.slice(1), 'n:999999'].sort(),
+}];
+const deltaBytes = wireBytes(deltaFrame(bigReg[0], swapped));
 
 section(
   'Compression candidates — one registration with 1,000 membership keys',
-  'The case `relay-membership.md` says the bytes have moved to. A key set is\n' +
-    'homogeneous text, which is what makes the last two rows diverge so far:\n' +
-    'the dictionary never touches the keys, and a swap of one key is a delta of\n' +
-    'one key.',
+  'The case `relay-membership.md` says the bytes have moved to, and the one\n' +
+    'that decided **B43**. A key set is homogeneous text, which is what makes\n' +
+    'the last three rows diverge so far: the dictionary never touches the keys,\n' +
+    'a general compressor eats them, and a swap of one key is a delta of one\n' +
+    'key. The delta row is the frame as built — `diffMembership` and its\n' +
+    'envelope, not an idealized encoding — and it is the one that shipped,\n' +
+    'because it needs no transport compression to exist: `ws` has\n' +
+    "`perMessageDeflate` and Deno's `upgradeWebSocket` has no equivalent, so\n" +
+    'the deflate row is available on one listener and not the other.',
   [
     { encoding: 'as sent (JSON)', bytes: bigBytes, saving: '—' },
     {
@@ -232,7 +250,7 @@ section(
       saving: saving(bigBytes, bigGzip),
     },
     {
-      encoding: 'delta (one key moved)',
+      encoding: 'delta, one key moved (built)',
       bytes: deltaBytes,
       saving: saving(bigBytes, deltaBytes),
     },

@@ -766,6 +766,31 @@ test('B22 step 3 relay matching', async (t) => {
           },
         );
 
+        // Every membership resync above went through the delta path — the
+        // client asks for it in `hello` and the relay agrees — so this is
+        // the end-to-end proof that a swap said as "these keys moved" lands
+        // on the registration the app holds (specs/relay-membership.md
+        // "The delta"). The steps before it are what checks the *results*
+        // are right; this checks they got there the cheap way.
+        await t.step('membership swaps travelled as deltas', () => {
+          const m = relay.relay.metrics().matching;
+          assert(m.deltas > 0, `swaps applied as a delta: ${m.deltas}`);
+          assert(
+            m.resends === 0,
+            'and none of them missed the registration it was diffed against',
+          );
+          const client = matched.$metrics().live.relay!;
+          assert(
+            client.deltas === m.deltas,
+            `the two sides agree on how many there were (${client.deltas} vs ${m.deltas})`,
+          );
+          assert(
+            client.deltaBytes > 0,
+            `and the app recorded the saving (${client.deltaBytes} bytes)`,
+          );
+          assert(client.resends === 0, 'with nothing asked for again');
+        });
+
         await t.step('the relay reports what it matched', () => {
           const m = relay.relay.metrics().matching;
           assert(m.connections >= 1, 'matching connections');

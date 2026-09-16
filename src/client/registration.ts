@@ -308,3 +308,134 @@ export function floorEntry(entry: WireTableReg): WireTableReg {
   else rest.metas = metas;
   return rest;
 }
+
+// ---------------------- membership deltas ----------------------
+//
+// A membership resync re-sends a registration whose only difference is the
+// parent keys (specs/relay-membership.md). `bench/sizes.ts` measured where
+// those bytes go: one registration carrying 1,000 keys is 11,428 bytes, of
+// which 96.7% is the key set, so a swap that moves one key re-sends 11 KB
+// to say 11 bytes. The delta says the 11 bytes (B43).
+//
+// It is expressible only when nothing *but* the keys moved, and only
+// against the exact key sets the relay holds — which the relay checks by
+// hashing them, not by trusting an epoch. Anything else falls back to the
+// whole registration, which is always correct and never much slower.
+
+/** Keys added to and removed from one membership conjunct. */
+export interface WireEqDelta {
+  column: string;
+  add?: string[];
+  remove?: string[];
+}
+
+/** `schema.table` → the conjuncts that moved. A table with no movement is
+ * absent; an empty map is a registration whose keys did not change at all. */
+export type WireMembershipDelta = Record<string, WireEqDelta[]>;
+
+/** Separators for the membership hash text: control characters no key
+ * value can contain, so the canonical string is unambiguous. */
+const SEP_TABLE = '\u0000';
+const SEP_FIELD = '\u0001';
+const SEP_KEY = '\u0002';
+
+/** FNV-1a over the membership key sets, as eight hex digits. Both sides
+ * compute it over the same canonical text — the encoder sorts the keys and
+ * the conjuncts, so the string is determined by the content. */
+export function membershipHash(tables: WireRegistration): string {
+  let text = '';
+  for (const key of Object.keys(tables).sort()) {
+    const dyn = tables[key].eqDyn;
+    if (dyn === undefined) continue;
+    text += key + SEP_TABLE;
+    for (const pred of dyn) {
+      text += pred.column + SEP_FIELD + pred.keys.join(SEP_KEY) + SEP_FIELD;
+    }
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/** The movement from `base` to `next`, or null when a delta cannot say it:
+ * a different table set, a table whose static half moved, or a conjunct
+ * appearing or disappearing. The caller sends the whole registration then. */
+export function diffMembership(
+  base: WireRegistration,
+  next: WireRegistration,
+): WireMembershipDelta | null {
+  const keys = Object.keys(next);
+  if (keys.length !== Object.keys(base).length) return null;
+  const delta: WireMembershipDelta = {};
+  for (const key of keys) {
+    const before = base[key];
+    const after = next[key];
+    if (before === undefined) return null;
+    // Everything but the membership keys, compared as the wire would carry
+    // it. `floorEntry` is exactly that projection, and it is already what
+    // the relay dedups the floor registration by.
+    if (
+      JSON.stringify(floorEntry(before)) !== JSON.stringify(floorEntry(after))
+    ) {
+      return null;
+    }
+    const from = before.eqDyn ?? [];
+    const to = after.eqDyn ?? [];
+    if (from.length !== to.length) return null;
+    const moved: WireEqDelta[] = [];
+    for (let i = 0; i < from.length; i++) {
+      // Both are sorted by column, so a positional walk pairs them.
+      if (from[i].column !== to[i].column) return null;
+      const held = new Set(from[i].keys);
+      const wanted = new Set(to[i].keys);
+      const add = to[i].keys.filter((key) => !held.has(key));
+      const remove = from[i].keys.filter((key) => !wanted.has(key));
+      if (add.length === 0 && remove.length === 0) continue;
+      const one: WireEqDelta = { column: from[i].column };
+      if (add.length > 0) one.add = add;
+      if (remove.length > 0) one.remove = remove;
+      moved.push(one);
+    }
+    if (moved.length > 0) delta[key] = moved;
+  }
+  return delta;
+}
+
+/** Apply a delta to the registration the relay holds, or null when it does
+ * not fit — a table or a conjunct the base does not have. Null is a resend,
+ * never a guess: a membership key set the relay gets wrong under-
+ * invalidates, which is the one failure the design does not allow. */
+export function applyMembership(
+  base: ReadonlyMap<string, WireTableReg>,
+  delta: unknown,
+): WireRegistration | null {
+  if (delta === null || typeof delta !== 'object') return null;
+  const out: WireRegistration = {};
+  for (const [key, entry] of base) out[key] = entry;
+  for (const [key, moved] of Object.entries(delta as Record<string, unknown>)) {
+    const entry = out[key];
+    if (entry === undefined || !Array.isArray(moved)) return null;
+    const dyn = entry.eqDyn;
+    if (dyn === undefined) return null;
+    const next = new Map(dyn.map((pred) => [pred.column, [...pred.keys]]));
+    for (const one of moved as WireEqDelta[]) {
+      if (one === null || typeof one !== 'object') return null;
+      const held = next.get(one.column);
+      if (held === undefined) return null;
+      const add = one.add ?? [];
+      const remove = one.remove ?? [];
+      if (!isStrings(add) || !isStrings(remove)) return null;
+      const dropped = new Set(remove);
+      const kept = held.filter((value) => !dropped.has(value));
+      next.set(one.column, [...new Set([...kept, ...add])].sort());
+    }
+    out[key] = {
+      ...entry,
+      eqDyn: [...next].map(([column, keys]) => ({ column, keys })),
+    };
+  }
+  return out;
+}

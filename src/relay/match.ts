@@ -32,6 +32,12 @@ import { type Parser, parseValue } from '../client/wire.ts';
 interface Registered {
   id: number;
   reg: TableReg;
+  /** The wire entry this was decoded from, kept so a later membership
+   * delta can be applied against it (specs/relay-membership.md "The
+   * delta"). It hangs off the deduplicated entry, not off each
+   * (connection, subscription), so N apps running one query hold one copy
+   * — the same scaling the trie entry itself has. */
+  entry: WireTableReg;
   members: Map<number, Set<number>>;
   exposers: Map<number, Set<number>>;
   /** The entry carries membership keys: counted for `/metrics`. */
@@ -99,16 +105,28 @@ export interface MatchCounters {
   /** Marks that count only while the subscription's key set is in flight. */
   exposures: number;
   floored: number;
+  /** Membership swaps applied as a delta, and the ones the relay could not
+   * apply and asked for in full (specs/relay-membership.md "The delta"). */
+  deltas: number;
+  resends: number;
 }
 
 type ParsedRow = Record<string, unknown>;
 
 export class MatchRegistry {
   private readonly tables = new Map<string, TableState>();
-  /** connection → subscription → epoch + the tables it registered. */
+  /** connection → subscription → epoch, the tables it registered, and the
+   * wire entry held for each (shared with the deduplicated registration). */
   private readonly conns = new Map<
     number,
-    Map<number, { epoch: number; tables: Set<string> }>
+    Map<
+      number,
+      {
+        epoch: number;
+        tables: Set<string>;
+        entries: Map<string, WireTableReg>;
+      }
+    >
   >();
   private readonly matching = new Set<number>();
   /** connection → subscription → `table\u0001hash` of every dedup entry it
@@ -125,6 +143,8 @@ export class MatchRegistry {
     membership: 0,
     matched: 0,
     marks: 0,
+    deltas: 0,
+    resends: 0,
     exposures: 0,
     floored: 0,
   };
@@ -185,6 +205,7 @@ export class MatchRegistry {
       this.remove(conn, sub, held.tables);
     }
     const keys = new Set<string>();
+    const wire = new Map<string, WireTableReg>();
     for (const [key, decoded] of tables) {
       keys.add(key);
       const state = this.state(key);
@@ -206,6 +227,7 @@ export class MatchRegistry {
       const join = (
         hash: string,
         reg: TableReg,
+        wire: WireTableReg,
         role: 'mark' | 'expose',
       ): void => {
         let registered = state.byKey.get(hash);
@@ -213,6 +235,7 @@ export class MatchRegistry {
           registered = {
             id: state.nextId++,
             reg,
+            entry: wire,
             members: new Map(),
             exposers: new Map(),
             dynamic: decoded.floor !== null && role === 'mark',
@@ -239,17 +262,41 @@ export class MatchRegistry {
         byConn.set(sub, mine);
         this.holds.set(conn, byConn);
       };
-      join(registrationKey(key, entry), decoded.reg, 'mark');
+      const markKey = registrationKey(key, entry);
+      join(markKey, decoded.reg, entry, 'mark');
+      // The entry the deduplicated registration holds is the one a delta
+      // will be applied to — this app's own when it created the entry,
+      // an identical one otherwise.
+      wire.set(key, state.byKey.get(markKey)!.entry);
       // The floor, for the window where this subscription's key set is in
       // flight (specs/relay-membership.md "The exposure window").
       if (decoded.floor !== null) {
-        join(registrationKey(key, floorEntry(entry)), decoded.floor, 'expose');
+        join(
+          registrationKey(key, floorEntry(entry)),
+          decoded.floor,
+          floorEntry(entry),
+          'expose',
+        );
       }
     }
     const reach = this.reach.get(conn) ?? new Map<string, number>();
     for (const key of keys) reach.set(key, (reach.get(key) ?? 0) + 1);
     this.reach.set(conn, reach);
-    subs.set(sub, { epoch, tables: keys });
+    subs.set(sub, { epoch, tables: keys, entries: wire });
+  }
+
+  /** The wire entries this connection's subscription is registered with,
+   * and the epoch it holds — what a `register-delta` is applied against
+   * (specs/relay-membership.md "The delta"). Rows-mode tables have no
+   * entry, which is why a delta naming one does not fit. */
+  holding(
+    conn: number,
+    sub: number,
+  ): { epoch: number; entries: ReadonlyMap<string, WireTableReg> } | undefined {
+    const found = this.conns.get(conn)?.get(sub);
+    return found === undefined
+      ? undefined
+      : { epoch: found.epoch, entries: found.entries };
   }
 
   deregister(conn: number, sub: number): void {

@@ -18,7 +18,10 @@ import {
   parseFrame,
   type ServerFrame,
 } from '../../src/client/wire.ts';
-import type { WireRegistration } from '../../src/client/registration.ts';
+import {
+  membershipHash,
+  type WireRegistration,
+} from '../../src/client/registration.ts';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -931,5 +934,188 @@ test('relay matching: a floor dedups with another app that has no membership', a
     ],
     [0, 0],
     'and both entries go with the subscription',
+  );
+});
+
+// ---------------------- membership deltas (B43) ----------------------
+
+/** A `hello` that also asks for `register-delta` frames. */
+function helloDeltas(
+  relay: Relay,
+  regs?: Record<string, WireRegistration>,
+): Peer {
+  const peer = connect(relay);
+  peer.send({
+    t: 'hello',
+    since: null,
+    watch: ['public.posts', 'public.comments'],
+    matching: true,
+    membership: true,
+    deltas: true,
+    overrides: [],
+    ...(regs === undefined ? {} : { regs }),
+  });
+  return peer;
+}
+
+test('relay deltas: a swap arrives as the keys that moved, and matches by them', async () => {
+  const { relay } = await make();
+  const peer = helloDeltas(relay, { 7: commentsReg([1, 2, 3], [5]) });
+  assertEq(peer.socket.of('ready')[0].deltas, true, 'the relay takes deltas');
+
+  // Author 5 is in the key set, author 9 is not.
+  await commit(relay, '0/200', [insert(comments, 1, 9)]);
+  assertEq(
+    peer.socket.marks()[0].marks,
+    [{ s: 7, n: false, x: true }],
+    'an exposure mark: outside the key set it holds',
+  );
+
+  // The swap: 5 out, 9 in — said as two keys rather than the whole set.
+  peer.send({
+    t: 'register-delta',
+    sub: 7,
+    epoch: 2,
+    base: membershipHash(commentsReg([1, 2, 3], [5])),
+    tables: {
+      'public.comments': [{
+        column: 'author_id',
+        add: ['n:9'],
+        remove: ['n:5'],
+      }],
+    },
+  });
+  assertEq(
+    peer.socket.of('registered')[0],
+    { t: 'registered', sub: 7, epoch: 2, position: '0/200' },
+    'acknowledged like any other registration',
+  );
+  assertEq(relay.metrics().matching.deltas, 1, 'counted as a delta');
+
+  await commit(relay, '0/210', [insert(comments, 2, 9)]);
+  assertEq(
+    peer.socket.marks()[1].marks,
+    [{ s: 7, n: false }],
+    'an ordinary mark: the relay matches by the swapped-in key',
+  );
+  await commit(relay, '0/220', [insert(comments, 3, 5)]);
+  assertEq(
+    peer.socket.marks()[2].marks,
+    [{ s: 7, n: false, x: true }],
+    'and the swapped-out key is outside it now',
+  );
+});
+
+test('relay deltas: anything it cannot apply asks for the registration in full', async () => {
+  const { relay } = await make();
+  const peer = helloDeltas(relay, { 7: commentsReg([1], [5]) });
+  const held = membershipHash(commentsReg([1], [5]));
+  const ask = (
+    sub: number,
+    epoch: number,
+    base: string,
+    tables: unknown,
+  ): void => {
+    peer.send({ t: 'register-delta', sub, epoch, base, tables });
+  };
+
+  ask(9, 2, held, {}); // a subscription the relay holds nothing for
+  ask(7, 2, 'deadbeef', {}); // the wrong base
+  ask(7, 2, held, { 'public.tags': [] }); // a table it does not hold
+  const resends = peer.socket.of('resend');
+  assertEq(
+    resends.map((frame: { sub: number; reason: string }) => [
+      frame.sub,
+      frame.reason,
+    ]),
+    [
+      [9, 'no registration held'],
+      [7, 'base mismatch'],
+      [7, 'delta does not fit'],
+    ],
+    'each says which of the three it was',
+  );
+  assertEq(relay.metrics().matching.resends, 3, 'and each is counted');
+  assertEq(
+    peer.socket.of('registered').length,
+    0,
+    'nothing was acknowledged, so the app stays in its exposure window',
+  );
+
+  // A stale epoch is ignored exactly as a stale `register` is — the newer
+  // one already landed, and a resend would undo it.
+  ask(7, 1, held, {});
+  assertEq(relay.metrics().matching.resends, 3, 'a stale delta asks nothing');
+  assertEq(peer.socket.of('registered').length, 0, 'and acknowledges nothing');
+
+  // The registration still works: the resend path never broke what is held.
+  await commit(relay, '0/200', [insert(comments, 1, 5)]);
+  assertEq(peer.socket.marks()[0].marks, [{ s: 7, n: false }], 'still matched');
+});
+
+test('relay deltas: a connection that did not ask for them cannot send one', async () => {
+  const { relay } = await make();
+  // `hello` without `deltas`: the relay never agreed, so the frame is a
+  // client bug rather than a negotiation the app forgot.
+  const peer = hello(relay, { 7: commentsReg([1], [5]) });
+  assertEq(
+    peer.socket.of('ready')[0].deltas,
+    undefined,
+    'and it was told so in ready',
+  );
+  peer.send({ t: 'register-delta', sub: 7, epoch: 2, base: 'x', tables: {} });
+  await sleep(5);
+  assert(peer.socket.closed !== null, 'the connection is dropped');
+});
+
+test('relay deltas: a malformed delta frame is a protocol error', async () => {
+  for (
+    const frame of [
+      { t: 'register-delta', sub: 'seven', epoch: 2, base: 'x', tables: {} },
+      { t: 'register-delta', sub: 7, epoch: 'two', base: 'x', tables: {} },
+      { t: 'register-delta', sub: 7, epoch: 2, base: 7, tables: {} },
+    ]
+  ) {
+    const { relay } = await make();
+    const peer = helloDeltas(relay, { 7: commentsReg([1], [5]) });
+    peer.send(frame);
+    await sleep(5);
+    assert(peer.socket.closed !== null, `dropped: ${JSON.stringify(frame)}`);
+    relay.close();
+  }
+});
+
+test('relay deltas: the entry a delta applies to is the deduplicated one', async () => {
+  const { relay } = await make();
+  // Two apps, one query: they share a trie entry, and the second one's
+  // delta must apply to the shared entry rather than to nothing.
+  const first = helloDeltas(relay, { 7: commentsReg([1, 2], [5]) });
+  const second = helloDeltas(relay, { 3: commentsReg([1, 2], [5]) });
+  assertEq(
+    relay.metrics().matching.registrations,
+    2,
+    'one registration and its floor, for both apps',
+  );
+  second.send({
+    t: 'register-delta',
+    sub: 3,
+    epoch: 2,
+    base: membershipHash(commentsReg([1, 2], [5])),
+    tables: {
+      'public.comments': [{ column: 'author_id', add: ['n:9'] }],
+    },
+  });
+  assertEq(second.socket.of('registered').length, 1, 'the second app swapped');
+
+  await commit(relay, '0/200', [insert(comments, 1, 9)]);
+  assertEq(
+    second.socket.marks()[0].marks,
+    [{ s: 3, n: false }],
+    'the app that swapped holds the new parent',
+  );
+  assertEq(
+    first.socket.marks()[0].marks,
+    [{ s: 7, n: false, x: true }],
+    'and the app that did not is unaffected',
   );
 });

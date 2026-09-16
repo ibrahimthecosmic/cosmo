@@ -244,32 +244,51 @@ fan-out it cannot remove.
   (fold the FNV passes into the walk `canonical` already does), which removes
   the allocation rather than the traversal.
 
-### B43 — registration compression: the dictionary is out, the delta is in
+### B43 — registration compression: the dictionary is out, the delta is in (landed 2026-09-16)
 
 - **Where it came from:** `bench/sizes.ts`, "Compression candidates". This
   closes the "Measure first" that `relay-matching.md` and `relay-membership.md`
   both parked on.
-- **What the numbers say:** fifty bare registrations are 19,251 bytes. The
+- **What the numbers said:** fifty bare registrations are 19,251 bytes. The
   **shared dictionary** for repeated column names — the candidate as filed —
   gets that to 7,767 (59.7%). Plain **`deflate-raw` over the same bytes gets 361
   (98.1%)**, because a registration batch is mostly repeated short strings,
   which is exactly what a general compressor is for. On the case
   `relay-membership.md` says the bytes have actually moved to — one registration
   carrying 1,000 membership keys, 11,428 bytes, of which **96.7% is the key
-  set** at a flat 11 bytes a key — the dictionary gets 1.2%, deflate 80.7%, and
-  a **delta of the one key that moved: 42 bytes, 99.6%**.
-- **Candidate fix:** drop the shared dictionary; it is beaten decisively on its
-  own target by something that needs no protocol at all. Build the **delta
-  encoding** for membership key-set swaps, where it beats even deflate — a
-  registration whose `eqDyn` is expressed as add/remove against the epoch the
-  relay already holds, falling back to the full set whenever the relay's epoch
-  is not the one the app diffed against.
-- **Check first, separately:** cosmo enables no transport compression today, and
-  cannot uniformly — `ws` supports `perMessageDeflate` (off by default since ws
-  7), while Deno's `upgradeWebSocket` exposes no such option (`protocol`,
-  `idleTimeout`, `socket`). So the 98.1% is available on the Node listener for
-  one line and not at all on the Deno one, which is an argument for the delta on
-  its merits rather than for compression instead of it.
+  set** at a flat 11 bytes a key — the dictionary gets 1.2% and deflate 80.7%.
+- **The dictionary is dropped** on those numbers: beaten decisively on its own
+  target by something that needs no protocol at all, and irrelevant on the case
+  the bytes have moved to. `relay-matching.md`'s future work now says so with
+  the figures rather than parking on "measure first".
+- **The delta shipped:** `register-delta` — `{ sub, epoch, base, tables }`,
+  where `tables` is per column `{ add, remove }` — negotiated through
+  `hello.deltas` / `ready.deltas`, sent only when everything but `eqDyn` is
+  byte-identical to the last registration the relay **acknowledged**, and only
+  when it is the shorter of the two frames. **150 bytes against 11,428 — 98.7%**
+  for the measured swap, still 14.7× better than deflate. That is the frame as
+  built, envelope and hash included, not the 42-byte idealization the item was
+  filed with. `specs/relay-membership.md` "The delta", `docs/relay.md`,
+  `$metrics().live.relay.deltas` / `deltaBytes` / `resends`, and
+  `membership_deltas_total` / `membership_resends_total` on the relay.
+- **`base` is a hash of the key sets, not an epoch** — the candidate fix said
+  epoch, and it would have been wrong. The two sides number a reconnect's
+  registrations differently by design: `hello` carries every registration the
+  app holds and the relay applies them at epoch 1, while the app's own counter
+  keeps climbing. "The epoch the relay holds" is therefore not a number the app
+  knows; a content hash is, and it is the stronger check anyway.
+- **A delta that does not fit is a `resend`, never a guess**, and that is sound
+  for a reason already in the design: the app is still inside its **exposure
+  window** when the resend arrives, because the window closes on `registered`
+  and a resend is not one. The interval over-invalidates rather than under-.
+- **It costs the relay no per-connection memory.** The delta applies to the
+  _deduplicated_ registration entry, which is where the relay already holds the
+  wire form — N apps running one query hold one copy, and a subscription holds a
+  pointer per table.
+- **Transport compression was checked and is not the alternative:** `ws` has
+  `perMessageDeflate` (off by default since ws 7), Deno's `upgradeWebSocket` has
+  no equivalent (`protocol`, `idleTimeout`, `socket`). The 98.1% is available on
+  the Node listener for one line and not at all on the Deno one.
 
 ### B44 — byte-accounted read-cache bounds (landed 2026-09-16)
 
@@ -321,35 +340,36 @@ frame count itself the bottleneck; the numbers to re-check are in
 Suggested order (revised 2026-09-16): **B42 landed** the day it was filed — it
 was a measured regression on a hot path and the fix was fifteen lines, and **B44
 landed the same day**, for the reason it was ordered first: a bound that means
-anything from 3 MB to 1,151 MB is a bound in name only. Left: **B43**'s delta,
-then **B45** once someone has measured the rest of what emit suppression skips.
-What remains beyond them is named in the specs' own future-work sections, and
-**v0.5.0 and v0.6.0 closed most of what was there** — relay HA, the persistent
-replay buffer (closed rather than deferred), the Prometheus exposition, the kick
-endpoint, the step-down endpoint, and membership in the relay. Still open:
-`relay.md` (browser consumers, which need a per-user authorization story cosmo
-does not have), `relay-ha.md` (a warm mirror standby, failback and leadership
-preference, three or more relays), `relay-matching.md` (cross-app share groups —
-relay-side coalescing and registration compression are answered in **Measured**
-above), `relay-membership.md` (suppressing exposure marks with an unacknowledged
-hint, membership for relation filters and aggregates, a cross-app key-set union)
-and `read-cache.md` (a shared store — blocked on an admission rule, not an
-adapter — a relay-hosted cache, stale-while-revalidate; byte-accounted bounds
-are now **B44**). Nothing there is load-bearing. The two compression items, and
-the honest gap behind them — the repo had **no benchmark suite**, so every
-performance claim in the specs was an argument rather than a number — are closed
-as of 2026-09-16: `bench/` landed, and what it found is the **Measured** section
-above (B42–B44, plus relay-side coalescing closed on its numbers). Landed
-2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is an
-update to a root row the last result held, and none of the changed columns
-decide which rows the page holds or where they sit, the refresh re-reads those
-rows alone and splices them into the rows it kept. The footprint gained a
-_placement_ region for this: `count`'s columns plus the ordering's, so an order
-column is count-neutral but not placement-neutral. The retained rows are the one
-place the live machinery keeps rows — a member's own, read by nothing else,
-bounded by `subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed
-refresh deliberately never observes its snapshot (a partial read proves nothing
-about the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
+anything from 3 MB to 1,151 MB is a bound in name only. **B43** landed the same
+day too. Left: **B45**, once someone has measured the rest of what emit
+suppression skips. What remains beyond them is named in the specs' own
+future-work sections, and **v0.5.0 and v0.6.0 closed most of what was there** —
+relay HA, the persistent replay buffer (closed rather than deferred), the
+Prometheus exposition, the kick endpoint, the step-down endpoint, and membership
+in the relay. Still open: `relay.md` (browser consumers, which need a per-user
+authorization story cosmo does not have), `relay-ha.md` (a warm mirror standby,
+failback and leadership preference, three or more relays), `relay-matching.md`
+(cross-app share groups — relay-side coalescing and registration compression are
+answered in **Measured** above), `relay-membership.md` (suppressing exposure
+marks with an unacknowledged hint, membership for relation filters and
+aggregates, a cross-app key-set union) and `read-cache.md` (a shared store —
+blocked on an admission rule, not an adapter — a relay-hosted cache,
+stale-while-revalidate; byte-accounted bounds are now **B44**). Nothing there is
+load-bearing. The two compression items, and the honest gap behind them — the
+repo had **no benchmark suite**, so every performance claim in the specs was an
+argument rather than a number — are closed as of 2026-09-16: `bench/` landed,
+and what it found is the **Measured** section above (B42–B44, plus relay-side
+coalescing closed on its numbers). Landed 2026-09-13: **B28** (keyed refresh —
+when every mark behind a refresh is an update to a root row the last result
+held, and none of the changed columns decide which rows the page holds or where
+they sit, the refresh re-reads those rows alone and splices them into the rows
+it kept. The footprint gained a _placement_ region for this: `count`'s columns
+plus the ordering's, so an order column is count-neutral but not
+placement-neutral. The retained rows are the one place the live machinery keeps
+rows — a member's own, read by nothing else, bounded by
+`subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed refresh
+deliberately never observes its snapshot (a partial read proves nothing about
+the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
 `docs/live-queries.md`, `$metrics().live.keyed`. Found by building it: a
 self-write ships whole images, but replication delivers the same transaction
 moments later and a refresh answers every pending mark — so on a table without a

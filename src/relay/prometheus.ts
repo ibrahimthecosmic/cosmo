@@ -253,5 +253,17 @@ export function renderPrometheus(metrics: RelayMetrics): string {
     'Changes that reached the floor (doubt).',
     metrics.matching.floored,
   );
+  one(
+    'membership_deltas_total',
+    'counter',
+    'Membership swaps applied as a delta of the keys that moved.',
+    metrics.matching.deltas,
+  );
+  one(
+    'membership_resends_total',
+    'counter',
+    'Deltas this relay could not apply, each answered by asking for the whole registration.',
+    metrics.matching.resends,
+  );
   return `${out.join('\n')}\n`;
 }

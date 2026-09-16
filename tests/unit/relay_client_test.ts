@@ -20,7 +20,10 @@ import {
   tokenProtocol,
   type WireMark,
 } from '../../src/client/wire.ts';
-import type { WireRegistration } from '../../src/client/registration.ts';
+import {
+  membershipHash,
+  type WireRegistration,
+} from '../../src/client/registration.ts';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -187,6 +190,9 @@ test('relay client: handshake, frames, watches, reconnect', async () => {
       marked: 0,
       registrations: 0,
       exposed: 0,
+      deltas: 0,
+      deltaBytes: 0,
+      resends: 0,
     }, 'counters start empty');
     // Tables registered before the connection ride the hello.
     assertEq(
@@ -780,6 +786,234 @@ test('relay client: an acknowledgement waits behind the frames before it', async
       seen.consumed[0].marks,
       [{ s: 7, n: false, x: true }],
       'the exposure mark reached the engine, which decides on it',
+    );
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+// ---------------------- membership deltas (B43) ----------------------
+
+/** A registration whose membership key set is the only thing that moves —
+ * big enough that a delta is the cheaper of the two frames. */
+function dynReg(keys: number[]): WireRegistration {
+  return {
+    'public.posts': {
+      mode: 'marks',
+      columns: ['author_id', 'id'],
+      eq: [{ column: 'id', keys: ['n:1'] }],
+      eqDyn: [{ column: 'author_id', keys: keys.map((key) => `n:${key}`) }],
+      metas: [
+        { column: 'author_id', pgType: 'int4', decode: 'number' },
+        { column: 'id', pgType: 'int4', decode: 'number' },
+      ],
+    },
+  };
+}
+
+const many = Array.from({ length: 200 }, (_, i) => i);
+
+test('relay client: a membership swap goes out as the keys that moved', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const { transport, counters, sink: s } = makeMatching();
+    const started = transport.start(s);
+    const socket = FakeWebSocket.last();
+    socket.open();
+    const hello = socket.sent[0] as unknown as Record<string, unknown>;
+    assertEq(hello.deltas, true, 'the hello asks for deltas');
+    socket.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 'cosmo_relay_test',
+      position: '0/100',
+      matching: true,
+      membership: true,
+      deltas: true,
+    });
+    await started;
+
+    // The first registration has no base to diff against, so it goes whole.
+    const base = dynReg(many);
+    transport.register(7, base);
+    const first = socket.sent[1] as unknown as { t: string };
+    assertEq(first.t, 'register', 'the first one is a whole registration');
+    assertEq(counters.relay!.deltas, 0, 'and is not a delta');
+
+    // Unacknowledged, there is still no base the relay is known to hold.
+    transport.register(7, dynReg([...many, 900]));
+    assertEq(
+      (socket.sent[2] as unknown as { t: string }).t,
+      'register',
+      'a swap while one is in flight is a whole registration too',
+    );
+    socket.frame({ t: 'registered', sub: 7, epoch: 2, position: '0/110' });
+    await sleep(1);
+
+    // Acknowledged: now the relay is known to hold it, and one key moving
+    // is one key on the wire.
+    transport.register(7, dynReg([...many, 901]));
+    const delta = socket.sent[3] as unknown as {
+      t: string;
+      sub: number;
+      epoch: number;
+      base: string;
+      tables: Record<string, unknown>;
+    };
+    assertEq(delta.t, 'register-delta', 'the swap is a delta');
+    assertEq([delta.sub, delta.epoch], [7, 3], 'with the next epoch');
+    assertEq(
+      delta.base,
+      membershipHash(dynReg([...many, 900])),
+      'naming the key sets it was diffed against',
+    );
+    assertEq(
+      delta.tables,
+      {
+        'public.posts': [{
+          column: 'author_id',
+          add: ['n:901'],
+          remove: ['n:900'],
+        }],
+      },
+      'and carrying two keys instead of two hundred',
+    );
+    assertEq(counters.relay!.deltas, 1, 'counted');
+    assert(
+      counters.relay!.deltaBytes > 1000,
+      `and the saving recorded (${counters.relay!.deltaBytes} bytes)`,
+    );
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: a delta that would not be smaller is not sent', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const { transport, counters, sink: s } = makeMatching();
+    const started = transport.start(s);
+    const socket = FakeWebSocket.last();
+    socket.open();
+    socket.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 'cosmo_relay_test',
+      position: '0/100',
+      matching: true,
+      membership: true,
+      deltas: true,
+    });
+    await started;
+    transport.register(7, dynReg(many));
+    socket.frame({ t: 'registered', sub: 7, epoch: 1, position: '0/110' });
+    await sleep(1);
+    // A swap that keeps nothing: the delta would name every key twice —
+    // once removed, once added — to replace a set it could just send.
+    const replaced = many.map((key) => key + 1000);
+    transport.register(7, dynReg(replaced));
+    assertEq(
+      (socket.sent[2] as unknown as { t: string }).t,
+      'register',
+      'the whole registration is the shorter frame here',
+    );
+    assertEq(counters.relay!.deltas, 0, 'so nothing is counted as a delta');
+
+    // Anything but the keys moving is a whole registration by construction.
+    socket.frame({ t: 'registered', sub: 7, epoch: 2, position: '0/120' });
+    await sleep(1);
+    const widened = dynReg(replaced);
+    widened['public.posts'].columns = ['author_id', 'id', 'title'];
+    transport.register(7, widened);
+    assertEq(
+      (socket.sent[3] as unknown as { t: string }).t,
+      'register',
+      'a projection change is not a membership swap',
+    );
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: a relay that asks for a resend gets the whole registration', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const { transport, counters, sink: s } = makeMatching();
+    const started = transport.start(s);
+    const socket = FakeWebSocket.last();
+    socket.open();
+    socket.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 'cosmo_relay_test',
+      position: '0/100',
+      matching: true,
+      membership: true,
+      deltas: true,
+    });
+    await started;
+    transport.register(7, dynReg(many));
+    socket.frame({ t: 'registered', sub: 7, epoch: 1, position: '0/110' });
+    await sleep(1);
+    transport.register(7, dynReg([...many, 900]));
+    assertEq(
+      (socket.sent[2] as unknown as { t: string }).t,
+      'register-delta',
+      'a delta went out',
+    );
+
+    socket.frame({ t: 'resend', sub: 7, reason: 'base mismatch' });
+    const resent = socket.sent[3] as unknown as {
+      t: string;
+      epoch: number;
+      tables: WireRegistration;
+    };
+    assertEq(resent.t, 'register', 'answered in full');
+    assertEq(resent.epoch, 3, 'at a new epoch');
+    assertEq(
+      resent.tables,
+      dynReg([...many, 900]),
+      'and it is the registration the client actually holds',
+    );
+    assertEq(counters.relay!.resends, 1, 'counted');
+
+    // A resend for a subscription that has since been dropped says nothing.
+    transport.deregister(7);
+    const before = socket.sent.length;
+    socket.frame({ t: 'resend', sub: 7, reason: 'no registration held' });
+    assertEq(
+      socket.sent.length,
+      before,
+      'a resend for a subscription that is gone sends nothing',
+    );
+
+    // After a reconnect the hello carries everything, so the next swap has
+    // a base again without waiting for a `registered`.
+    transport.register(3, dynReg(many));
+    socket.frame({ t: 'registered', sub: 3, epoch: 1, position: '0/120' });
+    await sleep(1);
+    socket.drop();
+    await sleep(60);
+    const second = FakeWebSocket.last();
+    second.open();
+    second.frame({
+      t: 'ready',
+      resumed: true,
+      slot: 'cosmo_relay_test',
+      position: '0/130',
+      matching: true,
+      membership: true,
+      deltas: true,
+    });
+    await sleep(1);
+    transport.register(3, dynReg([...many, 901]));
+    assertEq(
+      (second.sent[1] as unknown as { t: string }).t,
+      'register-delta',
+      'the hello acknowledged by ready is a base like any other',
     );
     transport.stop();
   } finally {

@@ -1225,6 +1225,16 @@ export type Metrics = {
        * counted because that key set was in flight at the time. Zero unless
        * the relay holds membership keys. */
       exposed: number;
+      /** Membership swaps sent as a delta of the keys that moved rather
+       * than the whole set, and the bytes that saved against the frame it
+       * replaced (specs/relay-membership.md "The delta"). */
+      deltas: number;
+      deltaBytes: number;
+      /** Deltas the relay could not apply, each answered with the whole
+       * registration. A number that climbs means the two sides disagree
+       * about what is held — sound, since a resend is the fallback, but
+       * worth a look. */
+      resends: number;
     } | null;
   };
   /** Read-replica routing; `null` when no replicas are configured

@@ -399,8 +399,15 @@ client — so an app can see its own share of the above.
 - **Relay-side coalescing**: one mark frame per app per throttle window instead
   of per transaction. Needs the walker's windows on the wire; the saving is
   frames, not matching.
-- **Registration compression**: a shared dictionary for repeated column names
-  across registrations. Measure first.
+- ~~**Registration compression**: a shared dictionary for repeated column names
+  across registrations.~~ **Measured and dropped** (B43, `bench/sizes.ts`). Over
+  fifty bare registrations the dictionary gets 59.7% and plain `deflate-raw`
+  over the same bytes gets **98.1%** — a batch of registrations is mostly
+  repeated short strings, which is what a general compressor is for. On the case
+  the bytes have actually moved to — one registration carrying 1,000 membership
+  keys — the dictionary gets 1.2%. What shipped instead is
+  `relay-membership.md`'s **delta**, which beats even deflate there (98.7%
+  against 80.7%) and needs no transport compression to exist.
 - **Cross-app share groups**: the relay knows two apps ask the identical
   question; it could say so, and let them stagger. Speculative.
 

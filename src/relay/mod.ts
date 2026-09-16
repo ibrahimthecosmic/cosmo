@@ -22,8 +22,10 @@ import {
   type Parser,
   type PositionFrame,
   type ReadyFrame,
+  type RegisterDeltaFrame,
   type RegisteredFrame,
   type RegisterFrame,
+  type ResendFrame,
   type ResetFrame,
   type StalledFrame,
   type StreamingFrame,
@@ -32,7 +34,12 @@ import {
   type WatchFrame,
   type WatchingFrame,
 } from '../client/wire.ts';
-import { decodeRegistration } from '../client/registration.ts';
+import {
+  applyMembership,
+  decodeRegistration,
+  membershipHash,
+  type WireRegistration,
+} from '../client/registration.ts';
 import { type MatchCounters, MatchRegistry } from './match.ts';
 import {
   PROMETHEUS_CONTENT_TYPE,
@@ -129,6 +136,9 @@ interface Connection {
   /** The relay matches this connection's registrations and sends marks
    * (specs/relay-matching.md); false is the `tx` mode of relay.md. */
   matching: boolean;
+  /** The connection asked for `register-delta` frames and the relay agreed
+   * (specs/relay-membership.md "The delta"). */
+  deltas: boolean;
   since: bigint | null;
   /** Commit LSN of the last `tx` frame written. */
   sent: bigint | null;
@@ -790,6 +800,8 @@ export class Relay {
         marks: this.match?.counters.marks ?? 0,
         exposures: this.match?.counters.exposures ?? 0,
         floored: this.match?.counters.floored ?? 0,
+        deltas: this.match?.counters.deltas ?? 0,
+        resends: this.match?.counters.resends ?? 0,
       },
       clients: [...this.connections.values()].map((conn) => ({
         id: conn.id,
@@ -813,6 +825,7 @@ export class Relay {
       watch: new Set(),
       ready: false,
       matching: false,
+      deltas: false,
       since: null,
       sent: null,
       lastSent: Date.now(),
@@ -831,9 +844,23 @@ export class Relay {
   private message(conn: Connection, text: string): void {
     if (!this.connections.has(conn.id)) return;
     const frame = parseFrame<
-      HelloFrame | WatchFrame | RegisterFrame | DeregisterFrame
+      | HelloFrame
+      | WatchFrame
+      | RegisterFrame
+      | RegisterDeltaFrame
+      | DeregisterFrame
     >(text);
     if (frame === null) return this.drop(conn, 'protocol');
+    if (frame.t === 'register-delta') {
+      if (
+        !conn.ready || !conn.matching || !conn.deltas ||
+        typeof frame.sub !== 'number' || typeof frame.epoch !== 'number' ||
+        typeof frame.base !== 'string'
+      ) {
+        return this.drop(conn, 'protocol');
+      }
+      return this.delta(conn, frame);
+    }
     if (frame.t === 'register' || frame.t === 'deregister') {
       // Registrations belong to a matching connection and only after
       // `hello` said so; anything else is a client bug, loudly.
@@ -882,6 +909,48 @@ export class Relay {
       return this.write(conn, JSON.stringify(ack), null);
     }
     this.drop(conn, 'protocol');
+  }
+
+  /** A membership swap said as the keys that moved
+   * (specs/relay-membership.md "The delta"). It is applied only against the
+   * exact key sets this connection is registered with — `base` is their
+   * hash — and anything else asks for the registration in full. A wrong
+   * guess here would leave the relay matching a key set the app no longer
+   * holds, which under-invalidates; a resend only costs a round trip, and
+   * the app is still inside its exposure window while it happens. */
+  private delta(conn: Connection, frame: RegisterDeltaFrame): void {
+    const resend = (reason: string): void => {
+      this.match!.counters.resends++;
+      const ask: ResendFrame = { t: 'resend', sub: frame.sub, reason };
+      this.write(conn, JSON.stringify(ask), null);
+    };
+    const held = this.match!.holding(conn.id, frame.sub);
+    if (held === undefined) return resend('no registration held');
+    // The same rule an out-of-order `register` meets.
+    if (held.epoch >= frame.epoch) return;
+    const base: WireRegistration = {};
+    for (const [key, entry] of held.entries) base[key] = entry;
+    if (membershipHash(base) !== frame.base) return resend('base mismatch');
+    const tables = applyMembership(held.entries, frame.tables);
+    if (tables === null) return resend('delta does not fit');
+    if (
+      !this.registerOne(conn, {
+        t: 'register',
+        sub: frame.sub,
+        epoch: frame.epoch,
+        tables,
+      })
+    ) {
+      return this.drop(conn, 'protocol');
+    }
+    this.match!.counters.deltas++;
+    const ack: RegisteredFrame = {
+      t: 'registered',
+      sub: frame.sub,
+      epoch: frame.epoch,
+      position: formatLsn(this.head),
+    };
+    this.write(conn, JSON.stringify(ack), null);
   }
 
   private hello(conn: Connection, frame: HelloFrame): void {
@@ -955,6 +1024,13 @@ export class Relay {
     // and answer exposure marks for them (specs/relay-membership.md). The
     // app keeps those tables in rows mode until this says otherwise.
     if (conn.matching && frame.membership === true) ready.membership = true;
+    // Deltas ride matching too: they are a cheaper way to say a swap the
+    // relay would otherwise receive in full (specs/relay-membership.md
+    // "The delta").
+    if (conn.matching && frame.deltas === true) {
+      conn.deltas = true;
+      ready.deltas = true;
+    }
     if (conn.matching && frame.regs !== undefined) {
       for (const [sub, tables] of Object.entries(frame.regs)) {
         const ok = this.registerOne(conn, {

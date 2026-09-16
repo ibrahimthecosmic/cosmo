@@ -187,12 +187,20 @@ Three things are worth knowing before you turn it on:
   unchanged, in both phases. A relay too old to take key sets keeps those tables
   in the previous behaviour (rows across the wire, matched in-process), which is
   why this needs no decision from you.
+- **A key set that shifts by one key sends one key.** Those parent key sets are
+  re-sent on every refresh that moves them, and a big one is almost entirely
+  keys: 1,000 parents is an 11 KB registration. When nothing but the keys has
+  moved, cosmo sends the difference instead — 150 bytes for the same swap — and
+  falls back to the whole registration whenever it cannot, which includes a
+  relay too old to take the short form. Nothing to configure; the results are
+  identical either way.
 
 `$metrics().live.relay` gains `marksIn`, `marked`, `registrations` and `exposed`
-(marks that counted because a key set was in flight), and the relay's `/metrics`
+(marks that counted because a key set was in flight), plus `deltas`,
+`deltaBytes` and `resends` for the short form above. The relay's `/metrics`
 gains a `matching` block (registrations, how many of them carry key sets, the
-subscriptions behind them, changes routed, marks produced, exposure marks, and
-how many reached the floor).
+subscriptions behind them, changes routed, marks produced, exposure marks, how
+many reached the floor, and the delta counters).
 
 ## Reconnects, resume and reset
 

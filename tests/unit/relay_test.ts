@@ -997,6 +997,8 @@ test('relay: the exposition renders every family and skips the empty', () => {
       marks: 12043,
       exposures: 308,
       floored: 17,
+      deltas: 96,
+      resends: 2,
     },
     clients: [
       {
