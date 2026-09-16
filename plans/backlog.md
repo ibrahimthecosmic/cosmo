@@ -173,13 +173,24 @@ error**, since `subscribe` is optional and defaulted — instead a stream that
 cannot be established empties the store, warns once, and leaves reads uncached.
 
 Suggested order: nothing is open. What remains is named in the specs' own
-future-work sections — `relay-matching.md` (membership in the relay, relay-side
-coalescing, registration compression, cross-app share groups) and
-`read-cache.md` (a shared store, a relay-hosted cache, stale-while-revalidate).
-Landed 2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is
-an update to a root row the last result held, and none of the changed columns
-decide which rows the page holds or where they sit, the refresh re-reads those
-rows alone and splices them into the rows it kept. The footprint gained a
+future-work sections, and **v0.5.0 and v0.6.0 closed most of what was there** —
+relay HA, the persistent replay buffer (closed rather than deferred), the
+Prometheus exposition, the kick endpoint, the step-down endpoint, and membership
+in the relay. Still open: `relay.md` (browser consumers, which need a per-user
+authorization story cosmo does not have), `relay-ha.md` (a warm mirror standby,
+failback and leadership preference, three or more relays), `relay-matching.md`
+(relay-side coalescing, registration compression, cross-app share groups),
+`relay-membership.md` (suppressing exposure marks with an unacknowledged hint,
+membership for relation filters and aggregates, a cross-app key-set union) and
+`read-cache.md` (a shared store — blocked on an admission rule, not an adapter —
+a relay-hosted cache, stale-while-revalidate, byte-accounted bounds). Nothing
+there is load-bearing; the ones worth measuring first are the two compression
+items, and the honest gap outside all of them is that the repo has **no
+benchmark suite** — every performance claim in the specs is an argument, not a
+number. Landed 2026-09-13: **B28** (keyed refresh — when every mark behind a
+refresh is an update to a root row the last result held, and none of the changed
+columns decide which rows the page holds or where they sit, the refresh re-reads
+those rows alone and splices them into the rows it kept. The footprint gained a
 _placement_ region for this: `count`'s columns plus the ordering's, so an order
 column is count-neutral but not placement-neutral. The retained rows are the one
 place the live machinery keeps rows — a member's own, read by nothing else,
