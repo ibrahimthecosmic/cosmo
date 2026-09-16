@@ -1,0 +1,115 @@
+# Benchmarks
+
+The repo's performance claims used to be arguments. This is where they become
+numbers.
+
+```sh
+deno task bench         # timing, deno bench over bench/*_bench.ts
+deno task bench:sizes   # the size report, printed as markdown
+```
+
+Both are Deno-only, like `tests/coverage_gate.ts` — `deno bench` has no Node or
+Bun equivalent, and forcing a collection for the heap figures needs
+`--expose-gc`. The cross-engine check that survives elsewhere is the ratio bar
+in `tests/unit/cache_test.ts`, which runs on every engine the suite runs on.
+
+**No timing gates CI.** A benchmark that fails a build becomes a flaky test on a
+shared runner; these exist to be read when a decision needs a number. What CI
+does run is `deno check bench/` and `deno task bench:sizes` (a few seconds,
+deterministic), so the harness, the corpus self-check and the byte measurements
+cannot rot unnoticed while nobody is looking at the timings.
+
+## What it measures, and which claim it answers
+
+| File               | Group                  | Claim                                                                                                    |
+| ------------------ | ---------------------- | -------------------------------------------------------------------------------------------------------- |
+| `compile_bench.ts` | `compile`              | `query-compilation.md` — one statement per query, whatever the include depth. This is what depth costs.  |
+|                    | `cache`                | `statement-cache.md` — a hit is several times cheaper than the compile it replaces.                      |
+|                    | `footprint`            | `subscriptions.md` — the footprint walk rides along with a live compile.                                 |
+| `decode_bench.ts`  | `decode`               | The per-row decode, by shape.                                                                            |
+|                    | `share`                | `read-cache.md` — decode-per-consumer against the per-rider `structuredClone` B27 removed.               |
+|                    | `carrier`              | What one copy costs by carrier kind — `structuredClone` against the `copyShared` that replaced it (B42). |
+|                    | `suppress`             | `subscription-index.md` — "unchanged rows cost one hash, not N decodes".                                 |
+| `live_bench.ts`    | `route`                | `subscription-index.md` — the trie is a pre-filter. This is what it buys, at three population sizes.     |
+|                    | `match`                | The exact recheck, by change kind.                                                                       |
+|                    | `maintain`             | `subscription-membership.md` — a membership resync is a branch edit, not a rebuild.                      |
+| `relay_bench.ts`   | `fanout`               | `relay.md` — the stream is decoded once and fanned out.                                                  |
+|                    | `mode`                 | `relay-matching.md` — what the relay pays to match on the apps' behalf.                                  |
+|                    | `dedup`                | `relay-matching.md` — "N instances of one query cost one match".                                         |
+| `sizes.ts`         | Registrations          | `relay-matching.md`, `relay-membership.md` — registration compression, "measure first".                  |
+|                    | Frames per transaction | `relay-matching.md` — relay-side coalescing, "the saving is frames, not matching".                       |
+|                    | Read-cache entries     | `read-cache.md` — byte-accounted bounds, "needs measurement first".                                      |
+
+## What it found
+
+`plans/backlog.md` "Measured" carries the results and what each one decides.
+**B42** — copy-on-share reaching for `structuredClone` on every carrier — was a
+measured regression on the live-query hot path and **landed the same day**; the
+`carrier` group is now its witness (5–45× per carrier), and the `share` group
+records the turnaround (1.4–2.3× slower than the clone it replaced, to 1.7–2.6×
+faster). Still open: **B43** (registration compression: the dictionary is out,
+the delta is in), **B44** (byte-accounted read-cache bounds) and **B45** (emit
+suppression's hash, whose break-even moved once decode got cheap). Relay-side
+coalescing was closed on its numbers.
+
+Two claims came through confirmed and opened nothing: the trie's pre-filter
+(15×/44×/64× at 100/1,000/10,000 registrations) and the relay's flat fan-out (13
+µs at one app, 21 µs at a hundred).
+
+## Reading the output
+
+**Read `p75`, not the average.** A compile allocates, so a GC pause lands in
+some iteration of every group and drags the mean far past the typical case —
+`bare` reports a 30 ms maximum against an 11 µs p75. The allocation-free groups
+(`route`, `match`, `carrier`) are tight enough that either column does.
+
+**The summary ratios are the point.** Absolute times belong to whatever machine
+produced them; the ratio between two arms of a group is the part that transfers,
+which is why every group has a baseline.
+
+## What it does not measure
+
+**Nothing that needs Postgres.** Every group here runs in-process, which is what
+lets `deno task bench` run on any checkout with no container and no scratch
+database — and it costs nothing, because the claims the specs actually make are
+in-process claims: what a compile costs, what the trie saves, what a frame
+weighs. An end-to-end tier would mostly measure Postgres and the loopback.
+
+The one number that would need it, if it is ever wanted: the result size at
+which a **keyed refresh** (`subscriptions.md`) stops beating the full statement
+it replaces. The spec describes the mechanism rather than claiming a figure, and
+the six conjoined facts that make a refresh eligible are pinned by
+`tests/integration/keyed_test.ts`, so nothing is resting on it today.
+
+## The fixture is the unit suite's
+
+`bench/util.ts` re-exports `tests/unit/util.ts`'s metadata, schema and context
+factory, so a number here and a SQL pin there describe the same schema and can
+be read beside each other.
+
+The compiler takes untyped queries, so nothing in a corpus entry would stop a
+shape the _type layer_ rejects — and a rejected shape does not throw, it
+compiles to something smaller. `select` beside `include` is the trap:
+`SelectOmitInclude` never-blocks the pair, and the runtime, reached past the
+types, keeps the `select` and drops the entire include subtree. Measured that
+way, a three-level query benchmarks as a two-column one. So every corpus entry
+declares how many `left join lateral`s it must compile to, and `verifyCorpus()`
+checks all of them at import — a shape that quietly collapses fails the run
+instead of posting a good number.
+
+## Adding a benchmark
+
+1. Name the claim first. A benchmark whose result cannot change a decision is a
+   number nobody will read again.
+2. Measure the real alternative. The `share` group's first draft compared
+   copy-on-share against cloning the _decoded_ result — which was never what the
+   code did, and it produced a confident, wrong answer. The alternative B27
+   actually removed was a `structuredClone` of the _raw_ rows, per rider, before
+   any finish.
+3. Make both arms do the same work. The `dedup` group's first draft gave one arm
+   a query the transaction never touched, so it won by matching nothing; the
+   second gave both arms registrations that dedup, so neither arm had the
+   property under test. What it compares now is one registration against N that
+   differ only in a projected column — same matching, different trie occupancy.
+4. Put it in a group with a baseline, and say in a comment which spec sentence
+   it answers.

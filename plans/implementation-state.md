@@ -156,6 +156,114 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Copy-on-share, by carrier kind (backlog B42, 2026-09-16)
+
+The benchmark suite's first finding, fixed the day it was found. `decodeValue`
+copied every flagged carrier with `structuredClone`; `decode.ts#copyShared` now
+copies each by its own kind, and the two whole-wrapper clones in
+`subscription.ts` (live `aggregate`, live `groupBy`) call it too.
+
+- **The defect was the call, not the walk.** `structuredClone` costs ~2–4 µs per
+  call almost regardless of what it is handed, against tens of nanoseconds for
+  the copy itself, and this path pays it once per carrier per row. B27 had
+  removed a per-rider `structuredClone` of the whole raw row set and replaced it
+  with per-carrier ones — fewer bytes copied, **many more calls**, and on
+  balance slower: 1.7–2.3× slower than what it replaced, at one carrier a row.
+- **A structural copy beat the JSON round trip by ~10×**, so the candidate fix
+  the backlog proposed never landed. `JSON.parse(JSON.stringify(v))` is 0.70 µs
+  on a flat three-key object where walking it is 0.072 µs; both beat
+  `structuredClone`'s 3.9 µs, but only one of them by 54×.
+- **`.slice()` on a byte carrier is an aliasing bug on Node and nowhere else.**
+  The driver parses `bytea` with `Buffer.from`, and `Buffer.prototype.slice` is
+  the deprecated alias of `subarray` — a **view**. Probed rather than assumed:
+  `buf.slice()[0]` follows a write to `buf[0]`; `new Uint8Array(buf)` does not.
+  Deno hands back a plain `Uint8Array`, where `.slice()` copies, so the bug
+  would have passed every Deno run and shown up only under `pnpm test`.
+- **Dispatch on the value, not on a compile-time family.** A per-family copier
+  carried on the `PropPlan` measured 1.23× faster (0.416 µs against 0.512 µs for
+  three carriers), which was not worth a plan-shape change and a second
+  enumeration to keep in step with `objectCarried` — and a value that disagrees
+  with its family (a `Date` under a `json` family, say) would be structurally
+  copied into `{}` by the compile-time version, where dispatch just copies it.
+- **The carrier set is closed, and was checked.** The driver's type table parses
+  exactly four OID families into objects — json (`JSON.parse`), date
+  (`new
+  Date`), bytea (`Buffer.from`) and boolean — so interval, decimal,
+  time, uuid and enum arrive as strings and are shared as they are. That matches
+  `compile.ts#objectCarried` with nothing missing, so no latent aliasing hides
+  behind the flag.
+- **What it moved, measured:** 5–45× per carrier; the `share` group flips from
+  1.4–2.3× _slower_ than clone-then-decode to **1.7–2.6× faster**;
+  `specs/read-cache.md`'s "cheaper half to keep" argument is now a measurement,
+  and `specs/subscription-index.md` step 3 records the copier.
+- **Found on the way** (`plans/backlog.md` **B45**): decode got cheap enough
+  that emit suppression's hash no longer obviously pays. Hashing a 50-row
+  wrapper is 825 µs against 217 µs to decode it once — break-even near four
+  members, on decode alone. Filed rather than chased: a suppressed emit skips
+  the finish, the projection and the emit too, and none of that is measured yet.
+
+## The benchmark suite (`bench/`, 2026-09-16)
+
+The gap `plans/backlog.md` had been naming at its own end: every performance
+claim in the specs was an argument. `bench/` makes them numbers —
+`deno task bench` (timing, `deno bench` over `bench/*_bench.ts`) and
+`deno task bench:sizes` (a byte report printed as markdown, `--expose-gc` for
+the heap figures). `bench/README.md` maps every group to the spec sentence it
+answers; the findings are `plans/backlog.md` "Measured" (B42–B44).
+
+Deno-only, like `tests/coverage_gate.ts`: `deno bench` has no Node or Bun
+equivalent. **Nothing gates CI** — a benchmark that fails a build is a flaky
+test on a shared runner, and the cross-engine regression check already exists as
+the ratio bar in `tests/unit/cache_test.ts`.
+
+What the build settled:
+
+- **The fixture is the unit suite's.** `bench/util.ts` re-exports
+  `tests/unit/util.ts`'s metadata, schema and context factory, so a number here
+  and a SQL pin there describe the same schema. The alternative — a fixture of
+  its own — would have drifted the first time either moved.
+- **The corpus verifies itself, because the compiler cannot.** The compiler
+  takes untyped queries, so a corpus entry the _type layer_ rejects does not
+  throw; it compiles to something smaller. Found the hard way: `select` beside
+  `include` is never-blocked by `SelectOmitInclude`, and reaching the runtime
+  past the types keeps the `select` and **drops the whole include subtree** — a
+  three-level query benchmarked as a two-column one, 19 µs where the real shape
+  costs 287 µs, and it looked like a plausible result. `take` in the offset form
+  is the same trap one level down (cursor-only; `never`-blocked, silently
+  ignored, no `limit` in the SQL). So every entry declares the number of lateral
+  joins it must compile to, and `verifyCorpus()` checks every one of them at
+  import.
+- **`payloadHash` is exported** from `subscription.ts` for the `suppress` group.
+  A pure helper, not re-exported by `mod.ts`, so no public surface moved.
+- **Measure the alternative that existed, not a plausible one.** The `share`
+  group's first draft compared copy-on-share against cloning the _decoded_
+  result — which no version of the code ever did — and produced a confident
+  wrong answer. What B27 removed was a `structuredClone` of the **raw** rows,
+  per rider, before any finish; each rider still decoded. Corrected, the
+  comparison is the one in B42, and it goes the other way from the spec's claim.
+- **Both arms must do the same work.** The `dedup` group needed three drafts:
+  the first gave one arm a query the transaction never touched (it won by
+  matching nothing); the second gave both arms registrations that dedup (`a % 5`
+  over 100 instances is five distinct registrations, not a hundred), so neither
+  arm had the property under test. What it compares now is one registration
+  against N differing only in a projected column — identical matching, different
+  trie occupancy.
+- **Heap needs `--expose-gc`, a module-scope sink and two collections.** A local
+  array is dead after its last read and V8 duly frees it mid-measurement; one
+  `gc()` is a scavenge, not a full collection; and a shape under ~32 MB of
+  copies sits beneath the collector's noise floor (the first draft reported
+  _negative_ bytes for the smallest entry). The column reports itself
+  unavailable rather than printing noise when the flag is absent.
+- **Read `p75`, not the mean.** The allocating groups (compile, decode) take a
+  GC pause in some iteration every run, which drags the average far past the
+  typical case — `bare` reports a 30 ms maximum against an 11 µs p75. The
+  allocation-free groups are tight enough either way.
+
+Corroboration worth keeping: M9 recorded "compile ≈ 260 µs, hit ≈ 12 µs" for a
+three-level `findMany` on this machine. The suite's `cache` group, over a query
+compiled independently a fortnight later, measures 274–287 µs against 7.8 µs —
+the same figures, and a 37× ratio against the 10% bar `cache_test.ts` enforces.
+
 ## Relay membership (specs/relay-membership.md, 2026-09-16)
 
 `relay-matching.md`'s own follow-up, and the last thing a matching client

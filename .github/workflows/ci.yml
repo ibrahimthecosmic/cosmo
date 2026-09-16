@@ -37,6 +37,12 @@ jobs:
       - run: deno task check
       # The guides' snippets type-check against examples/blog's schema.
       - run: deno task check:docs
+      # The benchmarks never gate on timing — a shared runner would make that
+      # a flaky test. These two keep `bench/` from rotting instead: every bench
+      # file type-checks, and the size report runs the harness, the corpus
+      # self-check and every size measurement in a few seconds.
+      - run: deno check bench/
+      - run: deno task bench:sizes
       - run: pnpm run build
 
   e2e:

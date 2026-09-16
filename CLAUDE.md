@@ -45,6 +45,7 @@ deno task test:coverage  # same + enforce 100% line/branch on src/cli, src/runti
 deno task test:workers   # the client under workerd (tests/workers; no Postgres)
 pnpm test         # the same suite on Node (node --test over the .ts sources)
 bun test tests/unit/  # the unit suite on Bun — a third engine, no Postgres
+deno task bench   # benchmarks (timing); deno task bench:sizes for the byte report
 deno fmt          # format
 deno lint         # lint
 pnpm run build    # tsc → dist/ (the Node artifact; also runs on git install)
@@ -99,6 +100,9 @@ docs/           user guides (README.md = index); check.ts concatenates each
 examples/blog/  a consumer project installed from GitHub (own pnpm workspace,
                 own deno.json); CI runs its script on Node, Deno and Bun, and
                 `cosmo seed` over its src/seed.ts
+bench/          the benchmark suite: what every performance claim in the specs
+                actually measures (README.md maps group → claim). Reuses the
+                unit fixture; Deno-only; gates nothing
 tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
                 pins + matcher/footprint suites; no Postgres — fragments render
                 through the driver's own serializer), integration/ (e2e:

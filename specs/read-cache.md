@@ -86,10 +86,15 @@ exactly as a fresh read does. Three things follow, and they are the reason for
 the choice:
 
 - **It is the cheaper half to keep.** `subscription-index.md`'s execution flow
-  records the measurement: when N consumers share one statement's rows, decoding
-  per consumer beat one decode plus per-consumer `structuredClone`. A cache hit
+  makes the same choice: when N consumers share one statement's rows, each
+  decodes for itself rather than taking a clone of the rows first. A cache hit
   is that same shape — one stored row set, many consumers over time — so it
-  inherits the same answer.
+  inherits the same answer. Measured rather than argued since 2026-09-16
+  (`bench/decode_bench.ts`, group `share`): decode-per-consumer runs 1.7–2.6×
+  faster than clone-then-decode over 50 rows at 2 and 8 consumers. The margin is
+  the copier's, not the shape's — copying a carrier by its own kind instead of
+  through `structuredClone` is what made it true (backlog B42), and before that
+  fix the same benchmark had the comparison the other way up.
 - **Every caller gets its own mutable result.** No frozen objects, no shared
   graph, no rule about not mutating what a read returned. The cache is invisible
   in the shape of what comes back.
@@ -238,18 +243,18 @@ a `reserve` scope.
 
 ## Decisions
 
-| Decision           | Choice                                                                                                               | Why                                                                                                                                                                   |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Placement          | In-process, per client, bounded LRU                                                                                  | No serialization contract, no second system to operate, and the admission rule stays a local ordering question. A shared store needs a distributed one — future work. |
-| The promise        | Marks evict; doubt refuses or clears; TTL is the ceiling                                                             | "Never knowingly stale" is the only promise worth the machinery; TTL alone would be a different, weaker product.                                                      |
-| Requires transport | Yes, operationally: the stream opens with the client, and a transport it cannot establish leaves every read uncached | The feature _is_ the invalidation index. Degrading silently to TTL-only would hand back a staleness story the caller never chose.                                     |
-| Transport start    | Eager when `cache.reads` is configured                                                                               | Entries are only admitted while the stream is live; waiting for a first subscription would mean a cache that does nothing until one exists.                           |
-| Opt-in surface     | Client default, opt-in per model                                                                                     | A hot catalogue caches without touching call sites; the accounts table cannot start caching because someone changed a default.                                        |
-| Entry contents     | Raw driver rows; decode and resolvers run per hit                                                                    | Decode-per-consumer already measured cheaper than clone-per-consumer (B27); every caller gets a fresh mutable result; resolver semantics are unchanged.               |
-| Eviction           | Throw the entry away; never patch it                                                                                 | Nobody is waiting on a cache entry, so a re-read is strictly cheaper than maintaining one.                                                                            |
-| On doubt           | Clear the store, suspend admission                                                                                   | The store's form of "every registered query is stale". Reads keep working, uncached.                                                                                  |
-| Misses             | Single-flight per key                                                                                                | An expiring hot key must not start N identical statements.                                                                                                            |
-| `onQuery`          | Does not fire on a hit                                                                                               | No statement ran; `$metrics().statements` must stay a count of statements. Hits are visible in `$metrics().readCache`.                                                |
+| Decision           | Choice                                                                                                               | Why                                                                                                                                                                            |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Placement          | In-process, per client, bounded LRU                                                                                  | No serialization contract, no second system to operate, and the admission rule stays a local ordering question. A shared store needs a distributed one — future work.          |
+| The promise        | Marks evict; doubt refuses or clears; TTL is the ceiling                                                             | "Never knowingly stale" is the only promise worth the machinery; TTL alone would be a different, weaker product.                                                               |
+| Requires transport | Yes, operationally: the stream opens with the client, and a transport it cannot establish leaves every read uncached | The feature _is_ the invalidation index. Degrading silently to TTL-only would hand back a staleness story the caller never chose.                                              |
+| Transport start    | Eager when `cache.reads` is configured                                                                               | Entries are only admitted while the stream is live; waiting for a first subscription would mean a cache that does nothing until one exists.                                    |
+| Opt-in surface     | Client default, opt-in per model                                                                                     | A hot catalogue caches without touching call sites; the accounts table cannot start caching because someone changed a default.                                                 |
+| Entry contents     | Raw driver rows; decode and resolvers run per hit                                                                    | Decode-per-consumer measures 1.7–2.6× cheaper than clone-per-consumer (B27, remeasured under B42); every caller gets a fresh mutable result; resolver semantics are unchanged. |
+| Eviction           | Throw the entry away; never patch it                                                                                 | Nobody is waiting on a cache entry, so a re-read is strictly cheaper than maintaining one.                                                                                     |
+| On doubt           | Clear the store, suspend admission                                                                                   | The store's form of "every registered query is stale". Reads keep working, uncached.                                                                                           |
+| Misses             | Single-flight per key                                                                                                | An expiring hot key must not start N identical statements.                                                                                                                     |
+| `onQuery`          | Does not fire on a hit                                                                                               | No statement ran; `$metrics().statements` must stay a count of statements. Hits are visible in `$metrics().readCache`.                                                         |
 
 ## Edge cases
 

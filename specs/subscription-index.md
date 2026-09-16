@@ -153,9 +153,19 @@ When the walker grants a member a refresh (window expiry, initial run,
    for tier-1 members) — then its `data` emit with its own settled flag. No
    finish mutates the raw rows: decode builds a fresh result graph, and the only
    values it would hand through by reference — object carriers such as json,
-   GeoJSON, an undecoded scalar list — are flagged in the plan and **copied per
-   participant** whenever the rows have more than one reader (never for a lone
-   refresh). Nothing is cloned wholesale.
+   GeoJSON, an undecoded scalar list, a native `Date` or `bytea` — are flagged
+   in the plan and **copied per participant** whenever the rows have more than
+   one reader (never for a lone refresh). Nothing is cloned wholesale.
+
+   Runtime: each carrier is copied **by its own kind** (`decode.ts#copyShared`)
+   — a `Date` through its epoch, a byte array through the base `Uint8Array`
+   constructor (a Node `Buffer`'s own `slice` is a view, not a copy), a json
+   value by structural recursion. `structuredClone` would do all four in one
+   call, and did until 2026-09-16; it costs microseconds per call against the
+   tens of nanoseconds the copy itself takes, and this path pays it once per
+   carrier per row, which made copy-on-share slower than the whole-row clone it
+   had replaced (backlog B42, `bench/decode_bench.ts` group `carrier`: 5–45× per
+   carrier).
 4. Failure of the shared execution emits `error` on the leader and every rider;
    all of them reschedule their own windows (retry by construction, per member).
    A member invalidated mid-ride by a transaction the shared statement's

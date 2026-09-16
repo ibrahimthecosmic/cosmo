@@ -24,7 +24,7 @@ import {
   compileLiveOne,
 } from './compile.ts';
 import { mergeBarriers, parseSnapshot } from './snapshot.ts';
-import { decodeRow, hasCustoms, runCustoms } from './decode.ts';
+import { copyShared, decodeRow, hasCustoms, runCustoms } from './decode.ts';
 import {
   type EqPredicate,
   extractLiveEquality,
@@ -114,8 +114,10 @@ interface CompiledRefresh {
  * suppression"): two independent 32-bit FNV-style passes over the canonical
  * serialization, so a subscription remembers 16 hex chars, not its last
  * result. Null when the payload has no canonical form (a resolver produced
- * something unserializable) — such subscriptions emit on every refresh. */
-function payloadHash(payload: unknown): string | null {
+ * something unserializable) — such subscriptions emit on every refresh.
+ * Exported for `bench/decode_bench.ts` (the "suppress" group); `mod.ts` does
+ * not re-export it, so it is not public surface. */
+export function payloadHash(payload: unknown): string | null {
   const text = canonical(payload);
   if (text === undefined) return null;
   let a = 0x811c9dc5;
@@ -1084,9 +1086,11 @@ class AggregateLive extends BaseLive {
       footprint: compiled.footprint,
       pure: true,
       // The one-row aggregate is small: copying it whole is cheaper than
-      // knowing which of its values are object carriers.
+      // knowing which of its values are object carriers. `copyShared` walks
+      // it the way it walks a carrier — a `_max` over a timestamp column is
+      // a Date, and the rest is jsonb.
       finish: (raw, copy) =>
-        compiled.assemble(copy ? structuredClone(raw[0]) : raw[0]),
+        compiled.assemble(copy ? copyShared(raw[0]) as Rec : raw[0]),
     };
   }
 
@@ -1254,7 +1258,7 @@ class GroupByLive extends PaginatedLive {
       pure: true,
       finish: (raw, copy) => {
         // A page of groups: copied whole when shared (see AggregateLive).
-        const row = copy ? structuredClone(raw[0]) : raw[0];
+        const row = copy ? copyShared(raw[0]) as Rec : raw[0];
         const count = mode === 'slim' ? this.count : Number(row.n);
         const data = (row.data as Rec[]).map(compiled.assemble);
         this.updatePagination(count);

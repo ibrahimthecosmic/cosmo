@@ -186,6 +186,35 @@ export interface KeySource {
   path: string;
 }
 
+/** Duplicate one shared carrier, so a rider of a shared refresh never aliases
+ * another's values (specs/subscription-index.md "Execution flow").
+ *
+ * `structuredClone` would do it in a single call, and did until the benchmark
+ * suite weighed it: its fixed per-call cost is microseconds where the copy
+ * itself is tens of nanoseconds, and `decodeRow` pays that once per carrier
+ * per row — which made copy-on-share slower than the whole-row clone it
+ * replaced (`bench/decode_bench.ts`, groups `share` and `carrier`).
+ *
+ * The carriers are exactly the families `compile.ts#objectCarried` flags, so
+ * the cases below are closed: `json`/`geometry`/`geography` (objects and
+ * arrays of pure JSON — the driver builds them with `JSON.parse`), `date`,
+ * `bytes`, and `scalarList:` of any of those. Everything else the driver
+ * hands back undecoded is a string, a number or a boolean — immutable, and
+ * shared as it is. */
+export function copyShared(value: unknown): unknown {
+  if (value instanceof Date) return new Date(value.getTime());
+  // bytea arrives as a Uint8Array, and on Node that is a `Buffer` — whose own
+  // `slice` returns a *view*, not a copy. The base constructor copies either.
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (Array.isArray(value)) return value.map(copyShared);
+  if (value === null || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const key in value as Record<string, unknown>) {
+    out[key] = copyShared((value as Record<string, unknown>)[key]);
+  }
+  return out;
+}
+
 /** One projected value: decoded when its transport needs it, copied when
  * the plan hands it through and the caller must not alias the source. */
 function decodeValue(
@@ -195,7 +224,7 @@ function decodeValue(
 ): unknown {
   if (plan.decode !== undefined) return plan.decode(value);
   return copy && plan.shared === true && value !== null
-    ? structuredClone(value)
+    ? copyShared(value)
     : value;
 }
 

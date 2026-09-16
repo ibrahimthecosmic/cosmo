@@ -172,25 +172,159 @@ and an admission has none; and "requires a transport" **cannot be a config
 error**, since `subscribe` is optional and defaulted — instead a stream that
 cannot be established empties the store, warns once, and leaves reads uncached.
 
-Suggested order: nothing is open. What remains is named in the specs' own
-future-work sections, and **v0.5.0 and v0.6.0 closed most of what was there** —
-relay HA, the persistent replay buffer (closed rather than deferred), the
-Prometheus exposition, the kick endpoint, the step-down endpoint, and membership
-in the relay. Still open: `relay.md` (browser consumers, which need a per-user
-authorization story cosmo does not have), `relay-ha.md` (a warm mirror standby,
-failback and leadership preference, three or more relays), `relay-matching.md`
-(relay-side coalescing, registration compression, cross-app share groups),
+## Measured (assessment 2026-09-16, `bench/`)
+
+The benchmark suite landed as `bench/` — the gap named at the end of this file.
+`deno task bench` times it, `deno task bench:sizes` weighs it. Every item below
+came out of running it, and each carries the number that makes it a decision
+rather than an argument. The suite's own README maps each group to the spec
+sentence it answers.
+
+Two things it settled without opening an item. **The trie pays for itself and
+then some**: routed-then-matched against matched-on-all is 15× at 100
+registrations, 44× at 1,000 and 64× at 10,000, and a membership resync that
+keeps the discriminant order is a ~1.7 µs branch edit against a ~410 µs rebuild
+(≈250×) — `subscription-index.md`'s pre-filter and
+`subscription-membership.md`'s "Trie maintenance", both confirmed. **The relay's
+fan-out is flat**: one transaction costs 13 µs at one app and 21 µs at a
+hundred, so `relay.md`'s "decoded once, fanned out" holds; and the marks/tx
+trade is now two numbers rather than one — the relay pays ~4× the CPU to match
+on the apps' behalf, and each app receives 88 bytes per transaction instead of
+1,136 (12.9× less wire). Relay-side dedup, isolated so both arms match the same
+changes, saves 1.26× at 10 instances and 1.7× at 100: real, and bounded by the
+fan-out it cannot remove.
+
+### B42 — copy-on-share reached for the wrong copy primitive (landed 2026-09-16)
+
+- **What a user hit:** a shared live refresh — and, by the same path, every
+  read-cache hit — was slower than the whole-row clone it replaced whenever the
+  rows carried a json, array, `Date` or `bytea` column. `decodeValue` called
+  `structuredClone` once per flagged carrier per row, and that call's fixed
+  overhead dwarfed the copy. Over 50 rows with one carrier each, copy-on-share
+  measured **1.7–2.3× slower** than the per-rider `structuredClone(raw)` B27
+  removed, so `read-cache.md`'s "decode-per-consumer already measured cheaper
+  than clone-per-consumer" did not hold as written.
+- **The fix:** `decode.ts#copyShared` copies each carrier **by its own kind** —
+  a `Date` through its epoch, a byte array through the base `Uint8Array`
+  constructor, json and GeoJSON by structural recursion, a list by mapping the
+  same function over a fresh array. Per carrier that is **5–45× cheaper** than
+  `structuredClone` (`bench/decode_bench.ts` group `carrier`), and it turns the
+  `share` group around: copy-on-share now runs **1.7–2.6× faster** than
+  clone-then-decode at 2 and 8 riders. The two whole-wrapper clones in
+  `subscription.ts` (live `aggregate`, live `groupBy` — the second is a _page_
+  of groups, not the "tiny" row the comment claimed) went the same way.
+- **Two traps worth keeping:** a structural copy beats the JSON round trip this
+  item originally proposed by ~10×, so the round trip never landed; and
+  `.slice()` on a byte carrier is an **aliasing bug on Node only** — the driver
+  parses `bytea` with `Buffer.from`, and `Buffer.prototype.slice` returns a
+  view. `tests/unit/decode_test.ts` pins every carrier kind against both.
+- **Left behind:** the copier dispatches on the value rather than on a
+  compile-time family. Measured at 1.23× slower than a per-family copier carried
+  on the plan, against ~20× either way versus `structuredClone` — not worth the
+  plan-shape change, and dispatching on the value cannot be wrong about a family
+  the way a mis-mapped table could.
+
+### B45 — emit suppression's hash is no longer obviously cheap
+
+- **Where it came from:** `bench/decode_bench.ts` group `suppress`, re-read
+  after **B42** landed.
+- **What a user hits:** nothing yet — this is a break-even that moved. The claim
+  is `subscription-index.md`'s "unchanged rows cost one hash, not N decodes",
+  and it was comfortable when a decode cost 2.5 ms. It no longer is: hashing a
+  50-row wrapper costs **825 µs** against **217 µs** to decode it for one
+  member, so on decode alone the hash only pays from about **four members** up,
+  and every pure subscription pays it on every refresh whether or not it
+  suppresses. The cost is `share.ts#canonical` — serializing the whole payload
+  to a string before the two FNV passes.
+- **Why it is not urgent:** a suppressed emit skips more than the decode — the
+  finish, the projection, the emit and whatever the consumer does with it — and
+  the benchmark measures only the decode floor. The honest next step is to
+  measure the rest of what suppression skips before touching anything.
+- **Candidate fix, if it proves out:** hash without materializing the string
+  (fold the FNV passes into the walk `canonical` already does), which removes
+  the allocation rather than the traversal.
+
+### B43 — registration compression: the dictionary is out, the delta is in
+
+- **Where it came from:** `bench/sizes.ts`, "Compression candidates". This
+  closes the "Measure first" that `relay-matching.md` and `relay-membership.md`
+  both parked on.
+- **What the numbers say:** fifty bare registrations are 19,251 bytes. The
+  **shared dictionary** for repeated column names — the candidate as filed —
+  gets that to 7,767 (59.7%). Plain **`deflate-raw` over the same bytes gets 361
+  (98.1%)**, because a registration batch is mostly repeated short strings,
+  which is exactly what a general compressor is for. On the case
+  `relay-membership.md` says the bytes have actually moved to — one registration
+  carrying 1,000 membership keys, 11,428 bytes, of which **96.7% is the key
+  set** at a flat 11 bytes a key — the dictionary gets 1.2%, deflate 80.7%, and
+  a **delta of the one key that moved: 42 bytes, 99.6%**.
+- **Candidate fix:** drop the shared dictionary; it is beaten decisively on its
+  own target by something that needs no protocol at all. Build the **delta
+  encoding** for membership key-set swaps, where it beats even deflate — a
+  registration whose `eqDyn` is expressed as add/remove against the epoch the
+  relay already holds, falling back to the full set whenever the relay's epoch
+  is not the one the app diffed against.
+- **Check first, separately:** cosmo enables no transport compression today, and
+  cannot uniformly — `ws` supports `perMessageDeflate` (off by default since ws
+  7), while Deno's `upgradeWebSocket` exposes no such option (`protocol`,
+  `idleTimeout`, `socket`). So the 98.1% is available on the Node listener for
+  one line and not at all on the Deno one, which is an argument for the delta on
+  its merits rather than for compression instead of it.
+
+### B44 — byte-accounted read-cache bounds
+
+- **Where it came from:** `bench/sizes.ts`, "Read-cache entries". This closes
+  `read-cache.md`'s "`maxEntries` is a count; a row-size estimate would bound
+  memory better and needs measurement first".
+- **What a user hits:** one number bounds wildly different amounts of memory.
+  Retained heap per entry runs from **2,764 bytes** (10 rows × 5 columns) to
+  **1,207,420 bytes** (1,000 rows × 20 columns) — a **437× spread**, so the
+  default `maxEntries: 1000` is a 3 MB cache for one application and a **1,151
+  MB** one for another, with nothing in the configuration to say which.
+- **Candidate fix:** bound on estimated bytes beside the count, the count
+  staying as the cheap ceiling. The estimate need not walk the objects: across
+  every shape measured, retained heap ran **1.3–1.6× the entry's JSON size**, so
+  a sampled serialization on admission (or a running average per model) is
+  accurate enough for a bound whose job is to stop unbounded growth.
+
+### Not worth building, on the numbers: relay-side coalescing
+
+`relay-matching.md` parked it with its own caveat — "the saving is frames, not
+matching" — and the measurement agrees, at a scale that settles it. A connected
+app receives **exactly one frame per transaction** (measured, both modes), and
+in marks mode that frame is **88 bytes**. Coalescing K transactions into one
+throttle window therefore saves K−1 frames of 88 bytes and no payload at all,
+against a protocol addition (the walker's windows on the wire) and a delay added
+to every mark. Close it unless a deployment appears whose transaction rate makes
+frame count itself the bottleneck; the numbers to re-check are in
+`bench/sizes.ts`, "Frames per transaction".
+
+Suggested order (revised 2026-09-16): **B42 landed** the day it was filed — it
+was a measured regression on a hot path and the fix was fifteen lines. Of what
+is left, **B44** first (a bound that means anything from 3 MB to 1,151 MB is a
+bound in name only), then **B43**'s delta, then **B45** once someone has
+measured the rest of what emit suppression skips. What remains beyond them is
+named in the specs' own future-work sections, and **v0.5.0 and v0.6.0 closed
+most of what was there** — relay HA, the persistent replay buffer (closed rather
+than deferred), the Prometheus exposition, the kick endpoint, the step-down
+endpoint, and membership in the relay. Still open: `relay.md` (browser
+consumers, which need a per-user authorization story cosmo does not have),
+`relay-ha.md` (a warm mirror standby, failback and leadership preference, three
+or more relays), `relay-matching.md` (cross-app share groups — relay-side
+coalescing and registration compression are answered in **Measured** above),
 `relay-membership.md` (suppressing exposure marks with an unacknowledged hint,
 membership for relation filters and aggregates, a cross-app key-set union) and
 `read-cache.md` (a shared store — blocked on an admission rule, not an adapter —
-a relay-hosted cache, stale-while-revalidate, byte-accounted bounds). Nothing
-there is load-bearing; the ones worth measuring first are the two compression
-items, and the honest gap outside all of them is that the repo has **no
-benchmark suite** — every performance claim in the specs is an argument, not a
-number. Landed 2026-09-13: **B28** (keyed refresh — when every mark behind a
-refresh is an update to a root row the last result held, and none of the changed
-columns decide which rows the page holds or where they sit, the refresh re-reads
-those rows alone and splices them into the rows it kept. The footprint gained a
+a relay-hosted cache, stale-while-revalidate; byte-accounted bounds are now
+**B44**). Nothing there is load-bearing. The two compression items, and the
+honest gap behind them — the repo had **no benchmark suite**, so every
+performance claim in the specs was an argument rather than a number — are closed
+as of 2026-09-16: `bench/` landed, and what it found is the **Measured** section
+above (B42–B44, plus relay-side coalescing closed on its numbers). Landed
+2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is an
+update to a root row the last result held, and none of the changed columns
+decide which rows the page holds or where they sit, the refresh re-reads those
+rows alone and splices them into the rows it kept. The footprint gained a
 _placement_ region for this: `count`'s columns plus the ordering's, so an order
 column is count-neutral but not placement-neutral. The retained rows are the one
 place the live machinery keeps rows — a member's own, read by nothing else,

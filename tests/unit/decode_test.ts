@@ -106,6 +106,76 @@ test('decode: copy duplicates exactly the shared carriers', () => {
   );
 });
 
+test('decode: every carrier kind copies rather than aliases', () => {
+  // The copier dispatches on the value (src/client/decode.ts#copyShared), and
+  // the families compile.ts flags as carriers reach it as four shapes: a
+  // Date, a byte array, a nested json value, and a list of any of those.
+  const carriers: RowPlan = {
+    props: {
+      when: { kind: 'value', alias: 'when', decode: undefined, shared: true },
+      blob: { kind: 'value', alias: 'blob', decode: undefined, shared: true },
+      deep: { kind: 'value', alias: 'deep', decode: undefined, shared: true },
+      stamps: {
+        kind: 'value',
+        alias: 'stamps',
+        decode: undefined,
+        shared: true,
+      },
+    },
+    customs: [],
+    internals: [],
+  };
+  const raw: Rec = {
+    when: new Date('2026-01-01T00:00:00Z'),
+    // bytea: a Uint8Array natively, and on Node that is a Buffer, whose own
+    // `slice` would hand back a view of the same memory.
+    blob: new Uint8Array([1, 2, 3]),
+    // A json value that is not flat: the copy has to recurse, and the leaves
+    // it reaches are primitives and null, which it may share.
+    deep: { a: { b: [1, { c: 'x' }] }, n: null, s: 'text', t: true },
+    // `scalarList:date` — the list decoder is absent when its element decoder
+    // is, so the array arrives holding live Date objects.
+    stamps: [new Date('2026-02-01T00:00:00Z')],
+  };
+  const row = decodeRow(carriers, raw, true);
+
+  const when = row.when as Date;
+  assert(when !== raw.when, 'the Date is a different object');
+  assertEq(
+    when.getTime(),
+    (raw.when as Date).getTime(),
+    'and the same instant',
+  );
+  when.setTime(0);
+  assertEq(
+    (raw.when as Date).toISOString(),
+    '2026-01-01T00:00:00.000Z',
+    'moving the copy leaves the source alone',
+  );
+
+  const blob = row.blob as Uint8Array;
+  assert(blob !== raw.blob, 'the byte array is a different object');
+  assertEq([...blob], [1, 2, 3], 'with the same bytes');
+  blob[0] = 9;
+  assertEq([...(raw.blob as Uint8Array)], [1, 2, 3], 'and its own memory');
+
+  const deep = row.deep as Rec;
+  assert(deep !== raw.deep, 'the json value is copied');
+  assert((deep.a as Rec) !== (raw.deep as Rec).a, 'and so is every level');
+  assertEq(deep, raw.deep, 'the copy is equal throughout');
+  ((deep.a as Rec).b as unknown[])[0] = 99;
+  assertEq(
+    JSON.stringify(raw.deep),
+    '{"a":{"b":[1,{"c":"x"}]},"n":null,"s":"text","t":true}',
+    'writing through the copy leaves the source alone',
+  );
+
+  const stamps = row.stamps as Date[];
+  assert(stamps !== raw.stamps, 'the list is copied');
+  assert(stamps[0] !== (raw.stamps as Date[])[0], 'and so are its Dates');
+  assertEq(stamps[0].getTime(), Date.parse('2026-02-01T00:00:00Z'), 'intact');
+});
+
 test('decode: hasCustoms finds resolvers at any level', () => {
   assert(!hasCustoms(plan), 'no resolvers anywhere');
   const resolver = {
