@@ -1,5 +1,105 @@
 # Changelog
 
+## v0.7.0 — 2026-09-16
+
+The release measurement wrote. `bench/` landed — the repo's first benchmark
+suite, and the honest gap behind every "cheaper", "flat" and "pays for itself"
+in the specs — and four of its numbers then turned into changes: a copy that was
+slower than the copy it replaced, a bound that meant 3 MB for one application
+and 1,151 MB for another, a resync that sent a thousand keys to say one had
+moved, and a hash that turned out to have been right all along. No behaviour a
+query can see changes. The gate is unchanged — 100 % line/branch e2e coverage
+against a real Postgres, on Deno and on Node, plus the Bun unit suite and the
+workerd smoke test.
+
+### Read cache
+
+- **`cache.reads.maxBytes` bounds the store in bytes** (default **64 MiB**,
+  `specs/read-cache.md` "Bounds", [guide](docs/read-cache.md)). `maxEntries`
+  alone could not: retained heap per entry runs from **2,764 bytes** (10 rows ×
+  5 columns) to **1,207,420** (1,000 rows × 20) — a **437× spread**, so the
+  default `maxEntries: 1000` was a 3 MB cache for one application and a **1,151
+  MB** one for another, with nothing in the configuration to say which. Both
+  bounds evict LRU, whichever binds first.
+  - An entry whose own estimate exceeds the whole bound is **never admitted** —
+    storing it would empty the store to hold one answer — and is counted as
+    `oversized`. `maxBytes: 0` removes the bound.
+  - The estimate prices each value **by kind** — a string by length, a `bytea`
+    by `byteLength`, a `Date` / `bigint` / non-Smi number by their own
+    allocations, lists and json structurally — sampled at 16 rows **on a
+    stride**, not the head: a page whose heavy rows are last must not be priced
+    as though they were not there. The obvious proxy would not have worked; a
+    sampled `JSON.stringify` is 0.01× a `bytea`'s real cost and throws on a
+    `bigint` outright.
+  - `$metrics().readCache` gains `bytes` (the gauge) and `oversized`.
+
+### Relay
+
+- **A membership resync that shifts by one key sends one key.** `register-delta`
+  — `{ sub, epoch, base, tables }`, per column `{ add, remove }` — is negotiated
+  through `hello.deltas` / `ready.deltas` and sent only when everything else is
+  byte-identical to the last registration the relay **acknowledged** and the
+  delta is the shorter of the two frames: **150 bytes against 11,428**, 98.7 %,
+  for the swap `specs/relay-membership.md` measures ("The delta",
+  [guide](docs/relay.md)).
+  - `base` is a **content hash of the key sets, not an epoch**. The two sides
+    number a reconnect's registrations differently by design — `hello` carries
+    every registration the app holds and the relay applies them at epoch 1 while
+    the app's own counter keeps climbing — so "the epoch the relay holds" is not
+    a number the app knows, and a content hash is the stronger check anyway.
+  - A delta that does not fit gets a **`resend`**, never a guess, and the app is
+    still inside its exposure window when the resend arrives — the interval
+    over-invalidates rather than under-.
+  - It costs the relay **no per-connection memory**: a delta applies to the
+    deduplicated registration entry, so N apps running one query still hold one
+    copy.
+  - `$metrics().live.relay` gains `deltas`, `deltaBytes` and `resends`;
+    `/metrics` gains `membership_deltas_total` and `membership_resends_total`.
+  - **The shared dictionary both relay specs parked on is dropped**, with
+    figures rather than a plan: plain `deflate-raw` gets **98.1 %** of the
+    dictionary's own target case where the dictionary gets 59.7 %, and on the
+    case the bytes have actually moved to — one registration carrying 1,000
+    membership keys — the dictionary gets 1.2 %.
+
+### Performance
+
+- **Shared rows copy by kind, not through `structuredClone`.** A shared live
+  refresh — and by the same path every read-cache hit — was **1.7–2.3× slower**
+  than the whole-row clone it replaced whenever a row carried a json, array,
+  `Date` or `bytea` column: the copy is tens of nanoseconds and
+  `structuredClone`'s per-call overhead is microseconds. `copyShared` copies
+  each carrier by its own kind — **5–45× cheaper** per carrier — and the shared
+  path now runs **1.7–2.6× faster** than clone-then-decode at 2 and 8 riders.
+  The two whole-wrapper clones behind live `aggregate` and live `groupBy` went
+  the same way.
+- **Emit suppression's hash folds in place**, over the canonical walk instead of
+  over a serialization built to be walked: **1.25–1.36×** across a 50-row
+  wrapper, its decoded payload and a single row. The claim behind it holds from
+  one member up — the raw hash replaces the decode **and** the payload hash an
+  unsuppressed member computes anyway, which is 1.33× at one member and **10.7×
+  at eight**.
+
+### Benchmarks
+
+- **`bench/` is the suite**: `deno task bench` times it, `deno task bench:sizes`
+  weighs it, and its README maps every group to the spec sentence it answers.
+  Deno-only, it reuses the unit suite's fixture so a number and a SQL pin
+  describe the same schema, and it gates nothing — CI runs `deno check bench/`
+  and the size report so the suite cannot rot, never a timing threshold on a
+  shared runner.
+- Two claims are now numbers rather than arguments. **The trie pays for
+  itself**: routed-then-matched against matched-on-all is 15× at 100
+  registrations, 44× at 1,000 and 64× at 10,000, and a membership resync that
+  keeps the discriminant order is a ~1.7 µs branch edit against a ~410 µs
+  rebuild. **The relay's fan-out is flat**: one transaction costs 13 µs at one
+  app and 21 µs at a hundred, and marks mode puts **88 bytes** per transaction
+  on each app's wire where rows mode puts 1,136 — 12.9× less, for the ~4× CPU
+  the relay spends matching on their behalf.
+- **Relay-side coalescing is closed on those numbers.** A connected app already
+  receives exactly one frame per transaction in both modes, so coalescing K
+  transactions would save K−1 frames of 88 bytes and no payload at all, against
+  a protocol addition and a delay on every mark.
+
 ## v0.6.0 — 2026-09-16
 
 Two pieces of relay work, neither of which changes what a live query does: the

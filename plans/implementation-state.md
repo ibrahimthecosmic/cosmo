@@ -27,6 +27,28 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.7.0 — 2026-09-16.** What measurement changed. `bench/` landed — the
+  repo's first benchmark suite, and the gap behind every performance claim the
+  specs made — and four of its numbers became changes, emptying the backlog's
+  "Measured" section: **B42** (shared rows copy by carrier kind instead of
+  through `structuredClone`, which was slower than the whole-row clone B27
+  removed), **B44** (`cache.reads.maxBytes`, because one count bounded anything
+  from 3 MB to 1,151 MB), **B43** (`register-delta` — a membership resync that
+  shifts by one key sends one key, 150 bytes against 11,428 — and the shared
+  dictionary dropped on the figures) and **B45** (emit suppression's hash folded
+  in place; the claim it was re-examined to question held from one member up).
+  No behaviour a query can see changes, and three of the four move public
+  surface: `cache.reads.maxBytes`, `$metrics().readCache.bytes` / `oversized`,
+  `$metrics().live.relay.deltas` / `deltaBytes` / `resends`, the relay's
+  `register-delta` / `resend` frames and two Prometheus counters. The sections
+  below record what each build settled, including the three wrong answers that
+  were one mistake. Released from a clean checklist: `deno fmt --check`,
+  `deno lint`, `deno task check`, `deno task check:docs` (169 snippets in 22
+  guides), `deno check bench/`, `pnpm run build`, `bun test tests/unit/` (382),
+  `deno task test:workers`, `deno task test:coverage` (448 passed, 0 failed; 56
+  gated files fully covered) and `pnpm test` on Node (938 passed, 0 failed), on
+  `e6f8c35`, which this commit does not touch. `examples/blog` is re-pinned to
+  the tag in the commit that follows.
 - **v0.6.0 — 2026-09-16.** Two pieces of relay work, neither of which changes
   what a live query does. **Relay membership** (`specs/relay-membership.md`,
   `relay-matching.md`'s own follow-up): a matching client's include tables stop
