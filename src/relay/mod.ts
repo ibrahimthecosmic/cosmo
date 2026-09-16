@@ -785,8 +785,10 @@ export class Relay {
         tables: this.match?.tableCount ?? 0,
         registrations: this.match?.counters.registrations ?? 0,
         subscriptions: this.match?.counters.subscriptions ?? 0,
+        membership: this.match?.counters.membership ?? 0,
         matched: this.match?.counters.matched ?? 0,
         marks: this.match?.counters.marks ?? 0,
+        exposures: this.match?.counters.exposures ?? 0,
         floored: this.match?.counters.floored ?? 0,
       },
       clients: [...this.connections.values()].map((conn) => ({
@@ -949,6 +951,10 @@ export class Relay {
       position: formatLsn(this.head),
     };
     if (frame.matching === true) ready.matching = conn.matching;
+    // Membership rides matching: a relay that matches can hold key sets
+    // and answer exposure marks for them (specs/relay-membership.md). The
+    // app keeps those tables in rows mode until this says otherwise.
+    if (conn.matching && frame.membership === true) ready.membership = true;
     if (conn.matching && frame.regs !== undefined) {
       for (const [sub, tables] of Object.entries(frame.regs)) {
         const ok = this.registerOne(conn, {

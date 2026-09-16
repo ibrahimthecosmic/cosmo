@@ -38,6 +38,12 @@ export interface TransportSink {
   lost(error: Error, message?: string): void;
   /** History is gone without a reconnect (the relay's `reset` frame). */
   reset(): void;
+  /** What the transport and its peer agreed on, per (re)connect
+   * (specs/relay-membership.md "Negotiation"): `membership` says whether
+   * the peer takes dynamic key sets, which decides how registrations are
+   * encoded from here on. A transport that negotiates nothing never calls
+   * it. */
+  negotiated(caps: { membership: boolean }): void;
 }
 
 export interface Transport {

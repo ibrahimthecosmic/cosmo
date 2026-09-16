@@ -323,19 +323,19 @@ client — so an app can see its own share of the above.
 
 ## Decisions
 
-| Decision              | Choice                                                              | Why                                                                                                                                                                                              |
-| --------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Opt-in                | Per client, `subscribe.relay.matching`, negotiated in `hello`       | A shipped relay's invalidation path must not change under anyone on upgrade; the people who want the saving ask for it, and both modes stay pinned.                                              |
-| Schema source         | Self-describing registrations; the relay loads no artifact          | A rolling deploy legitimately runs two artifacts at once; an app describing its own tables cannot disagree with itself, and two apps disagreeing is data.                                        |
-| Canonicalization      | The app's own two functions, run relay-side on the driver's parsers | Parity by construction rather than by a second implementation; the probe pins every family's text form.                                                                                          |
-| Caller `types`        | A connection declaring overrides runs `tx` mode                     | The one way a custom parser can make two sides disagree. The app knows its OIDs, not its columns' — so the whole connection steps back to the mode where its own parsers decide, losing nothing. |
-| Membership            | Rows mode for tables holding membership conjuncts                   | Dynamic sets and the exposure window are refresh lifecycle; keeping them app-side means opting in costs no include precision.                                                                    |
-| Rows mode granularity | Per table, per connection, inside the same frame                    | One transaction stays one frame and one per-xid buffer, so neutrality and keys compose as they do today.                                                                                         |
-| Empty frames          | Sent whenever a registered table was touched                        | The app's resume point tracks the stream, and an exposed rows-mode query still learns that something happened.                                                                                   |
-| Replay                | `tx` frames, matched by the app                                     | The buffer holds transactions, not verdicts; the app's matcher is right there and re-matching old transactions against new registrations answers nothing.                                        |
-| Acknowledgement       | `registered` gates a subscription's initial run                     | The `watching` race, one level down; the gate already exists and costs one round trip per subscription, not per refresh.                                                                         |
-| Dedup                 | Content-hash registrations, shared trie entries                     | The whole point: N instances of one query cost one match. Mirrors `share.ts`'s canonicalization discipline.                                                                                      |
-| Doubt                 | Floor, always, and the same `matchChange` code                      | "Never under-invalidate" is not re-proved here — the relay runs the function the app's suite already pins.                                                                                       |
+| Decision              | Choice                                                              | Why                                                                                                                                                                                                                                                             |
+| --------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Opt-in                | Per client, `subscribe.relay.matching`, negotiated in `hello`       | A shipped relay's invalidation path must not change under anyone on upgrade; the people who want the saving ask for it, and both modes stay pinned.                                                                                                             |
+| Schema source         | Self-describing registrations; the relay loads no artifact          | A rolling deploy legitimately runs two artifacts at once; an app describing its own tables cannot disagree with itself, and two apps disagreeing is data.                                                                                                       |
+| Canonicalization      | The app's own two functions, run relay-side on the driver's parsers | Parity by construction rather than by a second implementation; the probe pins every family's text form.                                                                                                                                                         |
+| Caller `types`        | A connection declaring overrides runs `tx` mode                     | The one way a custom parser can make two sides disagree. The app knows its OIDs, not its columns' — so the whole connection steps back to the mode where its own parsers decide, losing nothing.                                                                |
+| Membership            | Rows mode for tables holding membership conjuncts                   | Dynamic sets and the exposure window are refresh lifecycle; keeping them app-side means opting in costs no include precision. _Amended 2026-09-16: the keys ship upstream (`relay-membership.md`); rows mode is what a relay that cannot take them still gets._ |
+| Rows mode granularity | Per table, per connection, inside the same frame                    | One transaction stays one frame and one per-xid buffer, so neutrality and keys compose as they do today.                                                                                                                                                        |
+| Empty frames          | Sent whenever a registered table was touched                        | The app's resume point tracks the stream, and an exposed rows-mode query still learns that something happened.                                                                                                                                                  |
+| Replay                | `tx` frames, matched by the app                                     | The buffer holds transactions, not verdicts; the app's matcher is right there and re-matching old transactions against new registrations answers nothing.                                                                                                       |
+| Acknowledgement       | `registered` gates a subscription's initial run                     | The `watching` race, one level down; the gate already exists and costs one round trip per subscription, not per refresh.                                                                                                                                        |
+| Dedup                 | Content-hash registrations, shared trie entries                     | The whole point: N instances of one query cost one match. Mirrors `share.ts`'s canonicalization discipline.                                                                                                                                                     |
+| Doubt                 | Floor, always, and the same `matchChange` code                      | "Never under-invalidate" is not re-proved here — the relay runs the function the app's suite already pins.                                                                                                                                                      |
 
 ## Edge cases
 
@@ -379,8 +379,9 @@ client — so an app can see its own share of the above.
   the same way. "Transport filtering" gains registrations as the finer filter.
 - **`subscription-index.md`**: the trie and `matchChange` gain a second host.
   The modules move to a shared location; share groups stay per client.
-- **`subscription-membership.md`**: unchanged, and the reason rows mode exists.
-  Its future move into the relay is the follow-up this spec leaves open.
+- **`subscription-membership.md`**: unchanged as a contract. Its move into the
+  relay is [`relay-membership.md`](relay-membership.md), which leaves the key
+  extraction, the cap and the exposure window itself exactly where they are.
 - **`extensible-scalars.md`**: its level-3 exclusion for `Opaque` / `Vector` is
   what keeps cosmo's own codecs out of the parity question.
 - **`observability.md`**: `$metrics().live.relay` gains three counters;
@@ -391,8 +392,10 @@ client — so an app can see its own share of the above.
 
 ## Out of scope / future work
 
-- **Membership in the relay**: shipping dynamic key sets upstream with an
-  acknowledged exposure window, replacing rows mode for include tables.
+- ~~**Membership in the relay**~~ — **landed 2026-09-16** as
+  [`relay-membership.md`](relay-membership.md): the key sets travel in `eqDyn`,
+  the relay registers the floor beside them, and the exposure window — still the
+  app's — closes on the registration acknowledgement instead of on the resync.
 - **Relay-side coalescing**: one mark frame per app per throttle window instead
   of per transaction. Needs the walker's windows on the wire; the saving is
   frames, not matching.

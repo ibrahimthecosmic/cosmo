@@ -75,10 +75,18 @@ interface Recorded {
   subscribed: boolean[];
   lost: string[];
   resets: number;
+  /** What each `ready` negotiated (specs/relay-membership.md). */
+  membership: boolean[];
 }
 
 function sink(): { sink: TransportSink; seen: Recorded } {
-  const seen: Recorded = { consumed: [], subscribed: [], lost: [], resets: 0 };
+  const seen: Recorded = {
+    consumed: [],
+    subscribed: [],
+    lost: [],
+    resets: 0,
+    membership: [],
+  };
   return {
     seen,
     sink: {
@@ -91,6 +99,7 @@ function sink(): { sink: TransportSink; seen: Recorded } {
       subscribed: (info) => seen.subscribed.push(info.resumed),
       lost: (error, message) => seen.lost.push(message ?? error.message),
       reset: () => seen.resets++,
+      negotiated: (caps) => seen.membership.push(caps.membership),
     },
   };
 }
@@ -177,6 +186,7 @@ test('relay client: handshake, frames, watches, reconnect', async () => {
       marksIn: 0,
       marked: 0,
       registrations: 0,
+      exposed: 0,
     }, 'counters start empty');
     // Tables registered before the connection ride the hello.
     assertEq(
@@ -672,4 +682,107 @@ test('relay client: the URL list is validated like a single URL', () => {
     { url: ['ws://a/v1/stream', 'wss://b/v1/stream'] },
     undefined,
   );
+});
+
+test('relay client: membership is negotiated per connection', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const { transport, sink: s, seen } = makeMatching();
+    const started = transport.start(s);
+    const first = FakeWebSocket.last();
+    first.open();
+    const hello = first.sent[0] as unknown as Record<string, unknown>;
+    assertEq(hello.membership, true, 'the client asks for key sets');
+    first.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 's',
+      position: '0/100',
+      matching: true,
+      membership: true,
+    });
+    await started;
+    assertEq(seen.membership, [true], 'and this relay takes them');
+
+    // A reconnect that lands on a relay which does not (an older process,
+    // or the other half of a pair mid-upgrade): the engine hears it and
+    // encodes those tables as rows mode from here on.
+    first.drop();
+    await sleep(80); // the reconnect backoff
+    const second = FakeWebSocket.last();
+    second.open();
+    second.frame({
+      t: 'ready',
+      resumed: true,
+      slot: 's',
+      position: '0/110',
+      matching: true,
+    });
+    await sleep(1);
+    assertEq(seen.membership, [true, false], 'the answer travels every time');
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: an acknowledgement waits behind the frames before it', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const { transport, sink: s, seen } = makeMatching();
+    // Hold the engine inside `consume` so a frame is demonstrably still
+    // unapplied when the acknowledgement arrives behind it.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const consume = s.consume;
+    s.consume = async (changes, info, marks) => {
+      await gate;
+      await consume(changes, info, marks);
+    };
+    const started = transport.start(s);
+    const socket = FakeWebSocket.last();
+    socket.open();
+    socket.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 's',
+      position: '0/100',
+      matching: true,
+      membership: true,
+    });
+    await started;
+    const ack = transport.register(7, REG);
+    assert(ack !== null, 'connected: an acknowledgement to wait for');
+    let settled = false;
+    void ack!.then(() => (settled = true));
+
+    // One marks frame, then the acknowledgement of the registration that
+    // replaces the key set that frame was matched against. Releasing the
+    // window before the frame is applied would drop its exposure marks
+    // (specs/relay-membership.md "The exposure window").
+    const frame = tx('0/120', 3);
+    socket.frame({
+      t: 'marks',
+      xid: frame.xid,
+      lsn: frame.lsn,
+      date: frame.date,
+      marks: [{ s: 7, n: false, x: true }],
+    });
+    socket.frame({ t: 'registered', sub: 7, epoch: 1, position: '0/130' });
+    await sleep(2);
+    assert(!settled, 'the window stays open while the frame is unapplied');
+    assertEq(seen.consumed.length, 0, 'because the engine still has it');
+    release();
+    await sleep(2);
+    assert(settled, 'and closes once the engine is through it');
+    assertEq(seen.consumed.length, 1, 'in that order');
+    assertEq(
+      seen.consumed[0].marks,
+      [{ s: 7, n: false, x: true }],
+      'the exposure mark reached the engine, which decides on it',
+    );
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
 });

@@ -190,6 +190,7 @@ function hello(
     since: null,
     watch,
     matching: true,
+    membership: true,
     overrides: [],
     ...(regs === undefined ? {} : { regs }),
   });
@@ -723,4 +724,212 @@ test('relay matching: one connection watching two rows-mode tables gets each cha
   const rows = peer.socket.marks()[1];
   assertEq(rows.changes!.length, 2, 'each change once');
   relay.close();
+});
+
+// ---------------- membership (specs/relay-membership.md) ----------------
+
+const commentsFull = relation('comments', true);
+
+/** `comments` as a list-with-include registers it after its first refresh:
+ * the query's own static conjunct, plus the parent keys of the result. */
+function commentsReg(ids: number[], authors: number[]): WireRegistration {
+  return {
+    'public.comments': {
+      mode: 'marks',
+      columns: ['author_id', 'id', 'title'],
+      count: ['author_id'],
+      place: ['author_id'],
+      pk: ['id'],
+      eq: [{ column: 'id', keys: ids.map((id) => `n:${id}`) }],
+      eqDyn: [{ column: 'author_id', keys: authors.map((a) => `n:${a}`) }],
+      metas: [
+        { column: 'author_id', pgType: 'int4', decode: 'number' },
+        { column: 'id', pgType: 'int4', decode: 'number' },
+      ],
+    },
+  };
+}
+
+test('relay matching: membership keys narrow, and the floor rides an exposure mark', async () => {
+  const { relay } = await make();
+  const peer = hello(relay, { 7: commentsReg([1, 2, 3], [5]) });
+  assertEq(
+    peer.socket.of('ready')[0].membership,
+    true,
+    'the relay takes key sets',
+  );
+  const registry = relay.metrics().matching;
+  assertEq(
+    [registry.registrations, registry.membership, registry.subscriptions],
+    [2, 1, 1],
+    'one subscription, two registrations: the keys and their floor',
+  );
+
+  // Inside the key set: an ordinary mark, and no exposure mark beside it —
+  // the two verdicts are the same, so the second would say nothing.
+  await commit(relay, '0/200', [insert(comments, 1, 5)]);
+  assertEq(
+    peer.socket.marks()[0].marks,
+    [{ s: 7, n: false }],
+    'a parent it holds',
+  );
+
+  // Outside it, but inside the query's own static conjunct: the mark the
+  // app applies only while its key set is in flight.
+  await commit(relay, '0/210', [insert(comments, 2, 9)]);
+  assertEq(
+    peer.socket.marks()[1].marks,
+    [{ s: 7, n: false, x: true }],
+    'an exposure mark, and nothing else',
+  );
+
+  // Outside both: the static conjunct rejects it, so not even that.
+  await commit(relay, '0/220', [insert(comments, 9, 9)]);
+  assertEq(
+    peer.socket.marks()[2].marks,
+    [],
+    'an empty frame — the app still learns the stream moved',
+  );
+  assertEq(
+    relay.metrics().matching.exposures,
+    1,
+    'one exposure mark produced',
+  );
+  // Rows never crossed: a membership table is matched like any other.
+  assert(
+    peer.socket.marks().every((frame) => frame.changes === undefined),
+    'no row images for a table the relay now matches',
+  );
+});
+
+test('relay matching: an exposure mark carries only what the ordinary one does not', async () => {
+  const { relay } = await make();
+  const peer = hello(relay, { 7: commentsReg([1, 2], [5]) });
+  const marks = () => peer.socket.marks();
+
+  // One transaction, two changes: one the keys accept and one they reject.
+  // The accepted one is answered by the ordinary mark and does not appear
+  // again in the exposure mark — which is only ever the rest.
+  await commit(relay, '0/300', [
+    insert(comments, 1, 5),
+    insert(comments, 2, 9),
+  ]);
+  assertEq(marks()[0].marks, [
+    { s: 7, n: false },
+    { s: 7, n: false, x: true },
+  ], 'the verdict, and what the floor adds to it');
+
+  // The two halves say different things: a placement-neutral update inside
+  // the key set names a row and leaves the count alone, while the insert
+  // outside it does neither.
+  await commit(relay, '0/310', [
+    update(
+      commentsFull,
+      { id: '1', author_id: '5', title: 'a' },
+      { id: '1', author_id: '5', title: 'b' },
+    ),
+    insert(commentsFull, 2, 9),
+  ]);
+  assertEq(marks()[1].marks, [
+    { s: 7, n: true, k: ['n:1'] },
+    { s: 7, n: false, x: true },
+  ], 'the ordinary verdict, and the floor it would fall back to');
+
+  // A keyed update alone: the ordinary mark answered the only change there
+  // was, so the floor has nothing left to say.
+  await commit(relay, '0/320', [
+    update(
+      commentsFull,
+      { id: '1', author_id: '5', title: 'b' },
+      { id: '1', author_id: '5', title: 'c' },
+    ),
+  ]);
+  assertEq(
+    marks()[2].marks,
+    [{ s: 7, n: true, k: ['n:1'] }],
+    'no exposure mark at all',
+  );
+
+  // Two placement-neutral updates, one inside the key set and one outside:
+  // each mark names its own row, and the app merges them while exposed.
+  await commit(relay, '0/330', [
+    update(
+      commentsFull,
+      { id: '1', author_id: '5', title: 'c' },
+      { id: '1', author_id: '5', title: 'd' },
+    ),
+    update(
+      commentsFull,
+      { id: '2', author_id: '9', title: 'a' },
+      { id: '2', author_id: '9', title: 'b' },
+    ),
+  ]);
+  assertEq(marks()[3].marks, [
+    { s: 7, n: true, k: ['n:1'] },
+    { s: 7, n: true, k: ['n:2'], x: true },
+  ], 'the row it holds, and the row it would have to re-read at the floor');
+
+  // Doubt floors the subscription through its ordinary registration; the
+  // exposure entry adds nothing, so a truncate is one mark.
+  await commit(relay, '0/340', [{
+    command: 'truncate',
+    relations: [comments],
+    cascade: false,
+    restartIdentity: false,
+    xid: 1,
+  }]);
+  assertEq(marks()[4].marks, [{ s: 7, n: false }], 'a truncate is one mark');
+});
+
+test('relay matching: a floor dedups with another app that has no membership', async () => {
+  const { relay } = await make();
+  // App A holds parent keys on `comments`; app B runs the same query
+  // without them (its own hop is at the floor). B's registration is
+  // byte-identical to A's floor, so the relay holds three, not four.
+  const floorOnly: WireRegistration = {
+    'public.comments': {
+      mode: 'marks',
+      columns: ['author_id', 'id', 'title'],
+      count: ['author_id'],
+      place: ['author_id'],
+      pk: ['id'],
+      eq: [{ column: 'id', keys: ['n:1', 'n:2'] }],
+      // Only `id` is named by a conjunct or the key here, so only `id` has
+      // a meta — which is exactly what dropping the membership keys from
+      // A's entry leaves behind.
+      metas: [{ column: 'id', pgType: 'int4', decode: 'number' }],
+    },
+  };
+  const a = hello(relay, { 7: commentsReg([1, 2], [5]) });
+  const b = hello(relay, { 7: floorOnly });
+  const registry = relay.metrics().matching;
+  assertEq(
+    [registry.registrations, registry.membership, registry.subscriptions],
+    [2, 1, 2],
+    'two entries serve both apps: the keys, and the floor they share',
+  );
+
+  // A change outside the key set: an exposure mark for A, an ordinary mark
+  // for B — one match, two answers.
+  await commit(relay, '0/400', [insert(comments, 2, 9)]);
+  assertEq(a.socket.marks()[0].marks, [{ s: 7, n: false, x: true }], 'A');
+  assertEq(b.socket.marks()[0].marks, [{ s: 7, n: false }], 'B');
+
+  // B leaves: A's floor entry survives, because A still needs it.
+  b.handlers.closed();
+  await commit(relay, '0/410', [insert(comments, 1, 9)]);
+  assertEq(
+    a.socket.marks()[1].marks,
+    [{ s: 7, n: false, x: true }],
+    'still exposed on the floor B was sharing',
+  );
+  a.send({ t: 'deregister', sub: 7 });
+  assertEq(
+    [
+      relay.metrics().matching.registrations,
+      relay.metrics().matching.membership,
+    ],
+    [0, 0],
+    'and both entries go with the subscription',
+  );
 });

@@ -177,16 +177,22 @@ Three things are worth knowing before you turn it on:
   the whole connection keeps matching in-process. A client cosmo built the
   instance for — a connection URL, the usual case — is never affected. Cosmo's
   own `scalars` codecs sit above the driver and never matter here.
-- **Include tables with dynamic membership keep matching in-process.** Their key
-  sets change on every refresh (`docs/live-queries.md`), which is lifecycle the
-  relay cannot see, so those tables' rows still travel and your app still
-  matches them — the precision M7 gave you is unchanged. Everything else —
-  root-table predicates, nested `where`, join-key propagation — matches in the
-  relay.
+- **Include tables with dynamic membership match in the relay too.** The parent
+  keys of your last result (`docs/live-queries.md`) travel upstream with the
+  registration and are re-sent whenever they change, so the busy table in a
+  list-with-include — the one the rows were coming from — stops sending rows as
+  well. Between a refresh being issued and the relay having the key set it
+  produced, the relay answers that subscription at its floor instead, and your
+  app applies those marks only for that window: the precision M7 gave you is
+  unchanged, in both phases. A relay too old to take key sets keeps those tables
+  in the previous behaviour (rows across the wire, matched in-process), which is
+  why this needs no decision from you.
 
-`$metrics().live.relay` gains `marksIn`, `marked` and `registrations`, and the
-relay's `/metrics` gains a `matching` block (registrations, the subscriptions
-behind them, changes routed, marks produced, and how many reached the floor).
+`$metrics().live.relay` gains `marksIn`, `marked`, `registrations` and `exposed`
+(marks that counted because a key set was in flight), and the relay's `/metrics`
+gains a `matching` block (registrations, how many of them carry key sets, the
+subscriptions behind them, changes routed, marks produced, exposure marks, and
+how many reached the floor).
 
 ## Reconnects, resume and reset
 

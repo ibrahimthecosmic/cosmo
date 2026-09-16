@@ -103,12 +103,13 @@ Membership rides the row surfaces (`findOne`, offset and cursor `findMany`);
   (finishes may mutate the raw rows), every participant (leader and riders
   alike; they hold identical rows) extracts its key sets, compares them to the
   currently registered ones (as canonical sorted key lists), and on any
-  difference **swaps its registration** with the new membership conjuncts.
-  Unchanged sets do not touch the engine — the common case for a busy list is
-  zero trie work per refresh. A refresh compiled before a `patch()`/navigation
-  re-registered the query never resyncs the newer registration (the swap bumps
-  an epoch the refresh compares against); the immediate refresh the move
-  scheduled resyncs it.
+  difference **swaps its registration** with the new membership conjuncts —
+  locally, and (2026-09-16) upstream to a matching relay, which is the one place
+  the swap is not instantaneous. Unchanged sets do not touch the engine — the
+  common case for a busy list is zero trie work per refresh. A refresh compiled
+  before a `patch()`/navigation re-registered the query never resyncs the newer
+  registration (the swap bumps an epoch the refresh compares against); the
+  immediate refresh the move scheduled resyncs it.
 - Membership conjuncts **concatenate** (AND) with nested-where conjuncts on the
   same table; a membership conjunct on a column the registration already pins
   statically (M6 propagation, or a nested `where` on the join column) is skipped
@@ -142,15 +143,21 @@ marked the subscription, and its refresh re-syncs the set.
 
 **The race** — a child change committed _after_ the refresh's snapshot but
 delivered to the consumer _before_ the new keys are registered would be routed
-against the stale set and missed. Therefore: **from the moment a refresh
-statement is issued until its rows resync the sets, every participant (leader
-and riders) is _exposed_: its membership registrations are treated as the
-floor** — every change on a table where it holds a membership conjunct routes to
-it with its static registration only, marking it (`rerun`), and the follow-up
-refresh resyncs. This costs nothing on the trie (no re-registration): the engine
-keeps, per table, the subscriptions holding membership conjuncts there with
-their floor registrations, and unions the exposed ones into the routed set at
-consume time. The exposure window is a sub-window of `running` (a
+against the stale set and missed. _Amended 2026-09-16
+([`relay-membership.md`](relay-membership.md)):_ where a matching relay holds
+the key sets, "registered" means registered **there**, so the window closes on
+that relay's acknowledgement rather than on the resync, and the floor arrives as
+the relay's exposure marks instead of from the local trie. Nothing else changes
+— the window still opens before the statement is issued, and a direct-mode or
+disconnected client still closes it at the resync. Therefore: **from the moment
+a refresh statement is issued until its rows resync the sets, every participant
+(leader and riders) is _exposed_: its membership registrations are treated as
+the floor** — every change on a table where it holds a membership conjunct
+routes to it with its static registration only, marking it (`rerun`), and the
+follow-up refresh resyncs. This costs nothing on the trie (no re-registration):
+the engine keeps, per table, the subscriptions holding membership conjuncts
+there with their floor registrations, and unions the exposed ones into the
+routed set at consume time. The exposure window is a sub-window of `running` (a
 queued-for-a-slot refresh is not exposed): a change consumed before the
 statement was issued committed before its snapshot and is visible to it, so only
 the issue→resync interval needs the floor. A failed statement and the end of the

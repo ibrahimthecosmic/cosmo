@@ -83,6 +83,11 @@ export interface HelloFrame {
    * entry refuses matching for this connection — the two sides would
    * canonicalize values differently ("The one way parity could break"). */
   overrides?: number[];
+  /** Asks the relay to take membership keys (`eqDyn`) and answer exposure
+   * marks for them (specs/relay-membership.md). Unanswered means the app
+   * keeps those tables in rows mode, which is what relay-matching.md
+   * shipped. */
+  membership?: boolean;
   /** Every registration the app holds, by subscription id: a reconnecting
    * relay holds nothing for it, and `ready` acknowledges the lot. */
   regs?: Record<string, WireRegistration>;
@@ -120,6 +125,10 @@ export interface ReadyFrame {
   /** The relay matches this connection's registrations (it asked, and the
    * relay can). False or absent means `tx` mode: the app matches. */
   matching?: boolean;
+  /** The relay takes membership keys for this connection
+   * (specs/relay-membership.md). Absent — an older relay, or one not
+   * matching at all — keeps those tables in rows mode. */
+  membership?: boolean;
 }
 /** A registration took effect at `position`; the subscription's first read
  * waits for it (specs/relay-matching.md "the registration
@@ -215,6 +224,11 @@ export interface WireMark {
   s: number;
   n: boolean;
   k?: string[];
+  /** An *exposure* mark (specs/relay-membership.md): the change matched the
+   * subscription's static conjuncts but not its membership keys, so it
+   * counts only while that subscription's key set is in flight. The app
+   * drops it otherwise. */
+  x?: true;
 }
 
 /** One committed transaction as a matching-mode connection sees it: the

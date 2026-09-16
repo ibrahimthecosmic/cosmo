@@ -224,6 +224,12 @@ export function renderPrometheus(metrics: RelayMetrics): string {
     metrics.matching.subscriptions,
   );
   one(
+    'membership_registrations',
+    'gauge',
+    'Registrations carrying membership keys (specs/relay-membership.md).',
+    metrics.matching.membership,
+  );
+  one(
     'matched_total',
     'counter',
     'Row changes routed through the relay tries.',
@@ -234,6 +240,12 @@ export function renderPrometheus(metrics: RelayMetrics): string {
     'counter',
     'Stale marks produced.',
     metrics.matching.marks,
+  );
+  one(
+    'exposure_marks_total',
+    'counter',
+    "Marks that count only while a subscription's key set is in flight.",
+    metrics.matching.exposures,
   );
   one(
     'floored_total',

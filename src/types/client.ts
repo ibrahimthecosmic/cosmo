@@ -1214,6 +1214,11 @@ export type Metrics = {
       marked: number;
       /** Registrations the relay currently holds for this client. */
       registrations: number;
+      /** Exposure marks applied (specs/relay-membership.md): a change the
+       * relay's copy of one of this client's membership key sets rejected,
+       * counted because that key set was in flight at the time. Zero unless
+       * the relay holds membership keys. */
+      exposed: number;
     } | null;
   };
   /** Read-replica routing; `null` when no replicas are configured

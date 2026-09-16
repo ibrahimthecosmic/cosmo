@@ -8,7 +8,7 @@
 // Shared by both sides and pure: the client encodes (registration.ts is
 // imported by src/client/relay.ts), the relay decodes (src/relay/match.ts).
 import type { ColumnMeta, DecodeFamily } from '../types/metadata.ts';
-import type { ColumnSet } from './footprint.ts';
+import type { ColumnSet, EqPredicate } from './footprint.ts';
 import type { TableInfo, TableReg } from './matcher.ts';
 
 /** What the relay needs to canonicalize one column's values: the family and
@@ -40,7 +40,14 @@ export interface WireTableReg {
   /** Root primary key, in metadata order — the keyed-refresh row key. */
   pk?: string[];
   eq?: WireEq[];
-  /** Metas for every column `eq` and `pk` name; nothing else needs one. */
+  /** Membership conjuncts — the parent keys of the app's last result
+   * (specs/relay-membership.md). The same shape as `eq`, kept in their own
+   * field so that a relay which does not know them matches on `eq` alone,
+   * which is the floor: sound, and the only degradation a mixed deployment
+   * can produce. The relay that does know them registers both. */
+  eqDyn?: WireEq[];
+  /** Metas for every column `eq`, `eqDyn` and `pk` name; nothing else needs
+   * one. */
   metas?: WireColumnMeta[];
 }
 
@@ -51,13 +58,16 @@ function columnsOut(set: ColumnSet): string[] | 'all' {
   return set === 'all' ? 'all' : [...set].sort();
 }
 
-/** Encode one table's registration. `mode` is the caller's decision (the
- * client keeps membership tables in rows mode); a marks-mode entry with no
- * `TableInfo` is impossible by construction — the caller checks. */
+/** Encode one table's registration. `mode` is the caller's decision; a
+ * marks-mode entry with no `TableInfo` falls back to rows mode, since
+ * nothing could canonicalize its values. `dyn` are the membership
+ * conjuncts to ship beside the static ones (specs/relay-membership.md);
+ * absent means the table has none, or the relay does not take them. */
 export function encodeTableReg(
   reg: TableReg,
   info: TableInfo | undefined,
   mode: 'marks' | 'rows',
+  dyn?: readonly EqPredicate[],
 ): WireTableReg {
   if (mode === 'rows' || info === undefined) {
     return { mode: 'rows', columns: 'all' };
@@ -97,6 +107,20 @@ export function encodeTableReg(
     }
     if (eq.length > 0) out.eq = eq.sort((a, b) => a.column < b.column ? -1 : 1);
   }
+  if (dyn !== undefined && dyn.length > 0) {
+    const preds: WireEq[] = [];
+    for (const pred of dyn) {
+      // deno-coverage-ignore-start -- membership conjuncts are built from
+      // the same `byDbColumn` the metas come from; dropping one is what
+      // doubt would do if that ever stopped holding.
+      if (!meta(pred.column)) continue;
+      // deno-coverage-ignore-stop
+      preds.push({ column: pred.column, keys: [...pred.keys].sort() });
+    }
+    if (preds.length > 0) {
+      out.eqDyn = preds.sort((a, b) => a.column < b.column ? -1 : 1);
+    }
+  }
   if (metas.size > 0) {
     out.metas = [...metas.values()].sort((a, b) =>
       a.column < b.column ? -1 : 1
@@ -105,18 +129,26 @@ export function encodeTableReg(
   return out;
 }
 
-/** The whole registration for one subscription. */
+/** The whole registration for one subscription. `dyn` answers with the
+ * membership conjuncts a table carries, if any; `membership` says whether
+ * the relay takes them — when it does not, a table that has them rides
+ * rows mode and the app matches it, exactly as relay-matching.md shipped
+ * it (specs/relay-membership.md "Negotiation"). */
 export function encodeRegistration(
   tables: ReadonlyMap<string, TableReg>,
   infos: ReadonlyMap<string, TableInfo>,
-  rows: (key: string) => boolean,
+  dyn: (key: string) => readonly EqPredicate[] | undefined,
+  membership: boolean,
 ): WireRegistration {
   const out: WireRegistration = {};
   for (const key of [...tables.keys()].sort()) {
+    const preds = dyn(key);
+    const rows = preds !== undefined && !membership;
     out[key] = encodeTableReg(
       tables.get(key)!,
       infos.get(key),
-      rows(key) ? 'rows' : 'marks',
+      rows ? 'rows' : 'marks',
+      preds,
     );
   }
   return out;
@@ -129,7 +161,14 @@ export function encodeRegistration(
 export interface DecodedTableReg {
   mode: 'marks' | 'rows';
   full: boolean;
+  /** Static conjuncts and membership keys together — the registration that
+   * produces an ordinary mark. */
   reg: TableReg;
+  /** The same registration with the membership keys dropped, when the entry
+   * carried any (specs/relay-membership.md): what the relay matches to
+   * produce an *exposure* mark, which the app applies only while the
+   * subscription's key set is in flight. */
+  floor: TableReg | null;
   metas: Map<string, ColumnMeta>;
 }
 
@@ -154,6 +193,7 @@ export function decodeTableReg(value: unknown): DecodedTableReg | null {
       mode: 'rows',
       full: false,
       reg: { columns: 'all', eq: null, count: 'all', place: null },
+      floor: null,
       metas: new Map(),
     };
   }
@@ -187,21 +227,31 @@ export function decodeTableReg(value: unknown): DecodedTableReg | null {
     }
   }
 
-  let eq: TableReg['eq'] = null;
-  if (entry.eq !== undefined && entry.eq !== null) {
-    if (!Array.isArray(entry.eq)) return null;
-    const preds: { column: string; keys: Set<string> }[] = [];
-    for (const raw of entry.eq) {
-      if (raw === null || typeof raw !== 'object') return null;
+  /** `eq` and `eqDyn` decode identically; null is a malformed entry. */
+  const conjuncts = (value: unknown): EqPredicate[] | null | false => {
+    if (value === undefined || value === null) return null;
+    if (!Array.isArray(value)) return false;
+    const preds: EqPredicate[] = [];
+    for (const raw of value) {
+      if (raw === null || typeof raw !== 'object') return false;
       const pred = raw as Record<string, unknown>;
-      if (typeof pred.column !== 'string' || !isStrings(pred.keys)) return null;
+      if (typeof pred.column !== 'string' || !isStrings(pred.keys)) {
+        return false;
+      }
       // A conjunct the relay cannot canonicalize is a conjunct it must not
       // narrow on: the sender described no meta for the column.
-      if (!metas.has(pred.column)) return null;
+      if (!metas.has(pred.column)) return false;
       preds.push({ column: pred.column, keys: new Set(pred.keys) });
     }
-    if (preds.length > 0) eq = preds;
-  }
+    return preds.length > 0 ? preds : null;
+  };
+  const statics = conjuncts(entry.eq);
+  if (statics === false) return null;
+  const dynamic = conjuncts(entry.eqDyn);
+  if (dynamic === false) return null;
+  const eq: TableReg['eq'] = dynamic === null
+    ? statics
+    : [...statics ?? [], ...dynamic];
 
   let pk: readonly string[] | undefined;
   if (entry.pk !== undefined) {
@@ -212,7 +262,11 @@ export function decodeTableReg(value: unknown): DecodedTableReg | null {
 
   const reg: TableReg = { columns, eq, count, place };
   if (pk !== undefined) reg.rootPk = pk;
-  return { mode: 'marks', full: entry.full === true, reg, metas };
+  // The floor exists only where membership keys narrowed something: it is
+  // this registration minus them, which is the registration the app itself
+  // falls back to while its key set is in flight.
+  const floor = dynamic === null ? null : { ...reg, eq: statics };
+  return { mode: 'marks', full: entry.full === true, reg, floor, metas };
 }
 
 /** Decode a whole registration, or null when any entry is malformed. */
@@ -237,4 +291,20 @@ export function decodeRegistration(
  * JSON in key order is already canonical. */
 export function registrationKey(table: string, entry: WireTableReg): string {
   return `${table}\u0000${JSON.stringify(entry)}`;
+}
+
+/** The same entry without its membership keys — the wire form of the floor
+ * registration (specs/relay-membership.md). Rest-spread keeps the encoder's
+ * key order and the metas are pruned to the columns that are left, so this
+ * is byte-identical to the entry an app with no membership on that table
+ * would have sent: the two dedup against each other. */
+export function floorEntry(entry: WireTableReg): WireTableReg {
+  const { eqDyn: _dropped, ...rest } = entry;
+  if (rest.metas === undefined) return rest;
+  const named = new Set<string>(rest.pk ?? []);
+  for (const pred of rest.eq ?? []) named.add(pred.column);
+  const metas = rest.metas.filter((meta) => named.has(meta.column));
+  if (metas.length === 0) delete rest.metas;
+  else rest.metas = metas;
+  return rest;
 }

@@ -18,17 +18,24 @@ import {
   type WireRowChange,
 } from '../client/matcher.ts';
 import { TableTrie } from '../client/trie.ts';
-import type { DecodedTableReg } from '../client/registration.ts';
-import { registrationKey } from '../client/registration.ts';
+import type { DecodedTableReg, WireTableReg } from '../client/registration.ts';
+import { floorEntry, registrationKey } from '../client/registration.ts';
 import type { WireMark } from '../client/wire.ts';
 import { type Parser, parseValue } from '../client/wire.ts';
 
 /** One deduplicated registration on one table: the trie holds its `id`, and
- * `members` are the (connection, subscription) pairs behind it. */
+ * `members` are the (connection, subscription) pairs behind it. A dynamic
+ * entry (specs/relay-membership.md) registers twice — once with its
+ * membership keys, whose members get ordinary marks, and once without them,
+ * whose `exposers` get *exposure* marks — and the two dedup independently,
+ * so one app's floor may be another's whole registration. */
 interface Registered {
   id: number;
   reg: TableReg;
   members: Map<number, Set<number>>;
+  exposers: Map<number, Set<number>>;
+  /** The entry carries membership keys: counted for `/metrics`. */
+  dynamic: boolean;
   size: number;
 }
 
@@ -56,6 +63,21 @@ interface Buffered {
   keys: Set<string> | null;
 }
 
+/** Ordinary marks and exposure marks accumulate apart: the second is the
+ * verdict over the changes the first's membership keys rejected
+ * (specs/relay-membership.md). */
+type Role = 'mark' | 'expose';
+const ROLES: readonly Role[] = ['mark', 'expose'];
+type SubBuffer = { mark?: Buffered; expose?: Buffered };
+type Buffer = Map<number, Map<number, SubBuffer>>;
+
+function wireMark(sub: number, entry: Buffered, exposure: boolean): WireMark {
+  const wire: WireMark = { s: sub, n: entry.neutral };
+  if (entry.keys !== null) wire.k = [...entry.keys];
+  if (exposure) wire.x = true;
+  return wire;
+}
+
 /** What one transaction produced for one connection. */
 export interface ConnectionMarks {
   marks: WireMark[];
@@ -70,8 +92,12 @@ export interface ConnectionMarks {
 export interface MatchCounters {
   registrations: number;
   subscriptions: number;
+  /** Registrations carrying membership keys (specs/relay-membership.md). */
+  membership: number;
   matched: number;
   marks: number;
+  /** Marks that count only while the subscription's key set is in flight. */
+  exposures: number;
   floored: number;
 }
 
@@ -96,8 +122,10 @@ export class MatchRegistry {
   readonly counters: MatchCounters = {
     registrations: 0,
     subscriptions: 0,
+    membership: 0,
     matched: 0,
     marks: 0,
+    exposures: 0,
     floored: 0,
   };
 
@@ -174,31 +202,49 @@ export class MatchRegistry {
         changed = true;
       }
       if (changed || decoded.full) state.infos.clear();
-      const hash = registrationKey(key, entries[key] as never);
-      let registered = state.byKey.get(hash);
-      if (registered === undefined) {
-        registered = {
-          id: state.nextId++,
-          reg: decoded.reg,
-          members: new Map(),
-          size: 0,
-        };
-        state.byKey.set(hash, registered);
-        state.byId.set(registered.id, registered);
-        state.trie.set(registered.id, registered.reg);
-        this.counters.registrations++;
+      const entry = entries[key] as WireTableReg;
+      const join = (
+        hash: string,
+        reg: TableReg,
+        role: 'mark' | 'expose',
+      ): void => {
+        let registered = state.byKey.get(hash);
+        if (registered === undefined) {
+          registered = {
+            id: state.nextId++,
+            reg,
+            members: new Map(),
+            exposers: new Map(),
+            dynamic: decoded.floor !== null && role === 'mark',
+            size: 0,
+          };
+          state.byKey.set(hash, registered);
+          state.byId.set(registered.id, registered);
+          state.trie.set(registered.id, registered.reg);
+          this.counters.registrations++;
+          if (registered.dynamic) this.counters.membership++;
+        }
+        const behind = role === 'mark'
+          ? registered.members
+          : registered.exposers;
+        const held = behind.get(conn) ?? new Set<number>();
+        held.add(sub);
+        behind.set(conn, held);
+        registered.size++;
+        if (role === 'mark') this.counters.subscriptions++;
+        // The hash is what a later deregister finds this entry by.
+        const byConn = this.holds.get(conn) ?? new Map<number, Set<string>>();
+        const mine = byConn.get(sub) ?? new Set<string>();
+        mine.add(`${key}\u0001${hash}`);
+        byConn.set(sub, mine);
+        this.holds.set(conn, byConn);
+      };
+      join(registrationKey(key, entry), decoded.reg, 'mark');
+      // The floor, for the window where this subscription's key set is in
+      // flight (specs/relay-membership.md "The exposure window").
+      if (decoded.floor !== null) {
+        join(registrationKey(key, floorEntry(entry)), decoded.floor, 'expose');
       }
-      const members = registered.members.get(conn) ?? new Set<number>();
-      members.add(sub);
-      registered.members.set(conn, members);
-      registered.size++;
-      this.counters.subscriptions++;
-      // The hash is what a later deregister finds this entry by.
-      const byConn = this.holds.get(conn) ?? new Map<number, Set<string>>();
-      const mine = byConn.get(sub) ?? new Set<string>();
-      mine.add(`${key}\u0001${hash}`);
-      byConn.set(sub, mine);
-      this.holds.set(conn, byConn);
     }
     const reach = this.reach.get(conn) ?? new Map<string, number>();
     for (const key of keys) reach.set(key, (reach.get(key) ?? 0) + 1);
@@ -262,11 +308,17 @@ export class MatchRegistry {
             this.counters.subscriptions--;
             if (members.size === 0) registered.members.delete(conn);
           }
+          const exposers = registered.exposers.get(conn);
+          if (exposers?.delete(sub) === true) {
+            registered.size--;
+            if (exposers.size === 0) registered.exposers.delete(conn);
+          }
           if (registered.size === 0) {
             state.byKey.delete(hash);
             state.byId.delete(registered.id);
             state.trie.delete(registered.id);
             this.counters.registrations--;
+            if (registered.dynamic) this.counters.membership--;
           }
         }
       }
@@ -345,44 +397,49 @@ export class MatchRegistry {
     // Per (sub)xid, per connection, per subscription — the abort-marker
     // discipline of specs/subscriptions.md "Commit discipline", applied
     // here because the app never sees these changes.
-    const buffers = new Map<number, Map<number, Map<number, Buffered>>>();
+    const buffers = new Map<number, Buffer>();
     const rows = new Map<number, TransactionChange[]>();
     const bufferFor = (xid: number) => {
       const existing = buffers.get(xid);
       if (existing !== undefined) return existing;
-      const created = new Map<number, Map<number, Buffered>>();
+      const created: Buffer = new Map();
       buffers.set(xid, created);
       return created;
     };
     const mark = (
-      buffer: Map<number, Map<number, Buffered>>,
+      buffer: Buffer,
       conn: number,
       sub: number,
+      role: Role,
       neutral: boolean,
       key: string | undefined,
     ) => {
-      const byConn = buffer.get(conn) ?? new Map<number, Buffered>();
+      const byConn = buffer.get(conn) ?? new Map<number, SubBuffer>();
       buffer.set(conn, byConn);
-      const entry = byConn.get(sub);
+      const held = byConn.get(sub) ?? {};
+      byConn.set(sub, held);
+      const entry = held[role];
       if (entry === undefined) {
-        byConn.set(sub, {
+        held[role] = {
           neutral,
           keys: key === undefined ? null : new Set([key]),
-        });
+        };
         return;
       }
       entry.neutral = entry.neutral && neutral;
       if (key === undefined) entry.keys = null;
       else entry.keys?.add(key);
     };
-    const floor = (
-      buffer: Map<number, Map<number, Buffered>>,
-      state: TableState,
-    ) => {
+    /** Doubt: every subscription registered on the table, at the floor.
+     * Exposure entries are skipped — their subscriptions hold an ordinary
+     * registration on the same table, which this already marks. */
+    const floor = (buffer: Buffer, state: TableState) => {
       this.counters.floored++;
       for (const registered of state.byId.values()) {
         for (const [conn, subs] of registered.members) {
-          for (const sub of subs) mark(buffer, conn, sub, false, undefined);
+          for (const sub of subs) {
+            mark(buffer, conn, sub, 'mark', false, undefined);
+          }
         }
       }
     };
@@ -450,12 +507,34 @@ export class MatchRegistry {
       );
       if (ids.length === 0) continue;
       const buffer = bufferFor(change.xid);
+      // Ordinary marks first, then the exposure side — which takes only the
+      // subscriptions the ordinary side did not already answer for this
+      // change (specs/relay-membership.md). A change the membership keys
+      // accept matches the floor too, so without that the relay would say
+      // everything twice; with it, an exposure mark is exactly the part the
+      // app would add while its key set is in flight.
+      const answered = new Set<string>();
       for (const id of ids) {
         const registered = state.byId.get(id)!;
         const isNeutral = neutral.has(id);
         const row = keyed.get(id);
         for (const [conn, subs] of registered.members) {
-          for (const sub of subs) mark(buffer, conn, sub, isNeutral, row);
+          for (const sub of subs) {
+            mark(buffer, conn, sub, 'mark', isNeutral, row);
+            answered.add(`${conn}:${sub}`);
+          }
+        }
+      }
+      for (const id of ids) {
+        const registered = state.byId.get(id)!;
+        if (registered.exposers.size === 0) continue;
+        const isNeutral = neutral.has(id);
+        const row = keyed.get(id);
+        for (const [conn, subs] of registered.exposers) {
+          for (const sub of subs) {
+            if (answered.has(`${conn}:${sub}`)) continue;
+            mark(buffer, conn, sub, 'expose', isNeutral, row);
+          }
         }
       }
     }
@@ -482,25 +561,44 @@ export class MatchRegistry {
       out.set(conn, created);
       return created;
     };
+    // Subtransactions of one commit merge exactly as the app would merge
+    // them, per role: a subscription's ordinary verdict and its exposure
+    // verdict are two separate accumulations over two sets of changes.
+    const merged = new Map<number, Map<number, SubBuffer>>();
     for (const buffer of buffers.values()) {
       for (const [conn, subs] of buffer) {
-        const target = forConn(conn);
-        for (const [sub, entry] of subs) {
-          const existing = target.marks.find((m) => m.s === sub);
-          if (existing === undefined) {
-            const wire: WireMark = { s: sub, n: entry.neutral };
-            if (entry.keys !== null) wire.k = [...entry.keys];
-            target.marks.push(wire);
-            this.counters.marks++;
-            continue;
+        const byConn = merged.get(conn) ?? new Map<number, SubBuffer>();
+        merged.set(conn, byConn);
+        for (const [sub, held] of subs) {
+          const into = byConn.get(sub) ?? {};
+          byConn.set(sub, into);
+          for (const role of ROLES) {
+            const entry = held[role];
+            if (entry === undefined) continue;
+            const existing = into[role];
+            if (existing === undefined) {
+              into[role] = { neutral: entry.neutral, keys: entry.keys };
+              continue;
+            }
+            existing.neutral = existing.neutral && entry.neutral;
+            if (entry.keys === null || existing.keys === null) {
+              existing.keys = null;
+            } else existing.keys = new Set([...existing.keys, ...entry.keys]);
           }
-          // Two subtransactions of one commit, both marking this
-          // subscription: the same merge the app would do.
-          existing.n = existing.n && entry.neutral;
-          if (entry.keys === null || existing.k === undefined) {
-            delete existing.k;
-          } else existing.k = [...new Set([...existing.k, ...entry.keys])];
         }
+      }
+    }
+    for (const [conn, subs] of merged) {
+      const target = forConn(conn);
+      for (const [sub, held] of subs) {
+        if (held.mark !== undefined) {
+          target.marks.push(wireMark(sub, held.mark, false));
+          this.counters.marks++;
+        }
+        if (held.expose === undefined) continue;
+        target.marks.push(wireMark(sub, held.expose, true));
+        this.counters.marks++;
+        this.counters.exposures++;
       }
     }
     // Every entry in `rows` was created by pushing a change into it.

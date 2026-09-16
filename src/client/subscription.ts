@@ -513,6 +513,9 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
           changes.set(table, {
             reg: { ...base, eq: [...(base.eq ?? []), ...predicates!] },
             floor: base,
+            // What a matching relay is told, apart from the static
+            // conjuncts it already has (specs/relay-membership.md).
+            dyn: predicates!,
           });
         }
       }

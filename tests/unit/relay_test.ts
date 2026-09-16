@@ -992,8 +992,10 @@ test('relay: the exposition renders every family and skips the empty', () => {
       tables: 3,
       registrations: 48,
       subscriptions: 120,
+      membership: 12,
       matched: 88102,
       marks: 12043,
+      exposures: 308,
       floored: 17,
     },
     clients: [
@@ -1041,7 +1043,9 @@ test('relay: the exposition renders every family and skips the empty', () => {
   has('cosmo_relay_matching_tables 3');
   has('cosmo_relay_registrations 48');
   has('cosmo_relay_subscriptions 120');
+  has('cosmo_relay_membership_registrations 12');
   has('cosmo_relay_matched_total 88102');
+  has('cosmo_relay_exposure_marks_total 308');
   has('cosmo_relay_marks_total 12043');
   has('cosmo_relay_floored_total 17');
 

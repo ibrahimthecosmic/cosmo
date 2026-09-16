@@ -11,6 +11,7 @@ import {
   decodeTableReg,
   encodeRegistration,
   encodeTableReg,
+  floorEntry,
   registrationKey,
   type WireTableReg,
 } from '../../src/client/registration.ts';
@@ -136,17 +137,124 @@ test('registration: encodeRegistration picks the mode per table', () => {
     'public.comments',
     info(),
   ]]);
-  const wire = encodeRegistration(
-    tables,
-    infos,
-    (key) => key === 'public.comments',
+  const membership = [{ column: 'author_id', keys: new Set(['n:5']) }];
+  const dyn = (key: string) =>
+    key === 'public.comments' ? membership : undefined;
+  // A relay that takes key sets gets them; both tables are matched.
+  const upstream = encodeRegistration(tables, infos, dyn, true);
+  assertEq(upstream['public.posts'].mode, 'marks', 'matched table');
+  assertEq(upstream['public.comments'].mode, 'marks', 'and the dynamic one');
+  assertEq(
+    upstream['public.comments'].eqDyn,
+    [{ column: 'author_id', keys: ['n:5'] }],
+    'its membership keys travel in their own field',
   );
-  assertEq(wire['public.posts'].mode, 'marks', 'matched table');
+  // One that does not: the table it would narrow rides rows mode instead,
+  // which is what relay-matching.md shipped (specs/relay-membership.md).
+  const wire = encodeRegistration(tables, infos, dyn, false);
+  assertEq(wire['public.posts'].mode, 'marks', 'unaffected');
   assertEq(wire['public.comments'].mode, 'rows', 'membership table');
   assertEq(
     Object.keys(wire),
     ['public.comments', 'public.posts'],
     'tables in sorted order, so the bytes are canonical',
+  );
+});
+
+test('registration: membership keys ship beside the static ones', () => {
+  const reg: TableReg = {
+    columns: new Set(['title', 'author_id', 'id']),
+    eq: [{ column: 'id', keys: new Set(['n:1']) }],
+    count: null,
+    place: null,
+    rootPk: ['id'],
+  };
+  const dyn = [{ column: 'author_id', keys: new Set(['n:3', 'n:17']) }];
+  const wire = encodeTableReg(reg, info(), 'marks', dyn);
+  assertEq(wire.eq, [{ column: 'id', keys: ['n:1'] }], 'static conjuncts');
+  assertEq(
+    wire.eqDyn,
+    [{ column: 'author_id', keys: ['n:17', 'n:3'] }],
+    'membership keys, sorted like every other array',
+  );
+  assertEq(
+    wire.metas?.map((m) => m.column),
+    ['author_id', 'id'],
+    'both fields get their metas',
+  );
+
+  const decoded = decodeTableReg(wire)!;
+  assertEq(
+    decoded.reg.eq?.map((pred) => pred.column),
+    ['id', 'author_id'],
+    'the registration the relay marks with is both sets',
+  );
+  assertEq(
+    decoded.floor?.eq?.map((pred) => pred.column),
+    ['id'],
+    'and the floor it exposes with is the static half alone',
+  );
+  assertEq(
+    decoded.floor?.rootPk,
+    ['id'],
+    'everything else is the same registration',
+  );
+
+  // The floor entry is byte-identical to the entry an app with no
+  // membership on that table would have sent, so the two dedup.
+  const bare = encodeTableReg(reg, info(), 'marks');
+  assertEq(
+    registrationKey('public.posts', floorEntry(wire)),
+    registrationKey('public.posts', bare),
+    'a derived floor and a natively static entry hash alike',
+  );
+  assert(
+    registrationKey('public.posts', wire) !==
+      registrationKey('public.posts', floorEntry(wire)),
+    'while the full registration is its own entry',
+  );
+
+  // A table whose only conjuncts are dynamic: the floor is level 1, and
+  // dropping the keys drops the metas that only they needed.
+  const open: TableReg = {
+    columns: 'all',
+    eq: null,
+    count: null,
+    place: null,
+  };
+  const only = encodeTableReg(open, info(), 'marks', dyn);
+  assertEq(only.eq, undefined, 'nothing static');
+  assertEq(floorEntry(only), { mode: 'marks', columns: 'all' }, 'bare floor');
+  const decodedOnly = decodeTableReg(only)!;
+  assertEq(decodedOnly.reg.eq?.length, 1, 'the keys are the registration');
+  assertEq(decodedOnly.floor?.eq, null, 'and its floor narrows nothing');
+  // An empty parent set (an empty list page) is a conjunct that matches
+  // nothing — not an absent one (specs/subscription-membership.md).
+  const empty = encodeTableReg(open, info(), 'marks', [{
+    column: 'author_id',
+    keys: new Set<string>(),
+  }]);
+  assertEq(empty.eqDyn, [{ column: 'author_id', keys: [] }], 'still a key set');
+  assertEq(
+    decodeTableReg(empty)!.reg.eq![0].keys.size,
+    0,
+    'which the relay matches nothing against',
+  );
+  // An entry whose conjunct lists are present but empty narrows nothing —
+  // the encoder never writes one, and the decoder must not read it as a
+  // registration that matches the empty set.
+  const none = decodeTableReg({
+    mode: 'marks',
+    columns: 'all',
+    eq: [],
+    eqDyn: [],
+  })!;
+  assertEq([none.reg.eq, none.floor], [null, null], 'empty lists are no lists');
+  // And an entry with no metas at all has no membership to drop.
+  assertEq(
+    floorEntry({ mode: 'marks', columns: 'all' }),
+    { mode: 'marks', columns: 'all' },
+    'a floor of nothing is the entry itself',
   );
 });
 
@@ -174,6 +282,15 @@ test('registration: malformed entries are rejected, not guessed at', () => {
     [
       'a conjunct with no meta — the relay could not canonicalize it',
       { mode: 'marks', columns: 'all', eq: [{ column: 'a', keys: ['n:1'] }] },
+    ],
+    ['eqDyn not an array', { mode: 'marks', columns: 'all', eqDyn: 3 }],
+    [
+      'a membership key with no meta',
+      {
+        mode: 'marks',
+        columns: 'all',
+        eqDyn: [{ column: 'a', keys: ['n:1'] }],
+      },
     ],
     ['pk not strings', { mode: 'marks', columns: 'all', pk: [1] }],
     ['pk empty', { mode: 'marks', columns: 'all', pk: [] }],

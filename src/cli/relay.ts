@@ -496,8 +496,9 @@ export async function startRelay(
     connect_timeout: CONNECT_TIMEOUT,
   });
   // The supervisor owns the role machine and is built from the relay, so
-  // the step-down endpoint reaches it through this binding — assigned on
-  // the next line, long before a listener exists to call it.
+  // the step-down endpoint reaches it through this binding — assigned as
+  // soon as the relay exists, long before a listener can call it.
+  // deno-lint-ignore prefer-const -- the two are mutually referential
   let supervisor: Supervisor;
   const relay = new Relay({
     slot: options.temporary ? '(temporary)' : options.slot,

@@ -137,6 +137,89 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Relay membership (specs/relay-membership.md, 2026-09-16)
+
+`relay-matching.md`'s own follow-up, and the last thing a matching client
+matched for itself: the **parent-key sets** of `subscription-membership.md` now
+travel to the relay, so the busy half of a list-with-include stops sending rows
+too. Registrations carry them in **`eqDyn`**, apart from the static `eq`; the
+relay registers the full set _and_ the floor (the entry minus `eqDyn`); a change
+that matches the floor alone produces an **exposure mark** (`"x": true`), which
+the app applies only while that subscription's key set is in flight.
+
+What the build settled, beyond the spec's design:
+
+- **The window is app-side, and that is the point.** The alternative — the app
+  telling the relay it is exposed — cannot start the window before the statement
+  is issued unless the app _waits_ for the acknowledgement, which puts a relay
+  round trip in front of every refresh. Exposure marks cost bytes instead; the
+  spec's non-goal records the trade.
+- **Acknowledgements had to move onto the transaction chain.** The client
+  applies frames through a promise chain but handled `registered` (and `ready`'s
+  bulk acknowledgement) synchronously off the socket. With the window closing on
+  that acknowledgement, a `registered` overtaking a queued `marks` frame would
+  close it over exactly the marks it exists for. One line each, and the
+  invariant the whole feature rests on.
+- **The window is two conditions, not one**: a refresh in flight that has not
+  resynced, **or** a registration swap the relay has not acknowledged. The
+  engine keeps an `exposedIds` set maintained from both, which the routed-set
+  union and the exposure-mark filter both read — and a set lookup also removes
+  the "was this subscription destroyed mid-flight" branch a map lookup needed.
+- **No re-publish when the capability changes.** A reconnect that lands on a
+  relay with a different answer corrects itself at the next swap: an older relay
+  floors the `eqDyn` it does not know (sound, less precise), a newer one
+  forwards the rows a rows-mode entry asks for (precise, no saving). Re-issuing
+  every registration on the spot would have been a loop nothing could reach in a
+  test.
+- **The floor entry dedups with a second app's static registration.** Dropping
+  `eqDyn` _and_ the metas no other field names reproduces, byte for byte, the
+  entry an app with no membership on that table would have sent — pinned in the
+  unit suite both ways.
+- **Two e2e facts the suite found.** The old "dynamic membership" step in
+  `relay_match_test.ts` never had any: `where: { id }` on the root pins the join
+  key, so M6 propagates a **static** conjunct and the membership resync skips
+  the column — the test proved the static path. A prefix match on the root is
+  what leaves the parent set to the result. And membership narrows an _update_
+  only under a complete old image, so the race step sets `REPLICA IDENTITY FULL`
+  on `places`, as `membership_test.ts` does for its whole run.
+
+Files: `eqDyn` + `floorEntry` in `src/client/registration.ts`, the second
+`Registered` and its `exposers` in `src/relay/match.ts`, the `membership`
+negotiation in `src/relay/mod.ts`, the capability and the chained
+acknowledgements in `src/client/relay.ts`, `TransportSink.negotiated` in
+`src/client/transport.ts`, the dynamic conjuncts and the exposure set in
+`src/client/live.ts`, `RegChange.dyn` in `src/client/subscription.ts`. Tests:
+`tests/unit/registration_test.ts`, `tests/unit/relay_match_test.ts`,
+`tests/unit/relay_client_test.ts`, and in
+`tests/integration/relay_match_test.ts` the narrowing (with the relay's own
+counters proving the keys are upstream) and the race — a child write committed
+during a slow statement, which only an exposure mark can route.
+
+## Relay operator endpoints (2026-09-16)
+
+The three items `relay.md` and `relay-ha.md` left in their future work, none of
+which touches an invalidation path:
+
+- **`POST /v1/step-down`** (`relay-ha.md` "Step-down") runs the fence's own
+  teardown and then holds the slot off for `stepDownHoldMs` (default 10 s) so
+  the standby's poll is the one that takes it; afterwards the process polls like
+  any standby, so stepping down a lone relay takes its own slot back. Refused
+  409 without `--ha` (no acquisition loop to come back through) and on a standby
+  (naming the pid it last saw). The e2e hands leadership over **and back** with
+  `resets === 0` on a connected client.
+- **`POST /v1/clients/<id>/disconnect`** puts `Relay.disconnect` behind the
+  listener: the app reconnects and resumes from the replay buffer, so a kick
+  costs a handshake and invalidates nothing.
+- **Prometheus on `/metrics`**, behind an `Accept` naming a text format
+  (`src/relay/prometheus.ts`, pure). A wildcard accept keeps the JSON. LSNs and
+  per-connection rows stay JSON-only — a 64-bit position is not a float, and
+  connection ids would churn a scraper's cardinality; `replay_span_bytes` and
+  `client_backlog_bytes_max` carry what a scrape can act on.
+
+Route dispatch now decides the method per path (405 names the verb that path
+takes); `HttpRequest` carries `Accept` and `Route` an optional content type
+through both listener adapters.
+
 ## Relay HA (specs/relay-ha.md, 2026-09-15)
 
 `cosmo relay --ha`: two relay processes take turns on one slot, and a relay-mode

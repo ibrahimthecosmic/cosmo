@@ -63,6 +63,10 @@ export interface RelayCounters {
   marksIn: number;
   marked: number;
   registrations: number;
+  /** Exposure marks applied (specs/relay-membership.md): a change the
+   * relay's copy of a key set rejected, counted because that key set was
+   * in flight. Zero unless the relay holds membership keys. */
+  exposed: number;
 }
 
 interface WebSocketLike {
@@ -182,6 +186,7 @@ export class RelayTransport implements Transport {
       marksIn: 0,
       marked: 0,
       registrations: 0,
+      exposed: 0,
     };
   }
 
@@ -226,6 +231,7 @@ export class RelayTransport implements Transport {
       };
       if (this.options.matching === true) {
         hello.matching = true;
+        hello.membership = true;
         hello.overrides = this.overrides();
         if (this.regs.size > 0) {
           const regs: Record<string, WireRegistration> = {};
@@ -322,10 +328,15 @@ export class RelayTransport implements Transport {
         this.acks.splice(0).forEach((ack) => ack());
         this.matching = frame.matching === true;
         relay.registrations = this.matching ? this.regs.size : 0;
-        for (const waiting of this.regAcks.values()) {
-          waiting.splice(0).forEach((ack) => ack());
-        }
+        // On the transaction chain, like `registered` below: a registration
+        // acknowledgement closes an exposure window, and closing it while a
+        // frame the old registration produced is still queued would drop the
+        // marks that window exists for (specs/relay-membership.md).
+        const carried = [...this.regAcks.values()].flat();
         this.regAcks.clear();
+        this.chain = this.chain.then(() => {
+          for (const ack of carried) ack();
+        });
         if (
           this.options.matching === true && !this.matching && !this.declined
         ) {
@@ -343,6 +354,11 @@ export class RelayTransport implements Transport {
         this.stalled = false;
         if (relay.url !== null && relay.url !== url) relay.failovers++;
         relay.url = url;
+        // Before the stale marks `subscribed` may place: what the engine
+        // encodes from here on depends on this answer.
+        this.sink.negotiated({
+          membership: this.matching && frame.membership === true,
+        });
         this.sink.subscribed({ resumed: frame.resumed });
         const pending = this.pending;
         this.pending = undefined;
@@ -353,9 +369,16 @@ export class RelayTransport implements Transport {
         this.acks.shift()?.();
         return;
       case 'registered': {
-        this.regAcks.get(frame.sub)?.splice(0).forEach((ack) => ack());
+        // Released on the transaction chain, so that every frame the relay
+        // produced before it applied this registration has been consumed
+        // first — the invariant the exposure window rests on
+        // (specs/relay-membership.md "The exposure window").
+        const waiting = this.regAcks.get(frame.sub)?.splice(0) ?? [];
         this.regAcks.delete(frame.sub);
         relay.registrations = this.regs.size;
+        this.chain = this.chain.then(() => {
+          for (const ack of waiting) ack();
+        });
         return;
       }
       case 'position':

@@ -45,10 +45,20 @@ const custom = {
   place: {
     expressions: {
       distance: { sql: (sql_: Loose) => sql_`0` },
-      nameLength: { sql: (sql_: Loose) => sql_`char_length(name)` },
+      nameLength: {
+        // The race step arms this: a refresh that reads places then sleeps
+        // per row, so a write can commit after its snapshot and before its
+        // rows return (specs/relay-membership.md "The exposure window").
+        sql: (sql_: Loose) =>
+          slowStatement
+            ? sql_`case when pg_sleep(0.4) is null then char_length(name) end`
+            : sql_`char_length(name)`,
+      },
     },
   },
 };
+
+let slowStatement = false;
 
 interface Seen {
   type: string;
@@ -315,10 +325,10 @@ test('B22 step 3 relay matching', async (t) => {
           },
         );
 
-        // ---------------- rows mode ----------------
+        // ------- membership (specs/relay-membership.md) -------
 
         await t.step(
-          'a query with dynamic membership keeps its precision',
+          'a query with dynamic membership narrows in the relay',
           async () => {
             const [dave] = await admin<{ id: number }[]>`
               insert into users (name, email, tags, settings)
@@ -329,22 +339,43 @@ test('B22 step 3 relay matching', async (t) => {
               values (${dave.id}, 'm3-membership', '{}') returning id
             `;
             // The include gains membership conjuncts on `comments` after the
-            // first refresh; that table therefore rides rows mode and is
-            // matched in-process, so M7's precision survives matching.
+            // first refresh, and they travel upstream: the relay matches the
+            // busy table too, and no row image crosses for it.
+            // The root `where` must not pin the join key, or M6 propagates
+            // it as a static conjunct and there is no membership to ship:
+            // a prefix match leaves the parent set to the result.
             const w = watch(
               matched.user.findMany({
-                where: { id: dave.id },
+                where: { name: { startsWith: 'm3-dave' } },
                 include: { Comments: true },
                 subscribe: true,
               }),
               'membership',
             );
             await w.next();
-            await sleep(150); // the resync swaps the table to rows mode
-            // A comment by another user is outside the key set: silent.
+            await until(
+              () => relay.relay.metrics().matching.membership > 0,
+              "the relay holds this query's parent keys",
+            );
+            const before = relay.relay.metrics().matching;
+            // A comment by another user is outside the key set: silent —
+            // and matched by the relay, which is the point.
             await admin`insert into comments (user_id, article_id, content)
                         values (1, ${article.id}, 'm3-outside')`;
             await w.quiet(400, 'a comment by another user');
+            const after = relay.relay.metrics().matching;
+            assert(
+              after.matched > before.matched,
+              'the relay routed it through its own trie',
+            );
+            assert(
+              after.exposures > before.exposures,
+              'and answered the floor, for the window this query was not in',
+            );
+            assert(
+              matched.$metrics().live.relay.exposed === 0,
+              'which the app dropped, because it was not exposed',
+            );
             // One by this user is inside it: it refreshes.
             await admin`insert into comments (user_id, article_id, content)
                         values (${dave.id}, ${article.id}, 'm3-inside')`;
@@ -356,6 +387,87 @@ test('B22 step 3 relay matching', async (t) => {
               'its own comment arrives',
             );
             w.sub.destroy();
+          },
+        );
+
+        await t.step(
+          'a child write during the statement rides an exposure mark',
+          async () => {
+            // The window the keys upstream have to cover: a child write
+            // committed after a refresh's snapshot and before the relay has
+            // the key set that refresh produces. Nothing but the relay's
+            // exposure mark can route it.
+            const [racer] = await admin<{ id: number }[]>`
+              insert into users (name, email, tags, settings)
+              values ('m3-not-racer', 'm3-racer@x', '{}', '{}') returning id
+            `;
+            const [place] = await admin<{ id: number }[]>`
+              insert into places (user_id, name, location)
+              values (${racer.id}, 'm3 home',
+                      ST_GeographyFromText('SRID=4326;POINT(1 1)'))
+              returning id
+            `;
+            // Membership narrows an *update* only where the old image shows
+            // the join column (specs/subscription-membership.md): without a
+            // complete identity every update on the child table is doubtful
+            // and routes anyway, here as elsewhere.
+            await admin.unsafe('ALTER TABLE places REPLICA IDENTITY FULL');
+            const w = watch(
+              matched.user.findMany({
+                where: { name: 'm3-racer' },
+                include: {
+                  Places: {
+                    select: { id: true, name: true, nameLength: true },
+                  },
+                },
+                subscribe: true,
+              }),
+              'race',
+            );
+            await w.next();
+            assert(w.rows().length === 0, 'nobody is m3-racer yet');
+            const exposedBefore = matched.$metrics().live.relay.exposed;
+            slowStatement = true;
+            try {
+              const emits = w.count();
+              // The root change brings the parent in, so the refresh is
+              // issued with `places.user_id ∈ {}` still registered.
+              await admin`update users set name = 'm3-racer'
+                          where id = ${racer.id}`;
+              await sleep(250); // issued, and its snapshot taken
+              await admin`update places set name = 'm3 raced'
+                          where id = ${place.id}`;
+              await until(
+                () => w.count() > emits,
+                'the slow refresh emitted',
+                12000,
+              );
+              const stale = w.rows();
+              assert(
+                stale[0]?.Places?.[0]?.name === 'm3 home',
+                `the slow statement predates the rename (${
+                  JSON.stringify(stale[0]?.Places)
+                })`,
+              );
+              slowStatement = false;
+              await w.until(
+                (rows) => rows[0]?.Places?.[0]?.name === 'm3 raced',
+                'the exposure mark marked a rerun, and it shows the rename',
+              );
+            } finally {
+              slowStatement = false;
+            }
+            assert(
+              matched.$metrics().live.relay.exposed > exposedBefore,
+              'the refresh was covered by exposure marks, not by luck',
+            );
+            // Settled again: a place of another user is outside the keys.
+            await w.quiet(400, 'nothing more');
+            await admin`update places set name = 'Berlin M3' where id = 1`;
+            await w.quiet(400, 'an outside parent after the resync');
+            w.sub.destroy();
+            await admin`update places set name = 'Berlin' where id = 1`;
+            await admin.unsafe('ALTER TABLE places REPLICA IDENTITY DEFAULT');
           },
         );
 
@@ -498,6 +610,7 @@ test('B22 step 3 relay matching', async (t) => {
         await t.step(
           'two apps asking one question cost one match',
           async () => {
+            const before = relay.relay.metrics().matching;
             const second = makeClient(true);
             try {
               const query = (client: Loose) =>
@@ -511,11 +624,17 @@ test('B22 step 3 relay matching', async (t) => {
                 const m = relay.relay.metrics().matching;
                 return m.subscriptions >= 2 && m.connections >= 2;
               }, 'both registrations landed');
+              // The second app's question is the first app's question, byte
+              // for byte: one more subscription behind the same entry.
               const m = relay.relay.metrics().matching;
-              const labels = relay.relay.metrics().matching.registrations;
               assert(
-                m.subscriptions > labels,
-                `dedup: ${m.subscriptions} subscriptions behind ${labels} registrations`,
+                m.subscriptions === before.subscriptions + 2 &&
+                  m.registrations === before.registrations + 1,
+                `dedup: ${
+                  m.subscriptions - before.subscriptions
+                } subscriptions behind ${
+                  m.registrations - before.registrations
+                } registration`,
               );
               await admin`update labels set name = 'm3-dedup' where id = 1`;
               await a.until((rows) => rows[0]?.name === 'm3-dedup', 'a moved');

@@ -14,6 +14,7 @@ import type { Counters } from './metrics.ts';
 import { CosmoError } from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { SelfWriteImages } from './execute.ts';
+import type { EqPredicate } from './footprint.ts';
 import { tableKey } from './footprint.ts';
 import { encodeRegistration } from './registration.ts';
 import type { WireMark } from './wire.ts';
@@ -78,12 +79,13 @@ interface QueryState {
    * race"): changes on the tables where this query holds membership
    * conjuncts route to it at the floor until the resync lands. */
   exposed: boolean;
+  /** Registration swaps a matching relay has not acknowledged yet
+   * (specs/relay-membership.md): until it holds the new key set, the old
+   * one is what it matches with, so the window stays open. Always 0 on a
+   * transport that does not register. */
+  unacked: number;
 }
 
-/** One table's registration change from a membership resync: the merged
- * registration to index, and the registration the query falls back to
- * while exposed (its static conjuncts only) — null when the table carries
- * no membership conjunct any more. */
 /** One (sub)transaction's pending verdict for one query: whether every change
  * so far left its count alone, and the rows they named while every one of
  * them named a row (specs/subscriptions.md "Keyed refresh"). */
@@ -92,9 +94,17 @@ interface Buffered {
   keys: Set<string> | null;
 }
 
+/** One table's registration change from a membership resync: the merged
+ * registration to index, and the registration the query falls back to while
+ * exposed (its static conjuncts only) — null when the table carries no
+ * membership conjunct any more. */
 export interface RegChange {
   reg: TableReg;
   floor: TableReg | null;
+  /** The membership conjuncts `reg` adds to `floor` — what a matching relay
+   * is told (specs/relay-membership.md); absent exactly when `floor` is
+   * null (the table has no membership any more). */
+  dyn?: EqPredicate[];
 }
 
 export interface LiveOptions {
@@ -208,11 +218,18 @@ export class LiveEngine {
    * hold the registration before a transaction it should mark can arrive,
    * so the first read waits for it (specs/relay-matching.md). */
   private readonly regAcks = new Map<number, Promise<void>>();
-  /** Tables a query wants row images for rather than relay marks: the ones
-   * where it holds dynamic membership conjuncts, which are refresh
-   * lifecycle the relay cannot see (specs/relay-matching.md "Rows
-   * mode"). */
-  private readonly rowsMode = new Map<number, Set<string>>();
+  /** Per query, the membership conjuncts it holds per table
+   * (specs/relay-membership.md): what a matching relay is sent as `eqDyn`,
+   * and — when the relay does not take them — what puts the table in rows
+   * mode instead (specs/relay-matching.md "Rows mode"). */
+  private readonly dyn = new Map<number, Map<string, EqPredicate[]>>();
+  /** The relay holds this client's key sets (answered in `ready`). False on
+   * a direct stream and against a relay that does not take them. */
+  private relayMembership = false;
+  /** Registrations whose key set the matching relay may not have yet: a
+   * change their membership conjuncts reject still routes to them, at the
+   * floor (`routed`, and the relay's exposure marks). */
+  private readonly exposedIds = new Set<number>();
   /** Read-cache registrations (specs/read-cache.md): a footprint indexed
    * for eviction, with none of the refresh machinery — a mark on one of
    * these throws an entry away instead of scheduling a read. */
@@ -244,6 +261,7 @@ export class LiveEngine {
       causes: new Marks(),
       snapshot: null,
       exposed: false,
+      unacked: 0,
     });
     this.watch(this.index(query), []);
     this.publish(query, true);
@@ -258,7 +276,7 @@ export class LiveEngine {
     const added = this.index(query);
     // A new shape: its registration is new too, and its first read waits
     // for the relay to hold it, exactly as a fresh subscription's does.
-    this.rowsMode.delete(query.id);
+    this.dyn.delete(query.id);
     this.publish(query, true);
     this.watch(
       added.filter((key) => !removed.includes(key)),
@@ -286,7 +304,8 @@ export class LiveEngine {
     if (state.timer !== undefined) clearTimeout(state.timer);
     this.byId.delete(query.id);
     this.regAcks.delete(query.id);
-    this.rowsMode.delete(query.id);
+    this.dyn.delete(query.id);
+    this.exposedIds.delete(query.id);
     this.options.transport.deregister?.(query.id);
     this.watch([], this.deindex(query.id));
   }
@@ -348,18 +367,37 @@ export class LiveEngine {
   private publish(query: Registration, gate: boolean): void {
     const { transport } = this.options;
     if (transport.register === undefined) return;
-    const rows = this.rowsMode.get(query.id);
+    const dyn = this.dyn.get(query.id);
     const wire = encodeRegistration(
       query.tables,
       this.infos,
-      (key) => this.infos.get(key) === undefined || rows?.has(key) === true,
+      (key) => dyn?.get(key),
+      this.relayMembership,
     );
     const ack = transport.register(query.id, wire);
-    if (ack === null || !gate) return;
-    const settled = ack.then(() => {
-      if (this.regAcks.get(query.id) === settled) this.regAcks.delete(query.id);
+    if (ack === null) return;
+    if (gate) {
+      const settled = ack.then(() => {
+        if (this.regAcks.get(query.id) === settled) {
+          this.regAcks.delete(query.id);
+        }
+      });
+      this.regAcks.set(query.id, settled);
+      return;
+    }
+    // A swap of key sets the relay has not acknowledged: until it has, the
+    // registration it matches with is the old one, so this query keeps
+    // taking the relay's exposure marks (specs/relay-membership.md "The
+    // exposure window, and what closes it"). A cache registration has no
+    // window — nothing re-reads it — so it tracks nothing.
+    const state = this.byId.get(query.id);
+    if (state === undefined) return;
+    state.unacked++;
+    this.touchExposure(state);
+    void ack.then(() => {
+      state.unacked--;
+      this.touchExposure(state);
     });
-    this.regAcks.set(query.id, settled);
   }
 
   /** Index the query's registrations; returns the tables new to the engine. */
@@ -403,7 +441,16 @@ export class LiveEngine {
   expose(id: number): void {
     // Callers hold a registered leader (run()) or a rider beginRide just
     // accepted, synchronously — the state exists.
-    this.byId.get(id)!.exposed = true;
+    const state = this.byId.get(id)!;
+    state.exposed = true;
+    this.exposedIds.add(id);
+  }
+
+  /** The window is open while a refresh has not resynced **or** a matching
+   * relay has not acknowledged the key set the last one produced. */
+  private touchExposure(state: QueryState): void {
+    if (state.exposed || state.unacked > 0) this.exposedIds.add(state.query.id);
+    else this.exposedIds.delete(state.query.id);
   }
 
   /** Swap the membership registrations a refresh result changed
@@ -414,6 +461,7 @@ export class LiveEngine {
     const state = this.byId.get(query.id);
     if (state === undefined) return;
     state.exposed = false;
+    this.touchExposure(state);
     for (const [key, change] of changes) {
       this.byTable.get(key)!.set(query.id, change.reg);
       const holders = this.floors.get(key);
@@ -428,35 +476,28 @@ export class LiveEngine {
         holders.set(query.id, change.floor);
       }
     }
-    if (changes.size > 0) this.remode(query, changes);
+    if (changes.size > 0) this.republish(query, changes);
   }
 
-  /** Membership conjuncts are what a relay cannot match for this query, so
-   * a table that gains them asks for row images instead and one that loses
-   * them goes back to marks (specs/relay-matching.md "Rows mode"). Both
-   * swaps are safe in flight: the registration the relay still holds can
-   * only over-invalidate. */
-  private remode(
+  /** The key sets a matching relay holds are this query's registration, so
+   * a set that moved is a registration that moved (specs/relay-membership.md
+   * "Registration and resync"). Where the relay does not take them, the same
+   * swap moves the table between rows mode and marks mode
+   * (specs/relay-matching.md "Rows mode"); both directions are safe in
+   * flight, because the registration the relay still holds can only
+   * over-invalidate and the exposure window covers it until it answers. */
+  private republish(
     query: LiveQuery,
     changes: ReadonlyMap<string, RegChange>,
   ): void {
-    if (this.options.transport.register === undefined) return;
-    const rows = this.rowsMode.get(query.id) ?? new Set<string>();
-    let moved = false;
+    const dyn = this.dyn.get(query.id) ?? new Map<string, EqPredicate[]>();
     for (const [key, change] of changes) {
-      // A table only reports losing membership if it had it — which is
-      // what put it in rows mode.
-      if (change.floor === null) {
-        rows.delete(key);
-        moved = true;
-      } else if (!rows.has(key)) {
-        rows.add(key);
-        moved = true;
-      }
+      // A table only reports losing membership if it had it.
+      if (change.dyn === undefined) dyn.delete(key);
+      else dyn.set(key, change.dyn);
     }
-    if (!moved) return;
-    if (rows.size === 0) this.rowsMode.delete(query.id);
-    else this.rowsMode.set(query.id, rows);
+    if (dyn.size === 0) this.dyn.delete(query.id);
+    else this.dyn.set(query.id, dyn);
     this.publish(query, false);
   }
 
@@ -474,7 +515,7 @@ export class LiveEngine {
     if (holders === undefined) return subset;
     let merged: Map<number, TableReg> | undefined;
     for (const [id, floor] of holders) {
-      if (!this.byId.get(id)!.exposed) continue;
+      if (!this.exposedIds.has(id)) continue;
       merged ??= new Map(subset);
       merged.set(id, floor);
     }
@@ -678,6 +719,7 @@ export class LiveEngine {
   private end(state: QueryState, ok: boolean): void {
     state.running = false;
     state.exposed = false;
+    this.touchExposure(state);
     if (!ok) state.pending.ask();
     if (!state.pending.empty) this.schedule(state);
   }
@@ -854,6 +896,15 @@ export class LiveEngine {
         this.outage = false;
         this.markAllStale();
       },
+      // Whether the relay takes key sets decides how registrations are
+      // encoded from here on (specs/relay-membership.md "Negotiation"). An
+      // answer that changes on a reconnect corrects itself at the next
+      // swap rather than through a re-publish: an older relay floors the
+      // `eqDyn` it does not know, and a newer one forwards the rows a
+      // rows-mode entry asks for — both sound, both one resync from right.
+      negotiated: (caps) => {
+        this.relayMembership = caps.membership;
+      },
     });
     // stop() ran while the transport was coming up (an instance client that
     // disconnected at once): the transport releases what it just opened.
@@ -1010,6 +1061,15 @@ export class LiveEngine {
       if (relayed !== undefined) {
         const buffer = bufferFor(info.xid);
         for (const relay of relayed) {
+          // An exposure mark is the relay's floor verdict for a change its
+          // copy of a key set rejected: it counts only while that key set is
+          // in flight (specs/relay-membership.md). A destroyed subscription
+          // is not in the set either, so a mark that arrives after its
+          // `deregister` is dropped here.
+          if (relay.x === true) {
+            if (!this.exposedIds.has(relay.s)) continue;
+            this.options.counters.live.relay!.exposed++;
+          }
           if (relay.k === undefined) mark(buffer, relay.s, relay.n);
           else for (const key of relay.k) mark(buffer, relay.s, relay.n, key);
         }
