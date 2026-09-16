@@ -432,12 +432,11 @@ table means membership is doing its job.
   `every`, `_count`): out of scope app-side too (`subscription-membership.md`),
   and for the same reason.
 - **A cross-app key-set union.** Twelve instances whose parents _nearly_ agree
-  hold twelve registrations; a union with per-app narrowing would hold one and
-  over-invalidate the difference. The delta above makes the resyncs cheap, not
-  the registrations few.
-- **Cross-app key-set union**: the relay could notice that two apps' sets differ
-  by one key and match the union once. Speculative, and it trades precision for
-  a match.
+  hold twelve registrations, and the relay could notice that two of them differ
+  by one key and match the union once, narrowing per app. The delta above makes
+  the resyncs cheap, not the registrations few — but it trades precision for a
+  match, and it is speculative until a deployment shows the registrations
+  themselves are what cost.
 
 ## Runtime notes
 

@@ -209,7 +209,8 @@ claim in the specs was an argument. `bench/` makes them numbers —
 `deno task bench` (timing, `deno bench` over `bench/*_bench.ts`) and
 `deno task bench:sizes` (a byte report printed as markdown, `--expose-gc` for
 the heap figures). `bench/README.md` maps every group to the spec sentence it
-answers; the findings are `plans/backlog.md` "Measured" (B42–B44).
+answers; the findings are `plans/backlog.md` "Measured" (B42–B45, all closed
+2026-09-16 — the section has no open items left).
 
 Deno-only, like `tests/coverage_gate.ts`: `deno bench` has no Node or Bun
 equivalent. **Nothing gates CI** — a benchmark that fails a build is a flaky
@@ -258,6 +259,49 @@ What the build settled:
   GC pause in some iteration every run, which drags the average far past the
   typical case — `bare` reports a 30 ms maximum against an 11 µs p75. The
   allocation-free groups are tight enough either way.
+
+## What the benchmarks decided (2026-09-16, B42–B45)
+
+The suite existed for a day before it overturned three things. All four items
+are closed; `plans/backlog.md` carries the numbers, and each spec carries the
+decision. What is worth keeping here is the shape of the mistakes, because they
+are the kind a benchmark invites:
+
+- **B42 — a fix measured against the wrong baseline** (landed the day it was
+  filed). Copy-on-share called `structuredClone` per flagged carrier per row,
+  and the fixed overhead of that call dwarfed the copy: the "cheaper" path was
+  1.7–2.3× slower than the whole-row clone it replaced. `copyShared` now copies
+  each carrier by its kind, 5–45× cheaper per carrier.
+- **B44 — a proxy that held only for the corpus it was measured on.** The item
+  proposed bounding the read cache on estimated bytes via "retained heap ≈
+  1.3–1.6× the entry's JSON size". True for text; across carriers JSON is 0.01×
+  a `bytea`'s real cost and 4.8× a `bigint`'s, and `JSON.stringify` **throws**
+  on a `bigint`, so a sampled serialization would have crashed the admission
+  path on the first `int8` column. `estimateBytes` prices by kind instead, and
+  the bench now holds it against measured heap (JS heap **plus external**, which
+  the original column could not see) shape by shape: 0.88–1.10×.
+- **B43 — the candidate that lost to a general compressor, and the one that
+  won.** The shared registration dictionary gets 59.7% where plain `deflate-raw`
+  gets 98.1%, and 1.2% on the case the bytes had actually moved to. Dropped. The
+  membership **delta** shipped instead: 150 bytes against 11,428, and it needs
+  no transport compression to exist — `ws` has `perMessageDeflate`, Deno's
+  `upgradeWebSocket` has no equivalent. Its `base` is a **content hash, not an
+  epoch**, because the two sides number a reconnect's registrations differently
+  by design: `hello` carries them all and the relay applies them at epoch 1
+  while the app's counter keeps climbing.
+- **B45 — a benchmark measuring one side of its own comparison.** "The hash only
+  pays from four members up" compared the raw hash against the _decode_. A
+  member that is not suppressed also hashes its own payload in `emitData`, so
+  the raw hash replaces both: 1.33× at one member, 10.7× at eight. The claim
+  never moved. The candidate fix landed anyway on separate evidence —
+  `hashCanonical` folds the walk in place rather than building the
+  serialization, 1.25–1.36×.
+
+The pattern across all four: **the benchmark is only as good as the arm it is
+compared against**, and three of the four wrong answers were an arm that did
+less work than the real path (a clone that never existed, a corpus with no
+carriers, a decode without the emit hash). The `bench/` notes above say the same
+thing about the `share` and `dedup` groups' own drafts.
 
 Corroboration worth keeping: M9 recorded "compile ≈ 260 µs, hit ≈ 12 µs" for a
 three-level `findMany` on this machine. The suite's `cache` group, over a query
