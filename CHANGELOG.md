@@ -1,5 +1,53 @@
 # Changelog
 
+## v0.6.0 — 2026-09-16
+
+Two pieces of relay work, neither of which changes what a live query does: the
+last thing a matching client matched for itself moves into the relay, and the
+three operator endpoints the relay specs had left in their future work land. The
+gate is unchanged — 100 % line/branch e2e coverage against a real Postgres, on
+Deno and on Node, plus the Bun unit suite and the workerd smoke test.
+
+### Live queries
+
+- **Dynamic membership matches in the relay** (`specs/relay-membership.md`,
+  [guide](docs/relay.md)). A matching client's include tables used to ride "rows
+  mode": their key sets change after every refresh, which is lifecycle the relay
+  could not see, so their row images kept crossing the wire and every app
+  matched them itself — and in the shape membership exists for, that is the busy
+  table. The keys now travel with the registration in their own `eqDyn` field,
+  and the relay matches them like any other conjunct.
+  - **The exposure window costs no round trip.** Between a refresh being issued
+    and the relay holding the key set it produced, the relay answers that
+    subscription at its **floor** — the same registration minus the keys, which
+    it registers alongside them — as an _exposure mark_ the app applies only for
+    that window. The window closes on the registration acknowledgement instead
+    of on the app's own resync, so the app never trusts a key set the relay does
+    not have yet.
+  - **Negotiated, and safe in both directions.** A relay that does not take key
+    sets keeps those tables in the previous behaviour; because the keys live in
+    their own field, an older relay matches on the static conjuncts alone, which
+    over-invalidates rather than under-invalidates. No configuration, no
+    decision.
+  - `$metrics().live.relay` gains `exposed`; `/metrics`'s `matching` block gains
+    `membership` and `exposures`.
+
+### Relay
+
+- **`POST /v1/step-down`** (`specs/relay-ha.md` "Step-down") hands the slot to
+  the standby on purpose — the fence's own teardown, then a hold-off
+  (`stepDownHoldMs` / `--step-down-hold`, default 10 s) so the standby's poll is
+  the one that takes it. The listener stays up in the standby's role, so an app
+  that knows only that URL is told to look elsewhere. Refused `409` without
+  `--ha` and on a process that is already standing by.
+- **`POST /v1/clients/<id>/disconnect`** closes one connection: the app
+  reconnects and resumes from the replay buffer, so a kick costs a handshake and
+  invalidates nothing.
+- **`GET /metrics` answers Prometheus** when the request's `Accept` names a text
+  format; anything else keeps the JSON it always answered with. Names are
+  prefixed `cosmo_relay_`, counters end in `_total`, and `disconnects` and the
+  decode union become one series each per reason and per table.
+
 ## v0.5.0 — 2026-09-16
 
 Relay HA — two relay processes take turns on one replication slot, so the relay

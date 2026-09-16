@@ -27,6 +27,25 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.6.0 — 2026-09-16.** Two pieces of relay work, neither of which changes
+  what a live query does. **Relay membership** (`specs/relay-membership.md`,
+  `relay-matching.md`'s own follow-up): a matching client's include tables stop
+  riding rows mode — the parent key sets travel with the registration in their
+  own `eqDyn` field, the relay registers the floor beside them, and the exposure
+  window between a refresh's issue and the relay holding the new set arrives as
+  _exposure marks_ the app applies only for that window, closing on the
+  `registered` acknowledgement rather than on the resync. **Relay operator
+  endpoints**: `POST /v1/step-down` (a planned handover with a hold-off),
+  `POST /v1/clients/<id>/disconnect`, and the Prometheus exposition on
+  `/metrics` behind an `Accept` header — the three items `relay.md` and
+  `relay-ha.md` had left in their future work. Both sections below record what
+  the builds settled. Released from a clean checklist: `deno fmt --check`,
+  `deno lint`, `deno task check`, `deno task check:docs` (167 snippets in 22
+  guides), `pnpm run build`, `bun test tests/unit/` (357),
+  `deno task test:workers`, `deno task test:coverage` (423 passed, 0 failed; 56
+  gated files fully covered) and `pnpm test` on Node (911 passed, 0 failed), on
+  `b3f93df`, which this commit does not touch. `examples/blog` is re-pinned to
+  the tag in the commit that follows.
 - **v0.5.0 — 2026-09-16.** Relay HA (`specs/relay-ha.md`, the first of
   `relay.md`'s own future work): `cosmo relay --ha` makes two relay processes
   interchangeable, with the replication slot itself as the lock — Postgres
