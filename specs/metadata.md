@@ -68,6 +68,7 @@ consumed by runtime code; it does not join the tag machinery).
 type CosmoMetadata = {
   version: 1; // format version; runtime rejects unknown majors
   sourceHash: string; // hash over the model source files generate read
+  publication?: string; // cosmo.json#publication, for createClient
   models: Record<string, ModelMeta>; // keyed by model (interface) name
   enums: Record<string, EnumMeta>; // native enums + domains
 };
@@ -83,6 +84,16 @@ type CosmoMetadata = {
   `cosmo generate --check` re-derives the artifact and diffs it; the runtime
   itself cannot re-derive in prod and does not try — its drift defense is the
   `version` gate.
+- `publication` carries `cosmo.json#publication` so the name is configured in
+  one place (backlog B48). Every CLI command reads that key; `createClient`
+  cannot see the config file at all, and used to default to `cosmo` — so an app
+  whose publication is named anything else passed the whole pipeline and failed
+  at the first live query, with an error naming the default rather than the
+  mismatch. `subscribe.publication` still overrides it, and the field is
+  **absent** when the project configured no name, so the client's own default
+  stands and a pre-existing artifact is not drift. It sits outside `sourceHash`
+  (which fingerprints the extracted schema); `--check` catches a change to it
+  the same way it catches any other, by diffing the rendered artifact.
 
 ### Per-model contents
 

@@ -66,7 +66,10 @@ Options:
   --no-scaffold          pull: skip entry-file scaffolding.
   --check                generate: verify the artifact is current; exit 1 on
                          drift instead of writing.
-  --publication <name>   subscription-setup: publication name (default: cosmo).
+  --publication <name>   subscription-setup / relay / generate: publication
+                         name (config: publication; default: cosmo). generate
+                         records it in the artifact so the client reads the
+                         same name.
   --narrow               subscription-setup: recreate an existing FOR ALL
                          TABLES publication as the model table list.
   --all-tables           subscription-setup: create a FOR ALL TABLES
@@ -172,6 +175,9 @@ export async function main(args: string[]): Promise<number> {
           classesPath,
           check: values.check === true,
           importSource: values.import ?? config.import ?? 'cosmo',
+          // Undefaulted on purpose: the artifact records the name the
+          // project chose, or nothing at all (backlog B48).
+          publication: values.publication ?? config.publication,
           log: console.log,
         });
       }

@@ -24,6 +24,11 @@ export interface GenerateOptions {
   classesPath?: string;
   check: boolean;
   importSource: string;
+  /** `cosmo.json#publication` (or `--publication`), carried into the
+   * artifact so `createClient` reads the same name the CLI does — one place
+   * to configure it (backlog B48). Undefined = unconfigured; the client's
+   * own default stands. */
+  publication?: string;
   log: (line: string) => void;
 }
 
@@ -42,7 +47,18 @@ export function generate(options: GenerateOptions): number {
 
   const { models, enums, docs } = extractModels(entryPath, cache);
   const sourceHash = hashMetadata(models, enums);
-  const metadata: CosmoMetadata = { version: 1, sourceHash, models, enums };
+  const metadata: CosmoMetadata = {
+    version: 1,
+    sourceHash,
+    // Omitted rather than defaulted: an artifact that spells 'cosmo' would
+    // claim a name the project never chose, and `--check` would call every
+    // pre-B48 artifact stale for no reason.
+    ...(options.publication !== undefined
+      ? { publication: options.publication }
+      : {}),
+    models,
+    enums,
+  };
   const classesText = options.classesPath === undefined
     ? undefined
     : renderClassesModule(metadata, options.importSource, docs);

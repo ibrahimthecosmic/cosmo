@@ -1,7 +1,9 @@
 // `cosmo.json` e2e (specs/cli.md): upward search, --config override,
-// validation errors, `env:` URL indirection, and flag-over-config
-// precedence.
+// validation errors, `env:` URL indirection, flag-over-config precedence,
+// and the publication name reaching the client through the artifact
+// (backlog B48).
 import { test } from '../runtime.ts';
+import { createClient } from '../../src/mod.ts';
 import {
   mkdirSync,
   readFileSync,
@@ -208,6 +210,137 @@ test('config: generate runs fully config-driven', async () => {
     assertContains(metadataText, "table: 'gadgets',");
     // The Models re-export points back up out of the metadata directory.
     assertContains(metadataText, "from '../db/models.ts';");
+    rmSync(dir, { recursive: true });
+  });
+});
+
+// `Loose` in this file is the generic client handle: these projects have no
+// generated types, so the model surface is reached dynamically.
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+/** Watch a subscription: the initial answer is unconditional, so a
+ * transport failure (a publication the client cannot find) arrives as an
+ * `error` event *after* the first `data` — never race the two. */
+function watch(sub: Loose) {
+  const errors: Error[] = [];
+  let waiter: (() => void) | undefined;
+  sub.on('error', (error: Error) => {
+    errors.push(error);
+    waiter?.();
+  });
+  const settle = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  return {
+    data(timeoutMs = 8000): Promise<void> {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('timed out waiting for data')),
+          timeoutMs,
+        );
+        sub.on('data', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    },
+    /** The first transport error's message, waited for. */
+    async error(timeoutMs = 8000): Promise<string> {
+      if (errors.length === 0) {
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            waiter = resolve;
+          }),
+          settle(timeoutMs),
+        ]);
+      }
+      return errors[0]?.message ?? '(no error)';
+    },
+    /** Assert the subscription stayed clean for `ms`. */
+    async quiet(ms = 400): Promise<void> {
+      await settle(ms);
+      if (errors.length > 0) throw errors[0];
+    },
+  };
+}
+
+test('config: the publication name reaches the client (backlog B48)', async () => {
+  // A project whose publication is not called 'cosmo' — the shape that used
+  // to pass the whole CLI pipeline and then fail at runtime, because
+  // `createClient` never saw `cosmo.json` and defaulted to 'cosmo'.
+  const sql = `${SMALL_SQL}\nCREATE PUBLICATION app_pub FOR TABLE gadgets;`;
+  await withDatabase('config_pub', sql, async (url) => {
+    const dir = makeProjectDir();
+    writeConfig(dir, {
+      url,
+      publication: 'app_pub',
+      models: { base: 'db/models.base.ts', entry: 'db/models.ts' },
+      metadata: 'out/cosmo.metadata.ts',
+      import: importSourceFor(join(dir, 'db')),
+    });
+    const pulled = await runCli(['pull'], { cwd: dir });
+    assert(pulled.code === 0, `pull failed: ${pulled.err}`);
+    const generated = await runCli(['generate'], { cwd: dir });
+    assert(generated.code === 0, `generate failed: ${generated.err}`);
+
+    // `generate` records the configured name in the artifact.
+    const mdPath = join(dir, 'out', 'cosmo.metadata.ts');
+    assertContains(readFileSync(mdPath, 'utf8'), "publication: 'app_pub',");
+
+    // The client is told nothing about the publication and still finds it:
+    // one name, configured once.
+    const { metadata } = await import(`file://${mdPath}`);
+    const client = createClient({
+      connection: url,
+      metadata,
+      subscribe: { throttle: 30 },
+    }) as Loose;
+    const live = watch(client.gadget.findMany({ subscribe: true }));
+    await live.data();
+    await live.quiet();
+    await client.$disconnect();
+
+    // The explicit option still overrides it — and the error then names the
+    // name that was actually looked for, which the reported symptom did not:
+    // it advised creating a second publication called 'cosmo'.
+    const overridden = createClient({
+      connection: url,
+      metadata,
+      subscribe: { throttle: 30, publication: 'nowhere' },
+    }) as Loose;
+    const broken = watch(overridden.gadget.findMany({ subscribe: true }));
+    await broken.data();
+    const message = await broken.error();
+    assertContains(message, 'publication "nowhere" does not exist');
+    assertContains(message, 'cosmo subscription-setup --publication nowhere');
+    await overridden.$disconnect();
+    rmSync(dir, { recursive: true });
+  });
+});
+
+test('config: no configured publication leaves the artifact silent', async () => {
+  await withDatabase('config_nopub', SMALL_SQL, async (url) => {
+    const dir = makeProjectDir();
+    writeConfig(dir, {
+      url,
+      models: { base: 'db/models.base.ts', entry: 'db/models.ts' },
+      metadata: 'out/cosmo.metadata.ts',
+      import: importSourceFor(join(dir, 'db')),
+    });
+    assert((await runCli(['pull'], { cwd: dir })).code === 0, 'pull');
+    assert((await runCli(['generate'], { cwd: dir })).code === 0, 'generate');
+    const text = readFileSync(join(dir, 'out', 'cosmo.metadata.ts'), 'utf8');
+    // The field is absent, not 'cosmo': the artifact never claims a name the
+    // project did not choose, so an existing artifact is not drift.
+    assert(!text.includes('publication:'), 'no publication key');
+    // …and the flag can still supply one without a config entry.
+    const flagged = await runCli(['generate', '--publication', 'from_flag'], {
+      cwd: dir,
+    });
+    assert(flagged.code === 0, `generate --publication failed: ${flagged.err}`);
+    assertContains(
+      readFileSync(join(dir, 'out', 'cosmo.metadata.ts'), 'utf8'),
+      "publication: 'from_flag',",
+    );
     rmSync(dir, { recursive: true });
   });
 });

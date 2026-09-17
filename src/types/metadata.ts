@@ -151,6 +151,12 @@ export type CosmoMetadata = {
   version: 1;
   /** Content hash over the model sources `generate` read (drift defense). */
   sourceHash: string;
+  /** The publication `cosmo.json#publication` names, carried so the client
+   * does not have to be told a second time (backlog B48). `createClient`
+   * uses it when `subscribe.publication` is absent; absent here means the
+   * project never configured one, and the client's own default ('cosmo')
+   * stands. */
+  publication?: string;
   /** Keyed by model key — the `Models` registration key. */
   models: Readonly<Record<string, ModelMeta>>;
   /** Native enums + domains, keyed by the name `decode: 'enum:<name>'` uses. */

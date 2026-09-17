@@ -111,8 +111,11 @@ export interface ClientOptionsBase<
   /** What an omitted `lang` resolves to on translated models
    * (specs/i18n.md); the fallback chain's second step. */
   defaultLang?: L['defaultLang'];
-  /** Live-query knobs (specs/subscriptions.md): the publication
-   * `cosmo subscription-setup` provisioned (default 'cosmo'), the
+  /** Live-query knobs (specs/subscriptions.md). `publication` names the one
+   * `cosmo subscription-setup` provisioned, and is normally left unset:
+   * `cosmo generate` carries `cosmo.json#publication` into the artifact, so
+   * the name is configured once. Set it only to override the artifact; with
+   * neither, it is 'cosmo'. Then the
    * client-default trailing-edge throttle window (default 1000ms), the
    * refresh concurrency cap (default 8), `emitUnchanged` — opt out of
    * emit suppression so every refresh emits `data` even when the payload
@@ -228,7 +231,12 @@ export function createClient<
   M extends ModelsCombined,
   L extends LangConfig = LangConfig,
 >(options: ClientOptions<M, L>): Client<M, L> {
-  const publication = options.subscribe?.publication ?? 'cosmo';
+  // One configured name: `cosmo generate` carries `cosmo.json#publication`
+  // into the artifact, so an app whose publication is not called 'cosmo'
+  // needs no second declaration here (backlog B48). The explicit option
+  // still wins, for a deployment that overrides it.
+  const publication = options.subscribe?.publication ??
+    options.metadata.publication ?? 'cosmo';
   const relay = options.subscribe?.relay;
   if (relay !== undefined) validateRelayOptions(relay, options.subscribe?.slot);
   // Pools cosmo opens are the only ones it ever ends

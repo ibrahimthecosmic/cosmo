@@ -67,7 +67,7 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
   },
   "metadata": "src/cosmo.metadata.ts", // generate's output
   "seed": "src/seed.ts", // what `cosmo seed` runs (seeding.md)
-  "publication": "cosmo", // subscriptions publication name
+  "publication": "cosmo", // publication name; generate carries it to the client
   "relay": { // `cosmo relay` (relay.md)
     "listen": "127.0.0.1:7433",
     "slot": "cosmo_relay_cosmo",
@@ -208,7 +208,12 @@ side never needs to match DB spelling.
    member changes it. Nothing path- or machine-dependent enters the digest, so
    an artifact generated on one machine verifies from any checkout.
 4. Emit the metadata module and the `Models`/`ModelsCombined` wiring (filling
-   the reserved `base`/`unwrapped` slots).
+   the reserved `base`/`unwrapped` slots). `cosmo.json#publication` (or
+   `--publication`) rides along as `CosmoMetadata#publication` so the client
+   reads the name the CLI uses instead of being told it a second time (backlog
+   B48); an unconfigured project leaves the field out, and the runtime's own
+   default (`cosmo`) stands. It is outside `sourceHash` — but `--check` diffs
+   the rendered module, so changing it is still drift.
 5. `--check`: re-derive and diff the whole rendered module instead of writing;
    nonzero exit on drift (CI's guard against stale metadata). The full-text diff
    is deliberate: a cosmo upgrade that changes the emitted module (a new field,

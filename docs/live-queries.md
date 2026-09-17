@@ -21,8 +21,9 @@ Three things have to be true before the first `subscribe`:
    metadata artifact (`cosmo.json#metadata`, so run `cosmo generate` first) and
    creates the publication over every table a model declares, or brings an
    existing one into agreement (`ADD TABLE` / `DROP TABLE`). Re-run it after
-   adding a model; the name comes from `cosmo.json#publication`, default
-   `cosmo`:
+   adding a model; the name comes from `cosmo.json#publication`, default `cosmo`
+   — and `cosmo generate` records it in the artifact, so the client reads the
+   same name without being told twice:
 
    ```sh
    npx cosmo subscription-setup --url "$DATABASE_URL"
@@ -43,6 +44,10 @@ The client verifies the publication lazily, on the first live query, and fails
 with the exact command to run if it is missing or does not cover the model's
 table. It never creates or alters one: that needs privileges a runtime should
 not hold.
+
+You do not normally pass the publication name to `createClient`: it comes from
+the artifact `cosmo generate` emitted, which took it from `cosmo.json`. Set
+`subscribe: { publication }` only to override that for one deployment.
 
 ## Opening a live query
 

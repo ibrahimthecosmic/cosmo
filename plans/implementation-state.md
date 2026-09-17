@@ -235,8 +235,8 @@ that order; and `relations.ts:129` hardcodes `nullable: false` for every
 `belongsTo`. Between them, an optional relation is mistyped on read and has no
 typed spelling for "set it to null" — `UpdatePayload`'s own comment says nulling
 the FK column is the disconnect verb, and the types reject it. B48 is the
-publication name being configured twice, with a misleading error. **B46 and B47
-landed 2026-09-17** (see below); B48 is open.
+publication name being configured twice, with a misleading error. **All three
+landed 2026-09-17** (see below).
 
 **Decisions taken while building it** (flag in review if disliked):
 
@@ -251,6 +251,28 @@ landed 2026-09-17** (see below); B48 is open.
   not type: with the model key only in the return position TypeScript has no
   inference site and falls back to the constraint, so the helper is one bound
   function per model.
+
+## One place to name the publication (backlog B48, 2026-09-17)
+
+`cosmo.json#publication` is what every CLI command reads; `createClient` could
+not see that file at all and defaulted to `'cosmo'`. `cosmo generate` now
+carries the name into the artifact — optional `publication` on `CosmoMetadata` —
+and `createClient` resolves
+`subscribe.publication ?? metadata.publication ?? 'cosmo'`.
+
+Two choices worth keeping:
+
+- **The field is absent when unconfigured**, never `'cosmo'`. An artifact must
+  not claim a name the project did not choose, and defaulting would have made
+  every artifact generated before this one report as drift under
+  `generate --check`.
+- **It stays out of `sourceHash`.** That digest fingerprints the extracted
+  schema, and a publication name is not schema. `--check` still catches a change
+  to it, because it diffs the whole rendered module — which is why step 5 of
+  `generate` diffs text rather than the hash.
+
+Anything else `cosmo.json` should hand the runtime goes the same way: through
+the artifact, undefaulted, outside `sourceHash`.
 
 ## Nullability survives tagging (backlog B46 + B47, 2026-09-17)
 
