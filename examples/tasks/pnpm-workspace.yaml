@@ -1,0 +1,5 @@
+# Both settings are required to install cosmo from GitHub (README "Install").
+blockExoticSubdeps: false # the postgres driver fork is a git-hosted subdependency
+allowBuilds:
+  cosmo: true # `prepare` compiles dist/
+  postgres: true # the fork regenerates its cjs/deno/cf outputs

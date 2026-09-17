@@ -1,0 +1,16 @@
+{
+  "nodeModulesDir": "manual",
+  "exclude": [
+    "node_modules/",
+    "pnpm-lock.yaml"
+  ],
+  "fmt": {
+    "semiColons": true,
+    "singleQuote": true
+  },
+  "tasks": {
+    "start": "deno run --allow-env --allow-net --allow-read --allow-sys src/server.ts",
+    "drive": "deno run --allow-env --allow-net --allow-read --allow-sys src/drive.ts",
+    "check": "deno check src/server.ts src/drive.ts src/seed.ts"
+  }
+}

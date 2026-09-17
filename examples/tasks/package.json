@@ -1,0 +1,26 @@
+{
+  "name": "cosmo-example-tasks",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "migrate": "cosmo migrate",
+    "pull": "cosmo pull",
+    "generate": "cosmo generate",
+    "setup": "cosmo subscription-setup",
+    "seed": "cosmo seed",
+    "check": "tsc --noEmit -p tsconfig.json && cosmo generate --check",
+    "relay": "cosmo relay",
+    "start": "node src/server.ts",
+    "drive": "node src/drive.ts"
+  },
+  "dependencies": {
+    "cosmo": "github:ibrahimthecosmic/cosmo#v0.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1",
+    "typescript": "^5.9.0"
+  }
+}
