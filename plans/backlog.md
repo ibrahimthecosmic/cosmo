@@ -285,11 +285,43 @@ right.
   override still wins and that the error then names the publication actually
   looked for. A second test pins the unconfigured case (no key in the artifact)
   and `--publication` as a flag.
-- **The dogfood still carries the workaround, deliberately:**
-  `examples/tasks/src/client.ts` repeats `publication: 'cosmo_tasks'` with a
-  comment naming this bug, because the example is pinned to v0.7.0 and must stay
-  green against its pin. It goes at the next pin bump, with the re-pull (B47's
-  `Nullable` on `Assignee`) and regenerate that ride along.
+- **The dogfood's workaround is gone** as of the v0.8.0 pin bump:
+  `examples/tasks/src/client.ts` repeated `publication: 'cosmo_tasks'` with a
+  comment naming this bug, and now declares the name once, in `cosmo.json`. The
+  same commit re-pulled it (B47's `Nullable` on `Assignee`) and regenerated the
+  artifact.
+
+### B49 — a column in two unique constraints keeps only one of them
+
+- **Where it came from:** re-pulling `examples/tasks` at the v0.8.0 pin bump
+  (2026-09-17), after `subscription-setup --tenant-key workspace_id` had created
+  its replica-identity indexes.
+- **What a user hits:** `tasks` has `UNIQUE (workspace_id, number)` and, after
+  `subscription-setup`, a second unique index
+  `tasks_cosmo_ri (id,
+  workspace_id)`. `workspace_id` belongs to both — but a
+  column carries exactly one `Unique<…, 'group'>` tag, and `emit.ts` keeps one
+  label per column (`keys.uniqueLabels` is a `Map`, so the last writer wins).
+  The base file gets `workspaceId: Unique<FKey<…>, 'tasksWorkspaceIdNumberKey'>`
+  and `id:
+  PKey<Unique<Auto<…>, 'tasksCosmoRi'>>`, so `generate` derives
+  `tasksCosmoRi: ['id']` — a two-column constraint recorded as one column.
+- **Not a correctness bug today, which is why it is filed and not fixed:** the
+  truncated group here happens to be `['id']`, already the primary key, so a
+  lookup through it is still unique and still hits the right row. It is wrong in
+  the metadata and it offers a redundant `UniqueWhere` selector, and the next
+  schema where the surviving member is _not_ a key is where it bites.
+- **Independent of B46–B48** and older than all three: the one-label-per-column
+  shape has been in `emit.ts` since unique groups landed. No test covered a
+  column in two constraints.
+- **Candidate fix:** the tag can only carry one label, so either the emitter
+  picks deliberately (prefer the constraint the column does _not_ already
+  anchor, and emit a comment naming the dropped one) or `UniqueTag` takes a
+  union of labels (`UniqueTag<'a' | 'b'>`) and `UniqueGroupOf` distributes. The
+  second is the real fix and wants a probe first: `UniqueGroup`,
+  `UniqueGroupKeys` and `SingleUniqueKey` all pattern-match the group as a
+  single literal. Pin whichever with a fixture table in two unique constraints —
+  the e2e fixture has none.
 
 ## Measured (assessment 2026-09-16, `bench/`)
 
@@ -481,35 +513,37 @@ landed 2026-09-17**. B46 and B47 went together, as they were ordered: the type
 layer and the pull emitter each lost a column's nullability by their own route,
 so cosmo returned nulls its types denied and "unassign this task" had no typed
 spelling. B48 followed — the publication name now travels in the artifact, so it
-is configured once. Their records are above, and **the dogfood round is
-closed**. What remains beyond all of them is named in the specs' own future-work
-sections, and **v0.5.0 and v0.6.0 closed most of what was there** — relay HA,
-the persistent replay buffer (closed rather than deferred), the Prometheus
-exposition, the kick endpoint, the step-down endpoint, and membership in the
-relay. Still open: `relay.md` (browser consumers, which need a per-user
-authorization story cosmo does not have), `relay-ha.md` (a warm mirror standby,
-failback and leadership preference, three or more relays), `relay-matching.md`
-(cross-app share groups — relay-side coalescing and registration compression are
-answered in **Measured** above), `relay-membership.md` (suppressing exposure
-marks with an unacknowledged hint, membership for relation filters and
-aggregates, a cross-app key-set union) and `read-cache.md` (a shared store —
-blocked on an admission rule, not an adapter — a relay-hosted cache,
-stale-while-revalidate; byte-accounted bounds are now **B44**). Nothing there is
-load-bearing. The two compression items, and the honest gap behind them — the
-repo had **no benchmark suite**, so every performance claim in the specs was an
-argument rather than a number — are closed as of 2026-09-16: `bench/` landed,
-and what it found is the **Measured** section above (B42–B44, plus relay-side
-coalescing closed on its numbers). Landed 2026-09-13: **B28** (keyed refresh —
-when every mark behind a refresh is an update to a root row the last result
-held, and none of the changed columns decide which rows the page holds or where
-they sit, the refresh re-reads those rows alone and splices them into the rows
-it kept. The footprint gained a _placement_ region for this: `count`'s columns
-plus the ordering's, so an order column is count-neutral but not
-placement-neutral. The retained rows are the one place the live machinery keeps
-rows — a member's own, read by nothing else, bounded by
-`subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed refresh
-deliberately never observes its snapshot (a partial read proves nothing about
-the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
+is configured once. Their records are above, and **the dogfood round is closed**
+— though re-pulling the example at the v0.8.0 pin bump opened **B49**, a
+one-label-per-column limit in the unique-group emitter that is older than all
+three and that nothing had covered. What remains beyond all of them is named in
+the specs' own future-work sections, and **v0.5.0 and v0.6.0 closed most of what
+was there** — relay HA, the persistent replay buffer (closed rather than
+deferred), the Prometheus exposition, the kick endpoint, the step-down endpoint,
+and membership in the relay. Still open: `relay.md` (browser consumers, which
+need a per-user authorization story cosmo does not have), `relay-ha.md` (a warm
+mirror standby, failback and leadership preference, three or more relays),
+`relay-matching.md` (cross-app share groups — relay-side coalescing and
+registration compression are answered in **Measured** above),
+`relay-membership.md` (suppressing exposure marks with an unacknowledged hint,
+membership for relation filters and aggregates, a cross-app key-set union) and
+`read-cache.md` (a shared store — blocked on an admission rule, not an adapter —
+a relay-hosted cache, stale-while-revalidate; byte-accounted bounds are now
+**B44**). Nothing there is load-bearing. The two compression items, and the
+honest gap behind them — the repo had **no benchmark suite**, so every
+performance claim in the specs was an argument rather than a number — are closed
+as of 2026-09-16: `bench/` landed, and what it found is the **Measured** section
+above (B42–B44, plus relay-side coalescing closed on its numbers). Landed
+2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is an
+update to a root row the last result held, and none of the changed columns
+decide which rows the page holds or where they sit, the refresh re-reads those
+rows alone and splices them into the rows it kept. The footprint gained a
+_placement_ region for this: `count`'s columns plus the ordering's, so an order
+column is count-neutral but not placement-neutral. The retained rows are the one
+place the live machinery keeps rows — a member's own, read by nothing else,
+bounded by `subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed
+refresh deliberately never observes its snapshot (a partial read proves nothing
+about the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
 `docs/live-queries.md`, `$metrics().live.keyed`. Found by building it: a
 self-write ships whole images, but replication delivers the same transaction
 moments later and a refresh answers every pending mark — so on a table without a

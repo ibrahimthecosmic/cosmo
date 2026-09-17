@@ -28,11 +28,8 @@ export const client = createClient<Models>({
     },
   },
   subscribe: {
-    // `cosmo.json#publication` is the CLI's; the client has its own option and
-    // its own default (`cosmo`), and nothing links the two — so the name is
-    // repeated here. Forgetting it disables the read cache with a warning and
-    // fails live queries outright.
-    publication: 'cosmo_tasks',
+    // No `publication` here: `cosmo generate` carries `cosmo.json#publication`
+    // into the artifact, so the name is configured once (cosmo v0.8.0).
     ...(relayUrl === undefined ? {} : {
       relay: {
         url: relayUrl,

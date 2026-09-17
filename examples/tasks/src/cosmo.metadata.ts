@@ -4,7 +4,8 @@ import type { CosmoMetadata } from 'cosmo';
 export const metadata = {
   version: 1,
   sourceHash:
-    'fca63f1852c5d36bfe56a80c45e2cc5681bfaaca89045ba5c0ae68c9cd953221',
+    'efb854848c9fd6694c1eb1ebb7c28c5669b1f991d3f99ed187cbf01685a3e6c0',
+  publication: 'cosmo_tasks',
   models: {
     comment: {
       table: 'comments',
@@ -117,6 +118,7 @@ export const metadata = {
       },
       primaryKey: ['id'],
       uniques: {
+        labelsCosmoRi: ['id'],
         labelsWorkspaceIdNameKey: ['workspaceId', 'name'],
       },
       relations: {
@@ -138,7 +140,7 @@ export const metadata = {
           targetPairs: [['taskId', 'id']],
         },
       },
-      replicaIdentity: 'default',
+      replicaIdentity: 'index:labels_cosmo_ri',
     },
     membership: {
       table: 'memberships',
@@ -353,6 +355,7 @@ export const metadata = {
       },
       primaryKey: ['id'],
       uniques: {
+        tasksCosmoRi: ['id'],
         tasksWorkspaceIdNumberKey: ['workspaceId', 'number'],
       },
       deletedAt: 'deletedAt',
@@ -387,7 +390,7 @@ export const metadata = {
           targetPairs: [['labelId', 'id']],
         },
       },
-      replicaIdentity: 'default',
+      replicaIdentity: 'index:tasks_cosmo_ri',
     },
     user: {
       table: 'users',

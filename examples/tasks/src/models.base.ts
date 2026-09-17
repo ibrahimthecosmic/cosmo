@@ -28,7 +28,7 @@ export interface CommentsBase {
 }
 
 export interface LabelsBase {
-  id: PKey<Auto<Numeric<number>>>;
+  id: PKey<Unique<Auto<Numeric<number>>, 'labelsCosmoRi'>>;
   workspaceId: Unique<FKey<Numeric<number>>, 'labelsWorkspaceIdNameKey'>;
   name: Unique<string, 'labelsWorkspaceIdNameKey'>;
   color: Auto<string>;
@@ -76,7 +76,7 @@ export interface TaskLabelsBase {
 
 /** One unit of work inside a workspace. */
 export interface TasksBase {
-  id: PKey<Auto<Numeric<number>>>;
+  id: PKey<Unique<Auto<Numeric<number>>, 'tasksCosmoRi'>>;
   workspaceId: Unique<FKey<Numeric<number>>, 'tasksWorkspaceIdNumberKey'>;
   /** Per-workspace sequential number shown in the UI (WS-12). */
   number: Unique<Numeric<number>, 'tasksWorkspaceIdNumberKey'>;
@@ -92,7 +92,13 @@ export interface TasksBase {
   version: Auto<Numeric<number>>;
   deletedAt: Nullable<Date>;
 
-  Assignee: BelongsTo<UsersBase, 'id', 'Tasks', TasksBase, 'assigneeId'>;
+  Assignee: BelongsTo<
+    Nullable<UsersBase>,
+    'id',
+    'Tasks',
+    TasksBase,
+    'assigneeId'
+  >;
   Workspace: BelongsTo<WorkspacesBase, 'id', 'Tasks', TasksBase, 'workspaceId'>;
   Comments: HasMany<CommentsBase, 'Task'>;
   TaskLabels: HasMany<TaskLabelsBase, 'Task'>;

@@ -102,7 +102,7 @@
       "table": "labels",
       "schema": "public",
       "kind": "table",
-      "replicaIdentity": "default",
+      "replicaIdentity": "index:labels_cosmo_ri",
       "columns": {
         "id": {
           "column": "id",
@@ -141,6 +141,10 @@
         "id"
       ],
       "uniques": {
+        "labelsCosmoRi": [
+          "id",
+          "workspaceId"
+        ],
         "labelsWorkspaceIdNameKey": [
           "workspaceId",
           "name"
@@ -311,7 +315,7 @@
       "table": "tasks",
       "schema": "public",
       "kind": "table",
-      "replicaIdentity": "default",
+      "replicaIdentity": "index:tasks_cosmo_ri",
       "columns": {
         "id": {
           "column": "id",
@@ -422,6 +426,10 @@
         "id"
       ],
       "uniques": {
+        "tasksCosmoRi": [
+          "id",
+          "workspaceId"
+        ],
         "tasksWorkspaceIdNumberKey": [
           "workspaceId",
           "number"
