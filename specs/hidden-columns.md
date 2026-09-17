@@ -23,15 +23,16 @@ Declared on the entry model, re-declaring the pulled column — the same move
 ```ts
 export interface User extends UsersBase {
   passwordHash: Hidden<string>;
-  resetToken: Nullable<Hidden<string>>; // nullable: Nullable outside
+  resetToken: Nullable<Hidden<string>>; // nullable — either order works
 }
 ```
 
 `Hidden` is orthogonal to every other tag and composes by intersection:
 `Hidden<UUID<string>>`, `Hidden<Unique<string>>`, `Hidden<Json<Secrets>>` keep
-their family's operators and their carrier. Nullability goes on the outside —
-`Nullable<Hidden<T>>`, never `Hidden<Nullable<T>>`, whose null arm intersects
-away (the `DeletedAt` rule).
+their family's operators and their carrier. Nullability composes in either order
+— every tagger keeps the null arm outside the intersection (the `DeletedAt`
+rule, generalized in backlog B46), so `Nullable<Hidden<T>>` and
+`Hidden<Nullable<T>>` are one type.
 
 ## Semantics
 

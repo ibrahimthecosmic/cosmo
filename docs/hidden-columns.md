@@ -34,9 +34,11 @@ export interface Author extends AuthorsBase {
 
 Two details worth getting right the first time:
 
-- **Nullability goes outside.** `Nullable<Hidden<string>>`, not
-  `Hidden<Nullable<string>>` — a tag is intersected onto the column's type, and
-  intersecting one onto `null` erases the null arm.
+- **Nullability composes either way.** `Nullable<Hidden<string>>` and
+  `Hidden<Nullable<string>>` are the same column — tagging keeps the null arm
+  outside the intersection, so the order you write the tags in never decides
+  whether a column is nullable. (`pull` emits `Nullable` innermost; entry files
+  usually read better with it outermost.)
 - **The tag composes.** `Hidden` says nothing about the column's family, so it
   stacks: `Hidden<Unique<string>>` is still the unique the lookups use,
   `Hidden<Json<Secrets>>` still drives the JSON operators from its shape,

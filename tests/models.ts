@@ -120,8 +120,10 @@ interface Profile {
   bio: Nullable<string>;
   image: Nullable<string>;
   // Hidden on the far side of a relation: `include: { Profile: true }` takes
-  // the default shape, so it drops this too.
-  secretNote: Nullable<Hidden<string>>;
+  // the default shape, so it drops this too. Spelled tag-outside-null, the
+  // order `pull` emits — interchangeable with `User.resetToken`'s
+  // `Nullable<Hidden<…>>` now that tagging preserves the null arm (B46).
+  secretNote: Hidden<Nullable<string>>;
 
   createdAt: Auto<Date>;
   updatedAt: Auto<Date>;
@@ -222,7 +224,10 @@ interface Comment {
 
   User: BelongsTo<User, 'id', 'Comments', Comment, 'userId'>;
   Article: BelongsTo<Article, 'id', 'Comments', Comment, 'articleId'>;
-  Parent: BelongsTo<Comment, 'id', 'Replies', Comment, 'parentId'>;
+  // Optional because `parentId` is nullable — a top-level comment has no
+  // parent row, and `pull` derives the `Nullable<…>` from the FK column
+  // (backlog B47).
+  Parent: BelongsTo<Nullable<Comment>, 'id', 'Replies', Comment, 'parentId'>;
   Replies: HasMany<Comment, 'Parent'>;
   Revisions: HasMany<Revision, 'Record'>;
 }

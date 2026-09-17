@@ -178,6 +178,119 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## The second dogfood (`examples/tasks`, 2026-09-16)
+
+A second consumer project, and the first thing to run cosmo the way an
+application does. `examples/blog` is one script proving the surface works; this
+one is a server — sessions, a tenant boundary, optimistic concurrency, work
+claiming under contention — run as **a fleet of two instances behind one
+`cosmo relay`**, with `src/drive.ts` asserting what each instance sees. It was
+chosen over the other candidates (RLS, relay-membership precision, relay HA
+phase 2) because the two earlier backlog rounds came from reading specs and from
+benchmarks, and running a real app was the one lens never applied.
+
+**How to run it** (own database, own publication `cosmo_tasks`, relay on 7434):
+
+```sh
+cd examples/tasks && pnpm install
+export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5433/cosmo_example_tasks
+pnpm run migrate && pnpm run generate && pnpm run setup && pnpm run seed
+pnpm run drive      # starts the relay + two instances, runs the scenario, tears down
+```
+
+`drive.ts` starts everything itself; `TASKS_FLEET=http://a,http://b` drives an
+already-running fleet instead. The app runs unchanged on Node, Deno and Bun (all
+three verified); `deno fmt`/`deno lint` cover it from the repo root, and
+`tsconfig.json` sets `erasableSyntaxOnly` so Node's type stripping cannot be
+broken by a parameter property.
+
+**What it validated** — the parts nothing had exercised in anger held, and that
+is the main result:
+
+- **Relay fan-out across processes**: a live query on instance A saw a write
+  made through instance B, as a `delta` naming the new row.
+- **Cross-tenant precision**: with `cosmo.json#subscription.tenantKey` set to
+  `workspace_id`, `subscription-setup` reported all four of its branches (index
+  created for `tasks`/`labels`, "primary key already contains" for
+  `memberships`, silence for the tables without the column), and the relay then
+  proved that the other workspace's insert, update and delete concerned nobody
+  here — **4 transactions matched, 1 mark sent, 0 spurious emissions**.
+- **The outage path**: the relay killed → the subscriber got exactly the
+  documented `relay connection lost … reconnecting` error; a write made while it
+  was down arrived on resume (`resumed, since 12/646FA220`), no reset, nothing
+  lost.
+- **Row locking under contention**: 10 concurrent creates across both instances
+  → 10 distinct per-workspace numbers (a `lock: 'update'` on the workspace row
+  inside `$transaction`); 6 concurrent claims with `skipLocked` → 6 distinct
+  tasks.
+- **`ifVersion`**, the read cache (68 hits / 30 misses; a board whose `include`
+  reaches an uncached model was never served stale), validators, streaming
+  reads, `groupBy`/`aggregate`, and the typed-error → HTTP mapping.
+
+**What it found** — three items, filed as **B46**, **B47**, **B48** in
+`plans/backlog.md`. B46 and B47 are the same symptom (cosmo returns nulls its
+types deny) down two independent paths: `null & Tag` reduces to `never`, so
+every bare-intersection tagger destroys a `Nullable` it wraps and `pull` emits
+that order; and `relations.ts:129` hardcodes `nullable: false` for every
+`belongsTo`. Between them, an optional relation is mistyped on read and has no
+typed spelling for "set it to null" — `UpdatePayload`'s own comment says nulling
+the FK column is the disconnect verb, and the types reject it. B48 is the
+publication name being configured twice, with a misleading error. **B46 and B47
+landed 2026-09-17** (see below); B48 is open.
+
+**Decisions taken while building it** (flag in review if disliked):
+
+- The example is **not** wired into CI. It needs a relay process and two app
+  instances, which is a different shape from the `example` job, and the repo's
+  e2e suite already covers the relay; `drive.ts` is meant to be run by hand when
+  the relay or the live path changes.
+- Multi-tenancy is documented in `src/tenancy.ts` as two shapes — rooted at the
+  tenant row (`workspace.findOne({ include })`, where the join is the scope) and
+  rooted at the tenant's rows (`where: scope.task(…)`, needed for paging,
+  aggregates and live queries). One generic helper over the tenant models does
+  not type: with the model key only in the return position TypeScript has no
+  inference site and falls back to the constraint, so the helper is one bound
+  function per model.
+
+## Nullability survives tagging (backlog B46 + B47, 2026-09-17)
+
+The one invariant to carry forward: **a tagger never decides whether a column is
+nullable.** `null & Tag` is `never`, so a bare intersection deletes a `Nullable`
+it wraps, and the order the tags were written in silently decided the answer —
+with `pull`'s own house order
+(`PKey < Unique < PartitionKey <
+FKey < Auto < Nullable < carrier`) landing on
+the destroying side.
+
+- `src/types/core.ts` has one private helper,
+  `Tagged<Type, TypeTag> = (Type & TypeTag) | Extract<Type, null>` — the shape
+  `DeletedAt` always had, generalized. **Any new tagger that intersects a tag
+  onto a caller-supplied `Type` goes through it**; the ones that don't
+  (`Numeric`, `Enum`, `ScalarList`, `Vector`, the range/PostGIS families) are
+  exempt only because their bounds reject a nullable argument outright, and
+  `Opaque` because its carrier is a phantom, never an intersection member.
+- **Tag detection reads through the union unchanged**, and this is worth knowing
+  before touching `KeyOfType`: its `infer T | undefined` fallback binds the
+  whole union to a type parameter, and the inner conditional _distributes_ over
+  it, so `(T & FKeyTag) | null` still classifies as `FKeyTag`. That fallback
+  exists for optional properties; nullable-tagged columns ride it by accident.
+  If it is ever simplified away, every `*Key` selector needs the explicit
+  `NonNullable` rescue `UniqueKey`/`HiddenKey`/`DeletedAtKey` already spell out.
+- **`pull` still emits `Nullable` innermost** — now cosmetic, and the emitted
+  file reads better for it (`emit.ts` says so at the tag-order comment).
+- **Relation nullability was never the tagger's problem**: `Unwrap` recovers a
+  to-one's `Ref` from the tag's phantom parameter, not from the carrier, so
+  `BelongsTo<Nullable<X>, …>` kept its null all along. B47 was purely the CLI
+  deciding the flag: a `belongsTo` is optional exactly when one of its FK
+  columns is nullable (Postgres's default MATCH SIMPLE — one NULL member and
+  there is no referenced row), which is what `relations.ts` now derives. The
+  `hasOne`/`hasOneThrough` inverses' rule (always nullable) was already right.
+- The regression pins are in `tests/type-tests.ts` (reverting `core.ts` alone
+  turns 18 red), the pull expectation in `tests/integration/roundtrip_test.ts`,
+  and the artifact expectation in `tests/integration/generate_test.ts`
+  (`Custom<Nullable<…>>` records `nullable: true`, like `Nullable<Custom<…>>`).
+  `tests/models.ts` deliberately carries **both** orders on real models.
+
 ## Copy-on-share, by carrier kind (backlog B42, 2026-09-16)
 
 The benchmark suite's first finding, fixed the day it was found. `decodeValue`

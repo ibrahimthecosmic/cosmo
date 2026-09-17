@@ -173,7 +173,10 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
 3. Derive relations from FKs: `BelongsTo` on the FK side, `HasMany`/`HasOne`
    (unique FK ⇒ `HasOne`) inverses, join-table detection for `HasManyThrough`
    pairs (two-FK tables; emitted alongside, not instead of, the direct
-   relations).
+   relations). A to-one `Ref` is `Nullable<…>` when the related row may be
+   absent: always for a `HasOne`/`HasOneThrough` inverse, and for a `BelongsTo`
+   exactly when one of its FK columns is nullable — Postgres's default MATCH
+   SIMPLE satisfies the constraint with no referenced row at all (backlog B47).
 4. Emit base file (+ entry-file scaffold stubs), `deno fmt`-clean. Database
    comments (`COMMENT ON TABLE / COLUMN / TYPE`, read as `obj_description` /
    `col_description`) become `/** … */` JSDoc on the interface, the property and

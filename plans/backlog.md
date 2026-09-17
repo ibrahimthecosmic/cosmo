@@ -172,6 +172,112 @@ and an admission has none; and "requires a transport" **cannot be a config
 error**, since `subscribe` is optional and defaulted — instead a stream that
 cannot be established empties the store, warns once, and leaves reads uncached.
 
+## Dogfood: a multi-tenant app on a relay (assessment 2026-09-16)
+
+`examples/tasks` — a second consumer project, built because the two earlier
+backlog rounds came from reading the specs against Prisma/Drizzle and from
+benchmarks, and nothing had yet run cosmo the way an application does: **many
+tenants, several instances, live queries through a relay**. It is a server
+(sessions, a tenant boundary, optimistic concurrency, work claiming) run as a
+fleet of two instances behind one `cosmo relay`, with `src/drive.ts` asserting
+what each instance sees.
+
+Most of what it touched held, and the parts nothing had exercised in anger held
+best: the relay fan-out (a subscriber on one instance saw another instance's
+write), cross-tenant precision (with `subscription.tenantKey` set, four
+transactions from the other workspace produced **zero** emissions here), the
+outage path (the relay killed with a write in the dark, then resumed — the write
+arrived on reconnect), row locking under contention (10 concurrent creates → 10
+distinct per-workspace numbers; 6 concurrent claims with `skipLocked` → 6
+distinct tasks), `ifVersion`, the read cache (68 hits / 30 misses, and a board
+whose `include` reaches an uncached model was never served stale), validators,
+streaming reads, typed-error mapping, and the same app running unchanged on
+Node, Deno and Bun.
+
+Three things it found, highest value first. The first two were the same symptom
+— cosmo says non-null, Postgres says null — reached by two independent code
+paths; they were fixed together and landed 2026-09-17.
+
+### B46 — a tagged nullable column is not nullable in the type layer (landed 2026-09-17)
+
+### B47 — an optional `belongsTo` is typed non-nullable (landed 2026-09-17)
+
+One symptom — cosmo says non-null, Postgres says null — down two independent
+paths, and fixed together because the pull output only reads right when both are
+right.
+
+- **B46, the mechanism:** `null & Tag` is `never`, so every bare-intersection
+  tagger deleted a `Nullable` it wrapped, and `pull`'s own house order
+  (`PKey <
+  Unique < PartitionKey < FKey < Auto < Nullable < carrier`) is the
+  destroying one. Nullability was decided by _tag order_, silently:
+  `Unwrap<FKey<Nullable<Numeric<number>>>>` was `number`,
+  `Unwrap<Nullable<FKey<Numeric<number>>>>` was `number | null`.
+- **The fix took the `DeletedAt` shape and generalized it.** `core.ts` grew one
+  private helper —
+  `Tagged<Type, TypeTag> = (Type & TypeTag) | Extract<Type,
+  null>` — and
+  `Auto`, `PKey`, `FKey`, `Custom`, `CustomSql`, `PartitionKey`, `Unique`,
+  `Hidden` and `Json` all route through it. The order now means nothing, which
+  was the point: emitting `Nullable` outermost would have fixed the generated
+  file and left every hand-written entry file silently wrong. Taggers with a
+  bound that excludes null (`Numeric`, `Enum`, `ScalarList`, `Vector`, the range
+  and PostGIS families) were left alone — they reject a nullable argument loudly
+  instead of dropping it, and `Opaque` carries its type as a phantom, so it
+  never intersected the null away.
+- **The other half was tag _detection_.** A tagged nullable column is now a
+  union, and `KeyOfType`'s `extends` would have stopped seeing the tag. It does
+  not, and that is not luck: `KeyOfType`'s `infer T | undefined` fallback binds
+  the whole union to a type parameter, and the inner conditional distributes
+  over it. Probed on all eight selectors; `ScalarKey`, `NullableKey` and
+  `RelationKey` classify it correctly too. No selector needed changing.
+- **B47 was decided before any type was written:** `relations.ts:129` hardcoded
+  `nullable: false` for every derived `belongsTo`. It is now derived — optional
+  exactly when one of the FK's columns is nullable, which is what Postgres's
+  default MATCH SIMPLE means. The `hasOne` inverse's own rule (always nullable)
+  was already right and is untouched.
+- **Verified** with the probe → fix → pin loop: 195 lines in
+  `tests/type-tests.ts` pinning Unwrap for each tagger, the whole house-order
+  stack, all eight key selectors, and the three surfaces a user actually hits (a
+  nullable FK reads `number | null`, takes `null` on create, and takes `null` on
+  update — "unassign this row", which `UpdatePayload`'s own comment claimed was
+  already spellable and was not). Reverting `core.ts` alone turns 18 of them
+  red. `tests/models.ts` now carries both orders on real models
+  (`Hidden<Nullable<string>>` beside `Nullable<Hidden<string>>`), the pull e2e
+  pins that `comments.parent_id` yields `Parent: BelongsTo<Nullable<…>>` while
+  the NOT NULL sibling does not, and `generate_test.ts` pins that the artifact
+  records `nullable: true` for `Custom<Nullable<…>>` as well as
+  `Nullable<Custom<…>>` — the extractor reads the tag through the union.
+- **Re-pulled `examples/tasks`**, the app that found both: `assigneeId` is
+  `FKey<Nullable<Numeric<number>>>` reading back `number | null`, and `Assignee`
+  is `BelongsTo<Nullable<UsersBase>, …>` while `Workspace` (NOT NULL) stays
+  non-nullable.
+- **Cost:** cold `deno check tests/type-tests.ts` 12.7 s against 12.3 s at HEAD
+  — ~3%, and that includes the 195 new lines. Well inside the 20% budget.
+- **Left behind:** `pull` still emits `Nullable` innermost. It is now cosmetic
+  and the emitted file reads better that way, so the order stayed; the comment
+  in `emit.ts` says so.
+
+### B48 — the publication name is configured twice, and the client's default wins silently
+
+- **What a user hits:** `cosmo.json#publication` is what every CLI command reads
+  (`subscription-setup` creates it), but `createClient` never sees that file:
+  the runtime option is `subscribe.publication`, default `'cosmo'`. An app whose
+  publication is not called `cosmo` passes the whole CLI pipeline and then fails
+  at runtime. The first symptom here was
+
+      cosmo: read cache disabled — cosmo: publication "cosmo" does not exist in
+      this database — run `cosmo subscription-setup --publication cosmo`
+
+  which names the default rather than the mismatch: the publication does exist,
+  under the configured name, and the advice (create a second one called `cosmo`)
+  is the wrong fix. Live queries fail the same way, more loudly.
+- **Candidate fix:** `generate` already reads `cosmo.json`, so let the artifact
+  carry the name — an optional `publication?: string` on `CosmoMetadata`
+  (additive; `version: 1` stays) that `createClient` uses when
+  `subscribe.publication` is absent. One name, generated, no second place to
+  keep in sync. Failing that, make the error compare the two.
+
 ## Measured (assessment 2026-09-16, `bench/`)
 
 The benchmark suite landed as `bench/` — the gap named at the end of this file.
@@ -356,11 +462,16 @@ landed the same day**, for the reason it was ordered first: a bound that means
 anything from 3 MB to 1,151 MB is a bound in name only. **B43** landed the same
 day too, and so did **B45** — the measurement it asked for closed the doubt
 rather than confirming it, and its candidate fix landed on separate evidence.
-**The Measured section is now empty of open items.** What remains beyond them is
-named in the specs' own future-work sections, and **v0.5.0 and v0.6.0 closed
-most of what was there** — relay HA, the persistent replay buffer (closed rather
-than deferred), the Prometheus exposition, the kick endpoint, the step-down
-endpoint, and membership in the relay. Still open: `relay.md` (browser
+**The Measured section is now empty of open items**, and of the dogfood's three
+— **B46**, **B47** and **B48**, filed the same day by `examples/tasks` — **B46
+and B47 landed 2026-09-17**, together, as they were ordered: the type layer and
+the pull emitter each lost a column's nullability by their own route, so cosmo
+returned nulls its types denied and "unassign this task" had no typed spelling.
+Their record is above. **B48** is the one open item left. What remains beyond
+all of them is named in the specs' own future-work sections, and **v0.5.0 and
+v0.6.0 closed most of what was there** — relay HA, the persistent replay buffer
+(closed rather than deferred), the Prometheus exposition, the kick endpoint, the
+step-down endpoint, and membership in the relay. Still open: `relay.md` (browser
 consumers, which need a per-user authorization story cosmo does not have),
 `relay-ha.md` (a warm mirror standby, failback and leadership preference, three
 or more relays), `relay-matching.md` (cross-app share groups — relay-side

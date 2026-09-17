@@ -305,7 +305,16 @@ export type RangeElement<Flavor extends RangeFlavor = RangeFlavor> =
 
 // Taggers
 export type Nullable<Type> = Type | null;
-export type Auto<Type> = Type & AutoTag;
+// Tagging is null-preserving. `null & Tag` reduces to `never`, so a bare
+// intersection tagger wrapped around `Nullable<…>` would silently delete the
+// null arm and let the *order* of the tags decide whether a column is
+// nullable — `FKey<Nullable<T>>` non-null, `Nullable<FKey<T>>` nullable
+// (B46). `Tagged` keeps the null outside the intersection, which is the shape
+// `DeletedAt` has always had, so the two orders mean the same thing. Tag
+// detection reads through it with the `NonNullable` rescue the key selectors
+// below already use.
+type Tagged<Type, TypeTag> = (Type & TypeTag) | Extract<Type, null>;
+export type Auto<Type> = Tagged<Type, AutoTag>;
 export type ScalarList<Type extends PGScalar> = Type[] & ScalarListTag;
 export type Numeric<
   Num extends NumericPure = NumericPure,
@@ -316,13 +325,13 @@ export type Numeric<
 // rejected here rather than left ambiguous at the update call site (audit
 // 2026-07 §4 point 4, specs/mutation-payloads.md Edge cases).
 export type Json<T extends JsonPure> = T extends { patch: unknown } ? never
-  : T & JsonTag;
-export type PKey<Type> = Type & PKeyTag;
-export type FKey<Type> = Type & FKeyTag;
+  : Tagged<T, JsonTag>;
+export type PKey<Type> = Tagged<Type, PKeyTag>;
+export type FKey<Type> = Tagged<Type, FKeyTag>;
 // Custom columns (specs/custom-columns.md): Args declared at the column ride
 // the tag into select/where/orderBy, where they become required.
-export type Custom<Type, Args = never> = Type & CustomTag<Args>;
-export type CustomSql<Type, Args = never> = Type & CustomSqlTag<Args>;
+export type Custom<Type, Args = never> = Tagged<Type, CustomTag<Args>>;
+export type CustomSql<Type, Args = never> = Tagged<Type, CustomSqlTag<Args>>;
 // Scalar families (specs/scalars.md). String-carried on purpose: Decimal
 // because a number literal has already lost precision before the ORM sees it;
 // UUID/Interval/Time because no better cross-runtime carrier exists. Bytes is
@@ -370,8 +379,11 @@ export type Opaque<PgType extends string = string, Type = unknown> = OpaqueTag<
   Type
 >;
 export type Vector<Dims extends number = number> = number[] & VectorTag<Dims>;
-export type PartitionKey<Type> = Type & PartitionKeyTag;
-export type Unique<Type, Group extends string = ''> = Type & UniqueTag<Group>;
+export type PartitionKey<Type> = Tagged<Type, PartitionKeyTag>;
+export type Unique<Type, Group extends string = ''> = Tagged<
+  Type,
+  UniqueTag<Group>
+>;
 // Nullability is built in: NULL is the live state, so a non-nullable
 // deletedAt column would be meaningless. Rows are born live; the
 // delete/restore verbs own every transition (excluded from payloads).
@@ -389,9 +401,9 @@ export type Version<Type extends number = number> =
   & VersionTag
   & AutoTag;
 // Hidden columns (specs/hidden-columns.md): out of every default projection,
-// reachable by naming it in `select`. Nullability goes outside —
-// `Nullable<Hidden<T>>`, since a null arm would intersect away.
-export type Hidden<Type> = Type & HiddenTag;
+// reachable by naming it in `select`. Null-preserving like every other tagger,
+// so `Hidden<Nullable<T>>` and `Nullable<Hidden<T>>` are the same column.
+export type Hidden<Type> = Tagged<Type, HiddenTag>;
 
 // Full-text search (specs/full-text-search.md). A TsVector column is declared
 // over the model itself (self-reference is house style — relations do it), so

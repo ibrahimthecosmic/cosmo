@@ -86,6 +86,21 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       // Relations: belongsTo dedupe, Via-suffixed inverses, throughs.
       assertContains(baseText, 'Coach: BelongsTo<');
       assertContains(baseText, 'CoachRef: BelongsTo<');
+      // A belongsTo is optional exactly when its FK columns are (backlog
+      // B47) — `comments.parent_id` is nullable, `article_id` is NOT NULL,
+      // and both derive off the same table. Line-wrapped declarations mean
+      // the check runs against whitespace-collapsed text.
+      const flatBase = baseText.replace(/\s+/g, ' ');
+      assertContains(flatBase, 'Parent: BelongsTo< Nullable<CommentsBase>,');
+      assertContains(
+        flatBase,
+        "Article: BelongsTo<ArticlesBase, 'id', 'Comments', CommentsBase,",
+      );
+      // The hasOne inverse keeps its own null (it never depended on the FK).
+      assertContains(
+        flatBase,
+        "Profiles: HasOne<Nullable<ProfilesBase>, 'Users'>;",
+      );
       assertContains(baseText, 'UsersViaFriendShipsFriend: HasManyThrough<');
       assertContains(baseText, 'UsersViaFriendShipsUser: HasManyThrough<');
       assertContains(baseText, 'UsersViaAssignments: HasOneThrough<');

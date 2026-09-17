@@ -387,6 +387,9 @@ function renderColumn(
 
   // Tag order (tests/models.ts house style):
   // PKey < Unique < PartitionKey < FKey < Auto < Nullable < carrier.
+  // Cosmetic only — taggers keep the null arm outside the intersection, so a
+  // hand-written entry file may spell any order and mean the same column
+  // (core.ts `Tagged`, backlog B46).
   let type = source;
   const skipTags = mapped.decode === 'tsvector';
   const wrap = (tag: string) => {

@@ -44,12 +44,14 @@ import type {
   AggregateQuery,
   AggregateResult,
   Auto,
+  AutoKey,
   AutoTag,
   BelongsTo,
   Client,
   ClientModel,
   CosmoMetadata,
   CreatePayload,
+  Custom,
   CustomConfig,
   CustomFrom,
   CustomResolver,
@@ -60,6 +62,7 @@ import type {
   Enum,
   FindOneQuery,
   FKey,
+  FKeyKey,
   Geometry,
   GeoShape,
   GroupByQuery,
@@ -75,15 +78,20 @@ import type {
   ModelCustomConfig,
   ModelEntry,
   Nullable,
+  NullableKey,
   Numeric,
   OffsetFindManyQuery,
   Opaque,
   OrderBy,
   OrderByScalar,
+  PartitionKey,
+  PartitionKeyKey,
   PKey,
+  PKeyKey,
   PrimaryKeyWhere,
   QueryPromise,
   RangeValue,
+  RelationKey,
   RestoreManyQuery,
   RestoreQuery,
   Result,
@@ -93,6 +101,7 @@ import type {
   ScalarPart,
   ScalarsConfig,
   Select,
+  SingleUniqueKey,
   StandardSchemaV1,
   StripModelTags,
   Subscription,
@@ -102,6 +111,7 @@ import type {
   TranslatableKey,
   TsVector,
   Unique,
+  UniqueKey,
   UniqueWhere,
   Unwrap,
   UnwrapModel,
@@ -5156,3 +5166,188 @@ void client.article.findMany({
     User: { _count: 1 },
   },
 });
+
+// ---------------- Backlog B46 — tagging is null-preserving ------------------
+//
+// `null & Tag` is `never`, so a bare-intersection tagger wrapped around
+// `Nullable<…>` used to delete the null arm: the *order* of the tags decided
+// whether a column was nullable, and `pull`'s own documented house order
+// (PKey < Unique < PartitionKey < FKey < Auto < Nullable < carrier, emit.ts)
+// is the destroying one. A nullable FK read back non-null, refused `null` on
+// create, and could not be set to `null` on update at all — this is the type
+// layer contradicting the runtime, which records `nullable: true` and decodes
+// `null`. Every tagger now keeps the null outside the intersection, the shape
+// `DeletedAt` has always had, so the two orders are the same type.
+
+// Tag-inside and null-inside agree, for every tagger that takes a Type.
+type _b46Fk = Expect<
+  Eq<Unwrap<FKey<Nullable<Numeric<number>>>>, number | null>
+>;
+type _b46FkFlip = Expect<
+  Eq<
+    Unwrap<FKey<Nullable<Numeric<number>>>>,
+    Unwrap<Nullable<FKey<Numeric<number>>>>
+  >
+>;
+type _b46Auto = Expect<Eq<Unwrap<Auto<Nullable<Date>>>, Date | null>>;
+type _b46Unique = Expect<Eq<Unwrap<Unique<Nullable<string>>>, string | null>>;
+type _b46Hidden = Expect<Eq<Unwrap<Hidden<Nullable<string>>>, string | null>>;
+type _b46PKey = Expect<Eq<Unwrap<PKey<Nullable<string>>>, string | null>>;
+type _b46Json = Expect<
+  Eq<Unwrap<Json<Nullable<{ a: number }>>>, { a: number } | null>
+>;
+type _b46Custom = Expect<Eq<Unwrap<Custom<Nullable<number>>>, number | null>>;
+// The whole house-order stack, innermost Nullable, survives.
+type _b46Stack = Expect<
+  Eq<
+    Unwrap<PKey<Unique<PartitionKey<FKey<Auto<Nullable<Numeric<number>>>>>>>>,
+    number | null
+  >
+>;
+// A tagger over a non-nullable type gains no null.
+type _b46NoSpuriousNull = Expect<
+  Eq<Unwrap<FKey<Numeric<number>>>, number>
+>;
+
+// Tag *detection* reads through the union — a nullable tagged column still
+// classifies as its tag, as a scalar, and as nullable.
+interface B46Model {
+  id: PKey<Numeric<number>>;
+  assigneeId: FKey<Nullable<Numeric<number>>>;
+  slug: Unique<Nullable<string>>;
+  secret: Hidden<Nullable<string>>;
+  seq: Auto<Nullable<Numeric<number>>>;
+  bucket: PartitionKey<Nullable<string>>;
+}
+type _b46Scalars = Expect<
+  Eq<
+    ScalarKey<B46Model>,
+    'id' | 'assigneeId' | 'slug' | 'secret' | 'seq' | 'bucket'
+  >
+>;
+type _b46NoRelations = Expect<Eq<RelationKey<B46Model>, never>>;
+type _b46FKeyKey = Expect<Eq<FKeyKey<B46Model>, 'assigneeId'>>;
+type _b46AutoKey = Expect<Eq<AutoKey<B46Model>, 'seq'>>;
+type _b46UniqueKey = Expect<Eq<UniqueKey<B46Model>, 'slug'>>;
+type _b46SingleUniqueKey = Expect<Eq<SingleUniqueKey<B46Model>, 'slug'>>;
+type _b46HiddenKey = Expect<Eq<HiddenKey<B46Model>, 'secret'>>;
+type _b46PartitionKey = Expect<Eq<PartitionKeyKey<B46Model>, 'bucket'>>;
+type _b46PKeyKey = Expect<Eq<PKeyKey<B46Model>, 'id'>>;
+type _b46NullableKey = Expect<
+  Eq<
+    NullableKey<B46Model>,
+    'assigneeId' | 'slug' | 'secret' | 'seq' | 'bucket'
+  >
+>;
+// Auto still drops out of the create-side scalar picker.
+type _b46ScalarsNoAuto = Expect<
+  Eq<
+    ScalarKey<B46Model, true>,
+    'id' | 'assigneeId' | 'slug' | 'secret' | 'bucket'
+  >
+>;
+
+// The three surfaces a user actually hits, on a real model: `Comment.parentId`
+// is `FKey<Nullable<Numeric<number>>>` — pull's exact spelling.
+type _b46Read = Expect<Eq<Result<CommentM>['parentId'], number | null>>;
+type _b46ReadSelected = Expect<
+  Eq<Result<CommentM, { parentId: true }>['parentId'], number | null>
+>;
+// Create: `null` is writable, and the column stays optional (nullable scalars
+// are optional on create — §4 point 5 above).
+void client.comment.create({
+  data: { userId: 1, articleId: 1, parentId: null, content: 'c' },
+});
+void client.comment.create({
+  data: { userId: 1, articleId: 1, content: 'c' },
+});
+// Update: "unassign this row" is spellable. `UpdatePayload`'s comment says the
+// disconnect verb was omitted because nulling the raw FK column spells it —
+// before this fix, it did not.
+void client.comment.update({ where: { id: 1 }, data: { parentId: null } });
+void client.comment.update({ where: { id: 1 }, data: { parentId: 2 } });
+// …and a non-nullable FK on the same model still refuses null, both ways.
+void client.comment.update({
+  where: { id: 1 },
+  data: {
+    // @ts-expect-error articleId is NOT NULL
+    articleId: null,
+  },
+});
+void client.comment.create({
+  data: {
+    userId: 1,
+    // @ts-expect-error articleId is NOT NULL
+    articleId: null,
+    content: 'c',
+  },
+});
+
+// A nullable tagged column keeps its family's operators (the tag survived, so
+// the numeric branch is still the one offered) and filters on null.
+void client.comment.findMany({ where: { parentId: { gt: 1 } } });
+void client.comment.findMany({ where: { parentId: { isNull: true } } });
+void client.comment.findMany({
+  where: {
+    // @ts-expect-error parentId is numeric, not a string
+    parentId: { contains: 'x' },
+  },
+});
+
+// Hidden-ness survives the flipped order: `Profile.secretNote` is spelled
+// `Hidden<Nullable<string>>` in tests/models.ts, and is still out of the
+// default projection and still selectable by name (specs/hidden-columns.md).
+type _b46HiddenDefault = Expect<Eq<Has<'secretNote', Result<ProfileM>>, false>>;
+type _b46HiddenPicked = Expect<
+  Eq<Result<ProfileM, { secretNote: true }>['secretNote'], string | null>
+>;
+
+// ---------------- Backlog B47 — an optional belongsTo is nullable -----------
+//
+// `pull` hardcoded `nullable: false` for every derived `belongsTo`
+// (relations.ts), so `include: { Parent: true }` on a comment with no parent
+// returned `null` while `comment.Parent.content` type-checked. The flag is now
+// derived: a belongsTo is optional exactly when any of its FK columns is
+// nullable (Postgres MATCH SIMPLE — one NULL member and there is no
+// referenced row).
+
+// `Comment.parentId` is nullable ⇒ `Parent` needs a null guard on include…
+type _b47Include = Result<
+  CommentM,
+  undefined,
+  undefined,
+  { Parent: true }
+>['Parent'];
+type _b47a = Expect<Eq<null extends _b47Include ? true : false, true>>;
+// …and on select, and through a nested select.
+type _b47Select = Result<CommentM, { Parent: true }>['Parent'];
+type _b47b = Expect<Eq<null extends _b47Select ? true : false, true>>;
+type _b47Nested = Result<
+  CommentM,
+  undefined,
+  undefined,
+  { Parent: { select: { content: true } } }
+>['Parent'];
+type _b47c = Expect<Eq<_b47Nested, { content: string } | null>>;
+
+// The sibling belongsTo on the same model, over a NOT NULL FK, gains no null.
+type _b47NotNull = Result<
+  CommentM,
+  undefined,
+  undefined,
+  { Article: true }
+>['Article'];
+type _b47d = Expect<Eq<null extends _b47NotNull ? true : false, false>>;
+
+// The relation is still a relation: filtering, ordering and nested writes
+// through an optional belongsTo are unchanged.
+void client.comment.findMany({ where: { Parent: { content: 'x' } } });
+void client.comment.findMany({ orderBy: { Parent: { content: 'asc' } } });
+void client.comment.update({
+  where: { id: 1 },
+  data: { Parent: { connect: { where: { id: 2 } } } },
+});
+const _b47Rows = await client.comment.findMany({ include: { Parent: true } });
+type _b47e = Expect<
+  Eq<null extends typeof _b47Rows[number]['Parent'] ? true : false, true>
+>;

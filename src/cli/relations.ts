@@ -126,7 +126,13 @@ export function deriveRelations(
       prop: fk.belongsToProp,
       kind: 'belongsTo',
       target: fk.target.modelName,
-      nullable: false,
+      // A belongsTo is optional exactly when the FK can be unset: a nullable
+      // column in the constraint means MATCH SIMPLE lets the whole reference
+      // go null, so the related row may not exist (B47).
+      nullable: hasNullableColumn(
+        fk.owner.table,
+        fk.columnPairs.map(([local]) => local),
+      ),
       reverseProp: fk.inverseProp,
       pairs: fk.columnPairs.map((
         [local, foreign],
@@ -232,6 +238,19 @@ function belongsToName(localColumns: string[], targetModel: string): string {
     if (stripped !== null) return pascalCase(stripped[1]);
   }
   return targetModel;
+}
+
+/** True when any of `columns` is nullable — the FK reference is then optional
+ * (Postgres's default MATCH SIMPLE: one NULL member satisfies the constraint
+ * with no referenced row at all). */
+function hasNullableColumn(
+  table: IntrospectedTable,
+  columns: string[],
+): boolean {
+  const set = new Set(columns);
+  return table.columns.some((column) =>
+    set.has(column.name) && column.nullable === true
+  );
 }
 
 function isUniqueColumnSet(

@@ -460,6 +460,7 @@ export interface User extends UsersBase {
   score: Custom<{ __w: true } & string>;
   pick: Custom<'a' | 'b'>;
   maybe: Nullable<Custom<string>>;
+  maybeInside: Custom<Nullable<string>>;
   search2: Nullable<TsVector<User, { email: 'D' }>>;
   MyPosts: HasManyThrough<Post, 'id', 'Whatever', Membership, 'userId' | 'postId'>;
   FakeOk: { __belongsTo: true; __belongsToRef: Post };
@@ -504,6 +505,21 @@ export type Models = {
         assert(user.columns.when.decode === 'date', 'date carrier');
         assert(user.columns.score.decode === 'string', 'branded carrier');
         assert(user.columns.maybe.nullable === true, 'nullable custom');
+        // Either tag order means the same column (backlog B46): the extractor
+        // reads the tag through the union `Custom<Nullable<…>>` produces, and
+        // still records the null.
+        assert(
+          user.columns.maybeInside.nullable === true,
+          'nullable custom, tag outside',
+        );
+        assert(
+          user.columns.maybeInside.custom === 'app',
+          'tag survives the null arm',
+        );
+        assert(
+          user.columns.maybeInside.decode === user.columns.maybe.decode,
+          'same carrier either way',
+        );
         assert(user.columns.pick.nullable === false, 'non-null union custom');
         assert(user.columns.search2.weights?.email === 'D', 'default D weight');
         assert(
