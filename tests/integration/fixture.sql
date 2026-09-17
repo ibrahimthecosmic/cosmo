@@ -1,9 +1,10 @@
 -- The e2e fixture schema: exercises every pattern tests/models.ts encodes
 -- (plans/implementation-plan.md M1 acceptance) plus the pull edge cases —
 -- every scalar family, arrays, enums + domains, cross-schema homonyms,
--- unique/compound-unique, generated tsvector (weighted + concatenated),
--- PostGIS with SRID, all six ranges, partitioned tables, views, matviews,
--- replica identities, join tables (incl. self-join + unique-FK through).
+-- unique/compound-unique (incl. overlapping constraints), generated tsvector
+-- (weighted + concatenated), PostGIS with SRID, all six ranges, partitioned
+-- tables, views, matviews, replica identities, join tables (incl. self-join
+-- + unique-FK through).
 CREATE EXTENSION IF NOT EXISTS postgis;
 -- Extensible scalars (specs/extensible-scalars.md): types with no family
 -- (citext, ltree — Opaque pass-through) and pgvector.
@@ -128,6 +129,20 @@ CREATE TABLE videos (
     setweight(to_tsvector('simple', coalesce(meta ->> 'description', '')), 'C')
   ) STORED,
   CONSTRAINT author_title UNIQUE (author_id, title)
+);
+
+-- A column in more than one unique constraint (B49): `workspace_id` is in
+-- both compound keys, and `slug` is single-column unique beside one of them.
+-- The shape cosmo's own `subscription-setup --tenant-key` creates on any
+-- table that already had a business key.
+CREATE TABLE tickets (
+  id serial PRIMARY KEY,
+  workspace_id integer NOT NULL,
+  number integer NOT NULL,
+  slug text NOT NULL UNIQUE,
+  title text NOT NULL,
+  CONSTRAINT ticket_workspace_number UNIQUE (workspace_id, number),
+  CONSTRAINT ticket_workspace_slug UNIQUE (workspace_id, slug)
 );
 
 CREATE TABLE comments (

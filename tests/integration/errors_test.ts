@@ -128,6 +128,38 @@ test('errors: typed database errors', async (t) => {
         assertSame(pk.constraint, 'profiles_pkey', 'constraint');
       });
 
+      await t.step('unique: a column in two groups (B49)', async () => {
+        await client.ticket.create({
+          data: { workspaceId: 1, number: 1, slug: 'first', title: 'First' },
+        });
+        // workspaceId belongs to both compound constraints; before B49 the
+        // artifact recorded this one as `['number']`, so the group matcher
+        // (which needs every column) named nothing.
+        const compound = await thrown(() =>
+          client.ticket.create({
+            data: { workspaceId: 1, number: 1, slug: 'second', title: 'Two' },
+          })
+        );
+        assert(compound instanceof UniqueViolationError, 'class');
+        assertSame(compound.props, ['workspaceId', 'number'], 'props');
+        assertSame(compound.group, 'ticketWorkspaceNumber', 'group label');
+        assertSame(
+          compound.constraint,
+          'ticket_workspace_number',
+          'constraint',
+        );
+        // slug carries '' beside the compound label, and the singleton group
+        // it names still resolves.
+        const single = await thrown(() =>
+          client.ticket.create({
+            data: { workspaceId: 2, number: 1, slug: 'first', title: 'Three' },
+          })
+        );
+        assert(single instanceof UniqueViolationError, 'single class');
+        assertSame(single.props, ['slug'], 'single props');
+        assertSame(single.group, 'slug', 'single group label');
+      });
+
       await t.step(
         'foreign key: missing parent, referenced parent',
         async () => {

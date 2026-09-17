@@ -581,12 +581,17 @@ export type UniqueKey<Model> = {
     : never;
 }[keyof Model];
 
+// A column's labels — a *set*, because one column can belong to several
+// constraints (`UNIQUE (workspace_id, number)` beside a replica-identity
+// index on `(id, workspace_id)`). The tag carries them as a union, so the
+// two selectors below ask "is this label among them", never "is this label
+// exactly them".
 type UniqueGroupOf<Model, Key extends keyof Model> =
   NonNullable<Model[Key]> extends UniqueTag<infer Group> ? Group : never;
 
-// Columns with the '' label: each is its own single-column unique.
+// Columns carrying the '' label: each is its own single-column unique.
 export type SingleUniqueKey<Model> = {
-  [Key in UniqueKey<Model>]: UniqueGroupOf<Model, Key> extends '' ? Key
+  [Key in UniqueKey<Model>]: '' extends UniqueGroupOf<Model, Key> ? Key
     : never;
 }[UniqueKey<Model>];
 
@@ -597,7 +602,7 @@ export type UniqueGroup<Model> = Exclude<
 >;
 
 export type UniqueGroupKeys<Model, Group extends string> = {
-  [Key in UniqueKey<Model>]: UniqueGroupOf<Model, Key> extends Group ? Key
+  [Key in UniqueKey<Model>]: Group extends UniqueGroupOf<Model, Key> ? Key
     : never;
 }[UniqueKey<Model>];
 

@@ -22,6 +22,18 @@ their own surfaces.
 - `Unique<Type>` declares a single-column unique; `Unique<Type, 'label'>` puts
   the column in a named compound group — columns sharing a label form one
   `UNIQUE (…)` constraint. Column-local, like every existing tag.
+- A column can be in **several** constraints at once, so the label parameter
+  takes a union: `Unique<Type, 'a' | 'b'>` puts it in both groups, and
+  `Unique<Type, '' | 'a'>` makes it its own single-column unique beside a
+  compound one. Every group the column names addresses a row on its own.
+  (Revised 2026-09-17, backlog B49. The original rule was one label per column,
+  on the grounds that overlapping constraints are rare and that union labels
+  would force every group derivation to distribute. Both premises were measured
+  false: cosmo's own `subscription-setup --tenant-key` creates an overlapping
+  index on every tenant-keyed table that already had a business key, and the
+  derivations already distributed — two `extends` changed direction and `Unwrap`
+  needed nothing. Keeping one label made `pull` record groups that are false,
+  e.g. `UNIQUE (a, b)` + `UNIQUE (a, c)` recorded as a group over `b` alone.)
 - `UniqueWhere<Model>` becomes a union of selector branches: the full PK, any
   one single-column unique, or all columns of one compound group. Exactly one
   selector — mixing two, or supplying part of a compound, is a compile error.
@@ -42,9 +54,6 @@ their own surfaces.
 - **No named-object compound spelling** (`{ userTitle: { userId, title } }`).
   Compounds are flat, matching how composite PKs already spell in `UniqueWhere`.
   The group label never appears in the query surface.
-- **No multi-group columns**: a column carries at most one group label.
-  `UNIQUE (a, b)` + `UNIQUE (a, c)` sharing `a` is not expressible — accepted
-  gap.
 - No DDL/index concerns (`NULLS NOT DISTINCT`, partial/functional unique
   indexes, `citext` case-insensitivity) — runtime/introspection scope.
 
@@ -80,7 +89,11 @@ Key selectors follow the `PKeyKey` conventions (`NonNullable` rescues nullable
 unique columns, which a plain `extends` would drop): `UniqueKey<Model>` (all
 tagged keys), `SingleUniqueKey<Model>` (keys whose group is `''`),
 `UniqueGroup<Model>` (the distinct non-`''` labels), and
-`UniqueGroupKeys<Model, G>` (keys in group `G`).
+`UniqueGroupKeys<Model, G>` (keys in group `G`). A column's labels are a
+**set**, so the last two ask membership, not equality —
+`'' extends UniqueGroupOf<…>` and `G extends UniqueGroupOf<…>`. `UniqueGroup`
+already flattens: the mapped type's index access unions the per-key label
+unions, and `Exclude` distributes over the result.
 
 ### `UniqueWhere` (`inputs.ts`)
 
@@ -193,7 +206,7 @@ client.article.create({
 | `connect` scope      | `UniqueWhere` at every connect site; to-many takes an array | `connect` attaches specific rows — a filter that happens to match many is a bug the types can prevent. `disconnect`/`set` keep filter semantics. |
 | `findUnique`         | Not added                                                   | `findOne` covers point reads; scope is tag + `UniqueWhere` + `connect`.                                                                          |
 | Nullable uniques     | Valid selector, `null` stripped from the value              | Postgres allows many NULLs in a unique index (`NULLS DISTINCT`), so `{ col: null }` is not an address. Matches Prisma.                           |
-| Groups per column    | At most one                                                 | Overlapping unique constraints are rare; union labels would force every group derivation to distribute. Accepted expressiveness gap.             |
+| Groups per column    | A union of labels (revised 2026-09-17)                      | Was "at most one"; both premises measured false — `--tenant-key` creates overlaps, the derivations already distributed (B49).                    |
 | `PKey` overlap       | PK implicitly unique; `Unique` on a PK column redundant     | The PK branch always exists; a redundant tag just yields a duplicate branch that collapses. No error machinery.                                  |
 | Tag parameter        | Wide `string` default on the tag, `''` on the tagger        | Same trick as the relation tags: concrete groups must match bare `UniqueTag` in selectors; `''` is the reserved single-column label.             |
 | `Unwrap` handling    | Dedicated infer-`G`-then-strip branch                       | The `infer U & Tag` catch-all cannot strip a parameterized tag (identity matching); without the branch the brand leaks and `create` breaks.      |

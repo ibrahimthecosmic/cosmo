@@ -248,9 +248,10 @@ class Extractor {
         }
         version = name;
       }
-      const uniqueGroup = this.uniqueGroupOf(nonNull);
-      if (uniqueGroup !== undefined) {
-        const label = uniqueGroup === '' ? name : uniqueGroup;
+      // A column can be in several constraints at once, so the tag carries a
+      // union of labels and each one gets the column (B49).
+      for (const group of this.uniqueGroupsOf(nonNull) ?? []) {
+        const label = group === '' ? name : group;
         uniqueGroups.set(label, [...uniqueGroups.get(label) ?? [], name]);
       }
     }
@@ -430,11 +431,12 @@ class Extractor {
     return 'json';
   }
 
-  private uniqueGroupOf(nonNull: ts.Type): string | undefined {
+  /** Every label the column's `Unique` tag carries; `['']` for the tagger's
+   * default and for a non-literal group. */
+  private uniqueGroupsOf(nonNull: ts.Type): string[] | undefined {
     if (!hasProp(nonNull, '__unique')) return undefined;
-    const group = this.propType(nonNull, '__uniqueGroup');
-    const literals = literalsOf(group);
-    return literals[0] ?? '';
+    const literals = literalsOf(this.propType(nonNull, '__uniqueGroup'));
+    return literals.length > 0 ? literals : [''];
   }
 
   private sridOf(nonNull: ts.Type): number | undefined {

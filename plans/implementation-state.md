@@ -273,6 +273,50 @@ landed 2026-09-17** (see below).
   inference site and falls back to the constraint, so the helper is one bound
   function per model.
 
+## A column can be in two unique constraints (backlog B49, 2026-09-17)
+
+`Unique<T, 'label'>` carried one label per column, so a column in two
+constraints kept one of them — and `pull` then wrote down groups that are
+**false**. Measured on a fixture with `UNIQUE (workspace_id, number)` and
+`UNIQUE (workspace_id, slug)`: the old emitter produced
+`ticketWorkspaceNumber: ['number']`, a group claiming uniqueness for a column
+that has none, which `update({ where: { number } })` would then address rows by.
+The tag now takes a **union** of labels.
+
+What the build settled:
+
+- **The limit was a spec decision, and both its premises were false.**
+  `specs/unique.md` had "Groups per column — at most one", because overlaps are
+  rare and unions "would force every group derivation to distribute". Overlaps
+  are not rare: cosmo's own `subscription-setup --tenant-key` creates one on
+  every tenant-keyed table that already had a business key. And nothing had to
+  be taught to distribute — the probe ran **before** any change and showed
+  `Unwrap` strips a union-labelled tag untouched, and `UniqueGroup` already
+  flattens, because the mapped type's index access unions the per-key label
+  unions and `Exclude` distributes over the result. Read a decision's stated
+  reason as a claim to re-measure, not as a settled cost.
+- **Two `extends` in the other direction** are the whole type-layer fix. A
+  column's labels are a set, so membership is the question:
+  `G extends UniqueGroupOf<…>` in `UniqueGroupKeys`, and
+  `'' extends UniqueGroupOf<…>` in `SingleUniqueKey`. The old direction
+  (`UniqueGroupOf<…> extends G`) silently dropped every multi-label column out
+  of every group.
+- **The cache was always right.** It records constraints, not tags, so only the
+  emitted tag and the extraction were lossy — which is also why the member-set
+  reconciliation in `extract.ts` now restores catalog column order instead of
+  falling back to property order.
+- **Emit order is sorted, `''` first**, so the union does not depend on the
+  order the catalog hands constraints over in, and the emitted line stays
+  `deno fmt`-stable when the wrapper breaks it across lines.
+- **A 23505 names its group again.** `errors.ts` needs every column of a
+  violated constraint to resolve before it will name a group; against a
+  truncated group it resolved none, so an overlapped constraint reported no
+  group at all.
+- One degenerate shape changes meaning: `Unique<T, string>` (a wide, non-literal
+  label — the e2e entry file's `nickname`, an entry-authored unique the database
+  does not have) is now a single-column unique in the type layer. The metadata
+  always treated it as one; the two agree now.
+
 ## One place to name the publication (backlog B48, 2026-09-17)
 
 `cosmo.json#publication` is what every CLI command reads; `createClient` could

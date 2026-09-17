@@ -359,6 +359,21 @@ interface Document {
   createdAt: Auto<Date>;
 }
 
+// A column in more than one unique constraint: `workspaceId` is in both
+// compound groups and `slug` is its own single-column unique beside one of
+// them, so each tag carries a union of labels (specs/unique.md; B49). The
+// e2e fixture's `tickets` table is the same shape.
+interface Ticket {
+  id: PKey<Auto<Numeric<number>>>;
+  workspaceId: Unique<
+    Numeric<number>,
+    'ticketWorkspaceNumber' | 'ticketWorkspaceSlug'
+  >;
+  number: Unique<Numeric<number>, 'ticketWorkspaceNumber'>;
+  slug: Unique<string, '' | 'ticketWorkspaceSlug'>;
+  title: string;
+}
+
 export type Models = {
   user: {
     base: ScalarPart<User>;
@@ -435,5 +450,10 @@ export type Models = {
     base: ScalarPart<Document>;
     unwrapped: UnwrapModel<ScalarPart<Document>>;
     withRelations: Document;
+  };
+  ticket: {
+    base: ScalarPart<Ticket>;
+    unwrapped: UnwrapModel<ScalarPart<Ticket>>;
+    withRelations: Ticket;
   };
 };

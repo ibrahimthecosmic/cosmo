@@ -216,6 +216,30 @@ await client.post.update({
 client.post.update({ where: { authorId: 1 }, data: {} });
 ```
 
+A column can belong to more than one constraint — a business key beside the
+replica-identity index `cosmo subscription-setup --tenant-key` creates, say.
+`pull` gives it every label as a union, and each group it names addresses a row
+on its own. `''` is the label for "its own single-column unique", so a column
+can be both:
+
+```ts
+import type { Numeric, PKey, Unique, UniqueWhere } from 'cosmo';
+
+interface Ticket {
+  id: PKey<Numeric<number>>;
+  workspaceId: Unique<Numeric<number>, 'byNumber' | 'bySlug'>;
+  number: Unique<Numeric<number>, 'byNumber'>;
+  slug: Unique<string, '' | 'bySlug'>;
+}
+
+const numbered: UniqueWhere<Ticket> = { workspaceId: 1, number: 7 };
+const slugged: UniqueWhere<Ticket> = { workspaceId: 1, slug: 'ship-it' };
+const alone: UniqueWhere<Ticket> = { slug: 'ship-it' };
+// @ts-expect-error the shared column is half of either group
+const half: UniqueWhere<Ticket> = { workspaceId: 1 };
+void [numbered, slugged, alone, half];
+```
+
 ### Nested writes
 
 | Prisma                                           | cosmo                                                                                 |

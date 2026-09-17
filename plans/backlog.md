@@ -291,37 +291,64 @@ right.
   same commit re-pulled it (B47's `Nullable` on `Assignee`) and regenerated the
   artifact.
 
-### B49 — a column in two unique constraints keeps only one of them
+### B49 — a column in two unique constraints kept only one of them (landed 2026-09-17)
 
 - **Where it came from:** re-pulling `examples/tasks` at the v0.8.0 pin bump
   (2026-09-17), after `subscription-setup --tenant-key workspace_id` had created
   its replica-identity indexes.
-- **What a user hits:** `tasks` has `UNIQUE (workspace_id, number)` and, after
+- **What a user hit:** `tasks` has `UNIQUE (workspace_id, number)` and, after
   `subscription-setup`, a second unique index
   `tasks_cosmo_ri (id,
   workspace_id)`. `workspace_id` belongs to both — but a
-  column carries exactly one `Unique<…, 'group'>` tag, and `emit.ts` keeps one
-  label per column (`keys.uniqueLabels` is a `Map`, so the last writer wins).
-  The base file gets `workspaceId: Unique<FKey<…>, 'tasksWorkspaceIdNumberKey'>`
-  and `id:
-  PKey<Unique<Auto<…>, 'tasksCosmoRi'>>`, so `generate` derives
-  `tasksCosmoRi: ['id']` — a two-column constraint recorded as one column.
-- **Not a correctness bug today, which is why it is filed and not fixed:** the
-  truncated group here happens to be `['id']`, already the primary key, so a
-  lookup through it is still unique and still hits the right row. It is wrong in
-  the metadata and it offers a redundant `UniqueWhere` selector, and the next
-  schema where the surviving member is _not_ a key is where it bites.
-- **Independent of B46–B48** and older than all three: the one-label-per-column
-  shape has been in `emit.ts` since unique groups landed. No test covered a
-  column in two constraints.
-- **Candidate fix:** the tag can only carry one label, so either the emitter
-  picks deliberately (prefer the constraint the column does _not_ already
-  anchor, and emit a comment naming the dropped one) or `UniqueTag` takes a
-  union of labels (`UniqueTag<'a' | 'b'>`) and `UniqueGroupOf` distributes. The
-  second is the real fix and wants a probe first: `UniqueGroup`,
-  `UniqueGroupKeys` and `SingleUniqueKey` all pattern-match the group as a
-  single literal. Pin whichever with a fixture table in two unique constraints —
-  the e2e fixture has none.
+  column carried exactly one `Unique<…, 'group'>` tag, and `emit.ts` kept one
+  label per column (`keys.uniqueLabels` was a `Map`, so the last writer won).
+  `generate` then derived `tasksCosmoRi: ['id']` — a two-column constraint
+  recorded as one.
+- **Filed as "not a correctness bug today", and that was true only of that
+  schema**: the truncated group there was `['id']`, already the primary key. A
+  fixture table with two _overlapping compound_ constraints shows what the shape
+  actually does. `tickets` has `UNIQUE (workspace_id, number)`,
+  `UNIQUE (workspace_id, slug)` and a single-column `UNIQUE (slug)`; run through
+  the old emitter (measured, not argued) it produced
+  `ticketWorkspaceNumber: ['number']` and
+  `ticketWorkspaceSlug:
+  ['workspaceId']` — two groups claiming uniqueness for
+  columns that have none. `client.ticket.update({ where: { number: 3 } })`
+  compiled and addressed rows by a non-unique column.
+- **The spec had pinned the limit as a decision**, not an oversight:
+  `specs/unique.md` "Groups per column — at most one", on the grounds that
+  overlapping constraints are rare and that union labels "would force every
+  group derivation to distribute". Both halves were wrong, and the evidence for
+  each is now in the repo. Overlaps are not rare: cosmo's own
+  `subscription-setup --tenant-key` creates one on every tenant-keyed table that
+  already had a business key. And the derivations already distributed — probed
+  before any change: `Unwrap` strips a union-labelled tag untouched, and
+  `UniqueGroup` already flattened, because the mapped type's index access unions
+  the per-key label unions and `Exclude` distributes over the result.
+- **The fix is two `extends` in the other direction.** A column's labels are a
+  set, so `UniqueGroupKeys` asks `G extends UniqueGroupOf<…>` (is this label
+  among them) instead of the reverse, and `SingleUniqueKey` asks
+  `'' extends UniqueGroupOf<…>`. `emit.ts` collects every label per column and
+  spells them as a union (sorted, `''` first, so the union does not depend on
+  catalog order), and `extract.ts` registers the column under each. The cache
+  was always right — it records constraints, not tags — which is why the
+  member-set reconciliation in `extract.ts` now restores catalog column order
+  instead of falling back to property order.
+- **Consequence beyond the metadata:** `errors.ts` matches a violated
+  constraint's columns against the groups and needs every column to resolve, so
+  a 23505 on an overlapped constraint used to report no group at all. It names
+  it now (`tests/integration/errors_test.ts`, "a column in two groups").
+- **Pinned** at every layer: `tests/type-tests.ts` (the four selectors and the
+  three rejections, on a `Ticket` in `tests/models.ts` mirroring the fixture),
+  `tests/integration/roundtrip_test.ts` (the emitted union, the `'' | label`
+  union, all three groups in the artifact), `errors_test.ts` (the 23505 group
+  label) and `subscription_test.ts` (the original cause end to end: a re-pull
+  after `--tenant-key` keeps the business key beside the identity index).
+- **For the next release:** a consumer whose schema has overlapping constraints
+  re-runs `pull` + `generate` and gains the groups that were missing; a selector
+  that leaned on a _false_ group (a group the old emitter truncated to one
+  column) stops compiling, which is the fix working. `examples/tasks` is
+  re-pulled at the pin bump, as the dogfood items were.
 
 ## Measured (assessment 2026-09-16, `bench/`)
 
@@ -515,22 +542,25 @@ so cosmo returned nulls its types denied and "unassign this task" had no typed
 spelling. B48 followed — the publication name now travels in the artifact, so it
 is configured once. Their records are above, and **the dogfood round is closed**
 — though re-pulling the example at the v0.8.0 pin bump opened **B49**, a
-one-label-per-column limit in the unique-group emitter that is older than all
-three and that nothing had covered. What remains beyond all of them is named in
-the specs' own future-work sections, and **v0.5.0 and v0.6.0 closed most of what
-was there** — relay HA, the persistent replay buffer (closed rather than
-deferred), the Prometheus exposition, the kick endpoint, the step-down endpoint,
-and membership in the relay. Still open: `relay.md` (browser consumers, which
-need a per-user authorization story cosmo does not have), `relay-ha.md` (a warm
-mirror standby, failback and leadership preference, three or more relays),
-`relay-matching.md` (cross-app share groups — relay-side coalescing and
-registration compression are answered in **Measured** above),
-`relay-membership.md` (suppressing exposure marks with an unacknowledged hint,
-membership for relation filters and aggregates, a cross-app key-set union) and
-`read-cache.md` (a shared store — blocked on an admission rule, not an adapter —
-a relay-hosted cache, stale-while-revalidate; byte-accounted bounds are now
-**B44**). Nothing there is load-bearing. The two compression items, and the
-honest gap behind them — the repo had **no benchmark suite**, so every
+one-label-per-column limit in the unique-group emitter that was older than all
+three and that nothing had covered — **landed 2026-09-17**, the day after, and
+with it the backlog's open list is empty again. It cost two `extends` in the
+other direction, and the reason it had stood was a spec decision (`unique.md`,
+"Groups per column") whose two premises the fix measured and falsified. What
+remains beyond all of them is named in the specs' own future-work sections, and
+**v0.5.0 and v0.6.0 closed most of what was there** — relay HA, the persistent
+replay buffer (closed rather than deferred), the Prometheus exposition, the kick
+endpoint, the step-down endpoint, and membership in the relay. Still open:
+`relay.md` (browser consumers, which need a per-user authorization story cosmo
+does not have), `relay-ha.md` (a warm mirror standby, failback and leadership
+preference, three or more relays), `relay-matching.md` (cross-app share groups —
+relay-side coalescing and registration compression are answered in **Measured**
+above), `relay-membership.md` (suppressing exposure marks with an unacknowledged
+hint, membership for relation filters and aggregates, a cross-app key-set union)
+and `read-cache.md` (a shared store — blocked on an admission rule, not an
+adapter — a relay-hosted cache, stale-while-revalidate; byte-accounted bounds
+are now **B44**). Nothing there is load-bearing. The two compression items, and
+the honest gap behind them — the repo had **no benchmark suite**, so every
 performance claim in the specs was an argument rather than a number — are closed
 as of 2026-09-16: `bench/` landed, and what it found is the **Measured** section
 above (B42–B44, plus relay-side coalescing closed on its numbers). Landed

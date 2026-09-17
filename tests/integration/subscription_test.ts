@@ -21,11 +21,14 @@ const FIXTURE = `
 
   -- --tenant-key matrix (org_id is the tenant column):
   CREATE TABLE orgs (id serial PRIMARY KEY, name text NOT NULL);
-  -- provisioned: PK + NOT NULL tenant column
+  -- provisioned: PK + NOT NULL tenant column. Its own business key overlaps
+  -- the identity index we are about to create on (id, org_id) — the shape
+  -- B49 came from.
   CREATE TABLE projects (
     id serial PRIMARY KEY,
     org_id integer NOT NULL REFERENCES orgs (id),
-    title text NOT NULL
+    title text NOT NULL,
+    CONSTRAINT project_org_title UNIQUE (org_id, title)
   );
   -- provisioned from a pre-existing (non-identity) index of our name
   CREATE TABLE invoices (
@@ -665,6 +668,12 @@ test('subscription-setup', async (t) => {
         const cache = readFileSync(join(dir, 'models.base.meta.json'), 'utf8');
         assertContains(cache, '"index:projects_cosmo_ri"');
         assertContains(cache, '"index:invoices_cosmo_ri"');
+        // The identity index puts org_id in a second unique constraint; the
+        // business key it already had survives beside it (B49).
+        assertContains(
+          readFileSync(base, 'utf8'),
+          "orgId: Unique<FKey<Numeric<number>>, 'projectOrgTitle' | 'projectsCosmoRi'>;",
+        );
         rmSync(dir, { recursive: true });
       });
     } finally {

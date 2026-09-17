@@ -111,6 +111,8 @@ import type {
   TranslatableKey,
   TsVector,
   Unique,
+  UniqueGroup,
+  UniqueGroupKeys,
   UniqueKey,
   UniqueWhere,
   Unwrap,
@@ -950,6 +952,41 @@ const _uq7: UniqueWhere<HandleModel> = {
 type _uq8 = Expect<
   Eq<UniqueWhere<{ code: Unique<string>; label: string }>['code'], string>
 >;
+
+// A column can be in more than one unique constraint — a business key beside
+// the replica-identity index `subscription-setup --tenant-key` creates — so
+// the tag carries a union of labels and every group it names still addresses
+// a row (B49). Ticket: (workspaceId, number), (workspaceId, slug), and slug
+// alone; workspaceId is in two groups, slug carries '' beside one.
+type Ticket = Models['ticket']['withRelations'];
+type _uq11 = Expect<
+  Eq<UniqueGroup<Ticket>, 'ticketWorkspaceNumber' | 'ticketWorkspaceSlug'>
+>;
+type _uq12 = Expect<
+  Eq<
+    UniqueGroupKeys<Ticket, 'ticketWorkspaceNumber'>,
+    'workspaceId' | 'number'
+  >
+>;
+type _uq13 = Expect<
+  Eq<UniqueGroupKeys<Ticket, 'ticketWorkspaceSlug'>, 'workspaceId' | 'slug'>
+>;
+type _uq14 = Expect<Eq<SingleUniqueKey<Ticket>, 'slug'>>;
+const _uq15: UniqueWhere<Ticket> = { workspaceId: 1, number: 3 };
+const _uq16: UniqueWhere<Ticket> = { workspaceId: 1, slug: 's' };
+const _uq17: UniqueWhere<Ticket> = { slug: 's' };
+const _uq18: UniqueWhere<Ticket> = { id: 1 };
+// @ts-expect-error the shared column alone is half of either group
+const _uq19: UniqueWhere<Ticket> = { workspaceId: 1 };
+// @ts-expect-error a group's other member alone is not a selector
+const _uq20: UniqueWhere<Ticket> = { number: 3 };
+// A complete group plus another complete selector is still two selectors.
+// @ts-expect-error exactly one (reported at the object, like every mix)
+const _uq21: UniqueWhere<Ticket> = { workspaceId: 1, number: 3, slug: 's' };
+void client.ticket.update({
+  where: { workspaceId: 1, number: 3 },
+  data: { title: 'renamed' },
+});
 
 // Unwrap strips UniqueTag end-to-end: reads, payloads, and general where
 // filters see the plain type (operators stay available on unique columns).

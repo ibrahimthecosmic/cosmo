@@ -233,7 +233,7 @@ function renderModel(
 
   const pk = new Set(table.primaryKey);
   const partitionKey = new Set(table.partitionKey);
-  const uniqueLabels = uniqueLabelByColumn(table);
+  const uniqueLabels = uniqueLabelsByColumn(table);
   const columns: Record<string, CacheColumn> = {};
 
   for (const column of table.columns) {
@@ -308,20 +308,23 @@ function renderModel(
 
 /** Column-level unique labels: a column participating in a single-column
  * unique gets the '' label (its own singleton group); compound-unique columns
- * share the camelCased constraint name. Single-column wins when both apply
- * (the tag carries one label). */
-function uniqueLabelByColumn(table: IntrospectedTable): Map<string, string> {
-  const labels = new Map<string, string>();
+ * share the camelCased constraint name. A column can be in several
+ * constraints at once — `subscription-setup`'s replica-identity index puts
+ * the key columns in one beside whatever they already had — so the labels
+ * travel as a set and the tag spells them as a union (B49). */
+function uniqueLabelsByColumn(table: IntrospectedTable): Map<string, string[]> {
+  const labels = new Map<string, string[]>();
   for (const unique of table.uniques) {
-    if (unique.columns.length > 1) {
-      for (const column of unique.columns) {
-        labels.set(column, camelCase(unique.name));
-      }
+    const label = unique.columns.length === 1 ? '' : camelCase(unique.name);
+    for (const column of unique.columns) {
+      const seen = labels.get(column);
+      if (seen === undefined) labels.set(column, [label]);
+      else if (!seen.includes(label)) seen.push(label);
     }
   }
-  for (const unique of table.uniques) {
-    if (unique.columns.length === 1) labels.set(unique.columns[0], '');
-  }
+  // '' first, then by name — the union reads the same whatever order the
+  // catalog hands the constraints over in.
+  for (const list of labels.values()) list.sort();
   return labels;
 }
 
@@ -334,7 +337,7 @@ function renderColumn(
   keys: {
     pk: Set<string>;
     partitionKey: Set<string>;
-    uniqueLabels: Map<string, string>;
+    uniqueLabels: Map<string, string[]>;
   },
   propOf: (column: string) => string,
 ): {
@@ -401,12 +404,15 @@ function renderColumn(
   if (auto) wrap('Auto');
   if (isFkColumn(table, column.name)) wrap('FKey');
   if (keys.partitionKey.has(column.name)) wrap('PartitionKey');
-  const uniqueLabel = keys.uniqueLabels.get(column.name);
-  if (uniqueLabel !== undefined && !skipTags) {
+  const uniqueLabels = keys.uniqueLabels.get(column.name);
+  if (uniqueLabels !== undefined && !skipTags) {
     imports.push('Unique');
-    type = uniqueLabel === ''
+    // A lone '' is the tagger's own default — spell it by leaving it out.
+    type = uniqueLabels.length === 1 && uniqueLabels[0] === ''
       ? `Unique<${type}>`
-      : `Unique<${type}, '${uniqueLabel}'>`;
+      : `Unique<${type}, ${
+        uniqueLabels.map((label) => `'${label}'`).join(' | ')
+      }>`;
   }
   if (keys.pk.has(column.name)) wrap('PKey');
 

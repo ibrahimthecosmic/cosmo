@@ -238,6 +238,7 @@ import type {
   PlacesBase,
   ProfilesBase,
   RevisionsBase,
+  TicketsBase,
   TrendingArticlesBase,
   UsersBase,
   VideosBase,
@@ -312,6 +313,9 @@ export interface ArticleLabel extends ArticleLabelsBase {}
 export interface Document extends DocumentsBase {
   path: Opaque<'ltree', string[]>;
 }
+// A column in two unique constraints: workspaceId's tag carries both labels
+// (B49). Nothing is re-declared here — the pulled base is the whole model.
+export interface Ticket extends TicketsBase {}
 
 export type Models = {
   user: ModelEntry<User>;
@@ -335,6 +339,7 @@ export type Models = {
   label: ModelEntry<Label>;
   articleLabel: ModelEntry<ArticleLabel>;
   document: ModelEntry<Document>;
+  ticket: ModelEntry<Ticket>;
 };
 `;
 }

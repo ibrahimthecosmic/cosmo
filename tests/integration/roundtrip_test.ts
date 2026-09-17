@@ -52,6 +52,16 @@ test('M1 acceptance: fixture round-trip', async (t) => {
         baseText,
         "authorId: Unique<FKey<Numeric<number>>, 'authorTitle'>;",
       );
+      // A column in two unique constraints carries both labels; a column that
+      // is also its own single-column unique carries '' beside them (B49).
+      assertContains(
+        baseText,
+        "    'ticketWorkspaceNumber' | 'ticketWorkspaceSlug'\n",
+      );
+      assertContains(
+        baseText,
+        "slug: Unique<string, '' | 'ticketWorkspaceSlug'>;",
+      );
       assertContains(baseText, 'occurredAt: PKey<PartitionKey<Date>>;');
       assertContains(
         baseText,
@@ -319,6 +329,22 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       assert(
         metadata.models.user.uniques.nickname?.join() === 'nickname',
         'authored wide-group unique',
+      );
+      // Every constraint a column belongs to survives the tag, so a shared
+      // column lands in both groups instead of the last one written (B49).
+      assert(
+        metadata.models.ticket.uniques.ticketWorkspaceNumber?.join() ===
+          'workspaceId,number',
+        'first overlapping group keeps both columns',
+      );
+      assert(
+        metadata.models.ticket.uniques.ticketWorkspaceSlug?.join() ===
+          'workspaceId,slug',
+        'second overlapping group keeps both columns',
+      );
+      assert(
+        metadata.models.ticket.uniques.slug?.join() === 'slug',
+        "the '' label still means a single-column group of its own",
       );
       const revisionEnum = metadata.enums.revisionTable;
       assert(
