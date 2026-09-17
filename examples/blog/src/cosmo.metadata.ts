@@ -5,6 +5,7 @@ export const metadata = {
   version: 1,
   sourceHash:
     '61125fc89787305cc543354e782538f6a7480c274241c3dd8bfc78e78eed66d4',
+  publication: 'cosmo',
   models: {
     author: {
       table: 'authors',
