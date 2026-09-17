@@ -27,6 +27,27 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.8.0 — 2026-09-17.** What running the thing found. `examples/tasks` — a
+  multi-tenant task tracker run as a fleet of two instances behind one
+  `cosmo relay` — was built because the earlier backlog rounds came from reading
+  the specs against Prisma/Drizzle and from benchmarks, and nothing had yet used
+  cosmo the way an application does. It filed three items and all three are in
+  this release, emptying the backlog's open list. **B46** and **B47** were one
+  sentence down two paths — cosmo said non-null where Postgres says null:
+  `null & Tag` is `never`, so every bare-intersection tagger deleted a
+  `Nullable` it wrapped (and `pull`'s own house order is the destroying one),
+  while `relations.ts` separately hardcoded `nullable: false` for every derived
+  `belongsTo`. Between them an optional relation was mistyped on read and had no
+  typed spelling for "set it to null" at all. **B48** carried
+  `cosmo.json#publication` into the artifact, so the name is configured once
+  instead of twice with the client's default winning silently. **This is a
+  breaking type change**: a nullable FK that read `T` now reads `T | null`, so
+  consumer code stops compiling — which is the fix working, since the runtime
+  always returned the null. Consumers re-run `pull` (optional relations gain
+  `Nullable<…>`) and `generate` (the artifact gains `publication`, but only if
+  they configured one), then delete `subscribe.publication`. Released from a
+  clean checklist on `0dbaeaa`, CI green on all six jobs (run `35178473939`).
+
 - **v0.7.0 — 2026-09-16.** What measurement changed. `bench/` landed — the
   repo's first benchmark suite, and the gap behind every performance claim the
   specs made — and four of its numbers became changes, emptying the backlog's

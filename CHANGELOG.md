@@ -1,5 +1,123 @@
 # Changelog
 
+## v0.8.0 — 2026-09-17
+
+What running the thing found. `examples/tasks` — a multi-tenant task tracker run
+as a fleet of two instances behind one `cosmo relay` — was built because the
+earlier backlog rounds came from reading the specs against Prisma and Drizzle
+and from benchmarks, and nothing had yet used cosmo the way an application does.
+Most of it held. Three things did not, and all three are in this release.
+
+Two of them were the same sentence: **cosmo said non-null where Postgres says
+null**. They reached it down independent paths — the type layer and the pull
+emitter — and between them an optional relation was mistyped on read and had no
+typed spelling for "set it to null" at all.
+
+### Breaking: a nullable column now reads as nullable
+
+**This will fail some compiles, and that is the point.** If a model has a
+nullable column carrying any tag — most commonly a nullable foreign key, i.e.
+every optional relation — its type changes:
+
+```ts
+// models.base.ts, unchanged — what `cosmo pull` has always emitted
+assigneeId: FKey<Nullable<Numeric<number>>>;
+
+// before: number        — and the row came back null anyway
+// after:  number | null
+task.assigneeId + 1; //  now an error, and always was a bug
+```
+
+The runtime never agreed with the old type: the artifact recorded
+`nullable: true` and the decoder returned `null`. The fix is a null guard, not a
+cast — a cast puts back exactly the bug the type was hiding.
+
+Three surfaces move together:
+
+- **Reads** are `T | null`.
+- **`create`** accepts `null`, and the column stays optional.
+- **`update`** accepts `null` — "unassign this row" is now spellable.
+  `UpdatePayload` has always said the disconnect verb was omitted because
+  "nulling the raw FK column already spells it"; until now it did not.
+
+`Result`, `CreatePayload`, `UpdatePayload`, `Where` and `OrderBy` all follow
+from the column type, so each picks this up without a knob.
+
+### Nullability survives tagging (B46)
+
+`null & Tag` reduces to `never` in TypeScript, so every bare-intersection tagger
+deleted a `Nullable` it wrapped — and `pull`'s own documented house order
+(`PKey < Unique < PartitionKey < FKey < Auto < Nullable < carrier`) is the
+destroying one. Tag _order_ silently decided whether a column was nullable:
+`Unwrap<FKey<Nullable<Numeric<number>>>>` was `number`, while
+`Unwrap<Nullable<FKey<Numeric<number>>>>` was `number | null`.
+
+`Auto`, `PKey`, `FKey`, `Custom`, `CustomSql`, `PartitionKey`, `Unique`,
+`Hidden` and `Json` now keep the null arm outside the intersection — the shape
+`DeletedAt` has always had. The two orders are one type, so an entry file may
+spell either.
+
+Every other tagger is unchanged, because none of them could lose a null in the
+first place: `Numeric`, `Enum` and `ScalarList` bound their argument to a type
+`null` does not satisfy, so a nullable argument is a compile error rather than a
+silent drop; `Vector`, the six range taggers and the PostGIS families take no
+wrappable type at all; and `Opaque` carries its type as a phantom on the tag,
+never as an intersection member.
+
+Emitting `Nullable` outermost would have been the cheaper half-fix. It was
+rejected: it repairs the generated file and leaves every hand-written entry file
+in the documented order silently wrong, which is this bug's worst property.
+
+### An optional `belongsTo` is typed optional (B47)
+
+`pull` hardcoded `nullable: false` for every derived `belongsTo`, so
+`include: { Assignee: true }` on an unassigned row returned `null` while
+`task.Assignee.name` type-checked — a TypeError waiting for the first unassigned
+row, blessed by the type layer.
+
+It is now derived: a `belongsTo` is optional exactly when one of its FK columns
+is nullable, which is what Postgres's default MATCH SIMPLE means. **Re-run
+`cosmo pull`** to pick it up; the inverse `HasOne` / `HasOneThrough` rule
+(always optional) is unchanged.
+
+### The publication is named once (B48)
+
+`cosmo.json#publication` is what every CLI command reads — what
+`subscription-setup` creates and what `relay` streams from — but `createClient`
+never saw that file. Its own option was `subscribe.publication`, default
+`'cosmo'`, so an app whose publication is called anything else passed the whole
+CLI pipeline and then failed at the first live query, with an error naming the
+default rather than the mismatch and advising that a _second_ publication be
+created.
+
+`cosmo generate` now carries the name into the artifact as an optional
+`publication` on `CosmoMetadata` (additive; `version: 1` stays), and
+`createClient` uses it when `subscribe.publication` is absent. **Re-run
+`cosmo generate`**, then delete the `subscribe.publication` line — keep it only
+to override the artifact for one deployment.
+
+A project that configured no name leaves the field out rather than writing
+`'cosmo'`: an artifact should not claim a name nobody chose, and defaulting
+would have reported every existing artifact as drift. The field stays out of
+`sourceHash`, which fingerprints the extracted schema; `generate --check`
+catches a change to it anyway, because it diffs the rendered module.
+
+### Upgrading
+
+1. `cosmo pull` — optional relations gain `Nullable<…>`.
+2. `cosmo generate` — the artifact gains `publication`.
+3. Delete `subscribe: { publication }` from `createClient`.
+4. Compile. Every new error is a real null the old types denied; fix each with a
+   guard.
+
+### Example
+
+`examples/tasks` joins the repo — the app that found all three. A server with
+sessions, a tenant boundary, optimistic concurrency and work claiming, run as a
+fleet behind one relay, with `src/drive.ts` asserting what each instance sees.
+It is not wired into CI (it needs a relay process and two app instances); it is
+meant to be run by hand when the relay or the live path changes.
+
 ## v0.7.0 — 2026-09-16
 
 The release measurement wrote. `bench/` landed — the repo's first benchmark
