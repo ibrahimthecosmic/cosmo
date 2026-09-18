@@ -1,0 +1,559 @@
+// Query intake (src/client/model-client.ts): the per-verb step that runs
+// before any member is read — the query a plain object, the verb's required
+// members present, each member the container its key means, and the
+// top-level key set closed with a did-you-mean. Backlog B64/B66/B67.
+//
+// Everything here is a refusal at construction: the client is built over the
+// unit fixture against a driver instance that never connects, and no case
+// awaits the query it builds, so nothing dispatches.
+import { test } from '../runtime.ts';
+import { assert, assertThrowsMessage, METADATA } from './util.ts';
+import { createClient } from '../../src/client/mod.ts';
+
+/** The untyped view of the client: every case here is input the type layer
+ * already rejects, so the suite reaches the runtime the way a JS consumer
+ * or an unvalidated HTTP payload does. */
+type Untyped = Record<
+  string,
+  Record<
+    string,
+    (...args: unknown[]) => { toSQL(): { text: string; params: unknown[] } }
+  >
+>;
+
+const client = createClient({
+  connection: 'postgres://unit:unit@127.0.0.1:1/unit',
+  metadata: METADATA,
+} as never) as unknown as Untyped;
+
+/** One row of an input table: what a caller passes, and the fragment the
+ * refusal must carry. */
+type Row = [label: string, run: () => unknown, expected: string];
+
+function table(name: string, rows: Row[]): void {
+  for (const [label, run, expected] of rows) {
+    assertThrowsMessage(run, expected, `${name}: ${label}`);
+  }
+}
+
+test('intake: the query itself must be a plain object', () => {
+  table('query container', [
+    [
+      'findMany(null)',
+      () => client.user.findMany(null),
+      'cosmo: user.findMany: the query must be an object, got null',
+    ],
+    [
+      "findMany('x')",
+      () => client.user.findMany('x'),
+      'cosmo: user.findMany: the query must be an object, got "x"',
+    ],
+    [
+      'findMany([])',
+      () => client.user.findMany([]),
+      'cosmo: user.findMany: the query must be an object, got an array',
+    ],
+    [
+      'findOne(5)',
+      () => client.user.findOne(5),
+      'cosmo: user.findOne: the query must be an object, got 5',
+    ],
+    [
+      'count(new Date())',
+      () => client.user.count(new Date()),
+      'cosmo: user.count: the query must be an object, got a Date',
+    ],
+    [
+      'create() — no argument at all',
+      () => client.tag.create(),
+      'cosmo: tag.create: the query must be an object, got undefined',
+    ],
+    [
+      'groupBy() — no argument at all',
+      () => client.user.groupBy(),
+      'cosmo: user.groupBy: the query must be an object, got undefined',
+    ],
+  ]);
+});
+
+test('intake: an unknown top-level key is named, with the nearest option', () => {
+  table('unknown option', [
+    [
+      'wher — the typo that used to read the whole table',
+      () => client.user.findMany({ wher: { id: 1 } }),
+      "cosmo: user.findMany: unknown option 'wher' (did you mean 'where'?)",
+    ],
+    [
+      'includes',
+      () => client.user.findMany({ includes: { posts: true } }),
+      "cosmo: user.findMany: unknown option 'includes' (did you mean 'include'?)",
+    ],
+    [
+      'limit on a read',
+      () => client.user.findMany({ limit: 5 }),
+      "cosmo: user.findMany: unknown option 'limit'",
+    ],
+    [
+      'Prisma orderby casing',
+      () => client.user.findMany({ orderby: { id: 'asc' } }),
+      "cosmo: user.findMany: unknown option 'orderby' (did you mean 'orderBy'?)",
+    ],
+    [
+      'a prototype name is a name like any other',
+      () => client.user.findMany({ constructor: 1 }),
+      "cosmo: user.findMany: unknown option 'constructor'",
+    ],
+    [
+      'distinct is not a count knob',
+      () => client.user.count({ distinct: ['id'] }),
+      "cosmo: user.count: unknown option 'distinct'",
+    ],
+    [
+      'select is not a count knob',
+      () => client.user.count({ select: { id: true } }),
+      "cosmo: user.count: unknown option 'select'",
+    ],
+    [
+      'soft is a retired delete spelling (specs/mutations.md)',
+      () => client.post.deleteMany({ where: {}, soft: true }),
+      "cosmo: post.deleteMany: unknown option 'soft'",
+    ],
+    [
+      'orderBy is meaningless on aggregate()',
+      () => client.user.aggregate({ _count: true, orderBy: { id: 'asc' } }),
+      "cosmo: user.aggregate: unknown option 'orderBy'",
+    ],
+    [
+      'cursor pagination is findMany-only',
+      () =>
+        client.user.groupBy({ by: ['role'], _count: true, cursor: { id: 1 } }),
+      "cosmo: user.groupBy: unknown option 'cursor'",
+    ],
+  ]);
+});
+
+test('intake: every member carries the container its key means', () => {
+  table('containers', [
+    [
+      'where: null',
+      () => client.user.findMany({ where: null }),
+      'cosmo: user.findMany: `where` must be an object, got null',
+    ],
+    [
+      "where: 'x' — a string used to walk as an array",
+      () => client.user.findMany({ where: 'x' }),
+      'cosmo: user.findMany: `where` must be an object, got "x"',
+    ],
+    [
+      'select: null',
+      () => client.user.findMany({ select: null }),
+      'cosmo: user.findMany: `select` must be an object, got null',
+    ],
+    [
+      "orderBy: 'id'",
+      () => client.user.findMany({ orderBy: 'id' }),
+      'cosmo: user.findMany: `orderBy` must be an object, got "id"',
+    ],
+    [
+      "include: 'posts'",
+      () => client.user.findMany({ include: 'posts' }),
+      'cosmo: user.findMany: `include` must be an object, got "posts"',
+    ],
+    [
+      "distinct: 'id'",
+      () => client.user.findMany({ distinct: 'id' }),
+      'cosmo: user.findMany: `distinct` must be an array, got "id"',
+    ],
+    [
+      "by: 'role'",
+      () => client.user.groupBy({ by: 'role', _count: true }),
+      'cosmo: user.groupBy: `by` must be an array, got "role"',
+    ],
+    [
+      'data: null on create',
+      () => client.tag.create({ data: null }),
+      'cosmo: tag.create: `data` must be an object, got null',
+    ],
+    [
+      "data: 'x' on update",
+      () => client.tag.update({ where: { id: 1 }, data: 'x' }),
+      'cosmo: tag.update: `data` must be an object, got "x"',
+    ],
+    [
+      'createMany data: {} is not a list of rows',
+      () => client.tag.createMany({ data: {} }),
+      'cosmo: tag.createMany: `data` must be an array of objects, got an object',
+    ],
+    [
+      'createMany data: [null]',
+      () => client.tag.createMany({ data: [null] }),
+      'cosmo: tag.createMany: `data` must be an array of objects, got an array',
+    ],
+    [
+      "withDeleted: 'yes' used to read as true",
+      () => client.post.findMany({ withDeleted: 'yes' }),
+      'cosmo: post.findMany: `withDeleted` must be true or false, got "yes"',
+    ],
+    [
+      'lang: 5 on a translated model',
+      () => client.article.findMany({ lang: 5 }),
+      'cosmo: article.findMany: `lang` must be a non-empty language tag, got 5',
+    ],
+    [
+      "lang: '' on a translated model",
+      () => client.article.findMany({ lang: '' }),
+      'cosmo: article.findMany: `lang` must be a non-empty language tag, got ""',
+    ],
+    [
+      "signal: 'x' used to fail at dispatch, not construction",
+      () => client.user.findMany({ signal: 'x' }),
+      'cosmo: user.findMany: `signal` must be an AbortSignal, got "x"',
+    ],
+    [
+      'signal: {}',
+      () => client.user.findMany({ signal: {} }),
+      'cosmo: user.findMany: `signal` must be an AbortSignal, got an object',
+    ],
+    [
+      'having: 5 on groupBy',
+      () => client.user.groupBy({ by: ['role'], _count: true, having: 5 }),
+      'cosmo: user.groupBy: `having` must be an object, got 5',
+    ],
+    [
+      '_sum: true is not an aggregate block',
+      () => client.post.aggregate({ _sum: true }),
+      'cosmo: post.aggregate: `_sum` must be an object, got true',
+    ],
+  ]);
+});
+
+test('intake: a verb states the members it cannot run without', () => {
+  table('required members', [
+    [
+      'create({})',
+      () => client.tag.create({}),
+      'cosmo: tag.create: `data` is required',
+    ],
+    [
+      'update without data',
+      () => client.tag.update({ where: { id: 1 } }),
+      'cosmo: tag.update: `data` is required',
+    ],
+    [
+      'update without where',
+      () => client.tag.update({ data: { label: 'x' } }),
+      'cosmo: tag.update: `where` is required',
+    ],
+    [
+      'delete({})',
+      () => client.tag.delete({}),
+      'cosmo: tag.delete: `where` is required',
+    ],
+    [
+      'upsert without create',
+      () => client.tag.upsert({ where: { id: 1 }, update: {} }),
+      'cosmo: tag.upsert: `create` is required',
+    ],
+    [
+      'upsert without update',
+      () => client.tag.upsert({ where: { id: 1 }, create: { label: 'x' } }),
+      'cosmo: tag.upsert: `update` is required',
+    ],
+    [
+      'createMany without data',
+      () => client.tag.createMany({}),
+      'cosmo: tag.createMany: `data` is required',
+    ],
+    [
+      'groupBy without by',
+      () => client.user.groupBy({ _count: true }),
+      'cosmo: user.groupBy: `by` is required',
+    ],
+    [
+      '$deleteTranslation without lang — used to surface as a cache invariant',
+      () => client.article.$deleteTranslation({ where: { id: 1 } }),
+      'cosmo: article.$deleteTranslation: `lang` is required',
+    ],
+    [
+      '$translations without where',
+      () => client.article.$translations({}),
+      'cosmo: article.$translations: `where` is required',
+    ],
+  ]);
+});
+
+test('intake: a bulk verb refuses an omitted `where` — B64', () => {
+  // specs/mutations.md: "`where` on bulk — required; all-rows is an explicit
+  // `where: {}`". The runtime read the key as optional and compiled the
+  // table-wide statement.
+  const explicit =
+    '`where: {}` is the explicit spelling for every row (specs/mutations.md';
+  table('bulk where', [
+    [
+      'updateMany without where',
+      () => client.tag.updateMany({ data: { label: 'x' } }),
+      'cosmo: tag.updateMany: `where` is required — ' + explicit,
+    ],
+    [
+      'updateMany with where: undefined',
+      () => client.tag.updateMany({ where: undefined, data: { label: 'x' } }),
+      'cosmo: tag.updateMany: `where` is required — ' + explicit,
+    ],
+    [
+      'updateMany streaming without where',
+      () => client.tag.updateMany({ data: { label: 'x' }, stream: true }),
+      'cosmo: tag.updateMany: `where` is required — ' + explicit,
+    ],
+    [
+      'deleteMany({})',
+      () => client.tag.deleteMany({}),
+      'cosmo: tag.deleteMany: `where` is required — ' + explicit,
+    ],
+    [
+      'deleteMany()',
+      () => client.tag.deleteMany(),
+      'cosmo: tag.deleteMany: the query must be an object, got undefined',
+    ],
+    [
+      'restoreMany without where',
+      () => client.post.restoreMany({}),
+      'cosmo: post.restoreMany: `where` is required — ' + explicit,
+    ],
+  ]);
+  // `where: {}` stays the spelling for every row: it compiles.
+  assert(
+    client.tag.updateMany({ where: {}, data: { label: 'x' } }).toSQL().text
+      .includes('update'),
+    'where: {} still means every row',
+  );
+  assert(
+    client.tag.deleteMany({ where: {} }).toSQL().text.includes('delete'),
+    'deleteMany where: {} still means every row',
+  );
+});
+
+test('intake: a bulk count cannot be projected without `stream`', () => {
+  // specs/mutations.md: "Projections on bulk — `never`-blocked unless
+  // `stream: true`"; the runtime dropped them.
+  table('bulk projection', [
+    [
+      'select without stream',
+      () => client.tag.deleteMany({ where: {}, select: { id: true } }),
+      'cosmo: tag.deleteMany: `select` needs `stream: true`',
+    ],
+    [
+      'include without stream',
+      () => client.tag.createMany({ data: [{ label: 'x' }], include: {} }),
+      'cosmo: tag.createMany: `include` needs `stream: true`',
+    ],
+    [
+      'continueOnError without stream',
+      () =>
+        client.tag.createMany({
+          data: [{ label: 'x' }],
+          continueOnError: true,
+        }),
+      'cosmo: tag.createMany: `continueOnError` needs `stream: true`',
+    ],
+    [
+      "stream: { chunk } is findMany's form, not a mutation stream's",
+      () => client.tag.deleteMany({ where: {}, stream: { chunk: 5 } }),
+      'cosmo: tag.deleteMany: `stream` must be true, got an object',
+    ],
+    [
+      'stream: 5',
+      () => client.tag.deleteMany({ where: {}, stream: 5 }),
+      'cosmo: tag.deleteMany: `stream` must be true, got 5',
+    ],
+  ]);
+});
+
+test('intake: the values a good query carries pass straight through', () => {
+  const signal = new AbortController().signal;
+  assert(
+    client.user.findMany({ signal, where: { id: 1 } }).toSQL().params.length ===
+      1,
+    'a real AbortSignal is a signal',
+  );
+  assert(
+    client.article.findMany({ lang: 'fr' }).toSQL().text.includes('fr'),
+    'a language tag is a non-empty string',
+  );
+  assert(
+    client.post.findMany({ withDeleted: true }).toSQL().text.includes('posts'),
+    'a boolean flag is a boolean',
+  );
+});
+
+test('intake: what arrived is named by kind when printing it would be noise', () => {
+  table('showValue', [
+    [
+      'a function where an object belongs',
+      () => client.user.findMany({ where: () => 1 }),
+      'cosmo: user.findMany: `where` must be an object, got a function',
+    ],
+    [
+      'a bigint page',
+      () => client.user.findMany({ page: 1n, pageSize: 2 }),
+      'cosmo: user.findMany: `page` must be a positive integer, got 1n',
+    ],
+    [
+      'bytes where an object belongs',
+      () => client.user.findMany({ where: new Uint8Array([1]) }),
+      'cosmo: user.findMany: `where` must be an object, got bytes',
+    ],
+    [
+      'a null signal',
+      () => client.user.findMany({ signal: null }),
+      'cosmo: user.findMany: `signal` must be an AbortSignal, got null',
+    ],
+    [
+      'an Infinity page',
+      () => client.user.findMany({ page: Infinity, pageSize: 2 }),
+      'cosmo: user.findMany: `page` must be a positive integer, got Infinity',
+    ],
+  ]);
+});
+
+test('intake: the two pagination modes stay alternatives', () => {
+  table('pagination modes', [
+    [
+      'take without cursor',
+      () => client.user.findMany({ take: 10 }),
+      'cosmo: user.findMany: `take` needs a `cursor`',
+    ],
+    [
+      'skip without cursor',
+      () => client.user.findMany({ skip: 5 }),
+      'cosmo: user.findMany: `skip` needs a `cursor`',
+    ],
+    [
+      'cursor beside page',
+      () =>
+        client.user.findMany({
+          cursor: { id: 1 },
+          take: 5,
+          page: 1,
+          pageSize: 5,
+          orderBy: { id: 'asc' },
+        }),
+      'cosmo: user.findMany: `cursor` cannot be combined with `page`',
+    ],
+    [
+      'cursor beside pageSize',
+      () =>
+        client.user.findMany({
+          cursor: { id: 1 },
+          take: 5,
+          pageSize: 5,
+          orderBy: { id: 'asc' },
+        }),
+      'cosmo: user.findMany: `cursor` cannot be combined with `pageSize`',
+    ],
+  ]);
+});
+
+test('intake: page and pageSize are integers in range', () => {
+  table('pagination values', [
+    [
+      'page: 1.5 used to read page 1.5 (offset 5)',
+      () => client.user.findMany({ page: 1.5, pageSize: 10 }),
+      'cosmo: user.findMany: `page` must be a positive integer, got 1.5',
+    ],
+    [
+      'page: 0 reached the driver as a negative OFFSET',
+      () => client.user.findMany({ page: 0, pageSize: 10 }),
+      'cosmo: user.findMany: `page` must be a positive integer, got 0',
+    ],
+    [
+      'page: -1',
+      () => client.user.findMany({ page: -1, pageSize: 10 }),
+      'cosmo: user.findMany: `page` must be a positive integer, got -1',
+    ],
+    [
+      'page: null',
+      () => client.user.findMany({ page: null, pageSize: 10 }),
+      'cosmo: user.findMany: `page` must be a positive integer, got null',
+    ],
+    [
+      "page: '1'",
+      () => client.user.findMany({ page: '1', pageSize: 10 }),
+      'cosmo: user.findMany: `page` must be a positive integer, got "1"',
+    ],
+    [
+      'page: 1e15 loses integer precision in the offset',
+      () => client.user.findMany({ page: 1e15, pageSize: 100 }),
+      'cosmo: user.findMany: `page` 1000000000000000 × `pageSize` 100 overflows an exact offset',
+    ],
+    [
+      'pageSize: -5 reached the driver as a negative LIMIT',
+      () => client.user.findMany({ page: 1, pageSize: -5 }),
+      'cosmo: user.findMany: `pageSize` must be a non-negative integer, got -5',
+    ],
+    [
+      'pageSize: NaN',
+      () => client.user.findMany({ page: 1, pageSize: NaN }),
+      'cosmo: user.findMany: `pageSize` must be a non-negative integer, got NaN',
+    ],
+    [
+      'skip: -1 beside a cursor',
+      () =>
+        client.user.findMany({
+          cursor: { id: 1 },
+          take: 5,
+          skip: -1,
+          orderBy: { id: 'asc' },
+        }),
+      'cosmo: user.findMany: `skip` must be a non-negative integer, got -1',
+    ],
+    [
+      'skip: 1.5 beside a cursor',
+      () =>
+        client.user.findMany({
+          cursor: { id: 1 },
+          take: 5,
+          skip: 1.5,
+          orderBy: { id: 'asc' },
+        }),
+      'cosmo: user.findMany: `skip` must be a non-negative integer, got 1.5',
+    ],
+    [
+      'groupBy page: 0',
+      () =>
+        client.user.groupBy({
+          by: ['role'],
+          _count: true,
+          page: 0,
+          pageSize: 10,
+        }),
+      'cosmo: user.groupBy: `page` must be a positive integer, got 0',
+    ],
+  ]);
+  // pageSize alone is the first page — the spelling every embed uses.
+  assert(
+    client.user.findMany({ pageSize: 10 }).toSQL().text.endsWith('limit $1'),
+    'pageSize without page still means page one',
+  );
+  assert(
+    client.user.findMany({ page: 1, pageSize: 0 }).toSQL().params[0] === 0,
+    'pageSize 0 is a legal empty window',
+  );
+});
+
+test('intake: $raw needs a builder, $refresh keeps its own guards', () => {
+  assertThrowsMessage(
+    () => client.user.$raw('select 1'),
+    'cosmo: user.$raw: the source must be a function',
+    '$raw source',
+  );
+  assertThrowsMessage(
+    () => client.user.$raw(() => 1, { page: 0, pageSize: 2 }),
+    'cosmo: user.$raw: `page` must be a positive integer, got 0',
+    '$raw pagination',
+  );
+  assertThrowsMessage(
+    () => client.user.$raw(() => 1, { subscribe: true }),
+    "cosmo: user.$raw: unknown option 'subscribe'",
+    '$raw has no live form',
+  );
+});
