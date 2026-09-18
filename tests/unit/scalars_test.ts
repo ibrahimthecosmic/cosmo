@@ -143,6 +143,26 @@ test('scalars: the dimension check runs in the parameter transform', () => {
   assert(compiled !== undefined, 'dimensionless write compiles');
 });
 
+test('scalars: a vector value is a list of numbers before it is measured — B69', () => {
+  // The dimension check read `.length`, so anything else reached it first:
+  // a string measured its characters and a number was `undefined`. The
+  // literal it builds is `[1,2,3]`, so the element type is part of the
+  // contract, not a formality.
+  for (
+    const [label, value] of [
+      ['a string', 'x'],
+      ['a number', 1],
+      ['a list with a non-number in it', [1, 'two', 3]],
+    ] as [string, unknown][]
+  ) {
+    assertThrowsMessage(
+      () => whereSql({ embedding: { dWithin: { from: value, distance: 1 } } }),
+      "column 'embedding' expects an array of numbers",
+      label,
+    );
+  }
+});
+
 test('scalars: writes bind codec text and vector literals cast to the type', () => {
   const created = compileCreate(ctx(), model('document'), {
     data: {

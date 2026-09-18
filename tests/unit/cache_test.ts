@@ -241,7 +241,7 @@ test('cache: the tsvector regconfig marker splits langs with and without a confi
     compileValueCondition(ctx, sql`"t"."search"`, column, { query: 'x' }, [
       'where',
       'search',
-    ]);
+    ], 'doc');
     return shapeKey(
       { where: { search: { query: 'x' } }, lang },
       ctx.rec!.values,

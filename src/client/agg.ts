@@ -261,11 +261,14 @@ function compileHaving(
         if (condition === undefined) continue;
         const cell = aggValue(ctx, scope, key, name, 'native');
         preds.push(
-          compileValueCondition(ctx, cell.expr, cell.column, condition, [
-            ...at,
-            key,
-            name,
-          ]),
+          compileValueCondition(
+            ctx,
+            cell.expr,
+            cell.column,
+            condition,
+            [...at, key, name],
+            scope.model.key,
+          ),
         );
       }
     } else {
