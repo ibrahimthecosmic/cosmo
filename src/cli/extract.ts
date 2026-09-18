@@ -136,7 +136,9 @@ class Extractor {
     }
 
     const models: Record<string, ModelMeta> = {};
-    const docs: Record<string, ModelDocs> = {};
+    // Keyed by model key, and `fields` below by property name — read back in
+    // `classes.ts`, so both are prototype-less (B50).
+    const docs: Record<string, ModelDocs> = Object.create(null);
     for (const handle of this.handles) {
       models[handle.key] = this.extractModel(handle);
       docs[handle.key] = this.extractDocs(handle);
@@ -157,7 +159,7 @@ class Extractor {
    * An entry interface's own doc shadows the base's; a property's doc rides
    * its declaring symbol, so `extends` inherits it for free. */
   private extractDocs(handle: ModelHandle): ModelDocs {
-    const fields: Record<string, string> = {};
+    const fields: Record<string, string> = Object.create(null);
     for (const prop of handle.type.getProperties()) {
       const doc = this.docOf(prop);
       if (doc !== '') fields[prop.getName()] = doc;
@@ -342,7 +344,11 @@ class Extractor {
         decode,
         nullable: cached.nullable,
         auto: cached.auto || hasProp(nonNull, '__auto'),
-        generated: cached.generated,
+        // The tag counts as well as the cache: an entry may declare a
+        // trigger-maintained column `Generated<…>` to say cosmo must never
+        // write it, the same way `Auto` opts a column out of required
+        // (B52).
+        generated: cached.generated || hasProp(nonNull, '__generated'),
         ...(srid !== undefined ? { srid } : {}),
         ...(dims !== undefined ? { dims } : {}),
         ...(hasProp(nonNull, '__hidden') ? { hidden: true } : {}),

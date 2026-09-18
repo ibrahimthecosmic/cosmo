@@ -4,6 +4,7 @@ import type {
   Auto,
   BelongsTo,
   FKey,
+  Generated,
   HasMany,
   Json,
   JsonPure,
@@ -31,6 +32,7 @@ export interface CommentsBase {
   authorId: FKey<Numeric<number>>;
   body: string;
   createdAt: Auto<Date>;
+  bodyLength: Generated<Nullable<Numeric<number>>>;
 
   Author: BelongsTo<AuthorsBase, 'id', 'Comments', CommentsBase, 'authorId'>;
   Post: BelongsTo<PostsBase, 'id', 'Comments', CommentsBase, 'postId'>;

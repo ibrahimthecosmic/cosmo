@@ -149,6 +149,13 @@ const client = createClient({ connection, metadata, custom: customConfig });
   decode plan per model), and caches them on the client. "Loaded once" is a
   property of module import + client construction — there is no reload path; new
   metadata means a new client.
+- The lookup records a caller's keys index — a model's `columns` and
+  `relations`, the model map itself, a polymorphic discriminator's `map` — are
+  built **prototype-less**. A plain object answers `relations['toString']` with
+  `Object.prototype`'s method, which reads as a hit and sends the compiler down
+  the relation branch; with no prototype every `x[prop] !== undefined` lookup in
+  the client is exact, and a key that is not a column is reported as one
+  (backlog B50).
 - The `Models` type-registration (`ModelsCombined`) and the metadata are emitted
   by the same `generate` run, so the type-level and value-level schemas cannot
   drift from each other — only from the DB, which `pull` owns.

@@ -9,6 +9,7 @@ import type {
   DeletedAt,
   Enum,
   FKey,
+  Generated,
   GeoArg,
   Geography,
   Geometry,
@@ -374,6 +375,19 @@ interface Ticket {
   title: string;
 }
 
+// Stored generated columns (specs/generated-columns.md, backlog B52): the
+// database computes them, so no payload may write one. Both tag orders are
+// spelled, like the nullable columns above — a tagger never decides
+// nullability (B46).
+interface Invoice {
+  id: PKey<Auto<Numeric<number>>>;
+  quantity: Numeric<number>;
+  unitPrice: Decimal;
+  total: Generated<Nullable<Decimal>>;
+  reference: Nullable<Generated<string>>;
+  slug: Generated<Unique<string>>;
+}
+
 export type Models = {
   user: {
     base: ScalarPart<User>;
@@ -455,5 +469,10 @@ export type Models = {
     base: ScalarPart<Ticket>;
     unwrapped: UnwrapModel<ScalarPart<Ticket>>;
     withRelations: Ticket;
+  };
+  invoice: {
+    base: ScalarPart<Invoice>;
+    unwrapped: UnwrapModel<ScalarPart<Invoice>>;
+    withRelations: Invoice;
   };
 };

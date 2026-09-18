@@ -43,6 +43,13 @@ export type DeletedAtTag = { __deletedAt: true };
 // writes them, and an entry re-declares a pulled `Auto<…>` column with them.
 export type UpdatedAtTag = { __updatedAt: true };
 export type VersionTag = { __version: true };
+// Stored generated columns (specs/generated-columns.md): the database
+// computes the value from other columns and refuses every write to it —
+// 428C9, on insert and on update alike. `Auto` means "optional on create";
+// this means "not yours to write at all", so it is its own tag and the
+// payloads drop the column (backlog B52). `pull` emits it for
+// `attgenerated <> ''`.
+export type GeneratedTag = { __generated: true };
 // Hidden columns (specs/hidden-columns.md): a first-class column no default
 // projection reads — orthogonal to every other tag, so it composes by
 // intersection and leaves the column's family, operators and carrier alone.
@@ -231,6 +238,7 @@ export type Tag =
   | DeletedAtTag
   | UpdatedAtTag
   | VersionTag
+  | GeneratedTag
   | HiddenTag
   | DecimalTag
   | UuidTag
@@ -396,6 +404,12 @@ export type DeletedAt<Type extends Date = Date> = Nullable<
 // `ifVersion`. Both include AutoTag: the caller never writes them, and the
 // entry's re-declaration must be a subtype of the pulled `Auto<…>` column.
 export type UpdatedAt<Type extends Date = Date> = Type & UpdatedAtTag & AutoTag;
+// A stored generated column — the database's own value. AutoTag rides along
+// so an entry may still re-declare a pulled `Auto<…>` column, and because a
+// generated column is by definition defaulted; the payload types drop it
+// through `GeneratedKey`, Auto half included. Unlike UpdatedAt / Version it
+// takes any carrier, so it is null-preserving (`Tagged`, B46).
+export type Generated<Type> = Tagged<Type, GeneratedTag & AutoTag>;
 export type Version<Type extends number = number> =
   & Numeric<Type>
   & VersionTag
@@ -562,6 +576,12 @@ export type DeletedAtKey<Model> = {
 // like DeletedAt; `[VersionKey<M>] extends [never]` gates `ifVersion`.
 export type UpdatedAtKey<Model> = KeyOfType<Model, UpdatedAtTag>;
 export type VersionKey<Model> = KeyOfType<Model, VersionTag>;
+// Nullable-tagged like any other column, so the `NonNullable` rescue spells
+// it out rather than leaning on KeyOfType's optional-property fallback.
+export type GeneratedKey<Model> = {
+  [Key in keyof Model]: NonNullable<Model[Key]> extends GeneratedTag ? Key
+    : never;
+}[keyof Model];
 
 // Hidden columns (specs/hidden-columns.md): subtracted from the default row
 // shape, nothing else. `NonNullable` rescue as usual — a nullable hidden
@@ -625,7 +645,8 @@ type UntranslatableTag =
   | TsVectorTag
   | DeletedAtTag
   | UpdatedAtTag
-  | VersionTag;
+  | VersionTag
+  | GeneratedTag;
 
 // `NonNullable` rescue as usual (nullable translated columns stay legal).
 export type TranslatableKey<Model> = {

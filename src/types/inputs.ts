@@ -14,6 +14,7 @@ import type {
   Enum,
   FKeyKey,
   FKeyPart,
+  GeneratedKey,
   GeographyTag,
   GeometryTag,
   GeoSubtype,
@@ -547,6 +548,7 @@ export type CreatePayload<
     | CustomSqlKey<Model>
     | FKeyKey<Model>
     | DeletedAtKey<Model>
+    | GeneratedKey<Model>
     | TsVectorKey<Model>
     | UpdatedAtKey<Model>
     | VersionKey<Model>
@@ -568,7 +570,10 @@ export type CreatePayload<
   // Auto half — cosmo owns them (specs/timestamps-versions.md).
   & Partial<
     UnwrapModel<
-      Omit<AutoPart<Model>, UpdatedAtKey<Model> | VersionKey<Model>>
+      Omit<
+        AutoPart<Model>,
+        UpdatedAtKey<Model> | VersionKey<Model> | GeneratedKey<Model>
+      >
     >
   >
   & Partial<UnwrapModel<FKeyPart<Model>>>
@@ -682,6 +687,7 @@ export type UpdatePayload<
       | CustomKey<Model>
       | CustomSqlKey<Model>
       | DeletedAtKey<Model>
+      | GeneratedKey<Model>
       | TsVectorKey<Model>
       | UpdatedAtKey<Model>
       | VersionKey<Model>

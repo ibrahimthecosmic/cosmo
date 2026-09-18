@@ -129,6 +129,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
         FROM pg_inherits inh
           JOIN pg_class cc ON inh.inhrelid = cc.oid
         WHERE inh.inhparent = c.oid
+          AND cc.relispartition
       ) partition_info ON true
       -- Partition key columns (specs/partitions.md — PartitionKey tags)
       LEFT JOIN LATERAL (
@@ -217,6 +218,36 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
       )
   `;
   return rows.map((r) => r._ as IntrospectedTable);
+}
+
+/** Legacy inheritance children (`CREATE TABLE … INHERITS (…)`), which
+ * `introspectTables` skips along with partition children — the same
+ * `pg_inherits` filter covers both. A partition surfaces through its
+ * parent's `partitions` list and its parent's model; an inheritance child
+ * has neither, so `pull` says so rather than dropping it in silence
+ * (backlog B55). */
+export async function introspectInherited(
+  sql: Sql,
+): Promise<{ schema: string; name: string; parent: string }[]> {
+  const rows = await sql<{ schema: string; name: string; parent: string }[]>`
+    SELECT n.nspname AS schema, c.relname AS name, p.relname AS parent
+    FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_inherits inh ON inh.inhrelid = c.oid
+      JOIN pg_class p ON p.oid = inh.inhparent
+    WHERE NOT c.relispartition
+      AND c.relkind IN ('r', 'p')
+      AND n.nspname NOT LIKE 'pg_%'
+      AND n.nspname <> 'information_schema'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend dep
+        WHERE dep.classid = 'pg_class'::regclass
+          AND dep.objid = c.oid
+          AND dep.deptype = 'e'
+      )
+    ORDER BY n.nspname, c.relname
+  `;
+  return rows.map((row) => ({ ...row }));
 }
 
 /** User-defined enums and domains. */

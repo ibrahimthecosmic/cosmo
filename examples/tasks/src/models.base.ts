@@ -29,7 +29,10 @@ export interface CommentsBase {
 
 export interface LabelsBase {
   id: PKey<Unique<Auto<Numeric<number>>, 'labelsCosmoRi'>>;
-  workspaceId: Unique<FKey<Numeric<number>>, 'labelsWorkspaceIdNameKey'>;
+  workspaceId: Unique<
+    FKey<Numeric<number>>,
+    'labelsCosmoRi' | 'labelsWorkspaceIdNameKey'
+  >;
   name: Unique<string, 'labelsWorkspaceIdNameKey'>;
   color: Auto<string>;
 
@@ -77,7 +80,10 @@ export interface TaskLabelsBase {
 /** One unit of work inside a workspace. */
 export interface TasksBase {
   id: PKey<Unique<Auto<Numeric<number>>, 'tasksCosmoRi'>>;
-  workspaceId: Unique<FKey<Numeric<number>>, 'tasksWorkspaceIdNumberKey'>;
+  workspaceId: Unique<
+    FKey<Numeric<number>>,
+    'tasksCosmoRi' | 'tasksWorkspaceIdNumberKey'
+  >;
   /** Per-workspace sequential number shown in the UI (WS-12). */
   number: Unique<Numeric<number>, 'tasksWorkspaceIdNumberKey'>;
   title: string;

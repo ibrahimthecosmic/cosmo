@@ -165,18 +165,44 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
      emission, `Auto`-like payload exclusion),
    - `relreplident` (+ identity index) per table → recorded into metadata by the
      next `generate` run (`subscriptions.md` precision selection).
+
+   Partition children never become models — they surface through their parent's
+   `partitions` list (`partitions.md`). A **legacy inheritance child**
+   (`CREATE TABLE … INHERITS (…)`, no `relispartition`) is not modeled either,
+   and `pull` warns once per child naming its parent: a child does not inherit
+   the parent's primary key, so `id` is not unique across the hierarchy and no
+   model could address one row (backlog B55).
 2. Map PG types → tag spellings (`scalars.md` families, `Enum<T>` for emitted
    enum types, range flavors, PostGIS types with SRID from `geometry_columns`,
-   `ScalarList` for arrays, `Json` as `Json<unknown>` for the user to narrow,
-   pgvector `Vector<n>`, and `Opaque<'<pgtype>'>` for everything else —
-   `extensible-scalars.md`).
+   `ScalarList` for arrays — `text`/`uuid`/numeric/boolean elements, the
+   `PGScalar` bound — `Json` as `Json<unknown>` for the user to narrow, pgvector
+   `Vector<n>`, and `Opaque<'<pgtype>'>` for everything else —
+   `extensible-scalars.md`). The input is `format_type()` output, so a typmod
+   spelled in words is still the same family (`interval year to month` is
+   `Interval`), and a **user type whose name shadows a built-in**
+   (`CREATE TYPE json AS ENUM …` in `public`, which an unqualified column
+   resolves to) maps as the user's type, not the built-in. A column with
+   `attgenerated <> ''` is `Generated<…>` rather than `Auto<…>`
+   (`generated-columns.md`).
 3. Derive relations from FKs: `BelongsTo` on the FK side, `HasMany`/`HasOne`
    (unique FK ⇒ `HasOne`) inverses, join-table detection for `HasManyThrough`
-   pairs (two-FK tables; emitted alongside, not instead of, the direct
-   relations). A to-one `Ref` is `Nullable<…>` when the related row may be
-   absent: always for a `HasOne`/`HasOneThrough` inverse, and for a `BelongsTo`
-   exactly when one of its FK columns is nullable — Postgres's default MATCH
-   SIMPLE satisfies the constraint with no referenced row at all (backlog B47).
+   pairs (emitted alongside, not instead of, the direct relations). A join table
+   has exactly two FKs and a key over them: either its primary key is made of FK
+   columns, or it has a surrogate key and a unique constraint over exactly the
+   two — the shape Rails, Django and most hand-written schemas produce (backlog
+   B53). Naming: a `BelongsTo` drops the referenced column's suffix (`user_id` →
+   `User`, and `warehouse_code` → `warehouses(code)` → `Warehouse`), falling
+   back to the target model's name **singularized** — the relation holds one
+   row. An inverse takes the owner's model name, pluralized for a `HasMany`, and
+   the `Via<belongsToProp>` form whenever the plain name would be ambiguous:
+   several FKs share it, a `BelongsTo` on the same model already claims it
+   (backlog B54 — two properties of one name do not compile), or the relation
+   points at its own model (`categories.parent_id` gives `Parent` and
+   `CategoriesViaParent`, never `Categories`). A to-one `Ref` is `Nullable<…>`
+   when the related row may be absent: always for a `HasOne`/`HasOneThrough`
+   inverse, and for a `BelongsTo` exactly when one of its FK columns is nullable
+   — Postgres's default MATCH SIMPLE satisfies the constraint with no referenced
+   row at all (backlog B47).
 4. Emit base file (+ entry-file scaffold stubs), `deno fmt`-clean. Database
    comments (`COMMENT ON TABLE / COLUMN / TYPE`, read as `obj_description` /
    `col_description`) become `/** … */` JSDoc on the interface, the property and
@@ -188,6 +214,16 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
 Naming: tables → PascalCase interfaces, columns → camelCase properties, with the
 original names preserved in the mapping `generate` writes into metadata — the TS
 side never needs to match DB spelling.
+
+A Postgres identifier is not a TypeScript identifier, and emitted code must
+still parse (backlog B51). A **property** position — an interface member, a
+class field, a `Models` key — is quoted when it is not a TS identifier
+(`'2faEnabled'`, `'order#'`, `''` for a column named `"_"`); a **type** position
+— an interface, a type alias, a class — cannot be quoted, so every rejected
+character becomes `_` and a name that cannot start an identifier gains a leading
+one (`"2023_archive"` → `_2023ArchiveBase`). Emitted names also dodge the names
+their own file imports: an enum alias dodges the type layer's (`Json` →
+`JsonEnum`), an entry name dodges the scaffold's (`ModelEntry` → `ModelEntry_`).
 
 ### `cosmo generate`
 

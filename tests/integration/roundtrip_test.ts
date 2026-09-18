@@ -109,7 +109,7 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       // The hasOne inverse keeps its own null (it never depended on the FK).
       assertContains(
         flatBase,
-        "Profiles: HasOne<Nullable<ProfilesBase>, 'Users'>;",
+        "Profiles: HasOne<Nullable<ProfilesBase>, 'User'>;",
       );
       assertContains(baseText, 'UsersViaFriendShipsFriend: HasManyThrough<');
       assertContains(baseText, 'UsersViaFriendShipsUser: HasManyThrough<');

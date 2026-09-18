@@ -17,6 +17,37 @@ export function camelCase(name: string): string {
   return pascal.charAt(0).toLowerCase() + pascal.slice(1);
 }
 
+// Postgres identifiers are not TypeScript identifiers: `"2fa_enabled"`,
+// `"order#"` and `"_"` are all legal columns, and the first two are legal
+// table names too (backlog B51). Emitted code has to say them anyway, so
+// property positions quote and type positions sanitize.
+const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/** A name in a property position — an interface member, a class field, an
+ * object key. Bare when TypeScript would accept it, single-quoted (fmt's
+ * quote style) otherwise; `''` is a legal property name, which is what a
+ * column named `"_"` camelCases to. */
+export function propertyName(name: string): string {
+  return IDENTIFIER.test(name)
+    ? name
+    : `'${name.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`;
+}
+
+/** A name in a class-field position. The `propertyName` rule, with one
+ * exception TypeScript enforces: a class may not declare a field called
+ * `constructor`, and the computed form is the spelling it accepts. */
+export function classFieldName(name: string): string {
+  return name === 'constructor' ? `['${name}']` : propertyName(name);
+}
+
+/** A name in a type position — an interface, a type alias, a class. These
+ * cannot be quoted, so every character TypeScript rejects becomes `_` and a
+ * name that cannot *start* an identifier gains a leading one. */
+export function typeName(name: string): string {
+  const cleaned = name.replaceAll(/[^A-Za-z0-9_$]/g, '_');
+  return /^[A-Za-z_$]/.test(cleaned) ? cleaned : `_${cleaned}`;
+}
+
 /** Naive pluralizer for generated relation names — deterministic, not
  * clever. Names that already look plural (trailing `s` that isn't `ss`, the
  * norm for plural table names) pass through unchanged so `Users` never
@@ -31,9 +62,11 @@ export function pluralize(name: string): string {
 /** Model naming (specs/cli.md): PascalCase table, non-`public` schemas
  * prefixed to keep cross-schema homonyms distinct. */
 export function modelName(schema: string, table: string): string {
-  return schema === 'public'
-    ? pascalCase(table)
-    : pascalCase(schema) + pascalCase(table);
+  return typeName(
+    schema === 'public'
+      ? pascalCase(table)
+      : pascalCase(schema) + pascalCase(table),
+  );
 }
 
 // English singularizer for the entry-file scaffold (specs/cli.md): base
@@ -162,7 +195,13 @@ export function singularize(name: string): string {
 /** Entry-file names for the scaffold, keyed by base model name: singularized,
  * falling back to the table-literal name when the singular is another model's
  * literal name (`post` + `posts`) or two models share a singular. */
-export function entryNames(models: string[]): Map<string, string> {
+export function entryNames(
+  models: string[],
+  /** Names the scaffold's own imports claim (`ModelEntry`, `View`,
+   * `MaterializedView`): an entry interface that takes one of them writes a
+   * file whose import conflicts with its own declaration. */
+  reserved: ReadonlySet<string> = new Set(),
+): Map<string, string> {
   const literal = new Set(models);
   const singulars = models.map((name) => [name, singularize(name)] as const);
   const claims = new Map<string, number>();
@@ -170,12 +209,17 @@ export function entryNames(models: string[]): Map<string, string> {
     claims.set(singular, (claims.get(singular) ?? 0) + 1);
   }
   return new Map(
-    singulars.map(([name, singular]) => [
-      name,
-      singular === name ||
-        (!literal.has(singular) && claims.get(singular) === 1)
-        ? singular
-        : name,
-    ]),
+    singulars.map(([name, singular]) => {
+      // `singularize` walks PascalCase words, so it drops a leading `_` a
+      // sanitized model name needed — re-sanitize the result.
+      let chosen = typeName(
+        singular === name ||
+          (!literal.has(singular) && claims.get(singular) === 1)
+          ? singular
+          : name,
+      );
+      while (reserved.has(chosen)) chosen = `${chosen}_`;
+      return [name, chosen];
+    }),
   );
 }

@@ -127,6 +127,14 @@
           "nullable": false,
           "auto": true,
           "generated": false
+        },
+        "bodyLength": {
+          "column": "body_length",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": true,
+          "auto": true,
+          "generated": true
         }
       },
       "primaryKey": [

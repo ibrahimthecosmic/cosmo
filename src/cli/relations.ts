@@ -2,7 +2,7 @@
 // the FK side, `HasOne`/`HasMany` inverses (unique FK ⇒ HasOne), and
 // join-table through pairs — emitted alongside, not instead of, the direct
 // relations.
-import { pascalCase, pluralize } from './naming.ts';
+import { pascalCase, pluralize, singularize } from './naming.ts';
 import type { IntrospectedTable } from './introspect.ts';
 
 export interface DerivedRelation {
@@ -60,6 +60,9 @@ export function deriveRelations(
 
   // Pass 1 — one FkRecord per FK, with belongsTo prop names deduped per owner.
   const fks: FkRecord[] = [];
+  /** Names each model's own belongsTo props have claimed — an inverse
+   * landing on one of them would declare the property twice (B54). */
+  const belongsToProps = new Map<string, Set<string>>();
   for (const info of infos.values()) {
     const sorted = [...info.table.foreignKeys].sort((a, b) =>
       Object.keys(a.columns).join(',').localeCompare(
@@ -67,12 +70,17 @@ export function deriveRelations(
       )
     );
     const taken = new Set<string>();
+    belongsToProps.set(info.modelName, taken);
     for (const fk of sorted) {
       const target = infos.get(`${fk.schema}.${fk.table}`);
       if (target === undefined) continue;
       const columnPairs = Object.entries(fk.columns);
       const localColumns = columnPairs.map(([local]) => local);
-      let prop = belongsToName(localColumns, target.modelName);
+      let prop = belongsToName(
+        localColumns,
+        columnPairs.map(([, foreign]) => foreign),
+        target.modelName,
+      );
       while (taken.has(prop)) prop = `${prop}Ref`;
       taken.add(prop);
       fks.push({
@@ -108,10 +116,15 @@ export function deriveRelations(
       const base = fk.inverseKind === 'hasOne'
         ? fk.owner.modelName
         : pluralize(fk.owner.modelName);
-      // nameCount was filled for every base in the loop above.
-      fk.inverseProp = (nameCount.get(base) as number) > 1
-        ? `${base}Via${fk.belongsToProp}`
-        : base;
+      // The `Via` form when the plain name would be ambiguous or wrong:
+      // several FKs share it, a belongsTo on the target already claims it
+      // (B54), or the relation points at its own model, where the plain
+      // name is the model's own (`Categories.Categories` for the children
+      // of a `parent_id` — B56).
+      const contested = (nameCount.get(base) as number) > 1 ||
+        belongsToProps.get(fk.target.modelName)?.has(base) === true ||
+        fk.owner.modelName === fk.target.modelName;
+      fk.inverseProp = contested ? `${base}Via${fk.belongsToProp}` : base;
     }
   }
 
@@ -158,13 +171,20 @@ export function deriveRelations(
   const throughRels: { model: string; rel: DerivedRelation }[] = [];
   for (const info of infos.values()) {
     const joinFks = fks.filter((fk) => fk.owner === info);
-    if (joinFks.length !== 2 || info.table.primaryKey.length === 0) continue;
+    if (joinFks.length !== 2) continue;
     const fkColumns = new Set(
       joinFks.flatMap((fk) => fk.columnPairs.map(([local]) => local)),
     );
-    if (!info.table.primaryKey.every((column) => fkColumns.has(column))) {
-      continue;
-    }
+    // Either the primary key is made of FK columns, or — the shape Rails,
+    // Django and most hand-written schemas produce — the table has a
+    // surrogate key and a unique constraint over exactly the two FKs (B53).
+    const keyedByFks = info.table.primaryKey.length > 0 &&
+      info.table.primaryKey.every((column) => fkColumns.has(column));
+    const uniqueOverFks = info.table.uniques.some((unique) =>
+      unique.columns.length === fkColumns.size &&
+      unique.columns.every((column) => fkColumns.has(column))
+    );
+    if (!keyedByFks && !uniqueOverFks) continue;
     for (
       const [near, far] of [[joinFks[0], joinFks[1]], [
         joinFks[1],
@@ -231,13 +251,29 @@ export function deriveRelations(
   return out;
 }
 
-/** `user_id` → `User`; compound/unsuffixed FKs fall back to the target name. */
-function belongsToName(localColumns: string[], targetModel: string): string {
+/** `user_id` → `User`, and `warehouse_code` → `warehouses(code)` → also
+ * `Warehouse`: the referenced column is the suffix to drop, which is `id`
+ * only when the FK points at a surrogate key. A compound or unsuffixed FK
+ * falls back to the target model's name, singularized — the relation holds
+ * one row, so a plural there reads as a list that isn't (B56). */
+function belongsToName(
+  localColumns: string[],
+  foreignColumns: string[],
+  targetModel: string,
+): string {
   if (localColumns.length === 1) {
-    const stripped = /^(.+?)(?:_id|Id|_fk)$/.exec(localColumns[0]);
-    if (stripped !== null) return pascalCase(stripped[1]);
+    const local = localColumns[0];
+    const stripped = /^(.+?)(?:_id|Id|_fk)$/.exec(local);
+    // `||`: a column named exactly `_id` strips to nothing.
+    if (stripped !== null) {
+      return pascalCase(stripped[1]) || singularize(targetModel);
+    }
+    const suffix = `_${foreignColumns[0]}`;
+    if (local.length > suffix.length && local.endsWith(suffix)) {
+      return pascalCase(local.slice(0, -suffix.length));
+    }
   }
-  return targetModel;
+  return singularize(targetModel);
 }
 
 /** True when any of `columns` is nullable — the FK reference is then optional

@@ -28,7 +28,12 @@ import {
   scopeFrom,
   softDeletePredicate,
 } from './context.ts';
-import { columnOf, defaultProjected, type RuntimeModel } from './schema.ts';
+import {
+  columnOf,
+  defaultProjected,
+  relationOf,
+  type RuntimeModel,
+} from './schema.ts';
 import {
   compileFieldCondition,
   compileWhere,
@@ -110,6 +115,9 @@ export function selectionOf(
     if (prop === '_count') {
       selection.count = { arg: value, at: [...at, 'include', '_count'] };
     } else {
+      // An include key can only be a relation — there is no column arm to
+      // fall through to, so this is where an unknown one is caught (B50).
+      relationOf(model, prop);
       selection.relations.push({
         prop,
         arg: value,

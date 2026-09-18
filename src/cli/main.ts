@@ -349,6 +349,7 @@ function pullOptions(
     exclude: [config.migrations?.table ?? DEFAULT_MIGRATIONS_TABLE],
     importSource: values.import ?? config.import ?? 'cosmo',
     log: console.log,
+    warn: console.error,
   };
 }
 

@@ -4,8 +4,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import postgres from 'postgres';
-import { introspectTables, introspectTypes } from './introspect.ts';
-import { emitPull, renderEntryAppendix, renderEntryScaffold } from './emit.ts';
+import {
+  introspectInherited,
+  introspectTables,
+  introspectTypes,
+} from './introspect.ts';
+import {
+  emitPull,
+  ENTRY_IMPORTS,
+  renderEntryAppendix,
+  renderEntryScaffold,
+} from './emit.ts';
 import { entryNames } from './naming.ts';
 
 export interface PullOptions {
@@ -24,20 +33,35 @@ export interface PullOptions {
   exclude: string[];
   importSource: string;
   log: (line: string) => void;
+  warn: (line: string) => void;
 }
 
 export async function pull(options: PullOptions): Promise<void> {
   const sql = postgres(options.url, { prepare: false });
   try {
-    const [allTables, allTypes] = await Promise.all([
+    const [allTables, allTypes, inherited] = await Promise.all([
       introspectTables(sql),
       introspectTypes(sql),
+      introspectInherited(sql),
     ]);
+    const wanted = (schema: string, name: string) =>
+      (options.schemas.length === 0 || options.schemas.includes(schema)) &&
+      !options.exclude.includes(name);
     const tables = allTables.filter((table) =>
-      (options.schemas.length === 0 ||
-        options.schemas.includes(table.schema)) &&
-      !options.exclude.includes(table.name)
+      wanted(table.schema, table.name)
     );
+    // Legacy inheritance is not partitioning and cosmo does not model it:
+    // a child does not inherit its parent's primary key, so `id` is not
+    // unique across the hierarchy and no model could address one row. Say
+    // which tables that cost, rather than leaving them missing (B55).
+    for (const child of inherited) {
+      if (!wanted(child.schema, child.name)) continue;
+      options.warn(
+        `cosmo pull: skipped ${child.schema}.${child.name} — it inherits ` +
+          `${child.schema}.${child.parent} (cosmo models declarative ` +
+          `partitions, not table inheritance)`,
+      );
+    }
     const types = options.schemas.length === 0
       ? allTypes
       : allTypes.filter((type) => options.schemas.includes(type.schema));
@@ -86,7 +110,7 @@ export async function pull(options: PullOptions): Promise<void> {
     const importFrom = relativeImport(options.entryPath, entryImportPath);
     // Stubs are singular (`User extends UsersBase`); collisions keep the
     // table-literal name (naming.ts#entryNames).
-    const names = entryNames(emitted.models);
+    const names = entryNames(emitted.models, ENTRY_IMPORTS);
     if (!existsSync(options.entryPath)) {
       mkdirSync(dirname(options.entryPath), { recursive: true });
       writeFileSync(

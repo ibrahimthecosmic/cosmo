@@ -185,6 +185,13 @@ function partitionData(model: RuntimeModel, data: Rec): Partition {
         `cosmo: column ${model.key}.${prop} is a Custom column — it cannot be written`,
       );
     }
+    // The database computes it and refuses the write with 428C9; say so
+    // here, where the column has a name (specs/generated-columns.md, B52).
+    if (column.generated) {
+      throw new CosmoError(
+        `cosmo: column ${model.key}.${prop} is a generated column — the database computes it`,
+      );
+    }
     if (model.shadowProps.has(prop)) partition.shadow.push([prop, value]);
     else partition.scalars.push([prop, value]);
   }

@@ -81,6 +81,9 @@ const ARRAY_ELEMENTS: Record<string, { source: string; decode: string }> = {
   'double precision': { source: 'number', decode: 'number' },
   'bigint': { source: 'bigint', decode: 'bigint' },
   'boolean': { source: 'boolean', decode: 'boolean' },
+  // The driver hands uuids back as strings, which is what `ScalarList`'s
+  // `PGScalar` bound takes; the `UUID` brand has no list form (B57).
+  'uuid': { source: 'string', decode: 'string' },
 };
 
 const RANGES: Record<string, { source: string; flavor: string }> = {
@@ -92,10 +95,13 @@ const RANGES: Record<string, { source: string; flavor: string }> = {
   daterange: { source: 'DateRange', flavor: 'date' },
 };
 
-/** Strip a `(typmod)` suffix: `numeric(12,2)` → `numeric`,
- * `character varying(255)` → `character varying`. */
+/** Strip a `(typmod)` suffix and an interval's field qualifier:
+ * `numeric(12,2)` → `numeric`, `character varying(255)` →
+ * `character varying`, `interval year to month` → `interval` (a typmod
+ * spelled as words — the shape ported Oracle schemas carry, B57). */
 function baseName(pgType: string): string {
-  return pgType.replace(/\((?:[^()]*)\)/, '').trim();
+  const stripped = pgType.replace(/\((?:[^()]*)\)/, '').trim();
+  return /^interval\s/.test(stripped) ? 'interval' : stripped;
 }
 
 export function mapPgType(
@@ -119,6 +125,18 @@ export function mapPgType(
   }
 
   const base = baseName(pgType);
+
+  // A user type may shadow a built-in name (`CREATE TYPE json AS ENUM …`):
+  // `public` precedes `pg_catalog` on the search path, so an unqualified
+  // `json` column *is* that enum and `format_type` prints it bare. Only a
+  // public type can shadow this way — anywhere else `format_type` qualifies
+  // the name, which the registry lookup after the switch catches exactly —
+  // so nothing else may win against a built-in here.
+  const shadowing = registry.byQualified.get(base);
+  if (shadowing !== undefined && shadowing.meta.schema === 'public') {
+    return namedType(shadowing, pgType, registry);
+  }
+
   switch (base) {
     case 'smallint':
     case 'integer':
@@ -209,23 +227,30 @@ export function mapPgType(
   // User-defined enums and domains (schema-qualified or bare).
   const named = registry.byQualified.get(pgType) ??
     registry.byQualified.get(base);
-  if (named !== undefined) {
-    if (named.meta.type === 'enum') {
-      return {
-        source: `Enum<${named.tsName}>`,
-        imports: ['Enum'],
-        decode: `enum:${named.key}` as DecodeFamily,
-      };
-    }
-    // Domains map through their base type; the domain rides along in the
-    // artifact's enums record for reference. A domain over an unmapped base
-    // is opaque under its own name — that is what the column casts to.
-    // introspectTypes only nulls base_type for enums.
-    const through = mapPgType(named.meta.base_type as string, registry);
-    return through.decode === 'opaque' ? opaque(pgType) : through;
-  }
+  if (named !== undefined) return namedType(named, pgType, registry);
 
   return opaque(pgType);
+}
+
+/** One registry entry as a mapped type: an enum by name, a domain through
+ * its base type (the domain rides along in the artifact's enums record for
+ * reference; one over an unmapped base is opaque under its own name, which
+ * is what the column casts to). `introspectTypes` only nulls `base_type`
+ * for enums. */
+function namedType(
+  named: { tsName: string; key: string; meta: IntrospectedType },
+  pgType: string,
+  registry: TypeRegistry,
+): MappedType {
+  if (named.meta.type === 'enum') {
+    return {
+      source: `Enum<${named.tsName}>`,
+      imports: ['Enum'],
+      decode: `enum:${named.key}` as DecodeFamily,
+    };
+  }
+  const through = mapPgType(named.meta.base_type as string, registry);
+  return through.decode === 'opaque' ? opaque(pgType) : through;
 }
 
 /** Best-effort parse of a stored generated tsvector expression into
@@ -236,7 +261,7 @@ export function mapPgType(
 export function parseTsVectorSources(
   expression: string,
 ): Record<string, 'A' | 'B' | 'C' | 'D'> {
-  const weights: Record<string, 'A' | 'B' | 'C' | 'D'> = {};
+  const weights: Record<string, 'A' | 'B' | 'C' | 'D'> = Object.create(null);
   const segments = splitSegments(expression);
   for (const segment of segments) {
     for (const match of segment.text.matchAll(/[a-z_][a-z0-9_]*/g)) {

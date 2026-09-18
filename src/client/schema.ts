@@ -138,6 +138,40 @@ function validateColumns(
   }
 }
 
+/** A record a query key indexes, rebuilt with no prototype behind it.
+ *
+ * `meta.relations['toString']` off a plain object is `Object.prototype`'s
+ * own method — it reads as a hit, the compiler takes the relation branch,
+ * and the query dies in `schema.models[undefined]` with a `TypeError`
+ * instead of the `unknown column` a typo gets (backlog B50). Normalizing
+ * here, where the artifact is read once, keeps every `x[prop] !== undefined`
+ * site in the client exact without a guard of its own. */
+function ownKeysOnly<Value>(
+  record: Readonly<Record<string, Value>>,
+): Record<string, Value> {
+  return Object.assign(
+    Object.create(null) as Record<string, Value>,
+    record,
+  );
+}
+
+/** The model's records a caller's keys reach: `columns` and `relations`
+ * (query keys) and a polymorphic discriminator's `map` (row values). */
+function ownKeysOnlyMeta(meta: ModelMeta): ModelMeta {
+  const relations = ownKeysOnly(meta.relations);
+  for (const [prop, relation] of Object.entries(relations)) {
+    if (relation.discriminator === undefined) continue;
+    relations[prop] = {
+      ...relation,
+      discriminator: {
+        ...relation.discriminator,
+        map: ownKeysOnly(relation.discriminator.map),
+      },
+    };
+  }
+  return { ...meta, columns: ownKeysOnly(meta.columns), relations };
+}
+
 /** Validate the artifact and build the cached lookup form. Throws
  * CosmoError with a re-run hint on version mismatch, and on structural
  * holes (dangling relation targets, unresolved enum references, missing
@@ -154,13 +188,16 @@ export function buildSchema(
       } — re-run \`cosmo generate\` with this library version`,
     );
   }
-  const models: Record<string, RuntimeModel> = {};
+  // Prototype-less too: `relation.target` is a metadata string, but an
+  // unknown one must read as `undefined`, not as an inherited member.
+  const models: Record<string, RuntimeModel> = Object.create(null);
   const tables = new Map<string, RuntimeModel>();
-  for (const [modelKey, meta] of Object.entries(metadata.models)) {
-    validateColumns(metadata, custom, modelKey, meta);
-    for (const [prop, relation] of Object.entries(meta.relations)) {
+  for (const [modelKey, raw] of Object.entries(metadata.models)) {
+    validateColumns(metadata, custom, modelKey, raw);
+    for (const [prop, relation] of Object.entries(raw.relations)) {
       validateRelation(metadata, modelKey, prop, relation);
     }
+    const meta = ownKeysOnlyMeta(raw);
     const model: RuntimeModel = {
       key: modelKey,
       meta,
@@ -223,4 +260,16 @@ export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {
     throw new CosmoError(`cosmo: unknown column ${model.key}.${prop}`);
   }
   return column;
+}
+
+/** The same for a relation, for the one surface whose keys can only be
+ * relations: `include`. Every other surface tries `relations[prop]` and
+ * falls through to a column, so an unknown key reaches `columnOf`; include
+ * has nothing to fall through to and used to hand `undefined` on. */
+export function relationOf(model: RuntimeModel, prop: string): RelationMeta {
+  const relation = model.meta.relations[prop];
+  if (relation === undefined) {
+    throw new CosmoError(`cosmo: unknown relation ${model.key}.${prop}`);
+  }
+  return relation;
 }

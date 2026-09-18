@@ -199,6 +199,120 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## The schema-shape sweep (2026-09-17)
+
+The fourth lens on the same codebase, chosen because the third one paid: B49 was
+found by re-pulling a real database, so this round handed `pull`, `generate` and
+the client a set of **legal Postgres shapes the e2e fixture does not carry** and
+read what came out. Five scratch databases, ~25 shapes, no application. It filed
+**B50–B57** in `plans/backlog.md`, and **all eight landed the same day**; the
+records are there, what the builds settled is here.
+
+What it proved holds is worth as much as what it found, because each of these
+was a live suspicion when the round started:
+
+- **Partial and expression unique indexes are already excluded** from `Unique`
+  tags (`introspect.ts` has `indpred IS NULL AND indexprs IS NULL`), so the
+  soft-delete unique — `CREATE UNIQUE INDEX … WHERE deleted_at IS NULL`, the
+  commonest way a real schema spells a conditional unique — never becomes a
+  single-row selector.
+- **A nullable unique column is nullable on read and non-null in the selector.**
+  B46 made `Unique<Nullable<string>>` carry its null; `UniqueWhere` is
+  `NonNullable<Unwrap<…>>`, so `findOne({ where: { email: null } })` is rejected
+  in both the unique and the plain `where` form (`isNull` is the filter).
+  Nothing that landed the day before opened a hole here.
+- **Reserved words survive end to end**: a table named `order` with columns
+  `select` / `from` / `group` creates, filters, orders, aggregates, groups and
+  joins. So do mixed-case database columns (`"firstName"`) and an enum label
+  carrying a quote (`o'brien`, emitted `'o\'brien'`).
+- Model-name and column-name collisions (`foo_bar` + `"fooBar"`) are deduped,
+  composite types / `money` / `citext[]` pass through as `Opaque`, and a domain
+  over an array maps through its base type.
+
+### What the eight builds settled
+
+- **Plain-object lookups keyed by user input are a bug class, not a bug** (B50).
+  `meta.relations[prop]`, `meta.columns[prop]` and `schema.models[key]` were
+  plain objects, so any key off `Object.prototype` — `toString`, `constructor`,
+  `valueOf`, `hasOwnProperty` — read as a hit, took the relation branch, and
+  died in `schema.models[undefined].meta`. It needed no odd schema:
+  `findMany({ select: { toString: true } })` on an ordinary model raised a raw
+  `TypeError` where `{ nope: true }` raised `CosmoError: unknown column`, and
+  `create` accepted such a key and silently dropped it. **The fix belongs at
+  intake** — `schema.ts` rebuilds `columns`, `relations`, a discriminator's
+  `map` and the `models` record prototype-less, and every existing
+  `x[prop] !== undefined` site is exact again. The rule generalizes: **the CLI
+  had the same hole twice**, in the docs side channel (`extract.ts`, which is
+  why a column named `constructor` crashed `generate` with
+  `text.replaceAll is not a function`) and in the introspection cache, which
+  `generate.ts` now parses through a null-prototype reviver. Anything keyed by a
+  name the database chose gets the same treatment.
+- **`include` had no fallthrough, so it never checked** (B50's neighbour). Every
+  other surface tries `relations[prop]` and falls through to a column, which
+  ends at `columnOf`'s error; `include` pushed each key straight into the
+  relation builder, so `include: { nope: true }` — or a column named there —
+  reached it as `undefined` and threw a `TypeError`. There is a `relationOf`
+  beside `columnOf` now.
+- **`pull` trusted the database's identifiers to be TypeScript's** (B51). A
+  column named `2fa_enabled`, `order#` or `_` emitted a property that does not
+  parse, and the failure took the whole base file with it while the command
+  reported success. Three positions, three rules, all in `naming.ts`: properties
+  quote (single quotes — verified `deno fmt` keeps them under this repo's
+  config), type names sanitize (`_2023ArchiveBase`), and a class field takes the
+  computed form for `constructor`, the one name a class body refuses. Two
+  lessons past the rule: **an emitted name must also dodge the names its own
+  file imports** (an enum alias vs the type layer's, an entry name vs the
+  scaffold's), and **an empty property name is legal TypeScript but not legal
+  SQL** — `select "_" as ""` is a syntax error, so a column whose camelCase is
+  empty keeps its own spelling. The round-trip test found that one; the type
+  check would never have.
+- **The type layer could still permit a write Postgres refuses** (B52). A stored
+  generated column emitted `Auto<…>` — optional, not read-only — so
+  `create({ data: { total } })` compiled and failed with 428C9. `Generated<T>`
+  is the fix and it is public surface (`specs/generated-columns.md`,
+  `docs/generated-columns.md`, `examples/blog`'s `comments.body_length`). Two
+  choices worth keeping: it carries `AutoTag` as well, so the metadata's `auto`
+  flag and an entry's `Auto<…>` re-declaration are both unchanged, and the
+  payload types drop it from the **Auto half** too — the half `UpdatedAt` and
+  `Version` already had to be lifted out of. The tag counts beside the catalog
+  in `generate`, which is what makes a trigger-maintained column declarable.
+- **A spec's stated rule is the one to read, not the code's** (B53). The
+  join-table detector required every PK column to be an FK column; `cli.md` said
+  only "two-FK tables". The shape that fell through the gap — `id` +
+  `UNIQUE (a_id, b_id)` — is what Rails, Django and most hand-written schemas
+  produce. A unique group over exactly the FK columns now qualifies too, which
+  the B49 fix had just made complete enough to rely on.
+- **Two dedupe passes over one namespace are one dedupe pass short** (B54).
+  belongsTo names were deduped per owner and inverse names per target, with
+  nothing comparing the two, so mutual FKs emitted one property name twice and
+  the file did not compile. Pass 2 now treats the target's own belongsTo names
+  as contested, which routes them into the `Via<belongsToProp>` form that was
+  already there for the several-FKs-one-name case.
+- **Derived names are read before anything else** (B56), so the two that read
+  wrong are worth a rename: an FK to a natural key drops the referenced column's
+  name (`warehouse_code` → `Warehouse`, singularizing the fallback), and a self
+  relation always takes the `Via` form (`CategoriesViaParent`, never
+  `Categories`). Measured before committing — against the 23-model e2e fixture
+  the change is exactly two lines of diff, which is what makes it safe to ship
+  as a rename consumers absorb with one `pull`.
+- **Silence is the worst answer** (B55). A legacy inheritance child was dropped
+  from the pull with no model, no cache entry and no warning. It still is not
+  modeled — a child does not inherit the parent's primary key, so no model could
+  address one row — but `pull` now says which table that cost and why.
+- **`format_type` output means what the column resolves to** (B57). Beyond the
+  two mappings that gained a family (`uuid[]` → `ScalarList<string>`,
+  `interval year to month` → `Interval`), the sweep's own fixture turned up a
+  user enum named `json`: `public` precedes `pg_catalog` on the search path, so
+  the column _is_ the enum and `format_type` prints it bare — and cosmo mapped
+  it as the built-in. A public type that shadows a built-in now wins; anywhere
+  else the name comes back qualified, which the registry already matched
+  exactly.
+
+How to re-run the lens: the throwaway schemas are gone, but
+`tests/integration/shapes_test.ts` is the permanent version — one scratch
+database carrying every shape this round found, driven pull → `deno check` →
+generate → a client that reads and writes. Add the next awkward shape there.
+
 ## The second dogfood (`examples/tasks`, 2026-09-16)
 
 A second consumer project, and the first thing to run cosmo the way an

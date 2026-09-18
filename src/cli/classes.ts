@@ -12,7 +12,7 @@ import type {
   ModelMeta,
   RelationMeta,
 } from '../types/metadata.ts';
-import { pascalCase } from './naming.ts';
+import { classFieldName, pascalCase, typeName } from './naming.ts';
 import { renderDoc, renderEnumType, renderImport } from './emit.ts';
 import type { ModelDocs } from './extract.ts';
 
@@ -58,7 +58,7 @@ export function renderClassesModule(
   const classNames = new Map<string, string>();
   const taken = new Set<string>();
   for (const key of Object.keys(metadata.models)) {
-    let name = pascalCase(key);
+    let name = typeName(pascalCase(key));
     while (taken.has(name)) name = `${name}_`;
     taken.add(name);
     classNames.set(key, name);
@@ -70,7 +70,7 @@ export function renderClassesModule(
   const aliasFor = (enumKey: string): string => {
     const existing = enumAliases.get(enumKey);
     if (existing !== undefined) return existing;
-    let name = pascalCase(enumKey);
+    let name = typeName(pascalCase(enumKey));
     if (taken.has(name)) name = `${name}Enum`;
     while (taken.has(name)) name = `${name}_`;
     taken.add(name);
@@ -136,7 +136,7 @@ function renderClass(
       : carrier;
     lines.push(
       ...renderDoc(docs.fields[prop], '  '),
-      ...fieldLines(`declare ${prop}`, type),
+      ...fieldLines(`declare ${classFieldName(prop)}`, type),
     );
   }
   const relations = Object.entries(model.relations);
@@ -144,7 +144,10 @@ function renderClass(
   for (const [prop, relation] of relations) {
     lines.push(
       ...renderDoc(docs.fields[prop], '  '),
-      ...fieldLines(`declare ${prop}?`, relationType(relation, classNames)),
+      ...fieldLines(
+        `declare ${classFieldName(prop)}?`,
+        relationType(relation, classNames),
+      ),
     );
   }
   lines.push('}');

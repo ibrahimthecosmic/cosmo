@@ -116,7 +116,13 @@ test('generate error matrix', async (t) => {
       // the +s / +es / y->ies rules.
       assertContains(baseText, 'Items: HasMany<');
       assertContains(baseText, 'Boxes: HasMany<');
-      assertContains(baseText, 'Categories: HasMany<');
+      // `category.parent_id` points at its own table, so the inverse takes
+      // the `Via` form — the pluralizer's y→ies rule still runs (B56).
+      assertContains(baseText, 'CategoriesViaParent: HasMany<');
+      assert(
+        !baseText.includes('  Categories: HasMany<'),
+        "a self inverse never takes the model's own name",
+      );
       // PascalCase collisions: tables claim first, later table gets `_`,
       // enums dodge with `Enum`.
       assertContains(baseText, 'export interface FooBar_Base {');

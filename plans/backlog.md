@@ -10,6 +10,204 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Schema-shape sweep (assessment 2026-09-17; all eight landed the same day)
+
+The fourth lens, after specs-vs-Prisma/Drizzle, benchmarks and the dogfood:
+**hand Postgres shapes the e2e fixture does not carry to `pull`, `generate` and
+the client, and read what comes out.** B49 was found that way by accident — a
+re-pull of a real database — so the vein was worth working deliberately. Five
+scratch databases, ~25 shapes, everything legal SQL.
+
+What held, and is now known to hold: partial (`WHERE`) and expression unique
+indexes are excluded from `Unique` tags, so a soft-delete unique never claims to
+address one row; a nullable unique column is `Unique<Nullable<T>>` on read but
+`NonNullable` in `UniqueWhere`, so `findOne({ where: { email: null } })` is
+rejected (`isNull` is the filter, by design); reserved words survive end to end
+(a table named `order` with columns `select` / `from` / `group` reads, writes,
+joins, aggregates and groups); mixed-case database columns (`"firstName"`) and
+an enum label carrying a quote (`o'brien`) round-trip; composite types, `money`
+and `citext[]` pass through as `Opaque`; model-name and column-name collisions
+(`foo_bar` + `"fooBar"`) are already deduped; a domain over an array maps
+through its base type.
+
+Eight things did not, and **all eight landed 2026-09-17**, in the order below
+(judged value, highest first). The regression pins are
+`tests/unit/
+proto_keys_test.ts`, `tests/unit/naming_test.ts`, the `Generated`
+block at the end of `tests/type-tests.ts`, and
+`tests/integration/shapes_test.ts` — one scratch database carrying every shape,
+driven pull → check → generate → client. `plans/implementation-state.md` has
+what the builds settled.
+
+### B50 — a query key that is an `Object.prototype` member escaped every guard (landed 2026-09-17)
+
+Reachable on **any** model, no odd schema required. `meta.relations[prop]` /
+`meta.columns[prop]` / `schema.models[key]` were plain-object lookups, so a key
+like `toString`, `constructor`, `valueOf` or `hasOwnProperty` read as a hit off
+`Object.prototype` — the compiler took the relation branch, `relation.target`
+was `undefined`, and `schema.models[undefined].meta` threw. Measured on an
+ordinary model:
+
+```
+findMany({ select: { toString: true } })   TypeError: Cannot read properties of
+findMany({ where: { hasOwnProperty: 'x' } })   undefined (reading 'meta')
+findMany({ orderBy: { toString: 'asc' } })     (same)
+update({ data: { toString: 'x' } })            TypeError: … (reading 'map')
+create({ data: { toString: 'x' } })            accepted, key silently dropped
+findMany({ select: { nope: true } })           CosmoError: unknown column user.nope
+```
+
+The last line is the behaviour every unknown key gets now. Fixed at intake,
+where the artifact is read once, rather than at the ~12 call sites:
+`src/client/schema.ts` rebuilds each model's `columns` and `relations` (and a
+polymorphic discriminator's `map`, which row data indexes) prototype-less, and
+the `models` record with them. The CLI needed the same treatment — the docs side
+channel (`extract.ts`) and the introspection cache (`generate.ts`, through a
+`JSON.parse` reviver), both keyed by names the database chose.
+
+Two things the fix uncovered, both now covered: `include` pushed **every** key
+through as a relation, so any unknown key there (a typo, or a column) reached
+the relation builder as `undefined` — there is a `relationOf` beside `columnOf`
+now, and the message is `unknown relation post.title`; and a column actually
+named `constructor` broke `--classes`, because a class may not declare a field
+of that name (the computed form, `declare ['constructor']`, is what TypeScript
+accepts).
+
+### B51 — the emitter never checked that a name is a TS identifier (landed 2026-09-17)
+
+`pull` reported success and wrote a file that does not parse. One column was
+enough to take the whole base file with it, every model in it, and the
+consumer's only recourse was renaming the database column.
+
+```ts
+export interface DevicesBase {
+  2faEnabled: Auto<boolean>;        // "2fa_enabled"  → SyntaxError
+  order#: Nullable<Numeric<number>>; // "order#"
+  we"ird: Nullable<string>;          // "we""ird"
+}
+export interface 2023ArchiveBase { … } // table "2023_archive"
+```
+
+`naming.ts` now owns the rule, and every emitter goes through it: a **property**
+position quotes (`'2faEnabled'`, `'order#'`, `'we"ird'` — single quotes, which
+`deno fmt` keeps under this repo's config), a **type** position sanitizes
+(`_2023ArchiveBase`), and a **class field** takes the computed form for the one
+name a class refuses. Emitted names also dodge the names their own file imports:
+an enum alias dodges the type layer's (`Json` → `JsonEnum`), an entry name the
+scaffold's (`ModelEntry` → `ModelEntry_`). A column whose camelCase is empty
+(`"_"`) keeps its own spelling instead — `''` is a legal TS key but
+`select "_" as ""` is a syntax error, which the round-trip test found.
+
+### B52 — a stored generated column was writable in the type layer (landed 2026-09-17)
+
+`total numeric GENERATED ALWAYS AS (quantity * unit_price) STORED` emitted
+`Auto<Nullable<Decimal>>` — `Auto` means "defaulted, optional on create", not
+"never writable" — so both of these compiled and neither could ever succeed:
+
+```
+create({ data: { quantity: 2, unitPrice: '3.00', total: '99.00' } })
+  → 428C9 cannot insert a non-DEFAULT value into column "total"
+update({ where: { id: 1 }, data: { total: '99.00' } })
+  → 428C9 column "total" can only be updated to DEFAULT
+```
+
+`Generated<Type>` is the tag (`specs/generated-columns.md`,
+`docs/generated-columns.md`): emitted by `pull` for `attgenerated <> ''`,
+dropped from `CreatePayload` and `UpdatePayload` — the `Auto` half included,
+which is how `UpdatedAt` / `Version` already keep out — and refused by the
+mutation compiler with the column's name for untyped callers. An entry may also
+declare it on a trigger-maintained column, and `generate` records that: the tag
+counts beside the catalog, like `Auto` does. `examples/blog` carries one now
+(`comments.body_length`), which is what the guide's snippets run against.
+
+### B53 — through relations missed the commonest join table (landed 2026-09-17)
+
+A join table with a surrogate key got no `HasManyThrough` at either end:
+
+```sql
+CREATE TABLE post_tags (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  post_id integer NOT NULL REFERENCES posts(id),
+  tag_id  integer NOT NULL REFERENCES tags(id),
+  UNIQUE (post_id, tag_id)
+);
+```
+
+`Posts` got `PostTags` and nothing else — no `TagsViaPostTags`. The detector
+required every primary-key column to be an FK column, which the `id` fails;
+`specs/cli.md` said only "two-FK tables", so the restriction was the
+implementation's. A two-FK table is now a join table when its primary key **or
+any one of its unique groups** covers exactly the union of the two FK column
+sets — the group is in `table.uniques` already, and complete since B49.
+
+### B54 — a belongsTo and an inverse could claim the same property (landed 2026-09-17)
+
+Prop names were deduped twice, independently: belongsTo names per owner, inverse
+names per target, with nothing comparing the two sets — so a model could be
+emitted carrying one name twice. Mutual foreign keys were enough
+(`users.profiles_id → profiles`, `profiles.user_id → users`):
+
+```ts
+export interface UsersBase {
+  Profiles: BelongsTo<
+    Nullable<ProfilesBase>,
+    'id',
+    'Users',
+    UsersBase,
+    'profilesId'
+  >;
+  Profiles: HasMany<ProfilesBase, 'User'>; // TS2300 Duplicate identifier
+}
+```
+
+Pass 2 now treats a name the target's own belongsTo props have claimed as
+contested, which takes the `Via<belongsToProp>` form it already uses for
+several-FKs-one-name — `ProfilesViaUser`. Order-independent, as before.
+
+### B55 — inheritance children vanished without a word (landed 2026-09-17)
+
+`CREATE TABLE click_events () INHERITS (events)` was skipped by the
+`NOT EXISTS (pg_inherits)` filter that exists for partition children, so the
+table was simply not in the pull — no model, no warning, nothing in the cache.
+`pull` now warns once per child, naming its parent, and `specs/cli.md` says why
+cosmo cannot model one: a child does not inherit the parent's primary key, so
+`id` is not unique across the hierarchy and no model could address one row.
+(`introspectInherited` is the new query; the `partitions` list a parent carries
+is restricted to real partitions at the same time.)
+
+### B56 — derived relation names read wrong for two common shapes (landed 2026-09-17)
+
+Both were naming, and both change what a consumer's entry file calls a relation
+— `pull` re-run, one rename each:
+
+- An FK to a natural key got a **plural name for a to-one**:
+  `shipments.warehouse_code → warehouses(code)` emitted
+  `Warehouses: BelongsTo<…>`, because the rule stripped only `_id` / `Id` /
+  `_fk`. It now drops the referenced column's own name as a suffix
+  (`warehouse_code` → `Warehouse`) and singularizes the fallback.
+- A self-referencing FK named the children after the model:
+  `categories.parent_id → categories` emitted `Parent` and `Categories` on one
+  interface. A self relation always takes the `Via` form now —
+  `CategoriesViaParent`.
+
+Measured against the e2e fixture before committing: the two renames are the only
+diff in 23 models (`Comments.Comments` → `CommentsViaParent`, and
+`profiles.id → users(id)` giving `User` instead of `Users`).
+
+### B57 — three type mappings fell back to `Opaque` where a family fits (landed 2026-09-17)
+
+`uuid[]` is `ScalarList<string>` (the driver already hands back strings), and a
+typmod spelled in words — `interval year to month`, `interval day to second(3)`,
+the shape ported Oracle schemas carry — is `Interval` rather than opaque text.
+Composite types and `money` stay opaque; they have no family.
+
+Found while testing B51, fixed here: a **user type whose name shadows a
+built-in** was mapped as the built-in. `CREATE TYPE json AS ENUM (…)` in
+`public` is what an unqualified `json` column resolves to, and `format_type`
+prints it bare, so the column decoded as JSON instead of as the enum. A public
+type that shadows now wins; anywhere else `format_type` qualifies the name,
+which the ordinary registry lookup catches exactly.
+
 ## Install and distribution
 
 Closed 2026-09-12: **B5** (private-repo installs). The distribution story is
@@ -544,36 +742,43 @@ is configured once. Their records are above, and **the dogfood round is closed**
 — though re-pulling the example at the v0.8.0 pin bump opened **B49**, a
 one-label-per-column limit in the unique-group emitter that was older than all
 three and that nothing had covered — **landed 2026-09-17**, the day after, and
-with it the backlog's open list is empty again. It cost two `extends` in the
-other direction, and the reason it had stood was a spec decision (`unique.md`,
-"Groups per column") whose two premises the fix measured and falsified. What
-remains beyond all of them is named in the specs' own future-work sections, and
-**v0.5.0 and v0.6.0 closed most of what was there** — relay HA, the persistent
-replay buffer (closed rather than deferred), the Prometheus exposition, the kick
-endpoint, the step-down endpoint, and membership in the relay. Still open:
-`relay.md` (browser consumers, which need a per-user authorization story cosmo
-does not have), `relay-ha.md` (a warm mirror standby, failback and leadership
-preference, three or more relays), `relay-matching.md` (cross-app share groups —
-relay-side coalescing and registration compression are answered in **Measured**
-above), `relay-membership.md` (suppressing exposure marks with an unacknowledged
-hint, membership for relation filters and aggregates, a cross-app key-set union)
-and `read-cache.md` (a shared store — blocked on an admission rule, not an
-adapter — a relay-hosted cache, stale-while-revalidate; byte-accounted bounds
-are now **B44**). Nothing there is load-bearing. The two compression items, and
-the honest gap behind them — the repo had **no benchmark suite**, so every
-performance claim in the specs was an argument rather than a number — are closed
-as of 2026-09-16: `bench/` landed, and what it found is the **Measured** section
-above (B42–B44, plus relay-side coalescing closed on its numbers). Landed
-2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is an
-update to a root row the last result held, and none of the changed columns
-decide which rows the page holds or where they sit, the refresh re-reads those
-rows alone and splices them into the rows it kept. The footprint gained a
-_placement_ region for this: `count`'s columns plus the ordering's, so an order
-column is count-neutral but not placement-neutral. The retained rows are the one
-place the live machinery keeps rows — a member's own, read by nothing else,
-bounded by `subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed
-refresh deliberately never observes its snapshot (a partial read proves nothing
-about the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
+with it the backlog's open list was briefly empty again. It cost two `extends`
+in the other direction, and the reason it had stood was a spec decision
+(`unique.md`, "Groups per column") whose two premises the fix measured and
+falsified. B49 is also what suggested the next lens: it was found by re-pulling
+a real database, so the **schema-shape sweep** at the top of this file did that
+deliberately, filed **B50–B57**, and **all eight landed the same day** — the two
+that mattered most being B50 (a query key off `Object.prototype` escaped every
+guard, on any model, with `create` dropping it in silence) and B51 (one awkward
+column name made `pull` write a file that does not parse). **The open list is
+empty again.** What remains beyond all of them is named in the specs' own
+future-work sections, and **v0.5.0 and v0.6.0 closed most of what was there** —
+relay HA, the persistent replay buffer (closed rather than deferred), the
+Prometheus exposition, the kick endpoint, the step-down endpoint, and membership
+in the relay. Still open: `relay.md` (browser consumers, which need a per-user
+authorization story cosmo does not have), `relay-ha.md` (a warm mirror standby,
+failback and leadership preference, three or more relays), `relay-matching.md`
+(cross-app share groups — relay-side coalescing and registration compression are
+answered in **Measured** above), `relay-membership.md` (suppressing exposure
+marks with an unacknowledged hint, membership for relation filters and
+aggregates, a cross-app key-set union) and `read-cache.md` (a shared store —
+blocked on an admission rule, not an adapter — a relay-hosted cache,
+stale-while-revalidate; byte-accounted bounds are now **B44**). Nothing there is
+load-bearing. The two compression items, and the honest gap behind them — the
+repo had **no benchmark suite**, so every performance claim in the specs was an
+argument rather than a number — are closed as of 2026-09-16: `bench/` landed,
+and what it found is the **Measured** section above (B42–B44, plus relay-side
+coalescing closed on its numbers). Landed 2026-09-13: **B28** (keyed refresh —
+when every mark behind a refresh is an update to a root row the last result
+held, and none of the changed columns decide which rows the page holds or where
+they sit, the refresh re-reads those rows alone and splices them into the rows
+it kept. The footprint gained a _placement_ region for this: `count`'s columns
+plus the ordering's, so an order column is count-neutral but not
+placement-neutral. The retained rows are the one place the live machinery keeps
+rows — a member's own, read by nothing else, bounded by
+`subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed refresh
+deliberately never observes its snapshot (a partial read proves nothing about
+the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
 `docs/live-queries.md`, `$metrics().live.keyed`. Found by building it: a
 self-write ships whole images, but replication delivers the same transaction
 moments later and a refresh answers every pending mark — so on a table without a

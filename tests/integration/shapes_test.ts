@@ -1,0 +1,503 @@
+// Schema shapes the main fixture does not carry (the 2026-09-17 sweep,
+// backlog B50–B57): identifiers TypeScript will not take bare, a stored
+// generated column, a join table with a surrogate key, relation names that
+// used to collide or read wrong, legacy inheritance, and the two type
+// mappings that fell back to `Opaque`. One scratch database, driven the
+// whole way: pull → check → generate → a client that reads and writes.
+import { test } from '../runtime.ts';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import postgres from 'postgres';
+import { createClient } from '../../src/mod.ts';
+import {
+  assert,
+  assertContains,
+  CACHE_OPTIONS,
+  denoTool,
+  importSourceFor,
+  makeProjectDir,
+  runCli,
+  withDatabase,
+} from './util.ts';
+
+const DENO_JSON = new URL('../../deno.json', import.meta.url).pathname;
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const SCHEMA = `
+-- Identifiers that are not TypeScript identifiers (B51).
+CREATE TABLE "2023_archive" (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  note text
+);
+CREATE TABLE devices (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  "2fa_enabled" boolean NOT NULL DEFAULT false,
+  "first name" text,
+  "order#" integer,
+  "_" text,
+  archive_id integer REFERENCES "2023_archive" (id)
+);
+-- A table whose entry name is what the scaffold imports, and an enum whose
+-- name shadows a built-in type (B51, B57).
+CREATE TYPE json AS ENUM ('a', 'b');
+CREATE TABLE "ModelEntry" (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  kind json NOT NULL
+);
+
+-- A stored generated column (B52).
+CREATE TABLE order_lines (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  quantity integer NOT NULL,
+  unit_price numeric(12,2) NOT NULL,
+  total numeric(12,2) GENERATED ALWAYS AS (quantity * unit_price) STORED
+);
+
+-- A join table with a surrogate key (B53).
+CREATE TABLE posts (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  title text NOT NULL
+);
+CREATE TABLE tags (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  label text NOT NULL
+);
+CREATE TABLE post_tags (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  post_id integer NOT NULL REFERENCES posts (id),
+  tag_id integer NOT NULL REFERENCES tags (id),
+  UNIQUE (post_id, tag_id)
+);
+
+-- A self-referencing FK and an FK to a natural key (B56), and mutual FKs
+-- whose names used to meet on one model (B54).
+CREATE TABLE categories (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  parent_id integer REFERENCES categories (id),
+  name text NOT NULL
+);
+CREATE TABLE warehouses (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  code text NOT NULL UNIQUE
+);
+CREATE TABLE shipments (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  warehouse_code text NOT NULL REFERENCES warehouses (code)
+);
+CREATE TABLE profiles (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_id integer
+);
+CREATE TABLE users (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  profiles_id integer REFERENCES profiles (id)
+);
+ALTER TABLE profiles ADD FOREIGN KEY (user_id) REFERENCES users (id);
+
+-- Legacy inheritance: skipped, and said out loud (B55).
+CREATE TABLE events (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  occurred_at timestamptz NOT NULL
+);
+CREATE TABLE click_events (url text NOT NULL) INHERITS (events);
+
+-- Two mappings that used to fall back to Opaque (B57).
+CREATE TABLE exotica (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  ids uuid[],
+  age interval year to month
+);
+
+-- Columns named after Object.prototype members (B50).
+CREATE TABLE odd_props (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  "constructor" text,
+  "toString" text
+);
+
+-- A second schema, for the --schema filter below.
+CREATE SCHEMA archive;
+CREATE TABLE archive.snapshots (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  taken_at timestamptz NOT NULL
+);
+
+-- Partial and expression unique indexes address no single row, so neither
+-- may become a Unique tag (checked by the sweep, pinned here).
+CREATE TABLE memberships (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  org_id integer NOT NULL,
+  email text NOT NULL,
+  deleted_at timestamptz
+);
+CREATE UNIQUE INDEX memberships_live ON memberships (org_id, email)
+  WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX memberships_email_lower ON memberships (lower(email));
+`;
+
+test('schema shapes: pull, generate and query the awkward ones', async (t) => {
+  await withDatabase('shapes', SCHEMA, async (url) => {
+    const dir = makeProjectDir();
+    const importSource = importSourceFor(dir);
+    const base = join(dir, 'models.base.ts');
+    const entry = join(dir, 'models.ts');
+    const metadataPath = join(dir, 'cosmo.metadata.ts');
+    const classesPath = join(dir, 'models.classes.ts');
+    const flags = [
+      '--url',
+      url,
+      '--base',
+      base,
+      '--entry',
+      entry,
+      '--import',
+      importSource,
+    ];
+
+    const pull = await runCli(['pull', ...flags]);
+    assert(pull.code === 0, `pull failed: ${pull.err}\n${pull.out}`);
+    const baseText = readFileSync(base, 'utf8');
+    const entryText = readFileSync(entry, 'utf8');
+
+    await t.step('a legacy inheritance child is skipped out loud', () => {
+      assertContains(
+        pull.err,
+        'cosmo pull: skipped public.click_events — it inherits public.events',
+      );
+      assert(!baseText.includes('ClickEvents'), 'no child model');
+      // The parent is an ordinary model.
+      assertContains(baseText, 'export interface EventsBase {');
+    });
+
+    await t.step('emitted names TypeScript will take', () => {
+      // Property positions quote; type positions sanitize (B51).
+      assertContains(baseText, "  '2faEnabled': Auto<boolean>;");
+      assertContains(baseText, "  'order#': Nullable<Numeric<number>>;");
+      // An empty camelCase falls back to the column's own spelling, which
+      // is a TS identifier here — and, unlike `''`, a legal SQL alias.
+      assertContains(baseText, '  _: Nullable<string>;');
+      assertContains(baseText, 'export interface _2023ArchiveBase {');
+      assertContains(entryText, 'export interface _2023Archive extends');
+      assertContains(entryText, "  '2023Archive': ModelEntry<_2023Archive>;");
+      // An entry name dodges the scaffold's own import…
+      assertContains(entryText, 'export interface ModelEntry_ extends');
+      assertContains(entryText, '  modelEntry: ModelEntry<ModelEntry_>;');
+      // …and an enum alias dodges the type layer's (B51), while the column
+      // still maps to the user's enum, not the built-in (B57).
+      assertContains(baseText, "export type JsonEnum = 'a' | 'b';");
+      assertContains(baseText, '  kind: Enum<JsonEnum>;');
+    });
+
+    await t.step('…and only when the pull covers its schema', async () => {
+      // The warning follows the same filter the models do: a child outside
+      // the pulled schemas is not this pull's business (B55).
+      const scoped = await runCli([
+        'pull',
+        '--url',
+        url,
+        '--base',
+        join(dir, 'archive.base.ts'),
+        '--import',
+        importSource,
+        '--no-scaffold',
+        '--schema',
+        'archive',
+      ]);
+      assert(scoped.code === 0, `scoped pull failed: ${scoped.err}`);
+      assert(
+        !scoped.err.includes('click_events'),
+        `warned outside the pulled schema: ${scoped.err}`,
+      );
+      assertContains(
+        readFileSync(join(dir, 'archive.base.ts'), 'utf8'),
+        'export interface ArchiveSnapshotsBase {',
+      );
+    });
+
+    await t.step('the emitted files are fmt- and check-clean', async () => {
+      const check = await denoTool(['check', base, entry]);
+      assert(check.ok, `deno check failed:\n${check.output}`);
+      const fmt = await denoTool([
+        'fmt',
+        '--check',
+        '--config',
+        DENO_JSON,
+        base,
+        entry,
+      ]);
+      assert(fmt.ok, `deno fmt --check failed:\n${fmt.output}`);
+    });
+
+    await t.step('a generated column is Generated, not Auto', () => {
+      assertContains(baseText, '  total: Generated<Nullable<Decimal>>;');
+    });
+
+    await t.step('mappings with a family of their own', () => {
+      assertContains(baseText, '  ids: Nullable<ScalarList<string>>;');
+      assertContains(baseText, '  age: Nullable<Interval>;');
+    });
+
+    await t.step('relation names read right and never repeat', () => {
+      // A surrogate-keyed join table still produces through relations (B53).
+      assertContains(baseText, 'TagsViaPostTags: HasManyThrough<');
+      assertContains(baseText, 'PostsViaPostTags: HasManyThrough<');
+      // A self FK names its children after the FK, not after the model (B56).
+      assertContains(baseText, 'CategoriesViaParent: HasMany<');
+      assert(
+        !baseText.includes('  Categories: HasMany<'),
+        'the self inverse kept the plain model name',
+      );
+      // An FK to a natural key drops the referenced column, and a fallback
+      // is singular (B56).
+      assertContains(baseText, 'Warehouse: BelongsTo<');
+      // A belongsTo and an inverse on one model take different names (B54).
+      const usersBlock = /export interface UsersBase \{[^}]*\}/.exec(baseText);
+      assert(usersBlock !== null, 'UsersBase emitted');
+      assertContains(usersBlock[0], 'Profiles: BelongsTo<');
+      assertContains(usersBlock[0], 'ProfilesViaUser: HasMany<');
+    });
+
+    await t.step('no Unique tag from a partial or expression index', () => {
+      const block = /export interface MembershipsBase \{[^}]*\}/.exec(baseText);
+      assert(block !== null, 'MembershipsBase emitted');
+      assert(!block[0].includes('Unique<'), `unique tag: ${block[0]}`);
+    });
+
+    const generate = await runCli([
+      'generate',
+      ...flags,
+      '--metadata',
+      metadataPath,
+      '--classes',
+      classesPath,
+    ]);
+    assert(generate.code === 0, `generate: ${generate.err}\n${generate.out}`);
+    const metadata = (await import(`file://${metadataPath}`)).metadata;
+
+    await t.step('the artifact records what pull found', () => {
+      assert(
+        metadata.models.orderLine.columns.total.generated === true,
+        'generated flag',
+      );
+      assert(
+        metadata.models.post.relations.TagsViaPostTags.through === 'postTag',
+        'through relation in the artifact',
+      );
+      assert(
+        metadata.models.device.columns['2faEnabled'].column === '2fa_enabled',
+        'the quoted property maps back to its column',
+      );
+      assert(metadata.models.device.columns._.column === '_', 'fallback name');
+      assert(
+        metadata.models.exotica.columns.ids.decode === 'scalarList:string',
+        'uuid[] decode',
+      );
+      assert(
+        metadata.models.exotica.columns.age.decode === 'interval',
+        'interval decode',
+      );
+      assert(
+        Object.keys(metadata.models.membership.uniques).length === 0,
+        'no unique groups from partial/expression indexes',
+      );
+    });
+
+    await t.step('--classes quotes its fields too', async () => {
+      const classes = readFileSync(classesPath, 'utf8');
+      assertContains(classes, "  declare '2faEnabled': boolean;");
+      assertContains(classes, '  declare _: string | null;');
+      // A class may not have a field called `constructor`; the computed
+      // form is the one TypeScript takes.
+      assertContains(classes, "  declare ['constructor']: string | null;");
+      const check = await denoTool(['check', classesPath]);
+      assert(check.ok, `deno check failed:\n${check.output}`);
+    });
+
+    const sql = postgres(url, { prepare: false });
+    const client = createClient({
+      cache: CACHE_OPTIONS,
+      connection: sql,
+      metadata,
+    } as never) as Loose;
+    try {
+      await t.step('quoted columns round-trip', async () => {
+        const device = await client.device.create({
+          data: { 'order#': 7, _: 'underscore', firstName: 'Ada' },
+        });
+        assert(device['order#'] === 7, `order#: ${JSON.stringify(device)}`);
+        assert(device._ === 'underscore', 'the column named `_`');
+        const found = await client.device.findMany({
+          where: { 'order#': { gte: 1 } },
+          orderBy: { '2faEnabled': 'asc' },
+          select: { 'order#': true, _: true },
+        });
+        assert(found.length === 1 && found[0]._ === 'underscore', 'select');
+      });
+
+      await t.step('a generated column reads but never writes', async () => {
+        const line = await client.orderLine.create({
+          data: { quantity: 3, unitPrice: '4.00' },
+        });
+        assert(line.total === '12.00', `computed: ${line.total}`);
+        let message = '';
+        try {
+          await client.orderLine.create({
+            data: { quantity: 1, unitPrice: '1.00', total: '99.00' },
+          });
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        assertContains(message, 'is a generated column');
+        message = '';
+        try {
+          await client.orderLine.update({
+            where: { id: line.id },
+            data: { total: '99.00' },
+          });
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        assertContains(message, 'is a generated column');
+        // …and it filters like any column.
+        const found = await client.orderLine.findMany({
+          where: { total: { gt: '10' } },
+        });
+        assert(found.length === 1, 'filtered by the computed value');
+      });
+
+      await t.step(
+        'a through relation over a surrogate-keyed join',
+        async () => {
+          const post = await client.post.create({ data: { title: 'first' } });
+          const tag = await client.tag.create({ data: { label: 'news' } });
+          await client.postTag.create({
+            data: { postId: post.id, tagId: tag.id },
+          });
+          const rows = await client.post.findMany({
+            include: { TagsViaPostTags: true },
+          });
+          assert(
+            rows[0].TagsViaPostTags[0].label === 'news',
+            `through: ${JSON.stringify(rows[0])}`,
+          );
+        },
+      );
+
+      await t.step('columns named after prototype members', async () => {
+        const row = await client.oddProp.create({
+          data: { constructor: 'ctor', toString: 'str' },
+        });
+        assert(row.toString === 'str', `written: ${JSON.stringify(row)}`);
+        assert(row.constructor === 'ctor', 'and the other one');
+        const found = await client.oddProp.findMany({
+          where: { toString: 'str' },
+          select: { constructor: true },
+        });
+        assert(found[0].constructor === 'ctor', 'filtered and projected');
+        // On a model without them, such a key is an unknown column, not a
+        // crash — the plain-JS path the types never see (B50).
+        let message = '';
+        try {
+          await client.post.findMany({ where: { toString: 'x' } });
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        assertContains(message, 'unknown column post.toString');
+        message = '';
+        try {
+          await client.post.findMany({ include: { toString: true } });
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        assertContains(message, 'unknown relation post.toString');
+      });
+    } finally {
+      await client.$disconnect();
+      await sql.end();
+    }
+  });
+});
+
+test('schema shapes: a hand-declared Generated column is cosmo-owned', async (t) => {
+  // The tag, not the catalog: a trigger-maintained column an entry declares
+  // `Generated<…>` is recorded as generated and refused by the payloads.
+  await withDatabase(
+    'shapes_declared',
+    `CREATE TABLE widgets (
+       id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       name text NOT NULL,
+       stamped_at timestamptz
+     );`,
+    async (url) => {
+      const dir = makeProjectDir();
+      const importSource = importSourceFor(dir);
+      const base = join(dir, 'models.base.ts');
+      const entry = join(dir, 'models.ts');
+      const metadataPath = join(dir, 'cosmo.metadata.ts');
+      const flags = [
+        '--url',
+        url,
+        '--base',
+        base,
+        '--entry',
+        entry,
+        '--import',
+        importSource,
+      ];
+      const pull = await runCli(['pull', ...flags, '--no-scaffold']);
+      assert(pull.code === 0, `pull failed: ${pull.err}`);
+      writeFileSync(
+        entry,
+        `import type { Generated, ModelEntry, Nullable } from '${importSource}';
+import type { WidgetsBase } from './models.base.ts';
+export interface Widget extends WidgetsBase {
+  stampedAt: Nullable<Generated<Date>>;
+}
+export type Models = { widget: ModelEntry<Widget> };
+`,
+      );
+      const generate = await runCli([
+        'generate',
+        ...flags,
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(generate.code === 0, `generate: ${generate.err}`);
+      const metadata = (await import(`file://${metadataPath}`)).metadata;
+
+      await t.step('the artifact takes the tag', () => {
+        assert(
+          metadata.models.widget.columns.stampedAt.generated === true,
+          'declared generated',
+        );
+      });
+
+      await t.step('and the compiler refuses to write it', async () => {
+        const sql = postgres(url, { prepare: false });
+        const client = createClient({
+          cache: CACHE_OPTIONS,
+          connection: sql,
+          metadata,
+        } as never) as Loose;
+        try {
+          let message = '';
+          try {
+            await client.widget.create({
+              data: { name: 'w', stampedAt: new Date() },
+            });
+          } catch (error) {
+            message = (error as Error).message;
+          }
+          assertContains(message, 'is a generated column');
+          const row = await client.widget.create({ data: { name: 'w' } });
+          assert(row.stampedAt === null, 'the column still reads');
+        } finally {
+          await client.$disconnect();
+          await sql.end();
+        }
+      });
+    },
+  );
+});

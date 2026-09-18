@@ -123,7 +123,16 @@ function loadCache(basePath: string): PullCache {
     const path of [cachePathFor(basePath, false), cachePathFor(basePath, true)]
   ) {
     if (!existsSync(path)) continue;
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as PullCache;
+    // Prototype-less, because every lookup into it is keyed by a name the
+    // database chose: `columns['toString']` on a plain object answers with
+    // `Object.prototype`'s method (backlog B50, `specs/metadata.md`).
+    const parsed = JSON.parse(
+      readFileSync(path, 'utf8'),
+      (_key, value) =>
+        typeof value === 'object' && value !== null && !Array.isArray(value)
+          ? Object.assign(Object.create(null), value)
+          : value,
+    ) as PullCache;
     if (parsed.cacheVersion !== 1) {
       throw new CliError(
         `cosmo: unsupported introspection cache version in ${path} — ` +

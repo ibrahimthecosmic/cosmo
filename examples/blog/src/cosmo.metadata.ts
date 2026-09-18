@@ -4,7 +4,7 @@ import type { CosmoMetadata } from 'cosmo';
 export const metadata = {
   version: 1,
   sourceHash:
-    '61125fc89787305cc543354e782538f6a7480c274241c3dd8bfc78e78eed66d4',
+    'd858167c31149c230f6b3533aee502e3dd2b6dcd83d9678cbe9d26d9ca469ebf',
   publication: 'cosmo',
   models: {
     author: {
@@ -125,6 +125,14 @@ export const metadata = {
           nullable: false,
           auto: true,
           generated: false,
+        },
+        bodyLength: {
+          column: 'body_length',
+          pgType: 'integer',
+          decode: 'number',
+          nullable: true,
+          auto: true,
+          generated: true,
         },
       },
       primaryKey: ['id'],

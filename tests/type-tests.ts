@@ -63,6 +63,7 @@ import type {
   FindOneQuery,
   FKey,
   FKeyKey,
+  GeneratedKey,
   Geometry,
   GeoShape,
   GroupByQuery,
@@ -5387,4 +5388,67 @@ void client.comment.update({
 const _b47Rows = await client.comment.findMany({ include: { Parent: true } });
 type _b47e = Expect<
   Eq<null extends typeof _b47Rows[number]['Parent'] ? true : false, true>
+>;
+
+// ---------------------------------------------------------------------------
+// Stored generated columns (specs/generated-columns.md, backlog B52). The
+// database computes the value and refuses every write, so `Generated<T>` is
+// a read-only column: in results, filters, ordering and `select`, out of
+// `CreatePayload` and `UpdatePayload` — including the `Auto` half, which
+// `Auto`-tagged columns re-enter through.
+type InvoiceM = Models['invoice']['withRelations'];
+
+type _genKeys = Expect<
+  Eq<GeneratedKey<InvoiceM>, 'total' | 'reference' | 'slug'>
+>;
+
+// Reads keep the carrier and the null, in either tag order.
+type _genRow = Result<InvoiceM>;
+type _gen1 = Expect<Eq<_genRow['total'], string | null>>;
+type _gen2 = Expect<Eq<_genRow['reference'], string | null>>;
+type _gen3 = Expect<Eq<_genRow['slug'], string>>;
+
+// A generated column is a column: filter, order and project it.
+void client.invoice.findMany({
+  where: { total: { gt: '10' }, slug: { startsWith: 'inv-' } },
+  orderBy: { reference: 'asc' },
+  select: { total: true, slug: true },
+});
+
+// …and it keeps every other tag's meaning: `slug` is still a unique
+// selector, which is how a generated business key addresses a row.
+void client.invoice.findOne({ where: { slug: 'inv-1' } });
+void client.invoice.update({ where: { slug: 'inv-1' }, data: { quantity: 2 } });
+
+// Writes: gone from both payloads, the nullable and the plain one alike.
+void client.invoice.create({ data: { quantity: 1, unitPrice: '2.00' } });
+void client.invoice.create({
+  // @ts-expect-error the database computes `total`
+  data: { quantity: 1, unitPrice: '2.00', total: '2.00' },
+});
+void client.invoice.create({
+  // @ts-expect-error …and `reference`, whichever order the tags are in
+  data: { quantity: 1, unitPrice: '2.00', reference: 'x' },
+});
+void client.invoice.update({
+  where: { id: 1 },
+  // @ts-expect-error nor may an update write one
+  data: { total: '2.00' },
+});
+void client.invoice.update({
+  where: { id: 1 },
+  // @ts-expect-error not even the unique one
+  data: { slug: 'inv-2' },
+});
+type _genCreate = Expect<
+  Eq<
+    Extract<keyof CreatePayload<InvoiceM>, 'total' | 'reference' | 'slug'>,
+    never
+  >
+>;
+type _genUpdate = Expect<
+  Eq<
+    Extract<keyof UpdatePayload<InvoiceM>, 'total' | 'reference' | 'slug'>,
+    never
+  >
 >;

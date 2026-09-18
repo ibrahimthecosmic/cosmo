@@ -1,5 +1,126 @@
 # Changelog
 
+## Unreleased
+
+What handing the pipeline shapes it had never seen found. B49 came from
+re-pulling `examples/tasks` after `subscription-setup --tenant-key` had added
+its indexes; the eight after it came from doing that deliberately — five scratch
+databases of legal Postgres the e2e fixture does not carry, run through `pull`,
+`generate` and the client, reading what came out. Every one of those shapes now
+lives in `tests/integration/shapes_test.ts`, so the next awkward schema has a
+place to go.
+
+### Breaking: two derived relation names change (B56)
+
+Both were naming, and both change what an entry file calls a relation. Re-run
+`pull`, rename at the compile errors:
+
+- An FK to a natural key no longer gets a plural name for a to-one:
+  `shipments.warehouse_code → warehouses(code)` emits `Warehouse`, not
+  `Warehouses`. The rule drops the referenced column's own name as a suffix (it
+  used to strip only `_id` / `Id` / `_fk`) and singularizes the fallback.
+- A self-referencing FK always takes the `Via` form:
+  `categories.parent_id → categories` emits `Parent` and `CategoriesViaParent`,
+  never `Parent` beside `Categories`.
+
+Measured against the 23-model e2e fixture before committing: those two renames
+are the whole diff.
+
+### Any model: a query key off `Object.prototype` (B50)
+
+`meta.relations[prop]`, `meta.columns[prop]` and `schema.models[key]` were
+plain-object lookups, so `toString`, `constructor`, `valueOf` or
+`hasOwnProperty` in a `select`, `where`, `orderBy` or `data` read as a hit, took
+the relation branch and died in a raw `TypeError` — and `create` accepted such a
+key and dropped it in silence. Every unknown key now gets the same answer a typo
+always got: `CosmoError: unknown column user.toString`. Fixed at intake:
+`createClient` rebuilds the artifact's `columns`, `relations`, a polymorphic
+discriminator's `map` and the `models` record prototype-less. The CLI had the
+same hole twice — the docs side channel of `generate --classes` (a column named
+`constructor` crashed it) and the introspection cache, which now parses through
+a null-prototype reviver.
+
+Found beside it: `include` never checked its keys, so `include: { nope: true }`
+or a column named there reached the relation builder as `undefined`. It says
+`unknown relation post.title` now.
+
+### `pull` writes files that parse (B51)
+
+One column named `2fa_enabled`, `order#` or `we"ird`, or a table named
+`2023_archive`, made `pull` report success and write a base file TypeScript
+refuses — every model in it lost, and the only recourse was renaming the column.
+`naming.ts` owns the rule now and every emitter goes through it: a property
+position quotes (`'2faEnabled'`, `'order#'`), a type position sanitizes
+(`_2023ArchiveBase`), and a class field takes the computed form for
+`constructor`, the one name a class body refuses. Emitted names also dodge the
+names their own file imports (an enum named `json` is `JsonEnum`; an entry that
+would collide with the scaffold's `ModelEntry` is `ModelEntry_`), and a column
+whose camelCase is empty (`"_"`) keeps its own spelling, because `''` is a legal
+key and `select "_" as ""` is not legal SQL.
+
+### `Generated<T>`: a computed column is read-only (B52)
+
+`total numeric GENERATED ALWAYS AS (quantity * unit_price) STORED` used to emit
+`Auto<…>` — optional on create, but writable — so a payload naming it compiled
+and Postgres refused it (428C9). `pull` emits `Generated<T>` for
+`attgenerated <> ''`; the tag drops the column from `CreatePayload` and
+`UpdatePayload`, the mutation compiler refuses it by name for untyped callers,
+and it reads, filters and sorts like any other column. An entry may also declare
+it on a trigger-maintained column, and `generate` records that.
+`specs/generated-columns.md`, `docs/generated-columns.md`; `examples/blog`
+carries one (`comments.body_length`).
+
+### Schema shapes `pull` now gets right
+
+- **A join table with a surrogate key is a join table** (B53).
+  `post_tags (id,
+  post_id, tag_id, UNIQUE (post_id, tag_id))` got no
+  `HasManyThrough` at either end because the detector required every primary-key
+  column to be an FK; `specs/cli.md` had only ever said "two-FK tables". A
+  two-FK table now qualifies when its primary key **or any unique group** covers
+  exactly the two FK column sets.
+- **Mutual foreign keys no longer emit one property twice** (B54). belongsTo
+  names were deduped per owner and inverse names per target with nothing
+  comparing the two, so `users.profiles_id → profiles` plus
+  `profiles.user_id → users` produced a `Profiles` beside a `Profiles` (TS2300).
+  The contested inverse takes the `Via` form it already used for
+  several-FKs-one-name: `ProfilesViaUser`.
+- **Inheritance children are named, not dropped** (B55).
+  `CREATE TABLE … INHERITS (parent)` was skipped by the filter meant for
+  partition children — no model, no cache entry, no warning. `pull` warns once
+  per child, naming the parent; a child still is not modeled, and `specs/cli.md`
+  says why (it does not inherit the parent's primary key, so no model could
+  address one row).
+- **Three type mappings gained a family** (B57). `uuid[]` is
+  `ScalarList<string>`, `interval year to month` / `interval day to second(3)`
+  are `Interval`, and a user type in `public` whose name shadows a built-in
+  (`CREATE TYPE json AS ENUM (…)`) is the user type — `format_type` prints it
+  bare, and cosmo used to map it as the built-in.
+
+### A column can be in two unique constraints (B49)
+
+`Unique<T, 'a' | 'b'>`. A column carried one label, `emit.ts` kept the last
+writer, and `generate` derived groups that were **false** — measured:
+`UNIQUE (workspace_id, number)` + `UNIQUE (workspace_id, slug)` became a group
+over `number` alone, so `update({ where: { number: 3 } })` compiled and
+addressed rows by a non-unique column. The limit was a spec decision
+(`unique.md`, "Groups per column") whose two premises the fix falsified:
+overlaps are what cosmo's own `subscription-setup --tenant-key` creates on every
+tenant-keyed table with a business key, and the derivations already distributed.
+`UniqueGroupKeys` / `SingleUniqueKey` ask membership instead of equality, the
+emitter spells the label set as a sorted union, and a 23505 on an overlapped
+constraint now names its group.
+
+### Upgrading
+
+1. `cosmo pull` — relation renames (B56) surface as compile errors in the entry
+   file and in queries; computed columns gain `Generated<…>`; overlapping unique
+   constraints gain their missing labels.
+2. `cosmo generate` — the artifact gains the groups B49 lost and the `generated`
+   flags.
+3. Compile. A payload writing a generated column, or a selector leaning on a
+   group the old emitter truncated, stops compiling — both are the fix working.
+
 ## v0.8.0 — 2026-09-17
 
 What running the thing found. `examples/tasks` — a multi-tenant task tracker run
