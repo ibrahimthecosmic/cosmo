@@ -26,7 +26,11 @@ client's lifetime.
 - **Drift-defended**: the artifact carries a format version and a hash of the
   model sources; `createClient` fails loudly when the models changed but
   `generate` wasn't re-run, or when the artifact predates a breaking format
-  change.
+  change. Decode carries the same stance per value: the `number` family accepts
+  a JS number and an exactly representable integer string (what `int4 → int8`
+  starts sending), and raises a `CosmoError` naming the column and the re-pull
+  hint for anything else — a column whose type moved under a running client must
+  not reach the caller as a value of the wrong JS type.
 - **Loaded once**: parsed/validated a single time at client construction; every
   query compiles against the cached in-memory form.
 

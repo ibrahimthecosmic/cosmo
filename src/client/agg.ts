@@ -90,7 +90,7 @@ function aggValue(
     if (column.decode === 'bigint') {
       return {
         expr: sql`sum(${ref})${exact}`,
-        decode: decoderFor('bigint', transport),
+        decode: decoderFor('bigint', transport, '_count'),
         column,
       };
     }
@@ -105,7 +105,7 @@ function aggValue(
   const fn = block === '_min' ? sql`min` : sql`max`;
   return {
     expr: sql`${fn}(${valueExpr(ctx, scope, name, undefined, transport)})`,
-    decode: valueDecoder(ctx, column, transport),
+    decode: valueDecoder(ctx, column, transport, `${scope.model.key}.${name}`),
     column,
   };
 }
@@ -320,7 +320,12 @@ export function compileGroupBy(
   const byItems = by.map((prop) => ({
     prop,
     expr: valueExpr(ctx, scope, prop, undefined, 'native'),
-    decode: valueDecoder(ctx, columnOf(scope.model, prop), 'native'),
+    decode: valueDecoder(
+      ctx,
+      columnOf(scope.model, prop),
+      'native',
+      `${scope.model.key}.${prop}`,
+    ),
   }));
   const entries = aggEntries(ctx, scope, query);
 
@@ -411,7 +416,12 @@ export function compileGroupByLive(
     // cast of a grouped column is grouped-legal, the reverse is not).
     groupExpr: colRef(ctx, scope, prop),
     expr: valueExpr(ctx, scope, prop, undefined, 'json'),
-    decode: valueDecoder(ctx, columnOf(scope.model, prop), 'json'),
+    decode: valueDecoder(
+      ctx,
+      columnOf(scope.model, prop),
+      'json',
+      `${scope.model.key}.${prop}`,
+    ),
   }));
   // Aggregate arguments shape the groups' values, never the set of groups:
   // a count-neutral footprint region (specs/subscriptions.md "Count reuse").

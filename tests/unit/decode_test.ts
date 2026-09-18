@@ -7,10 +7,12 @@
 import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
 import {
+  decoderFor,
   decodeRow,
   hasCustoms,
   type RowPlan,
 } from '../../src/client/decode.ts';
+import { CosmoError } from '../../src/client/errors.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -224,4 +226,54 @@ test('decode: hasCustoms finds resolvers at any level', () => {
     }),
     'arms without resolvers',
   );
+});
+
+// The `number` family's drift guard (specs/metadata.md "Drift defense"): the
+// artifact promises a JS number, so a value that is not one means the
+// column's type moved under the running client — `int4 → int8` hands back
+// the driver's string form.
+test('decode: the number family takes an int8 string and names anything else', () => {
+  const label = 'post.views (integer in the metadata artifact)';
+  const decode = decoderFor('number', 'native', label)!;
+  assert(decode !== undefined, 'the number family carries a decoder now');
+  assertEq(decode(41), 41, 'a number passes through');
+  assertEq(decode(null), null, 'null stays null');
+  // int4 → int8: the driver parses int8 as a string, and every value that
+  // fitted an int4 is exactly representable.
+  assertEq(decode('41'), 41, 'an int8 string is taken');
+  assertEq(decode('-9007199254740991'), -9007199254740991, 'to the safe edge');
+  for (
+    const [value, what] of [
+      ['9007199254740993', 'past 2^53'],
+      ['1.5', 'a fractional string'],
+      ['nonsense', 'not a number at all'],
+      [true, 'a boolean'],
+      [{}, 'an object'],
+    ] as [unknown, string][]
+  ) {
+    let caught: unknown;
+    try {
+      decode(value);
+    } catch (error) {
+      caught = error;
+    }
+    assert(caught instanceof CosmoError, `${what}: a CosmoError`);
+    const message = (caught as Error).message;
+    assert(message.includes(label), `${what}: names the column and its type`);
+    assert(message.includes('cosmo pull'), `${what}: carries the hint`);
+  }
+  assert(
+    (() => {
+      try {
+        decode('9007199254740993');
+        return '';
+      } catch (error) {
+        return (error as Error).message;
+      }
+    })().includes('the string "9007199254740993"'),
+    'a string value is quoted in the message',
+  );
+  // Element-wise through a scalar list, the same guard.
+  const list = decoderFor('scalarList:number', 'json', label)!;
+  assertEq(list(['1', 2]), [1, 2], 'int8[] elements are taken too');
 });

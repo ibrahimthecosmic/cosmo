@@ -196,7 +196,7 @@ test('scalars: both families project as text; vectors decode, opaque only throug
     'vector: parsed, null-safe',
   );
   // The json transport decodes the same text form.
-  const json = decoderFor('vector', 'json');
+  const json = decoderFor('vector', 'json', 'edgeCase.embedding');
   assertEq(json?.('[0.5]'), [0.5], 'json transport vector');
 });
 
