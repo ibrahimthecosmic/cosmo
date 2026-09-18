@@ -540,12 +540,26 @@ view does not cost an outage: thirty seconds of continuous health is the bar.
    with the preferred process present, it defers for `deferMs` and then takes
    the slot back — one bounded outage, the shape a step-down with no standby
    already has.
-3. **A leader hands over to a given standby once.** It remembers the instance it
-   yielded to; if it finds itself leading again with that same instance still
-   present, that standby was up but could not take the slot, and a second
-   hand-over would be a second outage for nothing. The memory clears when that
-   instance leads (it did take it, later) or disappears (it restarted — a new
-   instance id is a new chance). The unit suite pins every branch.
+3. **A leader hands over to a given standby once.** It remembers **every**
+   instance it has yielded to, as a set; if it finds itself leading again with
+   one of them still present, that standby was up but could not take the slot,
+   and a second hand-over would be a second outage for nothing. Each instance
+   leaves the set on its own — when it leads (it did take the slot, later) or
+   disappears (it restarted: a new instance id is a new chance) — so one coming
+   back does not re-arm the rest. With every outranking standby in the set there
+   is no candidate and the leader keeps serving: k standbys that are up but
+   cannot take the slot cost at most k hand-overs while they stay up, then none.
+
+   _Built, after review:_ the first version remembered only the instance it had
+   yielded to **last**, which does not survive two stuck standbys (up, healthy,
+   and unable to acquire — no `REPLICATION`, say). Yielding to the second
+   forgets the first, which is a candidate again at the next poll, so the leader
+   alternates between them for ever, closing the connected apps once every
+   `failbackAfterMs` and a poll. Replayed over ten minutes of one-second polls,
+   the single memory hands over 19 times and the set twice. `decideRole` now
+   returns the set to carry to the next poll, already pruned and grown, so the
+   whole rule lives in the pure half and the unit suite replays those ten
+   minutes.
 
 _Built:_ **the identity is an instance id, not the OS pid.** The brief's `pid=…`
 would have been an operator's convenience, but a pid is not unique across the
@@ -618,7 +632,7 @@ them.
 | Role visibility         | One role per set, or `pg_read_all_stats`; else inert | _Probed:_ another role's `application_name` is public but its `state_change` is not — priority is readable, health is not. An unreadable peer is warned once.  |
 | Failback                | The step-down path after `failbackAfterMs`           | A planned handover already exists and is tested with `resets === 0`; a failback is that handover with a different trigger. `0` keeps the acquisition side.     |
 | Deferral                | Bounded at `deferMs = staleAfterMs`, then attempt    | A preferred standby that is up and not taking a free slot must not keep the set unrelayed; a dead one leaves or goes stale before the bound is reached.        |
-| One hand-over per peer  | Remember the instance yielded to                     | A standby that was present and did not take the slot would otherwise be offered it every `failbackAfterMs` — an outage per period, for nothing.                |
+| One hand-over per peer  | Remember every instance yielded to, as a set         | A standby that was present and did not take the slot would otherwise be offered it every `failbackAfterMs`; one remembered id lets two such alternate.         |
 | Slot in the name        | An 8-hex fingerprint of the slot                     | _Built:_ `pg_stat_activity` is database-wide, so two sets sharing a database would otherwise defer and hand over to each other. A set is one slot's processes. |
 | Identity                | An 8-hex instance id, not the OS pid                 | _Built:_ pids are not unique across hosts, and the e2e runs a set in one process.                                                                              |
 
@@ -831,26 +845,31 @@ them.
   the slot's `active_pid`, `readable`), and
   `decideRole(self, peers, slotHeld,
   now, timing, clock)` — every rule above
-  as one function over plain values, so the unit suite pins it exhaustively
-  without a clock or a database. The `Supervisor` in `src/cli/relay.ts` owns the
-  impure half: the poll is one query returning the slot **and** the peers with
-  `set_config` riding along (`observe()`); `attempt()` consults the verdict
-  before subscribing and answers `deferred` beside `held`; the tick runs in
-  **both** roles under `--ha` — a leader's tick observes and may `stepDown()`
-  through the existing path (`yieldedTo` set, `failbacks` counted); the instance
-  built for an attempt carries the leader advertisement in its startup
-  `connection`. The core (`src/relay/mod.ts`) gains `instance`, `priority`,
-  `observePeers()`, `noteDeferral()`, `noteFailback()`, the fields on `/healthz`
-  and `/metrics` and the four Prometheus families. `src/cli/config.ts` +
-  `main.ts` the two keys and flags (`priority` any integer; `failbackAfterMs` ≥
-  0 — a new `integerFlag` beside `byteFlag`).
+  as one function over plain values, returning the verdict and what to carry to
+  the next poll (the clock, and `yieldedTo` pruned by `stillYielded` and grown
+  by a hand-over), so the unit suite pins it exhaustively without a clock or a
+  database. The `Supervisor` in `src/cli/relay.ts` owns the impure half: the
+  poll is one query returning the slot **and** the peers with `set_config`
+  riding along (`observe()`); `attempt()` consults the verdict before
+  subscribing and answers `deferred` beside `held`; the tick runs in **both**
+  roles under `--ha` — a leader's tick observes and may `stepDown()` through the
+  existing path (`failbacks` counted); the instance built for an attempt carries
+  the leader advertisement in its startup `connection`. The core
+  (`src/relay/mod.ts`) gains `instance`, `priority`, `observePeers()`,
+  `noteDeferral()`, `noteFailback()`, the fields on `/healthz` and `/metrics`
+  and the four Prometheus families. `src/cli/config.ts` + `main.ts` the two keys
+  and flags (`priority` any integer; `failbackAfterMs` ≥ 0 — a new `integerFlag`
+  beside `byteFlag`).
 - Tests for preference. **Unit** (`tests/unit/relay_preference_test.ts`, no
   Postgres): the advertisement round trip and its rejections; peer summary (self
   excluded, sessions grouped, the walsender's pid making `leading`, freshness at
   the bound, an unreadable peer); `decideRole` over every branch — no
   candidates, an equal priority, a higher but stale one, a higher one leading,
   failback disabled, the timer running out, `yieldedTo` excluded, the standby's
-  wait / attempt / defer / exhausted; the health and metrics fields and the
+  wait / attempt / defer / exhausted; two stuck standbys replayed over ten
+  minutes of polls (two hand-overs, then none; one more when a peer leaves and
+  comes back), and `stillYielded` forgetting a peer that leaves or leads and
+  keeping one that only went stale; the health and metrics fields and the
   exposition's new families; the client's round with three URLs. **E2e**
   (`tests/integration/relay_ha_preference_test.ts`, ports 7600–7699): a triple
   where exactly one leads and each member lists the other two; a preferred

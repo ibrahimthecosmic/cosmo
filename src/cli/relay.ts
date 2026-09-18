@@ -227,9 +227,13 @@ class Supervisor {
     preferredSince: undefined,
     deferringSince: undefined,
   };
-  /** The instance this leader last handed the slot to and which did not
-   * take it: not offered it again while it stays up. */
-  private yieldedTo: string | undefined;
+  /** Every instance this leader has handed the slot to and which did not
+   * take it: none of them is offered it again while it stays up. A set,
+   * because with two stuck peers a single memory would alternate between
+   * them — recording the second un-excludes the first — and hand the slot
+   * over for ever, one app outage per failback period. `decideRole` keeps
+   * it; this only carries it from one poll to the next, like the clock. */
+  private yieldedTo: ReadonlySet<string> = new Set();
   /** The preferred peer this standby is deferring to, and the one it was
    * last logged as deferring to — one line per peer, not per poll. */
   private deferringTo: Peer | undefined;
@@ -344,12 +348,6 @@ class Supervisor {
     // the standby's number (null when free, unknown, or held here).
     this.relay.observeLeader(this.stream === undefined ? row.activePid : null);
     this.relay.observePeers(peers);
-    if (this.yieldedTo !== undefined) {
-      const yielded = peers.find((peer) => peer.id === this.yieldedTo);
-      // It took the slot after all, or it is gone (a restart is a new id):
-      // either way the next hand-over is a fresh question.
-      if (yielded === undefined || yielded.leading) this.yieldedTo = undefined;
-    }
     for (const peer of peers) {
       if (peer.readable || this.unreadable.has(peer.id)) continue;
       this.unreadable.add(peer.id);
@@ -373,7 +371,7 @@ class Supervisor {
       const seen = await this.observe();
       if (seen.activePid !== null) this.held = seen.activePid;
       if (this.options.ha === true) {
-        const { verdict, clock } = decideRole(
+        const { verdict, clock, yieldedTo } = decideRole(
           this.self(),
           seen.peers,
           seen.activePid !== null,
@@ -382,6 +380,7 @@ class Supervisor {
           this.clock,
         );
         this.clock = clock;
+        this.yieldedTo = yieldedTo;
         if (verdict.verdict === 'wait') return 'held';
         if (verdict.verdict === 'defer') {
           this.deferringTo = verdict.peer;
@@ -517,7 +516,7 @@ class Supervisor {
   private async oversee(): Promise<void> {
     try {
       const seen = await this.observe();
-      const { verdict, clock } = decideRole(
+      const { verdict, clock, yieldedTo } = decideRole(
         this.self(),
         seen.peers,
         true,
@@ -526,11 +525,14 @@ class Supervisor {
         this.clock,
       );
       this.clock = clock;
+      // A hand-over comes back already remembered: if the peer does not
+      // take the slot and this process leads again, it is not offered it a
+      // second time while it stays up, and a set of stuck ones is exhausted
+      // rather than cycled through (specs/relay-ha.md "Why this cannot
+      // ping-pong").
+      this.yieldedTo = yieldedTo;
       this.overseeing = true;
       if (verdict.verdict !== 'step-down') return;
-      // Once per instance: if it does not take the slot and this process
-      // leads again, it is not offered it a second time while it stays up.
-      this.yieldedTo = verdict.peer.id;
       this.relay.noteFailback();
       this.stepDown(
         `relay ${verdict.peer.id} (priority ${verdict.peer.priority}) outranks this process (priority ${this.priority})`,

@@ -566,10 +566,11 @@ What the build settled differently from the design as briefed:
 - **One hand-over per instance.** Not in the brief, and needed: a preferred
   standby that is up but cannot take the slot (its `subscribe` fails where its
   polls succeed) would otherwise be offered leadership every `failbackAfterMs`,
-  one outage per period, forever. The leader remembers the instance it yielded
-  to and does not offer it again until that instance leads or disappears (a
-  restart is a new id). This is the third leg of the no-flap argument in the
-  spec, and it is what the "a dead preferred standby" e2e leans on.
+  one outage per period, forever. The leader remembers **every** instance it
+  yielded to — a set, see below — and does not offer one again until that
+  instance leads or disappears (a restart is a new id). This is the third leg of
+  the no-flap argument in the spec, and it is what the "a dead preferred
+  standby" e2e leans on.
 - **The deferral's bound is `max(2 s, 3 × acquireIntervalMs)`** — the same bound
   a hung poll is already cancelled at, reused rather than given its own key.
   Freshness uses it too: a peer whose probe has not polled inside that window is
@@ -609,6 +610,30 @@ running unchanged — which is exactly why it was left untouched:
   change, and a poll that rejects after this process stopped leading says
   nothing at all: it is the standby's outage to report.
 
+**The memory had to be a set (review, fixed 2026-09-20).** The first version
+remembered only the instance it had yielded to **last**, and review found that
+two standbys that are up but cannot acquire defeat it: yielding to the second
+forgets the first, which is a candidate again at the next poll, so the leader
+alternates between them for ever — one outage for the connected apps every
+`failbackAfterMs` and a poll. Measured by replaying ten minutes of one-second
+polls through `decideRole`: **19 hand-overs with one id, 2 with the set**. The
+fix also moved the rule's bookkeeping into the pure half: `decideRole` now
+returns `yieldedTo` beside the clock, already pruned by `stillYielded` (a peer
+leaves the set when it leads or is gone from the poll, each on its own) and
+grown by a hand-over, and the `Supervisor` only carries it from poll to poll.
+Pinned twice, and each pin was checked against the defect it guards: the unit
+suite replays the ten minutes (it fails on a single remembered id, and on a set
+that never forgets), and a new e2e step puts two phantom sessions above a lone
+leader on its own slot and asserts exactly two hand-overs, none over two more
+periods, and one more when a phantom leaves and returns under the same id — it
+fails with a third hand-over when the leader's poll stops carrying the set. The
+whole gate on the branch rebased onto main (the first full run since
+read-intake's merge): `test:coverage` **507 passed (531 steps), 0 failed, 57
+gated files fully covered** — after one gap it found, the success path of
+`integerFlag`: no run had ever passed either new flag a _valid_ value, so the
+e2e now does, at both edges (`--ha-priority=-5`, `--failback-after 0`); the Node
+suite **1038 passed**; the unit suite on Bun **434 passed**.
+
 A finding from the client suite worth recording, because it changes what "a
 round" means with more than two URLs: **a round spends after N failures counting
 the drop of the live socket**, so a triple whose leader dies tries the other two
@@ -618,10 +643,10 @@ is skipped, and `failovers` still counts the move rather than the refusals. The
 three-URL test pins it.
 
 Files: `src/relay/preference.ts` (new, pure: `advertise` / `parseAdvertisement`,
-`summarizePeers`, `candidates`, `decideRole`), the `Supervisor`'s `observe()` /
-`oversee()` and the deferral in `src/cli/relay.ts`, `instance` / `priority` /
-`observePeers()` / `noteDeferral()` / `noteFailback()` and the health and
-metrics fields in `src/relay/mod.ts`, four families in
+`summarizePeers`, `candidates`, `stillYielded`, `decideRole`), the
+`Supervisor`'s `observe()` / `oversee()` and the deferral in `src/cli/relay.ts`,
+`instance` / `priority` / `observePeers()` / `noteDeferral()` / `noteFailback()`
+and the health and metrics fields in `src/relay/mod.ts`, four families in
 `src/relay/prometheus.ts`, the two keys in `src/cli/config.ts` and their flags
 in `src/cli/main.ts`. Tests: `tests/unit/relay_preference_test.ts` (the round
 trip and its rejections, the fold to peers, every `decideRole` branch, the
@@ -630,9 +655,9 @@ metrics and exposition), the three-URL round in
 `tests/integration/config_test.ts`, and
 `tests/integration/relay_ha_preference_test.ts` (ports 7600–7699): the triple,
 the failback with `resets === 0`, no flap over two further windows, the
-deferral, a black-holed preferred standby not blocking the set, and
-`failbackAfterMs: 0`. The pair's e2e (`relay_ha_test.ts`) is untouched and
-passes.
+deferral, a black-holed preferred standby not blocking the set, two stuck peers
+costing two hand-overs, and `failbackAfterMs: 0`. The pair's e2e
+(`relay_ha_test.ts`) is untouched and passes.
 
 Counts, on Deno against the 5433 container: unit **403 passed (57 steps), 0
 failed**; `relay_ha_preference_test.ts` **1 passed (11 steps), 0 failed**;

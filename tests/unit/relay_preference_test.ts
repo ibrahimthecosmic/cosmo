@@ -20,6 +20,7 @@ import {
   type Self,
   type Session,
   slotTag,
+  stillYielded,
   summarizePeers,
   type Timing,
 } from '../../src/relay/preference.ts';
@@ -44,7 +45,12 @@ function peer(over: Partial<Peer> & { id: string }): Peer {
 }
 
 function self(over: Partial<Self> = {}): Self {
-  return { role: 'standby', priority: 0, yieldedTo: undefined, ...over };
+  return {
+    role: 'standby',
+    priority: 0,
+    yieldedTo: new Set<string>(),
+    ...over,
+  };
 }
 
 test('relay preference: the advertisement round trip, and what it is not', () => {
@@ -307,9 +313,8 @@ test('relay preference: the candidates are healthy standbys that outrank', () =>
     'best first, ties by id, the leader and the stale one out',
   );
   assertEq(
-    candidates(self({ priority: 2, yieldedTo: 'bbbbbbbb' }), peers).map((p) =>
-      p.id
-    ),
+    candidates(self({ priority: 2, yieldedTo: new Set(['bbbbbbbb']) }), peers)
+      .map((p) => p.id),
     ['eeeeeeee', 'ffffffff'],
     'the instance already yielded to is not offered the slot again',
   );
@@ -351,6 +356,11 @@ test('relay preference: a leader hands over once a preferred standby stands', ()
   assert(step.verdict.verdict === 'step-down', 'hands the slot over');
   assertEq(step.verdict.peer.id, 'bbbbbbbb', 'to the process that outranks it');
   assertEq(step.clock.preferredSince, undefined, 'and forgets the clock');
+  assertEq(
+    [...step.yieldedTo],
+    ['bbbbbbbb'],
+    'and remembers whom it handed to',
+  );
 
   // A standby that goes away mid-wait clears the clock, so a later one
   // starts its own window rather than inheriting the first's.
@@ -390,7 +400,7 @@ test('relay preference: a leader hands over once a preferred standby stands', ()
   // however long it stands there (specs/relay-ha.md "Why this cannot
   // ping-pong", 3).
   const again = decideRole(
-    self({ role: 'leader', priority: 1, yieldedTo: 'bbbbbbbb' }),
+    self({ role: 'leader', priority: 1, yieldedTo: new Set(['bbbbbbbb']) }),
     preferred,
     true,
     999_000,
@@ -398,6 +408,117 @@ test('relay preference: a leader hands over once a preferred standby stands', ()
     FRESH,
   );
   assertEq(again.verdict, { verdict: 'lead' }, 'one hand-over per instance');
+});
+
+test('relay preference: two stuck peers cost two hand-overs, then nothing', () => {
+  // The memory has to be a **set**, not "the last one handed to". Two
+  // higher-priority peers are up and neither can acquire — they lack
+  // REPLICATION, say — and a leader polls once a second for ten minutes,
+  // carrying `clock` and `yieldedTo` from one verdict to the next exactly
+  // as the supervisor does. With one id, recording B un-excludes A: the
+  // same loop hands the slot over 19 times, one every 31 s, and every
+  // hand-over closes the connected apps. The set is exhausted after two.
+  const a = peer({ id: 'aaaaaaaa', priority: 7 });
+  const b = peer({ id: 'bbbbbbbb', priority: 5 });
+  let clock: Clock = FRESH;
+  let yieldedTo: ReadonlySet<string> = new Set();
+  const handOvers: string[] = [];
+  /** A leader's polls from `from` to `to`, a second apart, seeing `peers`.
+   * It is modelled as leading throughout — re-acquiring the instant its
+   * peer fails to — which is the fastest a real one could cycle. */
+  const lead = (from: number, to: number, peers: readonly Peer[]) => {
+    for (let now = from; now < to; now += 1000) {
+      const out = decideRole(
+        self({ role: 'leader', priority: 1, yieldedTo }),
+        peers,
+        true,
+        now,
+        TIMING,
+        clock,
+      );
+      clock = out.clock;
+      yieldedTo = out.yieldedTo;
+      if (out.verdict.verdict === 'step-down') {
+        handOvers.push(out.verdict.peer.id);
+      }
+    }
+  };
+
+  lead(0, 600_000, [a, b]);
+  assertEq(
+    handOvers,
+    ['aaaaaaaa', 'bbbbbbbb'],
+    'the best one, then the next-best, then nobody',
+  );
+  assertEq(
+    candidates(self({ role: 'leader', priority: 1, yieldedTo }), [a, b]),
+    [],
+    'neither is a candidate any more',
+  );
+
+  // A peer that leaves and comes back is a fresh question: A's probe drops
+  // out of one poll and reconnects under the same id. It is tried once
+  // more; B, which never left, stays spent.
+  lead(600_000, 601_000, [b]);
+  assertEq([...yieldedTo], ['bbbbbbbb'], 'the one that left is forgotten');
+  lead(601_000, 1_200_000, [a, b]);
+  assertEq(
+    handOvers,
+    ['aaaaaaaa', 'bbbbbbbb', 'aaaaaaaa'],
+    'one more hand-over, to the peer that came back, and only one',
+  );
+});
+
+test('relay preference: a hand-over is forgotten when its peer leaves or leads', () => {
+  const a = peer({ id: 'aaaaaaaa', priority: 7 });
+  const b = peer({ id: 'bbbbbbbb', priority: 5 });
+  const both = new Set(['aaaaaaaa', 'bbbbbbbb']);
+
+  assertEq(
+    [...stillYielded(both, [a, b])],
+    ['aaaaaaaa', 'bbbbbbbb'],
+    'both still standing by: both stay spent',
+  );
+  assertEq(
+    [...stillYielded(both, [b])],
+    ['bbbbbbbb'],
+    'gone from the poll: forgotten, and the other is not re-armed',
+  );
+  assertEq(
+    [...stillYielded(both, [{ ...a, leading: true }, b])],
+    ['bbbbbbbb'],
+    'took the slot after all: forgotten the same way',
+  );
+  assertEq(
+    [...stillYielded(both, [{ ...a, fresh: false }, b])],
+    ['aaaaaaaa', 'bbbbbbbb'],
+    'stale but still there: still spent — it has not left',
+  );
+  assertEq(
+    [...stillYielded(new Set(), [a, b])],
+    [],
+    'a peer is only ever spent by a hand-over',
+  );
+  assertEq(both.size, 2, "the caller's set is not touched");
+
+  // A peer that took the slot is no candidate while it holds it, and once
+  // this process leads again it is an ordinary one — it did take the slot
+  // the last time it was offered it.
+  assertEq(
+    candidates(self({ role: 'leader', priority: 1 }), [
+      { ...a, leading: true },
+      b,
+    ]).map((p) => p.id),
+    ['bbbbbbbb'],
+    'leading: not a candidate',
+  );
+  const after = stillYielded(both, [{ ...a, leading: true }, b]);
+  assertEq(
+    candidates(self({ role: 'leader', priority: 1, yieldedTo: after }), [a, b])
+      .map((p) => p.id),
+    ['aaaaaaaa'],
+    'standing by again: a candidate like any other',
+  );
 });
 
 test('relay preference: a standby waits, defers, and is not blocked forever', () => {

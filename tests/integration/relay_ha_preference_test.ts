@@ -10,7 +10,10 @@
 // leader and taking over inside `failbackAfterMs` with **`resets === 0`**
 // on a connected client — the acceptance, since it is the only proof the
 // handover kept history — and then standing still, because a leader is
-// handed the slot once and nothing outranks the top priority; failback
+// handed the slot once and nothing outranks the top priority; two peers
+// that are up but never take the slot costing exactly two hand-overs and
+// then none, and one more when one of them leaves and comes back, because
+// the leader remembers every instance it yielded to, not the last; failback
 // disabled (`0`) leaving the leader alone; and a preferred standby whose
 // database connection is black-holed not blocking a third process, because
 // a peer that has not polled inside the staleness bound is not a candidate.
@@ -294,6 +297,19 @@ test('relay HA preference', async (t) => {
         ]);
         assert(dashed.code === 1, 'and the bare dashed form is refused');
         assertContains(dashed.err, "use '--ha-priority=-XYZ'");
+        // And both accepted at their edges — a negative priority in the `=`
+        // form, a failback window of 0 — which is visible only in what
+        // stops the run next: the missing token, `startRelay`'s first check.
+        const accepted = await runCli([
+          'relay',
+          '--url',
+          url,
+          '--ha-priority=-5',
+          '--failback-after',
+          '0',
+        ]);
+        assert(accepted.code === 1, 'the run still stops');
+        assertContains(accepted.err, 'cosmo relay: no token');
       });
 
       // ---- a triple: exactly one leads, and each sees the other two ----
@@ -709,6 +725,97 @@ test('relay HA preference', async (t) => {
               (rows) => rows.some((row: Loose) => row.name === 'pref-idle'),
               'and invalidation works through it',
             );
+          },
+        );
+
+        await t.step(
+          'two peers that never take the slot cost two hand-overs, then none',
+          async () => {
+            // specs/relay-ha.md "Why this cannot ping-pong", 3: a leader
+            // remembers **every** instance it handed the slot to in vain.
+            // Two phantoms above it are two processes that are up and
+            // healthy but never acquire — no REPLICATION, say. Remembering
+            // only the last one, the leader alternated between them, one
+            // outage per failback period for as long as they stood there.
+            // Its own slot, so the set above is not involved.
+            const slot = `${SLOT}_stuck`;
+            const stuck = (priority: number, id: string) =>
+              phantom(url, { priority, slot: slotTag(slot), id });
+            const high = stuck(7, 'c0ffee07');
+            const next = stuck(5, 'c0ffee05');
+            let back: ReturnType<typeof phantom> | undefined;
+            const lone = await startRelay({
+              ...base,
+              listen: listen(),
+              slot,
+              priority: 0,
+            });
+            /** Whom it handed the slot to, in order: the step-down's own
+             * line, not the demotion's, which repeats the reason. */
+            const handedTo = () =>
+              logs.flatMap((line) => {
+                const to =
+                  /relay (c0ffee0[57]) \(priority \d\) outranks this process \(priority 0\) — handing/
+                    .exec(line);
+                return to === null ? [] : [to[1]];
+              });
+            /** Settle into leading, then prove it stays put: a leader that
+             * still had a candidate would hand over inside one period. */
+            const settled = async (failbacks: number, what: string) => {
+              await until(
+                () =>
+                  lone.relay.metrics().failbacks === failbacks &&
+                  !lone.relay.standby,
+                what,
+                30000,
+              );
+              await sleep(base.failbackAfterMs * 2 + 500);
+              assert(
+                !lone.relay.standby &&
+                  lone.relay.metrics().failbacks === failbacks,
+                `${what}, and no more: ${lone.relay.metrics().failbacks}`,
+              );
+            };
+            try {
+              assert(!lone.relay.standby, 'alone on its slot, it leads');
+              await high.start();
+              await next.start();
+              await settled(2, 'it tries both');
+              assert(
+                handedTo().join() === 'c0ffee07,c0ffee05',
+                `the better one first, then the other, each once: ${handedTo()}`,
+              );
+
+              // A peer that leaves and comes back is a fresh question: the
+              // same instance id, after the leader saw it go. The other one
+              // never left, so it stays spent.
+              await high.stop();
+              await until(
+                () =>
+                  !lone.relay.metrics().peers.some((peer: Loose) =>
+                    peer.id === 'c0ffee07'
+                  ),
+                'the leader sees it go',
+              );
+              back = stuck(7, 'c0ffee07');
+              await back.start();
+              await settled(3, 'it is offered the slot once more');
+              assert(
+                handedTo().join() === 'c0ffee07,c0ffee05,c0ffee07',
+                `to the one that came back: ${handedTo()}`,
+              );
+            } finally {
+              await lone.close();
+              await back?.stop();
+              await next.stop();
+              await high.stop();
+              await admin`
+              select pg_drop_replication_slot(${slot})
+              where exists (
+                select 1 from pg_replication_slots where slot_name = ${slot}
+              )
+            `;
+            }
           },
         );
 

@@ -343,8 +343,11 @@ follow from a priority:
 - **A spare that takes over gives the slot back.** Once the preferred process is
   up and healthy again for `failbackAfterMs` (30 s), the leader hands over
   through the same path `/v1/step-down` uses — apps are closed, walk their URL
-  list and resume, so a connected, current app does not reset. Set
-  `--failback-after 0` to switch that off and still keep the preference below.
+  list and resume, so a connected, current app does not reset. Each process is
+  offered the slot once: one that is up but does not take it — it lacks
+  `REPLICATION`, say — is not offered it again while it stays up, and the leader
+  keeps serving. Set `--failback-after 0` to switch failback off and still keep
+  the preference below.
 - **A free slot goes to the best-placed process.** When the slot frees, a
   standby that can see a healthier-placed one waits a few seconds instead of
   racing it, so leadership lands where you asked for it the first time rather

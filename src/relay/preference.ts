@@ -153,10 +153,29 @@ export function summarizePeers(
 export interface Self {
   role: Role;
   priority: number;
-  /** The instance this process last handed the slot to and which did not
-   * take it (specs/relay-ha.md "Why this cannot ping-pong", 3); undefined
-   * when there is none. */
-  yieldedTo: string | undefined;
+  /** Every instance this process has handed the slot to and which did not
+   * take it (specs/relay-ha.md "Why this cannot ping-pong", 3). A **set**,
+   * not the last one: with two stuck peers a single memory would alternate
+   * between them, un-excluding the first each time it recorded the second,
+   * and hand the slot over for ever at one outage per failback period. The
+   * caller carries it from one `decideRole` to the next. */
+  yieldedTo: ReadonlySet<string>;
+}
+
+/** The hand-overs still in force after a poll. An instance leaves the set
+ * when it is gone from the poll (a restart is a new id anyway) or leads —
+ * it took the slot after all. Either way that peer is a fresh question next
+ * time, and each is decided on its own, so one coming back does not re-arm
+ * the others. */
+export function stillYielded(
+  yieldedTo: ReadonlySet<string>,
+  peers: readonly Peer[],
+): ReadonlySet<string> {
+  const kept = new Set<string>();
+  for (const peer of peers) {
+    if (yieldedTo.has(peer.id) && !peer.leading) kept.add(peer.id);
+  }
+  return kept;
 }
 
 export interface Timing {
@@ -188,18 +207,43 @@ export type Verdict =
   /** Standby: the slot is free but `peer` should have it; leave it alone. */
   | { verdict: 'defer'; peer: Peer };
 
-/** The healthy standbys that outrank `self`, best first. */
+/** The healthy standbys that outrank `self` and have not already been
+ * handed the slot in vain, best first. When every one of them is in
+ * `yieldedTo` this is empty, and a leader keeps serving rather than
+ * cycling through processes that cannot take over. */
 export function candidates(self: Self, peers: readonly Peer[]): Peer[] {
   return peers
     .filter((peer) =>
       peer.fresh && !peer.leading && peer.priority > self.priority &&
-      peer.id !== self.yieldedTo
+      !self.yieldedTo.has(peer.id)
     )
     .sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : 1));
 }
 
-/** What this process should do about the slot, given what it sees. */
+/** What this process should do about the slot, given what it sees, and
+ * what to remember until the next poll: the clock, and `yieldedTo` — kept
+ * by `stillYielded`, and on a hand-over grown by the peer handed to. The
+ * caller carries both and adds nothing, so the whole "once per instance"
+ * rule is here, where the unit suite pins it. */
 export function decideRole(
+  self: Self,
+  peers: readonly Peer[],
+  slotHeld: boolean,
+  now: number,
+  timing: Timing,
+  clock: Clock,
+): { verdict: Verdict; clock: Clock; yieldedTo: ReadonlySet<string> } {
+  const decided = decide(self, peers, slotHeld, now, timing, clock);
+  const yieldedTo = stillYielded(self.yieldedTo, peers);
+  return {
+    ...decided,
+    yieldedTo: decided.verdict.verdict === 'step-down'
+      ? new Set([...yieldedTo, decided.verdict.peer.id])
+      : yieldedTo,
+  };
+}
+
+function decide(
   self: Self,
   peers: readonly Peer[],
   slotHeld: boolean,
