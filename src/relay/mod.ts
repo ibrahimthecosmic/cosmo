@@ -41,6 +41,7 @@ import {
   type WireRegistration,
 } from '../client/registration.ts';
 import { type MatchCounters, MatchRegistry } from './match.ts';
+import { newInstance, type Peer } from './preference.ts';
 import {
   PROMETHEUS_CONTENT_TYPE,
   renderPrometheus,
@@ -97,6 +98,13 @@ export interface RelayOptions {
    * would leave the database with no relay at all. False answers the same
    * 409: the caller found no stream to give up after all. */
   stepDown?: (reason: string) => boolean;
+  /** This process's instance id in the set (specs/relay-ha.md "Preference
+   * and failback"): what its sessions advertise and what peers name it by.
+   * Drawn here when absent, so the unit fakes need none. */
+  instance?: string;
+  /** Its priority among the set: higher wins, equal is no preference
+   * (default 0). Reported; the supervisor acts on it. */
+  priority?: number;
 }
 
 export interface HttpRequest {
@@ -233,6 +241,17 @@ export interface RelayMetrics {
   /** Times this relay's own stream dropped under connections that were
    * told (`stalled`). */
   stalls: number;
+  /** The instance id this process advertises (specs/relay-ha.md
+   * "Preference and failback"). */
+  instance: string;
+  /** Its priority among the set; 0 is the default and no preference. */
+  priority: number;
+  /** The other relays the last poll saw in `pg_stat_activity`. */
+  peers: Peer[];
+  /** Times this process handed the slot to a higher-priority standby. */
+  failbacks: number;
+  /** Polls on which this standby left a free slot to a preferred peer. */
+  deferrals: number;
   slot: string;
   streaming: boolean;
   transactions: number;
@@ -336,6 +355,11 @@ export class Relay {
   /** The pid the acquisition poll last saw on the slot, for `/healthz` and
    * `/metrics`; null when the slot is free or unknown. */
   private leaderPid: number | null = null;
+  /** The instance id and priority this process advertises, and the peers
+   * its last poll saw (specs/relay-ha.md "Preference and failback"). */
+  readonly instance: string;
+  readonly priority: number;
+  private peers: Peer[] = [];
   private readonly counters = {
     transactions: 0,
     frames: 0,
@@ -344,11 +368,15 @@ export class Relay {
     stalls: 0,
     promotions: 0,
     demotions: 0,
+    failbacks: 0,
+    deferrals: 0,
     disconnects: {} as Record<string, number>,
   };
 
   constructor(options: RelayOptions) {
     this.options = options;
+    this.instance = options.instance ?? newInstance();
+    this.priority = options.priority ?? 0;
     this.positionDelay = options.positionDelayMs ?? 5000;
     this.lingerMs = options.lingerMs ?? 30_000;
     this.graceMs = options.graceMs ?? 2000;
@@ -415,6 +443,23 @@ export class Relay {
    * can see which process leads without reading two logs. */
   observeLeader(pid: number | null): void {
     this.leaderPid = pid;
+  }
+
+  /** The other relays the poll saw (specs/relay-ha.md "Preference and
+   * failback"), for `/healthz` and `/metrics`: which are up, what each
+   * prefers, which is streaming. */
+  observePeers(peers: Peer[]): void {
+    this.peers = peers;
+  }
+
+  /** This standby left a free slot to a preferred peer on this poll. */
+  noteDeferral(): void {
+    this.counters.deferrals++;
+  }
+
+  /** This leader is handing the slot to a higher-priority standby. */
+  noteFailback(): void {
+    this.counters.failbacks++;
   }
 
   get standby(): boolean {
@@ -684,6 +729,8 @@ export class Relay {
         streaming: this.streaming,
         connections: this.connections.size,
         leaderPid: this.leaderPid,
+        priority: this.priority,
+        peers: this.peers,
       });
       return { kind: 'response', status: this.streaming ? 200 : 503, body };
     }
@@ -768,6 +815,11 @@ export class Relay {
       promotions: this.counters.promotions,
       demotions: this.counters.demotions,
       stalls: this.counters.stalls,
+      instance: this.instance,
+      priority: this.priority,
+      peers: this.peers,
+      failbacks: this.counters.failbacks,
+      deferrals: this.counters.deferrals,
       slot: this.options.slot,
       streaming: this.streaming,
       transactions: this.counters.transactions,

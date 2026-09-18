@@ -118,6 +118,13 @@ Options:
   --step-down-hold <ms>  relay: how long a process that stepped down leaves
                          the slot alone (config: relay.stepDownHoldMs;
                          default 10000).
+  --ha-priority <n>      relay: this process's standing among an --ha set —
+                         higher wins, equal is no preference (config:
+                         relay.priority; default 0; any integer).
+  --failback-after <ms>  relay: how long a healthier-placed standby must
+                         stand before this process hands the slot over; 0
+                         disables failback (config: relay.failbackAfterMs;
+                         default 30000).
   -h, --help             Show this help.
 `;
 
@@ -289,6 +296,11 @@ export async function main(args: string[]): Promise<number> {
           stepDownHoldMs:
             byteFlag(values['step-down-hold'], '--step-down-hold') ??
               config.relay?.stepDownHoldMs,
+          priority: integerFlag(values['ha-priority'], '--ha-priority') ??
+            config.relay?.priority,
+          failbackAfterMs:
+            integerFlag(values['failback-after'], '--failback-after', 0) ??
+              config.relay?.failbackAfterMs,
           log: console.error,
         });
       }
@@ -436,6 +448,28 @@ function byteFlag(value: string | undefined, flag: string): number | undefined {
   return parsed;
 }
 
+/** An integer flag with an optional floor: `--ha-priority` takes any
+ * integer (a negative one is "never lead if anyone else can"),
+ * `--failback-after` a non-negative one where 0 disables failback
+ * (specs/relay-ha.md "Preference and failback"). */
+function integerFlag(
+  value: string | undefined,
+  flag: string,
+  min?: number,
+): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed)) {
+    throw new CliError(`cosmo relay: ${flag} must be an integer`);
+  }
+  if (min !== undefined && parsed < min) {
+    throw new CliError(
+      `cosmo relay: ${flag} must be an integer of at least ${min}`,
+    );
+  }
+  return parsed;
+}
+
 function parseCliArgs(args: string[]) {
   return parseArgs({
     args,
@@ -477,6 +511,8 @@ function parseCliArgs(args: string[]) {
       'takeover-grace': { type: 'string' },
       'stall-timeout': { type: 'string' },
       'step-down-hold': { type: 'string' },
+      'ha-priority': { type: 'string' },
+      'failback-after': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
