@@ -35,7 +35,16 @@ interface Watched {
  * of a type from the moment of the call, `atLeast()` on a count reached,
  * `quiet()` asserts none arrives. `budgetMs` is this watcher's default wait —
  * raise it for a client whose statements are deliberately slow. */
+/** Every subscription `watch()` wrapped. A step that fails between creating
+ * one and destroying it leaves it registered, and a live engine with a
+ * registered subscription keeps its replication connection — which, once the
+ * scratch database is dropped, reconnects forever and the test process never
+ * exits (CI run 35311603267 hung 26 minutes after one failed step). The
+ * teardown destroys whatever is left. */
+const watched: Loose[] = [];
+
 function watch(sub: Loose, label = 'sub', budgetMs = 8000) {
+  watched.push(sub);
   const events: Watched[] = [];
   const waiters: {
     predicate: (event: Watched) => boolean;
@@ -866,13 +875,22 @@ test('M4 live queries', async (t) => {
                       values (1, 1, ${'burst ' + i})`;
             await sleep(30);
           }
-          await sleep(900);
+          // Wait on the cause, not the clock: the settled emit that reflects
+          // every write. Slow replication on a loaded runner stretches the
+          // burst over more windows than the writes took; that changes how
+          // many refreshes ran, never whether they coalesced.
+          const deadline = Date.now() + 8000;
+          const lastData = () =>
+            slow.events.filter((e) => e.type === 'data').pop()!;
+          while (!(lastData().args[0] >= 8 && lastData().args[1] === true)) {
+            await slow.next('data', Math.max(deadline - Date.now(), 0));
+          }
           const emits = slow.count('data') - baseline;
           assert(
-            emits >= 1 && emits <= 3,
-            `6 writes over ~180ms with a 300ms window coalesce (got ${emits})`,
+            emits >= 1 && emits < 6,
+            `6 writes coalesce into fewer refreshes than writes (got ${emits})`,
           );
-          const finalEmit = slow.events.filter((e) => e.type === 'data').pop()!;
+          const finalEmit = lastData();
           assert(
             finalEmit.args[1] === true,
             'final emit is settled (last=true)',
@@ -3395,6 +3413,7 @@ test('M4 live queries', async (t) => {
         },
       );
 
+      for (const sub of watched) sub.destroy(); // idempotent; see `watched`
       sentinel.destroy();
       await sleep(50);
       await sql.end();
