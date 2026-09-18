@@ -105,7 +105,7 @@ export async function runStatement<T extends unknown[]>(
     rows = await awaitStatement<T>(statement, signal);
   } catch (raised) {
     failed = true;
-    error = mapError(core.schema, raised);
+    error = mapError(core.schema, raised, op.model);
   }
   const durationMs = performance.now() - started;
   const { statements } = core.counters;
@@ -233,7 +233,7 @@ export async function* runCursor(
     // one the hook and the caller both see.
     error = signal?.aborted === true
       ? signal.reason
-      : mapError(core.schema, raised);
+      : mapError(core.schema, raised, op.model);
     throw error;
   } finally {
     signal?.removeEventListener('abort', onAbort);

@@ -105,6 +105,34 @@ export class DatabaseError extends CosmoError {
   }
 }
 
+/** SQLSTATE 42703 (undefined column) / 42P01 (undefined table) raised by a
+ * statement cosmo compiled: the metadata artifact names something the
+ * database does not have any more, which is schema drift and nothing else —
+ * cosmo builds every identifier in those statements from the artifact
+ * (specs/errors.md "Schema drift"). `$execute` never reaches this mapping:
+ * raw SQL is the driver's tagged template, and its identifiers are the
+ * caller's own. */
+export class SchemaDriftError extends DatabaseError {
+  override name = 'SchemaDriftError';
+  /** The property the missing column resolves to, when exactly one model
+   * declares it (`model` is that model). */
+  readonly prop: string | undefined;
+  /** The database column the server named (42703). */
+  readonly column: string | undefined;
+  /** The relation the server named (42P01). */
+  readonly relation: string | undefined;
+  constructor(
+    message: string,
+    info: DatabaseErrorInfo,
+    parts: { prop?: string; column?: string; relation?: string },
+  ) {
+    super(message, info);
+    this.prop = parts.prop;
+    this.column = parts.column;
+    this.relation = parts.relation;
+  }
+}
+
 /** SQLSTATE 23505. */
 export class UniqueViolationError extends DatabaseError {
   override name = 'UniqueViolationError';
@@ -248,6 +276,79 @@ export function keyColumns(detail: string | undefined): string[] | undefined {
   );
 }
 
+// The two messages Postgres sends for the identifiers cosmo compiles:
+// `column t0.body does not exist`, `column "body" of relation "posts" does
+// not exist`, `relation "public.posts" does not exist`.
+const MISSING_COLUMN =
+  /^column (?:"([^"]+)"|(?:[^". ]+\.)?([^". ]+))(?: of relation "([^"]+)")? does not exist/;
+const MISSING_RELATION = /^relation "([^"]+)" does not exist/;
+
+const DRIFT_HINT =
+  'the schema changed under this client; re-run `cosmo pull` + `cosmo generate`';
+
+/** Every `model.prop` the artifact declares for one database column name.
+ * The failing op's own model answers first — an `include` puts another
+ * model's column in the same statement, so the rest of the artifact is the
+ * fallback, and an ambiguous name simply names them all. */
+function declaringProps(
+  schema: RuntimeSchema,
+  column: string,
+  opModel: string | undefined,
+): { model: string; prop: string }[] {
+  const found: { model: string; prop: string }[] = [];
+  const consider = (model: RuntimeModel) => {
+    for (const [prop, meta] of Object.entries(model.meta.columns)) {
+      if (meta.column === column) found.push({ model: model.key, prop });
+    }
+  };
+  const own = opModel === undefined ? undefined : schema.models[opModel];
+  if (own !== undefined) consider(own);
+  if (found.length > 0) return found;
+  for (const model of Object.values(schema.models)) consider(model);
+  return found;
+}
+
+/** 42703 / 42P01 in cosmo's words: what the artifact still declares, what
+ * the database no longer has, and the command that reconciles them. A
+ * message in a shape this does not recognize passes through untouched — the
+ * rule for every driver error cosmo cannot improve on. */
+function schemaDrift(
+  schema: RuntimeSchema,
+  wire: Error & Wire,
+  info: DatabaseErrorInfo,
+  opModel: string | undefined,
+): unknown {
+  if (info.code === '42P01') {
+    const match = MISSING_RELATION.exec(wire.message);
+    if (match === null) return wire;
+    const relation = match[1];
+    const model = schema.tables.get(relation) ??
+      schema.tables.get(`public.${relation}`);
+    const declares = model === undefined
+      ? ''
+      : ` (the metadata artifact declares model ${model.key} on it)`;
+    return new SchemaDriftError(
+      `cosmo: the database has no relation "${relation}"${declares} — ${DRIFT_HINT}`,
+      { ...info, model: model?.key },
+      { relation },
+    );
+  }
+  const match = MISSING_COLUMN.exec(wire.message);
+  if (match === null) return wire;
+  const column = match[1] ?? match[2];
+  const props = declaringProps(schema, column, opModel);
+  const names = props.map(({ model, prop }) => `${model}.${prop}`);
+  const declares = names.length === 0
+    ? ''
+    : ` (the metadata artifact declares ${names.join(', ')})`;
+  const one = props.length === 1 ? props[0] : undefined;
+  return new SchemaDriftError(
+    `cosmo: the database has no column "${column}"${declares} — ${DRIFT_HINT}`,
+    { ...info, model: one?.model ?? info.model, table: match[3] ?? info.table },
+    { prop: one?.prop, column },
+  );
+}
+
 function propsOf(model: RuntimeModel, columns: readonly string[]): string[] {
   const props: string[] = [];
   for (const column of columns) {
@@ -283,7 +384,11 @@ function propList(
 /** Map a driver error to its cosmo class, or return it unchanged: anything
  * that is not a PostgresError of a listed SQLSTATE class passes through
  * (specs/errors.md "Non-goals"). */
-export function mapError(schema: RuntimeSchema, error: unknown): unknown {
+export function mapError(
+  schema: RuntimeSchema,
+  error: unknown,
+  opModel?: string,
+): unknown {
   if (
     typeof error !== 'object' || error === null ||
     (error as Wire).name !== 'PostgresError' ||
@@ -315,6 +420,9 @@ export function mapError(schema: RuntimeSchema, error: unknown): unknown {
   // resolution must not name a narrower constraint.
   const complete = props.length > 0 && props.length === columns.length;
   const constraint = `(constraint ${wire.constraint_name ?? '?'})`;
+  if (code === '42703' || code === '42P01') {
+    return schemaDrift(schema, wire, info, opModel);
+  }
   switch (code) {
     case '23505': {
       let group: string | undefined;

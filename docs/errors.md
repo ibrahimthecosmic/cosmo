@@ -37,6 +37,7 @@ CosmoError
     ├── CheckViolationError    23514
     ├── ExclusionViolationError 23P01
     ├── ConcurrencyError       40001 serialization failure, 40P01 deadlock
+    ├── SchemaDriftError       42703 / 42P01: the artifact names what the DB lacks
     └── DataError              class 22: a value Postgres rejected
 ```
 
@@ -164,12 +165,46 @@ const moved = await withRetry(() =>
 moved;
 ```
 
+## When the database moved on
+
+A migration that drops or renames a column your models still declare leaves the
+artifact and the database disagreeing, and Postgres reports it against a SQL
+alias — `column t0.body does not exist` — which says nothing about your code.
+Cosmo compiles every identifier in its statements from the artifact, so it maps
+those two codes and names the model instead:
+
+<!-- docs-check: skip -->
+
+```ts
+import { SchemaDriftError } from 'cosmo';
+
+try {
+  await client.comment.findMany({ where: { id: 1 } });
+} catch (error) {
+  if (error instanceof SchemaDriftError) {
+    error.code; // '42703' (or '42P01' for a table)
+    error.model; // 'comment'
+    error.prop; // 'content'
+    error.column; // 'content' — what the server named
+    error.message;
+    // cosmo: the database has no column "content" (the metadata artifact
+    // declares comment.content) — the schema changed under this client;
+    // re-run `cosmo pull` + `cosmo generate`
+  }
+}
+```
+
+The fix is in the message: `cosmo pull` then `cosmo generate`, and restart the
+app on the new artifact. Deploy order is worth knowing here — an instance that
+is still running on the old artifact keeps compiling the old column until it is
+replaced, so a column a release drops is best dropped in the release _after_ the
+one that stops reading it.
+
 ## What passes through
 
 - Anything raised by `$execute`: it is the driver's tagged template, cosmo never
-  sees its statements.
-- SQLSTATE classes not listed above — `42P01` undefined table, `42703` undefined
-  column after schema drift, `28000` authentication, the driver's own
+  sees its statements — including its `42703`s, whose identifiers are yours.
+- SQLSTATE classes not listed above — `28000` authentication, the driver's own
   `CONNECTION_ENDED` and `CONNECTION_CLOSED`.
 
 Those keep the driver's shape: `error.code` is the SQLSTATE or the driver's
