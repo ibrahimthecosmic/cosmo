@@ -10,6 +10,371 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Three lenses in one pass (assessment 2026-09-18)
+
+B50–B57 emptied the list on 2026-09-17, so three lenses ran together the next
+day, each aimed at an axis every earlier round held constant:
+
+1. **Schema drift while the app runs** — nothing had ever changed a table under
+   a live client. Filed **B58–B63**.
+2. **The wrong-input sweep** — ~330 deliberately wrong inputs through every CLI
+   command and client surface, judged by the message a user gets. Filed
+   **B64–B72**.
+3. **A large schema** — 200 tables, 2,500 columns, 300 foreign keys, measured at
+   50 / 100 / 200. Filed **B73–B77**.
+
+What the three proved _holds_ is in `plans/implementation-state.md`; it is worth
+as much as what they found, and most of it was a live suspicion when they
+started. Each item below names the probe that produced its numbers.
+
+### B58 — a failing read on a cached model is an unhandled rejection
+
+- **What a user hits:** with `cache: { reads: … }` on for a model, _any_
+  statement error on a miss rejects the caller **and** a second promise nobody
+  observes. Node's default terminates the process; Deno prints
+  `Uncaught (in
+  promise)` and exits. Not drift-specific — a plain `22003`
+  out-of-range value does it, deterministically, twice for two failing reads.
+- **Where:** `src/client/read-cache.ts:344-359` — the single-flight `rows`
+  promise is created for joiners, `fail(error)` is called on `exec()` failure,
+  and with no joiner the rejection has no handler.
+- **Fix:** attach a no-op catch to `rows` at construction; joiners still see the
+  rejection through their own await. `specs/read-cache.md` "Single flight" never
+  said what a failing flight does, and the observed answer was a crash.
+
+### B59 — a dropped-and-recreated table leaves every subscription on it silently stale
+
+- **What a user hits:** `DROP TABLE` + `CREATE TABLE` (what a "rebuild this
+  lookup table" migration does) removes the table from the publication. On the
+  running client, existing **and new** subscriptions emit their initial `data`
+  and then never refresh, while plain reads keep working. Nothing is logged.
+  Only a _fresh_ client raises the loud `subscription-setup` error. Re-running
+  `cosmo subscription-setup` repairs it and the old subscriptions recover by
+  themselves.
+- **Where:** `src/client/live.ts:883` computes `missing` once at transport
+  start, and `verifyPublished` only re-checks tables already in it, so a table
+  that leaves the publication later is never doubted. `cosmo migrate`'s hand-off
+  runs `pull` + `generate --check` but not the publication reconcile, so the CLI
+  path that creates the state does not repair it either.
+- **Fix, two halves:** `migrate` also reconciles the publication when the config
+  names one; and a `subscribe()` registering a table for which no wire relation
+  has been seen since transport start re-checks that table's membership.
+- **Contract:** violates `specs/subscriptions.md` — "a live query on such a
+  table re-checks once and fails with a loud error naming the exact
+  `cosmo subscription-setup` command".
+
+### B60 — a singular `update` / `delete` can address more than one row
+
+Two lenses reached the same site by different inputs, and it needs both fixes.
+
+- **Drift half:** drop a unique the artifact still tags, insert duplicates, and
+  `update({ where: { email } })` rewrites **every** duplicate while returning
+  one row; `delete` removes them all. The type layer cannot defend a constraint
+  the database no longer has.
+- **Wrong-input half:** an untyped caller (a JS consumer, a validator-less HTTP
+  payload — `where` is explicitly outside `specs/validators.md`) passes a
+  plainly non-unique `where` (`{ name: 'Dup' }`, `{ id: { gt: 1 } }`) and gets
+  the same multi-row write reported as one row. `upsert` and `findOne` compile
+  the same way; `findOne` returns an arbitrary row.
+- **Where:** `src/client/mutate.ts:252` (`uniquePredicate` — "the type layer
+  guarantees exactly one selector; the runtime just compiles what it is
+  handed"), `:1140` / `:1180`, `src/client/compile.ts:1278` (`compileFindOne`).
+- **Fix:** an intake check that the where's own keys are exactly the primary key
+  or one declared unique group, with plain non-operator values; **and** a
+  cardinality guard in the statement, so a group the database no longer enforces
+  raises instead of writing.
+- **Contract:** `specs/mutations.md` — "targeting exactly one row is enforced at
+  the type level, not by convention"; the type level is what both inputs defeat.
+
+### B61 — `int → bigint` silently changes the decoded JS type
+
+- **What a user hits:** after `ALTER COLUMN views TYPE bigint` under the old
+  artifact, a `Numeric<number>` column arrives as a **string** on every read,
+  with no error: `findMany(…)[0].views === "0"`, `increment` returns `"1"`,
+  while `_sum` / `_avg` still return numbers — the two surfaces disagree.
+  `bigint → text` fails loudly; only the widening is silent.
+- **Where:** `src/client/decode.ts:112-116` — the `number` family has no
+  decoder, so the driver's string is carried faithfully, and the artifact's
+  `decode: 'number'` is never checked against the wire value.
+- **Fix:** coerce a safe-integer string, and raise a named error otherwise.
+- **Contract:** `specs/metadata.md` calls a silently stale schema "the worst bug
+  class this design can produce" and gates only the artifact's format version.
+
+### B62 — nothing checks the artifact against the database, and the first symptom names a SQL alias
+
+- **What a user hits:** `createClient` over an artifact naming a dropped column
+  builds without complaint, and the first symptom is the driver's
+  `column t0.body does not exist` (`t1.body` from an include) — no model name,
+  no property, no hint that the artifact is stale.
+- **Where:** `src/client/schema.ts:184` gates the format version only; `42703` /
+  `42P01` fall through unmapped by design.
+- **Fix:** map those two codes, when raised by a cosmo-compiled statement, to a
+  `SchemaDriftError` carrying the model, the property resolved from the alias,
+  and the `cosmo pull` + `cosmo generate` hint; raw statements keep passing
+  through. Amends `specs/errors.md`'s "No wrapping of unknown SQLSTATEs" with
+  the two-code exception and its reason.
+- **Left open:** an opt-in `verifySchema` at connect — one
+  `information_schema.columns` query for the artifact's tables, the
+  deployment-ordering answer users ask for. Recorded in `specs/errors.md` future
+  work; **not built** (see B78).
+
+### B63 — `0A000` after a type change surfaces raw, and masks the real error
+
+- **What a user hits:** after `ALTER COLUMN … TYPE`, every prepared statement
+  whose result type changed fails once per connection. Outside a transaction the
+  driver retries and the user sees nothing — **unless the retry fails for its
+  own reason, in which case the original `0A000` is reported and the real error
+  (a `22001`, say) is swallowed**. Inside `$transaction` the retry runs in an
+  aborted transaction and `0A000` reaches the caller raw.
+- **Where:** cosmo `src/client/transaction.ts:103` (`retryPlan` retries
+  serialization failures only). Fork `src/connection.js:541` reports
+  `query.retried` — the first error — when a retry fails.
+- **Fix:** cosmo treats `0A000` with routine `RevalidateCachedQuery` as
+  retryable in `$transaction`. The masking half is a **fork** change (report the
+  second error, keep the first as `cause`) and is filed separately (B79).
+
+### B64 — `updateMany` / `deleteMany` without `where` rewrite the whole table
+
+- **What a user hits:** `tag.updateMany({ data })` with no `where` is compiled
+  exactly like `where: {}` and updates every row (measured: a unique violation
+  on the second row proved every row was targeted). `deleteMany({})` likewise.
+- **Where:** `src/client/mutate.ts:2161` / `:2181` / `:2202` read `query.where`
+  as optional.
+- **Fix:** three guards — `where` is required; `where: {}` stays the explicit
+  spelling for every row.
+- **Contract:** `specs/mutations.md:239` already decided it — "an accidental
+  table-wide update from an omitted key is the worst default in an ORM" — and
+  the runtime does not enforce what the sentence promises.
+
+### B65 — pagination knobs are never validated
+
+- **What a user hits:** `page: 1.5` silently reads page 1.5 (offset 5);
+  `pageSize: 0` returns nothing; `page: 0` / `-1` / `NaN` / `pageSize: -5` reach
+  the driver as `2201X` / `2201W` / a bigint syntax error; `page: 1e15` loses
+  precision; `take` / `skip` without a cursor, `pageSize` without `page`, a
+  cursor beside `page`, and an include's `limit: -1` are silently dropped — all
+  three shapes the type layer blocks with `never`.
+- **Where:** `src/client/compile.ts:999` / `:1571` / `:1037`,
+  `src/client/agg.ts:476`, the cursor `skip` in `compileCursorFind`.
+- **Fix:** one positive-integer / non-negative-integer helper at the five sites,
+  plus the three mixing refusals. `specs/pagination.md:167` already states the
+  rule for `take: 0`; the rest inherit it.
+
+### B66 — the cursor is trusted to be the primary key, and `orderBy` to exist
+
+- **What a user hits:** `cursor` with a missing `orderBy` dies in
+  `Object.entries`; `cursor: {}` or `orderBy: {}` in `Reduce of empty array`;
+  `cursor: { name }` (a non-key column) **anchors silently on an arbitrary row
+  of that name** and pages from it; a partial composite cursor anchors on one
+  column; `cursor: '1'` reports `unknown column user.0`.
+- **Where:** `src/client/compile.ts:1300-1400`, `:803`.
+- **Fix:** the cursor's keys must be exactly the primary key and `orderBy` must
+  be non-empty, both named in the message. Shares B60's unique-selector helper.
+- **Contract:** `specs/pagination.md:25,70` states both rules.
+
+### B67 — one intake validator per verb: missing members, wrong containers, unknown options
+
+- **What a user hits:** ~40 shapes reach `Object.entries`, `.map` or a property
+  read as a raw `TypeError` — `findMany(null)`, `create()`, `create({})`,
+  `update` without `data`, `delete({})`, `createMany({ data: {} })`,
+  `where: null`, `select: null`, `distinct: 'id'`, `by: []`,
+  `groupBy({ by:
+  'role' })`. A string where an object belongs walks as an
+  array and reports `unknown column user.0`. `findMany('x')` is treated as `{}`
+  — a silent full read. Unknown top-level keys are ignored, so `wher: {…}` is a
+  full-table read; `select: { id: false }` (Prisma's own idiom) **selects** the
+  column, as do `5`, `'yes'` and `{}`; `include` beside `select` is dropped;
+  `isNull: 'yes'` means _not null_.
+- **Where:** entry points in `src/client/model-client.ts`, then ~15 compiler
+  sites that each assume their member exists.
+- **Fix:** at intake, as B50's fix was — the query a plain object, the verb's
+  required members present, each member the right container type, the top-level
+  key set closed with a did-you-mean, and `select` / `include` values exactly
+  `true` or a plain object. The compiler sites then need no guard of their own.
+
+### B68 — update-op objects and relation payloads are read without being checked
+
+- **What a user hits:** a typo'd op (`incremnt`), an empty op object, or a
+  second key alongside `increment` compiles to `set col = col` and **reports
+  success**; an op object on `create` is stored as `[object Object]`;
+  `patch: 'x'` and a patch entry without `path` are raw `TypeError`s, and a path
+  without a leading dot replaces the whole document. On relations, Prisma's
+  `connect: { id: 1 }` (cosmo's shape is `connect: { where }`), `set: 5`,
+  `create: 'x'`, `author: null` and a bare `posts: true` are `TypeError`s or
+  silent drops.
+- **Where:** `src/client/payload.ts:75-170`, `src/client/mutate.ts:700-745`,
+  `:1020-1045`, `:1360-1380`.
+- **Fix:** validate the op object once per family, refuse ops on `create`, and
+  one relation-op normalizer at the top of both walkers whose message names the
+  documented shape — which is also the Prisma-shape pointer.
+
+### B69 — operator and aggregate values are not checked against the column's family
+
+- **What a user hits:** `in: 5` → `values.map is not a function`;
+  `contains: null` / `5` → `replaceAll is not a function`; `$sql: 'x'` →
+  `build is not a function`; `orderBy: { posts: 'asc' }` (a relation given a
+  direction) → a property read on undefined; a scalar written to a list column →
+  the same; a plain object written to a text column is stored as
+  `[object Object]`. `_sum` on a text column and `_avg` on a boolean surface as
+  raw `42883`; `having` / `orderBy` naming a column outside `by` as `42803`;
+  `orderBy: { _count: 'asc' }` reports `unknown column user.0`.
+- **Where:** `src/client/where.ts:57` / `:98` / `:171` / `:184` / `:738`,
+  `src/client/compile.ts:815`, `src/client/payload.ts:33`,
+  `src/client/agg.ts:120-400`.
+- **Fix:** an `expect(family, value, at)` in the operator compiler and in
+  `writeValue`, and a family check per aggregate. Class-42 errors pass through
+  by design (`specs/errors.md` non-goals); the point is not to emit them.
+
+### B70 — `createClient` reads its options and the artifact before checking either
+
+- **What a user hits:** `createClient()` and `createClient({ connection })`
+  crash on a property read; an artifact missing `models`, `enums`, a model's
+  `columns` or a column's `decode` crashes in `buildSchema`; an artifact whose
+  `decode` is nonsense, whose `primaryKey` names a column that does not exist,
+  or which maps two models to one table builds happily.
+  `connection: { primary }` with no `replicas` crashes; `cache: true`,
+  `subscribe: { throttle: -1 | 'x' }` and `onQuery: 'x'` are accepted, and the
+  live path then runs with a negative timer.
+- **Where:** `src/client/mod.ts:232-320`, `src/client/schema.ts:180-230`,
+  `src/client/relay.ts:104`, `src/client/read-cache.ts:115`.
+- **Fix:** `validateClientOptions` before anything is read, plus a shape pass in
+  `buildSchema` — the artifact is generated, but it is also hand-edited, copied
+  between projects and version-skewed.
+
+### B71 — `generate` emits an artifact for an entry file that does not type-check
+
+- **What a user hits:** `generate` builds a `ts.Program` and reads no
+  diagnostics, so an entry with a syntax error, or an incompatible override
+  `deno check` rejects with TS2430, produces an artifact and exit 0. Worse, the
+  artifact takes the override: dropping `Unique` empties `uniques` while the
+  database constraint remains, and dropping `PKey` empties `primaryKey` — which
+  disables cursor pagination and every unique-selector check. Separately,
+  `DeletedAt` is accepted on a non-timestamp or NOT NULL column (every row then
+  reads as deleted) and `Version` on a nullable one, where the `UpdatedAt` check
+  beside them refuses both. `--classes` aimed at the entry or base file
+  overwrites it and reports success; `--metadata x.json` writes a TS module.
+- **Where:** `src/cli/extract.ts:36-49` and `:190-215`,
+  `src/cli/generate.ts:99-118`.
+- **Fix:** fail on the program's syntactic and semantic diagnostics, reporting
+  the first with file:line; the two tag rules beside the `UpdatedAt` one; and
+  refuse an output path that is the entry, the base, or a `.json` artifact.
+- **Contract:** `specs/cli.md:136-138` — "incompatible overrides fail".
+
+### B72 — config and CLI message gaps
+
+- A misspelled `cosmo.json` key is silently ignored: `model` for `models` makes
+  `pull` print to stdout and write nothing, exit 0; `metadat` is never named.
+  Every _known_ key is type-checked; nothing looks at the rest.
+- A publication name is never checked against the identifier rule, and the fork
+  interpolates it into `START_REPLICATION`, so a name with a space or a quote
+  breaks or rewrites the command.
+- `$transaction`'s `isolationLevel` is interpolated into `BEGIN` unchecked
+  (`'bogus'` → raw `42601`; a string with a semicolon reaches the server
+  verbatim); `retry`, `readOnly` and the callback are not checked either.
+- `pull --schema nope` reports `0 models`, exit 0. A stray positional and a
+  repeated single-value flag are last-wins in silence. Connection failures wear
+  the class name (`cosmo: PostgresError: …`), and a `mysql://` URL reports a DNS
+  failure instead of the scheme. `client.nope.findMany` is a `TypeError` where a
+  proxy could name the model.
+
+### B73 — `LangLive` walks the whole-schema relation closure even when nothing is translated
+
+- **What a user hits:** the first query on any model pays a type-level walk of
+  every model's adjacency. Measured with **zero** translated models: **40K →
+  303K instantiations at 50 → 200 tables** (7.6× for 4× the models), **26 % of a
+  four-query consumer's 1.15M**, and essentially all of resolving one model
+  client. Cold `deno check` of that consumer is 6.5 / 8.0 / 10.3 s at 50 / 100
+  / 200.
+- **Where:** `src/types/client.ts` — `LangLive` → `Closure` → `Expand` →
+  `Adjacent` → `RegisteredKey`. `Expand` maps over every key and forces
+  `Adjacent` for each even when `Live` is `never`, and each `Adjacent` is itself
+  an O(N) `RegisteredKey` scan. The doc comment claims "N adjacency lookups";
+  each lookup is O(N).
+- **Fix, probed:** short-circuit on `[TranslatedKeys<M>] extends [never]` —
+  **303K → 57K at 200 (−81 %)**, and every untranslated schema gets it free. For
+  translated schemas the closure stays O(N²) and wants the expansion reversed
+  (test per key whether any live model's `withRelations` is assignable, O(N ×
+  |Live|) per round).
+- **Head-room:** the instantiation cap is per expression and the closure
+  evaluates inside the first query expression: ~1.2M at 400 models, **~4.8M at
+  800 — a hub-shaped 800-table schema hits the 5M cap on its first query.**
+- **Pin:** a type-perf probe the repo does not have — a generated N-model
+  registry checked with `tsc --extendedDiagnostics`, asserting an instantiation
+  ceiling, in `bench/` beside the timing groups and deterministic enough to gate
+  like `bench:sizes`.
+
+### B74 — relation retargeting is an O(N) structural scan per distinct target
+
+- **What a user hits:** every query's marginal cost grows with the schema even
+  when the query touches one small model — **5.4K → 18.2K instantiations per
+  `findMany` at 50 → 200**, about **100 instantiations per registered model per
+  relation target**. A 40-query module cold-checks in 9.3 s at 200 against 5.4 s
+  at 50.
+- **Where:** `src/types/client.ts` `RegisteredKey` / `Registered` / `Retarget` —
+  a structural compare of every registered model against the relation's `*Base`
+  target, cached per distinct target but paid once per target per program.
+- **Fix:** make the match nominal. `pull` knows the table identity, so emit a
+  brand on each base and let `Registered` read a reverse index computed once per
+  registry — O(1) per relation, with the structural scan kept as the fallback
+  for hand-written models. Medium effort; it changes every emitted base file.
+- **Head-room:** linear; not a cap risk on its own.
+
+### B75 — the `createClient<Models>({…})` call costs ~1.4K instantiations per model
+
+- **What a user hits:** 87K → 274K instantiations at 50 → 200 (3.2× for 4×),
+  **~1.0 s of an 8.9 s check at 200**, on a call with two properties. The trace
+  names `Models → ModelsCombined` and the options literal against
+  `ClientOptions`, which drags in `CustomConfig` and `ScalarsOption` — both
+  mapped over every model.
+- **Where:** `src/client/mod.ts:230`, `src/types/client.ts:762` and `:834`.
+- **Fix:** defer both per-model surfaces behind a
+  `[CustomModels<M>] extends
+  [never]` test, which they already support, so the
+  options check touches only the models that need them. Low effort, type-only.
+
+### B76 — the metadata artifact is a 636 KB TypeScript module parsed on every process start
+
+- **What a user hits:** importing `cosmo.metadata.ts` at 200 tables costs
+  **142–150 ms on Deno cold, 134 ms on Node's strip-types path, against 3.6 ms
+  to `JSON.parse` the same value** — 40× the cost of the data and 20× the whole
+  of `createClient` (7 ms). It is the dominant cold-start cost of a client,
+  which matters where cosmo already runs (workerd) and on every CLI command that
+  loads the artifact. It also costs each consumer type-check 0.26 s / 61K
+  instantiations for `as const satisfies CosmoMetadata` over 25,638 lines.
+- **Where:** `src/cli/generate.ts#renderMetadataModule`.
+- **Fix:** emit a `.json` artifact plus a thin `.ts` that imports it with a type
+  attribute and re-exports `Models` — parsed natively on Node, Deno, Bun and
+  workerd, and the checker never walks the value (the `satisfies` moves into
+  `generate`, which already holds a `CosmoMetadata`). Less invasive: compact
+  rendering, which roughly halves the bytes and keeps the transpile.
+
+### B77 — the introspection cache is 4.5× the base file it describes
+
+- **What a user hits:** `models.base.meta.json` is **747 KB at 200 tables** (177
+  → 366 → 747, linear) beside a 166 KB base file, pretty-printed and committed
+  by consumers. Read once by `generate`, so the cost is repository bytes and
+  diff noise rather than time.
+- **Where:** the `JSON.stringify(…, null, 2)` in `src/cli/pull.ts`.
+- **Fix:** compact, or one line per model.
+
+### B78 — an opt-in schema verification at connect
+
+Named by B62 and left unbuilt: `createClient({ verifySchema: true })` runs one
+`information_schema.columns` query for the artifact's tables at connect and
+raises the same `SchemaDriftError` early. It is the answer to the
+deployment-ordering question every user asks — "what happens if the app starts
+against a database the artifact does not match" — and today the answer is "the
+first query that touches the changed column". Cheap to build once B62's error
+class exists; the open question is whether it defaults on outside production.
+
+### B79 — the fork reports the wrong error when a retry fails (filed on the fork)
+
+From B63: `../postgres/src/connection.js:541` answers a failed retry with
+`query.retried`, the error that _triggered_ the retry, so a `0A000` plan-cache
+retry that then fails on a real `22001` reports the `0A000`. The fix is to
+report the new error and keep the original as `cause`. Needs a fork release and
+a pin pushed here.
+
 ## Schema-shape sweep (assessment 2026-09-17; all eight landed the same day)
 
 The fourth lens, after specs-vs-Prisma/Drizzle, benchmarks and the dogfood:
@@ -750,8 +1115,10 @@ a real database, so the **schema-shape sweep** at the top of this file did that
 deliberately, filed **B50–B57**, and **all eight landed the same day** — the two
 that mattered most being B50 (a query key off `Object.prototype` escaped every
 guard, on any model, with `create` dropping it in silence) and B51 (one awkward
-column name made `pull` write a file that does not parse). **The open list is
-empty again.** What remains beyond all of them is named in the specs' own
+column name made `pull` write a file that does not parse). **The open list was
+empty again** — until 2026-09-18, when three lenses run in parallel (schema
+drift under a live client, a wrong-input sweep, a 200-table schema) filed
+**B58–B79**. What remains beyond all of them is named in the specs' own
 future-work sections, and **v0.5.0 and v0.6.0 closed most of what was there** —
 relay HA, the persistent replay buffer (closed rather than deferred), the
 Prometheus exposition, the kick endpoint, the step-down endpoint, and membership
