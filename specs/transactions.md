@@ -148,7 +148,8 @@ export type RetryKnob = true | {
   attempts?: number;
   /** Milliseconds before the nth retry (1-based); default 0. */
   delay?: number | ((attempt: number) => number);
-  /** Which failures to retry; default `error instanceof ConcurrencyError`. */
+  /** Which failures to retry; default: a ConcurrencyError, or a cached plan
+   * a column's type change invalidated (`0A000`/`RevalidateCachedQuery`). */
   on?: (error: unknown, attempt: number) => boolean;
 };
 ```
@@ -172,10 +173,19 @@ overload.
   0: by the time Postgres raises `40001` or `40P01`, the transaction this one
   lost to has already ended, so there is nothing to wait for. `delay` is for
   contended workloads that want backoff — `(n) => 2 ** n * 25`.
-- **`on(error, attempt)`** — the predicate, default
-  `(error) => error instanceof ConcurrencyError`: exactly the two SQLSTATEs
-  `errors.md` marks `retryable`. `attempt` is the 1-based number of the attempt
-  that just failed, so a predicate can narrow with the budget it has left.
+- **`on(error, attempt)`** — the predicate, default: a `ConcurrencyError`
+  (exactly the two SQLSTATEs `errors.md` marks `retryable`) **or a stale cached
+  plan** — `0A000` raised by `RevalidateCachedQuery`, which is what Postgres
+  says when a prepared statement's result type changed under it
+  (`ALTER COLUMN … TYPE`, an ordinary migration). Outside a transaction the
+  driver re-prepares and retries that invisibly; inside one it cannot, because
+  the server aborts the transaction first, so the body has to run again — and it
+  is sound to: the statement never executed, nothing committed, and the stale
+  plan is gone from the connection by then. `attempt` is the 1-based number of
+  the attempt that just failed, so a predicate can narrow with the budget it has
+  left. Without `retry`, a transaction is one attempt and the error surfaces as
+  the driver's — a deploy that alters a column's type while instances are
+  running is the case for turning `retry` on.
 
 Every attempt is a whole transaction: its own `BEGIN` with the same options, its
 own `SET LOCAL` timeouts, a fresh `BaseClient` over the connection `sql.begin`

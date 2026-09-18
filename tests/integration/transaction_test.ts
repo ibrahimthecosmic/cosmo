@@ -477,6 +477,54 @@ test('M3 transactions', async (t) => {
         await other.end();
       });
 
+      await t.step('retry: a cached plan a migration invalidated', async () => {
+        // `ALTER COLUMN … TYPE` under a running client invalidates every
+        // prepared statement that projects the column. Outside a transaction
+        // the driver re-prepares and retries invisibly; inside one the
+        // server has already aborted the transaction, so the body must run
+        // again — which is what the default predicate now allows
+        // (specs/transactions.md "Retry").
+        const admin = postgres(url, { prepare: false });
+        try {
+          // Warm the statement inside a transaction, so the plan cached on
+          // this connection is the one the ALTER invalidates.
+          const read = (tx: Loose) =>
+            tx.label.findMany({ where: { id: 3 }, select: { id: true } });
+          await client.$transaction((tx: Loose) => read(tx));
+          await admin`alter table labels alter column id type bigint`;
+
+          let attempts = 0;
+          const rows = await client.$transaction(async (tx: Loose) => {
+            attempts++;
+            return await read(tx);
+          }, { retry: true });
+          assertSame(attempts, 2, 'the stale plan was retried');
+          assertSame(rows.length, 1, 'and the second attempt read the row');
+
+          // Without `retry` a transaction is one attempt: the driver's own
+          // error surfaces, which is why a type-changing migration is the
+          // case for turning retries on. (The successful attempt above left
+          // a fresh plan on this connection; putting the column back
+          // invalidates it again.)
+          await admin`alter table labels alter column id type integer`;
+          const raw = await client
+            .$transaction((tx: Loose) => read(tx))
+            .catch((error: Loose) => error);
+          assertSame(raw.code, '0A000', 'the driver reports the stale plan');
+          assertSame(
+            raw.routine,
+            'RevalidateCachedQuery',
+            'from plan revalidation',
+          );
+          // The connection dropped the stale statement on its way out, so
+          // the next transaction is clean again.
+          const after = await client.$transaction((tx: Loose) => read(tx));
+          assertSame(after.length, 1, 'the next transaction succeeds');
+        } finally {
+          await admin.end();
+        }
+      });
+
       await t.step('retry is the callback form’s alone', async () => {
         // The type layer keeps `retry` off both option types; this is the
         // untyped caller (a pre-built options object dodges the excess

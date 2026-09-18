@@ -98,7 +98,23 @@ interface Retry {
   on: (error: unknown, attempt: number) => boolean;
 }
 
-const RETRYABLE = (error: unknown) => error instanceof ConcurrencyError;
+/** A prepared statement whose result type changed under it: Postgres raises
+ * `0A000` from `RevalidateCachedQuery` when a column a cached plan projects
+ * has been altered (`ALTER COLUMN … TYPE` — an ordinary migration). Outside a
+ * transaction the driver re-prepares and retries it invisibly; inside one it
+ * cannot, because the server has already aborted the transaction, and the
+ * whole body has to run again. Nothing executed and nothing committed, and
+ * the driver dropped the stale statement on its own failed retry, so the next
+ * attempt re-prepares — retryable in exactly the sense a serialization
+ * failure is (specs/transactions.md "Retry"). */
+function staleCachedPlan(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const wire = error as { code?: unknown; routine?: unknown };
+  return wire.code === '0A000' && wire.routine === 'RevalidateCachedQuery';
+}
+
+const RETRYABLE = (error: unknown) =>
+  error instanceof ConcurrencyError || staleCachedPlan(error);
 
 export function retryPlan(knob: true | RetryOptions | undefined): Retry {
   if (knob === undefined) return { attempts: 1, delay: () => 0, on: RETRYABLE };
