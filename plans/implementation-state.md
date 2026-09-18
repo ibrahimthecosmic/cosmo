@@ -509,6 +509,141 @@ unit pins in `decode_test.ts`, `errors_test.ts` and `read_cache_test.ts`. A new
 one starts the same way: build a client through the real pipeline, wait for a
 streaming walsender, then run DDL on a second connection while it is live.
 
+## Relay HA: preference, failback, N relays (2026-09-18)
+
+Two of the three items `relay-ha.md` left in its future work, closed together:
+**failback and preference**, and **three or more relays**. The third — the warm
+mirror standby — stays parked, and its bullet now says on what evidence it would
+be reopened (`$metrics().live.relay.resets` against `failovers`, which every
+deployment already has) rather than "if resets are observed to hurt".
+
+The design held: no coordinator, no lease, no protocol addition, no state
+handover. A per-process integer priority (`relay.priority` / `--ha-priority`,
+default 0, higher wins) is advertised **through Postgres, on the connections
+each process already holds**, and read back from `pg_stat_activity` on the poll
+that already runs. A leader that sees a healthy standby of strictly higher
+priority for `relay.failbackAfterMs` (default 30 s, `0` disables) steps down
+through the **existing** `stepDown()`; a standby defers a free slot to a
+better-placed peer for a bounded grace. Postgres's one-walsender-per-slot rule
+is still the only lock.
+
+Probed before the design was fixed (Postgres 16.15, the fork, two non-superuser
+`REPLICATION` roles on the test server):
+
+- **`application_name` is visible to every role.** A session under role B reads
+  role A's `application_name` and `usename` fine — what it gets as `null` is
+  `backend_type`, `state` and `state_change`. So **the priority is public and
+  the health is not**, which is what shaped the requirement: a set runs as one
+  role (or the relay's role has `pg_read_all_stats`), and a peer whose health
+  cannot be read is ignored for preference and warned about once.
+- **The walsender carries the startup `application_name`.** The fork's
+  replication connection shows up in `pg_stat_activity` as
+  `backend_type = 'walsender'` with the name intact, in `pg_stat_replication`
+  too, and its pid **is** the slot's `active_pid`. The leader therefore
+  advertises on the connection that holds the lock; no second connection and no
+  fallback to the control connection were needed.
+- **`set_config('application_name', …, false)` inside a `select` sticks** for
+  the session, so the poll re-labels its own probe for free — which matters
+  because the probe's role changes (standby → leader → standby) and because a
+  reconnected probe would otherwise keep the startup label.
+- **~2 ms per `pg_stat_activity` scan** (20 scans in 39 ms). The poll stayed one
+  query: slot row and peer sessions in one round trip, with the `set_config`
+  riding along.
+
+What the build settled differently from the design as briefed:
+
+- **The identity is an 8-hex instance id, not the OS pid.** The brief suggested
+  `pid=…` in the advertisement. A pid is not unique across the hosts a set
+  spans, and the e2e runs a whole set in one process, so every process draws an
+  id at start (`newInstance()`); `/healthz` and `/metrics` report it as
+  `instance`. The pid is still what `active_pid` matches against, through the
+  sessions each peer holds.
+- **The leader polls too.** The design said "the standby's one-per-second probe
+  connection"; a leader that never polls cannot see a standby it should yield
+  to. Under `--ha` the acquisition tick therefore runs in **both** roles — the
+  same query, the same cadence, on the connection the process already holds —
+  and a leader's tick can only do one thing: call the step-down path.
+- **One hand-over per instance.** Not in the brief, and needed: a preferred
+  standby that is up but cannot take the slot (its `subscribe` fails where its
+  polls succeed) would otherwise be offered leadership every `failbackAfterMs`,
+  one outage per period, forever. The leader remembers the instance it yielded
+  to and does not offer it again until that instance leads or disappears (a
+  restart is a new id). This is the third leg of the no-flap argument in the
+  spec, and it is what the "a dead preferred standby" e2e leans on.
+- **The deferral's bound is `max(2 s, 3 × acquireIntervalMs)`** — the same bound
+  a hung poll is already cancelled at, reused rather than given its own key.
+  Freshness uses it too: a peer whose probe has not polled inside that window is
+  not a candidate. One number, two uses, no new configuration.
+- **`integerFlag` beside `byteFlag`.** The existing flag helper refuses anything
+  below 1, which neither `--ha-priority` (any integer; a negative one is "never
+  lead if anyone else can") nor `--failback-after` (0 disables) can use. A
+  negative value has to be written `--ha-priority=-5`: `parseArgs` cannot tell a
+  dashed value from a missing argument and says so itself, which the guide now
+  spells out.
+- **The advertisement carries the slot, not just the process.** Found by the
+  e2e, and the only change to the shape the brief specified. `pg_stat_activity`
+  is **database-wide**, so a relay on a second slot in the same database was
+  read as a peer — and deferred to, and handed a slot it was never racing for. A
+  set is the processes on **one** slot, so the advertisement carries an 8-hex
+  FNV-1a fingerprint of the slot name (the name itself is up to 63 characters
+  and `application_name` is truncated at 63 bytes; the whole advertisement is at
+  most 56). The `--ha` guidance "same database, publication and slot" was until
+  now only about decoding twice; with preference it would have been about two
+  sets fighting.
+
+Two regressions the leader's new poll caused, both found by the **pair's** e2e
+running unchanged — which is exactly why it was left untouched:
+
+- **The step-down hold-off stopped working.** A leader now has a poll timer
+  pending at all times, and `schedule()` deliberately keeps an existing timer
+  rather than stacking them. So the timer scheduled _before_ a step-down fired
+  ~100 ms later without the hold, and the stepping-down process took back the
+  slot it had just handed over, ahead of the standby it handed it to. A demotion
+  now clears the pending timer, so the next one is computed with `holdUntil` —
+  the hold is only real if the timer that honours it is created after it is set.
+- **One "reported once" latch served two roles.** A leader's poll can reject
+  _after_ the fence has demoted it (the rejection was in flight while the stall
+  timer fired), and with a shared flag that rejection consumed the standby's own
+  report of the same outage — the e2e's "the standby reports a failing poll"
+  hung for 15 s. The roles now keep separate latches, both re-armed on a role
+  change, and a poll that rejects after this process stopped leading says
+  nothing at all: it is the standby's outage to report.
+
+A finding from the client suite worth recording, because it changes what "a
+round" means with more than two URLs: **a round spends after N failures counting
+the drop of the live socket**, so a triple whose leader dies tries the other two
+and then takes the backoff, rather than coming back to the URL it started from
+within the same round. The walk resumes where it left off afterwards, so nothing
+is skipped, and `failovers` still counts the move rather than the refusals. The
+three-URL test pins it.
+
+Files: `src/relay/preference.ts` (new, pure: `advertise` / `parseAdvertisement`,
+`summarizePeers`, `candidates`, `decideRole`), the `Supervisor`'s `observe()` /
+`oversee()` and the deferral in `src/cli/relay.ts`, `instance` / `priority` /
+`observePeers()` / `noteDeferral()` / `noteFailback()` and the health and
+metrics fields in `src/relay/mod.ts`, four families in
+`src/relay/prometheus.ts`, the two keys in `src/cli/config.ts` and their flags
+in `src/cli/main.ts`. Tests: `tests/unit/relay_preference_test.ts` (the round
+trip and its rejections, the fold to peers, every `decideRole` branch, the
+metrics and exposition), the three-URL round in
+`tests/unit/relay_client_test.ts`, the two config keys in
+`tests/integration/config_test.ts`, and
+`tests/integration/relay_ha_preference_test.ts` (ports 7600–7699): the triple,
+the failback with `resets === 0`, no flap over two further windows, the
+deferral, a black-holed preferred standby not blocking the set, and
+`failbackAfterMs: 0`. The pair's e2e (`relay_ha_test.ts`) is untouched and
+passes.
+
+Counts, on Deno against the 5433 container: unit **403 passed (57 steps), 0
+failed**; `relay_ha_preference_test.ts` **1 passed (8 steps)**;
+`relay_ha_test.ts` **1 passed (9 steps)**; `config_test.ts` **12 passed**;
+`check:docs` **175 snippets in 23 guides**. A note for whoever writes the next
+e2e against a black hole: a proxy that swallows bytes but leaves the socket open
+(which is what makes a peer go _stale_ rather than disappear) also leaves the
+driver's own `cancel()` nowhere to connect, so a standby's `close()` waits on a
+poll that can never settle — tear the tunnel down **before** the process that is
+behind it.
+
 ## The schema-shape sweep (2026-09-17)
 
 The fourth lens on the same codebase, chosen because the third one paid: B49 was
