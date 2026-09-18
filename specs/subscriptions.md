@@ -477,7 +477,11 @@ alone, as a unique selector.
   reads which publishable model tables it lacks; a live query on such a table
   re-checks once and fails with a loud error naming the exact
   `cosmo subscription-setup` command (`cli.md`) while it is still missing. Other
-  queries are unaffected. No auto-create — that needs privileges a runtime
+  queries are unaffected. A subscription on a publishable table the stream has
+  not named since transport start re-checks its membership as well (one catalog
+  statement; none once a change on the table has streamed, none for a read-cache
+  footprint) — a table dropped and recreated has left the publication, and
+  nothing on the wire says so. No auto-create — that needs privileges a runtime
   shouldn't hold.
 - Parser parity: predicate matching compares replication-decoded values against
   query parameters — both sides must come from the same driver type
@@ -527,6 +531,15 @@ alone, as a unique selector.
   a legal branch key; TOAST's `undefined` is not (unknown ⇒ candidate).
 - **Schema drift while live** (live `relation.keys` ≠ metadata): matcher
   degrades that table to level 1 and warns; `pull`+`generate` is the fix.
+- **A table dropped and recreated while live** leaves a table-list publication
+  (membership follows the OID). Its existing subscriptions receive nothing — the
+  stream has nothing to deliver — while plain reads keep working; a new
+  `subscribe()` on it re-checks membership (the table has not streamed since
+  start) and fails loudly with the `subscription-setup` command. `cosmo migrate`
+  reconciles the publication in its hand-off (`migrations.md` step 8) and
+  `subscription-setup` does by hand; the existing subscriptions resume with the
+  next change once it is back. A table that streamed before it was recreated is
+  not re-checked — the hand-off is the repair for that case.
 - **Resolver-bearing queries** under rapid refresh: the throttle window is the
   resolver-cost lever; a per-subscription `throttle` raise is the documented
   mitigation (`custom-columns.md` edge case honored).

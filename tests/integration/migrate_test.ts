@@ -709,6 +709,75 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
     );
 
     await t.step(
+      'apply reconciles the publication when the project names one',
+      async () => {
+        // The artifact the reconcile reads, and a table-list publication
+        // over authors, books and tags.
+        const generated = await runCli(['generate'], { cwd: dir, env });
+        assert(generated.code === 0, `generate: ${generated.err}`);
+        writeConfig({ ...config, publication: 'cosmo' });
+        const setup = await runCli(['subscription-setup'], { cwd: dir, env });
+        assert(setup.code === 0, `subscription-setup: ${setup.err}`);
+        const published = async () => {
+          const sql = postgres(url, { prepare: false });
+          try {
+            const rows = await sql<{ name: string }[]>`
+              select tablename as name from pg_publication_tables
+              where pubname = 'cosmo' order by 1
+            `;
+            return rows.map((row) => row.name);
+          } finally {
+            await sql.end();
+          }
+        };
+        assert(
+          (await published()).includes('tags'),
+          'tags is published before the migration',
+        );
+        // Rebuilding a table gives it a new OID, and publication membership
+        // follows the OID: without the hand-off, tags would be gone from
+        // the publication and every live query on it silent.
+        const G = '20260301000350_tags_rebuilt.sql';
+        write(
+          G,
+          'DROP TABLE tags; CREATE TABLE tags (id serial PRIMARY KEY, label text NOT NULL);',
+        );
+        const result = await run([]);
+        assert(result.code === 0, `apply: ${result.err}\n${result.out}`);
+        assertContains(result.out, `applied ${G}`);
+        assertContains(
+          result.out,
+          'cosmo subscription-setup: public.tags → added',
+        );
+        assert(
+          (await published()).includes('tags'),
+          'tags is published again after the migration',
+        );
+        // A reconcile that cannot run is reported, and the exit code is
+        // still the migration's.
+        writeConfig({ ...config, publication: 'cosmo', metadata: undefined });
+        const H = '20260301000360_reconcile_h.sql';
+        write(H, 'CREATE TABLE reconcile_h (id int);');
+        const reported = await run([]);
+        assert(reported.code === 0, `apply without metadata: ${reported.err}`);
+        assertContains(
+          reported.out,
+          'cosmo migrate: subscription-setup did not run: cosmo subscription-setup: no metadata artifact configured',
+        );
+        // No publication configured: nothing is reconciled.
+        writeConfig(config);
+        const I = '20260301000370_reconcile_i.sql';
+        write(I, 'CREATE TABLE reconcile_i (id int);');
+        const plain = await run([]);
+        assert(plain.code === 0, `apply: ${plain.err}`);
+        assert(
+          !plain.out.includes('subscription-setup'),
+          'no publication, no reconcile',
+        );
+      },
+    );
+
+    await t.step(
       'hand-off variants: --no-pull, no base configured, no entry, generate failure',
       async () => {
         const E = '20260301000400_e.sql';

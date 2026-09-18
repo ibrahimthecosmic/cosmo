@@ -375,6 +375,28 @@ async function afterMigrate(
     (config.metadata !== undefined
       ? resolvePath(dir, config.metadata)
       : undefined);
+  // A table the migration dropped and recreated has left a table-list
+  // publication, and a running client cannot see that from the stream
+  // (specs/migrations.md step 8): reconcile it here, with the artifact the
+  // apps still run on, whenever the project names a publication.
+  const publication = values.publication ?? config.publication;
+  if (publication !== undefined) {
+    try {
+      await subscriptionSetup({
+        url,
+        publication,
+        metadataPath,
+        replicaIdentityFull: [],
+        log: console.log,
+      });
+    } catch (error) {
+      console.log(
+        `cosmo migrate: subscription-setup did not run: ${
+          error instanceof CliError ? error.message : String(error)
+        }`,
+      );
+    }
+  }
   if (options.entryPath === undefined || metadataPath === undefined) {
     console.log(
       'cosmo migrate: no entry file or metadata path configured — skipping ' +

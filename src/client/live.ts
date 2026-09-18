@@ -210,6 +210,14 @@ export class LiveEngine {
   /** Publishable model tables the publication lacked when last checked
    * (empty for `FOR ALL TABLES`) — specs/relay.md "Step 1". */
   private missing = new Set<string>();
+  /** The publication is a table list, so membership can be lost: a table
+   * dropped and recreated leaves it (specs/subscriptions.md "Schema drift
+   * while live"). */
+  private tableList = false;
+  /** Tables a wire relation has named since transport start. A subscription
+   * on a publishable table not in this set re-checks its membership; one the
+   * stream has vouched for costs nothing. */
+  private readonly streamed = new Set<string>();
   private connected = false;
   /** Per table the transport is still acknowledging (specs/relay.md "Watch
    * acknowledgement"): a first read on it waits. Empty in direct mode. */
@@ -265,7 +273,7 @@ export class LiveEngine {
     });
     this.watch(this.index(query), []);
     this.publish(query, true);
-    this.ensureTransport(query, (error) => query.transportError(error));
+    this.ensureTransport(query, (error) => query.transportError(error), true);
   }
 
   /** Re-index after the query's `tables` were replaced (patch, page move).
@@ -282,7 +290,7 @@ export class LiveEngine {
       added.filter((key) => !removed.includes(key)),
       removed.filter((key) => !added.includes(key)),
     );
-    this.ensureTransport(query, (error) => query.transportError(error));
+    this.ensureTransport(query, (error) => query.transportError(error), true);
   }
 
   /** Publish the table set change to the transport; an acknowledgement it
@@ -814,6 +822,7 @@ export class LiveEngine {
   private ensureTransport(
     query: Registration,
     onError: (error: Error) => void,
+    recheck = false,
   ): void {
     this.transport ??= this.start().catch((error: Error) => {
       // Loud, actionable, and retriable: the next subscribe (or reload)
@@ -822,7 +831,7 @@ export class LiveEngine {
       throw error;
     });
     this.transport
-      .then(() => this.verifyPublished(query))
+      .then(() => this.verifyPublished(query, recheck))
       .catch(onError);
   }
 
@@ -830,11 +839,23 @@ export class LiveEngine {
    * publication and would never refresh (specs/relay.md "Step 1"). The
    * membership of every publishable model table is read once, at transport
    * start; a query on a table found missing re-checks (the operator may have
-   * reconciled since) and fails loudly with the command when it still is. The
-   * happy path costs no statement per subscription. */
-  private async verifyPublished(query: Registration): Promise<void> {
+   * reconciled since) and fails loudly with the command when it still is.
+   *
+   * Membership can also be lost after start: a table dropped and recreated
+   * leaves a table-list publication, and nothing on the wire says so (its
+   * changes simply never arrive). So a subscription (`recheck`) on a table
+   * the stream has not named since start re-checks it too — one catalog
+   * statement per such registration, none once a change on the table has
+   * streamed, none for a read-cache footprint (specs/subscriptions.md "Schema
+   * drift while live"). */
+  private async verifyPublished(
+    query: Registration,
+    recheck: boolean,
+  ): Promise<void> {
     const doubtful = [...query.tables.keys()].filter((key) =>
-      this.missing.has(key)
+      this.missing.has(key) ||
+      (recheck && this.tableList && !this.streamed.has(key) &&
+        this.infos.get(key)?.publishable === true)
     );
     if (doubtful.length === 0) return;
     const still = await this.unpublished(doubtful);
@@ -879,7 +900,8 @@ export class LiveEngine {
         `cosmo: publication "${publication}" does not exist in this database — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) once, with sufficient privileges`,
       );
     }
-    if (!rows[0].allTables) {
+    this.tableList = !rows[0].allTables;
+    if (this.tableList) {
       this.missing = await this.unpublished(
         [...this.infos].filter(([, info]) => info.publishable).map(([key]) =>
           key
@@ -1023,15 +1045,16 @@ export class LiveEngine {
         if (change.command === 'truncate') {
           const buffer = bufferFor(change.xid);
           for (const relation of change.relations) {
-            const trie = this.byTable.get(
-              tableKey(relation.schema, relation.table),
-            );
+            const relationKey = tableKey(relation.schema, relation.table);
+            this.streamed.add(relationKey);
+            const trie = this.byTable.get(relationKey);
             if (trie === undefined) continue;
             for (const id of trie.regs.keys()) mark(buffer, id, false);
           }
           continue;
         }
         const key = tableKey(change.relation.schema, change.relation.table);
+        this.streamed.add(key);
         const trie = this.byTable.get(key);
         if (trie === undefined) continue;
         this.options.counters.live.changes++;
