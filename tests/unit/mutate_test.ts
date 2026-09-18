@@ -467,3 +467,183 @@ test('mutate: the claim form orders, bounds and locks the snapshot', () => {
     'both wait policies',
   );
 });
+
+test('payload: an update op object is checked once per family — B68', () => {
+  // specs/mutation-payloads.md gives each family its ops. A typo, a key
+  // from another family, or none at all compiled to `set col = col` and
+  // reported success: a write that wrote nothing.
+  const rows: [
+    label: string,
+    data: Record<string, unknown>,
+    expected: string,
+  ][] = [
+    [
+      'a typo on a numeric op',
+      { age: { incremnt: 1 } },
+      "cosmo: `data.age`: unknown update op 'incremnt' (did you mean 'increment'?) — a numeric column takes increment, decrement, multiply, divide",
+    ],
+    [
+      '`set` is not a numeric op — it used to be dropped beside increment',
+      { age: { increment: 1, set: 5 } },
+      "cosmo: `data.age`: unknown update op 'set' — a numeric column takes increment, decrement, multiply, divide",
+    ],
+    [
+      'an empty numeric op object',
+      { age: {} },
+      'cosmo: `data.age`: an update op object needs at least one of increment, decrement, multiply, divide — as written it compiles to `set col = col` and reports success',
+    ],
+    [
+      'an op object whose only key is undefined',
+      { age: { increment: undefined } },
+      'cosmo: `data.age`: an update op object needs at least one of increment, decrement, multiply, divide',
+    ],
+    [
+      'an unknown list op',
+      { tags: { nope: [] } },
+      "cosmo: `data.tags`: unknown update op 'nope' — a list column takes push, remove, set",
+    ],
+    [
+      'an empty list op object',
+      { tags: {} },
+      'cosmo: `data.tags`: an update op object needs at least one of push, remove, set',
+    ],
+    [
+      'a list `set` that is not a list',
+      { tags: { set: 'x' } },
+      'cosmo: `data.tags.set` must be an array, got "x" — `set` replaces the whole list',
+    ],
+    [
+      'a patch that is not a list',
+      { profile: { patch: 'x' } },
+      'cosmo: `data.profile.patch` must be a non-empty array of { path, value }, got "x"',
+    ],
+    [
+      'an empty patch list writes nothing',
+      { profile: { patch: [] } },
+      'cosmo: `data.profile.patch` must be a non-empty array of { path, value }, got an array',
+    ],
+    [
+      'a patch entry that is not a pair',
+      { profile: { patch: [5] } },
+      'cosmo: `data.profile.patch[0]` must be { path, value }, got 5',
+    ],
+    [
+      'a patch entry with no path',
+      { profile: { patch: [{ value: 1 }] } },
+      "cosmo: `data.profile.patch[0].path` must be a dotted Shape path starting with '.', got undefined",
+    ],
+    [
+      'a path without the leading dot replaced the whole document',
+      { profile: { patch: [{ path: 'a', value: 1 }] } },
+      'cosmo: `data.profile.patch[0].path` must be a dotted Shape path starting with \'.\', got "a" — without the leading dot the patch replaces the whole document',
+    ],
+    [
+      'a patch entry with a path and no value',
+      { profile: { patch: [{ path: '.a' }] } },
+      'cosmo: `data.profile.patch[0]` has a path but no `value`',
+    ],
+    [
+      'a key beside patch',
+      { profile: { patch: [{ path: '.a', value: 1 }], theme: 'dark' } },
+      "cosmo: `data.profile`: unknown update op 'theme' — a Json column takes patch",
+    ],
+  ];
+  for (const [label, data, expected] of rows) {
+    assertThrowsMessage(
+      () => compileUpdate(ctx(), model('user'), { where: { id: 1 }, data }),
+      expected,
+      label,
+    );
+  }
+});
+
+test('payload: an op object is refused where a value belongs — B68', () => {
+  // "Ops are update-only — nothing to increment, append to, or patch on a
+  // row that doesn't exist" (specs/mutation-payloads.md). `create` stored
+  // the op object itself.
+  const rows: [
+    label: string,
+    data: Record<string, unknown>,
+    expected: string,
+  ][] = [
+    [
+      'increment on create',
+      {
+        email: 'a@b.c',
+        age: { increment: 1 },
+        active: true,
+        role: 'admin',
+        tags: [],
+      },
+      'cosmo: `data.age`: increment/decrement/multiply/divide are update ops — this position takes a value',
+    ],
+    [
+      'patch on create was stored as the document',
+      {
+        email: 'a@b.c',
+        active: true,
+        role: 'admin',
+        tags: [],
+        profile: { patch: [] },
+      },
+      'cosmo: `data.profile`: patch are update ops — this position takes a value',
+    ],
+    [
+      'a list op on create',
+      { email: 'a@b.c', active: true, role: 'admin', tags: { push: 'a' } },
+      'cosmo: `data.tags`: push/remove/set are update ops — this position takes a value',
+    ],
+  ];
+  for (const [label, data, expected] of rows) {
+    assertThrowsMessage(
+      () => compileCreate(ctx(), model('user'), { data }),
+      expected,
+      label,
+    );
+  }
+  // createMany names the row the op is in.
+  assertThrowsMessage(
+    () =>
+      compileCreateMany(ctx(), model('user'), {
+        data: [
+          { email: 'a@b.c', active: true, role: 'admin', tags: [] },
+          {
+            email: 'd@e.f',
+            active: true,
+            role: 'admin',
+            tags: [],
+            age: { increment: 1 },
+          },
+        ],
+      }),
+    'cosmo: `data[1].age`: increment/decrement/multiply/divide are update ops',
+    'createMany row index',
+  );
+});
+
+test('payload: the ops a family does have still compile as they did', () => {
+  // The fold order and the list/patch SQL are unchanged: several numeric ops
+  // in one object, and `remove` before `push`, are the spec's own examples.
+  const folded = render(
+    compileUpdate(ctx(), model('user'), {
+      where: { id: 1 },
+      data: { age: { increment: 1, decrement: 2, multiply: 3, divide: 4 } },
+    }).statement,
+  );
+  assert(
+    folded.text.includes(
+      '(((("u2"."age" + $2::integer) - $3::integer) * $4::integer) / $5::integer)',
+    ),
+    `numeric fold: ${folded.text}`,
+  );
+  const listed = render(
+    compileUpdate(ctx(), model('user'), {
+      where: { id: 1 },
+      data: { tags: { remove: ['spam'], push: 'clean' } },
+    }).statement,
+  );
+  assert(
+    listed.text.includes('array_cat(coalesce(array_remove('),
+    `list ops: ${listed.text}`,
+  );
+});

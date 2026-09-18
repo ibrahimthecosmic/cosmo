@@ -5,7 +5,15 @@
 // `param` with its path in the query (specs/statement-cache.md).
 import type { Fragment } from 'postgres';
 import type { ColumnMeta } from '../types/metadata.ts';
-import { type Ctx, param, type Path } from './context.ts';
+import {
+  type Ctx,
+  nearestName,
+  param,
+  type Path,
+  showPath,
+  showValue,
+} from './context.ts';
+import { CosmoError } from './errors.ts';
 import {
   arrayLiteral,
   geoExpr,
@@ -27,6 +35,100 @@ function cast(ctx: Ctx, pgType: string): Fragment {
 
 const arrayParam = (value: unknown) => arrayLiteral(value as unknown[]);
 
+// ---------------------- update ops (B68) ----------------------
+
+/** The op names each family takes (specs/mutation-payloads.md). Numeric ops
+ * fold left to right in the documented order, and `remove` + `push` in one
+ * list op is the spec's own example, so several keys are legal — what is
+ * not legal is a key the family does not have, or none at all. */
+const NUMERIC_OPS = ['increment', 'decrement', 'multiply', 'divide'];
+const LIST_OPS = ['push', 'remove', 'set'];
+const JSON_OPS = ['patch'];
+
+function plainObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    !(value instanceof Date) && !(value instanceof Uint8Array);
+}
+
+/** An op object's keys, against its family's set. A typo (`incremnt`), a key
+ * from another family (`set` on a numeric column) and an empty object all
+ * compiled to `set col = col` and reported success — a write that wrote
+ * nothing, which is the worst way to be wrong. */
+function checkOps(
+  ops: Rec,
+  at: Path,
+  known: string[],
+  family: string,
+): void {
+  let given = 0;
+  for (const key of Object.keys(ops)) {
+    if (ops[key] === undefined) continue;
+    if (!known.includes(key)) {
+      const near = nearestName(key, known);
+      throw new CosmoError(
+        `cosmo: \`${showPath(at)}\`: unknown update op '${key}'${
+          near === undefined ? '' : ` (did you mean '${near}'?)`
+        } — a ${family} column takes ${
+          known.join(', ')
+        } (specs/mutation-payloads.md)`,
+      );
+    }
+    given++;
+  }
+  if (given === 0) {
+    throw new CosmoError(
+      `cosmo: \`${showPath(at)}\`: an update op object needs at least one of ${
+        known.join(', ')
+      } — as written it compiles to \`set col = col\` and reports success (specs/mutation-payloads.md)`,
+    );
+  }
+}
+
+/** The `patch` list: ordered `{ path, value }` pairs whose paths are dotted
+ * Shape paths. A path without the leading dot split to an empty array and
+ * `jsonb_set` replaced the whole document; `patch: 'x'` and an entry with no
+ * `path` were raw TypeErrors. */
+function checkPatches(
+  patches: unknown,
+  at: Path,
+): { path: string; value: unknown }[] {
+  if (!Array.isArray(patches) || patches.length === 0) {
+    throw new CosmoError(
+      `cosmo: \`${
+        showPath([...at, 'patch'])
+      }\` must be a non-empty array of { path, value }, got ${
+        showValue(patches)
+      } (specs/mutation-payloads.md)`,
+    );
+  }
+  patches.forEach((patch, index) => {
+    const entryAt = [...at, 'patch', index];
+    if (!plainObject(patch)) {
+      throw new CosmoError(
+        `cosmo: \`${showPath(entryAt)}\` must be { path, value }, got ${
+          showValue(patch)
+        }`,
+      );
+    }
+    const { path, value } = patch as { path: unknown; value: unknown };
+    if (typeof path !== 'string' || !path.startsWith('.')) {
+      throw new CosmoError(
+        `cosmo: \`${
+          showPath([...entryAt, 'path'])
+        }\` must be a dotted Shape path starting with '.', got ${
+          showValue(path)
+        } — without the leading dot the patch replaces the whole document`,
+      );
+    }
+    if (value === undefined && !('value' in (patch as Rec))) {
+      throw new CosmoError(
+        `cosmo: \`${showPath(entryAt)}\` has a path but no \`value\``,
+      );
+    }
+  });
+  return patches as { path: string; value: unknown }[];
+}
+
 /** One plain (replacement) value for a column at `at`, encoded per decode
  * family: geo carriers become geometry, ranges render as literals, JSON
  * serializes via sql.json, lists render as array literals — the rest is a
@@ -41,6 +143,17 @@ export function writeValue(
   const family = column.decode;
   if (value === null) {
     return sql`${param(ctx, at, value)}${cast(ctx, column.pgType)}`;
+  }
+  // "Ops are update-only (nothing to increment, append to, or patch on a
+  // row that doesn't exist)" — specs/mutation-payloads.md. `create` stored
+  // the op object itself: `{"increment":1}` into an integer column (a 22P02
+  // from the driver) and `{"patch":[]}` as the document.
+  if (isOpObject(column, value)) {
+    throw new CosmoError(
+      `cosmo: \`${showPath(at)}\`: ${
+        opsOf(family).join('/')
+      } are update ops — this position takes a value (specs/mutation-payloads.md)`,
+    );
   }
   if (family === 'geometry' || family === 'geography') {
     return geoExpr(ctx, column, value, at);
@@ -172,6 +285,13 @@ function jsonPatch(
   return column.pgType === 'json' ? sql`(${expr})::json` : expr;
 }
 
+/** The op names a family answers to — the message's half of `isOpObject`. */
+function opsOf(family: string): string[] {
+  if (family.startsWith('scalarList:')) return LIST_OPS;
+  if (family === 'json') return JSON_OPS;
+  return NUMERIC_OPS;
+}
+
 /** True when an update value is an op object rather than a replacement, per
  * the column's family: non-array objects on list/numeric columns, and the
  * `patch`-keyed object on JSON columns (`Json<T>` rejects shapes with an own
@@ -207,16 +327,20 @@ export function updateValue(
   const ops = value as Rec;
   const family = column.decode;
   if (family.startsWith('scalarList:')) {
+    checkOps(ops, at, LIST_OPS, 'list');
+    if (ops.set !== undefined && !Array.isArray(ops.set)) {
+      throw new CosmoError(
+        `cosmo: \`${showPath([...at, 'set'])}\` must be an array, got ${
+          showValue(ops.set)
+        } — \`set\` replaces the whole list (specs/mutation-payloads.md)`,
+      );
+    }
     return listUpdate(ctx, column, current, ops, at);
   }
   if (family === 'json') {
-    return jsonPatch(
-      ctx,
-      column,
-      current,
-      ops.patch as { path: string; value: unknown }[],
-      at,
-    );
+    checkOps(ops, at, JSON_OPS, 'Json');
+    return jsonPatch(ctx, column, current, checkPatches(ops.patch, at), at);
   }
+  checkOps(ops, at, NUMERIC_OPS, 'numeric');
   return numericUpdate(ctx, column, current, ops, at);
 }
