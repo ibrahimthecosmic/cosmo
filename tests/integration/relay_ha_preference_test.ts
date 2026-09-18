@@ -19,6 +19,7 @@ import postgres from 'postgres';
 import net from 'node:net';
 import { createClient } from '../../src/mod.ts';
 import { startRelay } from '../../src/cli/relay.ts';
+import { advertise, slotTag } from '../../src/relay/preference.ts';
 import {
   assert,
   assertContains,
@@ -112,6 +113,16 @@ function proxy(host: string, port: number) {
       dark = true;
       accepting = false;
     },
+    /** Destroy every connection and refuse new ones — the database is
+     * gone, loudly: a query in flight rejects at once rather than hanging,
+     * which is what lets a leader report that it cannot read the set. */
+    cut(): void {
+      accepting = false;
+      for (const socket of live) socket.destroy();
+      for (const socket of upstreams) socket.destroy();
+      live.clear();
+      upstreams.clear();
+    },
     close(): Promise<void> {
       dark = true;
       accepting = false;
@@ -120,6 +131,42 @@ function proxy(host: string, port: number) {
       live.clear();
       upstreams.clear();
       return new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+/** A session that advertises itself as a relay of the set without being
+ * one: the cheapest way to put a peer in `pg_stat_activity` with a chosen
+ * priority, role and readability. It is what the observation half actually
+ * reads, so a phantom exercises the rules a fourth process would — and one
+ * that never takes the slot is a case a real relay cannot easily be talked
+ * into. `tick` keeps its `state_change` moving, which is what freshness is.
+ */
+function phantom(
+  url: string,
+  advertisement: { priority: number; slot: string; id: string },
+) {
+  const sql = postgres(url, {
+    max: 1,
+    prepare: false,
+    connection: {
+      application_name: advertise({ role: 'standby', ...advertisement }),
+    },
+  });
+  let beat: ReturnType<typeof setInterval> | undefined;
+  return {
+    /** Open the session (and keep it fresh, if asked). */
+    async start(keepFresh = true): Promise<void> {
+      await sql`select 1`;
+      if (!keepFresh) return;
+      beat = setInterval(() => {
+        sql`select 1`.catch(() => {});
+      }, 200);
+    },
+    async stop(): Promise<void> {
+      if (beat !== undefined) clearInterval(beat);
+      beat = undefined;
+      await sql.end({ timeout: 1 }).catch(() => {});
     },
   };
 }
@@ -509,6 +556,204 @@ test('relay HA preference', async (t) => {
               // the socket to actually die.
               await tunnel.close();
               await ghost.close();
+            }
+          },
+        );
+
+        await t.step(
+          'a relay under another database role is seen, never preferred',
+          async () => {
+            // The requirement the guide states: a set runs as one database
+            // role, because `application_name` is public while
+            // `state_change` — the health preference decides on — is
+            // readable only to the same role or pg_read_all_stats. A relay
+            // under another role therefore sees the set but not its
+            // health, and says so once per peer.
+            const stranger = 'cosmo_pref_stranger';
+            await admin.unsafe(`drop role if exists ${stranger}`);
+            await admin.unsafe(
+              `create role ${stranger} with login replication password 'x'`,
+            );
+            const asStranger = new URL(url);
+            asStranger.username = stranger;
+            asStranger.password = 'x';
+            const leader = [a, b, c, preferred!].find((relay) =>
+              !relay.relay.standby
+            )!;
+            const failbacksBefore = leader.relay.metrics().failbacks;
+            // It stands by (the slot is held) and polls like any standby,
+            // so nothing it does depends on the role beyond reading.
+            const outsider = await startRelay({
+              ...base,
+              listen: listen(),
+              url: asStranger.href,
+              priority: 0,
+            });
+            try {
+              assert(outsider.relay.standby, 'it stands by beside the set');
+              await until(
+                () =>
+                  logs.some((line) =>
+                    line.includes('runs as another database role')
+                  ),
+                'it says whose health it cannot read',
+              );
+              const leaderId = leader.relay.metrics().instance;
+              const about = logs.filter((line) =>
+                line.includes(`relay ${leaderId} (priority`) &&
+                line.includes('runs as another database role')
+              );
+              assert(
+                about.length === 1,
+                `once per peer, not once per poll: ${about.length}`,
+              );
+              assert(
+                about[0].includes('ignored for preference') &&
+                  about[0].includes('pg_read_all_stats'),
+                `and names the fix: ${about[0]}`,
+              );
+              // What it sees of the set: names and priorities, no health.
+              const seen = outsider.relay.metrics().peers;
+              assert(
+                seen.length >= 3 &&
+                  seen.every((peer: Loose) =>
+                    !peer.readable && !peer.fresh && peer.ageMs === null
+                  ),
+                `every peer unreadable: ${JSON.stringify(seen)}`,
+              );
+              assert(
+                seen.some((peer: Loose) => peer.priority === 5),
+                'the priorities are still public',
+              );
+              // And the set is unmoved: an unreadable peer is no candidate,
+              // and this one does not outrank anyone anyway.
+              await sleep(base.failbackAfterMs + 300);
+              assert(
+                !leader.relay.standby &&
+                  leader.relay.metrics().failbacks === failbacksBefore,
+                'the leader kept the slot throughout',
+              );
+            } finally {
+              await outsider.close();
+              await admin.unsafe(`drop role if exists ${stranger}`);
+            }
+          },
+        );
+
+        await t.step(
+          'a standby stops deferring to a peer that never takes the slot',
+          async () => {
+            // The bound on the deferral (specs/relay-ha.md "Acquisition
+            // preference among N"): a preferred process that is up — its
+            // probe keeps polling, so it is healthy — but never acquires
+            // must not keep the set unrelayed. A phantom session
+            // advertising the top priority is exactly that process, and the
+            // slot is freed by an explicit step-down rather than a failback
+            // so that nobody has already yielded to it and every process
+            // defers.
+            const idle = phantom(url, {
+              priority: 9,
+              slot: slotTag(SLOT),
+              id: 'feedface',
+            });
+            const leader = [a, b, c, preferred!].find((relay) =>
+              !relay.relay.standby
+            )!;
+            const deferralsBefore = [a, b, c, preferred!].reduce(
+              (sum, relay) => sum + relay.relay.metrics().deferrals,
+              0,
+            );
+            try {
+              await idle.start();
+              const stepped = await fetch(
+                `http://${leader.hostname}:${leader.port}/v1/step-down`,
+                {
+                  method: 'POST',
+                  headers: { authorization: `Bearer ${TOKEN}` },
+                },
+              );
+              assert(stepped.status === 200, `step-down → ${stepped.status}`);
+              await until(
+                () =>
+                  logs.some((line) =>
+                    line.includes('did not take the free slot')
+                  ),
+                'a standby gives up deferring to it',
+                30000,
+              );
+              const gave = logs.filter((line) =>
+                line.includes('did not take the free slot')
+              );
+              assert(
+                gave[0].includes('relay feedface (priority 9)'),
+                `naming the process it waited for: ${gave[0]}`,
+              );
+              const deferred = [a, b, c, preferred!].reduce(
+                (sum, relay) => sum + relay.relay.metrics().deferrals,
+                0,
+              ) - deferralsBefore;
+              assert(
+                deferred > 0,
+                `and the deferrals were counted: ${deferred}`,
+              );
+            } finally {
+              await idle.stop();
+            }
+            // A real process leads again, and the app is live through it.
+            await until(
+              () => [a, b, c, preferred!].some((relay) => !relay.relay.standby),
+              'a real relay leads again',
+            );
+            await admin`insert into labels (name) values ('pref-idle')`;
+            await sub.until(
+              (rows) => rows.some((row: Loose) => row.name === 'pref-idle'),
+              'and invalidation works through it',
+            );
+          },
+        );
+
+        await t.step(
+          'a leader that cannot read the set says so once',
+          async () => {
+            // Its own slot and its own tunnel, so cutting it leaves the set
+            // above alone. The stall timeout is long, so the process is still
+            // the leader while its polls fail — which is the only way to
+            // reach the leader's own "cannot read" report.
+            const target = new URL(url);
+            const tunnel = proxy(
+              target.hostname,
+              Number(target.port === '' ? 5432 : target.port),
+            );
+            const tunnelPort = await tunnel.listen();
+            const tunnelled = new URL(url);
+            tunnelled.port = String(tunnelPort);
+            const blind = await startRelay({
+              ...base,
+              listen: listen(),
+              slot: `${SLOT}_blind`,
+              url: tunnelled.href,
+            });
+            try {
+              await until(() => !blind.relay.standby, 'it takes its own slot');
+              tunnel.cut();
+              await until(
+                () => logs.some((line) => line.includes('cannot read the set')),
+                'the leader reports the failing poll',
+              );
+              const said = logs.filter((line) =>
+                line.includes('cannot read the set')
+              ).length;
+              assert(said === 1, `once, not once per interval: ${said}`);
+            } finally {
+              await blind.close();
+              await tunnel.close();
+              await admin`
+              select pg_drop_replication_slot(${`${SLOT}_blind`})
+              where exists (
+                select 1 from pg_replication_slots
+                where slot_name = ${`${SLOT}_blind`}
+              )
+            `;
             }
           },
         );

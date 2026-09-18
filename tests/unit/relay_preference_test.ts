@@ -313,6 +313,13 @@ test('relay preference: the candidates are healthy standbys that outrank', () =>
     ['eeeeeeee', 'ffffffff'],
     'the instance already yielded to is not offered the slot again',
   );
+  // The tie-break is by id, whichever order the list arrives in — a set's
+  // members see each other in whatever order pg_stat_activity returns.
+  assertEq(
+    candidates(self({ priority: 2 }), [...peers].reverse()).map((p) => p.id),
+    ['bbbbbbbb', 'eeeeeeee', 'ffffffff'],
+    'the same answer from the reversed list',
+  );
   assertEq(
     candidates(self({ priority: 9 }), peers),
     [],
