@@ -139,6 +139,10 @@ test('config: wrongly-typed keys error by name', async () => {
     [{ relay: { graceMs: 1.5 } }, '"relay.graceMs"'],
     [{ relay: { takeoverGraceMs: '10s' } }, '"relay.takeoverGraceMs"'],
     [{ relay: { stallTimeoutMs: null } }, '"relay.stallTimeoutMs"'],
+    [{ relay: { priority: 1.5 } }, '"relay.priority"'],
+    [{ relay: { priority: 'high' } }, '"relay.priority"'],
+    [{ relay: { failbackAfterMs: -1 } }, '"relay.failbackAfterMs"'],
+    [{ relay: { failbackAfterMs: '30s' } }, '"relay.failbackAfterMs"'],
   ];
   for (const [config, needle] of cases) {
     writeConfig(dir, config);

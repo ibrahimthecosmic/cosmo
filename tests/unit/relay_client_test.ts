@@ -640,6 +640,71 @@ test('relay client: a URL list is walked once per attempt', async () => {
   }
 });
 
+test('relay client: a round of three URLs, and failovers across it', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const a = 'ws://relay-a.test/v1/stream';
+    const b = 'ws://relay-b.test/v1/stream';
+    const c = 'ws://relay-c.test/v1/stream';
+    const { transport, counters, sink: s } = makePair([a, b, c]);
+    const started = transport.start(s);
+    const ready = (position: string, resumed = false) => {
+      FakeWebSocket.last().open();
+      FakeWebSocket.last().frame({
+        t: 'ready',
+        resumed,
+        slot: 's',
+        position,
+      });
+    };
+    // Two standbys refuse in order, at once — the backoff belongs to a
+    // whole round, not to a URL.
+    assertEq(FakeWebSocket.last().url, a, 'first');
+    FakeWebSocket.last().drop(1006, '');
+    assertEq(FakeWebSocket.last().url, b, 'second, no wait');
+    FakeWebSocket.last().drop(1006, '');
+    assertEq(FakeWebSocket.last().url, c, 'third, no wait');
+    assertEq(FakeWebSocket.instances.length, 3, 'one attempt per URL');
+    ready('0/100');
+    await started;
+    assertEq(counters.relay!.url, c, 'the leader of the triple');
+    assertEq(counters.relay!.failovers, 0, 'the first connect is not one');
+
+    // Leadership moves to a: the socket drops and the walk resumes past c,
+    // so a is tried at once and answers. One failover for the move.
+    FakeWebSocket.last().drop(1012, 'failover');
+    assertEq(FakeWebSocket.last().url, a, 'the round wraps past the end');
+    ready('0/200', true);
+    assertEq(counters.relay!.url, a, 'the new leader');
+    assertEq(counters.relay!.failovers, 1, 'the move is counted once');
+
+    // A whole round spends after N failures — the drop of the live socket
+    // is the first of them, so a triple tries the other two and then waits
+    // out the backoff rather than coming back to where it started.
+    FakeWebSocket.last().drop(1012, 'failover');
+    assertEq(FakeWebSocket.last().url, b, 'the next in the list');
+    FakeWebSocket.last().drop(1006, '');
+    const spent = FakeWebSocket.instances.length;
+    assertEq(FakeWebSocket.last().url, c, 'and the third');
+    FakeWebSocket.last().drop(1006, '');
+    assertEq(FakeWebSocket.instances.length, spent, 'three failures, no more');
+    await sleep(70);
+    assert(FakeWebSocket.instances.length > spent, 'after the backoff');
+    // …and the walk continues where it was, so the next round covers the
+    // URL the backoff interrupted.
+    assertEq(FakeWebSocket.last().url, a, 'continuing the walk');
+    ready('0/300', true);
+    assertEq(
+      counters.relay!.failovers,
+      1,
+      'a reconnect to the same URL is no failover, whatever it walked past',
+    );
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
 test('relay client: a whole round of refusals is one setup error', async () => {
   (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
   try {

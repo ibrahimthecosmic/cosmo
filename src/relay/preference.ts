@@ -14,14 +14,20 @@ export type Role = 'leader' | 'standby';
 export interface Advertisement {
   role: Role;
   priority: number;
+  /** A fingerprint of the slot this process is for (`slotTag`): a set is
+   * the processes on **one** slot, and `pg_stat_activity` is database-wide,
+   * so the slot has to be part of what makes a session a peer. */
+  slot: string;
   /** The instance id, drawn at start (`newInstance`). */
   id: string;
 }
 
 const PREFIX = 'cosmo-relay ';
-/** The pattern every `cosmo-relay …` session must match to count. */
+/** The pattern every `cosmo-relay …` session must match to count. The whole
+ * advertisement stays inside `application_name`'s 63 bytes, the widest
+ * priority included. */
 const ADVERTISEMENT =
-  /^cosmo-relay (leader|standby) p=(-?\d{1,9}) id=([0-9a-f]{8})$/;
+  /^cosmo-relay (leader|standby) p=(-?\d{1,9}) s=([0-9a-f]{8}) id=([0-9a-f]{8})$/;
 
 /** The `LIKE` pattern the poll filters `pg_stat_activity` with. */
 export const ADVERTISEMENT_LIKE = `${PREFIX}%`;
@@ -32,8 +38,21 @@ export function newInstance(): string {
   return crypto.randomUUID().replaceAll('-', '').slice(0, 8);
 }
 
+/** A slot name as 8 hex characters (FNV-1a). The name itself is up to 63
+ * characters, which would not fit beside the rest, and a fingerprint is all
+ * this needs: it separates two sets sharing a database, which the guide
+ * already tells operators not to confuse. */
+export function slotTag(slot: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < slot.length; i++) {
+    hash ^= slot.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
 export function advertise(advertisement: Advertisement): string {
-  return `${PREFIX}${advertisement.role} p=${advertisement.priority} id=${advertisement.id}`;
+  return `${PREFIX}${advertisement.role} p=${advertisement.priority} s=${advertisement.slot} id=${advertisement.id}`;
 }
 
 /** The advertisement a session carries, or null for anything that is not
@@ -47,7 +66,8 @@ export function parseAdvertisement(
   return {
     role: match[1] as Role,
     priority: Number(match[2]),
-    id: match[3],
+    slot: match[3],
+    id: match[4],
   };
 }
 
@@ -79,19 +99,25 @@ export interface Peer {
   readable: boolean;
 }
 
-/** Fold the poll's sessions into peers: grouped by instance id, this
- * process's own sessions left out, `leading` from the slot's `active_pid`
- * and `fresh` from the youngest readable age. */
+/** Fold the poll's sessions into peers: those on **this** slot, grouped by
+ * instance id, this process's own sessions left out, `leading` from the
+ * slot's `active_pid` and `fresh` from the youngest readable age.
+ *
+ * The slot filter is not a detail. `pg_stat_activity` is database-wide, so
+ * a second set on a second slot in the same database is visible here — and
+ * without the filter a relay would defer to, and hand its slot to, a
+ * process that was never racing it for anything. */
 export function summarizePeers(
   sessions: readonly Session[],
   self: string,
   activePid: number | null,
   staleAfterMs: number,
+  slot: string,
 ): Peer[] {
   const peers = new Map<string, Peer>();
   for (const session of sessions) {
     const seen = parseAdvertisement(session.name);
-    if (seen === null || seen.id === self) continue;
+    if (seen === null || seen.id === self || seen.slot !== slot) continue;
     const age = session.ageMs === null ? null : Math.max(0, session.ageMs);
     let peer = peers.get(seen.id);
     if (peer === undefined) {

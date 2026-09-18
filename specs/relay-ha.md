@@ -397,8 +397,10 @@ Flags mirror them: `--ha`, `--acquire-interval`, `--grace`, `--takeover-grace`,
 `priority` is any integer (negative included — "never lead if anyone else can"
 is a legitimate wish for a cross-region spare); `failbackAfterMs` is a
 non-negative integer, and `0` disables failback while keeping the acquisition
-preference. `lingerMs` and `positionDelayMs` stay test knobs — nothing in this
-spec moves them.
+preference. _Built:_ a negative value needs the `=` form — `--ha-priority=-5`,
+not `--ha-priority -5` — because `parseArgs` cannot tell a dashed value from a
+missing one; it says so itself, and the guide spells it out. `lingerMs` and
+`positionDelayMs` stay test knobs — nothing in this spec moves them.
 
 `--ha --temporary` is refused at start: a temporary slot dies with the session
 that made it, so there is nothing for a standby to take over.
@@ -446,18 +448,27 @@ connection its acquisition loop polls on, and — while leading — the walsende
 that holds the slot. Each carries an `application_name` of the form
 
 ```
-cosmo-relay <leader|standby> p=<priority> id=<instance>
+cosmo-relay <leader|standby> p=<priority> s=<slot> id=<instance>
 ```
 
 so `pg_stat_activity` _is_ the membership list: every relay can read who else is
 up, what each prefers, and — through the slot's `active_pid` — which of them is
-streaming. The poll's one query re-asserts the name with `set_config` as it
-reads the slot and the peers, so a reconnected probe session is correctly
-labelled again on its next poll, and the leader's walsender gets it from the
-startup packet of the instance built for the attempt. There is no new connection
-and no new query: the standby's poll grows two columns, and under `--ha` the
-leader runs the same poll on the same cadence (it has to, to see a standby it
-should yield to — one query per second on a connection it already holds).
+streaming. _Built:_ **`s=` is a fingerprint of the slot name, and it is not
+decoration.** `pg_stat_activity` is database-wide, so a second set on a second
+slot in the same database is visible to the first; without the slot in the
+advertisement a relay would defer to, and hand its slot to, a process that was
+never racing it for anything. A set is the processes on **one** slot, so that is
+what a peer is matched on. The name itself would not fit beside the rest —
+`application_name` is truncated at 63 bytes and a slot name may be 63 — so it
+travels as 8 hex characters (FNV-1a); the whole advertisement is at most 56
+bytes, the widest priority included. The poll's one query re-asserts the name
+with `set_config` as it reads the slot and the peers, so a reconnected probe
+session is correctly labelled again on its next poll, and the leader's walsender
+gets it from the startup packet of the instance built for the attempt. There is
+no new connection and no new query: the standby's poll grows two columns, and
+under `--ha` the leader runs the same poll on the same cadence (it has to, to
+see a standby it should yield to — one query per second on a connection it
+already holds).
 
 _Probed_ (Postgres 16.15, the fork, two `REPLICATION` roles without superuser):
 
@@ -558,11 +569,15 @@ them.
   and asserts one leader, two standbys each naming it, and `peers` on every
   member listing the other two.
 - **The client takes N URLs.** `subscribe.relay.url` was already a list; a round
-  tries each URL once, in order from the one that last worked, and the backoff
-  steps only after a whole round. `failovers` counts a connect that landed on a
-  different URL than the previous one — so a move from `a` to `c` is one
-  failover, however many refusals lay between. Pinned in the unit suite with
-  three URLs and in the triple's e2e.
+  is N failures, walked in order from the one that last worked, and only a whole
+  round takes the backoff. _Built, and worth knowing with more than two:_ **the
+  drop of the live socket is the first failure of the round**, so a failover
+  tries the other N−1 and then waits out one backoff rather than returning to
+  where it started inside the same round. The walk resumes where it stopped, so
+  nothing is skipped. `failovers` counts a connect that landed on a different
+  URL than the previous one — a move from `a` to `c` is one failover, however
+  many refusals lay between, and a reconnect to the same URL is none. Pinned in
+  the unit suite with three URLs and in the triple's e2e.
 - **Preference is well-defined among N.** Candidates are the healthy standbys
   with a priority strictly above the observer's; the preferred one is the
   highest, and equal highest priorities race as they do today. With
@@ -578,33 +593,34 @@ them.
 
 ## Decisions
 
-| Decision                | Choice                                               | Why                                                                                                                                                           |
-| ----------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Election                | The slot itself; `55006` is the verdict              | Postgres already allows exactly one walsender per slot. Any other lock would be a second source of truth that can disagree with the one that matters.         |
-| Standby warmth          | Cold — poll, then acquire                            | The slot's retained WAL is the handover, so a warm mirror buys only the apps that were _already behind_ at the failover, at the cost of a second fan-out.     |
-| Opt-in                  | `--ha` / `relay.ha`, symmetric                       | Both processes run one command, so a failed-over pair is still a pair. Without the flag a second relay still exits loudly naming the leader's pid.            |
-| Acquisition instance    | A fresh `postgres()` per attempt                     | _Probed:_ the fork memoizes the failed connect; a reused instance returns the same rejection forever and could never promote.                                 |
-| Pre-check               | `active_pid` query before each attempt               | A bare attempt per second writes a server-side ERROR per second while the leader is healthy. The query is one round trip on a connection already held.        |
-| Takeover grace          | Its own key, default 10 s                            | Failover reconnects are slower than restart reconnects (dead socket, URL walk, probe interval). Inside the grace every table is complete from the base.       |
-| Stall frame             | Both modes, informational, advances the position     | A relay whose stream is down tells nobody today. The client already reports one error per outage; this gives it the event.                                    |
-| Fence signals           | `55006` from the reconnect loop, or `stallTimeoutMs` | The first is free where the database refuses connections; the second is the partition, where the fork's own reconnect hangs and no error ever arrives.        |
-| Demotion teardown       | Close 1012, end the pool, drop all state             | _Probed:_ `sql.end()` is what stops the fork's reconnect loop. Anything less lets a demoted leader silently re-acquire the slot with a stale head.            |
-| Standby on `/v1/stream` | `503 not leader`, no handshake                       | One HTTP round trip to move on, and no socket that looks alive but will never carry a frame. A redirect would need the leader to advertise an address.        |
-| Client failover         | A round per attempt, no preference                   | Leadership does not return to `url[0]`; preferring it costs a wasted 503 on every reconnect and a second storm on failback.                                   |
-| Listener                | Bound once at start, in either role                  | Promotion never rebinds, so there is no window where the port is free and no EADDRINUSE race with the process being replaced.                                 |
-| Standby errors          | Never exit; keep polling                             | A standby exists for the case where something is wrong. Only start-time configuration is fatal, as it is for a leader.                                        |
-| Hung polls              | Cancelled after `max(2 s, interval × 3)`             | _Probed:_ a connection accepted and then dropped leaves the driver queueing forever, so a poll that cannot be cancelled is a standby that never reports.      |
-| Persistent buffer       | Not built — see "Out of scope"                       | The slot re-delivers everything a current app is missing; a file would rescue only apps already behind, and only when both relays share a volume.             |
-| Step-down               | `POST /v1/step-down`, the fence's own teardown       | A planned handover and a fence differ in the trigger, not the work; reusing the path means one demotion to reason about and one to test.                      |
-| Step-down hold-off      | `stepDownHoldMs`, default 10 s, then poll again      | Without it the stepping-down process races the standby for the slot it just released. After the hold a lone process takes its own slot back.                  |
-| Preference              | An integer priority per process; higher wins         | The only question an operator has is "which of these should lead when it can"; one number answers it and the default answers "no preference".                 |
-| Advertisement           | `application_name` on the sessions already held      | _Probed:_ the walsender carries the startup name and is the slot's `active_pid`; the poll re-labels the probe with `set_config`. No channel, no frame.        |
-| Health                  | `state_change` within `max(2 s, 3 × interval)`       | A standby that polls can take the slot; one that has not polled is hung, partitioned or gone. The same bound the hung poll is cancelled at.                   |
-| Role visibility         | One role per set, or `pg_read_all_stats`; else inert | _Probed:_ another role's `application_name` is public but its `state_change` is not — priority is readable, health is not. An unreadable peer is warned once. |
-| Failback                | The step-down path after `failbackAfterMs`           | A planned handover already exists and is tested with `resets === 0`; a failback is that handover with a different trigger. `0` keeps the acquisition side.    |
-| Deferral                | Bounded at `deferMs = staleAfterMs`, then attempt    | A preferred standby that is up and not taking a free slot must not keep the set unrelayed; a dead one leaves or goes stale before the bound is reached.       |
-| One hand-over per peer  | Remember the instance yielded to                     | A standby that was present and did not take the slot would otherwise be offered it every `failbackAfterMs` — an outage per period, for nothing.               |
-| Identity                | An 8-hex instance id, not the OS pid                 | _Built:_ pids are not unique across hosts, and the e2e runs a set in one process.                                                                             |
+| Decision                | Choice                                               | Why                                                                                                                                                            |
+| ----------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Election                | The slot itself; `55006` is the verdict              | Postgres already allows exactly one walsender per slot. Any other lock would be a second source of truth that can disagree with the one that matters.          |
+| Standby warmth          | Cold — poll, then acquire                            | The slot's retained WAL is the handover, so a warm mirror buys only the apps that were _already behind_ at the failover, at the cost of a second fan-out.      |
+| Opt-in                  | `--ha` / `relay.ha`, symmetric                       | Both processes run one command, so a failed-over pair is still a pair. Without the flag a second relay still exits loudly naming the leader's pid.             |
+| Acquisition instance    | A fresh `postgres()` per attempt                     | _Probed:_ the fork memoizes the failed connect; a reused instance returns the same rejection forever and could never promote.                                  |
+| Pre-check               | `active_pid` query before each attempt               | A bare attempt per second writes a server-side ERROR per second while the leader is healthy. The query is one round trip on a connection already held.         |
+| Takeover grace          | Its own key, default 10 s                            | Failover reconnects are slower than restart reconnects (dead socket, URL walk, probe interval). Inside the grace every table is complete from the base.        |
+| Stall frame             | Both modes, informational, advances the position     | A relay whose stream is down tells nobody today. The client already reports one error per outage; this gives it the event.                                     |
+| Fence signals           | `55006` from the reconnect loop, or `stallTimeoutMs` | The first is free where the database refuses connections; the second is the partition, where the fork's own reconnect hangs and no error ever arrives.         |
+| Demotion teardown       | Close 1012, end the pool, drop all state             | _Probed:_ `sql.end()` is what stops the fork's reconnect loop. Anything less lets a demoted leader silently re-acquire the slot with a stale head.             |
+| Standby on `/v1/stream` | `503 not leader`, no handshake                       | One HTTP round trip to move on, and no socket that looks alive but will never carry a frame. A redirect would need the leader to advertise an address.         |
+| Client failover         | A round per attempt, no preference                   | Leadership does not return to `url[0]`; preferring it costs a wasted 503 on every reconnect and a second storm on failback.                                    |
+| Listener                | Bound once at start, in either role                  | Promotion never rebinds, so there is no window where the port is free and no EADDRINUSE race with the process being replaced.                                  |
+| Standby errors          | Never exit; keep polling                             | A standby exists for the case where something is wrong. Only start-time configuration is fatal, as it is for a leader.                                         |
+| Hung polls              | Cancelled after `max(2 s, interval × 3)`             | _Probed:_ a connection accepted and then dropped leaves the driver queueing forever, so a poll that cannot be cancelled is a standby that never reports.       |
+| Persistent buffer       | Not built — see "Out of scope"                       | The slot re-delivers everything a current app is missing; a file would rescue only apps already behind, and only when both relays share a volume.              |
+| Step-down               | `POST /v1/step-down`, the fence's own teardown       | A planned handover and a fence differ in the trigger, not the work; reusing the path means one demotion to reason about and one to test.                       |
+| Step-down hold-off      | `stepDownHoldMs`, default 10 s, then poll again      | Without it the stepping-down process races the standby for the slot it just released. After the hold a lone process takes its own slot back.                   |
+| Preference              | An integer priority per process; higher wins         | The only question an operator has is "which of these should lead when it can"; one number answers it and the default answers "no preference".                  |
+| Advertisement           | `application_name` on the sessions already held      | _Probed:_ the walsender carries the startup name and is the slot's `active_pid`; the poll re-labels the probe with `set_config`. No channel, no frame.         |
+| Health                  | `state_change` within `max(2 s, 3 × interval)`       | A standby that polls can take the slot; one that has not polled is hung, partitioned or gone. The same bound the hung poll is cancelled at.                    |
+| Role visibility         | One role per set, or `pg_read_all_stats`; else inert | _Probed:_ another role's `application_name` is public but its `state_change` is not — priority is readable, health is not. An unreadable peer is warned once.  |
+| Failback                | The step-down path after `failbackAfterMs`           | A planned handover already exists and is tested with `resets === 0`; a failback is that handover with a different trigger. `0` keeps the acquisition side.     |
+| Deferral                | Bounded at `deferMs = staleAfterMs`, then attempt    | A preferred standby that is up and not taking a free slot must not keep the set unrelayed; a dead one leaves or goes stale before the bound is reached.        |
+| One hand-over per peer  | Remember the instance yielded to                     | A standby that was present and did not take the slot would otherwise be offered it every `failbackAfterMs` — an outage per period, for nothing.                |
+| Slot in the name        | An 8-hex fingerprint of the slot                     | _Built:_ `pg_stat_activity` is database-wide, so two sets sharing a database would otherwise defer and hand over to each other. A set is one slot's processes. |
+| Identity                | An 8-hex instance id, not the OS pid                 | _Built:_ pids are not unique across hosts, and the e2e runs a set in one process.                                                                              |
 
 ## Edge cases
 
@@ -644,7 +660,9 @@ them.
   not a reset; no data is lost, because the new leader replays from `since`.
 - **Two relays on different slots, both `--ha`**: both lead, each on its own
   slot, each correct and each decoding — not a failure, but not a pair. The
-  guide says to check `slot`; `/metrics` reports it.
+  guide says to check `slot`; `/metrics` reports it. With preference they are
+  also **not peers**: the advertisement carries the slot, so neither defers to
+  nor hands anything to the other, whatever their priorities.
 - **`--ha --temporary`**: refused at start.
 - **`--ha` with `--insecure-no-auth`**: allowed on loopback, where a pair on one
   host must use different ports; the app list carries both.

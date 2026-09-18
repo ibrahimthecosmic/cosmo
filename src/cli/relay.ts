@@ -33,6 +33,7 @@ import {
   type Role,
   type Self,
   type Session,
+  slotTag,
   summarizePeers,
   type Timing,
 } from '../relay/preference.ts';
@@ -183,6 +184,9 @@ class Supervisor {
   private readonly graceMs: number;
   private readonly attemptTimeout: number;
   private readonly priority: number;
+  /** The slot this process's set is defined by: peers on another slot in
+   * the same database are not part of it (specs/relay-ha.md). */
+  private readonly tag: string;
   private readonly timing: Timing;
   private stream:
     | {
@@ -202,8 +206,12 @@ class Supervisor {
   /** The pid last logged as holding the slot — the wait is one line per
    * leader, not one per poll. */
   private announced = 0;
-  /** A failing poll is logged once, not every interval. */
+  /** A failing poll is logged once, not every interval. The two roles keep
+   * their own latch: a leader's poll can reject **after** the demotion it
+   * did not cause, and one shared flag would let that swallow the
+   * standby's own report of the same outage. */
   private polling = true;
+  private overseeing = true;
   /** The pid the last poll saw holding the slot. */
   private held = 0;
   /** An acquisition in flight. Shutdown waits for it: a subscribe that
@@ -245,6 +253,7 @@ class Supervisor {
       RELAY_DEFAULTS.stepDownHoldMs;
     this.attemptTimeout = Math.max(2000, this.acquireInterval * 3);
     this.priority = relay.priority;
+    this.tag = slotTag(options.slot);
     // A peer is healthy while its probe polled within the bound a hung poll
     // is cancelled at, and a standby defers a free slot for the same bound.
     this.timing = {
@@ -281,6 +290,7 @@ class Supervisor {
     const name = advertise({
       role: this.role(),
       priority: this.priority,
+      slot: this.tag,
       id: this.relay.instance,
     });
     const query = this.probe<
@@ -328,6 +338,7 @@ class Supervisor {
       this.relay.instance,
       row.activePid,
       this.attemptTimeout,
+      this.tag,
     );
     // While leading, the slot's holder is this process: `leaderPid` stays
     // the standby's number (null when free, unknown, or held here).
@@ -515,7 +526,7 @@ class Supervisor {
         this.clock,
       );
       this.clock = clock;
-      this.polling = true;
+      this.overseeing = true;
       if (verdict.verdict !== 'step-down') return;
       // Once per instance: if it does not take the slot and this process
       // leads again, it is not offered it a second time while it stays up.
@@ -526,9 +537,12 @@ class Supervisor {
       );
     } catch (error) {
       // The stream is what matters while leading; a poll that cannot read
-      // the set is reported once and tried again next interval.
-      if (this.polling) {
-        this.polling = false;
+      // the set is reported once and tried again next interval. A poll
+      // that rejects after this process stopped leading — the fence fired
+      // while it was in flight — is the standby's outage to report.
+      if (this.stream === undefined) return;
+      if (this.overseeing) {
+        this.overseeing = false;
         this.options.log(
           `cosmo relay: leading — cannot read the set (${
             (error as Error).message
@@ -608,6 +622,18 @@ class Supervisor {
     const dying = this.stream!;
     this.stream = undefined;
     this.disarm();
+    // A leader polls too, so there is normally a timer pending — one
+    // scheduled before this demotion, without the step-down's hold-off and
+    // under the other role. Replacing it is what makes the hold real: left
+    // to fire, it would re-acquire the slot this process just handed over,
+    // ahead of the standby it handed it to.
+    clearTimeout(this.acquireTimer);
+    this.acquireTimer = undefined;
+    // The role changed, so the once-per-outage report starts again: a
+    // standby that cannot poll must say so even if this process already
+    // said it could not read the set while leading.
+    this.polling = true;
+    this.overseeing = true;
     clearInterval(dying.watermark);
     this.relay.demote(reason);
     dying.unsubscribe();
@@ -627,6 +653,7 @@ class Supervisor {
         application_name: advertise({
           role: 'leader',
           priority: this.priority,
+          slot: this.tag,
           id: this.relay.instance,
         }),
       },
@@ -721,6 +748,7 @@ export async function startRelay(
       application_name: advertise({
         role: options.ha === true ? 'standby' : 'leader',
         priority,
+        slot: slotTag(options.slot),
         id: instance,
       }),
     },

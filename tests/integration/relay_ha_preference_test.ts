@@ -1,0 +1,580 @@
+// Preference and failback across a set of relays (specs/relay-ha.md
+// "Preference and failback", "Three or more relays"): three `--ha`
+// processes on one slot, each advertising its priority through the
+// `application_name` of the sessions it already holds, and leadership
+// moving to the process an operator prefers without a coordinator, a lease
+// or a protocol addition.
+//
+// What is pinned here: a triple where exactly one leads and each member
+// sees the other two; a preferred standby joining a running lower-priority
+// leader and taking over inside `failbackAfterMs` with **`resets === 0`**
+// on a connected client — the acceptance, since it is the only proof the
+// handover kept history — and then standing still, because a leader is
+// handed the slot once and nothing outranks the top priority; failback
+// disabled (`0`) leaving the leader alone; and a preferred standby whose
+// database connection is black-holed not blocking a third process, because
+// a peer that has not polled inside the staleness bound is not a candidate.
+import { test } from '../runtime.ts';
+import postgres from 'postgres';
+import net from 'node:net';
+import { createClient } from '../../src/mod.ts';
+import { startRelay } from '../../src/cli/relay.ts';
+import {
+  assert,
+  assertContains,
+  CACHE_OPTIONS,
+  generateFixtureArtifacts,
+  readFixtureSql,
+  readSeedSql,
+  runCli,
+  withDatabase,
+} from './util.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Poll `check` until it holds. */
+async function until(
+  check: () => boolean | Promise<boolean>,
+  what: string,
+  timeoutMs = 20000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting: ${what}`);
+    await sleep(25);
+  }
+}
+
+/** The rows a live query has emitted, and its errors. */
+function watch(sub: Loose) {
+  const rows: Loose[] = [];
+  const errors: Error[] = [];
+  sub.on('data', (payload: Loose) => rows.push(payload.data));
+  sub.on('error', (error: Error) => errors.push(error));
+  return {
+    rows,
+    errors,
+    sub,
+    until(check: (rows: Loose) => boolean, what: string, timeoutMs = 20000) {
+      return until(() => rows.some((seen) => check(seen)), what, timeoutMs);
+    },
+  };
+}
+
+/** A TCP proxy in front of Postgres. `blackhole` is the partition that
+ * matters here: established connections are left open on the server's side
+ * while nothing flows, so the standby's session lingers in
+ * `pg_stat_activity` and goes **stale** rather than disappearing. */
+function proxy(host: string, port: number) {
+  const live = new Set<net.Socket>();
+  const upstreams = new Set<net.Socket>();
+  let accepting = true;
+  let dark = false;
+  const server = net.createServer((client) => {
+    if (!accepting) {
+      client.destroy();
+      return;
+    }
+    const upstream = net.connect(port, host);
+    live.add(client);
+    upstreams.add(upstream);
+    const end = () => {
+      live.delete(client);
+      upstreams.delete(upstream);
+      client.destroy();
+      upstream.destroy();
+    };
+    client.on('error', end);
+    upstream.on('error', end);
+    client.on('close', end);
+    upstream.on('close', end);
+    client.on('data', (chunk) => {
+      if (!dark) upstream.write(chunk);
+    });
+    upstream.on('data', (chunk) => {
+      if (!dark) client.write(chunk);
+    });
+  });
+  return {
+    listen(): Promise<number> {
+      return new Promise((resolve) => {
+        server.listen(0, '127.0.0.1', () => {
+          resolve((server.address() as net.AddressInfo).port);
+        });
+      });
+    },
+    /** Swallow every byte in both directions and refuse new connections:
+     * the server keeps the sessions, which therefore go stale. */
+    blackhole(): void {
+      dark = true;
+      accepting = false;
+    },
+    close(): Promise<void> {
+      dark = true;
+      accepting = false;
+      for (const socket of live) socket.destroy();
+      for (const socket of upstreams) socket.destroy();
+      live.clear();
+      upstreams.clear();
+      return new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+/** The fixture's Custom columns need resolvers to build a client. */
+const custom = {
+  user: {
+    resolvers: {
+      totalFBFriends: {
+        resolve: (rows: { id: number }[]) => rows.map((row) => row.id),
+      },
+      mutualFriends: {
+        resolve: (rows: { id: number }[], args: { withUserId: number }) =>
+          rows.map((row) => row.id + args.withUserId),
+      },
+    },
+  },
+  place: {
+    expressions: {
+      distance: { sql: (sql_: Loose) => sql_`0` },
+      nameLength: { sql: (sql_: Loose) => sql_`char_length(name)` },
+    },
+  },
+};
+
+const TOKEN = 'relay-ha-pref-s3cret';
+const SLOT = 'cosmo_relay_ha_pref';
+
+test('relay HA preference', async (t) => {
+  await withDatabase(
+    'relay_ha_pref',
+    `${readFixtureSql()}\n${readSeedSql()}`,
+    async (url) => {
+      const admin = postgres(url, { prepare: false });
+      const { metadata, metadataPath } = await generateFixtureArtifacts(url);
+      const setup = await runCli([
+        'subscription-setup',
+        '--url',
+        url,
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(setup.code === 0, `setup failed: ${setup.err}`);
+
+      const logs: string[] = [];
+      const base = {
+        url,
+        publication: 'cosmo',
+        slot: SLOT,
+        temporary: false,
+        token: TOKEN as string | null,
+        insecureNoAuth: false,
+        replayBytes: 64 * 1024 * 1024,
+        socketBytes: 8 * 1024 * 1024,
+        log: (line: string) => logs.push(line),
+        positionDelayMs: 100,
+        lingerMs: 300,
+        graceMs: 300,
+        ha: true,
+        acquireIntervalMs: 100,
+        takeoverGraceMs: 5000,
+        stallTimeoutMs: 30_000,
+        stepDownHoldMs: 500,
+        // Long enough that a poll or two passes first, short enough that
+        // the test does not wait on it.
+        failbackAfterMs: 1500,
+      };
+      // This file's ports; other suites use other ranges.
+      let nextPort = 7600;
+      const listen = () => `127.0.0.1:${nextPort++}`;
+      // Reserved for the preferred process, which joins a running set: an
+      // app is configured with every relay's address, including the one
+      // that is not up yet.
+      const preferredListen = listen();
+      const wsUrl = (handle: { hostname: string; port: number }) =>
+        `ws://${handle.hostname}:${handle.port}/v1/stream`;
+      const http = (handle: { hostname: string; port: number }, path: string) =>
+        fetch(`http://${handle.hostname}:${handle.port}${path}`, {
+          headers: { authorization: `Bearer ${TOKEN}` },
+        });
+      const makeClient = (urls: string[]) =>
+        createClient({
+          cache: CACHE_OPTIONS,
+          connection: url,
+          metadata,
+          custom: custom as never,
+          subscribe: {
+            relay: { url: urls, token: TOKEN },
+            throttle: 40,
+            emitUnchanged: true,
+          },
+        }) as Loose;
+
+      await t.step('the two flags are validated like the others', async () => {
+        const fraction = await runCli([
+          'relay',
+          '--url',
+          url,
+          '--ha-priority',
+          '1.5',
+        ]);
+        assert(fraction.code === 1, 'a fractional priority is refused');
+        assertContains(fraction.err, '--ha-priority must be an integer');
+        // A value starting with a dash needs the `=` form: Node's parseArgs
+        // cannot tell `--failback-after -1` from a missing argument, and
+        // says so itself. A negative priority is a legitimate wish, so the
+        // guide spells the form out.
+        const negative = await runCli([
+          'relay',
+          '--url',
+          url,
+          '--failback-after=-1',
+        ]);
+        assert(negative.code === 1, 'a negative failback window is refused');
+        assertContains(
+          negative.err,
+          '--failback-after must be an integer of at least 0',
+        );
+        const dashed = await runCli([
+          'relay',
+          '--url',
+          url,
+          '--ha-priority',
+          '-5',
+        ]);
+        assert(dashed.code === 1, 'and the bare dashed form is refused');
+        assertContains(dashed.err, "use '--ha-priority=-XYZ'");
+      });
+
+      // ---- a triple: exactly one leads, and each sees the other two ----
+
+      const clients: Loose[] = [];
+      const a = await startRelay({ ...base, listen: listen(), priority: 0 });
+      const b = await startRelay({ ...base, listen: listen(), priority: 0 });
+      const c = await startRelay({ ...base, listen: listen(), priority: 0 });
+      try {
+        await t.step('three relays, one slot, one leader', async () => {
+          assert(!a.relay.standby, 'the first to start took the slot');
+          assert(b.relay.standby && c.relay.standby, 'the others stand by');
+          // Each process advertises itself, so each poll sees the other two.
+          await until(
+            () =>
+              [a, b, c].every((relay) =>
+                relay.relay.metrics().peers.length === 2
+              ),
+            'every process sees the other two',
+          );
+          for (const [name, handle] of [['b', b], ['c', c]] as const) {
+            const health = await http(handle, '/healthz');
+            assert(health.status === 503, `${name} health ${health.status}`);
+            const body = await health.json();
+            assert(body.role === 'standby', `${name} role ${body.role}`);
+            assert(
+              typeof body.leaderPid === 'number' && body.leaderPid > 0,
+              `${name} names the leader's pid: ${body.leaderPid}`,
+            );
+            assert(body.priority === 0, `${name} reports its priority`);
+            const leading = body.peers.filter((peer: Loose) => peer.leading);
+            assert(
+              leading.length === 1 &&
+                leading[0].id === a.relay.metrics().instance,
+              `${name} sees exactly one leader, and it is a: ${
+                JSON.stringify(body.peers)
+              }`,
+            );
+          }
+          // The leader's own view: two standbys, neither leading.
+          const leader = a.relay.metrics();
+          assert(
+            leader.peers.every((peer: Loose) => !peer.leading && peer.fresh),
+            `a sees two healthy standbys: ${JSON.stringify(leader.peers)}`,
+          );
+          assert(
+            new Set(leader.peers.map((peer: Loose) => peer.id)).size === 2,
+            'and they are distinct instances',
+          );
+        });
+
+        const client = makeClient([
+          wsUrl(a),
+          wsUrl(b),
+          wsUrl(c),
+          `ws://${preferredListen}/v1/stream`,
+        ]);
+        clients.push(client);
+        const sub = watch(
+          client.label.findMany({ orderBy: { id: 'asc' }, subscribe: true }),
+        );
+        await t.step(
+          'a client holding every relay URL finds the leader',
+          async () => {
+            await sub.until((rows) => rows.length > 0, 'the first result');
+            await until(
+              () => client.$metrics().live.relay.url !== null,
+              'the transport connects',
+            );
+            assert(
+              client.$metrics().live.relay.url === wsUrl(a),
+              `connected to the leader: ${client.$metrics().live.relay.url}`,
+            );
+            await admin`insert into labels (name) values ('pref-one')`;
+            await sub.until(
+              (rows) => rows.some((row: Loose) => row.name === 'pref-one'),
+              'a live update through the leader',
+            );
+          },
+        );
+
+        // ---- failback: a preferred process joins, and takes over ----
+
+        let preferred: Awaited<ReturnType<typeof startRelay>> | undefined;
+        await t.step(
+          'a preferred standby takes over, and nothing resets',
+          async () => {
+            const before = client.$metrics().live.relay;
+            assert(before.resets === 0, 'no reset so far');
+            preferred = await startRelay({
+              ...base,
+              listen: preferredListen,
+              priority: 5,
+            });
+            assert(preferred.relay.standby, 'it stands by: the slot is held');
+            // Committed while the handover is in flight: the slot retains
+            // it and whoever takes over re-decodes it under the grace.
+            await until(
+              () => !preferred!.relay.standby,
+              'the preferred process takes the slot within the failback window',
+            );
+            await admin`insert into labels (name) values ('pref-failback')`;
+            assert(
+              a.relay.standby,
+              'the lower-priority leader stood down for it',
+            );
+            assert(
+              a.relay.metrics().failbacks === 1,
+              `the hand-over is counted once: ${a.relay.metrics().failbacks}`,
+            );
+            assert(
+              logs.some((line) =>
+                line.includes('outranks this process (priority 0)')
+              ),
+              `the log says why it handed over: ${
+                logs.filter((l) => l.includes('outranks')).join(' | ')
+              }`,
+            );
+            await sub.until(
+              (rows) => rows.some((row: Loose) => row.name === 'pref-failback'),
+              'the write committed during the handover still invalidates',
+            );
+            const after = client.$metrics().live.relay;
+            assert(
+              after.resets === 0,
+              `the failback kept history (resets: ${after.resets})`,
+            );
+            assert(
+              after.url === wsUrl(preferred!),
+              `the app followed to the preferred relay: ${after.url}`,
+            );
+            assert(
+              after.failovers === before.failovers + 1,
+              `one failover: ${after.failovers}`,
+            );
+          },
+        );
+
+        await t.step('and then nothing moves — no flap', async () => {
+          const leading = preferred!;
+          const failbacks = () =>
+            [a, b, c].reduce(
+              (sum, relay) => sum + relay.relay.metrics().failbacks,
+              0,
+            );
+          const before = failbacks();
+          // Two more failback windows: nothing outranks the top priority,
+          // so the set is at rest and the three standbys stay standbys.
+          await sleep(base.failbackAfterMs * 2 + 500);
+          assert(
+            !leading.relay.standby,
+            'the preferred process is still the leader',
+          );
+          assert(
+            a.relay.standby && b.relay.standby && c.relay.standby,
+            'and the others are still standing by',
+          );
+          assert(
+            failbacks() === before,
+            `no further hand-over: ${failbacks()} vs ${before}`,
+          );
+          assert(
+            leading.relay.metrics().failbacks === 0,
+            'the leader never yielded to anyone below it',
+          );
+        });
+
+        await t.step(
+          'a standby defers a free slot to a preferred peer',
+          async () => {
+            // The preferred process stands down; b and c (priority 0) see a
+            // free slot with a healthier-placed standby present and leave it
+            // to it, so the preferred process is the one that takes it back.
+            const stepped = await fetch(
+              `http://${preferred!.hostname}:${preferred!.port}/v1/step-down`,
+              {
+                method: 'POST',
+                headers: { authorization: `Bearer ${TOKEN}` },
+              },
+            );
+            assert(stepped.status === 200, `step-down → ${stepped.status}`);
+            await until(
+              () => !preferred!.relay.standby,
+              'the preferred process takes its own slot back',
+            );
+            assert(
+              a.relay.standby && b.relay.standby && c.relay.standby,
+              'no lower-priority process raced it for the slot',
+            );
+            assert(
+              [a, b, c].some((relay) => relay.relay.metrics().deferrals > 0),
+              `and at least one of them says it deferred: ${
+                [a, b, c].map((r) => r.relay.metrics().deferrals).join(',')
+              }`,
+            );
+            assert(
+              logs.some((line) => line.includes('deferring to relay')),
+              `the log names the process it left the slot to: ${
+                logs.filter((l) => l.includes('deferring')).join(' | ')
+              }`,
+            );
+          },
+        );
+
+        await t.step(
+          'a dead preferred standby does not block acquisition',
+          async () => {
+            // A fourth process, preferred above everyone, whose database
+            // connection is then black-holed: its sessions stay in
+            // pg_stat_activity but stop polling, so it goes stale — and a
+            // stale peer is neither yielded to nor deferred to.
+            const target = new URL(url);
+            const tunnel = proxy(
+              target.hostname,
+              Number(target.port === '' ? 5432 : target.port),
+            );
+            const tunnelPort = await tunnel.listen();
+            const tunnelled = new URL(url);
+            tunnelled.port = String(tunnelPort);
+            const ghost = await startRelay({
+              ...base,
+              listen: listen(),
+              url: tunnelled.href,
+              priority: 9,
+            });
+            try {
+              assert(ghost.relay.standby, 'the ghost stands by');
+              await until(
+                () =>
+                  a.relay.metrics().peers.some((peer: Loose) =>
+                    peer.priority === 9 && peer.fresh
+                  ),
+                'the set sees it, healthy, at the top priority',
+              );
+              // Its connection dies without its sessions leaving.
+              tunnel.blackhole();
+              // The leader stands down for it (it was healthy when the
+              // window opened) but it cannot take the slot — and the set
+              // must not be left unrelayed.
+              await until(
+                () =>
+                  !preferred!.relay.standby || !a.relay.standby ||
+                  !b.relay.standby || !c.relay.standby,
+                'a reachable process is leading again',
+                30000,
+              );
+              assert(
+                ghost.relay.standby,
+                'the black-holed process never took the slot',
+              );
+              await admin`insert into labels (name) values ('pref-ghost')`;
+              await sub.until(
+                (rows) => rows.some((row: Loose) => row.name === 'pref-ghost'),
+                'and the app is live through whoever leads',
+              );
+            } finally {
+              // The tunnel first: a black hole leaves the ghost's poll
+              // queued with nowhere to send its own cancel, so its
+              // shutdown — which waits for an attempt in flight — needs
+              // the socket to actually die.
+              await tunnel.close();
+              await ghost.close();
+            }
+          },
+        );
+
+        await t.step('failback disabled leaves the leader alone', async () => {
+          // A pair of its own: a leader that will not hand over, and a
+          // standby that outranks it.
+          const held = await startRelay({
+            ...base,
+            listen: listen(),
+            slot: `${SLOT}_off`,
+            priority: 0,
+            failbackAfterMs: 0,
+          });
+          const wants = await startRelay({
+            ...base,
+            listen: listen(),
+            slot: `${SLOT}_off`,
+            priority: 5,
+            failbackAfterMs: 0,
+          });
+          try {
+            assert(!held.relay.standby, 'the first took the slot');
+            assert(wants.relay.standby, 'the preferred one stands by');
+            await until(
+              () => held.relay.metrics().peers.length === 1,
+              'the leader sees it',
+            );
+            await sleep(base.failbackAfterMs * 3);
+            assert(
+              !held.relay.standby && wants.relay.standby,
+              'nothing moved: failback is off',
+            );
+            assert(
+              held.relay.metrics().failbacks === 0,
+              'and nothing was counted',
+            );
+            const peers = held.relay.metrics().peers;
+            assert(
+              peers.length === 1 && peers[0].priority === 5 && peers[0].fresh,
+              `the operator can still see what it is declining: ${
+                JSON.stringify(peers)
+              }`,
+            );
+          } finally {
+            await wants.close();
+            await held.close();
+            await admin`
+              select pg_drop_replication_slot(${`${SLOT}_off`})
+              where exists (
+                select 1 from pg_replication_slots
+                where slot_name = ${`${SLOT}_off`}
+              )
+            `;
+          }
+        });
+
+        sub.sub.destroy();
+        await preferred?.close();
+      } finally {
+        for (const client of clients) await client?.$disconnect();
+        await c.close();
+        await b.close();
+        await a.close();
+        await admin.end();
+      }
+    },
+  );
+});
