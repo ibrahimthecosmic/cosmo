@@ -26,6 +26,8 @@ import {
   relationJoin,
   type Scope,
   scopeFrom,
+  showPath,
+  showValue,
   softDeletePredicate,
 } from './context.ts';
 import {
@@ -998,6 +1000,28 @@ export interface LevelCore {
   scope: Scope;
 }
 
+/** A pagination knob is a whole number: `positive` ones start at 1
+ * (`page`), the rest at 0 (`pageSize`, `skip` — `pageSize: 0` is the empty
+ * window an embed spells to read no rows). Postgres judges query *values*
+ * (specs/errors.md), but a window is not a value: it decides which rows the
+ * caller is shown, and getting it wrong is silent. */
+export function wholeNumber(
+  value: unknown,
+  at: Path,
+  positive: boolean,
+): number {
+  if (
+    !Number.isInteger(value) || (value as number) < (positive ? 1 : 0)
+  ) {
+    throw new CosmoError(
+      `cosmo: \`${showPath(at)}\` must be a ${
+        positive ? 'positive' : 'non-negative'
+      } integer, got ${showValue(value)}`,
+    );
+  }
+  return value as number;
+}
+
 /** `(page - 1) * pageSize` — the offset parameter is a composite of two
  * query values (specs/statement-cache.md). */
 export const offsetOf = (page: unknown, pageSize: unknown): number =>
@@ -1019,6 +1043,12 @@ export function pageLimits(
     }
     return undefined;
   }
+  // The top level is checked at intake, where the model and the verb are
+  // known; an embed's window reaches the compiler unchecked, and a negative
+  // or fractional one used to arrive at the driver as a `2201W`/`2201X` or a
+  // silently wrong page (B65).
+  wholeNumber(pageSize, [...at, 'pageSize'], false);
+  if (page !== undefined) wholeNumber(page, [...at, 'page'], true);
   const limit = param(ctx, [...at, 'pageSize'], pageSize);
   return offsetOf(page, pageSize) === 0
     ? sql`limit ${limit}`
@@ -1375,25 +1405,101 @@ function requireCursorPk(model: RuntimeModel): void {
   }
 }
 
+interface CursorInput {
+  take: number;
+  skip: number;
+  cursor: Rec;
+  orderBy: Rec;
+}
+
+/** The cursor form's own inputs, read once for both the plain and the live
+ * walk (B67). specs/pagination.md decides all three: `orderBy` is "required
+ * in cursor mode" because "without a stable order a cursor silently
+ * skips/repeats rows", the cursor is "exactly the primary key", and its
+ * values are "plain (`{ id: 42 }`), not operator objects".
+ *
+ * The silent half is the third: a cursor naming a non-key column compiled a
+ * perfectly good anchor subquery — `(select "t1"."id" … where "t1"."name" =
+ * $1 limit 1)` — and paged from an arbitrary row of that name. */
+function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
+  requireCursorPk(model);
+  const at = `cosmo: ${model.key}.findMany: `;
+  const take = query.take;
+  if (take === 0 || !Number.isInteger(take)) {
+    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
+  }
+  const skip = query.skip === undefined
+    ? 0
+    : wholeNumber(query.skip, ['skip'], false);
+  const cursor = query.cursor;
+  if (
+    typeof cursor !== 'object' || cursor === null || Array.isArray(cursor)
+  ) {
+    throw new CosmoError(
+      `${at}\`cursor\` must be an object, got ${showValue(cursor)}`,
+    );
+  }
+  const keys = Object.keys(cursor).filter((key) =>
+    (cursor as Rec)[key] !== undefined
+  );
+  const pk = model.meta.primaryKey;
+  if (
+    keys.length !== pk.length || !pk.every((prop) => keys.includes(prop))
+  ) {
+    throw new CosmoError(
+      `${at}\`cursor\` must be exactly the primary key (${
+        pk.join(', ')
+      }), got ${
+        keys.length === 0 ? 'nothing' : keys.join(', ')
+      } — extra conditions belong in \`where\` (specs/pagination.md)`,
+    );
+  }
+  for (const prop of pk) {
+    const value = (cursor as Rec)[prop];
+    if (
+      value === null ||
+      (typeof value === 'object' && !(value instanceof Date) &&
+        !(value instanceof Uint8Array))
+    ) {
+      throw new CosmoError(
+        `${at}\`cursor.${prop}\` must be a plain primary-key value, got ${
+          showValue(value)
+        } (specs/pagination.md)`,
+      );
+    }
+  }
+  const orderBy = query.orderBy;
+  if (
+    typeof orderBy !== 'object' || orderBy === null ||
+    Object.values(orderBy).every((value) => value === undefined)
+  ) {
+    throw new CosmoError(
+      `${at}cursor pagination needs a non-empty \`orderBy\`, got ${
+        showValue(orderBy)
+      } — without a stable order a cursor silently skips or repeats rows (specs/pagination.md)`,
+    );
+  }
+  if (hasRawOrder(orderBy as Rec)) {
+    throw new CosmoError(
+      'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (specs/raw-sql.md)',
+    );
+  }
+  return {
+    take: take as number,
+    skip,
+    cursor: cursor as Rec,
+    orderBy: orderBy as Rec,
+  };
+}
+
 function compileCursorFind(
   ctx: Ctx,
   model: RuntimeModel,
   query: Rec,
 ): CompiledRead {
   const { sql } = ctx;
-  requireCursorPk(model);
-  const take = query.take as number;
-  if (take === 0 || !Number.isInteger(take)) {
-    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
-  }
+  const { take, skip, cursor, orderBy } = cursorInput(model, query);
   const reversed = take < 0;
-  const orderBy = query.orderBy as Rec;
-  if (hasRawOrder(orderBy)) {
-    throw new CosmoError(
-      'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (specs/raw-sql.md)',
-    );
-  }
-  const cursor = query.cursor as Rec;
 
   const scope = newScope(ctx, model);
   // In reverse mode every direction flips for the walk; rows are flipped
@@ -1424,7 +1530,6 @@ function compileCursorFind(
     [],
     keyset,
   );
-  const skip = (query.skip as number | undefined) ?? 0;
   const limit = param(ctx, ['take'], take, { transform: absOf });
   const bounded = skip === 0
     ? sql`${core.query} limit ${limit}`
@@ -1745,14 +1850,8 @@ export function compileLiveCursor(
   query: Rec,
 ): CompiledLiveCursor {
   const { sql } = ctx;
-  requireCursorPk(model);
-  const take = query.take as number;
-  if (take === 0 || !Number.isInteger(take)) {
-    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
-  }
+  const { take, skip, cursor, orderBy } = cursorInput(model, query);
   const reversed = take < 0;
-  const orderBy = query.orderBy as Rec;
-  const cursor = query.cursor as Rec;
   const scope = newScope(ctx, model);
   const effectiveOrder: Rec = {};
   for (const [prop, value] of Object.entries(orderBy)) {
@@ -1810,7 +1909,6 @@ export function compileLiveCursor(
   })`;
 
   const fetch = Math.abs(take);
-  const skip = (query.skip as number | undefined) ?? 0;
   const limit: LiveLimit = {
     limit: param(ctx, ['take'], take, {
       transform: fetchOf,

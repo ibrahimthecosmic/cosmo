@@ -19,8 +19,11 @@ import {
   compileCount,
   compileFindMany,
   compileFindOne,
+  compileLiveCursor,
   compileRaw,
 } from '../../src/client/compile.ts';
+
+type Rec = Record<string, unknown>;
 
 test('read: bare findMany projects every non-internal column', () => {
   assertSql(
@@ -491,5 +494,181 @@ test('lock: the guards the type layer never-blocks are runtime errors', () => {
       compileRaw(ctx(), model('tag'), ctx().sql`select 1`, { lock: 'update' }),
     'not available on $raw',
     '$raw',
+  );
+});
+
+test('read: an embed window is a whole number — B65', () => {
+  // The top level is checked at intake (model + verb in the message); an
+  // embed's window reaches the compiler unchecked, and a negative or
+  // fractional one used to arrive at the driver as 2201W/2201X or a
+  // silently wrong page.
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      'negative embed pageSize',
+      { include: { posts: { pageSize: -1 } } },
+      'cosmo: `include.posts.pageSize` must be a non-negative integer, got -1',
+    ],
+    [
+      'fractional embed pageSize',
+      { include: { posts: { pageSize: 1.5 } } },
+      'cosmo: `include.posts.pageSize` must be a non-negative integer, got 1.5',
+    ],
+    [
+      'a string embed window',
+      { include: { posts: { pageSize: '5' } } },
+      'cosmo: `include.posts.pageSize` must be a non-negative integer, got "5"',
+    ],
+    [
+      'embed page 0',
+      { include: { posts: { page: 0, pageSize: 5 } } },
+      'cosmo: `include.posts.page` must be a positive integer, got 0',
+    ],
+    [
+      'the root window through the compiler',
+      { page: -1, pageSize: 10 },
+      'cosmo: `page` must be a positive integer, got -1',
+    ],
+    [
+      'a NaN window',
+      { pageSize: NaN },
+      'cosmo: `pageSize` must be a non-negative integer, got NaN',
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () => compileFindMany(ctx(), model('user'), query),
+      expected,
+      label,
+    );
+  }
+  // pageSize 0 stays the empty window an embed spells to read no rows.
+  assertSql(
+    compileFindMany(ctx(), model('user'), {
+      select: { id: true, posts: { pageSize: 0 } },
+    }).statement,
+    'select "t0"."id" as "id", \'[]\'::jsonb as "posts" from "public"."users" as "t0"',
+    [],
+    'pageSize 0 embed',
+  );
+});
+
+test('read: the cursor is the primary key, and orderBy is not optional — B67', () => {
+  // specs/pagination.md: `orderBy` is "required in cursor mode" ("without a
+  // stable order a cursor silently skips/repeats rows") and the cursor is
+  // "exactly the primary key", "plain (`{ id: 42 }`), not operator
+  // objects". The runtime read all three without looking: a missing
+  // orderBy died in Object.entries, an empty one in `Reduce of empty
+  // array`, and a cursor naming a non-key column anchored on an arbitrary
+  // row of that value and paged from it.
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      'no orderBy at all',
+      { cursor: { id: 1 }, take: 5 },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`, got undefined',
+    ],
+    [
+      'an empty orderBy',
+      { cursor: { id: 1 }, take: 5, orderBy: {} },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`, got an object',
+    ],
+    [
+      'an orderBy whose only key is undefined',
+      { cursor: { id: 1 }, take: 5, orderBy: { id: undefined } },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`',
+    ],
+    [
+      'orderBy: []',
+      { cursor: { id: 1 }, take: 5, orderBy: [] },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`',
+    ],
+    [
+      'orderBy: null',
+      { cursor: { id: 1 }, take: 5, orderBy: null },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`, got null',
+    ],
+    [
+      'an empty cursor',
+      { cursor: {}, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be exactly the primary key (id), got nothing',
+    ],
+    [
+      'a non-key cursor — the silent one: it anchored on an arbitrary row',
+      { cursor: { name: 'A' }, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be exactly the primary key (id), got name',
+    ],
+    [
+      'a unique-but-not-primary-key cursor',
+      { cursor: { email: 'x' }, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be exactly the primary key (id), got email',
+    ],
+    [
+      'the primary key plus a filter',
+      { cursor: { id: 1, name: 'A' }, take: 5, orderBy: { id: 'asc' } },
+      'extra conditions belong in `where`',
+    ],
+    [
+      'a string cursor — used to report `unknown column user.0`',
+      { cursor: '1', take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be an object, got "1"',
+    ],
+    [
+      'a null cursor',
+      { cursor: null, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be an object, got null',
+    ],
+    [
+      'an operator object for a key value',
+      { cursor: { id: { gt: 1 } }, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor.id` must be a plain primary-key value, got an object',
+    ],
+    [
+      'a null key value',
+      { cursor: { id: null }, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor.id` must be a plain primary-key value, got null',
+    ],
+    [
+      'a negative skip',
+      { cursor: { id: 1 }, take: 5, skip: -1, orderBy: { id: 'asc' } },
+      'cosmo: `skip` must be a non-negative integer, got -1',
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () => compileFindMany(ctx(), model('user'), query),
+      expected,
+      label,
+    );
+  }
+  // A composite key names every column it is missing.
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('postTag'), {
+        cursor: { postId: 1 },
+        take: 5,
+        orderBy: { postId: 'asc' },
+      }),
+    'cosmo: postTag.findMany: `cursor` must be exactly the primary key (postId, tagId), got postId',
+    'partial composite cursor',
+  );
+  // The live walk reads the same inputs through the same check.
+  assertThrowsMessage(
+    () =>
+      compileLiveCursor(ctx(), model('user'), {
+        cursor: { name: 'A' },
+        take: 5,
+        orderBy: { id: 'asc' },
+      }),
+    'cosmo: user.findMany: `cursor` must be exactly the primary key (id), got name',
+    'live cursor',
+  );
+  assertThrowsMessage(
+    () =>
+      compileLiveCursor(ctx(), model('user'), {
+        cursor: { id: 1 },
+        take: 5,
+        orderBy: { $sql: { expr: () => 1, dir: 'asc' } },
+      }),
+    'cursor pagination cannot order by a $sql expression',
+    'live cursor raw order',
   );
 });
