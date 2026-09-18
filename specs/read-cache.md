@@ -199,7 +199,10 @@ admitting nothing, which is the same rule as an outage.
 Concurrent misses on one key share one execution: the first read runs the
 statement, the others wait on it, and all of them decode their own rows from the
 one result. A cache that lets a hot key start N identical statements the moment
-it expires has given back what it saved.
+it expires has given back what it saved. A flight whose statement fails rejects
+every reader that joined it and admits nothing; the shared promise carries its
+own handler, so a failing read nobody joined is the caller's error alone, never
+an unhandled rejection.
 
 ### Self-writes
 
