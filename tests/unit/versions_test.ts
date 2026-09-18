@@ -29,11 +29,21 @@ import {
 } from '../../src/client/errors.ts';
 
 const MEMO_COLUMNS = '"id", "body", "updated_at", "version", "deleted_at"';
-const MEMO_READBACK = (source: string, alias: string, present?: string) =>
+// `matched` is the singular verbs' cardinality count (specs/mutations.md
+// "Singular cardinality"); `create` addresses nothing, so it has none.
+const MEMO_READBACK = (
+  source: string,
+  alias: string,
+  present?: string,
+  matched?: string,
+) =>
   `select exists (select 1 from (${source}) as f) as __found, ` +
   (present === undefined
     ? ''
     : `exists (select 1 from "${present}") as __present, `) +
+  (matched === undefined
+    ? ''
+    : `(select count(*) from "${matched}") as __matched, `) +
   `q.* from (select 1) as __one left join (select "${alias}"."id" as "id", ` +
   `"${alias}"."body" as "body", "${alias}"."updated_at" as "updatedAt", ` +
   `"${alias}"."version" as "version", "${alias}"."deleted_at" as "deletedAt" ` +
@@ -43,8 +53,13 @@ const MEMO_SNAPSHOT = (where: string) =>
   `from "public"."memos" as "t0" where ${where})`;
 const BUMP = '"updated_at" = now(), "version" = "u2"."version" + 1';
 const BUMP3 = '"updated_at" = now(), "version" = "u3"."version" + 1';
-const ADDRESSED = (alias: string) =>
+// The singular verbs address through the cardinality guard (specs/mutations.md
+// "Singular cardinality"); the bulk ones write the whole snapshot.
+const ADDRESSED_MANY = (alias: string) =>
   `where ("${alias}".tableoid, "${alias}".ctid) in (select __toid, __tid from "w1") returning "${alias}".*`;
+const ADDRESSED = (alias: string) =>
+  `where ("${alias}".tableoid, "${alias}".ctid) in (select __toid, __tid from "w1") ` +
+  `and (select count(*) from "w1") = 1 returning "${alias}".*`;
 
 test('versions: create writes now() and 1 into the owned columns', () => {
   const compiled = compileCreate(ctx(), model('memo'), {
@@ -82,7 +97,7 @@ test("versions: every update-kind action bumps before the caller's SET", () => {
       `, "w3" as (update "public"."memos" as "u2" set ${BUMP}, "body" = $2::text ${
         ADDRESSED('u2')
       }) ` +
-      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w3"`, 't4'),
+      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w3"`, 't4', undefined, 'w1'),
     [1, 'x'],
     'update',
   );
@@ -92,7 +107,7 @@ test("versions: every update-kind action bumps before the caller's SET", () => {
       `, "w3" as (update "public"."memos" as "u2" set ${BUMP}, "deleted_at" = now() ${
         ADDRESSED('u2')
       }) ` +
-      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w3"`, 't4'),
+      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w3"`, 't4', undefined, 'w1'),
     [1],
     'soft delete',
   );
@@ -102,7 +117,7 @@ test("versions: every update-kind action bumps before the caller's SET", () => {
       `, "w3" as (update "public"."memos" as "u2" set ${BUMP}, "deleted_at" = null ${
         ADDRESSED('u2')
       }) ` +
-      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w3"`, 't4'),
+      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w3"`, 't4', undefined, 'w1'),
     [1],
     'restore',
   );
@@ -113,7 +128,7 @@ test("versions: every update-kind action bumps before the caller's SET", () => {
     }).statement,
     MEMO_SNAPSHOT('"t0"."deleted_at" is null and "t0"."body" = $1') +
       `, "w3" as (update "public"."memos" as "u2" set ${BUMP}, "body" = $2::text ${
-        ADDRESSED('u2')
+        ADDRESSED_MANY('u2')
       }) ` +
       'select (select count(*) from "w1") as n',
     ['a', 'b'],
@@ -125,7 +140,7 @@ test("versions: every update-kind action bumps before the caller's SET", () => {
       .statement,
     MEMO_SNAPSHOT('"t0"."id" = $1 and "t0"."deleted_at" is null') +
       `, "w3" as (delete from "public"."memos" as "u2" ${ADDRESSED('u2')}) ` +
-      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w3"`, 't4'),
+      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w3"`, 't4', undefined, 'w1'),
     [1],
     'force delete',
   );
@@ -146,7 +161,7 @@ test('versions: ifVersion joins the addressing and adds the __present spine colu
       `, "w4" as (update "public"."memos" as "u3" set ${BUMP3}, "body" = $4::text ${
         ADDRESSED('u3')
       }) ` +
-      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w4"`, 't5', 'w2'),
+      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w4"`, 't5', 'w2', 'w1'),
     [1, 3, 1, 'x'],
     'update ifVersion',
   );
@@ -161,7 +176,7 @@ test('versions: ifVersion joins the addressing and adds the __present spine colu
       `, "w4" as (update "public"."memos" as "u3" set ${BUMP3}, "deleted_at" = null ${
         ADDRESSED('u3')
       }) ` +
-      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w4"`, 't5', 'w2'),
+      MEMO_READBACK(`select ${MEMO_COLUMNS} from "w4"`, 't5', 'w2', 'w1'),
     [1, 2, 1],
     'restore ifVersion',
   );
@@ -195,6 +210,7 @@ test('versions: upsert with ifVersion keys the create guard on presence', () => 
         `select ${MEMO_COLUMNS} from "w4" union all select ${MEMO_COLUMNS} from "w5"`,
         't6',
         'w2',
+        'w1',
       ),
     [1, 1, 1, 'u', 'c'],
     'upsert ifVersion',

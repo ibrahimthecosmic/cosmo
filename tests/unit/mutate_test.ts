@@ -27,14 +27,24 @@ import {
 
 // The singular read-back tail: `__found` + a left-joined projection, so the
 // statement always returns exactly one row.
-const TAG_READBACK = (source: string, alias: string) =>
-  `select exists (select 1 from (${source}) as f) as __found, q.* from (select 1) as __one ` +
+// `matched` is the CTE the singular verbs count for their cardinality guard
+// (specs/mutations.md "Singular cardinality"); `create` has no `where`, so it
+// has no such column.
+const MATCHED = (cte?: string) =>
+  cte === undefined ? '' : `(select count(*) from "${cte}") as __matched, `;
+
+const TAG_READBACK = (source: string, alias: string, matched?: string) =>
+  `select exists (select 1 from (${source}) as f) as __found, ${
+    MATCHED(matched)
+  }q.* from (select 1) as __one ` +
   `left join (select "${alias}"."id" as "id", "${alias}"."label" as "label" from (${source}) as "${alias}") as q on true`;
 
 const POST_COLUMNS =
   '"id", "author_id", "title", "views", "published", "deleted_at"';
-const POST_READBACK = (source: string, alias: string) =>
-  `select exists (select 1 from (${source}) as f) as __found, q.* from (select 1) as __one ` +
+const POST_READBACK = (source: string, alias: string, matched?: string) =>
+  `select exists (select 1 from (${source}) as f) as __found, ${
+    MATCHED(matched)
+  }q.* from (select 1) as __one ` +
   `left join (select "${alias}"."id" as "id", "${alias}"."author_id" as "authorId", ` +
   `"${alias}"."title" as "title", "${alias}"."views" as "views", ` +
   `"${alias}"."published" as "published", "${alias}"."deleted_at" as "deletedAt" ` +
@@ -124,9 +134,10 @@ test('mutate: update snapshots by ctid, updates through it, reads back', () => {
     'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
       'from "public"."users" as "t0" where "t0"."id" = $1), ' +
       '"w3" as (update "public"."users" as "u2" set "name" = $2::text ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
+      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) ' +
       'select exists (select 1 from (select "id", "email", "name", "age", "active", "role", ' +
-      '"tags", "profile", "secret", "created_at" from "w3") as f) as __found, q.* from (select 1) as __one ' +
+      '"tags", "profile", "secret", "created_at" from "w3") as f) as __found, ' +
+      '(select count(*) from "w1") as __matched, q.* from (select 1) as __one ' +
       'left join (select "t4"."id" as "id", "t4"."email" as "email", "t4"."name" as "name", ' +
       '"t4"."age" as "age", "t4"."active" as "active", "t4"."role" as "role", "t4"."tags" as "tags", ' +
       '"t4"."profile" as "profile", "t4"."created_at" as "createdAt" ' +
@@ -157,8 +168,8 @@ test('mutate: delete on a soft-delete model routes to a deleted_at update', () =
     compileDelete(ctx(), model('post'), { where: { id: 1 } }).statement,
     POST_SNAPSHOT('"t0"."id" = $1 and "t0"."deleted_at" is null') +
       ', "w3" as (update "public"."posts" as "u2" set "deleted_at" = now() ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
-      POST_READBACK(`select ${POST_COLUMNS} from "w3"`, 't4'),
+      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) ' +
+      POST_READBACK(`select ${POST_COLUMNS} from "w3"`, 't4', 'w1'),
     [1],
     'soft delete',
   );
@@ -170,8 +181,8 @@ test('mutate: force delete hard-deletes even with deletedAt tagged', () => {
       .statement,
     POST_SNAPSHOT('"t0"."id" = $1 and "t0"."deleted_at" is null') +
       ', "w3" as (delete from "public"."posts" as "u2" ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
-      POST_READBACK(`select ${POST_COLUMNS} from "w3"`, 't4'),
+      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) ' +
+      POST_READBACK(`select ${POST_COLUMNS} from "w3"`, 't4', 'w1'),
     [1],
     'force delete',
   );
@@ -195,8 +206,8 @@ test('mutate: restore targets only-deleted rows and clears deleted_at', () => {
     compileRestore(ctx(), model('post'), { where: { id: 1 } }).statement,
     POST_SNAPSHOT('"t0"."id" = $1 and "t0"."deleted_at" is not null') +
       ', "w3" as (update "public"."posts" as "u2" set "deleted_at" = null ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
-      POST_READBACK(`select ${POST_COLUMNS} from "w3"`, 't4'),
+      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) ' +
+      POST_READBACK(`select ${POST_COLUMNS} from "w3"`, 't4', 'w1'),
     [1],
     'restore',
   );
@@ -212,12 +223,13 @@ test('mutate: upsert unions the update branch with a guarded insert', () => {
     'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
       'from "public"."tags" as "t0" where "t0"."label" = $1), ' +
       '"w3" as (update "public"."tags" as "u2" set "label" = $2::text ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*), ' +
+      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*), ' +
       '"w4" as (insert into "public"."tags" ("label") select $3::text ' +
       'where not exists (select 1 from "w1") returning *) ' +
       TAG_READBACK(
         'select "id", "label" from "w3" union all select "id", "label" from "w4"',
         't5',
+        'w1',
       ),
     ['news', 'news2', 'news'],
     'upsert',
@@ -286,7 +298,7 @@ test('mutate: self-write images ride the closer for watched tables only', () => 
   );
   assertSql(
     updated.statement,
-    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* from "public"."posts" as "t0" where "t0"."id" = $1 and "t0"."deleted_at" is null), "w3" as (update "public"."posts" as "u2" set "title" = $2::text where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) select exists (select 1 from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as f) as __found, (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w3" as s limit $3) as x) as "__sw5_new", (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w1" as s limit $4) as x) as "__sw5_old", q.* from (select 1) as __one left join (select "t4"."id" as "id" from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as "t4") as q on true',
+    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* from "public"."posts" as "t0" where "t0"."id" = $1 and "t0"."deleted_at" is null), "w3" as (update "public"."posts" as "u2" set "title" = $2::text where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) select exists (select 1 from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as f) as __found, (select count(*) from "w1") as __matched, (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w3" as s limit $3) as x) as "__sw5_new", (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w1" as s limit $4) as x) as "__sw5_old", q.* from (select 1) as __one left join (select "t4"."id" as "id" from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as "t4") as q on true',
     [1, 'x', 3, 3],
     'update: post-images from the update CTE, pre-images from sel, cap + 1',
   );

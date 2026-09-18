@@ -31,7 +31,10 @@ over a server-side cursor, not an emitter.)
 - Singular `create`/`update`/`upsert`/`delete` return the mutated row directly
   as `Promise<R>` (projected through `select`/`omit`/`include` as reads are).
 - Singular `update`/`delete` take `where: UniqueWhere<Model>` — targeting
-  exactly one row is enforced at the type level, not by convention.
+  exactly one row is enforced at the type level, not by convention, **and
+  defended at runtime**: the statement carries a cardinality guard, so a unique
+  the database no longer has cannot turn one write into many (see "Singular
+  cardinality").
 - Bulk `createMany`/`updateMany`/`deleteMany` resolve to `Promise<number>` (the
   affected-row count, unwrapped — not Prisma's `{ count }` object).
 - `stream: true` on a bulk method returns `MutationStream<R>`: per-row `data`
@@ -225,20 +228,21 @@ client.user.createMany({ data: a }); // bulk data must be an array
 
 ## Decisions
 
-| Decision                | Choice                                                                                  | Why                                                                                                                                                |
-| ----------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Names                   | Prisma's: `create`/`createMany`, `update`/`updateMany`, `delete`/`deleteMany`, `upsert` | Repo goal is Prisma-compatibility in spirit; `updateOrCreate` → `upsert` accordingly.                                                              |
-| Singular return         | `Promise<R>`, throws when no row matches                                                | Prisma semantics; `R \| null` would force null-checks on the overwhelmingly common "I know the row exists" path.                                   |
-| Singular `where`        | `UniqueWhere<Model>` (full PK, plain values)                                            | "Update one" with a non-unique filter is a lie the type system can prevent. specs/unique.md widens `UniqueWhere` in place — this spec inherits it. |
-| Bulk return             | Bare `Promise<number>`                                                                  | Simpler than Prisma's `{ count }` wrapper; rows go through `stream` instead.                                                                       |
-| `MutationEvents` fate   | Replaced by opt-in `MutationStream` via `stream: true`                                  | The one-by-one transactional emit was worth keeping; making it the _default_ return of every mutation was the mistake.                             |
-| Stream opt-in spelling  | A `stream: true` query flag flipping the conditional return                             | Mirrors the established `subscribe: true`/`cursor` patterns; avoids three extra method names.                                                      |
-| Stream error contract   | Configurable: abort + rollback by default, `continueOnError: true` to commit survivors  | All-or-nothing is the safe default inside a transaction; skip-and-continue is real for imports, so it's a flag rather than a second method.        |
-| `loading` event         | Dropped                                                                                 | No idle phase exists for a mutation emitter; it was symmetry with `SubscriptionEvents`, never used by design.                                      |
-| Projections on bulk     | `never`-blocked unless `stream: true`                                                   | A count can't be projected; silently ignoring `select` would be a standing lie in the types.                                                       |
-| `where` on bulk         | Required; all-rows is an explicit `where: {}`                                           | An accidental table-wide update from an omitted key is the worst default in an ORM. Deliberately stricter than Prisma.                             |
-| `skipDuplicates`/`soft` | Carried over unchanged (`createMany`; `delete`/`deleteMany`)                            | `skipDuplicates` is settled Prisma surface; `soft` remains a placeholder that specs/soft-delete.md owns.                                           |
-| `PartitionPruning`      | Bulk forms only                                                                         | A singular mutation pins its partition through the PK (partition key ⊆ PK on any partitioned Postgres table with a PK); nothing left to prune.     |
+| Decision                | Choice                                                                                  | Why                                                                                                                                                                        |
+| ----------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Names                   | Prisma's: `create`/`createMany`, `update`/`updateMany`, `delete`/`deleteMany`, `upsert` | Repo goal is Prisma-compatibility in spirit; `updateOrCreate` → `upsert` accordingly.                                                                                      |
+| Singular return         | `Promise<R>`, throws when no row matches                                                | Prisma semantics; `R \| null` would force null-checks on the overwhelmingly common "I know the row exists" path.                                                           |
+| Singular `where`        | `UniqueWhere<Model>` (full PK, plain values)                                            | "Update one" with a non-unique filter is a lie the type system can prevent. specs/unique.md widens `UniqueWhere` in place — this spec inherits it.                         |
+| Bulk return             | Bare `Promise<number>`                                                                  | Simpler than Prisma's `{ count }` wrapper; rows go through `stream` instead.                                                                                               |
+| `MutationEvents` fate   | Replaced by opt-in `MutationStream` via `stream: true`                                  | The one-by-one transactional emit was worth keeping; making it the _default_ return of every mutation was the mistake.                                                     |
+| Stream opt-in spelling  | A `stream: true` query flag flipping the conditional return                             | Mirrors the established `subscribe: true`/`cursor` patterns; avoids three extra method names.                                                                              |
+| Stream error contract   | Configurable: abort + rollback by default, `continueOnError: true` to commit survivors  | All-or-nothing is the safe default inside a transaction; skip-and-continue is real for imports, so it's a flag rather than a second method.                                |
+| `loading` event         | Dropped                                                                                 | No idle phase exists for a mutation emitter; it was symmetry with `SubscriptionEvents`, never used by design.                                                              |
+| Projections on bulk     | `never`-blocked unless `stream: true`                                                   | A count can't be projected; silently ignoring `select` would be a standing lie in the types.                                                                               |
+| `where` on bulk         | Required; all-rows is an explicit `where: {}`                                           | An accidental table-wide update from an omitted key is the worst default in an ORM. Deliberately stricter than Prisma.                                                     |
+| `skipDuplicates`/`soft` | Carried over unchanged (`createMany`; `delete`/`deleteMany`)                            | `skipDuplicates` is settled Prisma surface; `soft` remains a placeholder that specs/soft-delete.md owns.                                                                   |
+| Singular cardinality    | In-statement `count(*) = 1` guard + `__matched` on the close                            | The type layer cannot see a dropped constraint; a guard in the statement costs one uncorrelated count and makes "exactly one row" true of the write, not just of the type. |
+| `PartitionPruning`      | Bulk forms only                                                                         | A singular mutation pins its partition through the PK (partition key ⊆ PK on any partitioned Postgres table with a PK); nothing left to prune.                             |
 
 ## Edge cases
 
@@ -246,6 +250,21 @@ client.user.createMany({ data: a }); // bulk data must be an array
   matches nothing → runtime throws `NotFoundError` (`errors.md`; Prisma's
   `P2025` analogue). The types promise `R`, not `R | null`, which is exactly the
   contract that makes the throw mandatory.
+- **Singular cardinality** (the type promise's runtime defense): `UniqueWhere`
+  is a statement about the database, and a dropped constraint or index breaks it
+  without breaking the query — the same `where` then addresses several rows. The
+  four singular row verbs (`update`, `delete`, `upsert`'s update branch,
+  `restore`) therefore write through `… and (select count(*) from <sel>) = 1`,
+  where `sel` is the CTE the addressing already built: one uncorrelated count,
+  no extra round trip, and the action reaches one row or none. The same guard
+  gates the i18n shadow upsert, which reads the same CTE. The close reports that
+  count as `__matched`, so the executor tells a stale unique from a plain miss:
+  more than one row raises a `CosmoError` naming the model, the verb, the count
+  and the properties the selector used, with the `cosmo pull` + `cosmo generate`
+  hint — **before** the `ifVersion` conflict, because a selector that no longer
+  identifies a row is the more fundamental failure and nothing was written
+  either way. Bulk verbs are unguarded by construction, and nested relation ops
+  keep their existing must-match checks.
 - **`skipDuplicates` under `stream: true`**: skipped conflict rows emit no
   `data` event and don't count toward `finish`'s `count`; their indices are
   simply absent from the emitted sequence (not errors).

@@ -11,12 +11,17 @@ import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import {
   assert,
+  assertContains,
   CACHE_OPTIONS,
   generateFixtureArtifacts,
+  importSourceFor,
+  makeProjectDir,
   readFixtureSql,
   readSeedSql,
+  runCli,
   withDatabase,
 } from './util.ts';
+import { join } from 'node:path';
 import { assertSame, assertThrows, sameValue, show } from './asserts.ts';
 
 // The generated Models type only exists inside the scratch project dir, so
@@ -2187,6 +2192,162 @@ test('M3 mutations', async (t) => {
 
       await sql.end();
       rmSync(dir, { recursive: true });
+    },
+  );
+});
+
+// A unique constraint the artifact records and the database has dropped:
+// the singular verbs' `UniqueWhere` then addresses several rows. The
+// statement's own cardinality guard keeps the write to one row or none, and
+// the executor names the stale unique (specs/mutations.md "Singular
+// cardinality").
+test('mutations: a unique the database no longer holds', async (t) => {
+  await withDatabase(
+    'mutation_stale_unique',
+    `CREATE TABLE authors (
+       id serial PRIMARY KEY,
+       email text NOT NULL UNIQUE,
+       name text NOT NULL
+     );
+     INSERT INTO authors (email, name) VALUES ('ann@x', 'ann');`,
+    async (url) => {
+      const dir = makeProjectDir();
+      const admin = postgres(url, { prepare: false });
+      const flags = [
+        '--url',
+        url,
+        '--base',
+        join(dir, 'models.base.ts'),
+        '--entry',
+        join(dir, 'models.ts'),
+        '--import',
+        importSourceFor(dir),
+      ];
+      const metadataPath = join(dir, 'cosmo.metadata.ts');
+      const pulled = await runCli(['pull', ...flags]);
+      assert(pulled.code === 0, `pull: ${pulled.err}`);
+      const generated = await runCli([
+        'generate',
+        ...flags,
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(generated.code === 0, `generate: ${generated.err}`);
+      const metadata = (await import(`file://${metadataPath}`)).metadata;
+      const sql = postgres(url, { max: 1 });
+      const client = createClient({
+        cache: CACHE_OPTIONS,
+        connection: sql,
+        metadata,
+      }) as Loose;
+      const names = async () => {
+        const rows = await admin<{ name: string }[]>`
+          select name from authors order by id
+        `;
+        return rows.map((row) => row.name);
+      };
+      try {
+        // The artifact still says email is unique; the database stops
+        // saying so, and three rows carry the same one.
+        await admin`alter table authors drop constraint authors_email_key`;
+        await admin`
+          insert into authors (email, name) values ('ann@x', 'b'), ('ann@x', 'c')
+        `;
+
+        await t.step('update writes nothing and names the unique', async () => {
+          await assertThrows(
+            () =>
+              client.author.update({
+                where: { email: 'ann@x' },
+                data: { name: 'renamed' },
+              }),
+            'addressed 3 rows through `email`',
+            'the stale unique is named',
+          );
+          assertSame(
+            await names(),
+            ['ann', 'b', 'c'],
+            'no row was renamed',
+          );
+        });
+
+        await t.step('delete writes nothing either', async () => {
+          await assertThrows(
+            () => client.author.delete({ where: { email: 'ann@x' } }),
+            'nothing was written',
+            'the message says so',
+          );
+          assertSame(await names(), ['ann', 'b', 'c'], 'no row was deleted');
+        });
+
+        await t.step("upsert's update branch is guarded too", async () => {
+          await assertThrows(
+            () =>
+              client.author.upsert({
+                where: { email: 'ann@x' },
+                create: { email: 'ann@x', name: 'created' },
+                update: { name: 'upserted' },
+              }),
+            'which the metadata artifact records as unique',
+            'the hint names the artifact',
+          );
+          assertSame(
+            await names(),
+            ['ann', 'b', 'c'],
+            'neither branch wrote a row',
+          );
+        });
+
+        await t.step('the error carries the re-generate hint', async () => {
+          let message = '';
+          try {
+            await client.author.delete({ where: { email: 'ann@x' } });
+          } catch (error) {
+            message = (error as Error).message;
+          }
+          assertContains(message, 'cosmo: author.delete addressed 3 rows');
+          assertContains(message, 'cosmo pull');
+          assertContains(message, 'cosmo generate');
+        });
+
+        await t.step(
+          'a selector that still identifies one row is unaffected',
+          async () => {
+            const one = await client.author.update({
+              where: { id: 1 },
+              data: { name: 'by-pk' },
+            });
+            assert(one.name === 'by-pk', 'the primary key addresses one row');
+            assertSame(await names(), ['by-pk', 'b', 'c'], 'and only that one');
+            // The guard is about cardinality, not about the constraint: once
+            // the duplicates are gone the same stale unique addresses one row
+            // and writes it.
+            await admin`delete from authors where name in ('b', 'c')`;
+            const back = await client.author.update({
+              where: { email: 'ann@x' },
+              data: { name: 'by-email' },
+            });
+            assert(back.name === 'by-email', 'the dropped unique still writes');
+            assertSame(await names(), ['by-email'], 'exactly one row moved');
+          },
+        );
+
+        await t.step(
+          'a miss is still NotFoundError, not the drift error',
+          async () => {
+            await assertThrows(
+              () => client.author.delete({ where: { email: 'nobody@x' } }),
+              'matched no row',
+              'a plain miss keeps its own message',
+            );
+          },
+        );
+      } finally {
+        await client.$disconnect();
+        await sql.end();
+        await admin.end();
+        rmSync(dir, { recursive: true });
+      }
     },
   );
 });
