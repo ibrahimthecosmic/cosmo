@@ -27,6 +27,24 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.9.0 — 2026-09-18.** What handing the pipeline shapes it had never seen
+  found. B49 came from re-pulling `examples/tasks` after
+  `subscription-setup --tenant-key` had added its indexes — a column in two
+  unique constraints kept one label, and the derived groups were _false_. The
+  eight after it came from doing that deliberately: five scratch databases of
+  legal Postgres the e2e fixture does not carry, run through `pull`, `generate`
+  and the client. **B50** (a query key off `Object.prototype` escaped every
+  guard, on any model; fixed at intake with prototype-less lookups) and **B51**
+  (`pull` wrote base files that do not parse; `naming.ts` now owns the
+  identifier rule) mattered most; **B52** adds `Generated<T>` for computed
+  columns; **B53–B57** are join-table detection with a surrogate key, mutual-FK
+  dedupe, inheritance children named instead of dropped, two derived relation
+  names read right, and three type mappings gaining a family. **The breaking
+  change is B56**: an FK to a natural key is singular (`Warehouse`) and a self
+  relation always takes the `Via` form (`CategoriesViaParent`) — two renames
+  consumers absorb with one `pull`. `tests/integration/shapes_test.ts` carries
+  every shape end to end. Released on `082ca96`, CI run `35311603267`.
+
 - **v0.8.0 — 2026-09-17.** What running the thing found. `examples/tasks` — a
   multi-tenant task tracker run as a fleet of two instances behind one
   `cosmo relay` — was built because the earlier backlog rounds came from reading

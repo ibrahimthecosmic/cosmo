@@ -25,7 +25,7 @@ first‑class:
 - **⚡ An invalidation‑backed read cache** — `cache.reads` holds a read's result
   until a write actually touches it, off the same index live queries use.
 
-> **Status: v0.8.0 — feature‑complete against the specs.** The type layer, the
+> **Status: v0.9.0 — feature‑complete against the specs.** The type layer, the
 > runtime client (reads, mutations, transactions, streaming, read replicas, live
 > queries with durable replication slots and a fan‑out relay that matches for
 > every instance at once — dynamic include‑table key sets included — runs as a
@@ -116,7 +116,7 @@ and [validating untrusted payloads](docs/validators.md).
 ## Install (from GitHub — not published to npm)
 
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.8.0'   # or npm/yarn
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.9.0'   # or npm/yarn
 ```
 
 Pin a tag; `main` moves. Two pnpm settings are needed in the consuming project's

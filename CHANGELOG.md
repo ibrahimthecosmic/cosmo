@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.0 — 2026-09-18
 
 What handing the pipeline shapes it had never seen found. B49 came from
 re-pulling `examples/tasks` after `subscription-setup --tenant-key` had added

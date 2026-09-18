@@ -7,3 +7,4 @@ dist/
 .docs-check/
 .wrangler/
 .claude/settings.local.json
+.claude/worktrees/
