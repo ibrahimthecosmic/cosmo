@@ -672,3 +672,155 @@ test('read: the cursor is the primary key, and orderBy is not optional — B67',
     'live cursor raw order',
   );
 });
+
+test('read: a selection value is true or an argument object — B66', () => {
+  // `select: { id: false }` is Prisma's own idiom for "leave this out", and
+  // the runtime selected the column: `selectionOf` looked at the key and
+  // never at the value. So did `5`, `'yes'`, `{}` and `null`.
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      "Prisma's exclusion idiom",
+      { select: { id: false } },
+      'cosmo: user: `select.id` must be true or an argument object, got false',
+    ],
+    [
+      'a truthy string',
+      { select: { id: 'yes' } },
+      'cosmo: user: `select.id` must be true or an argument object, got "yes"',
+    ],
+    [
+      'a number',
+      { select: { id: 5 } },
+      'cosmo: user: `select.id` must be true or an argument object, got 5',
+    ],
+    [
+      'null',
+      { select: { id: null } },
+      'cosmo: user: `select.id` must be true or an argument object, got null',
+    ],
+    [
+      'a relation switched off',
+      { include: { posts: false } },
+      'cosmo: user: `include.posts` must be true or an argument object, got false',
+    ],
+    [
+      'a relation given a number',
+      { include: { posts: 5 } },
+      'cosmo: user: `include.posts` must be true or an argument object, got 5',
+    ],
+    [
+      'a nested selection value',
+      { include: { posts: { select: { title: 0 } } } },
+      'cosmo: post: `include.posts.select.title` must be true or an argument object, got 0',
+    ],
+    [
+      'select beside include — the include used to be dropped',
+      { select: { id: true }, include: { posts: true } },
+      'cosmo: user: `select` and `include` are mutually exclusive',
+    ],
+    [
+      'select beside omit',
+      { select: { id: true }, omit: { name: true } },
+      'cosmo: user: `select` and `omit` are mutually exclusive',
+    ],
+    [
+      'an omit flag that is not a flag',
+      { omit: { name: 'yes' } },
+      'cosmo: user: `omit.name` must be true or false, got "yes"',
+    ],
+    [
+      'an omit naming no column still says so',
+      { omit: { nope: 1 } },
+      'cosmo: unknown column user.nope',
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () => compileFindMany(ctx(), model('user'), query),
+      expected,
+      label,
+    );
+  }
+  // `omit: { x: false }` keeps the column — a flag read as a flag.
+  assert(
+    render(
+      compileFindMany(ctx(), model('user'), { omit: { name: false } })
+        .statement,
+    ).text.includes('"name"'),
+    'omit: false keeps the column',
+  );
+});
+
+test("read: a relation argument's keys are the ones its kind takes — B66", () => {
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      'limit is not an embed knob — the window is page/pageSize',
+      { include: { posts: { limit: 5 } } },
+      "cosmo: user: `include.posts` has no option 'limit'",
+    ],
+    [
+      'take is top-level cursor vocabulary',
+      { include: { posts: { take: 5 } } },
+      "cosmo: user: `include.posts` has no option 'take'",
+    ],
+    [
+      'a typo in an embed option',
+      { include: { posts: { wher: { id: 1 } } } },
+      "cosmo: user: `include.posts` has no option 'wher' (did you mean 'where'?)",
+    ],
+    [
+      'lang is inherited, never respelled nested',
+      { include: { posts: { lang: 'bn' } } },
+      "cosmo: user: `include.posts` has no option 'lang'",
+    ],
+    [
+      'a to-one embed has no window at all',
+      { include: { author: { pageSize: 5 } } },
+      "cosmo: post: `include.author` has no option 'pageSize' — a to-one embed takes select, omit, include, withDeleted, onlyDeleted",
+    ],
+    [
+      'a select-side relation argument is checked the same way',
+      { select: { id: true, posts: { nope: true } } },
+      "cosmo: user: `select.posts` has no option 'nope'",
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () =>
+        compileFindMany(
+          ctx(),
+          model(label.includes('to-one') ? 'post' : 'user'),
+          query,
+        ),
+      expected,
+      label,
+    );
+  }
+});
+
+test('read: _count takes true or { select } — B66', () => {
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      'an empty _count object used to die in Object.entries',
+      { select: { _count: {} } },
+      'cosmo: user: `select._count` must be true or { select: { <relation>: true } }, got an object',
+    ],
+    [
+      'a _count string',
+      { include: { _count: 'posts' } },
+      'cosmo: user: `include._count` must be true or { select: { <relation>: true } }, got "posts"',
+    ],
+    [
+      'a _count with a stray option',
+      { include: { _count: { select: { posts: true }, where: {} } } },
+      "cosmo: user: `include._count` has no option 'where' — `_count` takes true or { select }",
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () => compileFindMany(ctx(), model('user'), query),
+      expected,
+      label,
+    );
+  }
+});

@@ -18,6 +18,7 @@ import {
   i18nLateral,
   joinFragments,
   modelOf,
+  nearestName,
   newScope,
   nextAlias,
   param,
@@ -77,6 +78,106 @@ function argsOf(value: unknown): unknown {
     : undefined;
 }
 
+// ---------------------- selection values (B66) ----------------------
+
+/** The options a to-one embed takes (`SelectOmitInclude<Ref> &
+ * DeletedFilter<Ref>`): it is one row reached through a join, so nothing
+ * that picks or orders a set means anything on it. */
+const TO_ONE_ARGS = [
+  'select',
+  'omit',
+  'include',
+  'withDeleted',
+  'onlyDeleted',
+];
+/** A to-many embed is an offset findMany over the target
+ * (`NestedManyRead`): cursors, `lang`, `subscribe` and `stream` are
+ * top-level only, and were silently dropped here. */
+const TO_MANY_ARGS = [
+  ...TO_ONE_ARGS,
+  'where',
+  'orderBy',
+  'page',
+  'pageSize',
+  'distinct',
+  'pruned',
+];
+
+function plainObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    !(value instanceof Date) && !(value instanceof Uint8Array);
+}
+
+/** Every value in `select` / `include` is `true` or an argument object —
+ * nothing else. `select: { id: false }` is Prisma's own idiom for "leave
+ * this out" and used to *select* the column, as did `5`, `'yes'` and `{}`;
+ * `include: { posts: false }` embedded the relation. */
+function selectionValue(
+  model: RuntimeModel,
+  value: unknown,
+  at: Path,
+): void {
+  if (value === true || plainObject(value)) return;
+  throw new CosmoError(
+    `cosmo: ${model.key}: \`${
+      showPath(at)
+    }\` must be true or an argument object, got ${
+      showValue(value)
+    } — a selection picks, it does not toggle (specs/query-compilation.md)`,
+  );
+}
+
+/** A relation argument's keys, against the fixed set its kind takes. An
+ * unknown one (`limit`, `take`, `lang`, a typo) was ignored, so the embed
+ * silently read something other than what the caller asked for. */
+function relationArgs(
+  model: RuntimeModel,
+  prop: string,
+  value: unknown,
+  at: Path,
+): void {
+  if (value === true) return;
+  const relation = model.meta.relations[prop];
+  const many = relation.kind === 'hasMany' ||
+    relation.kind === 'hasManyThrough';
+  const known = many ? TO_MANY_ARGS : TO_ONE_ARGS;
+  for (const key of Object.keys(value as Rec)) {
+    if ((value as Rec)[key] === undefined || known.includes(key)) continue;
+    const near = nearestName(key, known);
+    throw new CosmoError(
+      `cosmo: ${model.key}: \`${showPath(at)}\` has no option '${key}'${
+        near === undefined ? '' : ` (did you mean '${near}'?)`
+      } — a ${many ? 'to-many' : 'to-one'} embed takes ${known.join(', ')}`,
+    );
+  }
+}
+
+/** `_count` is `true` (every list relation) or `{ select }`; the runtime
+ * read `.select` straight through, so `_count: {}` died in
+ * `Object.entries` (specs/aggregates.md "Relation counts"). */
+function countArg(model: RuntimeModel, value: unknown, at: Path): void {
+  if (value === true) return;
+  if (plainObject(value) && plainObject((value as Rec).select)) {
+    for (const key of Object.keys(value as Rec)) {
+      if (key !== 'select' && (value as Rec)[key] !== undefined) {
+        throw new CosmoError(
+          `cosmo: ${model.key}: \`${
+            showPath(at)
+          }\` has no option '${key}' — \`_count\` takes true or { select }`,
+        );
+      }
+    }
+    return;
+  }
+  throw new CosmoError(
+    `cosmo: ${model.key}: \`${
+      showPath(at)
+    }\` must be true or { select: { <relation>: true } }, got ${
+      showValue(value)
+    } (specs/aggregates.md)`,
+  );
+}
+
 /** Normalize select XOR include/omit into one picked shape
  * (src/types/inputs.ts SelectOmitInclude). */
 export function selectionOf(
@@ -87,25 +188,54 @@ export function selectionOf(
   const selection: Selection = { scalars: [], customs: [], relations: [] };
   const select = query.select as Rec | undefined;
   if (select !== undefined) {
+    // Mutually exclusive by contract (src/types/inputs.ts
+    // SelectOmitInclude): the runtime dropped whichever the caller wrote
+    // second, so a query asking for both quietly got one.
+    for (const other of ['include', 'omit']) {
+      if (query[other] !== undefined) {
+        throw new CosmoError(
+          `cosmo: ${model.key}: \`${
+            showPath([...at, 'select'])
+          }\` and \`${other}\` are mutually exclusive — pick fields with \`select\`, or adjust the default row with \`include\`/\`omit\` (specs/query-compilation.md)`,
+        );
+      }
+    }
     for (const [prop, value] of Object.entries(select)) {
       if (value === undefined) continue;
+      const valueAt = [...at, 'select', prop];
       if (prop === '_count') {
-        selection.count = { arg: value, at: [...at, 'select', '_count'] };
+        countArg(model, value, valueAt);
+        selection.count = { arg: value, at: valueAt };
       } else if (model.meta.relations[prop] !== undefined) {
+        selectionValue(model, value, valueAt);
+        relationArgs(model, prop, value, valueAt);
         selection.relations.push({
           prop,
           arg: value,
-          at: [...at, 'select', prop],
+          at: valueAt,
         });
       } else if (columnOf(model, prop).custom === 'app') {
+        selectionValue(model, value, valueAt);
         selection.customs.push({ prop, args: argsOf(value) });
       } else {
+        selectionValue(model, value, valueAt);
         selection.scalars.push({ prop, args: argsOf(value) });
       }
     }
     return selection;
   }
   const omit = query.omit as Rec | undefined;
+  for (const [prop, value] of Object.entries(omit ?? {})) {
+    if (value === undefined || typeof value === 'boolean') continue;
+    // `omit` is the one selection member whose value is a flag, not a pick:
+    // anything but a boolean used to read as "keep it".
+    columnOf(model, prop);
+    throw new CosmoError(
+      `cosmo: ${model.key}: \`${
+        showPath([...at, 'omit', prop])
+      }\` must be true or false, got ${showValue(value)}`,
+    );
+  }
   for (const [prop, column] of Object.entries(model.meta.columns)) {
     if (!defaultProjected(column)) continue;
     if (omit?.[prop] === true) continue;
@@ -115,15 +245,19 @@ export function selectionOf(
   for (const [prop, value] of Object.entries(include ?? {})) {
     if (value === undefined) continue;
     if (prop === '_count') {
+      countArg(model, value, [...at, 'include', '_count']);
       selection.count = { arg: value, at: [...at, 'include', '_count'] };
     } else {
       // An include key can only be a relation — there is no column arm to
       // fall through to, so this is where an unknown one is caught (B50).
       relationOf(model, prop);
+      const valueAt = [...at, 'include', prop];
+      selectionValue(model, value, valueAt);
+      relationArgs(model, prop, value, valueAt);
       selection.relations.push({
         prop,
         arg: value,
-        at: [...at, 'include', prop],
+        at: valueAt,
       });
     }
   }
