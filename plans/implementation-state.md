@@ -635,14 +635,33 @@ deferral, a black-holed preferred standby not blocking the set, and
 passes.
 
 Counts, on Deno against the 5433 container: unit **403 passed (57 steps), 0
-failed**; `relay_ha_preference_test.ts` **1 passed (8 steps)**;
-`relay_ha_test.ts` **1 passed (9 steps)**; `config_test.ts` **12 passed**;
-`check:docs` **175 snippets in 23 guides**. A note for whoever writes the next
-e2e against a black hole: a proxy that swallows bytes but leaves the socket open
-(which is what makes a peer go _stale_ rather than disappear) also leaves the
-driver's own `cancel()` nowhere to connect, so a standby's `close()` waits on a
-poll that can never settle — tear the tunnel down **before** the process that is
-behind it.
+failed**; `relay_ha_preference_test.ts` **1 passed (11 steps), 0 failed**;
+`relay_ha_test.ts` **1 passed (9 steps), 0 failed**; `config_test.ts` **12
+passed**; `check:docs` **175 snippets in 23 guides**. Both e2e files pass on
+Node too (`node --test`, exit 0: 11 steps and 9 steps). Coverage over the relay
+sources from the unit suite plus the four relay e2e files: **`cli/relay.ts` 100
+% branch / 100 % line, `relay/preference.ts` 100 / 100, `relay/prometheus.ts`
+100 / 100, `relay/mod.ts` 99.8 / 100** — the one residual branch is the
+pre-existing `matchers()` guard, and `cli/config.ts`'s residue is the
+`migrations` block, whose own e2e was not in this run.
+
+Closing the last four gaps was worth a note, because three of them needed a test
+of the behaviour rather than an ignore. The **unreadable peer** path is
+unreachable while the relays run as the harness's superuser — a superuser reads
+everyone's `state_change` — so the step starts a relay under a restricted role
+instead, which is the deployment the requirement is about. The **exhausted
+deferral** cannot be reached by a failback: a leader that yields to a peer
+excludes it afterwards, so it takes the slot straight back rather than leaving
+it free for the grace; the step therefore frees the slot with an explicit
+step-down, with a phantom session (an advertised `application_name`, kept fresh
+by its own polling) standing in for the process that is up but never acquires.
+The **leader's own "cannot read the set"** needs a leader whose polls fail while
+it is still leading, which is a long `stallTimeoutMs` plus a cut tunnel. A note
+for whoever writes the next e2e against a black hole: a proxy that swallows
+bytes but leaves the socket open (which is what makes a peer go _stale_ rather
+than disappear) also leaves the driver's own `cancel()` nowhere to connect, so a
+standby's `close()` waits on a poll that can never settle — tear the tunnel down
+**before** the process that is behind it.
 
 ## The schema-shape sweep (2026-09-17)
 
