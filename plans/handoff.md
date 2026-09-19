@@ -1,9 +1,26 @@
 # Agent handoff — 2026-09-18, four branches in flight
 
 Work them ONE AT A TIME from the main session (no parallel agents — they share
-one Postgres and the scratch-DB names collide). All four branches are off `main`
-at c36fbc9/76eea11. Every branch's last commit titled "WIP" is unfinished work
-that must be amended or replaced, never shipped as is.
+one Postgres and the scratch-DB names collide). Every branch's last commit
+titled "WIP" is unfinished work that must be amended or replaced, never shipped
+as is.
+
+**They do not all fork from the same place** (measured 2026-09-19; an earlier
+note here said they did):
+
+| branch                                                       | forks from             | ahead |
+| ------------------------------------------------------------ | ---------------------- | ----- |
+| `drift-fixes`                                                | `082ca96` (pre-v0.9.0) | 8     |
+| `relay-ha` (= `worktree-agent-a1c8d4a0161eb4a2a`, same head) | `082ca96`              | 8     |
+| `read-intake`                                                | `c36fbc9`              | 5     |
+| `type-cost`                                                  | `c36fbc9`              | 0     |
+
+So `drift-fixes` and `relay-ha` predate the v0.9.0 release commit, the B58–B79
+backlog commit and the examples re-pin, and merging them replays over all three.
+`plans/implementation-state.md` is the expected conflict (the branch appends a
+section; v0.9.0 appended one too). Neither touches `plans/backlog.md`, so
+B58–B79 do not conflict — but that also means **nothing has pruned the landed
+items from the backlog yet**; do that at merge time.
 
 Worktrees live under `.claude/worktrees/<branch>/` (gitignored, each with
 `node_modules` symlinked to the main checkout).
@@ -41,10 +58,13 @@ implementation-state section; re-run gates.
 commits are gone, squashed into `81c31fb` "The publication re-check rides the
 first read instead of gating it".
 
-**Still owed before merge:** the fork diff for B79 (a failed retry reports the
-triggering error, `../postgres/src/connection.js:541`) with a repro — never
-produced. And the remaining gates: `pnpm run build`, `pnpm test` (Node),
-`deno task test:workers`, `bun test tests/unit/`, `deno task check:docs`.
+**Still owed before merge:** the remaining gates — `pnpm test` (Node),
+`deno task test:workers`, `bun test tests/unit/`, `deno task check:docs`. (`tsc`
+passes: run it as `node_modules/.bin/tsc -p tsconfig.build.json`, **not**
+`pnpm run build` — pnpm's dependency check tries to purge the worktree's
+`node_modules`, which is a symlink to the main checkout.)
+
+**B79 is half done and blocked on a push — see its own section at the end.**
 
 What settled the blocker is recorded below and in
 `plans/implementation-state.md`; keep it, because the losing option looks
@@ -136,3 +156,59 @@ all_ arrived for the next 8 seconds — which killed every theory about the
 deferral corrupting throttle state. The second added a probe inside the test
 after the write; it never printed, which proved the step had hung _before_ the
 write, on the wait, not on the engine.
+
+---
+
+# B79 — the fork's failed-retry error (2026-09-19)
+
+**The fork half is built, committed and tagged locally; it is NOT pushed.**
+`../postgres` (`/home/ibrahim/Projects/postgres`) is at `52ef1bd`, tagged
+`v3.8.3`. `ReadyForQuery` answered a failed retry with `query.retried`, the
+error that _triggered_ the retry; it now reports the retry's own error and keeps
+the trigger as `error.cause`. FORK.md documents it, the version is bumped, the
+generated `cjs/`/`deno/`/`cf/` trees are rebuilt, and the fork suite is **278
+passed / 0 failed** (9 ignored, the usual local skips).
+
+The regression test drives the real sequence — cache a plan with
+`insert ... returning *`, invalidate it with `add column`, re-run with a value
+the column cannot hold. Without the fix it reads
+`'22001 0A000' != '0A000 undefined'`.
+
+## What it does to cosmo, measured
+
+**This changes B63's behaviour and cosmo cannot adopt it silently.** Inside a
+transaction the driver's own retry cannot succeed (the server has already
+aborted), so the retry fails — which is exactly the path B79 changed. Measured
+against the local fork:
+
+```
+top-level code   : 25P02  exec_parse_message
+                   current transaction is aborted, commands ignored ...
+cause[0]         : 0A000  RevalidateCachedQuery - cached plan must not change result type
+```
+
+`src/client/transaction.ts`'s `staleCachedPlan()` matches
+`code === '0A000' && routine === 'RevalidateCachedQuery'` on the **top-level**
+error, so under 3.8.3 it stops matching and `retry: true` stops retrying a
+migration-invalidated plan. `tests/integration/transaction_test.ts:513`
+(`assertSame(raw.code, '0A000', ...)`) fails for the same reason.
+
+## Why the rest is blocked
+
+cosmo installs the fork from GitHub (`package.json`:
+`github:ibrahimthecosmic/postgres#v3.8.2`), so the tag must be **pushed** before
+the pin can move. And the predicate cannot be taught to read `cause` _before_
+the upgrade: the coverage gate wants 100% branch coverage on `src/client`, and
+against 3.8.2 the `cause` branch is never exercised.
+
+Order, once the push is authorised:
+
+1. `git -C ../postgres push origin main --follow-tags` (or push `v3.8.3`).
+2. Bump cosmo's pin to `#v3.8.3`, `pnpm install`.
+3. Teach `staleCachedPlan()` to read `error.cause`, update the B63 pin to expect
+   `25P02` with the `0A000` cause, re-run the gate.
+4. Then B79 is done and can leave `plans/backlog.md`.
+
+The repro and the interaction probe are throwaway scripts in the session
+scratchpad (`b79/repro.mjs`, `b79/tx-interaction.mjs`); both are short enough to
+rewrite from this section if /tmp is gone.
