@@ -958,18 +958,35 @@ function hasRawOrder(orderBy: Rec): boolean {
   return false;
 }
 
-export function orderDirOf(value: unknown): {
+export function orderDirOf(value: unknown, at: Path): {
   dir: 'asc' | 'desc';
   nulls?: 'first' | 'last';
 } {
   if (value === 'asc' || value === 'desc') return { dir: value };
-  const input = value as { dir: 'asc' | 'desc'; nulls?: 'first' | 'last' };
+  const input = (typeof value === 'object' && value !== null ? value : {}) as {
+    dir?: unknown;
+    nulls?: unknown;
+  };
   if (input.dir !== 'asc' && input.dir !== 'desc') {
     throw new CosmoError(
-      `cosmo: invalid sort direction ${JSON.stringify(value)}`,
+      `cosmo: \`${
+        showPath(at)
+      }\` must be 'asc', 'desc' or { dir, nulls }, got ${showValue(value)}`,
     );
   }
-  return { dir: input.dir, nulls: input.nulls };
+  // `nulls` reaches SQL as a bare word, so a wrong one is a syntax error
+  // from the database rather than a wrong sort.
+  if (
+    input.nulls !== undefined && input.nulls !== 'first' &&
+    input.nulls !== 'last'
+  ) {
+    throw new CosmoError(
+      `cosmo: \`${
+        showPath([...at, 'nulls'])
+      }\` must be 'first' or 'last', got ${showValue(input.nulls)}`,
+    );
+  }
+  return { dir: input.dir, nulls: input.nulls as 'first' | 'last' | undefined };
 }
 
 export function orderSuffix(item: { dir: string; nulls?: string }): string {
@@ -1006,7 +1023,7 @@ export function buildOrder(
         const { dir, nulls } = orderDirOf({
           dir: entry.dir,
           nulls: entry.nulls,
-        });
+        }, [...at, '$sql']);
         items.push({ expr: sql`(${entry.expr(col, sql)})`, dir, nulls });
       }
       continue;
@@ -1016,7 +1033,29 @@ export function buildOrder(
       const many = relation.kind === 'hasMany' ||
         relation.kind === 'hasManyThrough';
       if (many) {
-        const { dir } = orderDirOf((value as Rec)._count);
+        // A to-many relation has no single row to read a column from: the
+        // one thing it can be ordered by is how many rows it has.
+        const byCount = () => {
+          if (typeof value !== 'object' || value === null) return false;
+          const keys = Object.keys(value as Rec).filter((key) =>
+            (value as Rec)[key] !== undefined
+          );
+          return keys.length === 1 && keys[0] === '_count';
+        };
+        if (!byCount()) {
+          throw new CosmoError(
+            `cosmo: \`${
+              showPath([...at, prop])
+            }\` is a to-many relation — order by its size, \`{ ${prop}: { _count: 'asc' } }\`, got ${
+              showValue(value)
+            }`,
+          );
+        }
+        const { dir } = orderDirOf((value as Rec)._count, [
+          ...at,
+          prop,
+          '_count',
+        ]);
         const { target, from, joined } = relationJoin(
           ctx,
           scope,
@@ -1034,7 +1073,17 @@ export function buildOrder(
         });
       } else {
         // to-one: recurse into the target's OrderBy; each leaf becomes a
-        // correlated scalar subquery.
+        // correlated scalar subquery. A direction given here would recurse
+        // into the string's own indices and report `unknown column <m>.0`.
+        if (typeof value !== 'object' || value === null) {
+          throw new CosmoError(
+            `cosmo: \`${
+              showPath([...at, prop])
+            }\` is a relation — order by one of its columns, \`{ ${prop}: { <column>: 'asc' } }\`, got ${
+              showValue(value)
+            }`,
+          );
+        }
         const { target, from, joined } = relationJoin(
           ctx,
           scope,
@@ -1102,7 +1151,7 @@ export function buildOrder(
     ) {
       const { path, dir } = value as { path: string; dir: unknown };
       const segments = path.split('.').slice(1);
-      const { dir: dir_, nulls } = orderDirOf(dir);
+      const { dir: dir_, nulls } = orderDirOf(dir, [...at, prop, 'dir']);
       items.push({
         expr: sql`(${colRef(ctx, scope, prop)})::jsonb #> ${
           ctx.sql.array(segments)
@@ -1117,7 +1166,7 @@ export function buildOrder(
       const { args, dir } = value as { args: unknown; dir: 'asc' | 'desc' };
       items.push({ expr: colRef(ctx, scope, prop, args), dir });
     } else {
-      const { dir, nulls } = orderDirOf(value);
+      const { dir, nulls } = orderDirOf(value, [...at, prop]);
       items.push({ expr: colRef(ctx, scope, prop), dir, nulls });
     }
   }

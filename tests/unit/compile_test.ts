@@ -401,8 +401,81 @@ test('read: invalid sort direction is rejected', () => {
         select: { id: true },
         orderBy: { id: 'sideways' },
       }),
-    'invalid sort direction',
+    "`orderBy.id` must be 'asc', 'desc' or { dir, nulls }, got \"sideways\"",
     'bad direction',
+  );
+  // `null` and a direction object with no `dir` both used to reach a
+  // property read and die as a TypeError.
+  assertThrowsMessage(
+    () => compileFindMany(ctx(), model('user'), { orderBy: { id: null } }),
+    "`orderBy.id` must be 'asc', 'desc' or { dir, nulls }, got null",
+    'null direction',
+  );
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        orderBy: { id: { nulls: 'first' } },
+      }),
+    "`orderBy.id` must be 'asc', 'desc' or { dir, nulls }, got an object",
+    'a direction object still needs a direction',
+  );
+  // `nulls` reaches SQL as a bare word: a wrong one would be a syntax
+  // error from the database, not a wrong sort.
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        orderBy: { id: { dir: 'asc', nulls: 'up' } },
+      }),
+    "`orderBy.id.nulls` must be 'first' or 'last', got \"up\"",
+    'bad nulls',
+  );
+});
+
+test('read: a relation in orderBy is ordered by the shape it has', () => {
+  // A to-many has no single row to read a column from, and a to-one given
+  // a direction used to recurse into the string's own indices and report
+  // `unknown column user.0` (B69).
+  assertThrowsMessage(
+    () => compileFindMany(ctx(), model('user'), { orderBy: { posts: 'asc' } }),
+    '`orderBy.posts` is a to-many relation — order by its size, `{ posts: { _count: \'asc\' } }`, got "asc"',
+    'to-many given a direction',
+  );
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        orderBy: { posts: { title: 'asc' } },
+      }),
+    '`orderBy.posts` is a to-many relation — order by its size',
+    'to-many given a column',
+  );
+  // An extra key beside `_count` was silently dropped.
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        orderBy: { posts: { _count: 'asc', title: 'asc' } },
+      }),
+    '`orderBy.posts` is a to-many relation — order by its size',
+    'to-many with _count and more',
+  );
+  assertThrowsMessage(
+    () => compileFindMany(ctx(), model('post'), { orderBy: { author: 'asc' } }),
+    '`orderBy.author` is a relation — order by one of its columns, `{ author: { <column>: \'asc\' } }`, got "asc"',
+    'to-one given a direction',
+  );
+  // …and the shapes that do compile still do.
+  assertEq(
+    typeof compileFindMany(ctx(), model('user'), {
+      orderBy: { posts: { _count: 'asc' } },
+    }).statement,
+    'object',
+    'to-many by _count compiles',
+  );
+  assertEq(
+    typeof compileFindMany(ctx(), model('post'), {
+      orderBy: { author: { name: 'desc' } },
+    }).statement,
+    'object',
+    'to-one by a column compiles',
   );
 });
 

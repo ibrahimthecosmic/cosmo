@@ -293,7 +293,7 @@ function groupOrder(
         if (dir === undefined) continue;
         orderItems.push({
           expr: aggValue(ctx, scope, key, name, 'native').expr,
-          suffix: orderSuffix(orderDirOf(dir)),
+          suffix: orderSuffix(orderDirOf(dir, ['orderBy', key, name])),
         });
       }
     } else {
