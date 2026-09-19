@@ -267,6 +267,18 @@ await client.post.update({
   // @ts-expect-error
   data: { tags: 'news' },
 }).catch(() => {});
+
+// A relation with no op in it did nothing, and reported success.
+await client.author.update({ where: { id: 1 }, data: { Posts: {} } })
+  .catch(() => {});
+
+// Prisma's connect. cosmo's takes `{ where }`, so this died inside cosmo as
+// a TypeError; the message now gives the cosmo spelling.
+await client.post.update({
+  where: { id: 1 },
+  // @ts-expect-error
+  data: { Author: { connect: { id: 1 } } },
+}).catch(() => {});
 ```
 
 A `groupBy` that orders by a column it did not group by is refused by both: the

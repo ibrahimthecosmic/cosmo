@@ -26,6 +26,12 @@ import type {
 } from '../types/validators.ts';
 import { CosmoError, ValidationError } from './errors.ts';
 import { isOpObject } from './payload.ts';
+import {
+  connectShape,
+  createShape,
+  type Shape,
+  updateShape,
+} from './relation-ops.ts';
 
 type Rec = Record<string, unknown>;
 type Verb = 'create' | 'update';
@@ -1253,217 +1259,36 @@ function checkRelation(
     ? createShape(relation)
     : updateShape(relation);
   const out = checkFields(ctx, plan, verb, label, value, path, issues, shape);
-  if (verb === 'create') {
-    // The compiler's own rule for a belongsTo half of a create: exactly one
-    // of create / connect (connect-or-create is `connect.create`).
-    if (relation.kind === 'belongsTo') {
-      const both = value.create !== undefined && value.connect !== undefined;
-      if (both) {
-        push(
-          issues,
-          path,
-          'unknown',
-          `${label} got both \`create\` and \`connect\` — pick one (connect-or-create is \`connect.create\`)`,
-        );
-      } else if (value.create === undefined && value.connect === undefined) {
-        push(
-          issues,
-          path,
-          'required',
-          `${label} needs \`create\` or \`connect\``,
-        );
-      }
-    } else if (Object.keys(value).length === 0) {
+  // The compiler's own rules (relation-ops.ts#checkRelationOp): a belongsTo
+  // half of a create takes exactly one of create / connect
+  // (connect-or-create is `connect.create`), and any other nested write
+  // needs an op — in either verb, since an empty one does nothing.
+  if (verb === 'create' && relation.kind === 'belongsTo') {
+    const both = value.create !== undefined && value.connect !== undefined;
+    if (both) {
       push(
         issues,
         path,
-        'empty',
-        `${label}: a nested write needs an operation`,
+        'unknown',
+        `${label} got both \`create\` and \`connect\` — pick one (connect-or-create is \`connect.create\`)`,
+      );
+    } else if (value.create === undefined && value.connect === undefined) {
+      push(
+        issues,
+        path,
+        'required',
+        `${label} needs \`create\` or \`connect\``,
       );
     }
-  }
-  return out;
-}
-
-/** What one key of a nested relation object holds. */
-type Shape =
-  | { of: 'create'; model: string; supplied?: readonly string[] }
-  | { of: 'update'; model: string; supplied?: readonly string[] }
-  | { of: 'unique'; model: string }
-  | { of: 'where' }
-  | { of: 'boolean' }
-  | { of: 'list'; item: Shape }
-  | { of: 'fields'; fields: Record<string, Shape>; required?: string[] };
-
-const WHERE: Shape = { of: 'where' };
-const BOOLEAN: Shape = { of: 'boolean' };
-const list = (item: Shape): Shape => ({ of: 'list', item });
-const fields = (
-  fields: Record<string, Shape>,
-  required?: string[],
-): Shape => ({ of: 'fields', fields, required });
-
-/** A direct has* child's FK back to its parent: the chain fills those in, so
- * a nested create does not have to. */
-function childKeys(relation: RelationMeta): readonly string[] {
-  return relation.pairs.map(([, targetProp]) => targetProp);
-}
-
-/** A through relation's join row holds both FKs, near and far. */
-function joinKeys(relation: RelationMeta): readonly string[] {
-  const near = relation.pairs.map(([, throughProp]) => throughProp);
-  // deno-coverage-ignore-start -- a through relation always carries its far
-  // join pairs (the artifact's own invariant); the guard keeps types honest
-  if (relation.targetPairs === undefined) return near;
-  // deno-coverage-ignore-stop
-  return [
-    ...near,
-    ...relation.targetPairs.map(([throughProp]) => throughProp),
-  ];
-}
-
-/** `{ where, create? }`, singular or plural per relation arity. Through
- * relations wrap their payloads with the join row. */
-function connectShape(
-  relation: RelationMeta,
-  arity: 'one' | 'many',
-): Shape {
-  const target = relation.target;
-  const created: Shape = relation.through === undefined
-    ? {
-      of: 'create',
-      model: target,
-      // A belongsTo target holds no FK to us; every other direct relation's
-      // child does.
-      supplied: relation.kind === 'belongsTo' ? undefined : childKeys(relation),
-    }
-    : joinWrap(relation, 'create');
-  return arity === 'one'
-    ? fields({ where: { of: 'unique', model: target }, create: created }, [
-      'where',
-    ])
-    : fields({
-      where: list({ of: 'unique', model: target }),
-      create: list(created),
-    }, ['where']);
-}
-
-/** A through relation's payload: the target row, plus the join row's own
- * columns. */
-function joinWrap(relation: RelationMeta, verb: Verb): Shape {
-  const through = relation.through;
-  // deno-coverage-ignore-start -- a through relation always names its join
-  // model (the artifact's own invariant); the guard keeps the types honest
-  if (through === undefined) {
-    throw new CosmoError(
-      `cosmo: relation to '${relation.target}' is a through relation without a join model — re-run \`cosmo generate\``,
+  } else if (Object.keys(value).every((key) => value[key] === undefined)) {
+    push(
+      issues,
+      path,
+      'empty',
+      `${label}: a nested write needs an operation`,
     );
   }
-  // deno-coverage-ignore-stop
-  return fields({
-    relation: { of: verb, model: relation.target },
-    join: { of: verb, model: through, supplied: joinKeys(relation) },
-  }, ['relation']);
-}
-
-function createShape(relation: RelationMeta): Record<string, Shape> {
-  const target = relation.target;
-  switch (relation.kind) {
-    case 'belongsTo':
-      return {
-        create: { of: 'create', model: target },
-        connect: connectShape(relation, 'one'),
-      };
-    case 'hasOne':
-      return {
-        create: { of: 'create', model: target, supplied: childKeys(relation) },
-        connect: connectShape(relation, 'one'),
-      };
-    case 'hasMany':
-      return {
-        create: fields({
-          data: list({
-            of: 'create',
-            model: target,
-            supplied: childKeys(relation),
-          }),
-          skipDuplicates: BOOLEAN,
-        }, ['data']),
-        connect: connectShape(relation, 'many'),
-      };
-    case 'hasOneThrough':
-      return {
-        create: joinWrap(relation, 'create'),
-        connect: connectShape(relation, 'one'),
-      };
-    case 'hasManyThrough':
-      return {
-        create: fields({
-          data: list(joinWrap(relation, 'create')),
-          skipDuplicates: BOOLEAN,
-        }, ['data']),
-        connect: connectShape(relation, 'many'),
-      };
-  }
-}
-
-function updateShape(relation: RelationMeta): Record<string, Shape> {
-  const target = relation.target;
-  switch (relation.kind) {
-    // belongsTo is handled before this (payload-or-connect).
-    // deno-coverage-ignore-start -- unreachable: checkRelation branches first
-    case 'belongsTo':
-      return { connect: connectShape(relation, 'one') };
-      // deno-coverage-ignore-stop
-    case 'hasOne':
-      return {
-        create: { of: 'create', model: target, supplied: childKeys(relation) },
-        update: { of: 'update', model: target },
-        connect: connectShape(relation, 'one'),
-      };
-    case 'hasMany':
-      return {
-        disconnect: WHERE,
-        set: list({ of: 'unique', model: target }),
-        connect: connectShape(relation, 'many'),
-        create: fields({
-          data: list({
-            of: 'create',
-            model: target,
-            supplied: childKeys(relation),
-          }),
-          skipDuplicates: BOOLEAN,
-        }, ['data']),
-        update: fields({
-          where: WHERE,
-          data: { of: 'update', model: target },
-        }, ['where', 'data']),
-        delete: WHERE,
-      };
-    case 'hasOneThrough':
-      return {
-        disconnect: WHERE,
-        update: { of: 'update', model: target },
-        create: joinWrap(relation, 'create'),
-        connect: connectShape(relation, 'one'),
-      };
-    case 'hasManyThrough':
-      return {
-        set: list({ of: 'unique', model: target }),
-        disconnect: WHERE,
-        connect: connectShape(relation, 'many'),
-        create: fields({
-          data: list(joinWrap(relation, 'create')),
-          skipDuplicates: BOOLEAN,
-        }, ['data']),
-        update: fields({
-          where: WHERE,
-          data: joinWrap(relation, 'update'),
-          create: list({ of: 'create', model: target }),
-        }, ['where', 'data']),
-        delete: WHERE,
-      };
-  }
+  return out;
 }
 
 function checkFields(

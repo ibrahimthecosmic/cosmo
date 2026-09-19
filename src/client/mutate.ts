@@ -35,6 +35,7 @@ import {
   orderSuffix,
 } from './compile.ts';
 import { updateValue, writeValue } from './payload.ts';
+import { checkRelationOp, type Verb } from './relation-ops.ts';
 import type { RowPlan } from './decode.ts';
 
 type Rec = Record<string, unknown>;
@@ -175,12 +176,34 @@ interface Partition {
   relations: [string, RelationMeta, unknown][];
 }
 
-function partitionData(model: RuntimeModel, data: Rec): Partition {
+function partitionData(
+  ctx: Ctx,
+  model: RuntimeModel,
+  data: Rec,
+  verb: Verb,
+  at: Path,
+): Partition {
   const partition: Partition = { scalars: [], shadow: [], relations: [] };
   for (const [prop, value] of Object.entries(data)) {
     if (value === undefined) continue;
     const relation = model.meta.relations[prop];
     if (relation !== undefined) {
+      // Every relation op is checked here, before either walker reads it
+      // (src/client/relation-ops.ts, B68): both reach their relations
+      // through this split, so one check covers every nesting depth.
+      checkRelationOp(
+        model.key,
+        prop,
+        relation,
+        value,
+        [...at, prop],
+        verb,
+        (key) => {
+          const { meta } = modelOf(ctx, relation.target);
+          return Object.hasOwn(meta.columns, key) ||
+            Object.hasOwn(meta.relations, key);
+        },
+      );
       partition.relations.push([prop, relation, value]);
       continue;
     }
@@ -367,33 +390,25 @@ function createChain(
   options: CreateOptions = {},
 ): string {
   const { sql } = ctx;
-  const partition = partitionData(model, data);
+  const partition = partitionData(ctx, model, data, 'create', at);
   const guards = [...(options.guards ?? [])];
 
   // belongsTo halves feed the root's FK columns.
   const fkValues: [string, Fragment][] = [];
   for (const [prop, relation, op] of partition.relations) {
     if (relation.kind !== 'belongsTo') continue;
-    assertWritableRelation(model, prop, relation);
     const target = modelOf(ctx, relation.target);
-    const entry = op as {
-      create?: Rec;
-      connect?: { where: Rec; create?: Rec };
-    };
-    if (entry.create !== undefined && entry.connect !== undefined) {
-      throw new CosmoError(
-        `cosmo: ${model.key}.${prop} got both \`create\` and \`connect\` — pick one (connect-or-create is \`connect.create\`)`,
-      );
-    }
-    let source: string;
-    if (entry.create !== undefined) {
-      source = createChain(ctx, chain, target, entry.create, [
+    // Exactly one of the two, checked at intake (checkRelationOp).
+    const entry = op as
+      | { create: Rec; connect?: undefined }
+      | { create?: undefined; connect: { where: Rec; create?: Rec } };
+    const source = entry.create !== undefined
+      ? createChain(ctx, chain, target, entry.create, [
         ...at,
         prop,
         'create',
-      ], { guards: options.guards });
-    } else if (entry.connect !== undefined) {
-      source = resolveConnect(
+      ], { guards: options.guards })
+      : resolveConnect(
         ctx,
         chain,
         target,
@@ -402,11 +417,6 @@ function createChain(
         `${model.key}.${prop}`,
         guards,
       );
-    } else {
-      throw new CosmoError(
-        `cosmo: ${model.key}.${prop} needs \`create\` or \`connect\``,
-      );
-    }
     for (const [localProp, targetProp] of relation.pairs) {
       fkValues.push([
         columnOf(model, localProp).column,
@@ -560,18 +570,6 @@ function connectPaths(
     : { where: [...at, 'where', index], create: [...at, 'create', index] };
 }
 
-function assertWritableRelation(
-  model: RuntimeModel,
-  prop: string,
-  relation: RelationMeta,
-): void {
-  if (relation.discriminator !== undefined) {
-    throw new CosmoError(
-      `cosmo: ${model.key}.${prop} is polymorphic — write the discriminator and FK columns directly`,
-    );
-  }
-}
-
 /** The child-side link for a direct has* relation: child FK props ← parent
  * props. */
 function childLink(
@@ -677,7 +675,6 @@ function applyCreateRelationOp(
   at: Path,
   root: string,
 ): void {
-  assertWritableRelation(model, prop, relation);
   const target = modelOf(ctx, relation.target);
   const label = `${model.key}.${prop}`;
 
@@ -1034,7 +1031,7 @@ function mutateRows(
   const action = options.action;
   const dataAt: Path = action.kind === 'update' ? action.at : [];
   const partition = action.kind === 'update'
-    ? partitionData(model, action.data)
+    ? partitionData(ctx, model, action.data, 'update', dataAt)
     : { scalars: [], shadow: [], relations: [] } as Partition;
 
   // belongsTo ops inside update data: `connect` re-points the root's own FK
@@ -1044,7 +1041,6 @@ function mutateRows(
   const guards: Fragment[] = [];
   for (const [prop, relation, op] of partition.relations) {
     if (relation.kind !== 'belongsTo') continue;
-    assertWritableRelation(model, prop, relation);
     const entry = op as Rec;
     if ('connect' in entry) {
       const target = modelOf(ctx, relation.target);
@@ -1366,7 +1362,6 @@ function applyUpdateRelationOp(
   parentCte: string,
 ): void {
   const { sql } = ctx;
-  assertWritableRelation(model, prop, relation);
   const target = modelOf(ctx, relation.target);
   const label = `${model.key}.${prop}`;
   const direct = relation.kind === 'hasOne' || relation.kind === 'hasMany';
