@@ -231,7 +231,7 @@ export type GroupByQuery<
   & {
     by: [By, ...By[]]; // non-empty: GROUP BY () is aggregate()'s job
     having?: Having<Model, By>;
-    orderBy?: OrderByGroupBy<Model>;
+    orderBy?: OrderByGroupBy<Model, By>;
   };
 ```
 
@@ -449,9 +449,17 @@ names neither the clause nor the reason.
   no row to reach through. The live `groupBy` compiler groups identically and
   refuses identically.
 
-`Having<Model, By>` already covers the first clause in the type layer
-(`Pick<WhereCondition<Model>, By>` plus a `never` for every other scalar);
-`OrderByGroupBy<Model>` does not take `By` at all, which is filed as B80.
+The type layer covers both clauses. `Having<Model, By>` is
+`Pick<WhereCondition<Model>, By>` plus a `never` for every other scalar, and
+`OrderByGroupBy<Model, By>` (B80, 2026-09-20) is
+`Pick<OrderByScalar<Model>, By>` plus a blocking marker for every other scalar,
+the aggregate blocks untouched. The client re-checks both against the query's
+actual `by` through its parameter intersection. _Probed:_ the marker cannot be
+`never` there. While the client infers Q, a key of that block reads its property
+type, and under `never` the `'asc'` literal widens to `string`, so the candidate
+fails Q's constraint. Q then falls back to the constraint, with every column
+grouped, and the check passes whatever was written. `having`'s values are
+operator objects and survive the widening.
 
 `errors.md` "Input the database never sees" states the general line.
 

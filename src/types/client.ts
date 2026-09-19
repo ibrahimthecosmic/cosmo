@@ -51,6 +51,7 @@ import type {
 import type {
   Having,
   Include,
+  OrderByGroupBy,
   PrimaryKeyWhere,
   Select,
   SelectScalarFields,
@@ -340,9 +341,9 @@ export type ModelClient<
         : QueryPromise<R>;
     };
 
-    // `having` is re-checked against the query's actual `by` columns via the
-    // parameter intersection — plain HAVING conditions on ungrouped columns
-    // fail here even though GroupByQuery's own `having` is by-wide
+    // `having` and `orderBy` are re-checked against the query's actual `by`
+    // columns via the parameter intersection — a plain column outside `by`
+    // fails here even though GroupByQuery's own members are by-wide
     // (specs/aggregates.md). `subscribe` discriminates the return type
     // (audit 2026-07 §4 point 2), same as findMany.
     groupBy: <
@@ -351,7 +352,10 @@ export type ModelClient<
     >(
       query:
         & Q
-        & { having?: Having<Model, Q['by'][number]> }
+        & {
+          having?: Having<Model, Q['by'][number]>;
+          orderBy?: OrderByGroupBy<Model, Q['by'][number]>;
+        }
         & Strict<Q, GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n>>,
     ) => Q['subscribe'] extends SubscribeKnob ? PaginatedResult<
         GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n>,

@@ -525,17 +525,38 @@ export type OrderBy<
 // AggregateFields (audit B-7): `_count` over any countable column plus
 // `_all`, `_avg`/`_sum` over the numeric-and-Decimal set, `_min`/`_max` over
 // the UUID-less comparable set.
+// The scalar half is restricted to the `by` columns, as `Having` is: a
+// grouped query reads a plain column only where it is grouped (the runtime
+// refuses the rest, agg.ts#groupedOnly). The aggregate blocks order by any
+// column their aggregate takes.
+//
+// A non-`by` scalar is blocked with a marker, not `never` as in `Having`
+// (probed, B80). The client re-checks `orderBy` through a parameter
+// intersection whose keys depend on the inferred Q; while Q is inferred,
+// every key reads that block's property type, and under `never` the `'asc'`
+// in `{ id: 'asc' }` widens to `string`. The widened candidate fails Q's
+// constraint, Q falls back to it — every column grouped — and the check
+// passes whatever was written. A marker keeps the literal, and its name is
+// the diagnosis at the offending key. `having`'s values are operator
+// objects, which survive the widening.
+type NotGrouped = { 'not one of the by columns': never };
+
 export type OrderByGroupBy<
   Model,
+  By extends keyof Model = ScalarKey<Model>,
   _Num = SelectScalarFields<Model, Numeric | Decimal, SortDir>,
   _MinMax = MinMaxFields<Model, SortDir>,
-> = OrderByScalar<Model> & {
-  _count?: SelectScalarFields<Model, Scalar, SortDir> & { _all?: SortDir };
-  _avg?: _Num;
-  _sum?: _Num;
-  _min?: _MinMax;
-  _max?: _MinMax;
-};
+  _Scalar = OrderByScalar<Model>,
+> =
+  & Pick<_Scalar, By & keyof _Scalar>
+  & { [K in Exclude<ScalarKey<Model>, By>]?: NotGrouped }
+  & {
+    _count?: SelectScalarFields<Model, Scalar, SortDir> & { _all?: SortDir };
+    _avg?: _Num;
+    _sum?: _Num;
+    _min?: _MinMax;
+    _max?: _MinMax;
+  };
 
 // ---------------------- Payload -------------------------
 
