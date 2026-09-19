@@ -66,6 +66,13 @@ export interface CosmoConfig {
     /** How long a process that stepped down leaves the slot alone, so the
      * standby takes it (default 10000). */
     stepDownHoldMs?: number;
+    /** This process's standing among an `--ha` set: higher wins, equal is
+     * no preference (default 0, any integer — specs/relay-ha.md
+     * "Preference and failback"). */
+    priority?: number;
+    /** How long a healthier-placed standby must stand before this process
+     * hands the slot to it; 0 disables failback (default 30000). */
+    failbackAfterMs?: number;
   };
 }
 
@@ -192,6 +199,19 @@ function parseConfig(text: string, path: string): CosmoConfig {
       ) {
         bad(`relay.${key}`);
       }
+    }
+    // A priority is any integer — a negative one is "never lead if anyone
+    // else can" — and a failback window is non-negative, where 0 disables
+    // failback (specs/relay-ha.md "Preference and failback").
+    if (r.priority !== undefined && !Number.isInteger(r.priority)) {
+      bad('relay.priority');
+    }
+    if (
+      r.failbackAfterMs !== undefined &&
+      (!Number.isInteger(r.failbackAfterMs) ||
+        (r.failbackAfterMs as number) < 0)
+    ) {
+      bad('relay.failbackAfterMs');
     }
   }
   return config as CosmoConfig;

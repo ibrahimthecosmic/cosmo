@@ -102,6 +102,30 @@ export function renderPrometheus(metrics: RelayMetrics): string {
     metrics.demotions,
   );
   one(
+    'priority',
+    'gauge',
+    "This process's priority among the set; higher wins, equal is no preference (specs/relay-ha.md).",
+    metrics.priority,
+  );
+  one(
+    'peers',
+    'gauge',
+    'Other relays of the set the last poll saw in pg_stat_activity.',
+    metrics.peers.length,
+  );
+  one(
+    'failbacks_total',
+    'counter',
+    'Times this process handed the slot to a standby with a higher priority.',
+    metrics.failbacks,
+  );
+  one(
+    'deferrals_total',
+    'counter',
+    'Polls on which this standby left a free slot to a preferred peer.',
+    metrics.deferrals,
+  );
+  one(
     'streaming',
     'gauge',
     '1 while the replication stream is up.',
