@@ -46,6 +46,7 @@ deno task test:workers   # the client under workerd (tests/workers; no Postgres)
 pnpm test         # the same suite on Node (node --test over the .ts sources)
 bun test tests/unit/  # the unit suite on Bun — a third engine, no Postgres
 deno task bench   # benchmarks (timing); deno task bench:sizes for the byte report
+deno task bench:types  # type-layer cost in instantiations; gates on ceilings
 deno fmt          # format
 deno lint         # lint
 pnpm run build    # tsc → dist/ (the Node artifact; also runs on git install)
@@ -102,7 +103,8 @@ examples/blog/  a consumer project installed from GitHub (own pnpm workspace,
                 `cosmo seed` over its src/seed.ts
 bench/          the benchmark suite: what every performance claim in the specs
                 actually measures (README.md maps group → claim). Reuses the
-                unit fixture; Deno-only; gates nothing
+                unit fixture; Deno-only; only types.ts (instantiation
+                ceilings on a generated schema) gates
 tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
                 pins + matcher/footprint suites; no Postgres — fragments render
                 through the driver's own serializer), integration/ (e2e:

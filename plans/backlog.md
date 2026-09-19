@@ -285,31 +285,33 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   failure instead of the scheme. `client.nope.findMany` is a `TypeError` where a
   proxy could name the model.
 
-### B73 — `LangLive` walks the whole-schema relation closure even when nothing is translated
+### B73 — `LangLive` walks the whole-schema relation closure even when nothing is translated (landed 2026-09-20; the translated half moved to B74)
 
-- **What a user hits:** the first query on any model pays a type-level walk of
-  every model's adjacency. Measured with **zero** translated models: **40K →
-  303K instantiations at 50 → 200 tables** (7.6× for 4× the models), **26 % of a
-  four-query consumer's 1.15M**, and essentially all of resolving one model
-  client. Cold `deno check` of that consumer is 6.5 / 8.0 / 10.3 s at 50 / 100
-  / 200.
-- **Where:** `src/types/client.ts` — `LangLive` → `Closure` → `Expand` →
-  `Adjacent` → `RegisteredKey`. `Expand` maps over every key and forces
-  `Adjacent` for each even when `Live` is `never`, and each `Adjacent` is itself
-  an O(N) `RegisteredKey` scan. The doc comment claims "N adjacency lookups";
-  each lookup is O(N).
-- **Fix, probed:** short-circuit on `[TranslatedKeys<M>] extends [never]` —
-  **303K → 57K at 200 (−81 %)**, and every untranslated schema gets it free. For
-  translated schemas the closure stays O(N²) and wants the expansion reversed
-  (test per key whether any live model's `withRelations` is assignable, O(N ×
-  |Live|) per round).
-- **Head-room:** the instantiation cap is per expression and the closure
-  evaluates inside the first query expression: ~1.2M at 400 models, **~4.8M at
-  800 — a hub-shaped 800-table schema hits the 5M cap on its first query.**
-- **Pin:** a type-perf probe the repo does not have — a generated N-model
-  registry checked with `tsc --extendedDiagnostics`, asserting an instantiation
-  ceiling, in `bench/` beside the timing groups and deterministic enough to gate
-  like `bench:sizes`.
+- **What a user hit:** the first query on any model paid a type-level walk of
+  every model's adjacency, whether anything was translated or not. On
+  `bench/types.ts`'s hub-shaped schema with nothing translated, the first query
+  cost **38K / 346K instantiations at 50 / 200 tables**, and a four-query
+  consumer 1.04M at 200.
+- **Where:** `src/types/client.ts` `Closure`. Its first round forces `Adjacent`
+  for every key, and each `Adjacent` is an O(N) `RegisteredKey` scan, so the
+  round is O(N²) even when `Live` starts empty and the answer — `never` — is
+  known before it begins. The doc comment claimed "N adjacency lookups"; each
+  lookup is O(N).
+- **Landed:** `Closure` answers `never` for an empty start before the first
+  round. The first query goes **346K → 34K** at 200 tables (−90 %), the
+  four-query consumer **1.04M → 0.73M** (−30 %), free for every schema without a
+  translation table, and the doc comment states the real cost. The behaviour was
+  already pinned — `noI18nClient` in `tests/type-tests.ts` is the empty-start
+  path, the rest of the B9 block the others — and the cost is now pinned by
+  `bench/types.ts` "first query", the probe this item asked for.
+- **Not built:** the reversed expansion (test each key against the live models'
+  `withRelations`, O(N × |Live|) per round) — probed 2.8× cheaper per round but
+  2.4× worse at the fixed point.
+- **Moved to B74:** a schema with a translated model still runs the closure, and
+  it is still quadratic — **360K / 1.27M / 4.78M at 200 / 400 / 800 tables** for
+  the first query. The 800 figure is 4 % under the 5M cap where TS2589 fires,
+  and that consumer takes 64 s to check. `Adjacent` is the same structural scan
+  as `Registered`, so B74's nominal index is the fix for both.
 
 ### B74 — relation retargeting is an O(N) structural scan per distinct target
 
@@ -325,20 +327,35 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   brand on each base and let `Registered` read a reverse index computed once per
   registry — O(1) per relation, with the structural scan kept as the fallback
   for hand-written models. Medium effort; it changes every emitted base file.
-- **Head-room:** linear; not a cap risk on its own.
+- **Head-room — corrected 2026-09-20: this is a cap risk.** Linear holds per
+  relation target, but a model with N relations has N distinct targets, so
+  including the hub of a hub-shaped schema is N scans of N: **23K / 301K / 1.16M
+  / 4.56M at 50 / 200 / 400 / 800 tables** (`bench/types.ts` "include the hub"),
+  9 % under the 5M cap at 800. B73's translated half is the same scan, in
+  `Adjacent`: 360K / 1.27M / 4.78M for the first query of a schema with one
+  translated model. The nominal index fixes both.
 
-### B75 — the `createClient<Models>({…})` call costs ~1.4K instantiations per model
+### B75 — the `createClient<Models>({…})` call costs ~1.4K instantiations per model (closed 2026-09-20 without a change)
 
-- **What a user hits:** 87K → 274K instantiations at 50 → 200 (3.2× for 4×),
-  **~1.0 s of an 8.9 s check at 200**, on a call with two properties. The trace
-  names `Models → ModelsCombined` and the options literal against
-  `ClientOptions`, which drags in `CustomConfig` and `ScalarsOption` — both
-  mapped over every model.
-- **Where:** `src/client/mod.ts:230`, `src/types/client.ts:762` and `:834`.
-- **Fix:** defer both per-model surfaces behind a
-  `[CustomModels<M>] extends
-  [never]` test, which they already support, so the
-  options check touches only the models that need them. Low effort, type-only.
+- **What was filed:** 87K → 274K instantiations at 50 → 200 tables, ~1.0 s of an
+  8.9 s check, blamed on `ModelsCombined`, `CustomConfig` and `ScalarsOption`,
+  with a fix that deferred both per-model surfaces behind a
+  `[CustomModels<M>] extends [never]` test.
+- **What `bench/types.ts` measured:** the call adds **45K / 151K / 292K / 573K
+  at 50 / 200 / 400 / 800 tables** — linear, ~720 per table, ~0.3 s of check
+  time at 200 — and it is exactly two things: the registry checked against
+  `ModelsCombined` (+47K at 200; every `Client<Models>` pays that too) and
+  `ScalarsOption` (+104K). **`CustomConfig` is never evaluated**: `custom` is
+  optional and absent from the call, so nothing asks for it.
+- **Why closed:** the guard cannot skip the scan — deciding that no model needs
+  a surface _is_ the scan — and on a realistic schema it would not fire anyway:
+  two tables in three of the fixture carry an `Opaque` column, like the original
+  200-table probe's 139. Cheapening the per-column test was probed too: asking
+  `extends OpaqueTag` directly instead of unwrapping each column saves 12K of
+  `ScalarsOption`'s 104K (1.6 % of a four-query consumer), not worth trading the
+  codebase's unwrap idiom for a reliance on every wrapper being an intersection.
+  What is left is linear, paid once per program, and far from the cap;
+  `bench/types.ts` "createClient" holds it under a ceiling.
 
 ### B76 — the metadata artifact is a 636 KB TypeScript module parsed on every process start
 

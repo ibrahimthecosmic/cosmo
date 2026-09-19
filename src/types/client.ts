@@ -573,11 +573,16 @@ type HasI18nEntry<Entry> = Entry extends { i18n: object } ? true : false;
 // The never-block stays for models that reach no translation table (and for
 // a client with none at all): there the knob is dead. Computed once per
 // registry as a fixed point — the translated keys, then every key whose
-// relations point at a live key, until nothing new joins — so a schema of N
-// models costs N adjacency lookups plus at most N cheap rounds, not a
-// per-query graph walk. `Adjacent` is the registered keys a model's relation
-// targets resolve to, by the same structural rule as `Registered`, except a
-// tie counts every candidate: reachability wants the superset.
+// relations point at a live key, until nothing new joins — not a per-query
+// graph walk, but still quadratic: the first round looks up every model's
+// adjacency, each lookup is an O(N) structural scan (`RegisteredKey`), and
+// the later rounds reuse the cached lookups. A registry with no translated
+// model pays none of it: the closure of no keys is no keys, answered before
+// the first round (B73 — that round was ~310K instantiations of a 200-table
+// schema's first query; `deno task bench:types` holds the line). `Adjacent`
+// is the registered keys a model's relation targets resolve to, by the same
+// structural rule as `Registered`, except a tie counts every candidate:
+// reachability wants the superset.
 type RelationRefs<T> = T extends BelongsToTag<infer Ref> ? NonNullable<Ref>
   : T extends HasOneTag<infer Ref> ? NonNullable<Ref>
   : T extends HasManyTag<infer Ref> ? Ref
@@ -603,11 +608,10 @@ type Expand<M extends ModelsCombined, Live extends keyof M> =
       : K;
   }[keyof M];
 
-type Closure<M extends ModelsCombined, Live extends keyof M> = Expand<
-  M,
-  Live
-> extends infer Next ? [Next] extends [Live] ? Live
-  : Closure<M, Next & keyof M>
+type Closure<M extends ModelsCombined, Live extends keyof M> = [Live] extends
+  [never] ? never
+  : Expand<M, Live> extends infer Next ? [Next] extends [Live] ? Live
+    : Closure<M, Next & keyof M>
   : never;
 
 type LangLive<M extends ModelsCombined, K extends keyof M> = K extends

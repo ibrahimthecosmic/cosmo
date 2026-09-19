@@ -1,0 +1,384 @@
+// The type-cost report: what cosmo's type layer charges a consumer's
+// type-check, counted in instantiations, on a generated schema of N tables.
+// `deno bench` times the runtime, and nothing measured the types — so a type
+// that grows with the square of the schema stayed invisible on the suite's
+// own fixtures until the arithmetic put an 800-table schema's first query at
+// the 5M-instantiation cap where TS2589 fires (B73; measured here, 4.78M).
+//
+// Unlike the timing groups this report gates. An instantiation count is
+// deterministic for one TypeScript version and one input, so every gated step
+// carries a ceiling and the run exits non-zero when a count crosses one — or
+// when the fixture stops type-checking, since a broken fixture measures less,
+// not more.
+//
+// Items answered:
+//   - **B73** (`LangLive`'s relation closure): "first query", with no model
+//     translated (the closure is skipped) and with one (it runs).
+//   - **B74** (relation retargeting, O(N) per distinct target): "include the
+//     hub" — a model with N relations, so N scans of N.
+//   - **B75** (the `createClient` call): "createClient", the registry's
+//     constraint check plus `ScalarsOption`.
+//
+// Run it with `deno task bench:types`. `--tables=N --translated=T` measures
+// one ad-hoc schema instead, every step with tsc's check time, gating
+// nothing; add `--emit=DIR [--step=S]` to write that fixture out for a
+// `tsc --generateTrace` run.
+const REPO = new URL('../', import.meta.url).pathname;
+const COSMO = `${REPO}src/mod.ts`;
+
+const TSC = `${REPO}node_modules/.bin/tsc`;
+const TSC_FLAGS = [
+  '--noEmit',
+  '--strict',
+  '--target',
+  'esnext',
+  '--module',
+  'nodenext',
+  '--moduleResolution',
+  'nodenext',
+  '--allowImportingTsExtensions',
+  '--skipLibCheck',
+  // The fixture is written to a temp dir, outside every node_modules, so the
+  // build's `types: ["node"]` has to be told where to look.
+  '--types',
+  'node',
+  '--typeRoots',
+  `${REPO}node_modules/@types`,
+  '--extendedDiagnostics',
+];
+
+// ---------------------- the fixture ----------------------
+
+/** A hub every table belongs to, and a chain through the tables — the shape
+ * `cosmo pull` gives an account-scoped schema. */
+interface Schema {
+  /** Tables besides the hub. */
+  tables: number;
+  /** How many of them are translated — an `i18n` entry and its table. */
+  translated: number;
+}
+
+/** What the consumer does with the registry, each step one more thing than
+ * the last, so the difference between two runs is what that step costs.
+ * Shared work lands on whichever step asks for it first. */
+const STEPS = [
+  'registry',
+  'createClient',
+  'first query',
+  'include the hub',
+  'three more queries',
+] as const;
+type Step = typeof STEPS[number];
+
+const name = (i: number) => `T${String(i).padStart(3, '0')}`;
+const key = (i: number) => `t${String(i).padStart(3, '0')}`;
+const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+
+function baseFile({ tables, translated }: Schema): string {
+  const out = [
+    `import type { Auto, BelongsTo, FKey, HasMany, Json, JsonPure, Nullable, Numeric, Opaque, PKey, ScalarList, Unique } from '${COSMO}';`,
+    '',
+    'export interface AccountsBase {',
+    '  id: PKey<Auto<Numeric<number>>>;',
+    '  email: Unique<string>;',
+    '  createdAt: Auto<Date>;',
+    '',
+    ...range(tables).map((i) =>
+      `  ${name(i)}s: HasMany<${name(i)}Base, 'Account'>;`
+    ),
+    '}',
+  ];
+  for (const i of range(tables)) {
+    const T = name(i);
+    const i18n = i <= translated;
+    out.push(
+      '',
+      `export interface ${T}Base {`,
+      '  id: PKey<Auto<Numeric<number>>>;',
+      '  accountId: FKey<Numeric<number>>;',
+      ...(i > 1 ? ['  parentId: FKey<Numeric<number>>;'] : []),
+      '  label: string;',
+      '  note: Nullable<string>;',
+      '  score: Numeric<number>;',
+      '  createdAt: Auto<Date>;',
+      i % 3 === 0
+        ? '  tags: Auto<ScalarList<string>>;'
+        : "  handle: Opaque<'citext'>;",
+      ...(i % 4 === 0 ? ['  meta: Auto<Json<JsonPure>>;'] : []),
+      '',
+      `  Account: BelongsTo<AccountsBase, 'id', '${T}s', ${T}Base, 'accountId'>;`,
+      ...(i > 1
+        ? [
+          `  Parent: BelongsTo<${
+            name(i - 1)
+          }Base, 'id', 'Children', ${T}Base, 'parentId'>;`,
+        ]
+        : []),
+      ...(i < tables
+        ? [`  Children: HasMany<${name(i + 1)}Base, 'Parent'>;`]
+        : []),
+      ...(i18n ? [`  ${T}I18ns: HasMany<${T}I18nBase, '${T}'>;`] : []),
+      '}',
+    );
+    if (i18n) {
+      out.push(
+        '',
+        `export interface ${T}I18nBase {`,
+        `  ${key(i)}Id: PKey<FKey<Numeric<number>>>;`,
+        '  lang: PKey<string>;',
+        '  title: string;',
+        '',
+        `  ${T}: BelongsTo<${T}Base, 'id', '${T}I18ns', ${T}I18nBase, '${
+          key(i)
+        }Id'>;`,
+        '}',
+      );
+    }
+  }
+  return out.join('\n') + '\n';
+}
+
+function entryFile({ tables, translated }: Schema): string {
+  const out = [
+    `import type { I18nTable, ModelEntry } from '${COSMO}';`,
+    "import type * as base from './models.base.ts';",
+    '',
+    'export interface Account extends base.AccountsBase {}',
+  ];
+  for (const i of range(tables)) {
+    const T = name(i);
+    out.push(
+      i <= translated
+        ? `export interface ${T} extends base.${T}Base { title: string }\n` +
+          `export type ${T}I18n = I18nTable<${T}, 'title', '${key(i)}Id'>;`
+        : `export interface ${T} extends base.${T}Base {}`,
+    );
+  }
+  out.push(
+    '',
+    'export type Models = {',
+    '  account: ModelEntry<Account>;',
+    ...range(tables).map((i) =>
+      `  ${key(i)}: ModelEntry<${name(i)}${
+        i <= translated ? `, ${name(i)}I18n` : ''
+      }>;`
+    ),
+    '};',
+  );
+  return out.join('\n') + '\n';
+}
+
+function consumerFile(step: Step): string {
+  const at = STEPS.indexOf(step);
+  const out = [
+    `import { createClient, type CosmoMetadata } from '${COSMO}';`,
+    "import type { Models } from './models.ts';",
+    '',
+    'declare const metadata: CosmoMetadata;',
+    'export type Registry = Models;',
+  ];
+  if (at >= 1) {
+    out.push(
+      'export const client = createClient<Models>({',
+      "  connection: 'postgres://localhost/bench',",
+      '  metadata,',
+      '});',
+    );
+  }
+  if (at >= 2) {
+    out.push(
+      `export const first = client.${key(2)}.findMany({`,
+      "  where: { label: { contains: 'a' } },",
+      '});',
+    );
+  }
+  if (at >= 3) {
+    out.push(
+      `export const withHub = client.${key(2)}.findMany({`,
+      '  include: { Account: true },',
+      '});',
+    );
+  }
+  if (at >= 4) {
+    out.push(
+      'export const one = client.account.findOne({',
+      '  where: { id: 1 },',
+      '  select: { email: true },',
+      '});',
+      `export const count = client.${key(3)}.count({`,
+      '  where: { score: { gt: 1 } },',
+      '});',
+      `export const updated = client.${key(4)}.update({`,
+      '  where: { id: 1 },',
+      "  data: { label: 'b' },",
+      '});',
+    );
+  }
+  return out.join('\n') + '\n';
+}
+
+async function emit(dir: string, schema: Schema, step: Step): Promise<void> {
+  await Deno.writeTextFile(`${dir}/package.json`, '{ "type": "module" }\n');
+  await Deno.writeTextFile(`${dir}/models.base.ts`, baseFile(schema));
+  await Deno.writeTextFile(`${dir}/models.ts`, entryFile(schema));
+  await Deno.writeTextFile(`${dir}/consumer.ts`, consumerFile(step));
+}
+
+// ---------------------- measuring ----------------------
+
+interface Count {
+  instantiations: number;
+  /** tsc's own "Check time" — read it, never gate on it. */
+  seconds: number;
+}
+
+async function measure(schema: Schema, step: Step): Promise<Count> {
+  const dir = await Deno.makeTempDir({ prefix: 'cosmo-types-' });
+  try {
+    await emit(dir, schema, step);
+    const { code, stdout } = await new Deno.Command(TSC, {
+      args: [...TSC_FLAGS, `${dir}/consumer.ts`],
+      stdout: 'piped',
+      stderr: 'piped',
+    }).output();
+    const text = new TextDecoder().decode(stdout);
+    if (code !== 0) {
+      const errors = text.split('\n').filter((line) => line.includes('error'));
+      throw new Error(
+        `the ${schema.tables}-table fixture does not type-check at "${step}":\n${
+          errors.join('\n')
+        }`,
+      );
+    }
+    const stat = (label: string) =>
+      Number(text.match(new RegExp(`^${label}:\\s+([\\d.]+)`, 'm'))?.[1]);
+    return {
+      instantiations: stat('Instantiations'),
+      seconds: stat('Check time'),
+    };
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+const k = (n: number) => `${(n / 1000).toFixed(1)}K`;
+const describe = ({ tables, translated }: Schema) =>
+  `${tables} tables + hub, ${
+    translated === 0 ? 'none' : translated
+  } translated`;
+
+// ---------------------- the gate ----------------------
+
+/** What a step may add, in instantiations, over the step before it. Counted
+ * by the tsc in node_modules, so a TypeScript bump moves every number:
+ * re-measure with `--tables` and reset the ceilings in the same commit. Set
+ * ~10 % over what was measured (2026-09-20, TypeScript 5.9.3), so a real
+ * regression trips them and a new query option does not. */
+const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
+  {
+    schema: { tables: 200, translated: 0 },
+    ceilings: {
+      // B75 — linear, paid once per program.
+      'createClient': 166_000,
+      // B73 — 346K before the closure learned to skip an empty start.
+      'first query': 37_000,
+      // B74 — quadratic: 23K at 50 tables, 4.56M at 800, near the 5M cap.
+      'include the hub': 331_000,
+      'three more queries': 93_000,
+    },
+  },
+  {
+    // The closure really runs: O(N²), once per registry.
+    schema: { tables: 200, translated: 1 },
+    ceilings: { 'first query': 396_000 },
+  },
+];
+
+/** Every gated step needs its predecessor for the difference; run them
+ * four at a time — the counts do not care, only the (ungated) times would. */
+async function gate(): Promise<boolean> {
+  const jobs = GATES.flatMap(({ schema, ceilings }) =>
+    Object.keys(ceilings).flatMap((step) => {
+      const at = STEPS.indexOf(step as Step);
+      return [STEPS[at - 1], STEPS[at]].map((s) => ({ schema, step: s }));
+    })
+  ).filter((job, i, all) =>
+    all.findIndex((j) => j.schema === job.schema && j.step === job.step) === i
+  );
+  const counts = new Map<string, number>();
+  const id = (schema: Schema, step: Step) => `${describe(schema)}/${step}`;
+  const queue = [...jobs];
+  await Promise.all(
+    Array.from({ length: 4 }, async () => {
+      for (let job = queue.shift(); job; job = queue.shift()) {
+        const count = await measure(job.schema, job.step);
+        counts.set(id(job.schema, job.step), count.instantiations);
+      }
+    }),
+  );
+
+  console.log('# cosmo type-cost report');
+  console.log(
+    `\nGenerated ${
+      new Date().toISOString().slice(0, 10)
+    }. Instantiations each step adds to a consumer's type-check. Regenerate with \`deno task bench:types\`.\n`,
+  );
+  console.log('| schema | step | adds | ceiling | |');
+  console.log('| --- | --- | ---: | ---: | --- |');
+  let ok = true;
+  for (const { schema, ceilings } of GATES) {
+    for (const [step, ceiling] of Object.entries(ceilings)) {
+      const at = STEPS.indexOf(step as Step);
+      const adds = counts.get(id(schema, STEPS[at]))! -
+        counts.get(id(schema, STEPS[at - 1]))!;
+      const over = adds > ceiling!;
+      if (over) ok = false;
+      console.log(
+        `| ${describe(schema)} | ${step} | ${k(adds)} | ${k(ceiling!)} | ${
+          over
+            ? '**over**'
+            // A ceiling far above the count no longer guards anything.
+            : adds < ceiling! * 0.7
+            ? 'under — lower the ceiling'
+            : 'ok'
+        } |`,
+      );
+    }
+  }
+  return ok;
+}
+
+/** One schema, every step, in order — the times mean something here. */
+async function report(schema: Schema): Promise<void> {
+  console.log(`\n${describe(schema)}\n`);
+  console.log('| step | instantiations | this step | check |');
+  console.log('| --- | ---: | ---: | ---: |');
+  let last: Count | undefined;
+  for (const step of STEPS) {
+    const count = await measure(schema, step);
+    console.log(
+      `| ${step} | ${k(count.instantiations)} | ${
+        last ? k(count.instantiations - last.instantiations) : '—'
+      } | ${count.seconds.toFixed(2)} s |`,
+    );
+    last = count;
+  }
+}
+
+const arg = (flag: string) =>
+  Deno.args.find((a) => a.startsWith(`--${flag}=`))?.split('=')[1];
+
+if (arg('tables') === undefined) {
+  if (!await gate()) {
+    console.error('\ncosmo: a type-cost ceiling was crossed (bench/types.ts)');
+    Deno.exit(1);
+  }
+} else {
+  const schema = {
+    tables: Number(arg('tables')),
+    translated: Number(arg('translated') ?? 0),
+  };
+  const dir = arg('emit');
+  if (dir === undefined) await report(schema);
+  else await emit(dir, schema, (arg('step') ?? STEPS.at(-1)) as Step);
+}

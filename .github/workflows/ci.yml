@@ -43,6 +43,10 @@ jobs:
       # self-check and every size measurement in a few seconds.
       - run: deno check bench/
       - run: deno task bench:sizes
+      # The one bench that gates: an instantiation count is deterministic for
+      # a TypeScript version, so the type layer's cost on a generated
+      # 200-table schema is held under ceilings (bench/types.ts, ~30 s).
+      - run: deno task bench:types
       - run: pnpm run build
 
   e2e:

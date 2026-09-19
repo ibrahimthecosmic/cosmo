@@ -217,6 +217,57 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## What the type layer costs, measured (backlog B73–B75, 2026-09-20)
+
+The first round about the type layer's _cost_ rather than its behaviour. The
+2026-09-18 performance lens filed three items whose numbers came from a
+throwaway N-model generator in a scratchpad that did not survive, so the first
+deliverable was the probe itself: **`bench/types.ts`**, the first bench that
+gates. It generates a hub-shaped schema of N tables — a hub every table belongs
+to, a chain through the tables, an `Opaque` column on two tables in three,
+optionally some translated — and checks a consumer of it with the `tsc` in
+`node_modules`, one step at a time: the registry, `createClient`, a first query,
+an include of the hub, three more queries. A step's cost is the difference
+between two runs, so cosmo's own source and the lib files cancel out.
+Instantiation counts are deterministic for one TypeScript version, so each step
+has a ceiling ~10 % over what was measured, and CI's check job runs it
+(`deno task bench:types`, ~30 s with four `tsc` at a time).
+
+At 200 tables:
+
+| step                              | before | after |
+| --------------------------------- | -----: | ----: |
+| createClient                      |   151K |  151K |
+| first query, nothing translated   |   346K |   34K |
+| first query, one model translated |   360K |  360K |
+| include the hub                   |   301K |  301K |
+| four-query consumer, all steps    |  1.04M | 0.73M |
+
+- **B73 landed.** `Closure` ran its first round — every model's adjacency, each
+  lookup an O(N) `RegisteredKey` scan — even when nothing is translated and the
+  answer is `never` before it starts. It now answers the empty start first. The
+  B9 note below, that the closure "costs N adjacency lookups", was wrong in the
+  same way, and the doc comment on `LangLive` now says so.
+- **B73's translated half moved to B74.** A schema with a translated model still
+  pays the closure, quadratically: 360K / 1.27M / 4.78M at 200 / 400 / 800
+  tables — 4 % under the 5M cap, in a 64-second check. The reversal the item
+  proposed was probed 2.4× worse at the fixed point, and not built. `Adjacent`
+  is the same scan as `Registered`, so B74's nominal index is the fix for both.
+- **B74 is a cap risk after all.** It was filed as linear, which holds per
+  relation target — but the hub has N of them, so including it costs 23K / 301K
+  / 1.16M / 4.56M at 50 / 200 / 400 / 800 tables.
+- **B75 closed without a change.** The call is two things, linear and paid once:
+  the registry checked against `ModelsCombined` (47K) and `ScalarsOption`
+  (104K). `CustomConfig`, which the item blamed, is never evaluated — `custom`
+  is optional and absent. The proposed guard cannot skip the scan, because
+  deciding that no model needs a surface _is_ the scan.
+
+Verified: `deno task check`, `deno check tests/unit/ tests/integration/`,
+`check:docs` (178 snippets, against a schema that has a translated model, so
+through the closure), the Node build, lint, fmt, and `bench:types`. No runtime
+file changed; the e2e and coverage gates run on the merged result after
+`relay-ha`.
+
 ## Wrong input on the read path (backlog B64–B69, 2026-09-19)
 
 The sixth lens. The five before it handed cosmo schemas — legal ones, strange
