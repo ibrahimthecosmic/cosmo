@@ -18,6 +18,7 @@ import {
   softDeletePredicate,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
+import type { ColumnMeta } from '../types/metadata.ts';
 import {
   compileFieldCondition,
   compileValueCondition,
@@ -60,6 +61,32 @@ const countNumber: Decoder = (value) => Number(value);
  * `_sum` keeps the column's width (bigint stays bigint). On the JSON
  * transport (live groupBy pages) exact carriers ride as text — jsonb would
  * flatten bigint sums and decimal strings into lossy JSON numbers. */
+/** What the type layer already says `_avg` and `_sum` take —
+ * `SelectScalarFields<Model, Numeric | Decimal>` (specs/aggregates.md) —
+ * enforced again at runtime, for the caller who reached the client through
+ * `as never` or from plain JS. Postgres also averages and sums `interval`,
+ * but this compiler casts a non-decimal average to `float8` and interval
+ * has no such cast, so it is not one of ours. An `opaque` column is not
+ * judged here: cosmo does not know its type, so the database is the only
+ * thing that can. */
+const NUMERIC_AGG: ReadonlySet<string> = new Set([
+  'number',
+  'bigint',
+  'decimal',
+  'opaque',
+]);
+
+function numericOnly(
+  scope: Scope,
+  block: AggBlock,
+  column: ColumnMeta,
+): void {
+  if (NUMERIC_AGG.has(column.decode)) return;
+  throw new CosmoError(
+    `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a numeric column — it is ${column.decode} (specs/aggregates.md)`,
+  );
+}
+
 function aggValue(
   ctx: Ctx,
   scope: Scope,
@@ -77,6 +104,7 @@ function aggValue(
   const column = columnOf(scope.model, name);
   const ref = colRef(ctx, scope, name);
   const exact = transport === 'json' ? sql`::text` : sql``;
+  if (block === '_avg' || block === '_sum') numericOnly(scope, block, column);
   if (block === '_avg') {
     return column.decode === 'decimal'
       ? { expr: sql`avg(${ref})${exact}`, decode: undefined, column }

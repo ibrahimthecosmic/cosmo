@@ -154,3 +154,24 @@ test('groupBy: page requires pageSize', () => {
     'page without pageSize',
   );
 });
+
+test('aggregate: _sum and _avg need a numeric column — B69', () => {
+  // The type layer already says `SelectScalarFields<Model, Numeric |
+  // Decimal>` (specs/aggregates.md). This is the runtime half, for the
+  // caller who got past it through `as never` or from plain JS: the SQL
+  // cosmo built was `sum("t0"."name")`, and the database answered 42883.
+  for (const block of ['_sum', '_avg']) {
+    assertThrowsMessage(
+      () => compileAggregate(ctx(), model('user'), { [block]: { name: true } }),
+      `\`${block}.name\` needs a numeric column — it is string`,
+      `${block} on text`,
+    );
+  }
+  // …and the numeric families still compile.
+  assertEq(
+    typeof compileAggregate(ctx(), model('user'), { _sum: { id: true } })
+      .statement,
+    'object',
+    '_sum on a numeric column compiles',
+  );
+});
