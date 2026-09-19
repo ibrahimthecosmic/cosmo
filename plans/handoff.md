@@ -7,17 +7,17 @@ share one Postgres and the scratch-DB names collide).
 — the whole gate ran on the merged tree: `deno task test:coverage` 497 passed /
 0 failed with all 56 gated files covered, the Node suite 1016 passed,
 `check:docs` 178 snippets in 23 guides, `test:workers`, `bun test tests/unit/`
-425, `tsc`, lint, fmt. **It is not pushed**: `origin/main` is a dozen commits
+425, `tsc`, lint, fmt. **It is not pushed**: `origin/main` is **30 commits**
 behind on purpose, so main goes up as one coherent state rather than CI running
 on intermediate ones. The fork (`../postgres`) **is** pushed, at `52ef1bd` / tag
 `v3.8.3`.
 
-| branch                                            | state                                                             |
-| ------------------------------------------------- | ----------------------------------------------------------------- |
-| `drift-fixes`                                     | **merged** (`cfd1bf2`); B79 followed (`2b2d4ca`)                  |
-| `read-intake`                                     | **merged** (`f4bb035`) — B64–B69, minus the two items named below |
-| `type-cost`                                       | **next**; still at `c36fbc9`, nothing committed                   |
-| `relay-ha` (= `worktree-agent-a1c8d4a0161eb4a2a`) | untouched, off `082ca96` (pre-v0.9.0), 8 commits, last is WIP     |
+| branch        | state                                                             |
+| ------------- | ----------------------------------------------------------------- |
+| `drift-fixes` | **merged** (`cfd1bf2`); B79 followed (`2b2d4ca`)                  |
+| `read-intake` | **merged** (`f4bb035`) — B64–B69, minus the two items named below |
+| `type-cost`   | **next**; still at `c36fbc9`, nothing committed                   |
+| `relay-ha`    | untouched, off `082ca96` (pre-v0.9.0), 8 commits, last is WIP     |
 
 `relay-ha` still predates the v0.9.0 release commit, so **rebase it onto main
 before finishing it** — that is what made `read-intake` tractable (its file
@@ -25,7 +25,11 @@ boundaries had been written around drift-fixes owning `mutate.ts`, and those
 boundaries are void now that drift-fixes is merged).
 
 Worktrees live under `.claude/worktrees/<branch>/` (gitignored, each with
-`node_modules` symlinked to the main checkout). **`pnpm test` and
+`node_modules` symlinked to the main checkout). **`relay-ha` is two branch names
+at one commit** (`0923bdf`): the branch `relay-ha` is not checked out anywhere,
+and the worktree `.claude/worktrees/agent-a1c8d4a0161eb4a2a` holds the twin
+branch `worktree-agent-a1c8d4a0161eb4a2a`. Work in that worktree and delete the
+twin when it merges, or the next reader sees two heads. **`pnpm test` and
 `pnpm run build` cannot run in a worktree** — pnpm tries to purge the symlinked
 `node_modules` and aborts with `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`. Run
 the underlying commands instead: `node_modules/.bin/tsc -p
@@ -73,19 +77,53 @@ Two things worth carrying forward about how it went:
   B65's `take`/`skip` rule meeting code that predates it. Run the e2e suite on a
   branch before believing the unit suite.
 
-## `type-cost` — B73/B75, NOTHING COMMITTED
+## `type-cost` — B73/B75, NEXT, NOTHING COMMITTED
 
-Two measured conclusions worth keeping, both from probes:
+Worktree `.claude/worktrees/type-cost`, branch at `c36fbc9` — that is an old
+`main` commit, so the branch carries none of its own work. **Rebase onto main
+before starting** (it predates both merges). Full detail: `plans/backlog.md` B73
+and B75.
 
-- The reversed closure expansion is 2.8x cheaper per round but 2.4x worse at the
-  fixed point => keep the `[TranslatedKeys<M>] extends [never]` short-circuit
-  only, drop the reversal. (This is B73, still to build.)
-- **B75's premise is wrong for the measured schema:** the 200-table fixture has
-  139 Opaque columns, so a `[CustomModels<M>] extends [never]` guard on
-  `scalars` never fires. Re-scope B75: either reduce what the scan itself costs,
-  or drop the item and record why. Also owes the `bench/` type-perf regression
-  pin. Probes/generator were in the session scratchpad (`scratchpad/large/`) —
-  **under /tmp, gone after a restart; regenerate.**
+This one is a `src/types/` change, so it runs the **probe → fix → pin** loop and
+lands its pins in `tests/type-tests.ts` — and it is measured, not argued.
+
+Two conclusions already bought with probes, worth keeping:
+
+- **B73's fix is the short-circuit, not the reversal.** The reversed closure
+  expansion is 2.8× cheaper per round but 2.4× worse at the fixed point, so keep
+  `[TranslatedKeys<M>] extends [never]` only and drop the reversal. Probed
+  effect of the short-circuit alone: **303K → 57K instantiations at 200 tables
+  (−81 %)**, free for every untranslated schema. Still to build.
+- **B75's premise is wrong for the measured schema.** The 200-table fixture has
+  139 Opaque columns, so the `[CustomModels<M>] extends [never]` guard on
+  `scalars` never fires. Re-scope it — either reduce what the scan itself costs,
+  or drop the item and record why it was dropped. Do not build the guard as
+  written.
+
+**Still owed either way: the `bench/` type-perf regression pin** — a generated
+N-model registry checked with `tsc --extendedDiagnostics`, asserting an
+instantiation ceiling, sitting in `bench/` beside the timing groups and
+deterministic enough to gate like `bench:sizes`. The repo has no such probe
+today, which is why B73's numbers had to be produced by hand.
+
+**The probes and the N-model generator were in a /tmp scratchpad and are gone —
+regenerate them.** The recipe: cold-check with a throwaway `DENO_DIR` (a warm
+`deno task check` is ~1 s and meaningless), and for root-causing run tsc
+directly —
+
+```
+node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext \
+  --moduleResolution nodenext --allowImportingTsExtensions \
+  --rewriteRelativeImportExtensions --skipLibCheck --extendedDiagnostics \
+  --generateTrace <dir> tests/type-tests.ts
+```
+
+TS2589 fires at 5M instantiations. Re-measure the baseline **in the same
+session** (set the change aside, time HEAD, restore) rather than trusting a
+number written down earlier, and keep the machine idle — a concurrent
+`test:coverage` run adds ~1.5 s. The head-room number that motivates B73: ~1.2M
+instantiations at 400 models, **~4.8M at 800, so a hub-shaped 800-table schema
+hits the 5M cap on its first query.**
 
 ## `relay-ha` — 7 good commits + a WIP fix, UNTOUCHED
 
@@ -110,9 +148,9 @@ its implementation-state section; re-run gates.
 
 ## Merge order for what is left
 
-read-intake -> type-cost -> relay-ha. Each appends to
-plans/implementation-state.md; expect a trivial conflict there. Run the full
-coverage gate ONCE on the merged result, serially:
+type-cost -> relay-ha. Each appends to plans/implementation-state.md; expect a
+trivial conflict there. Run the full coverage gate ONCE on the merged result,
+serially:
 `COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres
 deno task test:coverage`
 Never edit `src/` while `test:coverage` runs — it drops the file from the lcov
