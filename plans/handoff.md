@@ -3,20 +3,21 @@
 Work the branches ONE AT A TIME from the main session (no parallel agents — they
 share one Postgres and the scratch-DB names collide).
 
-**`main` is at the merge of `drift-fixes` plus B79, fully green** — the whole
-gate ran on it: `deno task test:coverage` 472 passed / 0 failed with all 56
-gated files covered, `pnpm test` 991 passed on Node, `check:docs` 175 snippets
-in 23 guides, `test:workers`, `bun test tests/unit/` 400, `tsc`. **It is not
-pushed**: `origin/main` is several commits behind on purpose, so main goes up as
-one coherent state rather than CI running on intermediate ones. The fork
-(`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
+**`main` is at the merge of `drift-fixes`, B79 and `read-intake`, fully green**
+— the whole gate ran on the merged tree: `deno task test:coverage` 497 passed /
+0 failed with all 56 gated files covered, the Node suite 1016 passed,
+`check:docs` 178 snippets in 23 guides, `test:workers`, `bun test tests/unit/`
+425, `tsc`, lint, fmt. **It is not pushed**: `origin/main` is a dozen commits
+behind on purpose, so main goes up as one coherent state rather than CI running
+on intermediate ones. The fork (`../postgres`) **is** pushed, at `52ef1bd` / tag
+`v3.8.3`.
 
-| branch                                            | state                                                         |
-| ------------------------------------------------- | ------------------------------------------------------------- |
-| `drift-fixes`                                     | **merged** (`cfd1bf2`); B79 followed (`2b2d4ca`)              |
-| `read-intake`                                     | rebased onto main, **in progress** — see its section          |
-| `type-cost`                                       | not started; still at `c36fbc9`, nothing committed            |
-| `relay-ha` (= `worktree-agent-a1c8d4a0161eb4a2a`) | untouched, off `082ca96` (pre-v0.9.0), 8 commits, last is WIP |
+| branch                                            | state                                                             |
+| ------------------------------------------------- | ----------------------------------------------------------------- |
+| `drift-fixes`                                     | **merged** (`cfd1bf2`); B79 followed (`2b2d4ca`)                  |
+| `read-intake`                                     | **merged** (`f4bb035`) — B64–B69, minus the two items named below |
+| `type-cost`                                       | **next**; still at `c36fbc9`, nothing committed                   |
+| `relay-ha` (= `worktree-agent-a1c8d4a0161eb4a2a`) | untouched, off `082ca96` (pre-v0.9.0), 8 commits, last is WIP     |
 
 `relay-ha` still predates the v0.9.0 release commit, so **rebase it onto main
 before finishing it** — that is what made `read-intake` tractable (its file
@@ -24,48 +25,53 @@ boundaries had been written around drift-fixes owning `mutate.ts`, and those
 boundaries are void now that drift-fixes is merged).
 
 Worktrees live under `.claude/worktrees/<branch>/` (gitignored, each with
-`node_modules` symlinked to the main checkout).
+`node_modules` symlinked to the main checkout). **`pnpm test` and
+`pnpm run build` cannot run in a worktree** — pnpm tries to purge the symlinked
+`node_modules` and aborts with `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`. Run
+the underlying commands instead: `node_modules/.bin/tsc -p
+tsconfig.build.json`,
+and for the Node suite the `test` script's own body
+(`COSMO_SHADOW_CACHE=1 node --test --test-concurrency=1 --test-timeout=300000
+'tests/unit/*_test.ts' 'tests/integration/*_test.ts'`).
+Do **not** set `CI=true` to get past it — that lets pnpm proceed with the
+removal, and the thing it would remove is the symlink to the main checkout's
+modules.
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
 `COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres` (the
 cosmo-postgis container).
 
-## `read-intake` — B64–B69, IN PROGRESS
+## `read-intake` — MERGED, and what it left open
 
-Rebased onto main. Commits, oldest first:
+Merged as `f4bb035`. The contract it settled is `specs/errors.md` "Input the
+database never sees"; the round is written up in `plans/implementation-state.md`
+as "Wrong input on the read path".
 
-```
-b0127a7 One intake step per verb: the query surface stops trusting its input
-3861b75 Pagination windows and the cursor stop being taken on trust — B65, B67
-dfa434a A selection picks, it does not toggle — B66's select/include half
-2ba5e4c Update ops are read once, per family — B68's payload half
-6df6bf6 WIP — B69's where.ts half (see below)
-e681119 Untrack the worktree's node_modules symlink
-42c35e2 orderBy stops compiling shapes it cannot answer — B69's sort half
-019d836 _sum and _avg check the column's family — B69's aggregate half
-```
+Two items are deliberately still open, both in `plans/backlog.md`:
 
-`6df6bf6` is **still titled WIP and must be given a real message** before the
-branch merges. Its content is sound and now type-checks: a
-`shaped(expected, ok, build)` wrapper around each operator builder in `where.ts`
-(`in`/`notIn` take arrays, the LIKE family takes strings, the list compares take
-arrays), a `$sql` builder check, `isNull` restricted to a boolean, and a
-vector-literal check. What it was missing was the `model` field threaded through
-every `OpEnv` construction site and `compileValueCondition`'s new `model`
-parameter — that is done, in the same commit.
+- **B68's relation-payload half.** `mutate.ts`'s nested-write walkers —
+  `connect: { id: 1 }` (cosmo's shape is `connect: { where }`), `set: 5`,
+  `create: 'x'`, `author: null`, a bare `posts: true`. A separate surface with
+  its own nesting; it was outside this pass's file boundary.
+- **B80**, filed on the way: `OrderByGroupBy<Model>` takes no `By`, so the type
+  layer still accepts a `groupBy` ordered by an ungrouped column although
+  `Having<Model, By>` blocks the same thing in HAVING. The **runtime** refuses
+  both now, so this is the type layer catching up, not an open hole — but it is
+  a `src/types/` change and needs the probe → fix → pin loop.
 
-**What B69 still owes** (`plans/backlog.md` B69 lists them):
+Two things worth carrying forward about how it went:
 
-- `payload.ts` `writeValue`: a scalar written to a list column, and a plain
-  object written to a text column (stored as `[object Object]`).
-- `having` / `orderBy` naming a column outside `by` — surfaces as `42803`.
-- Then **deliverable 6**: `specs/` + `docs/` for everything B64–B69 changed, and
-  an implementation-state section "Wrong input on the read path".
-- Then the gates.
-
-Unit suite on the branch: **420 passed / 0 failed**. The e2e suites have not
-been run on it yet.
+- **The "WIP" commit was not finished work, whatever the last handoff said.**
+  Its code was complete and type-checked, but it shipped no pins for any of the
+  eight refusals it added, and it had broken three test files it never updated
+  (it gave `compileValueCondition` a sixth parameter and left the callers
+  behind, so the unit suite did not type-check at that commit). The pins and the
+  caller fixes are folded into it now. **Check a handed-over commit against the
+  suite before believing a claim that it is done.**
+- **The first full e2e run found three things no other gate did**, all from
+  B65's `take`/`skip` rule meeting code that predates it. Run the e2e suite on a
+  branch before believing the unit suite.
 
 ## `type-cost` — B73/B75, NOTHING COMMITTED
 
