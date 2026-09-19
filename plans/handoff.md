@@ -1,26 +1,27 @@
-# Agent handoff — 2026-09-18, four branches in flight
+# Agent handoff — cosmo, updated 2026-09-19
 
-Work them ONE AT A TIME from the main session (no parallel agents — they share
-one Postgres and the scratch-DB names collide). Every branch's last commit
-titled "WIP" is unfinished work that must be amended or replaced, never shipped
-as is.
+Work the branches ONE AT A TIME from the main session (no parallel agents — they
+share one Postgres and the scratch-DB names collide).
 
-**They do not all fork from the same place** (measured 2026-09-19; an earlier
-note here said they did):
+**`main` is at the merge of `drift-fixes` plus B79, fully green** — the whole
+gate ran on it: `deno task test:coverage` 472 passed / 0 failed with all 56
+gated files covered, `pnpm test` 991 passed on Node, `check:docs` 175 snippets
+in 23 guides, `test:workers`, `bun test tests/unit/` 400, `tsc`. **It is not
+pushed**: `origin/main` is several commits behind on purpose, so main goes up as
+one coherent state rather than CI running on intermediate ones. The fork
+(`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
 
-| branch                                                       | forks from             | ahead |
-| ------------------------------------------------------------ | ---------------------- | ----- |
-| `drift-fixes`                                                | `082ca96` (pre-v0.9.0) | 8     |
-| `relay-ha` (= `worktree-agent-a1c8d4a0161eb4a2a`, same head) | `082ca96`              | 8     |
-| `read-intake`                                                | `c36fbc9`              | 5     |
-| `type-cost`                                                  | `c36fbc9`              | 0     |
+| branch                                            | state                                                         |
+| ------------------------------------------------- | ------------------------------------------------------------- |
+| `drift-fixes`                                     | **merged** (`cfd1bf2`); B79 followed (`2b2d4ca`)              |
+| `read-intake`                                     | rebased onto main, **in progress** — see its section          |
+| `type-cost`                                       | not started; still at `c36fbc9`, nothing committed            |
+| `relay-ha` (= `worktree-agent-a1c8d4a0161eb4a2a`) | untouched, off `082ca96` (pre-v0.9.0), 8 commits, last is WIP |
 
-So `drift-fixes` and `relay-ha` predate the v0.9.0 release commit, the B58–B79
-backlog commit and the examples re-pin, and merging them replays over all three.
-`plans/implementation-state.md` is the expected conflict (the branch appends a
-section; v0.9.0 appended one too). Neither touches `plans/backlog.md`, so
-B58–B79 do not conflict — but that also means **nothing has pruned the landed
-items from the backlog yet**; do that at merge time.
+`relay-ha` still predates the v0.9.0 release commit, so **rebase it onto main
+before finishing it** — that is what made `read-intake` tractable (its file
+boundaries had been written around drift-fixes owning `mutate.ts`, and those
+boundaries are void now that drift-fixes is merged).
 
 Worktrees live under `.claude/worktrees/<branch>/` (gitignored, each with
 `node_modules` symlinked to the main checkout).
@@ -30,11 +31,60 @@ ibrahim's flow runtime), and
 `COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres` (the
 cosmo-postgis container).
 
-## 1. `relay-ha` (also `worktree-agent-a1c8d4a0161eb4a2a`) — CLOSEST TO DONE
+## `read-intake` — B64–B69, IN PROGRESS
 
-7 good commits (d55b992..7ac688f): spec, build, tests, docs, plans, coverage.
-All gates passed at 7ac688f. Then a defect turned up on review and the fix is
-the WIP commit 0923bdf.
+Rebased onto main. Commits, oldest first:
+
+```
+b0127a7 One intake step per verb: the query surface stops trusting its input
+3861b75 Pagination windows and the cursor stop being taken on trust — B65, B67
+dfa434a A selection picks, it does not toggle — B66's select/include half
+2ba5e4c Update ops are read once, per family — B68's payload half
+6df6bf6 WIP — B69's where.ts half (see below)
+e681119 Untrack the worktree's node_modules symlink
+42c35e2 orderBy stops compiling shapes it cannot answer — B69's sort half
+019d836 _sum and _avg check the column's family — B69's aggregate half
+```
+
+`6df6bf6` is **still titled WIP and must be given a real message** before the
+branch merges. Its content is sound and now type-checks: a
+`shaped(expected, ok, build)` wrapper around each operator builder in `where.ts`
+(`in`/`notIn` take arrays, the LIKE family takes strings, the list compares take
+arrays), a `$sql` builder check, `isNull` restricted to a boolean, and a
+vector-literal check. What it was missing was the `model` field threaded through
+every `OpEnv` construction site and `compileValueCondition`'s new `model`
+parameter — that is done, in the same commit.
+
+**What B69 still owes** (`plans/backlog.md` B69 lists them):
+
+- `payload.ts` `writeValue`: a scalar written to a list column, and a plain
+  object written to a text column (stored as `[object Object]`).
+- `having` / `orderBy` naming a column outside `by` — surfaces as `42803`.
+- Then **deliverable 6**: `specs/` + `docs/` for everything B64–B69 changed, and
+  an implementation-state section "Wrong input on the read path".
+- Then the gates.
+
+Unit suite on the branch: **420 passed / 0 failed**. The e2e suites have not
+been run on it yet.
+
+## `type-cost` — B73/B75, NOTHING COMMITTED
+
+Two measured conclusions worth keeping, both from probes:
+
+- The reversed closure expansion is 2.8x cheaper per round but 2.4x worse at the
+  fixed point => keep the `[TranslatedKeys<M>] extends [never]` short-circuit
+  only, drop the reversal. (This is B73, still to build.)
+- **B75's premise is wrong for the measured schema:** the 200-table fixture has
+  139 Opaque columns, so a `[CustomModels<M>] extends [never]` guard on
+  `scalars` never fires. Re-scope B75: either reduce what the scan itself costs,
+  or drop the item and record why. Also owes the `bench/` type-perf regression
+  pin. Probes/generator were in the session scratchpad (`scratchpad/large/`) —
+  **under /tmp, gone after a restart; regenerate.**
+
+## `relay-ha` — 7 good commits + a WIP fix, UNTOUCHED
+
+All gates passed at `7ac688f`. Then a defect turned up on review and the fix is
+the WIP commit `0923bdf`.
 
 **The defect:** `yieldedTo` is a single instance id, so with TWO stuck
 higher-priority standbys the leader ping-pongs — yields to A, which un-excludes
@@ -46,67 +96,17 @@ simulated time, the new one stops at 2.
 disappears or starts leading; when every candidate is in the set the verdict
 stays `lead`. Keep `decideRole` pure, take the set through `Self`.
 
-**Still to do:** finish/verify 0923bdf; pin two stuck peers -> exactly two
-hand-overs then `lead` forever, a peer that leaves and returns is eligible
-again, a peer that takes the slot clears normally; update specs/relay-ha.md "Why
-this cannot ping-pong" to state the rule as a set; update its
-implementation-state section; re-run gates.
+**Still to do:** rebase onto main first; finish/verify `0923bdf`; pin two stuck
+peers -> exactly two hand-overs then `lead` forever, a peer that leaves and
+returns is eligible again, a peer that takes the slot clears normally; update
+specs/relay-ha.md "Why this cannot ping-pong" to state the rule as a set; update
+its implementation-state section; re-run gates.
 
-## 2. `drift-fixes` — B58..B63, all six built — **BLOCKER RESOLVED**
+## Merge order for what is left
 
-8 commits (c36f1e2..81c31fb). `live_test.ts` is green (35 steps). The two WIP
-commits are gone, squashed into `81c31fb` "The publication re-check rides the
-first read instead of gating it".
-
-**Still owed before merge:** the remaining gates — `pnpm test` (Node),
-`deno task test:workers`, `bun test tests/unit/`, `deno task check:docs`. (`tsc`
-passes: run it as `node_modules/.bin/tsc -p tsconfig.build.json`, **not**
-`pnpm run build` — pnpm's dependency check tries to purge the worktree's
-`node_modules`, which is a symlink to the main checkout.)
-
-**B79 is half done and blocked on a push — see its own section at the end.**
-
-What settled the blocker is recorded below and in
-`plans/implementation-state.md`; keep it, because the losing option looks
-attractive on paper and someone will propose it again.
-
-## 3. `read-intake` — B64..B69, 4 of 6 deliverables
-
-4 good commits (f926fb0..cc2f6cd): the per-verb intake step, pagination +
-cursor, selection values, update ops. WIP commit 844d045 = src/client/where.ts,
-93 insertions — deliverable 5, operator/aggregate value families (B69),
-unfinished.
-
-**Still to do:** finish B69 (where.ts operator families + agg.ts aggregate
-family checks), then deliverable 6 (specs/docs + an implementation-state section
-"Wrong input on the read path (2026-09-18)"), then gates.
-
-**File boundaries still apply:** in mutate.ts only compileUpdateMany /
-compileDeleteMany / compileRestoreMany; decode/errors/live/read-cache/
-transaction/schema/mod/relay and src/cli are off limits (drift-fixes owns
-several of them).
-
-## 4. `type-cost` — B73/B75, NOTHING COMMITTED, tree clean
-
-Two measured conclusions worth keeping, both from probes:
-
-- The reversed closure expansion is 2.8x cheaper per round but 2.4x worse at the
-  fixed point => keep the `[TranslatedKeys<M>] extends [never]` short-circuit
-  only, drop the reversal. (This is B73, still to build.)
-- **B75's premise is wrong for the measured schema:** the 200-table fixture has
-  139 Opaque columns, so a `[CustomModels<M>] extends [never]` guard on
-  `scalars` never fires. Re-scope B75: either reduce what the scan itself costs,
-  or drop the item and record why. Also owes the `bench/` type-perf regression
-  pin. Probes/generator were in the session scratchpad (`scratchpad/large/`:
-  gen-schema.mjs, p50/ p100/ p200/, analyze-trace.py, trace50/, trace200/) —
-  **that is under /tmp and does not survive a restart; regenerate if gone.**
-
-## Merge order when they are done
-
-drift-fixes -> read-intake (both touch specs/mutations.md and mutate.ts) ->
-type-cost -> relay-ha. All four append to plans/implementation-state.md; expect
-a trivial conflict there each time. Run the full coverage gate ONCE on the
-merged result, serially:
+read-intake -> type-cost -> relay-ha. Each appends to
+plans/implementation-state.md; expect a trivial conflict there. Run the full
+coverage gate ONCE on the merged result, serially:
 `COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres
 deno task test:coverage`
 Never edit `src/` while `test:coverage` runs — it drops the file from the lcov
@@ -193,22 +193,14 @@ error, so under 3.8.3 it stops matching and `retry: true` stops retrying a
 migration-invalidated plan. `tests/integration/transaction_test.ts:513`
 (`assertSame(raw.code, '0A000', ...)`) fails for the same reason.
 
-## Why the rest is blocked
+## How it closed
 
-cosmo installs the fork from GitHub (`package.json`:
-`github:ibrahimthecosmic/postgres#v3.8.2`), so the tag must be **pushed** before
-the pin can move. And the predicate cannot be taught to read `cause` _before_
-the upgrade: the coverage gate wants 100% branch coverage on `src/client`, and
-against 3.8.2 the `cause` branch is never exercised.
+1. Fork `52ef1bd`, tagged and **pushed** as `v3.8.3`.
+2. cosmo's pin moved to `#v3.8.3` in the same commit as the predicate, because
+   the two cannot be separated: bumping the pin alone turns B63's retry off.
+3. `staleCachedPlan()` reads `error.cause` as well as the top-level error, the
+   e2e pin expects `25P02` with the `0A000` cause, and `specs/transactions.md`
+   "Retry" states both spellings.
 
-Order, once the push is authorised:
-
-1. `git -C ../postgres push origin main --follow-tags` (or push `v3.8.3`).
-2. Bump cosmo's pin to `#v3.8.3`, `pnpm install`.
-3. Teach `staleCachedPlan()` to read `error.cause`, update the B63 pin to expect
-   `25P02` with the `0A000` cause, re-run the gate.
-4. Then B79 is done and can leave `plans/backlog.md`.
-
-The repro and the interaction probe are throwaway scripts in the session
-scratchpad (`b79/repro.mjs`, `b79/tx-interaction.mjs`); both are short enough to
-rewrite from this section if /tmp is gone.
+The repro and the interaction probe were throwaway scripts in the session
+scratchpad; both are short enough to rewrite from this section.
