@@ -420,6 +420,41 @@ child table. Prisma cannot do it; Drizzle needs a subquery. |
 
 ## Runtime
 
+### What the runtime refuses before compiling
+
+Two claims this spec makes about columns are enforced by the compiler as well as
+by the types, because the type layer only reaches callers it can see — a cast, a
+generic inference gap, or plain JS gets past it, and the database's own answer
+names neither the clause nor the reason.
+
+- **`_sum` and `_avg` need a numeric column.**
+  `SelectScalarFields<Model,
+  Numeric | Decimal>` says so; the compiler built
+  `sum("t0"."name")` anyway and the database answered a bare `42883`. The
+  families allowed are `number`, `bigint`, `decimal` and `opaque`. Two edges,
+  both measured against Postgres 16 rather than assumed: `interval` is excluded
+  although `avg(interval)` exists, because this compiler casts a non-decimal
+  average to `float8` and `interval` has no such cast — so it is cosmo's limit
+  and reads better as a rejection than as
+  `cannot cast type interval to double precision`. An `opaque` column passes
+  through, because cosmo does not know its type and the database is the only
+  thing that can judge it.
+- **`having` and `orderBy` stay inside `by`.** SQL admits a plain column in
+  either clause only where it is grouped, and answers `42803` naming the column
+  with nothing to say that `by` is the list it is missing from — or which of the
+  two clauses produced it. One `by` set now threads through the `having`
+  compiler, including its `AND`/`OR`/`NOT` recursion so a nested condition is
+  caught at its own path, and through the group ordering. A relation in
+  `orderBy` falls out of the same check: it is not in `by`, and a `groupBy` has
+  no row to reach through. The live `groupBy` compiler groups identically and
+  refuses identically.
+
+`Having<Model, By>` already covers the first clause in the type layer
+(`Pick<WhereCondition<Model>, By>` plus a `never` for every other scalar);
+`OrderByGroupBy<Model>` does not take `By` at all, which is filed as B80.
+
+`errors.md` "Input the database never sees" states the general line.
+
 - SQL generation for filtered relation `_count` (LATERAL vs correlated subquery)
   and HAVING pushdown are runtime query-builder concerns, not typed here.
 - Aggregates inside nested relation reads (`include: { Comments: { _avg: … } }`)

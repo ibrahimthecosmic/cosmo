@@ -217,6 +217,105 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Wrong input on the read path (backlog B64–B69, 2026-09-19)
+
+The sixth lens. The five before it handed cosmo schemas — legal ones, strange
+ones, ones that changed underneath it — and read what came out. This one handed
+it **queries**, and wrong ones: every verb called with a null, a string, a
+misspelled option, a window that is not a number, a cursor on the wrong column,
+a selection value that is not `true`, an op object with nothing in it, an
+operator given the wrong container. The question was not whether cosmo rejects
+them — it was what a caller sees when it does not.
+
+Three answers came back, and the middle one is the reason this round exists.
+
+1. **A TypeError from inside cosmo.** `in: 5` died in `values.map`,
+   `contains: null` in `replaceAll`, `$sql: 'x'` in `build is not a function`,
+   `patch: 'x'` inside `jsonPatch`. Loud, but it names a line in cosmo's source
+   and not the key in the query object that caused it.
+2. **Nothing at all — a query that compiled into legal SQL answering a different
+   question.** `select: { id: false }` selected the column.
+   `updateMany({ data })` with no `where` rewrote the table. A cursor naming a
+   non-key column compiled a perfectly good anchor subquery and paged from an
+   arbitrary row of that value: a wrong page, reported as a right one. An update
+   op object with a typo'd key compiled to `set col = col` and reported success.
+   A plain object written to a text column stored `[object Object]`. An embed's
+   `limit: -1` and `take: 5` were dropped, so the embed read something other
+   than what was asked for. A misspelled top-level option was ignored, which
+   makes `wher` a full-table read wearing a typo.
+3. **A raw SQLSTATE about something else.** `page: 0` came back as `2201X`,
+   `pageSize: NaN` as a bigint syntax error, `_sum` on a text column as `42883`,
+   `having` on an ungrouped column as `42803` — which names the column but says
+   nothing about `by`, or even which clause it came from.
+
+### Where the line is
+
+The rule the round settled on, now stated in `specs/errors.md` under "Input the
+database never sees": **cosmo judges the shape of the query object; Postgres
+judges its values.** Two tests decide which side a case lands on.
+
+- A value cosmo would have to **interpret** to judge belongs to Postgres. A
+  string too long for the column, a number out of range, a malformed UUID, a
+  foreign key to a missing row — the database already reports these with a code
+  and a detail, and `errors.md`'s classes already carry them.
+- A value whose shape **cosmo's own compilation depends on** belongs to cosmo,
+  because compiling it is what breaks. `in: 5` never became SQL.
+
+And the case that is neither: a shape cosmo **can** compile into legal SQL that
+answers a different question than the one asked. That is cosmo's to refuse
+however legal the SQL is, because the database has no way to know it was not
+what the caller meant. Category 2 above is entirely this, and it is where the
+real damage was.
+
+### What it cost
+
+One intake step per verb (`model-client.ts#INTAKE`), run before any compiler
+sees the query — the shape B50 settled for unknown columns, applied to the query
+object itself. The fifteen compiler sites behind it read members that are known
+to exist and known to be the right container, and carry no guard of their own.
+`showValue`, `showPath` and `nearestName` moved into `context.ts` so every
+refusal names the model, the verb, the path as the caller wrote it
+(`include.posts.where.title.contains`) and what arrived.
+
+The checks that recurse could not live at the edge and did not: a selection is
+checked where it is read, an operator's value shape by a
+`shaped(expected, ok,
+build)` wrapper around the roster's builders, a payload by
+family in `updateValue`/`writeValue`, and a groupBy's `by` set threads through
+the `having` compiler's own recursion so a nested condition is caught at its own
+path.
+
+### Decisions worth flagging
+
+- **`tags: {}` is now refused, reversing `mutation-payloads.md`'s edge case**
+  that read it as a no-op by analogy with `createMany`'s empty `data: []`. The
+  two are not analogous: an empty collection is a caller passing an empty
+  collection, and it writes nothing and says so in the count. An empty op object
+  is a caller naming a column and then not saying how to change it.
+- **`interval` is excluded from `_avg`/`_sum` although `avg(interval)` exists**
+  — this compiler casts a non-decimal average to `float8` and `interval` has no
+  such cast, so it is cosmo's limit and reads better as a rejection than as
+  `cannot cast type interval to double precision`. An `opaque` column passes
+  through: cosmo does not know its type.
+- **`pageSize: 0` stays legal** — it is the empty window an embed spells to read
+  no rows. `pageSize` alone stays legal too: page one is the documented default
+  and every embed spells its window that way.
+- **`where: {}` stays the explicit spelling for every row** on the bulk verbs.
+  The point of requiring `where` is that the table-wide case be written down,
+  not that it be unreachable.
+- **A relation payload's own walkers were left alone** (B68's other half):
+  `mutate.ts`'s nested-write walkers are a separate surface and a separate pass.
+
+### What it left behind
+
+**B80**, filed on the way: `OrderByGroupBy<Model>` takes no `By`, so the type
+layer accepts a `groupBy` ordered by an ungrouped column although
+`Having<Model,
+By>` blocks the same thing in HAVING. The runtime refuses both
+now, so this is the type layer catching up, not an open hole — and it is a
+`src/types/` change, which means the probe → fix → pin loop and a
+`tests/type-tests.ts` pin.
+
 ## Schema drift under a live client (2026-09-18)
 
 The fifth lens, and the first pointed at **time** rather than shape: every

@@ -191,6 +191,52 @@ under `serializable`), so a `ConcurrencyError` reaches the caller of
 `$transaction` whichever statement raised it. `mapError` returns anything that
 is not a `PostgresError` of a listed class unchanged.
 
+### Input the database never sees
+
+A `CosmoError` with no `code` and no `cause` is the other half of this spec:
+cosmo refused a query before compiling it. The line between what cosmo judges
+and what Postgres judges is drawn at the **shape** of the query object, not at
+its values.
+
+Cosmo refuses, at the edge, before any SQL exists:
+
+| What                        | Rule                                                                                       | Spec                       |
+| --------------------------- | ------------------------------------------------------------------------------------------ | -------------------------- |
+| the query object itself     | a plain object; its top-level keys are the verb's own, closed, with a did-you-mean         | `query-compilation.md`     |
+| each member's container     | `where` an object, `by`/`distinct` arrays, `withDeleted` a boolean, `lang` a non-empty tag | `query-compilation.md`     |
+| a verb's required members   | `data`, `where`, `create`/`update`, `by`, `lang` — and `where` on the bulk verbs           | `mutations.md`             |
+| the pagination window       | `page`/`pageSize`/`skip` whole numbers in range; the two modes stay alternatives           | `pagination.md`            |
+| the cursor                  | exactly the primary key, plain values, with an `orderBy`                                   | `pagination.md`            |
+| a selection                 | `true` or an argument object; `select` alone; an embed's keys its kind's own               | `query-compilation.md`     |
+| an operator's value shape   | `in` an array, the LIKE family strings, `isNull` a boolean, `$sql` a builder               | `scalars.md`, `raw-sql.md` |
+| an update op object         | known keys for the family, at least one, `patch` a list of `{ path: '.…', value }`         | `mutation-payloads.md`     |
+| a written value's container | a list column takes a list; a scalar column does not take an object                        | `mutation-payloads.md`     |
+| an aggregate's column       | `_sum`/`_avg` numeric; `having`/`orderBy` inside `by`                                      | `aggregates.md`            |
+
+Cosmo does not judge, and passes to Postgres:
+
+- **the values themselves** — a string too long for the column, a number out of
+  range, a malformed UUID, a foreign key that does not exist. These are class 22
+  and 23 and they are what the classes above are for.
+- **anything requiring the catalog** — a partial index's predicate, a check
+  constraint, a collation.
+
+Two rules decide which side a case lands on. A value cosmo would have to
+**interpret** to judge belongs to Postgres; a value whose **shape cosmo's own
+compilation depends on** belongs to cosmo, because compiling it is what breaks:
+`in: 5` never became SQL, it died in `values.map`. And a shape cosmo _can_
+compile into legal SQL that answers a different question than the one asked —
+`select: { id: false }` selecting the column, `updateMany` with no `where`
+rewriting the table, a cursor on a non-key column paging from an arbitrary row —
+is cosmo's to refuse however legal the SQL is, because the database has no way
+to know it was not what the caller meant.
+
+Every such message names the model, the path in the query object as the caller
+wrote it (`include.posts.where.title.contains`), and what arrived
+(`showPath`/`showValue`/`nearestName` in `context.ts`). None of them is a
+`DatabaseError`: nothing failed in the database, so there is no SQLSTATE to
+carry and `code` stays undefined.
+
 ## Decisions
 
 | Decision          | Choice                                                  | Why                                                                                                                                             |
@@ -204,6 +250,7 @@ is not a `PostgresError` of a listed class unchanged.
 | Concurrency       | One class, `code` discriminates                         | `transactions.md`'s `retry` wants one thing to catch; the two codes have the same remedy.                                                       |
 | Cancel vs timeout | `QueryCancelledError` names the SQLSTATE, not one cause | `57014` is raised by a timeout, a `pg_cancel_backend` and a recovery conflict alike; `code` is the vocabulary, the server's message the detail. |
 | `$execute`        | Untouched                                               | The tagged template is the driver's; wrapping it means proxying every helper.                                                                   |
+| Input checks      | Shape at the edge, values to Postgres                   | A shape cosmo's compilation depends on breaks cosmo; a value breaks the database, which already reports it with a code and a detail.            |
 
 ## Edge cases
 

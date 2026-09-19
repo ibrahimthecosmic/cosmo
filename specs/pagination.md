@@ -177,6 +177,39 @@ client.user.upsert({ where: {}, update: {}, create: /* … */ }); // now rejecte
 
 ## Runtime
 
+### What the runtime refuses before compiling
+
+A window is not a value: `page`/`pageSize`/`skip` decide which rows the caller
+is _shown_, so a wrong one is either silent or a raw driver error about
+something else. Every wrong window used to be one of those — `page: 1.5` read
+page 1.5 (offset 5), `page: 0` and `page: -1` came back as `2201X`,
+`pageSize: -5` as `2201W`, `pageSize: NaN` as a bigint syntax error, and an
+embed's `pageSize: -1` did the same one level down. `page: 1e15` bound an offset
+the driver had already rounded.
+
+- `page`, `pageSize` and `skip` are **whole numbers in range**, checked by one
+  `wholeNumber` behind `pageLimits`, so the root, an embed and a `groupBy` all
+  read the same sentence. `pageSize: 0` stays the empty window an embed spells
+  to read no rows.
+- The **two modes stay alternatives**: `take`/`skip` need a cursor, and a cursor
+  excludes `page`/`pageSize`. `pageSize` alone is unchanged — page one is the
+  documented default, and every embed spells its window that way.
+- The **cursor's three inputs** are read once, by `cursorInput`, for both the
+  plain and the live walk — so the live `CursorPaginatedResult` inherits the
+  same refusals, including the `$sql` order check that the plain walk already
+  had and the live one did not:
+  - `orderBy` is **required in cursor mode** (this section, above). Missing, it
+    reached `Object.entries` on undefined; empty, `Reduce of empty array`.
+  - the cursor is **exactly the primary key** — every column, no others. A
+    cursor naming a non-key column compiled a perfectly good anchor subquery and
+    paged from an arbitrary row of that value: a wrong page reported as a right
+    one, which is the reason this one is checked at all. A partial composite
+    cursor anchored on one column, and `cursor: '1'` reported
+    `unknown column user.0` — a message about the wrong thing.
+  - its values are **plain**, not operator objects.
+
+`errors.md` "Input the database never sees" states the general line.
+
 - Cursor queries compile to keyset predicates on the PK (`(id) > (42)` style,
   direction/inclusivity per `take`/`skip`); `hasNext`/`hasPrev` require an extra
   fetched row or existence probe beyond `take`.

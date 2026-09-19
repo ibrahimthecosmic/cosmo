@@ -272,7 +272,10 @@ createClient<Models>({ connection, metadata }); // scalars.ltree is required
   column records `dims` and the array's length differs, the compile throws
   `CosmoError` (`cosmo: document.embedding expects 3 dimensions, got 4`). The
   check runs inside the parameter transform, so cached statements re-check every
-  execution.
+  execution. The **element check** runs first: the value must be an array of
+  numbers before its length means anything — the literal being built is
+  `[1,2,3]`, so the element type is part of the contract. A string measured its
+  own characters and a number had no length at all.
 - **Distance**: `dWithin` compiles to `column <op> $from <= $distance`,
   `distanceFrom` to `ORDER BY column <op> $from`, `<op>` from the metric
   (default `l2`). `nulls` placement is not offered on the distance shape.

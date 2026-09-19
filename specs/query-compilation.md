@@ -42,6 +42,56 @@ invalidation index needs (`subscriptions.md`). One compiler, two consumers.
 
 ## Approach
 
+### Intake: the query is read once, at the edge
+
+Every verb runs one intake step (`model-client.ts#INTAKE`) before any compiler
+sees the query. The compilers behind it — fifteen call sites across `compile`,
+`where`, `agg`, `mutate` — then read members that are known to exist and known
+to be the right container, and carry no guard of their own. This is the shape
+B50 settled for unknown columns, applied to the query object itself.
+
+The step checks, in order:
+
+1. **The query is a plain object.** `findMany(null)` died on a property read;
+   `findMany('x')` was a silent full-table read.
+2. **Its top-level key set is the verb's own, closed**, with a did-you-mean for
+   a near miss. A misspelled `wher` was ignored, which is a full-table read
+   wearing a typo; `includes`, `orderby` and `pageSize`-alikes the same. The
+   table is a `Map`, not an object literal, so `constructor` and `__proto__` are
+   unknown names like any other.
+3. **Each member present carries the container its key means** — `where` an
+   object, `distinct`/`by` arrays, `data` an object (an array of objects on
+   `createMany`), `withDeleted` a boolean, `lang` a non-empty tag, `signal` an
+   `AbortSignal`.
+4. **The verb's required members are there** (`mutations.md` for the bulk verbs'
+   `where`).
+5. **The window and the cursor are legal** (`pagination.md`).
+6. **The bulk-verb combinations hold**: `select`/`omit`/`include`/
+   `continueOnError` need `stream: true`, since a count cannot be projected, and
+   a bulk `stream` is `true`, not findMany's `{ chunk }`.
+
+A selection is checked where it is read, because it recurses:
+
+- a selection value is exactly `true` or an argument object.
+  `select: { id:
+  false }` — Prisma's spelling for "leave this out" — used to
+  select the column, and so did `5`, `'yes'`, `{}` and `null`.
+- `select` refuses `include`/`omit` beside it. The three are mutually exclusive
+  by contract (`SelectOmitInclude`); the runtime used to drop the loser
+  silently, so a query that asked for both quietly got one.
+- an `omit` flag is a boolean; anything else read as "keep it".
+- `_count` is `true` or `{ select }`.
+- a relation argument's keys are checked against the fixed set its **kind**
+  takes, spelled out in the message: a to-many embed is an offset findMany over
+  the target, a to-one is a row reached through a join and has no window at all.
+  `limit: -1`, `take: 5` and a nested `lang` were dropped silently, so the embed
+  read something other than what was asked for.
+
+`showValue`, `showPath` and `nearestName` live in `context.ts` so every refusal
+names the model, the verb, the path as the caller wrote it and what arrived.
+`errors.md` "Input the database never sees" states the general line between what
+cosmo refuses and what Postgres judges.
+
 ### Reads: nested JSON projection
 
 Relations compile to `LEFT JOIN LATERAL (…) ON true` subqueries projected as
