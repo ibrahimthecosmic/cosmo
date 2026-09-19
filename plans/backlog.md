@@ -16,7 +16,8 @@ B50–B57 emptied the list on 2026-09-17, so three lenses ran together the next
 day, each aimed at an axis every earlier round held constant:
 
 1. **Schema drift while the app runs** — nothing had ever changed a table under
-   a live client. Filed **B58–B63**.
+   a live client. Filed **B58–B63**; all six landed 2026-09-18/19, with B79 (the
+   driver half of B63).
 2. **The wrong-input sweep** — ~330 deliberately wrong inputs through every CLI
    command and client surface, judged by the message a user gets. Filed
    **B64–B72**.
@@ -27,7 +28,7 @@ What the three proved _holds_ is in `plans/implementation-state.md`; it is worth
 as much as what they found, and most of it was a live suspicion when they
 started. Each item below names the probe that produced its numbers.
 
-### B58 — a failing read on a cached model is an unhandled rejection
+### B58 — a failing read on a cached model is an unhandled rejection (landed 2026-09-18, `c36f1e2`)
 
 - **What a user hits:** with `cache: { reads: … }` on for a model, _any_
   statement error on a miss rejects the caller **and** a second promise nobody
@@ -42,7 +43,7 @@ started. Each item below names the probe that produced its numbers.
   rejection through their own await. `specs/read-cache.md` "Single flight" never
   said what a failing flight does, and the observed answer was a crash.
 
-### B59 — a dropped-and-recreated table leaves every subscription on it silently stale
+### B59 — a dropped-and-recreated table leaves every subscription on it silently stale (landed 2026-09-18, `6a5e9d4`; placement settled 2026-09-19, `81c31fb`)
 
 - **What a user hits:** `DROP TABLE` + `CREATE TABLE` (what a "rebuild this
   lookup table" migration does) removes the table from the publication. On the
@@ -63,7 +64,7 @@ started. Each item below names the probe that produced its numbers.
   table re-checks once and fails with a loud error naming the exact
   `cosmo subscription-setup` command".
 
-### B60 — a singular `update` / `delete` can address more than one row
+### B60 — a singular `update` / `delete` can address more than one row (landed 2026-09-18, `2f83067`)
 
 Two lenses reached the same site by different inputs, and it needs both fixes.
 
@@ -86,7 +87,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
 - **Contract:** `specs/mutations.md` — "targeting exactly one row is enforced at
   the type level, not by convention"; the type level is what both inputs defeat.
 
-### B61 — `int → bigint` silently changes the decoded JS type
+### B61 — `int → bigint` silently changes the decoded JS type (landed 2026-09-18, `87b2dde`)
 
 - **What a user hits:** after `ALTER COLUMN views TYPE bigint` under the old
   artifact, a `Numeric<number>` column arrives as a **string** on every read,
@@ -100,7 +101,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
 - **Contract:** `specs/metadata.md` calls a silently stale schema "the worst bug
   class this design can produce" and gates only the artifact's format version.
 
-### B62 — nothing checks the artifact against the database, and the first symptom names a SQL alias
+### B62 — nothing checks the artifact against the database, and the first symptom names a SQL alias (landed 2026-09-18, `96c6eba`)
 
 - **What a user hits:** `createClient` over an artifact naming a dropped column
   builds without complaint, and the first symptom is the driver's
@@ -118,7 +119,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   deployment-ordering answer users ask for. Recorded in `specs/errors.md` future
   work; **not built** (see B78).
 
-### B63 — `0A000` after a type change surfaces raw, and masks the real error
+### B63 — `0A000` after a type change surfaces raw, and masks the real error (landed 2026-09-18, `ddf8777`; the masking half with B79)
 
 - **What a user hits:** after `ALTER COLUMN … TYPE`, every prepared statement
   whose result type changed fails once per connection. Outside a transaction the
@@ -367,13 +368,18 @@ against a database the artifact does not match" — and today the answer is "the
 first query that touches the changed column". Cheap to build once B62's error
 class exists; the open question is whether it defaults on outside production.
 
-### B79 — the fork reports the wrong error when a retry fails (filed on the fork)
+### B79 — the fork reports the wrong error when a retry fails (landed 2026-09-19, fork `52ef1bd`/v3.8.3 + `2b2d4ca`)
 
-From B63: `../postgres/src/connection.js:541` answers a failed retry with
+From B63: `../postgres/src/connection.js:541` answered a failed retry with
 `query.retried`, the error that _triggered_ the retry, so a `0A000` plan-cache
-retry that then fails on a real `22001` reports the `0A000`. The fix is to
-report the new error and keep the original as `cause`. Needs a fork release and
-a pin pushed here.
+retry that then failed on a real `22001` reported the `0A000`. The retry's own
+error now surfaces with the trigger as `cause`.
+
+It does not stop at the fork. Inside a transaction the retry is exactly what
+fails — the server aborted the block first — so cosmo's own `staleCachedPlan()`
+saw the condition move from the top-level error to `cause`, and B63's retry
+would have gone quiet had the pin been bumped without it. The predicate reads
+both spellings and both are pinned; `specs/transactions.md` "Retry" says so.
 
 ## Schema-shape sweep (assessment 2026-09-17; all eight landed the same day)
 
