@@ -6,6 +6,7 @@ numbers.
 ```sh
 deno task bench         # timing, deno bench over bench/*_bench.ts
 deno task bench:sizes   # the size report, printed as markdown
+deno task bench:types   # the type-cost report — the one that gates
 ```
 
 Both are Deno-only, like `tests/coverage_gate.ts` — `deno bench` has no Node or
@@ -19,28 +20,42 @@ does run is `deno check bench/` and `deno task bench:sizes` (a few seconds,
 deterministic), so the harness, the corpus self-check and the byte measurements
 cannot rot unnoticed while nobody is looking at the timings.
 
+**One count does gate.** `deno task bench:types` measures the type layer, not
+the runtime: what each step of a consumer — the registry, `createClient`, a
+first query, an include, three more queries — adds to a `tsc` check of a
+generated 200-table schema, in instantiations. A count is deterministic for one
+TypeScript version and one input, so it can gate without being flaky: every step
+has a ceiling ~10 % over what was measured, and the report fails a run that
+crosses one, or whose fixture stops type-checking. A TypeScript bump moves every
+count — re-measure with `--tables=200` and reset the ceilings in the same
+commit.
+
 ## What it measures, and which claim it answers
 
-| File               | Group                  | Claim                                                                                                       |
-| ------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `compile_bench.ts` | `compile`              | `query-compilation.md` — one statement per query, whatever the include depth. This is what depth costs.     |
-|                    | `cache`                | `statement-cache.md` — a hit is several times cheaper than the compile it replaces.                         |
-|                    | `footprint`            | `subscriptions.md` — the footprint walk rides along with a live compile.                                    |
-| `decode_bench.ts`  | `decode`               | The per-row decode, by shape.                                                                               |
-|                    | `share`                | `read-cache.md` — decode-per-consumer against the per-rider `structuredClone` B27 removed.                  |
-|                    | `carrier`              | What one copy costs by carrier kind — `structuredClone` against the `copyShared` that replaced it (B42).    |
-|                    | `suppress`             | `subscription-index.md` — "unchanged rows cost one hash, not N decodes", against what an emit really costs. |
-|                    | `hash`                 | The hash folded in place against the serialize-then-fold it replaced (**B45**).                             |
-| `live_bench.ts`    | `route`                | `subscription-index.md` — the trie is a pre-filter. This is what it buys, at three population sizes.        |
-|                    | `match`                | The exact recheck, by change kind.                                                                          |
-|                    | `maintain`             | `subscription-membership.md` — a membership resync is a branch edit, not a rebuild.                         |
-| `relay_bench.ts`   | `fanout`               | `relay.md` — the stream is decoded once and fanned out.                                                     |
-|                    | `mode`                 | `relay-matching.md` — what the relay pays to match on the apps' behalf.                                     |
-|                    | `dedup`                | `relay-matching.md` — "N instances of one query cost one match".                                            |
-| `sizes.ts`         | Registrations          | `relay-matching.md`, `relay-membership.md` — the dictionary that lost, and the **B43** delta that shipped.  |
-|                    | Frames per transaction | `relay-matching.md` — relay-side coalescing, "the saving is frames, not matching".                          |
-|                    | Read-cache entries     | `read-cache.md` — the 437× spread that opened **B44**, and the calibration of the `maxBytes` estimator.     |
-|                    | …, by carrier          | The same, one carrier kind at a time: where serialized size stops being a proxy at all.                     |
+| File               | Group                  | Claim                                                                                                                      |
+| ------------------ | ---------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `compile_bench.ts` | `compile`              | `query-compilation.md` — one statement per query, whatever the include depth. This is what depth costs.                    |
+|                    | `cache`                | `statement-cache.md` — a hit is several times cheaper than the compile it replaces.                                        |
+|                    | `footprint`            | `subscriptions.md` — the footprint walk rides along with a live compile.                                                   |
+| `decode_bench.ts`  | `decode`               | The per-row decode, by shape.                                                                                              |
+|                    | `share`                | `read-cache.md` — decode-per-consumer against the per-rider `structuredClone` B27 removed.                                 |
+|                    | `carrier`              | What one copy costs by carrier kind — `structuredClone` against the `copyShared` that replaced it (B42).                   |
+|                    | `suppress`             | `subscription-index.md` — "unchanged rows cost one hash, not N decodes", against what an emit really costs.                |
+|                    | `hash`                 | The hash folded in place against the serialize-then-fold it replaced (**B45**).                                            |
+| `live_bench.ts`    | `route`                | `subscription-index.md` — the trie is a pre-filter. This is what it buys, at three population sizes.                       |
+|                    | `match`                | The exact recheck, by change kind.                                                                                         |
+|                    | `maintain`             | `subscription-membership.md` — a membership resync is a branch edit, not a rebuild.                                        |
+| `relay_bench.ts`   | `fanout`               | `relay.md` — the stream is decoded once and fanned out.                                                                    |
+|                    | `mode`                 | `relay-matching.md` — what the relay pays to match on the apps' behalf.                                                    |
+|                    | `dedup`                | `relay-matching.md` — "N instances of one query cost one match".                                                           |
+| `sizes.ts`         | Registrations          | `relay-matching.md`, `relay-membership.md` — the dictionary that lost, and the **B43** delta that shipped.                 |
+|                    | Frames per transaction | `relay-matching.md` — relay-side coalescing, "the saving is frames, not matching".                                         |
+|                    | Read-cache entries     | `read-cache.md` — the 437× spread that opened **B44**, and the calibration of the `maxBytes` estimator.                    |
+|                    | …, by carrier          | The same, one carrier kind at a time: where serialized size stops being a proxy at all.                                    |
+| `types.ts`         | `createClient`         | **B75** — the registry checked against `ModelsCombined`, and `ScalarsOption`: linear, once per program.                    |
+|                    | `first query`          | `i18n.md` "lang reach" — the closure behind `lang`: skipped when nothing is translated (**B73**), O(N²) when something is. |
+|                    | `include the hub`      | **B74** — retargeting a model's N relations is N structural scans of N.                                                    |
+|                    | `three more queries`   | What each further query costs once the registry is resolved.                                                               |
 
 ## What it found
 
@@ -68,6 +83,18 @@ cost again, and the new `hash` groups justify the one change that did land: the
 hash folds the canonical walk in place instead of building the string,
 1.25–1.36×. Relay-side coalescing was closed on its numbers.
 
+**B73** is the first finding of `types.ts`, and landed with it. The relation
+closure that decides where `lang` is live ran its first round — every model's
+adjacency, each lookup an O(N) scan — even when no model is translated and the
+answer was known before it started. Skipping it takes the first query on a
+200-table schema from 346K instantiations to 34K, and a four-query consumer from
+1.04M to 0.73M. The same report corrected two items on the way: **B74** is not
+only linear — including a model with N relations is quadratic, 23K / 301K /
+1.16M / 4.56M at 50 / 200 / 400 / 800 tables, 9 % under the 5M cap — and **B75**
+closed without a change, because the `createClient` cost it describes is linear
+and paid once, and the guard it proposed cannot skip the scan: deciding that no
+model needs a surface _is_ the scan.
+
 Two claims came through confirmed and opened nothing: the trie's pre-filter
 (15×/44×/64× at 100/1,000/10,000 registrations) and the relay's flat fan-out (13
 µs at one app, 21 µs at a hundred).
@@ -78,6 +105,11 @@ Two claims came through confirmed and opened nothing: the trie's pre-filter
 some iteration of every group and drags the mean far past the typical case —
 `bare` reports a 30 ms maximum against an 11 µs p75. The allocation-free groups
 (`route`, `match`, `carrier`) are tight enough that either column does.
+
+**The type-cost report prints what a step _adds_**, the difference between two
+`tsc` runs, so fixed costs — cosmo's own source, the lib files — cancel out.
+"under — lower the ceiling" is not a failure: it means an improvement landed and
+the ceiling no longer guards the new number. Lower it in the same commit.
 
 **The summary ratios are the point.** Absolute times belong to whatever machine
 produced them; the ratio between two arms of a group is the part that transfers,
@@ -102,6 +134,11 @@ the six conjoined facts that make a refresh eligible are pinned by
 `bench/util.ts` re-exports `tests/unit/util.ts`'s metadata, schema and context
 factory, so a number here and a SQL pin there describe the same schema and can
 be read beside each other.
+
+`types.ts` is the exception: its whole point is a schema whose size is a
+parameter, so it generates one — a hub every table belongs to and a chain
+through the tables, the shape `cosmo pull` gives an account-scoped schema — into
+a temp directory, and checks a consumer of it with the `tsc` in `node_modules`.
 
 The compiler takes untyped queries, so nothing in a corpus entry would stop a
 shape the _type layer_ rejects — and a rejected shape does not throw, it
