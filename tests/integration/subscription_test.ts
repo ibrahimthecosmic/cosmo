@@ -6,13 +6,18 @@ import { test } from '../runtime.ts';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import postgres from 'postgres';
 import { join } from 'node:path';
+import { createClient } from '../../src/mod.ts';
 import {
   assert,
   assertContains,
+  importSourceFor,
   makeProjectDir,
   runCli,
   withDatabase,
 } from './util.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
 
 const FIXTURE = `
   CREATE TABLE users (id serial PRIMARY KEY, email text NOT NULL);
@@ -681,4 +686,184 @@ test('subscription-setup', async (t) => {
       await sql.end();
     }
   });
+});
+
+/** Every event a subscription emits, with a wait for the next one of a
+ * type from a given index — so an event that lands while another await is
+ * pending is never missed. */
+function collect(sub: Loose) {
+  const events: { type: string; arg: unknown }[] = [];
+  const waiters: (() => void)[] = [];
+  for (const type of ['data', 'error']) {
+    sub.on(type, (arg: unknown) => {
+      events.push({ type, arg });
+      for (const wake of waiters.splice(0)) wake();
+    });
+  }
+  return {
+    events,
+    async since(from: number, ms: number) {
+      const deadline = Date.now() + ms;
+      for (;;) {
+        const hit = events.slice(from).find((e) =>
+          e.type === 'data' || e.type === 'error'
+        );
+        if (hit !== undefined) return hit;
+        const left = deadline - Date.now();
+        if (left <= 0) return { type: 'nothing', arg: undefined };
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, left);
+          waiters.push(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    },
+  };
+}
+
+// A table dropped and recreated under a running client leaves the
+// table-list publication; its live queries would stay silent while reads
+// keep working (specs/subscriptions.md "A table dropped and recreated while
+// live"). A new subscribe() on a table the stream never named re-checks
+// membership and fails loudly; `subscription-setup` repairs it and the old
+// subscriptions resume.
+test('subscription-setup: a recreated table under a running client', async (t) => {
+  await withDatabase(
+    'subscription_recreate',
+    `CREATE TABLE posts (id serial PRIMARY KEY, title text NOT NULL);
+     CREATE TABLE tags (id serial PRIMARY KEY, label text NOT NULL);
+     INSERT INTO posts (title) VALUES ('one');`,
+    async (url) => {
+      const dir = makeProjectDir();
+      const admin = postgres(url, { prepare: false });
+      const flags = [
+        '--url',
+        url,
+        '--base',
+        join(dir, 'models.base.ts'),
+        '--entry',
+        join(dir, 'models.ts'),
+        '--import',
+        importSourceFor(dir),
+      ];
+      const metadataPath = join(dir, 'cosmo.metadata.ts');
+      const pull = await runCli(['pull', ...flags]);
+      assert(pull.code === 0, `pull: ${pull.err}`);
+      const generated = await runCli([
+        'generate',
+        ...flags,
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(generated.code === 0, `generate: ${generated.err}`);
+      const setupArgs = [
+        'subscription-setup',
+        '--url',
+        url,
+        '--publication',
+        'cosmo',
+        '--metadata',
+        metadataPath,
+      ];
+      const setup = await runCli(setupArgs);
+      assert(setup.code === 0, `setup: ${setup.err}`);
+      const metadata = (await import(`file://${metadataPath}`)).metadata;
+      const sql = postgres(url, { max: 2, publications: 'cosmo' });
+      const client = createClient({
+        connection: sql,
+        metadata,
+        subscribe: { throttle: 40 },
+      }) as Loose;
+      const recreate = `DROP TABLE posts;
+        CREATE TABLE posts (id serial PRIMARY KEY, title text NOT NULL)`;
+      try {
+        const before = collect(client.post.findMany({ subscribe: true }));
+        const first = await before.since(0, 8000);
+        assert(first.type === 'data', `initial data, got ${first.type}`);
+        // The streaming walsender is the "transport is up" gate.
+        for (let attempt = 0; attempt < 400; attempt++) {
+          const [{ n }] = await admin<{ n: number }[]>`
+            select count(*)::int as n from pg_stat_replication
+            where state = 'streaming'
+          `;
+          if (n > 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+
+        await t.step(
+          'a new subscription on the recreated table fails loudly',
+          async () => {
+            await admin.unsafe(recreate);
+            const rows = await admin`
+            select tablename from pg_publication_tables where pubname = 'cosmo'
+          `;
+            assert(
+              !rows.some((row) => row.tablename === 'posts'),
+              'the recreated table has left the publication',
+            );
+            const after = collect(client.post.findMany({ subscribe: true }));
+            const event = await after.since(0, 8000);
+            const error = after.events.find((e) => e.type === 'error') ??
+              (event.type === 'error' ? event : await after.since(1, 8000));
+            assert(
+              error.type === 'error',
+              `expected the loud error, got ${
+                after.events.map((e) => e.type).join(',')
+              }`,
+            );
+            assertContains(
+              (error.arg as Error).message,
+              'publication "cosmo" does not cover "public.posts" — run `cosmo subscription-setup --publication cosmo`',
+            );
+            // Reads on the same client are unaffected.
+            assert((await client.post.count()) === 0, 'the new table reads');
+          },
+        );
+
+        await t.step(
+          'subscription-setup repairs it and the old subscription resumes',
+          async () => {
+            const repaired = await runCli(setupArgs);
+            assert(repaired.code === 0, `setup: ${repaired.err}`);
+            assertContains(repaired.out, 'public.posts → added');
+            const from = before.events.length;
+            await admin`insert into posts (title) values ('after repair')`;
+            const resumed = await before.since(from, 8000);
+            assert(
+              resumed.type === 'data',
+              `the old subscription refreshes, got ${resumed.type}`,
+            );
+            assert(
+              (resumed.arg as Loose).data.length === 1,
+              "with the recreated table's row",
+            );
+            // The table has streamed now: a fresh subscription on it does
+            // not re-check, and refreshes like any other.
+            const fresh = collect(client.post.findMany({ subscribe: true }));
+            const initial = await fresh.since(0, 8000);
+            assert(
+              initial.type === 'data',
+              `fresh initial, got ${initial.type}`,
+            );
+            const mark = fresh.events.length;
+            await admin`insert into posts (title) values ('again')`;
+            const next = await fresh.since(mark, 8000);
+            assert(next.type === 'data', `fresh refresh, got ${next.type}`);
+            assert(
+              !fresh.events.some((e) => e.type === 'error'),
+              'no error on a published table',
+            );
+          },
+        );
+      } finally {
+        await client.$disconnect();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await sql.end();
+        await admin.end();
+        rmSync(dir, { recursive: true });
+      }
+    },
+  );
 });

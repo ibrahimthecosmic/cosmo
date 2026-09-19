@@ -36,7 +36,13 @@ cosmo's to reword.
 - **No wrapping of unknown SQLSTATEs.** A `PostgresError` whose class is not
   listed below passes through exactly as before. Wrapping everything would turn
   the driver's own error surface (which has documentation and codes) into
-  cosmo's, for no gain.
+  cosmo's, for no gain. **Two exceptions, added for schema drift**: `42703`
+  (undefined column) and `42P01` (undefined table). Every identifier in a
+  statement cosmo compiled comes from the metadata artifact, so those two codes
+  do not mean "the caller wrote a bad query" — they mean the artifact and the
+  database disagree, which is a cosmo-level fact cosmo can name (and, alone
+  among the pass-through codes, one whose fix is a cosmo command). A message in
+  a shape the mapping does not recognize still passes through.
 - **No mapping of `$execute` errors.** Raw SQL is the driver's tagged template
   itself (`transactions.md`); cosmo never sees its statements or its errors.
 - **No retry here.** `ConcurrencyError.retryable` says a retry is sound;
@@ -70,6 +76,7 @@ CosmoError                       every deliberate cosmo failure (unchanged)
       ├── ConcurrencyError       40001 | 40P01   retryable: true
       ├── QueryCancelledError    57014   the server stopped the statement
       ├── LockTimeoutError       55P03   a lock wait gave up
+      ├── SchemaDriftError       42703 | 42P01   prop?, column?, relation?
       └── DataError              22xxx (data exception class)
 ```
 
@@ -115,6 +122,17 @@ Field rules:
   expiring, or a session `lock_timeout`. Not marked `retryable` — the lock may
   or may not still be held — but it is the obvious second member of a retry
   predicate, and `transactions.md` shows that.
+- `SchemaDriftError` (`42703`, `42P01`) is the artifact naming something the
+  database does not have. The server names an alias
+  (`column t0.body does not
+  exist`), which tells a user nothing, so the
+  mapping resolves it through the artifact instead: `column` / `relation` carry
+  what the server named, and `model` / `prop` what declares it. The failing op's
+  own model is consulted first and the rest of the artifact is the fallback — an
+  `include` puts another model's column in the same statement — so a name
+  several models share is reported as all of them with `prop` left undefined.
+  Both messages end in the `cosmo pull` + `cosmo generate` hint, because that is
+  the whole fix.
 
 ### Recovering columns
 
@@ -142,19 +160,21 @@ always carries the `still referenced` detail.
 
 Cosmo-worded, model vocabulary first, the raw handle in parentheses:
 
-| Class                        | Message                                                                                                                                        |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `UniqueViolationError`       | `cosmo: user.email must be unique (constraint users_email_key)`; several props: `video.authorId, video.title must be unique together (…)`      |
-| `ForeignKeyError` missing    | `cosmo: article.userId references a user row that does not exist (constraint articles_user_id_fkey)`                                           |
-| `ForeignKeyError` referenced | `cosmo: the row is still referenced by article.Author (constraint articles_user_id_fkey)`; no relation resolved: `… referenced by article (…)` |
-| `NotNullViolationError`      | `cosmo: user.name must not be null`                                                                                                            |
-| `CheckViolationError`        | `cosmo: check constraint "users_age_check" violated on user`                                                                                   |
-| `ExclusionViolationError`    | `cosmo: exclusion constraint "rooms_no_overlap" violated on booking`                                                                           |
-| `ConcurrencyError`           | `cosmo: transaction failed on a concurrent write (serialization failure) — retry the transaction`; deadlock likewise                           |
-| `DataError`                  | `cosmo: invalid data for Postgres — smallint out of range (SQLSTATE 22003)`                                                                    |
-| `QueryCancelledError`        | `cosmo: the server cancelled the statement — canceling statement due to statement timeout (SQLSTATE 57014)`                                    |
-| `LockTimeoutError`           | `cosmo: could not acquire a lock — canceling statement due to lock timeout (SQLSTATE 55P03)`                                                   |
-| `NotFoundError`              | unchanged text: `cosmo: user.update matched no row (missing, or hidden by soft-delete visibility)`                                             |
+| Class                        | Message                                                                                                                                                                     |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UniqueViolationError`       | `cosmo: user.email must be unique (constraint users_email_key)`; several props: `video.authorId, video.title must be unique together (…)`                                   |
+| `ForeignKeyError` missing    | `cosmo: article.userId references a user row that does not exist (constraint articles_user_id_fkey)`                                                                        |
+| `ForeignKeyError` referenced | `cosmo: the row is still referenced by article.Author (constraint articles_user_id_fkey)`; no relation resolved: `… referenced by article (…)`                              |
+| `NotNullViolationError`      | `cosmo: user.name must not be null`                                                                                                                                         |
+| `CheckViolationError`        | `cosmo: check constraint "users_age_check" violated on user`                                                                                                                |
+| `ExclusionViolationError`    | `cosmo: exclusion constraint "rooms_no_overlap" violated on booking`                                                                                                        |
+| `ConcurrencyError`           | `cosmo: transaction failed on a concurrent write (serialization failure) — retry the transaction`; deadlock likewise                                                        |
+| `DataError`                  | `cosmo: invalid data for Postgres — smallint out of range (SQLSTATE 22003)`                                                                                                 |
+| `QueryCancelledError`        | `cosmo: the server cancelled the statement — canceling statement due to statement timeout (SQLSTATE 57014)`                                                                 |
+| `LockTimeoutError`           | `cosmo: could not acquire a lock — canceling statement due to lock timeout (SQLSTATE 55P03)`                                                                                |
+| `NotFoundError`              | unchanged text: `cosmo: user.update matched no row (missing, or hidden by soft-delete visibility)`                                                                          |
+| `SchemaDriftError` 42703     | `cosmo: the database has no column "body" (the metadata artifact declares comment.body) — the schema changed under this client; re-run \`cosmo pull\` + \`cosmo generate\`` |
+| `SchemaDriftError` 42P01     | `cosmo: the database has no relation "public.page_views" (the metadata artifact declares model pageView on it) — …` (same hint)                                             |
 
 When `model` could not be resolved the message falls back to the table name;
 when neither is known, to the driver's message.
@@ -164,7 +184,8 @@ when neither is known, to the driver's message.
 Every statement cosmo dispatches — reads, mutations, streams' per-row
 statements, live refreshes, `$translations`/`$deleteTranslation`, `$refresh` —
 goes through one runner (`execute.ts#runStatement`) that awaits the driver and
-maps a rejection through `mapError(schema, error)`. Transactions map the
+maps a rejection through `mapError(schema, error, op.model)` — the op's model is
+what lets a drift error resolve the alias the server names. Transactions map the
 rejection of `BEGIN`/`COMMIT` too (a serialization failure is raised at `COMMIT`
 under `serializable`), so a `ConcurrencyError` reaches the caller of
 `$transaction` whichever statement raised it. `mapError` returns anything that
@@ -225,12 +246,29 @@ is not a `PostgresError` of a listed class unchanged.
   a cosmo-raised failure is deliberately not a `CosmoError`.
 - **`observability.md`**: the query hook's `error` field carries the mapped
   error, so a log line sees the same class the caller catches.
+- **`metadata.md`**: `SchemaDriftError` is the artifact's drift defense at the
+  statement, beside the `version` gate at `createClient` and decode's own guard
+  on the `number` family.
+
+## Future work
+
+- **A startup drift check** (`$verify()`, or `createClient({ verifySchema })`)
+  that reads `information_schema.columns` for the artifact's tables once at
+  connect and raises the same `SchemaDriftError` before the first query — the
+  deployment-ordering question ("my app booted on yesterday's artifact") asked
+  early instead of at whichever statement happens to touch the moved column.
+  Deliberately **not** built with `SchemaDriftError`: it is a second, different
+  contract (when does it run, what does it cost per boot, what does it do about
+  a partially-rolled-out deploy where failing loudly is worse than serving the
+  columns that still exist), and the mapped statement error already turns the
+  silent case into a named one. Worth building when a user reports the boot
+  ordering as the problem rather than the message.
 
 ## Runtime notes
 
-- Exports: the classes from `src/mod.ts` (runtime values). No type-layer change;
-  `tests/type-tests.ts` pins that narrowing by `instanceof` exposes the class
-  fields.
+- Exports: the classes from `src/mod.ts` (runtime values), `SchemaDriftError`
+  included. No type-layer change; `tests/type-tests.ts` pins that narrowing by
+  `instanceof` exposes the class fields.
 - `RuntimeSchema` gains `tables`: `schema.table` → model, shadow tables
   included, built once in `buildSchema`.
 - Acceptance: unit — every class and every field-resolution branch over the unit

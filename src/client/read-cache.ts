@@ -345,6 +345,11 @@ export class ReadCache {
       settle = resolve;
       fail = reject;
     });
+    // A flight nobody joined still rejects when the statement fails; without
+    // a handler of its own that rejection is unhandled (a process crash under
+    // Node's default policy). Joiners await `flight.rows` themselves, so they
+    // still see the error (specs/read-cache.md "Single flight").
+    rows.catch(() => {});
     const flight: Flight = { id, rows, dirty: false };
     holder.flight = flight;
     this.flights.set(key, flight);

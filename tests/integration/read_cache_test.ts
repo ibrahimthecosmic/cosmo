@@ -5,6 +5,7 @@
 // so the marks doing the evicting are the ones a live query would get.
 import { test } from '../runtime.ts';
 import postgres from 'postgres';
+import process from 'node:process';
 import { createClient } from '../../src/mod.ts';
 import {
   assert,
@@ -356,6 +357,30 @@ test('read cache', async (t) => {
             stats().admitted > admitted,
             'the cache resumes once the stream is back',
           );
+        });
+
+        // A statement that fails on a cached model: the caller's error and
+        // nobody else's (specs/read-cache.md "Single flight").
+        await t.step("a failing read is only the caller's error", async () => {
+          const unhandled: unknown[] = [];
+          const listener = (reason: unknown) => unhandled.push(reason);
+          process.on('unhandledRejection', listener);
+          try {
+            let caught: Loose;
+            try {
+              await client.article.findMany({ where: { id: 3_000_000_000 } });
+            } catch (error) {
+              caught = error;
+            }
+            assert(caught?.code === '22003', `out of range, got ${caught}`);
+            await sleep(50);
+            assert(
+              unhandled.length === 0,
+              `no unhandled rejection, saw ${unhandled.length}`,
+            );
+          } finally {
+            process.off('unhandledRejection', listener);
+          }
         });
 
         await t.step('a hit runs no statement, and says so in metrics', () => {

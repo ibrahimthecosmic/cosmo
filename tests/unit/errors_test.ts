@@ -16,6 +16,7 @@ import {
   mapError,
   NotFoundError,
   NotNullViolationError,
+  SchemaDriftError,
   UniqueViolationError,
 } from '../../src/client/errors.ts';
 import { describe } from '../../src/client/cache.ts';
@@ -36,8 +37,18 @@ test('errors: non-Postgres errors and unlisted codes pass through', () => {
   assert(mapError(SCHEMA, 'boom') === 'boom', 'string');
   const noCode = pg({ code: undefined });
   assert(mapError(SCHEMA, noCode) === noCode, 'PostgresError without code');
+  // 42703/42P01 are mapped (see below), but only when the server's message
+  // is in the shape those two codes are documented to take.
   const other = pg({ code: '42703', table_name: 'users' });
-  assert(mapError(SCHEMA, other) === other, 'undefined_column passes through');
+  assert(
+    mapError(SCHEMA, other) === other,
+    'an unreadable 42703 passes through',
+  );
+  const noRelation = pg({ code: '42P01', message: 'something else entirely' });
+  assert(
+    mapError(SCHEMA, noRelation) === noRelation,
+    'an unreadable 42P01 passes through',
+  );
   const named = Object.assign(new Error('x'), { code: '23505' });
   assert(mapError(SCHEMA, named) === named, 'a non-PostgresError with a code');
 });
@@ -392,4 +403,93 @@ test('observability: toSQL describes without dispatching', async () => {
   assertEq([runs, described], [0, 1], 'nothing dispatched');
   assertEq(await query, 42, 'still awaitable');
   assertEq(runs, 1, 'dispatched once');
+});
+
+// Schema drift (specs/errors.md "Schema drift"): the artifact names a column
+// or table the database no longer has, and cosmo compiled every identifier
+// in that statement from the artifact — so the two codes mean drift and the
+// message says which.
+test('errors: 42703 names what the artifact declares', () => {
+  const drift = (message: string, opModel?: string) =>
+    mapError(SCHEMA, pg({ code: '42703', message }), opModel);
+
+  // The failing op's own model answers first, so a column name several
+  // models share is unambiguous when the op resolves it.
+  const own = drift(
+    'column t0.title does not exist',
+    'post',
+  ) as SchemaDriftError;
+  assert(own instanceof SchemaDriftError, 'a SchemaDriftError');
+  assert(own instanceof DatabaseError, 'and still a DatabaseError');
+  assertEq(own.code, '42703', 'the SQLSTATE');
+  assertEq(own.model, 'post', 'the op model');
+  assertEq(own.prop, 'title', 'the property');
+  assertEq(own.column, 'title', 'the database column');
+  assert(
+    own.message.includes('the metadata artifact declares post.title'),
+    `names the property, got ${own.message}`,
+  );
+  assert(own.message.includes('cosmo pull'), 'and the hint');
+
+  // An include puts another model's column in the same statement (`t1`):
+  // the rest of the artifact is the fallback.
+  const included = drift(
+    'column t1.body does not exist',
+    'post',
+  ) as SchemaDriftError;
+  assertEq(included.model, 'memo', 'the model that declares it');
+  assertEq(included.prop, 'body', 'and its property');
+
+  // Ambiguous: named, but not resolved to one property.
+  const shared = drift('column t0.title does not exist') as SchemaDriftError;
+  assertEq(shared.prop, undefined, 'no single property');
+  assert(
+    shared.message.includes('post.title') &&
+      shared.message.includes('article.title'),
+    `names every candidate, got ${shared.message}`,
+  );
+
+  // A column no model declares: the drift is still reported, with nothing
+  // invented.
+  const unknown = drift('column t0.nope does not exist') as SchemaDriftError;
+  assertEq(unknown.column, 'nope', 'the column the server named');
+  assertEq(unknown.model, undefined, 'no model');
+  assert(
+    !unknown.message.includes('declares'),
+    `nothing invented, got ${unknown.message}`,
+  );
+
+  // The quoted form, which also names the relation.
+  const quoted = drift(
+    'column "body" of relation "memos" does not exist',
+  ) as SchemaDriftError;
+  assertEq(quoted.column, 'body', 'the quoted column');
+  assertEq(quoted.table, 'memos', 'and the relation the server named');
+  assertEq(quoted.prop, 'body', 'resolved through the artifact');
+});
+
+test('errors: 42P01 names the model whose table vanished', () => {
+  const drift = (message: string) =>
+    mapError(SCHEMA, pg({ code: '42P01', message })) as SchemaDriftError;
+
+  const qualified = drift('relation "public.posts" does not exist');
+  assert(qualified instanceof SchemaDriftError, 'a SchemaDriftError');
+  assertEq(qualified.relation, 'public.posts', 'the relation');
+  assertEq(qualified.model, 'post', 'resolved to its model');
+  assert(
+    qualified.message.includes('declares model post'),
+    `names the model, got ${qualified.message}`,
+  );
+  assert(qualified.message.includes('cosmo generate'), 'and the hint');
+
+  // An unqualified name resolves through the default schema.
+  assertEq(
+    drift('relation "posts" does not exist').model,
+    'post',
+    'public. is the fallback',
+  );
+
+  const gone = drift('relation "public.nowhere" does not exist');
+  assertEq(gone.model, undefined, 'no model claims it');
+  assert(!gone.message.includes('declares'), 'and none is invented');
 });

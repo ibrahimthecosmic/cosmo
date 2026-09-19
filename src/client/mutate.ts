@@ -99,6 +99,11 @@ export interface CompiledMutation {
    * statement cache keys a mutation on which of these are watched
    * (specs/statement-cache.md edge cases). */
   tables: string[];
+  /** The properties a singular verb's `UniqueWhere` named, for the message
+   * when the database no longer holds them unique. Shape, not values: two
+   * queries sharing a compiled statement share these
+   * (specs/mutations.md "Singular cardinality"). */
+  unique?: readonly string[];
 }
 
 function newChain(): Chain {
@@ -941,6 +946,10 @@ interface RowMutation {
   /** Post-action rows (RETURNING), or `sel` when the action wrote nothing to
    * the parent table (a translated-columns-only update). */
   out: string;
+  /** The CTE whose cardinality the singular verbs guard on: present only
+   * when the caller asked for the guard (`singular`), and the source of the
+   * `__matched` count the close reports. */
+  matched?: string;
   /** With `ifVersion`: the rows the addressing matches *before* the version
    * guard — the singular close reports `__present` off it, telling a
    * conflict from a miss (specs/timestamps-versions.md). The guard's value
@@ -1011,6 +1020,11 @@ function mutateRows(
     action: RowAction;
     /** The singular verbs' optimistic-lock guard. */
     ifVersion?: number;
+    /** A verb whose `where` is a `UniqueWhere`: the action is guarded to the
+     * case where the addressing matched exactly one row, so a unique the
+     * database no longer has cannot turn one write into many
+     * (specs/mutations.md "Singular cardinality"). */
+    singular?: boolean;
     /** The bulk verbs' claim form (specs/row-locking.md): the query's
      * `limit` / `orderBy` / `lock`, applied to the sel CTE. */
     claim?: Rec;
@@ -1129,9 +1143,19 @@ function mutateRows(
   // The parent-table action.
   const alias = nextAlias(ctx, 'u');
   const table = tableRef(ctx, model.meta.schema, model.meta.table);
+  // `UniqueWhere` is a type-level promise about the database, and a dropped
+  // constraint breaks it without breaking the query: the addressing would
+  // then match several rows and the write would hit all of them. One
+  // uncorrelated count over the CTE the addressing already built keeps the
+  // statement to a single row or none (specs/mutations.md "Singular
+  // cardinality"); the close reports the count so the executor can tell a
+  // stale unique from a plain miss.
+  const only = options.singular === true
+    ? sql` and (select count(*) from ${sql(sel)}) = 1`
+    : sql``;
   const addressed = sql`(${sql(alias)}.tableoid, ${
     sql(alias)
-  }.ctid) in (select __toid, __tid from ${sql(sel)})`;
+  }.ctid) in (select __toid, __tid from ${sql(sel)})${only}`;
   let out = sel;
   if (action.kind === 'hardDelete') {
     out = addCte(
@@ -1227,9 +1251,11 @@ function mutateRows(
       chain,
       sql`insert into ${tableRef(ctx, i18nMeta.schema, i18nMeta.table)} (${
         joinFragments(ctx, cols, ', ')
-      }) select ${joinFragments(ctx, vals, ', ')} from ${
-        sql(sel)
-      } as s on conflict (${sql(i18nMeta.parentColumn)}, ${
+      }) select ${joinFragments(ctx, vals, ', ')} from ${sql(sel)} as s${
+        options.singular === true
+          ? sql` where (select count(*) from ${sql(sel)}) = 1`
+          : sql``
+      } on conflict (${sql(i18nMeta.parentColumn)}, ${
         sql(i18nMeta.langColumn)
       }) do update set ${joinFragments(ctx, conflictSets, ', ')} returning *`,
     );
@@ -1277,7 +1303,10 @@ function mutateRows(
       out,
     );
   }
-  return present === undefined ? { sel, out } : { sel, out, present };
+  const matched = options.singular === true ? { matched: sel } : {};
+  return present === undefined
+    ? { sel, out, ...matched }
+    : { sel, out, present, ...matched };
 }
 
 /** `(child cols…) in (select parent cols… from cte)` — the multi-row-safe
@@ -1918,6 +1947,7 @@ function closeSingular(
   query: Rec,
   rootFrom: Fragment,
   present?: string,
+  matched?: string,
 ): CompiledMutation {
   const { sql } = ctx;
   buildOverrides(ctx, chain);
@@ -1944,6 +1974,13 @@ function closeSingular(
   if (present !== undefined) {
     spine.push(sql`exists (select 1 from ${sql(present)}) as __present`);
   }
+  // How many rows the `UniqueWhere` addressed: `1` on every healthy schema,
+  // and the one number that tells a stale unique from a plain miss when the
+  // cardinality guard held the write back (specs/mutations.md "Singular
+  // cardinality").
+  if (matched !== undefined) {
+    spine.push(sql`(select count(*) from ${sql(matched)}) as __matched`);
+  }
   for (const check of chain.checks) {
     spine.push(
       sql`(select count(*) from ${sql(check.cte)}) as ${sql(check.alias)}`,
@@ -1963,6 +2000,12 @@ function closeSingular(
     plan: core.plan,
     checks: chain.checks,
     images,
+    // `matched` is set for the singular verbs alone, and every one of them
+    // takes a `UniqueWhere` — so the columns the guard names are always
+    // there to name.
+    ...(matched === undefined
+      ? {}
+      : { unique: Object.keys(query.where as Rec) }),
     cap: ctx.selfWrite?.cap ?? 0,
     tables: [...chain.writes.keys()],
   };
@@ -2031,6 +2074,7 @@ export function compileUpdate(
     flags: query,
     action: { kind: 'update', data: query.data as Rec, at: ['data'] },
     ifVersion: query.ifVersion as number | undefined,
+    singular: true,
   });
   return closeSingular(
     ctx,
@@ -2041,6 +2085,7 @@ export function compileUpdate(
       ctx.sql(mutation.out)
     }`,
     mutation.present,
+    mutation.matched,
   );
 }
 
@@ -2058,6 +2103,7 @@ export function compileUpsert(
     flags: query,
     action: { kind: 'update', data: query.update as Rec, at: ['update'] },
     ifVersion: query.ifVersion as number | undefined,
+    singular: true,
   });
   // The create branch runs exactly when the (visibility-scoped) update
   // matched nothing — a soft-deleted row without withDeleted looks missing,
@@ -2081,6 +2127,7 @@ export function compileUpsert(
       sql(mutation.out)
     } union all select ${cols} from ${sql(created)}`,
     mutation.present,
+    mutation.matched,
   );
 }
 
@@ -2098,6 +2145,7 @@ export function compileDelete(
     flags: query,
     action: { kind: hard ? 'hardDelete' : 'softDelete' },
     ifVersion: query.ifVersion as number | undefined,
+    singular: true,
   });
   return closeSingular(
     ctx,
@@ -2108,6 +2156,7 @@ export function compileDelete(
       ctx.sql(mutation.out)
     }`,
     mutation.present,
+    mutation.matched,
   );
 }
 
@@ -2124,6 +2173,7 @@ export function compileRestore(
     flags: {},
     action: { kind: 'restore' },
     ifVersion: query.ifVersion as number | undefined,
+    singular: true,
   });
   return closeSingular(
     ctx,
@@ -2134,6 +2184,7 @@ export function compileRestore(
       ctx.sql(mutation.out)
     }`,
     mutation.present,
+    mutation.matched,
   );
 }
 

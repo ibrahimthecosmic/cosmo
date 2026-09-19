@@ -709,6 +709,124 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
     );
 
     await t.step(
+      'apply reconciles the publication when the project names one',
+      async () => {
+        // The artifact the reconcile reads, and a table-list publication
+        // over authors, books and tags.
+        const generated = await runCli(['generate'], { cwd: dir, env });
+        assert(generated.code === 0, `generate: ${generated.err}`);
+        writeConfig({ ...config, publication: 'cosmo' });
+        const setup = await runCli(['subscription-setup'], { cwd: dir, env });
+        assert(setup.code === 0, `subscription-setup: ${setup.err}`);
+        const published = async () => {
+          const sql = postgres(url, { prepare: false });
+          try {
+            const rows = await sql<{ name: string }[]>`
+              select tablename as name from pg_publication_tables
+              where pubname = 'cosmo' order by 1
+            `;
+            return rows.map((row) => row.name);
+          } finally {
+            await sql.end();
+          }
+        };
+        assert(
+          (await published()).includes('tags'),
+          'tags is published before the migration',
+        );
+        // Rebuilding a table gives it a new OID, and publication membership
+        // follows the OID: without the hand-off, tags would be gone from
+        // the publication and every live query on it silent.
+        const G = '20260301000350_tags_rebuilt.sql';
+        write(
+          G,
+          'DROP TABLE tags; CREATE TABLE tags (id serial PRIMARY KEY, label text NOT NULL);',
+        );
+        const result = await run([]);
+        assert(result.code === 0, `apply: ${result.err}\n${result.out}`);
+        assertContains(result.out, `applied ${G}`);
+        assertContains(
+          result.out,
+          'cosmo subscription-setup: public.tags → added',
+        );
+        assert(
+          (await published()).includes('tags'),
+          'tags is published again after the migration',
+        );
+        // A reconcile that cannot run is reported, and the exit code is
+        // still the migration's.
+        writeConfig({ ...config, publication: 'cosmo', metadata: undefined });
+        const H = '20260301000360_reconcile_h.sql';
+        write(H, 'CREATE TABLE reconcile_h (id int);');
+        const reported = await run([]);
+        assert(reported.code === 0, `apply without metadata: ${reported.err}`);
+        assertContains(
+          reported.out,
+          'cosmo migrate: subscription-setup did not run: cosmo subscription-setup: no metadata artifact configured',
+        );
+        // No publication configured: nothing is reconciled.
+        writeConfig(config);
+        const I = '20260301000370_reconcile_i.sql';
+        write(I, 'CREATE TABLE reconcile_i (id int);');
+        const plain = await run([]);
+        assert(plain.code === 0, `apply: ${plain.err}`);
+        assert(
+          !plain.out.includes('subscription-setup'),
+          'no publication, no reconcile',
+        );
+
+        // A reconcile the *database* refuses reads the same way — the
+        // migration still applied, and the exit code is still its own.
+        // Publications are database-level objects, so the role that runs
+        // migrations often cannot touch them at all; the error that
+        // surfaces is the driver's, not one of ours.
+        const role = postgres(url, { prepare: false, onnotice: () => {} });
+        const roleUrl = new URL(url);
+        roleUrl.username = 'cosmo_nopub';
+        roleUrl.password = 'nopub';
+        try {
+          await role.unsafe(`DROP ROLE IF EXISTS cosmo_nopub`);
+          await role.unsafe(
+            `CREATE ROLE cosmo_nopub LOGIN PASSWORD 'nopub'`,
+          );
+          for (
+            const grant of [
+              'GRANT ALL ON SCHEMA public TO cosmo_nopub',
+              'GRANT ALL ON ALL TABLES IN SCHEMA public TO cosmo_nopub',
+              'GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO cosmo_nopub',
+            ]
+          ) await role.unsafe(grant);
+          // A publication this role would have to create, and creating one
+          // is a privilege on the database it was never granted.
+          writeConfig({ ...config, publication: 'dba_owned' });
+          const J = '20260301000380_reconcile_j.sql';
+          write(J, 'CREATE TABLE reconcile_j (id int);');
+          const denied = await runCli(['migrate'], {
+            cwd: dir,
+            env: { DATABASE_URL: roleUrl.href },
+          });
+          assert(denied.code === 0, `apply as role: ${denied.err}`);
+          assertContains(denied.out, `applied ${J}`);
+          assertContains(
+            denied.out,
+            'cosmo migrate: subscription-setup did not run:',
+          );
+          assertContains(denied.out, 'permission denied for database');
+        } finally {
+          // The role is cluster-wide; the scratch database is not. Drop
+          // what it came to own here before dropping it, or the next run
+          // of this file cannot recreate it.
+          await role.unsafe(`REASSIGN OWNED BY cosmo_nopub TO CURRENT_USER`)
+            .catch(() => {});
+          await role.unsafe(`DROP OWNED BY cosmo_nopub`).catch(() => {});
+          await role.unsafe(`DROP ROLE IF EXISTS cosmo_nopub`).catch(() => {});
+          await role.end();
+          writeConfig(config);
+        }
+      },
+    );
+
+    await t.step(
       'hand-off variants: --no-pull, no base configured, no entry, generate failure',
       async () => {
         const E = '20260301000400_e.sql';

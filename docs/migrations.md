@@ -38,9 +38,12 @@ cosmo migrate: 20260904121000_add_post_tags.sql statement 2 (line 3): relation "
 
 After a successful run with at least one file applied, `migrate` re-runs `pull`
 (so `src/models.base.ts` and the cache follow the new schema, and any new table
-gets an entry-file stub) and prints the `generate --check` verdict. The verdict
-is information, not an exit code: the migration succeeded, and regenerating the
-artifact is your next step. `--no-pull` skips the hand-off.
+gets an entry-file stub), reconciles the publication when `cosmo.json` names one
+(a table a migration drops and recreates has left it, and every live query on it
+in a running app would otherwise stay silent — see
+[live queries](live-queries.md)), and prints the `generate --check` verdict. The
+verdict is information, not an exit code: the migration succeeded, and
+regenerating the artifact is your next step. `--no-pull` skips the hand-off.
 
 ## Files
 

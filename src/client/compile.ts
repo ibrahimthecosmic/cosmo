@@ -166,6 +166,7 @@ export function valueDecoder(
   ctx: Ctx,
   column: ColumnMeta,
   transport: Transport,
+  label: string,
 ): Decoder | undefined {
   const family = column.decode;
   // Geo columns arrive as parsed GeoJSON on both transports.
@@ -176,7 +177,11 @@ export function valueDecoder(
       ? undefined
       : nullSafe((value) => codec.parse(value as string));
   }
-  return decoderFor(family, transport);
+  return decoderFor(
+    family,
+    transport,
+    `${label} (${column.pgType} in the metadata artifact)`,
+  );
 }
 
 /** Families whose transported value is an object rather than a primitive —
@@ -234,7 +239,12 @@ function buildProjection(
         ? sql`${expr} as ${sql(alias)}`
         : sql`${constant(alias)}::text, ${expr}`,
     );
-    const decode = valueDecoder(ctx, column, transport);
+    const decode = valueDecoder(
+      ctx,
+      column,
+      transport,
+      `${scope.model.key}.${prop}`,
+    );
     projection.plan.props[alias] = decode === undefined &&
         objectCarried(column.decode)
       ? { kind: 'value', alias, decode, shared: true }

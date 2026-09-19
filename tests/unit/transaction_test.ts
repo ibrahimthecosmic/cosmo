@@ -96,6 +96,22 @@ test('transaction: the retry plan and its defaults', () => {
     !defaults.on(new Error('nope'), 1),
     '…and nothing else does',
   );
+  // A cached plan invalidated by an `ALTER COLUMN … TYPE`: the body never
+  // ran, and re-running it re-prepares the statement.
+  const stalePlan = Object.assign(new Error('cached plan must not change'), {
+    name: 'PostgresError',
+    code: '0A000',
+    routine: 'RevalidateCachedQuery',
+  });
+  assert(defaults.on(stalePlan, 1), 'default predicate: a stale plan retries');
+  assert(
+    !defaults.on(
+      Object.assign(new Error('x'), { code: '0A000', routine: 'other' }),
+      1,
+    ),
+    '…only from RevalidateCachedQuery',
+  );
+  assert(!defaults.on(null, 1), '…and a non-object is not one');
   const fixed = retryPlan({ delay: 25 });
   assertEq(fixed.delay(1), 25, 'a number delay is constant');
   assertEq(fixed.delay(4), 25, '…at every attempt');

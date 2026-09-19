@@ -54,6 +54,7 @@ export {
   NotFoundError,
   NotNullViolationError,
   QueryCancelledError,
+  SchemaDriftError,
   UniqueViolationError,
   ValidationError,
   VersionConflictError,

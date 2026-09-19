@@ -3,6 +3,7 @@
 // eviction, LRU, single flight and clearing. Pure: the live engine is a
 // fake host here, and the e2e suite pins the real one against Postgres.
 import { test } from '../runtime.ts';
+import process from 'node:process';
 import { assert, assertEq, assertThrowsMessage } from './util.ts';
 import { literalKey } from '../../src/client/cache.ts';
 import type { TableReg } from '../../src/client/matcher.ts';
@@ -308,6 +309,29 @@ test('read cache: a failed statement admits nothing and rejects both', async () 
   assertEq(caught, 2, 'the error reaches the leader and the rider');
   assertEq(cache.stats.entries, 0, 'an error is not an answer');
   assertEq(host.deregistered.length, 1, 'the registration was released');
+});
+
+test('read cache: a failed statement nobody joined is not an unhandled rejection', async () => {
+  const { cache } = store();
+  const boom = new Error('nope');
+  const unhandled: unknown[] = [];
+  const listener = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', listener);
+  try {
+    let caught: unknown;
+    try {
+      await cache.read('k', 1000, tablesOf, () => Promise.reject(boom));
+    } catch (error) {
+      caught = error;
+    }
+    assertEq(caught, boom, 'the caller gets the error');
+    // Unhandled rejections are reported after the microtask queue drains.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEq(unhandled.length, 0, 'and nobody else does');
+  } finally {
+    process.off('unhandledRejection', listener);
+  }
 });
 
 test('read cache: the cap evicts the least recently used', async () => {

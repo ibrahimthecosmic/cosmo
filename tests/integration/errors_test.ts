@@ -18,6 +18,7 @@ import {
   ForeignKeyError,
   NotFoundError,
   NotNullViolationError,
+  SchemaDriftError,
   UniqueViolationError,
 } from '../../src/mod.ts';
 import {
@@ -266,18 +267,25 @@ test('errors: typed database errors', async (t) => {
       });
 
       await t.step(
-        'unlisted codes pass through as the driver error',
+        "unlisted codes pass through; drifted identifiers are cosmo's",
         async () => {
+          // Raw SQL keeps the driver's error: the identifiers are the
+          // caller's own (specs/errors.md non-goals).
           const raw = await thrown(() =>
             client.$execute`select * from no_such_table`
           );
           assert(raw.name === 'PostgresError', 'driver error');
           assertSame(raw.code, '42P01', 'code');
-          // A bad expression inside a cosmo query: not a listed class either.
+          // Inside a cosmo query the identifiers come from the artifact, so
+          // 42703 means drift and is mapped (specs/errors.md "Schema
+          // drift"); the dedicated step at the end of this file covers the
+          // resolution rules.
           await admin.unsafe(`ALTER TABLE labels RENAME COLUMN name TO label`);
           const drift = await thrown(() => client.label.findMany());
-          assert(drift.name === 'PostgresError', 'undefined column passes');
+          assert(drift instanceof SchemaDriftError, 'a SchemaDriftError');
           assertSame(drift.code, '42703', 'code');
+          assertSame(drift.model, 'label', 'the model');
+          assertSame(drift.prop, 'name', 'the property the artifact declares');
           await admin.unsafe(`ALTER TABLE labels RENAME COLUMN label TO name`);
         },
       );
@@ -392,6 +400,91 @@ test('errors: typed database errors', async (t) => {
         assertSame(failure.index, 1, 'row index');
         await new Promise<void>((resolve) => stream.on('finish', resolve));
       });
+
+      // Last: the schema moves under the running client
+      // (specs/errors.md "Schema drift"). Everything above ran against the
+      // whole fixture; these two statements take a column and a table away.
+      await t.step(
+        'schema drift: the artifact names what is gone',
+        async () => {
+          // `parent_id` is a comments-only column name in this fixture, so the
+          // resolution is unambiguous both ways round; `content`, which
+          // articles' shadow table also has, is the ambiguous case the unit
+          // suite pins.
+          await admin`alter table comments drop column parent_id`;
+          const caught = async (run: () => Promise<unknown>) => {
+            try {
+              await run();
+            } catch (error) {
+              return error as Loose;
+            }
+            throw new Error('expected a failure');
+          };
+
+          const direct = await caught(() =>
+            client.comment.findMany({ where: { id: 1 } })
+          );
+          assert(
+            direct instanceof SchemaDriftError,
+            `a SchemaDriftError, got ${direct?.constructor?.name}`,
+          );
+          assertSame(direct.code, '42703', 'the SQLSTATE');
+          assertSame(direct.model, 'comment', 'the model');
+          assertSame(direct.prop, 'parentId', 'the property');
+          assertSame(direct.column, 'parent_id', 'the database column');
+          assert(
+            direct.message.includes('comment.parentId'),
+            `the message names it, got ${direct.message}`,
+          );
+          assert(
+            direct.message.includes('cosmo pull') &&
+              direct.message.includes('cosmo generate'),
+            'and carries the hint',
+          );
+
+          // Through an include the column belongs to another model than the
+          // op's, and the alias in the server's message (`t1`) names nothing:
+          // the artifact is what resolves it.
+          const included = await caught(() =>
+            client.user.findMany({
+              where: { id: 1 },
+              include: { Comments: true },
+            })
+          );
+          assert(
+            included instanceof SchemaDriftError,
+            `include: a SchemaDriftError, got ${included?.constructor?.name}`,
+          );
+          assertSame(included.model, 'comment', "the include's model");
+          assertSame(
+            included.prop,
+            'parentId',
+            'resolved through the artifact',
+          );
+
+          // A table that is gone entirely.
+          await admin`drop table page_views`;
+          const table = await caught(() => client.pageView.findMany({}));
+          assert(
+            table instanceof SchemaDriftError,
+            `42P01: a SchemaDriftError, got ${table?.constructor?.name}`,
+          );
+          assertSame(table.code, '42P01', 'the SQLSTATE');
+          assertSame(table.relation, 'public.page_views', 'the relation');
+          assertSame(table.model, 'pageView', 'resolved to its model');
+
+          // Raw SQL is the caller's own identifiers: it keeps the driver's
+          // error, exactly as specs/errors.md says.
+          const raw = await caught(() =>
+            client.$execute`select gone from users`
+          );
+          assert(
+            !(raw instanceof CosmoError),
+            `$execute passes through, got ${raw?.constructor?.name}`,
+          );
+          assertSame(raw.code, '42703', "the driver's own error");
+        },
+      );
 
       await client.$disconnect();
       await sql.end();

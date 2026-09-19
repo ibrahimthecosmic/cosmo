@@ -228,6 +228,18 @@ test('M4 live queries', async (t) => {
       const sql = postgres(url, {
         max: 1,
         debug: (_connection: unknown, query: string) => {
+          // The engine probes `pg_publication_rel` once per table per
+          // transport session to catch a table dropped out of a table-list
+          // publication while live (specs/subscriptions.md "Schema drift
+          // while live"). It rides the caller's pool, so it shows up here,
+          // but it is not part of what any pin below measures: those are
+          // about the read path's statement economy — one statement per
+          // refresh, twins coalescing, a refresh reusing the compiled text.
+          // Excluded for the same reason the array-type fetch is warmed
+          // away below; the check itself is pinned in subscription_test.ts
+          // ("subscription-setup: a recreated table under a running
+          // client").
+          if (query.includes('pg_publication_rel')) return;
           statements++;
           lastStatement = query;
         },
@@ -818,9 +830,13 @@ test('M4 live queries', async (t) => {
           select: { id: true, slug: true },
           subscribe: true,
         }));
-        const initial = await translated.next('data');
+        // Two independent subscriptions' first reads race each other on the
+        // pool, so either `data` can land first and the second wait would
+        // miss an emission that already happened. `seen()` is the wait that
+        // cannot: it takes the emission itself, past or future.
+        const initial = await translated.seen('data');
         assert(initial.args[0].title === 'Halo', 'bn title');
-        await untranslated.next('data');
+        await untranslated.seen('data');
 
         await admin`update articles_i18n set title = 'Halo!'
                     where article_id = 1 and lang = 'bn'`;

@@ -43,7 +43,12 @@ Three things have to be true before the first `subscribe`:
 The client verifies the publication lazily, on the first live query, and fails
 with the exact command to run if it is missing or does not cover the model's
 table. It never creates or alters one: that needs privileges a runtime should
-not hold.
+not hold. Membership follows the table, not its name: a migration that drops and
+recreates a table takes it out of the publication, and live queries already open
+on it receive nothing until it is back (reads keep working). A new `subscribe`
+on such a table fails with the same command; `cosmo migrate` runs the reconcile
+for you after applying ([migrations](migrations.md)), and the open queries
+resume with the next change.
 
 You do not normally pass the publication name to `createClient`: it comes from
 the artifact `cosmo generate` emitted, which took it from `cosmo.json`. Set

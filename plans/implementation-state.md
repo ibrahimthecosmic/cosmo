@@ -217,6 +217,148 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## Schema drift under a live client (2026-09-18)
+
+The fifth lens, and the first pointed at **time** rather than shape: every
+earlier round handed cosmo a schema and read what came out, but nothing had ever
+changed a table _while the client was running_. The metadata artifact is a
+snapshot, the compiler caches statements built from it, logical replication
+keeps streaming, and the read cache, the matcher and the relay all hold state
+derived from it — so a migration applied under a live app is the one event that
+puts all of them out of date at once. One scratch schema, DDL on an admin
+connection while subscriptions were live, ~20 changes (column added in three
+forms, dropped, retyped, renamed; table renamed, dropped and recreated; enum
+label added and renamed; NOT NULL added; DEFAULT dropped; unique dropped;
+replica identity changed; `cosmo migrate` under a running app; the relay in
+matching mode under all of it).
+
+What held is most of it, and each was a live suspicion:
+
+- **A column added** — nullable, with a default, NOT NULL with a default —
+  changes nothing: live queries keep emitting, the pgoutput relation message
+  carries the extra column harmlessly, `select` of the old columns still
+  compiles, and `insert … returning *` keeps working because the driver
+  re-describes its prepared statement.
+- **A column dropped is loud, never silent**: the subscription emits `error` on
+  every refresh (`refreshErrors` counts it) and a subscription whose `select`
+  avoids the column keeps refreshing. (What that error _said_ is the one thing
+  this round changed about it — see `SchemaDriftError` below.) The **matcher's
+  replica-identity drift warning** fires exactly as `specs/subscriptions.md`
+  promises when a FULL table goes DEFAULT, and the table degrades to level 1
+  rather than under-invalidating.
+- **An enum label added** works everywhere (read, `where`, `in`, `create`,
+  `groupBy`) because payload validation is opt-in; a label renamed away is a
+  typed `DataError`. **NOT NULL added** and **DEFAULT dropped** surface as
+  `NotNullViolationError`, a narrowed type as `DataError`.
+- **A table renamed** takes its live queries quiet (nobody watches the new
+  relation) but every read fails loudly (`42P01`, now a `SchemaDriftError`), so
+  it cannot be missed. Quiet-but-unreadable is an acceptable pair; quiet-and-
+  readable is not, which is what the recreated-table case below turned out to
+  be.
+- **The relay** survives DDL untouched: `specs/relay.md`'s "relations are per
+  frame" holds, and an eq column changing type (`int4 → int8 → numeric`) keeps
+  matching because both sides canonicalize through the same function.
+- **`cosmo migrate` under a running app** applies, re-pulls and reports the
+  artifact verdict exactly as `specs/migrations.md` says, and the read cache's
+  staleness stays inside the bound `specs/read-cache.md` sets (a DDL is not a
+  replicated change, so an entry lives until a DML on the table evicts it or the
+  TTL expires).
+
+Six things did not hold, and all six landed the same day (**B58–B63** in
+`plans/backlog.md`; one more, **B79**, belongs to the driver fork). What the
+builds settled:
+
+- **A stored promise that only one caller awaits still needs a handler**. The
+  read cache's single-flight promise rejected on a failed statement whether or
+  not a joiner existed, so any error on a cached model — a drifted column, a
+  value out of range, a dropped connection — was an unhandled rejection, which
+  under Node's default policy kills the process. It was not a drift bug at all;
+  drift is what found it. The fix is one `rows.catch(() => {})`, and the rule
+  generalizes: **a promise kept in a map for other callers is not the same
+  object as the one you return.**
+- **Publication membership follows the OID, not the name**. `DROP TABLE` +
+  `CREATE TABLE` — a table rebuild, which migrations do — silently removes a
+  table from a table-list publication. The running client never noticed: the
+  unpublished set was read once at transport start, so its subscriptions on that
+  table emitted their initial data and then nothing, forever, while plain reads
+  kept working. Only a fresh client got the loud error. The **runtime** now
+  re-checks a table the stream has not named since start (one catalog statement
+  per such registration, none once a change on the table has streamed), and
+  **`cosmo migrate` reconciles the publication in its hand-off**, so the state
+  the migration creates lasts one command. The lesson is the shape of the bug:
+  **a fact read once at start-up is a fact that can rot** — every such cache
+  needs either an invalidation or a re-check on use.
+
+  Where the check sits cost a round of measurement. Ordering the first read
+  _behind_ it — so a doomed subscription could never emit before the error — was
+  built and rejected: it puts every first subscription on a fresh client in its
+  own tick, and identical subscriptions created together stopped sharing one
+  statement, which `live_test.ts`'s late-joiner step caught (`+3` refreshes /
+  `+1` ride where `+2`/`+2` was pinned). The check now rides alongside the first
+  read. The cost of that choice is that the catalog statement lands wherever its
+  round trip finishes, which is inside whatever window a statement-count pin
+  happens to be measuring; the live matrix excludes it from the `debug` hook the
+  way it already warms the array-type fetch away, because those pins are about
+  the read path, not about every byte on the socket. A second, unrelated
+  fragility surfaced on the way: two subscriptions' first reads race each other,
+  and the i18n step waited for the second with `next()`, which only sees
+  emissions after the call — it passed on the order the engine happened to
+  produce. It uses `seen()` now.
+- **A type-level promise about the database needs a runtime defense**.
+  `UniqueWhere` says "exactly one row", the database dropped the constraint, and
+  `update({ where: { email } })` renamed three rows while returning one — the
+  worst possible combination, a silent multi-row write reported as a single-row
+  one. The singular verbs now write through
+  `… and (select count(*) from <sel>) = 1` over the CTE the addressing already
+  built (one uncorrelated count, no extra round trip), and the close reports
+  that count so the executor can tell a stale unique from a plain miss. **Where
+  the type layer asserts a database invariant, the statement should assert it
+  too** — that is the generalizable half.
+- **"Carried faithfully" is an assumption about the column's type**. The
+  `number` decode family had no decoder because int2/int4/float arrive as JS
+  numbers; after `ALTER COLUMN … TYPE bigint` the driver hands back its int8
+  form, a string, and every read returned `"7"` where the type promised `7` —
+  while `_sum`/`_avg` over the same column still returned numbers, so two
+  surfaces disagreed with no error anywhere. The family now takes a number or an
+  exactly representable integer string and names the drift for anything else.
+- **The first symptom of drift should not be a SQL alias**.
+  `column t0.body does not exist` tells a user nothing: they never wrote `t0`.
+  But cosmo compiles every identifier in its own statements from the artifact,
+  so `42703`/`42P01` cannot mean "bad query" — they mean artifact vs database.
+  `SchemaDriftError` resolves the server's name through the artifact (the op's
+  own model first, the rest as fallback for an `include`, an ambiguous name
+  reported as all candidates) and carries the `cosmo pull` + `cosmo generate`
+  hint. This is the one place the round **moved a contract**:
+  `specs/errors.md`'s "no wrapping of unknown SQLSTATEs" now has two exceptions,
+  with the reason written down. `$execute` stays raw — its identifiers are the
+  caller's.
+- **A cached plan is transaction-scoped state too**. `ALTER COLUMN … TYPE`
+  invalidates prepared statements; outside a transaction the driver re-prepares
+  and retries invisibly, but inside one it cannot, because the server aborts the
+  transaction first — so the caller got a raw `0A000` from a body that never
+  ran. `$transaction`'s default retry predicate now accepts it beside
+  `ConcurrencyError` (nothing executed, nothing committed, and the stale
+  statement is gone by then). **Filed on the fork, not fixed here**: when a
+  retry fails, `connection.js` reports the _original_ error, so a post-migration
+  data error (a value too long for the narrowed column) reads as a plan-cache
+  error. The one-line fix and its repro are **B79**.
+
+**Not built, deliberately**: a startup drift check (`$verify()` /
+`createClient({ verifySchema })`) reading `information_schema` once at connect.
+It is a second contract with its own questions (cost per boot, what to do during
+a partial rollout where failing loudly is worse than serving what still exists),
+and `SchemaDriftError` already turns the silent case into a named one. It is
+recorded as future work in `specs/errors.md`.
+
+**How to re-run the lens**: the drift scenarios now live in the suite —
+`subscription_test.ts` (recreated table under a live client), `migrate_test.ts`
+(the publication reconcile), `mutation_test.ts` (a unique the database no longer
+holds), `errors_test.ts` (dropped column and table, direct and through an
+include), `transaction_test.ts` (a cached plan a migration invalidated) and the
+unit pins in `decode_test.ts`, `errors_test.ts` and `read_cache_test.ts`. A new
+one starts the same way: build a client through the real pipeline, wait for a
+streaming walsender, then run DDL on a second connection while it is live.
+
 ## The schema-shape sweep (2026-09-17)
 
 The fourth lens on the same codebase, chosen because the third one paid: B49 was

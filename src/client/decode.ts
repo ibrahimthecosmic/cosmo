@@ -76,15 +76,53 @@ function listDecoder(inner: Decoder | undefined): Decoder | undefined {
   return nullSafe((value) => (value as unknown[]).map(inner));
 }
 
+/** The `number` family's guard. The artifact says int2/int4/float4/float8,
+ * so both transports hand back a JS number; a string means the column's type
+ * moved under the running client — `int4 → int8` is the common one, and the
+ * driver's int8 form is a string, which would silently reach the caller as
+ * `"41"` where the type layer promised `41` (specs/metadata.md "Drift
+ * defense"). A string that is an exactly representable integer is taken (the
+ * migration's values still fit); anything else — a value past 2^53, a
+ * fractional string, a type that is neither — names the drift instead of
+ * guessing. */
+function numberDecoder(label: string): Decoder {
+  return nullSafe((value) => {
+    if (typeof value === 'number') return value;
+    if (typeof value === 'string') {
+      const parsed = Number(value);
+      if (Number.isSafeInteger(parsed)) return parsed;
+    }
+    throw new CosmoError(
+      `cosmo: ${label} decodes as a number, but the database sent ${
+        describeValue(value)
+      } — the column's type changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``,
+    );
+  });
+}
+
+/** What arrived, for a decode error: the type, and a short form of the value
+ * when printing it helps (a string is the int8 case). */
+function describeValue(value: unknown): string {
+  return typeof value === 'string'
+    ? `the string ${JSON.stringify(value.slice(0, 40))}`
+    : `a ${typeof value}`;
+}
+
 /** Decoder for one column value on the given transport, or undefined when
- * the transported value is already the carrier. */
+ * the transported value is already the carrier. `label` names the column in
+ * a decode error (`model.prop`, with the type the artifact recorded). */
 export function decoderFor(
   family: DecodeFamily,
   transport: Transport,
+  label: string,
 ): Decoder | undefined {
   if (family.startsWith('scalarList:')) {
     return listDecoder(
-      decoderFor(family.slice('scalarList:'.length) as DecodeFamily, transport),
+      decoderFor(
+        family.slice('scalarList:'.length) as DecodeFamily,
+        transport,
+        label,
+      ),
     );
   }
   if (family.startsWith('range:')) {
@@ -92,6 +130,8 @@ export function decoderFor(
     return nullSafe((value) => parseRange(flavor, value as string));
   }
   switch (family) {
+    case 'number':
+      return numberDecoder(label);
     case 'bigint':
       return nullSafe((value) => BigInt(value as string));
     case 'date':
@@ -109,8 +149,8 @@ export function decoderFor(
       // (specs/extensible-scalars.md).
       return nullSafe((value) => JSON.parse(value as string));
     default:
-      // number/string/boolean/json/uuid/decimal/interval/time/enum:* are
-      // carried faithfully on both transports; geometry/geography project as
+      // string/boolean/json/uuid/decimal/interval/time/enum:* are carried
+      // faithfully on both transports; geometry/geography project as
       // GeoJSON jsonb on both, so they arrive parsed; opaque is text unless
       // a codec applies (compile.ts valueDecoder owns the lookup).
       return undefined;

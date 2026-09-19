@@ -7,7 +7,12 @@
 import type { Fragment, Sql } from 'postgres';
 import type { QueryEvent } from '../types/client.ts';
 import type { Ctx } from './context.ts';
-import { mapError, NotFoundError, VersionConflictError } from './errors.ts';
+import {
+  CosmoError,
+  mapError,
+  NotFoundError,
+  VersionConflictError,
+} from './errors.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import type { CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
@@ -100,7 +105,7 @@ export async function runStatement<T extends unknown[]>(
     rows = await awaitStatement<T>(statement, signal);
   } catch (raised) {
     failed = true;
-    error = mapError(core.schema, raised);
+    error = mapError(core.schema, raised, op.model);
   }
   const durationMs = performance.now() - started;
   const { statements } = core.counters;
@@ -228,7 +233,7 @@ export async function* runCursor(
     // one the hook and the caller both see.
     error = signal?.aborted === true
       ? signal.reason
-      : mapError(core.schema, raised);
+      : mapError(core.schema, raised, op.model);
     throw error;
   } finally {
     signal?.removeEventListener('abort', onAbort);
@@ -330,6 +335,22 @@ export async function executeSingular(
   validateChecks(compiled, row);
   const images = imagesOf(compiled, row);
   if (row.__found !== true) {
+    // The cardinality guard held the write back: the `UniqueWhere` addressed
+    // more than one row, so the database no longer holds those columns
+    // unique and the artifact says it does (specs/mutations.md "Singular
+    // cardinality"). Reported before the version conflict — a selector that
+    // no longer identifies a row is the more fundamental failure, and
+    // nothing was written either way.
+    const matched = Number(row.__matched);
+    if (matched > 1) {
+      // `__matched` rides the row only for a compiled singular mutation,
+      // which is exactly what carries `unique` (mutate.ts) — an absent
+      // count reads as NaN here and never enters this branch.
+      const named = compiled.unique!.join(', ');
+      throw new CosmoError(
+        `cosmo: ${op.model}.${op.verb} addressed ${matched} rows through \`${named}\`, which the metadata artifact records as unique — the database does not (a dropped constraint or index); nothing was written. Re-run \`cosmo pull\` + \`cosmo generate\``,
+      );
+    }
     // `__present` rides along only when `ifVersion` was given: the row is
     // there, its version is not the expected one
     // (specs/timestamps-versions.md).
