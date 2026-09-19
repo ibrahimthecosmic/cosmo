@@ -269,10 +269,10 @@ await client.post.update({
 }).catch(() => {});
 ```
 
-A few are refused at runtime that the type layer still accepts — a `groupBy`
-ordering by a column it did not group by is the current one. SQL answers that
-with a bare `42803` naming the column and nothing about `by`; cosmo says which
-clause and which list:
+A `groupBy` that orders by a column it did not group by is refused by both: the
+type layer flags the key, and a query that arrives untyped meets the runtime
+check. SQL answers it with a bare `42803` naming the column and nothing about
+`by`; cosmo says which clause and which list:
 
 ```ts
 // cosmo: post: `orderBy.slug` is not one of the grouped columns (authorId) —
@@ -281,6 +281,7 @@ clause and which list:
 await client.post.groupBy({
   by: ['authorId'],
   _count: true,
+  // @ts-expect-error
   orderBy: { slug: 'asc' },
 }).catch(() => {});
 ```

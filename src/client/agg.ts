@@ -262,8 +262,8 @@ export function compileLiveAggregate(
 
 /** A groupBy's row-level vocabulary is its `by` columns: SQL admits nothing
  * else outside an aggregate, and says so as a bare 42803 naming the column
- * with no hint that `by` is what it is missing from. `Having` blocks non-`by`
- * scalars in the type layer already; `OrderByGroupBy` does not, and neither
+ * with no hint that `by` is what it is missing from. `Having` and
+ * `OrderByGroupBy` block non-`by` scalars in the type layer, and neither
  * reaches a caller coming through plain JS. */
 function groupedOnly(
   scope: Scope,

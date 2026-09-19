@@ -1134,6 +1134,42 @@ void client.comment.groupBy({
     content: { contains: 'x' },
   },
 });
+// orderBy (B80): a plain column only where it is grouped, like having — the
+// runtime refuses the rest (agg.ts#groupedOnly) — while the aggregate blocks
+// order by any column their aggregate takes. The never-block is a marker
+// type, not `never`: under `never` the `'asc'` literal widened during
+// inference, Q fell back to its constraint, and every column passed.
+void client.comment.groupBy({
+  by: ['articleId'],
+  _count: true,
+  orderBy: { articleId: 'desc', _count: { content: 'asc' } },
+});
+void client.comment.groupBy({
+  by: ['articleId', 'userId'],
+  orderBy: { userId: { dir: 'asc', nulls: 'first' } },
+});
+void client.comment.groupBy({
+  by: ['articleId'],
+  orderBy: {
+    // @ts-expect-error content is not in `by` — ORDER BY takes grouped columns and aggregates only
+    content: 'asc',
+  },
+});
+void client.comment.groupBy({
+  by: ['articleId', 'userId'],
+  orderBy: {
+    userId: 'asc',
+    // @ts-expect-error one ungrouped key among grouped ones is caught at that key
+    content: 'desc',
+  },
+});
+const _b80: GroupByQuery<CommentM, 'articleId'> = {
+  by: ['articleId'],
+  orderBy: {
+    // @ts-expect-error the query type narrows orderBy to `by` on its own
+    content: 'asc',
+  },
+};
 void client.comment.groupBy({
   // @ts-expect-error empty `by` is rejected — GROUP BY () is aggregate()'s job
   by: [],

@@ -265,7 +265,7 @@ export type GroupByQuery<
   & {
     by: [By, ...By[]]; // non-empty: GROUP BY () is aggregate()'s job
     having?: Having<Model, By>;
-    orderBy?: OrderByGroupBy<Model>;
+    orderBy?: OrderByGroupBy<Model, By>;
   };
 
 // Mutations split singular vs bulk (specs/mutations.md): singular forms are
