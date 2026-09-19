@@ -285,7 +285,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   failure instead of the scheme. `client.nope.findMany` is a `TypeError` where a
   proxy could name the model.
 
-### B73 — `LangLive` walks the whole-schema relation closure even when nothing is translated (landed 2026-09-20; the translated half moved to B74)
+### B73 — `LangLive` walks the whole-schema relation closure even when nothing is translated (landed 2026-09-20, `f81422f`; the translated half moved to B74)
 
 - **What a user hit:** the first query on any model paid a type-level walk of
   every model's adjacency, whether anything was translated or not. On
@@ -335,7 +335,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   `Adjacent`: 360K / 1.27M / 4.78M for the first query of a schema with one
   translated model. The nominal index fixes both.
 
-### B75 — the `createClient<Models>({…})` call costs ~1.4K instantiations per model (closed 2026-09-20 without a change)
+### B75 — the `createClient<Models>({…})` call costs ~1.4K instantiations per model (closed 2026-09-20 without a change, `5e16d98`)
 
 - **What was filed:** 87K → 274K instantiations at 50 → 200 tables, ~1.0 s of an
   8.9 s check, blamed on `ModelsCombined`, `CustomConfig` and `ScalarsOption`,

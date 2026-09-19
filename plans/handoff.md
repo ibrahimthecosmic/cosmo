@@ -1,23 +1,26 @@
-# Agent handoff — cosmo, updated 2026-09-19
+# Agent handoff — cosmo, updated 2026-09-20
 
 Work the branches ONE AT A TIME from the main session (no parallel agents — they
 share one Postgres and the scratch-DB names collide).
 
-**`main` is at the merge of `drift-fixes`, B79 and `read-intake`, fully green**
-— the whole gate ran on the merged tree: `deno task test:coverage` 497 passed /
-0 failed with all 56 gated files covered, the Node suite 1016 passed,
+**`main` is at the merge of `drift-fixes`, B79, `read-intake` and `type-cost`.**
+The whole gate last ran on the read-intake merge: `deno task test:coverage` 497
+passed / 0 failed with all 56 gated files covered, the Node suite 1016 passed,
 `check:docs` 178 snippets in 23 guides, `test:workers`, `bun test tests/unit/`
-425, `tsc`, lint, fmt. **It is not pushed**: `origin/main` is **30 commits**
-behind on purpose, so main goes up as one coherent state rather than CI running
-on intermediate ones. The fork (`../postgres`) **is** pushed, at `52ef1bd` / tag
-`v3.8.3`.
+425, `tsc`, lint, fmt. `type-cost` changed no runtime file — the type layer,
+`bench/`, CI, docs — so it ran the type-level gates (`deno task check`,
+`deno check tests/`, `check:docs`, the Node build, lint, fmt, and the new
+`bench:types`), and the runtime suites stand as they were. **It is not pushed**:
+`origin/main` is **35 commits** behind on purpose, so main goes up as one
+coherent state rather than CI running on intermediate ones. The fork
+(`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
 
 | branch        | state                                                             |
 | ------------- | ----------------------------------------------------------------- |
 | `drift-fixes` | **merged** (`cfd1bf2`); B79 followed (`2b2d4ca`)                  |
 | `read-intake` | **merged** (`f4bb035`) — B64–B69, minus the two items named below |
-| `type-cost`   | **next**; still at `c36fbc9`, nothing committed                   |
-| `relay-ha`    | untouched, off `082ca96` (pre-v0.9.0), 8 commits, last is WIP     |
+| `type-cost`   | **merged** (`1b2682f`) — B73 landed, B75 closed, B74 re-scoped    |
+| `relay-ha`    | **next**; off `082ca96` (pre-v0.9.0), 8 commits, last is WIP      |
 
 `relay-ha` still predates the v0.9.0 release commit, so **rebase it onto main
 before finishing it** — that is what made `read-intake` tractable (its file
@@ -77,55 +80,30 @@ Two things worth carrying forward about how it went:
   B65's `take`/`skip` rule meeting code that predates it. Run the e2e suite on a
   branch before believing the unit suite.
 
-## `type-cost` — B73/B75, NEXT, NOTHING COMMITTED
+## `type-cost` — MERGED, and what it left open
 
-Worktree `.claude/worktrees/type-cost`, branch at `c36fbc9` — that is an old
-`main` commit, so the branch carries none of its own work. **Rebase onto main
-before starting** (it predates both merges). Full detail: `plans/backlog.md` B73
-and B75.
+Merged as `1b2682f`. The round is written up in `plans/implementation-state.md`
+as "What the type layer costs, measured". Its lasting product is
+**`bench/types.ts`** (`deno task bench:types`), the first bench that gates:
+instantiation ceilings on a generated 200-table schema, run by CI's check job.
+`--tables=N --translated=T` measures one schema ad hoc; `--emit=DIR --step=S`
+writes the fixture out for a `tsc --generateTrace` run. Nobody has to rebuild a
+generator in /tmp again.
 
-This one is a `src/types/` change, so it runs the **probe → fix → pin** loop and
-lands its pins in `tests/type-tests.ts` — and it is measured, not argued.
+- **B73 landed** for every schema without a translated model: the first query on
+  200 tables went 346K -> 34K instantiations.
+- **B75 closed without a change**: linear, paid once per program, and the guard
+  it proposed cannot skip the scan it was meant to avoid.
+- **B74 is the open item, and now the cap risk.** Two costs are the same
+  structural `RegisteredKey` scan: including a hub (4.56M instantiations at 800
+  tables) and the `lang` closure of any schema with a translated model (4.78M at
+  800 — 4 % under the 5M cap, in a 64-second check). The fix on file is nominal
+  matching: `pull` emits a table-identity brand on each base, and `Registered` /
+  `Adjacent` read a reverse index built once per registry. Medium effort; it
+  changes every emitted base file. When it lands, lower the ceilings — the
+  report flags one that sits far above its count.
 
-Two conclusions already bought with probes, worth keeping:
-
-- **B73's fix is the short-circuit, not the reversal.** The reversed closure
-  expansion is 2.8× cheaper per round but 2.4× worse at the fixed point, so keep
-  `[TranslatedKeys<M>] extends [never]` only and drop the reversal. Probed
-  effect of the short-circuit alone: **303K → 57K instantiations at 200 tables
-  (−81 %)**, free for every untranslated schema. Still to build.
-- **B75's premise is wrong for the measured schema.** The 200-table fixture has
-  139 Opaque columns, so the `[CustomModels<M>] extends [never]` guard on
-  `scalars` never fires. Re-scope it — either reduce what the scan itself costs,
-  or drop the item and record why it was dropped. Do not build the guard as
-  written.
-
-**Still owed either way: the `bench/` type-perf regression pin** — a generated
-N-model registry checked with `tsc --extendedDiagnostics`, asserting an
-instantiation ceiling, sitting in `bench/` beside the timing groups and
-deterministic enough to gate like `bench:sizes`. The repo has no such probe
-today, which is why B73's numbers had to be produced by hand.
-
-**The probes and the N-model generator were in a /tmp scratchpad and are gone —
-regenerate them.** The recipe: cold-check with a throwaway `DENO_DIR` (a warm
-`deno task check` is ~1 s and meaningless), and for root-causing run tsc
-directly —
-
-```
-node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext \
-  --moduleResolution nodenext --allowImportingTsExtensions \
-  --rewriteRelativeImportExtensions --skipLibCheck --extendedDiagnostics \
-  --generateTrace <dir> tests/type-tests.ts
-```
-
-TS2589 fires at 5M instantiations. Re-measure the baseline **in the same
-session** (set the change aside, time HEAD, restore) rather than trusting a
-number written down earlier, and keep the machine idle — a concurrent
-`test:coverage` run adds ~1.5 s. The head-room number that motivates B73: ~1.2M
-instantiations at 400 models, **~4.8M at 800, so a hub-shaped 800-table schema
-hits the 5M cap on its first query.**
-
-## `relay-ha` — 7 good commits + a WIP fix, UNTOUCHED
+## `relay-ha` — 7 good commits + a WIP fix, NEXT
 
 All gates passed at `7ac688f`. Then a defect turned up on review and the fix is
 the WIP commit `0923bdf`.
@@ -148,9 +126,9 @@ its implementation-state section; re-run gates.
 
 ## Merge order for what is left
 
-type-cost -> relay-ha. Each appends to plans/implementation-state.md; expect a
-trivial conflict there. Run the full coverage gate ONCE on the merged result,
-serially:
+Only relay-ha is left. It appends to plans/implementation-state.md; expect a
+trivial conflict there. Then run the full coverage gate ONCE on the merged
+result, serially — the first full runtime gate since read-intake's merge:
 `COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres
 deno task test:coverage`
 Never edit `src/` while `test:coverage` runs — it drops the file from the lcov
