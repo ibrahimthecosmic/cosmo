@@ -98,19 +98,32 @@ interface Retry {
   on: (error: unknown, attempt: number) => boolean;
 }
 
-/** A prepared statement whose result type changed under it: Postgres raises
- * `0A000` from `RevalidateCachedQuery` when a column a cached plan projects
- * has been altered (`ALTER COLUMN … TYPE` — an ordinary migration). Outside a
- * transaction the driver re-prepares and retries it invisibly; inside one it
- * cannot, because the server has already aborted the transaction, and the
- * whole body has to run again. Nothing executed and nothing committed, and
- * the driver dropped the stale statement on its own failed retry, so the next
- * attempt re-prepares — retryable in exactly the sense a serialization
- * failure is (specs/transactions.md "Retry"). */
-function staleCachedPlan(error: unknown): boolean {
+/** `0A000` from `RevalidateCachedQuery` — what Postgres raises when a column
+ * a cached plan projects has been altered under it. */
+function revalidated(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const wire = error as { code?: unknown; routine?: unknown };
   return wire.code === '0A000' && wire.routine === 'RevalidateCachedQuery';
+}
+
+/** A prepared statement whose result type changed under it
+ * (`ALTER COLUMN … TYPE` — an ordinary migration). Outside a transaction the
+ * driver re-prepares and retries it invisibly; inside one it cannot, because
+ * the server has already aborted the transaction, and the whole body has to
+ * run again. Nothing executed and nothing committed, and the driver dropped
+ * the stale statement on its own failed retry, so the next attempt
+ * re-prepares — retryable in exactly the sense a serialization failure is
+ * (specs/transactions.md "Retry").
+ *
+ * It is read one level down as well as at the top. The driver's own retry is
+ * the thing that fails inside a transaction, and from fork 3.8.3 a failed
+ * retry reports the error *it* hit — `25P02`, the aborted transaction —
+ * keeping the plan-cache error as `cause` (`../postgres/FORK.md`). The
+ * statement that was never prepared still raises it directly, so both
+ * spellings mean the same thing here. */
+function staleCachedPlan(error: unknown): boolean {
+  if (revalidated(error)) return true;
+  return revalidated((error as { cause?: unknown } | null)?.cause);
 }
 
 const RETRYABLE = (error: unknown) =>

@@ -510,9 +510,20 @@ test('M3 transactions', async (t) => {
           const raw = await client
             .$transaction((tx: Loose) => read(tx))
             .catch((error: Loose) => error);
-          assertSame(raw.code, '0A000', 'the driver reports the stale plan');
+          // The driver retried on its own and that retry could not succeed
+          // — the server had already aborted the transaction. Fork 3.8.3
+          // reports what the retry hit and keeps the trigger as `cause`,
+          // so the plan-cache error reads one level down (FORK.md; before
+          // 3.8.3 the trigger was reported in its place, which hid any
+          // error the retry ran into).
+          assertSame(raw.code, '25P02', 'the retry hit the aborted block');
           assertSame(
-            raw.routine,
+            raw.cause.code,
+            '0A000',
+            'and the stale plan is the cause it kept',
+          );
+          assertSame(
+            raw.cause.routine,
             'RevalidateCachedQuery',
             'from plan revalidation',
           );

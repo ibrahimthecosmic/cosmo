@@ -181,11 +181,15 @@ overload.
   driver re-prepares and retries that invisibly; inside one it cannot, because
   the server aborts the transaction first, so the body has to run again — and it
   is sound to: the statement never executed, nothing committed, and the stale
-  plan is gone from the connection by then. `attempt` is the 1-based number of
-  the attempt that just failed, so a predicate can narrow with the budget it has
-  left. Without `retry`, a transaction is one attempt and the error surfaces as
-  the driver's — a deploy that alters a column's type while instances are
-  running is the case for turning `retry` on.
+  plan is gone from the connection by then. The driver's failed retry is what
+  reaches the caller, and it reports the error _it_ hit — `25P02`, the aborted
+  block — with the plan-cache error as `cause` (`../postgres/FORK.md`, fork
+  3.8.3). The predicate reads both spellings: at the top, which is what an
+  unprepared statement raises, and one level down under `cause`. `attempt` is
+  the 1-based number of the attempt that just failed, so a predicate can narrow
+  with the budget it has left. Without `retry`, a transaction is one attempt and
+  the error surfaces as the driver's — a deploy that alters a column's type
+  while instances are running is the case for turning `retry` on.
 
 Every attempt is a whole transaction: its own `BEGIN` with the same options, its
 own `SET LOCAL` timeouts, a fresh `BaseClient` over the connection `sql.begin`

@@ -112,6 +112,27 @@ test('transaction: the retry plan and its defaults', () => {
     '…only from RevalidateCachedQuery',
   );
   assert(!defaults.on(null, 1), '…and a non-object is not one');
+  // Inside a transaction the driver's own retry is what fails, and from
+  // fork 3.8.3 a failed retry reports the error it hit and keeps the
+  // trigger as `cause` — the same condition, one level down.
+  assert(
+    defaults.on(
+      Object.assign(new Error('current transaction is aborted'), {
+        code: '25P02',
+        routine: 'exec_parse_message',
+        cause: stalePlan,
+      }),
+      1,
+    ),
+    '…or as the cause of the error the driver\u2019s retry hit',
+  );
+  assert(
+    !defaults.on(
+      Object.assign(new Error('x'), { code: '25P02', cause: new Error('y') }),
+      1,
+    ),
+    '…but any cause will not do',
+  );
   const fixed = retryPlan({ delay: 25 });
   assertEq(fixed.delay(1), 25, 'a number delay is constant');
   assertEq(fixed.delay(4), 25, '…at every attempt');
