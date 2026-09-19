@@ -217,6 +217,26 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## What the 2026-09-18 round left open: B80, B68's relation half, B74 (2026-09-20)
+
+Three items the round's branches filed or left on purpose, taken one at a time
+after `relay-ha` merged: B80 and B68 finish the intake work `read-intake`
+started, and B74 is the cap risk `type-cost` measured.
+
+**B80 — groupBy's `orderBy` in the type layer** (`e88c665`). The runtime has
+refused an ungrouped `orderBy` column since B69; the types now do too, by the
+same parameter intersection `having` uses. The build found that the obvious
+spelling fails silently: with `never` blocking the ungrouped keys, the client's
+Q inference fell back to its constraint for **every** `orderBy`, grouped keys
+included — the `'asc'` literal widens to `string` under a `never` contextual
+type, and the widened candidate fails the constraint. A marker type keeps the
+literal. The general lesson, worth checking wherever a parameter intersection
+re-checks a member against the inferred Q: **a `never` block is safe only where
+the values it sees are not literals the constraint depends on** — `having`'s
+operator objects are, `orderBy`'s `'asc'` is not. The probe that finds it is
+cheap: read `Q['by']` back from the call's return type; the wide constraint
+tuple instead of `['articleId']` is the fallback.
+
 ## What the type layer costs, measured (backlog B73–B75, 2026-09-20)
 
 The first round about the type layer's _cost_ rather than its behaviour. The

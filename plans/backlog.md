@@ -405,7 +405,7 @@ saw the condition move from the top-level error to `cause`, and B63's retry
 would have gone quiet had the pin been bumped without it. The predicate reads
 both spellings and both are pinned; `specs/transactions.md` "Retry" says so.
 
-### B80 — `OrderByGroupBy` is not restricted to the `by` columns
+### B80 — `OrderByGroupBy` is not restricted to the `by` columns (landed 2026-09-20, `e88c665`)
 
 - **What a user hits:**
   `groupBy({ by: ['authorId'], orderBy: { title: 'asc' } })` type-checks.
@@ -421,6 +421,17 @@ both spellings and both are pinned; `specs/transactions.md` "Retry" says so.
   (`src/client/agg.ts#groupedOnly`): the compiler now refuses an ungrouped
   column in either clause, so this is the type layer catching up with the
   runtime, not an unguarded hole.
+- **Landed:** `OrderByGroupBy<Model, By>` picks the scalar half to `By` and
+  blocks every other scalar; `GroupByQuery` passes its `By`, and the client
+  re-checks `orderBy` against the query's actual `by` beside `having`. **The
+  block is a marker type, not `never`** — probed: while the client infers Q, a
+  key of the block reads its property type, and under `never` the `'asc'`
+  literal widens to `string`, the candidate fails Q's constraint, Q falls back
+  to it (every column grouped) and the check passes anything. `having` survives
+  `never` because its values are operator objects. Pinned in
+  `tests/type-tests.ts` both ways, each pin checked against the regression it
+  guards; `docs/errors.md` had named this as the one case the types miss, and
+  its snippet now carries the `@ts-expect-error`.
 
 ## Schema-shape sweep (assessment 2026-09-17; all eight landed the same day)
 
