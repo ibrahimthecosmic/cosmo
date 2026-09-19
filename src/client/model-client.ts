@@ -853,8 +853,12 @@ export function buildModelClient(
     findMany: (raw: Rec = {}) => {
       const query = intake(model, 'findMany', raw);
       lockGuard('findMany', query);
-      pageMode(model, query);
+      // `stream` owns the pagination keys before the mode rule does: a
+      // streamed read paginates with none of them, so "`take` needs a
+      // `cursor`" would send the caller to add one and fail again on the
+      // cursor. `rowStream` names `stream` as the conflict and ends it.
       if (query.stream !== undefined) return rowStream(query);
+      pageMode(model, query);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'findMany');
       }
