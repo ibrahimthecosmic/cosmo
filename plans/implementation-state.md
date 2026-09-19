@@ -270,6 +270,22 @@ builds settled:
   the migration creates lasts one command. The lesson is the shape of the bug:
   **a fact read once at start-up is a fact that can rot** — every such cache
   needs either an invalidation or a re-check on use.
+
+  Where the check sits cost a round of measurement. Ordering the first read
+  _behind_ it — so a doomed subscription could never emit before the error — was
+  built and rejected: it puts every first subscription on a fresh client in its
+  own tick, and identical subscriptions created together stopped sharing one
+  statement, which `live_test.ts`'s late-joiner step caught (`+3` refreshes /
+  `+1` ride where `+2`/`+2` was pinned). The check now rides alongside the first
+  read. The cost of that choice is that the catalog statement lands wherever its
+  round trip finishes, which is inside whatever window a statement-count pin
+  happens to be measuring; the live matrix excludes it from the `debug` hook the
+  way it already warms the array-type fetch away, because those pins are about
+  the read path, not about every byte on the socket. A second, unrelated
+  fragility surfaced on the way: two subscriptions' first reads race each other,
+  and the i18n step waited for the second with `next()`, which only sees
+  emissions after the call — it passed on the order the engine happened to
+  produce. It uses `seen()` now.
 - **A type-level promise about the database needs a runtime defense**.
   `UniqueWhere` says "exactly one row", the database dropped the constraint, and
   `update({ where: { email } })` renamed three rows while returning one — the

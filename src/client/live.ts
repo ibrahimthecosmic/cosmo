@@ -830,9 +830,29 @@ export class LiveEngine {
       this.transport = undefined;
       throw error;
     });
+    // The check runs alongside the first read, not before it: ordering the
+    // read behind a catalog round trip would put every first subscription on
+    // a fresh client in its own tick, and identical subscriptions would stop
+    // sharing one statement (specs/subscription-index.md "Late joiners").
+    // The verdict is a loud error either way, which is all the contract
+    // promises.
+    const targets = recheck ? this.recheckTargets(query) : [];
     this.transport
-      .then(() => this.verifyPublished(query, recheck))
+      .then(() => this.verifyPublished(query, targets))
       .catch(onError);
+  }
+
+  /** The tables of one registration whose publication membership could have
+   * been lost since transport start: a table-list publication, a publishable
+   * model table, and no wire relation for it yet. A table the start-time
+   * check already found missing takes the older route below. Before `start()`
+   * lands there is nothing to re-check — that check covers every table. */
+  private recheckTargets(query: Registration): string[] {
+    if (!this.tableList) return [];
+    return [...query.tables.keys()].filter((key) =>
+      !this.streamed.has(key) && !this.missing.has(key) &&
+      this.infos.get(key)?.publishable === true
+    );
   }
 
   /** A model added after the last `subscription-setup` is not in a table-list
@@ -843,25 +863,30 @@ export class LiveEngine {
    *
    * Membership can also be lost after start: a table dropped and recreated
    * leaves a table-list publication, and nothing on the wire says so (its
-   * changes simply never arrive). So a subscription (`recheck`) on a table
-   * the stream has not named since start re-checks it too — one catalog
-   * statement per such registration, none once a change on the table has
-   * streamed, none for a read-cache footprint (specs/subscriptions.md "Schema
-   * drift while live"). */
+   * changes simply never arrive). So a subscription on a table the stream has
+   * not named since start re-checks it too (`targets`) — one batched catalog
+   * statement per registration, none once a change on the table has streamed,
+   * none for a read-cache footprint (specs/subscriptions.md "Schema drift
+   * while live"). */
   private async verifyPublished(
     query: Registration,
-    recheck: boolean,
+    targets: readonly string[],
   ): Promise<void> {
     const doubtful = [...query.tables.keys()].filter((key) =>
-      this.missing.has(key) ||
-      (recheck && this.tableList && !this.streamed.has(key) &&
-        this.infos.get(key)?.publishable === true)
+      this.missing.has(key)
     );
-    if (doubtful.length === 0) return;
-    const still = await this.unpublished(doubtful);
+    const asked = [...new Set([...doubtful, ...targets])];
+    if (asked.length === 0) return;
+    // One statement for the whole registration: a table per round trip on
+    // the caller's pool is what made this check both slow and impossible to
+    // place, and the answer is the same shape either way.
+    const gone = await this.unpublished(asked);
+    const still = new Set<string>();
     for (const key of doubtful) {
-      if (!still.has(key)) this.missing.delete(key);
+      if (gone.has(key)) still.add(key);
+      else this.missing.delete(key);
     }
+    for (const key of targets) if (gone.has(key)) still.add(key);
     if (still.size > 0) {
       const { publication } = this.options;
       throw new CosmoError(
