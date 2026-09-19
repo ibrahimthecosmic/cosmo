@@ -774,6 +774,55 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
           !plain.out.includes('subscription-setup'),
           'no publication, no reconcile',
         );
+
+        // A reconcile the *database* refuses reads the same way — the
+        // migration still applied, and the exit code is still its own.
+        // Publications are database-level objects, so the role that runs
+        // migrations often cannot touch them at all; the error that
+        // surfaces is the driver's, not one of ours.
+        const role = postgres(url, { prepare: false, onnotice: () => {} });
+        const roleUrl = new URL(url);
+        roleUrl.username = 'cosmo_nopub';
+        roleUrl.password = 'nopub';
+        try {
+          await role.unsafe(`DROP ROLE IF EXISTS cosmo_nopub`);
+          await role.unsafe(
+            `CREATE ROLE cosmo_nopub LOGIN PASSWORD 'nopub'`,
+          );
+          for (
+            const grant of [
+              'GRANT ALL ON SCHEMA public TO cosmo_nopub',
+              'GRANT ALL ON ALL TABLES IN SCHEMA public TO cosmo_nopub',
+              'GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO cosmo_nopub',
+            ]
+          ) await role.unsafe(grant);
+          // A publication this role would have to create, and creating one
+          // is a privilege on the database it was never granted.
+          writeConfig({ ...config, publication: 'dba_owned' });
+          const J = '20260301000380_reconcile_j.sql';
+          write(J, 'CREATE TABLE reconcile_j (id int);');
+          const denied = await runCli(['migrate'], {
+            cwd: dir,
+            env: { DATABASE_URL: roleUrl.href },
+          });
+          assert(denied.code === 0, `apply as role: ${denied.err}`);
+          assertContains(denied.out, `applied ${J}`);
+          assertContains(
+            denied.out,
+            'cosmo migrate: subscription-setup did not run:',
+          );
+          assertContains(denied.out, 'permission denied for database');
+        } finally {
+          // The role is cluster-wide; the scratch database is not. Drop
+          // what it came to own here before dropping it, or the next run
+          // of this file cannot recreate it.
+          await role.unsafe(`REASSIGN OWNED BY cosmo_nopub TO CURRENT_USER`)
+            .catch(() => {});
+          await role.unsafe(`DROP OWNED BY cosmo_nopub`).catch(() => {});
+          await role.unsafe(`DROP ROLE IF EXISTS cosmo_nopub`).catch(() => {});
+          await role.end();
+          writeConfig(config);
+        }
       },
     );
 

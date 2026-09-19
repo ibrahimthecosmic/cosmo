@@ -343,7 +343,10 @@ export async function executeSingular(
     // nothing was written either way.
     const matched = Number(row.__matched);
     if (matched > 1) {
-      const named = (compiled.unique ?? []).join(', ');
+      // `__matched` rides the row only for a compiled singular mutation,
+      // which is exactly what carries `unique` (mutate.ts) — an absent
+      // count reads as NaN here and never enters this branch.
+      const named = compiled.unique!.join(', ');
       throw new CosmoError(
         `cosmo: ${op.model}.${op.verb} addressed ${matched} rows through \`${named}\`, which the metadata artifact records as unique — the database does not (a dropped constraint or index); nothing was written. Re-run \`cosmo pull\` + \`cosmo generate\``,
       );

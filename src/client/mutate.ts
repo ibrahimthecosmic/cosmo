@@ -2000,9 +2000,12 @@ function closeSingular(
     plan: core.plan,
     checks: chain.checks,
     images,
+    // `matched` is set for the singular verbs alone, and every one of them
+    // takes a `UniqueWhere` — so the columns the guard names are always
+    // there to name.
     ...(matched === undefined
       ? {}
-      : { unique: Object.keys((query.where ?? {}) as Rec) }),
+      : { unique: Object.keys(query.where as Rec) }),
     cap: ctx.selfWrite?.cap ?? 0,
     tables: [...chain.writes.keys()],
   };
