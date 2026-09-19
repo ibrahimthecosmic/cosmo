@@ -237,6 +237,32 @@ operator objects are, `orderBy`'s `'asc'` is not. The probe that finds it is
 cheap: read `Q['by']` back from the call's return type; the wide constraint
 tuple instead of `['articleId']` is the fallback.
 
+**B68's relation half — relation ops at intake** (`5c164b9`). `read-intake`
+checked the scalar op objects and left the relation walkers, which read
+`connect.where`, `create.data` and the rest by casting. The check sits in
+`partitionData`, the one split both walkers reach their relations through, so it
+runs once per relation at every depth, with the path as written. Two things the
+build settled:
+
+- **The documented shapes already existed at runtime** — in `validate.ts`, the
+  payload validators, whose `createShape`/`updateShape` mirror the type layer's
+  relation halves. Writing a second table for the compiler would have been the
+  drift this round keeps finding, so the table moved to `relation-ops.ts` and
+  both read it. The compiler's walk throws at the first problem; the validators'
+  collects every issue. The one place they disagreed — the validators accepted
+  an empty nested write in an update — now agrees.
+- **Two leniencies the walkers had, decided both ways.** A to-many
+  connect-or-create writing `create: [undefined, { … }]` (that `where` only
+  connects) is used by the e2e and is kept: the check skips a missing entry in
+  that one list. A single-object `where` on a to-many `connect` in an update,
+  which the update walker normalized, was undocumented — the types and the
+  validators say a list — and no test used it; it is refused now, so the two
+  walkers read one shape.
+
+What it caught beyond the five named cases: an unknown op and an empty `{}` were
+dropped with the write reporting success, and a create past the last `where` of
+a connect-or-create was dropped the same way.
+
 ## What the type layer costs, measured (backlog B73–B75, 2026-09-20)
 
 The first round about the type layer's _cost_ rather than its behaviour. The

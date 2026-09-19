@@ -1,138 +1,134 @@
-# Agent handoff — cosmo, updated 2026-09-20
+# Agent handoff — cosmo, updated 2026-09-20 (evening)
 
-Work the branches ONE AT A TIME from the main session (no parallel agents — they
-share one Postgres and the scratch-DB names collide).
+Work ONE item at a time from the main session (no parallel agents — they share
+one Postgres and the scratch-DB names collide). Short-lived branches in the
+**main checkout** (`git switch -c <branch>`, merge `--no-ff`, delete the
+branch); worktrees are only for parallel work, which this is not.
 
-**`main` is at the merge of `drift-fixes`, B79, `read-intake` and `type-cost`.**
-The whole gate last ran on the read-intake merge: `deno task test:coverage` 497
-passed / 0 failed with all 56 gated files covered, the Node suite 1016 passed,
-`check:docs` 178 snippets in 23 guides, `test:workers`, `bun test tests/unit/`
-425, `tsc`, lint, fmt. `type-cost` changed no runtime file — the type layer,
-`bench/`, CI, docs — so it ran the type-level gates (`deno task check`,
-`deno check tests/`, `check:docs`, the Node build, lint, fmt, and the new
-`bench:types`), and the runtime suites stand as they were. **It is not pushed**:
-`origin/main` is **35 commits** behind on purpose, so main goes up as one
-coherent state rather than CI running on intermediate ones. The fork
-(`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
+**Every branch of the 2026-09-18 round has landed**, and two of the three items
+it left open: `main` carries drift-fixes, B79, read-intake, type-cost,
+**relay-ha** (`d505d59`), **B80** (`9d750fb`) and **B68's relation half** (merge
+below). **It is not pushed**: `origin/main` is ~50 commits behind, on purpose —
+pushing is the user's call (below). The fork (`../postgres`) **is** pushed, at
+`52ef1bd` / tag `v3.8.3`.
 
-| branch        | state                                                             |
-| ------------- | ----------------------------------------------------------------- |
-| `drift-fixes` | **merged** (`cfd1bf2`); B79 followed (`2b2d4ca`)                  |
-| `read-intake` | **merged** (`f4bb035`) — B64–B69, minus the two items named below |
-| `type-cost`   | **merged** (`1b2682f`) — B73 landed, B75 closed, B74 re-scoped    |
-| `relay-ha`    | **next**; off `082ca96` (pre-v0.9.0), 8 commits, last is WIP      |
-
-`relay-ha` still predates the v0.9.0 release commit, so **rebase it onto main
-before finishing it** — that is what made `read-intake` tractable (its file
-boundaries had been written around drift-fixes owning `mutate.ts`, and those
-boundaries are void now that drift-fixes is merged).
-
-Worktrees live under `.claude/worktrees/<branch>/` (gitignored, each with
-`node_modules` symlinked to the main checkout). **`relay-ha` is two branch names
-at one commit** (`0923bdf`): the branch `relay-ha` is not checked out anywhere,
-and the worktree `.claude/worktrees/agent-a1c8d4a0161eb4a2a` holds the twin
-branch `worktree-agent-a1c8d4a0161eb4a2a`. Work in that worktree and delete the
-twin when it merges, or the next reader sees two heads. **`pnpm test` and
-`pnpm run build` cannot run in a worktree** — pnpm tries to purge the symlinked
-`node_modules` and aborts with `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`. Run
-the underlying commands instead: `node_modules/.bin/tsc -p
-tsconfig.build.json`,
-and for the Node suite the `test` script's own body
-(`COSMO_SHADOW_CACHE=1 node --test --test-concurrency=1 --test-timeout=300000
-'tests/unit/*_test.ts' 'tests/integration/*_test.ts'`).
-Do **not** set `CI=true` to get past it — that lets pnpm proceed with the
-removal, and the thing it would remove is the symlink to the main checkout's
-modules.
+| item               | state                                                               |
+| ------------------ | ------------------------------------------------------------------- |
+| `relay-ha`         | **merged** `d505d59` — the yieldedTo set fix, gated in full         |
+| B80                | **merged** `9d750fb` — groupBy `orderBy` narrowed to `by` in types  |
+| B68 relation half  | **merged** — see "B68" below for the merge hash and gate counts     |
+| B74 (the type cap) | **NEXT** — design settled and probed in part, code below, not begun |
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
-`COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres` (the
-cosmo-postgis container).
+`COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres`.
+**The `cosmo-postgis` container does not restart with the machine** — if a suite
+dies with `ECONNREFUSED 127.0.0.1:5433`, `docker start cosmo-postgis`. It also
+holds a leftover `cosmo_relay_cosmo_tasks` slot in `cosmo_example_tasks` (the
+dogfood); leave it.
 
-## `read-intake` — MERGED, and what it left open
+**Open decisions for the user** (ask, do not act): push `main` now that it is
+one gated state; delete the merged worktrees (`.claude/worktrees/drift-fixes`,
+`read-intake`, `type-cost`, `agent-a1c8d4a0161eb4a2a` = relay-ha) and their
+branches (`drift-fixes`, `read-intake`, `type-cost`, `relay-ha`).
 
-Merged as `f4bb035`. The contract it settled is `specs/errors.md` "Input the
-database never sees"; the round is written up in `plans/implementation-state.md`
-as "Wrong input on the read path".
+## The last full gate
 
-Two items are deliberately still open, both in `plans/backlog.md`:
+On the relay-ha merge (the tree B80 and B68 then built on): `test:coverage`
+**507 passed (531 steps), 57 gated files fully covered**, Node **1038**, Bun
+unit **434**, `check:docs` **178 snippets in 23 guides**. B80 is type-only (ran
+check, `deno check tests/`, check:docs, bench:types, lint, fmt, build). B68's
+own full gate is recorded in its section below.
 
-- **B68's relation-payload half.** `mutate.ts`'s nested-write walkers —
-  `connect: { id: 1 }` (cosmo's shape is `connect: { where }`), `set: 5`,
-  `create: 'x'`, `author: null`, a bare `posts: true`. A separate surface with
-  its own nesting; it was outside this pass's file boundary.
-- **B80**, filed on the way: `OrderByGroupBy<Model>` takes no `By`, so the type
-  layer still accepts a `groupBy` ordered by an ungrouped column although
-  `Having<Model, By>` blocks the same thing in HAVING. The **runtime** refuses
-  both now, so this is the type layer catching up, not an open hole — but it is
-  a `src/types/` change and needs the probe → fix → pin loop.
+## B68's relation half — relation ops at intake
 
-Two things worth carrying forward about how it went:
+`src/client/relation-ops.ts` (new): the documented op shapes per relation kind
+and verb (moved out of `validate.ts`, which now imports them — one table for the
+validators and the compiler), plus `checkRelationOp`, called from
+`mutate.ts#partitionData` — the one split both walkers reach their relations
+through. Pins: `tests/unit/relation_ops_test.ts` (every kind, both verbs, whole
+messages), `tests/unit/mutate_test.ts` (through the compilers),
+`tests/unit/validate_test.ts` (the validators refuse an empty nested write in an
+update too). Docs: `docs/errors.md`, `specs/errors.md` (table row),
+`specs/query-compilation.md` (intake). Decided:
+`connect.create: [undefined,
+{ … }]` (index-aligned) stays legal; a
+single-object `where` on a to-many connect in an update is refused
+(undocumented, unused).
 
-- **The "WIP" commit was not finished work, whatever the last handoff said.**
-  Its code was complete and type-checked, but it shipped no pins for any of the
-  eight refusals it added, and it had broken three test files it never updated
-  (it gave `compileValueCondition` a sixth parameter and left the callers
-  behind, so the unit suite did not type-check at that commit). The pins and the
-  caller fixes are folded into it now. **Check a handed-over commit against the
-  suite before believing a claim that it is done.**
-- **The first full e2e run found three things no other gate did**, all from
-  B65's `take`/`skip` rule meeting code that predates it. Run the e2e suite on a
-  branch before believing the unit suite.
+## B74 — the nominal registry index, NEXT
 
-## `type-cost` — MERGED, and what it left open
+**The problem** (`plans/backlog.md` B74): `RegisteredKey` in
+`src/types/client.ts` finds a relation target's registered model by a structural
+compare against **every** registered model, so including the hub of an N-table
+schema costs N², **4.56M instantiations at 800 tables** against TS2589's 5M;
+`Adjacent` (the translated `lang` closure) is the same scan, 4.78M.
+`deno task bench:types` measures both.
 
-Merged as `1b2682f`. The round is written up in `plans/implementation-state.md`
-as "What the type layer costs, measured". Its lasting product is
-**`bench/types.ts`** (`deno task bench:types`), the first bench that gates:
-instantiation ceilings on a generated 200-table schema, run by CI's check job.
-`--tables=N --translated=T` measures one schema ad hoc; `--emit=DIR --step=S`
-writes the fixture out for a `tsc --generateTrace` run. Nobody has to rebuild a
-generator in /tmp again.
+**The design, settled this session:** a table-identity brand on each pulled
+base, read through an index built once per registry. The brand is a **call
+signature**, not a property — `(table: never): 'public.posts'` — because every
+property is seen by a key selector: `ScalarKey`/`RelationKey` split all keys by
+value type, and `Select`/`WhereCondition` map over raw `keyof Model`, so a
+`__table` property would surface as a selectable key in every nested model
+(`ResolveModel` does not strip tags). `keyof`, `Pick`, `Omit` and mapped types
+all drop call signatures, so the brand reaches no selector, payload or result;
+the entry model inherits it through `extends PostsBase`; `generate`'s extractor
+iterates `getProperties()`, which excludes it (verify). Audited: the only
+callable-sensitive conditional in `src/types` is `Writable` (client.ts), which
+only sees `defineCustom` deps literals. The registry itself cannot carry table
+ids: `Models` lives in the user-owned entry file.
 
-- **B73 landed** for every schema without a translated model: the first query on
-  200 tables went 346K -> 34K instantiations.
-- **B75 closed without a change**: linear, paid once per program, and the guard
-  it proposed cannot skip the scan it was meant to avoid.
-- **B74 is the open item, and now the cap risk.** Two costs are the same
-  structural `RegisteredKey` scan: including a hub (4.56M instantiations at 800
-  tables) and the `lang` closure of any schema with a translated model (4.78M at
-  800 — 4 % under the 5M cap, in a 64-second check). The fix on file is nominal
-  matching: `pull` emits a table-identity brand on each base, and `Registered` /
-  `Adjacent` read a reverse index built once per registry. Medium effort; it
-  changes every emitted base file. When it lands, lower the ceilings — the
-  report flags one that sits far above its count.
+The code, drafted and set aside unprobed (it replaces `RegisteredKey`; the
+comment above it states the design):
 
-## `relay-ha` — 7 good commits + a WIP fix, NEXT
+```ts
+type TableOf<T> = T extends (table: never) => infer Id extends string ? Id
+  : never;
 
-All gates passed at `7ac688f`. Then a defect turned up on review and the fix is
-the WIP commit `0923bdf`.
+type TableIndex<M extends ModelsCombined> = {
+  [K in keyof M as TableOf<M[K]['withRelations']>]: K;
+};
 
-**The defect:** `yieldedTo` is a single instance id, so with TWO stuck
-higher-priority standbys the leader ping-pongs — yields to A, which un-excludes
-B next cycle, then to B, which un-excludes A, forever, one app reconnect per
-`failbackAfterMs`. Measured: the old rule gives 19 hand-overs in 10 minutes of
-simulated time, the new one stops at 2.
+type Branded<Ref> = Ref extends (table: never) => string ? Ref : never;
 
-**The fix in flight:** make the memory a SET of ids, dropped when the peer
-disappears or starts leading; when every candidate is in the set the verdict
-stays `lead`. Keep `decideRole` pure, take the set through `Self`.
+type NominalKey<M extends ModelsCombined, Ref> = Ref extends
+  (table: never) => infer Id extends string
+  ? TableIndex<M>[Id & keyof TableIndex<M>]
+  : never;
 
-**Still to do:** rebase onto main first; finish/verify `0923bdf`; pin two stuck
-peers -> exactly two hand-overs then `lead` forever, a peer that leaves and
-returns is eligible again, a peer that takes the slot clears normally; update
-specs/relay-ha.md "Why this cannot ping-pong" to state the rule as a set; update
-its implementation-state section; re-run gates.
+type StructuralKey<M extends ModelsCombined, Ref> = [Ref] extends [never]
+  ? never
+  : {
+    [K in keyof M]: M[K]['withRelations'] extends Ref ? K : never;
+  }[keyof M];
 
-## Merge order for what is left
+type RegisteredKey<M extends ModelsCombined, Ref> =
+  | NominalKey<M, Branded<Ref>>
+  | StructuralKey<M, Exclude<Ref, Branded<Ref>>>;
+```
 
-Only relay-ha is left. It appends to plans/implementation-state.md; expect a
-trivial conflict there. Then run the full coverage gate ONCE on the merged
-result, serially — the first full runtime gate since read-intake's merge:
-`COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres
-deno task test:coverage`
-Never edit `src/` while `test:coverage` runs — it drops the file from the lcov
-and fakes a gate failure.
+Splitting a union `Ref` keeps `Adjacent`'s one-scan-per-union cost for unbranded
+targets (the type suite's hand-written `tests/models.ts` is all unbranded, so
+its cost must not move). Semantics: two registered models on one table index to
+both, so `Registered`'s tie rule still keeps the declared target; a branded
+table nothing registers (an i18n shadow base) finds none, as before; the
+superset tie (one table's model assignable to another's base) disappears,
+because the brands differ.
+
+**To do, in order:** branch `b74-nominal-index`; apply the code; probe a branded
+mini-registry (nominal resolution, a tie, an unregistered branded target, a
+mixed branded/unbranded union through `Adjacent`/`LangLive`, the brand invisible
+in `Select`/`Where`/`Result`), then pin it in `tests/type-tests.ts`;
+`deno task check` must not get slower (the fixture is unbranded); `pull` emits
+the signature in every base (`src/cli/emit.ts`, with a doc comment), and every
+expected pull output moves (the pull e2e and emit unit pins); re-pull
+`examples/blog` (memory: `pull` runs from the repo with `DATABASE_URL` pointed
+at `cosmo_example_blog` on 5433); `bench/types.ts`'s generator emits the brand
+like `pull`, then measure 200/400/800 and **lower the ceilings**; `specs/cli.md`
+(the base format), `bench/README.md`, backlog B74 → landed, implementation-state
+(the section "What the 2026-09-18 round left open"). Gates: the type-level set
+plus the full coverage gate and Node, because `emit.ts` is gated runtime code.
 
 ---
 
