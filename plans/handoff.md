@@ -12,12 +12,12 @@ below). **It is not pushed**: `origin/main` is ~50 commits behind, on purpose �
 pushing is the user's call (below). The fork (`../postgres`) **is** pushed, at
 `52ef1bd` / tag `v3.8.3`.
 
-| item               | state                                                               |
-| ------------------ | ------------------------------------------------------------------- |
-| `relay-ha`         | **merged** `d505d59` — the yieldedTo set fix, gated in full         |
-| B80                | **merged** `9d750fb` — groupBy `orderBy` narrowed to `by` in types  |
-| B68 relation half  | **merged** `5fc9c75` — Node + workers still to run                  |
-| B74 (the type cap) | **NEXT** — design settled and probed in part, code below, not begun |
+| item               | state                                                              |
+| ------------------ | ------------------------------------------------------------------ |
+| `relay-ha`         | **merged** `d505d59` — the yieldedTo set fix, gated in full        |
+| B80                | **merged** `9d750fb` — groupBy `orderBy` narrowed to `by` in types |
+| B68 relation half  | **merged** `5fc9c75` — Node + workers still to run                 |
+| B74 (the type cap) | **NEXT** — design settled, code drafted below, nothing probed yet  |
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
