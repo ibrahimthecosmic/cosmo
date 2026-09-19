@@ -15,6 +15,7 @@ import {
   type Path,
   type Scope,
   scopeFrom,
+  showPath,
   softDeletePredicate,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
@@ -259,11 +260,33 @@ export function compileLiveAggregate(
 
 // ---------------------- groupBy ----------------------
 
+/** A groupBy's row-level vocabulary is its `by` columns: SQL admits nothing
+ * else outside an aggregate, and says so as a bare 42803 naming the column
+ * with no hint that `by` is what it is missing from. `Having` blocks non-`by`
+ * scalars in the type layer already; `OrderByGroupBy` does not, and neither
+ * reaches a caller coming through plain JS. */
+function groupedOnly(
+  scope: Scope,
+  by: ReadonlySet<string>,
+  key: string,
+  at: Path,
+): void {
+  if (by.has(key)) return;
+  throw new CosmoError(
+    `cosmo: ${scope.model.key}: \`${
+      showPath(at)
+    }\` is not one of the grouped columns (${
+      [...by].join(', ')
+    }) — a groupBy reads a plain column only where it is grouped, everything else through an aggregate block (specs/aggregates.md)`,
+  );
+}
+
 function compileHaving(
   ctx: Ctx,
   scope: Scope,
   having: Rec,
   at: Path,
+  by: ReadonlySet<string>,
 ): Fragment | undefined {
   const { sql } = ctx;
   const preds: Fragment[] = [];
@@ -274,7 +297,9 @@ function compileHaving(
         ? value.map((entry, index) => [entry, [...at, key, index]])
         : [[value, [...at, key]]];
       const parts = (entries as [Rec, Path][])
-        .map(([entry, entryAt]) => compileHaving(ctx, scope, entry, entryAt))
+        .map(([entry, entryAt]) =>
+          compileHaving(ctx, scope, entry, entryAt, by)
+        )
         .filter((part): part is Fragment => part !== undefined);
       if (parts.length > 0) {
         preds.push(
@@ -282,7 +307,7 @@ function compileHaving(
         );
       }
     } else if (key === 'NOT') {
-      const inner = compileHaving(ctx, scope, value as Rec, [...at, 'NOT']);
+      const inner = compileHaving(ctx, scope, value as Rec, [...at, 'NOT'], by);
       if (inner !== undefined) preds.push(sql`not (${inner})`);
     } else if (isAggBlock(key)) {
       for (const [name, condition] of Object.entries(value as Rec)) {
@@ -300,6 +325,7 @@ function compileHaving(
         );
       }
     } else {
+      groupedOnly(scope, by, key, [...at, key]);
       preds.push(compileFieldCondition(ctx, scope, key, value, [...at, key]));
     }
   }
@@ -312,6 +338,7 @@ function groupOrder(
   ctx: Ctx,
   scope: Scope,
   query: Rec,
+  by: ReadonlySet<string>,
 ): { expr: Fragment; suffix: string }[] {
   const orderItems: { expr: Fragment; suffix: string }[] = [];
   for (const [key, value] of Object.entries((query.orderBy ?? {}) as Rec)) {
@@ -325,6 +352,7 @@ function groupOrder(
         });
       }
     } else {
+      groupedOnly(scope, by, key, ['orderBy', key]);
       for (
         const item of buildOrder(ctx, scope, { [key]: value }, ['orderBy'])
       ) {
@@ -348,6 +376,7 @@ export function compileGroupBy(
   const { sql } = ctx;
   const scope = newScope(ctx, model);
   const by = query.by as string[];
+  const byKeys = new Set(by);
   const byItems = by.map((prop) => ({
     prop,
     expr: valueExpr(ctx, scope, prop, undefined, 'native'),
@@ -370,9 +399,9 @@ export function compileGroupBy(
 
   const having = query.having === undefined
     ? undefined
-    : compileHaving(ctx, scope, query.having as Rec, ['having']);
+    : compileHaving(ctx, scope, query.having as Rec, ['having'], byKeys);
 
-  const orderItems = groupOrder(ctx, scope, query);
+  const orderItems = groupOrder(ctx, scope, query, byKeys);
 
   const items = [
     ...byItems.map((item) => sql`${item.expr} as ${sql(item.prop)}`),
@@ -441,6 +470,7 @@ export function compileGroupByLive(
   const { sql } = ctx;
   const scope = newScope(ctx, model);
   const by = query.by as string[];
+  const byKeys = new Set(by);
   const byItems = by.map((prop) => ({
     prop,
     // Group on the raw column; project the JSON-transport form of it (a
@@ -471,12 +501,12 @@ export function compileGroupByLive(
 
   const having = query.having === undefined
     ? undefined
-    : compileHaving(ctx, scope, query.having as Rec, ['having']);
+    : compileHaving(ctx, scope, query.having as Rec, ['having'], byKeys);
 
   // The ordering decides which groups a page holds, never which groups exist
   // (specs/subscriptions.md "Count reuse", "Keyed refresh").
   ctx.neutral = 'order';
-  const orderItems = groupOrder(ctx, scope, query);
+  const orderItems = groupOrder(ctx, scope, query, byKeys);
   ctx.neutral = undefined;
 
   const pairs = [
