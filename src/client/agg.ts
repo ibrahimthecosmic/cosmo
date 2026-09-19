@@ -15,9 +15,11 @@ import {
   type Path,
   type Scope,
   scopeFrom,
+  showPath,
   softDeletePredicate,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
+import type { ColumnMeta } from '../types/metadata.ts';
 import {
   compileFieldCondition,
   compileValueCondition,
@@ -60,6 +62,32 @@ const countNumber: Decoder = (value) => Number(value);
  * `_sum` keeps the column's width (bigint stays bigint). On the JSON
  * transport (live groupBy pages) exact carriers ride as text — jsonb would
  * flatten bigint sums and decimal strings into lossy JSON numbers. */
+/** What the type layer already says `_avg` and `_sum` take —
+ * `SelectScalarFields<Model, Numeric | Decimal>` (specs/aggregates.md) —
+ * enforced again at runtime, for the caller who reached the client through
+ * `as never` or from plain JS. Postgres also averages and sums `interval`,
+ * but this compiler casts a non-decimal average to `float8` and interval
+ * has no such cast, so it is not one of ours. An `opaque` column is not
+ * judged here: cosmo does not know its type, so the database is the only
+ * thing that can. */
+const NUMERIC_AGG: ReadonlySet<string> = new Set([
+  'number',
+  'bigint',
+  'decimal',
+  'opaque',
+]);
+
+function numericOnly(
+  scope: Scope,
+  block: AggBlock,
+  column: ColumnMeta,
+): void {
+  if (NUMERIC_AGG.has(column.decode)) return;
+  throw new CosmoError(
+    `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a numeric column — it is ${column.decode} (specs/aggregates.md)`,
+  );
+}
+
 function aggValue(
   ctx: Ctx,
   scope: Scope,
@@ -77,6 +105,7 @@ function aggValue(
   const column = columnOf(scope.model, name);
   const ref = colRef(ctx, scope, name);
   const exact = transport === 'json' ? sql`::text` : sql``;
+  if (block === '_avg' || block === '_sum') numericOnly(scope, block, column);
   if (block === '_avg') {
     return column.decode === 'decimal'
       ? { expr: sql`avg(${ref})${exact}`, decode: undefined, column }
@@ -231,11 +260,33 @@ export function compileLiveAggregate(
 
 // ---------------------- groupBy ----------------------
 
+/** A groupBy's row-level vocabulary is its `by` columns: SQL admits nothing
+ * else outside an aggregate, and says so as a bare 42803 naming the column
+ * with no hint that `by` is what it is missing from. `Having` blocks non-`by`
+ * scalars in the type layer already; `OrderByGroupBy` does not, and neither
+ * reaches a caller coming through plain JS. */
+function groupedOnly(
+  scope: Scope,
+  by: ReadonlySet<string>,
+  key: string,
+  at: Path,
+): void {
+  if (by.has(key)) return;
+  throw new CosmoError(
+    `cosmo: ${scope.model.key}: \`${
+      showPath(at)
+    }\` is not one of the grouped columns (${
+      [...by].join(', ')
+    }) — a groupBy reads a plain column only where it is grouped, everything else through an aggregate block (specs/aggregates.md)`,
+  );
+}
+
 function compileHaving(
   ctx: Ctx,
   scope: Scope,
   having: Rec,
   at: Path,
+  by: ReadonlySet<string>,
 ): Fragment | undefined {
   const { sql } = ctx;
   const preds: Fragment[] = [];
@@ -246,7 +297,9 @@ function compileHaving(
         ? value.map((entry, index) => [entry, [...at, key, index]])
         : [[value, [...at, key]]];
       const parts = (entries as [Rec, Path][])
-        .map(([entry, entryAt]) => compileHaving(ctx, scope, entry, entryAt))
+        .map(([entry, entryAt]) =>
+          compileHaving(ctx, scope, entry, entryAt, by)
+        )
         .filter((part): part is Fragment => part !== undefined);
       if (parts.length > 0) {
         preds.push(
@@ -254,21 +307,25 @@ function compileHaving(
         );
       }
     } else if (key === 'NOT') {
-      const inner = compileHaving(ctx, scope, value as Rec, [...at, 'NOT']);
+      const inner = compileHaving(ctx, scope, value as Rec, [...at, 'NOT'], by);
       if (inner !== undefined) preds.push(sql`not (${inner})`);
     } else if (isAggBlock(key)) {
       for (const [name, condition] of Object.entries(value as Rec)) {
         if (condition === undefined) continue;
         const cell = aggValue(ctx, scope, key, name, 'native');
         preds.push(
-          compileValueCondition(ctx, cell.expr, cell.column, condition, [
-            ...at,
-            key,
-            name,
-          ]),
+          compileValueCondition(
+            ctx,
+            cell.expr,
+            cell.column,
+            condition,
+            [...at, key, name],
+            scope.model.key,
+          ),
         );
       }
     } else {
+      groupedOnly(scope, by, key, [...at, key]);
       preds.push(compileFieldCondition(ctx, scope, key, value, [...at, key]));
     }
   }
@@ -281,6 +338,7 @@ function groupOrder(
   ctx: Ctx,
   scope: Scope,
   query: Rec,
+  by: ReadonlySet<string>,
 ): { expr: Fragment; suffix: string }[] {
   const orderItems: { expr: Fragment; suffix: string }[] = [];
   for (const [key, value] of Object.entries((query.orderBy ?? {}) as Rec)) {
@@ -290,10 +348,11 @@ function groupOrder(
         if (dir === undefined) continue;
         orderItems.push({
           expr: aggValue(ctx, scope, key, name, 'native').expr,
-          suffix: orderSuffix(orderDirOf(dir)),
+          suffix: orderSuffix(orderDirOf(dir, ['orderBy', key, name])),
         });
       }
     } else {
+      groupedOnly(scope, by, key, ['orderBy', key]);
       for (
         const item of buildOrder(ctx, scope, { [key]: value }, ['orderBy'])
       ) {
@@ -317,6 +376,7 @@ export function compileGroupBy(
   const { sql } = ctx;
   const scope = newScope(ctx, model);
   const by = query.by as string[];
+  const byKeys = new Set(by);
   const byItems = by.map((prop) => ({
     prop,
     expr: valueExpr(ctx, scope, prop, undefined, 'native'),
@@ -339,9 +399,9 @@ export function compileGroupBy(
 
   const having = query.having === undefined
     ? undefined
-    : compileHaving(ctx, scope, query.having as Rec, ['having']);
+    : compileHaving(ctx, scope, query.having as Rec, ['having'], byKeys);
 
-  const orderItems = groupOrder(ctx, scope, query);
+  const orderItems = groupOrder(ctx, scope, query, byKeys);
 
   const items = [
     ...byItems.map((item) => sql`${item.expr} as ${sql(item.prop)}`),
@@ -410,6 +470,7 @@ export function compileGroupByLive(
   const { sql } = ctx;
   const scope = newScope(ctx, model);
   const by = query.by as string[];
+  const byKeys = new Set(by);
   const byItems = by.map((prop) => ({
     prop,
     // Group on the raw column; project the JSON-transport form of it (a
@@ -440,12 +501,12 @@ export function compileGroupByLive(
 
   const having = query.having === undefined
     ? undefined
-    : compileHaving(ctx, scope, query.having as Rec, ['having']);
+    : compileHaving(ctx, scope, query.having as Rec, ['having'], byKeys);
 
   // The ordering decides which groups a page holds, never which groups exist
   // (specs/subscriptions.md "Count reuse", "Keyed refresh").
   ctx.neutral = 'order';
-  const orderItems = groupOrder(ctx, scope, query);
+  const orderItems = groupOrder(ctx, scope, query, byKeys);
   ctx.neutral = undefined;
 
   const pairs = [

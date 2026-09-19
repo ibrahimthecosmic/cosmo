@@ -180,7 +180,7 @@ test('read cache', async (t) => {
         await t.step(
           "somebody else's write evicts over the stream",
           async () => {
-            const query = { where: { userId: 1 }, take: 5 };
+            const query = { where: { userId: 1 }, pageSize: 5 };
             await client.article.findMany(query);
             const evicted = stats().evicted;
             await admin`update articles set slug = slug || '-x' where id = 3`;
@@ -274,7 +274,7 @@ test('read cache', async (t) => {
         await t.step(
           "reads inside a transaction are nobody's to cache",
           async () => {
-            const query = { where: { userId: 1 }, take: 3 };
+            const query = { where: { userId: 1 }, pageSize: 3 };
             await client.article.findMany(query); // warm
             const hits = stats().hits;
             await client.$transaction(async (tx: Loose) => {

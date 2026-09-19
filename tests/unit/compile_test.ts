@@ -19,8 +19,11 @@ import {
   compileCount,
   compileFindMany,
   compileFindOne,
+  compileLiveCursor,
   compileRaw,
 } from '../../src/client/compile.ts';
+
+type Rec = Record<string, unknown>;
 
 test('read: bare findMany projects every non-internal column', () => {
   assertSql(
@@ -398,8 +401,81 @@ test('read: invalid sort direction is rejected', () => {
         select: { id: true },
         orderBy: { id: 'sideways' },
       }),
-    'invalid sort direction',
+    "`orderBy.id` must be 'asc', 'desc' or { dir, nulls }, got \"sideways\"",
     'bad direction',
+  );
+  // `null` and a direction object with no `dir` both used to reach a
+  // property read and die as a TypeError.
+  assertThrowsMessage(
+    () => compileFindMany(ctx(), model('user'), { orderBy: { id: null } }),
+    "`orderBy.id` must be 'asc', 'desc' or { dir, nulls }, got null",
+    'null direction',
+  );
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        orderBy: { id: { nulls: 'first' } },
+      }),
+    "`orderBy.id` must be 'asc', 'desc' or { dir, nulls }, got an object",
+    'a direction object still needs a direction',
+  );
+  // `nulls` reaches SQL as a bare word: a wrong one would be a syntax
+  // error from the database, not a wrong sort.
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        orderBy: { id: { dir: 'asc', nulls: 'up' } },
+      }),
+    "`orderBy.id.nulls` must be 'first' or 'last', got \"up\"",
+    'bad nulls',
+  );
+});
+
+test('read: a relation in orderBy is ordered by the shape it has', () => {
+  // A to-many has no single row to read a column from, and a to-one given
+  // a direction used to recurse into the string's own indices and report
+  // `unknown column user.0` (B69).
+  assertThrowsMessage(
+    () => compileFindMany(ctx(), model('user'), { orderBy: { posts: 'asc' } }),
+    '`orderBy.posts` is a to-many relation — order by its size, `{ posts: { _count: \'asc\' } }`, got "asc"',
+    'to-many given a direction',
+  );
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        orderBy: { posts: { title: 'asc' } },
+      }),
+    '`orderBy.posts` is a to-many relation — order by its size',
+    'to-many given a column',
+  );
+  // An extra key beside `_count` was silently dropped.
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        orderBy: { posts: { _count: 'asc', title: 'asc' } },
+      }),
+    '`orderBy.posts` is a to-many relation — order by its size',
+    'to-many with _count and more',
+  );
+  assertThrowsMessage(
+    () => compileFindMany(ctx(), model('post'), { orderBy: { author: 'asc' } }),
+    '`orderBy.author` is a relation — order by one of its columns, `{ author: { <column>: \'asc\' } }`, got "asc"',
+    'to-one given a direction',
+  );
+  // …and the shapes that do compile still do.
+  assertEq(
+    typeof compileFindMany(ctx(), model('user'), {
+      orderBy: { posts: { _count: 'asc' } },
+    }).statement,
+    'object',
+    'to-many by _count compiles',
+  );
+  assertEq(
+    typeof compileFindMany(ctx(), model('post'), {
+      orderBy: { author: { name: 'desc' } },
+    }).statement,
+    'object',
+    'to-one by a column compiles',
   );
 });
 
@@ -492,4 +568,332 @@ test('lock: the guards the type layer never-blocks are runtime errors', () => {
     'not available on $raw',
     '$raw',
   );
+});
+
+test('read: an embed window is a whole number — B65', () => {
+  // The top level is checked at intake (model + verb in the message); an
+  // embed's window reaches the compiler unchecked, and a negative or
+  // fractional one used to arrive at the driver as 2201W/2201X or a
+  // silently wrong page.
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      'negative embed pageSize',
+      { include: { posts: { pageSize: -1 } } },
+      'cosmo: `include.posts.pageSize` must be a non-negative integer, got -1',
+    ],
+    [
+      'fractional embed pageSize',
+      { include: { posts: { pageSize: 1.5 } } },
+      'cosmo: `include.posts.pageSize` must be a non-negative integer, got 1.5',
+    ],
+    [
+      'a string embed window',
+      { include: { posts: { pageSize: '5' } } },
+      'cosmo: `include.posts.pageSize` must be a non-negative integer, got "5"',
+    ],
+    [
+      'embed page 0',
+      { include: { posts: { page: 0, pageSize: 5 } } },
+      'cosmo: `include.posts.page` must be a positive integer, got 0',
+    ],
+    [
+      'the root window through the compiler',
+      { page: -1, pageSize: 10 },
+      'cosmo: `page` must be a positive integer, got -1',
+    ],
+    [
+      'a NaN window',
+      { pageSize: NaN },
+      'cosmo: `pageSize` must be a non-negative integer, got NaN',
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () => compileFindMany(ctx(), model('user'), query),
+      expected,
+      label,
+    );
+  }
+  // pageSize 0 stays the empty window an embed spells to read no rows.
+  assertSql(
+    compileFindMany(ctx(), model('user'), {
+      select: { id: true, posts: { pageSize: 0 } },
+    }).statement,
+    'select "t0"."id" as "id", \'[]\'::jsonb as "posts" from "public"."users" as "t0"',
+    [],
+    'pageSize 0 embed',
+  );
+});
+
+test('read: the cursor is the primary key, and orderBy is not optional — B67', () => {
+  // specs/pagination.md: `orderBy` is "required in cursor mode" ("without a
+  // stable order a cursor silently skips/repeats rows") and the cursor is
+  // "exactly the primary key", "plain (`{ id: 42 }`), not operator
+  // objects". The runtime read all three without looking: a missing
+  // orderBy died in Object.entries, an empty one in `Reduce of empty
+  // array`, and a cursor naming a non-key column anchored on an arbitrary
+  // row of that value and paged from it.
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      'no orderBy at all',
+      { cursor: { id: 1 }, take: 5 },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`, got undefined',
+    ],
+    [
+      'an empty orderBy',
+      { cursor: { id: 1 }, take: 5, orderBy: {} },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`, got an object',
+    ],
+    [
+      'an orderBy whose only key is undefined',
+      { cursor: { id: 1 }, take: 5, orderBy: { id: undefined } },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`',
+    ],
+    [
+      'orderBy: []',
+      { cursor: { id: 1 }, take: 5, orderBy: [] },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`',
+    ],
+    [
+      'orderBy: null',
+      { cursor: { id: 1 }, take: 5, orderBy: null },
+      'cosmo: user.findMany: cursor pagination needs a non-empty `orderBy`, got null',
+    ],
+    [
+      'an empty cursor',
+      { cursor: {}, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be exactly the primary key (id), got nothing',
+    ],
+    [
+      'a non-key cursor — the silent one: it anchored on an arbitrary row',
+      { cursor: { name: 'A' }, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be exactly the primary key (id), got name',
+    ],
+    [
+      'a unique-but-not-primary-key cursor',
+      { cursor: { email: 'x' }, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be exactly the primary key (id), got email',
+    ],
+    [
+      'the primary key plus a filter',
+      { cursor: { id: 1, name: 'A' }, take: 5, orderBy: { id: 'asc' } },
+      'extra conditions belong in `where`',
+    ],
+    [
+      'a string cursor — used to report `unknown column user.0`',
+      { cursor: '1', take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be an object, got "1"',
+    ],
+    [
+      'a null cursor',
+      { cursor: null, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor` must be an object, got null',
+    ],
+    [
+      'an operator object for a key value',
+      { cursor: { id: { gt: 1 } }, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor.id` must be a plain primary-key value, got an object',
+    ],
+    [
+      'a null key value',
+      { cursor: { id: null }, take: 5, orderBy: { id: 'asc' } },
+      'cosmo: user.findMany: `cursor.id` must be a plain primary-key value, got null',
+    ],
+    [
+      'a negative skip',
+      { cursor: { id: 1 }, take: 5, skip: -1, orderBy: { id: 'asc' } },
+      'cosmo: `skip` must be a non-negative integer, got -1',
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () => compileFindMany(ctx(), model('user'), query),
+      expected,
+      label,
+    );
+  }
+  // A composite key names every column it is missing.
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('postTag'), {
+        cursor: { postId: 1 },
+        take: 5,
+        orderBy: { postId: 'asc' },
+      }),
+    'cosmo: postTag.findMany: `cursor` must be exactly the primary key (postId, tagId), got postId',
+    'partial composite cursor',
+  );
+  // The live walk reads the same inputs through the same check.
+  assertThrowsMessage(
+    () =>
+      compileLiveCursor(ctx(), model('user'), {
+        cursor: { name: 'A' },
+        take: 5,
+        orderBy: { id: 'asc' },
+      }),
+    'cosmo: user.findMany: `cursor` must be exactly the primary key (id), got name',
+    'live cursor',
+  );
+  assertThrowsMessage(
+    () =>
+      compileLiveCursor(ctx(), model('user'), {
+        cursor: { id: 1 },
+        take: 5,
+        orderBy: { $sql: { expr: () => 1, dir: 'asc' } },
+      }),
+    'cursor pagination cannot order by a $sql expression',
+    'live cursor raw order',
+  );
+});
+
+test('read: a selection value is true or an argument object — B66', () => {
+  // `select: { id: false }` is Prisma's own idiom for "leave this out", and
+  // the runtime selected the column: `selectionOf` looked at the key and
+  // never at the value. So did `5`, `'yes'`, `{}` and `null`.
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      "Prisma's exclusion idiom",
+      { select: { id: false } },
+      'cosmo: user: `select.id` must be true or an argument object, got false',
+    ],
+    [
+      'a truthy string',
+      { select: { id: 'yes' } },
+      'cosmo: user: `select.id` must be true or an argument object, got "yes"',
+    ],
+    [
+      'a number',
+      { select: { id: 5 } },
+      'cosmo: user: `select.id` must be true or an argument object, got 5',
+    ],
+    [
+      'null',
+      { select: { id: null } },
+      'cosmo: user: `select.id` must be true or an argument object, got null',
+    ],
+    [
+      'a relation switched off',
+      { include: { posts: false } },
+      'cosmo: user: `include.posts` must be true or an argument object, got false',
+    ],
+    [
+      'a relation given a number',
+      { include: { posts: 5 } },
+      'cosmo: user: `include.posts` must be true or an argument object, got 5',
+    ],
+    [
+      'a nested selection value',
+      { include: { posts: { select: { title: 0 } } } },
+      'cosmo: post: `include.posts.select.title` must be true or an argument object, got 0',
+    ],
+    [
+      'select beside include — the include used to be dropped',
+      { select: { id: true }, include: { posts: true } },
+      'cosmo: user: `select` and `include` are mutually exclusive',
+    ],
+    [
+      'select beside omit',
+      { select: { id: true }, omit: { name: true } },
+      'cosmo: user: `select` and `omit` are mutually exclusive',
+    ],
+    [
+      'an omit flag that is not a flag',
+      { omit: { name: 'yes' } },
+      'cosmo: user: `omit.name` must be true or false, got "yes"',
+    ],
+    [
+      'an omit naming no column still says so',
+      { omit: { nope: 1 } },
+      'cosmo: unknown column user.nope',
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () => compileFindMany(ctx(), model('user'), query),
+      expected,
+      label,
+    );
+  }
+  // `omit: { x: false }` keeps the column — a flag read as a flag.
+  assert(
+    render(
+      compileFindMany(ctx(), model('user'), { omit: { name: false } })
+        .statement,
+    ).text.includes('"name"'),
+    'omit: false keeps the column',
+  );
+});
+
+test("read: a relation argument's keys are the ones its kind takes — B66", () => {
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      'limit is not an embed knob — the window is page/pageSize',
+      { include: { posts: { limit: 5 } } },
+      "cosmo: user: `include.posts` has no option 'limit'",
+    ],
+    [
+      'take is top-level cursor vocabulary',
+      { include: { posts: { take: 5 } } },
+      "cosmo: user: `include.posts` has no option 'take'",
+    ],
+    [
+      'a typo in an embed option',
+      { include: { posts: { wher: { id: 1 } } } },
+      "cosmo: user: `include.posts` has no option 'wher' (did you mean 'where'?)",
+    ],
+    [
+      'lang is inherited, never respelled nested',
+      { include: { posts: { lang: 'bn' } } },
+      "cosmo: user: `include.posts` has no option 'lang'",
+    ],
+    [
+      'a to-one embed has no window at all',
+      { include: { author: { pageSize: 5 } } },
+      "cosmo: post: `include.author` has no option 'pageSize' — a to-one embed takes select, omit, include, withDeleted, onlyDeleted",
+    ],
+    [
+      'a select-side relation argument is checked the same way',
+      { select: { id: true, posts: { nope: true } } },
+      "cosmo: user: `select.posts` has no option 'nope'",
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () =>
+        compileFindMany(
+          ctx(),
+          model(label.includes('to-one') ? 'post' : 'user'),
+          query,
+        ),
+      expected,
+      label,
+    );
+  }
+});
+
+test('read: _count takes true or { select } — B66', () => {
+  const rows: [label: string, query: Rec, expected: string][] = [
+    [
+      'an empty _count object used to die in Object.entries',
+      { select: { _count: {} } },
+      'cosmo: user: `select._count` must be true or { select: { <relation>: true } }, got an object',
+    ],
+    [
+      'a _count string',
+      { include: { _count: 'posts' } },
+      'cosmo: user: `include._count` must be true or { select: { <relation>: true } }, got "posts"',
+    ],
+    [
+      'a _count with a stray option',
+      { include: { _count: { select: { posts: true }, where: {} } } },
+      "cosmo: user: `include._count` has no option 'where' — `_count` takes true or { select }",
+    ],
+  ];
+  for (const [label, query, expected] of rows) {
+    assertThrowsMessage(
+      () => compileFindMany(ctx(), model('user'), query),
+      expected,
+      label,
+    );
+  }
 });

@@ -39,7 +39,7 @@ import {
 } from './cache.ts';
 import { extractLiveEquality, type Footprint } from './footprint.ts';
 import type { TableReg } from './matcher.ts';
-import type { Ctx } from './context.ts';
+import { type Ctx, nearestName, showValue } from './context.ts';
 import {
   compileCreate,
   compileCreateMany,
@@ -102,6 +102,402 @@ async function shapeRows(raw: Rec[], plan: RowPlan): Promise<Rec[]> {
   const rows = raw.map((row) => decodeRow(plan, row, true));
   await runCustoms(plan, rows);
   return rows;
+}
+
+// ---------------------- query intake (specs/query-compilation.md) ---------
+
+// Everything below runs once per call, before a verb reads a single member:
+// the query is a plain object, its top-level key set is the verb's own
+// (closed, with a did-you-mean for a near miss), every member present
+// carries the container its key means, and the verb's required members are
+// there. The compiler behind it then reads what it was handed without a
+// guard of its own — the B50 stance, one step up: an untyped caller (a JS
+// consumer, an HTTP payload that never met a validator) gets a message
+// naming the model, the verb, the option and what arrived, where it used to
+// get a `TypeError` from `Object.entries` three frames down, or silence.
+
+/** The container a top-level key takes. `free` keys are shape-checked where
+ * they are consumed (`lock`, `stream`, `subscribe`, `take`, `limit`,
+ * `ifVersion`), each with a message of its own already. */
+type Kind =
+  | 'object'
+  | 'array'
+  | 'rowArray'
+  | 'boolean'
+  | 'lang'
+  | 'signal'
+  | 'page'
+  | 'pageSize'
+  | 'skip'
+  | 'free';
+
+interface VerbIntake {
+  keys: ReadonlyMap<string, Kind>;
+  required: readonly string[];
+}
+
+const PROJECTION = {
+  select: 'object',
+  omit: 'object',
+  include: 'object',
+} as const;
+const COMMON = { lang: 'lang', signal: 'signal' } as const;
+const VISIBLE = {
+  withDeleted: 'boolean',
+  onlyDeleted: 'boolean',
+  pruned: 'boolean',
+} as const;
+/** Bulk verbs pick their rows the same way (specs/row-locking.md "claim"). */
+const CLAIM = {
+  limit: 'free',
+  orderBy: 'object',
+  lock: 'free',
+  stream: 'free',
+  continueOnError: 'boolean',
+} as const;
+const AGGREGATES = {
+  _count: 'free',
+  _avg: 'object',
+  _sum: 'object',
+  _min: 'object',
+  _max: 'object',
+} as const;
+
+const FIND_ONE = {
+  ...PROJECTION,
+  ...COMMON,
+  ...VISIBLE,
+  where: 'object',
+  orderBy: 'object',
+  subscribe: 'free',
+  lock: 'free',
+} as const;
+
+const COUNT = {
+  ...COMMON,
+  ...VISIBLE,
+  where: 'object',
+  subscribe: 'free',
+} as const;
+
+function verb(
+  keys: Record<string, Kind>,
+  required: readonly string[] = [],
+): VerbIntake {
+  return { keys: new Map(Object.entries(keys)), required };
+}
+
+/** Per-verb intake tables, built once for the process. A Map lookup (not a
+ * property read) so `constructor` and friends are unknown options like any
+ * other name. */
+const INTAKE: ReadonlyMap<string, VerbIntake> = new Map([
+  ['findOne', verb(FIND_ONE)],
+  [
+    'findMany',
+    verb({
+      ...FIND_ONE,
+      page: 'page',
+      pageSize: 'pageSize',
+      distinct: 'array',
+      stream: 'free',
+      cursor: 'object',
+      take: 'free',
+      skip: 'skip',
+    }),
+  ],
+  [
+    '$raw',
+    verb({
+      ...PROJECTION,
+      ...COMMON,
+      where: 'object',
+      orderBy: 'object',
+      page: 'page',
+      pageSize: 'pageSize',
+      lock: 'free',
+    }),
+  ],
+  ['count', verb(COUNT)],
+  ['aggregate', verb({ ...COUNT, ...AGGREGATES })],
+  [
+    'groupBy',
+    verb({
+      ...COUNT,
+      ...AGGREGATES,
+      by: 'array',
+      having: 'object',
+      orderBy: 'object',
+      page: 'page',
+      pageSize: 'pageSize',
+    }, ['by']),
+  ],
+  ['create', verb({ ...PROJECTION, ...COMMON, data: 'object' }, ['data'])],
+  [
+    'update',
+    verb({
+      ...PROJECTION,
+      ...COMMON,
+      where: 'object',
+      data: 'object',
+      ifVersion: 'free',
+      withDeleted: 'boolean',
+      onlyDeleted: 'boolean',
+    }, ['where', 'data']),
+  ],
+  [
+    'upsert',
+    verb({
+      ...PROJECTION,
+      ...COMMON,
+      where: 'object',
+      create: 'object',
+      update: 'object',
+      ifVersion: 'free',
+      withDeleted: 'boolean',
+      onlyDeleted: 'boolean',
+    }, ['where', 'create', 'update']),
+  ],
+  [
+    'delete',
+    verb({
+      ...PROJECTION,
+      ...COMMON,
+      where: 'object',
+      ifVersion: 'free',
+      withDeleted: 'boolean',
+      onlyDeleted: 'boolean',
+      force: 'boolean',
+    }, ['where']),
+  ],
+  [
+    'restore',
+    verb({
+      ...PROJECTION,
+      ...COMMON,
+      where: 'object',
+      ifVersion: 'free',
+    }, ['where']),
+  ],
+  [
+    'createMany',
+    verb({
+      ...PROJECTION,
+      ...COMMON,
+      data: 'rowArray',
+      skipDuplicates: 'boolean',
+      stream: 'free',
+      continueOnError: 'boolean',
+    }, ['data']),
+  ],
+  [
+    'updateMany',
+    verb({
+      ...PROJECTION,
+      ...COMMON,
+      ...VISIBLE,
+      ...CLAIM,
+      where: 'object',
+      data: 'object',
+    }, ['where', 'data']),
+  ],
+  [
+    'deleteMany',
+    verb({
+      ...PROJECTION,
+      ...COMMON,
+      ...VISIBLE,
+      ...CLAIM,
+      where: 'object',
+      force: 'boolean',
+    }, ['where']),
+  ],
+  [
+    'restoreMany',
+    verb({
+      ...PROJECTION,
+      ...COMMON,
+      ...CLAIM,
+      pruned: 'boolean',
+      where: 'object',
+    }, ['where']),
+  ],
+  ['$translations', verb({ where: 'object', signal: 'signal' }, ['where'])],
+  [
+    '$deleteTranslation',
+    verb({
+      where: 'object',
+      lang: 'lang',
+      signal: 'signal',
+    }, ['where', 'lang']),
+  ],
+]);
+
+/** Why a missing member is fatal, where a spec sentence already decided it.
+ * `where` on the bulk verbs is the one that matters: the runtime treated an
+ * omitted key exactly like `where: {}` and rewrote the table (B64). */
+const REQUIRED_WHY: Readonly<Record<string, string>> = {
+  updateMany:
+    ' — `where: {}` is the explicit spelling for every row (specs/mutations.md: "an accidental table-wide update from an omitted key is the worst default in an ORM")',
+  deleteMany:
+    ' — `where: {}` is the explicit spelling for every row (specs/mutations.md: "an accidental table-wide update from an omitted key is the worst default in an ORM")',
+  restoreMany:
+    ' — `where: {}` is the explicit spelling for every row (specs/mutations.md: "an accidental table-wide update from an omitted key is the worst default in an ORM")',
+};
+
+function isRecord(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    !(value instanceof Date) && !(value instanceof Uint8Array);
+}
+
+/** One member's container. Returns the expectation it failed, or undefined. */
+function kindMiss(kind: Kind, value: unknown): string | undefined {
+  switch (kind) {
+    case 'object':
+      return isRecord(value) ? undefined : 'must be an object';
+    case 'array':
+      return Array.isArray(value) ? undefined : 'must be an array';
+    case 'rowArray':
+      return Array.isArray(value) && value.every(isRecord)
+        ? undefined
+        : 'must be an array of objects';
+    case 'boolean':
+      return typeof value === 'boolean' ? undefined : 'must be true or false';
+    case 'lang':
+      return typeof value === 'string' && value.length > 0
+        ? undefined
+        : 'must be a non-empty language tag';
+    case 'signal':
+      return typeof value === 'object' && value !== null &&
+          typeof (value as AbortSignal).addEventListener === 'function' &&
+          typeof (value as AbortSignal).throwIfAborted === 'function'
+        ? undefined
+        : 'must be an AbortSignal';
+    case 'page':
+      return Number.isInteger(value) && (value as number) > 0
+        ? undefined
+        : 'must be a positive integer';
+    case 'pageSize':
+    case 'skip':
+      return Number.isInteger(value) && (value as number) >= 0
+        ? undefined
+        : 'must be a non-negative integer';
+    default:
+      return undefined;
+  }
+}
+
+/** The one intake step, run at the top of every verb. Returns the query as
+ * a record so the caller can keep using it. */
+function intake(model: RuntimeModel, name: string, query: unknown): Rec {
+  const spec = INTAKE.get(name)!;
+  if (!isRecord(query)) {
+    throw new CosmoError(
+      `cosmo: ${model.key}.${name}: the query must be an object, got ${
+        showValue(query)
+      }`,
+    );
+  }
+  const rec = query as Rec;
+  for (const key of Object.keys(rec)) {
+    const kind = spec.keys.get(key);
+    if (kind === undefined) {
+      const near = nearestName(key, spec.keys.keys());
+      throw new CosmoError(
+        `cosmo: ${model.key}.${name}: unknown option '${key}'${
+          near === undefined ? '' : ` (did you mean '${near}'?)`
+        }`,
+      );
+    }
+    const value = rec[key];
+    if (value === undefined) continue;
+    const miss = kindMiss(kind, value);
+    if (miss !== undefined) {
+      throw new CosmoError(
+        `cosmo: ${model.key}.${name}: \`${key}\` ${miss}, got ${
+          showValue(value)
+        }`,
+      );
+    }
+  }
+  // The offset is a product, and a product of two safe integers need not be
+  // one: `page: 1e15` bound an offset the driver had already rounded.
+  const page = rec.page;
+  const size = rec.pageSize;
+  if (
+    typeof page === 'number' && typeof size === 'number' &&
+    !Number.isSafeInteger((page - 1) * size)
+  ) {
+    throw new CosmoError(
+      `cosmo: ${model.key}.${name}: \`page\` ${page} × \`pageSize\` ${size} overflows an exact offset — the value the driver would bind is rounded`,
+    );
+  }
+  for (const key of spec.required) {
+    if (rec[key] === undefined) {
+      throw new CosmoError(
+        `cosmo: ${model.key}.${name}: \`${key}\` is required${
+          REQUIRED_WHY[name] !== undefined && key === 'where'
+            ? REQUIRED_WHY[name]
+            : ''
+        }`,
+      );
+    }
+  }
+  return rec;
+}
+
+/** The two pagination modes are alternatives, not a menu
+ * (specs/pagination.md: "Mode mixing — hard exclusion"). The type layer
+ * `never`-blocks each branch's fields on the other; an untyped caller got a
+ * silent winner instead — a cursor beside `page` dropped the offset knobs,
+ * and a standalone `take`/`skip` was ignored outright. `pageSize` without
+ * `page` is NOT one of these: both are independently optional, page one is
+ * the documented default, and every embed spells its window that way. */
+function pageMode(model: RuntimeModel, query: Rec): void {
+  const cursor = query.cursor !== undefined;
+  for (const key of ['take', 'skip']) {
+    if (query[key] !== undefined && !cursor) {
+      throw new CosmoError(
+        `cosmo: ${model.key}.findMany: \`${key}\` needs a \`cursor\` — the offset form is \`page\`/\`pageSize\` (specs/pagination.md)`,
+      );
+    }
+  }
+  if (!cursor) return;
+  for (const key of ['page', 'pageSize']) {
+    if (query[key] !== undefined) {
+      throw new CosmoError(
+        `cosmo: ${model.key}.findMany: \`cursor\` cannot be combined with \`${key}\` — cursor and offset pagination are alternatives (specs/pagination.md)`,
+      );
+    }
+  }
+}
+
+/** The bulk verbs after intake: a count cannot be projected, so `select` /
+ * `omit` / `include` (and `continueOnError`) exist only under `stream`
+ * (specs/mutations.md: "Projections on bulk — `never`-blocked unless
+ * `stream: true`"). Silently ignoring them was a standing lie. */
+function bulkIntake(model: RuntimeModel, name: string, raw: unknown): Rec {
+  const query = intake(model, name, raw);
+  if (query.stream === undefined) {
+    for (const key of ['select', 'omit', 'include', 'continueOnError']) {
+      if (query[key] !== undefined) {
+        throw new CosmoError(
+          `cosmo: ${model.key}.${name}: \`${key}\` needs \`stream: true\` — a bulk verb resolves a count, which cannot be projected (specs/mutations.md)`,
+        );
+      }
+    }
+    return query;
+  }
+  // A mutation stream emits one row per affected row; the chunked object
+  // form is findMany's (specs/streaming-reads.md), and anything else was a
+  // silent fall back to the plain count.
+  if (query.stream !== true) {
+    throw new CosmoError(
+      `cosmo: ${model.key}.${name}: \`stream\` must be true, got ${
+        showValue(query.stream)
+      } — the { chunk } form belongs to findMany (specs/streaming-reads.md)`,
+    );
+  }
+  return query;
 }
 
 export function buildModelClient(
@@ -414,7 +810,8 @@ export function buildModelClient(
   };
 
   const client: Rec = {
-    findOne: (query: Rec = {}) => {
+    findOne: (raw: Rec = {}) => {
+      const query = intake(model, 'findOne', raw);
       lockGuard('findOne', query);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'findOne');
@@ -453,9 +850,15 @@ export function buildModelClient(
       );
     },
 
-    findMany: (query: Rec = {}) => {
+    findMany: (raw: Rec = {}) => {
+      const query = intake(model, 'findMany', raw);
       lockGuard('findMany', query);
+      // `stream` owns the pagination keys before the mode rule does: a
+      // streamed read paginates with none of them, so "`take` needs a
+      // `cursor`" would send the caller to add one and fail again on the
+      // cursor. `rowStream` names `stream` as the conflict and ends it.
       if (query.stream !== undefined) return rowStream(query);
+      pageMode(model, query);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'findMany');
       }
@@ -499,7 +902,15 @@ export function buildModelClient(
 
     // A raw row source (specs/raw-sql.md). Not routed through the statement
     // cache: the source is not part of the query object the shape key sees.
-    $raw: (source: (sql: Sql) => Fragment, query: Rec = {}) => {
+    $raw: (source: (sql: Sql) => Fragment, raw: Rec = {}) => {
+      const query = intake(model, '$raw', raw);
+      if (typeof source !== 'function') {
+        throw new CosmoError(
+          `cosmo: ${model.key}.$raw: the source must be a function taking the driver's \`sql\`, got ${
+            showValue(source)
+          } (specs/raw-sql.md)`,
+        );
+      }
       const compile = (sql?: Sql) => {
         const ctx = ctxFor(core, query, sql);
         return compileRaw(ctx, model, source(ctx.sql), query);
@@ -515,7 +926,8 @@ export function buildModelClient(
       );
     },
 
-    count: (query: Rec = {}) => {
+    count: (raw: Rec = {}) => {
+      const query = intake(model, 'count', raw);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'count');
       }
@@ -550,7 +962,8 @@ export function buildModelClient(
       );
     },
 
-    aggregate: (query: Rec = {}) => {
+    aggregate: (raw: Rec = {}) => {
+      const query = intake(model, 'aggregate', raw);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'aggregate');
       }
@@ -586,7 +999,8 @@ export function buildModelClient(
       );
     },
 
-    groupBy: (query: Rec) => {
+    groupBy: (raw: Rec) => {
+      const query = intake(model, 'groupBy', raw);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'groupBy');
       }
@@ -622,31 +1036,86 @@ export function buildModelClient(
       );
     },
 
-    create: (query: Rec) =>
-      singular('create', (ctx) => compileCreate(ctx, model, query), query),
-    update: (query: Rec) =>
-      singular('update', (ctx) => compileUpdate(ctx, model, query), query),
-    upsert: (query: Rec) =>
-      singular('upsert', (ctx) => compileUpsert(ctx, model, query), query),
-    delete: (query: Rec) =>
-      singular('delete', (ctx) => compileDelete(ctx, model, query), query),
+    create: (raw: Rec) => {
+      const query = intake(model, 'create', raw);
+      return singular(
+        'create',
+        (ctx) => compileCreate(ctx, model, query),
+        query,
+      );
+    },
+    update: (raw: Rec) => {
+      const query = intake(model, 'update', raw);
+      return singular(
+        'update',
+        (ctx) => compileUpdate(ctx, model, query),
+        query,
+      );
+    },
+    upsert: (raw: Rec) => {
+      const query = intake(model, 'upsert', raw);
+      return singular(
+        'upsert',
+        (ctx) => compileUpsert(ctx, model, query),
+        query,
+      );
+    },
+    delete: (raw: Rec) => {
+      const query = intake(model, 'delete', raw);
+      return singular(
+        'delete',
+        (ctx) => compileDelete(ctx, model, query),
+        query,
+      );
+    },
 
-    createMany: (query: Rec) =>
-      bulk('create', (ctx) => compileCreateMany(ctx, model, query), query),
-    updateMany: (query: Rec) =>
-      bulk('update', (ctx) => compileUpdateMany(ctx, model, query), query),
-    deleteMany: (query: Rec) =>
-      bulk('delete', (ctx) => compileDeleteMany(ctx, model, query), query),
+    createMany: (raw: Rec) => {
+      const query = bulkIntake(model, 'createMany', raw);
+      return bulk(
+        'create',
+        (ctx) => compileCreateMany(ctx, model, query),
+        query,
+      );
+    },
+    updateMany: (raw: Rec) => {
+      const query = bulkIntake(model, 'updateMany', raw);
+      return bulk(
+        'update',
+        (ctx) => compileUpdateMany(ctx, model, query),
+        query,
+      );
+    },
+    deleteMany: (raw: Rec) => {
+      const query = bulkIntake(model, 'deleteMany', raw);
+      return bulk(
+        'delete',
+        (ctx) => compileDeleteMany(ctx, model, query),
+        query,
+      );
+    },
   };
 
   if (model.meta.deletedAt !== undefined) {
-    client.restore = (query: Rec) =>
-      singular('restore', (ctx) => compileRestore(ctx, model, query), query);
-    client.restoreMany = (query: Rec) =>
-      bulk('restore', (ctx) => compileRestoreMany(ctx, model, query), query);
+    client.restore = (raw: Rec) => {
+      const query = intake(model, 'restore', raw);
+      return singular(
+        'restore',
+        (ctx) => compileRestore(ctx, model, query),
+        query,
+      );
+    };
+    client.restoreMany = (raw: Rec) => {
+      const query = bulkIntake(model, 'restoreMany', raw);
+      return bulk(
+        'restore',
+        (ctx) => compileRestoreMany(ctx, model, query),
+        query,
+      );
+    };
   }
   if (model.meta.i18n !== undefined) {
-    client.$translations = (query: Rec) => {
+    client.$translations = (raw: Rec) => {
+      const query = intake(model, '$translations', raw);
       const compile = (sql?: Sql) =>
         compiled(
           '$translations',
@@ -674,7 +1143,8 @@ export function buildModelClient(
         signalOf(query),
       );
     };
-    client.$deleteTranslation = (query: Rec) => {
+    client.$deleteTranslation = (raw: Rec) => {
+      const query = intake(model, '$deleteTranslation', raw);
       const compile = (sql?: Sql) =>
         compiled(
           '$deleteTranslation',

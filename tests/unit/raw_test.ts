@@ -122,7 +122,7 @@ test('raw: $sql order expressions with direction and nulls', () => {
           $sql: { expr: (_c: Col, sql_: Sql) => sql_`1`, dir: 'sideways' },
         },
       }),
-    'invalid sort direction',
+    "`orderBy.$sql` must be 'asc', 'desc' or { dir, nulls }",
     'direction validated like any key',
   );
   assertSql(

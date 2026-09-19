@@ -166,6 +166,11 @@ client.post.$raw(src, { subscribe: true }); // raw sources do not subscribe
   fragment may name columns without `col()`. Level-3 extraction ignores the
   `$sql` key (it is not a column), which is sound because the conjunct only
   makes the predicate stricter.
+- **A builder is checked before it is called.** `$sql: 'age > 3'` — the SQL
+  itself where the builder belongs — died as `build is not a function`, a
+  TypeError from inside cosmo naming nothing. Each entry must be a function
+  before any of them runs, so a list with one bad entry fails before the good
+  ones have compiled (`errors.md` "Input the database never sees").
 - **Statement cache**: a builder is a function inside the query object, which
   the shape key treats as uncanonical (`statement-cache.md`) — the compile runs
   fresh and is never stored. No flag is set in the compiler.

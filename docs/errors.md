@@ -210,6 +210,87 @@ one that stops reading it.
 Those keep the driver's shape: `error.code` is the SQLSTATE or the driver's
 string code, `error.name` is `PostgresError` for server errors.
 
+## Queries cosmo refuses itself
+
+Not every `CosmoError` comes from the database. A `CosmoError` with no `code`
+and no `cause` means cosmo read the query, found a shape it could not compile —
+or could compile into SQL that answers a different question than the one asked —
+and refused before sending anything.
+
+The line is drawn at the **shape** of the query object, not at its values. A
+value too long for the column, a number out of range, a foreign key to a missing
+row: those go to Postgres, which reports them with a code and a detail, and they
+arrive as the classes above. A shape cosmo's own compilation depends on is
+cosmo's to check, because compiling it is what breaks.
+
+```ts
+// @ts-expect-error — and at runtime: `cosmo: post.findMany: expected an
+// options object, got null`
+await client.post.findMany(null);
+
+// A misspelled option used to be ignored, which made this a full-table read
+// wearing a typo. The message offers the near miss.
+// @ts-expect-error
+await client.post.findMany({ wher: { id: 1 } });
+
+// `select: { id: false }` is Prisma's spelling for "leave this out". It used
+// to select the column.
+// @ts-expect-error
+await client.post.findMany({ select: { id: false } });
+
+// `in` takes a list — this died inside cosmo as `values.map is not a
+// function`.
+// @ts-expect-error
+await client.post.findMany({ where: { id: { in: 1 } } });
+```
+
+The ones worth knowing about are the shapes that were **silently wrong** rather
+than loud, because nothing in your logs would have shown them:
+
+```ts
+// `where` is required on the bulk verbs. This compiled exactly like
+// `where: {}` and rewrote every row.
+// @ts-expect-error
+await client.post.updateMany({ data: { slug: 'x' } });
+
+// Spell it out to mean every row.
+await client.post.updateMany({ where: {}, data: { slug: 'x' } });
+
+// An update op object with no op compiled to `set col = col` and reported
+// success — a write that wrote nothing.
+await client.post.update({ where: { id: 1 }, data: { authorId: {} } })
+  .catch(() => {});
+
+// A bare element on a list column, where the list was meant.
+await client.post.update({
+  where: { id: 1 },
+  // @ts-expect-error
+  data: { tags: 'news' },
+}).catch(() => {});
+```
+
+A few are refused at runtime that the type layer still accepts — a `groupBy`
+ordering by a column it did not group by is the current one. SQL answers that
+with a bare `42803` naming the column and nothing about `by`; cosmo says which
+clause and which list:
+
+```ts
+// cosmo: post: `orderBy.slug` is not one of the grouped columns (authorId) —
+// a groupBy reads a plain column only where it is grouped, everything else
+// through an aggregate block
+await client.post.groupBy({
+  by: ['authorId'],
+  _count: true,
+  orderBy: { slug: 'asc' },
+}).catch(() => {});
+```
+
+Every one of these names the model, the path in the query object as you wrote it
+(`include.Comments.where.body.contains`), and what arrived. None of them is a
+`DatabaseError`: nothing failed in the database, so `code` is undefined.
+[`specs/errors.md`](../specs/errors.md) "Input the database never sees" has the
+full list of what is checked and what is passed through.
+
 ## Columns and properties
 
 Postgres sends the constraint's name but not its columns; cosmo reads them from

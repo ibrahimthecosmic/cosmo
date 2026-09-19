@@ -18,6 +18,7 @@ import {
   i18nLateral,
   joinFragments,
   modelOf,
+  nearestName,
   newScope,
   nextAlias,
   param,
@@ -26,6 +27,8 @@ import {
   relationJoin,
   type Scope,
   scopeFrom,
+  showPath,
+  showValue,
   softDeletePredicate,
 } from './context.ts';
 import {
@@ -75,6 +78,106 @@ function argsOf(value: unknown): unknown {
     : undefined;
 }
 
+// ---------------------- selection values (B66) ----------------------
+
+/** The options a to-one embed takes (`SelectOmitInclude<Ref> &
+ * DeletedFilter<Ref>`): it is one row reached through a join, so nothing
+ * that picks or orders a set means anything on it. */
+const TO_ONE_ARGS = [
+  'select',
+  'omit',
+  'include',
+  'withDeleted',
+  'onlyDeleted',
+];
+/** A to-many embed is an offset findMany over the target
+ * (`NestedManyRead`): cursors, `lang`, `subscribe` and `stream` are
+ * top-level only, and were silently dropped here. */
+const TO_MANY_ARGS = [
+  ...TO_ONE_ARGS,
+  'where',
+  'orderBy',
+  'page',
+  'pageSize',
+  'distinct',
+  'pruned',
+];
+
+function plainObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    !(value instanceof Date) && !(value instanceof Uint8Array);
+}
+
+/** Every value in `select` / `include` is `true` or an argument object —
+ * nothing else. `select: { id: false }` is Prisma's own idiom for "leave
+ * this out" and used to *select* the column, as did `5`, `'yes'` and `{}`;
+ * `include: { posts: false }` embedded the relation. */
+function selectionValue(
+  model: RuntimeModel,
+  value: unknown,
+  at: Path,
+): void {
+  if (value === true || plainObject(value)) return;
+  throw new CosmoError(
+    `cosmo: ${model.key}: \`${
+      showPath(at)
+    }\` must be true or an argument object, got ${
+      showValue(value)
+    } — a selection picks, it does not toggle (specs/query-compilation.md)`,
+  );
+}
+
+/** A relation argument's keys, against the fixed set its kind takes. An
+ * unknown one (`limit`, `take`, `lang`, a typo) was ignored, so the embed
+ * silently read something other than what the caller asked for. */
+function relationArgs(
+  model: RuntimeModel,
+  prop: string,
+  value: unknown,
+  at: Path,
+): void {
+  if (value === true) return;
+  const relation = model.meta.relations[prop];
+  const many = relation.kind === 'hasMany' ||
+    relation.kind === 'hasManyThrough';
+  const known = many ? TO_MANY_ARGS : TO_ONE_ARGS;
+  for (const key of Object.keys(value as Rec)) {
+    if ((value as Rec)[key] === undefined || known.includes(key)) continue;
+    const near = nearestName(key, known);
+    throw new CosmoError(
+      `cosmo: ${model.key}: \`${showPath(at)}\` has no option '${key}'${
+        near === undefined ? '' : ` (did you mean '${near}'?)`
+      } — a ${many ? 'to-many' : 'to-one'} embed takes ${known.join(', ')}`,
+    );
+  }
+}
+
+/** `_count` is `true` (every list relation) or `{ select }`; the runtime
+ * read `.select` straight through, so `_count: {}` died in
+ * `Object.entries` (specs/aggregates.md "Relation counts"). */
+function countArg(model: RuntimeModel, value: unknown, at: Path): void {
+  if (value === true) return;
+  if (plainObject(value) && plainObject((value as Rec).select)) {
+    for (const key of Object.keys(value as Rec)) {
+      if (key !== 'select' && (value as Rec)[key] !== undefined) {
+        throw new CosmoError(
+          `cosmo: ${model.key}: \`${
+            showPath(at)
+          }\` has no option '${key}' — \`_count\` takes true or { select }`,
+        );
+      }
+    }
+    return;
+  }
+  throw new CosmoError(
+    `cosmo: ${model.key}: \`${
+      showPath(at)
+    }\` must be true or { select: { <relation>: true } }, got ${
+      showValue(value)
+    } (specs/aggregates.md)`,
+  );
+}
+
 /** Normalize select XOR include/omit into one picked shape
  * (src/types/inputs.ts SelectOmitInclude). */
 export function selectionOf(
@@ -85,25 +188,54 @@ export function selectionOf(
   const selection: Selection = { scalars: [], customs: [], relations: [] };
   const select = query.select as Rec | undefined;
   if (select !== undefined) {
+    // Mutually exclusive by contract (src/types/inputs.ts
+    // SelectOmitInclude): the runtime dropped whichever the caller wrote
+    // second, so a query asking for both quietly got one.
+    for (const other of ['include', 'omit']) {
+      if (query[other] !== undefined) {
+        throw new CosmoError(
+          `cosmo: ${model.key}: \`${
+            showPath([...at, 'select'])
+          }\` and \`${other}\` are mutually exclusive — pick fields with \`select\`, or adjust the default row with \`include\`/\`omit\` (specs/query-compilation.md)`,
+        );
+      }
+    }
     for (const [prop, value] of Object.entries(select)) {
       if (value === undefined) continue;
+      const valueAt = [...at, 'select', prop];
       if (prop === '_count') {
-        selection.count = { arg: value, at: [...at, 'select', '_count'] };
+        countArg(model, value, valueAt);
+        selection.count = { arg: value, at: valueAt };
       } else if (model.meta.relations[prop] !== undefined) {
+        selectionValue(model, value, valueAt);
+        relationArgs(model, prop, value, valueAt);
         selection.relations.push({
           prop,
           arg: value,
-          at: [...at, 'select', prop],
+          at: valueAt,
         });
       } else if (columnOf(model, prop).custom === 'app') {
+        selectionValue(model, value, valueAt);
         selection.customs.push({ prop, args: argsOf(value) });
       } else {
+        selectionValue(model, value, valueAt);
         selection.scalars.push({ prop, args: argsOf(value) });
       }
     }
     return selection;
   }
   const omit = query.omit as Rec | undefined;
+  for (const [prop, value] of Object.entries(omit ?? {})) {
+    if (value === undefined || typeof value === 'boolean') continue;
+    // `omit` is the one selection member whose value is a flag, not a pick:
+    // anything but a boolean used to read as "keep it".
+    columnOf(model, prop);
+    throw new CosmoError(
+      `cosmo: ${model.key}: \`${
+        showPath([...at, 'omit', prop])
+      }\` must be true or false, got ${showValue(value)}`,
+    );
+  }
   for (const [prop, column] of Object.entries(model.meta.columns)) {
     if (!defaultProjected(column)) continue;
     if (omit?.[prop] === true) continue;
@@ -113,15 +245,19 @@ export function selectionOf(
   for (const [prop, value] of Object.entries(include ?? {})) {
     if (value === undefined) continue;
     if (prop === '_count') {
+      countArg(model, value, [...at, 'include', '_count']);
       selection.count = { arg: value, at: [...at, 'include', '_count'] };
     } else {
       // An include key can only be a relation — there is no column arm to
       // fall through to, so this is where an unknown one is caught (B50).
       relationOf(model, prop);
+      const valueAt = [...at, 'include', prop];
+      selectionValue(model, value, valueAt);
+      relationArgs(model, prop, value, valueAt);
       selection.relations.push({
         prop,
         arg: value,
-        at: [...at, 'include', prop],
+        at: valueAt,
       });
     }
   }
@@ -822,18 +958,35 @@ function hasRawOrder(orderBy: Rec): boolean {
   return false;
 }
 
-export function orderDirOf(value: unknown): {
+export function orderDirOf(value: unknown, at: Path): {
   dir: 'asc' | 'desc';
   nulls?: 'first' | 'last';
 } {
   if (value === 'asc' || value === 'desc') return { dir: value };
-  const input = value as { dir: 'asc' | 'desc'; nulls?: 'first' | 'last' };
+  const input = (typeof value === 'object' && value !== null ? value : {}) as {
+    dir?: unknown;
+    nulls?: unknown;
+  };
   if (input.dir !== 'asc' && input.dir !== 'desc') {
     throw new CosmoError(
-      `cosmo: invalid sort direction ${JSON.stringify(value)}`,
+      `cosmo: \`${
+        showPath(at)
+      }\` must be 'asc', 'desc' or { dir, nulls }, got ${showValue(value)}`,
     );
   }
-  return { dir: input.dir, nulls: input.nulls };
+  // `nulls` reaches SQL as a bare word, so a wrong one is a syntax error
+  // from the database rather than a wrong sort.
+  if (
+    input.nulls !== undefined && input.nulls !== 'first' &&
+    input.nulls !== 'last'
+  ) {
+    throw new CosmoError(
+      `cosmo: \`${
+        showPath([...at, 'nulls'])
+      }\` must be 'first' or 'last', got ${showValue(input.nulls)}`,
+    );
+  }
+  return { dir: input.dir, nulls: input.nulls as 'first' | 'last' | undefined };
 }
 
 export function orderSuffix(item: { dir: string; nulls?: string }): string {
@@ -870,7 +1023,7 @@ export function buildOrder(
         const { dir, nulls } = orderDirOf({
           dir: entry.dir,
           nulls: entry.nulls,
-        });
+        }, [...at, '$sql']);
         items.push({ expr: sql`(${entry.expr(col, sql)})`, dir, nulls });
       }
       continue;
@@ -880,7 +1033,29 @@ export function buildOrder(
       const many = relation.kind === 'hasMany' ||
         relation.kind === 'hasManyThrough';
       if (many) {
-        const { dir } = orderDirOf((value as Rec)._count);
+        // A to-many relation has no single row to read a column from: the
+        // one thing it can be ordered by is how many rows it has.
+        const byCount = () => {
+          if (typeof value !== 'object' || value === null) return false;
+          const keys = Object.keys(value as Rec).filter((key) =>
+            (value as Rec)[key] !== undefined
+          );
+          return keys.length === 1 && keys[0] === '_count';
+        };
+        if (!byCount()) {
+          throw new CosmoError(
+            `cosmo: \`${
+              showPath([...at, prop])
+            }\` is a to-many relation — order by its size, \`{ ${prop}: { _count: 'asc' } }\`, got ${
+              showValue(value)
+            }`,
+          );
+        }
+        const { dir } = orderDirOf((value as Rec)._count, [
+          ...at,
+          prop,
+          '_count',
+        ]);
         const { target, from, joined } = relationJoin(
           ctx,
           scope,
@@ -898,7 +1073,17 @@ export function buildOrder(
         });
       } else {
         // to-one: recurse into the target's OrderBy; each leaf becomes a
-        // correlated scalar subquery.
+        // correlated scalar subquery. A direction given here would recurse
+        // into the string's own indices and report `unknown column <m>.0`.
+        if (typeof value !== 'object' || value === null) {
+          throw new CosmoError(
+            `cosmo: \`${
+              showPath([...at, prop])
+            }\` is a relation — order by one of its columns, \`{ ${prop}: { <column>: 'asc' } }\`, got ${
+              showValue(value)
+            }`,
+          );
+        }
         const { target, from, joined } = relationJoin(
           ctx,
           scope,
@@ -966,7 +1151,7 @@ export function buildOrder(
     ) {
       const { path, dir } = value as { path: string; dir: unknown };
       const segments = path.split('.').slice(1);
-      const { dir: dir_, nulls } = orderDirOf(dir);
+      const { dir: dir_, nulls } = orderDirOf(dir, [...at, prop, 'dir']);
       items.push({
         expr: sql`(${colRef(ctx, scope, prop)})::jsonb #> ${
           ctx.sql.array(segments)
@@ -981,7 +1166,7 @@ export function buildOrder(
       const { args, dir } = value as { args: unknown; dir: 'asc' | 'desc' };
       items.push({ expr: colRef(ctx, scope, prop, args), dir });
     } else {
-      const { dir, nulls } = orderDirOf(value);
+      const { dir, nulls } = orderDirOf(value, [...at, prop]);
       items.push({ expr: colRef(ctx, scope, prop), dir, nulls });
     }
   }
@@ -996,6 +1181,28 @@ export interface LevelCore {
   /** In JSON mode, the order keys projected for the outer jsonb_agg. */
   orderAliases: { alias: string; suffix: string }[];
   scope: Scope;
+}
+
+/** A pagination knob is a whole number: `positive` ones start at 1
+ * (`page`), the rest at 0 (`pageSize`, `skip` — `pageSize: 0` is the empty
+ * window an embed spells to read no rows). Postgres judges query *values*
+ * (specs/errors.md), but a window is not a value: it decides which rows the
+ * caller is shown, and getting it wrong is silent. */
+export function wholeNumber(
+  value: unknown,
+  at: Path,
+  positive: boolean,
+): number {
+  if (
+    !Number.isInteger(value) || (value as number) < (positive ? 1 : 0)
+  ) {
+    throw new CosmoError(
+      `cosmo: \`${showPath(at)}\` must be a ${
+        positive ? 'positive' : 'non-negative'
+      } integer, got ${showValue(value)}`,
+    );
+  }
+  return value as number;
 }
 
 /** `(page - 1) * pageSize` — the offset parameter is a composite of two
@@ -1019,6 +1226,12 @@ export function pageLimits(
     }
     return undefined;
   }
+  // The top level is checked at intake, where the model and the verb are
+  // known; an embed's window reaches the compiler unchecked, and a negative
+  // or fractional one used to arrive at the driver as a `2201W`/`2201X` or a
+  // silently wrong page (B65).
+  wholeNumber(pageSize, [...at, 'pageSize'], false);
+  if (page !== undefined) wholeNumber(page, [...at, 'page'], true);
   const limit = param(ctx, [...at, 'pageSize'], pageSize);
   return offsetOf(page, pageSize) === 0
     ? sql`limit ${limit}`
@@ -1375,25 +1588,101 @@ function requireCursorPk(model: RuntimeModel): void {
   }
 }
 
+interface CursorInput {
+  take: number;
+  skip: number;
+  cursor: Rec;
+  orderBy: Rec;
+}
+
+/** The cursor form's own inputs, read once for both the plain and the live
+ * walk (B67). specs/pagination.md decides all three: `orderBy` is "required
+ * in cursor mode" because "without a stable order a cursor silently
+ * skips/repeats rows", the cursor is "exactly the primary key", and its
+ * values are "plain (`{ id: 42 }`), not operator objects".
+ *
+ * The silent half is the third: a cursor naming a non-key column compiled a
+ * perfectly good anchor subquery — `(select "t1"."id" … where "t1"."name" =
+ * $1 limit 1)` — and paged from an arbitrary row of that name. */
+function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
+  requireCursorPk(model);
+  const at = `cosmo: ${model.key}.findMany: `;
+  const take = query.take;
+  if (take === 0 || !Number.isInteger(take)) {
+    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
+  }
+  const skip = query.skip === undefined
+    ? 0
+    : wholeNumber(query.skip, ['skip'], false);
+  const cursor = query.cursor;
+  if (
+    typeof cursor !== 'object' || cursor === null || Array.isArray(cursor)
+  ) {
+    throw new CosmoError(
+      `${at}\`cursor\` must be an object, got ${showValue(cursor)}`,
+    );
+  }
+  const keys = Object.keys(cursor).filter((key) =>
+    (cursor as Rec)[key] !== undefined
+  );
+  const pk = model.meta.primaryKey;
+  if (
+    keys.length !== pk.length || !pk.every((prop) => keys.includes(prop))
+  ) {
+    throw new CosmoError(
+      `${at}\`cursor\` must be exactly the primary key (${
+        pk.join(', ')
+      }), got ${
+        keys.length === 0 ? 'nothing' : keys.join(', ')
+      } — extra conditions belong in \`where\` (specs/pagination.md)`,
+    );
+  }
+  for (const prop of pk) {
+    const value = (cursor as Rec)[prop];
+    if (
+      value === null ||
+      (typeof value === 'object' && !(value instanceof Date) &&
+        !(value instanceof Uint8Array))
+    ) {
+      throw new CosmoError(
+        `${at}\`cursor.${prop}\` must be a plain primary-key value, got ${
+          showValue(value)
+        } (specs/pagination.md)`,
+      );
+    }
+  }
+  const orderBy = query.orderBy;
+  if (
+    typeof orderBy !== 'object' || orderBy === null ||
+    Object.values(orderBy).every((value) => value === undefined)
+  ) {
+    throw new CosmoError(
+      `${at}cursor pagination needs a non-empty \`orderBy\`, got ${
+        showValue(orderBy)
+      } — without a stable order a cursor silently skips or repeats rows (specs/pagination.md)`,
+    );
+  }
+  if (hasRawOrder(orderBy as Rec)) {
+    throw new CosmoError(
+      'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (specs/raw-sql.md)',
+    );
+  }
+  return {
+    take: take as number,
+    skip,
+    cursor: cursor as Rec,
+    orderBy: orderBy as Rec,
+  };
+}
+
 function compileCursorFind(
   ctx: Ctx,
   model: RuntimeModel,
   query: Rec,
 ): CompiledRead {
   const { sql } = ctx;
-  requireCursorPk(model);
-  const take = query.take as number;
-  if (take === 0 || !Number.isInteger(take)) {
-    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
-  }
+  const { take, skip, cursor, orderBy } = cursorInput(model, query);
   const reversed = take < 0;
-  const orderBy = query.orderBy as Rec;
-  if (hasRawOrder(orderBy)) {
-    throw new CosmoError(
-      'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (specs/raw-sql.md)',
-    );
-  }
-  const cursor = query.cursor as Rec;
 
   const scope = newScope(ctx, model);
   // In reverse mode every direction flips for the walk; rows are flipped
@@ -1424,7 +1713,6 @@ function compileCursorFind(
     [],
     keyset,
   );
-  const skip = (query.skip as number | undefined) ?? 0;
   const limit = param(ctx, ['take'], take, { transform: absOf });
   const bounded = skip === 0
     ? sql`${core.query} limit ${limit}`
@@ -1745,14 +2033,8 @@ export function compileLiveCursor(
   query: Rec,
 ): CompiledLiveCursor {
   const { sql } = ctx;
-  requireCursorPk(model);
-  const take = query.take as number;
-  if (take === 0 || !Number.isInteger(take)) {
-    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
-  }
+  const { take, skip, cursor, orderBy } = cursorInput(model, query);
   const reversed = take < 0;
-  const orderBy = query.orderBy as Rec;
-  const cursor = query.cursor as Rec;
   const scope = newScope(ctx, model);
   const effectiveOrder: Rec = {};
   for (const [prop, value] of Object.entries(orderBy)) {
@@ -1810,7 +2092,6 @@ export function compileLiveCursor(
   })`;
 
   const fetch = Math.abs(take);
-  const skip = (query.skip as number | undefined) ?? 0;
   const limit: LiveLimit = {
     limit: param(ctx, ['take'], take, {
       transform: fetchOf,

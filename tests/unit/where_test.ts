@@ -249,17 +249,31 @@ test('where: geometry operators build PostGIS calls with SRID anchoring', () => 
   const c = ctx();
   const point = { type: 'Point', coordinates: [1, 2] };
   assertSql(
-    compileValueCondition(c, sql`"g"."geom"`, GEOMETRY_COLUMN, {
-      within: point,
-    }, ['c']),
+    compileValueCondition(
+      c,
+      sql`"g"."geom"`,
+      GEOMETRY_COLUMN,
+      {
+        within: point,
+      },
+      ['c'],
+      'place',
+    ),
     'ST_Within("g"."geom", ST_SetSRID(ST_GeomFromGeoJSON($1), $2))',
     ['{"type":"Point","coordinates":[1,2]}', 4326],
     'within',
   );
   assertSql(
-    compileValueCondition(c, sql`"g"."geom"`, GEOMETRY_COLUMN, {
-      dWithin: { from: { ...point, srid: 3857 }, distance: 100 },
-    }, ['c']),
+    compileValueCondition(
+      c,
+      sql`"g"."geom"`,
+      GEOMETRY_COLUMN,
+      {
+        dWithin: { from: { ...point, srid: 3857 }, distance: 100 },
+      },
+      ['c'],
+      'place',
+    ),
     'ST_DWithin("g"."geom", ST_SetSRID(ST_GeomFromGeoJSON($1), $2), $3)',
     ['{"type":"Point","coordinates":[1,2]}', 3857, 100],
     'dWithin with explicit srid',
@@ -278,10 +292,17 @@ const RANGE_COLUMN: ColumnMeta = {
 test('where: range operators render range literals with casts', () => {
   const c = ctx();
   assertSql(
-    compileValueCondition(c, sql`"r"."span"`, RANGE_COLUMN, {
-      overlaps: { lower: 1, upper: 10, bounds: '[)' },
-      containsElement: 5,
-    }, ['c']),
+    compileValueCondition(
+      c,
+      sql`"r"."span"`,
+      RANGE_COLUMN,
+      {
+        overlaps: { lower: 1, upper: 10, bounds: '[)' },
+        containsElement: 5,
+      },
+      ['c'],
+      'booking',
+    ),
     '"r"."span" && $1::int4range and "r"."span" @> $2::int4',
     ['["1","10")', 5],
     'range ops',
@@ -301,9 +322,16 @@ const TSVECTOR_COLUMN: ColumnMeta = {
 
 test('where: tsvector query picks the regconfig from lang, then config', () => {
   assertSql(
-    compileValueCondition(ctx(), sql`"d"."search"`, TSVECTOR_COLUMN, {
-      query: 'hello',
-    }, ['c']),
+    compileValueCondition(
+      ctx(),
+      sql`"d"."search"`,
+      TSVECTOR_COLUMN,
+      {
+        query: 'hello',
+      },
+      ['c'],
+      'doc',
+    ),
     '"d"."search" @@ websearch_to_tsquery($1::regconfig, $2)',
     ['english', 'hello'],
     'default config',
@@ -454,5 +482,71 @@ test('where: a relation _count is a correlated count compared through the number
       '"t2"."tag_id" = "t1"."id" where "t0"."id" = "t2"."post_id") > $1',
     [0],
     'through relation',
+  );
+});
+
+test('where: an operator takes the shape its own compilation needs — B69', () => {
+  // The roster handed whatever arrived straight to the helper, so a wrong
+  // shape surfaced as a TypeError from inside cosmo with no path in it.
+  // These values never reach the database, so this is not the exception
+  // specs/errors.md carves out for Postgres to judge.
+  const rows: [label: string, where: Rec, expected: string][] = [
+    [
+      '`in` took a scalar and died in values.map',
+      { age: { in: 5 } },
+      'cosmo: user: `where.age.in` expects an array, got 5',
+    ],
+    [
+      'so did `notIn`',
+      { age: { notIn: 5 } },
+      'cosmo: user: `where.age.notIn` expects an array, got 5',
+    ],
+    [
+      '`contains: null` died in replaceAll',
+      { name: { contains: null } },
+      'cosmo: user: `where.name.contains` expects a string, got null',
+    ],
+    [
+      'and a number did too',
+      { name: { startsWith: 5 } },
+      'cosmo: user: `where.name.startsWith` expects a string, got 5',
+    ],
+    [
+      'the whole LIKE family reads the same way',
+      { name: { iLike: [] } },
+      'cosmo: user: `where.name.iLike` expects a string, got an array',
+    ],
+    [
+      'a scalar-list compare takes the list',
+      { tags: { eq: 'news' } },
+      'cosmo: user: `where.tags.eq` expects an array, got "news"',
+    ],
+    [
+      // Anything but `true` meant "not null", so this filtered the
+      // opposite way and returned rows (specs/scalars.md).
+      '`isNull` is a boolean, and a truthy string used to invert it',
+      { name: { isNull: 'yes' } },
+      'cosmo: user: `where.name.isNull` expects true or false, got "yes"',
+    ],
+    [
+      '`$sql` takes the builder, not the SQL',
+      { $sql: 'age > 3' },
+      'cosmo: user: `$sql` takes a fragment builder — (col, sql) => sql`…` — got "age > 3"',
+    ],
+  ];
+  for (const [label, where, expected] of rows) {
+    assertThrowsMessage(() => whereSql('user', where), expected, label);
+  }
+  // The shapes each operator does take still compile.
+  assertSql(
+    whereSql('user', {
+      age: { in: [1, 2] },
+      name: { contains: 'a', isNull: false },
+      tags: { eq: ['x'] },
+    }),
+    '"t0"."age" = any($1::integer[]) and "t0"."name" like $2 and ' +
+      '"t0"."name" is not null and "t0"."tags" = $3::text[]',
+    ['{"1","2"}', '%a%', '{"x"}'],
+    'the accepted shapes are unchanged',
   );
 });

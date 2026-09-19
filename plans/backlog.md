@@ -134,7 +134,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   retryable in `$transaction`. The masking half is a **fork** change (report the
   second error, keep the first as `cause`) and is filed separately (B79).
 
-### B64 — `updateMany` / `deleteMany` without `where` rewrite the whole table
+### B64 — `updateMany` / `deleteMany` without `where` rewrite the whole table (landed 2026-09-19, `b0127a7`)
 
 - **What a user hits:** `tag.updateMany({ data })` with no `where` is compiled
   exactly like `where: {}` and updates every row (measured: a unique violation
@@ -147,7 +147,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   table-wide update from an omitted key is the worst default in an ORM" — and
   the runtime does not enforce what the sentence promises.
 
-### B65 — pagination knobs are never validated
+### B65 — pagination knobs are never validated (landed 2026-09-19, `4c0160f`)
 
 - **What a user hits:** `page: 1.5` silently reads page 1.5 (offset 5);
   `pageSize: 0` returns nothing; `page: 0` / `-1` / `NaN` / `pageSize: -5` reach
@@ -161,7 +161,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   plus the three mixing refusals. `specs/pagination.md:167` already states the
   rule for `take: 0`; the rest inherit it.
 
-### B66 — the cursor is trusted to be the primary key, and `orderBy` to exist
+### B66 — the cursor is trusted to be the primary key, and `orderBy` to exist (landed 2026-09-19, `4c0160f`)
 
 - **What a user hits:** `cursor` with a missing `orderBy` dies in
   `Object.entries`; `cursor: {}` or `orderBy: {}` in `Reduce of empty array`;
@@ -173,7 +173,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   be non-empty, both named in the message. Shares B60's unique-selector helper.
 - **Contract:** `specs/pagination.md:25,70` states both rules.
 
-### B67 — one intake validator per verb: missing members, wrong containers, unknown options
+### B67 — one intake validator per verb: missing members, wrong containers, unknown options (landed 2026-09-19, `b0127a7` + `0abf6d0` for the selection half)
 
 - **What a user hits:** ~40 shapes reach `Object.entries`, `.map` or a property
   read as a raw `TypeError` — `findMany(null)`, `create()`, `create({})`,
@@ -193,7 +193,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   key set closed with a did-you-mean, and `select` / `include` values exactly
   `true` or a plain object. The compiler sites then need no guard of their own.
 
-### B68 — update-op objects and relation payloads are read without being checked
+### B68 — update-op objects and relation payloads are read without being checked (op half landed 2026-09-19, `48c2036` + `0bd0139`; **the relation-payload half is still open**)
 
 - **What a user hits:** a typo'd op (`incremnt`), an empty op object, or a
   second key alongside `increment` compiles to `set col = col` and **reports
@@ -208,8 +208,15 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
 - **Fix:** validate the op object once per family, refuse ops on `create`, and
   one relation-op normalizer at the top of both walkers whose message names the
   documented shape — which is also the Prisma-shape pointer.
+- **What landed:** the scalar half — the op object checked once per family
+  (known keys with a did-you-mean, at least one of them, `set` a list, `patch` a
+  non-empty list of `{ path: '.…', value }`), ops refused on `create`, and the
+  written value checked against its column. **What is left:** the relation
+  walkers in `mutate.ts` — `connect: { id: 1 }`, `set: 5`, `create: 'x'`,
+  `author: null`, a bare `posts: true`. They are a separate surface with their
+  own nesting, and were outside the boundary the read-intake pass was given.
 
-### B69 — operator and aggregate values are not checked against the column's family
+### B69 — operator and aggregate values are not checked against the column's family (landed 2026-09-19, `984e9f5` + `96160cb` + `67f7f38` + `0bd0139` + `ffc076f`)
 
 - **What a user hits:** `in: 5` → `values.map is not a function`;
   `contains: null` / `5` → `replaceAll is not a function`; `$sql: 'x'` →
@@ -380,6 +387,23 @@ fails — the server aborted the block first — so cosmo's own `staleCachedPlan
 saw the condition move from the top-level error to `cause`, and B63's retry
 would have gone quiet had the pin been bumped without it. The predicate reads
 both spellings and both are pinned; `specs/transactions.md` "Retry" says so.
+
+### B80 — `OrderByGroupBy` is not restricted to the `by` columns
+
+- **What a user hits:**
+  `groupBy({ by: ['authorId'], orderBy: { title: 'asc' } })` type-checks.
+  `Having<Model, By>` is `Pick<WhereCondition<Model>, By>` plus a `never` for
+  every other scalar, so HAVING is covered; `OrderByGroupBy<Model>` takes no
+  `By` at all and is the plain `OrderByScalar<Model>`.
+- **Where:** `src/types/inputs.ts:528`, used at `src/types/query.ts:268` — where
+  `By` is already in scope, so it is a parameter away.
+- **Fix:** `OrderByGroupBy<Model, By>` over `Pick<Model, By>` for the scalar
+  half, leaving the aggregate blocks as they are. Needs the probe → fix → pin
+  loop and a `@ts-expect-error` pin in `tests/type-tests.ts`.
+- Found while closing B69, which put the runtime half in
+  (`src/client/agg.ts#groupedOnly`): the compiler now refuses an ungrouped
+  column in either clause, so this is the type layer catching up with the
+  runtime, not an unguarded hole.
 
 ## Schema-shape sweep (assessment 2026-09-17; all eight landed the same day)
 

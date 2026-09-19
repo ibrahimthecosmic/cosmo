@@ -235,11 +235,58 @@ client.user.create({ data: { /* … */ tags: { push: 'a' } } }); // ops are upda
   see earlier results — the only coherent reading under chained `jsonb_set`.
 - **`remove` then `push` of the same element**: net effect "move to end" — falls
   out of the fixed order.
-- **Empty ops object** (`tags: {}`): type-legal, a no-op. Same stance as
-  `createMany`'s empty `data: []`.
+- **Empty ops object** (`tags: {}`): **refused** (see "What the runtime
+  refuses", below). This reverses the earlier reading of it as a no-op by
+  analogy with `createMany`'s empty `data: []`. The two are not analogous: an
+  empty `data: []` is a caller passing an empty collection, which happens, and
+  it writes nothing and says so in the count. An empty op object is a caller
+  naming a column to update and then not saying how — it compiled to
+  `set col = col` and reported success, so the write appeared to happen.
 - **Bulk forms**: `updateMany` carries the same `UpdatePayload`, so ops apply
   per matched row — the atomic win (`tags: { push: 'x' }` on a thousand rows is
   one statement, no reads).
+
+## What the runtime refuses
+
+The payload compilers read the payload once, per family, before compiling it.
+Everything here failed silently or as a TypeError from inside cosmo; `errors.md`
+"Input the database never sees" states the general line between this and what
+Postgres judges.
+
+**The op object** (`updateValue`):
+
+- **only keys the family has**, with a did-you-mean. A typo (`incremnt`) and a
+  key from another family (`set` beside `increment` on a numeric column) were
+  dropped, so the object compiled to `set col = col` and reported success.
+- **at least one of them** — see the empty-object edge case above.
+- `set` on a list is **an array**; `patch` is a **non-empty list of
+  `{ path, value }`** whose `path` starts with `.`. `patch: 'x'` and an entry
+  with no `path` were raw TypeErrors out of `jsonPatch`, and a path without the
+  leading dot split to an empty array, so `jsonb_set` replaced the whole
+  document.
+
+Several keys stay legal wherever this spec folds them: the numeric order
+(`(current + increment − decrement) × multiply ÷ divide`) and `remove` before
+`push` are its own examples, and both compile exactly as before.
+
+**An op object where a value belongs** (`writeValue`): refused outright. Ops are
+update-only — there is nothing to increment, append to, or patch on a row that
+does not exist — but `create` used to store the op object itself:
+`{"increment":1}` into an integer column (a `22P02` from the driver), and
+`{"patch":[]}` as the document.
+
+**A written value's container** (`writeValue`):
+
+- a **list column takes a list**. A bare element reached `arrayLiteral` and died
+  as `values.map is not a function`. (`push` and `remove` do take a bare
+  element, by design; they bind their own parameter and do not come through
+  here.)
+- a **scalar column does not take an object or an array**. It bound as a
+  parameter, the driver stringified it, and `[object Object]` landed in the
+  column as a successful write. The rule is exact rather than family-by-family:
+  every family reaching that point carries a primitive, a `Date` or a
+  `Uint8Array`, because geo, ranges, lists and JSON have all been handled above
+  it — so the carriers that legitimately are objects are unaffected.
 
 ## Out of scope
 

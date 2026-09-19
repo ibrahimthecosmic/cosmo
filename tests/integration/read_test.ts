@@ -2043,7 +2043,7 @@ test('M2 read path', async (t) => {
           );
           await assertThrows(
             () => client.user.findMany({ orderBy: { id: 'sideways' } }),
-            'invalid sort direction',
+            "`orderBy.id` must be 'asc', 'desc' or { dir, nulls }",
             'bad sort dir',
           );
           await assertThrows(

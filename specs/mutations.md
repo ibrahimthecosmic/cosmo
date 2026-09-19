@@ -246,6 +246,13 @@ client.user.createMany({ data: a }); // bulk data must be an array
 
 ## Edge cases
 
+- **`where` on the bulk verbs is enforced at intake, not by the types alone.**
+  The Decisions table above has said "required; all-rows is an explicit
+  `where: {}`" since M4, but the runtime compiled `updateMany({ data })` exactly
+  like `where: {}` and rewrote the table — the contract held only for callers
+  the type layer could reach. `model-client.ts` now requires it on `updateMany`,
+  `deleteMany` and `restoreMany` before compiling (`query-compilation.md`
+  "Intake"). `where: {}` is unchanged and still means every row.
 - **Singular no-match**: `update`/`delete`/`upsert`-update with a valid PK that
   matches nothing → runtime throws `NotFoundError` (`errors.md`; Prisma's
   `P2025` analogue). The types promise `R`, not `R | null`, which is exactly the

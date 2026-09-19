@@ -292,6 +292,12 @@ model in `tests/models.ts`.
   order-independent among themselves; the group as a whole must still precede
   the plain-unwrap branches (the leak) — the recipe's one ordering rule.
 
+- **`isNull` is a boolean, and only `true` used to be read as one.** The
+  operator is `isNull?: boolean` in every operator set, but the compiler tested
+  `value === true` and took every other value as "not null" — so `isNull: 'yes'`
+  filtered the opposite way and returned rows. It is now refused unless it is a
+  boolean (`errors.md` "Input the database never sees").
+
 ## Interactions
 
 - **`enums.md`**: `Enum<T>` is this recipe's first reuse — tag + `Tag` entry +

@@ -131,7 +131,7 @@ test('read replicas: routing, failover, $primary and the LSN barrier', async (t)
       await t.step('every read verb routes', async () => {
         reset();
         await client.user.findOne({ where: { id: 1 } });
-        await client.user.findMany({ take: 2 });
+        await client.user.findMany({ pageSize: 2 });
         await client.article.aggregate({ _count: { id: true } });
         await client.article.groupBy({
           by: ['userId'],

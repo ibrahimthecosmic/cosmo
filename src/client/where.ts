@@ -20,6 +20,8 @@ import {
   type Path,
   relationJoin,
   type Scope,
+  showPath,
+  showValue,
   softDeletePredicate,
 } from './context.ts';
 import { columnOf } from './schema.ts';
@@ -31,11 +33,52 @@ interface OpEnv {
   column: ColumnMeta;
   /** Path of the condition object the operators are read from. */
   at: Path;
+  /** Model key the condition belongs to — the message's subject. */
+  model: string;
 }
 
 /** `value` sits at `at` in the query. */
 type OpBuilder = (env: OpEnv, value: unknown, at: Path) => Fragment;
 type Roster = Record<string, OpBuilder>;
+
+// ---------------------- operator values (B69) ----------------------
+
+// An operator's value has a shape its own compilation depends on, and the
+// roster used to hand whatever arrived straight to the helper: `in: 5` died
+// in `values.map`, `contains: null` in `replaceAll`, `$sql: 'x'` in
+// `build is not a function`. This is not the database's judgement to make
+// (specs/errors.md leaves *values* to Postgres) — these never reach it.
+
+function refuse(
+  env: OpEnv,
+  at: Path,
+  expected: string,
+  value: unknown,
+): never {
+  throw new CosmoError(
+    `cosmo: ${env.model}: \`${showPath(at)}\` expects ${expected}, got ${
+      showValue(value)
+    }`,
+  );
+}
+
+/** Wrap a builder with the shape its value must have. */
+function shaped(
+  expected: string,
+  ok: (value: unknown) => boolean,
+  build: OpBuilder,
+): OpBuilder {
+  return (env, value, at) => {
+    if (!ok(value)) refuse(env, at, expected, value);
+    return build(env, value, at);
+  };
+}
+
+const isArray = (value: unknown) => Array.isArray(value);
+const isString = (value: unknown) => typeof value === 'string';
+
+const listOf = (build: OpBuilder) => shaped('an array', isArray, build);
+const textOf = (build: OpBuilder) => shaped('a string', isString, build);
 
 /** Synthetic column meta for derived numeric expressions (lengths, counts) —
  * only pgType is consulted, for list casts. */
@@ -110,8 +153,8 @@ const identityOps: Roster = {
     env.ctx.sql`${env.expr} = ${param(env.ctx, at, value)}`,
   neq: (env, value, at) =>
     env.ctx.sql`${env.expr} <> ${param(env.ctx, at, value)}`,
-  in: (env, value, at) => anyList(env, value as unknown[], at, false),
-  notIn: (env, value, at) => anyList(env, value as unknown[], at, true),
+  in: listOf((env, value, at) => anyList(env, value as unknown[], at, false)),
+  notIn: listOf((env, value, at) => anyList(env, value as unknown[], at, true)),
 };
 
 const compareOps: Roster = {
@@ -128,24 +171,30 @@ const compareOps: Roster = {
 
 const stringOps: Roster = {
   ...identityOps,
-  contains: (env, value, at) =>
+  contains: textOf((env, value, at) =>
     env.ctx.sql`${env.expr} like ${
       param(env.ctx, at, value, { transform: likeContains })
-    }`,
-  startsWith: (env, value, at) =>
+    }`
+  ),
+  startsWith: textOf((env, value, at) =>
     env.ctx.sql`${env.expr} like ${
       param(env.ctx, at, value, { transform: likeStartsWith })
-    }`,
-  endsWith: (env, value, at) =>
+    }`
+  ),
+  endsWith: textOf((env, value, at) =>
     env.ctx.sql`${env.expr} like ${
       param(env.ctx, at, value, { transform: likeEndsWith })
-    }`,
-  like: (env, value, at) =>
-    env.ctx.sql`${env.expr} like ${param(env.ctx, at, value)}`,
-  iLike: (env, value, at) =>
-    env.ctx.sql`${env.expr} ilike ${param(env.ctx, at, value)}`,
-  similarTo: (env, value, at) =>
-    env.ctx.sql`${env.expr} similar to ${param(env.ctx, at, value)}`,
+    }`
+  ),
+  like: textOf((env, value, at) =>
+    env.ctx.sql`${env.expr} like ${param(env.ctx, at, value)}`
+  ),
+  iLike: textOf((env, value, at) =>
+    env.ctx.sql`${env.expr} ilike ${param(env.ctx, at, value)}`
+  ),
+  similarTo: textOf((env, value, at) =>
+    env.ctx.sql`${env.expr} similar to ${param(env.ctx, at, value)}`
+  ),
   length: (env, value, at) =>
     compileOps(
       {
@@ -153,6 +202,7 @@ const stringOps: Roster = {
         expr: env.ctx.sql`char_length(${env.expr})`,
         column: NUMBER_COLUMN,
         at,
+        model: env.model,
       },
       compareOps,
       value as Record<string, unknown>,
@@ -183,6 +233,13 @@ export function opaqueText(
  * transform, so a cached statement re-checks every execution. */
 export function vectorLiteral(column: ColumnMeta): (value: unknown) => unknown {
   return (value) => {
+    if (!Array.isArray(value) || value.some((n) => typeof n !== 'number')) {
+      throw new CosmoError(
+        `cosmo: column '${column.column}' expects an array of numbers, got ${
+          showValue(value)
+        }`,
+      );
+    }
     const values = value as number[];
     if (column.dims !== undefined && values.length !== column.dims) {
       throw new CosmoError(
@@ -394,10 +451,11 @@ const rangeOps: Roster = {
 // ---------------------- scalar lists ----------------------
 
 function listCompare(operator: string): OpBuilder {
-  return (env, value, at) =>
+  return listOf((env, value, at) =>
     env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
       param(env.ctx, at, value, { transform: arrayParam })
-    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`;
+    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`
+  );
 }
 
 const scalarListOps: Roster = {
@@ -417,6 +475,7 @@ const scalarListOps: Roster = {
         expr: env.ctx.sql`coalesce(cardinality(${env.expr}), 0)`,
         column: NUMBER_COLUMN,
         at,
+        model: env.model,
       },
       compareOps,
       value as Record<string, unknown>,
@@ -522,7 +581,13 @@ function jsonPredicate(
   const resolved = mode ?? inferJsonMode(cond);
   if (resolved === 'string') {
     return compileOps(
-      { ctx: env.ctx, expr: sql`${jsonExpr} #>> '{}'`, column: env.column, at },
+      {
+        ctx: env.ctx,
+        expr: sql`${jsonExpr} #>> '{}'`,
+        column: env.column,
+        at,
+        model: env.model,
+      },
       stringOps,
       cond,
     );
@@ -534,6 +599,7 @@ function jsonPredicate(
         expr: sql`(${jsonExpr} #>> '{}')::numeric`,
         column: NUMBER_COLUMN,
         at,
+        model: env.model,
       },
       compareOps,
       cond,
@@ -546,6 +612,7 @@ function jsonPredicate(
         expr: sql`(${jsonExpr} #>> '{}')::boolean`,
         column: env.column,
         at,
+        model: env.model,
       },
       booleanOps,
       cond,
@@ -582,6 +649,7 @@ function jsonPredicate(
           expr: sql`jsonb_array_length(${jsonExpr})`,
           column: NUMBER_COLUMN,
           at: [...at, 'length'],
+          model: env.model,
         },
         compareOps,
         cond.length as Record<string, unknown>,
@@ -610,6 +678,7 @@ function jsonPredicate(
           expr: sql`array(select jsonb_object_keys(${jsonExpr}))`,
           column: { ...NUMBER_COLUMN, pgType: 'text[]' },
           at: [...at, 'keys'],
+          model: env.model,
         },
         scalarListOps,
         cond.keys as Record<string, unknown>,
@@ -734,6 +803,15 @@ export function rawFragments(
 ): Fragment[] {
   const builders = (Array.isArray(value) ? value : [value]) as RawBuilder[];
   if (builders.length === 0) return [];
+  for (const build of builders) {
+    if (typeof build !== 'function') {
+      throw new CosmoError(
+        `cosmo: ${scope.model.key}: \`$sql\` takes a fragment builder — (col, sql) => sql\`…\` — got ${
+          showValue(build)
+        } (specs/raw-sql.md)`,
+      );
+    }
+  }
   const col = rawColumnRef(ctx, scope);
   return builders.map((build) => ctx.sql`(${build(col, ctx.sql)})`);
 }
@@ -792,6 +870,12 @@ function compileOps(
   for (const [key, value] of Object.entries(cond)) {
     if (value === undefined || key === 'args') continue;
     if (key === 'isNull') {
+      // Anything but `true` used to mean "not null", so `isNull: 'yes'`
+      // filtered the opposite way (specs/scalars.md: the operator is a
+      // boolean).
+      if (typeof value !== 'boolean') {
+        refuse(env, [...env.at, key], 'true or false', value);
+      }
       preds.push(
         value === true
           ? sql`${env.expr} is null`
@@ -842,8 +926,9 @@ export function compileValueCondition(
   column: ColumnMeta,
   condition: unknown,
   at: Path,
+  model: string,
 ): Fragment {
-  const env: OpEnv = { ctx, expr, column, at };
+  const env: OpEnv = { ctx, expr, column, at, model };
   if (condition === null) return ctx.sql`${expr} is null`;
   if (
     typeof condition !== 'object' || condition instanceof Date ||
@@ -885,6 +970,7 @@ export function compileFieldCondition(
     column,
     condition,
     at,
+    scope.model.key,
   );
 }
 
@@ -972,6 +1058,7 @@ function countRelation(
     NUMBER_COLUMN,
     object === undefined ? filter : condition,
     at,
+    scope.model.key,
   );
 }
 

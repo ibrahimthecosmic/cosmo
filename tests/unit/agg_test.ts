@@ -11,7 +11,11 @@ import {
   model,
   schemaFor,
 } from './util.ts';
-import { compileAggregate, compileGroupBy } from '../../src/client/agg.ts';
+import {
+  compileAggregate,
+  compileGroupBy,
+  compileGroupByLive,
+} from '../../src/client/agg.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
 
 test('aggregate: blocks compile to one SELECT with per-family casts', () => {
@@ -152,5 +156,89 @@ test('groupBy: page requires pageSize', () => {
       }),
     '`page` requires `pageSize`',
     'page without pageSize',
+  );
+});
+
+test('aggregate: _sum and _avg need a numeric column — B69', () => {
+  // The type layer already says `SelectScalarFields<Model, Numeric |
+  // Decimal>` (specs/aggregates.md). This is the runtime half, for the
+  // caller who got past it through `as never` or from plain JS: the SQL
+  // cosmo built was `sum("t0"."name")`, and the database answered 42883.
+  for (const block of ['_sum', '_avg']) {
+    assertThrowsMessage(
+      () => compileAggregate(ctx(), model('user'), { [block]: { name: true } }),
+      `\`${block}.name\` needs a numeric column — it is string`,
+      `${block} on text`,
+    );
+  }
+  // …and the numeric families still compile.
+  assertEq(
+    typeof compileAggregate(ctx(), model('user'), { _sum: { id: true } })
+      .statement,
+    'object',
+    '_sum on a numeric column compiles',
+  );
+});
+
+test('groupBy: having and orderBy stay inside `by` — B69', () => {
+  // SQL admits a plain column in HAVING or ORDER BY only where it is
+  // grouped; anything else is a bare 42803 naming the column, with nothing
+  // to say that `by` is the list it is missing from. `Having` blocks
+  // non-`by` scalars in the type layer; `OrderByGroupBy` does not, and
+  // neither reaches a caller coming through plain JS.
+  const rows: [label: string, query: Record<string, unknown>, at: string][] = [
+    [
+      'having on an ungrouped column',
+      { by: ['authorId'], _count: true, having: { title: { contains: 'x' } } },
+      'having.title',
+    ],
+    [
+      'the same, nested under a logical closer',
+      {
+        by: ['authorId'],
+        _count: true,
+        having: { OR: [{ title: { contains: 'x' } }] },
+      },
+      'having.OR[0].title',
+    ],
+    [
+      'and under NOT',
+      { by: ['authorId'], _count: true, having: { NOT: { title: null } } },
+      'having.NOT.title',
+    ],
+    [
+      'orderBy on an ungrouped column',
+      { by: ['authorId'], _count: true, orderBy: { title: 'asc' } },
+      'orderBy.title',
+    ],
+    [
+      'orderBy on a relation — a groupBy has no row to reach through',
+      { by: ['authorId'], _count: true, orderBy: { author: { name: 'asc' } } },
+      'orderBy.author',
+    ],
+  ];
+  for (const [label, query, at] of rows) {
+    assertThrowsMessage(
+      () => compileGroupBy(ctx(), model('post'), query),
+      `cosmo: post: \`${at}\` is not one of the grouped columns (authorId)`,
+      label,
+    );
+    // The live compiler groups the same way, so it refuses the same shapes.
+    assertThrowsMessage(
+      () => compileGroupByLive(ctx(), model('post'), query),
+      `cosmo: post: \`${at}\` is not one of the grouped columns (authorId)`,
+      `${label} (live)`,
+    );
+  }
+  // A grouped column is still free in both positions.
+  assertEq(
+    typeof compileGroupBy(ctx(), model('post'), {
+      by: ['authorId', 'title'],
+      _count: true,
+      having: { title: { contains: 'x' } },
+      orderBy: { title: 'asc' },
+    }).statement,
+    'object',
+    'grouped columns compile in both positions',
   );
 });
