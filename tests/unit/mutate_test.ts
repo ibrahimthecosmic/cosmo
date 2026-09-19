@@ -557,6 +557,65 @@ test('payload: an update op object is checked once per family — B68', () => {
   }
 });
 
+test('mutate: relation ops are checked before either walker reads them — B68', () => {
+  // Both walkers reach their relations through one split, which checks each
+  // op (src/client/relation-ops.ts; every message is pinned in
+  // relation_ops_test.ts). Before it, these were a TypeError inside the
+  // compiler or a write that silently did nothing.
+  const post = { title: 't', views: 1n, published: true };
+  assertThrowsMessage(
+    () =>
+      compileCreate(ctx(), model('post'), {
+        data: { ...post, author: { connect: { id: 1 } } },
+      }),
+    "cosmo: `data.author.connect` needs `where` — it takes { where, create? }; Prisma's `connect: { id: 1 }` is `connect: { where: { id: 1 } }` here",
+    'a create',
+  );
+  assertThrowsMessage(
+    () =>
+      compileUpdate(ctx(), model('user'), {
+        where: { id: 1 },
+        data: { posts: { set: 5 } },
+      }),
+    'cosmo: `data.posts.set` takes a list of unique filters — `[]` detaches every row — got 5',
+    'an update',
+  );
+  // The path runs through the nesting, into a through relation two levels
+  // down.
+  assertThrowsMessage(
+    () =>
+      compileCreate(ctx(), model('user'), {
+        data: {
+          email: 'a@x.com',
+          name: 'Ada',
+          posts: {
+            create: {
+              data: [{ ...post, tags: { create: [{ relation: {} }] } }],
+            },
+          },
+        },
+      }),
+    "cosmo: `data.posts.create.data[0].tags.create` takes { data, skipDuplicates? }, got an array — Prisma's `create: [ … ]` is `create: { data: [ … ] }` here",
+    'nested',
+  );
+  // A belongsTo update's bare payload is the target's own fields; a Prisma
+  // op that is not one of them is named for what it meant.
+  assertThrowsMessage(
+    () =>
+      compileUpdate(ctx(), model('post'), {
+        where: { id: 1 },
+        data: { author: { disconnect: true } },
+      }),
+    'cosmo: `data.author.disconnect`: a belongsTo has no `disconnect` — unlink it through its foreign key: `authorId: null`',
+    "Prisma's disconnect",
+  );
+  // The target's own column and relation pass through to the walker.
+  compileUpdate(ctx(), model('post'), {
+    where: { id: 1 },
+    data: { author: { name: 'Grace', posts: { disconnect: { id: 2 } } } },
+  });
+});
+
 test('payload: an op object is refused where a value belongs — B68', () => {
   // "Ops are update-only — nothing to increment, append to, or patch on a
   // row that doesn't exist" (specs/mutation-payloads.md). `create` stored

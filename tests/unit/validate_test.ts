@@ -1649,6 +1649,15 @@ test('validators: nested relation writes', async (t) => {
     assertEq(bad(V.user.create, { ...USER, posts: {} }), [
       'empty posts',
     ], 'empty');
+    // In an update too, and an op left undefined is no op: the compiler
+    // refuses both (relation-ops.ts), so a payload the validator passes
+    // must not be one it would.
+    assertEq(bad(V.user.update, { posts: {} }), ['empty posts'], 'update');
+    assertEq(
+      bad(V.user.update, { posts: { create: undefined } }),
+      ['empty posts'],
+      'only undefined',
+    );
     assertEq(
       bad(V.user.create, { ...USER, posts: 7 }),
       ['type posts'],

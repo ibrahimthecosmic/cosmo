@@ -193,7 +193,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   key set closed with a did-you-mean, and `select` / `include` values exactly
   `true` or a plain object. The compiler sites then need no guard of their own.
 
-### B68 — update-op objects and relation payloads are read without being checked (op half landed 2026-09-19, `48c2036` + `0bd0139`; **the relation-payload half is still open**)
+### B68 — update-op objects and relation payloads are read without being checked (op half landed 2026-09-19, `48c2036` + `0bd0139`; relation half landed 2026-09-20, `5c164b9`)
 
 - **What a user hits:** a typo'd op (`incremnt`), an empty op object, or a
   second key alongside `increment` compiles to `set col = col` and **reports
@@ -215,6 +215,21 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   walkers in `mutate.ts` — `connect: { id: 1 }`, `set: 5`, `create: 'x'`,
   `author: null`, a bare `posts: true`. They are a separate surface with their
   own nesting, and were outside the boundary the read-intake pass was given.
+- **What landed, the relation half:** one check where the payload is split
+  (`mutate.ts#partitionData`), which both walkers reach their relations through,
+  so every depth is covered once: the value an object of the ops its kind takes
+  in the verb (a belongsTo update: `connect` or the row's own fields), a
+  did-you-mean, at least one op, and each op's container as documented — with
+  Prisma's spellings translated in the message (`docs/from-prisma.md`). The five
+  named cases, plus the silent ones the walk found: an unknown op (`createMany`,
+  `connectOrCreate`) and an empty `{}` were dropped with the write reporting
+  success, a to-many `update` with no `where` rewrote every child, and a
+  connect-or-create `create` past the last `where` was dropped. The shape table
+  moved out of `validate.ts` into `relation-ops.ts` and is shared, so the
+  validators and the compiler cannot drift; the validators now refuse an empty
+  nested write in an update too. Pinned in `tests/unit/relation_ops_test.ts`
+  (every kind, both verbs, whole messages) and `tests/unit/mutate_test.ts`
+  (through the compilers).
 
 ### B69 — operator and aggregate values are not checked against the column's family (landed 2026-09-19, `984e9f5` + `96160cb` + `67f7f38` + `0bd0139` + `ffc076f`)
 

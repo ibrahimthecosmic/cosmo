@@ -87,6 +87,31 @@ A selection is checked where it is read, because it recurses:
   `limit: -1`, `take: 5` and a nested `lang` were dropped silently, so the embed
   read something other than what was asked for.
 
+A relation op in a mutation payload is checked where the payload is split
+(`mutate.ts#partitionData`, `relation-ops.ts`), because it recurses too, and
+both walkers reach their relations through that split:
+
+- the value is an object of the ops its **kind** takes in the **verb** — a
+  belongsTo update takes `connect` or the related row's own fields — with a
+  did-you-mean, and at least one of them. `posts: true`, `author: null` and
+  `set: 5` were TypeErrors inside the walkers; an unknown op (`createMany`,
+  `connectOrCreate`) and an empty `{}` were dropped, and the write reported
+  success.
+- each op's container is the documented one: `connect` is `{ where, create? }`
+  with a list `where` on a to-many, a to-many `create` is
+  `{ data: [ … ], skipDuplicates? }`, a to-many `update` names its rows with
+  `where`. Prisma's spellings are translated in the message (`connect: { id }`,
+  `create: [ … ]`, a belongsTo's `disconnect: true` and nested `update`), since
+  they are the likely cause (`docs/from-prisma.md`).
+- a to-many connect-or-create pairs `create[i]` with `where[i]`: an entry may be
+  left out (that `where` only connects), but a create past the last `where` is
+  refused rather than dropped.
+
+The shapes are one table in `relation-ops.ts`, shared with the payload
+validators (`validators.md`), so a payload the validators pass is one the
+compiler takes. It stops where a row payload or a filter begins; the walkers'
+own intake reads those.
+
 `showValue`, `showPath` and `nearestName` live in `context.ts` so every refusal
 names the model, the verb, the path as the caller wrote it and what arrived.
 `errors.md` "Input the database never sees" states the general line between what
