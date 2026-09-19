@@ -178,6 +178,18 @@ export function writeValue(
   }
   // Scalar lists render as array literals cast to the column's array type.
   if (column.pgType.endsWith('[]')) {
+    // `arrayLiteral` walks the value; a bare element died in `values.map`.
+    // (`push`/`remove` DO take a bare element — they never come through
+    // here, they bind their own param.)
+    if (!Array.isArray(value)) {
+      throw new CosmoError(
+        `cosmo: \`${
+          showPath(at)
+        }\`: a \`${column.pgType}\` column takes an array, got ${
+          showValue(value)
+        } (specs/mutation-payloads.md)`,
+      );
+    }
     return sql`${param(ctx, at, value, { transform: arrayParam })}${
       cast(ctx, column.pgType)
     }`;
@@ -189,6 +201,23 @@ export function writeValue(
     return sql`${param(ctx, at, value, { transform: jsonParam(ctx) })}${
       cast(ctx, column.pgType)
     }`;
+  }
+  // Everything left binds a bare parameter, and every family that reaches
+  // here carries a primitive, a Date or a Uint8Array (geo, ranges, lists and
+  // JSON all returned above). An object or an array reaching a scalar column
+  // is not refused by the driver — it is stringified, and `[object Object]`
+  // lands in the column as a successful write.
+  if (
+    typeof value === 'object' && !(value instanceof Date) &&
+    !(value instanceof Uint8Array)
+  ) {
+    throw new CosmoError(
+      `cosmo: \`${
+        showPath(at)
+      }\`: a \`${column.pgType}\` column takes a single value, got ${
+        showValue(value)
+      } — it would be stringified into the column (specs/mutation-payloads.md)`,
+    );
   }
   return sql`${param(ctx, at, value)}${cast(ctx, column.pgType)}`;
 }

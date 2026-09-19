@@ -647,3 +647,71 @@ test('payload: the ops a family does have still compile as they did', () => {
     `list ops: ${listed.text}`,
   );
 });
+
+test('payload: a written value matches the column it is written to — B69', () => {
+  // `writeValue` handed whatever arrived to the family's encoder. A bare
+  // element on a list column died inside `arrayLiteral` as `values.map is
+  // not a function`; an object or an array on a scalar column did not fail
+  // at all — it bound as a parameter, the driver stringified it, and
+  // `[object Object]` landed in the column as a successful write.
+  const base = { email: 'a@b.c', active: true, role: 'admin', tags: [] };
+  const rows: [
+    label: string,
+    data: Record<string, unknown>,
+    expected: string,
+  ][] = [
+    [
+      'a bare element on a list column',
+      { ...base, tags: 'news' },
+      'cosmo: `data.tags`: a `text[]` column takes an array, got "news"',
+    ],
+    [
+      'an object on a text column',
+      { ...base, email: { a: 1 } },
+      'cosmo: `data.email`: a `text` column takes a single value, got an object — it would be stringified into the column',
+    ],
+    [
+      'an array on a text column',
+      { ...base, email: ['a@b.c'] },
+      'cosmo: `data.email`: a `text` column takes a single value, got an array — it would be stringified into the column',
+    ],
+    [
+      'an array on a numeric column — not an op object, so it reached the encoder',
+      { ...base, age: [1] },
+      'cosmo: `data.age`: a `integer` column takes a single value, got an array',
+    ],
+  ];
+  for (const [label, data, expected] of rows) {
+    assertThrowsMessage(
+      () => compileCreate(ctx(), model('user'), { data }),
+      expected,
+      label,
+    );
+  }
+  // `set` replaces the whole list and keeps its own message, which says so.
+  assertThrowsMessage(
+    () =>
+      compileUpdate(ctx(), model('user'), {
+        where: { id: 1 },
+        data: { tags: { set: 'news' } },
+      }),
+    'cosmo: `data.tags.set` must be an array, got "news" — `set` replaces the whole list',
+    'the `set` message still wins',
+  );
+  // The carriers that ARE objects still write: a Date, bytes, a JSON
+  // document, a geo shape and a range (specs/scalars.md).
+  assertEq(
+    render(
+      compileUpdate(ctx(), model('user'), {
+        where: { id: 1 },
+        data: {
+          createdAt: new Date(0),
+          profile: { theme: 'dark' },
+          tags: ['a'],
+        },
+      }).statement,
+    ).params.length > 0,
+    true,
+    'Date, JSON and list carriers still compile',
+  );
+});
