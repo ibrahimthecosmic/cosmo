@@ -254,6 +254,12 @@ client.article.create({ data: { deletedAt: new Date() /* … */ } }); // not wri
 
 ## Runtime
 
+- `generate` rejects a `DeletedAt` column whose decode is not `date`, and one
+  the database declares NOT NULL: a live row is one where the column `is null`,
+  so NOT NULL reads every row as deleted and `restore` cannot clear it.
+  `DeletedAt<…>` already wraps its carrier in `Nullable`, so a pulled NOT NULL
+  column is one the compiler rejects too — the message names the model, the
+  property and the rule instead (backlog B71).
 - Implicit `IS NULL`/`IS NOT NULL` predicate injection, `now()` sourcing, and
   partial unique index DDL (`WHERE "deletedAt" IS NULL`) are runtime/migration
   responsibilities.

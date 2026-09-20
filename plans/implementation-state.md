@@ -217,6 +217,75 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## `generate` had no opinion on a file the compiler rejects (backlog B71, 2026-09-20)
+
+`generate` built a `ts.Program`, read every model's types through its checker,
+and never asked it for a diagnostic. An entry file `deno check` rejects
+therefore produced an artifact and exit 0 — and the artifact took the rejected
+declaration: an `email: string` that drops the pulled `Unique` empties `uniques`
+while the constraint stays in the database, and a dropped `PKey` empties
+`primaryKey`, which silently disables cursor pagination and every
+unique-selector check. The only open item breaking a written contract
+(`specs/cli.md`, "incompatible overrides fail"), and the one whose failure is a
+wrong artifact rather than a crash, so nothing downstream catches it.
+
+- **The order is the whole design.** Parse errors are refused before extraction
+  — every message the extractor can raise reads off a syntax tree, and `Models`
+  itself is what failed to parse. Semantic diagnostics are refused _after_
+  extraction, so cosmo's own account of a bad entry, which names the model, the
+  property and the rule, is what a user sees wherever it has something to say.
+  The first draft ran both first, and nine error-matrix fixtures changed their
+  answer: `reverse relation 'Nope' not found on 'post'` became
+  `Type '"Nope"' does not satisfy the constraint 'RelationKey<Post>'`. An entry
+  file that does not type-check is precisely the file those messages exist for,
+  so they keep their place and the compiler speaks for what it alone knows —
+  before anything is written, which is what the item is about.
+- **Scope is two files, and the reason is measured.** Semantics are asked of the
+  entry and the base — the two files this command reads, where an override
+  (TS2430) and a base pulled by a different cosmo version (TS2314) land. Inside
+  the command, where extraction has already warmed the checker, that costs
+  **0.12 s of `generate`'s 1.5 s on examples/blog**; the whole program instead
+  measured **1.0 s against 0.71 s** on a project that imports cosmo as
+  TypeScript source, and the difference was spent re-checking cosmo's own files,
+  which a user cannot fix from here. `deno task check` stays the gate over the
+  rest of the project.
+- **Two more tag rules, and why they are kept even though the compiler would
+  catch them.** `DeletedAt` now needs a nullable timestamp column — a live row
+  is one whose column `is null`, so NOT NULL reads every row as deleted and
+  `restore` cannot clear it — and `Version` a NOT NULL integer one, since
+  `version + 1` is `NULL` on a `NULL` row and `ifVersion` then matches nothing.
+  `DeletedAt<…>` already wraps its carrier in `Nullable`, so the first two are
+  TS2430 as well; `Version<…>` is never nullable, so the third is type-legal and
+  the compiler says nothing at all. They stay for the same reason `UpdatedAt`'s
+  did: the file handed to this command is often one nobody has checked, and the
+  domain message is the better one.
+- **Output paths.** `--metadata` and `--classes` are overwritten without being
+  read, so `--classes src/models.ts` ate the entry file and reported success,
+  and `--metadata x.json` wrote a TypeScript module under a name nothing can
+  parse. Both now refuse the entry file, the base file, each other, and any path
+  that is not a `.ts` module — checked before extraction, so a bad path costs
+  nothing, and under `--check` too, where the same path can only ever report
+  "stale".
+- **One capability came out.** The extractor had a branch reading a
+  discriminator off a **cache-derived** relation, pinned by a fixture that had
+  never type-checked. It is unreachable now and was removed: a cached relation
+  is one the database constrains, a foreign key points at one table, and the
+  override that would add a discriminator is TS2430 because `BelongsTo`'s two
+  discriminator slots default to `never`. The polymorphic-FK case — no
+  constraint, so `pull` emits nothing and the relation is authored whole — is
+  untouched and is what `roundtrip_test.ts` exercises. Filed as **B81** with a
+  candidate fix (move the slots into a contravariant position) for whoever wants
+  single-table inheritance over a real foreign key.
+
+Verified on the merged tree: `test:coverage` **514 passed (541 steps), 0 failed,
+58 gated files fully covered**, Node **1055 / 0**, Bun unit **441 / 0**, workers
+smoke ok, `check:docs` 178 snippets, `bench:types` ok on all five ceilings, plus
+`deno task check`, `deno check tests/unit tests/integration tests/*.ts`, lint,
+`deno fmt --check`, `pnpm run build`, and `generate --check` green on both
+examples with their metadata artifacts unchanged. (`deno check tests/` fails on
+`tests/workers/worker.ts`, whose deps belong to the workers pnpm workspace — it
+did before this branch and `deno task check` does not include it.)
+
 ## What the 2026-09-18 round left open: B80, B68's relation half, B74 (2026-09-20)
 
 Three items the round's branches filed or left on purpose, taken one at a time

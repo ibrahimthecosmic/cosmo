@@ -264,7 +264,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   `buildSchema` — the artifact is generated, but it is also hand-edited, copied
   between projects and version-skewed.
 
-### B71 — `generate` emits an artifact for an entry file that does not type-check
+### B71 — `generate` emits an artifact for an entry file that does not type-check (landed 2026-09-20)
 
 - **What a user hits:** `generate` builds a `ts.Program` and reads no
   diagnostics, so an entry with a syntax error, or an incompatible override
@@ -281,7 +281,63 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
 - **Fix:** fail on the program's syntactic and semantic diagnostics, reporting
   the first with file:line; the two tag rules beside the `UpdatedAt` one; and
   refuse an output path that is the entry, the base, or a `.json` artifact.
-- **Contract:** `specs/cli.md:136-138` — "incompatible overrides fail".
+- **Contract:** `specs/cli.md` — "incompatible overrides fail".
+- **Landed:** parse errors before extraction, semantic diagnostics for the entry
+  and the base after it, both before anything is written; the first is rendered
+  in tsc's own `file(line,col): error TSxxxx` form with a count of the rest.
+  `DeletedAt` now needs a nullable timestamp column and `Version` a NOT NULL
+  integer one. `--metadata` / `--classes` refuse the entry file, the base file,
+  each other, and any path that is not a `.ts` module.
+- **The order is the design.** Semantic diagnostics run _after_ extraction, so
+  the extractor's own messages — which name the model, the property and the rule
+  — still win wherever it has something to say, and the compiler speaks only for
+  what it alone knows. Running them before extraction instead turned nine of the
+  error-matrix fixtures into TS2344/TS2430 reports: cosmo's "reverse relation
+  'Nope' not found on 'post'" would have become "Type '\"Nope\"' does not
+  satisfy the constraint 'RelationKey<Post>'". An entry file that does not
+  type-check is exactly the file those messages are for, so they are worth
+  keeping in front.
+- **Scope is per file, and measured.** Semantics are asked of the entry and the
+  base only. Inside the command — where extraction has already warmed the
+  checker — that costs **0.12 s of `generate`'s 1.5 s on examples/blog**; asking
+  for the whole program instead measured **1.0 s against 0.71 s** on a project
+  that imports cosmo as TypeScript source, and every extra millisecond went on
+  re-checking cosmo's own files, which a user cannot fix from here.
+- **Also found:** `DeletedAt` on a non-timestamp or NOT NULL column and an entry
+  that drops a tag are all TS2430 — the compiler would catch them if anyone ran
+  it. Both extractor rules are kept anyway, for the same reason `UpdatedAt`'s
+  was: the file this command is handed is often one nobody has checked, and the
+  domain message is the better one. The discriminator half of the sweep turned
+  out differently — see B81.
+
+### B81 — a discriminator cannot be added to a relation `pull` emitted
+
+- **What a user hits:** single-table inheritance over a real foreign key —
+  `posts.author_id` pointing at a `users` table that holds `Admin` and `Member`
+  rows, told apart by `posts.kind` — cannot be declared. It would mean
+  redeclaring the pulled
+  `Author: BelongsTo<UsersBase, 'id', 'Posts', PostsBase, 'authorId'>` as
+  `BelongsTo<Admin | Member, …, 'kind', { admin: Admin; member: Member }>`, and
+  that override is **TS2430**: `BelongsTo`'s two discriminator slots default to
+  `never`, and nothing but `never` is assignable to `never`. Every other
+  override works — the tag's remaining slots are covariant, so retargeting at
+  the entry models (the escape hatch `specs/cli.md` documents) type-checks.
+- **Where:** `src/types/core.ts` `BelongsToTag` / `BelongsTo`
+  (`specs/polymorphic-relations.md` "Tag and tagger"). The `never` default is
+  deliberate: `[DiscMap] extends [never]` in `results.ts` is how the read path
+  decides not to narrow.
+- **Found by:** B71. `extract.ts#extractRelation` had a branch that read a
+  discriminator off a **cache-derived** relation; the diagnostics gate made it
+  unreachable and it was removed. A polymorphic FK has no constraint, so `pull`
+  never emits one and the realistic declaration is authored whole — which is
+  what `tests/integration/roundtrip_test.ts` exercises.
+- **Candidate fix:** move the two slots into a contravariant position —
+  `__belongsToDisc: (key: DiscKey, map: DiscMap) => void` — so an override
+  widens instead of narrowing (`never` is assignable to `'kind'` as a
+  parameter). Probe first: `results.ts`'s narrowing, `client.ts`'s
+  `RetargetRelation` and `extract.ts#discriminatorOf` all read the slots as
+  properties today, and the type layer is regression-pinned. Worth it only if
+  someone wants this shape; the polymorphic-FK case already works.
 
 ### B72 — config and CLI message gaps
 

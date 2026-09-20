@@ -39,13 +39,15 @@ export function generate(options: GenerateOptions): number {
         '(pass --base or set models.base in cosmo.json)',
     );
   }
-  const cache = loadCache(options.basePath);
   const entryPath = resolve(options.entryPath);
+  const basePath = resolve(options.basePath);
+  refuseBadOutputs(options, entryPath, basePath);
+
+  const cache = loadCache(options.basePath);
   if (!existsSync(entryPath)) {
     throw new CliError(`cosmo: entry file not found: ${entryPath}`);
   }
-
-  const { models, enums, docs } = extractModels(entryPath, cache);
+  const { models, enums, docs } = extractModels(entryPath, cache, basePath);
   const sourceHash = hashMetadata(models, enums);
   const metadata: CosmoMetadata = {
     version: 1,
@@ -106,6 +108,52 @@ export function generate(options: GenerateOptions): number {
     options.log(`cosmo generate: classes → ${options.classesPath}`);
   }
   return 0;
+}
+
+/** Both outputs are TypeScript modules this command overwrites without
+ * reading, so an output path that names an input destroys it and reports
+ * success — `--classes src/models.ts` ate the entry file, and
+ * `--metadata x.json` wrote a TS module under a name nothing can parse
+ * (backlog B71). Checked before anything is read, so a wrong path costs
+ * nothing, and under `--check` too, where the same path means the comparison
+ * can only ever say "stale". */
+function refuseBadOutputs(
+  options: GenerateOptions,
+  entryPath: string,
+  basePath: string,
+): void {
+  const outputs: [string, string][] = [
+    ...(options.metadataPath !== undefined
+      ? [['--metadata', options.metadataPath] as [string, string]]
+      : []),
+    ...(options.classesPath !== undefined
+      ? [['--classes', options.classesPath] as [string, string]]
+      : []),
+  ];
+  for (const [flag, given] of outputs) {
+    const path = resolve(given);
+    if (path === entryPath || path === basePath) {
+      throw new CliError(
+        `cosmo generate: ${flag} ${given} is the ` +
+          `${path === entryPath ? 'entry' : 'base'} file — generate would ` +
+          'overwrite the models it reads (specs/cli.md)',
+      );
+    }
+    if (!/\.[cm]?ts$/.test(path)) {
+      throw new CliError(
+        `cosmo generate: ${flag} ${given} is not a TypeScript module — the ` +
+          'artifact is emitted as `.ts` and imported as source (specs/cli.md)',
+      );
+    }
+  }
+  if (
+    outputs.length === 2 && resolve(outputs[0][1]) === resolve(outputs[1][1])
+  ) {
+    throw new CliError(
+      `cosmo generate: --metadata and --classes are the same file ` +
+        `(${options.metadataPath}) — the second write would erase the first`,
+    );
+  }
 }
 
 function readCurrent(path: string): string | undefined {

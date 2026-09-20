@@ -20,6 +20,10 @@ const FIXTURE = `
     author_id integer NOT NULL REFERENCES users(id),
     title text NOT NULL,
     kind text NOT NULL DEFAULT 'post',
+    -- A NOT NULL stamp and a nullable counter: what DeletedAt and Version
+    -- respectively must refuse (B71).
+    created_at timestamptz NOT NULL DEFAULT now(),
+    rev integer,
     blob xml
   );
   CREATE TABLE posts_i18n (
@@ -146,6 +150,7 @@ test('generate error matrix', async (t) => {
     const header = `import type {
   BelongsTo,
   Custom,
+  DeletedAt,
   HasMany,
   HasManyThrough,
   HasOneThrough,
@@ -245,6 +250,38 @@ export type Models = { user: ModelEntry<User> };
 export type Models = { user: ModelEntry<User> };
 `,
       "cosmo: user.email: Version needs an integer column, got 'text'",
+    );
+
+    await expectError(
+      'DeletedAt on a non-timestamp column',
+      `export interface User extends UsersBase {
+  email: DeletedAt<Date>;
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      "cosmo: user.email: DeletedAt needs a timestamp column, got 'text'",
+    );
+
+    await expectError(
+      'DeletedAt on a NOT NULL column',
+      `export interface Post extends PostsBase {
+  createdAt: DeletedAt<Date>;
+}
+export type Models = { post: ModelEntry<Post> };
+`,
+      'cosmo: post.createdAt: DeletedAt needs a nullable column',
+    );
+
+    // Type-legal, unlike the two above: `Version<…>` is never nullable, so it
+    // is assignable to the nullable column it must not be declared on.
+    await expectError(
+      'Version on a nullable column',
+      `export interface Post extends PostsBase {
+  rev: Version<number>;
+}
+export type Models = { post: ModelEntry<Post> };
+`,
+      'cosmo: post.rev: Version needs a NOT NULL column',
     );
 
     await expectError(
@@ -443,6 +480,45 @@ export type Models = { user: ModelEntry<User> };
       'cosmo: relation user.Fake: target model is not registered in Models',
     );
 
+    // The compiler's verdict (backlog B71). It runs after the extractor's own
+    // checks above, so cosmo's domain messages keep their place, and before
+    // anything is written — an artifact extracted from a rejected declaration
+    // takes it: dropping `Unique` here empties `uniques` while the database
+    // constraint stays.
+    await expectError(
+      'an override the compiler rejects',
+      `export interface User extends UsersBase {
+  email: string;
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      "models.ts(27,18): error TS2430: Interface 'User' incorrectly extends " +
+        "interface 'UsersBase'.",
+    );
+
+    await expectError(
+      'a second rejected declaration is counted, not printed',
+      `export interface User extends UsersBase {
+  email: string;
+}
+export interface Post extends PostsBase {
+  title: number;
+}
+export type Models = { user: ModelEntry<User>; post: ModelEntry<Post> };
+`,
+      '… and 1 more',
+    );
+
+    // Parse errors are reported before extraction: every message the
+    // extractor can raise reads off a syntax tree that does not exist here,
+    // and `Models` itself is what failed to parse.
+    await expectError(
+      'an entry file that does not parse',
+      `export type Models = {
+`,
+      "models.ts(28,1): error TS1005: '}' expected.",
+    );
+
     await t.step(
       'success: authored relations, custom carriers, view pk',
       async () => {
@@ -453,10 +529,16 @@ export type Models = { user: ModelEntry<User> };
 interface SharedA extends Mid {}
 interface SharedB extends Mid {}
 export interface DPost extends SharedA, SharedB {}
+// A named alias hides \`TsVector\`'s own arguments from the checker, so the
+// weights come back off the pull cache instead (the \`aliasWeights\` miss).
+type NoteSearch = TsVector<
+  NotesForFullTextSearchBase,
+  { title: 'D'; body: 'D'; summary: 'D' }
+>;
 export interface Post extends PostsBase {
-  Author: BelongsTo<User, 'id', 'Posts', Post, 'authorId', 'kind', {
-    legacy: User;
-  }>;
+  // The documented escape hatch: a pulled relation redeclared against the
+  // entry models. Legal because \`User\`/\`Post\` extend the bases it names.
+  Author: BelongsTo<User, 'id', 'Posts', Post, 'authorId'>;
 }
 export interface Membership extends MembershipsBase {}
 export interface User extends UsersBase {
@@ -468,14 +550,14 @@ export interface User extends UsersBase {
   maybe: Nullable<Custom<string>>;
   maybeInside: Custom<Nullable<string>>;
   search2: Nullable<TsVector<User, { email: 'D' }>>;
-  MyPosts: HasManyThrough<Post, 'id', 'Whatever', Membership, 'userId' | 'postId'>;
+  MyPosts: HasManyThrough<Post, 'id', 'Author', Membership, 'userId' | 'postId'>;
   FakeOk: { __belongsTo: true; __belongsToRef: Post };
 }
 export interface VPosts extends VPostsBase {
   id: PKey<Numeric<number>>;
 }
 export interface Note extends NotesForFullTextSearchBase {
-  search: Nullable<TsVector<Note, { title: 'D' }>>;
+  search: NoteSearch;
   blob2: Custom<{ a: true } & { b: true }>;
 }
 export type Models = {
@@ -539,9 +621,9 @@ export type Models = {
           'bare belongsTo tag extracts with no pairs',
         );
         assert(
-          metadata.models.post.relations.Author.discriminator?.column ===
-            'kind',
-          'discriminator on a cache-derived relation',
+          metadata.models.post.relations.Author.target === 'user' &&
+            metadata.models.post.relations.Author.discriminator === undefined,
+          "a redeclared relation keeps the cache's join facts",
         );
         assert(
           metadata.models.dpost.table === 'posts',
@@ -554,7 +636,7 @@ export type Models = {
         const note = metadata.models.note;
         assert(
           note.columns.search.weights?.summary === 'D',
-          'cache weights back a Nullable-wrapped tsvector redeclare',
+          'cache weights back a redeclare whose alias args are hidden',
         );
         assert(
           note.columns.search2.weights?.title === 'D',
@@ -780,6 +862,62 @@ export type Models = { user: ModelEntry<User> };
       );
       rmSync(orphanDir, { recursive: true });
     });
+
+    // Output paths (backlog B71): both outputs are overwritten without being
+    // read, so one that names an input destroys it — and reports success.
+    /** Run generate with extra flags, expecting exit 1 and `fragment`. */
+    async function expectPathError(
+      name: string,
+      flags: string[],
+      fragment: string,
+    ): Promise<void> {
+      await t.step(name, async () => {
+        const result = await runCli([
+          'generate',
+          '--entry',
+          entry,
+          '--base',
+          base,
+          '--import',
+          importSource,
+          ...flags,
+        ]);
+        assert(
+          result.code === 1,
+          `expected failure, got ${result.code}: ${result.out}\n${result.err}`,
+        );
+        assertContains(result.err, fragment);
+      });
+    }
+
+    await expectPathError(
+      '--metadata aimed at the entry file',
+      ['--metadata', entry],
+      `cosmo generate: --metadata ${entry} is the entry file`,
+    );
+
+    await expectPathError(
+      '--classes aimed at the base file',
+      ['--metadata', join(dir, 'md_paths.ts'), '--classes', base],
+      `cosmo generate: --classes ${base} is the base file`,
+    );
+
+    await expectPathError(
+      '--metadata that is not a TypeScript module',
+      ['--metadata', join(dir, 'cosmo.metadata.json')],
+      'cosmo.metadata.json is not a TypeScript module',
+    );
+
+    await expectPathError(
+      'both outputs on one path',
+      [
+        '--metadata',
+        join(dir, 'both.ts'),
+        '--classes',
+        join(dir, 'both.ts'),
+      ],
+      'cosmo generate: --metadata and --classes are the same file',
+    );
 
     rmSync(dir, { recursive: true });
   });

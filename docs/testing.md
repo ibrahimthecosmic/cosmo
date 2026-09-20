@@ -239,7 +239,9 @@ statement with its verb, duration and error.
 The suite needs a Postgres the job can create databases on; the image needs
 PostGIS or pgvector only if the schema does. `TEST_ADMIN_URL` points at it. Run
 `cosmo generate --check` first — it needs no database and fails the job when the
-artifact the tests import is stale against the entry file:
+artifact the tests import is stale against the entry file, or when the entry
+file does not type-check (an override the compiler rejects would otherwise be
+extracted as if it were correct):
 
 ```sh
 cosmo generate --check

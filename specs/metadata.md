@@ -127,7 +127,9 @@ type CosmoMetadata = {
   (`hasOne | hasMany | belongsTo | hasOneThrough | hasManyThrough`), `target`
   model key, local/foreign column pairs, and for through-relations the join
   model + both column pairs; for polymorphic `BelongsTo`, the discriminator
-  column and the `DiscMap` (discriminator value → model key).
+  column and the `DiscMap` (discriminator value → model key). A discriminator
+  only ever rides an **entry-authored** relation: a relation `pull` found is one
+  the database constrains, and a foreign key points at exactly one table.
 - **Custom columns**: `custom: 'app' | 'sql'` on the column entry — the only
   fact the runtime needs (app: never in SQL, resolve via `CustomConfig`; sql:
   interpolate the configured fragment). Everything else about them is

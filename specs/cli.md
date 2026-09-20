@@ -152,7 +152,12 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
 - Overriding a base member (e.g. narrowing a `Json` column's shape, wrapping a
   column in `DeletedAt`) uses TS's own rule: the extending interface may
   redeclare a property with a compatible type. Incompatible overrides fail
-  `deno task check` — the type system is the merge conflict detector.
+  `deno task check` — the type system is the merge conflict detector — and
+  `generate` refuses to write an artifact from one, because it reads the same
+  declarations the compiler rejected and the bad override would _win_: an
+  `email: string` that drops the pulled `Unique` empties `uniques` while the
+  database constraint stays, and a dropped `PKey` empties `primaryKey`, silently
+  disabling cursor pagination and every unique selector.
 - Relation properties in base interfaces reference `*Base` types; because the
   client consumes models through the `Models` registration, relation targets
   resolve to their **entry-file models** on both sides, so authored semantics
@@ -243,30 +248,44 @@ their own file imports: an enum alias dodges the type layer's (`Json` →
 
 ### `cosmo generate`
 
-1. Load the entry file through the TS compiler API (program + checker over the
-   project's own tsconfig/deno config).
-2. For each model in the `Models` registration: resolve every property's type,
+1. Check the output paths, before anything is read: `--metadata` and `--classes`
+   are overwritten without being read, so a path naming the entry file, the base
+   file, the other output, or anything that is not a `.ts` module is refused
+   rather than written.
+2. Load the entry file through the TS compiler API (program + checker over the
+   project's own tsconfig/deno config). **Parse errors stop it here** — every
+   message below reads off a syntax tree.
+3. For each model in the `Models` registration: resolve every property's type,
    classify against the tag markers (membership checks against the brand keys —
    the same discipline the type layer uses), unwrap to carrier types, and record
    the `metadata.md` fields. Facts the tags can't carry (table/column names,
    replica identity) come from the introspection cache `pull` writes alongside
    the base file (`models.base.meta.json`, generated, committed) — `generate`
    itself **does not need a live DB**.
-3. Fingerprint what was extracted into `sourceHash`: sha256 over the canonical
+4. **Refuse a rejected entry.** With the models extracted, ask the checker for
+   the entry file's and the base file's semantic diagnostics, and fail on the
+   first (tsc's own `file(line,col): error TSxxxx` rendering, plus a count of
+   the rest). It runs _after_ extraction so cosmo's own account of a bad entry —
+   which names the model, the property and the rule — is what a user sees
+   wherever it has something to say, and _before_ anything is written, because
+   the failure being fixed is a wrong artifact, not a crash. The two files are
+   the ones this command reads; `deno task check` stays the gate over the rest
+   of the project.
+5. Fingerprint what was extracted into `sourceHash`: sha256 over the canonical
    JSON (keys sorted at every level, `undefined` members dropped) of the models
    and enums. It hashes what the runtime will see, not the source bytes: a
    formatter pass, a comment, or a compile-time-only edit (a narrowed `Json`
    shape) leaves the artifact current; a new column, kind, relation or enum
    member changes it. Nothing path- or machine-dependent enters the digest, so
    an artifact generated on one machine verifies from any checkout.
-4. Emit the metadata module and the `Models`/`ModelsCombined` wiring (filling
+6. Emit the metadata module and the `Models`/`ModelsCombined` wiring (filling
    the reserved `base`/`unwrapped` slots). `cosmo.json#publication` (or
    `--publication`) rides along as `CosmoMetadata#publication` so the client
    reads the name the CLI uses instead of being told it a second time (backlog
    B48); an unconfigured project leaves the field out, and the runtime's own
    default (`cosmo`) stands. It is outside `sourceHash` — but `--check` diffs
    the rendered module, so changing it is still drift.
-5. `--check`: re-derive and diff the whole rendered module instead of writing;
+7. `--check`: re-derive and diff the whole rendered module instead of writing;
    nonzero exit on drift (CI's guard against stale metadata). The full-text diff
    is deliberate: a cosmo upgrade that changes the emitted module (a new field,
    a changed import) is drift too, and says "re-run generate" the same way.
