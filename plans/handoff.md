@@ -5,12 +5,13 @@ one Postgres and the scratch-DB names collide). Short-lived branches in the
 **main checkout** (`git switch -c <branch>`, merge `--no-ff`, delete the
 branch); worktrees are only for parallel work, which this is not.
 
-**Every branch of the 2026-09-18 round has landed**, and all three items it left
-open: `main` carries drift-fixes, B79, read-intake, type-cost, **relay-ha**
-(`d505d59`), **B80** (`9d750fb`) and **B68's relation half** (merge below). **It
-is not pushed**: `origin/main` is ~50 commits behind, on purpose — pushing is
-the user's call (below). The fork (`../postgres`) **is** pushed, at `52ef1bd` /
-tag `v3.8.3`.
+**Every branch of the 2026-09-18 round has landed**, all three items it left
+open, and **B71** after them: `main` carries drift-fixes, B79, read-intake,
+type-cost, **relay-ha** (`d505d59`), **B80** (`9d750fb`), **B68's relation
+half** (`5fc9c75`), **B74** (`4e972fd`) and **B71** (`bc40d8c`). **It is not
+pushed**: `origin/main` is 57 commits behind, on purpose — pushing is the user's
+call (below). The fork (`../postgres`) **is** pushed, at `52ef1bd` / tag
+`v3.8.3`.
 
 | item               | state                                                              |
 | ------------------ | ------------------------------------------------------------------ |
