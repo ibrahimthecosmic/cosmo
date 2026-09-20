@@ -202,6 +202,8 @@ Cosmo refuses, at the edge, before any SQL exists:
 
 | What                        | Rule                                                                                       | Spec                       |
 | --------------------------- | ------------------------------------------------------------------------------------------ | -------------------------- |
+| the client's own options    | a plain object; every key set closed at every depth; `connection` one of its three forms   | `metadata.md`              |
+| the metadata artifact       | the members the client reads are there, are their kind, and name declared columns          | `metadata.md`              |
 | the query object itself     | a plain object; its top-level keys are the verb's own, closed, with a did-you-mean         | `query-compilation.md`     |
 | each member's container     | `where` an object, `by`/`distinct` arrays, `withDeleted` a boolean, `lang` a non-empty tag | `query-compilation.md`     |
 | a verb's required members   | `data`, `where`, `create`/`update`, `by`, `lang` — and `where` on the bulk verbs           | `mutations.md`             |

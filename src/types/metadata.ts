@@ -4,7 +4,11 @@
 // `as const` artifact satisfies the contract directly.
 
 /** How the runtime decodes a column's wire value. `enum:<name>` references a
- * key of the artifact's `enums`; `scalarList:<inner>` nests a scalar family. */
+ * key of the artifact's `enums`; `scalarList:<inner>` nests a scalar family.
+ *
+ * The runtime's copy of this list is `client/decode.ts#FAMILIES`, which
+ * `createClient` checks every column against — a family outside it decoded as
+ * text and said nothing (backlog B70). A family added here is added there. */
 export type DecodeFamily =
   | 'number'
   | 'bigint'

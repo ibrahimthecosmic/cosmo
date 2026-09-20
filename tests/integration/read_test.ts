@@ -2194,6 +2194,27 @@ test('M2 read path', async (t) => {
             'mixes translated and untranslated sources',
             'mixed tsvector sources',
           );
+          // A decode family this library does not know used to be loud only
+          // where an operator looked for its roster: a plain read decoded
+          // the column as text and said nothing (backlog B70).
+          await attempt(
+            (doctored) => doctored.models.user.columns.name.decode = 'martian',
+            'user.name.decode is not a decode family this library knows',
+            'unknown decode family',
+          );
+          await attempt(
+            (doctored) => doctored.models.user.primaryKey = ['nope'],
+            'user.primaryKey names "nope", which the model does not declare',
+            'a primary key naming a column the artifact does not declare',
+          );
+          await attempt(
+            (doctored) => {
+              doctored.models.article.schema = doctored.models.user.schema;
+              doctored.models.article.table = doctored.models.user.table;
+            },
+            'a table belongs to one model',
+            'two models on one table',
+          );
           await attempt(
             () => {},
             'Custom column user.totalFBFriends has no resolver',
@@ -2730,22 +2751,6 @@ test('M2 read path', async (t) => {
             // Explicit-but-false refresh options.
             await client.trendingArticle.$refresh({});
             await client.trendingArticle.$refresh({ concurrently: false });
-
-            // A decode family this library doesn't know is a loud error.
-            const alien = structuredClone(metadata) as Loose;
-            alien.models.user.columns.name.decode = 'martian';
-            const alienClient = createClient({
-              cache: CACHE_OPTIONS,
-              connection: sql,
-              metadata: alien,
-              custom: custom as never,
-              defaultLang: 'en',
-            }) as Loose;
-            await assertThrows(
-              () => alienClient.user.findMany({ where: { name: { eq: 'x' } } }),
-              "no operators for decode family 'martian'",
-              'unknown decode family',
-            );
           },
         );
       } finally {

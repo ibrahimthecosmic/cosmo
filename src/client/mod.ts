@@ -33,6 +33,7 @@ import {
   resolveReadCache,
 } from './read-cache.ts';
 import { CosmoError } from './errors.ts';
+import { validateClientOptions } from './options.ts';
 import { newCounters, snapshot } from './metrics.ts';
 import { type ReplicaOptions, ReplicaRouter } from './replicas.ts';
 import { DirectTransport } from './transport.ts';
@@ -178,10 +179,13 @@ export interface ReplicaConnection extends ReplicaOptions {
   replicas: readonly (string | Sql)[];
 }
 
+/** A URL is a string and a driver instance is a function, so an object is
+ * the replica form — and intake has already established that it carries
+ * `primary` and `replicas` (backlog B70). */
 function isReplicaConnection(
   connection: string | Sql | ReplicaConnection,
 ): connection is ReplicaConnection {
-  return typeof connection === 'object' && 'primary' in connection;
+  return typeof connection === 'object';
 }
 
 /** The fork's own rule for slot names — they are interpolated into
@@ -232,6 +236,10 @@ export function createClient<
   M extends ModelsCombined,
   L extends LangConfig = LangConfig,
 >(options: ClientOptions<M, L>): Client<M, L> {
+  // The options are read once, here, before a pool is opened or the
+  // artifact is walked (specs/metadata.md "Runtime intake"): every member
+  // below is then known to exist and known to be the kind its key means.
+  validateClientOptions(options);
   // One configured name: `cosmo generate` carries `cosmo.json#publication`
   // into the artifact, so an app whose publication is not called 'cosmo'
   // needs no second declaration here (backlog B48). The explicit option

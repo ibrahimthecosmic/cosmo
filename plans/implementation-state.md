@@ -217,6 +217,87 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## `createClient` read its options and the artifact before checking either (backlog B70, 2026-09-20)
+
+The same shape as B71, one layer in: the client took its own configuration on
+trust. `createClient()` died reading `subscribe` off `undefined`,
+`connection: { primary }` died in `replicas.map`, an artifact without `models`
+died in `Object.entries(undefined)` — and the inputs that did not crash were
+worse. `cache: true` was ignored, `onQuery: 'x'` was ignored, a `decode` family
+this library does not know decoded that column as text and said nothing, a
+`primaryKey` naming a column the artifact does not declare left cursor
+pagination and every unique selector pointing at nothing, two models on one
+`schema.table` made the model an error resolves to depend on declaration order,
+and `subscribe: { throttle: -1 }` armed the live path's refresh window with it.
+
+- **Two steps, both before anything is opened.** `src/client/options.ts` is the
+  options step — a plain object, `connection` and `metadata` present, every key
+  set closed at every depth with a did-you-mean, each member the container its
+  key means (`connection` one of its three forms, a millisecond window a finite
+  non-negative number, a cap a whole number, a concurrency a positive one).
+  `buildSchema` is the artifact step — the members the client reads are there
+  and are their kind, every member that names a column names a declared one,
+  every `decode` is a family this library knows, each `schema.table` is claimed
+  by one model. Both are a table plus one `switch`, which is how forty-odd
+  checks come to seven throw sites — the rows are data, not branches.
+- **The owner of a value keeps its rule, deliberately.** B71 discovered that a
+  new gate can take an existing message's place; here that was designed for from
+  the start. The options step closes key sets and checks containers and stops:
+  the slot name stays the fork's regex, the relay's URLs stay
+  `validateRelayOptions`'s, `cache.statements` stays `buildCache`'s,
+  `cache.reads`'s values stay `resolveReadCache`'s — it resolves them against
+  model keys this step has not seen — and the artifact's referential checks (a
+  relation's target, a discriminator's map, an enum reference, an i18n column, a
+  Custom column's configuration) keep the messages that name what does not
+  resolve. Every one of those stayed reachable, and every existing pin stood.
+- **One branch went dead anyway, and it is the interesting one.**
+  `where.ts#rosterFor`'s "no operators for decode family" was the only thing in
+  the client that ever noticed a bogus `decode` — and only if you filtered on
+  that column. With the family checked at intake and `json` routed before the
+  lookup, nothing can reach the throw. It is kept behind a
+  `deno-coverage-ignore` range so that adding a family without a roster still
+  fails by name, and the e2e case that used to pin the query-time message now
+  pins the refusal at `createClient`.
+- **Measured, because it is a cost every client pays.** The options walk is **3
+  µs**, flat — it walks the options, not the schema. The artifact pass takes
+  `buildSchema` from **0.77 ms to 1.57 ms at 200 tables / 2,400 columns / 398
+  relations**, and from 49 µs to 123 µs at ten tables: roughly double, once per
+  client, against the 140 ms importing a 200-table artifact costs in the first
+  place (B76).
+- **`column` and `pgType` are strings, not names.** The first draft required
+  both to be non-empty and the unit fixture failed immediately: a Custom column
+  has no counterpart in the database, and `generate` writes both empty for one.
+  A rule the generator itself does not obey is the wrong rule.
+- **What this makes redundant.** Requiring both members of the
+  `{ primary,
+  replicas }` form made `isReplicaConnection`'s
+  `'primary' in connection` unreachable as a false answer, so it is the `typeof`
+  alone; the "artifact's own invariant" guards in `relation-ops.ts` are now
+  invariants something actually checks.
+
+Verified: `test:coverage` **529 passed (541 steps), 0 failed, 59 gated files
+fully covered**, Node **1070 / 0**, Bun unit **456 / 0**, workers smoke ok,
+`check:docs` 179 snippets, `bench:types` ok on all five ceilings, plus
+`deno task check`, `deno check tests/unit tests/integration tests/*.ts`, lint,
+`deno fmt --check`, `pnpm run build`, and `generate --check` current on both
+examples. The workers smoke test was the one thing that failed, and it was right
+to: its hand-written fixture had never carried `uniques` or `replicaIdentity`,
+both non-optional on `ModelMeta`, and `tests/workers` is the one file the root
+`deno check` cannot see. The first coverage run also missed three lines in
+`live.ts`/`transport.ts` — `lifecycle_test.ts`'s "disconnected before the
+transport came up" step is a race against a fixed 400 ms settle wait, lost under
+full-suite load; a re-run covered them.
+
+Pins: `tests/unit/client_options_test.ts` (15 cases, 80 rows: every kind's
+failure arm, every required member, the did-you-mean at three depths, and the
+shapes a real artifact carries — an `index:` replica identity, a compound key, a
+through relation, an i18n shadow, a Custom column), plus three doctored-
+artifact cases in `tests/integration/read_test.ts` against a generated one.
+Docs: `specs/metadata.md` "Runtime intake" (both steps, with the numbers),
+`specs/metadata.md` edge cases (the unknown-`decode` bullet said the version
+gate caught it, which was never true), `specs/errors.md` (two rows in the
+refusal table), `docs/errors.md` ("The client's own options").
+
 ## `generate` had no opinion on a file the compiler rejects (backlog B71, 2026-09-20)
 
 `generate` built a `ts.Program`, read every model's types through its checker,

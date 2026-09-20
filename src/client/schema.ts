@@ -8,6 +8,7 @@ import type {
   ModelMeta,
   RelationMeta,
 } from '../types/metadata.ts';
+import { isDecodeFamily } from './decode.ts';
 import { CosmoError } from './errors.ts';
 
 /** The value-level slice of CustomConfig the runtime consumes: per model,
@@ -60,6 +61,262 @@ export interface RuntimeSchema {
 
 function fail(message: string): never {
   throw new CosmoError(`cosmo: invalid metadata — ${message}`);
+}
+
+// ---------------------- the artifact's shape ----------------------
+//
+// The artifact is generated, but it is also hand-edited, copied between
+// projects and version-skewed, and every member below is one the client
+// reads without asking again. A member that is missing died on a property
+// read somewhere far from here; a member that is present and wrong was
+// taken at face value — an unknown `decode` decoded as text, a `primaryKey`
+// naming a column the artifact does not declare disabled cursor pagination
+// and every unique selector, two models on one table made the table map
+// answer for whichever came last (backlog B70).
+
+/** What one member must be. The `prop` family names a property of the model
+ * the member sits on, so it is checked against that model's `columns`. */
+type Shape =
+  | 'name'
+  | 'text'
+  | 'record'
+  | 'flag'
+  | 'props'
+  | 'prop'
+  | 'propGroups'
+  | 'modelKind'
+  | 'identity'
+  | 'decode'
+  | 'relationKind'
+  | 'pairs';
+
+type Members = readonly (readonly [
+  key: string,
+  shape: Shape,
+  optional?: true,
+])[];
+
+type Rec = Record<string, unknown>;
+
+const NO_PROPS: ReadonlySet<string> = new Set();
+
+/** The envelope, checked right after the version gate. `sourceHash` is not
+ * here: `generate --check` owns drift, and a client is given the artifact it
+ * is given. */
+const ENVELOPE_MEMBERS: Members = [
+  ['models', 'record'],
+  ['enums', 'record'],
+];
+
+/** `columns` is checked on its own first: every `prop`-shaped member of the
+ * model is checked against the keys it declares. */
+const COLUMNS: Members = [['columns', 'record']];
+
+const MODEL_MEMBERS: Members = [
+  ['table', 'name'],
+  ['schema', 'name'],
+  ['kind', 'modelKind'],
+  ['relations', 'record'],
+  ['primaryKey', 'props'],
+  ['uniques', 'propGroups'],
+  ['replicaIdentity', 'identity'],
+  ['partitionKey', 'props', true],
+  ['deletedAt', 'prop', true],
+  ['updatedAt', 'prop', true],
+  ['version', 'prop', true],
+  ['i18n', 'record', true],
+];
+
+/** `column` and `pgType` are `text`, not `name`: a Custom column has no
+ * counterpart in the database, and `generate` writes both of them empty for
+ * one (specs/custom-columns.md). */
+const COLUMN_MEMBERS: Members = [
+  ['column', 'text'],
+  ['pgType', 'text'],
+  ['decode', 'decode'],
+  ['nullable', 'flag'],
+  ['auto', 'flag'],
+  ['generated', 'flag'],
+];
+
+const RELATION_MEMBERS: Members = [
+  ['kind', 'relationKind'],
+  ['target', 'name'],
+  ['pairs', 'pairs'],
+];
+
+/** A through relation joins through a third model, so both halves of the
+ * join are its own members; the compiler reads them without a guard. */
+const THROUGH_MEMBERS: Members = [
+  ['through', 'name'],
+  ['targetPairs', 'pairs'],
+];
+
+/** `i18n.columns` is not here: it keeps `validateColumns`'s check, which
+ * names the property that is not declared. */
+const I18N_MEMBERS: Members = [
+  ['table', 'name'],
+  ['schema', 'name'],
+  ['langColumn', 'name'],
+  ['parentColumn', 'name'],
+];
+
+const MODEL_KINDS: ReadonlySet<string> = new Set([
+  'table',
+  'view',
+  'materializedView',
+  'partitionedTable',
+]);
+
+const RELATION_KINDS: ReadonlySet<string> = new Set([
+  'hasOne',
+  'hasMany',
+  'belongsTo',
+  'hasOneThrough',
+  'hasManyThrough',
+]);
+
+const IDENTITIES: ReadonlySet<string> = new Set(['default', 'full', 'nothing']);
+
+function isName(value: unknown): boolean {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isRecord(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isPair(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 2 && value.every(isName);
+}
+
+/** An array of property names the model declares, or what it failed. */
+function propsMiss(
+  entries: readonly unknown[],
+  props: ReadonlySet<string>,
+): string | undefined {
+  for (const entry of entries) {
+    if (!props.has(entry as string)) {
+      return `names ${JSON.stringify(entry)}, which the model does not declare`;
+    }
+  }
+  return undefined;
+}
+
+/** The expectation the value failed, or undefined. */
+function shapeMiss(
+  shape: Shape,
+  value: unknown,
+  props: ReadonlySet<string>,
+): string | undefined {
+  switch (shape) {
+    case 'name':
+      return isName(value) ? undefined : 'must be a non-empty string';
+    case 'text':
+      return typeof value === 'string' ? undefined : 'must be a string';
+    case 'record':
+      return isRecord(value) ? undefined : 'must be an object';
+    case 'flag':
+      return typeof value === 'boolean' ? undefined : 'must be true or false';
+    case 'prop':
+      return props.has(value as string)
+        ? undefined
+        : 'must name a column the model declares';
+    case 'props':
+      return Array.isArray(value)
+        ? propsMiss(value, props)
+        : 'must be an array of column names';
+    case 'propGroups':
+      return isRecord(value)
+        ? groupsMiss(value as Rec, props)
+        : 'must be an object of column-name arrays';
+    case 'modelKind':
+      return MODEL_KINDS.has(value as string)
+        ? undefined
+        : `must be one of ${[...MODEL_KINDS].join(', ')}`;
+    case 'relationKind':
+      return RELATION_KINDS.has(value as string)
+        ? undefined
+        : `must be one of ${[...RELATION_KINDS].join(', ')}`;
+    case 'identity':
+      return IDENTITIES.has(value as string) ||
+          (typeof value === 'string' && value.startsWith('index:') &&
+            value.length > 'index:'.length)
+        ? undefined
+        : "must be 'default', 'full', 'nothing' or 'index:<name>'";
+    case 'decode':
+      return isDecodeFamily(value)
+        ? undefined
+        : 'is not a decode family this library knows — the artifact may be newer than it, or hand-edited';
+    default:
+      return Array.isArray(value) && value.length > 0 && value.every(isPair)
+        ? undefined
+        : 'must be a non-empty array of [property, property] pairs';
+  }
+}
+
+/** `uniques`: a labeled group per key, each an array of property names
+ * (specs/unique.md). */
+function groupsMiss(
+  groups: Rec,
+  props: ReadonlySet<string>,
+): string | undefined {
+  for (const group of Object.values(groups)) {
+    const miss = Array.isArray(group)
+      ? propsMiss(group, props)
+      : 'must be an object of column-name arrays';
+    if (miss !== undefined) return miss;
+  }
+  return undefined;
+}
+
+function checkMembers(
+  path: string,
+  record: Rec,
+  members: Members,
+  props: ReadonlySet<string>,
+): void {
+  for (const [key, shape, optional] of members) {
+    const value = record[key];
+    if (value === undefined) {
+      if (optional !== true) fail(`${path} has no ${key}`);
+      continue;
+    }
+    const miss = shapeMiss(shape, value, props);
+    if (miss !== undefined) fail(`${path}.${key} ${miss}`);
+  }
+}
+
+/** One model's own shape, before anything reads it. */
+function validateShape(modelKey: string, meta: ModelMeta): void {
+  const record = meta as unknown as Rec;
+  checkMembers(modelKey, record, COLUMNS, NO_PROPS);
+  const props: ReadonlySet<string> = new Set(Object.keys(meta.columns));
+  checkMembers(modelKey, record, MODEL_MEMBERS, props);
+  for (const [prop, column] of Object.entries(meta.columns)) {
+    checkMembers(
+      `${modelKey}.${prop}`,
+      column as unknown as Rec,
+      COLUMN_MEMBERS,
+      props,
+    );
+  }
+  for (const [prop, relation] of Object.entries(meta.relations)) {
+    const path = `${modelKey}.${prop}`;
+    const raw = relation as unknown as Rec;
+    checkMembers(path, raw, RELATION_MEMBERS, props);
+    if (relation.through !== undefined || relation.kind.endsWith('Through')) {
+      checkMembers(path, raw, THROUGH_MEMBERS, props);
+    }
+  }
+  if (meta.i18n !== undefined) {
+    checkMembers(
+      `${modelKey}.i18n`,
+      meta.i18n as unknown as Rec,
+      I18N_MEMBERS,
+      props,
+    );
+  }
 }
 
 function validateRelation(
@@ -188,11 +445,30 @@ export function buildSchema(
       } — re-run \`cosmo generate\` with this library version`,
     );
   }
+  checkMembers(
+    'the artifact',
+    metadata as unknown as Rec,
+    ENVELOPE_MEMBERS,
+    NO_PROPS,
+  );
   // Prototype-less too: `relation.target` is a metadata string, but an
   // unknown one must read as `undefined`, not as an inherited member.
   const models: Record<string, RuntimeModel> = Object.create(null);
   const tables = new Map<string, RuntimeModel>();
+  /** One model's claim on a `schema.table` — its own, and its i18n shadow's.
+   * Two models answering to one table made the lookup a driver error
+   * resolves through answer for whichever was registered last. */
+  const claim = (key: string, model: RuntimeModel): void => {
+    const held = tables.get(key);
+    if (held !== undefined) {
+      fail(
+        `${model.key} and ${held.key} are both ${key} — a table belongs to one model`,
+      );
+    }
+    tables.set(key, model);
+  };
   for (const [modelKey, raw] of Object.entries(metadata.models)) {
+    validateShape(modelKey, raw);
     validateColumns(metadata, custom, modelKey, raw);
     for (const [prop, relation] of Object.entries(raw.relations)) {
       validateRelation(metadata, modelKey, prop, relation);
@@ -204,9 +480,9 @@ export function buildSchema(
       shadowProps: shadowPropsOf(modelKey, meta),
     };
     models[modelKey] = model;
-    tables.set(`${meta.schema}.${meta.table}`, model);
+    claim(`${meta.schema}.${meta.table}`, model);
     if (meta.i18n !== undefined) {
-      tables.set(`${meta.i18n.schema}.${meta.i18n.table}`, model);
+      claim(`${meta.i18n.schema}.${meta.i18n.table}`, model);
     }
   }
   return {

@@ -304,6 +304,39 @@ Every one of these names the model, the path in the query object as you wrote it
 [`specs/errors.md`](../specs/errors.md) "Input the database never sees" has the
 full list of what is checked and what is passed through.
 
+## The client's own options
+
+`createClient` reads its options the same way, before it opens a pool or walks
+the artifact. A misspelled knob is the same failure as a misspelled query
+option, one layer out — it reads as configured and is not:
+
+```ts
+createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>({
+  connection: process.env.DATABASE_URL!,
+  metadata,
+  custom,
+  defaultLang: 'en',
+  // @ts-expect-error — and at runtime: `cosmo: createClient: unknown option
+  // 'subscribe.throtle' (did you mean 'subscribe.throttle'?)`
+  subscribe: { throtle: 50 },
+});
+```
+
+`connection` and `metadata` are required, every key set is closed at every
+depth, and a value that arms a timer or bounds a cache has to be a number in
+range: `subscribe: { throttle: -1 }` was accepted, and the live path then ran
+its refresh window on a negative timer.
+
+The artifact is checked on the way in too, with `cosmo: invalid metadata — …`.
+It is generated, but it is also hand-edited, copied between projects and
+version-skewed, and the client reads it without asking again: a `decode` family
+this library does not know decoded that column as text and said nothing, a
+`primaryKey` naming a column the artifact does not declare left cursor
+pagination and every unique selector pointing at nothing, and two models on one
+table made the model an error resolves to depend on declaration order. The rule
+is in [`specs/metadata.md`](../specs/metadata.md) "Runtime intake"; the fix is
+always `cosmo generate`.
+
 ## Columns and properties
 
 Postgres sends the constraint's name but not its columns; cosmo reads them from
