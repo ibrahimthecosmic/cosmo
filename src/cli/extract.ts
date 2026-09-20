@@ -4,6 +4,7 @@
 // syntax-level parsing is not an option. `typescript` is a CLI-only
 // dependency; nothing TS-aware ships in the runtime.
 import ts from 'typescript';
+import { dirname } from 'node:path';
 import type {
   ColumnMeta,
   CosmoMetadata,
@@ -33,6 +34,7 @@ export interface ModelDocs {
 export function extractModels(
   entryPath: string,
   cache: PullCache,
+  basePath: string,
 ): ExtractResult {
   const program = ts.createProgram([entryPath], {
     strict: true,
@@ -48,6 +50,10 @@ export function extractModels(
   if (entry === undefined) {
     throw new CliError(`cosmo: cannot load entry file ${entryPath}`);
   }
+  const base = program.getSourceFile(basePath);
+  // Parse errors first: every message below reads off a syntax tree, so one
+  // reported against a file that did not parse would be noise.
+  refuse(program.getSyntacticDiagnostics(), entry);
 
   // The `Models` registration is the extraction root (specs/cli.md).
   const modelsDecl = entry.statements.find((statement) =>
@@ -63,7 +69,57 @@ export function extractModels(
   const modelsType = checker.getTypeAtLocation(modelsDecl.name);
 
   const extractor = new Extractor(checker, cache, modelsDecl, entryPath);
-  return extractor.run(modelsType);
+  const result = extractor.run(modelsType);
+  // Type errors last, so the extractor's own account of a bad entry — which
+  // names the model, the property and the rule — is the one a user sees
+  // wherever it has something to say. What is left is what only the checker
+  // knows, and it still gates the write.
+  refuse([
+    ...program.getSemanticDiagnostics(entry),
+    // Absent under `--split`, where `--base` names a directory of generated
+    // files, and when the entry reaches its models some other way; what it
+    // imports is still checked at the entry's own use sites either way.
+    ...(base === undefined ? [] : program.getSemanticDiagnostics(base)),
+  ], entry);
+  return result;
+}
+
+/** The artifact is only as good as the types it was read from, so a program
+ * the checker rejects never produces one (specs/cli.md, backlog B71). Without
+ * this an incompatible override does not fail — it *wins*: dropping `Unique`
+ * empties `uniques` and dropping `PKey` empties `primaryKey` while the
+ * constraints stay in the database, silently disabling cursor pagination and
+ * every unique selector.
+ *
+ * Semantic diagnostics are asked of the entry and the base only — the two
+ * files this command reads, where an override (entry, TS2430) and a base
+ * pulled by a different cosmo version (TS2314 and friends) land. Extraction
+ * has already warmed the checker by the time they are asked, so they cost
+ * 0.12 s of `generate`'s 1.5 s on examples/blog; asking for the whole
+ * program instead took 1.0 s against 0.71 s on a project that imports cosmo
+ * as TypeScript source, and the difference is cosmo's own files, which a
+ * user cannot fix from here. `deno check` stays the gate over the rest. */
+function refuse(
+  diagnostics: readonly ts.Diagnostic[],
+  entry: ts.SourceFile,
+): void {
+  const [first] = diagnostics;
+  if (first === undefined) return;
+  // tsc's own rendering, relative to the entry's directory — the headline
+  // carries the absolute path, so short names read better under it.
+  const rendered = ts.formatDiagnostics([first], {
+    getCurrentDirectory: () => dirname(entry.fileName),
+    getCanonicalFileName: (name) => name,
+    getNewLine: () => '\n',
+  }).trimEnd();
+  const rest = diagnostics.length - 1;
+  throw new CliError(
+    `cosmo generate: ${entry.fileName} does not type-check, so the artifact ` +
+      'would be extracted from declarations the compiler rejected ' +
+      '(specs/cli.md). Fix it and re-run:\n  ' +
+      rendered.replaceAll('\n', '\n  ') +
+      (rest === 0 ? '' : `\n  … and ${rest} more`),
+  );
 }
 
 interface ModelHandle {
@@ -230,10 +286,25 @@ class Extractor {
 
       if (hasProp(nonNull, '__pKey')) primaryKey.push(name);
       if (hasProp(nonNull, '__partitionKey')) partitionKey.push(name);
-      if (hasProp(nonNull, '__deletedAt')) deletedAt = name;
-      // cosmo-maintained columns (specs/timestamps-versions.md): `now()`
-      // into a non-timestamp or `+ 1` into a non-number is a runtime error
-      // better caught here.
+      // Columns cosmo maintains (specs/soft-delete.md,
+      // specs/timestamps-versions.md): `now()` into a non-timestamp or `+ 1`
+      // into a non-number is a runtime error better caught here, and so is a
+      // nullability that contradicts what the maintenance means — a NOT NULL
+      // `DeletedAt` marks every row deleted, a nullable `Version` counts
+      // nothing (backlog B71).
+      if (hasProp(nonNull, '__deletedAt')) {
+        if (column.meta.decode !== 'date') {
+          throw new CliError(
+            `cosmo: ${handle.key}.${name}: DeletedAt needs a timestamp column, got '${column.meta.pgType}'`,
+          );
+        }
+        if (!column.meta.nullable) {
+          throw new CliError(
+            `cosmo: ${handle.key}.${name}: DeletedAt needs a nullable column — a live row is one where it \`is null\`, so NOT NULL reads every row as deleted and \`restore\` cannot clear it`,
+          );
+        }
+        deletedAt = name;
+      }
       if (hasProp(nonNull, '__updatedAt')) {
         if (column.meta.decode !== 'date') {
           throw new CliError(
@@ -246,6 +317,11 @@ class Extractor {
         if (column.meta.decode !== 'number') {
           throw new CliError(
             `cosmo: ${handle.key}.${name}: Version needs an integer column, got '${column.meta.pgType}'`,
+          );
+        }
+        if (column.meta.nullable) {
+          throw new CliError(
+            `cosmo: ${handle.key}.${name}: Version needs a NOT NULL column — the counter advances with \`${column.meta.column} + 1\`, which is NULL on a NULL row, and \`ifVersion\` then matches nothing`,
           );
         }
         version = name;
@@ -469,8 +545,12 @@ class Extractor {
     nonNull: ts.Type,
   ): RelationMeta | undefined {
     const cached = handle.cacheModel.relations[name];
-    const discriminator = this.discriminatorOf(nonNull);
     if (cached !== undefined) {
+      // No discriminator here: a cached relation is one the database
+      // constrains, and a foreign key points at exactly one table. Adding
+      // one would mean redeclaring the base's relation, which cannot
+      // type-check either — `BelongsTo`'s two discriminator slots default to
+      // `never`, and nothing but `never` is assignable to it (backlog B81).
       const target = this.keyOfBase(cached.target);
       const through = cached.through !== undefined
         ? this.keyOfBase(cached.through)
@@ -488,10 +568,14 @@ class Extractor {
         ...(through !== undefined
           ? { through, targetPairs: cached.targetPairs }
           : {}),
-        ...(discriminator !== undefined ? { discriminator } : {}),
       };
     }
-    return this.extractAuthoredRelation(handle, name, nonNull, discriminator);
+    return this.extractAuthoredRelation(
+      handle,
+      name,
+      nonNull,
+      this.discriminatorOf(nonNull),
+    );
   }
 
   /** Entry-authored relations (no cache entry): rebuild the join facts from

@@ -36,7 +36,9 @@ export interface Post extends PostsBase {
 The defaults are for rows written outside cosmo. On every path cosmo compiles
 its own values win: `now()` and `1` on create, `now()` and `version + 1` on
 update. `generate` refuses an `UpdatedAt` on anything but a timestamp column and
-a `Version` on anything but an integer column.
+a `Version` on anything but an integer column — and on a nullable one, since
+`version + 1` is `NULL` on a `NULL` row and `ifVersion` would then match
+nothing.
 
 ```ts
 import process from 'node:process';

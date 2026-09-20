@@ -18,6 +18,7 @@ tag `v3.8.3`.
 | B80                | **merged** `9d750fb` — groupBy `orderBy` narrowed to `by` in types |
 | B68 relation half  | **merged** `5fc9c75` — Node 1045/0 and workers both run since      |
 | B74 (the type cap) | **landed** — the table brand and its index; see below              |
+| B71 (bad entry)    | **landed** — `generate` reads its own diagnostics; see below       |
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
@@ -34,30 +35,20 @@ branches (`drift-fixes`, `read-intake`, `type-cost`, `relay-ha`).
 
 ## What's next — nothing is in flight
 
-Every branch of the 2026-09-18 round and all three items it left open are
-merged. Six items remain open in `plans/backlog.md`, in two families plus one
-feature. Take them one at a time, on short-lived branches in the main checkout.
+Every branch of the 2026-09-18 round, all three items it left open, and B71 are
+merged. Six items remain open in `plans/backlog.md`: two of the intake family,
+the artifact-size pair, one feature, and one the B71 branch filed. Take them one
+at a time, on short-lived branches in the main checkout.
 
 **The intake family — correctness, and the natural continuation of the round
-that just closed** (`read-intake`, B80 and B68 all checked what comes _in_;
-these three are what is left of it):
+that just closed** (`read-intake`, B80, B68 and B71 all checked what comes _in_;
+these two are what is left of it):
 
-- **B71 — recommended next.** `generate` builds a `ts.Program` and never reads
-  its diagnostics, so an entry file that `deno check` rejects still produces an
-  artifact and exit 0 — and the artifact takes the bad override: dropping
-  `Unique` empties `uniques` and dropping `PKey` empties `primaryKey` while the
-  database constraints remain, which silently disables cursor pagination and
-  every unique-selector check. It is the only open item that **breaks a written
-  contract** (`specs/cli.md:136-138`, "incompatible overrides fail"), and the
-  failure is a wrong artifact rather than a crash, so nothing catches it
-  downstream. Also in scope: `DeletedAt` on a non-timestamp or NOT NULL column
-  and `Version` on a nullable one (the `UpdatedAt` check beside them already
-  refuses both), and refusing an output path that is the entry file, the base
-  file, or a `.json` artifact.
-- **B70** — `createClient` reads its options and the artifact before checking
-  either: `createClient()` crashes on a property read, and `cache: true`,
-  `subscribe: { throttle: -1 }` and `onQuery: 'x'` are accepted, after which the
-  live path runs on a negative timer.
+- **B70 — recommended next.** `createClient` reads its options and the artifact
+  before checking either: `createClient()` crashes on a property read, and
+  `cache: true`, `subscribe: { throttle: -1 }` and `onQuery: 'x'` are accepted,
+  after which the live path runs on a negative timer. Same shape as B71 — bad
+  input taken as configuration — one layer further in.
 - **B72** — config and CLI message gaps. The sharpest part is unchecked
   interpolation, which is exactly what `tests/unit/param_gate_test.ts` holds the
   compiler to and nothing holds these to: a publication name goes into
@@ -82,21 +73,59 @@ these three are what is left of it):
 B62's error class already exists; the open question is whether it defaults on
 outside production.
 
+**Last, and only if someone wants the shape: B81**, filed by the B71 branch. A
+discriminator cannot be added to a relation `pull` emitted — the override is
+TS2430 because `BelongsTo`'s two discriminator slots default to `never` — so
+single-table inheritance over a real foreign key is not expressible. The
+polymorphic-FK case (no constraint, relation authored whole) works and is what
+the roundtrip suite exercises. The candidate fix moves the slots into a
+contravariant position and touches the read path's narrowing, so it is a
+type-layer branch with its own probe → fix → pin loop.
+
 ## The last full gate
 
-On B74 (2026-09-20, the last thing merged): `test:coverage` **514 passed (531
-steps), 0 failed, 58 gated files fully covered**, Node **1045 / 0**, Bun unit
-**441 / 0**, workers smoke ok, `check:docs` **178 snippets in 23 guides**,
-`bench:types` ok on all five steps against the lowered ceilings, plus lint,
-`deno check tests/`, `deno fmt --check`, `pnpm run build`, both examples
-re-pulled and checking, and `generate --check` green on both with their metadata
-artifacts unchanged.
+On B71 (2026-09-20, the last thing merged): `test:coverage` **514 passed (541
+steps), 0 failed, 58 gated files fully covered** (the ten new steps are B71's),
+Node **1055 / 0**, Bun unit **441 / 0**, workers smoke ok, `check:docs` **178
+snippets in 23 guides**, `bench:types` ok on all five steps, plus lint,
+`deno fmt --check`, `pnpm run build`, and `generate --check` green on both
+examples with their metadata artifacts unchanged.
+
+`deno check tests/` **fails on `tests/workers/worker.ts` and did before this
+branch** — that file belongs to the workers pnpm workspace, whose deps the root
+check cannot see, and `deno task check` does not include it. Check the rest with
+`deno check tests/unit tests/integration tests/*.ts`, which is clean.
+
+Before it, on B74: `test:coverage` **514 passed (531 steps), 0 failed, 58 gated
+files fully covered**, Node **1045 / 0**, Bun unit **441 / 0**, workers smoke
+ok, `check:docs` 178, `bench:types` ok against the lowered ceilings, plus lint,
+`deno fmt --check`, `pnpm run build`, and both examples re-pulled and checking.
 
 Before it, on the relay-ha merge (the tree B80 and B68 built on):
 `test:coverage` **507 passed (531 steps), 57 gated files fully covered**, Node
 **1038**, Bun unit **434**, `check:docs` 178. B80 was type-only (check,
 `deno check tests/`, check:docs, bench:types, lint, fmt, build). B68's own full
 gate is recorded in its section below.
+
+## B71 — `generate` reads its own diagnostics
+
+`extract.ts` refuses the program's **syntactic** diagnostics before extraction
+and the entry's and base's **semantic** ones after it — the order matters: the
+extractor's own messages name the model, the property and the rule, and an entry
+that does not type-check is exactly the file they are for, so the compiler
+speaks only for what it alone knows. Either way nothing is written. Scoped to
+those two files because whole-program semantics cost 1.0 s against 0.71 s on a
+project that imports cosmo as source, all of it re-checking cosmo. Also landed:
+`DeletedAt` needs a nullable timestamp column, `Version` a NOT NULL integer one,
+and `--metadata` / `--classes` refuse the entry file, the base file, each other
+and any non-`.ts` path. Docs: `specs/cli.md` (the generate steps and the
+override bullet), `specs/soft-delete.md`, `specs/timestamps-versions.md`,
+`specs/metadata.md`, `docs/soft-delete.md`, `docs/timestamps-versions.md`,
+`docs/testing.md`.
+
+One capability came out and is filed as **B81**: the extractor's branch that
+read a discriminator off a cache-derived relation was reachable only from an
+entry file that cannot type-check, so it is gone.
 
 ## B68's relation half — relation ops at intake
 

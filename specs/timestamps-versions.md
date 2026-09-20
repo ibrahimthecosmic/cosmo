@@ -167,7 +167,11 @@ client.post.updateMany({ where: {}, ifVersion: 1, data: {} }); // singular verbs
 - `generate` rejects an `UpdatedAt` column whose decode is not `date` and a
   `Version` column whose decode is not `number`
   (`cosmo: post.version: Version
-  needs an integer column, got 'text'`).
+  needs an integer column, got 'text'`), and a
+  `Version` column the database leaves nullable: the counter advances with
+  `version = version + 1`, which is `NULL` on a `NULL` row, and `ifVersion` then
+  matches nothing. `Version<…>` is itself never nullable, so the declaration is
+  assignable to the nullable column and the compiler says nothing (backlog B71).
 
 ### Mutations (`mutate.ts`)
 
@@ -209,7 +213,7 @@ predicate and the `__present` column, which the shape key already reflects
 | Bulk `ifVersion`            | Not offered                                     | No single row to conflict on; `where: { version: n }` + the count is the honest bulk spelling.                                            |
 | Initial version             | `1`, written by cosmo                           | "Born at 1" without a DB default; a DB default that says otherwise loses on cosmo's paths, which is the documented rule for both columns. |
 | Error class                 | `VersionConflictError extends CosmoError`       | No driver error involved; a `ConcurrencyError` (40001) would claim `retryable`, which a blind retry here would abuse.                     |
-| Decode requirements         | `date` / `number` only                          | `now()` into a non-timestamp or `+ 1` into a non-integer is a runtime error better caught at `generate`.                                  |
+| Decode requirements         | `date` / `number` only, `Version` NOT NULL      | `now()` into a non-timestamp or `+ 1` into a non-integer is a runtime error; `+ 1` on a NULL counter is no error at all, which is worse.  |
 
 ## Edge cases
 

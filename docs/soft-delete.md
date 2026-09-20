@@ -11,6 +11,8 @@ This guide follows the blog example's `Post`; the contract is
 
 The column must exist in the database as a nullable timestamp. `pull` emits it
 as `deletedAt: Nullable<Date>`; the entry file redeclares it with the tag.
+`generate` refuses the tag on anything else: a live row is one whose column
+`is null`, so a NOT NULL column would read every row as deleted.
 
 ```sql
 ALTER TABLE posts ADD COLUMN deleted_at timestamptz;
