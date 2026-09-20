@@ -32,6 +32,56 @@ one gated state; delete the merged worktrees (`.claude/worktrees/drift-fixes`,
 `read-intake`, `type-cost`, `agent-a1c8d4a0161eb4a2a` = relay-ha) and their
 branches (`drift-fixes`, `read-intake`, `type-cost`, `relay-ha`).
 
+## What's next — nothing is in flight
+
+Every branch of the 2026-09-18 round and all three items it left open are
+merged. Six items remain open in `plans/backlog.md`, in two families plus one
+feature. Take them one at a time, on short-lived branches in the main checkout.
+
+**The intake family — correctness, and the natural continuation of the round
+that just closed** (`read-intake`, B80 and B68 all checked what comes _in_;
+these three are what is left of it):
+
+- **B71 — recommended next.** `generate` builds a `ts.Program` and never reads
+  its diagnostics, so an entry file that `deno check` rejects still produces an
+  artifact and exit 0 — and the artifact takes the bad override: dropping
+  `Unique` empties `uniques` and dropping `PKey` empties `primaryKey` while the
+  database constraints remain, which silently disables cursor pagination and
+  every unique-selector check. It is the only open item that **breaks a written
+  contract** (`specs/cli.md:136-138`, "incompatible overrides fail"), and the
+  failure is a wrong artifact rather than a crash, so nothing catches it
+  downstream. Also in scope: `DeletedAt` on a non-timestamp or NOT NULL column
+  and `Version` on a nullable one (the `UpdatedAt` check beside them already
+  refuses both), and refusing an output path that is the entry file, the base
+  file, or a `.json` artifact.
+- **B70** — `createClient` reads its options and the artifact before checking
+  either: `createClient()` crashes on a property read, and `cache: true`,
+  `subscribe: { throttle: -1 }` and `onQuery: 'x'` are accepted, after which the
+  live path runs on a negative timer.
+- **B72** — config and CLI message gaps. The sharpest part is unchecked
+  interpolation, which is exactly what `tests/unit/param_gate_test.ts` holds the
+  compiler to and nothing holds these to: a publication name goes into
+  `START_REPLICATION` without an identifier check, and `$transaction`'s
+  `isolationLevel` goes into `BEGIN` verbatim, semicolon and all. The rest is
+  silence where there should be a message (a misspelled `cosmo.json` key,
+  `pull --schema nope` reporting 0 models at exit 0).
+
+**The artifact-size family — measured, self-contained, and they share a file:**
+
+- **B76** — `cosmo.metadata.ts` is a 636 KB TypeScript module at 200 tables:
+  **142-150 ms to import on Deno cold and 134 ms on Node, against 3.6 ms to
+  `JSON.parse` the same value** — 20x the whole of `createClient`, and the
+  dominant cold-start cost where cosmo already runs (workerd). Emit a `.json`
+  plus a thin `.ts` that imports it with a type attribute.
+- **B77** — the introspection cache is 747 KB at 200 tables beside a 166 KB base
+  file, pretty-printed and committed by consumers. One `JSON.stringify`
+  argument. Worth doing in the same branch as B76.
+
+**The feature:** **B78** — `createClient({ verifySchema: true })`, one
+`information_schema.columns` query at connect raising `SchemaDriftError` early.
+B62's error class already exists; the open question is whether it defaults on
+outside production.
+
 ## The last full gate
 
 On B74 (2026-09-20, the last thing merged): `test:coverage` **514 passed (531
