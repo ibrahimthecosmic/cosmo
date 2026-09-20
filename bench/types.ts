@@ -79,6 +79,8 @@ function baseFile({ tables, translated }: Schema): string {
     `import type { Auto, BelongsTo, FKey, HasMany, Json, JsonPure, Nullable, Numeric, Opaque, PKey, ScalarList, Unique } from '${COSMO}';`,
     '',
     'export interface AccountsBase {',
+    "  (table: never): 'public.accounts';",
+    '',
     '  id: PKey<Auto<Numeric<number>>>;',
     '  email: Unique<string>;',
     '  createdAt: Auto<Date>;',
@@ -94,6 +96,8 @@ function baseFile({ tables, translated }: Schema): string {
     out.push(
       '',
       `export interface ${T}Base {`,
+      `  (table: never): 'public.${key(i)}s';`,
+      '',
       '  id: PKey<Auto<Numeric<number>>>;',
       '  accountId: FKey<Numeric<number>>;',
       ...(i > 1 ? ['  parentId: FKey<Numeric<number>>;'] : []),
@@ -124,6 +128,8 @@ function baseFile({ tables, translated }: Schema): string {
       out.push(
         '',
         `export interface ${T}I18nBase {`,
+        `  (table: never): 'public.${key(i)}_i18ns';`,
+        '',
         `  ${key(i)}Id: PKey<FKey<Numeric<number>>>;`,
         '  lang: PKey<string>;',
         '  title: string;',
@@ -280,17 +286,20 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
     ceilings: {
       // B75 — linear, paid once per program.
       'createClient': 166_000,
-      // B73 — 346K before the closure learned to skip an empty start.
-      'first query': 37_000,
-      // B74 — quadratic: 23K at 50 tables, 4.56M at 800, near the 5M cap.
-      'include the hub': 331_000,
+      // B73 — 346K before the closure learned to skip an empty start;
+      // B74 — 34K before the table index replaced the structural scan.
+      'first query': 12_000,
+      // B74 — was quadratic, 23K at 50 tables and 4.56M at 800, near the 5M
+      // cap; the table index made it linear, 30K at 200 and 118K at 800.
+      'include the hub': 33_000,
       'three more queries': 93_000,
     },
   },
   {
-    // The closure really runs: O(N²), once per registry.
+    // The closure really runs, once per registry — every model's adjacency,
+    // one index read per relation target since B74 (360K before it).
     schema: { tables: 200, translated: 1 },
-    ceilings: { 'first query': 396_000 },
+    ceilings: { 'first query': 105_000 },
   },
 ];
 

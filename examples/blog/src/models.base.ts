@@ -16,6 +16,9 @@ import type {
 } from 'cosmo';
 
 export interface AuthorsBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.authors';
+
   id: PKey<Auto<Numeric<number>>>;
   email: Unique<string>;
   name: string;
@@ -27,6 +30,9 @@ export interface AuthorsBase {
 }
 
 export interface CommentsBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.comments';
+
   id: PKey<Auto<Numeric<number>>>;
   postId: FKey<Numeric<number>>;
   authorId: FKey<Numeric<number>>;
@@ -39,6 +45,9 @@ export interface CommentsBase {
 }
 
 export interface PostsBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.posts';
+
   id: PKey<Auto<Numeric<number>>>;
   authorId: FKey<Numeric<number>>;
   slug: Unique<string>;
@@ -56,6 +65,9 @@ export interface PostsBase {
 }
 
 export interface PostsI18nBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.posts_i18n';
+
   postId: PKey<FKey<Numeric<number>>>;
   lang: PKey<string>;
   title: string;

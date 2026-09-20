@@ -26,8 +26,12 @@
 
 import type { Models } from './models.ts';
 import type {
+  BrandedSameTableModels,
+  BrandedTieModels,
   Left,
+  PostsBase,
   PostsI18nBase,
+  ProfilesBase,
   Right,
   SplitModels,
   TieFixedModels,
@@ -4575,8 +4579,18 @@ type _b1Handle2 = Expect<
 type _b1Fallback1 = Expect<
   Eq<Has<'lang', SplitPost['PostsI18ns'][number]>, true>
 >;
+// The member is the declared base, key for key — assignability cannot say so
+// any more, because the base carries a table brand and a resolved model never
+// does (every step between them is a mapped type), and because the base's own
+// relation is itself retargeted. Its scalars come through unchanged.
 type _b1Fallback2 = Expect<
-  Eq<SplitPost['PostsI18ns'][number] extends PostsI18nBase ? true : false, true>
+  Eq<keyof SplitPost['PostsI18ns'][number], keyof PostsI18nBase>
+>;
+type _b1Fallback2b = Expect<
+  Eq<
+    Unwrap<SplitPost['PostsI18ns'][number]['lang']>,
+    Unwrap<PostsI18nBase['lang']>
+  >
 >;
 // …while its own relations still resolve.
 type _b1Fallback3 = Expect<
@@ -4703,9 +4717,10 @@ if (_b1RevRow.entity === 'Comment') {
   _b1RevRow.Record.title;
 }
 
-// A tie keeps the declared base: Left and Right are identical tables, so
-// neither `*Base` has a unique registered match and `Owner` stays on the
-// bases — the pre-B1 view, nothing narrower and nothing wrong.
+// An unbranded tie keeps the declared base: Left and Right are identical
+// tables carrying no table brand, so neither `*Base` has a unique registered
+// match under the structural scan and `Owner` stays on the bases — the pre-B1
+// view, nothing narrower and nothing wrong.
 declare const tie: Client<TieModels>;
 const _b1Tie = await tie.link.findMany({ include: { Owner: true } });
 _b1Tie[0].Owner.name;
@@ -4721,6 +4736,43 @@ type _b1FixedOwner = Expect<
     UnwrapModel<ScalarPart<StripModelTags<Left | Right>>>,
     UnwrapModel<ScalarPart<StripModelTags<typeof _b1Fixed[number]['Owner']>>>
   >
+>;
+
+// The table brand resolves what the structural scan could not (B74). The
+// same two identical tables, branded as `pull` emits them: each base names
+// one table, each table has one registered model, so `Owner` resolves to the
+// entry models and the escape hatch above is not needed.
+declare const brandedTie: Client<BrandedTieModels>;
+const _b74Tie = await brandedTie.link.findMany({ include: { Owner: true } });
+const _b74Label: string = _b74Tie[0].Owner.label;
+_b74Tie[0].Owner.name;
+// Narrowing still works through the discriminator, on the entry models.
+if (_b74Tie[0].kind === 'Left') {
+  const _b74Narrowed: string = _b74Tie[0].Owner.label;
+}
+
+// A tie the brand cannot break, because it is a real one: two entry models
+// registered against the same table. `BrandedLeftBase` matches both, so the
+// declared base is kept — the rule a tie has always followed. `BrandedRight`
+// still resolves, so the union arm carrying `label` is the right one.
+declare const sameTable: Client<BrandedSameTableModels>;
+const _b74Same = await sameTable.link.findMany({ include: { Owner: true } });
+_b74Same[0].Owner.name;
+// @ts-expect-error the Left arm tied and kept the base, which has no `label`
+_b74Same[0].Owner.label;
+
+// The brand is a call signature, so it never reaches the query surface. The
+// base carries it; the model the client resolves does not, because every step
+// between them is a mapped type. The whole-object result pins above
+// (`_b1Include1`, `_b1Named`) are what an escaped brand would break.
+type _b74BaseIsBranded = Expect<
+  Eq<PostsBase extends (table: never) => string ? true : false, true>
+>;
+type _b74ModelIsNot = Expect<
+  Eq<SplitPost extends (table: never) => string ? true : false, false>
+>;
+type _b74NotAKey = Expect<
+  Eq<keyof ProfilesBase, 'id' | 'authorId' | 'bio' | 'Author'>
 >;
 
 // ---------------- Errors + observability (specs/errors.md, -----------------

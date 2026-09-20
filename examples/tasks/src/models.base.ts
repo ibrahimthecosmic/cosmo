@@ -16,6 +16,9 @@ import type {
 export type TaskStatus = 'todo' | 'doing' | 'blocked' | 'done';
 
 export interface CommentsBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.comments';
+
   id: PKey<Auto<Numeric<number>>>;
   taskId: FKey<Numeric<number>>;
   authorId: FKey<Numeric<number>>;
@@ -28,6 +31,9 @@ export interface CommentsBase {
 }
 
 export interface LabelsBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.labels';
+
   id: PKey<Unique<Auto<Numeric<number>>, 'labelsCosmoRi'>>;
   workspaceId: Unique<
     FKey<Numeric<number>>,
@@ -54,6 +60,9 @@ export interface LabelsBase {
 }
 
 export interface MembershipsBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.memberships';
+
   workspaceId: PKey<FKey<Numeric<number>>>;
   userId: PKey<FKey<Numeric<number>>>;
   role: Auto<string>;
@@ -70,6 +79,9 @@ export interface MembershipsBase {
 }
 
 export interface TaskLabelsBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.task_labels';
+
   taskId: PKey<FKey<Numeric<number>>>;
   labelId: PKey<FKey<Numeric<number>>>;
 
@@ -79,6 +91,9 @@ export interface TaskLabelsBase {
 
 /** One unit of work inside a workspace. */
 export interface TasksBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.tasks';
+
   id: PKey<Unique<Auto<Numeric<number>>, 'tasksCosmoRi'>>;
   workspaceId: Unique<
     FKey<Numeric<number>>,
@@ -118,6 +133,9 @@ export interface TasksBase {
 }
 
 export interface UsersBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.users';
+
   id: PKey<Auto<Numeric<number>>>;
   email: Unique<string>;
   name: string;
@@ -137,6 +155,9 @@ export interface UsersBase {
 }
 
 export interface WorkspacesBase {
+  /** The table this interface mirrors; relation targets resolve by it. */
+  (table: never): 'public.workspaces';
+
   id: PKey<Auto<Numeric<number>>>;
   slug: Unique<string>;
   name: string;

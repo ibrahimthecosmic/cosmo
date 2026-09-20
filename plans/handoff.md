@@ -5,19 +5,19 @@ one Postgres and the scratch-DB names collide). Short-lived branches in the
 **main checkout** (`git switch -c <branch>`, merge `--no-ff`, delete the
 branch); worktrees are only for parallel work, which this is not.
 
-**Every branch of the 2026-09-18 round has landed**, and two of the three items
-it left open: `main` carries drift-fixes, B79, read-intake, type-cost,
-**relay-ha** (`d505d59`), **B80** (`9d750fb`) and **B68's relation half** (merge
-below). **It is not pushed**: `origin/main` is ~50 commits behind, on purpose —
-pushing is the user's call (below). The fork (`../postgres`) **is** pushed, at
-`52ef1bd` / tag `v3.8.3`.
+**Every branch of the 2026-09-18 round has landed**, and all three items it left
+open: `main` carries drift-fixes, B79, read-intake, type-cost, **relay-ha**
+(`d505d59`), **B80** (`9d750fb`) and **B68's relation half** (merge below). **It
+is not pushed**: `origin/main` is ~50 commits behind, on purpose — pushing is
+the user's call (below). The fork (`../postgres`) **is** pushed, at `52ef1bd` /
+tag `v3.8.3`.
 
 | item               | state                                                              |
 | ------------------ | ------------------------------------------------------------------ |
 | `relay-ha`         | **merged** `d505d59` — the yieldedTo set fix, gated in full        |
 | B80                | **merged** `9d750fb` — groupBy `orderBy` narrowed to `by` in types |
-| B68 relation half  | **merged** `5fc9c75` — Node + workers still to run                 |
-| B74 (the type cap) | **NEXT** — design settled, code drafted below, nothing probed yet  |
+| B68 relation half  | **merged** `5fc9c75` — Node 1045/0 and workers both run since      |
+| B74 (the type cap) | **landed** — the table brand and its index; see below              |
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
@@ -34,11 +34,19 @@ branches (`drift-fixes`, `read-intake`, `type-cost`, `relay-ha`).
 
 ## The last full gate
 
-On the relay-ha merge (the tree B80 and B68 then built on): `test:coverage`
-**507 passed (531 steps), 57 gated files fully covered**, Node **1038**, Bun
-unit **434**, `check:docs` **178 snippets in 23 guides**. B80 is type-only (ran
-check, `deno check tests/`, check:docs, bench:types, lint, fmt, build). B68's
-own full gate is recorded in its section below.
+On B74 (2026-09-20, the last thing merged): `test:coverage` **514 passed (531
+steps), 0 failed, 58 gated files fully covered**, Node **1045 / 0**, Bun unit
+**441 / 0**, workers smoke ok, `check:docs` **178 snippets in 23 guides**,
+`bench:types` ok on all five steps against the lowered ceilings, plus lint,
+`deno check tests/`, `deno fmt --check`, `pnpm run build`, both examples
+re-pulled and checking, and `generate --check` green on both with their metadata
+artifacts unchanged.
+
+Before it, on the relay-ha merge (the tree B80 and B68 built on):
+`test:coverage` **507 passed (531 steps), 57 gated files fully covered**, Node
+**1038**, Bun unit **434**, `check:docs` 178. B80 was type-only (check,
+`deno check tests/`, check:docs, bench:types, lint, fmt, build). B68's own full
+gate is recorded in its section below.
 
 ## B68's relation half — relation ops at intake
 
@@ -60,86 +68,35 @@ Merged `5fc9c75` (code `5c164b9`). **Its full gate:** `test:coverage` 514 passed
 (531 steps), 0 failed; the gate's one finding — two `shape.required ?? []`
 fallbacks no shape reaches — was fixed by making a fields shape's `required`
 mandatory, then re-measured from the unit suite: `relation-ops.ts` 222/222
-branches, `validate.ts` 577/577. **Not yet run on B68: the Node suite and
-`test:workers`** (it changed `src/client`) — run both first thing, before B74's
-edits. Known: `cache: a hit costs less than 10% of a
-miss` is timing-based and
-can fail under coverage instrumentation when the unit suite runs alone (11.9 %
-once); it passed in the full run.
+branches, `validate.ts` 577/577. Both later ran clean on `main`: Node **1045
+passed / 0 failed** (1038 before B68), and `test:workers`. Known:
+`cache: a hit costs less than 10% of a
+miss` is timing-based and can fail under
+coverage instrumentation when the unit suite runs alone (11.9 % once); it passed
+in the full run.
 
-## B74 — the nominal registry index, NEXT
+## B74 — the nominal registry index, landed
 
-**The problem** (`plans/backlog.md` B74): `RegisteredKey` in
-`src/types/client.ts` finds a relation target's registered model by a structural
-compare against **every** registered model, so including the hub of an N-table
-schema costs N², **4.56M instantiations at 800 tables** against TS2589's 5M;
-`Adjacent` (the translated `lang` closure) is the same scan, 4.78M.
-`deno task bench:types` measures both.
+`pull` writes each base's table into it as a call signature —
+`(table: never): 'public.posts'` — and `RegisteredKey` reads it through
+`TableIndex`, a table -> key map built once per registry, instead of comparing
+every registered model against the target. Unbranded targets keep the structural
+scan, so hand-written models and bases pulled before this still resolve. The
+full story, the numbers and the two wrong turns are in
+`plans/implementation-state.md` ("B74 — the nominal registry index") and
+`plans/backlog.md` B74; the short version:
 
-**The design, settled this session:** a table-identity brand on each pulled
-base, read through an index built once per registry. The brand is a **call
-signature**, not a property — `(table: never): 'public.posts'` — because every
-property is seen by a key selector: `ScalarKey`/`RelationKey` split all keys by
-value type, and `Select`/`WhereCondition` map over raw `keyof Model`, so a
-`__table` property would surface as a selectable key in every nested model
-(`ResolveModel` does not strip tags). `keyof`, `Pick`, `Omit` and mapped types
-all drop call signatures, so the brand reaches no selector, payload or result;
-the entry model inherits it through `extends PostsBase`; `generate`'s extractor
-iterates `getProperties()`, which excludes it (verify). Audited: the only
-callable-sensitive conditional in `src/types` is `Writable` (client.ts), which
-only sees `defineCustom` deps literals. The registry itself cannot carry table
-ids: `Models` lives in the user-owned entry file.
-
-The code, drafted and set aside unprobed (it replaces `RegisteredKey`; the
-comment above it states the design):
-
-```ts
-type TableOf<T> = T extends (table: never) => infer Id extends string ? Id
-  : never;
-
-type TableIndex<M extends ModelsCombined> = {
-  [K in keyof M as TableOf<M[K]['withRelations']>]: K;
-};
-
-type Branded<Ref> = Ref extends (table: never) => string ? Ref : never;
-
-type NominalKey<M extends ModelsCombined, Ref> = Ref extends
-  (table: never) => infer Id extends string
-  ? TableIndex<M>[Id & keyof TableIndex<M>]
-  : never;
-
-type StructuralKey<M extends ModelsCombined, Ref> = [Ref] extends [never]
-  ? never
-  : {
-    [K in keyof M]: M[K]['withRelations'] extends Ref ? K : never;
-  }[keyof M];
-
-type RegisteredKey<M extends ModelsCombined, Ref> =
-  | NominalKey<M, Branded<Ref>>
-  | StructuralKey<M, Exclude<Ref, Branded<Ref>>>;
-```
-
-Splitting a union `Ref` keeps `Adjacent`'s one-scan-per-union cost for unbranded
-targets (the type suite's hand-written `tests/models.ts` is all unbranded, so
-its cost must not move). Semantics: two registered models on one table index to
-both, so `Registered`'s tie rule still keeps the declared target; a branded
-table nothing registers (an i18n shadow base) finds none, as before; the
-superset tie (one table's model assignable to another's base) disappears,
-because the brands differ.
-
-**To do, in order:** branch `b74-nominal-index`; apply the code; probe a branded
-mini-registry (nominal resolution, a tie, an unregistered branded target, a
-mixed branded/unbranded union through `Adjacent`/`LangLive`, the brand invisible
-in `Select`/`Where`/`Result`), then pin it in `tests/type-tests.ts`;
-`deno task check` must not get slower (the fixture is unbranded); `pull` emits
-the signature in every base (`src/cli/emit.ts`, with a doc comment), and every
-expected pull output moves (the pull e2e and emit unit pins); re-pull
-`examples/blog` (memory: `pull` runs from the repo with `DATABASE_URL` pointed
-at `cosmo_example_blog` on 5433); `bench/types.ts`'s generator emits the brand
-like `pull`, then measure 200/400/800 and **lower the ceilings**; `specs/cli.md`
-(the base format), `bench/README.md`, backlog B74 → landed, implementation-state
-(the section "What the 2026-09-18 round left open"). Gates: the type-level set
-plus the full coverage gate and Node, because `emit.ts` is gated runtime code.
+- including a hub went **23K / 301K / 1.16M / 4.56M -> 7.9K / 29.9K / 59.3K /
+  118.1K** at 50 / 200 / 400 / 800 tables, quadratic to linear;
+- **the lookup's spelling was the whole cost** — keeping an indexed access total
+  walks the key union once per lookup (1.06M, or 2.03M the other way, on the
+  200-table translated first query), where `Index extends Record<Id, infer
+  K>`
+  does not (95.6K);
+- the brand cannot be written as an arrow type; the return swallows the
+  conditional's `?`. It goes in braces:
+  `{ (table: never): infer Id extends
+  string }`.
 
 ---
 
