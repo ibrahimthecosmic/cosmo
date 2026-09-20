@@ -108,6 +108,47 @@ function describeValue(value: unknown): string {
     : `a ${typeof value}`;
 }
 
+/** The plain `decode` families, as `DecodeFamily` spells them
+ * (src/types/metadata.ts). The three parameterized ones are prefixes:
+ * `enum:` resolves against the artifact's `enums` (schema.ts owns that),
+ * `range:` against `RANGE_ELEMENTS`, and `scalarList:` nests another
+ * family. */
+const FAMILIES: ReadonlySet<string> = new Set([
+  'number',
+  'bigint',
+  'string',
+  'boolean',
+  'date',
+  'json',
+  'bytes',
+  'interval',
+  'time',
+  'uuid',
+  'decimal',
+  'geometry',
+  'geography',
+  'tsvector',
+  'opaque',
+  'vector',
+]);
+
+/** Whether the artifact's `decode` is one this runtime knows. A family it
+ * does not is not a decode error: `decoderFor`'s default arm hands the wire
+ * value through untouched, so a misspelling — or an artifact written for a
+ * later library — decoded every value of that column as text and said
+ * nothing (backlog B70). `Object.hasOwn`, because the flavors are a plain
+ * object and `range:toString` is not a range (backlog B50). */
+export function isDecodeFamily(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  if (value.startsWith('scalarList:')) {
+    return isDecodeFamily(value.slice('scalarList:'.length));
+  }
+  if (value.startsWith('range:')) {
+    return Object.hasOwn(RANGE_ELEMENTS, value.slice('range:'.length));
+  }
+  return FAMILIES.has(value) || value.startsWith('enum:');
+}
+
 /** Decoder for one column value on the given transport, or undefined when
  * the transported value is already the carrier. `label` names the column in
  * a decode error (`model.prop`, with the type the artifact recorded). */

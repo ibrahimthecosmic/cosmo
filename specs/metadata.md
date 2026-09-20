@@ -171,6 +171,56 @@ const client = createClient({ connection, metadata, custom: customConfig });
   emitted metadata const's type can be correlated against them in a later
   hardening pass (v1 ships `satisfies CosmoMetadata` only).
 
+**The options are read once, before anything is opened** (`client/options.ts`).
+`createClient` used to read its own configuration the way the verbs used to read
+a query: `createClient()` died on a property read, `connection: { primary }`
+died in `replicas.map`, and `cache: true`, `onQuery: 'x'` and
+`subscribe: { throttle: -1 }` were taken as configuration — the last one then
+armed the live path's timer with it (backlog B70). The step is
+`query-compilation.md`'s, one layer out, and runs before a pool is opened, the
+artifact is walked or a timer is armed:
+
+- the options are a plain object, and `connection` and `metadata` are there;
+- every key set is closed, at every depth, with a did-you-mean —
+  `subscribe: { throtle: 50 }` is a knob that reads as configured and is not,
+  which is the failure this whole class is about;
+- each member carries the container its key means: `connection` one of its three
+  forms (a URL, a `postgres()` instance, or `{ primary, replicas }` with both),
+  `onQuery` a function, `cache`/`subscribe` objects, a millisecond window a
+  finite non-negative number, a cap a whole number, a concurrency a positive
+  one.
+
+What a value _means_ stays with whoever owns it: the slot name goes on to the
+fork's own rule (`durable-slots.md`), the relay's URLs to `relay.md`'s check,
+`cache.statements` to `statement-cache.md`, `cache.reads`'s values to
+`read-cache.md`'s resolver — which resolves them against model keys this step
+has not seen yet — and the artifact to the pass below. The whole step is a walk
+of the options object: **3 µs**, measured.
+
+**The artifact is checked before it is read, not as it is used.** It is
+generated, but it is also hand-edited, copied between projects and
+version-skewed, and every member is one the client then reads without asking
+again. A member that was missing died on a property read somewhere far from here
+(`columns`, a column's `decode`); a member that was present and wrong was taken
+at face value — an unknown `decode` family decoded every value of that column as
+text, a `primaryKey` naming a column the artifact does not declare disabled
+cursor pagination and every unique selector, and two models on one
+`schema.table` left the table map answering for whichever was registered last.
+So `buildSchema` checks, per model: the members it declares are there and are
+the kind the type above says (`kind` one of the four, `replicaIdentity` one of
+its forms, a relation's `kind` one of the five and its `pairs` a non-empty list
+of pairs, both halves of a through relation present); every member that names a
+column names one the model declares (`primaryKey`, `uniques`, `partitionKey`,
+`deletedAt`, `updatedAt`, `version`); every `decode` is a family this library
+knows; and each `schema.table` is claimed by one model. The referential checks
+below it — a relation's target, a discriminator's map, an enum reference, an
+i18n column, a Custom column's configuration — keep their own messages, which
+name what does not resolve. `column` and `pgType` are strings, not names: a
+Custom column has no counterpart in the database and `generate` writes both
+empty for one. The pass costs **0.8 ms at 200 tables and 2,400 columns, 74 µs at
+ten tables**, once, against the 0.77 ms the rest of `buildSchema` already cost
+at that size.
+
 ## Decisions
 
 | Decision           | Choice                                    | Why                                                                                                    |
@@ -194,8 +244,12 @@ const client = createClient({ connection, metadata, custom: customConfig });
 - **Enum/domain referenced but not emitted**: structural validation at
   `createClient` fails — every `enum:<name>`/domain reference must resolve
   within the artifact.
-- **Unknown `decode` family** (artifact newer than library): rejected by the
-  version gate before it can mis-decode.
+- **Unknown `decode` family** (artifact newer than library, or hand-edited):
+  named at `createClient`, per column. The version gate catches an artifact that
+  says it is newer; a family outside the set is what a same-version artifact
+  with a typo in it carries, and nothing rejected it — the decoder's default arm
+  hands the wire value through untouched, so the column decoded as text and said
+  nothing.
 - **Partition children**: not models — the parent records
   `kind:
   'partitionedTable'` and `partitionKey`; children never appear

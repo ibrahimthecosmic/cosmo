@@ -854,9 +854,15 @@ function rosterFor(column: ColumnMeta): Roster {
   if (family.startsWith('range:')) return rangeOps;
   if (family.startsWith('enum:')) return identityOps;
   const roster = FAMILY_ROSTERS[family];
+  // deno-coverage-ignore-start -- intake refuses a decode family this
+  // library does not know (specs/metadata.md, backlog B70) and `json` is
+  // routed before this call, so every family reaching here has a roster;
+  // kept so that adding a family without one fails by name instead of
+  // inside compileOps.
   if (roster === undefined) {
     throw new CosmoError(`cosmo: no operators for decode family '${family}'`);
   }
+  // deno-coverage-ignore-stop
   return roster;
 }
 

@@ -45,7 +45,14 @@ const metadata: CosmoMetadata = {
           generated: false,
         },
       },
+      // `uniques` and `replicaIdentity` are not optional on `ModelMeta`, and
+      // this fixture left both out — nothing noticed until `createClient`
+      // began checking the artifact's shape (backlog B70). This file is the
+      // one the root `deno check` cannot see (its deps live in the workers
+      // pnpm workspace), so the type never said so.
+      uniques: {},
       relations: {},
+      replicaIdentity: 'default',
     },
   },
   enums: {},

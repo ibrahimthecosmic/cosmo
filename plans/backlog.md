@@ -248,7 +248,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   `writeValue`, and a family check per aggregate. Class-42 errors pass through
   by design (`specs/errors.md` non-goals); the point is not to emit them.
 
-### B70 — `createClient` reads its options and the artifact before checking either
+### B70 — `createClient` reads its options and the artifact before checking either (landed 2026-09-20)
 
 - **What a user hits:** `createClient()` and `createClient({ connection })`
   crash on a property read; an artifact missing `models`, `enums`, a model's
@@ -263,6 +263,43 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
 - **Fix:** `validateClientOptions` before anything is read, plus a shape pass in
   `buildSchema` — the artifact is generated, but it is also hand-edited, copied
   between projects and version-skewed.
+- **Landed:** `src/client/options.ts` — the options are a plain object,
+  `connection` and `metadata` are required, every key set is closed at every
+  depth with a did-you-mean, and each member carries the container its key
+  means. `buildSchema` gained the artifact's shape: the members the client reads
+  are there and are their kind, every member that names a column names a
+  declared one, every `decode` is a family this library knows
+  (`decode.ts#isDecodeFamily`), and each `schema.table` is claimed by one model.
+- **The owner of a value keeps its rule.** The step closes key sets and checks
+  containers; it does not re-judge anything another validator already owns — the
+  slot name is still the fork's regex, the relay's URLs still
+  `validateRelayOptions`'s, `cache.statements` still `buildCache`'s,
+  `cache.reads`'s values still `resolveReadCache`'s (it resolves them against
+  model keys this step has not seen), and a relation's target, a discriminator's
+  map, an enum reference and an i18n column keep the referential messages that
+  name what does not resolve. That is what keeps every one of those messages
+  reachable — the B71 lesson, applied on purpose this time rather than
+  discovered.
+- **One branch did go dead, and is marked.** `where.ts#rosterFor`'s "no
+  operators for decode family" was the only thing that ever noticed a bogus
+  `decode`, and only if you filtered on that column; a plain read decoded it as
+  text and said nothing. With the family checked at intake and `json` routed
+  before the lookup, the throw cannot be reached — it is a
+  `deno-coverage-ignore` range that keeps the failure loud if a family is ever
+  added without a roster. The e2e case that used to pin it now pins the refusal
+  at `createClient` (`tests/integration/read_test.ts`).
+- **Measured, once per client:** the options walk is **3 µs**; the artifact pass
+  takes `buildSchema` from **0.77 ms to 1.57 ms at 200 tables / 2,400 columns**,
+  and from 49 µs to 123 µs at ten tables. Both are construction costs a client
+  pays once, against a 636 KB artifact import that costs 140 ms (B76).
+- **Also found in the gate:** the workerd smoke fixture
+  (`tests/workers/worker.ts`) had never carried `uniques` or `replicaIdentity`,
+  both non-optional on `ModelMeta` — it is the one file the root `deno check`
+  cannot see, so the type never said so and nothing read them. `connection` had
+  no shape at all either: `connection: 5` died reading `options` off a number,
+  and `{ primary }` with no `replicas` died in `replicas.map`. Requiring both
+  members of the object form made `isReplicaConnection`'s
+  `'primary' in connection` redundant, so it is now the `typeof` alone.
 
 ### B71 — `generate` emits an artifact for an entry file that does not type-check (landed 2026-09-20)
 

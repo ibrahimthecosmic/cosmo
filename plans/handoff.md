@@ -6,12 +6,12 @@ one Postgres and the scratch-DB names collide). Short-lived branches in the
 branch); worktrees are only for parallel work, which this is not.
 
 **Every branch of the 2026-09-18 round has landed**, all three items it left
-open, and **B71** after them: `main` carries drift-fixes, B79, read-intake,
-type-cost, **relay-ha** (`d505d59`), **B80** (`9d750fb`), **B68's relation
-half** (`5fc9c75`), **B74** (`4e972fd`) and **B71** (`bc40d8c`). **It is not
-pushed**: `origin/main` is 57 commits behind, on purpose — pushing is the user's
-call (below). The fork (`../postgres`) **is** pushed, at `52ef1bd` / tag
-`v3.8.3`.
+open, and **B71** and **B70** after them: `main` carries drift-fixes, B79,
+read-intake, type-cost, **relay-ha** (`d505d59`), **B80** (`9d750fb`), **B68's
+relation half** (`5fc9c75`), **B74** (`4e972fd`), **B71** (`bc40d8c`) and
+**B70** (`MERGE`). **It is not pushed**: `origin/main` is COUNT commits behind,
+on purpose — pushing is the user's call (below). The fork (`../postgres`) **is**
+pushed, at `52ef1bd` / tag `v3.8.3`.
 
 | item               | state                                                              |
 | ------------------ | ------------------------------------------------------------------ |
@@ -20,6 +20,7 @@ call (below). The fork (`../postgres`) **is** pushed, at `52ef1bd` / tag
 | B68 relation half  | **merged** `5fc9c75` — Node 1045/0 and workers both run since      |
 | B74 (the type cap) | **landed** — the table brand and its index; see below              |
 | B71 (bad entry)    | **landed** — `generate` reads its own diagnostics; see below       |
+| B70 (bad options)  | **landed** — `createClient` checks its options and the artifact    |
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
@@ -36,23 +37,18 @@ branches (`drift-fixes`, `read-intake`, `type-cost`, `relay-ha`).
 
 ## What's next — nothing is in flight
 
-Every branch of the 2026-09-18 round, all three items it left open, and B71 are
-merged. Six items remain open in `plans/backlog.md`: two of the intake family,
-the artifact-size pair, one feature, and one the B71 branch filed. Take them one
-at a time, on short-lived branches in the main checkout.
+Every branch of the 2026-09-18 round, all three items it left open, B71 and B70
+are merged. Five items remain open in `plans/backlog.md`: the last of the intake
+family, the artifact-size pair, one feature, and one the B71 branch filed. Take
+them one at a time, on short-lived branches in the main checkout.
 
-**The intake family — correctness, and the natural continuation of the round
-that just closed** (`read-intake`, B80, B68 and B71 all checked what comes _in_;
-these two are what is left of it):
+**The intake family — correctness, and the continuation of the round that just
+closed** (`read-intake`, B80, B68, B71 and B70 all checked what comes _in_; this
+is what is left of it):
 
-- **B70 — recommended next.** `createClient` reads its options and the artifact
-  before checking either: `createClient()` crashes on a property read, and
-  `cache: true`, `subscribe: { throttle: -1 }` and `onQuery: 'x'` are accepted,
-  after which the live path runs on a negative timer. Same shape as B71 — bad
-  input taken as configuration — one layer further in.
-- **B72** — config and CLI message gaps. The sharpest part is unchecked
-  interpolation, which is exactly what `tests/unit/param_gate_test.ts` holds the
-  compiler to and nothing holds these to: a publication name goes into
+- **B72 — recommended next.** Config and CLI message gaps. The sharpest part is
+  unchecked interpolation, which is exactly what `tests/unit/param_gate_test.ts`
+  holds the compiler to and nothing holds these to: a publication name goes into
   `START_REPLICATION` without an identifier check, and `$transaction`'s
   `isolationLevel` goes into `BEGIN` verbatim, semicolon and all. The rest is
   silence where there should be a message (a misspelled `cosmo.json` key,
@@ -85,12 +81,26 @@ type-layer branch with its own probe → fix → pin loop.
 
 ## The last full gate
 
-On B71 (2026-09-20, the last thing merged): `test:coverage` **514 passed (541
-steps), 0 failed, 58 gated files fully covered** (the ten new steps are B71's),
-Node **1055 / 0**, Bun unit **441 / 0**, workers smoke ok, `check:docs` **178
-snippets in 23 guides**, `bench:types` ok on all five steps, plus lint,
-`deno fmt --check`, `pnpm run build`, and `generate --check` green on both
-examples with their metadata artifacts unchanged.
+On B70 (2026-09-20, the last thing merged): `test:coverage` **529 passed (541
+steps), 0 failed, 59 gated files fully covered** (the new file is
+`src/client/options.ts`), Node **1070 / 0**, Bun unit **456 / 0**, workers smoke
+ok, `check:docs` **179 snippets in 23 guides**, `bench:types` ok on all five
+steps, plus lint, `deno fmt --check`, `pnpm run build`, and `generate --check`
+green on both examples with their metadata artifacts unchanged.
+
+Before it, on B71: `test:coverage` **514 passed (541 steps), 0 failed, 58 gated
+files fully covered** (the ten new steps are B71's), Node **1055 / 0**, Bun unit
+**441 / 0**, workers smoke ok, `check:docs` 178, `bench:types` ok, plus lint,
+`deno fmt --check`, `pnpm run build`, and both examples' artifacts unchanged.
+
+`lifecycle_test.ts`'s "registered and disconnected before the transport came up"
+step is a **race**, and losing it fails the coverage gate rather than the test:
+the step waits a fixed 400 ms for the in-flight transport start to settle, and
+under a full-suite load B70's first gate run did not get there, so `live.ts:958`
+and `transport.ts:139-141` — the "stop() arrived while the transport was coming
+up" release — went uncovered while every test passed. Run alone the file covers
+them; a re-run covered them. If a gate run misses exactly those three lines,
+that is what it is.
 
 `deno check tests/` **fails on `tests/workers/worker.ts` and did before this
 branch** — that file belongs to the workers pnpm workspace, whose deps the root
@@ -107,6 +117,36 @@ Before it, on the relay-ha merge (the tree B80 and B68 built on):
 **1038**, Bun unit **434**, `check:docs` 178. B80 was type-only (check,
 `deno check tests/`, check:docs, bench:types, lint, fmt, build). B68's own full
 gate is recorded in its section below.
+
+## B70 — `createClient` checks its options and the artifact
+
+Two steps at the edge, both before a pool is opened or a timer armed.
+`src/client/options.ts` is the options step: a plain object, `connection` and
+`metadata` present, every key set closed at every depth with a did-you-mean
+(`subscribe: { throtle: 50 }` was a knob that read as configured and was not),
+and each member the container its key means — `connection` one of its three
+forms, a millisecond window a finite non-negative number, a cap a whole number.
+`buildSchema` is the artifact step: the members the client reads are there and
+are their kind, every member that names a column names a declared one, every
+`decode` is a family this library knows, and each `schema.table` is claimed by
+one model.
+
+**What a value means stays with its owner** — the slot name with the fork's
+regex, the relay's URLs with `validateRelayOptions`, `cache.reads`'s values with
+`resolveReadCache`, the artifact's referential checks with their own messages.
+That is what kept every existing message reachable; it is B71's lesson applied
+on purpose instead of discovered. One branch did go dead: `where.ts#rosterFor`'s
+"no operators for decode family" was the only thing that ever noticed a bogus
+`decode`, and only if you filtered on that column — it is now a
+`deno-coverage-ignore` range, and the e2e case that pinned it pins the refusal
+at `createClient` instead.
+
+Measured, once per client: the options walk is **3 µs**; the artifact pass takes
+`buildSchema` from **0.77 ms to 1.57 ms at 200 tables / 2,400 columns** and from
+49 µs to 123 µs at ten. Docs: `specs/metadata.md` "Runtime intake" (both steps
+and the numbers) and its unknown-`decode` edge case (which claimed the version
+gate caught it — it never did), `specs/errors.md`'s refusal table,
+`docs/errors.md` "The client's own options".
 
 ## B71 — `generate` reads its own diagnostics
 
