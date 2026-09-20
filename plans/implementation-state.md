@@ -301,12 +301,66 @@ At 200 tables:
   is the same scan as `Registered`, so B74's nominal index is the fix for both.
 - **B74 is a cap risk after all.** It was filed as linear, which holds per
   relation target — but the hub has N of them, so including it costs 23K / 301K
-  / 1.16M / 4.56M at 50 / 200 / 400 / 800 tables.
+  / 1.16M / 4.56M at 50 / 200 / 400 / 800 tables. **Fixed 2026-09-20** — see
+  B74's own section above.
 - **B75 closed without a change.** The call is two things, linear and paid once:
   the registry checked against `ModelsCombined` (47K) and `ScalarsOption`
   (104K). `CustomConfig`, which the item blamed, is never evaluated — `custom`
   is optional and absent. The proposed guard cannot skip the scan, because
   deciding that no model needs a surface _is_ the scan.
+
+**B74 — the nominal registry index**. A relation target used to find its
+registered model by comparing every registered model against it structurally, so
+including a hub with N relations was N scans of N: 4.56M instantiations at 800
+tables, against TypeScript's 5M cap. `pull` now writes the table into every base
+and the client reads it through an index built once per registry.
+
+- **The brand is a call signature, not a property** —
+  `(table: never):
+  'public.posts'`. Every property of a base is a column or a
+  relation to the key selectors: `ScalarKey`/`RelationKey` split a model's keys
+  by value type and `Select`/`WhereCondition` map over raw `keyof`, and
+  `ResolveModel` does not strip tags, so a `__table` property would have been
+  selectable in every nested model. `keyof`, `Pick`, `Omit` and mapped types all
+  drop call signatures. The entry model inherits it by extending the base, and
+  `getProperties()` — what `generate`'s extractor walks — cannot see it, which
+  was checked against the TypeScript API before the emitter changed and
+  confirmed end to end afterwards: `generate --check` is green on both examples
+  with their metadata artifacts byte-identical.
+- **Quadratic to linear, measured.** Including the hub: 23K / 301K / 1.16M /
+  4.56M → **7.9K / 29.9K / 59.3K / 118.1K** at 50 / 200 / 400 / 800 tables (39×
+  at 800; doubling the schema now doubles the cost). The first query: 34K →
+  10.6K at 200. B73's translated half, the same scan inside `Adjacent`: 360K /
+  1.27M → **95.6K / 185.1K** at 200 / 400. `createClient` does not move — it
+  never retargets. Every `bench:types` ceiling dropped in the same commit.
+- **The index is only as good as the lookup's spelling, and the two obvious
+  spellings are worse than no index.** Measured on the 200-table translated
+  first query, against 360K before the change:
+  `TableIndex<M>[Id & keyof TableIndex<M>]` costs **1.06M** — intersecting a
+  literal with the key union distributes over all N keys — and
+  `Id extends keyof TableIndex<M> ? TableIndex<M>[Id] : never` costs **2.03M**.
+  Both keep the indexed access total by walking the whole key union on every
+  lookup, which is exactly the O(N) the index was built to remove.
+  `TableIndex<M> extends Record<Id, infer K> ? K : never` is one property
+  lookup: **95.6K**. The general form, worth carrying to any type that indexes a
+  generated map: **making an indexed access total is not free, and the cost is
+  per lookup.** The first spelling was written from the handoff's design and
+  looked right; only the bench said otherwise, which is the same lesson the
+  type-cost round left — measure the headline number before writing it down.
+- **A near miss on the way.** The design's drafted code did not parse: in
+  `Ref extends (table: never) => infer Id extends string ? … : …` the function
+  type's return swallows the conditional's own `?`. Spelled in braces —
+  `{ (table: never): infer Id extends string }` — it parses and infers the same.
+  Worth knowing for any brand read back out of a call signature.
+- **The tie rule shifts, in the direction we want.** Two models on _different_
+  tables no longer tie merely because one is structurally assignable to the
+  other's base — the polymorphic superset case, which used to fall back to the
+  declared target. Two models registered on _one_ table still tie and still keep
+  it. `tests/models.split.ts` now carries brands the way a pulled file does, so
+  the whole B1 section exercises the index; `tests/models.ts` and its
+  `TieModels` pair stay unbranded on purpose, so the structural fallback and its
+  tie keep their pins, and `BrandedTieModels` / `BrandedSameTableModels` pin the
+  two new answers.
 
 Verified: `deno task check`, `deno check tests/unit/ tests/integration/`,
 `check:docs` (178 snippets, against a schema that has a translated model, so

@@ -106,22 +106,67 @@ export type ModelEntry<Model, I18n = never> = [I18n] extends [never] ? {
 // `DeletedAt` election, `Custom` columns) live on the entry model that
 // extends the base. The runtime resolves targets by table identity; the types
 // do the equivalent here, once per model, at the client boundary: every
-// relation member of a model is re-pointed at the registered entry model that
-// is assignable to its declared target, recursively (lazily — each level
-// instantiates when a query traverses it). The match is structural — the one
-// registered `withRelations` type assignable to the target. Two candidates
-// (one table's entry model also assignable to another's base, the polymorphic
-// superset case) tie, and a tie — like no candidate at all (an unregistered
-// table such as a derived i18n table) — keeps the declared target, which is
-// exactly today's behaviour; the escape hatch is to redeclare the relation
-// against the entry model in the entry file. `null` (a nullable to-one) and
-// union members (a polymorphic `BelongsTo`) resolve per member.
+// relation member of a model is re-pointed at the registered entry model its
+// declared target names, recursively (lazily — each level instantiates when a
+// query traverses it).
+//
+// The match is by table, through the brand `pull` writes into every base — a
+// call signature `(table: never): 'public.articles'`, carried by the entry
+// model that extends the base. `TableIndex` inverts the registry into a
+// table -> key map once per registry, so a lookup is one index read; the scan
+// it replaces was O(N) per lookup and made including a hub quadratic in the
+// registry's size (B74, `deno task bench:types`). A call signature is used
+// and not a property because `ScalarKey`/`RelationKey` split a model's keys
+// by value type and `Select`/`WhereCondition` map over raw `keyof Model`: a
+// property would surface as a selectable key in every nested model. `keyof`,
+// `Pick`, `Omit` and mapped types all drop call signatures, so the brand
+// reaches no selector, payload or result, and `getProperties()` (what
+// `generate`'s extractor walks) does not see it either.
+//
+// A target carrying no brand — a hand-written model, a base pulled before
+// this — falls back to the structural scan, which is the older rule exactly:
+// the one registered `withRelations` assignable to the target. Two registered
+// models on one table tie (structurally, two assignable candidates do), and a
+// tie — like no candidate at all (an unregistered table such as a derived
+// i18n table) — keeps the declared target; the escape hatch is to redeclare
+// the relation against the entry model in the entry file. `null` (a nullable
+// to-one) and union members (a polymorphic `BelongsTo`) resolve per member,
+// branded and unbranded side by side.
 type IsUnion<T, U = T> = T extends unknown ? [U] extends [T] ? false : true
   : never;
 
-type RegisteredKey<M extends ModelsCombined, Ref> = {
+// The brand is read back as a call signature written the same way it is
+// emitted: `{ (table: never): ... }`, never `(table: never) => ...`, because
+// an arrow's return type swallows the conditional's own `?`.
+type TableOf<T> = T extends { (table: never): infer Id extends string } ? Id
+  : never;
+
+type TableIndex<M extends ModelsCombined> = {
+  [K in keyof M as TableOf<M[K]['withRelations']>]: K;
+};
+
+type StructuralKey<M extends ModelsCombined, Ref> = {
   [K in keyof M]: M[K]['withRelations'] extends Ref ? K : never;
 }[keyof M];
+
+// A property inference and not an indexed access, which is the difference
+// between an index and no index at all: `TableIndex<M>[Id]` has to be kept
+// total, and both ways of doing that walk the whole key union on every single
+// lookup — the O(N) this type exists to remove. Measured on `bench:types`'s
+// 200-table translated first query, against 360K before the index existed:
+// `[Id & keyof TableIndex<M>]` 1.06M, `Id extends keyof TableIndex<M> ? …`
+// 2.03M, and this 95.6K. A table the registry does not carry fails the
+// conditional, which is the answer we want anyway.
+type NominalKey<M extends ModelsCombined, Id extends string> =
+  TableIndex<M> extends Record<Id, infer K> ? K : never;
+
+// One distributive pass: each member of a `Ref` union is answered on its own —
+// by the index when it carries a brand, by the scan when it does not — so a
+// polymorphic target and `Adjacent`'s wide relation unions mix the two freely.
+type RegisteredKey<M extends ModelsCombined, Ref> = Ref extends unknown
+  ? Ref extends { (table: never): infer Id extends string } ? NominalKey<M, Id>
+  : StructuralKey<M, Ref>
+  : never;
 
 type Registered<M extends ModelsCombined, Ref> = RegisteredKey<M, Ref> extends
   infer K ? [K] extends [never] ? Ref
@@ -579,8 +624,9 @@ type HasI18nEntry<Entry> = Entry extends { i18n: object } ? true : false;
 // registry as a fixed point — the translated keys, then every key whose
 // relations point at a live key, until nothing new joins — not a per-query
 // graph walk, but still quadratic: the first round looks up every model's
-// adjacency, each lookup is an O(N) structural scan (`RegisteredKey`), and
-// the later rounds reuse the cached lookups. A registry with no translated
+// adjacency and the later rounds reuse the cached lookups. Each lookup is
+// one `TableIndex` read for a branded target (B74) and an O(N)
+// structural scan for an unbranded one. A registry with no translated
 // model pays none of it: the closure of no keys is no keys, answered before
 // the first round (B73 — that round was ~310K instantiations of a 200-table
 // schema's first query; `deno task bench:types` holds the line). `Adjacent`

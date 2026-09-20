@@ -5,6 +5,11 @@
 // them with what the database cannot know. The client must see the entry
 // models through every relation — that is what `ClientModel` resolves and
 // what the B1 section of `type-tests.ts` pins against this file.
+//
+// Each base opens with the table brand `pull` writes (B74) — a call
+// signature, so `keyof` and every mapped type drop it and it never reaches a
+// selector, a payload or a result. Resolution reads it through the registry's
+// table index instead of scanning every registered model.
 import type {
   Auto,
   BelongsTo,
@@ -29,6 +34,8 @@ import type {
 // ---------------- what `cosmo pull` emits ----------------
 
 export interface AuthorsBase {
+  (table: never): 'public.authors';
+
   id: PKey<Auto<Numeric<number>>>;
   email: Unique<string>;
   name: string;
@@ -40,6 +47,8 @@ export interface AuthorsBase {
 }
 
 export interface ProfilesBase {
+  (table: never): 'public.profiles';
+
   id: PKey<Auto<Numeric<number>>>;
   authorId: FKey<Numeric<number>>;
   bio: Nullable<string>;
@@ -48,6 +57,8 @@ export interface ProfilesBase {
 }
 
 export interface CommentsBase {
+  (table: never): 'public.comments';
+
   id: PKey<Auto<Numeric<number>>>;
   postId: FKey<Numeric<number>>;
   authorId: FKey<Numeric<number>>;
@@ -60,6 +71,8 @@ export interface CommentsBase {
 }
 
 export interface PostsBase {
+  (table: never): 'public.posts';
+
   id: PKey<Auto<Numeric<number>>>;
   authorId: FKey<Numeric<number>>;
   slug: Unique<string>;
@@ -86,6 +99,8 @@ export interface PostsBase {
 // The derived i18n table: pulled like any table, but never registered — the
 // entry file declares the translated columns on the parent instead.
 export interface PostsI18nBase {
+  (table: never): 'public.posts_i18n';
+
   postId: PKey<FKey<Numeric<number>>>;
   lang: PKey<string>;
   title: string;
@@ -95,6 +110,8 @@ export interface PostsI18nBase {
 }
 
 export interface TagsBase {
+  (table: never): 'public.tags';
+
   id: PKey<Auto<Numeric<number>>>;
   slug: Unique<string>;
 
@@ -110,6 +127,8 @@ export interface TagsBase {
 }
 
 export interface TagsI18nBase {
+  (table: never): 'public.tags_i18n';
+
   tagId: PKey<FKey<Numeric<number>>>;
   lang: PKey<string>;
   label: string;
@@ -118,6 +137,8 @@ export interface TagsI18nBase {
 }
 
 export interface PostTagsBase {
+  (table: never): 'public.post_tags';
+
   postId: PKey<FKey<Numeric<number>>>;
   tagId: PKey<FKey<Numeric<number>>>;
 
@@ -128,6 +149,8 @@ export interface PostTagsBase {
 // A polymorphic target (specs/polymorphic-relations.md): both members and the
 // DiscMap values are `*Base` references, each resolved on its own.
 export interface RevisionsBase {
+  (table: never): 'public.revisions';
+
   id: PKey<Auto<Numeric<number>>>;
   entity: Enum<'Post' | 'Comment'>;
   recordId: FKey<Numeric<number>>;
@@ -185,13 +208,17 @@ export type SplitModels = {
   revision: ModelEntry<Revision>;
 };
 
-// ---------------- a tie ----------------
+// ---------------- a structural tie, unbranded ----------------
 //
 // Two tables with the same columns and the same relations (both targets of
-// one polymorphic `Owner`): each entry model is assignable to the other's
-// base, so neither base has a unique registered match. Resolution keeps the
-// declared `*Base` target — exactly the pre-B1 view — and the entry file's
-// redeclaration is the escape hatch (`TieFixedModels`).
+// one polymorphic `Owner`). These bases carry **no** table brand on purpose —
+// a hand-written model, or a base pulled before B74 — so they resolve the
+// older way, by scanning the registry for the one assignable model. Each
+// entry model is assignable to the other's base, so neither base has a unique
+// match. Resolution keeps the declared `*Base` target — exactly the pre-B1
+// view — and the entry file's redeclaration is the escape hatch
+// (`TieFixedModels`). Branded, this pair does not tie at all: see
+// `BrandedTieModels` below.
 
 export interface LinksBase {
   id: PKey<Auto<Numeric<number>>>;
@@ -253,4 +280,73 @@ export type TieFixedModels = {
   left: ModelEntry<Left, LeftI18n>;
   right: ModelEntry<Right, RightI18n>;
   link: ModelEntry<LinkFixed>;
+};
+
+// ---------------- the brand disambiguates (B74) ----------------
+//
+// The same pair as `TieModels`, this time as `pull` emits it. Identical
+// columns and identical relations, but the table brands differ, so each base
+// has exactly one registered model and `Owner` resolves to the entry models —
+// the structural tie above is not a tie at all once the tables are named.
+
+export interface BrandedLeftBase {
+  (table: never): 'public.branded_lefts';
+
+  id: PKey<Auto<Numeric<number>>>;
+  name: string;
+
+  Links: HasMany<BrandedLinksBase, 'Owner'>;
+}
+export interface BrandedRightBase {
+  (table: never): 'public.branded_rights';
+
+  id: PKey<Auto<Numeric<number>>>;
+  name: string;
+
+  Links: HasMany<BrandedLinksBase, 'Owner'>;
+}
+export interface BrandedLinksBase {
+  (table: never): 'public.branded_links';
+
+  id: PKey<Auto<Numeric<number>>>;
+  kind: Enum<'Left' | 'Right'>;
+  ownerId: FKey<Numeric<number>>;
+
+  Owner: BelongsTo<
+    BrandedLeftBase | BrandedRightBase,
+    'id',
+    'Links',
+    BrandedLinksBase,
+    'ownerId',
+    'kind',
+    { Left: BrandedLeftBase; Right: BrandedRightBase }
+  >;
+}
+
+export interface BrandedLeft extends BrandedLeftBase {
+  label: string;
+}
+export interface BrandedRight extends BrandedRightBase {
+  label: string;
+}
+export interface BrandedLink extends BrandedLinksBase {}
+
+export type BrandedTieModels = {
+  left: ModelEntry<BrandedLeft>;
+  right: ModelEntry<BrandedRight>;
+  link: ModelEntry<BrandedLink>;
+};
+
+// A tie the brand cannot resolve, because it is a real one: two entry models
+// registered against the same table. `BrandedLeftBase` matches both, so the
+// declared base is kept, the same rule a structural tie has always followed.
+export interface BrandedLeftMirror extends BrandedLeftBase {
+  note: string;
+}
+
+export type BrandedSameTableModels = {
+  left: ModelEntry<BrandedLeft>;
+  mirror: ModelEntry<BrandedLeftMirror>;
+  right: ModelEntry<BrandedRight>;
+  link: ModelEntry<BrandedLink>;
 };

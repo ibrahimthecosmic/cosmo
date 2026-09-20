@@ -280,9 +280,19 @@ function renderModel(
   const imports = new Set<string>();
   const enumRefs = new Set<string>();
   const modelRefs = new Set<string>();
+  // The table brand (B74): cosmo resolves a relation target to its registered
+  // model through this, instead of scanning the registry for the one model
+  // assignable to the target. A call signature and not a property, because a
+  // property would be a key — and every key of a base is a column or a
+  // relation to `Select`, `Where` and the rest. `keyof`, `Pick`, `Omit` and
+  // mapped types all drop call signatures, so it reaches none of them, and
+  // `generate`'s extractor walks `getProperties()`, which excludes it.
   const lines: string[] = [
     ...renderDoc(table.description),
     `export interface ${name}Base {`,
+    '  /** The table this interface mirrors; relation targets resolve by it. */',
+    `  (table: never): '${table.schema}.${table.name}';`,
+    '',
   ];
 
   const pk = new Set(table.primaryKey);

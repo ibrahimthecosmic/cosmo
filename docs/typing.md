@@ -44,7 +44,18 @@ different: `ClientModel<Models, 'post'>`, the same interface with every relation
 re-pointed at the registered model that extends its target. A pulled base file
 can only point `Post.Author` at `AuthorsBase`; the client resolves it to your
 `Author`, with its `Hidden` password hash, its `Custom` avatar and whatever else
-the entry file declares. Name these once, in a module next to the entry file:
+the entry file declares.
+
+It finds it by table. Every pulled base opens with the table it mirrors, written
+as a call signature — `(table: never): 'public.authors'` — and the client builds
+one table-to-model index per registry, so resolving a relation is a single
+lookup rather than a search through every registered model. You never write that
+line: `pull` emits it, and your entry interface inherits it by extending the
+base. It is not a column, and a call signature is dropped by `keyof` and by
+every mapped type, so it can never be selected, filtered on, or returned in a
+row.
+
+Name these once, in a module next to the entry file:
 
 ```ts
 type PostModel = ClientModel<Models, 'post'>;

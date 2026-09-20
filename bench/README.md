@@ -53,8 +53,8 @@ commit.
 |                    | Read-cache entries     | `read-cache.md` — the 437× spread that opened **B44**, and the calibration of the `maxBytes` estimator.                    |
 |                    | …, by carrier          | The same, one carrier kind at a time: where serialized size stops being a proxy at all.                                    |
 | `types.ts`         | `createClient`         | **B75** — the registry checked against `ModelsCombined`, and `ScalarsOption`: linear, once per program.                    |
-|                    | `first query`          | `i18n.md` "lang reach" — the closure behind `lang`: skipped when nothing is translated (**B73**), O(N²) when something is. |
-|                    | `include the hub`      | **B74** — retargeting a model's N relations is N structural scans of N.                                                    |
+|                    | `first query`          | `i18n.md` "lang reach" — the closure behind `lang`: skipped when nothing is translated (**B73**), an index read (**B74**). |
+|                    | `include the hub`      | **B74** — retargeting a model's N relations: N structural scans of N, then N index reads.                                  |
 |                    | `three more queries`   | What each further query costs once the registry is resolved.                                                               |
 
 ## What it found
@@ -94,6 +94,16 @@ only linear — including a model with N relations is quadratic, 23K / 301K /
 closed without a change, because the `createClient` cost it describes is linear
 and paid once, and the guard it proposed cannot skip the scan: deciding that no
 model needs a surface _is_ the scan.
+
+**B74** then landed on that measurement, and the same file checked the fix:
+`pull` writes each base's table into it as a call signature and the client reads
+a table → model index built once per registry, taking the hub include to **7.9K
+/ 29.9K / 59.3K / 118.1K** over the same four schemas — linear, 39 × cheaper at
+800 — and the closure behind `lang` from 360K / 1.27M to 95.6K / 185.1K at 200
+/ 400. It also settled how to spell the lookup, which turned out to be the whole
+cost: keeping an indexed access total walks the key union once per lookup
+(1.06M, or 2.03M the other way), where inferring the property out of the index
+does not (95.6K). Every ceiling here dropped with it.
 
 Two claims came through confirmed and opened nothing: the trie's pre-filter
 (15×/44×/64× at 100/1,000/10,000 registrations) and the relay's flat fan-out (13

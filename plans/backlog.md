@@ -328,7 +328,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   and that consumer takes 64 s to check. `Adjacent` is the same structural scan
   as `Registered`, so B74's nominal index is the fix for both.
 
-### B74 — relation retargeting is an O(N) structural scan per distinct target
+### B74 — relation retargeting is an O(N) structural scan per distinct target (landed 2026-09-20)
 
 - **What a user hits:** every query's marginal cost grows with the schema even
   when the query touches one small model — **5.4K → 18.2K instantiations per
@@ -349,6 +349,45 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   9 % under the 5M cap at 800. B73's translated half is the same scan, in
   `Adjacent`: 360K / 1.27M / 4.78M for the first query of a schema with one
   translated model. The nominal index fixes both.
+- **What landed.** `pull` writes the table into every base as a **call
+  signature** — `(table: never): 'public.posts'` — and `RegisteredKey` reads it
+  through `TableIndex`, a table → key map built once per registry. A property
+  would have been a column: `ScalarKey`/`RelationKey` split a model's keys by
+  value type and `Select`/`WhereCondition` map over raw `keyof`, so it would
+  have surfaced as selectable in every nested model. `keyof`, `Pick`, `Omit` and
+  mapped types all drop call signatures, and `getProperties()` — what
+  `generate`'s extractor walks — does not see it either, measured against the TS
+  API and confirmed end to end by `generate --check` staying green on both
+  examples with their metadata artifacts unchanged. A target with no brand still
+  resolves by the structural scan, so hand-written models and bases pulled
+  before this keep working; `tests/models.ts` and `TieModels` are left unbranded
+  on purpose to hold that path.
+- **Measured (`bench/types.ts`).** Including the hub goes **23K / 301K / 1.16M /
+  4.56M → 7.9K / 29.9K / 59.3K / 118.1K** at 50 / 200 / 400 / 800 tables:
+  quadratic to linear, **39× at 800**, and a whole 800-table consumer's first
+  query now costs 1.09M against the 5M cap where the include alone used to cost
+  4.56M. The first query drops 34K → 10.6K at 200, and the translated first
+  query — B73's half, the closure in `Adjacent` — **360K / 1.27M → 95.6K /
+  185.1K** at 200 / 400, linear where it was quadratic. `createClient` is
+  untouched at 150.9K, as expected: it never retargets.
+- **The lookup's spelling is the whole cost**, and two obvious ones are worse
+  than no index at all. On the 200-table translated first query:
+  `TableIndex<M>[Id & keyof TableIndex<M>]` costs **1.06M** and
+  `Id extends keyof TableIndex<M> ? TableIndex<M>[Id] : never` costs **2.03M**,
+  against 360K before the change — both walk the whole key union on every
+  lookup, which is the O(N) the index exists to remove.
+  `TableIndex<M> extends Record<Id, infer K> ? K : never` is one property lookup
+  and costs **95.6K**. Worth remembering wherever a type indexes a generated
+  map: keeping an indexed access total is not free.
+- **Two things the build corrected.** The brand cannot be written
+  `(table: never) => infer Id extends string ? …`: a function type's return
+  swallows the conditional's own `?`, so it must be spelled in braces,
+  `{ (table: never): infer Id extends string }`. And the tie rule shifts —
+  models on **different** tables no longer tie just because one is structurally
+  assignable to the other's base (that superset case is gone), while two models
+  registered on **one** table still tie and still keep the declared target. Both
+  are pinned in `tests/type-tests.ts` against `tests/models.split.ts`, which now
+  carries brands the way a pulled file does.
 
 ### B75 — the `createClient<Models>({…})` call costs ~1.4K instantiations per model (closed 2026-09-20 without a change, `5e16d98`)
 
