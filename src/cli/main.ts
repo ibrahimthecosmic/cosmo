@@ -9,14 +9,15 @@ import { parseArgs } from 'node:util';
 import { exit, getArgs, getCwd, isMain } from '../runtime/env.ts';
 import {
   CliError,
+  connectionUrl,
   type CosmoConfig,
   DEFAULT_MIGRATIONS_DIR,
   DEFAULT_MIGRATIONS_TABLE,
   loadConfig,
   resolveEnvRef,
   resolvePath,
-  resolveUrl,
 } from './config.ts';
+import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
 import { pull, type PullOptions } from './pull.ts';
 import { generate } from './generate.ts';
 import { subscriptionSetup } from './subscription.ts';
@@ -51,16 +52,22 @@ Usage:
                                       transactions out to app instances over
                                       WebSocket (config: relay).
 
-Options:
-  --url <postgres-url>   Connection URL (default: config url, $DATABASE_URL).
-  --config <path>        Config file (default: cosmo.json, searched upward).
-  --base <path>          Generated base file (config: models.base).
-  --entry <path>         User-owned entry file (config: models.entry).
+Options (a command refuses one it does not read; migrate also takes the pull
+and generate options its hand-off uses):
+  --url <postgres-url>   Any command: connection URL (default: config url,
+                         $DATABASE_URL).
+  --config <path>        Any command: config file (default: cosmo.json,
+                         searched upward).
+  --base <path>          pull / generate: generated base file (config:
+                         models.base).
+  --entry <path>         pull / generate: user-owned entry file (config:
+                         models.entry).
   --metadata <path>      Metadata artifact (config: metadata) — generate
                          writes it; subscription-setup and seed read it.
   --classes <path>       generate: also emit framework-neutral shape classes
                          (config: classes).
-  --import <specifier>   Import specifier for cosmo types (default: cosmo).
+  --import <specifier>   pull / generate: import specifier for cosmo types
+                         (default: cosmo).
   --schema <name>        pull: restrict to schema (repeatable; default: all).
   --split                pull: one file per model + barrel.
   --no-scaffold          pull: skip entry-file scaffolding.
@@ -136,7 +143,7 @@ export async function main(args: string[]): Promise<number> {
     console.error(`cosmo: ${(error as Error).message}\n\n${USAGE}`);
     return 1;
   }
-  const { values, positionals } = parsed;
+  const { values, positionals, tokens } = parsed;
 
   const command = positionals[0];
   if (values.help === true || command === undefined) {
@@ -145,10 +152,21 @@ export async function main(args: string[]): Promise<number> {
   }
 
   try {
+    checkInvocation(command, positionals, tokens);
+    if (
+      values.publication !== undefined &&
+      !isPublicationName(values.publication)
+    ) {
+      throw new CliError(
+        `cosmo: --publication ${
+          JSON.stringify(values.publication)
+        } ${PUBLICATION_RULE}`,
+      );
+    }
     switch (command) {
       case 'pull': {
         const { config, dir } = loadConfig(getCwd(), values.config);
-        const url = requireUrl(resolveUrl(config, values.url));
+        const url = connectionUrl(config, values.url);
         await pull(pullOptions(url, values, config, dir));
         return 0;
       }
@@ -201,7 +219,7 @@ export async function main(args: string[]): Promise<number> {
           }
           return migrateNew({ dir: migrationsDir, name, log: console.log });
         }
-        const url = requireUrl(resolveUrl(config, values.url));
+        const url = connectionUrl(config, values.url);
         const connection = {
           url,
           dir: migrationsDir,
@@ -216,11 +234,6 @@ export async function main(args: string[]): Promise<number> {
             force: values.force === true,
           });
         }
-        if (sub !== undefined) {
-          throw new CliError(
-            `cosmo migrate: unknown subcommand '${sub}' (status, new, baseline)`,
-          );
-        }
         return await migrate({
           ...connection,
           dryRun: values['dry-run'] === true,
@@ -233,7 +246,7 @@ export async function main(args: string[]): Promise<number> {
       }
       case 'seed': {
         const { config, dir } = loadConfig(getCwd(), values.config);
-        const url = requireUrl(resolveUrl(config, values.url));
+        const url = connectionUrl(config, values.url);
         const seedPath = positionals[1] !== undefined
           ? resolvePath(getCwd(), positionals[1])
           : (config.seed !== undefined
@@ -257,7 +270,7 @@ export async function main(args: string[]): Promise<number> {
       }
       case 'relay': {
         const { config } = loadConfig(getCwd(), values.config);
-        const url = requireUrl(resolveUrl(config, values.url));
+        const url = connectionUrl(config, values.url);
         const publication = values.publication ?? config.publication ??
           'cosmo';
         const tokenRef = values.token ?? config.relay?.token;
@@ -305,8 +318,27 @@ export async function main(args: string[]): Promise<number> {
         });
       }
       case 'subscription-setup': {
+        // Two requests in one invocation where only one can be answered: the
+        // other used to be dropped without a word.
+        if (values['drop-slot'] !== undefined) {
+          const also = (['narrow', 'all-tables', 'tenant-key'] as const)
+            .find((flag) => values[flag] !== undefined) ??
+            (values['replica-identity-full'] === undefined
+              ? undefined
+              : 'replica-identity-full');
+          if (also !== undefined) {
+            throw new CliError(
+              `cosmo subscription-setup: --drop-slot drops the slot and does nothing else, so --${also} would be ignored — run them separately`,
+            );
+          }
+        }
+        if (values.narrow === true && values['all-tables'] === true) {
+          throw new CliError(
+            'cosmo subscription-setup: --narrow and --all-tables ask for opposite publications — --all-tables creates one FOR ALL TABLES, --narrow recreates that form as the model table list',
+          );
+        }
         const { config, dir } = loadConfig(getCwd(), values.config);
-        const url = requireUrl(resolveUrl(config, values.url));
+        const url = connectionUrl(config, values.url);
         await subscriptionSetup({
           url,
           publication: values.publication ?? config.publication ?? 'cosmo',
@@ -328,10 +360,212 @@ export async function main(args: string[]): Promise<number> {
         return 1;
     }
   } catch (error) {
-    console.error(
-      error instanceof CliError ? error.message : `cosmo: ${String(error)}`,
-    );
+    console.error(report(command, error));
     return 1;
+  }
+}
+
+/** Failures that happen before a connection is up: the network's, the
+ * driver's own timeout, and the server's refusals of a login — SQLSTATE
+ * classes 08 (connection), 28 (authorization) and 3D (no such database),
+ * plus 57P03 and 53300 (not accepting connections, too many). */
+const CONNECT_CODES: ReadonlySet<string> = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'CONNECT_TIMEOUT',
+  '57P03',
+  '53300',
+]);
+
+/** A failure as one line on stderr. A CliError already is one. The
+ * database's refusal and the network's are operational facts, read as their
+ * message and their code — they arrived as `cosmo: PostgresError: …` and
+ * `cosmo: Error: connect ECONNREFUSED …`, which read like a crash inside
+ * cosmo (backlog B72). Anything else is a bug and keeps its class name, which
+ * is what a report of one needs. */
+function report(command: string, error: unknown): string {
+  if (error instanceof CliError) return error.message;
+  const code = (error as { code?: unknown } | null)?.code;
+  if (!(error instanceof Error) || typeof code !== 'string') {
+    return `cosmo: ${String(error)}`;
+  }
+  const connecting = CONNECT_CODES.has(code) || /^(08|28|3D)/.test(code);
+  return `cosmo ${command}: ${
+    connecting ? 'cannot connect to the database: ' : ''
+  }${error.message}${error.message.includes(code) ? '' : ` (${code})`}`;
+}
+
+/** What each invocation takes beyond `--url`, `--config` and `--help`: the
+ * flags it reads, and how many positionals, its own name included. `migrate`
+ * is split by subcommand, and plain `migrate` reads the pull and generate
+ * flags its hand-off uses. */
+interface Invocation {
+  flags: readonly string[];
+  positionals: number;
+}
+
+const PULL_FLAGS = [
+  'base',
+  'entry',
+  'import',
+  'schema',
+  'split',
+  'no-scaffold',
+] as const;
+
+const INVOCATIONS: ReadonlyMap<string, Invocation> = new Map([
+  ['pull', { positionals: 1, flags: PULL_FLAGS }],
+  ['generate', {
+    positionals: 1,
+    flags: [
+      'base',
+      'entry',
+      'metadata',
+      'classes',
+      'import',
+      'check',
+      'publication',
+    ],
+  }],
+  ['subscription-setup', {
+    positionals: 1,
+    flags: [
+      'metadata',
+      'publication',
+      'narrow',
+      'all-tables',
+      'replica-identity-full',
+      'tenant-key',
+      'drop-slot',
+    ],
+  }],
+  ['migrate', {
+    positionals: 1,
+    flags: [
+      'dir',
+      'dry-run',
+      'repair',
+      'allow-out-of-order',
+      'no-pull',
+      ...PULL_FLAGS,
+      'metadata',
+      'classes',
+      'publication',
+    ],
+  }],
+  ['migrate status', { positionals: 2, flags: ['dir'] }],
+  ['migrate new', { positionals: 3, flags: ['dir'] }],
+  ['migrate baseline', { positionals: 2, flags: ['dir', 'force'] }],
+  ['seed', { positionals: 2, flags: ['metadata'] }],
+  ['relay', {
+    positionals: 1,
+    flags: [
+      'publication',
+      'listen',
+      'slot',
+      'token',
+      'insecure-no-auth',
+      'temporary',
+      'replay-bytes',
+      'socket-bytes',
+      'ha',
+      'acquire-interval',
+      'grace',
+      'takeover-grace',
+      'stall-timeout',
+      'step-down-hold',
+      'ha-priority',
+      'failback-after',
+    ],
+  }],
+]);
+
+/** Every command's: where the config is, and where the database is — a
+ * command that opens no connection ignores `--url` as it ignores
+ * `cosmo.json#url`. */
+const GENERAL: ReadonlySet<string> = new Set(['url', 'config', 'help']);
+
+const MIGRATE_SUBCOMMANDS = ['status', 'new', 'baseline'];
+
+/** The invocation's name in `INVOCATIONS`; an unknown migrate subcommand is
+ * refused here, before its flags are judged against the wrong table. */
+function invocation(command: string, positionals: string[]): string {
+  const sub = positionals[1];
+  if (command !== 'migrate' || sub === undefined) return command;
+  if (!MIGRATE_SUBCOMMANDS.includes(sub)) {
+    throw new CliError(
+      `cosmo migrate: unknown subcommand '${sub}' (status, new, baseline)`,
+    );
+  }
+  return `migrate ${sub}`;
+}
+
+type Token = ReturnType<typeof parseCliArgs>['tokens'][number];
+
+/** What a command line carries beyond its command (backlog B72): only the
+ * flags that command reads, each single-value flag once, and no more
+ * positionals than it takes. Every one of these used to be accepted and
+ * ignored — `migrate --check` applied every pending file, a second `--url`
+ * replaced the first, and `cosmo pull models` pulled as if the word were not
+ * there. An unknown command has a message of its own, below. */
+function checkInvocation(
+  command: string,
+  positionals: string[],
+  tokens: Token[],
+): void {
+  const name = invocation(command, positionals);
+  const spec = INVOCATIONS.get(name);
+  if (spec === undefined) return;
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (token.kind !== 'option') continue;
+    const option: { type: string; multiple?: boolean } =
+      OPTIONS[token.name as keyof typeof OPTIONS];
+    if (option.type === 'string' && option.multiple !== true) {
+      if (seen.has(token.name)) {
+        throw new CliError(
+          `cosmo ${name}: --${token.name} given twice — pass it once`,
+        );
+      }
+      seen.add(token.name);
+    }
+    if (GENERAL.has(token.name) || spec.flags.includes(token.name)) continue;
+    const owners = [...INVOCATIONS]
+      .filter(([, other]) => other.flags.includes(token.name))
+      .map(([owner]) => owner);
+    const list = owners.length === 1
+      ? owners[0]
+      : `${owners.slice(0, -1).join(', ')} and ${owners.at(-1)}`;
+    throw new CliError(
+      `cosmo ${name}: --${token.name} is not a ${name} option (${list} ${
+        owners.length === 1 ? 'takes' : 'take'
+      } it)`,
+    );
+  }
+  const extra = positionals[spec.positionals];
+  if (extra !== undefined) {
+    // `--replica-identity-full comments posts` — the spelling
+    // docs/live-queries.md printed — reads `posts` as a positional, and the
+    // table was left alone without a word.
+    const at = tokens.indexOf(
+      tokens.filter((token) => token.kind === 'positional')[spec.positionals],
+    );
+    const before = tokens[at - 1];
+    const repeatable = before.kind === 'option' &&
+      (OPTIONS[before.name as keyof typeof OPTIONS] as { multiple?: boolean })
+          .multiple === true;
+    throw new CliError(
+      `cosmo ${name}: unexpected argument '${extra}'${
+        repeatable
+          ? ` (--${before.name} takes one value — repeat it for each)`
+          : ''
+      }`,
+    );
   }
 }
 
@@ -470,61 +704,58 @@ function integerFlag(
   return parsed;
 }
 
+/** Every flag the CLI knows; `parseArgs` refuses the rest in strict mode.
+ * `checkInvocation` reads each one's type to find a single-value flag given
+ * twice, which `parseArgs` resolves by keeping the last. */
+const OPTIONS = {
+  url: { type: 'string' },
+  config: { type: 'string' },
+  base: { type: 'string' },
+  entry: { type: 'string' },
+  metadata: { type: 'string' },
+  classes: { type: 'string' },
+  import: { type: 'string' },
+  schema: { type: 'string', multiple: true },
+  split: { type: 'boolean' },
+  'no-scaffold': { type: 'boolean' },
+  check: { type: 'boolean' },
+  publication: { type: 'string' },
+  narrow: { type: 'boolean' },
+  'all-tables': { type: 'boolean' },
+  'replica-identity-full': { type: 'string', multiple: true },
+  'tenant-key': { type: 'string' },
+  'drop-slot': { type: 'string' },
+  dir: { type: 'string' },
+  'dry-run': { type: 'boolean' },
+  repair: { type: 'boolean' },
+  'allow-out-of-order': { type: 'boolean' },
+  'no-pull': { type: 'boolean' },
+  force: { type: 'boolean' },
+  listen: { type: 'string' },
+  slot: { type: 'string' },
+  token: { type: 'string' },
+  'insecure-no-auth': { type: 'boolean' },
+  temporary: { type: 'boolean' },
+  'replay-bytes': { type: 'string' },
+  'socket-bytes': { type: 'string' },
+  ha: { type: 'boolean' },
+  'acquire-interval': { type: 'string' },
+  grace: { type: 'string' },
+  'takeover-grace': { type: 'string' },
+  'stall-timeout': { type: 'string' },
+  'step-down-hold': { type: 'string' },
+  'ha-priority': { type: 'string' },
+  'failback-after': { type: 'string' },
+  help: { type: 'boolean', short: 'h' },
+} as const;
+
 function parseCliArgs(args: string[]) {
   return parseArgs({
     args,
     allowPositionals: true,
-    options: {
-      url: { type: 'string' },
-      config: { type: 'string' },
-      base: { type: 'string' },
-      entry: { type: 'string' },
-      metadata: { type: 'string' },
-      classes: { type: 'string' },
-      import: { type: 'string' },
-      schema: { type: 'string', multiple: true },
-      split: { type: 'boolean' },
-      'no-scaffold': { type: 'boolean' },
-      check: { type: 'boolean' },
-      publication: { type: 'string' },
-      narrow: { type: 'boolean' },
-      'all-tables': { type: 'boolean' },
-      'replica-identity-full': { type: 'string', multiple: true },
-      'tenant-key': { type: 'string' },
-      'drop-slot': { type: 'string' },
-      dir: { type: 'string' },
-      'dry-run': { type: 'boolean' },
-      repair: { type: 'boolean' },
-      'allow-out-of-order': { type: 'boolean' },
-      'no-pull': { type: 'boolean' },
-      force: { type: 'boolean' },
-      listen: { type: 'string' },
-      slot: { type: 'string' },
-      token: { type: 'string' },
-      'insecure-no-auth': { type: 'boolean' },
-      temporary: { type: 'boolean' },
-      'replay-bytes': { type: 'string' },
-      'socket-bytes': { type: 'string' },
-      ha: { type: 'boolean' },
-      'acquire-interval': { type: 'string' },
-      grace: { type: 'string' },
-      'takeover-grace': { type: 'string' },
-      'stall-timeout': { type: 'string' },
-      'step-down-hold': { type: 'string' },
-      'ha-priority': { type: 'string' },
-      'failback-after': { type: 'string' },
-      help: { type: 'boolean', short: 'h' },
-    },
+    tokens: true,
+    options: OPTIONS,
   });
-}
-
-function requireUrl(url: string | undefined): string {
-  if (url === undefined) {
-    throw new CliError(
-      'cosmo: no connection URL (pass --url, set cosmo.json url, or set DATABASE_URL)',
-    );
-  }
-  return url;
 }
 
 if (isMain(import.meta)) {

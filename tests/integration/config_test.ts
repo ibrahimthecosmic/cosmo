@@ -6,6 +6,7 @@ import { test } from '../runtime.ts';
 import { createClient } from '../../src/mod.ts';
 import {
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -149,6 +150,65 @@ test('config: wrongly-typed keys error by name', async () => {
     const result = await runCli(['pull'], { cwd: dir });
     assert(result.code === 1, `exit code for ${JSON.stringify(config)}`);
     assertContains(result.err, `invalid value for ${needle}`);
+  }
+  rmSync(dir, { recursive: true });
+});
+
+test('config: an unknown key is named at any depth, with the nearest one (B72)', async () => {
+  const dir = makeProjectDir();
+  const cases: [unknown, string][] = [
+    // Every known key was checked and nothing looked at the rest: this sent
+    // `pull` to stdout and wrote nothing, at exit 0.
+    [
+      { model: { base: 'db/models.base.ts' } },
+      'unknown key "model" (did you mean "models"?)',
+    ],
+    [
+      { metadat: 'out/cosmo.metadata.ts' },
+      'unknown key "metadat" (did you mean "metadata"?)',
+    ],
+    [{ constructor: 1 }, 'unknown key "constructor"'],
+    [
+      { models: { bse: 'db/models.base.ts' } },
+      'unknown key "models.bse" (did you mean "models.base"?)',
+    ],
+    [
+      { subscription: { tenant_key: 'org_id' } },
+      'unknown key "subscription.tenant_key" (did you mean "subscription.tenantKey"?)',
+    ],
+    [
+      { migrations: { tabel: 'ledger' } },
+      'unknown key "migrations.tabel" (did you mean "migrations.table"?)',
+    ],
+    [
+      { relay: { slt: 'cosmo_relay' } },
+      'unknown key "relay.slt" (did you mean "relay.slot"?)',
+    ],
+  ];
+  for (const [config, needle] of cases) {
+    const path = writeConfig(dir, config);
+    const result = await runCli(['pull'], { cwd: dir });
+    assert(result.code === 1, `exit code for ${JSON.stringify(config)}`);
+    assertContains(result.err, `cosmo: ${path}: ${needle}`);
+  }
+  assert(readdirSync(dir).length === 1, 'nothing but the config written');
+  rmSync(dir, { recursive: true });
+});
+
+test('config: a publication is a name the replication stream can read (B72)', async () => {
+  const dir = makeProjectDir();
+  // The stream reads the name unquoted, where every other statement quotes
+  // it: `MyPub` was looked for as `mypub`, `a,b` as `a`.
+  for (const publication of ['MyPub', 'a,b', "it's", 'p'.repeat(64), '']) {
+    const path = writeConfig(dir, { publication });
+    const result = await runCli(['subscription-setup'], { cwd: dir });
+    assert(result.code === 1, `exit code for ${JSON.stringify(publication)}`);
+    assertContains(
+      result.err,
+      `cosmo: ${path}: publication ${
+        JSON.stringify(publication)
+      } is not a name the replication stream can read: use lowercase letters, digits and underscores, 1–63 characters`,
+    );
   }
   rmSync(dir, { recursive: true });
 });

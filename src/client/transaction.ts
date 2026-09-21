@@ -7,6 +7,7 @@
 import type { Sql } from 'postgres';
 import { adoptQueryPromise } from './query-promise.ts';
 import type { SelfWriteContext, SelfWriteImages } from './execute.ts';
+import { nearestName, showValue } from './context.ts';
 import { ConcurrencyError, CosmoError, mapError } from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { Counters } from './metrics.ts';
@@ -47,16 +48,148 @@ interface TransactionOptions {
   retry?: true | RetryOptions;
 }
 
+/** Which form is reading its options: `retry` is the callback form's alone. */
+type Form = 'callback' | 'batch' | 'manual';
+
+// ---------------------- intake (backlog B72) ----------------------
+//
+// The options are read once, before a connection is reserved or anything is
+// begun, and every member that becomes SQL is judged by the function that
+// writes it: the level and the two flags by `beginOptions`, the timeouts by
+// `timeoutStatements`, `retry` by `retryPlan`. Nothing is quoted or stripped
+// into shape — a value that is not one of the spellings is refused, because
+// the manual form sends BEGIN over the simple protocol, where a semicolon
+// starts a second statement: `isolationLevel: 'serializable; drop table t;
+// commit'` dropped the table (probed). The callback and batch forms went
+// through the driver's `begin`, which strips everything but letters, so there
+// the same value was a `42601` instead.
+
+/** The levels Postgres honours, in its own spelling (specs/transactions.md
+ * "No read uncommitted"). */
+const ISOLATION_LEVELS: readonly string[] = [
+  'read committed',
+  'repeatable read',
+  'serializable',
+];
+
+const OPTION_KEYS: readonly string[] = [
+  'isolationLevel',
+  'readOnly',
+  'deferrable',
+  'statementTimeout',
+  'lockTimeout',
+  'signal',
+  'retry',
+];
+
+const RETRY_KEYS: readonly string[] = ['attempts', 'delay', 'on'];
+
+function isRecord(value: unknown): value is Rec {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    !(value instanceof Date) && !(value instanceof Uint8Array);
+}
+
+/** The query intake's test for a signal: the two members cosmo calls. */
+function isSignal(value: unknown): boolean {
+  return typeof value === 'object' && value !== null &&
+    typeof (value as AbortSignal).addEventListener === 'function' &&
+    typeof (value as AbortSignal).throwIfAborted === 'function';
+}
+
+/** A member refused by name, with what arrived. */
+function refuse(key: string, rule: string, value: unknown, hint = ''): never {
+  throw new CosmoError(
+    `cosmo: $transaction ${key} ${rule}, got ${showValue(value)}${hint}`,
+  );
+}
+
+/** A key set closed with a did-you-mean — `retry: { attemps: 5 }` used to
+ * retry three times, and `{ isolation: 'serializable' }` ran at the session's
+ * default level. */
+function closeKeys(
+  record: Rec,
+  known: readonly string[],
+  prefix: string,
+): void {
+  for (const key of Object.keys(record)) {
+    if (known.includes(key)) continue;
+    const near = nearestName(key, known);
+    throw new CosmoError(
+      `cosmo: $transaction: unknown option '${prefix}${key}'${
+        near === undefined ? '' : ` (did you mean '${prefix}${near}'?)`
+      }`,
+    );
+  }
+}
+
+/** The options object as a whole: absent or a plain object, its key set
+ * closed, `signal` a signal, and `retry` only on the form that has a
+ * callback to re-run — the type layer keeps it off the other two overloads,
+ * but an excess-property check does not fire on a pre-built options
+ * variable. The members that become SQL are checked where they are
+ * written. */
+export function checkOptions(
+  options: unknown,
+  form: Form,
+): TransactionOptions | undefined {
+  if (options === undefined) return undefined;
+  if (!isRecord(options)) refuse('options', 'must be an object', options);
+  closeKeys(options, OPTION_KEYS, '');
+  if (options.signal !== undefined && !isSignal(options.signal)) {
+    refuse('signal', 'must be an AbortSignal', options.signal);
+  }
+  if (form !== 'callback' && options.retry !== undefined) {
+    throw new CosmoError(
+      `cosmo: $transaction retry is the callback form's alone — the ${form} form has no callback to re-run (specs/transactions.md)`,
+    );
+  }
+  return options as TransactionOptions;
+}
+
 /** The `BEGIN` suffix for a TransactionOptions object — lowercase SQL
- * spellings, applied at BEGIN, the only window Postgres allows. */
+ * spellings, applied at BEGIN, the only window Postgres allows. Every part is
+ * interpolated, so every part is checked first: the level is one of the
+ * three spellings, the two flags are booleans, and `deferrable` asks for the
+ * one transaction Postgres honours it on rather than being dropped in
+ * silence. */
 export function beginOptions(options: TransactionOptions | undefined): string {
   if (options === undefined) return '';
+  const { isolationLevel, readOnly, deferrable } = options;
   const parts: string[] = [];
-  if (options.isolationLevel !== undefined) {
-    parts.push(`isolation level ${options.isolationLevel}`);
+  if (isolationLevel !== undefined) {
+    if (!ISOLATION_LEVELS.includes(isolationLevel)) {
+      const near = typeof isolationLevel === 'string'
+        ? nearestName(isolationLevel, ISOLATION_LEVELS)
+        : undefined;
+      refuse(
+        'isolationLevel',
+        "must be 'read committed', 'repeatable read' or 'serializable'",
+        isolationLevel,
+        isolationLevel === 'read uncommitted'
+          ? " — Postgres runs 'read uncommitted' as 'read committed', so that is the level to ask for"
+          : near === undefined
+          ? ''
+          : ` (did you mean '${near}'?)`,
+      );
+    }
+    parts.push(`isolation level ${isolationLevel}`);
   }
-  if (options.readOnly === true) parts.push('read only');
-  if (options.deferrable === true) parts.push('deferrable');
+  // `readOnly: 'yes'` was not read only, and the write went through.
+  if (readOnly !== undefined && typeof readOnly !== 'boolean') {
+    refuse('readOnly', 'must be true or false', readOnly);
+  }
+  if (deferrable !== undefined && typeof deferrable !== 'boolean') {
+    refuse('deferrable', 'must be true or false', deferrable);
+  }
+  if (readOnly === true) parts.push('read only');
+  if (deferrable === true) {
+    if (isolationLevel !== 'serializable' || readOnly !== true) {
+      throw new CosmoError(
+        "cosmo: $transaction deferrable needs isolationLevel 'serializable' and readOnly: true — Postgres ignores DEFERRABLE on any other transaction (specs/transactions.md)",
+      );
+    }
+    parts.push('deferrable');
+  }
   return parts.join(' ');
 }
 
@@ -78,10 +211,10 @@ export function timeoutStatements(
     const value = options[key];
     if (value === undefined) continue;
     if (!Number.isInteger(value) || value < 0) {
-      throw new CosmoError(
-        `cosmo: $transaction ${key} must be a non-negative integer number of milliseconds, got ${
-          String(value)
-        }`,
+      refuse(
+        key,
+        'must be a non-negative integer number of milliseconds',
+        value,
       );
     }
     out.push(`set local ${guc} = ${value}`);
@@ -129,18 +262,43 @@ function staleCachedPlan(error: unknown): boolean {
 const RETRYABLE = (error: unknown) =>
   error instanceof ConcurrencyError || staleCachedPlan(error);
 
+/** `retry: false` read as the object form with every default, so it retried
+ * three times; it is refused now, with the spelling that means one attempt
+ * (specs/transactions.md: `attempts: 1`). */
 export function retryPlan(knob: true | RetryOptions | undefined): Retry {
-  if (knob === undefined) return { attempts: 1, delay: () => 0, on: RETRYABLE };
-  const options = knob === true ? {} : knob;
-  const attempts = options.attempts ?? 3;
-  if (!Number.isInteger(attempts) || attempts < 1) {
-    throw new CosmoError(
-      `cosmo: $transaction retry.attempts must be an integer of at least 1, got ${
-        String(attempts)
-      }`,
+  // Typed for the callers; read as whatever arrived, because an untyped
+  // caller's options reach it unchanged.
+  const raw: unknown = knob;
+  if (raw === undefined) return { attempts: 1, delay: () => 0, on: RETRYABLE };
+  if (raw !== true && !isRecord(raw)) {
+    refuse(
+      'retry',
+      'must be true or { attempts, delay, on }',
+      raw,
+      raw === false
+        ? ' — leave it out, or set attempts: 1, for a single attempt'
+        : '',
     );
   }
+  const options: RetryOptions = raw === true ? {} : raw;
+  closeKeys(options as Rec, RETRY_KEYS, 'retry.');
+  const attempts = options.attempts ?? 3;
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    refuse('retry.attempts', 'must be an integer of at least 1', attempts);
+  }
   const delay = options.delay ?? 0;
+  if (
+    typeof delay !== 'function' && !(Number.isFinite(delay) && delay >= 0)
+  ) {
+    refuse(
+      'retry.delay',
+      'must be a non-negative number of milliseconds or a function of the attempt number',
+      delay,
+    );
+  }
+  if (options.on !== undefined && typeof options.on !== 'function') {
+    refuse('retry.on', 'must be a function of (error, attempt)', options.on);
+  }
   return {
     attempts,
     delay: typeof delay === 'function' ? delay : () => delay,
@@ -196,6 +354,9 @@ export function makeTransaction(
     options: TransactionOptions | undefined,
     body: (tx: Sql) => Promise<R>,
   ): Promise<R> => {
+    // Both are refusals, and a refused transaction never reached BEGIN, so
+    // it is not counted (specs/observability.md).
+    const suffix = beginOptions(options);
     const timeouts = timeoutStatements(options);
     // Checked before BEGIN: a doomed transaction stays off the wire, and
     // control statements are never cancelled (specs/cancellation.md).
@@ -204,7 +365,7 @@ export function makeTransaction(
     let threw = false;
     counters.transactions.count++;
     try {
-      return await sql.begin(beginOptions(options), async (tx) => {
+      return await sql.begin(suffix, async (tx) => {
         try {
           for (const statement of timeouts) {
             await (tx as unknown as Sql).unsafe(statement);
@@ -237,7 +398,7 @@ export function makeTransaction(
   };
   return async (first?: unknown, second?: unknown) => {
     if (typeof first === 'function') {
-      const options = second as TransactionOptions | undefined;
+      const options = checkOptions(second, 'callback');
       const fn = first as (client: Rec) => Promise<unknown>;
       const retry = retryPlan(options?.retry);
       /** Attempt `number`, and on a retryable failure the one after it.
@@ -261,8 +422,7 @@ export function makeTransaction(
     if (Array.isArray(first)) {
       // Sequential, in order, all-or-nothing; each element re-routes onto
       // the transaction's connection.
-      const options = second as TransactionOptions | undefined;
-      noRetry(options, 'batch');
+      const options = checkOptions(second, 'batch');
       const scope = transactionScope(selfWrite);
       const results = await begin(options, async (tx) => {
         const results: unknown[] = [];
@@ -276,30 +436,33 @@ export function makeTransaction(
       scope.flush();
       return results;
     }
+    // The manual form is `$transaction()` or `$transaction(options)`, and it
+    // used to be whatever else arrived too: `$transaction(5)` opened one,
+    // and so did the options-first `$transaction(options, fn)` — which
+    // reserved a connection, began, and never ran the callback.
+    if (first !== undefined && !isRecord(first)) {
+      throw new CosmoError(
+        `cosmo: $transaction takes a callback, an array of queries, or an options object, got ${
+          showValue(first)
+        }`,
+      );
+    }
+    if (second !== undefined) {
+      throw new CosmoError(
+        `cosmo: $transaction(options) takes one argument, got a second (${
+          showValue(second)
+        }) — the callback form is $transaction(fn, options), callback first`,
+      );
+    }
     return await manualTransaction(
       sql,
       schema,
       buildBase,
-      first as TransactionOptions | undefined,
+      checkOptions(first, 'manual'),
       selfWrite,
       counters,
     );
   };
-}
-
-/** `retry` is the callback form's alone (specs/transactions.md): the type
- * layer keeps it off the other two overloads, and this catches the untyped
- * caller — an excess-property check does not fire on a pre-built options
- * variable. */
-function noRetry(
-  options: TransactionOptions | undefined,
-  form: 'batch' | 'manual',
-): void {
-  if (options?.retry !== undefined) {
-    throw new CosmoError(
-      `cosmo: $transaction retry is the callback form's alone — the ${form} form has no callback to re-run (specs/transactions.md)`,
-    );
-  }
 }
 
 async function manualTransaction(
@@ -314,16 +477,26 @@ async function manualTransaction(
   selfWrite: SelfWriteContext | undefined,
   counters: Counters,
 ): Promise<Rec> {
-  noRetry(options, 'manual');
+  const suffix = beginOptions(options);
   const timeouts = timeoutStatements(options);
   options?.signal?.throwIfAborted();
   const reserved = await sql.reserve();
   counters.transactions.count++;
+  let begun = false;
   try {
-    await reserved.unsafe(`begin ${beginOptions(options)}`);
+    await reserved.unsafe(`begin ${suffix}`);
+    begun = true;
     for (const statement of timeouts) await reserved.unsafe(statement);
   } catch (error) {
-    reserved.release();
+    // A `SET LOCAL` Postgres refuses (a timeout past its range) fails after
+    // BEGIN, inside an aborted transaction — and handed back like that, the
+    // connection answered every later query on it with `25P02` (backlog
+    // B72, probed). It goes back to the pool idle.
+    try {
+      if (begun) await reserved.unsafe('rollback');
+    } finally {
+      reserved.release();
+    }
     throw mapError(schema, error);
   }
   let savepoints = 0;
@@ -344,9 +517,20 @@ async function manualTransaction(
   };
   client.$rollback = () => finish('rollback');
   // A supplied name lands in the SQL verbatim (quoted); omitted names are
-  // generated (specs/transactions.md).
-  client.$savepoint = async (name?: string) => {
-    const ident = quoteIdent(name ?? `cosmo_sp_${savepoints++}`);
+  // generated (specs/transactions.md). Quoting keeps any string safe, so the
+  // check is for what quoting cannot mend: `5` died in `replaceAll`, and ''
+  // is Postgres's zero-length identifier error.
+  client.$savepoint = async (name?: unknown) => {
+    if (name !== undefined && (typeof name !== 'string' || name === '')) {
+      throw new CosmoError(
+        `cosmo: $savepoint name must be a non-empty string, got ${
+          showValue(name)
+        }`,
+      );
+    }
+    const ident = quoteIdent(
+      (name as string | undefined) ?? `cosmo_sp_${savepoints++}`,
+    );
     await reserved.unsafe(`savepoint ${ident}`);
     return {
       release: async () => {

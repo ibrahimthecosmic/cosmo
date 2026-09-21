@@ -5,6 +5,9 @@
 import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { getEnv } from '../runtime/env.ts';
+import { nearestName } from '../client/context.ts';
+import { connectionUrlMiss } from '../client/options.ts';
+import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
 
 export interface CosmoConfig {
   /** Connection URL, or `env:<NAME>` indirection. */
@@ -80,6 +83,43 @@ export const DEFAULT_MIGRATIONS_DIR = 'migrations';
 export const DEFAULT_MIGRATIONS_TABLE = 'cosmo_migrations';
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** Every key the file has, per block. A key outside them is refused with the
+ * nearest one (backlog B72): every known key was type-checked and nothing
+ * looked at the rest, so `model` for `models` sent `pull` to stdout and wrote
+ * nothing at exit 0, and `metadat` was never read at all. */
+const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['', [
+    'url',
+    'models',
+    'metadata',
+    'classes',
+    'seed',
+    'publication',
+    'subscription',
+    'import',
+    'migrations',
+    'relay',
+  ]],
+  ['models', ['base', 'entry']],
+  ['subscription', ['tenantKey']],
+  ['migrations', ['dir', 'table']],
+  ['relay', [
+    'listen',
+    'slot',
+    'token',
+    'replayBytes',
+    'socketBytes',
+    'ha',
+    'acquireIntervalMs',
+    'graceMs',
+    'takeoverGraceMs',
+    'stallTimeoutMs',
+    'stepDownHoldMs',
+    'priority',
+    'failbackAfterMs',
+  ]],
+]);
+
 /** A config error is a user error: reported, exit 1, no stack trace. */
 export class CliError extends Error {}
 
@@ -105,6 +145,20 @@ function parseConfig(text: string, path: string): CosmoConfig {
   const bad = (key: string): never => {
     throw new CliError(`cosmo: ${path}: invalid value for "${key}"`);
   };
+  const closed = (block: string, record: Record<string, unknown>): void => {
+    const known = KEYS.get(block)!;
+    const prefix = block === '' ? '' : `${block}.`;
+    for (const key of Object.keys(record)) {
+      if (known.includes(key)) continue;
+      const near = nearestName(key, known);
+      throw new CliError(
+        `cosmo: ${path}: unknown key "${prefix}${key}"${
+          near === undefined ? '' : ` (did you mean "${prefix}${near}"?)`
+        }`,
+      );
+    }
+  };
+  closed('', config);
   for (
     const key of [
       'url',
@@ -117,6 +171,17 @@ function parseConfig(text: string, path: string): CosmoConfig {
   ) {
     if (config[key] !== undefined && typeof config[key] !== 'string') bad(key);
   }
+  // The stream reads the name unquoted, so a name every other statement
+  // quotes streamed nothing (src/client/transport.ts `isPublicationName`).
+  if (
+    config.publication !== undefined && !isPublicationName(config.publication)
+  ) {
+    throw new CliError(
+      `cosmo: ${path}: publication ${
+        JSON.stringify(config.publication)
+      } ${PUBLICATION_RULE}`,
+    );
+  }
   if (config.models !== undefined) {
     const models = config.models;
     if (
@@ -125,6 +190,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       bad('models');
     }
     const m = models as Record<string, unknown>;
+    closed('models', m);
     for (const key of ['base', 'entry'] as const) {
       if (m[key] !== undefined && typeof m[key] !== 'string') {
         bad(`models.${key}`);
@@ -140,6 +206,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       bad('subscription');
     }
     const sub = subscription as Record<string, unknown>;
+    closed('subscription', sub);
     if (sub.tenantKey !== undefined && typeof sub.tenantKey !== 'string') {
       bad('subscription.tenantKey');
     }
@@ -153,6 +220,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       bad('migrations');
     }
     const m = migrations as Record<string, unknown>;
+    closed('migrations', m);
     if (m.dir !== undefined && typeof m.dir !== 'string') bad('migrations.dir');
     if (
       m.table !== undefined &&
@@ -167,6 +235,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       bad('relay');
     }
     const r = relay as Record<string, unknown>;
+    closed('relay', r);
     for (const key of ['listen', 'slot'] as const) {
       if (r[key] !== undefined && typeof r[key] !== 'string') {
         bad(`relay.${key}`);
@@ -245,27 +314,52 @@ export function loadConfig(
   }
 }
 
-/** Resolve the connection URL: flag > config (with `env:` indirection) >
- * $DATABASE_URL. Undefined when none is set — callers decide how loud. */
-export function resolveUrl(
+/** The connection URL: flag > config (with `env:` indirection) >
+ * $DATABASE_URL — required, and a Postgres URL. The driver reads any string
+ * as one and ignores its scheme, so `mysql://…` failed as a DNS lookup, and
+ * an empty string connected as the operating-system user to the default
+ * database (backlog B72). Each refusal names where the URL came from and
+ * never the URL, which carries credentials. */
+export function connectionUrl(
   config: CosmoConfig,
   urlFlag: string | undefined,
-): string | undefined {
-  if (urlFlag !== undefined) return urlFlag;
-  if (config.url !== undefined) {
+): string {
+  let url: string | undefined;
+  let source: string;
+  if (urlFlag !== undefined) {
+    url = urlFlag;
+    source = '--url';
+  } else if (config.url !== undefined) {
     if (config.url.startsWith('env:')) {
       const name = config.url.slice(4);
-      const value = getEnv(name);
-      if (value === undefined) {
+      url = getEnv(name);
+      if (url === undefined) {
         throw new CliError(
           `cosmo: config url points at env:${name}, which is not set`,
         );
       }
-      return value;
+      source = `env:${name} (cosmo.json url)`;
+    } else {
+      url = config.url;
+      source = 'cosmo.json url';
     }
-    return config.url;
+  } else {
+    url = getEnv('DATABASE_URL');
+    source = '$DATABASE_URL';
   }
-  return getEnv('DATABASE_URL');
+  if (url === undefined) {
+    throw new CliError(
+      'cosmo: no connection URL (pass --url, set cosmo.json url, or set DATABASE_URL)',
+    );
+  }
+  if (url === '') {
+    throw new CliError(`cosmo: the connection URL from ${source} is empty`);
+  }
+  const miss = connectionUrlMiss(url);
+  if (miss !== undefined) {
+    throw new CliError(`cosmo: the connection URL from ${source} ${miss}`);
+  }
+  return url;
 }
 
 /** Resolve an `env:<NAME>` reference the caller has already recognized

@@ -74,6 +74,29 @@ export interface Transport {
   stop(): void;
 }
 
+/** A publication name the replication stream reads back as written. The
+ * fork puts it in `START_REPLICATION`'s `publication_names` unquoted
+ * (`../postgres` src/subscribe.js), where Postgres splits the list at commas
+ * and folds each name to lower case — while every statement cosmo issues
+ * about it quotes it or binds it. A name the two readings disagree on passed
+ * every check and then streamed nothing: `MyPub` was looked for as `mypub`
+ * and the fork reconnected forever, `a,b` was looked for as `a`, and a quote
+ * ended the option's string (backlog B72, probed on PG 16). The fork's own
+ * slot-name rule is exactly the set both readings agree on, and 63 is
+ * Postgres's identifier limit, past which CREATE truncates the name. */
+const PUBLICATION_NAME = /^[a-z0-9_]{1,63}$/;
+
+/** Whether the stream can read `name`. Every place a publication name
+ * enters — `createClient`, the artifact, `cosmo.json`, `--publication` —
+ * asks this and refuses with `PUBLICATION_RULE`. */
+export function isPublicationName(name: unknown): name is string {
+  return typeof name === 'string' && PUBLICATION_NAME.test(name);
+}
+
+/** The refusal's predicate, after `<where> "<name>"`. */
+export const PUBLICATION_RULE =
+  'is not a name the replication stream can read: use lowercase letters, digits and underscores, 1–63 characters';
+
 /** The fork's stream on this client's own slot. */
 export class DirectTransport implements Transport {
   readonly kind = 'replication stream';

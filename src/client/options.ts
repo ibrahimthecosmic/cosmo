@@ -6,7 +6,8 @@
 // client's own configuration (backlog B70).
 //
 // What a key *means* stays with whoever owns it: the slot name goes on to
-// the fork's own rule (`mod.ts#resolveSlot`), the relay's URLs to
+// the fork's own rule (`mod.ts#resolveSlot`), the publication to the
+// stream's (`mod.ts#resolvePublication`), the relay's URLs to
 // `validateRelayOptions`, `cache.reads`'s values to `resolveReadCache`,
 // which resolves them against model keys this pass has not seen yet, and
 // the artifact to `buildSchema`. This step closes the key sets and checks
@@ -86,9 +87,9 @@ const CONNECTION = group({
 /** `subscribe` (specs/subscriptions.md, specs/durable-slots.md,
  * specs/relay.md, specs/subscription-membership.md,
  * specs/subscription-selfwrite.md). The two names carry rules of their own —
- * `slot` the fork's slot-name form, `publication` an identifier the
- * replication command interpolates — so only their container is checked
- * here. */
+ * `slot` the fork's slot-name form (`mod.ts#resolveSlot`), `publication` a
+ * name the replication command reads unquoted (`mod.ts#resolvePublication`)
+ * — so only their container is checked here. */
 const SUBSCRIBE = group({
   publication: 'string',
   slot: 'string',
@@ -166,6 +167,35 @@ function isNode(value: unknown): boolean {
 
 const NODE = 'must be a connection URL or a postgres() instance';
 
+/** Whether postgres.js reads `url` as a Postgres URL. It takes the host,
+ * port, credentials and database from the string and never looks at the
+ * scheme, so `mysql://…` was dialled as Postgres and failed as a DNS lookup
+ * or a refused login (backlog B72). Only the scheme is judged: a multi-host
+ * URL (`h1:5432,h2:5433`) is not a WHATWG URL, and everything past the
+ * scheme is the server's to refuse. The answer never repeats the URL — a
+ * connection string carries credentials. */
+export function connectionUrlMiss(url: string): string | undefined {
+  if (/^postgres(?:ql)?:\/\//i.test(url)) return undefined;
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url)?.[1];
+  return scheme === undefined
+    ? 'is not a postgres:// or postgresql:// URL'
+    : `has the scheme ${scheme}:// — cosmo connects to Postgres, with postgres:// or postgresql://`;
+}
+
+/** The first URL in a connection member the driver would misread, as the
+ * path it sits at and what is wrong with it. A driver instance is not a
+ * URL and passes. */
+function urlMiss(kind: Kind, value: unknown, at: string): string | undefined {
+  const nodes = kind === 'nodes' ? value as unknown[] : [value];
+  const index = nodes.findIndex((node) =>
+    typeof node === 'string' && connectionUrlMiss(node) !== undefined
+  );
+  if (index === -1) return undefined;
+  return `\`${kind === 'nodes' ? `${at}[${index}]` : at}\` ${
+    connectionUrlMiss(nodes[index] as string)
+  }`;
+}
+
 /** Returns the expectation the value failed, or undefined. */
 function kindMiss(kind: Kind, value: unknown): string | undefined {
   switch (kind) {
@@ -209,6 +239,16 @@ function kindMiss(kind: Kind, value: unknown): string | undefined {
   }
 }
 
+/** What arrived, for a message — except a string where a connection URL
+ * can sit, which is described and never repeated: it carries credentials,
+ * and `replicas: 'postgres://u:secret@…'` put the password in the message
+ * (backlog B72). */
+function arrived(value: unknown, url: boolean): string {
+  return url && typeof value === 'string' && value !== ''
+    ? 'a string'
+    : showValue(value);
+}
+
 function checkGroup(prefix: string, record: Rec, spec: Group): void {
   for (const key of Object.keys(record)) {
     const member = spec.keys.get(key);
@@ -223,12 +263,20 @@ function checkGroup(prefix: string, record: Rec, spec: Group): void {
     const value = record[key];
     if (value === undefined) continue;
     const miss = kindMiss(member.kind, value);
+    const connection = member.kind === 'node' || member.kind === 'nodes' ||
+      member.kind === 'connection';
     if (miss !== undefined) {
       throw new CosmoError(
         `cosmo: createClient: \`${prefix}${key}\` ${miss}, got ${
-          showValue(value)
+          arrived(value, connection)
         }`,
       );
+    }
+    if (connection) {
+      const url = urlMiss(member.kind, value, `${prefix}${key}`);
+      if (url !== undefined) {
+        throw new CosmoError(`cosmo: createClient: ${url}`);
+      }
     }
     // The connection's two other forms are not key sets; every group that
     // has one is entered as the record it is.
@@ -248,9 +296,10 @@ function checkGroup(prefix: string, record: Rec, spec: Group): void {
 /** The one intake step, run at the top of `createClient`. */
 export function validateClientOptions(options: unknown): void {
   if (!isRecord(options)) {
+    // `createClient(process.env.DATABASE_URL)` is the likely string here.
     throw new CosmoError(
       `cosmo: createClient: the options must be an object, got ${
-        showValue(options)
+        arrived(options, true)
       }`,
     );
   }

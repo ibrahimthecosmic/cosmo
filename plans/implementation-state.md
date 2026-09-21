@@ -217,6 +217,128 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## What the CLI and `$transaction` took on trust (backlog B72, 2026-09-21)
+
+The last of the intake family. B64–B71 checked what comes in through a query,
+the client's options and the entry file; B72 was what was left — `cosmo.json`,
+the command line, `$transaction`'s arguments, and two names the driver writes
+into its own commands. Every item was probed before it was changed, and two of
+them turned out worse than filed.
+
+- **`isolationLevel` was a working SQL injection on the manual form**, not just
+  a value that reached the server. The manual form sends `BEGIN` through
+  `reserved.unsafe(…)` with no parameters, and postgres.js runs a parameterless
+  `unsafe()` over the simple protocol, where a semicolon starts a second
+  statement:
+  `$transaction({ isolationLevel: 'serializable; drop table t;
+  commit' })`
+  dropped the table and committed. The callback and batch forms went through the
+  driver's own `begin`, which strips everything but letters, so there the same
+  string was a `42601`. The level is now one of three spellings, checked by
+  `beginOptions` — the function that writes it — and nothing is quoted or
+  stripped into shape.
+- **A publication name with a capital letter streamed nothing.**
+  `subscription-setup` creates the publication quoted (`"MyPub"`) and the
+  client's catalog check binds the name, so both passed; but the fork writes it
+  into `START_REPLICATION`'s `publication_names` unquoted, Postgres folded it to
+  `mypub`, and the fork reconnected in a loop —
+  `publication "mypub" does not
+  exist` on stderr, no `error` event, a
+  subscription sitting on its first result. `a,b` was read as two publications
+  and a quote was a `42601`. The rule is the fork's own slot-name rule,
+  `[a-z0-9_]{1,63}`, which is exactly the set both readings agree on
+  (digit-first and underscore-first names were probed and stream fine; a
+  64-character name is truncated at `CREATE`).
+- **`$transaction`'s other silences**, each probed: `retry: false` retried
+  **three times** (it read as the object form with every default),
+  `retry: {
+  attemps: 5 }` retried three, `readOnly: 'yes'` was not read only
+  and the write went through, `deferrable: true` alone was ignored by Postgres,
+  an unknown key ran at the default level, and `$transaction(5)` or the
+  options-first `$transaction(options, fn)` opened a manual transaction that
+  never ran `fn` and never released its connection. All refused now, before
+  anything is reserved, and a refused transaction is not counted.
+- **The CLI's**: a misspelled `cosmo.json` key, a flag the command does not read
+  (`migrate --check` **applied every pending file**; `--check` is generate's), a
+  second `--url`, a stray positional, `--drop-slot` beside an action, `--narrow`
+  beside `--all-tables`, an empty or `mysql://` URL (the driver ignores the
+  scheme; an empty string connected as the OS user), and a `--schema` the
+  database lacks (`0 models` at exit 0, over a base it had just emptied).
+  `--url` and `--config` stay every command's — USAGE always listed them without
+  a command, and a wrapper that passes one to every command is a real pattern.
+  Failures from the database and the network now read as
+  `cosmo <cmd>: [cannot connect to the database: ]<message> (<code>)` instead of
+  a class name; anything without a code is a bug and keeps its name.
+
+Four things came out of the probes that the item never named, and all four are
+fixed here because each sat on a line being changed:
+
+- **The manual form poisoned the pool on a failed `SET LOCAL`.** A timeout past
+  Postgres's range fails after `BEGIN`; the catch released the reserved
+  connection inside the aborted transaction, and every later query on it
+  answered `25P02` — with `max: 1`, the whole client. It rolls back first now.
+  This is also what keeps that catch reachable at all: the e2e step that pinned
+  "a failed BEGIN releases the connection" used `isolationLevel: 'bogus level'`,
+  which intake now refuses before anything is reserved, so the step pins the
+  `SET LOCAL` failure instead, and a driver stand-in in the unit suite pins both
+  arms (a `BEGIN` that fails is, after this, a connection that failed).
+- **`pull` skipped any user schema starting with `pg` and one more character.**
+  All three introspection queries excluded `NOT LIKE 'pg_%'`, and `_` is a LIKE
+  wildcard: pg-boss keeps its queue in a schema named `pgboss`, and it was never
+  pulled. Postgres reserves the literal `pg_` prefix; the queries read
+  `left(nspname, 3) <> 'pg_'` now, and `--schema` is judged by the same rule.
+- **`pull` overwrote files it was pointed at by mistake.** The cache is named by
+  swapping `.ts` for `.meta.json`, so `--base models.base` wrote the cache over
+  the base it had just written and reported `3 models`; and `--base` equal to
+  `--entry` overwrote the user's own models. Both are refused before anything is
+  read (`--split` names a directory, and is unaffected).
+- **`createClient` repeated connection strings in its messages** — B70's
+  `replicas: 'postgres://u:secret@…'` refusal quoted the password back. A string
+  where a URL sits is now described (`got a string`), and the new scheme refusal
+  names where the URL sits (`connection.replicas[1]`), never the URL.
+
+**Decided against: a proxy that names an unknown model.** Code the client is
+handed to probes it for optional members: a thenable check reads `.then`, CJS
+interop `__esModule`, and Fastify's `decorate` reads `.getter` and `.setter` off
+the value it is given (read in fastify@5's `lib/decorate.js`). A get trap that
+throws on an unknown name crashes all of those; one that throws only on a near
+miss crashes them depending on the schema's model names. The typed client
+already rejects `client.nope`. Recorded in `specs/errors.md` Decisions.
+
+**The coverage gate found one thing, and it was the merge, not the code.**
+`urlMiss` was a `for…of` over `[path, url]` pairs with a `continue` and a
+`return` inside; its zero-iteration branch (an empty `replicas: []`) was taken
+twice when the unit suite ran alone and read as never taken in the full run's
+merged coverage. The branch was tested either way, so the loop became a
+`findIndex`, which has no loop ranges to merge, and the file measured 125/125
+branches across isolates before the gate ran again.
+
+Verified: `test:coverage` **548 passed (545 steps), 0 failed, 59 gated files
+fully covered** (three runs: the first found the merged-coverage branch above,
+the third followed the last change to `src/`), Node **1093 / 0**, Bun unit **465
+/ 0**, workers smoke ok, `check:docs` 179 snippets in 23 guides, `bench:types`
+ok on all five steps with its numbers unchanged, plus `deno task check`,
+`deno check tests/unit tests/integration tests/*.ts`, lint, `deno fmt --check`,
+`pnpm run build`, `generate --check` current on both examples, and `pull` re-run
+against both example databases byte-identical. Pins:
+`tests/unit/transaction_test.ts` (the intake, the dispatch, both failure arms of
+the manual opening and the savepoint name, over a driver stand-in that records
+what reached it), `tests/unit/client_options_test.ts` (the publication from both
+sources, the URL scheme at every connection member, credentials never repeated),
+`tests/integration/cli_test.ts` (flags per command, repeats, positionals,
+`subscription-setup`'s pairs, the URL by source, and the failure lines against a
+real server), `tests/integration/config_test.ts` (closed keys at every depth,
+the publication), `tests/integration/pull_test.ts` (`--schema`, the empty pull,
+`pgboss`, the base path) and `tests/integration/transaction_test.ts` (the
+injection reaches nothing; a failed `SET LOCAL` leaves a one-connection pool
+usable). `tests/integration/migrate_test.ts` passed `--url` twice on purpose to
+override its base args, and now builds that command line with one. Docs:
+`specs/cli.md` (the `cosmo.json` rules, a new "The command line", pull's schemas
+and base path), `specs/transactions.md` ("Intake", the `SET LOCAL` edge case),
+`specs/subscriptions.md` ("The publication name"), `specs/metadata.md` (the URL
+scheme, both publication sources), `specs/errors.md` (four refusal rows, the
+proxy decision), `docs/transactions.md`, `docs/errors.md`.
+
 ## `createClient` read its options and the artifact before checking either (backlog B70, 2026-09-20)
 
 The same shape as B71, one layer in: the client took its own configuration on

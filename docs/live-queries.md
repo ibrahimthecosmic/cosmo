@@ -264,7 +264,8 @@ options widen the identity where precision matters:
 # Expose one column on every table that carries it (multi-tenant filters):
 npx cosmo subscription-setup --tenant-key org_id
 # Or the whole old row for specific tables:
-npx cosmo subscription-setup --replica-identity-full comments posts
+npx cosmo subscription-setup --replica-identity-full comments \
+  --replica-identity-full posts
 ```
 
 The rule that makes all of this safe: any doubt keeps the subscription in the
@@ -356,7 +357,8 @@ select … from "posts" as "t0" … where ("t0"."author_id" = $1) and "t0"."id" 
   carries only under `REPLICA IDENTITY FULL`:
 
   ```sh
-  npx cosmo subscription-setup --replica-identity-full posts comments
+  npx cosmo subscription-setup --replica-identity-full posts \
+    --replica-identity-full comments
   ```
 
   Writes through this client ship whole images of their own, but replication

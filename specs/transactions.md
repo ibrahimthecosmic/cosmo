@@ -255,6 +255,48 @@ inherit it too (see edge cases).
   the type layer's excess-property check does not fire on a pre-built options
   variable.
 
+### Intake
+
+The types make a wrong option unwritable; the runtime refuses it for the caller
+the types never saw — a JS consumer, a pre-built options variable, a value that
+arrived over HTTP — before a connection is reserved or anything begun (backlog
+B72). Each member that becomes SQL is checked by the function that writes it
+(`beginOptions`, `timeoutStatements`, `retryPlan`), and none is quoted or
+stripped into shape:
+
+- **The first argument picks the form.** A function is the callback form, an
+  array the batch, nothing or a plain object the manual form; anything else is
+  refused. It used to open a manual transaction — `$transaction(5)` did, and so
+  did the options-first `$transaction(options, fn)`, which reserved a
+  connection, began, and never ran the callback. The manual form takes one
+  argument.
+- **The options are a plain object with a closed key set**, with a did-you-mean:
+  `{ isolation: 'serializable' }` ran at the session's default level.
+- **`isolationLevel` is one of the three spellings.** It is interpolated into
+  `BEGIN`, and the manual form sends `BEGIN` over the simple protocol, where a
+  semicolon starts a second statement: `'serializable; drop table t; commit'`
+  dropped the table (probed). The callback and batch forms go through the
+  driver's `begin`, which strips everything but letters, so there the same value
+  was a `42601`. A near miss is named (`'SERIALIZABLE'`), and
+  `'read uncommitted'` says why it is not offered.
+- **`readOnly` and `deferrable` are booleans, and `deferrable: true` needs
+  `isolationLevel: 'serializable'` and `readOnly: true`** — the type's union
+  branch, held at runtime, because Postgres ignores `DEFERRABLE` on any other
+  transaction. `readOnly: 'yes'` was not read only, and the write went through.
+- **`signal` is an `AbortSignal`**; a string died in `throwIfAborted`.
+- **`retry` is `true` or `{ attempts, delay, on }`**, closed. `retry: false`
+  read as the object form with every default and retried three times, and
+  `{ attemps: 5 }` retried three; `attempts: 1` is the spelling for one attempt.
+  `delay` is a non-negative number of milliseconds or a function, `on` a
+  function — a string there died as `retry.on is not a function`, in place of
+  the error the transaction had hit.
+- **A savepoint name is a non-empty string.** Quoting makes any string safe; a
+  number died in `replaceAll`, and `''` is Postgres's zero-length identifier
+  error.
+
+A refused transaction never reached `BEGIN`, so `$metrics().transactions` does
+not count it.
+
 ### Savepoints (`src/types/client.ts`)
 
 ```ts
@@ -424,6 +466,12 @@ client.$transaction({ retry: true }); // …on the manual form too
 - **A non-integer or negative timeout** (`5.5`, `-1`) is a `CosmoError` before
   `BEGIN`, not a Postgres syntax error mid-transaction: the value is
   interpolated, so it is validated first.
+- **A timeout Postgres refuses** (past `2147483647`, its range) fails at the
+  `SET LOCAL`, after `BEGIN`, inside an aborted transaction. The manual form
+  rolls back before it hands the connection back to the pool; it used to release
+  it aborted, and every later query on that connection answered `25P02` (backlog
+  B72, probed). The callback and batch forms were never exposed: the driver's
+  `begin` rolls back.
 - **`lockTimeout` and `statementTimeout` together**: both are emitted, lock
   first at the wire level being irrelevant — they are independent GUCs. A lock
   wait counts against `statement_timeout` too, so a `lockTimeout` above it never

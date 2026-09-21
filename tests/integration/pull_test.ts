@@ -233,3 +233,120 @@ function existsSync(path: string): boolean {
     return false;
   }
 }
+
+test('pull: what it is asked to read, and where it writes (B72)', async (t) => {
+  const sql = `
+    CREATE TABLE widgets (id serial PRIMARY KEY);
+    CREATE SCHEMA empty_one;
+    -- Postgres reserves the pg_ prefix, not "pg" plus any character:
+    -- pg-boss keeps its queue in a schema called pgboss.
+    CREATE SCHEMA pgboss;
+    CREATE TABLE pgboss.job (id serial PRIMARY KEY);
+  `;
+  await withDatabase('pull_guard', sql, async (url) => {
+    await t.step(
+      "--schema names one of the database's user schemas",
+      async () => {
+        // A schema the database lacks pulled nothing and reported `0 models`
+        // at exit 0, over the base file it had just emptied.
+        let result = await runCli(['pull', '--url', url, '--schema', 'nope']);
+        assert(result.code === 1, 'exit code');
+        assertContains(
+          result.err,
+          'cosmo pull: --schema nope names no schema in this database — it has empty_one, pgboss, public',
+        );
+        result = await runCli(['pull', '--url', url, '--schema', 'pubic']);
+        assertContains(
+          result.err,
+          '--schema pubic names no schema in this database — did you mean public?',
+        );
+        for (const system of ['pg_catalog', 'information_schema']) {
+          result = await runCli(['pull', '--url', url, '--schema', system]);
+          assertContains(
+            result.err,
+            `cosmo pull: --schema ${system} is one of Postgres's own schemas — pull reads user schemas only`,
+          );
+        }
+      },
+    );
+
+    await t.step('an empty result is said, and still exits 0', async () => {
+      const result = await runCli([
+        'pull',
+        '--url',
+        url,
+        '--schema',
+        'empty_one',
+      ]);
+      assert(result.code === 0, `empty-schema pull failed: ${result.err}`);
+      assertContains(
+        result.err,
+        'cosmo pull: no tables or views in schema empty_one — the base declares no models',
+      );
+    });
+
+    await t.step('a user schema starting with pg is pulled', async () => {
+      // `NOT LIKE 'pg_%'` reads `_` as a wildcard: pgboss was skipped in
+      // silence.
+      const result = await runCli(['pull', '--url', url]);
+      assert(result.code === 0, `pull failed: ${result.err}`);
+      assertContains(result.out, 'export interface PgbossJobBase {');
+    });
+
+    await t.step(
+      'the base is a .ts module, and never the entry file',
+      async () => {
+        const dir = makeProjectDir();
+        // The cache is named by swapping `.ts` for `.meta.json`: without the
+        // extension it was written over the base.
+        let result = await runCli([
+          'pull',
+          '--url',
+          url,
+          '--base',
+          join(dir, 'models.base'),
+        ]);
+        assert(result.code === 1, 'exit code');
+        assertContains(
+          result.err,
+          'cosmo pull: the base file must be a .ts module — its introspection cache is written beside it as <name>.meta.json',
+        );
+        // The same path twice overwrote the user's own models.
+        const entry = join(dir, 'models.ts');
+        writeFileSync(entry, '// mine\n');
+        result = await runCli([
+          'pull',
+          '--url',
+          url,
+          '--base',
+          entry,
+          '--entry',
+          entry,
+        ]);
+        assert(result.code === 1, 'exit code');
+        assertContains(
+          result.err,
+          `cosmo pull: the base file and the entry file are both ${entry} — pull overwrites the base, and the entry is yours`,
+        );
+        assert(readFileSync(entry, 'utf8') === '// mine\n', 'entry untouched');
+        assert(readdirSync(dir).length === 1, 'nothing else written');
+        // `--split` names a directory, so the extension is not needed there.
+        result = await runCli([
+          'pull',
+          '--url',
+          url,
+          '--base',
+          join(dir, 'split'),
+          '--split',
+          '--no-scaffold',
+        ]);
+        assert(result.code === 0, `split pull failed: ${result.err}`);
+        assert(
+          statSync(join(dir, 'split', 'mod.ts')).isFile(),
+          'the split barrel is where it was',
+        );
+        rmSync(dir, { recursive: true });
+      },
+    );
+  });
+});

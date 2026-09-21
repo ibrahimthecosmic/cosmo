@@ -231,15 +231,31 @@ test('M3 transactions', async (t) => {
           '$rollback discarded the work',
         );
 
-        // A failed BEGIN releases the reserved connection and rethrows.
+        // A level that is not one of the three is refused before anything
+        // is reserved. The manual form sends BEGIN over the simple protocol,
+        // where this was a second statement that dropped the table and
+        // committed it (backlog B72).
+        const sent = statements;
         await assertThrows(
-          () => client.$transaction({ isolationLevel: 'bogus level' }),
-          'syntax error',
-          'invalid isolation level',
+          () =>
+            client.$transaction({
+              isolationLevel: 'serializable; drop table comments; commit',
+            }),
+          "isolationLevel must be 'read committed', 'repeatable read' or 'serializable'",
+          'a second statement in the level',
+        );
+        assert(statements === sent, 'nothing reached the server');
+        // A SET LOCAL Postgres refuses fails after BEGIN, inside an aborted
+        // transaction. Released like that, the connection answered every
+        // later query with 25P02 — and this pool has one connection.
+        await assertThrows(
+          () => client.$transaction({ statementTimeout: 2 ** 31 }),
+          'statement_timeout',
+          'a timeout past the server range',
         );
         assert(
           (await client.user.count({})) === 2,
-          'connection still usable after the failed BEGIN',
+          'connection still usable after the failed SET LOCAL',
         );
       });
 

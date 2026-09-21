@@ -90,6 +90,14 @@ await client.$transaction((tx) => tx.post.count(), {
 `readOnly: true` does not hide the mutation methods — a write inside one fails
 with Postgres's own `cannot execute … in a read-only transaction`.
 
+The runtime holds the same line for options the types never saw — a JS caller, a
+pre-built variable, a value that came in with a request. The level lands in
+`BEGIN` as written, so anything but the three spellings is refused before a
+connection is taken, never escaped; the two flags are booleans; `deferrable`
+needs its combination; and a misspelled option is named with the nearest one.
+`{ isolation: 'serializable' }` used to run at the session's default level, as
+if nothing had been asked.
+
 ## Retry
 
 Under `serializable` (and `repeatable read`), Postgres refuses to guess: when
@@ -137,6 +145,10 @@ When the budget runs out, the last attempt's error is thrown as it was raised.
 `$metrics().transactions` reports the loop: `count` is every attempt that
 reached its `BEGIN`, `retries` every attempt after a first, so `retries / count`
 is your contention rate.
+
+To turn retry off in a config object, leave it out or set `attempts: 1`;
+`retry: false` is refused rather than read — it used to mean the object form
+with every default, which is three attempts.
 
 `retry` is the callback form's alone — a batch's queries dispatch once by
 contract, and a manual transaction has no callback to re-run:
@@ -227,7 +239,10 @@ transaction.
 ## The manual form
 
 Options alone (or nothing) return a client with `$commit`, `$rollback` and
-`$savepoint`. You own the lifetime, including on the error paths:
+`$savepoint`. The options come alone: `$transaction(options, fn)` — the
+options-first order some libraries use — is refused, where it used to open a
+manual transaction and never run `fn`. You own the lifetime, including on the
+error paths:
 
 ```ts
 const tx = await client.$transaction({ isolationLevel: 'repeatable read' });

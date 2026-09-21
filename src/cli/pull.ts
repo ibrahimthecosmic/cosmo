@@ -2,10 +2,13 @@
 // relations, emit the generated base file(s) + introspection cache, and
 // scaffold the user-owned entry file (append-only, `--no-scaffold` opt-out).
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import postgres from 'postgres';
+import { nearestName } from '../client/context.ts';
+import { CliError } from './config.ts';
 import {
   introspectInherited,
+  introspectSchemas,
   introspectTables,
   introspectTypes,
 } from './introspect.ts';
@@ -37,19 +40,34 @@ export interface PullOptions {
 }
 
 export async function pull(options: PullOptions): Promise<void> {
+  checkPaths(options);
   const sql = postgres(options.url, { prepare: false });
   try {
-    const [allTables, allTypes, inherited] = await Promise.all([
+    const [allTables, allTypes, inherited, schemas] = await Promise.all([
       introspectTables(sql),
       introspectTypes(sql),
       introspectInherited(sql),
+      introspectSchemas(sql),
     ]);
+    checkSchemas(options.schemas, schemas);
     const wanted = (schema: string, name: string) =>
       (options.schemas.length === 0 || options.schemas.includes(schema)) &&
       !options.exclude.includes(name);
     const tables = allTables.filter((table) =>
       wanted(table.schema, table.name)
     );
+    // Said, not refused: an empty database is a real state (a project before
+    // its first migration), and so is a URL naming the wrong database — the
+    // line tells the two apart for whoever reads it.
+    if (tables.length === 0) {
+      options.warn(
+        `cosmo pull: no tables or views in ${
+          options.schemas.length === 0
+            ? 'this database'
+            : `schema ${options.schemas.join(', ')}`
+        } — the base declares no models`,
+      );
+    }
     // Legacy inheritance is not partitioning and cosmo does not model it:
     // a child does not inherit its parent's primary key, so `id` is not
     // unique across the hierarchy and no model could address one row. Say
@@ -142,6 +160,54 @@ export async function pull(options: PullOptions): Promise<void> {
     );
   } finally {
     await sql.end();
+  }
+}
+
+/** The base file is written first and its cache beside it, named by
+ * swapping `.ts` for `.meta.json` — so a base without the extension had the
+ * cache written over it, and a base that is the entry file overwrote the
+ * user's own models, both at exit 0 (backlog B72). With `--split` the base
+ * names a directory instead, and the cache is written inside it. */
+function checkPaths(options: PullOptions): void {
+  const { basePath, entryPath } = options;
+  if (basePath === undefined || options.split) return;
+  if (!basePath.endsWith('.ts')) {
+    throw new CliError(
+      `cosmo pull: the base file must be a .ts module — its introspection cache is written beside it as <name>.meta.json — got ${basePath}`,
+    );
+  }
+  if (entryPath !== undefined && resolve(basePath) === resolve(entryPath)) {
+    throw new CliError(
+      `cosmo pull: the base file and the entry file are both ${basePath} — pull overwrites the base, and the entry is yours`,
+    );
+  }
+}
+
+/** Each `--schema` names one of the database's own user schemas. One it
+ * does not have used to pull nothing and report `0 models` at exit 0, over a
+ * base file it had just emptied (backlog B72). */
+function checkSchemas(
+  requested: readonly string[],
+  present: readonly { name: string; system: boolean }[],
+): void {
+  const user = present.filter((schema) => !schema.system).map((schema) =>
+    schema.name
+  );
+  for (const name of requested) {
+    if (user.includes(name)) continue;
+    if (present.some((schema) => schema.name === name)) {
+      throw new CliError(
+        `cosmo pull: --schema ${name} is one of Postgres's own schemas — pull reads user schemas only`,
+      );
+    }
+    const near = nearestName(name, user);
+    throw new CliError(
+      `cosmo pull: --schema ${name} names no schema in this database — ${
+        near === undefined
+          ? `it has ${user.join(', ')}`
+          : `did you mean ${near}?`
+      }`,
+    );
   }
 }
 

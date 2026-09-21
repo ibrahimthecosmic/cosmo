@@ -143,8 +143,12 @@ test('cosmo migrate: apply, integrity, status, no-transaction, race guard', asyn
         );
         write('20260101000005_empty.sql', '-- nothing here\n');
         write('20260101000006_unknown.sql', '-- cosmo: turbo\nselect 1;');
+        // An unreachable URL in place of the real one — `--url` given twice
+        // is refused, so it is not `base` with a second one on the end.
         const result = await runCli([
-          ...base,
+          'migrate',
+          '--dir',
+          migrations,
           '--no-pull',
           '--url',
           'postgres://nobody@127.0.0.1:1/none',

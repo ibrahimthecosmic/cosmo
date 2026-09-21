@@ -327,6 +327,18 @@ depth, and a value that arms a timer or bounds a cache has to be a number in
 range: `subscribe: { throttle: -1 }` was accepted, and the live path then ran
 its refresh window on a negative timer.
 
+Two names the driver writes into its own commands are held to what those
+commands can read. A connection URL is `postgres://` or `postgresql://` — the
+driver ignores the scheme, so a `mysql://` URL used to be dialled as Postgres
+and fail as a DNS lookup — and the refusal says where the string sits without
+repeating it, because it carries the password. The publication name
+(`subscribe.publication`, or the one `cosmo generate` recorded) is lowercase
+letters, digits and underscores: the replication stream reads it unquoted, so a
+`MyPub` that every other statement quoted streamed nothing at all
+([`specs/subscriptions.md`](../specs/subscriptions.md) "The publication name").
+`$transaction` checks its arguments the same way before it takes a connection
+([`specs/transactions.md`](../specs/transactions.md) "Intake").
+
 The artifact is checked on the way in too, with `cosmo: invalid metadata — …`.
 It is generated, but it is also hand-edited, copied between projects and
 version-skewed, and the client reads it without asking again: a `decode` family

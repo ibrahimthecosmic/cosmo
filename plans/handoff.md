@@ -1,4 +1,4 @@
-# Agent handoff — cosmo, updated 2026-09-20 (evening)
+# Agent handoff — cosmo, updated 2026-09-21
 
 Work ONE item at a time from the main session (no parallel agents — they share
 one Postgres and the scratch-DB names collide). Short-lived branches in the
@@ -6,12 +6,12 @@ one Postgres and the scratch-DB names collide). Short-lived branches in the
 branch); worktrees are only for parallel work, which this is not.
 
 **Every branch of the 2026-09-18 round has landed**, all three items it left
-open, and **B71** and **B70** after them: `main` carries drift-fixes, B79,
-read-intake, type-cost, **relay-ha** (`d505d59`), **B80** (`9d750fb`), **B68's
-relation half** (`5fc9c75`), **B74** (`4e972fd`), **B71** (`bc40d8c`) and
-**B70** (`83dd8d1`). **It is not pushed**: `origin/main` is 61 commits behind,
-on purpose — pushing is the user's call (below). The fork (`../postgres`) **is**
-pushed, at `52ef1bd` / tag `v3.8.3`.
+open, and **B71**, **B70** and **B72** after them: `main` carries drift-fixes,
+B79, read-intake, type-cost, **relay-ha** (`d505d59`), **B80** (`9d750fb`),
+**B68's relation half** (`5fc9c75`), **B74** (`4e972fd`), **B71** (`bc40d8c`),
+**B70** (`83dd8d1`) and **B72** (`MERGE`). **It is not pushed**: `origin/main`
+is COUNT commits behind, on purpose — pushing is the user's call (below). The
+fork (`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
 
 | item               | state                                                              |
 | ------------------ | ------------------------------------------------------------------ |
@@ -21,6 +21,7 @@ pushed, at `52ef1bd` / tag `v3.8.3`.
 | B74 (the type cap) | **landed** — the table brand and its index; see below              |
 | B71 (bad entry)    | **landed** — `generate` reads its own diagnostics; see below       |
 | B70 (bad options)  | **landed** — `createClient` checks its options and the artifact    |
+| B72 (CLI + tx)     | **landed** — the last of the intake family; see below              |
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
@@ -37,24 +38,15 @@ branches (`drift-fixes`, `read-intake`, `type-cost`, `relay-ha`).
 
 ## What's next — nothing is in flight
 
-Every branch of the 2026-09-18 round, all three items it left open, B71 and B70
-are merged. Five items remain open in `plans/backlog.md`: the last of the intake
-family, the artifact-size pair, one feature, and one the B71 branch filed. Take
-them one at a time, on short-lived branches in the main checkout.
+The intake family is closed: `read-intake`, B80, B68, B71, B70 and B72 checked
+everything that comes _in_ — the query, the client's options, the artifact, the
+entry file, `cosmo.json`, the command line and `$transaction`'s arguments. Four
+items remain open in `plans/backlog.md`: the artifact-size pair, one feature,
+and one the B71 branch filed. Take them one at a time, on short-lived branches
+in the main checkout.
 
-**The intake family — correctness, and the continuation of the round that just
-closed** (`read-intake`, B80, B68, B71 and B70 all checked what comes _in_; this
-is what is left of it):
-
-- **B72 — recommended next.** Config and CLI message gaps. The sharpest part is
-  unchecked interpolation, which is exactly what `tests/unit/param_gate_test.ts`
-  holds the compiler to and nothing holds these to: a publication name goes into
-  `START_REPLICATION` without an identifier check, and `$transaction`'s
-  `isolationLevel` goes into `BEGIN` verbatim, semicolon and all. The rest is
-  silence where there should be a message (a misspelled `cosmo.json` key,
-  `pull --schema nope` reporting 0 models at exit 0).
-
-**The artifact-size family — measured, self-contained, and they share a file:**
+**The artifact-size family — recommended next; measured, self-contained, and
+they share a file:**
 
 - **B76** — `cosmo.metadata.ts` is a 636 KB TypeScript module at 200 tables:
   **142-150 ms to import on Deno cold and 134 ms on Node, against 3.6 ms to
@@ -81,8 +73,15 @@ type-layer branch with its own probe → fix → pin loop.
 
 ## The last full gate
 
-On B70 (2026-09-20, the last thing merged): `test:coverage` **529 passed (541
-steps), 0 failed, 59 gated files fully covered** (the new file is
+On B72 (2026-09-21, the last thing merged): `test:coverage` **548 passed (545
+steps), 0 failed, 59 gated files fully covered**, Node **1093 / 0**, Bun unit
+**465 / 0**, workers smoke ok, `check:docs` **179 snippets in 23 guides**,
+`bench:types` ok on all five steps, plus lint, `deno fmt --check`,
+`pnpm run build`, `generate --check` current on both examples, and `pull` re-run
+against both example databases byte-identical.
+
+Before it, on B70 (2026-09-20): `test:coverage` **529 passed (541 steps), 0
+failed, 59 gated files fully covered** (the new file is
 `src/client/options.ts`), Node **1070 / 0**, Bun unit **456 / 0**, workers smoke
 ok, `check:docs` **179 snippets in 23 guides**, `bench:types` ok on all five
 steps, plus lint, `deno fmt --check`, `pnpm run build`, and `generate --check`
@@ -117,6 +116,45 @@ Before it, on the relay-ha merge (the tree B80 and B68 built on):
 **1038**, Bun unit **434**, `check:docs` 178. B80 was type-only (check,
 `deno check tests/`, check:docs, bench:types, lint, fmt, build). B68's own full
 gate is recorded in its section below.
+
+## B72 — what the CLI and `$transaction` took on trust
+
+The last of the intake family. The full account is in
+`plans/implementation-state.md` ("What the CLI and `$transaction` took on
+trust") and `plans/backlog.md` B72; the short version:
+
+- **Two of the filed items were worse than filed, both probed.**
+  `isolationLevel` was a working injection on the manual form (a parameterless
+  `unsafe()` is the simple protocol: `'serializable; drop table t; commit'`
+  dropped the table), and a publication name with a capital letter **streamed
+  nothing** — created quoted, read unquoted by the stream and folded to lower
+  case, with the fork reconnecting in a loop and no `error` event.
+- **Rules**: `$transaction`'s options are checked by the function that writes
+  each one, before anything is reserved; the publication is `[a-z0-9_]{1,63}`
+  (the fork's slot-name rule) at every entry — the option, the artifact,
+  `cosmo.json`, `--publication`; `cosmo.json` key sets are closed; each command
+  refuses flags it does not read (`--url`/`--config` excepted —
+  `migrate --check` used to apply everything), repeated single-value flags and
+  stray positionals; a URL must be `postgres://`/`postgresql://`, never echoed;
+  database and network failures read as message plus code.
+- **Found on the way and fixed**: `pull` never read a user schema named `pgboss`
+  (`LIKE 'pg_%'`'s `_` is a wildcard); `pull --base x` without `.ts` wrote the
+  cache over the base, and `--base` equal to `--entry` overwrote the user's
+  models; the manual form's failed `SET LOCAL` released its connection inside an
+  aborted transaction (every later query on it: `25P02`); two of B70's messages
+  quoted connection strings, passwords included; and `docs/live-queries.md`
+  printed `--replica-identity-full comments posts`, which set `comments` and
+  silently dropped `posts` — the positional check now refuses it with "repeat it
+  for each", and the guide repeats the flag.
+- **Decided against**: a proxy naming an unknown model (`client.nope`) —
+  Fastify's `decorate` reads `.getter`/`.setter` off the value it is handed, and
+  a thenable check `.then`; a throwing trap crashes them. `specs/errors.md`
+  Decisions has the row.
+- **A coverage-merge trap, for next time**: a `for…of` with `continue` and
+  `return` inside had its zero-iteration branch taken in the unit suite alone
+  and counted zero in the full run's merged lcov. It became a `findIndex`. If
+  the gate misses a branch the file covers alone, compare `deno test --coverage`
+  on that one file before hunting for a missing test.
 
 ## B70 — `createClient` checks its options and the artifact
 
