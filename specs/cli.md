@@ -84,6 +84,69 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
 - All commands search for `cosmo.json` upward from cwd; `--config` overrides.
 - Missing config + missing flags = the current behavior (`$DATABASE_URL`,
   stdout) so the CLI stays usable ad hoc.
+- **Every key is known, at every depth.** One the file does not have is refused
+  with the nearest one — `unknown key "model" (did you mean "models"?)`. Each
+  known key was type-checked and nothing looked at the rest, so `model` for
+  `models` sent `pull` to stdout and wrote nothing at exit 0, and `metadat` was
+  never read at all (backlog B72). `publication` is held to the stream's rule
+  (`subscriptions.md` "The publication name"), and `migrations.table` stays an
+  identifier.
+- **The connection URL is a Postgres URL.** Whichever source wins — `--url`,
+  then `url` (directly or through `env:`), then `$DATABASE_URL` — it is not
+  empty and its scheme is `postgres://` or `postgresql://`. The driver reads any
+  string and ignores the scheme, so `mysql://…` failed as a DNS lookup, and an
+  empty string connected as the operating-system user to the default database
+  and failed as that login. The refusal names the source
+  (`from env:DATABASE_URL (cosmo.json url)`) and never the URL, which carries
+  credentials.
+
+### The command line
+
+Each command takes the options `--help` lists beside it, and `--url` and
+`--config` are every command's; anything else is refused, naming the command
+that takes it:
+
+```
+cosmo migrate: --check is not a migrate option (generate takes it)
+```
+
+The refusal is the point: `--check` is generate's, migrate never read it, and
+`cosmo migrate --check` applied every pending file; `pull --dry-run` wrote the
+base it was asked to leave alone. `migrate` also takes the pull and generate
+options its hand-off uses (`--base`, `--entry`, `--import`, `--schema`,
+`--split`, `--no-scaffold`, `--metadata`, `--classes`, `--publication`), and its
+subcommands take their own sets. The rest of what a command line carries is held
+the same way:
+
+- **A single-value option is given once.** A second `--url` used to replace the
+  first in silence — the case a wrapper script that injects a default URL makes
+  dangerous. A repeatable option (`--schema`, `--replica-identity-full`) and a
+  repeated switch lose nothing, and pass.
+- **A command takes the positionals it names**: `seed [file]`,
+  `migrate new <name>`, `migrate status`, `migrate baseline`; none elsewhere.
+  `cosmo pull models` pulled as if the word were not there, and
+  `--replica-identity-full comments posts` — the spelling `docs/live-queries.md`
+  printed — set `comments` and dropped `posts`; a word after a repeatable option
+  is refused with "repeat it for each". An unknown migrate subcommand is named
+  before its options are judged.
+- **`subscription-setup` refuses the two pairs it can answer only one of**:
+  `--drop-slot` drops the slot and does nothing else, so an action beside it
+  (`--narrow`, `--all-tables`, `--tenant-key`, `--replica-identity-full`) was
+  dropped; and `--narrow` and `--all-tables` ask for opposite publications.
+- **`--publication`** is held to the stream's rule, like the config key.
+
+A failure is one line on stderr. The database's and the network's read as their
+message and code; they used to read as a class name (`cosmo: PostgresError: …`,
+`cosmo: Error: connect ECONNREFUSED …`), which looks like a crash inside cosmo:
+
+```
+cosmo pull: cannot connect to the database: password authentication failed for user "app" (28P01)
+```
+
+"cannot connect" marks the failures that happen before a connection is up: the
+network's, the driver's connect timeout, SQLSTATE classes 08, 28 and 3D, `57P03`
+and `53300`. A failure without a code is a bug, and keeps its class name for
+whoever reports it.
 
 ### The split-file convention
 
@@ -193,6 +256,17 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
    and `pull` warns once per child naming its parent: a child does not inherit
    the parent's primary key, so `id` is not unique across the hierarchy and no
    model could address one row (backlog B55).
+
+   The schemas read are every user schema, or the `--schema` list. Postgres's
+   own are exactly the `pg_` prefix and `information_schema` — the queries read
+   `NOT LIKE 'pg_%'` until backlog B72, whose `_` is a wildcard, so a user
+   schema named `pgboss` (pg-boss's) was skipped in silence. Each `--schema`
+   names a user schema the database has: one it lacks pulled nothing and
+   reported `0 models` at exit 0, over the base file it had just emptied, and is
+   refused now with the nearest name or the list; one of Postgres's own is
+   refused as that. A pull that finds no table or view says so on stderr and
+   still exits 0 — a project before its first migration looks like that, and so
+   does a URL naming the wrong database.
 2. Map PG types → tag spellings (`scalars.md` families, `Enum<T>` for emitted
    enum types, range flavors, PostGIS types with SRID from `geometry_columns`,
    `ScalarList` for arrays — `text`/`uuid`/numeric/boolean elements, the
@@ -231,6 +305,11 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
    comment is escaped (`*\/`). Comments live in the emitted text only — never in
    the introspection cache, the metadata artifact or `sourceHash` (step 3 of
    `generate`) — so a re-worded comment is a base-file diff and nothing else.
+   The base is a `.ts` module and never the entry file, both checked before
+   anything is read: the cache beside it is named by swapping `.ts` for
+   `.meta.json`, so a base without the extension had the cache written over it,
+   and a base that was the entry file overwrote the user's models — each at exit
+   0 (backlog B72). With `--split` the base names a directory instead.
 
 Naming: tables → PascalCase interfaces, columns → camelCase properties, with the
 original names preserved in the mapping `generate` writes into metadata — the TS
@@ -305,9 +384,9 @@ publication is reported and left alone; `--narrow` drops and recreates it as a
 table list (every consumer reconnects once), `--all-tables` creates the
 `FOR ALL TABLES` form without an artifact and skips reconciliation. It also
 applies replica identity changes the user requests
-(`--replica-identity-full <table>…`, and `--tenant-key <column>` /
-`cosmo.json#subscription.tenantKey`: for every table carrying that column and a
-primary key, create a unique index over `(pk…, <column>)` named
+(`--replica-identity-full <table>`, once per table, and `--tenant-key <column>`
+/ `cosmo.json#subscription.tenantKey`: for every table carrying that column and
+a primary key, create a unique index over `(pk…, <column>)` named
 `<table>_cosmo_ri` if absent and set `REPLICA IDENTITY USING INDEX` on it —
 idempotent; tables already `FULL` are left alone; a nullable tenant column or a
 PK-less table is reported and skipped, never silently. A primary key that

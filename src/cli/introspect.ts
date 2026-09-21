@@ -202,7 +202,9 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
         WHERE fkc.conrelid = c.oid
           AND fkc.contype = 'f'
       ) foreign_key_info ON true
-    WHERE n.nspname NOT LIKE 'pg_%'
+    -- Postgres reserves the pg_ prefix. This read NOT LIKE 'pg_%', whose _ is
+    -- a wildcard, so a user schema named pgboss was skipped in silence.
+    WHERE left(n.nspname, 3) <> 'pg_'
       AND n.nspname <> 'information_schema'
       AND c.relkind IN ('r', 'p', 'v', 'm')
       AND NOT EXISTS (
@@ -218,6 +220,23 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
       )
   `;
   return rows.map((r) => r._ as IntrospectedTable);
+}
+
+/** Every schema, and whether it is one of Postgres's own — the prefix and
+ * the name the three queries here skip. `pull --schema` is checked against
+ * it: a schema the database does not have is a typo, not an empty result
+ * (backlog B72). */
+export async function introspectSchemas(
+  sql: Sql,
+): Promise<{ name: string; system: boolean }[]> {
+  const rows = await sql<{ name: string; system: boolean }[]>`
+    SELECT n.nspname AS name,
+           left(n.nspname, 3) = 'pg_' OR n.nspname = 'information_schema'
+             AS system
+    FROM pg_namespace n
+    ORDER BY n.nspname
+  `;
+  return rows.map((row) => ({ ...row }));
 }
 
 /** Legacy inheritance children (`CREATE TABLE … INHERITS (…)`), which
@@ -237,7 +256,7 @@ export async function introspectInherited(
       JOIN pg_class p ON p.oid = inh.inhparent
     WHERE NOT c.relispartition
       AND c.relkind IN ('r', 'p')
-      AND n.nspname NOT LIKE 'pg_%'
+      AND left(n.nspname, 3) <> 'pg_'
       AND n.nspname <> 'information_schema'
       AND NOT EXISTS (
         SELECT 1 FROM pg_depend dep
@@ -279,7 +298,7 @@ export async function introspectTypes(sql: Sql): Promise<IntrospectedType[]> {
     FROM pg_type t
       JOIN pg_namespace n ON n.oid = t.typnamespace
     WHERE t.typtype IN ('e', 'd')
-      AND n.nspname NOT LIKE 'pg_%'
+      AND left(n.nspname, 3) <> 'pg_'
       AND n.nspname <> 'information_schema'
       AND NOT EXISTS (
         SELECT 1 FROM pg_depend dep

@@ -188,14 +188,26 @@ artifact is walked or a timer is armed:
   forms (a URL, a `postgres()` instance, or `{ primary, replicas }` with both),
   `onQuery` a function, `cache`/`subscribe` objects, a millisecond window a
   finite non-negative number, a cap a whole number, a concurrency a positive
-  one.
+  one;
+- every connection URL — `connection`, `primary`, each of `replicas` — is a
+  `postgres://` or `postgresql://` URL. The driver takes the host, port,
+  credentials and database from any string and never reads its scheme, so a
+  `mysql://…` URL was dialled as Postgres and failed as a DNS lookup or a
+  refused login (backlog B72). Only the scheme is judged: the driver's
+  multi-host form (`h1:5432,h2:5433`) is no WHATWG URL, and the rest is the
+  server's to refuse. A refusal names where the string sits
+  (`connection.replicas[1]`) and **never repeats it** — a connection string
+  carries credentials, and before this `replicas: 'postgres://u:secret@…'` put
+  the password in the message.
 
 What a value _means_ stays with whoever owns it: the slot name goes on to the
-fork's own rule (`durable-slots.md`), the relay's URLs to `relay.md`'s check,
-`cache.statements` to `statement-cache.md`, `cache.reads`'s values to
-`read-cache.md`'s resolver — which resolves them against model keys this step
-has not seen yet — and the artifact to the pass below. The whole step is a walk
-of the options object: **3 µs**, measured.
+fork's own rule (`durable-slots.md`), the publication — `subscribe.publication`
+and the artifact's own `publication` alike, whichever one wins — to the
+replication stream's (`subscriptions.md` "The publication name"), the relay's
+URLs to `relay.md`'s check, `cache.statements` to `statement-cache.md`,
+`cache.reads`'s values to `read-cache.md`'s resolver — which resolves them
+against model keys this step has not seen yet — and the artifact to the pass
+below. The whole step is a walk of the options object: **3 µs**, measured.
 
 **The artifact is checked before it is read, not as it is used.** It is
 generated, but it is also hand-edited, copied between projects and

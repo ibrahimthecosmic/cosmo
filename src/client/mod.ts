@@ -36,7 +36,12 @@ import { CosmoError } from './errors.ts';
 import { validateClientOptions } from './options.ts';
 import { newCounters, snapshot } from './metrics.ts';
 import { type ReplicaOptions, ReplicaRouter } from './replicas.ts';
-import { DirectTransport } from './transport.ts';
+import {
+  DirectTransport,
+  isPublicationName,
+  PUBLICATION_RULE,
+} from './transport.ts';
+import { showValue } from './context.ts';
 import {
   type RelayClientOptions,
   RelayTransport,
@@ -217,6 +222,32 @@ function resolveSlot(
   return configured;
 }
 
+/** The effective publication: `subscribe.publication`, else the name
+ * `cosmo generate` recorded from `cosmo.json#publication` (backlog B48),
+ * else 'cosmo'. Both sources are checked, before any pool is built: the
+ * stream reads the name unquoted (transport.ts `isPublicationName`), and the
+ * artifact is hand-editable like any member of it. */
+function resolvePublication(
+  configured: string | undefined,
+  recorded: unknown,
+): string {
+  if (recorded !== undefined && !isPublicationName(recorded)) {
+    throw new CosmoError(
+      `cosmo: invalid metadata — publication ${
+        showValue(recorded)
+      } ${PUBLICATION_RULE} (set cosmo.json#publication and re-run \`cosmo generate\`)`,
+    );
+  }
+  if (configured !== undefined && !isPublicationName(configured)) {
+    throw new CosmoError(
+      `cosmo: createClient: subscribe.publication ${
+        showValue(configured)
+      } ${PUBLICATION_RULE}`,
+    );
+  }
+  return configured ?? recorded ?? 'cosmo';
+}
+
 function buildCache(
   options: CacheClientOptions | undefined,
 ): StatementCache | undefined {
@@ -244,8 +275,10 @@ export function createClient<
   // into the artifact, so an app whose publication is not called 'cosmo'
   // needs no second declaration here (backlog B48). The explicit option
   // still wins, for a deployment that overrides it.
-  const publication = options.subscribe?.publication ??
-    options.metadata.publication ?? 'cosmo';
+  const publication = resolvePublication(
+    options.subscribe?.publication,
+    options.metadata.publication,
+  );
   const relay = options.subscribe?.relay;
   if (relay !== undefined) validateRelayOptions(relay, options.subscribe?.slot);
   // Pools cosmo opens are the only ones it ever ends

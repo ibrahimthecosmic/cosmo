@@ -103,6 +103,26 @@ one per-transaction buffer. That is opt-in, and it changes nothing below this
 seam either — the marks a relay produces are the marks this engine's own matcher
 would have produced from the same transaction, because it is the same matcher.
 
+### The publication name
+
+One name, configured once: `cosmo.json#publication` (default `cosmo`), which
+`generate` records in the artifact and `createClient` reads, with
+`subscribe.publication` as the override. It is **lowercase letters, digits and
+underscores, 1–63 characters**, checked everywhere it enters — the option, the
+artifact's member, `cosmo.json`, `--publication` — because two readings of it
+have to agree and nothing else makes them. The fork writes the name into
+`START_REPLICATION`'s `publication_names` option unquoted, where Postgres splits
+the list at commas and folds each name to lower case; every statement cosmo
+issues about it (`subscription-setup`'s `CREATE` and `ALTER PUBLICATION`, the
+client's catalog checks) quotes it or binds it. A name the two readings disagree
+on passed every check and then streamed nothing: `MyPub` was created as `MyPub`
+and looked for as `mypub`, and the fork reconnected in a loop while the
+subscription sat on its first result; `a,b` was read as the publications `a` and
+`b`; a quote ended the option's string (backlog B72, probed on PG 16). 63 is
+Postgres's identifier limit: `CREATE` truncates a longer name, and no lookup by
+the full one finds it. The rule is the fork's own slot-name rule, which is
+exactly the set both readings agree on.
+
 ### Transport filtering
 
 The publication is server state shared by every consumer of the slot: it covers

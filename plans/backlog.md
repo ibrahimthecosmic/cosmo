@@ -376,7 +376,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   properties today, and the type layer is regression-pinned. Worth it only if
   someone wants this shape; the polymorphic-FK case already works.
 
-### B72 — config and CLI message gaps
+### B72 — config and CLI message gaps (landed 2026-09-21)
 
 - A misspelled `cosmo.json` key is silently ignored: `model` for `models` makes
   `pull` print to stdout and write nothing, exit 0; `metadat` is never named.
@@ -392,6 +392,57 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   the class name (`cosmo: PostgresError: …`), and a `mysql://` URL reports a DNS
   failure instead of the scheme. `client.nope.findMany` is a `TypeError` where a
   proxy could name the model.
+- **Landed, `$transaction`:** the options are read before a connection is
+  reserved — a plain object with a closed key set, and every member that becomes
+  SQL checked by the function that writes it (`beginOptions`,
+  `timeoutStatements`, `retryPlan`). **The semicolon was a working injection on
+  the manual form**, not just a value that reached the server: that form sends
+  `BEGIN` through `unsafe()` with no parameters, which postgres.js runs over the
+  simple protocol, and `isolationLevel: 'serializable; drop table t; commit'`
+  dropped the table (probed). The callback and batch forms went through the
+  driver's `begin`, which strips all but letters. Also refused now:
+  `readOnly:
+  'yes'` (was not read only), `deferrable` off its one combination
+  (Postgres ignored it), a signal that is not one, `retry: false` (**retried
+  three times**), `retry: { attemps }` (retried three), a non-function `on`, and
+  a first argument that is not a callback, an array or an options object —
+  `$transaction(5)` and the options-first `$transaction(options, fn)` both
+  opened a manual transaction and never ran `fn`. `$savepoint` takes a non-empty
+  string.
+- **Landed, the publication:** lowercase letters, digits and underscores, 1–63
+  characters — the fork's slot-name rule — checked at `createClient` (the option
+  and the artifact's member), in `cosmo.json` and on `--publication`. Worse than
+  filed: `MyPub` passed every check (subscription-setup creates it quoted, the
+  client's catalog check binds it) and then **streamed nothing** — the stream
+  reads the name unquoted and folded it to `mypub`, and the fork reconnected in
+  a loop while the subscription sat on its first result with no `error` event.
+  `a,b` was read as two publications. Probed on PG 16.
+- **Landed, the CLI:** `cosmo.json` key sets closed at every depth with a
+  did-you-mean; each command refuses the flags it does not read (`--url` and
+  `--config` are everyone's) — `migrate --check` **applied every pending file**,
+  `pull --dry-run` wrote; a single-value flag given twice, and a positional a
+  command does not take, are refused; `subscription-setup` refuses `--drop-slot`
+  beside an action and `--narrow` beside `--all-tables`; the URL must be a
+  `postgres://`/`postgresql://` URL and not empty (an empty one connected as the
+  OS user), named by source and never echoed; database and network failures read
+  as `cosmo <cmd>: [cannot connect to the database: ]<message> (<code>)`;
+  `pull --schema` must name a user schema the database has, and an empty pull
+  says so on stderr.
+- **Found on the way, and fixed with it:** the introspection queries excluded
+  `NOT LIKE 'pg_%'`, whose `_` is a wildcard, so a user schema named `pgboss`
+  was never pulled (it is `left(nspname, 3) <> 'pg_'` now); `pull --base` with
+  no `.ts` wrote the cache over the base, and a base equal to the entry file
+  overwrote the user's models; the manual form's failed `SET LOCAL` handed the
+  connection back **inside an aborted transaction**, so every later query on it
+  answered `25P02` (it rolls back first now); and `createClient` repeated a
+  connection string — password included — in two of B70's messages.
+- **Decided against:** a proxy naming an unknown model. Code the client is
+  handed to probes it for optional members — Fastify's `decorate` reads
+  `.getter`/`.setter` off the value (checked against fastify@5's source), a
+  thenable check `.then`, CJS interop `__esModule` — so a get trap that throws
+  crashes them, and one that throws only on a near miss crashes them depending
+  on the schema's model names. The typed client rejects `client.nope` at compile
+  time. Recorded in `specs/errors.md` Decisions.
 
 ### B73 — `LangLive` walks the whole-schema relation closure even when nothing is translated (landed 2026-09-20, `f81422f`; the translated half moved to B74)
 

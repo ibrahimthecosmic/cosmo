@@ -64,9 +64,9 @@ test('client options: the options themselves must be an object', () => {
       'cosmo: createClient: the options must be an object, got null',
     ],
     [
-      "createClient('postgres://…') — the URL alone",
+      "createClient('postgres://…') — the URL alone, described and not repeated: it carries the password",
       URL,
-      `cosmo: createClient: the options must be an object, got "${URL}"`,
+      'cosmo: createClient: the options must be an object, got a string',
     ],
   ]);
 });
@@ -166,9 +166,9 @@ test('client options: `connection` is one of its three forms', () => {
       'cosmo: createClient: `connection.primary` must be a connection URL or a postgres() instance, got 5',
     ],
     [
-      "replicas: 'url' — one node, unbracketed",
+      "replicas: 'url' — one node, unbracketed; the URL is described, never repeated, because it carries the password",
       { connection: { primary: URL, replicas: URL }, metadata: METADATA },
-      `cosmo: createClient: \`connection.replicas\` must be an array of connection URLs or postgres() instances, got "${URL}"`,
+      'cosmo: createClient: `connection.replicas` must be an array of connection URLs or postgres() instances, got a string',
     ],
     [
       'replicas: [5]',
@@ -620,4 +620,136 @@ test('artifact: the fixture itself, and the shapes a real artifact carries', () 
     }) !== undefined,
     'the fixture builds',
   );
+});
+
+// ---------------------- names the driver interpolates (B72) ----------------------
+
+const PUBLICATION_RULE =
+  'is not a name the replication stream can read: use lowercase letters, digits and underscores, 1–63 characters';
+
+test('client options: a publication is a name the replication stream can read', () => {
+  const withPublication = (publication: unknown) => ({
+    connection: URL,
+    metadata: METADATA,
+    subscribe: { publication },
+  });
+  table('subscribe.publication', [
+    [
+      'MyPub — created quoted, looked for as mypub; the fork reconnected forever',
+      withPublication('MyPub'),
+      `cosmo: createClient: subscribe.publication "MyPub" ${PUBLICATION_RULE}`,
+    ],
+    [
+      'a,b — read as the list of a and b',
+      withPublication('a,b'),
+      `cosmo: createClient: subscribe.publication "a,b" ${PUBLICATION_RULE}`,
+    ],
+    [
+      "it's — the quote ended START_REPLICATION's option string",
+      withPublication("it's"),
+      `subscribe.publication "it's" ${PUBLICATION_RULE}`,
+    ],
+    [
+      '64 characters — CREATE truncates past 63, and no lookup finds it',
+      withPublication('p'.repeat(64)),
+      PUBLICATION_RULE,
+    ],
+    [
+      'empty',
+      withPublication(''),
+      `subscribe.publication "" ${PUBLICATION_RULE}`,
+    ],
+  ]);
+  // The artifact's name is checked too, whether or not an option overrides
+  // it: it is hand-editable like any member.
+  artifacts('artifact publication', [
+    [
+      'a hand-edited name',
+      (a) => {
+        a.publication = 'MyPub';
+      },
+      `cosmo: invalid metadata — publication "MyPub" ${PUBLICATION_RULE} (set cosmo.json#publication and re-run \`cosmo generate\`)`,
+    ],
+    [
+      'not a string',
+      (a) => {
+        a.publication = 5;
+      },
+      `cosmo: invalid metadata — publication 5 ${PUBLICATION_RULE}`,
+    ],
+  ]);
+  assertThrowsMessage(
+    () =>
+      build({
+        connection: URL,
+        metadata: doctored((a) => {
+          a.publication = 'Bad';
+        }),
+        subscribe: { publication: 'good' },
+      }),
+    'cosmo: invalid metadata — publication "Bad"',
+    'an override does not launder the artifact',
+  );
+  // The names both readings agree on build, from either source.
+  for (const name of ['cosmo', 'app_pub', '123', '_x', 'p'.repeat(63)]) {
+    build(withPublication(name));
+    build({
+      connection: URL,
+      metadata: doctored((a) => {
+        a.publication = name;
+      }),
+    });
+  }
+});
+
+test('client options: a connection URL is a Postgres URL, described and never repeated', () => {
+  table('connection URL', [
+    [
+      'mysql:// — dialled as Postgres, and failed as a DNS lookup',
+      { connection: 'mysql://root:secret@db/app', metadata: METADATA },
+      'cosmo: createClient: `connection` has the scheme mysql:// — cosmo connects to Postgres, with postgres:// or postgresql://',
+    ],
+    [
+      'no scheme at all — it died in the driver’s `new URL`',
+      { connection: 'localhost', metadata: METADATA },
+      'cosmo: createClient: `connection` is not a postgres:// or postgresql:// URL',
+    ],
+    [
+      'the primary of the replica form',
+      {
+        connection: { primary: 'redis://h', replicas: [] },
+        metadata: METADATA,
+      },
+      'cosmo: createClient: `connection.primary` has the scheme redis://',
+    ],
+    [
+      'one replica among several, by its index',
+      {
+        connection: { primary: URL, replicas: [URL, 'http://h/x'] },
+        metadata: METADATA,
+      },
+      'cosmo: createClient: `connection.replicas[1]` has the scheme http://',
+    ],
+  ]);
+  let message = '';
+  try {
+    build({ connection: 'mysql://root:secret@db/app', metadata: METADATA });
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  assert(
+    message.includes('mysql://') && !message.includes('secret'),
+    `the password stays out of the message: ${message}`,
+  );
+  // Only the scheme is judged: the driver's multi-host form is no WHATWG
+  // URL, and the scheme is case-insensitive.
+  for (
+    const connection of [
+      'postgresql://u@h/d',
+      'POSTGRES://u@h/d',
+      'postgres://u@h1:5432,h2:5433/d',
+    ]
+  ) {
+    build({ connection, metadata: METADATA });
+  }
 });
