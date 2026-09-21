@@ -9,9 +9,9 @@ branch); worktrees are only for parallel work, which this is not.
 open, and **B71**, **B70** and **B72** after them: `main` carries drift-fixes,
 B79, read-intake, type-cost, **relay-ha** (`d505d59`), **B80** (`9d750fb`),
 **B68's relation half** (`5fc9c75`), **B74** (`4e972fd`), **B71** (`bc40d8c`),
-**B70** (`83dd8d1`) and **B72** (`MERGE`). **It is not pushed**: `origin/main`
-is COUNT commits behind, on purpose — pushing is the user's call (below). The
-fork (`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
+**B70** (`83dd8d1`) and **B72** (`f41085a`). **It is not pushed**: `origin/main`
+is 64 commits behind, on purpose — pushing is the user's call (below). The fork
+(`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
 
 | item               | state                                                              |
 | ------------------ | ------------------------------------------------------------------ |
