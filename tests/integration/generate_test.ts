@@ -763,6 +763,34 @@ export type Models = { user: ModelEntry<User> };
       },
     );
 
+    await t.step('--check reads the data file as well', async () => {
+      // `entry` is the one-model entry the step above wrote.
+      const mdPath = join(dir, 'md_data.ts');
+      const dataPath = join(dir, 'md_data.json');
+      const args = [
+        'generate',
+        '--entry',
+        entry,
+        '--base',
+        base,
+        '--import',
+        importSource,
+        '--metadata',
+        mdPath,
+      ];
+      const written = await runCli(args);
+      assert(written.code === 0, `generate failed: ${written.err}`);
+      assertContains(written.out, `1 models → ${mdPath} + ${dataPath}`);
+      const current = await runCli([...args, '--check']);
+      assert(current.code === 0, `expected current: ${current.out}`);
+      // The module only names the data: a current module does not vouch for
+      // the file beside it.
+      writeFileSync(dataPath, '{}\n');
+      const stale = await runCli([...args, '--check']);
+      assert(stale.code === 1, 'stale data --check exit code');
+      assertContains(stale.out, `${dataPath} is stale`);
+    });
+
     await t.step('entry that the compiler cannot load', async () => {
       const txt = join(dir, 'entry.txt');
       writeFileSync(txt, 'not typescript');
@@ -846,7 +874,7 @@ export type Models = { user: ModelEntry<User> };
       copyFileSync(base, orphanBase);
       writeFileSync(
         join(orphanDir, 'models.base.meta.json'),
-        '{ "cacheVersion": 2 }\n',
+        '{ "cacheVersion": 3 }\n',
       );
       const result = await runCli([
         'generate',
@@ -906,6 +934,13 @@ export type Models = { user: ModelEntry<User> };
       '--metadata that is not a TypeScript module',
       ['--metadata', join(dir, 'cosmo.metadata.json')],
       'cosmo.metadata.json is not a TypeScript module',
+    );
+
+    await expectPathError(
+      '--metadata whose data file is the introspection cache',
+      ['--metadata', join(dir, 'models.base.meta.ts')],
+      `--metadata ${join(dir, 'models.base.meta.ts')} would write its data ` +
+        `to ${join(dir, 'models.base.meta.json')}, the introspection cache`,
     );
 
     await expectPathError(

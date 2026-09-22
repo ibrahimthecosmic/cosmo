@@ -1,16 +1,11 @@
 {
-  "cacheVersion": 1,
+  "cacheVersion": 2,
   "enums": {
     "taskStatus": {
       "kind": "enum",
       "pgName": "task_status",
       "schema": "public",
-      "members": [
-        "todo",
-        "doing",
-        "blocked",
-        "done"
-      ]
+      "members": ["todo", "doing", "blocked", "done"]
     }
   },
   "models": {
@@ -25,75 +20,48 @@
           "column": "id",
           "pgType": "integer",
           "decode": "number",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "taskId": {
           "column": "task_id",
           "pgType": "integer",
-          "decode": "number",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "number"
         },
         "authorId": {
           "column": "author_id",
           "pgType": "integer",
-          "decode": "number",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "number"
         },
         "body": {
           "column": "body",
           "pgType": "text",
-          "decode": "string",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "string"
         },
         "createdAt": {
           "column": "created_at",
           "pgType": "timestamp with time zone",
           "decode": "date",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "deletedAt": {
           "column": "deleted_at",
           "pgType": "timestamp with time zone",
           "decode": "date",
-          "nullable": true,
-          "auto": false,
-          "generated": false
+          "nullable": true
         }
       },
-      "primaryKey": [
-        "id"
-      ],
+      "primaryKey": ["id"],
       "uniques": {},
       "relations": {
         "Author": {
           "kind": "belongsTo",
           "target": "UsersBase",
-          "pairs": [
-            [
-              "authorId",
-              "id"
-            ]
-          ]
+          "pairs": [["authorId", "id"]]
         },
         "Task": {
           "kind": "belongsTo",
           "target": "TasksBase",
-          "pairs": [
-            [
-              "taskId",
-              "id"
-            ]
-          ]
+          "pairs": [["taskId", "id"]]
         }
       }
     },
@@ -108,85 +76,47 @@
           "column": "id",
           "pgType": "integer",
           "decode": "number",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "workspaceId": {
           "column": "workspace_id",
           "pgType": "integer",
-          "decode": "number",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "number"
         },
         "name": {
           "column": "name",
           "pgType": "text",
-          "decode": "string",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "string"
         },
         "color": {
           "column": "color",
           "pgType": "text",
           "decode": "string",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         }
       },
-      "primaryKey": [
-        "id"
-      ],
+      "primaryKey": ["id"],
       "uniques": {
-        "labelsCosmoRi": [
-          "id",
-          "workspaceId"
-        ],
-        "labelsWorkspaceIdNameKey": [
-          "workspaceId",
-          "name"
-        ]
+        "labelsCosmoRi": ["id", "workspaceId"],
+        "labelsWorkspaceIdNameKey": ["workspaceId", "name"]
       },
       "relations": {
         "Workspace": {
           "kind": "belongsTo",
           "target": "WorkspacesBase",
-          "pairs": [
-            [
-              "workspaceId",
-              "id"
-            ]
-          ]
+          "pairs": [["workspaceId", "id"]]
         },
         "TaskLabels": {
           "kind": "hasMany",
           "target": "TaskLabelsBase",
-          "pairs": [
-            [
-              "id",
-              "labelId"
-            ]
-          ]
+          "pairs": [["id", "labelId"]]
         },
         "TasksViaTaskLabels": {
           "kind": "hasManyThrough",
           "target": "TasksBase",
-          "pairs": [
-            [
-              "id",
-              "labelId"
-            ]
-          ],
+          "pairs": [["id", "labelId"]],
           "through": "TaskLabelsBase",
-          "targetPairs": [
-            [
-              "taskId",
-              "id"
-            ]
-          ]
+          "targetPairs": [["taskId", "id"]]
         }
       }
     },
@@ -200,61 +130,38 @@
         "workspaceId": {
           "column": "workspace_id",
           "pgType": "integer",
-          "decode": "number",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "number"
         },
         "userId": {
           "column": "user_id",
           "pgType": "integer",
-          "decode": "number",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "number"
         },
         "role": {
           "column": "role",
           "pgType": "text",
           "decode": "string",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "createdAt": {
           "column": "created_at",
           "pgType": "timestamp with time zone",
           "decode": "date",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         }
       },
-      "primaryKey": [
-        "workspaceId",
-        "userId"
-      ],
+      "primaryKey": ["workspaceId", "userId"],
       "uniques": {},
       "relations": {
         "User": {
           "kind": "belongsTo",
           "target": "UsersBase",
-          "pairs": [
-            [
-              "userId",
-              "id"
-            ]
-          ]
+          "pairs": [["userId", "id"]]
         },
         "Workspace": {
           "kind": "belongsTo",
           "target": "WorkspacesBase",
-          "pairs": [
-            [
-              "workspaceId",
-              "id"
-            ]
-          ]
+          "pairs": [["workspaceId", "id"]]
         }
       }
     },
@@ -268,45 +175,26 @@
         "taskId": {
           "column": "task_id",
           "pgType": "integer",
-          "decode": "number",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "number"
         },
         "labelId": {
           "column": "label_id",
           "pgType": "integer",
-          "decode": "number",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "number"
         }
       },
-      "primaryKey": [
-        "taskId",
-        "labelId"
-      ],
+      "primaryKey": ["taskId", "labelId"],
       "uniques": {},
       "relations": {
         "Label": {
           "kind": "belongsTo",
           "target": "LabelsBase",
-          "pairs": [
-            [
-              "labelId",
-              "id"
-            ]
-          ]
+          "pairs": [["labelId", "id"]]
         },
         "Task": {
           "kind": "belongsTo",
           "target": "TasksBase",
-          "pairs": [
-            [
-              "taskId",
-              "id"
-            ]
-          ]
+          "pairs": [["taskId", "id"]]
         }
       }
     },
@@ -321,177 +209,110 @@
           "column": "id",
           "pgType": "integer",
           "decode": "number",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "workspaceId": {
           "column": "workspace_id",
           "pgType": "integer",
-          "decode": "number",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "number"
         },
         "number": {
           "column": "number",
           "pgType": "integer",
-          "decode": "number",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "number"
         },
         "title": {
           "column": "title",
           "pgType": "text",
-          "decode": "string",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "string"
         },
         "body": {
           "column": "body",
           "pgType": "text",
           "decode": "string",
-          "nullable": true,
-          "auto": false,
-          "generated": false
+          "nullable": true
         },
         "status": {
           "column": "status",
           "pgType": "task_status",
           "decode": "enum:taskStatus",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "priority": {
           "column": "priority",
           "pgType": "smallint",
           "decode": "number",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "assigneeId": {
           "column": "assignee_id",
           "pgType": "integer",
           "decode": "number",
-          "nullable": true,
-          "auto": false,
-          "generated": false
+          "nullable": true
         },
         "dueAt": {
           "column": "due_at",
           "pgType": "timestamp with time zone",
           "decode": "date",
-          "nullable": true,
-          "auto": false,
-          "generated": false
+          "nullable": true
         },
         "createdAt": {
           "column": "created_at",
           "pgType": "timestamp with time zone",
           "decode": "date",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "updatedAt": {
           "column": "updated_at",
           "pgType": "timestamp with time zone",
           "decode": "date",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "version": {
           "column": "version",
           "pgType": "integer",
           "decode": "number",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "deletedAt": {
           "column": "deleted_at",
           "pgType": "timestamp with time zone",
           "decode": "date",
-          "nullable": true,
-          "auto": false,
-          "generated": false
+          "nullable": true
         }
       },
-      "primaryKey": [
-        "id"
-      ],
+      "primaryKey": ["id"],
       "uniques": {
-        "tasksCosmoRi": [
-          "id",
-          "workspaceId"
-        ],
-        "tasksWorkspaceIdNumberKey": [
-          "workspaceId",
-          "number"
-        ]
+        "tasksCosmoRi": ["id", "workspaceId"],
+        "tasksWorkspaceIdNumberKey": ["workspaceId", "number"]
       },
       "relations": {
         "Assignee": {
           "kind": "belongsTo",
           "target": "UsersBase",
-          "pairs": [
-            [
-              "assigneeId",
-              "id"
-            ]
-          ]
+          "pairs": [["assigneeId", "id"]]
         },
         "Workspace": {
           "kind": "belongsTo",
           "target": "WorkspacesBase",
-          "pairs": [
-            [
-              "workspaceId",
-              "id"
-            ]
-          ]
+          "pairs": [["workspaceId", "id"]]
         },
         "Comments": {
           "kind": "hasMany",
           "target": "CommentsBase",
-          "pairs": [
-            [
-              "id",
-              "taskId"
-            ]
-          ]
+          "pairs": [["id", "taskId"]]
         },
         "TaskLabels": {
           "kind": "hasMany",
           "target": "TaskLabelsBase",
-          "pairs": [
-            [
-              "id",
-              "taskId"
-            ]
-          ]
+          "pairs": [["id", "taskId"]]
         },
         "LabelsViaTaskLabels": {
           "kind": "hasManyThrough",
           "target": "LabelsBase",
-          "pairs": [
-            [
-              "id",
-              "taskId"
-            ]
-          ],
+          "pairs": [["id", "taskId"]],
           "through": "TaskLabelsBase",
-          "targetPairs": [
-            [
-              "labelId",
-              "id"
-            ]
-          ]
+          "targetPairs": [["labelId", "id"]]
         }
       }
     },
@@ -506,98 +327,56 @@
           "column": "id",
           "pgType": "integer",
           "decode": "number",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "email": {
           "column": "email",
           "pgType": "text",
-          "decode": "string",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "string"
         },
         "name": {
           "column": "name",
           "pgType": "text",
-          "decode": "string",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "string"
         },
         "passwordHash": {
           "column": "password_hash",
           "pgType": "text",
-          "decode": "string",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "string"
         },
         "createdAt": {
           "column": "created_at",
           "pgType": "timestamp with time zone",
           "decode": "date",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         }
       },
-      "primaryKey": [
-        "id"
-      ],
+      "primaryKey": ["id"],
       "uniques": {
-        "email": [
-          "email"
-        ]
+        "email": ["email"]
       },
       "relations": {
         "Comments": {
           "kind": "hasMany",
           "target": "CommentsBase",
-          "pairs": [
-            [
-              "id",
-              "authorId"
-            ]
-          ]
+          "pairs": [["id", "authorId"]]
         },
         "Memberships": {
           "kind": "hasMany",
           "target": "MembershipsBase",
-          "pairs": [
-            [
-              "id",
-              "userId"
-            ]
-          ]
+          "pairs": [["id", "userId"]]
         },
         "Tasks": {
           "kind": "hasMany",
           "target": "TasksBase",
-          "pairs": [
-            [
-              "id",
-              "assigneeId"
-            ]
-          ]
+          "pairs": [["id", "assigneeId"]]
         },
         "WorkspacesViaMemberships": {
           "kind": "hasManyThrough",
           "target": "WorkspacesBase",
-          "pairs": [
-            [
-              "id",
-              "userId"
-            ]
-          ],
+          "pairs": [["id", "userId"]],
           "through": "MembershipsBase",
-          "targetPairs": [
-            [
-              "workspaceId",
-              "id"
-            ]
-          ]
+          "targetPairs": [["workspaceId", "id"]]
         }
       }
     },
@@ -612,90 +391,51 @@
           "column": "id",
           "pgType": "integer",
           "decode": "number",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         },
         "slug": {
           "column": "slug",
           "pgType": "text",
-          "decode": "string",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "string"
         },
         "name": {
           "column": "name",
           "pgType": "text",
-          "decode": "string",
-          "nullable": false,
-          "auto": false,
-          "generated": false
+          "decode": "string"
         },
         "createdAt": {
           "column": "created_at",
           "pgType": "timestamp with time zone",
           "decode": "date",
-          "nullable": false,
-          "auto": true,
-          "generated": false
+          "auto": true
         }
       },
-      "primaryKey": [
-        "id"
-      ],
+      "primaryKey": ["id"],
       "uniques": {
-        "slug": [
-          "slug"
-        ]
+        "slug": ["slug"]
       },
       "relations": {
         "Labels": {
           "kind": "hasMany",
           "target": "LabelsBase",
-          "pairs": [
-            [
-              "id",
-              "workspaceId"
-            ]
-          ]
+          "pairs": [["id", "workspaceId"]]
         },
         "Memberships": {
           "kind": "hasMany",
           "target": "MembershipsBase",
-          "pairs": [
-            [
-              "id",
-              "workspaceId"
-            ]
-          ]
+          "pairs": [["id", "workspaceId"]]
         },
         "Tasks": {
           "kind": "hasMany",
           "target": "TasksBase",
-          "pairs": [
-            [
-              "id",
-              "workspaceId"
-            ]
-          ]
+          "pairs": [["id", "workspaceId"]]
         },
         "UsersViaMemberships": {
           "kind": "hasManyThrough",
           "target": "UsersBase",
-          "pairs": [
-            [
-              "id",
-              "workspaceId"
-            ]
-          ],
+          "pairs": [["id", "workspaceId"]],
           "through": "MembershipsBase",
-          "targetPairs": [
-            [
-              "userId",
-              "id"
-            ]
-          ]
+          "targetPairs": [["userId", "id"]]
         }
       }
     }

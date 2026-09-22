@@ -123,7 +123,8 @@ test('classes: full-fixture emission, health, and --check', async (t) => {
             '  declare bio: string | null;',
         );
         assert(
-          !readFileSync(metadataPath, 'utf8').includes('Registered accounts'),
+          !readFileSync(join(dir, 'cosmo.metadata.json'), 'utf8')
+            .includes('Registered accounts'),
           'comment leaked into the metadata artifact',
         );
         assertContains(text, 'declare tags: string[];');
@@ -350,7 +351,7 @@ test('classes: full-fixture emission, health, and --check', async (t) => {
             adhocPath,
           ]);
           assert(adhoc.code === 0, adhoc.err);
-          assertContains(adhoc.out, 'satisfies CosmoMetadata');
+          assertContains(adhoc.out, '"sourceHash": "');
           assert(
             readFileSync(adhocPath, 'utf8') === text,
             'ad-hoc classes output differs from the file mode',

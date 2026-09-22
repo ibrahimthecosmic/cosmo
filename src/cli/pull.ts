@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import postgres from 'postgres';
 import { nearestName } from '../client/context.ts';
+import { renderCache } from './cache.ts';
 import { CliError } from './config.ts';
 import {
   introspectInherited,
@@ -109,7 +110,7 @@ export async function pull(options: PullOptions): Promise<void> {
       entryImportPath = options.basePath;
       cachePath = options.basePath.replace(/\.ts$/, '.meta.json');
     }
-    writeFileSync(cachePath, JSON.stringify(emitted.cache, null, 2) + '\n');
+    writeFileSync(cachePath, renderCache(emitted.cache));
     options.log(
       `cosmo pull: ${emitted.models.length} models, ` +
         `${Object.keys(emitted.cache.enums).length} enums → ` +

@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "sourceHash": "workers-smoke",
+  "models": {
+    "gadget": {
+      "kind": "table",
+      "schema": "public",
+      "table": "gadgets",
+      "primaryKey": ["id"],
+      "columns": {
+        "id": {
+          "column": "id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        },
+        "name": {
+          "column": "name",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        }
+      },
+      "uniques": {},
+      "relations": {},
+      "replicaIdentity": "default"
+    }
+  },
+  "enums": {}
+}

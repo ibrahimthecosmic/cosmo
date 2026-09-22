@@ -148,8 +148,9 @@ export type EnumMeta =
     baseType: string;
   };
 
-/** The artifact envelope. `generate` emits one const `satisfies CosmoMetadata`;
- * `createClient` validates it once and caches the parsed form. */
+/** The artifact envelope. `generate` writes it as JSON beside a module that
+ * exports it as `metadata`; `createClient` validates it once and caches the
+ * parsed form. */
 export type CosmoMetadata = {
   /** Format version; the runtime rejects majors it doesn't support. */
   version: 1;

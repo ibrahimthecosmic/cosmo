@@ -217,6 +217,71 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## The artifact's data and the cache, as JSON (backlog B76 + B77, 2026-09-22)
+
+The two artifact-size items from the large-schema lens, in one branch because
+they share a renderer. The full account, numbers included, is in
+`plans/backlog.md` B76 and B77 and in `specs/metadata.md` "Artifact form"; the
+short version:
+
+- **`generate` writes `cosmo.metadata.json` beside `cosmo.metadata.ts`**, and
+  the module imports it with `with { type: 'json' }`, casts it
+  (`as unknown as CosmoMetadata`) and re-exports `Models`. User code imports the
+  same module as before. On a 200-table schema the import went from 128–180 ms
+  to 8–10 ms on Deno cold, from ~75 ms to ~5 ms on Node (beyond the ~48 ms any
+  first `.ts` import costs there), and from 34 ms to 4–9 ms on Bun.
+- **Both JSON files are in the layout `deno fmt` keeps** (`src/cli/json.ts`).
+  The filed fixes for both items were compact JSON; `deno fmt` expands it again,
+  and it runs over `examples/` in CI and over any Deno consumer's tree. That was
+  put to the user, who chose the fmt-stable layout **plus** B77's content trim.
+- **`cacheVersion: 2`** writes a column's `nullable`/`auto`/`generated` only
+  when true: 804 → 577 KB at 200 tables. `parseCache` reads both versions and
+  restores absent flags as `false`, so nothing downstream changed.
+
+Decisions the specs don't pin:
+
+- **The data file has no name of its own.** It is the module's path with `.json`
+  for `.ts`/`.mts`/`.cts` — no flag, no `cosmo.json` key — the way the
+  introspection cache is named after the base. The one collision that makes
+  possible (`--metadata models.base.meta.ts` would write over the cache) is
+  refused with the other output-path checks.
+- **`--check` order is module, data, classes**, and it names the first that
+  differs. A missing artifact is reported by the module's name (what the project
+  configured, and what `migrate`'s verdict has always said); a changed schema by
+  the data's, since the module does not move.
+- **Ad-hoc `generate` prints the data.** The module would import a file that
+  does not exist; the JSON is what one pipes into `jq`.
+- **`loadMetadata` is unchanged.** It imports the module, which works for the
+  new form and for a pre-B76 artifact alike — `seed` and `subscription-setup`
+  ran on Node, Deno and Bun against `examples/tasks` with the new one.
+- **The cache's writer and reader moved into `src/cli/cache.ts`** (`renderCache`
+  / `parseCache`) — until now it held only the types, and the parse lived in
+  `generate.ts`.
+- **`renderValue` is gone.** The TS-literal renderer had no other caller.
+
+How it was measured, for the next time: a SQL generator for 200 tables of 13–16
+columns (text, enum, numeric, jsonb, `text[]`, uuid, timestamptz) chained by
+`parent_id` and fanned out by `owner_id` to the first table — 298 FKs — loaded
+into a scratch database on the 5433 container, then `pull` and `generate` from
+the repo's source into a scratch project. Import cost is a fresh `DENO_DIR` per
+run for Deno cold, `node`/`bun` on the same `performance.now()` around a dynamic
+`import()`; `tsc --extendedDiagnostics` on a module that imports only the
+artifact (a consumer importing `Models` too spends 5 s checking the entry, which
+drowns the difference). Node's fixed first-`.ts` cost was measured on a one-line
+module.
+
+Two environment facts found on the way, neither a regression:
+
+- **`deno task check` in an example fails through the local-checkout symlink**
+  (`node_modules/cosmo -> <repo>`) with TS2307 on `dist/types/mod.ts`: Deno
+  applies its npm `.d.ts` resolution only to a package that really lives under
+  `node_modules`, and the symlink's target does not. Against the pinned install
+  it passes, with the new artifact. `tsc`, `generate --check` and running the
+  examples on all three runtimes work through the symlink.
+- **`deno fmt` inside `tests/workers/` picks up no config** (already in the
+  harness notes): check the new `cosmo.metadata.json` fixture there with
+  `--config deno.json`.
+
 ## What the CLI and `$transaction` took on trust (backlog B72, 2026-09-21)
 
 The last of the intake family. B64–B71 checked what comes in through a query,

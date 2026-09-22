@@ -20,6 +20,7 @@ snippets against this schema.
 | `src/models.base.meta.json` | `cosmo pull`     | Introspection cache `generate` reads — commit it.             |
 | `src/models.ts`             | you              | Entry file: public names + the semantics the DB cannot know.  |
 | `src/cosmo.metadata.ts`     | `cosmo generate` | The artifact `createClient` consumes — commit it.             |
+| `src/cosmo.metadata.json`   | `cosmo generate` | The artifact's data, which that module imports — commit it.   |
 | `src/custom.ts`             | you              | Resolver + SQL expression behind the two custom columns.      |
 | `src/seed.ts`               | you              | The module `cosmo seed` runs — rows, not client wiring.       |
 | `src/main.ts`               | you              | The app.                                                      |
@@ -70,7 +71,7 @@ pnpm exec cosmo migrate new add_tags   # scaffold migrations/<timestamp>_add_tag
 pnpm exec cosmo migrate       # apply it; `pull` runs afterwards on its own
 pnpm exec cosmo pull          # DB → src/models.base.ts (+ cache, + entry stubs for new tables)
 #   edit src/models.ts        # rename, extend, elect soft-delete, declare translations…
-pnpm exec cosmo generate      # models → src/cosmo.metadata.ts
+pnpm exec cosmo generate      # models → src/cosmo.metadata.ts + .json
 pnpm run check                # tsc --noEmit + `cosmo generate --check` (fails if the artifact is stale)
 deno task check               # the same type-check under Deno
 ```

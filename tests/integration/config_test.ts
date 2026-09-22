@@ -271,8 +271,16 @@ test('config: generate runs fully config-driven', async () => {
       join(dir, 'out', 'cosmo.metadata.ts'),
       'utf8',
     );
-    assertContains(metadataText, "table: 'gadgets',");
-    // The Models re-export points back up out of the metadata directory.
+    // The data sits beside the module that imports it…
+    assertContains(
+      readFileSync(join(dir, 'out', 'cosmo.metadata.json'), 'utf8'),
+      '"table": "gadgets",',
+    );
+    assertContains(
+      metadataText,
+      "import data from './cosmo.metadata.json' with { type: 'json' };",
+    );
+    // …and the Models re-export points back up out of the metadata directory.
     assertContains(metadataText, "from '../db/models.ts';");
     rmSync(dir, { recursive: true });
   });
@@ -348,7 +356,10 @@ test('config: the publication name reaches the client (backlog B48)', async () =
 
     // `generate` records the configured name in the artifact.
     const mdPath = join(dir, 'out', 'cosmo.metadata.ts');
-    assertContains(readFileSync(mdPath, 'utf8'), "publication: 'app_pub',");
+    assertContains(
+      readFileSync(join(dir, 'out', 'cosmo.metadata.json'), 'utf8'),
+      '"publication": "app_pub",',
+    );
 
     // The client is told nothing about the publication and still finds it:
     // one name, configured once.
@@ -392,18 +403,18 @@ test('config: no configured publication leaves the artifact silent', async () =>
     });
     assert((await runCli(['pull'], { cwd: dir })).code === 0, 'pull');
     assert((await runCli(['generate'], { cwd: dir })).code === 0, 'generate');
-    const text = readFileSync(join(dir, 'out', 'cosmo.metadata.ts'), 'utf8');
+    const text = readFileSync(join(dir, 'out', 'cosmo.metadata.json'), 'utf8');
     // The field is absent, not 'cosmo': the artifact never claims a name the
     // project did not choose, so an existing artifact is not drift.
-    assert(!text.includes('publication:'), 'no publication key');
+    assert(!text.includes('"publication"'), 'no publication key');
     // …and the flag can still supply one without a config entry.
     const flagged = await runCli(['generate', '--publication', 'from_flag'], {
       cwd: dir,
     });
     assert(flagged.code === 0, `generate --publication failed: ${flagged.err}`);
     assertContains(
-      readFileSync(join(dir, 'out', 'cosmo.metadata.ts'), 'utf8'),
-      "publication: 'from_flag',",
+      readFileSync(join(dir, 'out', 'cosmo.metadata.json'), 'utf8'),
+      '"publication": "from_flag",',
     );
     rmSync(dir, { recursive: true });
   });

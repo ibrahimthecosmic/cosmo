@@ -1,12 +1,14 @@
 // The introspection cache (`models.base.meta.json`) — written by `pull`
 // alongside the base file, read by `generate` so metadata generation works
 // offline (specs/cli.md). CLI-internal: committed for reproducibility, but
-// only `cosmo.metadata.ts` is public contract.
+// only the metadata artifact is public contract.
 import type {
   DecodeFamily,
   EnumMeta,
   ReplicaIdentity,
 } from '../types/metadata.ts';
+import { CliError } from './config.ts';
+import { renderJson } from './json.ts';
 
 export interface CacheColumn {
   column: string;
@@ -56,9 +58,61 @@ export interface CacheModel {
 }
 
 export interface PullCache {
-  cacheVersion: 1;
+  /** 2 leaves a column's unset flags out of the file; 1 wrote all three.
+   * Both parse to the same value. */
+  cacheVersion: 1 | 2;
   /** Keyed by emitted enum type name. */
   enums: Record<string, EnumMeta>;
   /** Keyed by base interface name (`XBase`). */
   models: Record<string, CacheModel>;
+}
+
+/** The cache as `pull` writes it: `renderJson`'s layout, and no column flag
+ * that is `false` (format 2, backlog B77). A column carries three flags and
+ * almost every one is unset: at 200 tables, writing them all was 804 KB of
+ * cache beside a 156 KB base file, and leaving the unset ones out is 577. */
+export function renderCache(cache: PullCache): string {
+  const models = Object.fromEntries(
+    Object.entries(cache.models).map(([key, model]) => [key, {
+      ...model,
+      columns: Object.fromEntries(
+        Object.entries(model.columns).map(([property, column]) => [
+          property,
+          Object.fromEntries(
+            Object.entries(column).filter(([, value]) => value !== false),
+          ),
+        ]),
+      ),
+    }]),
+  );
+  return renderJson({ ...cache, cacheVersion: 2, models });
+}
+
+/** Parse a cache file `path` holds. Every object is prototype-less, because
+ * every lookup into the cache is keyed by a name the database chose:
+ * `columns['toString']` on a plain object answers with `Object.prototype`'s
+ * method (backlog B50, `specs/metadata.md`). A format-2 column's absent
+ * flags come back `false`, so no reader sees the difference. */
+export function parseCache(text: string, path: string): PullCache {
+  const parsed = JSON.parse(
+    text,
+    (_key, value) =>
+      typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? Object.assign(Object.create(null), value)
+        : value,
+  ) as PullCache;
+  if (parsed.cacheVersion !== 1 && parsed.cacheVersion !== 2) {
+    throw new CliError(
+      `cosmo: unsupported introspection cache version in ${path} — ` +
+        `re-run \`cosmo pull\``,
+    );
+  }
+  for (const model of Object.values(parsed.models)) {
+    for (const column of Object.values(model.columns)) {
+      column.nullable ??= false;
+      column.auto ??= false;
+      column.generated ??= false;
+    }
+  }
+  return parsed;
 }
