@@ -737,9 +737,9 @@ and the client reads it through an index built once per registry.
   `TableIndex<M> extends Record<Id, infer K> ? K : never` is one property
   lookup: **95.6K**. The general form, worth carrying to any type that indexes a
   generated map: **making an indexed access total is not free, and the cost is
-  per lookup.** The first spelling was written from the handoff's design and
-  looked right; only the bench said otherwise, which is the same lesson the
-  type-cost round left — measure the headline number before writing it down.
+  per lookup.** The first spelling was written from the design notes and looked
+  right; only the bench said otherwise, which is the same lesson the type-cost
+  round left — measure the headline number before writing it down.
 - **A near miss on the way.** The design's drafted code did not parse: in
   `Ref extends (table: never) => infer Id extends string ? … : …` the function
   type's return swallows the conditional's own `?`. Spelled in braces —
@@ -4386,8 +4386,16 @@ by design — structural (the stream consumer has no awaits/SQL), documented in
   (plus contrib `citext`/`ltree`, which the image ships): on a fresh container
   `docker exec cosmo-postgis apt-get install -y postgresql-16-pgvector`, then
   `docker restart cosmo-postgis` (the install refreshes the contrib `.so`s and
-  the running postmaster cannot load the newer ones).
+  the running postmaster cannot load the newer ones). **It does not restart with
+  the machine** — a suite that dies in every e2e file within a minute with
+  `ECONNREFUSED 127.0.0.1:5433` is the container being down, not a regression.
+  It also holds a leftover `cosmo_relay_cosmo_tasks` slot in
+  `cosmo_example_tasks` (the dogfood example, not the suite); leave it, and
+  leave the other non-`cosmo_e2e_*` databases beside it — the suite drops only
+  its own.
 - **deno**: any Deno ≥ 2.9 works (`npm i -g deno@2` was enough on a bare box).
+  On ibrahim's machine the `deno` on PATH is his own flow runtime, which wraps
+  it; `export PATH="$HOME/.flow/bin:$PATH"` is what makes `deno task …` resolve.
 - **pnpm install** needs the git-hosted postgres fork's build script allowed —
   `pnpm-workspace.yaml` (`allowBuilds: postgres: true`) is committed. Stale
   `node_modules` with typescript@7 breaks `extract.ts` (TS7 has no JS compiler

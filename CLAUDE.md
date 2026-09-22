@@ -161,6 +161,24 @@ Core mental model:
   `withRelations`); the client consumes `withRelations`; the other two are
   reserved for the runtime/codegen.
 
+## How work lands here
+
+**One item at a time, from the main checkout.** Take a backlog item or a
+milestone, branch in the main checkout (`git switch -c <branch>`), gate it,
+merge `--no-ff`, delete the branch. Worktrees are only for genuinely parallel
+work, and parallel work is the exception: every agent shares the one
+`cosmo-postgis` container and the e2e suite's `cosmo_e2e_*` scratch names are
+deterministic, so two gate runs at once collide and both fail in ways that look
+like real breakage. The Deno and Node suites share those names too — run them
+one after the other, never together.
+
+The gate before a merge is the toolchain list above: `deno task check`,
+`test:coverage` (the coverage gate is part of it), `pnpm test`, `deno lint`,
+`deno fmt`, `pnpm run build`, plus `check:docs` and `bench:types` when the
+change can move them. Record what a landed item did in its `plans/backlog.md`
+entry (or `plans/implementation-state.md` for milestone work) — the commit
+message carries the reasoning, those files carry the state.
+
 ## Conventions
 
 - Type layer stays type‑only: `export type` / `import type`, no runtime code.
