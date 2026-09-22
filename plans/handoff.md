@@ -10,8 +10,8 @@ open, and **B71**, **B70**, **B72**, **B76+B77** and **B78** after them: `main`
 carries drift-fixes, B79, read-intake, type-cost, **relay-ha** (`d505d59`),
 **B80** (`9d750fb`), **B68's relation half** (`5fc9c75`), **B74** (`4e972fd`),
 **B71** (`bc40d8c`), **B70** (`83dd8d1`), **B72** (`f41085a`), **B76+B77**
-(`217f2a7`) and **B78** (this branch). **It is not pushed**: `origin/main` is
-67+ commits behind, on purpose — pushing is the user's call (below). The fork
+(`217f2a7`) and **B78** (`08328c4`). **It is not pushed**: `origin/main` is 70
+commits behind, on purpose — pushing is the user's call (below). The fork
 (`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
 
 | item               | state                                                              |
@@ -24,7 +24,7 @@ carries drift-fixes, B79, read-intake, type-cost, **relay-ha** (`d505d59`),
 | B70 (bad options)  | **landed** — `createClient` checks its options and the artifact    |
 | B72 (CLI + tx)     | **landed** — the last of the intake family; see below              |
 | B76 + B77 (sizes)  | **landed** — the artifact's data and the cache as JSON; see below  |
-| B78 (verify)       | **landed** — `$verify()` + `verifySchema`; see below               |
+| B78 (verify)       | **merged** `08328c4` — `$verify()` + `verifySchema`; see below     |
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
