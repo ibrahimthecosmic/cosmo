@@ -141,3 +141,10 @@ cosmo generate --check        # the artifact matches the models
 
 `status` and `--dry-run` both run the full file validation, so a broken
 migration file fails a pull request before it reaches a database.
+
+A migration and the build that reads it are two deploys, and they can land in
+either order. `client.$verify()` is the check for that
+([Errors](errors.md#asking-first-instead-of-finding-out)): one catalog statement
+that says whether this build's artifact matches the database it just connected
+to, which is worth awaiting at boot or in a readiness probe when a release
+migrates.

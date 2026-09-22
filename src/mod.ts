@@ -19,6 +19,7 @@ export {
   NotNullViolationError,
   QueryCancelledError,
   SchemaDriftError,
+  SchemaMismatchError,
   UniqueViolationError,
   ValidationError,
   VersionConflictError,

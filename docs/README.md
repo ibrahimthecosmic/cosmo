@@ -16,7 +16,7 @@ you need the exact rule.
 | [The relay](relay.md)                               | `cosmo relay`: one replication slot per database fanned out to app instances; running it (a pair, for failover), pointing clients at it, resume vs reset. |
 | [Custom columns](custom-columns.md)                 | Batched app resolvers and SQL expressions: declaring, configuring, selecting, filtering, live-query cost.                                                 |
 | [Migrations](migrations.md)                         | `cosmo migrate`: SQL migration files, per-file transactions, the ledger's checks, adopting an existing DB.                                                |
-| [Errors](errors.md)                                 | The typed error classes: unique and foreign-key violations, not-found, concurrency failures, what passes through.                                         |
+| [Errors](errors.md)                                 | The typed error classes: unique and foreign-key violations, not-found, concurrency failures, schema drift and the `$verify()` check, what passes through. |
 | [Observability](observability.md)                   | The `onQuery` hook, `toSQL()` on every query, `$metrics()` counters for statements, cache and live queries.                                               |
 | [Raw SQL](raw-sql.md)                               | `$sql` predicates and order expressions inside typed queries; `$raw` typed reads over your own `SELECT`; what stays `$execute`.                           |
 | [Opaque columns and vectors](extensible-scalars.md) | Types cosmo has no family for: the `Opaque` pass-through, typed codecs, and pgvector `Vector` distance queries.                                           |

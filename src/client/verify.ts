@@ -1,0 +1,296 @@
+// Schema verification (specs/metadata.md "Schema verification"): compare the
+// metadata artifact against the database's own catalog, in one statement, and
+// report every way they disagree at once.
+//
+// This is the boot-time half of schema drift. The statement-level half is
+// `errors.ts#schemaDrift`: a 42703 / 42P01 raised by a statement cosmo
+// compiled, which is what an app hits today — on whichever query happens to
+// touch the moved column, long after the deploy that moved it. Here the
+// question is asked up front, by `createClient({ verifySchema: true })` or by
+// `client.$verify()`, and answered for the whole artifact.
+//
+// The catalog, not `information_schema`. Both were probed against the test
+// server: `information_schema.columns` does not report materialized-view
+// columns at all (cosmo has a `materializedView` model kind, which would read
+// as a missing relation), and it hides every column the connecting role has
+// no privilege on (a least-privilege app role saw one of two columns, so
+// every other column of its own tables would read as dropped). `pg_attribute`
+// answers for every relkind and does not depend on privileges — and `pull`
+// read the same catalog through the same `format_type()` to write the
+// artifact, so both sides of the comparison come from one source.
+import type { Sql } from 'postgres';
+import type { SchemaDifference } from '../types/client.ts';
+import { SchemaMismatchError } from './errors.ts';
+import type { RuntimeModel, RuntimeSchema } from './schema.ts';
+
+/** One column the database actually has, as the catalog statement reports
+ * it. */
+export interface CatalogColumn {
+  schema: string;
+  table: string;
+  column: string;
+  /** `format_type(atttypid, atttypmod)` — the spelling `pull` recorded. */
+  type: string;
+}
+
+/** One column the artifact declares on a relation. Two shapes, and the
+ * pairing is the point: a property's column carries the type to compare
+ * against the catalog, and the two i18n wiring columns (`lang`, the parent
+ * key) carry neither a property that names them nor a type the artifact
+ * records — so a type difference always has a property to report. */
+type ExpectedColumn =
+  | {
+    column: string;
+    /** What names it in a message: `comment.body`. */
+    declared: string;
+    prop: string;
+    /** The artifact's `pgType`. */
+    pgType: string;
+  }
+  | {
+    column: string;
+    /** `article's i18n lang column` — the role, since no property spells
+     * it. */
+    declared: string;
+    prop?: undefined;
+    pgType?: undefined;
+  };
+
+/** One relation the artifact declares, with every column it puts on it. */
+export interface Expectation {
+  /** `schema.table`. */
+  key: string;
+  schema: string;
+  table: string;
+  model: string;
+  /** The tail of "the artifact declares …" in a missing-relation message. */
+  declared: string;
+  columns: ExpectedColumn[];
+}
+
+/** Every relation the artifact names, with the columns it declares on each,
+ * in artifact order: each model's own table, then its i18n shadow table.
+ *
+ * A translated column is declared on the parent model and stored on the
+ * shadow table (specs/i18n.md), so `shadowProps` — which the schema built
+ * once, tsvectors over translated sources included — is what routes each
+ * column to the relation it actually sits on. A Custom column sits on
+ * neither: `app` resolves in the application and `sql` is an expression, and
+ * `generate` writes both with an empty `column` and `pgType`. */
+export function expectationsOf(schema: RuntimeSchema): Expectation[] {
+  const expectations: Expectation[] = [];
+  for (const model of Object.values(schema.models)) {
+    const { meta } = model;
+    const own: Expectation = {
+      key: `${meta.schema}.${meta.table}`,
+      schema: meta.schema,
+      table: meta.table,
+      model: model.key,
+      declared: `model ${model.key} on it`,
+      columns: [],
+    };
+    expectations.push(own);
+    const shadow = shadowExpectation(model);
+    if (shadow !== undefined) expectations.push(shadow);
+    for (const [prop, column] of Object.entries(meta.columns)) {
+      if (column.custom !== undefined) continue;
+      const on = model.shadowProps.has(prop) ? shadow! : own;
+      on.columns.push({
+        column: column.column,
+        prop,
+        declared: `${model.key}.${prop}`,
+        pgType: column.pgType,
+      });
+    }
+  }
+  return expectations;
+}
+
+/** The shadow table's own expectation: the two wiring columns every i18n
+ * join spells (`lang`, the parent key), which no property names, plus
+ * whatever translated columns the walk above routes onto it. */
+function shadowExpectation(model: RuntimeModel): Expectation | undefined {
+  const { i18n } = model.meta;
+  if (i18n === undefined) return undefined;
+  const wiring = (column: string, what: string): ExpectedColumn => ({
+    column,
+    declared: `${model.key}'s i18n ${what} column`,
+  });
+  return {
+    key: `${i18n.schema}.${i18n.table}`,
+    schema: i18n.schema,
+    table: i18n.table,
+    model: model.key,
+    declared: `model ${model.key}'s translations on it`,
+    columns: [
+      wiring(i18n.langColumn, 'lang'),
+      wiring(i18n.parentColumn, 'parent'),
+    ],
+  };
+}
+
+/** `format_type()` qualifies a type name only when the type is not visible
+ * on the connecting session's `search_path`, so one session spells a column
+ * `public.citext` and another spells the same column `citext`. `pull` and
+ * the client need not connect alike, so a qualifier on either side is
+ * compared away: the cost is that a type moved between schemas under one
+ * name reads as unchanged, which is rarer than the false alarm it prevents
+ * — and a boot check that cries wolf is one nobody turns on. */
+function sameType(expected: string, actual: string): boolean {
+  return expected === actual || unqualify(expected) === unqualify(actual);
+}
+
+function unqualify(type: string): string {
+  return type.replace(/^(?:"[^"]*"|[^". (]+)\./, '');
+}
+
+/** Every difference between what the artifact declares and what the catalog
+ * rows report, in artifact order. Pure — the statement is the caller's. */
+export function diff(
+  expectations: readonly Expectation[],
+  rows: readonly CatalogColumn[],
+): SchemaDifference[] {
+  const found = new Map<string, Map<string, string>>();
+  for (const row of rows) {
+    const key = `${row.schema}.${row.table}`;
+    let columns = found.get(key);
+    if (columns === undefined) {
+      columns = new Map();
+      found.set(key, columns);
+    }
+    columns.set(row.column, row.type);
+  }
+  const differences: SchemaDifference[] = [];
+  for (const expected of expectations) {
+    const columns = found.get(expected.key);
+    if (columns === undefined) {
+      // Every column of a relation that is gone is the same one fact.
+      differences.push({
+        kind: 'relation',
+        model: expected.model,
+        relation: expected.key,
+        message:
+          `the database has no relation "${expected.key}" (the artifact declares ${expected.declared})`,
+      });
+      continue;
+    }
+    for (const column of expected.columns) {
+      const actual = columns.get(column.column);
+      const at = `${expected.key}.${column.column}`;
+      if (actual === undefined) {
+        differences.push({
+          kind: 'column',
+          model: expected.model,
+          relation: expected.key,
+          ...(column.prop === undefined ? {} : { prop: column.prop }),
+          column: column.column,
+          message:
+            `the database has no column "${column.column}" on ${expected.key} (the artifact declares ${column.declared})`,
+        });
+        continue;
+      }
+      if (column.pgType === undefined || sameType(column.pgType, actual)) {
+        continue;
+      }
+      differences.push({
+        kind: 'type',
+        model: expected.model,
+        relation: expected.key,
+        prop: column.prop,
+        column: column.column,
+        expected: column.pgType,
+        actual,
+        message:
+          `${at} is "${actual}" in the database, "${column.pgType}" in the artifact (${column.declared})`,
+      });
+    }
+  }
+  return differences;
+}
+
+/** The one catalog statement: every column of every relation the artifact
+ * names, in one round trip. `pg_attribute` is read directly — see the module
+ * header for why not `information_schema`. It is neither reported to
+ * `onQuery` nor counted in `$metrics()`: both are about the statements cosmo
+ * compiles for a model, and the live engine's publication checks sit outside
+ * them for the same reason (specs/observability.md). */
+async function readCatalog(
+  sql: Sql,
+  expectations: readonly Expectation[],
+): Promise<CatalogColumn[]> {
+  const schemas = expectations.map((expectation) => expectation.schema);
+  const tables = expectations.map((expectation) => expectation.table);
+  return await sql<CatalogColumn[]>`
+    select n.nspname as "schema",
+           c.relname as "table",
+           a.attname as "column",
+           pg_catalog.format_type(a.atttypid, a.atttypmod) as "type"
+    from pg_catalog.pg_attribute a
+      join pg_catalog.pg_class c on c.oid = a.attrelid
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+    where a.attnum > 0
+      and not a.attisdropped
+      and (n.nspname, c.relname) in (
+        select * from unnest(${schemas}::text[], ${tables}::text[])
+      )
+  `;
+}
+
+/** Run the check: read the catalog, compare, and raise
+ * `SchemaMismatchError` carrying every difference when there is one. This is
+ * `client.$verify()`, and the body of the check `verifySchema: true` runs at
+ * `createClient`. */
+export async function verifySchema(
+  sql: Sql,
+  schema: RuntimeSchema,
+): Promise<void> {
+  const expectations = expectationsOf(schema);
+  const differences = diff(expectations, await readCatalog(sql, expectations));
+  if (differences.length > 0) throw new SchemaMismatchError(differences);
+}
+
+/** The `verifySchema: true` check as every statement of the client sees it
+ * (specs/metadata.md "Schema verification"). One check per client, started
+ * at `createClient` and shared by every scope — `open` is what keeps the
+ * gate a field read once it has settled, instead of an await per statement
+ * for the life of the client. */
+export interface Verification {
+  /** Rejects with `SchemaMismatchError`, and only with that: a check that
+   * could not be made is not a mismatch (see `startVerification`). */
+  ready: Promise<void>;
+  /** The check is behind us — it passed, or it could not be made. False
+   * for the life of a client whose check found a mismatch, so that client's
+   * every statement keeps waiting on a promise that keeps rejecting. */
+  open: boolean;
+}
+
+/** Start the one check a `verifySchema: true` client makes, at
+ * `createClient`, and hand back the gate its statements wait on.
+ *
+ * A mismatch holds the client shut: every statement rejects with it, and it
+ * stays that way — the artifact is fixed at module import, so the answer
+ * cannot change under a running client. **Any other failure opens the
+ * gate.** The database being unreachable, or the catalog read being refused,
+ * is not evidence of drift, and a client that swallowed a boot-time
+ * connection blip would answer every later statement with that stale error
+ * instead of doing the work; the statement that follows meets the same
+ * failure on its own, and reports it as its own.
+ *
+ * Nothing awaits `ready` until a statement does, which on Node is an
+ * unhandled rejection at the next tick — so the rejection is claimed here,
+ * at the source, and the gate re-raises it for each statement. */
+export function startVerification(
+  sql: Sql,
+  schema: RuntimeSchema,
+): Verification {
+  const verification: Verification = {
+    open: false,
+    ready: verifySchema(sql, schema).catch((error: unknown) => {
+      if (error instanceof SchemaMismatchError) throw error;
+    }).then(() => {
+      verification.open = true;
+    }),
+  };
+  verification.ready.catch(() => {});
+  return verification;
+}

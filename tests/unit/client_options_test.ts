@@ -227,6 +227,13 @@ test('client options: every member carries the container its key means', () => {
       'cosmo: createClient: `cache` must be an object, got true',
     ],
     [
+      // The check is opt-in and nothing else turns it on, so a value that is
+      // not a boolean is a check the caller believes is running (B78).
+      "verifySchema: 'true'",
+      { connection: URL, metadata: METADATA, verifySchema: 'true' },
+      'cosmo: createClient: `verifySchema` must be true or false, got "true"',
+    ],
+    [
       "cache.shadow: 'yes'",
       { connection: URL, metadata: METADATA, cache: { shadow: 'yes' } },
       'cosmo: createClient: `cache.shadow` must be true or false, got "yes"',

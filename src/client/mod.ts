@@ -47,6 +47,11 @@ import {
   RelayTransport,
   validateRelayOptions,
 } from './relay.ts';
+import {
+  startVerification,
+  type Verification,
+  verifySchema,
+} from './verify.ts';
 
 export {
   CheckViolationError,
@@ -61,6 +66,7 @@ export {
   NotNullViolationError,
   QueryCancelledError,
   SchemaDriftError,
+  SchemaMismatchError,
   UniqueViolationError,
   ValidationError,
   VersionConflictError,
@@ -167,6 +173,20 @@ export interface ClientOptionsBase<
    * with 512 entries; `{ statements: false }` turns it off, `shadow: true`
    * verifies every hit against a fresh compile. */
   cache?: CacheClientOptions;
+  /** Check the artifact against the database at connect
+   * (specs/metadata.md "Schema verification"): one `pg_catalog` statement
+   * for the tables the artifact declares, and every statement of this
+   * client waits for its answer. A mismatch rejects them all with
+   * `SchemaMismatchError` naming every difference, instead of letting the
+   * first query that happens to touch a moved column report a SQL alias.
+   * Off by default, and never turned on by an environment: reading one
+   * means a runtime API, `src/client` holds none by design (they live in
+   * `src/runtime/`), and workerd has no ambient environment at all — so a
+   * check that appeared in some deployments and not others would be worse
+   * than none.
+   * `client.$verify()` is the same check, on demand — what a boot sequence
+   * or a readiness probe awaits. */
+  verifySchema?: boolean;
   /** The query hook (specs/observability.md): called once per statement
    * cosmo dispatches, after it settles, with model, verb, SQL text,
    * parameters, duration, row count and the (mapped) error. Read-only — it
@@ -333,6 +353,12 @@ export function createClient<
     (options.scalars ?? {}) as unknown as RuntimeScalarsConfig,
   );
   const defaultLang = options.defaultLang;
+  // The one check, started here and awaited by every statement
+  // (specs/metadata.md "Schema verification"). On the primary: a standby is
+  // a copy of it, and DDL reaches one through the same WAL.
+  const verify: Verification | undefined = options.verifySchema === true
+    ? startVerification(sql, schema)
+    : undefined;
   const counters = newCounters();
   const onQuery = options.onQuery;
   const engine = new LiveEngine(sql, schema, {
@@ -387,6 +413,7 @@ export function createClient<
     counters,
     onQuery,
     readers,
+    verify,
   };
   const live: LiveContext = {
     engine,
@@ -429,6 +456,7 @@ export function createClient<
         readers: route,
         transaction,
         readCache,
+        verify,
       },
       live,
     );
@@ -447,6 +475,13 @@ export function createClient<
     selfWrite,
     counters,
   );
+  // $verify (specs/metadata.md "Schema verification"): the same check
+  // `verifySchema` makes, run on demand and reported to the caller. Always
+  // present — whether it is worth asking is the caller's call, not a
+  // function of how the client was configured — and always a fresh read: it
+  // is what a readiness probe calls, and the answer is a fact about the
+  // database right now.
+  client.$verify = (): Promise<void> => verifySchema(sql, schema);
   // $metrics (specs/observability.md): a fresh snapshot of the shared
   // counters, the cache's stats and the live registration count.
   client.$metrics = (): Metrics =>

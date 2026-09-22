@@ -1,0 +1,312 @@
+// specs/metadata.md "Schema verification": what the check expects of the
+// database, and every difference it reports — over the unit fixture, with
+// catalog rows hand-built in the shape the one statement returns. The e2e
+// half (`tests/integration/verify_test.ts`) runs the statement itself.
+import { test } from '../runtime.ts';
+import { assert, assertEq, METADATA, SCHEMA, schemaFor } from './util.ts';
+import type { CatalogColumn } from '../../src/client/verify.ts';
+import { diff, expectationsOf } from '../../src/client/verify.ts';
+import { SchemaMismatchError } from '../../src/client/errors.ts';
+import type { CosmoMetadata } from '../../src/types/metadata.ts';
+
+/** Every column the fixture's artifact declares, as the catalog would
+ * report it if the database matched exactly — the baseline each case below
+ * takes one thing away from. */
+function catalog(): CatalogColumn[] {
+  return expectationsOf(SCHEMA).flatMap((expectation) =>
+    expectation.columns.map((column) => ({
+      schema: expectation.schema,
+      table: expectation.table,
+      column: column.column,
+      // The wiring columns carry no type to compare; the catalog still has
+      // one, and it is never read.
+      type: column.pgType ?? 'text',
+    }))
+  );
+}
+
+const messages = (rows: CatalogColumn[]) =>
+  diff(expectationsOf(SCHEMA), rows).map((difference) => difference.message);
+
+test('verify: a database that matches the artifact has no differences', () => {
+  assertEq(messages(catalog()), [], 'in sync');
+  // Extra relations and extra columns are not differences: the artifact is
+  // a subset of the database by design — `pull` selects the tables it was
+  // pointed at, and nothing says the schema holds nothing else.
+  const extra = catalog();
+  extra.push({
+    schema: 'public',
+    table: 'audit_log',
+    column: 'id',
+    type: 'integer',
+  });
+  extra.push({
+    schema: 'public',
+    table: 'users',
+    column: 'last_seen',
+    type: 'timestamp with time zone',
+  });
+  assertEq(messages(extra), [], 'a wider database');
+});
+
+test('verify: what the artifact declares, per relation', () => {
+  const expectations = expectationsOf(SCHEMA);
+  const keys = expectations.map((expectation) => expectation.key);
+  assertEq(
+    keys,
+    [
+      'public.users',
+      'public.posts',
+      'public.tags',
+      'public.post_tags',
+      'public.articles',
+      // The shadow table follows its parent, and is its own relation.
+      'public.article_i18n',
+      'public.notes',
+      'public.documents',
+      'public.memos',
+    ],
+    'every relation, in artifact order',
+  );
+  const article = expectations.find((one) => one.key === 'public.articles')!;
+  const shadow = expectations.find((one) => one.key === 'public.article_i18n')!;
+  // `title` is translated (specs/i18n.md): declared on the parent model,
+  // stored on the shadow table, and expected there.
+  assertEq(
+    article.columns.map((column) => column.column),
+    ['id', 'slug'],
+    "the parent's own columns",
+  );
+  assertEq(
+    shadow.columns.map((column) => column.column),
+    ['lang', 'article_id', 'title'],
+    'the wiring columns, then the translated ones',
+  );
+  assertEq(shadow.model, 'article', "the shadow's model");
+});
+
+test('verify: a missing relation is one difference, not one per column', () => {
+  const rows = catalog().filter((row) => row.table !== 'posts');
+  assertEq(
+    messages(rows),
+    [
+      'the database has no relation "public.posts" (the artifact declares model post on it)',
+    ],
+    'the dropped table',
+  );
+  const shadow = catalog().filter((row) => row.table !== 'article_i18n');
+  assertEq(
+    messages(shadow),
+    [
+      `the database has no relation "public.article_i18n" (the artifact declares model article's translations on it)`,
+    ],
+    'the dropped shadow table',
+  );
+});
+
+test('verify: a missing column names the property that declares it', () => {
+  const rows = catalog().filter((row) =>
+    !(row.table === 'posts' && row.column === 'author_id')
+  );
+  const [difference, ...rest] = diff(expectationsOf(SCHEMA), rows);
+  assertEq(rest, [], 'one difference');
+  assertEq(difference.kind, 'column', 'the kind');
+  assertEq(difference.model, 'post', 'the model');
+  assertEq(difference.prop, 'authorId', 'the property');
+  assertEq(difference.column, 'author_id', 'the database column');
+  assertEq(difference.relation, 'public.posts', 'where it should be');
+  assertEq(
+    difference.message,
+    'the database has no column "author_id" on public.posts (the artifact declares post.authorId)',
+    'the message',
+  );
+});
+
+test('verify: the i18n wiring columns are named for what they are', () => {
+  const rows = catalog().filter((row) =>
+    !(row.table === 'article_i18n' &&
+      (row.column === 'lang' || row.column === 'article_id'))
+  );
+  const differences = diff(expectationsOf(SCHEMA), rows);
+  assertEq(
+    differences.map((difference) => difference.message),
+    [
+      `the database has no column "lang" on public.article_i18n (the artifact declares article's i18n lang column)`,
+      `the database has no column "article_id" on public.article_i18n (the artifact declares article's i18n parent column)`,
+    ],
+    'both, named by their role',
+  );
+  // No property names them, so none is claimed.
+  assertEq(differences[0].prop, undefined, 'no property');
+});
+
+test('verify: a column whose type moved', () => {
+  const rows = catalog().map((row) =>
+    row.table === 'users' && row.column === 'email'
+      ? { ...row, type: 'character varying(255)' }
+      : row
+  );
+  const [difference, ...rest] = diff(expectationsOf(SCHEMA), rows);
+  assertEq(rest, [], 'one difference');
+  assertEq(difference.kind, 'type', 'the kind');
+  assertEq(difference.expected, 'text', 'what the artifact declares');
+  assertEq(difference.actual, 'character varying(255)', 'what the DB has');
+  assertEq(
+    difference.message,
+    'public.users.email is "character varying(255)" in the database, "text" in the artifact (user.email)',
+    'the message',
+  );
+});
+
+test('verify: a type qualified on one side only is the same type', () => {
+  // `format_type()` qualifies a name the session's search_path does not
+  // reach, so `pull` and the client can spell one type two ways.
+  const rows = catalog().map((row) =>
+    row.table === 'documents' && row.column === 'handle'
+      ? { ...row, type: 'public.citext' }
+      : row.table === 'documents' && row.column === 'path'
+      ? { ...row, type: '"my schema".ltree' }
+      : row
+  );
+  assertEq(messages(rows), [], 'qualified on the database side');
+  const artifact = schemaFor(qualified(METADATA));
+  assertEq(
+    diff(expectationsOf(artifact), catalog()).map((one) => one.message),
+    [],
+    'qualified on the artifact side',
+  );
+  // The qualifier is the leading name only: a parameter list is untouched,
+  // so a real change inside it is still reported.
+  const widened = catalog().map((row) =>
+    row.table === 'documents' && row.column === 'embedding'
+      ? { ...row, type: 'public.vector(4)' }
+      : row
+  );
+  assertEq(
+    messages(widened),
+    [
+      'public.documents.embedding is "public.vector(4)" in the database, "vector(3)" in the artifact (document.embedding)',
+    ],
+    'a widened vector',
+  );
+});
+
+/** The fixture with two of `document`'s types spelled schema-qualified. */
+function qualified(metadata: CosmoMetadata): CosmoMetadata {
+  const document = metadata.models.document;
+  return {
+    ...metadata,
+    models: {
+      ...metadata.models,
+      document: {
+        ...document,
+        columns: {
+          ...document.columns,
+          handle: { ...document.columns.handle, pgType: 'public.citext' },
+          path: { ...document.columns.path, pgType: '"my schema".ltree' },
+        },
+      },
+    },
+  };
+}
+
+test('verify: Custom columns are not expected in the database', () => {
+  const schema = schemaFor(withCustom(METADATA), {
+    memo: {
+      resolvers: { wordCount: { resolve: (rows: unknown[]) => rows } },
+      expressions: { excerpt: { sql: (sql: unknown) => sql } },
+    },
+  } as never);
+  const memo = expectationsOf(schema).find((one) =>
+    one.key === 'public.memos'
+  )!;
+  assert(
+    !memo.columns.some((column) =>
+      column.prop === 'wordCount' || column.prop === 'excerpt'
+    ),
+    'neither Custom column is expected',
+  );
+  // `generate` writes a Custom column with the property name as `column`
+  // and an empty `pgType`, so a check that did not skip them would report
+  // every one as missing.
+  assertEq(diff(expectationsOf(schema), catalog()), [], 'no differences');
+});
+
+/** The fixture's `memo` model with an app-resolved and a SQL Custom column
+ * (specs/custom-columns.md), as `generate` writes them. */
+function withCustom(metadata: CosmoMetadata): CosmoMetadata {
+  const memo = metadata.models.memo;
+  return {
+    ...metadata,
+    models: {
+      ...metadata.models,
+      memo: {
+        ...memo,
+        columns: {
+          ...memo.columns,
+          wordCount: {
+            column: 'wordCount',
+            pgType: '',
+            decode: 'number',
+            nullable: false,
+            auto: false,
+            generated: false,
+            custom: 'app',
+          },
+          excerpt: {
+            column: 'excerpt',
+            pgType: '',
+            decode: 'string',
+            nullable: false,
+            auto: false,
+            generated: false,
+            custom: 'sql',
+          },
+        },
+      },
+    },
+  };
+}
+
+test('verify: SchemaMismatchError lists the differences it carries', () => {
+  const rows = catalog().filter((row) =>
+    row.table !== 'posts' && !(row.table === 'users' && row.column === 'email')
+  );
+  const differences = diff(expectationsOf(SCHEMA), rows);
+  const error = new SchemaMismatchError(differences);
+  assert(error instanceof SchemaMismatchError, 'the class');
+  assertEq(error.name, 'SchemaMismatchError', 'the name');
+  assertEq(error.differences.length, 2, 'both differences ride along');
+  assertEq(
+    error.message,
+    'cosmo: the database does not match the metadata artifact (2 differences) — re-run `cosmo pull` + `cosmo generate`, or start this build against the schema it was generated from:\n' +
+      '  - the database has no column "email" on public.users (the artifact declares user.email)\n' +
+      '  - the database has no relation "public.posts" (the artifact declares model post on it)',
+    'the message',
+  );
+  // One reads as one.
+  assert(
+    new SchemaMismatchError(differences.slice(0, 1)).message.includes(
+      '(1 difference)',
+    ),
+    'singular',
+  );
+});
+
+test('verify: a message lists ten differences and counts the rest', () => {
+  // Everything gone: one difference per relation the artifact declares.
+  const differences = diff(expectationsOf(SCHEMA), []);
+  assertEq(differences.length, 9, 'one per relation');
+  const error = new SchemaMismatchError(differences);
+  const lines = error.message.split('\n');
+  assertEq(lines.length, 10, 'nine listed under the summary');
+  const twenty = new SchemaMismatchError([...differences, ...differences]);
+  const listed = twenty.message.split('\n');
+  assertEq(listed.length, 12, 'ten listed, then the count');
+  assertEq(
+    listed[11],
+    '  … and 8 more (every one is on `differences`)',
+    'the tail',
+  );
+  assertEq(twenty.differences.length, 18, 'all of them ride along');
+});

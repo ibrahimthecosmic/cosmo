@@ -30,6 +30,7 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 ```
 CosmoError
 ├── NotFoundError              a singular mutation, or a `connect`, matched no row
+├── SchemaMismatchError        `$verify()` found the database and the artifact disagreeing
 └── DatabaseError              a driver error cosmo mapped; `code` is the SQLSTATE
     ├── UniqueViolationError   23505
     ├── ForeignKeyError        23503
@@ -199,6 +200,72 @@ app on the new artifact. Deploy order is worth knowing here — an instance that
 is still running on the old artifact keeps compiling the old column until it is
 replaced, so a column a release drops is best dropped in the release _after_ the
 one that stops reading it.
+
+## Asking first, instead of finding out
+
+That error arrives at whichever query happens to touch the moved column, which
+may be minutes into a release. `client.$verify()` asks the question up front:
+one `pg_catalog` statement that checks every table and column the artifact
+declares, and every column's type, against the database this client is actually
+connected to.
+
+```ts
+import { SchemaMismatchError } from 'cosmo';
+
+try {
+  await client.$verify();
+} catch (error) {
+  if (error instanceof SchemaMismatchError) {
+    for (const difference of error.differences) {
+      difference.kind; // 'relation' | 'column' | 'type'
+      difference.model; // 'comment'
+      difference.prop; // 'content' (absent for a missing table)
+      difference.message;
+    }
+    error.message;
+    // cosmo: the database does not match the metadata artifact (2
+    // differences) — re-run `cosmo pull` + `cosmo generate`, or start this
+    // build against the schema it was generated from:
+    //   - the database has no column "content" on public.comments (the
+    //     artifact declares comment.content)
+    //   - the database has no relation "public.page_views" (the artifact
+    //     declares model pageView on it)
+  }
+}
+```
+
+It is a `CosmoError`, not a `DatabaseError`: no statement failed, so there is no
+SQLSTATE to read and no driver error under `cause`. Every difference is on
+`differences` — the check reports them all, rather than stopping at the first.
+
+Awaiting it at boot, or from a readiness probe, is the point: a process that
+started against the wrong schema says so before it serves anything. The same
+check can be made a property of the client instead:
+
+```ts
+const checked = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+    verifySchema: true,
+  },
+);
+```
+
+Then the check runs once at `createClient` and **every statement waits for it**
+— the first query fails with the mismatch instead of the alias message, and so
+does every query after it. It is off by default, and cosmo never turns it on by
+reading an environment variable: it runs on Node, Deno, Bun and workerd, and the
+last of those has no ambient environment to read — a default that depended on
+one would fire in some deployments and not others.
+
+Two things it deliberately does not do. Tables and columns your database has and
+the artifact does not are not differences — the artifact is a view of the
+schema, not an inventory of it. And a check that could not be made at all (the
+database was unreachable, the catalog read was refused) is not drift: the gate
+opens, and the query behind it reports whatever it meets on its own.
 
 ## What passes through
 

@@ -217,6 +217,62 @@ are choices. Smaller open items (friction, gaps, ideas) live in
    implemented and closed the same day as **M13** (below). RLS/session context
    stays cut (`specs/README.md`) and would need its own interview to re-open.
 
+## The schema check at the door (backlog B78, 2026-09-22)
+
+`client.$verify()` and `createClient({ verifySchema: true })`: one `pg_catalog`
+statement comparing the artifact to the database it is connected to, raising
+`SchemaMismatchError` with every difference. Contract in `specs/metadata.md`
+"Schema verification", classes in `specs/errors.md`, guide in `docs/errors.md`;
+`plans/backlog.md` B78 has the reasoning. What the build settled:
+
+- **Two surfaces, because the filed one cannot answer at boot.** `createClient`
+  is synchronous, so `verifySchema: true` can only _gate_ — the check runs at
+  construction and every statement waits on it (`execute.ts#runStatement` and
+  `runCursor`, the one place a cosmo statement is awaited, so no verb, stream,
+  mutation or live refresh escapes it). An app that serves no traffic yet learns
+  nothing from a gate, which is exactly the deployment-ordering case, so
+  `$verify()` is the awaited half. The gate keeps an `open` flag beside its
+  promise: once the check has settled the gate is a field read, not an await per
+  statement for the life of the client.
+- **A new error class, decided with the user.** `SchemaDriftError` is a
+  `DatabaseError` and its `code` (SQLSTATE) and `cause` (the driver's error) are
+  both required — neither exists when cosmo read the catalog and did the
+  comparing. The alternatives were inventing both or widening
+  `DatabaseError.cause` to `Error | undefined` for every mapped error, a
+  breaking type change for a feature nobody had asked for.
+  `SchemaMismatchError extends CosmoError` carries `differences` instead, the
+  way `ValidationError` carries `issues`, and the spec's future-work promise of
+  "the same `SchemaDriftError`" is superseded with its reason recorded in the
+  Decisions table.
+- **`pg_catalog`, not the filed `information_schema.columns`.** Probed, both
+  ways: `information_schema.columns` reports **no** materialized-view columns
+  (cosmo has that model kind — every one would read as a dropped relation), and
+  it is privilege-filtered (a role with `SELECT (id)` on a two-column table saw
+  one column, so the other would read as dropped). `pg_attribute` covers every
+  relkind, needs no privilege, and is the catalog `pull` itself read.
+- **Existence and type, not nullability.** `extract.ts#tsVectorColumn` hardcodes
+  `nullable: false`, and a generated column is nullable in the catalog unless
+  declared `NOT NULL` (probed) — so a nullability comparison would fire on every
+  schema with a full-text column, i.e. on the repo's own e2e fixture. Type
+  comparison stays: it is the `ALTER COLUMN … TYPE` case that no 42703 raises
+  and that B61 showed decoding silently wrong. `format_type()` qualifies a name
+  the session's `search_path` cannot reach, so a qualifier on either side is
+  compared away — a false alarm at boot would cost more than the schema-move
+  case it gives up.
+- **A failed check is not a mismatch.** Only `SchemaMismatchError` holds the
+  gate shut; anything else (the database unreachable, the catalog read refused)
+  opens it, because a client that swallowed a boot-time connection blip would
+  answer every later statement with that stale error. The e2e proves it the
+  honest way: a client built against a database that does not exist yet reports
+  `3D000` from its own statement, and reads normally once the database is
+  created under it.
+- **What it cost to be right about the shapes:** the check found **zero**
+  differences against the untouched e2e fixture on the first run — 23 relations,
+  124 columns, including a view, a materialized view, the i18n shadow table
+  (whose translated columns are declared on the parent model and expected on the
+  shadow), Custom columns that exist in no table, PostGIS, vector and enum
+  columns.
+
 ## The artifact's data and the cache, as JSON (backlog B76 + B77, 2026-09-22)
 
 The two artifact-size items from the large-schema lens, in one branch because
