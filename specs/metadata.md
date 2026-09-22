@@ -274,17 +274,99 @@ empty for one. The pass costs **0.8 ms at 200 tables and 2,400 columns, 74 µs a
 ten tables**, once, against the 0.77 ms the rest of `buildSchema` already cost
 at that size.
 
+### Schema verification
+
+```ts
+const client = createClient({ connection, metadata, verifySchema: true });
+await client.$verify();
+```
+
+The artifact is the database's shape as it was at `cosmo pull` time, and nothing
+had ever checked that claim against the database the client connects to. Drift
+surfaced at whichever statement first touched a moved column, as the
+`SchemaDriftError` `errors.md` maps — which is the right answer to the wrong
+question when the cause is deployment ordering ("my app booted on yesterday's
+artifact"). Both surfaces below ask the question up front, and answer it for the
+whole artifact at once (backlog B78):
+
+- **`client.$verify()`** runs the check on demand and resolves when the database
+  matches. It is always there, whatever the client was configured with — whether
+  the question is worth asking is the caller's call — and it is always a fresh
+  read, because it is what a boot sequence awaits and what a readiness probe
+  calls.
+- **`createClient({ verifySchema: true })`** runs it once, at `createClient`,
+  and **every statement of that client waits for the answer** before it
+  dispatches. `createClient` is synchronous and has nothing to throw from, so
+  the gate sits in the one place a cosmo statement is awaited
+  (`execute.ts#runStatement`, and the cursor walk beside it): the first query
+  reports the drift instead of the driver's alias message, and so does every
+  query after it. Off by default, and never turned on by an environment: a
+  client that read one would have to reach a runtime API, and `src/client` holds
+  none by design (they live in `src/runtime/`) — workerd has no ambient
+  environment to read at all, so the default would differ per runtime.
+
+**What it compares.** Every relation the artifact names — each model's
+`schema.table` and each translated model's i18n shadow table — must exist, and
+every column the artifact declares on it must exist with the type the artifact
+records. Nothing else:
+
+- A **missing relation** is one difference, not one per column it holds.
+- A **column's location** follows `i18n.md`: a translated column is declared on
+  the parent model and expected on the shadow table, tsvectors over translated
+  sources included. The shadow's two wiring columns (`lang`, the parent key) are
+  checked too, named by their role since no property spells them.
+- **Custom columns** (`custom-columns.md`) are expected nowhere: `app` resolves
+  in the application and `sql` is an expression, and `generate` writes both with
+  an empty `column` and `pgType`.
+- **A wider database is not drift.** Tables and columns the artifact does not
+  name are none of its business — `pull` selects what it was pointed at.
+- **Types** are compared as `format_type()` spells them, which is what `pull`
+  recorded. That function qualifies a name the session's `search_path` does not
+  reach, so `pull` and the client can spell one type two ways: a qualifier on
+  either side is compared away. The cost is that a type moved between schemas
+  under one name reads as unchanged, which is rarer than the false alarm it
+  prevents.
+- **Nullability is not compared.** `generate` records a generated `TsVector`
+  column as non-null whatever the catalog says (`extract.ts`, and the catalog
+  says nullable for every generated column not declared `NOT NULL`), so the
+  comparison would report a difference on every schema that has one.
+
+**`pg_catalog`, not `information_schema`.** Both were probed against the test
+server. `information_schema.columns` does not report materialized-view columns
+at all — cosmo has a `materializedView` model kind, so every such model would
+read as a missing relation — and it reports only the columns the connecting role
+has privileges on, so a least-privilege app role would see its own columns as
+dropped. `pg_attribute` answers for every relkind and does not depend on
+privileges, and `pull` read the same catalog through the same `format_type()`.
+
+**What a failure is.** A difference raises `SchemaMismatchError` (`errors.md`),
+a `CosmoError` carrying every difference found: no statement failed, so there is
+no SQLSTATE and no driver error under it. A mismatch found by `verifySchema`
+holds the client shut for good — the artifact is fixed at module import, so the
+answer cannot change under a running client. **A check that could not be made is
+not a mismatch**: the database being unreachable or the catalog read being
+refused opens the gate, because a client that swallowed a boot-time connection
+blip would answer every later statement with that stale error, and the statement
+that follows meets the same failure and reports it as its own. The check's own
+statement is neither reported to `onQuery` nor counted in `$metrics()`: both are
+about the statements cosmo compiles for a model (`observability.md`), and the
+live engine's publication checks sit outside them for the same reason.
+
+**Cost.** One statement per check, on the primary (a standby is a copy, and DDL
+reaches one through the same WAL): against the 23-relation e2e fixture it
+returns 124 rows, and the comparison is a walk of the artifact.
+
 ## Decisions
 
-| Decision           | Choice                                   | Why                                                                                                      |
-| ------------------ | ---------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Schema source      | Codegen (interfaces → metadata)          | Interfaces stay the single authored truth; no second DSL to keep in sync; settles README open item 1.    |
-| Artifact form      | Generated `.ts` module over `.json` data | Explicit import everywhere; each runtime parses the JSON natively — 40× cheaper than a TS literal (B76). |
-| Delivery           | Explicit `createClient({ metadata })`    | No fs/config discovery in prod; caching falls out of module semantics.                                   |
-| Drift defense      | `version` + `sourceHash`                 | Loud failure beats silently stale schema — the worst bug class this design can produce.                  |
-| Custom columns     | Kind flag only                           | Args/value types are compile-time; the runtime only routes (skip SQL / interpolate fragment).            |
-| Replica identity   | Recorded per table                       | Lets the subscription matcher auto-select precision without a live catalog query (`subscriptions.md`).   |
-| Live-DB validation | Not at client init                       | Startup cost + privileges; `pull`/CLI own DB truth.                                                      |
+| Decision           | Choice                                   | Why                                                                                                                                                                |
+| ------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Schema source      | Codegen (interfaces → metadata)          | Interfaces stay the single authored truth; no second DSL to keep in sync; settles README open item 1.                                                              |
+| Artifact form      | Generated `.ts` module over `.json` data | Explicit import everywhere; each runtime parses the JSON natively — 40× cheaper than a TS literal (B76).                                                           |
+| Delivery           | Explicit `createClient({ metadata })`    | No fs/config discovery in prod; caching falls out of module semantics.                                                                                             |
+| Drift defense      | `version` + `sourceHash`                 | Loud failure beats silently stale schema — the worst bug class this design can produce.                                                                            |
+| Custom columns     | Kind flag only                           | Args/value types are compile-time; the runtime only routes (skip SQL / interpolate fragment).                                                                      |
+| Replica identity   | Recorded per table                       | Lets the subscription matcher auto-select precision without a live catalog query (`subscriptions.md`).                                                             |
+| Live-DB validation | Opt-in, never a default                  | Startup cost + a round trip per boot, and a default that depends on `process.env` would fire in some runtimes and not others. `pull`/CLI still own DB truth (B78). |
 
 ## Edge cases
 
@@ -312,6 +394,9 @@ at that size.
 
 - **`cli.md`**: `generate` produces this artifact; `pull` produces the
   interfaces it is extracted from and records `replicaIdentity`.
+- **`errors.md`**: `SchemaMismatchError` is the verification's failure, and
+  `SchemaDriftError` the same drift met at a statement; that spec owns both
+  classes.
 - **`query-compilation.md`**: the compiler reads name mappings, relation join
   metadata, decode plans, and soft-delete/partition/i18n wiring from the cached
   metadata.

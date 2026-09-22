@@ -1117,6 +1117,15 @@ export type Client<
    * read-your-writes after a mutation. Identical to the client itself when
    * no replicas are configured. */
   $primary: BaseClient<M, L>;
+  /** Compare the metadata artifact against the database's catalog once, on
+   * demand (specs/metadata.md "Schema verification"): resolves when every
+   * table and column the artifact declares is there and has the type and
+   * nullability it records, and rejects with `SchemaMismatchError` — which
+   * carries every difference — when they disagree. One statement against
+   * `pg_catalog`, on the primary. Await it at boot, or from a readiness
+   * probe, to learn that this build is running against the wrong schema
+   * before a query does. */
+  $verify(): Promise<void>;
 };
 
 // ---------------------- Observability (specs/observability.md) -----------
@@ -1167,6 +1176,44 @@ export type ReplicaMetrics = {
   lsnFallbacks: number;
   /** Per replica, in `connection.replicas` order. */
   nodes: readonly { reads: number; failovers: number; parked: boolean }[];
+};
+
+/** One way the database and the metadata artifact disagree, as
+ * `$verify()` / `verifySchema` found it (specs/metadata.md "Schema
+ * verification"). Every difference the check found rides on
+ * `SchemaMismatchError.differences`, in artifact order.
+ *
+ * - `relation` — the table (or i18n shadow table) is not there at all; the
+ *   columns the artifact declares on it are not reported separately.
+ * - `column` — the relation is there, the column is not.
+ * - `type` — the column's `format_type()` spelling is not the one the
+ *   artifact records.
+ *
+ * Nullability is deliberately not compared: `generate` records a generated
+ * `TsVector` column as non-null whatever the database says (`extract.ts`),
+ * so the comparison would report a difference on every schema that has one.
+ */
+export type SchemaDifference = {
+  kind: 'relation' | 'column' | 'type';
+  /** The model key whose declaration this is. */
+  model: string;
+  /** `schema.table` the artifact declares it on — the i18n shadow table for
+   * a translated column. */
+  relation: string;
+  /** The model property, when the column has one; absent for a missing
+   * relation and for the i18n lang / parent-key columns, which no property
+   * names. */
+  prop?: string;
+  /** The database column name, absent on a `relation` difference. */
+  column?: string;
+  /** What the artifact declares: the `pgType`, or `'not null'` /
+   * `'nullable'`. Absent on `relation` and `column`, where the database has
+   * nothing to compare. */
+  expected?: string;
+  /** What the database has, same spellings. */
+  actual?: string;
+  /** The one-line rendering `SchemaMismatchError`'s message lists. */
+  message: string;
 };
 
 /** `client.$metrics()`: cumulative counters since `createClient`, plus the

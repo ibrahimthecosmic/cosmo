@@ -637,15 +637,62 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   writer and reader sit together in `cache.ts` now (`renderCache` /
   `parseCache`), where the format is.
 
-### B78 — an opt-in schema verification at connect
+### B78 — an opt-in schema verification at connect (landed 2026-09-22)
 
 Named by B62 and left unbuilt: `createClient({ verifySchema: true })` runs one
-`information_schema.columns` query for the artifact's tables at connect and
-raises the same `SchemaDriftError` early. It is the answer to the
-deployment-ordering question every user asks — "what happens if the app starts
-against a database the artifact does not match" — and today the answer is "the
-first query that touches the changed column". Cheap to build once B62's error
-class exists; the open question is whether it defaults on outside production.
+query for the artifact's tables at connect and raises drift early. It is the
+answer to the deployment-ordering question every user asks — "what happens if
+the app starts against a database the artifact does not match" — and the answer
+was "the first query that touches the changed column".
+
+**Landed as two surfaces, and neither is the filed error class.**
+
+- **`client.$verify()`** — the check on demand, always present, always a fresh
+  read: what a boot sequence awaits and what a readiness probe calls. The filing
+  had only the option, which cannot answer at boot, because `createClient` is
+  synchronous and a client that does no query until traffic arrives learns
+  nothing until then.
+- **`createClient({ verifySchema: true })`** — the same check once at
+  `createClient`, with every statement of the client waiting on it
+  (`execute.ts#runStatement` and the cursor walk, the one place a cosmo
+  statement is awaited). **Off by default, no environment sniffing**:
+  `src/client` reads no runtime API by design (CLAUDE.md keeps them in
+  `src/runtime/`) and workerd has no ambient environment to read, so the
+  "default on outside production" half of the open question is answered no.
+- **`SchemaMismatchError`, not `SchemaDriftError`** (the user's call, put to
+  them because it is public surface). `SchemaDriftError extends DatabaseError`,
+  whose `code` and `cause: Error` are both required — and this check compares
+  the catalog to the artifact, so there is no SQLSTATE and no driver error to
+  carry. Reusing it meant inventing both, or widening `DatabaseError.cause` to
+  optional for every mapped error. The new class follows the rule
+  `NotFoundError` and `VersionConflictError` already state — no statement
+  failed, so it is a `CosmoError` — and carries `differences`, every way the two
+  disagree, the way `ValidationError` carries every issue.
+
+**`pg_catalog`, not the filed `information_schema.columns`** — both probed:
+`information_schema.columns` reports no materialized-view columns at all (cosmo
+has that model kind, so each one would read as a dropped relation), and it shows
+only the columns the connecting role has privileges on (a least-privilege role
+saw one of two, so its own columns would read as dropped). `pg_attribute`
+answers for every relkind, needs no privileges, and is what `pull` read through
+the same `format_type()`.
+
+**It compares existence and column type, not nullability.** A generated
+`TsVector` column is recorded non-null by `extract.ts` whatever the catalog says
+— and the catalog says nullable for every generated column not declared
+`NOT NULL` (probed) — so comparing nullability would report a difference on
+every schema with a full-text column. Type comparison earns its place: an
+`ALTER COLUMN … TYPE` is exactly the drift no 42703 ever raises, and the one B61
+showed decodes silently wrong. Its one soft spot is that `format_type()`
+qualifies a name the session's `search_path` does not reach, so a qualifier on
+either side is compared away.
+
+**A check that could not be made is not drift**: an unreachable database opens
+the gate rather than poisoning the client with a boot-time blip for its whole
+life; the statement behind it meets the same failure and reports it as its own.
+Contract: `specs/metadata.md` "Schema verification"; classes: `specs/errors.md`;
+guide: `docs/errors.md` "Asking first, instead of finding out", cross-referenced
+from `docs/migrations.md` CI.
 
 ### B79 — the fork reports the wrong error when a retry fails (landed 2026-09-19, fork `52ef1bd`/v3.8.3 + `2b2d4ca`)
 

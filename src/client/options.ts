@@ -137,6 +137,7 @@ const OPTIONS = group({
   defaultLang: 'tag',
   subscribe: { kind: 'object', group: SUBSCRIBE },
   cache: { kind: 'object', group: CACHE },
+  verifySchema: 'boolean',
   onQuery: 'function',
 }, [
   [

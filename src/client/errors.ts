@@ -6,6 +6,7 @@
 // model vocabulary, with the driver's error as `cause`; every other driver
 // error passes through untouched.
 import type { ValidationIssue } from '../types/validators.ts';
+import type { SchemaDifference } from '../types/client.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 
 export class CosmoError extends Error {
@@ -70,6 +71,39 @@ export class ValidationError extends CosmoError {
     this.model = model;
     this.verb = verb;
     this.issues = issues;
+  }
+}
+
+/** The most difference lines one message carries; the rest are counted,
+ * and `differences` has them all. A schema that moved a long way produces
+ * one per column, and a log line is not the place for four hundred. */
+const LISTED = 10;
+
+/** `verifySchema` / `$verify()` compared the artifact against the database's
+ * catalog and they disagree (specs/metadata.md "Schema verification"). A
+ * CosmoError, not a DatabaseError: no statement failed — cosmo read the
+ * catalog and did the comparing itself, so there is no SQLSTATE to carry and
+ * no driver error to keep as `cause`. `SchemaDriftError` is the same fact
+ * found the other way, by a statement Postgres refused. */
+export class SchemaMismatchError extends CosmoError {
+  override name = 'SchemaMismatchError';
+  /** Every difference the check found, in artifact order — never empty. */
+  readonly differences: readonly SchemaDifference[];
+  constructor(differences: readonly SchemaDifference[]) {
+    const listed = differences.slice(0, LISTED).map((difference) =>
+      `\n  - ${difference.message}`
+    ).join('');
+    const rest = differences.length - LISTED;
+    super(
+      `cosmo: the database does not match the metadata artifact (${differences.length} difference${
+        differences.length === 1 ? '' : 's'
+      }) — re-run \`cosmo pull\` + \`cosmo generate\`, or start this build against the schema it was generated from:${listed}${
+        rest > 0
+          ? `\n  … and ${rest} more (every one is on \`differences\`)`
+          : ''
+      }`,
+    );
+    this.differences = differences;
   }
 }
 

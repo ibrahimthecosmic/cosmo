@@ -66,6 +66,8 @@ CosmoError                       every deliberate cosmo failure (unchanged)
 │     model, verb
 ├── VersionConflictError         `ifVersion` given, the row exists, its version differs
 │     model, verb, expected      (timestamps-versions.md; not retryable blindly)
+├── SchemaMismatchError          `$verify()` / `verifySchema` read the catalog and it
+│     differences                disagrees with the artifact (metadata.md)
 └── DatabaseError                a PostgresError cosmo mapped
       code, model?, schema?, table?, constraint?, cause
       ├── UniqueViolationError   23505   columns, props, group?, primaryKey
@@ -133,6 +135,14 @@ Field rules:
   several models share is reported as all of them with `prop` left undefined.
   Both messages end in the `cosmo pull` + `cosmo generate` hint, because that is
   the whole fix.
+- `SchemaMismatchError` is the same fact found the other way round: nothing was
+  dispatched and nothing failed, cosmo read `pg_catalog` and did the comparing
+  (`metadata.md` "Schema verification"). So it is a `CosmoError` and not a
+  `DatabaseError` — the rule `NotFoundError` and `VersionConflictError` already
+  follow — and it carries no SQLSTATE and no `cause`, because there is no server
+  error to carry. `differences` holds every way the two disagree, in artifact
+  order, each with the model, the relation, the property and (for a type) both
+  spellings; the message lists the first ten and counts the rest.
 
 ### Recovering columns
 
@@ -160,21 +170,22 @@ always carries the `still referenced` detail.
 
 Cosmo-worded, model vocabulary first, the raw handle in parentheses:
 
-| Class                        | Message                                                                                                                                                                     |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `UniqueViolationError`       | `cosmo: user.email must be unique (constraint users_email_key)`; several props: `video.authorId, video.title must be unique together (…)`                                   |
-| `ForeignKeyError` missing    | `cosmo: article.userId references a user row that does not exist (constraint articles_user_id_fkey)`                                                                        |
-| `ForeignKeyError` referenced | `cosmo: the row is still referenced by article.Author (constraint articles_user_id_fkey)`; no relation resolved: `… referenced by article (…)`                              |
-| `NotNullViolationError`      | `cosmo: user.name must not be null`                                                                                                                                         |
-| `CheckViolationError`        | `cosmo: check constraint "users_age_check" violated on user`                                                                                                                |
-| `ExclusionViolationError`    | `cosmo: exclusion constraint "rooms_no_overlap" violated on booking`                                                                                                        |
-| `ConcurrencyError`           | `cosmo: transaction failed on a concurrent write (serialization failure) — retry the transaction`; deadlock likewise                                                        |
-| `DataError`                  | `cosmo: invalid data for Postgres — smallint out of range (SQLSTATE 22003)`                                                                                                 |
-| `QueryCancelledError`        | `cosmo: the server cancelled the statement — canceling statement due to statement timeout (SQLSTATE 57014)`                                                                 |
-| `LockTimeoutError`           | `cosmo: could not acquire a lock — canceling statement due to lock timeout (SQLSTATE 55P03)`                                                                                |
-| `NotFoundError`              | unchanged text: `cosmo: user.update matched no row (missing, or hidden by soft-delete visibility)`                                                                          |
-| `SchemaDriftError` 42703     | `cosmo: the database has no column "body" (the metadata artifact declares comment.body) — the schema changed under this client; re-run \`cosmo pull\` + \`cosmo generate\`` |
-| `SchemaDriftError` 42P01     | `cosmo: the database has no relation "public.page_views" (the metadata artifact declares model pageView on it) — …` (same hint)                                             |
+| Class                        | Message                                                                                                                                                                                                          |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UniqueViolationError`       | `cosmo: user.email must be unique (constraint users_email_key)`; several props: `video.authorId, video.title must be unique together (…)`                                                                        |
+| `ForeignKeyError` missing    | `cosmo: article.userId references a user row that does not exist (constraint articles_user_id_fkey)`                                                                                                             |
+| `ForeignKeyError` referenced | `cosmo: the row is still referenced by article.Author (constraint articles_user_id_fkey)`; no relation resolved: `… referenced by article (…)`                                                                   |
+| `NotNullViolationError`      | `cosmo: user.name must not be null`                                                                                                                                                                              |
+| `CheckViolationError`        | `cosmo: check constraint "users_age_check" violated on user`                                                                                                                                                     |
+| `ExclusionViolationError`    | `cosmo: exclusion constraint "rooms_no_overlap" violated on booking`                                                                                                                                             |
+| `ConcurrencyError`           | `cosmo: transaction failed on a concurrent write (serialization failure) — retry the transaction`; deadlock likewise                                                                                             |
+| `DataError`                  | `cosmo: invalid data for Postgres — smallint out of range (SQLSTATE 22003)`                                                                                                                                      |
+| `QueryCancelledError`        | `cosmo: the server cancelled the statement — canceling statement due to statement timeout (SQLSTATE 57014)`                                                                                                      |
+| `LockTimeoutError`           | `cosmo: could not acquire a lock — canceling statement due to lock timeout (SQLSTATE 55P03)`                                                                                                                     |
+| `NotFoundError`              | unchanged text: `cosmo: user.update matched no row (missing, or hidden by soft-delete visibility)`                                                                                                               |
+| `SchemaDriftError` 42703     | `cosmo: the database has no column "body" (the metadata artifact declares comment.body) — the schema changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``                                      |
+| `SchemaDriftError` 42P01     | `cosmo: the database has no relation "public.page_views" (the metadata artifact declares model pageView on it) — …` (same hint)                                                                                  |
+| `SchemaMismatchError`        | `cosmo: the database does not match the metadata artifact (3 differences) — re-run \`cosmo pull\` + \`cosmo generate\`, or start this build against the schema it was generated from:` + one line per difference |
 
 When `model` could not be resolved the message falls back to the table name;
 when neither is known, to the driver's message.
@@ -253,6 +264,7 @@ carry and `code` stays undefined.
 | Constraint names  | Passed through, never interpreted                       | Naming conventions are per-DBA; the columns are the stable fact.                                                                                                                                                                                                                                                                                                                                   |
 | `code`            | SQLSTATE, not a cosmo code                              | One vocabulary with the Postgres manual; the classes are the typed layer.                                                                                                                                                                                                                                                                                                                          |
 | `NotFoundError`   | A `CosmoError`, not a `DatabaseError`                   | No statement failed; cosmo decided the zero-row result is an error (`mutations.md`).                                                                                                                                                                                                                                                                                                               |
+| Check-found drift | `SchemaMismatchError`, its own class                    | Same rule: `$verify()` compares the catalog to the artifact, so there is no SQLSTATE to put in `code` and no driver error to keep as `cause`. Reusing `SchemaDriftError` would have meant inventing both, or widening `DatabaseError.cause` to optional for every mapped error (B78).                                                                                                              |
 | Concurrency       | One class, `code` discriminates                         | `transactions.md`'s `retry` wants one thing to catch; the two codes have the same remedy.                                                                                                                                                                                                                                                                                                          |
 | Cancel vs timeout | `QueryCancelledError` names the SQLSTATE, not one cause | `57014` is raised by a timeout, a `pg_cancel_backend` and a recovery conflict alike; `code` is the vocabulary, the server's message the detail.                                                                                                                                                                                                                                                    |
 | `$execute`        | Untouched                                               | The tagged template is the driver's; wrapping it means proxying every helper.                                                                                                                                                                                                                                                                                                                      |
@@ -302,27 +314,24 @@ carry and `code` stays undefined.
   error, so a log line sees the same class the caller catches.
 - **`metadata.md`**: `SchemaDriftError` is the artifact's drift defense at the
   statement, beside the `version` gate at `createClient` and decode's own guard
-  on the `number` family.
+  on the `number` family; `SchemaMismatchError` is the defense that asks first,
+  and that spec owns when it runs and what it compares.
 
 ## Future work
 
-- **A startup drift check** (`$verify()`, or `createClient({ verifySchema })`)
-  that reads `information_schema.columns` for the artifact's tables once at
-  connect and raises the same `SchemaDriftError` before the first query — the
-  deployment-ordering question ("my app booted on yesterday's artifact") asked
-  early instead of at whichever statement happens to touch the moved column.
-  Deliberately **not** built with `SchemaDriftError`: it is a second, different
-  contract (when does it run, what does it cost per boot, what does it do about
-  a partially-rolled-out deploy where failing loudly is worse than serving the
-  columns that still exist), and the mapped statement error already turns the
-  silent case into a named one. Worth building when a user reports the boot
-  ordering as the problem rather than the message.
+The startup drift check this section used to list is **built** (backlog B78):
+`client.$verify()` and `createClient({ verifySchema: true })`, contracted in
+`metadata.md` "Schema verification". It is a second class rather than the
+`SchemaDriftError` sketched here, for the reason the Decisions table gives, and
+it reads `pg_catalog` rather than `information_schema` for the two reasons
+`metadata.md` records.
 
 ## Runtime notes
 
 - Exports: the classes from `src/mod.ts` (runtime values), `SchemaDriftError`
-  included. No type-layer change; `tests/type-tests.ts` pins that narrowing by
-  `instanceof` exposes the class fields.
+  and `SchemaMismatchError` included. No type-layer change;
+  `tests/type-tests.ts` pins that narrowing by `instanceof` exposes the class
+  fields.
 - `RuntimeSchema` gains `tables`: `schema.table` → model, shadow tables
   included, built once in `buildSchema`.
 - Acceptance: unit — every class and every field-resolution branch over the unit

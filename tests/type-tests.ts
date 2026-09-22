@@ -4785,6 +4785,7 @@ import {
   DatabaseError,
   ForeignKeyError,
   NotFoundError,
+  SchemaMismatchError,
   UniqueViolationError,
 } from '../src/mod.ts';
 import type {
@@ -4792,6 +4793,7 @@ import type {
   CompiledSql,
   Metrics,
   QueryEvent,
+  SchemaDifference,
 } from '../src/mod.ts';
 
 const _obsSql: CompiledSql = client.user.findMany({ where: { id: 1 } }).toSQL();
@@ -4891,10 +4893,30 @@ try {
     const _verb: string = error.verb;
     // @ts-expect-error NotFoundError is not a DatabaseError: no SQLSTATE
     error.code;
+  } else if (error instanceof SchemaMismatchError) {
+    // specs/metadata.md "Schema verification": every difference rides on
+    // the error, and it is a CosmoError — nothing failed at the server, so
+    // there is no SQLSTATE to read.
+    const _differences: readonly SchemaDifference[] = error.differences;
+    const _kind: 'relation' | 'column' | 'type' = error.differences[0].kind;
+    const _model: string = error.differences[0].model;
+    const _prop: string | undefined = error.differences[0].prop;
+    // @ts-expect-error SchemaMismatchError is not a DatabaseError
+    error.code;
   } else if (error instanceof DatabaseError) {
     const _table: string | undefined = error.table;
   }
 }
+
+// `$verify()` is the check on demand, and it is the client's, not a model's
+// or a transaction scope's.
+const _verify: Promise<void> = client.$verify();
+await client.$transaction(async (tx) => {
+  // @ts-expect-error a transaction scope verifies nothing
+  tx.$verify;
+  await tx.user.count();
+});
+const _verifyOption: ClientOptions<Models>['verifySchema'] = true;
 
 // ---------------- Hidden columns (specs/hidden-columns.md) -----------------
 

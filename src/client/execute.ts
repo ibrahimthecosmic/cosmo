@@ -20,6 +20,7 @@ import { describe, type EnvOf, type StatementCache } from './cache.ts';
 import type { ReadCache } from './read-cache.ts';
 import type { Counters } from './metrics.ts';
 import type { ReplicaRouter } from './replicas.ts';
+import type { Verification } from './verify.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -70,6 +71,10 @@ export interface ClientCore {
    * one. Shared by every scope of the client; the model clients skip it
    * inside a transaction, which has its own snapshot. */
   readCache?: ReadCache;
+  /** The schema check `verifySchema: true` started at `createClient`
+   * (specs/metadata.md "Schema verification"), shared by every scope. Unset
+   * — the default — is no check and no gate. */
+  verify?: Verification;
 }
 
 /** What a statement is, for the hook: the model, the model-client verb,
@@ -97,6 +102,13 @@ export async function runStatement<T extends unknown[]>(
   // Before dispatch, and before the counters: an aborted query never
   // becomes a statement (specs/cancellation.md).
   signal?.throwIfAborted();
+  // And before that, for a `verifySchema: true` client: the one schema check
+  // the client made at `createClient` (specs/metadata.md "Schema
+  // verification"). Here rather than around `createClient`, which is
+  // synchronous and has nothing to throw from — this is the one place a
+  // cosmo statement is awaited, so it is the one place the check can hold
+  // one back. Not timed as part of the statement.
+  if (core.verify?.open === false) await core.verify.ready;
   const started = performance.now();
   let rows: T | undefined;
   let failed = false;
@@ -206,6 +218,7 @@ export async function* runCursor(
   chunk: number,
   signal?: AbortSignal,
 ): AsyncGenerator<Rec, void, undefined> {
+  if (core.verify?.open === false) await core.verify.ready;
   const started = performance.now();
   let delivered = 0;
   let error: unknown;

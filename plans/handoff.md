@@ -6,13 +6,13 @@ one Postgres and the scratch-DB names collide). Short-lived branches in the
 branch); worktrees are only for parallel work, which this is not.
 
 **Every branch of the 2026-09-18 round has landed**, all three items it left
-open, and **B71**, **B70**, **B72** and **B76+B77** after them: `main` carries
-drift-fixes, B79, read-intake, type-cost, **relay-ha** (`d505d59`), **B80**
-(`9d750fb`), **B68's relation half** (`5fc9c75`), **B74** (`4e972fd`), **B71**
-(`bc40d8c`), **B70** (`83dd8d1`), **B72** (`f41085a`) and **B76+B77**
-(`217f2a7`). **It is not pushed**: `origin/main` is 67 commits behind, on
-purpose — pushing is the user's call (below). The fork (`../postgres`) **is**
-pushed, at `52ef1bd` / tag `v3.8.3`.
+open, and **B71**, **B70**, **B72**, **B76+B77** and **B78** after them: `main`
+carries drift-fixes, B79, read-intake, type-cost, **relay-ha** (`d505d59`),
+**B80** (`9d750fb`), **B68's relation half** (`5fc9c75`), **B74** (`4e972fd`),
+**B71** (`bc40d8c`), **B70** (`83dd8d1`), **B72** (`f41085a`), **B76+B77**
+(`217f2a7`) and **B78** (this branch). **It is not pushed**: `origin/main` is
+67+ commits behind, on purpose — pushing is the user's call (below). The fork
+(`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
 
 | item               | state                                                              |
 | ------------------ | ------------------------------------------------------------------ |
@@ -24,6 +24,7 @@ pushed, at `52ef1bd` / tag `v3.8.3`.
 | B70 (bad options)  | **landed** — `createClient` checks its options and the artifact    |
 | B72 (CLI + tx)     | **landed** — the last of the intake family; see below              |
 | B76 + B77 (sizes)  | **landed** — the artifact's data and the cache as JSON; see below  |
+| B78 (verify)       | **landed** — `$verify()` + `verifySchema`; see below               |
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
@@ -42,17 +43,12 @@ branches (`drift-fixes`, `read-intake`, `type-cost`, `relay-ha`).
 
 The intake family is closed: `read-intake`, B80, B68, B71, B70 and B72 checked
 everything that comes _in_ — the query, the client's options, the artifact, the
-entry file, `cosmo.json`, the command line and `$transaction`'s arguments — and
-the artifact-size pair (B76 + B77) has landed after it. Two items remain open in
-`plans/backlog.md`: one feature, and one the B71 branch filed. Take them one at
-a time, on short-lived branches in the main checkout.
+entry file, `cosmo.json`, the command line and `$transaction`'s arguments — the
+artifact-size pair (B76 + B77) landed after it, and **B78** (the schema check at
+the door) after that. **One item remains open in `plans/backlog.md`**, the one
+the B71 branch filed.
 
-**Next, the feature:** **B78** — `createClient({ verifySchema: true })`, one
-`information_schema.columns` query at connect raising `SchemaDriftError` early.
-B62's error class already exists; the open question is whether it defaults on
-outside production.
-
-**Last, and only if someone wants the shape: B81**, filed by the B71 branch. A
+**Next, and only if someone wants the shape: B81**, filed by the B71 branch. A
 discriminator cannot be added to a relation `pull` emitted — the override is
 TS2430 because `BelongsTo`'s two discriminator slots default to `never` — so
 single-table inheritance over a real foreign key is not expressible. The
@@ -63,15 +59,28 @@ type-layer branch with its own probe → fix → pin loop.
 
 ## The last full gate
 
-On B76 + B77 (2026-09-22, the last thing merged): `test:coverage` **558 passed
-(547 steps), 0 failed, 61 gated files fully covered** (the two new ones are
-`src/cli/json.ts` and `src/cli/cache.ts`, which holds code now), Node **1105 /
-0**, Bun unit **475 / 0**, workers smoke ok (loading its fixture as a JSON
-module), `check:docs` **179 snippets in 23 guides**, `bench:types` ok on all
-five steps, plus lint, `deno fmt --check`, `deno check bench/`, `bench:sizes`,
-`pnpm run build`, and both examples re-pulled (base files byte-identical),
-regenerated (values identical), `generate --check` current, `tsc` clean, and run
-on Node, Deno and Bun.
+On B78 (2026-09-22): `test:coverage` **571 passed (551 steps), 0 failed, 62
+gated files fully covered** (the new one is `src/client/verify.ts`), Node **1122
+/ 0**, Bun unit **485 / 0**, workers smoke ok, `check:docs` **181 snippets in 23
+guides**, `bench:types` ok on all five steps, plus lint, `deno fmt --check`,
+`deno check tests/unit tests/integration tests/*.ts`, and `pnpm run build`. The
+examples were **not** re-pulled or regenerated, deliberately: B78 changes no CLI
+output and no artifact field, and `check:docs` already type-checks the new
+surface (`$verify()`, `verifySchema`, `SchemaMismatchError`) against
+`examples/blog`'s schema. A gate run that dies in every e2e file within a minute
+is the `cosmo-postgis` container being down again —
+`docker start
+cosmo-postgis`, which this branch needed twice.
+
+Before it, on B76 + B77 (2026-09-22): `test:coverage` **558 passed (547 steps),
+0 failed, 61 gated files fully covered** (the two new ones are `src/cli/json.ts`
+and `src/cli/cache.ts`, which holds code now), Node **1105 / 0**, Bun unit **475
+/ 0**, workers smoke ok (loading its fixture as a JSON module), `check:docs`
+**179 snippets in 23 guides**, `bench:types` ok on all five steps, plus lint,
+`deno fmt --check`, `deno check bench/`, `bench:sizes`, `pnpm run build`, and
+both examples re-pulled (base files byte-identical), regenerated (values
+identical), `generate --check` current, `tsc` clean, and run on Node, Deno and
+Bun.
 
 Before it, on B72 (2026-09-21): `test:coverage` **548 passed (545 steps), 0
 failed, 59 gated files fully covered**, Node **1093 / 0**, Bun unit **465 / 0**,
@@ -116,6 +125,37 @@ Before it, on the relay-ha merge (the tree B80 and B68 built on):
 **1038**, Bun unit **434**, `check:docs` 178. B80 was type-only (check,
 `deno check tests/`, check:docs, bench:types, lint, fmt, build). B68's own full
 gate is recorded in its section below.
+
+## B78 — the schema check at the door
+
+The full account is in `plans/implementation-state.md` ("The schema check at the
+door") and `plans/backlog.md` B78; the short version:
+
+- **Two surfaces.** `client.$verify()` runs the check on demand (what a boot
+  sequence or readiness probe awaits — `createClient` is synchronous and cannot
+  throw the answer), and `createClient({ verifySchema: true })` runs it once at
+  construction with **every statement waiting on it** (the gate sits in
+  `execute.ts#runStatement` and `runCursor`). Off by default, and deliberately
+  never switched on by an environment variable: `src/client` reads no runtime
+  APIs by design, and workerd has no ambient environment to read.
+- **`SchemaMismatchError`, a new `CosmoError`** carrying `differences` — put to
+  the user as a choice, because `SchemaDriftError` is a `DatabaseError` whose
+  `code` and `cause` are both required and neither exists when cosmo read the
+  catalog itself. `specs/errors.md`'s future-work promise of "the same
+  `SchemaDriftError`" is superseded there, with the reason in its Decisions
+  table.
+- **Probed, not assumed:** `information_schema.columns` reports no
+  materialized-view columns at all and is privilege-filtered — both would be
+  false "dropped" reports — so the check reads `pg_attribute`, the catalog
+  `pull` itself read. Nullability is not compared because `extract.ts` records a
+  generated `TsVector` column as non-null and the catalog says nullable;
+  comparing it would fire on the repo's own fixture. Type **is** compared (the
+  `ALTER COLUMN … TYPE` case no 42703 raises), with `format_type()`'s
+  search_path qualification compared away.
+- **A failed check is not a mismatch**: only `SchemaMismatchError` holds the
+  gate shut, so a boot-time connection blip cannot poison a client for its whole
+  life. `tests/integration/verify_test.ts` proves it by building a client
+  against a database that does not exist yet and then creating it.
 
 ## B76 + B77 — the artifact's data and the cache, as JSON
 
