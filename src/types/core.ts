@@ -191,12 +191,29 @@ export type HasManyThroughTag<
   __manyThroughThroughCal: ThroughCal;
 };
 // `DiscKey`/`DiscMap` (specs/polymorphic-relations.md): the opt-in
-// polymorphic-relation discriminator. `unknown` defaults here (not `never`)
-// are load-bearing the same way the other four params' `unknown` defaults
-// are — partial applications like `BelongsToTag<infer Ref>` fill the rest
-// from these defaults, and the pattern must stay a wildcard so it still
-// matches concrete tags that DO carry a real DiscKey/DiscMap. The `never`
-// "no discriminator" default lives on the `BelongsTo` tagger below, not here.
+// polymorphic-relation discriminator. The pair rides in ONE slot, and as a
+// **method** rather than two plain properties, because a method's parameters
+// are the one position TypeScript still compares *bivariantly* — and the two
+// overrides this tag has to allow pull in opposite directions (B81):
+//
+//   - ADD a discriminator to a relation `pull` emitted monomorphic (`never`
+//     in both slots) — single-table inheritance over a real FK. Needs the
+//     widening direction: `never` is assignable to `'kind'` as a parameter.
+//   - NARROW an already-discriminated relation's map from `*Base` targets to
+//     the entry models (`{ Left: LeftBase }` → `{ Left: Left }`) — the escape
+//     hatch `specs/cli.md` documents, pinned by `LinkFixed` in
+//     `tests/models.split.ts`. Needs the narrowing direction.
+//
+// As properties only the second worked and the first was TS2430; strict
+// contravariance would just trade one for the other. Bivariance is not a
+// hole either way: a genuinely incompatible pair still fails (`'kind'` and
+// `'other'` are assignable neither way), and an override that DROPS the pair
+// was always accepted, since `never` extends anything.
+//
+// Wildcards are unaffected — bivariance means both `unknown` and `never` in
+// these slots match any concrete tag, so partial applications like
+// `BelongsToTag<infer Ref>` keep the `unknown` convention the other five
+// params use.
 export type BelongsToTag<
   Ref = unknown,
   RefCal = unknown,
@@ -212,8 +229,7 @@ export type BelongsToTag<
   __belongsToSelfCal: SelfCal;
   __belongsToRefCal: RefCal;
   __belongsToReverseRel: ReverseRel;
-  __belongsToDiscKey: DiscKey;
-  __belongsToDiscMap: DiscMap;
+  __belongsToDisc(key: DiscKey, map: DiscMap): void;
 };
 
 export type RelationTag =
@@ -460,7 +476,9 @@ export type HasManyThrough<
   ThroughCal extends ScalarKey<Through>,
 > = Ref[] & HasManyThroughTag<Ref, RefCal, ReverseRel, Through, ThroughCal>;
 // Polymorphic discriminator (specs/polymorphic-relations.md): opt-in, `never` by default so every
-// existing (monomorphic) `BelongsTo` site is unaffected. `DiscKey` names the
+// existing (monomorphic) `BelongsTo` site is unaffected — and, because the
+// tag's slot is bivariant, so that an entry model may still add the pair to a
+// relation that was pulled without one (B81). `DiscKey` names the
 // literal-valued column on `Self` that identifies which `Ref` member a given
 // row actually points to (e.g. `'entity'`); `DiscMap` pairs each of that
 // column's values to the concrete type it selects (e.g. `{ Article: Article,

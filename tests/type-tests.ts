@@ -29,11 +29,16 @@ import type {
   BrandedSameTableModels,
   BrandedTieModels,
   Left,
+  LinkFixed,
+  LinksBase,
   PostsBase,
   PostsI18nBase,
   ProfilesBase,
   Right,
   SplitModels,
+  StiModels,
+  StiPost,
+  StiPostsBase,
   TieFixedModels,
   TieModels,
 } from './models.split.ts';
@@ -4760,6 +4765,79 @@ const _b74Same = await sameTable.link.findMany({ include: { Owner: true } });
 _b74Same[0].Owner.name;
 // @ts-expect-error the Left arm tied and kept the base, which has no `label`
 _b74Same[0].Owner.label;
+
+// Single-table inheritance over a real FK (B81): the entry file ADDS a
+// discriminator to a relation `pull` emitted monomorphic. Declaring it at
+// all is the pin — the override was TS2430 while the tag carried the pair as
+// two covariant properties, because nothing but `never` is assignable to
+// `never`, and the shape could not be written down. The tag's slot is a
+// bivariant method now (`core.ts`), so the base's `never` accepts `'kind'`.
+type _b81Declarable = Expect<
+  Eq<StiPost extends StiPostsBase ? true : false, true>
+>;
+
+declare const sti: Client<StiModels>;
+const _b81 = await sti.post.findMany({ include: { Author: true } });
+const _b81Row = _b81[0];
+if (_b81Row.kind === 'admin') {
+  const _b81Level: number = _b81Row.Author.adminLevel;
+  // @ts-expect-error narrowed to the admin arm — Member's column isn't visible
+  _b81Row.Author.memberSince;
+}
+if (_b81Row.kind === 'member') {
+  const _b81Since: Date = _b81Row.Author.memberSince;
+  // @ts-expect-error narrowed to the member arm — Admin's column isn't visible
+  _b81Row.Author.adminLevel;
+}
+// Unnarrowed, only the columns both kinds share are reachable.
+const _b81Name: string = _b81Row.Author.name;
+// @ts-expect-error unnarrowed — `Author` is still either kind
+_b81Row.Author.adminLevel;
+
+// The retarget in the other direction still holds, which is why the slot is
+// bivariant and not merely contravariant: `LinkFixed` NARROWS an
+// already-discriminated base's map from `*Base` targets to the entry models
+// (pinned by `_b1Fixed` above). Both overrides have to type-check, and they
+// pull opposite ways.
+type _b81BothDirections = Expect<
+  Eq<
+    [
+      StiPost['Author'] extends StiPostsBase['Author'] ? true : false,
+      LinkFixed['Owner'] extends LinksBase['Owner'] ? true : false,
+    ],
+    [true, true]
+  >
+>;
+
+// An override may not rename the discriminator column out from under the
+// base — two concrete keys are assignable neither way, so bivariance does
+// not wave them through. (Stated as an assignability assertion rather than
+// an `extends` clause with `@ts-expect-error`: TS2430 is reported on the
+// interface NAME, where the directive would swallow every other error the
+// declaration could make too.)
+interface _B81Other extends LinksBase {
+  other: Enum<'Left' | 'Right'>;
+}
+type _B81Override<DiscKey extends keyof _B81Other> = BelongsTo<
+  Left | Right,
+  'id',
+  'Links',
+  _B81Other,
+  'ownerId',
+  DiscKey,
+  { Left: Left; Right: Right }
+>;
+// The control is the point: the two differ only in the discriminator column,
+// so `false` here is the rename being rejected and nothing else.
+type _b81WrongKey = Expect<
+  Eq<
+    [
+      _B81Override<'kind'> extends LinksBase['Owner'] ? true : false,
+      _B81Override<'other'> extends LinksBase['Owner'] ? true : false,
+    ],
+    [true, false]
+  >
+>;
 
 // The brand is a call signature, so it never reaches the query surface. The
 // base carries it; the model the client resolves does not, because every step

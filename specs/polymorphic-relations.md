@@ -50,6 +50,11 @@ wildcard convention its other four params already use, load-bearing for the same
 reason: partial applications like `BelongsToTag<infer Ref>` must keep matching
 concrete tags regardless of what's in the unfilled slots.
 
+The pair rides in **one slot, declared as a method** — `__belongsToDisc` —
+because a method's parameters are the one position TypeScript still compares
+_bivariantly_, and this tag has to accept overrides that pull in opposite
+directions (B81, see "The override direction" below):
+
 ```ts
 export type BelongsToTag<
   Ref = unknown,
@@ -66,10 +71,13 @@ export type BelongsToTag<
   __belongsToSelfCal: SelfCal;
   __belongsToRefCal: RefCal;
   __belongsToReverseRel: ReverseRel;
-  __belongsToDiscKey: DiscKey;
-  __belongsToDiscMap: DiscMap;
+  __belongsToDisc(key: DiscKey, map: DiscMap): void;
 };
 ```
+
+Bivariance costs the wildcards nothing: both `unknown` and `never` in those two
+slots match any concrete tag, so the `unknown` convention above still holds.
+`extract.ts#discriminatorOf` reads the pair off that method's two parameters.
 
 The `BelongsTo` tagger is where the "no discriminator" default lives — `never`,
 not `unknown`, so an ordinary relation's tag carries `never` in both slots
@@ -93,6 +101,31 @@ export type BelongsTo<
 `Ref` stays the plain union either way — `DiscMap`'s bound
 (`Partial<Record<PropertyKey, Ref>>`) requires every mapped value to be one of
 `Ref`'s members, so a mismatched pairing is rejected at the declaration site.
+
+### The override direction (`core.ts`, B81)
+
+An entry model redeclaring a pulled relation (`specs/cli.md`, "Overriding a base
+member") has to be able to move the pair **both ways**, which is why the slot is
+bivariant rather than simply covariant or contravariant:
+
+- **Add** a discriminator to a relation `pull` emitted monomorphic —
+  single-table inheritance over a _real_ foreign key, where `posts.author_id`
+  has a constraint but `posts.kind` is what says whether the row it points at is
+  an `Admin` or a `Member`. The base carries `never` in both slots; the override
+  carries `'kind'` and a map. Needs the widening direction.
+- **Narrow** an already-discriminated relation's map from `*Base` targets to the
+  entry models (`{ Left: LeftBase }` → `{ Left: Left }`) — the escape hatch for
+  an unresolvable relation target that `specs/cli.md` documents. Needs the
+  narrowing direction.
+
+As two plain properties only the second worked; the first was **TS2430**
+(nothing but `never` is assignable to `never`), so the shape could not be
+written down at all. Strict contravariance would trade one for the other.
+Bivariance is not a hole either way: two concrete keys are assignable in neither
+direction, so a rename is still rejected, and an override that _drops_ the pair
+was always accepted, since `never` extends anything. Both directions and the
+rename are pinned in `tests/type-tests.ts` against `StiPost` / `LinkFixed`
+(`tests/models.split.ts`).
 
 ### Model-author syntax (`tests/models.ts`)
 
@@ -199,6 +232,7 @@ client.revision.findMany({
 | Scope of the fix                           | Read/`Result` side only                                        | Discriminated-union narrowing is idiomatic on _values_, not on a _schema being authored_ — matching Prisma's own stance rather than inventing a bigger mechanism.        |
 | Where the pair lives                       | Two new opt-in `BelongsTo` params, default `never`             | Single choke point, zero ripple: every other `BelongsTo` site is byte-for-byte unaffected.                                                                               |
 | Tag defaults vs. tagger defaults           | `unknown` on `BelongsToTag`, `never` on `BelongsTo`            | `unknown` keeps partial-application patterns matching regardless of what a concrete tag carries; `never` is the semantically correct "off" value for an actual relation. |
+| How the pair sits in the tag               | One **method** slot, `__belongsToDisc(key, map)`               | A method's parameters are the only bivariant position left, and both override directions have to type-check (B81). Properties allowed only the narrowing one.            |
 | `DiscMap` keying                           | Plain string keys, bound to `Ref`                              | Author-ergonomic; the mismatch-typo protection comes from the bound, not from matching the enum's nominal type directly.                                                 |
 | Recovering the real enum member            | `Extract<Base[DiscKey], Variant>` per branch, not the bare key | A string enum member is assignable to its own literal but not the reverse — the bare literal wouldn't share a nominal type with what application code compares against.  |
 | `Ref` kept as an explicit param            | Yes, alongside `DiscMap` (redundant with its values)           | Avoids restructuring every other `BelongsTo`-consuming site around deriving `Ref` from a map; the redundancy is bounded by `DiscMap`'s own bound.                        |
@@ -224,3 +258,8 @@ client.revision.findMany({
 - **A model with no discriminated relation**: `DiscriminatedRelationKey`
   resolves to `never`, `CorrelateDiscriminator` returns `Base` unchanged — every
   model but `Revision` today.
+- **An override that drops the pair** (a base declares a discriminator, the
+  entry model redeclares the relation without one) is accepted — it always was,
+  under properties as much as under the method, because `never` extends
+  anything. The read path then simply doesn't narrow, which is the honest answer
+  for a model that no longer claims a discriminator.

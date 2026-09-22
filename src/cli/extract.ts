@@ -679,16 +679,22 @@ class Extractor {
     };
   }
 
+  /** The polymorphic pair, read off the tag's `__belongsToDisc` method
+   * (`core.ts`): its two parameters carry DiscKey and DiscMap. Every
+   * authored relation comes through here, so a tag without the method — a
+   * `HasMany`, say — and a `BelongsTo` whose key parameter is the `never`
+   * that means "no discriminator" both answer `undefined`. */
   private discriminatorOf(
     nonNull: ts.Type,
   ): RelationMeta['discriminator'] | undefined {
-    const keyType = this.propType(nonNull, '__belongsToDiscKey');
-    const mapType = this.propType(nonNull, '__belongsToDiscMap');
-    if (keyType === undefined || mapType === undefined) return undefined;
-    const column = literalsOf(keyType)[0];
+    const [signature] =
+      this.propType(nonNull, '__belongsToDisc')?.getCallSignatures() ?? [];
+    if (signature === undefined) return undefined;
+    const [keyParam, mapParam] = signature.getParameters();
+    const column = literalsOf(this.typeOfSymbol(keyParam))[0];
     if (column === undefined) return undefined;
     const map: Record<string, string> = {};
-    for (const value of mapType.getProperties()) {
+    for (const value of this.typeOfSymbol(mapParam).getProperties()) {
       const target = this.targetKeyOf(this.typeOfSymbol(value));
       if (target !== undefined) map[value.getName()] = target;
     }
