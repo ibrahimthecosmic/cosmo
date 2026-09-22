@@ -347,7 +347,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   domain message is the better one. The discriminator half of the sweep turned
   out differently — see B81.
 
-### B81 — a discriminator cannot be added to a relation `pull` emitted
+### B81 — a discriminator cannot be added to a relation `pull` emitted (landed 2026-09-23)
 
 - **What a user hits:** single-table inheritance over a real foreign key —
   `posts.author_id` pointing at a `users` table that holds `Admin` and `Member`
@@ -368,13 +368,32 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   unreachable and it was removed. A polymorphic FK has no constraint, so `pull`
   never emits one and the realistic declaration is authored whole — which is
   what `tests/integration/roundtrip_test.ts` exercises.
-- **Candidate fix:** move the two slots into a contravariant position —
-  `__belongsToDisc: (key: DiscKey, map: DiscMap) => void` — so an override
-  widens instead of narrowing (`never` is assignable to `'kind'` as a
-  parameter). Probe first: `results.ts`'s narrowing, `client.ts`'s
-  `RetargetRelation` and `extract.ts#discriminatorOf` all read the slots as
-  properties today, and the type layer is regression-pinned. Worth it only if
-  someone wants this shape; the polymorphic-FK case already works.
+- **Landed:** the pair rides in one slot declared as a **method** —
+  `__belongsToDisc(key: DiscKey, map: DiscMap): void` — and the entry-file
+  override type-checks. `extract.ts#discriminatorOf` reads the pair off that
+  method's two parameters instead of two properties.
+- **A method, not the filed `(key, map) => void`.** The candidate fix was a
+  contravariant property, and it does fix the filed case — but it broke the
+  opposite override, which the suite already pins: `LinkFixed`
+  (`tests/models.split.ts`) NARROWS an already-discriminated base's map from
+  `*Base` targets to the entry models (`{ Left: LeftBase }` → `{ Left: Left }`),
+  the escape hatch for an unresolvable relation target. Contravariance trades
+  one override for the other; both have to type-check, so the slot has to be
+  **bivariant**, and a method's parameters are the one position TypeScript
+  still compares that way even under `strictFunctionTypes`. Probed both shapes
+  before touching the sources.
+- **Bivariance costs nothing here.** A rename is still rejected — two concrete
+  keys (`'kind'` vs `'other'`) are assignable in neither direction, pinned. An
+  override that *drops* the pair is accepted, but always was: `never` extends
+  anything, so the property form allowed it too; the read path then just
+  doesn't narrow, which is the honest answer. And the wildcards are untouched —
+  bivariantly both `unknown` and `never` match any concrete tag, so the five
+  other params' `unknown` convention still holds and no pattern site changed.
+  (Under contravariance `unknown` would have matched nothing, and
+  `results.ts#DiscriminatedRelationKey` would have needed a `never` instead.)
+- **Cost:** none measurable. `deno task bench:types` is unchanged on all five
+  ceilings, which is expected — the tag gains a method type and loses a
+  property, and every pattern site kept its arity.
 
 ### B72 — config and CLI message gaps (landed 2026-09-21)
 

@@ -350,3 +350,59 @@ export type BrandedSameTableModels = {
   right: ModelEntry<BrandedRight>;
   link: ModelEntry<BrandedLink>;
 };
+
+// ---------------- single-table inheritance over a real FK (B81) ----------------
+//
+// `sti_posts.author_id` is a real foreign key at `sti_users`, so `pull`
+// emits `Author` as an ordinary monomorphic `BelongsTo` — a polymorphic FK
+// has no constraint to introspect, but this one does. What the database
+// cannot know is that `sti_users` holds two kinds of row, told apart by
+// `sti_posts.kind`. Declaring that means redeclaring the pulled relation in
+// the entry file *with* the discriminator the base has none of, which is the
+// override B81 was filed for.
+
+export interface StiUsersBase {
+  (table: never): 'public.sti_users';
+
+  id: PKey<Auto<Numeric<number>>>;
+  name: string;
+
+  Posts: HasMany<StiPostsBase, 'Author'>;
+}
+
+export interface StiPostsBase {
+  (table: never): 'public.sti_posts';
+
+  id: PKey<Auto<Numeric<number>>>;
+  title: string;
+  kind: Enum<'admin' | 'member'>;
+  authorId: FKey<Numeric<number>>;
+
+  // Monomorphic, exactly as `pull` writes a real FK.
+  Author: BelongsTo<StiUsersBase, 'id', 'Posts', StiPostsBase, 'authorId'>;
+}
+
+export interface StiAdmin extends StiUsersBase {
+  adminLevel: Numeric<number>;
+}
+export interface StiMember extends StiUsersBase {
+  memberSince: Date;
+}
+
+export interface StiPost extends StiPostsBase {
+  Author: BelongsTo<
+    StiAdmin | StiMember,
+    'id',
+    'Posts',
+    StiPost,
+    'authorId',
+    'kind',
+    { admin: StiAdmin; member: StiMember }
+  >;
+}
+
+export type StiModels = {
+  admin: ModelEntry<StiAdmin>;
+  member: ModelEntry<StiMember>;
+  post: ModelEntry<StiPost>;
+};
