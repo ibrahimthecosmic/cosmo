@@ -53,18 +53,58 @@ client's lifetime.
 
 ### Artifact form
 
-`generate` emits a TypeScript module exporting one const (JSON-serializable —
-"JSON version of the models" — but shipped as a `.ts` module so it imports
-cleanly on both runtimes without loader flags and can carry a precise type):
+`generate` emits two files: the artifact's **data**, as JSON, and a small
+**module** that imports it and is what user code imports. The module is the path
+`--metadata` / `cosmo.json#metadata` names; the data takes that name with
+`.json` for `.ts`, beside it. Both are generated and committed.
 
 ```ts
-// generated: cosmo.metadata.ts
-export const metadata = {/* CosmoMetadata */} as const satisfies CosmoMetadata;
+// generated: cosmo.metadata.ts (the data is cosmo.metadata.json)
+import type { CosmoMetadata } from 'cosmo';
+import data from './cosmo.metadata.json' with { type: 'json' };
+
+export const metadata = data as unknown as CosmoMetadata;
+
+export type { Models } from './models.ts';
 ```
 
 `CosmoMetadata` is a **runtime-facing value type** exported from `src/mod.ts` (a
 new `src/types/metadata.ts` module — value-level, so plain `export type`
 consumed by runtime code; it does not join the tag machinery).
+
+**Why the data is JSON (backlog B76).** It used to be a TypeScript literal in
+the module, `export const metadata = {…} as const satisfies CosmoMetadata`, so
+every process that imported it transpiled and evaluated it on start. On a
+200-table schema (~3,000 columns, 298 foreign keys) that module was 703 KB and
+cost **128–180 ms to import on Deno cold, ~75 ms on Node** (122–127 ms, less the
+~48 ms any first `.ts` import costs there) **and 34 ms on Bun, against 3.6 ms to
+`JSON.parse` the same value** — the largest cold-start cost a client had, 20×
+the whole of `createClient`. A JSON module is parsed natively by every runtime
+cosmo runs on — Deno, Node ≥ 26 (stable, no flag), Bun, and workerd through
+wrangler's bundle (`tests/workers`) — and the same import now costs **8–10 ms on
+Deno cold, ~5 ms on Node and 4–9 ms on Bun**.
+
+**The type moves out of the value.** `as unknown as CosmoMetadata` tells the
+compiler what the value is instead of asking it to prove it line by line: the
+value is checked where it is made (`generate` builds a typed `CosmoMetadata`)
+and where it is read (`createClient`'s intake, below). A consumer's type-check
+sheds the proof — 0.2–0.3 s at 200 tables in `tsc` and `deno check` alike, while
+the instantiation count barely moves (−102). `metadata` is therefore typed
+`CosmoMetadata`, not the literal type the `as const` form exported; nothing in
+the library reads the literal.
+
+**What it asks of a consumer's TypeScript:** an import attribute, which `tsc`
+accepts when `module` is `esnext`, `node18`, `node20`, `nodenext` or `preserve`
+— what a cosmo project already runs (NodeNext, or a bundler resolution) — and
+refuses under `es2022` and older (TS2823). `resolveJsonModule` is implied by
+each of those; Deno needs nothing.
+
+**Both files are in the layout `deno fmt` keeps** (`src/cli/json.ts`: an object
+one member per line, an array inline while its line fits in 80 columns), so a
+formatter pass over a project leaves them byte-identical and `generate --check`
+green. Compact JSON would be 44 % smaller, and `deno fmt` would expand it again
+on the next run. The data is 749 KB at 200 tables — 6 % more than the literal,
+because JSON quotes its keys.
 
 ### Envelope
 
@@ -168,8 +208,9 @@ const client = createClient({ connection, metadata, custom: customConfig });
 - The reserved `base`/`unwrapped` slots in `ModelsCombined`
   (`src/types/client.ts`) remain the codegen surface: `generate` fills `base`
   with the tagged interface and `unwrapped` with its `UnwrapModel`, and the
-  emitted metadata const's type can be correlated against them in a later
-  hardening pass (v1 ships `satisfies CosmoMetadata` only).
+  artifact's type can be correlated against them in a later hardening pass (the
+  module casts its data to `CosmoMetadata`; `generate` and the intake below are
+  what check it).
 
 **The options are read once, before anything is opened** (`client/options.ts`).
 `createClient` used to read its own configuration the way the verbs used to read
@@ -235,15 +276,15 @@ at that size.
 
 ## Decisions
 
-| Decision           | Choice                                    | Why                                                                                                    |
-| ------------------ | ----------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| Schema source      | Codegen (interfaces → metadata)           | Interfaces stay the single authored truth; no second DSL to keep in sync; settles README open item 1.  |
-| Artifact form      | Generated `.ts` module, JSON-serializable | Explicit import everywhere (Node/Deno/bundlers); still "a JSON" by shape; can carry a precise type.    |
-| Delivery           | Explicit `createClient({ metadata })`     | No fs/config discovery in prod; caching falls out of module semantics.                                 |
-| Drift defense      | `version` + `sourceHash`                  | Loud failure beats silently stale schema — the worst bug class this design can produce.                |
-| Custom columns     | Kind flag only                            | Args/value types are compile-time; the runtime only routes (skip SQL / interpolate fragment).          |
-| Replica identity   | Recorded per table                        | Lets the subscription matcher auto-select precision without a live catalog query (`subscriptions.md`). |
-| Live-DB validation | Not at client init                        | Startup cost + privileges; `pull`/CLI own DB truth.                                                    |
+| Decision           | Choice                                   | Why                                                                                                      |
+| ------------------ | ---------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Schema source      | Codegen (interfaces → metadata)          | Interfaces stay the single authored truth; no second DSL to keep in sync; settles README open item 1.    |
+| Artifact form      | Generated `.ts` module over `.json` data | Explicit import everywhere; each runtime parses the JSON natively — 40× cheaper than a TS literal (B76). |
+| Delivery           | Explicit `createClient({ metadata })`    | No fs/config discovery in prod; caching falls out of module semantics.                                   |
+| Drift defense      | `version` + `sourceHash`                 | Loud failure beats silently stale schema — the worst bug class this design can produce.                  |
+| Custom columns     | Kind flag only                           | Args/value types are compile-time; the runtime only routes (skip SQL / interpolate fragment).            |
+| Replica identity   | Recorded per table                       | Lets the subscription matcher auto-select precision without a live catalog query (`subscriptions.md`).   |
+| Live-DB validation | Not at client init                       | Startup cost + privileges; `pull`/CLI own DB truth.                                                      |
 
 ## Edge cases
 

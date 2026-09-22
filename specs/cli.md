@@ -330,7 +330,9 @@ their own file imports: an enum alias dodges the type layer's (`Json` →
 1. Check the output paths, before anything is read: `--metadata` and `--classes`
    are overwritten without being read, so a path naming the entry file, the base
    file, the other output, or anything that is not a `.ts` module is refused
-   rather than written.
+   rather than written. So is a `--metadata` whose data file (step 6) would be
+   the introspection cache — `models.base.meta.ts` beside `models.base.ts` —
+   since both are named by swapping `.ts` for a JSON extension.
 2. Load the entry file through the TS compiler API (program + checker over the
    project's own tsconfig/deno config). **Parse errors stop it here** — every
    message below reads off a syntax tree.
@@ -357,17 +359,24 @@ their own file imports: an enum alias dodges the type layer's (`Json` →
    shape) leaves the artifact current; a new column, kind, relation or enum
    member changes it. Nothing path- or machine-dependent enters the digest, so
    an artifact generated on one machine verifies from any checkout.
-6. Emit the metadata module and the `Models`/`ModelsCombined` wiring (filling
-   the reserved `base`/`unwrapped` slots). `cosmo.json#publication` (or
-   `--publication`) rides along as `CosmoMetadata#publication` so the client
-   reads the name the CLI uses instead of being told it a second time (backlog
-   B48); an unconfigured project leaves the field out, and the runtime's own
-   default (`cosmo`) stands. It is outside `sourceHash` — but `--check` diffs
-   the rendered module, so changing it is still drift.
-7. `--check`: re-derive and diff the whole rendered module instead of writing;
-   nonzero exit on drift (CI's guard against stale metadata). The full-text diff
-   is deliberate: a cosmo upgrade that changes the emitted module (a new field,
-   a changed import) is drift too, and says "re-run generate" the same way.
+6. Emit the artifact: its data as JSON (`cosmo.metadata.json` beside
+   `cosmo.metadata.ts`, the `.ts` swapped for `.json`) and the module that
+   imports it and re-exports `Models` — `metadata.md` "Artifact form" has the
+   shape and the measurements behind the split (backlog B76). With no metadata
+   path (ad hoc) the data is printed instead: the module means nothing without
+   the file beside it. `cosmo.json#publication` (or `--publication`) rides along
+   as `CosmoMetadata#publication` so the client reads the name the CLI uses
+   instead of being told it a second time (backlog B48); an unconfigured project
+   leaves the field out, and the runtime's own default (`cosmo`) stands. It is
+   outside `sourceHash` — but `--check` diffs the rendered data, so changing it
+   is still drift.
+7. `--check`: re-derive and diff every rendered file instead of writing — the
+   module, its data, and the classes when configured — and name the first that
+   differs; nonzero exit on drift (CI's guard against stale metadata). A module
+   that is current does not vouch for the data beside it: a schema change moves
+   only the data. The full-text diff is deliberate: a cosmo upgrade that changes
+   either file (a new field, a changed import — or the move from a literal to
+   JSON) is drift too, and says "re-run generate" the same way.
 
 ### `cosmo subscription-setup`
 
@@ -481,8 +490,16 @@ like any durable slot.
 ## Runtime notes
 
 - The introspection cache format (`models.base.meta.json`) is CLI-internal —
-  committed for reproducible `generate`, but not a public contract; only
-  `cosmo.metadata.ts` is.
-- Emitted code must pass `deno task check` + `deno fmt --check` untouched; the
-  M1 acceptance test round-trips a fixture database and type-checks the output
-  against the patterns in `tests/models.ts`.
+  committed for reproducible `generate`, but not a public contract; only the
+  metadata artifact (its module and its data) is. It is at `cacheVersion: 2`
+  (backlog B77): a column writes `nullable`, `auto` and `generated` only when
+  they are true — three flags per column, nearly all unset, were most of the
+  file, 804 KB at 200 tables beside a 156 KB base file, and 577 KB without them.
+  `generate` still reads version 1, which wrote all three, and restores the
+  absent ones as `false` on parse, so no reader sees the difference.
+- Emitted files must pass `deno task check` + `deno fmt --check` untouched — the
+  JSON ones too, whose layout is the one `deno fmt` keeps (`src/cli/json.ts`),
+  so a project that formats its tree never sees generated files move. The M1
+  acceptance test round-trips a fixture database, runs `deno fmt --check` over
+  all five files and type-checks the output against the patterns in
+  `tests/models.ts`.

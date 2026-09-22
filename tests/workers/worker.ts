@@ -1,13 +1,16 @@
 // The Cloudflare Workers smoke test (plans/implementation-state.md,
 // "Seeding, and the Bun / Workers runtimes"). Not a test *runner* — a worker
-// that proves the three things only workerd can prove about the client:
+// that proves the four things only workerd can prove about the client:
 //
 //   1. `src/mod.ts` and everything it reaches load with no node builtin —
 //      workerd has none, so an accidental `node:` import anywhere under
 //      src/client or src/types fails this at bundle time,
 //   2. `postgres` resolves through its `workerd` export condition to the
 //      fork's `cf/` build (the one that dials with `cloudflare:sockets`),
-//   3. `createClient` builds and the read compiler runs there — `toSQL()`
+//   3. the metadata artifact loads the way `cosmo generate` emits it — its
+//      data a JSON module behind an import attribute (backlog B76) — through
+//      wrangler's bundle,
+//   4. `createClient` builds and the read compiler runs there — `toSQL()`
 //      renders a statement without opening a connection.
 //
 // `wrangler dev` serves it; tests/workers/run.ts drives the request and
@@ -17,46 +20,13 @@
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
+// Point 3: the statement the generated module opens with. The fixture is
+// small but complete — `createClient`'s intake checks every member a model
+// must carry (backlog B70); it once lacked `uniques` and `replicaIdentity`
+// and nothing noticed.
+import data from './cosmo.metadata.json' with { type: 'json' };
 
-const metadata: CosmoMetadata = {
-  version: 1,
-  sourceHash: 'workers-smoke',
-  models: {
-    gadget: {
-      kind: 'table',
-      schema: 'public',
-      table: 'gadgets',
-      primaryKey: ['id'],
-      columns: {
-        id: {
-          column: 'id',
-          pgType: 'integer',
-          decode: 'number',
-          nullable: false,
-          auto: true,
-          generated: false,
-        },
-        name: {
-          column: 'name',
-          pgType: 'text',
-          decode: 'string',
-          nullable: false,
-          auto: false,
-          generated: false,
-        },
-      },
-      // `uniques` and `replicaIdentity` are not optional on `ModelMeta`, and
-      // this fixture left both out — nothing noticed until `createClient`
-      // began checking the artifact's shape (backlog B70). This file is the
-      // one the root `deno check` cannot see (its deps live in the workers
-      // pnpm workspace), so the type never said so.
-      uniques: {},
-      relations: {},
-      replicaIdentity: 'default',
-    },
-  },
-  enums: {},
-};
+const metadata = data as unknown as CosmoMetadata;
 
 export default {
   fetch(): Response {

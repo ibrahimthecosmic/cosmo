@@ -30,6 +30,7 @@ test('M1 acceptance: fixture round-trip', async (t) => {
     const base = join(dir, 'models.base.ts');
     const entry = join(dir, 'models.ts');
     const metadataPath = join(dir, 'cosmo.metadata.ts');
+    const dataPath = join(dir, 'cosmo.metadata.json');
     const flags = [
       '--url',
       url,
@@ -414,6 +415,9 @@ test('M1 acceptance: fixture round-trip', async (t) => {
     await t.step(
       'emitted files pass deno check + fmt --check untouched',
       async () => {
+        // The module's JSON import is part of what `deno check` resolves;
+        // both JSON files are what `deno fmt` would otherwise reflow — its
+        // layout is theirs, so a formatted project never sees a diff.
         const check = await denoTool(['check', base, entry, metadataPath]);
         assert(check.ok, `deno check failed:\n${check.output}`);
         const fmt = await denoTool([
@@ -424,6 +428,8 @@ test('M1 acceptance: fixture round-trip', async (t) => {
           base,
           entry,
           metadataPath,
+          dataPath,
+          join(dir, 'models.base.meta.json'),
         ]);
         assert(fmt.ok, `deno fmt --check failed:\n${fmt.output}`);
       },
@@ -452,7 +458,7 @@ test('M1 acceptance: fixture round-trip', async (t) => {
     });
 
     await t.step('--check: a formatter pass is not drift', async () => {
-      const artifact = readFileSync(metadataPath, 'utf8');
+      const artifact = readFileSync(dataPath, 'utf8');
       // What Prettier or `deno fmt` with other settings would do: quotes,
       // indentation, blank lines, comments — nothing the checker sees.
       writeFileSync(
@@ -470,7 +476,7 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       assertContains(green.out, 'is current');
       await regenerate();
       assert(
-        readFileSync(metadataPath, 'utf8') === artifact,
+        readFileSync(dataPath, 'utf8') === artifact,
         'formatting left the artifact byte-identical',
       );
     });

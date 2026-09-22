@@ -187,9 +187,10 @@ test('cli: generate stdout mode (no --metadata)', async () => {
       importSource,
     ]);
     assert(result.code === 0, `generate failed: ${result.err}\n${result.out}`);
-    assertContains(result.out, 'export const metadata = {');
-    assertContains(result.out, 'satisfies CosmoMetadata');
-    assertContains(result.out, "table: 'gadgets',");
+    // Ad hoc, the artifact's data: the module that imports it means nothing
+    // without the file beside it.
+    assertContains(result.out, '{\n  "version": 1,\n  "sourceHash": "');
+    assertContains(result.out, '"table": "gadgets",');
     rmSync(dir, { recursive: true });
   });
 });

@@ -1,17 +1,18 @@
 // `cosmo generate` — models → metadata (specs/cli.md, specs/metadata.md):
 // extract the value-level schema from the final interfaces via the TS
-// checker, fingerprint what was extracted, and emit the artifact module.
-// `--check` re-derives and diffs instead of writing (CI's stale-metadata
-// guard).
+// checker, fingerprint what was extracted, and emit the artifact — its data
+// as JSON and the module that imports it. `--check` re-derives and diffs
+// instead of writing (CI's stale-metadata guard).
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, relative, resolve } from 'node:path';
+import { basename, dirname, relative, resolve } from 'node:path';
 import type { CosmoMetadata } from '../types/metadata.ts';
-import type { PullCache } from './cache.ts';
+import { parseCache, type PullCache } from './cache.ts';
 import { CliError } from './config.ts';
 import { extractModels } from './extract.ts';
 import { renderClassesModule } from './classes.ts';
 import { renderImport } from './emit.ts';
+import { renderJson } from './json.ts';
 import { cachePathFor } from './pull.ts';
 
 export interface GenerateOptions {
@@ -72,51 +73,72 @@ export function generate(options: GenerateOptions): number {
           'metadata in cosmo.json)',
       );
     }
-    // Ad-hoc mode prints the artifact; the classes file (a path by
-    // construction) is still written, silently — a status line here would
-    // corrupt the piped module text.
+    // Ad-hoc mode prints the artifact's data — the module that imports it
+    // means nothing without the file beside it. The classes file (a path by
+    // construction) is still written, silently: a status line here would
+    // corrupt the piped JSON.
     if (classesText !== undefined) writeOut(options.classesPath!, classesText);
-    options.log(renderMetadataModule(metadata, '', entryPath, options));
+    options.log(renderJson(metadata));
     return 0;
   }
 
   const metadataPath = resolve(options.metadataPath);
-  const text = renderMetadataModule(metadata, metadataPath, entryPath, options);
+  const dataPath = artifactDataPath(metadataPath);
+  /** [path, text, the spelling a message uses]. `--check` names the first
+   * that differs: the module a project configured, then the data beside it —
+   * the file a changed schema moves — then the classes. */
+  const outputs: [string, string, string][] = [
+    [
+      metadataPath,
+      renderArtifactModule(dataPath, metadataPath, entryPath, options),
+      options.metadataPath,
+    ],
+    [dataPath, renderJson(metadata), artifactDataPath(options.metadataPath)],
+  ];
+  if (classesText !== undefined) {
+    outputs.push([
+      resolve(options.classesPath!),
+      classesText,
+      options.classesPath!,
+    ]);
+  }
   if (options.check) {
-    const stale = readCurrent(metadataPath) !== text
-      ? options.metadataPath
-      : classesText !== undefined &&
-          readCurrent(resolve(options.classesPath!)) !== classesText
-      ? options.classesPath!
-      : undefined;
+    const stale = outputs.find(([path, text]) => readCurrent(path) !== text);
     if (stale !== undefined) {
+      const [, , shown] = stale;
       options.log(
-        `cosmo generate --check: ${stale} is stale — re-run \`cosmo generate\``,
+        `cosmo generate --check: ${shown} is stale — re-run \`cosmo generate\``,
       );
       return 1;
     }
     options.log(`cosmo generate --check: ${options.metadataPath} is current`);
     return 0;
   }
-  writeOut(metadataPath, text);
+  for (const [path, text] of outputs) writeOut(path, text);
   options.log(
     `cosmo generate: ${Object.keys(models).length} models → ` +
-      options.metadataPath,
+      `${options.metadataPath} + ${artifactDataPath(options.metadataPath)}`,
   );
   if (classesText !== undefined) {
-    writeOut(resolve(options.classesPath!), classesText);
     options.log(`cosmo generate: classes → ${options.classesPath}`);
   }
   return 0;
 }
 
-/** Both outputs are TypeScript modules this command overwrites without
- * reading, so an output path that names an input destroys it and reports
- * success — `--classes src/models.ts` ate the entry file, and
- * `--metadata x.json` wrote a TS module under a name nothing can parse
- * (backlog B71). Checked before anything is read, so a wrong path costs
- * nothing, and under `--check` too, where the same path means the comparison
- * can only ever say "stale". */
+/** Where the artifact's data goes: beside its module, `.ts` (or `.mts`,
+ * `.cts`) swapped for `.json` — `cosmo.metadata.ts` imports
+ * `cosmo.metadata.json`. */
+function artifactDataPath(metadataPath: string): string {
+  return metadataPath.replace(/\.[cm]?ts$/, '.json');
+}
+
+/** The outputs — two TypeScript modules, and the artifact's data file
+ * beside its module — are overwritten without being read, so a path that
+ * names an input destroys it and reports success: `--classes src/models.ts`
+ * ate the entry file, and `--metadata x.json` wrote a TS module under a name
+ * nothing can parse (backlog B71). Checked before anything is read, so a
+ * wrong path costs nothing, and under `--check` too, where the same path
+ * means the comparison can only ever say "stale". */
 function refuseBadOutputs(
   options: GenerateOptions,
   entryPath: string,
@@ -141,8 +163,9 @@ function refuseBadOutputs(
     }
     if (!/\.[cm]?ts$/.test(path)) {
       throw new CliError(
-        `cosmo generate: ${flag} ${given} is not a TypeScript module — the ` +
-          'artifact is emitted as `.ts` and imported as source (specs/cli.md)',
+        `cosmo generate: ${flag} ${given} is not a TypeScript module — both ` +
+          'outputs are `.ts`, and the artifact writes its data beside its ' +
+          'module as `.json` (specs/cli.md)',
       );
     }
   }
@@ -152,6 +175,20 @@ function refuseBadOutputs(
     throw new CliError(
       `cosmo generate: --metadata and --classes are the same file ` +
         `(${options.metadataPath}) — the second write would erase the first`,
+    );
+  }
+  // The data file is named the way the introspection cache is named beside
+  // the base, so a module named after the cache would write over it.
+  const data = options.metadataPath === undefined
+    ? undefined
+    : artifactDataPath(resolve(options.metadataPath));
+  if (
+    data !== undefined &&
+    [cachePathFor(basePath, false), cachePathFor(basePath, true)].includes(data)
+  ) {
+    throw new CliError(
+      `cosmo generate: --metadata ${options.metadataPath} would write its ` +
+        `data to ${data}, the introspection cache generate reads`,
     );
   }
 }
@@ -170,24 +207,7 @@ function loadCache(basePath: string): PullCache {
   for (
     const path of [cachePathFor(basePath, false), cachePathFor(basePath, true)]
   ) {
-    if (!existsSync(path)) continue;
-    // Prototype-less, because every lookup into it is keyed by a name the
-    // database chose: `columns['toString']` on a plain object answers with
-    // `Object.prototype`'s method (backlog B50, `specs/metadata.md`).
-    const parsed = JSON.parse(
-      readFileSync(path, 'utf8'),
-      (_key, value) =>
-        typeof value === 'object' && value !== null && !Array.isArray(value)
-          ? Object.assign(Object.create(null), value)
-          : value,
-    ) as PullCache;
-    if (parsed.cacheVersion !== 1) {
-      throw new CliError(
-        `cosmo: unsupported introspection cache version in ${path} — ` +
-          `re-run \`cosmo pull\``,
-      );
-    }
-    return parsed;
+    if (existsSync(path)) return parseCache(readFileSync(path, 'utf8'), path);
   }
   throw new CliError(
     `cosmo: no introspection cache next to ${basePath} — run \`cosmo pull\` first`,
@@ -227,24 +247,30 @@ function canonicalJson(value: unknown): string {
 
 // ------------------------------------------------------------ artifact text
 
-function renderMetadataModule(
-  metadata: CosmoMetadata,
+/** The artifact's module: it imports the data and re-exports `Models`.
+ * The value was a TypeScript literal until backlog B76, which every process
+ * transpiled and evaluated on start — 703 KB at 200 tables, 128–180 ms on
+ * Deno cold against 3.6 ms to `JSON.parse` the same value — and every
+ * consumer type-check walked. As JSON each runtime parses it natively, and
+ * the compiler is told its type instead of asked to prove it: the value is
+ * checked where it is made (here, typed `CosmoMetadata`) and where it is
+ * read (`createClient`'s intake). specs/metadata.md "Artifact form". */
+function renderArtifactModule(
+  dataPath: string,
   metadataPath: string,
   entryPath: string,
   options: GenerateOptions,
 ): string {
-  const entrySpecifier = metadataPath === ''
-    ? options.entryPath
-    : relativeSpecifier(metadataPath, entryPath);
   return [
     '// generated by cosmo generate — do not edit\n',
     renderImport(['CosmoMetadata'], options.importSource),
+    `import data from './${basename(dataPath)}' with { type: 'json' };\n`,
     '\n',
-    'export const metadata = ',
-    renderValue(metadata, 0),
-    ' as const satisfies CosmoMetadata;\n',
+    'export const metadata = data as unknown as CosmoMetadata;\n',
     '\n',
-    `export type { Models } from '${entrySpecifier}';\n`,
+    `export type { Models } from '${
+      relativeSpecifier(metadataPath, entryPath)
+    }';\n`,
   ].join('');
 }
 
@@ -252,42 +278,4 @@ function relativeSpecifier(fromFile: string, toFile: string): string {
   const rel = relative(dirname(resolve(fromFile)), resolve(toFile))
     .replaceAll('\\', '/');
   return rel.startsWith('.') ? rel : `./${rel}`;
-}
-
-const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-
-/** Serialize a JSON value the way `deno fmt` keeps it: single quotes, bare
- * identifier keys, objects expanded one property per line, arrays inline
- * while they fit in 80 columns. */
-export function renderValue(value: unknown, indent: number): string {
-  const pad = '  '.repeat(indent);
-  if (Array.isArray(value)) {
-    const inline = `[${value.map((v) => renderValue(v, 0)).join(', ')}]`;
-    if (pad.length + inline.length <= 78) return inline;
-    const inner = '  '.repeat(indent + 1);
-    return `[\n${
-      value.map((v) => `${inner}${renderValue(v, indent + 1)},`).join('\n')
-    }\n${pad}]`;
-  }
-  // Metadata carries no nulls, so `object` means a record here.
-  if (typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>);
-    if (entries.length === 0) return '{}';
-    const inner = '  '.repeat(indent + 1);
-    const lines = entries.map(([key, entry]) => {
-      const spelled = IDENT.test(key) ? key : `'${key.replaceAll("'", "\\'")}'`;
-      const rendered = renderValue(entry, indent + 1);
-      const oneLine = `${inner}${spelled}: ${rendered},`;
-      // dprint breaks an over-long scalar value onto its own line.
-      if (oneLine.length > 80 && !rendered.includes('\n')) {
-        return `${inner}${spelled}:\n${inner}  ${rendered},`;
-      }
-      return oneLine;
-    });
-    return `{\n${lines.join('\n')}\n${pad}}`;
-  }
-  if (typeof value === 'string') {
-    return `'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`;
-  }
-  return String(value);
 }

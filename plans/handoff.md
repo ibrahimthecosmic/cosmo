@@ -1,4 +1,4 @@
-# Agent handoff — cosmo, updated 2026-09-21
+# Agent handoff — cosmo, updated 2026-09-22
 
 Work ONE item at a time from the main session (no parallel agents — they share
 one Postgres and the scratch-DB names collide). Short-lived branches in the
@@ -6,12 +6,13 @@ one Postgres and the scratch-DB names collide). Short-lived branches in the
 branch); worktrees are only for parallel work, which this is not.
 
 **Every branch of the 2026-09-18 round has landed**, all three items it left
-open, and **B71**, **B70** and **B72** after them: `main` carries drift-fixes,
-B79, read-intake, type-cost, **relay-ha** (`d505d59`), **B80** (`9d750fb`),
-**B68's relation half** (`5fc9c75`), **B74** (`4e972fd`), **B71** (`bc40d8c`),
-**B70** (`83dd8d1`) and **B72** (`f41085a`). **It is not pushed**: `origin/main`
-is 64 commits behind, on purpose — pushing is the user's call (below). The fork
-(`../postgres`) **is** pushed, at `52ef1bd` / tag `v3.8.3`.
+open, and **B71**, **B70**, **B72** and **B76+B77** after them: `main` carries
+drift-fixes, B79, read-intake, type-cost, **relay-ha** (`d505d59`), **B80**
+(`9d750fb`), **B68's relation half** (`5fc9c75`), **B74** (`4e972fd`), **B71**
+(`bc40d8c`), **B70** (`83dd8d1`), **B72** (`f41085a`) and **B76+B77** (`MERGE`).
+**It is not pushed**: `origin/main` is COUNT commits behind, on purpose —
+pushing is the user's call (below). The fork (`../postgres`) **is** pushed, at
+`52ef1bd` / tag `v3.8.3`.
 
 | item               | state                                                              |
 | ------------------ | ------------------------------------------------------------------ |
@@ -22,6 +23,7 @@ is 64 commits behind, on purpose — pushing is the user's call (below). The for
 | B71 (bad entry)    | **landed** — `generate` reads its own diagnostics; see below       |
 | B70 (bad options)  | **landed** — `createClient` checks its options and the artifact    |
 | B72 (CLI + tx)     | **landed** — the last of the intake family; see below              |
+| B76 + B77 (sizes)  | **landed** — the artifact's data and the cache as JSON; see below  |
 
 Environment: `export PATH="$HOME/.flow/bin:$PATH"` (the local `deno` is
 ibrahim's flow runtime), and
@@ -40,24 +42,12 @@ branches (`drift-fixes`, `read-intake`, `type-cost`, `relay-ha`).
 
 The intake family is closed: `read-intake`, B80, B68, B71, B70 and B72 checked
 everything that comes _in_ — the query, the client's options, the artifact, the
-entry file, `cosmo.json`, the command line and `$transaction`'s arguments. Four
-items remain open in `plans/backlog.md`: the artifact-size pair, one feature,
-and one the B71 branch filed. Take them one at a time, on short-lived branches
-in the main checkout.
+entry file, `cosmo.json`, the command line and `$transaction`'s arguments — and
+the artifact-size pair (B76 + B77) has landed after it. Two items remain open in
+`plans/backlog.md`: one feature, and one the B71 branch filed. Take them one at
+a time, on short-lived branches in the main checkout.
 
-**The artifact-size family — recommended next; measured, self-contained, and
-they share a file:**
-
-- **B76** — `cosmo.metadata.ts` is a 636 KB TypeScript module at 200 tables:
-  **142-150 ms to import on Deno cold and 134 ms on Node, against 3.6 ms to
-  `JSON.parse` the same value** — 20x the whole of `createClient`, and the
-  dominant cold-start cost where cosmo already runs (workerd). Emit a `.json`
-  plus a thin `.ts` that imports it with a type attribute.
-- **B77** — the introspection cache is 747 KB at 200 tables beside a 166 KB base
-  file, pretty-printed and committed by consumers. One `JSON.stringify`
-  argument. Worth doing in the same branch as B76.
-
-**The feature:** **B78** — `createClient({ verifySchema: true })`, one
+**Next, the feature:** **B78** — `createClient({ verifySchema: true })`, one
 `information_schema.columns` query at connect raising `SchemaDriftError` early.
 B62's error class already exists; the open question is whether it defaults on
 outside production.
@@ -73,12 +63,22 @@ type-layer branch with its own probe → fix → pin loop.
 
 ## The last full gate
 
-On B72 (2026-09-21, the last thing merged): `test:coverage` **548 passed (545
-steps), 0 failed, 59 gated files fully covered**, Node **1093 / 0**, Bun unit
-**465 / 0**, workers smoke ok, `check:docs` **179 snippets in 23 guides**,
-`bench:types` ok on all five steps, plus lint, `deno fmt --check`,
-`pnpm run build`, `generate --check` current on both examples, and `pull` re-run
-against both example databases byte-identical.
+On B76 + B77 (2026-09-22, the last thing merged): `test:coverage` **558 passed
+(547 steps), 0 failed, 61 gated files fully covered** (the two new ones are
+`src/cli/json.ts` and `src/cli/cache.ts`, which holds code now), Node **1105 /
+0**, Bun unit **475 / 0**, workers smoke ok (loading its fixture as a JSON
+module), `check:docs` **179 snippets in 23 guides**, `bench:types` ok on all
+five steps, plus lint, `deno fmt --check`, `deno check bench/`, `bench:sizes`,
+`pnpm run build`, and both examples re-pulled (base files byte-identical),
+regenerated (values identical), `generate --check` current, `tsc` clean, and run
+on Node, Deno and Bun.
+
+Before it, on B72 (2026-09-21): `test:coverage` **548 passed (545 steps), 0
+failed, 59 gated files fully covered**, Node **1093 / 0**, Bun unit **465 / 0**,
+workers smoke ok, `check:docs` **179 snippets in 23 guides**, `bench:types` ok
+on all five steps, plus lint, `deno fmt --check`, `pnpm run build`,
+`generate --check` current on both examples, and `pull` re-run against both
+example databases byte-identical.
 
 Before it, on B70 (2026-09-20): `test:coverage` **529 passed (541 steps), 0
 failed, 59 gated files fully covered** (the new file is
@@ -116,6 +116,28 @@ Before it, on the relay-ha merge (the tree B80 and B68 built on):
 **1038**, Bun unit **434**, `check:docs` 178. B80 was type-only (check,
 `deno check tests/`, check:docs, bench:types, lint, fmt, build). B68's own full
 gate is recorded in its section below.
+
+## B76 + B77 — the artifact's data and the cache, as JSON
+
+The full account is in `plans/implementation-state.md` ("The artifact's data and
+the cache, as JSON") and `plans/backlog.md` B76/B77; the short version:
+
+- **`generate` writes `cosmo.metadata.json` beside `cosmo.metadata.ts`**, and
+  the module imports it with `with { type: 'json' }` and casts it. At 200 tables
+  the import fell from 128–180 ms to 8–10 ms on Deno cold, ~75 → ~5 ms on Node
+  (above Node's fixed ~48 ms for a first `.ts`), 34 → 4–9 ms on Bun. The
+  type-check half was smaller than filed: ~100 instantiations, 0.2–0.3 s.
+- **Both filed fixes said "compact"; `deno fmt` undoes compact JSON** (it runs
+  over `examples/` in CI). The user chose the fmt-stable layout
+  (`src/cli/json.ts`, dprint's own rules, probed at 80/81 columns) plus trimming
+  the cache's `false` column flags (`cacheVersion: 2`, v1 still read): cache 804
+  → 577 KB.
+- Both examples were re-pulled and regenerated through the symlink recipe (base
+  files byte-identical, artifact values identical) and run on Node, Deno and
+  Bun; the workers smoke fixture is a JSON module now, so workerd's half is a CI
+  job. `deno task check` inside an example **fails through the symlink and
+  passes against the pinned install** — Deno's npm `.d.ts` resolution does not
+  apply to a symlink target outside `node_modules`; not a regression.
 
 ## B72 — what the CLI and `$transaction` took on trust
 

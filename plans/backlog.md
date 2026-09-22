@@ -555,7 +555,7 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   What is left is linear, paid once per program, and far from the cap;
   `bench/types.ts` "createClient" holds it under a ceiling.
 
-### B76 — the metadata artifact is a 636 KB TypeScript module parsed on every process start
+### B76 — the metadata artifact is a 636 KB TypeScript module parsed on every process start (landed 2026-09-22)
 
 - **What a user hits:** importing `cosmo.metadata.ts` at 200 tables costs
   **142–150 ms on Deno cold, 134 ms on Node's strip-types path, against 3.6 ms
@@ -570,8 +570,50 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   workerd, and the checker never walks the value (the `satisfies` moves into
   `generate`, which already holds a `CosmoMetadata`). Less invasive: compact
   rendering, which roughly halves the bytes and keeps the transpile.
+- **Landed as filed:** `generate` writes `cosmo.metadata.json` beside
+  `cosmo.metadata.ts`, and the module is four statements — the type import, the
+  JSON import with `with { type: 'json' }`,
+  `export const metadata = data as
+  unknown as CosmoMetadata`, and the `Models`
+  re-export. User code imports the same module it always did. **Re-measured on a
+  fresh 200-table schema** (~3,000 columns, 298 FKs, pulled and generated for
+  real; the literal was 703 KB): the import went from **128–180 → 8–10 ms on
+  Deno cold**, from 122–127 → 50–55 ms on Node — of which ~48 ms is Node loading
+  _any_ first `.ts` file, so the artifact's own share went from ~75 to ~5 ms —
+  and from 34 → 4–9 ms on Bun. The value is the same: identical `sourceHash`,
+  and `JSON.stringify` of old and new equal, on that schema and on both
+  examples.
+- **The type-check half was smaller than filed.** `as const satisfies` costs
+  ~100 instantiations (88,291 → 88,189 on a module that imports only the
+  artifact), not 61K; what it costs is check time, **0.2–0.3 s** in `tsc` and in
+  `deno check`, and that is what the cast removes. The cast is `as unknown as`
+  because the JSON's inferred type (`kind: string`, `pairs: string[][]`) is not
+  comparable to `CosmoMetadata` in either direction.
+- **Decided: the JSON is in `deno fmt`'s layout, not compact.** Compact is 421
+  KB against 749 KB, and `deno fmt` — which CI runs over `examples/`, and which
+  a Deno project runs over its own tree — expands it straight back to 746 KB, so
+  a compact artifact would be a diff on every format and a `generate --check`
+  that never passes. `src/cli/json.ts` renders dprint's own layout (objects one
+  member per line; an array inline while its line, comma included, fits in 80
+  columns — probed at 80/81), which `deno fmt` leaves byte-identical. The whole
+  gain was always the parse, not the bytes: `JSON.parse` takes 3.2 ms compact
+  and 3.6 ms pretty.
+- **What it asks of a consumer:** `tsc` accepts the import attribute under
+  `module: nodenext`/`node18`/`node20`, `esnext` + bundler resolution, or
+  `preserve`, all of which imply `resolveJsonModule`; `es2022` and older refuse
+  it (TS2823, probed). Both examples' `NodeNext` configs pass unchanged.
+- **Also:** `--check` diffs the module, the data and the classes and names the
+  first that differs (a schema change moves only the data); ad-hoc `generate`
+  prints the data rather than a module that would import a missing file; a
+  `--metadata` whose data file would be the introspection cache
+  (`models.base.meta.ts` beside `models.base.ts`) is refused before anything is
+  read; the workerd smoke worker now loads its fixture as a JSON module through
+  wrangler's bundle, so that half of "every runtime" is a CI job, not a claim.
+  `loadMetadata` needed nothing: `seed` and `subscription-setup` import the
+  module, which works for either form, and ran on Node, Deno and Bun against
+  `examples/tasks`.
 
-### B77 — the introspection cache is 4.5× the base file it describes
+### B77 — the introspection cache is 4.5× the base file it describes (landed 2026-09-22)
 
 - **What a user hits:** `models.base.meta.json` is **747 KB at 200 tables** (177
   → 366 → 747, linear) beside a 166 KB base file, pretty-printed and committed
@@ -579,6 +621,21 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   diff noise rather than time.
 - **Where:** the `JSON.stringify(…, null, 2)` in `src/cli/pull.ts`.
 - **Fix:** compact, or one line per model.
+- **Both filed fixes lose to `deno fmt`**, for the reason B76 gives: it expands
+  a compact or one-line-per-model file to 755 KB, and a diff whose unit is a
+  whole model line (or the whole file) is worse noise than the one it replaced.
+  Chosen with the user instead: the same fmt-stable layout as B76's data, and a
+  **smaller content**. A column carries `nullable`, `auto` and `generated`, and
+  nearly all of them are `false`; `cacheVersion: 2` writes a flag only when it
+  is true. On the 200-table schema: **804 KB → 577 KB** (−28 %; the layout alone
+  is −6 %), 5.2× → 3.7× the 156 KB base file.
+- **Compatible both ways that matter:** `generate` still reads a version-1 cache
+  and restores absent flags as `false` on parse (`src/cli/cache.ts#parseCache`),
+  so no reader changed; an older CLI refuses version 2 with its "re-run
+  `cosmo
+  pull`" message instead of reading absent flags as `undefined`. The
+  writer and reader sit together in `cache.ts` now (`renderCache` /
+  `parseCache`), where the format is.
 
 ### B78 — an opt-in schema verification at connect
 

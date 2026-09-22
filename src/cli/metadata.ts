@@ -1,8 +1,10 @@
 // The metadata artifact as a *value*, for the commands that need one at
 // runtime (`subscription-setup`'s table set, `seed`'s client). `generate`
-// writes a TS module exporting `metadata`; both runtimes import it directly
-// (Deno natively, Node ≥ 22 by type stripping), so there is nothing to
-// compile here.
+// writes a TS module exporting `metadata`, which imports the data from the
+// JSON file beside it; every runtime loads both directly (a `.ts` by type
+// stripping on Node, a JSON module by its import attribute), so there is
+// nothing to compile here — and an artifact from before that split, the
+// value inlined in the module, loads the same way.
 import { pathToFileURL } from 'node:url';
 import type { CosmoMetadata } from '../types/metadata.ts';
 import { CliError } from './config.ts';

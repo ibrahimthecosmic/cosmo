@@ -153,7 +153,7 @@ export function emitPull(
   );
 
   // Render each model block + collect cache entries and needed imports.
-  const cache: PullCache = { cacheVersion: 1, enums: {}, models: {} };
+  const cache: PullCache = { cacheVersion: 2, enums: {}, models: {} };
   for (const type of sortedTypes) {
     const key = camelCase(
       enumNames.get(type) ?? modelName(type.schema, type.name),

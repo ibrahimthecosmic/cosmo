@@ -89,12 +89,14 @@ test('pull modes', async (t) => {
           .map((name) => join(splitDir, name));
         const check = await denoTool(['check', ...tsFiles]);
         assert(check.ok, `deno check failed:\n${check.output}`);
+        // The cache beside them too: `deno fmt` formats JSON as well.
         const fmt = await denoTool([
           'fmt',
           '--check',
           '--config',
           DENO_JSON,
           ...tsFiles,
+          join(splitDir, 'models.base.meta.json'),
         ]);
         assert(fmt.ok, `deno fmt --check failed:\n${fmt.output}`);
         // generate resolves the cache inside the split dir from --base.
@@ -120,7 +122,7 @@ export type Models = { profiles: ModelEntry<Profiles> };
           generated.code === 0,
           `generate on split cache failed: ${generated.err}\n${generated.out}`,
         );
-        assertContains(generated.out, "table: 'profiles',");
+        assertContains(generated.out, '"table": "profiles",');
         rmSync(dir, { recursive: true });
       },
     );

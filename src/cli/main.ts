@@ -62,8 +62,9 @@ and generate options its hand-off uses):
                          models.base).
   --entry <path>         pull / generate: user-owned entry file (config:
                          models.entry).
-  --metadata <path>      Metadata artifact (config: metadata) — generate
-                         writes it; subscription-setup and seed read it.
+  --metadata <path>      Metadata artifact, a .ts module (config: metadata)
+                         — generate writes it and its .json data beside
+                         it; subscription-setup and seed read it.
   --classes <path>       generate: also emit framework-neutral shape classes
                          (config: classes).
   --import <specifier>   pull / generate: import specifier for cosmo types

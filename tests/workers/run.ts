@@ -52,6 +52,6 @@ if (failure !== undefined) {
   process.exit(1);
 }
 console.log(
-  'workers smoke: createClient + the read compiler run under workerd, ' +
-    'over the driver fork’s cf build',
+  'workers smoke: the JSON artifact, createClient and the read compiler ' +
+    'run under workerd, over the driver fork’s cf build',
 );

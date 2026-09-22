@@ -145,6 +145,11 @@ with `"nodeModulesDir": "manual"` (Deno resolves `node_modules`) and import
 `cosmo` as usual, or import the TypeScript source at
 `node_modules/cosmo/src/mod.ts` directly.
 
+The artifact `cosmo generate` writes imports its data as a JSON module
+(`with { type: 'json' }`), which `tsc` accepts when `module` is `nodenext` (or
+`node18`/`node20`), `esnext` with bundler resolution, or `preserve` — `es2022`
+and older reject import attributes (TS2823). `deno check` needs nothing.
+
 A complete consumer — schema, generated files, and a script that runs unchanged
 on Node and Deno — lives in [`examples/blog/`](examples/blog/README.md).
 
@@ -158,7 +163,8 @@ Five commands, driven by flags or a `cosmo.json` (`specs/cli.md`,
 npx cosmo pull --url postgres://… --base models.base.ts --entry models.ts
 
 # 2. Your entry file extends the base interfaces with tags (relations, i18n,
-#    custom columns…); extract the runtime metadata artifact from it
+#    custom columns…); extract the runtime metadata artifact from it — the
+#    module you import, and its data beside it as cosmo.metadata.json
 npx cosmo generate --entry models.ts --metadata cosmo.metadata.ts
 npx cosmo generate --check          # CI: fail if the artifact is stale
 
@@ -189,14 +195,16 @@ deno run -A node_modules/cosmo/src/cli/main.ts pull --url postgres://…
 keys, unique constraints, enums, domains, replica identities, PostGIS / tsvector
 details and `COMMENT ON` text (emitted as JSDoc, so hover shows the schema's own
 documentation); `generate` emits the `CosmoMetadata` artifact that
-`createClient` consumes (and, with `--classes`, framework‑neutral shape classes
-for GraphQL/NestJS); `migrate` runs hand‑written SQL files one transaction each
-(`-- cosmo: no-transaction` opts a file out), checksums them into a ledger, and
-refuses edited or out‑of‑order history ([guide](docs/migrations.md)); `seed`
-imports a module and hands its default export the client — URL, artifact and
-`$disconnect` included ([guide](docs/seeding.md)); `relay` owns one durable
-replication slot and fans its transactions out to app instances that then hold
-no slot and need no `REPLICATION` privilege ([guide](docs/relay.md)).
+`createClient` consumes — JSON data behind a small module, so every runtime
+parses it natively rather than transpiling it on start (and, with `--classes`,
+framework‑neutral shape classes for GraphQL/NestJS); `migrate` runs hand‑written
+SQL files one transaction each (`-- cosmo: no-transaction` opts a file out),
+checksums them into a ledger, and refuses edited or out‑of‑order history
+([guide](docs/migrations.md)); `seed` imports a module and hands its default
+export the client — URL, artifact and `$disconnect` included
+([guide](docs/seeding.md)); `relay` owns one durable replication slot and fans
+its transactions out to app instances that then hold no slot and need no
+`REPLICATION` privilege ([guide](docs/relay.md)).
 
 ## Repository layout
 
