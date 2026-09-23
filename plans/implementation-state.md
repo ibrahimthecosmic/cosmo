@@ -27,6 +27,26 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.10.0 — 2026-09-23.** What three lenses found, each on an axis every
+  earlier round held constant: **schema drift under a running client** (B58–B63,
+  B79 in the fork — a failing cached read killed a Node process, a recreated
+  table left its subscriptions silently stale, `int → bigint` turned numbers
+  into strings), **the wrong-input sweep** (B64–B72, ~330 deliberately wrong
+  inputs — `updateMany` without `where` rewrote the table, a singular write over
+  a dropped unique rewrote every duplicate, `migrate --check` applied every
+  file, and `$transaction`'s `isolationLevel` was an SQL injection on the manual
+  form), and **a large schema** (B73–B77 — two quadratic type costs made linear,
+  the include-the-hub query at 800 tables 4.56M → 118K instantiations, and the
+  artifact's data moved to JSON, 128–180 → 8–10 ms to import on Deno). Plus
+  relay HA phase 2 (priority, failback, three or more relays),
+  `client.$verify()` / `verifySchema` (B78), and B80/B81 in the type layer.
+  **The breaking change is intake**: every verb, `createClient`, `$transaction`,
+  `cosmo.json` and CLI flag set is now closed and checked, so code that ran
+  before may throw — each throw a query that was not doing what it said.
+  Consumers also need a `module` setting that takes a JSON import attribute
+  (`nodenext`, `node18/20`, `esnext` + bundler, `preserve`). Fork pinned at
+  v3.8.3.
+
 - **v0.9.0 — 2026-09-18.** What handing the pipeline shapes it had never seen
   found. B49 came from re-pulling `examples/tasks` after
   `subscription-setup --tenant-key` had added its indexes — a column in two

@@ -1,5 +1,274 @@
 # Changelog
 
+## v0.10.0 — 2026-09-23
+
+What three lenses found, each aimed at an axis every earlier round held
+constant. **Schema drift while the app runs**: nothing had ever changed a table
+under a live client (B58–B63, and B79 in the driver). **The wrong-input sweep**:
+about 330 deliberately wrong inputs through every CLI command and client
+surface, judged by the message a user gets (B64–B72). **A large schema**: 200
+tables, 2,500 columns and 300 foreign keys, measured at 50, 100 and 200
+(B73–B77). Beside them, relay HA's second phase (priority, failback, three or
+more relays), a schema check at connect (B78), and two type-layer fixes (B80,
+B81).
+
+The thread through most of it is that cosmo stopped guessing. Nearly everything
+the sweep found _did something_, usually the wrong thing and silently: a typo'd
+key ignored, a missing `where` read as every row, a value of the wrong kind
+stored as `[object Object]`. Each of those now throws a `CosmoError` naming the
+model, the key and the shape it expected, with a did-you-mean for a near miss.
+That is the breaking change — code that ran before may throw now, and every such
+throw is a query that was not doing what it said.
+
+### Breaking: input cosmo used to guess at is refused
+
+Every query verb, `createClient`, `$transaction`, `cosmo.json` and every CLI
+command now reads its input once, at the edge, before anything compiles or
+connects (`specs/query-compilation.md` "Intake").
+
+- **`updateMany`, `deleteMany` and `restoreMany` require `where`** (B64).
+  Omitting it compiled exactly like `where: {}` and rewrote the table.
+  `where: {}` is still how to say every row.
+- **A singular `update`, `delete`, `upsert` or `restore` writes one row or
+  none** (B60). `UniqueWhere` is a promise about the database, and a dropped
+  constraint breaks it without breaking the query:
+  `update({ where: { email } })` over three rows sharing an address renamed all
+  three and returned one. The write now goes through an in-statement
+  `count(*) = 1` guard over the CTE it already builds — no extra round trip —
+  and more than one match raises before anything is written, naming the model,
+  the verb, the count and the selector. The same guard catches an untyped
+  caller's non-unique `where`.
+- **A query's keys are a closed set** (B67). `wher: { … }` was a full-table
+  read; it is refused with a did-you-mean. The query must be a plain object
+  (`findMany('x')` was a silent full read), the verb's required members present,
+  and each member its container — `where` an object, `by` and `distinct` arrays
+  — so ~40 shapes that died as raw `TypeError`s now say what is wrong.
+- **A selection picks; it does not toggle** (B67). A `select` or `include` value
+  is exactly `true` or an argument object: `select: { id: false }` — Prisma's
+  spelling for "leave it out" — _selected_ the column, as did `5`, `'yes'` and
+  `{}`. `select` beside `include` or `omit` is refused instead of one being
+  dropped, and a relation argument is checked against what its kind takes
+  (`limit: -1` on an embed was dropped).
+- **Pagination is validated** (B65, B66). `page`, `pageSize`, `take`, `skip` and
+  an include's `limit` must be integers in range (`page: 1.5` read offset 5;
+  `page: 0` reached the driver as `2201X`). `take`/`skip` without a cursor,
+  `pageSize` without `page`, and a cursor beside `page` are refused. A cursor's
+  keys must be exactly the primary key — `cursor: { name }` anchored on an
+  arbitrary row of that name — and `orderBy` must be present and non-empty.
+- **Values are checked against the column's family** (B69). `in: 5`,
+  `contains: null`, an object written to a text column, a scalar written to a
+  list column, `orderBy: { posts: 'asc' }` on a relation, `_sum` of a text
+  column, `_avg` of a boolean, and `having` or `orderBy` outside a `groupBy`'s
+  `by` are refused by name instead of failing as a `TypeError` or a raw class-42
+  error.
+- **Update ops and relation ops are checked** (B68). A misspelled op
+  (`incremnt`), an empty op object, or a second key beside `increment` compiled
+  to `set col = col` and reported success; an op on `create` stored
+  `[object Object]`; a `patch` path without its leading dot replaced the whole
+  document. On relations, an unknown op (`createMany`, `connectOrCreate`) or an
+  empty `{}` was dropped with the write reporting success, and a to-many
+  `update` with no `where` rewrote every child. Prisma's spellings
+  (`connect: { id }`, `create: [ … ]`, `disconnect: true`) are translated in the
+  message (`docs/from-prisma.md`).
+- **`createClient` checks its options and the artifact** (B70). Key sets are
+  closed at every depth (`cache: true`, `subscribe: { throttle: -1 }` and
+  `onQuery: 'x'` were accepted, and the live path ran a negative timer),
+  `connection` and `metadata` are required, and the artifact is shape-checked:
+  every member the client reads is there, every column a model names is
+  declared, every `decode` is a family cosmo knows, and each table belongs to
+  one model. It costs 1.57 ms at 200 tables, once per client.
+- **`$transaction` checks its options before reserving a connection** (B72).
+  `retry: false` retried three times; `readOnly: 'yes'` was not read-only;
+  `$transaction(5)` and the options-first `$transaction(options, fn)` opened a
+  manual transaction and never ran `fn`.
+- **A publication name is lowercase letters, digits and underscores, 1–63
+  characters** (B72), checked at `createClient`, in `cosmo.json` and on
+  `--publication`. A mixed-case name like `MyPub` passed every check and then
+  **streamed nothing**: the stream folds the unquoted name to `mypub`, so the
+  driver reconnected in a loop while every subscription sat on its first result
+  with no `error` event. `a,b` read as two publications.
+- **`cosmo.json` and the CLI flags are closed sets** (B72). A misspelled config
+  key is refused with a did-you-mean (`model` for `models` made `pull` print to
+  stdout, write nothing and exit 0). Each command refuses the flags it does not
+  read, a single-value flag given twice and a stray positional; the URL must be
+  `postgres://` or `postgresql://`; `pull --schema` must name a schema the
+  database has.
+- **`generate` refuses an entry file the compiler rejects** (B71). It read no
+  diagnostics, so an entry with a syntax error or an incompatible override
+  produced an artifact and exit 0 — and the artifact took the override: dropping
+  `PKey` emptied `primaryKey`, which disabled cursor pagination and every unique
+  check. The first diagnostic is reported in tsc's own
+  `file(line,col): error TSxxxx` form, after cosmo's extraction messages, which
+  stay in front wherever they have something to say. `DeletedAt` now needs a
+  nullable timestamp column and `Version` a NOT NULL integer one; `--metadata`
+  and `--classes` refuse the entry file, the base file, each other and any path
+  that is not a `.ts` module.
+- **`groupBy`'s `orderBy` is typed to the `by` columns** (B80). The runtime
+  refused an ungrouped column since B69; the type layer does now too.
+
+### Fixed: four things far worse than their symptom
+
+- **`$transaction`'s `isolationLevel` was an SQL injection on the manual form**
+  (B72). That form sends `BEGIN` through `unsafe()` with no parameters, over the
+  simple protocol, so an `isolationLevel` of
+  `'serializable; drop table t; commit'` dropped the table (probed). The
+  callback and batch forms went through the driver's `begin` and were not
+  affected. The value must be `'read committed'`, `'repeatable read'` or
+  `'serializable'` now.
+- **`cosmo migrate --check` applied every pending file**, and `pull --dry-run`
+  wrote, because a command ignored the flags it did not read (B72).
+- **A failed `SET LOCAL` on the manual transaction form handed its connection
+  back inside an aborted transaction**, so every later query on it answered
+  `25P02` (B72). It rolls back first now.
+- **`pull` never pulled a user schema named like `pgboss`** (B72): the
+  introspection excluded `NOT LIKE 'pg_%'`, whose `_` is a wildcard.
+
+### Schema drift under a running client
+
+Nothing had ever changed a table under a live client. Six things went wrong when
+something did:
+
+- **A failing read on a cached model crashed the process** (B58). With
+  `cache.reads` on, any statement error on a miss rejected the caller _and_ a
+  second promise nobody observed — fatal by default on Node,
+  `Uncaught (in
+  promise)` on Deno. It was not drift-specific: a plain
+  out-of-range value did it.
+- **A dropped-and-recreated table left every subscription on it silently stale**
+  (B59). Recreating a table removes it from a table-list publication; its
+  subscriptions emitted their initial `data` and never refreshed, with nothing
+  logged. A subscription on a table the stream has not seen since it started now
+  re-checks that table's membership alongside its first read and fails loudly
+  with the `cosmo subscription-setup` command to run. And `cosmo migrate`
+  reconciles the publication after applying, when the project names one.
+- **`int → bigint` silently turned numbers into strings** (B61). The `number`
+  family had no decoder, so after the widening every read returned `"0"` while
+  `_sum` still returned numbers. A safe-integer string is coerced now; anything
+  else raises, naming the column and the `pull` + `generate` fix.
+- **A dropped column was reported by its SQL alias** (B62): the first symptom of
+  a stale artifact was `column t0.body does not exist`. A `42703` or `42P01`
+  raised by a statement cosmo compiled is now a **`SchemaDriftError`** (a
+  `DatabaseError`) carrying the model, the property the column resolves to, and
+  the `cosmo pull` + `cosmo generate` hint. Raw SQL passes through unwrapped as
+  before.
+- **`$transaction` surfaced a type change's `0A000` raw** (B63). After
+  `ALTER COLUMN … TYPE`, a prepared statement whose result type changed fails
+  once per connection; outside a transaction the driver retries it, inside one
+  it reached the caller. `$transaction` now retries it like a serialization
+  failure.
+- **…and the driver reported the wrong error when that retry failed** (B79, fork
+  **v3.8.3**). It answered with the error that triggered the retry, so a retry
+  that then hit a real `22001` said `0A000`. The retry's own error surfaces now,
+  with the trigger as its `cause`.
+
+### Asking first: `$verify()` and `verifySchema` (B78)
+
+B62 makes drift legible when a query hits it. B78 answers the deployment
+question before one does — what happens when an app starts against a database
+its artifact does not match.
+
+- **`client.$verify()`** runs the check on demand and rejects with a
+  **`SchemaMismatchError`** whose `differences` lists every way the two
+  disagree: a missing table, a missing column, a column whose type changed. It
+  is what a boot sequence awaits and what a readiness probe calls.
+- **`createClient({ verifySchema: true })`** runs the same check once, and every
+  statement the client runs waits on it. Off by default.
+
+It is one `pg_catalog` statement for the artifact's tables — not
+`information_schema`, which omits materialized-view columns and every column the
+role has no privilege on. It compares existence and type, not nullability: the
+catalog reports a generated column nullable unless it is declared `NOT NULL`,
+while the artifact records a generated `TsVector` as non-null, so every schema
+with a full-text column would differ. An unreachable database opens the gate
+rather than poisoning the client for life. `SchemaMismatchError` is a
+`CosmoError`, not a `DatabaseError`: no statement failed. `specs/metadata.md`
+"Schema verification", `docs/errors.md`.
+
+### Large schemas
+
+Measured on a generated hub-shaped schema from 50 to 800 tables. Two type-level
+costs were quadratic and both are linear now; `deno task bench:types` holds five
+instantiation ceilings in CI (`bench/types.ts`).
+
+- **Relation targets resolve by table, not by scanning the registry** (B74).
+  `pull` writes each base's table as a call signature —
+  `(table: never): 'public.posts'` — which `keyof`, `Pick`, mapped types and
+  `generate`'s extractor all ignore, and the type layer reads it through an
+  index built once per registry. Including the hub of an 800-table schema went
+  from **4.56M instantiations — 9 % under the 5M cap where TS2589 fires — to
+  118K**, and the first query at 200 tables from 34K to 10.6K. A base without
+  the brand (hand-written, or pulled before this release) still resolves by the
+  old scan.
+- **The `lang` closure skips an empty start** (B73). Every first query walked
+  the whole schema's relations whether anything was translated or not: 346K →
+  34K instantiations at 200 tables, free for every schema without a translation
+  table.
+- **The artifact's data is JSON** (B76). `cosmo.metadata.ts` was a 636 KB
+  TypeScript module parsed on every process start — 128–180 ms on Deno cold,
+  against 3.6 ms to `JSON.parse` the same value. `generate` now writes
+  **`cosmo.metadata.json`** beside a four-statement `cosmo.metadata.ts` that
+  imports it `with { type: 'json' }`, and user code imports the same module as
+  before. The import is **8–10 ms on Deno**, the artifact's share of Node's
+  drops from ~75 to ~5 ms, Bun's from 34 to 4–9 ms, and a consumer type-check
+  saves 0.2–0.3 s. The JSON is written in `deno fmt`'s own layout, so formatting
+  a project never makes `generate --check` fail, and `--check` names which of
+  the module, the data or the classes differs.
+- **The introspection cache is 28 % smaller** (B77). `cacheVersion: 2` writes
+  `nullable`, `auto` and `generated` only when true, in the same fmt-stable
+  layout: 804 → 577 KB at 200 tables. `generate` still reads a version-1 cache;
+  an older CLI refuses version 2 with its re-run-`pull` message.
+
+Measured and closed without a change: the `createClient<Models>({…})` call is
+linear at ~720 instantiations per table, and `CustomConfig` is never evaluated
+(B75).
+
+### Relay HA: priority, failback, three or more relays
+
+v0.5.0's failover pair becomes a set. `--ha-priority` / `relay.priority` (any
+integer, default 0, higher wins) says which process should lead. A preferred
+standby that has stood healthy for `--failback-after` / `relay.failbackAfterMs`
+(default 30 s; `0` switches failback off) takes the slot from a lower-priority
+leader through the existing step-down, and a standby defers to a better-placed
+peer instead of racing it. Relays find each other through their
+`application_name` on the database, matched on a fingerprint of the slot name,
+so relays on different slots never read each other as peers. A leader offers the
+slot to each peer once — two standbys that were up but could not acquire used to
+be handed it in turn forever. `/healthz` and `/metrics` report the instance, its
+priority and its peers, and count failbacks and deferrals. `specs/relay-ha.md`;
+`docs/relay.md` "Running a set (failover)".
+
+### Types
+
+- **A discriminator can be added to a relation `pull` emitted** (B81).
+  Single-table inheritance over a real foreign key — overriding a pulled
+  `BelongsTo<UsersBase, …>` as
+  `BelongsTo<Admin | Member, …, 'kind', { admin: Admin; member: Member }>` — was
+  TS2430. The discriminator pair now rides in one bivariant method slot on the
+  tag, so that override and the existing narrowing one both type-check; renaming
+  the key is still rejected.
+- `groupBy`'s `orderBy` is restricted to the `by` columns (B80, above).
+
+### Upgrading
+
+1. Check `tsconfig.json` on Node: the artifact module imports JSON with an
+   import attribute, which `tsc` accepts under `module` `nodenext`, `node18`,
+   `node20`, `esnext` with bundler resolution, or `preserve`; `es2022` and older
+   refuse it (TS2823). Deno and Bun need nothing.
+2. `cosmo generate` — writes `cosmo.metadata.json` beside `cosmo.metadata.ts`;
+   commit both. It now also fails on an entry file that does not type-check,
+   with the diagnostic to fix.
+3. `cosmo pull` — optional, for the B74 speed-up and the version-2 cache. Each
+   base gains a table brand; the models themselves do not change.
+4. A publication name with an uppercase letter or anything but letters, digits
+   and underscores must be renamed (it was not streaming) — then re-run
+   `cosmo subscription-setup`.
+5. Run your tests. Every new throw is a query or a config that was not doing
+   what it said; the common ones are a bulk verb without `where`, a misspelled
+   key, `select: { x: false }`, and a Prisma-shaped relation op. The message
+   names the fix.
+6. Optionally, `await client.$verify()` at boot, or
+   `createClient({ verifySchema: true })`.
+
 ## v0.9.0 — 2026-09-18
 
 What handing the pipeline shapes it had never seen found. B49 came from
