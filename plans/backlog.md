@@ -10,6 +10,87 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## The Postgres version sweep (assessment 2026-09-23)
+
+`specs/subscriptions.md:633` and `specs/read-replicas.md:55` both say cosmo
+supports **Postgres 13 or newer**, and CI has only ever run **16**. This lens
+runs the whole e2e suite against every major in that claim, on the same
+`postgis/postgis` images CI uses (`tests/` unmodified, one container per major:
+13→5443, 14→5444, 15→5445, 17→5447, 18→5448).
+
+Results are recorded in `plans/implementation-state.md`. Nothing in `src/` reads
+`server_version` — cosmo compiles one dialect and assumes one replication
+behaviour — so every difference below is a behaviour the code never asks about.
+
+### B82 — on Postgres 18, `subscription-setup --full` makes a generated-column table unwritable
+
+- **What a user hits:** every `UPDATE` and `DELETE` on the table is refused,
+  with `cannot update table "videos"` /
+  `DETAIL: Replica identity must not contain unpublished generated columns.`
+  Reads and inserts still work, so the table looks half-broken. Both halves are
+  things cosmo itself recommends and provides: a **stored generated column**
+  (`Generated<T>`, B52 — and the canonical case is a generated `tsvector` search
+  column, which the e2e fixture's `videos` table has) and
+  **`REPLICA
+  IDENTITY FULL`**, which `cosmo subscription-setup --full` sets
+  (`src/cli/subscription.ts:45`) and which `specs/subscriptions.md` wants for
+  precise update routing. It is not a cosmo error — the database refuses the
+  write outright — so no cosmo message names the cause.
+- **Why 18:** Postgres 18 added the publication option
+  `publish_generated_columns`, defaulting to `none`, and refuses a write whose
+  replica identity contains a column the publication does not publish. `FULL`
+  means "every column", so it contains the generated one. Measured: PG 17 takes
+  the identical schema and `UPDATE`s it fine.
+- **Trigger is exactly FULL.** `REPLICA IDENTITY DEFAULT` (the PK) and
+  `REPLICA IDENTITY USING INDEX` over ordinary columns both keep working on 18 —
+  probed all three. So `--tenant-key`'s `USING INDEX` path is unaffected unless
+  the indexed column is itself generated.
+- **Where:** `src/cli/subscription.ts:45` (the `--full` ALTER) and `:82`/`:111`
+  (`CREATE PUBLICATION`). Nothing reads `server_version`.
+- **Fix, and it has two halves, because `stored` and `virtual` do not behave
+  alike.** For a **stored** column: create/alter the publication
+  `WITH (publish_generated_columns = stored)`, verified to restore both `UPDATE`
+  and `DELETE`. It **must** be version-gated — PG 17 answers
+  `unrecognized publication parameter: "publish_generated_columns"`. For a
+  **virtual** column (`attgenerated = 'v'`, Postgres 18's new kind) there is
+  **no publication option that helps**: the only valid values are `none` and
+  `stored` (`DETAIL: Valid values are "none" and "stored"`), a virtual column is
+  never published, and `FULL` therefore always contains something unpublished.
+  Probed: `stored` leaves the virtual case still refusing every `UPDATE`. The
+  only remedy there is to **not use `FULL` on that table** — `DEFAULT` and
+  `USING INDEX` both keep working — so `--full` has to skip such tables and say
+  why, which is a real loss of routing precision `specs/subscriptions.md` should
+  record rather than paper over.
+- **Sharper than it looks, because 18 also changed the default.** Under Postgres
+  18, `GENERATED ALWAYS AS (expr)` with neither keyword is **VIRTUAL** (probed:
+  `attgenerated = 'v'`); every earlier major required `STORED` and rejected the
+  bare form. So a table written fresh against 18 lands in the unfixable half by
+  default, not the fixable one.
+- **Worth pinning as part of the fix:** whether the now-published stored columns
+  reach the matcher and the relay's canonicalization as an ordinary column
+  family, since the old image gains columns it never carried before. cosmo
+  re-reads rather than trusting the payload, so the expected answer is "more
+  columns, no behaviour change" — a claim to pin, not to assume.
+- **Contract:** `specs/subscriptions.md` "Live queries need Postgres 13 or
+  newer" is the claim this breaks; `specs/generated-columns.md` "Non-goals"
+  still reads "Postgres 16 has none; when it gains them the tag needs no
+  change", which is true of the _tag_ and false of the _publication_.
+
+### B83 — the version claim is documented but never tested, and 18 has no image in CI
+
+- **What a user hits:** nothing directly; this is the reason B82 shipped. The
+  supported range is 13–18 (six majors) and CI proves one of them.
+- **Fix:** a CI job matrixed over the majors. The cost is real — the e2e job is
+  the slowest one — so the candidate is the matrix on a schedule (or on
+  `specs/`/`src/cli/subscription.ts` changes) rather than on every push, with 16
+  staying the per-push version. `postgis/postgis:{13,14,15,17,18}-3.x` all exist
+  and all carry citext/ltree; pgvector installs from PGDG on each, though 13–17
+  are Debian **bullseye** (the expired-security-repo dance `ci.yml` already
+  does) while **18 is trixie** and needs none of it.
+- **Also worth pinning:** whatever the sweep's other majors turn up, and a line
+  in the README or `docs/` stating the tested range, since today the claim is
+  buried in two specs.
+
 ## Three lenses in one pass (assessment 2026-09-18)
 
 B50–B57 emptied the list on 2026-09-17, so three lenses ran together the next

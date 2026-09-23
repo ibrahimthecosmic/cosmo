@@ -197,6 +197,56 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 - **v0.1.0 — 2026-09-03.** First tagged release: M1–M12, every spec implemented
   and gated at 100 % coverage.
 
+## The Postgres version sweep (2026-09-23)
+
+`specs/subscriptions.md` ("Live queries need Postgres 13 or newer") and
+`specs/read-replicas.md` both claim **Postgres 13+**. CI has only ever run
+**16**. This ran the whole e2e suite, unmodified, against every major in that
+claim — one `postgis/postgis` container per major on its own port, pgvector
+installed from PGDG exactly as `ci.yml` does it.
+
+| Major | Server | Result                                                 |
+| ----- | ------ | ------------------------------------------------------ |
+| 13    | 13.23  | ✅ 571 passed, 0 failed                                |
+| 14    | 14.24  | ✅ 571 passed, 0 failed                                |
+| 15    | 15.19  | ✅ 571 passed, 0 failed                                |
+| 16    | —      | ✅ the version CI already proves on every push         |
+| 17    | 17.5   | ✅ 571 passed, 0 failed                                |
+| 18    | 18.6   | ❌ 1 failed — backlog **B82**, `M7 dynamic membership` |
+
+**Five of six majors pass the suite with no source change at all**, which is the
+result worth keeping: cosmo compiles one SQL dialect and assumes one replication
+behaviour — nothing in `src/` reads `server_version` — and across 13→17 that
+assumption holds end to end, including the read compiler, the CTE-chain
+mutations, logical replication and every live-query surface. The fork already
+gates the one thing that needed it (`subscribe.js:205`: proto_version 2 with
+`streaming 'on'` only from 14, so 13 runs v1), and the `lagMs`/`transactions`
+widening on 14 and older that `specs/subscriptions.md:141` predicted did not
+disturb a single assertion.
+
+**What 18 breaks** is not a dialect difference but a publication rule: with
+`REPLICA IDENTITY FULL` and a **generated** column the publication does not
+publish, Postgres 18 refuses every `UPDATE` and `DELETE` on the table
+(`Replica identity must not contain unpublished generated columns`). Both
+ingredients are cosmo's own — `subscription-setup --full` sets the identity and
+`Generated<T>` (B52) is a supported column kind, with a generated `tsvector` the
+canonical case. Probed to the boundary: `DEFAULT` and `USING INDEX` identities
+are unaffected; `publish_generated_columns = stored` fixes the **stored** case
+and is rejected outright by 17, so any fix must be version-gated; and the
+**virtual** case (18's new kind, and 18's _default_ when neither keyword is
+given) has no publication option at all — `none` and `stored` are the only legal
+values. Full write-up and the two-half fix: backlog **B82**; the missing CI
+matrix that would have caught it: **B83**.
+
+**What the sweep separately cleared:** `specs/generated-columns.md` predicted
+its own future — "Postgres 16 has none; when it gains them the tag needs no
+change — such a column is read like any other". Measured true on 18 with a
+throwaway probe: `pull` reads `attgenerated = 'v'` through the same
+`attgenerated <> ''` test, `generate` tags the column `generated`, reads return
+the computed value, and all three of a virtual, a keyword-less and a stored
+column are refused on write with cosmo's own message. The tag needed no change;
+only the publication did.
+
 ## What's next (recorded 2026-09-03, after v0.1.0)
 
 Every milestone is closed and the plan's Deferred list is empty; the next steps
