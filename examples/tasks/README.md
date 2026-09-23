@@ -11,7 +11,8 @@ a script that asserts what each instance sees.
 
 ## Running it
 
-Needs Postgres 16 with `wal_level = logical`, and a database of its own.
+Needs Postgres 13 or newer with `wal_level = logical`, and a database of its
+own.
 
 ```sh
 pnpm install

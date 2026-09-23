@@ -95,6 +95,9 @@ test('M7 dynamic membership', async (t) => {
       // column (specs/subscriptions.md): FULL identity on the tables whose
       // updates this suite asserts quiet. (The fixture's users table carries
       // a USING INDEX identity on email, which hides `id` from updates.)
+      // videos has a stored generated column: on Postgres 18 its updates are
+      // writable only because subscription-setup publishes generated columns
+      // (backlog B82), and they then carry `search` in both images.
       await admin.unsafe(
         'ALTER TABLE users REPLICA IDENTITY FULL; ALTER TABLE articles REPLICA IDENTITY FULL; ALTER TABLE comments REPLICA IDENTITY FULL; ALTER TABLE videos REPLICA IDENTITY FULL; ALTER TABLE labels REPLICA IDENTITY FULL; ALTER TABLE places REPLICA IDENTITY FULL',
       );

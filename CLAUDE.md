@@ -117,8 +117,10 @@ tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
 ### The e2e suite and its Postgres
 
 `tests/integration/` drives the CLI in-process (`util.ts#runCli` calls `main()`,
-so coverage sees every line) against a real Postgres with PostGIS. It defaults
-to `postgres://postgres:postgres@127.0.0.1:5432/postgres`; override with
+so coverage sees every line) against a real Postgres with PostGIS — any major
+from 13 (the supported floor); CI runs 18, the one with the extra publication
+rule (backlog B82), so gate on 18 before a merge. It defaults to
+`postgres://postgres:postgres@127.0.0.1:5432/postgres`; override with
 `COSMO_TEST_ADMIN_URL`. Scratch databases `cosmo_e2e_*` are created and dropped
 per test file. `deno task test:coverage` runs the suite under `deno coverage`
 and fails on any uncovered line or branch in `src/cli/`, `src/runtime/` and

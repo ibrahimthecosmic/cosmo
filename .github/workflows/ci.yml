@@ -1,6 +1,6 @@
 # The milestone-close checklist from plans/implementation-state.md, run on every
 # push and pull request: static checks + the Node build, the e2e suite under
-# the 100 % line/branch coverage gate against Postgres 16 with PostGIS (Deno),
+# the 100 % line/branch coverage gate against Postgres 18 with PostGIS (Deno),
 # the same suite on Node, the unit suite on Bun and the client under workerd,
 # and the consumer example installed from GitHub and run on Node, Deno and Bun.
 name: CI
@@ -66,15 +66,16 @@ jobs:
           deno-version: v2.x
       - run: pnpm install --frozen-lockfile
 
-      # Same image and server flag as the local cosmo-postgis container. A plain
-      # `docker run` rather than a service container because services cannot
-      # pass command-line flags, and live queries need wal_level=logical.
-      - name: Start Postgres 16 + PostGIS
+      # A plain `docker run` rather than a service container because services
+      # cannot pass command-line flags, and live queries need wal_level=logical.
+      # 18 is the newest major and the one whose publication rules differ
+      # (backlog B82); 13-17 are supported too, and B83 is the matrix over them.
+      - name: Start Postgres 18 + PostGIS
         run: |
           docker run -d --name cosmo-postgis \
             -e POSTGRES_PASSWORD=postgres \
             -p 5432:5432 \
-            postgis/postgis:16-3.4 \
+            postgis/postgis:18-3.6 \
             -c wal_level=logical
           wait_ready() {
             for i in $(seq 1 60); do
@@ -88,17 +89,12 @@ jobs:
           wait_ready
           # pgvector for the extensible-scalars fixture (specs/extensible-scalars.md);
           # the image carries citext/ltree already. Installed from the PGDG repo
-          # the image is built from — the same package the local container uses.
-          # The image is Debian bullseye, whose security repo stopped being
-          # signed when its LTS ended (2026-08-31): `apt-get update` fails on the
-          # expired Release file, so that source is dropped first. The main repo
-          # stays — the install upgrades the server package from it.
+          # the image is built from (Debian trixie, pgdg.list already present).
           # The install also refreshes the server's contrib libraries, which the
           # running (older) postmaster cannot load — restart so binaries match.
           docker exec cosmo-postgis bash -c \
-            'sed -i "/bullseye-security/d" /etc/apt/sources.list \
-             && apt-get update -qq \
-             && apt-get install -y -qq postgresql-16-pgvector >/dev/null'
+            'apt-get update -qq \
+             && apt-get install -y -qq postgresql-18-pgvector >/dev/null'
           docker restart cosmo-postgis >/dev/null
           wait_ready
 
@@ -129,12 +125,14 @@ jobs:
           deno-version: v2.x
       - run: pnpm install --frozen-lockfile
 
-      - name: Start Postgres 16 + PostGIS
+      # 18, the newest major: the one whose publication rules differ
+      # (backlog B82). 13-17 are supported too; B83 is the matrix over them.
+      - name: Start Postgres 18 + PostGIS
         run: |
           docker run -d --name cosmo-postgis \
             -e POSTGRES_PASSWORD=postgres \
             -p 5432:5432 \
-            postgis/postgis:16-3.4 \
+            postgis/postgis:18-3.6 \
             -c wal_level=logical
           wait_ready() {
             for i in $(seq 1 60); do
@@ -148,17 +146,12 @@ jobs:
           wait_ready
           # pgvector for the extensible-scalars fixture (specs/extensible-scalars.md);
           # the image carries citext/ltree already. Installed from the PGDG repo
-          # the image is built from — the same package the local container uses.
-          # The image is Debian bullseye, whose security repo stopped being
-          # signed when its LTS ended (2026-08-31): `apt-get update` fails on the
-          # expired Release file, so that source is dropped first. The main repo
-          # stays — the install upgrades the server package from it.
+          # the image is built from (Debian trixie, pgdg.list already present).
           # The install also refreshes the server's contrib libraries, which the
           # running (older) postmaster cannot load — restart so binaries match.
           docker exec cosmo-postgis bash -c \
-            'sed -i "/bullseye-security/d" /etc/apt/sources.list \
-             && apt-get update -qq \
-             && apt-get install -y -qq postgresql-16-pgvector >/dev/null'
+            'apt-get update -qq \
+             && apt-get install -y -qq postgresql-18-pgvector >/dev/null'
           docker restart cosmo-postgis >/dev/null
           wait_ready
 
@@ -251,12 +244,12 @@ jobs:
           git config --global --add url."$auth".insteadOf "ssh://git@github.com/"
           git config --global --add url."$auth".insteadOf "git@github.com:"
 
-      - name: Start Postgres 16
+      - name: Start Postgres 18
         run: |
           docker run -d --name cosmo-postgis \
             -e POSTGRES_PASSWORD=postgres \
             -p 5432:5432 \
-            postgis/postgis:16-3.4 \
+            postgis/postgis:18-3.6 \
             -c wal_level=logical
           for i in $(seq 1 60); do
             if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
