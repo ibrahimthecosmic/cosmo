@@ -149,8 +149,13 @@ ms.
   got there**: Node stamps the failed `syscall` on `ECONNREFUSED`, `ENOTFOUND`,
   `ECONNRESET` and the rest, and the driver passes those through unchanged —
   which is what a replica whose host is down actually raises (verified against
-  the fork, 2026-09-12; it is _not_ a `CONNECTION_*` code). Or **the driver's
-  own loss**, from `Errors.connection`: `code` is `CONNECT_TIMEOUT` or begins
+  the fork, 2026-09-12; it is _not_ a `CONNECTION_*` code). The same failure can
+  arrive with no `syscall` — upstream Deno handed the driver a bare
+  `{ code: 'EPIPE' }` for a backend killed under a cursor, twice on CI
+  (2026-09-23) — so a socket errno `code` (`EPIPE`, `ECONNRESET`,
+  `ECONNREFUSED`, `ETIMEDOUT`, the unreachable family, `ENOTFOUND`, `EAI_AGAIN`)
+  counts on its own; no SQLSTATE class begins with `E`. Or **the driver's own
+  loss**, from `Errors.connection`: `code` is `CONNECT_TIMEOUT` or begins
   `CONNECTION_` (`CONNECTION_CLOSED`, `CONNECTION_DESTROYED`,
   `CONNECTION_ENDED`).
 - Everything the server answered is excluded by construction: a `PostgresError`

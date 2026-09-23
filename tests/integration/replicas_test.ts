@@ -760,10 +760,13 @@ test('read replicas: the edges of routing a read', async (t) => {
           assert(caught !== undefined, 'and the loss surfaced');
           // The same predicate the router fails over on: whether the driver
           // notices the kill as a close (`CONNECTION_*`) or its next fetch
-          // writes into the dead socket first (`EPIPE`, seen on CI) is a race.
+          // writes into the dead socket first (`EPIPE`, seen on CI — and on
+          // upstream Deno with no `syscall`) is a race.
           assert(
             isConnectionError(caught),
-            `a connection loss, got ${String(caught.code)}`,
+            `a connection loss, got ${caught?.name}: code ${
+              String(caught.code)
+            }, syscall ${String(caught.syscall)}`,
           );
           await client.$disconnect();
         },

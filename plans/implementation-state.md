@@ -45,7 +45,13 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
   before may throw — each throw a query that was not doing what it said.
   Consumers also need a `module` setting that takes a JSON import attribute
   (`nodenext`, `node18/20`, `esnext` + bundler, `preserve`). Fork pinned at
-  v3.8.3.
+  v3.8.3. The release's own CI run found one more thing, twice: on upstream Deno
+  a node lost under a cursor can reach the driver as a bare `{ code: 'EPIPE' }`
+  with no `syscall`, which the replica failover predicate did not count as a
+  loss — it does now (`replicas.ts#SOCKET_CODES`). Not reproducible locally
+  (flow, Node and upstream Deno 2.9.7 all answer `CONNECTION_CLOSED` 25/25 on
+  the same kill), so the fix rests on CI's two reports. Tagged on the merge that
+  carries it, not on the release commit.
 
 - **v0.9.0 — 2026-09-18.** What handing the pipeline shapes it had never seen
   found. B49 came from re-pulling `examples/tasks` after
