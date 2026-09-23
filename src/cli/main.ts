@@ -662,6 +662,10 @@ async function afterMigrate(
           : undefined),
       check: true,
       importSource: options.importSource,
+      // The artifact records the configured name (backlog B48); a check
+      // without it re-derives a different JSON and calls a current
+      // artifact stale (backlog B84).
+      publication,
       log: console.log,
     });
   } catch (error) {

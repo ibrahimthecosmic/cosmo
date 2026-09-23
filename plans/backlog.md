@@ -143,7 +143,7 @@ behaviour — so every difference below is a behaviour the code never asks about
   on every major before it, so a per-push 18 alone would not have caught it (the
   unit pin now does, version-free).
 
-### B84 — `migrate`'s `generate --check` calls a current artifact stale
+### B84 — `migrate`'s `generate --check` calls a current artifact stale (landed 2026-09-23)
 
 - **What a user hits:** on a fresh database, `cosmo migrate` in `examples/blog`
   prints
@@ -159,6 +159,33 @@ behaviour — so every difference below is a behaviour the code never asks about
   call sites pass the same `importSource` ('cosmo') and paths; the difference is
   elsewhere — the in-process `pull` just before, or which file the check
   compares first. Not investigated further.
+- **Landed, it was the publication.** B48 made the artifact record
+  `cosmo.json#publication`, and wired it into the `generate` command only;
+  `afterMigrate`'s check derived without it, so its JSON lacked the one member
+  the committed artifact has, and the JSON is the first file compared — hence
+  the `.json` in the message. The hand-off now passes the same `publication` it
+  already reads for the reconcile. The e2e pinned only the "stale" verdict (no
+  artifact yet); `migrate_test.ts` now pins "current" too — generate with a
+  publication configured, apply a data-only migration — and fails without the
+  fix.
+
+### B85 — `relay_ha_test.ts`'s demoted-leader step times out in full runs
+
+- **What a user hits:** nothing — a red gate. "a leader that cannot even ask
+  demotes on the stall timeout" fails with
+  `timed out waiting: e re-acquires the slot` (the 15 s `until` after
+  `tunnel.resume()`), in 2 of 4 full `test:coverage` runs on 2026-09-23/24
+  (Postgres 18, both on B84's branch; `main` passed its one run, and B84's third
+  run passed with the code unchanged). It never failed alone, beside
+  `migrate_test.ts`, beside `relay_ha_preference_test.ts`, or under `--coverage`
+  in a pair — only in the full suite, under load.
+- **Not yet known:** whether the slot is still held after the resume (a
+  walsender the cut left behind) or the standby's poll never succeeds. The
+  standby polls every 100 ms without backoff, and `cut()` destroys the upstream
+  socket too, so neither is obvious from reading. A catch around the `until`
+  that prints `logs.slice(-25)` plus `pg_replication_slots` and the walsenders
+  in `pg_stat_activity` is the first step; it caught nothing in the one run it
+  was in, because that run passed.
 
 ## Three lenses in one pass (assessment 2026-09-18)
 
