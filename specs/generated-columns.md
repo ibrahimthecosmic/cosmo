@@ -80,8 +80,17 @@ as generated.
 - **No expression in the type layer.** Postgres owns the expression; cosmo
   records that the column is computed, not how. A change to the expression is a
   migration, not a model edit.
-- **No virtual (non-stored) generated columns.** Postgres 16 has none; when it
-  gains them the tag needs no change — such a column is read like any other.
+- **Nothing specific to virtual generated columns.** Postgres 18 added them (and
+  made them the default when `GENERATED ALWAYS AS` names neither kind); the tag
+  needed no change — `pull` reads `attgenerated = 'v'` through the same test,
+  and such a column is read like any other and refused on write (measured on
+  18.6, 2026-09-23). What differs is replication: no publication can carry a
+  virtual column, so a live query that reads one is never proved unaffected by
+  an update (`subscriptions.md` "Matching a change to subscriptions"), and
+  `subscription-setup --replica-identity-full` skips its table, since Postgres
+  18 refuses `UPDATE` and `DELETE` under a FULL identity holding a column no
+  publication publishes (`cli.md`, backlog B82). A stored generated column is
+  published on 18 (`publish_generated_columns = stored`) and never before.
 - **No write-through.** There is no "write the inputs and let cosmo compute it"
   mode: the inputs are ordinary columns and the caller writes those.
 - **`--classes` still declares the field.** A shape class describes the model's

@@ -28,8 +28,8 @@ snippets against this schema.
 
 ## Run it
 
-You need Postgres 16 with `wal_level = logical` (live queries ride logical
-replication), Node ≥ 26, pnpm, and, for the Deno side, Deno 2.
+You need Postgres 13 or newer with `wal_level = logical` (live queries ride
+logical replication), Node ≥ 26, pnpm, and, for the Deno side, Deno 2.
 
 ```sh
 # 1. An empty database

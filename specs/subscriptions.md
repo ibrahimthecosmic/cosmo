@@ -206,7 +206,13 @@ table's level-1 set, then narrowed **only when narrowing is provably safe**:
      match set invisibly, so those subscriptions stay candidates;
    - a column-level (level-2) narrowing may drop subscriptions that read none of
      the columns that verifiably changed — computable only where old values are
-     visible; `undefined` (TOAST) counts as unknown ⇒ changed.
+     visible; `undefined` (TOAST) counts as unknown ⇒ changed, and so does a
+     column the stream does not carry at all. "Complete" covers the columns the
+     relation streams, not every column the table has: a generated column is
+     never streamed before Postgres 18, and on 18 only a stored one, only by a
+     publication with `publish_generated_columns = stored` (backlog B82). The
+     same rule holds for the count and placement sets below — a query ordered
+     by, or counting over, an unstreamed column is never proved unmoved.
 4. **Truncate** — all subscriptions on every listed relation.
 
 Metadata's recorded `replicaIdentity` (per `metadata.md`, from `pull`) selects
@@ -630,12 +636,18 @@ alone, as a unique selector.
   (`captureKeys`/`emitDelta` on `BaseLive`, `deltaSurface` on the two row
   surfaces); `compile.ts#compileLiveList` injects the key; the type layer adds
   `Delta`/`DeltaEvents` (`results.ts`) and `PrimaryKeyWhere` (`inputs.ts`).
-- Live queries need Postgres 13 or newer (`pg_current_snapshot()`). Modules:
-  `snapshot.ts` (snapshot parse + visibility, the `Marks` set), `live.ts`
-  (`markStale(id, xid, neutral)`, `observe`, `countNeutral`), `footprint.ts`
-  (`counted`/`count` per entry, `Ctx.neutral` regions), `matcher.ts` (the
-  neutral collector), `compile.ts`/`agg.ts` (`__snap` column, count-less
-  variants, `compileLiveOne`/`compileLiveCount`/`compileLiveAggregate`).
+- Live queries need Postgres 13 or newer (`pg_current_snapshot()`); the suite
+  runs on 13–18 (the 2026-09-23 sweep) and CI runs 18. Postgres 18 is the one
+  major with a publication rule cosmo has to answer: `UPDATE`/`DELETE` are
+  refused on a table whose replica identity holds a generated column a covering
+  publication does not publish, so `subscription-setup` publishes stored
+  generated columns there and never sets FULL on a table it would lock
+  (`cli.md`, backlog B82). Modules: `snapshot.ts` (snapshot parse + visibility,
+  the `Marks` set), `live.ts` (`markStale(id, xid, neutral)`, `observe`,
+  `countNeutral`), `footprint.ts` (`counted`/`count` per entry, `Ctx.neutral`
+  regions), `matcher.ts` (the neutral collector), `compile.ts`/`agg.ts`
+  (`__snap` column, count-less variants,
+  `compileLiveOne`/`compileLiveCount`/`compileLiveAggregate`).
 - M4's acceptance matrix: invalidation correctness per command ×
   replica-identity mode (default/FULL/index), streamed-transaction abort
   handling, reconnect reset, throttle bounds under sustained write load, and

@@ -605,6 +605,79 @@ test('B22 step 3 relay matching', async (t) => {
           },
         );
 
+        await t.step(
+          'a generated column on the wire matches as an ordinary column',
+          async () => {
+            // Postgres 18 streams a stored generated column once the
+            // publication publishes it (subscription-setup does, backlog
+            // B82) — so under FULL both images carry `search`; older servers
+            // never stream it. Either way the relay and the in-process
+            // matcher agree: a write that moves `search` refreshes a query
+            // reading it, one that moves nothing a query reads stays quiet.
+            await admin.unsafe('ALTER TABLE videos REPLICA IDENTITY FULL');
+            const baseline = relay.relay.metrics().matching;
+            try {
+              const reads = (client: Loose, select: Loose) =>
+                client.video.findMany({
+                  where: { id: 1 },
+                  select,
+                  subscribe: true,
+                });
+              const title = watch(
+                reads(matched, { id: true, title: true }),
+                'generated-title',
+              );
+              const search = watch(
+                reads(matched, { id: true, search: true }),
+                'generated-search',
+              );
+              const plainSearch = watch(
+                reads(plain, { id: true, search: true }),
+                'generated-search-plain',
+              );
+              await title.next();
+              await search.next();
+              await plainSearch.next();
+              await sleep(80);
+              const before = search.rows()[0].search;
+              // `search` reads meta.description; nothing reads meta itself.
+              await admin`update videos
+                          set meta = '{"description":"b82 at sea"}'
+                          where id = 1`;
+              await search.until(
+                (rows) => rows[0]?.search !== before,
+                'the relay marked the generated column moving',
+              );
+              await plainSearch.until(
+                (rows) => rows[0]?.search !== before,
+                'so did the in-process matcher',
+              );
+              await title.quiet(400, 'a query that reads neither column');
+              await admin`update videos
+                          set meta = '{"description":"sailing the sea"}'
+                          where id = 1`;
+              await search.until(
+                (rows) => rows[0]?.search === before,
+                'and back',
+              );
+              title.sub.destroy();
+              search.sub.destroy();
+              plainSearch.sub.destroy();
+              // The next step counts registrations from where this one
+              // found them.
+              await until(() => {
+                const m = relay.relay.metrics().matching;
+                return m.subscriptions === baseline.subscriptions &&
+                  m.registrations === baseline.registrations;
+              }, "the relay dropped this step's registrations");
+            } finally {
+              await admin.unsafe(
+                'ALTER TABLE videos REPLICA IDENTITY DEFAULT',
+              );
+            }
+          },
+        );
+
         // ---------------- dedup ----------------
 
         await t.step(

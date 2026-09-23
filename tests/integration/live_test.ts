@@ -1583,14 +1583,37 @@ test('M4 live queries', async (t) => {
           );
 
           // Top-level abort: the iterator rejects, the whole buffer drops.
+          // The transaction stays open until the walsender has streamed part
+          // of it. Sent as one script, on Postgres 18 the abort never reached
+          // the iterator (likely decoded after its ROLLBACK and skipped whole)
+          // and this step passed without running the path it is for. 13
+          // streams nothing at all (the fork speaks proto v1).
           const labelsBefore = labels.count('data');
+          const [{ version }] = await admin<{ version: number }[]>`
+            select current_setting('server_version_num')::int as version
+          `;
+          const streamed = async () => {
+            const [{ n }] = await admin<{ n: number }[]>`
+              select coalesce(sum(stream_txns), 0)::int as n
+              from pg_stat_replication_slots
+            `;
+            return n;
+          };
+          const streamedBefore = version >= 140000 ? await streamed() : 0;
           await single.unsafe(`
             BEGIN;
             INSERT INTO labels (name)
               SELECT 'ghost-' || i || repeat('z', 512)
               FROM generate_series(1, 300) i;
-            ROLLBACK;
           `);
+          if (version >= 140000) {
+            const deadline = Date.now() + 8000;
+            while ((await streamed()) === streamedBefore) {
+              assert(Date.now() < deadline, 'the open transaction streamed');
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+          }
+          await single.unsafe('ROLLBACK');
           await labels.quiet('data', 400, 'rolled-back stream marks nothing');
           assert(labels.count('data') === labelsBefore, 'no ghost refresh');
 

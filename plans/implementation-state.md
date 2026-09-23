@@ -247,6 +247,18 @@ the computed value, and all three of a virtual, a keyword-less and a stored
 column are refused on write with cosmo's own message. The tag needed no change;
 only the publication did.
 
+**Resolved the same day (B82, decision: the floor stays 13).** Requiring 18 was
+weighed and declined — it would have removed one gate and nothing else. The gate
+reads the catalog, not a version: `to_jsonb(p) ->> 'pubgencols'` is null before
+18, so `subscription-setup` sets `publish_generated_columns = stored` exactly
+where the option exists, and `--full` skips (with the reason) a table it would
+lock. The pin the backlog asked for — published generated columns through the
+matcher and the relay — then found a bug the sweep could not: on **13–17** (and
+CI's 16) a live query reading a generated column missed an external update that
+moved only the column's inputs, because level-2 matching judged "changed" over
+the streamed columns alone. Fixed in `matcher.ts#touches`; pinned in the unit
+suite and in `relay_match_test.ts` on every major. CI now runs **18**.
+
 ## What's next (recorded 2026-09-03, after v0.1.0)
 
 Every milestone is closed and the plan's Deferred list is empty; the next steps

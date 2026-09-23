@@ -16,7 +16,8 @@ the schema in [`examples/blog/`](../examples/blog/) and are type-checked by
 Live queries ride Postgres logical replication through cosmo's driver fork.
 Three things have to be true before the first `subscribe`:
 
-1. The server runs with `wal_level = logical` (a restart setting).
+1. The server is Postgres 13 or newer and runs with `wal_level = logical` (a
+   restart setting).
 2. A publication covers the model tables. `cosmo subscription-setup` reads the
    metadata artifact (`cosmo.json#metadata`, so run `cosmo generate` first) and
    creates the publication over every table a model declares, or brings an
@@ -267,6 +268,14 @@ npx cosmo subscription-setup --tenant-key org_id
 npx cosmo subscription-setup --replica-identity-full comments \
   --replica-identity-full posts
 ```
+
+On Postgres 18 a full identity has one condition: every generated column in it
+must be published, or Postgres refuses the table's `UPDATE`s and `DELETE`s.
+`subscription-setup` publishes stored generated columns, and skips — saying why
+— a table with a _virtual_ generated column (18's default kind, which no
+publication can carry) or one another publication covers without publishing
+generated columns. See
+[generated columns](generated-columns.md#live-queries-see-it-change).
 
 The rule that makes all of this safe: any doubt keeps the subscription in the
 candidate set. Over-refreshing costs one query; under-refreshing would show

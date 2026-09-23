@@ -42,6 +42,11 @@ export async function subscriptionSetup(
     }
     await reconcilePublication(sql, options);
     for (const table of options.replicaIdentityFull) {
+      const blocked = await fullBlocker(sql, table);
+      if (blocked !== undefined) {
+        options.log(`cosmo subscription-setup: ${table}: skipped — ${blocked}`);
+        continue;
+      }
       await sql`ALTER TABLE ${sql(table)} REPLICA IDENTITY FULL`;
       options.log(
         `cosmo subscription-setup: ${table} → REPLICA IDENTITY FULL`,
@@ -60,22 +65,60 @@ export async function subscriptionSetup(
 interface PublicationRow {
   allTables: boolean;
   viaRoot: boolean;
+  /** pg_publication.pubgencols — 'n' (none) or 's' (stored) — or null on a
+   * server older than Postgres 18, which has neither the column nor the
+   * option. */
+  generated: string | null;
+}
+
+function publicationRow(
+  sql: Sql,
+  publication: string,
+): Promise<PublicationRow[]> {
+  // `to_jsonb(p)` rather than naming pubgencols: the column exists from 18
+  // on, and reading it through the row keeps one query for every server.
+  return sql<PublicationRow[]>`
+    SELECT puballtables AS "allTables", pubviaroot AS "viaRoot",
+           to_jsonb(p) ->> 'pubgencols' AS generated
+    FROM pg_publication p WHERE pubname = ${publication}
+  `;
+}
+
+/** Publish stored generated columns where the server can (backlog B82).
+ * Postgres 18 added `publish_generated_columns`, default none, together with
+ * a rule: UPDATE and DELETE are refused on a table whose replica identity
+ * holds a generated column a publication covering it does not publish — and
+ * REPLICA IDENTITY FULL holds every column. 17 and older never publish
+ * generated columns, have no such rule and reject the option; their row
+ * reads null here and nothing is done. Returns the number of changes. */
+async function publishGenerated(
+  sql: Sql,
+  publication: string,
+  log: (line: string) => void,
+): Promise<number> {
+  const [row] = await publicationRow(sql, publication);
+  if (row.generated !== 'n') return 0;
+  await sql`ALTER PUBLICATION ${
+    sql(publication)
+  } SET (publish_generated_columns = stored)`;
+  log(
+    `cosmo subscription-setup: publication "${publication}" → publish_generated_columns = stored`,
+  );
+  return 1;
 }
 
 /** Create or reconcile the publication (specs/relay.md "Step 1"): a table
  * list over the models' tables, `publish_via_partition_root` on so leaf
- * changes arrive under the parent's name; an existing `FOR ALL TABLES`
- * publication is left alone unless `--narrow` recreates it. Every change is
- * logged, nothing is silent. */
+ * changes arrive under the parent's name, stored generated columns
+ * published where the server has the option; an existing `FOR ALL TABLES`
+ * publication keeps its membership unless `--narrow` recreates it. Every
+ * change is logged, nothing is silent. */
 async function reconcilePublication(
   sql: Sql,
   options: SubscriptionSetupOptions,
 ): Promise<void> {
   const { publication, log } = options;
-  const existing = await sql<PublicationRow[]>`
-    SELECT puballtables AS "allTables", pubviaroot AS "viaRoot"
-    FROM pg_publication WHERE pubname = ${publication}
-  `;
+  const existing = await publicationRow(sql, publication);
   if (options.allTables === true) {
     if (existing.length === 0) {
       // Covers truncate by default (specs/cli.md).
@@ -88,6 +131,7 @@ async function reconcilePublication(
         `cosmo subscription-setup: publication "${publication}" exists — --all-tables applies only when creating`,
       );
     }
+    await publishGenerated(sql, publication, log);
     return;
   }
   if (existing.length > 0 && existing[0].allTables) {
@@ -95,6 +139,7 @@ async function reconcilePublication(
       log(
         `cosmo subscription-setup: publication "${publication}" exists (FOR ALL TABLES; pass --narrow to publish only the model tables)`,
       );
+      await publishGenerated(sql, publication, log);
       return;
     }
     // Postgres cannot alter between the two forms; every consumer of the
@@ -114,6 +159,7 @@ async function reconcilePublication(
         wanted.length === 1 ? '' : 's'
       }`,
     );
+    await publishGenerated(sql, publication, log);
     return;
   }
   // The explicit membership list — what ADD/DROP TABLE manipulates
@@ -159,6 +205,7 @@ async function reconcilePublication(
     );
     changes++;
   }
+  changes += await publishGenerated(sql, publication, log);
   if (changes === 0) {
     log(
       `cosmo subscription-setup: publication "${publication}" is up to date (${wanted.length} model table${
@@ -230,6 +277,76 @@ async function modelTables(
     );
     return false;
   });
+}
+
+// ---------------------- --replica-identity-full ----------------------
+
+/** The table name as the driver quotes it for the ALTER (`sql(table)`: each
+ * dot-separated part double-quoted), in the text form `to_regclass` resolves
+ * to the same relation. */
+function quotedName(table: string): string {
+  return `"${table.replace(/"/g, '""').replace(/\./g, '"."')}"`;
+}
+
+interface FullCheck {
+  /** Virtual generated columns (Postgres 18's new kind), in column order. */
+  virtual: string[];
+  /** Publications covering the table — directly or through a partition
+   * ancestor — that publish updates or deletes but not generated columns;
+   * only asked when the table has a stored generated column. */
+  unpublished: string[];
+}
+
+/** Why REPLICA IDENTITY FULL would make `table` unwritable, or undefined when
+ * it would not (backlog B82). Postgres 18 refuses UPDATE and DELETE on a
+ * table whose identity holds a generated column a covering publication does
+ * not publish, and FULL holds every column: a virtual generated column is
+ * never published, a stored one only by a publication with
+ * `publish_generated_columns = stored` (the one this command manages already
+ * is by now). On 17 and older neither can happen — no column is virtual and
+ * pubgencols reads null. A table that does not resolve passes through, so
+ * the ALTER reports it as Postgres always has. */
+async function fullBlocker(
+  sql: Sql,
+  table: string,
+): Promise<string | undefined> {
+  const [check] = await sql<FullCheck[]>`
+    SELECT
+      ARRAY(
+        SELECT a.attname::text FROM pg_attribute a
+        WHERE a.attrelid = rel AND a.attgenerated = 'v' AND NOT a.attisdropped
+        ORDER BY a.attnum
+      ) AS virtual,
+      ARRAY(
+        SELECT DISTINCT p.pubname::text
+        FROM pg_publication p,
+          LATERAL pg_get_publication_tables(p.pubname::text) g
+        WHERE (p.pubupdate OR p.pubdelete)
+          AND to_jsonb(p) ->> 'pubgencols' = 'n'
+          AND (g.relid = rel
+            OR g.relid IN (SELECT relid FROM pg_partition_ancestors(rel)))
+          AND EXISTS (
+            SELECT 1 FROM pg_attribute a
+            WHERE a.attrelid = rel AND a.attgenerated = 's'
+              AND NOT a.attisdropped
+          )
+        ORDER BY 1
+      ) AS unpublished
+    FROM to_regclass(${quotedName(table)}) AS rel
+  `;
+  const refused =
+    'REPLICA IDENTITY FULL would make Postgres refuse every UPDATE and DELETE on it';
+  if (check.virtual.length > 0) {
+    return `${refused}: the identity would hold virtual generated columns (${
+      check.virtual.join(', ')
+    }), which no publication can carry; the default identity or --tenant-key keeps it writable`;
+  }
+  if (check.unpublished.length > 0) {
+    return `${refused}: its stored generated columns are not published by ${
+      check.unpublished.map((name) => `"${name}"`).join(', ')
+    } (ALTER PUBLICATION … SET (publish_generated_columns = stored) on each first)`;
+  }
+  return undefined;
 }
 
 // ---------------------- --drop-slot ----------------------

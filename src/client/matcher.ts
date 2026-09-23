@@ -228,9 +228,7 @@ function keyedRow(
   if (changed === undefined || reg.place === null || reg.place === 'all') {
     return undefined;
   }
-  for (const column of changed) {
-    if (reg.place.has(column)) return undefined;
-  }
+  if (touches(reg.place, changed, change.row!)) return undefined;
   return rowKey(
     (column) => change.row?.[column],
     (column) => info.byDbColumn.get(column),
@@ -246,14 +244,33 @@ function keyedRow(
  * "may have moved". */
 function countNeutral(
   reg: TableReg,
+  change: WireRowChange,
   changed: ReadonlySet<string> | undefined,
 ): boolean {
   if (reg.count === null) return true;
   if (changed === undefined || reg.count === 'all') return false;
+  return !touches(reg.count, changed, change.row!);
+}
+
+/** Whether an update under a complete old image may have moved any of
+ * `columns`: one of them verifiably changed, or the row does not carry it.
+ * A complete image covers the columns the stream carries, not every column
+ * the table has — a generated column is never streamed before Postgres 18,
+ * and on 18 only a stored one, only by a publication that publishes it
+ * (backlog B82) — and a column the row lacks is unknowable. (A self-write's
+ * row is the whole table row, so it lacks none.) */
+function touches(
+  columns: ReadonlySet<string>,
+  changed: ReadonlySet<string>,
+  row: Rec,
+): boolean {
   for (const column of changed) {
-    if (reg.count.has(column)) return false;
+    if (columns.has(column)) return true;
   }
-  return true;
+  for (const column of columns) {
+    if (!Object.hasOwn(row, column)) return true;
+  }
+  return false;
 }
 
 /** Match one row change against a table's registrations, returning the
@@ -306,21 +323,19 @@ export function matchChange(
   const candidates: number[] = [];
   const accept = (id: number, reg: TableReg) => {
     candidates.push(id);
-    if (neutral !== undefined && countNeutral(reg, changed)) neutral.add(id);
+    if (neutral !== undefined && countNeutral(reg, change, changed)) {
+      neutral.add(id);
+    }
     if (keyed === undefined) return;
     const key = keyedRow(reg, info, change, changed);
     if (key !== undefined) keyed.set(id, key);
   };
   for (const [id, reg] of regs) {
-    if (changed !== undefined && reg.columns !== 'all') {
-      let reads = false;
-      for (const column of changed) {
-        if (reg.columns.has(column)) {
-          reads = true;
-          break;
-        }
-      }
-      if (!reads) continue;
+    if (
+      changed !== undefined && reg.columns !== 'all' &&
+      !touches(reg.columns, changed, change.row!)
+    ) {
+      continue;
     }
     if (reg.eq === null) {
       accept(id, reg);

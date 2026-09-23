@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A live query reading a generated column missed updates to its inputs**
+  (B82). Under `REPLICA IDENTITY FULL`, column-level matching judged what an
+  update changed from the columns replication carries — and Postgres 17 and
+  older never replicate a generated column. A subscription selecting
+  `searchVector` stayed silent when another process edited `title`; an ordering
+  or count over such a column could be wrongly proved unmoved. A column the
+  change does not carry now counts as changed, in the relay as in-process.
+- **On Postgres 18, `subscription-setup` no longer leaves a table unwritable**
+  (B82). 18 refuses `UPDATE` and `DELETE` on a table whose replica identity
+  holds a generated column its publications do not publish, and a FULL identity
+  holds every column. The publication now publishes stored generated columns on
+  18 (`publish_generated_columns = stored`, set on create and on an existing
+  publication; older servers are left as they are), and
+  `--replica-identity-full` skips, with the reason, a table with a virtual
+  generated column or one another publication covers without publishing them.
+
+### Changed
+
+- CI runs the e2e suite and the example on **Postgres 18** (was 16). The
+  supported range is unchanged — 13 or newer — and the README now states it.
+
 ## v0.10.0 — 2026-09-23
 
 What three lenses found, each aimed at an axis every earlier round held

@@ -21,8 +21,10 @@ runs the whole e2e suite against every major in that claim, on the same
 Results are recorded in `plans/implementation-state.md`. Nothing in `src/` reads
 `server_version` — cosmo compiles one dialect and assumes one replication
 behaviour — so every difference below is a behaviour the code never asks about.
+(Since B82 one catalog column is read where present:
+`pg_publication.pubgencols`, 18's.)
 
-### B82 — on Postgres 18, `subscription-setup --full` makes a generated-column table unwritable
+### B82 — on Postgres 18, `subscription-setup --full` makes a generated-column table unwritable (landed 2026-09-23)
 
 - **What a user hits:** every `UPDATE` and `DELETE` on the table is refused,
   with `cannot update table "videos"` /
@@ -75,11 +77,60 @@ behaviour — so every difference below is a behaviour the code never asks about
   newer" is the claim this breaks; `specs/generated-columns.md` "Non-goals"
   still reads "Postgres 16 has none; when it gains them the tag needs no
   change", which is true of the _tag_ and false of the _publication_.
+- **Decided: keep 13+.** Requiring 18 was weighed and declined (2026-09-23): it
+  would have saved one version gate and nothing else — the virtual half is
+  18-only whatever the floor — and 13–17 pass the suite unchanged.
+- **Landed, the gate is the catalog, not a version number.** The publication row
+  is read as `to_jsonb(p) ->> 'pubgencols'`, which is null on a server without
+  the column, so one query serves every major and CI on one major covers every
+  branch. `'n'` →
+  `ALTER PUBLICATION … SET
+  (publish_generated_columns = stored)`, logged, on
+  every path that keeps a publication (created, reconciled table list, existing
+  `FOR ALL TABLES`, and `--all-tables` over an existing one). `CREATE` stays one
+  form for every server; the option follows it.
+- **Landed, `--full` skips what it would lock** (`fullBlocker`): a table with a
+  virtual generated column, or with a stored one that **another** publication
+  (updates or deletes published, `pubgencols = 'n'`) covers — directly or
+  through a partition ancestor, probed both ways since
+  `publish_via_partition_root` changes which relid `pg_get_publication_tables`
+  reports. Each skip names the columns or the publications. The e2e also pins
+  the refusal itself (FULL set by hand →
+  `Replica identity must not contain unpublished generated columns`), so a
+  Postgres that lifts the rule shows up as a failing assertion.
+- **The pin found an older bug, and it is the bigger one.** The relay step added
+  for "more columns, no behaviour change" passed on 18 and **failed on 13 and
+  17**: `matchChange`'s level-2 `changed` set was built from the columns the
+  relation streams, so a registration reading a column the stream never carries
+  — every generated column before 18 — was dropped by an update that moved only
+  its inputs. A live query selecting `search` did not refresh when `meta`
+  changed; the same hole reached `countNeutral` and `keyedRow`, so an ordering
+  or count over such a column could be "proved" unmoved. Fixed by one rule in
+  `touches`: a column the row does not carry counts as changed (self-write rows
+  are whole table rows, so they are unaffected). Pinned in
+  `tests/unit/matcher_test.ts` (read, count and placement sets) and by the relay
+  step on every major. `bench/live_bench.ts` is unchanged (route + match at
+  1K/10K registrations, update matching).
+- **CI** now runs the e2e jobs and the example on `postgis/postgis:18-3.6`
+  (trixie: no bullseye-security workaround); B83 keeps the matrix.
+- **Moving the gate to 18 uncovered one line of `live.ts`** — the transaction
+  loop's `catch`, reached only when a streamed transaction aborts. Every test
+  passed; the gate did not. `live_test.ts`'s top-level-abort step ran
+  `BEGIN; INSERT …; ROLLBACK` as one script and asserted only silence, which
+  holds whether or not anything streamed — and on 18 the abort never reached the
+  iterator (the likely reading, not proved: decoded after its ROLLBACK, the
+  transaction is skipped rather than streamed). The step now holds the
+  transaction open until `pg_stat_replication_slots` shows it streamed, then
+  rolls back: the abort path provably runs (13 streams nothing, proto v1, and
+  waits for nothing). A test that passes vacuously on one major is what B83's
+  matrix is for.
 
-### B83 — the version claim is documented but never tested, and 18 has no image in CI
+### B83 — the version claim is documented but CI proves one major of six
 
 - **What a user hits:** nothing directly; this is the reason B82 shipped. The
-  supported range is 13–18 (six majors) and CI proves one of them.
+  supported range is 13–18 (six majors) and CI proves one of them — since B82,
+  **18** (it was 16), the major with the extra publication rule, and the README
+  now states the range. The matrix below is what is left.
 - **Fix:** a CI job matrixed over the majors. The cost is real — the e2e job is
   the slowest one — so the candidate is the matrix on a schedule (or on
   `specs/`/`src/cli/subscription.ts` changes) rather than on every push, with 16
@@ -87,9 +138,27 @@ behaviour — so every difference below is a behaviour the code never asks about
   and all carry citext/ltree; pgvector installs from PGDG on each, though 13–17
   are Debian **bullseye** (the expired-security-repo dance `ci.yml` already
   does) while **18 is trixie** and needs none of it.
-- **Also worth pinning:** whatever the sweep's other majors turn up, and a line
-  in the README or `docs/` stating the tested range, since today the claim is
-  buried in two specs.
+- **Also worth pinning:** whatever the sweep's other majors turn up. The matcher
+  hole B82's pin found is the argument for it: it was invisible on 18 and showed
+  on every major before it, so a per-push 18 alone would not have caught it (the
+  unit pin now does, version-free).
+
+### B84 — `migrate`'s `generate --check` calls a current artifact stale
+
+- **What a user hits:** on a fresh database, `cosmo migrate` in `examples/blog`
+  prints
+  `cosmo generate --check: …/src/cosmo.metadata.json is stale — re-run cosmo generate`
+  after its `pull`, while a standalone `cosmo generate --check` straight after
+  reports `…/src/cosmo.metadata.ts is current`, and `pull` reproduces the
+  committed files byte for byte. The verdict is printed, never an exit code, so
+  nothing fails — but it tells the user to regenerate a file that is fine.
+- **Repro (found 2026-09-23 while checking B82's example job on 18; the same on
+  16, so not a version difference):** `createdb` a scratch database, then in
+  `examples/blog`: `DATABASE_URL=… deno run -A ../../src/cli/main.ts migrate`.
+- **Where:** `src/cli/main.ts#afterMigrate` → `generate({ check: true })`. Both
+  call sites pass the same `importSource` ('cosmo') and paths; the difference is
+  elsewhere — the in-process `pull` just before, or which file the check
+  compares first. Not investigated further.
 
 ## Three lenses in one pass (assessment 2026-09-18)
 

@@ -120,6 +120,10 @@ and [validating untrusted payloads](docs/validators.md).
 pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.10.0'   # or npm/yarn
 ```
 
+cosmo supports **Postgres 13 or newer**: the whole suite has run on every major
+from 13 to 18, and CI runs it on 18 on every push. Live queries also need
+`wal_level = logical`.
+
 Pin a tag; `main` moves. Two pnpm settings are needed in the consuming project's
 `pnpm-workspace.yaml`, because cosmo and its postgres driver fork are both
 git‑hosted and both build on install (verified against pnpm 11):

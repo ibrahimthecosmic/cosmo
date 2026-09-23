@@ -136,6 +136,13 @@ subscription that reads it refreshes when it changes, and because Postgres
 computes the value in the same row image as its inputs, editing `body` and
 seeing `bodyLength` move is one transaction, not two.
 
+Replication does not always carry the column: Postgres 17 and older never
+publish a generated column, 18 publishes a stored one when the publication says
+so (`cosmo subscription-setup` does), and a virtual one never. cosmo treats a
+column the change does not carry as possibly changed, so an update to a row a
+subscription might hold refreshes it whichever columns the update touched: an
+extra refresh at worst, never a missed one.
+
 ```ts
 const lengths = client.comment.findMany({
   where: { postId: 1 },
@@ -156,3 +163,9 @@ lengths.on('data', ({ data }) => {
   has.
 - **It does not hide the column.** For that, stack it with
   [`Hidden`](hidden-columns.md).
+- **It does not give a virtual column a full replica identity.** On Postgres 18
+  `REPLICA IDENTITY FULL` on a table with a virtual generated column makes
+  Postgres refuse every `UPDATE` and `DELETE` on it, so
+  `subscription-setup --replica-identity-full` skips such a table and says why.
+  Write `STORED` if the table needs one; the default identity and `--tenant-key`
+  work either way.

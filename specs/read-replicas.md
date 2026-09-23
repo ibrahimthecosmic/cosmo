@@ -51,9 +51,10 @@ the fork reports each transaction's commit LSN (`TransactionInfo.lsn`), and
 - **No load metric.** Round-robin, not least-outstanding or latency-weighted:
   cosmo sees its own traffic only, so a "smart" policy would be guessing from a
   fraction of the picture. A caller who needs more puts a pooler in front.
-- **No `pg_wal_replay_wait()`.** The PG17 procedure does exactly this wait
-  server-side, but cosmo supports Postgres 13 (`subscriptions.md`), and it
-  cannot be called inside a transaction block. Polling
+- **No server-side wait.** A `pg_wal_replay_wait()` procedure was proposed for
+  exactly this wait, but no release through 18 ships it (probed: absent on 17.5
+  and 18.6), cosmo supports Postgres 13 (`subscriptions.md`), and such a
+  procedure cannot be called inside a transaction block. Polling
   `pg_last_wal_replay_lsn()` works everywhere and is one statement; the
   procedure is a later optimization, not a second code path to carry now.
 - **No read-your-writes by default.** Routing every read that follows a mutation

@@ -404,15 +404,26 @@ reported as already exposed; under NOTHING or a different USING INDEX it is
 reported and left alone — a deliberately set identity is never overridden.
 Partitioned parents are excluded (leaves are handled individually); index names
 follow Postgres's 63-byte identifier truncation. This is what makes the trie's
-update/delete routing precise without FULL — `subscription-index.md`). Requires
-elevated privileges by nature; that's why it's a CLI step and not a runtime
-auto-create. The runtime only **verifies** (lazily, at first `subscribe()`) and
-fails loudly with the exact command to run (`subscriptions.md`). The command
-also owns the removal half of a durable replication slot's lifecycle:
-`--drop-slot <name>` runs `pg_drop_replication_slot` and nothing else in that
-invocation — a missing slot is reported and not an error, an active one is an
-error naming the holder's pid (`durable-slots.md`; the runtime creates and
-reuses the slot, never drops it).
+update/delete routing precise without FULL — `subscription-index.md`). On
+Postgres 18 the publication also publishes stored generated columns
+(`publish_generated_columns = stored`, set on create and reconciled on an
+existing publication of either form, logged): 18 refuses `UPDATE` and `DELETE`
+on a table whose replica identity holds a generated column a covering
+publication does not publish, and FULL holds every column. Older servers have
+neither the option nor the rule — the catalog column is absent, so nothing is
+set. For the same reason `--replica-identity-full` skips, with the reason, a
+table that FULL would lock: one with a virtual generated column (18's new kind,
+and what a bare `GENERATED ALWAYS AS` makes there — no publication can carry
+it), or one with a stored generated column covered, directly or through a
+partition ancestor, by another publication that publishes updates or deletes but
+not generated columns (backlog B82). Requires elevated privileges by nature;
+that's why it's a CLI step and not a runtime auto-create. The runtime only
+**verifies** (lazily, at first `subscribe()`) and fails loudly with the exact
+command to run (`subscriptions.md`). The command also owns the removal half of a
+durable replication slot's lifecycle: `--drop-slot <name>` runs
+`pg_drop_replication_slot` and nothing else in that invocation — a missing slot
+is reported and not an error, an active one is an error naming the holder's pid
+(`durable-slots.md`; the runtime creates and reuses the slot, never drops it).
 
 ### `cosmo relay`
 

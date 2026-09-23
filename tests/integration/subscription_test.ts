@@ -78,6 +78,12 @@ const FIXTURE = `
 test('subscription-setup', async (t) => {
   await withDatabase('subscription', FIXTURE, async (url) => {
     const sql = postgres(url, { prepare: false });
+    // Postgres 18 added `publish_generated_columns` and the write refusal it
+    // guards against (backlog B82); older servers have neither.
+    const [{ num }] = await sql<{ num: number }[]>`
+      SELECT current_setting('server_version_num')::int AS num
+    `;
+    const pg18 = num >= 180000;
     /** relreplident + identity index name per table. */
     const identityOf = async (schema: string, table: string) => {
       const rows = await sql`
@@ -154,13 +160,42 @@ test('subscription-setup', async (t) => {
       };
       const publicationRow = async (publication: string) => {
         const rows = await sql<
-          { allTables: boolean; viaRoot: boolean; truncate: boolean }[]
+          {
+            allTables: boolean;
+            viaRoot: boolean;
+            truncate: boolean;
+            generated: string | null;
+          }[]
         >`
           SELECT puballtables AS "allTables", pubviaroot AS "viaRoot",
-                 pubtruncate AS "truncate"
-          FROM pg_publication WHERE pubname = ${publication}
+                 pubtruncate AS "truncate",
+                 to_jsonb(p) ->> 'pubgencols' AS generated
+          FROM pg_publication p WHERE pubname = ${publication}
         `;
         return rows[0];
+      };
+      /** What subscription-setup leaves the publication publishing: stored
+       * generated columns on 18, nothing to set on older servers. */
+      const publishesGenerated = async (publication: string, out: string) => {
+        const row = await publicationRow(publication);
+        assert(
+          row.generated === (pg18 ? 's' : null),
+          `pubgencols ${row.generated}`,
+        );
+        assert(
+          out.includes(
+            `publication "${publication}" → publish_generated_columns = stored`,
+          ) === pg18,
+          `the option is set, and logged, exactly on 18: ${out}`,
+        );
+      };
+      /** Undo the option, so a later run has something to reconcile. */
+      const unpublishGenerated = async (publication: string) => {
+        if (pg18) {
+          await sql.unsafe(
+            `ALTER PUBLICATION ${publication} SET (publish_generated_columns = none)`,
+          );
+        }
       };
 
       await t.step(
@@ -181,18 +216,24 @@ test('subscription-setup', async (t) => {
           assert(row !== undefined, 'publication row exists');
           assert(row.allTables === true, 'FOR ALL TABLES');
           assert(row.truncate === true, 'truncate covered');
+          await publishesGenerated('cosmo', result.out);
         },
       );
 
       await t.step(
         'an existing FOR ALL TABLES publication is left alone',
         async () => {
+          // Membership is left alone; the generated-columns option is not
+          // membership, and is reconciled on both paths.
+          await unpublishGenerated('cosmo');
           const plain = await runCli(['subscription-setup', '--url', url]);
           assert(plain.code === 0, `setup failed: ${plain.err}`);
           assertContains(
             plain.out,
             'publication "cosmo" exists (FOR ALL TABLES; pass --narrow to publish only the model tables)',
           );
+          await publishesGenerated('cosmo', plain.out);
+          await unpublishGenerated('cosmo');
           const again = await runCli([
             'subscription-setup',
             '--url',
@@ -204,6 +245,7 @@ test('subscription-setup', async (t) => {
             again.out,
             'publication "cosmo" exists — --all-tables applies only when creating',
           );
+          await publishesGenerated('cosmo', again.out);
           assert((await publicationRow('cosmo')).allTables, 'still FOR ALL');
         },
       );
@@ -253,6 +295,7 @@ test('subscription-setup', async (t) => {
           assert(row.allTables === false, 'a table list');
           assert(row.viaRoot === true, 'publish_via_partition_root');
           assert(row.truncate === true, 'truncate covered');
+          await publishesGenerated('live_queries', result.out);
           assert(
             JSON.stringify(await published('live_queries')) ===
               JSON.stringify(MODEL_TABLES),
@@ -304,6 +347,7 @@ test('subscription-setup', async (t) => {
         await sql`ALTER PUBLICATION cosmo DROP TABLE users`;
         await sql`ALTER PUBLICATION cosmo ADD TABLE tokens`;
         await sql`ALTER PUBLICATION cosmo SET (publish_via_partition_root = false)`;
+        await unpublishGenerated('cosmo');
         const result = await runCli([
           'subscription-setup',
           '--url',
@@ -328,6 +372,7 @@ test('subscription-setup', async (t) => {
           'membership restored',
         );
         assert((await publicationRow('cosmo')).viaRoot, 'root publishing on');
+        await publishesGenerated('cosmo', result.out);
       });
 
       await t.step('a single model table reads singular', async () => {
@@ -420,6 +465,142 @@ test('subscription-setup', async (t) => {
           `replica identity not FULL: ${JSON.stringify(rows)}`,
         );
       });
+
+      await t.step(
+        '--replica-identity-full never leaves a table unwritable (B82)',
+        async () => {
+          // Postgres 18 refuses UPDATE and DELETE on a table whose identity
+          // holds a generated column a covering publication does not
+          // publish, and FULL holds every column. A stored column is
+          // published by the publication this command manages, not
+          // necessarily by another; a virtual one (18's new kind — and the
+          // kind a bare GENERATED ALWAYS AS gets there) by none.
+          await sql.unsafe(`
+            CREATE TABLE searchable (
+              id serial PRIMARY KEY,
+              title text NOT NULL,
+              loud text GENERATED ALWAYS AS (upper(title)) STORED
+            );
+            CREATE TABLE ledger (
+              id integer PRIMARY KEY,
+              amount integer NOT NULL,
+              doubled integer GENERATED ALWAYS AS (amount * 2) STORED
+            ) PARTITION BY RANGE (id);
+            CREATE TABLE ledger_2026 PARTITION OF ledger
+              FOR VALUES FROM (0) TO (1000);
+            INSERT INTO searchable (title) VALUES ('one'), ('two');
+            INSERT INTO ledger (id, amount) VALUES (1, 10), (2, 20);
+            -- Not this command's: the default publish_generated_columns, and
+            -- the leaf reached only through its parent.
+            CREATE PUBLICATION legacy FOR TABLE searchable, ledger
+              WITH (publish_via_partition_root = true);
+          `);
+          if (pg18) {
+            await sql.unsafe(`
+              CREATE TABLE computed (
+                id serial PRIMARY KEY,
+                price integer NOT NULL,
+                gross integer GENERATED ALWAYS AS (price * 2) VIRTUAL,
+                net integer GENERATED ALWAYS AS (price / 2)
+              );
+              INSERT INTO computed (price) VALUES (10), (20);
+            `);
+          }
+          const generatedArtifact = artifact(
+            'generated.metadata.ts',
+            `export const metadata = { version: 1, models: {
+              searchable: ${model('public', 'searchable')},
+              ledger: ${model('public', 'ledger', 'partitionedTable')},
+              ${pg18 ? `computed: ${model('public', 'computed')},` : ''}
+            } };\n`,
+          );
+          const args = [
+            'subscription-setup',
+            '--url',
+            url,
+            '--publication',
+            'generated',
+            '--metadata',
+            generatedArtifact,
+            '--replica-identity-full',
+            'searchable',
+            '--replica-identity-full',
+            'ledger_2026',
+            ...(pg18 ? ['--replica-identity-full', 'computed'] : []),
+          ];
+          const refused =
+            'skipped — REPLICA IDENTITY FULL would make Postgres refuse every UPDATE and DELETE on it: ';
+          const first = await runCli(args);
+          assert(first.code === 0, `setup failed: ${first.err}`);
+          await publishesGenerated('generated', first.out);
+          if (pg18) {
+            for (const table of ['searchable', 'ledger_2026']) {
+              assertContains(
+                first.out,
+                `${table}: ${refused}its stored generated columns are not published by "legacy" (ALTER PUBLICATION … SET (publish_generated_columns = stored) on each first)`,
+              );
+              assert(
+                (await identityOf('public', table)).ident === 'd',
+                `${table} keeps its identity`,
+              );
+            }
+            await sql`ALTER PUBLICATION legacy SET (publish_generated_columns = stored)`;
+            const second = await runCli(args);
+            assert(second.code === 0, `setup failed: ${second.err}`);
+            assertContains(
+              second.out,
+              'publication "generated" is up to date (3 model tables)',
+            );
+            for (const run of [first, second]) {
+              assertContains(
+                run.out,
+                `computed: ${refused}the identity would hold virtual generated columns (gross, net), which no publication can carry; the default identity or --tenant-key keeps it writable`,
+              );
+            }
+            assertContains(second.out, 'searchable → REPLICA IDENTITY FULL');
+            assertContains(second.out, 'ledger_2026 → REPLICA IDENTITY FULL');
+            assert(
+              (await identityOf('public', 'computed')).ident === 'd',
+              'computed keeps its identity',
+            );
+          } else {
+            assertContains(first.out, 'searchable → REPLICA IDENTITY FULL');
+            assertContains(first.out, 'ledger_2026 → REPLICA IDENTITY FULL');
+          }
+          for (const table of ['searchable', 'ledger_2026']) {
+            assert(
+              (await identityOf('public', table)).ident === 'f',
+              `${table} is FULL`,
+            );
+          }
+          // Every table that was asked for still takes both writes.
+          await sql`UPDATE searchable SET title = 'three' WHERE id = 1`;
+          await sql`DELETE FROM searchable WHERE id = 2`;
+          await sql`UPDATE ledger SET amount = 11 WHERE id = 1`;
+          await sql`DELETE FROM ledger WHERE id = 2`;
+          if (pg18) {
+            await sql`UPDATE computed SET price = 11 WHERE id = 1`;
+            await sql`DELETE FROM computed WHERE id = 2`;
+            // …and the refusal the skip avoids is Postgres's, not a guess.
+            await sql`ALTER TABLE computed REPLICA IDENTITY FULL`;
+            let refusal: unknown;
+            try {
+              await sql`UPDATE computed SET price = 12 WHERE id = 1`;
+            } catch (error) {
+              refusal = error;
+            }
+            assertContains(
+              String((refusal as { detail?: string })?.detail),
+              'Replica identity must not contain unpublished generated columns',
+            );
+          }
+          await sql.unsafe(`
+            DROP PUBLICATION legacy, generated;
+            DROP TABLE searchable, ledger;
+            DROP TABLE IF EXISTS computed;
+          `);
+        },
+      );
 
       await t.step('--tenant-key: the provisioning matrix', async () => {
         const result = await runCli([
