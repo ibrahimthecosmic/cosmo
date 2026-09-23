@@ -248,6 +248,16 @@ priority and its peers, and count failbacks and deferrals. `specs/relay-ha.md`;
   the key is still rejected.
 - `groupBy`'s `orderBy` is restricted to the `by` columns (B80, above).
 
+### Read replicas on Deno
+
+A replica lost under a read could fail the read instead of failing over.
+Upstream Deno sometimes hands the driver a socket error as a bare
+`{ code: 'EPIPE' }`, without the `syscall` Node stamps on it, and the failover
+predicate only recognized the stamped form and the driver's `CONNECTION_*`
+codes. A socket errno `code` now counts on its own (`specs/read-replicas.md`
+"Failover"); no SQLSTATE class begins with `E`, so a server's answer still never
+fails over. Found by the release's own CI run, twice.
+
 ### Upgrading
 
 1. Check `tsconfig.json` on Node: the artifact module imports JSON with an

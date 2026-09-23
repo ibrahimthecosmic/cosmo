@@ -105,6 +105,14 @@ test('replicas: only a node that never answered fails over', () => {
     'ENOTFOUND',
   );
   assert(isConnectionError(socketError('ECONNRESET', 'read')), 'ECONNRESET');
+  // …and the same failures with no `syscall`, as upstream Deno reports some
+  // of them (a bare EPIPE from a backend killed under a cursor, seen on CI).
+  for (const code of ['EPIPE', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH']) {
+    assert(
+      isConnectionError(Object.assign(new Error('broken pipe'), { code })),
+      `${code} without a syscall`,
+    );
+  }
 
   // Anything the server answered stays with the caller — including after
   // `mapError` has turned it into a cosmo class, where the name no longer
@@ -113,6 +121,7 @@ test('replicas: only a node that never answered fails over', () => {
   assert(!isConnectionError(mappedError()), 'nor a mapped one');
   assert(!isConnectionError(new Error('plain')), 'no code at all');
   assert(!isConnectionError({ code: 57014 }), 'a non-string code');
+  assert(!isConnectionError({ code: 'EACCES' }), 'an errno that is no loss');
   assert(!isConnectionError(null), 'null');
   assert(!isConnectionError('CONNECTION_REFUSED'), 'a bare string');
 });

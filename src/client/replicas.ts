@@ -68,13 +68,35 @@ export function parseLsn(text: string): bigint {
     BigInt(`0x${text.slice(slash + 1)}`);
 }
 
+/** The socket errno codes a lost node raises, for the errors that arrive
+ * without the `syscall` Node stamps beside them: upstream Deno can hand the
+ * driver a bare `{ code: 'EPIPE' }` when a backend dies under a cursor (seen
+ * twice on CI, 2026-09-23). No SQLSTATE class begins with `E`, so none of
+ * these can be a server's answer. */
+const SOCKET_CODES: ReadonlySet<string> = new Set([
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTDOWN',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'ENETUNREACH',
+  'ENOTCONN',
+  'ENOTFOUND',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+
 /** Whether a rejection means the node could not be reached, rather than the
- * statement being wrong (specs/read-replicas.md "Failover"). Two shapes, and
- * only two:
+ * statement being wrong (specs/read-replicas.md "Failover"). Three shapes,
+ * and only three:
  *
  * - the socket or DNS never got there — Node stamps the failed `syscall` on
  *   `ECONNREFUSED`, `ENOTFOUND`, `ECONNRESET` and the rest, and the driver
  *   passes those through as they are (verified against the fork);
+ * - the same failure without the `syscall`: one of `SOCKET_CODES` as the
+ *   `code`, which is how upstream Deno reports some of them;
  * - the driver's own losses, from `Errors.connection`: `CONNECT_TIMEOUT` and
  *   the `CONNECTION_*` family.
  *
@@ -87,7 +109,8 @@ export function isConnectionError(error: unknown): boolean {
   if (typeof (error as { syscall?: unknown }).syscall === 'string') return true;
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' &&
-    (code === 'CONNECT_TIMEOUT' || code.startsWith('CONNECTION_'));
+    (code === 'CONNECT_TIMEOUT' || code.startsWith('CONNECTION_') ||
+      SOCKET_CODES.has(code));
 }
 
 const delay = (ms: number) =>
