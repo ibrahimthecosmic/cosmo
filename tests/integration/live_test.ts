@@ -2169,6 +2169,18 @@ test('M4 live queries', async (t) => {
         await slowClient.$execute.end();
 
         // reload() cancels a pending throttle window; destroy() clears one.
+        // The barrier is the mark itself, not syncStream(): markStale()
+        // counts a mark in the tick it arms the window, while the sentinel
+        // round trip can outlast the 500ms on a loaded runner — the window
+        // then fires first, the step still passes on that refresh's data,
+        // and the cancel path goes unexercised (a coverage-gate miss).
+        async function windowArmed(marksBefore: number): Promise<void> {
+          const deadline = Date.now() + 10_000;
+          while (client.$metrics().live.marks === marksBefore) {
+            assert(Date.now() < deadline, 'the mark never landed');
+            await sleep(5);
+          }
+        }
         const windowed = watch(
           client.label.count({
             subscribe: { throttle: 500 },
@@ -2176,15 +2188,17 @@ test('M4 live queries', async (t) => {
           'windowed',
         );
         await windowed.seen('data');
+        let marksBefore = client.$metrics().live.marks;
         await admin`insert into labels (name) values ('window-1')`;
-        await syncStream(); // the mark landed; the 500ms window is pending
+        await windowArmed(marksBefore); // the 500ms window is pending
         const beforeReload = windowed.count('data');
         windowed.sub.reload();
         await windowed.next('data');
         assert(windowed.count('data') === beforeReload + 1, 'reload refreshed');
         await windowed.quiet('data', 700, 'reload cancelled the window');
+        marksBefore = client.$metrics().live.marks;
         await admin`insert into labels (name) values ('window-2')`;
-        await syncStream();
+        await windowArmed(marksBefore);
         windowed.sub.destroy(); // pending window cleared, no late fire
         await windowed.quiet('data', 700, 'destroy cleared the window');
       });
