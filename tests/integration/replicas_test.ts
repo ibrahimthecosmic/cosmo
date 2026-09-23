@@ -10,6 +10,7 @@ import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
+import { isConnectionError } from '../../src/client/replicas.ts';
 import type { QueryEvent } from '../../src/mod.ts';
 import {
   assert,
@@ -757,8 +758,11 @@ test('read replicas: the edges of routing a read', async (t) => {
           await node.end({ timeout: 0 }).catch(() => {});
           assertSame(rows.length, 1, 'exactly the rows it had already given');
           assert(caught !== undefined, 'and the loss surfaced');
+          // The same predicate the router fails over on: whether the driver
+          // notices the kill as a close (`CONNECTION_*`) or its next fetch
+          // writes into the dead socket first (`EPIPE`, seen on CI) is a race.
           assert(
-            String(caught.code).startsWith('CONNECTION_'),
+            isConnectionError(caught),
             `a connection loss, got ${String(caught.code)}`,
           );
           await client.$disconnect();
