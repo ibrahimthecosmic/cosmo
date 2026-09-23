@@ -242,6 +242,69 @@ test('matcher: level 2 drops subscriptions reading only unchanged columns', () =
   assertEq(ids, [1, 3], 'only title readers (and level 1) survive');
 });
 
+test('matcher: level 2 counts a column the stream does not carry as changed (B82)', () => {
+  // A generated column is not streamed before Postgres 18 (nor on 18 by a
+  // publication that does not publish it): FULL keys cover every column the
+  // relation has, and `views` is not one of them. An update that moves its
+  // inputs may have moved it, so a query reading it stays a candidate.
+  const info = INFOS().get('public.posts')!;
+  const streamed = POST_COLUMNS.filter((name) => name !== 'views');
+  const rel = relation('posts', streamed, streamed);
+  const image = (title: string) => ({
+    id: 1,
+    author_id: 2,
+    title,
+    published: true,
+    deleted_at: null,
+  });
+  const update = change('update', rel, image('new'), image('old'));
+  const ids = matchChange(
+    regs(
+      [1, {
+        count: 'all',
+        place: 'all',
+        columns: new Set(['views']),
+        eq: null,
+      }],
+      [2, {
+        count: 'all',
+        place: 'all',
+        columns: new Set(['published']),
+        eq: null,
+      }],
+    ),
+    info,
+    update,
+    noWarn,
+  );
+  assertEq(ids, [1], 'the unstreamed reader survives; the unchanged one not');
+  // The same holds for the count and the ordering: neither is provably
+  // unmoved while it reads a column the row does not carry.
+  const counted = (count: string, place: string): TableReg => ({
+    count: new Set([count]),
+    place: new Set([place]),
+    columns: new Set(['title']),
+    eq: null,
+    rootPk: ['id'],
+  });
+  const neutral = new Set<number>();
+  const keyed = new Map<number, string>();
+  matchChange(
+    regs(
+      [1, counted('views', 'published')],
+      [2, counted('published', 'views')],
+      [3, counted('published', 'published')],
+    ),
+    info,
+    update,
+    noWarn,
+    neutral,
+    keyed,
+  );
+  assertEq([...neutral].sort(), [2, 3], 'counting views is not neutral');
+  assertEq([...keyed.keys()].sort(), [1, 3], 'ordering by views names no row');
+});
+
 test('matcher: keys covering every column are a complete image whatever the artifact recorded (B31)', () => {
   // users is 'default' in the fixture. A self-write relation lists every
   // column as a key (specs/subscription-selfwrite.md "Routing"); so does an
