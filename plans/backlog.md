@@ -169,6 +169,24 @@ behaviour — so every difference below is a behaviour the code never asks about
   publication configured, apply a data-only migration — and fails without the
   fix.
 
+### B85 — `relay_ha_test.ts`'s demoted-leader step times out in full runs
+
+- **What a user hits:** nothing — a red gate. "a leader that cannot even ask
+  demotes on the stall timeout" fails with
+  `timed out waiting: e re-acquires the slot` (the 15 s `until` after
+  `tunnel.resume()`), in 2 of 4 full `test:coverage` runs on 2026-09-23/24
+  (Postgres 18, both on B84's branch; `main` passed its one run, and B84's third
+  run passed with the code unchanged). It never failed alone, beside
+  `migrate_test.ts`, beside `relay_ha_preference_test.ts`, or under `--coverage`
+  in a pair — only in the full suite, under load.
+- **Not yet known:** whether the slot is still held after the resume (a
+  walsender the cut left behind) or the standby's poll never succeeds. The
+  standby polls every 100 ms without backoff, and `cut()` destroys the upstream
+  socket too, so neither is obvious from reading. A catch around the `until`
+  that prints `logs.slice(-25)` plus `pg_replication_slots` and the walsenders
+  in `pg_stat_activity` is the first step; it caught nothing in the one run it
+  was in, because that run passed.
+
 ## Three lenses in one pass (assessment 2026-09-18)
 
 B50–B57 emptied the list on 2026-09-17, so three lenses ran together the next
