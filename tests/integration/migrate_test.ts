@@ -831,6 +831,26 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
     );
 
     await t.step(
+      'a current artifact reads current, publication and all (B84)',
+      async () => {
+        // The artifact records the configured publication (B48); the
+        // hand-off's check must derive with it, or it calls this artifact
+        // stale. A data-only migration leaves the schema — and so the
+        // artifact — exactly as `generate` just wrote it.
+        writeConfig({ ...config, publication: 'cosmo' });
+        const generated = await runCli(['generate'], { cwd: dir, env });
+        assert(generated.code === 0, `generate: ${generated.err}`);
+        const K = '20260301000390_data_only.sql';
+        write(K, `INSERT INTO tags (label) VALUES ('b84');`);
+        const result = await run([]);
+        assert(result.code === 0, `apply: ${result.err}\n${result.out}`);
+        assertContains(result.out, `applied ${K}`);
+        assertContains(result.out, 'cosmo.metadata.ts is current');
+        writeConfig(config);
+      },
+    );
+
+    await t.step(
       'hand-off variants: --no-pull, no base configured, no entry, generate failure',
       async () => {
         const E = '20260301000400_e.sql';

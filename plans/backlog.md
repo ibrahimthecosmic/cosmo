@@ -143,7 +143,7 @@ behaviour — so every difference below is a behaviour the code never asks about
   on every major before it, so a per-push 18 alone would not have caught it (the
   unit pin now does, version-free).
 
-### B84 — `migrate`'s `generate --check` calls a current artifact stale
+### B84 — `migrate`'s `generate --check` calls a current artifact stale (landed 2026-09-23)
 
 - **What a user hits:** on a fresh database, `cosmo migrate` in `examples/blog`
   prints
@@ -159,6 +159,15 @@ behaviour — so every difference below is a behaviour the code never asks about
   call sites pass the same `importSource` ('cosmo') and paths; the difference is
   elsewhere — the in-process `pull` just before, or which file the check
   compares first. Not investigated further.
+- **Landed, it was the publication.** B48 made the artifact record
+  `cosmo.json#publication`, and wired it into the `generate` command only;
+  `afterMigrate`'s check derived without it, so its JSON lacked the one member
+  the committed artifact has, and the JSON is the first file compared — hence
+  the `.json` in the message. The hand-off now passes the same `publication` it
+  already reads for the reconcile. The e2e pinned only the "stale" verdict (no
+  artifact yet); `migrate_test.ts` now pins "current" too — generate with a
+  publication configured, apply a data-only migration — and fails without the
+  fix.
 
 ## Three lenses in one pass (assessment 2026-09-18)
 

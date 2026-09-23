@@ -20,6 +20,12 @@
   `--replica-identity-full` skips, with the reason, a table with a virtual
   generated column or one another publication covers without publishing them.
 
+- **`cosmo migrate` no longer calls a current artifact stale** (B84). With a
+  `publication` configured, the post-migration `generate --check` derived the
+  artifact without it and reported `cosmo.metadata.json is stale` on a file
+  `cosmo generate --check` calls current. The check now reads the same
+  publication `generate` records.
+
 ### Changed
 
 - CI runs the e2e suite and the example on **Postgres 18** (was 16). The
