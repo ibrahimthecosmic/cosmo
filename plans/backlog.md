@@ -379,14 +379,14 @@ Two lenses reached the same site by different inputs, and it needs both fixes.
   `*Base` targets to the entry models (`{ Left: LeftBase }` → `{ Left: Left }`),
   the escape hatch for an unresolvable relation target. Contravariance trades
   one override for the other; both have to type-check, so the slot has to be
-  **bivariant**, and a method's parameters are the one position TypeScript
-  still compares that way even under `strictFunctionTypes`. Probed both shapes
-  before touching the sources.
+  **bivariant**, and a method's parameters are the one position TypeScript still
+  compares that way even under `strictFunctionTypes`. Probed both shapes before
+  touching the sources.
 - **Bivariance costs nothing here.** A rename is still rejected — two concrete
   keys (`'kind'` vs `'other'`) are assignable in neither direction, pinned. An
-  override that *drops* the pair is accepted, but always was: `never` extends
-  anything, so the property form allowed it too; the read path then just
-  doesn't narrow, which is the honest answer. And the wildcards are untouched —
+  override that _drops_ the pair is accepted, but always was: `never` extends
+  anything, so the property form allowed it too; the read path then just doesn't
+  narrow, which is the honest answer. And the wildcards are untouched —
   bivariantly both `unknown` and `never` match any concrete tag, so the five
   other params' `unknown` convention still holds and no pattern site changed.
   (Under contravariance `unknown` would have matched nothing, and
