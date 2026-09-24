@@ -50,6 +50,7 @@ commit.
 |                    | `dedup`                | `relay-matching.md` — "N instances of one query cost one match".                                                           |
 | `sizes.ts`         | Registrations          | `relay-matching.md`, `relay-membership.md` — the dictionary that lost, and the **B43** delta that shipped.                 |
 |                    | Frames per transaction | `relay-matching.md` — relay-side coalescing, "the saving is frames, not matching".                                         |
+|                    | Exposure marks         | `relay-membership.md` — suppressing exposure marks: what the frame an unexposed app drops costs.                           |
 |                    | Read-cache entries     | `read-cache.md` — the 437× spread that opened **B44**, and the calibration of the `maxBytes` estimator.                    |
 |                    | …, by carrier          | The same, one carrier kind at a time: where serialized size stops being a proxy at all.                                    |
 | `types.ts`         | `createClient`         | **B75** — the registry checked against `ModelsCombined`, and `ScalarsOption`: linear, once per program.                    |
@@ -81,7 +82,12 @@ eight, so the break-even had not moved at all. The `suppress` group now carries
 `decode + emit hash` beside `decode` so its floor cannot be read as the whole
 cost again, and the new `hash` groups justify the one change that did land: the
 hash folds the canonical walk in place instead of building the string,
-1.25–1.36×. Relay-side coalescing was closed on its numbers.
+1.25–1.36×. Relay-side coalescing was closed on its numbers. Suppressing
+exposure marks closed on the same kind of number (2026-09-25): the frame an app
+that is not exposed drops is 97 bytes against an ordinary mark's 88. Building
+the section also found the bench's own relation reading to the relay as
+replica-identity drift, so its marks had been measured at table level; a fixture
+fix, not a product one.
 
 **B73** is the first finding of `types.ts`, and landed with it. The relation
 closure that decides where `lang` is live ran its first round — every model's

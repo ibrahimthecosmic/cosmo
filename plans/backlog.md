@@ -10,6 +10,36 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Future-work sections, closed out (assessment 2026-09-25)
+
+The specs' "Future work" and "Out of scope / future work" sections, taken to a
+state each: built, closed with its reason in its spec, or parked behind a named
+reopen condition. Closed today: browser relay consumers (`relay.md` — cosmo is
+backend-only, so the authorization layer they need is not a relay feature),
+relay-side coalescing (`relay-matching.md` — closed on its numbers on 2026-09-16
+below, and now said so in the spec), cross-app share groups (folded into the
+relay-hosted cache: staggering apps saves no reads, sharing an answer does),
+relay-side membership for relation filters and aggregates (closed with the app
+side), and **suppressing exposure marks** — measured for the first time:
+`bench/sizes.ts` gained an "Exposure marks" section, and the frame an unexposed
+app drops is 97 bytes against an ordinary mark's 88, the same frame-count saving
+coalescing was closed on. Parked on a counter: a cross-app key-set union
+(`relay-membership.md`). Measuring it found the bench's `posts` relation reading
+to the relay as replica-identity drift — the fixture records the table FULL, the
+relation flagged one key column — so every mark in "Frames per transaction" had
+been a table-level floor; the relation now flags every column, and the figures
+moved only where row images carry the flags (tx mode 1,136 → 1,156 bytes). Stale
+text fixed on the way: `errors.md`'s future-work section held only a built item
+(B78), and `soft-delete.md` still waited on a typed error "TBD" in
+`mutations.md` — `NotFoundError` and `UniqueViolationError` answered it long
+ago.
+
+What stays parked, each with its reopen condition in its spec: the warm mirror
+standby (`relay-ha.md`), a shared store and a relay-hosted cache, the snapshot
+refinement of admission and admitting replica reads (`read-cache.md`), and the
+key-set union. All four turn on a deployment's counters, not on anything this
+repo can measure.
+
 ## Cache and spec leftovers (assessment 2026-09-25)
 
 The last deferrals phrased "later" / "for now" in the specs, after the two
@@ -2113,30 +2143,23 @@ drift under a live client, a wrong-input sweep, a 200-table schema) filed
 future-work sections, and **v0.5.0 and v0.6.0 closed most of what was there** —
 relay HA, the persistent replay buffer (closed rather than deferred), the
 Prometheus exposition, the kick endpoint, the step-down endpoint, and membership
-in the relay. Still open: `relay.md` (browser consumers, which need a per-user
-authorization story cosmo does not have), `relay-ha.md` (a warm mirror standby,
-failback and leadership preference, three or more relays), `relay-matching.md`
-(cross-app share groups — relay-side coalescing and registration compression are
-answered in **Measured** above), `relay-membership.md` (suppressing exposure
-marks with an unacknowledged hint, membership for relation filters and
-aggregates, a cross-app key-set union) and `read-cache.md` (a shared store —
-blocked on an admission rule, not an adapter — a relay-hosted cache,
-stale-while-revalidate; byte-accounted bounds are now **B44**). Nothing there is
-load-bearing. The two compression items, and the honest gap behind them — the
-repo had **no benchmark suite**, so every performance claim in the specs was an
-argument rather than a number — are closed as of 2026-09-16: `bench/` landed,
-and what it found is the **Measured** section above (B42–B44, plus relay-side
-coalescing closed on its numbers). Landed 2026-09-13: **B28** (keyed refresh —
-when every mark behind a refresh is an update to a root row the last result
-held, and none of the changed columns decide which rows the page holds or where
-they sit, the refresh re-reads those rows alone and splices them into the rows
-it kept. The footprint gained a _placement_ region for this: `count`'s columns
-plus the ordering's, so an order column is count-neutral but not
-placement-neutral. The retained rows are the one place the live machinery keeps
-rows — a member's own, read by nothing else, bounded by
-`subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed refresh
-deliberately never observes its snapshot (a partial read proves nothing about
-the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
+in the relay. What was left there was closed out on 2026-09-25 ("Future-work
+sections, closed out", at the top of this file): nothing in those sections is
+open, and four items are parked on a deployment's counters. The two compression
+items, and the honest gap behind them — the repo had **no benchmark suite**, so
+every performance claim in the specs was an argument rather than a number — are
+closed as of 2026-09-16: `bench/` landed, and what it found is the **Measured**
+section above (B42–B44, plus relay-side coalescing closed on its numbers).
+Landed 2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is
+an update to a root row the last result held, and none of the changed columns
+decide which rows the page holds or where they sit, the refresh re-reads those
+rows alone and splices them into the rows it kept. The footprint gained a
+_placement_ region for this: `count`'s columns plus the ordering's, so an order
+column is count-neutral but not placement-neutral. The retained rows are the one
+place the live machinery keeps rows — a member's own, read by nothing else,
+bounded by `subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed
+refresh deliberately never observes its snapshot (a partial read proves nothing
+about the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
 `docs/live-queries.md`, `$metrics().live.keyed`. Found by building it: a
 self-write ships whole images, but replication delivers the same transaction
 moments later and a refresh answers every pending mark — so on a table without a

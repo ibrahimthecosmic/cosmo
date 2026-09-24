@@ -13,6 +13,9 @@
 //     app per throttle window instead of per transaction… the saving is
 //     frames, not matching"): the "Frames" section counts frames and bytes
 //     per transaction per app, in both modes.
+//   - **Suppressing exposure marks** (`relay-membership.md` — "worth it only
+//     if the marks are ever measured to matter"): the "Exposure marks"
+//     section prices the frame an app that is not exposed receives and drops.
 //   - **Byte-accounted cache bounds** (`read-cache.md` "Bounds", B44): the
 //     "Read-cache entries" sections measure what an entry retains, and hold
 //     `estimateBytes` — the estimator `maxBytes` is enforced with — against
@@ -276,13 +279,16 @@ interface Peer {
   send(frame: unknown): void;
 }
 
+/** Every column flagged as identity: the fixture schema records `posts` as
+ * REPLICA IDENTITY FULL, and a stream that is not reads to the relay as drift,
+ * which degrades every mark to table level. */
 function relation(table: string): RelationInfo {
   const columns = [
     { key: 1, name: 'id', type: 23, atttypmod: -1 },
-    { key: 0, name: 'author_id', type: 23, atttypmod: -1 },
-    { key: 0, name: 'title', type: 25, atttypmod: -1 },
+    { key: 1, name: 'author_id', type: 23, atttypmod: -1 },
+    { key: 1, name: 'title', type: 25, atttypmod: -1 },
   ];
-  return { schema: 'public', table, columns, keys: [columns[0]] };
+  return { schema: 'public', table, columns, keys: columns };
 }
 
 const POSTS_REL = relation('posts');
@@ -319,6 +325,8 @@ async function measure(
   matching: boolean,
   transactions: number,
   perTransaction: number,
+  reg: WireTableReg = encoded(0),
+  author = 7,
 ): Promise<{ frames: number; bytes: number }> {
   const relay = new Relay({
     slot: 'cosmo_sizes',
@@ -355,7 +363,7 @@ async function measure(
         t: 'register',
         sub: 1,
         epoch: 1,
-        tables: { 'public.posts': encoded(0) },
+        tables: { 'public.posts': reg },
       });
     }
     peers.push(peer);
@@ -371,7 +379,9 @@ async function measure(
     lsn += 0x100;
     const end = `0/${lsn.toString(16).toUpperCase()}`;
     await relay.consume(
-      iterate(Array.from({ length: perTransaction }, (_, i) => insert(i, 7))),
+      iterate(
+        Array.from({ length: perTransaction }, (_, i) => insert(i, author)),
+      ),
       {
         xid: nextXid++,
         streaming: false,
@@ -413,6 +423,61 @@ section(
     '`bytes/txn/app` is the other half — what marks mode already saves by\n' +
     'sending ids and neutrality instead of rows.',
   frameRows,
+);
+
+// ---------------------- exposure marks ----------------------
+
+// A relation include's registration once its parent set is known: no static
+// conjunct, the parents' keys as the membership set. A post by an author in
+// the set matches it in full; a post by anyone else matches only the floor,
+// which the relay answers with an exposure mark (`relay-membership.md`).
+function membershipReg(): WireTableReg {
+  return encodeTableReg(
+    { ...postsReg(), eq: [] },
+    POSTS_INFO,
+    'marks',
+    keySet(100),
+  );
+}
+
+const IN_SET = 100000;
+const OUTSIDE = 7;
+const exposureRows = [];
+for (const apps of [1, 10, 100]) {
+  const cases = [
+    ['rows mode', false, OUTSIDE],
+    ['marks, key accepted', true, IN_SET],
+    ['marks, key rejected', true, OUTSIDE],
+  ] as const;
+  for (const [label, matching, author] of cases) {
+    const { frames, bytes } = await measure(
+      apps,
+      matching,
+      TXNS,
+      ROWS,
+      membershipReg(),
+      author,
+    );
+    exposureRows.push({
+      apps,
+      change: label,
+      'frames/txn/app': frames / TXNS / apps,
+      'bytes/txn/app': Math.round(bytes / TXNS / apps),
+      'total bytes': bytes,
+    });
+  }
+}
+
+section(
+  `Exposure marks — ${TXNS} transactions of ${ROWS} rows, 100 membership keys`,
+  'What a membership table costs each connected app per transaction. A\n' +
+    '"key rejected" row is the exposure mark the relay sends every registered\n' +
+    'connection, because it cannot know which are exposed; an app that is not\n' +
+    'drops it. Suppressing it for those apps would save that frame and nothing\n' +
+    'else — the same K frames of a few dozen bytes relay-side coalescing would\n' +
+    'have saved. "rows mode" is what the table sent before membership moved to\n' +
+    'the relay.',
+  exposureRows,
 );
 
 // ---------------------- read-cache entries ----------------------

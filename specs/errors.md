@@ -315,16 +315,11 @@ carry and `code` stays undefined.
 - **`metadata.md`**: `SchemaDriftError` is the artifact's drift defense at the
   statement, beside the `version` gate at `createClient` and decode's own guard
   on the `number` family; `SchemaMismatchError` is the defense that asks first,
-  and that spec owns when it runs and what it compares.
-
-## Future work
-
-The startup drift check this section used to list is **built** (backlog B78):
-`client.$verify()` and `createClient({ verifySchema: true })`, contracted in
-`metadata.md` "Schema verification". It is a second class rather than the
-`SchemaDriftError` sketched here, for the reason the Decisions table gives, and
-it reads `pg_catalog` rather than `information_schema` for the two reasons
-`metadata.md` records.
+  and that spec owns when it runs and what it compares ("Schema verification":
+  `client.$verify()` and `createClient({ verifySchema: true })`, backlog B78).
+  That is the startup drift check this spec once listed as future work, built as
+  a second class rather than as the `SchemaDriftError` sketched here, for the
+  reason the Decisions table gives.
 
 ## Runtime notes
 

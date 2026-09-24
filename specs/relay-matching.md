@@ -396,9 +396,14 @@ client — so an app can see its own share of the above.
   [`relay-membership.md`](relay-membership.md): the key sets travel in `eqDyn`,
   the relay registers the floor beside them, and the exposure window — still the
   app's — closes on the registration acknowledgement instead of on the resync.
-- **Relay-side coalescing**: one mark frame per app per throttle window instead
-  of per transaction. Needs the walker's windows on the wire; the saving is
-  frames, not matching.
+- **Relay-side coalescing — closed on its numbers** (2026-09-16, recorded here
+  2026-09-25): one mark frame per app per throttle window instead of per
+  transaction. `bench/sizes.ts` "Frames per transaction" measured what it would
+  save: an app receives exactly one frame per transaction, 88 bytes in marks
+  mode, so a window covering K transactions saves K−1 frames of 88 bytes and no
+  payload — against the walker's windows on the wire and a delay on every mark.
+  Reopen only for a deployment whose transaction rate makes frame count itself
+  the bottleneck.
 - ~~**Registration compression**: a shared dictionary for repeated column names
   across registrations.~~ **Measured and dropped** (B43, `bench/sizes.ts`). Over
   fifty bare registrations the dictionary gets 59.7% and plain `deflate-raw`
@@ -408,8 +413,13 @@ client — so an app can see its own share of the above.
   keys — the dictionary gets 1.2%. What shipped instead is
   `relay-membership.md`'s **delta**, which beats even deflate there (98.7%
   against 80.7%) and needs no transport compression to exist.
-- **Cross-app share groups**: the relay knows two apps ask the identical
-  question; it could say so, and let them stagger. Speculative.
+- **Cross-app share groups — closed 2026-09-25, folded into the relay-hosted
+  cache.** The relay knows two apps ask the identical question and could say so.
+  Staggering them saves nothing: each app still runs the refresh, so the
+  database answers the question once per app either way, only at different
+  moments. What would cut that is one answer shared by every app, and a shared
+  answer is a cache — the relay-hosted one `read-cache.md` parks, with the
+  admission rule that makes it correct. That bullet is where this reopens.
 
 ## Runtime notes
 
