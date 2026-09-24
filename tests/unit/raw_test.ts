@@ -23,6 +23,7 @@ import type { RuntimeCustomConfig } from '../../src/client/schema.ts';
 import { compileWhere } from '../../src/client/where.ts';
 import { compileFindMany, compileRaw } from '../../src/client/compile.ts';
 import { compileUpdateMany } from '../../src/client/mutate.ts';
+import { compileGroupBy, compileGroupByLive } from '../../src/client/agg.ts';
 import { newScope } from '../../src/client/context.ts';
 import type { Footprint } from '../../src/client/footprint.ts';
 import { compileThrough, StatementCache } from '../../src/client/cache.ts';
@@ -190,6 +191,102 @@ test('raw: $sql widens the footprint to every column; orderBy stays count-neutra
   const ordered = orderFp.get('public.users')!;
   assertEq(ordered.columns, 'all', 'order text may read anything');
   assert(ordered.count !== 'all', 'ordering never moves the root count');
+});
+
+test('raw: groupBy takes $sql in having and orderBy (B94)', () => {
+  const compiled = compileGroupBy(ctx(), model('post'), {
+    by: ['authorId'],
+    _count: true,
+    having: {
+      _count: { _all: { gt: 1 } },
+      $sql: [
+        (col: Col, sql_: Sql) => sql_`sum(${col('views')}) > ${100}`,
+        {
+          expr: (col: Col, sql_: Sql) =>
+            sql_`max(${col('views')}) > (select count(*) from users)`,
+          reads: ['user'],
+        },
+      ],
+      NOT: { $sql: (_col: Col, sql_: Sql) => sql_`false` },
+    },
+    orderBy: {
+      $sql: {
+        expr: (col: Col, sql_: Sql) => sql_`avg(${col('views')})`,
+        dir: 'desc',
+        nulls: 'last',
+      },
+      authorId: 'asc',
+    },
+  });
+  assertSql(
+    compiled.statement,
+    'select "t0"."author_id" as "authorId", count(*) as "__a0" from "public"."posts" as "t0" ' +
+      'where "t0"."deleted_at" is null group by "t0"."author_id" ' +
+      'having count(*) > $1 and (sum("t0"."views") > $2) and (max("t0"."views") > (select count(*) from users)) and not ((false)) ' +
+      'order by (avg("t0"."views")) desc nulls last, "t0"."author_id" asc',
+    [1, 100],
+    'raw group predicate and order',
+  );
+  assertThrowsMessage(
+    () =>
+      compileGroupBy(ctx(), model('post'), {
+        by: ['authorId'],
+        having: { $sql: 'count(*) > 1' },
+      }),
+    '`$sql` takes a fragment builder',
+    'a string where the builder belongs',
+  );
+  assertThrowsMessage(
+    () =>
+      compileGroupBy(ctx(), model('post'), {
+        by: ['authorId'],
+        orderBy: {
+          $sql: { expr: (_c: Col, sql_: Sql) => sql_`count(*)`, dir: 'up' },
+        },
+      }),
+    "`orderBy.$sql` must be 'asc', 'desc' or { dir, nulls }",
+    'direction validated like findMany',
+  );
+
+  // Live: a raw having decides which groups exist (counted, every column);
+  // a raw order only places them; reads join the footprint.
+  const fp: Footprint = new Map();
+  compileGroupByLive(ctx({ footprint: fp }), model('post'), {
+    by: ['authorId'],
+    having: {
+      $sql: {
+        expr: (col: Col, sql_: Sql) => sql_`count(${col('views')}) > 1`,
+        reads: ['user'],
+      },
+    },
+  });
+  assertEq(
+    fp.get('public.posts')!.columns,
+    'all',
+    'having widens the read set',
+  );
+  assertEq(
+    fp.get('public.posts')!.count,
+    'all',
+    'having moves the group count',
+  );
+  assert(fp.has('public.users'), 'reads joins the footprint');
+
+  const orderFp: Footprint = new Map();
+  compileGroupByLive(ctx({ footprint: orderFp }), model('post'), {
+    by: ['authorId'],
+    orderBy: {
+      $sql: {
+        expr: (col: Col, sql_: Sql) => sql_`sum(${col('views')})`,
+        dir: 'asc',
+      },
+    },
+  });
+  assertEq(
+    orderFp.get('public.posts')!.columns,
+    'all',
+    'order text may read anything',
+  );
 });
 
 test('raw: a $sql query is uncanonical for the statement cache — bypassed', () => {

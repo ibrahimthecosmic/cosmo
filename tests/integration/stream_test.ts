@@ -346,6 +346,69 @@ test('streaming reads: findMany({ stream })', async (t) => {
           );
           assert(rows.length >= 3, 'stream: {} uses the default chunk');
         });
+
+        // B95: a hand-written source walks the same cursor.
+        await t.step('$raw streams its source like findMany', async () => {
+          const source = (s: Loose) =>
+            s`select * from users where email like ${'streamer%'}`;
+          const query = {
+            orderBy: { id: 'asc' },
+            select: {
+              id: true,
+              createdAt: true,
+              totalFBFriends: true,
+              Articles: { select: { slug: true } },
+            },
+          };
+          const array = await client.user.$raw(source, query);
+          assert(array.length >= 4, `the streamers, got ${array.length}`);
+          resolverCalls = 0;
+          const stream = client.user.$raw(source, {
+            ...query,
+            stream: { chunk: 3 },
+          });
+          const streamed = await collect(stream);
+          assertSame(streamed, array, 'the array form, row for row');
+          assert(streamed[0].createdAt instanceof Date, 'decoded');
+          assertSame(
+            resolverCalls,
+            Math.ceil(array.length / 3),
+            'resolver ran once per chunk',
+          );
+          assertSame(
+            stream.toSQL(),
+            client.user.$raw(source, query).toSQL(),
+            'toSQL is the array form',
+          );
+          events.length = 0;
+          await collect(client.user.$raw(source, { stream: true }));
+          assertSame(
+            events.map((event: Loose) => event.verb),
+            ['$raw'],
+            'one hook event, under $raw',
+          );
+          await client.$transaction(async (tx: Loose) => {
+            const inTx = await collect(
+              tx.user.$raw(source, { ...query, stream: true }),
+            );
+            assertSame(inTx, array, 'on the transaction connection');
+          });
+          await assertThrows(
+            () => collect(client.user.$raw(source, { stream: 'yes' })),
+            '$raw: `stream` takes true or { chunk: <positive integer> }',
+            'knob checked',
+          );
+          for (const key of ['page', 'pageSize']) {
+            await assertThrows(
+              () =>
+                collect(
+                  client.user.$raw(source, { stream: true, [key]: 1 }),
+                ),
+              `$raw: \`stream\` cannot be combined with \`${key}\``,
+              `stream + ${key}`,
+            );
+          }
+        });
       } finally {
         await sql.end();
         rmSync(dir, { recursive: true, force: true });

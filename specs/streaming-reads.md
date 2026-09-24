@@ -40,8 +40,12 @@ as for the array form.
   when you have enough.
 - **No batch-`$transaction` adoption.** The tuple form adopts `QueryPromise`s; a
   stream is not one. Use the callback form.
-- **No `stream` on `findOne`, `count`, aggregates, `groupBy` or `$raw`.** One
-  row, one number, or a hand-written source — wait for demand on the last.
+- **No `stream` on `findOne`, `count`, aggregates or `groupBy`.** One row, one
+  number, or a set of groups a page already bounds. `$raw`, deferred in the same
+  bullet, **streams** since 2026-09-25 (B95, `raw-sql.md`): an export over a
+  hand-written source (a CTE, a `union`) is exactly the unbounded read this spec
+  exists for, and the walk needed nothing new — the same `rowStream`, with
+  `page` / `pageSize` the only knobs blocked beside it.
 - **No backpressure knob beyond `chunk`.** The driver fetches the next chunk
   when the consumer asks for it; `chunk` is the only tuning.
 

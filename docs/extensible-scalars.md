@@ -178,11 +178,26 @@ is a runtime one: a write or a filter argument whose length differs from the
 column's declared `n` throws a `CosmoError` before any SQL runs. A bare `vector`
 column (no `n`) skips the check and lets Postgres decide.
 
+## A type's own operators
+
+`Opaque` columns filter by identity only. The operators a type brings with it —
+`ltree`'s `<@`, `hstore`'s `?`, `inet`'s `<<`, `citext`'s case-insensitive
+`like` — are a [`$sql` predicate](raw-sql.md), with `col()` naming the column:
+
+```ts
+const underDocs = await client.document.findMany({
+  where: { $sql: (col, sql) => sql`${col('path')} <@ ${'docs'}::ltree` },
+});
+underDocs[0].path satisfies string[];
+```
+
 ## What this is not
 
-- **Not a family per contrib type.** `citext` stays `Opaque` because `eq` is the
-  only operator that means the same thing on it as on `text`; `ltree` path
-  operators or `hstore` key lookups would each be their own small spec.
+- **Not a family per contrib type.** A type's own operators are a `$sql`
+  predicate (above). `citext` keeps `eq` and `in`, which compare
+  case-insensitively in the database; a typed string family on it is left out
+  because live queries could not narrow on it without folding case exactly as
+  Postgres does.
 - **Not vector equality.** `=` on embeddings is a trap; reach for `$execute` if
   you really mean it.
 - **Not a computed distance in results.** Select it as a `CustomSql<number>`

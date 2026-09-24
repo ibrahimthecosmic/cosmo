@@ -347,7 +347,7 @@ export type ModelClient<
     // A raw row source (specs/raw-sql.md): the caller's SELECT as the root
     // FROM, projected and decoded through the model's plan; select / include
     // / where / orderBy / pagination compose on top. Lazy and adoptable like
-    // any read; never live.
+    // any read; never live. `stream` walks it through a cursor, as findMany.
     $raw: {
       (source: RawSource): QueryPromise<Result<Model>[]>;
       <
@@ -361,7 +361,7 @@ export type ModelClient<
       >(
         source: RawSource,
         query: Q & Strict<Q, RawQuery<Model, Lang, HasI18n>>,
-      ): QueryPromise<R[]>;
+      ): Q['stream'] extends StreamKnob ? RowStream<R> : QueryPromise<R[]>;
     };
 
     count: {

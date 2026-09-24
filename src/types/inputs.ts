@@ -428,6 +428,11 @@ export type Having<Model, By extends keyof Model = never> =
     AND?: Having<Model, By>[] | Having<Model, By>;
     OR?: Having<Model, By>[] | Having<Model, By>;
     NOT?: Having<Model, By>;
+    /** Raw group predicate(s), ANDed with the rest (specs/raw-sql.md): what
+     * the blocks cannot spell — `sum(a) > sum(b)`, `count(distinct …)`, an
+     * aggregate `filter`. A plain column outside an aggregate must be a `by`
+     * column; Postgres enforces it (42803). */
+    $sql?: RawPredicate<Model> | RawPredicate<Model>[];
   };
 
 // ---------------------- Partition pruning (specs/partitions.md) ----------
@@ -569,6 +574,8 @@ export type OrderByGroupBy<
     _sum?: _Num;
     _min?: _MinMax;
     _max?: _MinMax;
+    /** Raw group order expression(s) (specs/raw-sql.md), as `Having`'s. */
+    $sql?: RawOrder<Model> | RawOrder<Model>[];
   };
 
 // ---------------------- Payload -------------------------

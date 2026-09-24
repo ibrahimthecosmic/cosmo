@@ -38,10 +38,21 @@ recipe:
 
 ## Non-goals
 
-- **No per-type families for the contrib zoo.** `citext` stays `Opaque` (it is
-  `text` with a different equality — `eq` is the only operator that means the
-  same thing); `ltree` path operators, `hstore` key operators, `inet`
-  containment wait for demand, each as its own small spec.
+- **No per-type families for the contrib zoo.** _Closed 2026-09-25_, with the
+  spelling that covers each. The type's own operators — `ltree`'s `<@` / `~`,
+  `hstore`'s `?` / `->`, `inet`'s `<<` / `>>=`, `citext`'s case-insensitive
+  `like` — are `where.$sql` (`raw-sql.md`, whose overview names the `ltree`
+  ancestor test as a motivating case), with `col()` qualifying the column; the
+  e2e pins `<@` on the fixture's `ltree` and `like` on its `citext`. A family
+  would add typed operands and nothing a live query can use: `Opaque` equality
+  has no canonical key (`footprint.ts#normalizeEq`), so these columns match at
+  levels 1 and 2 either way. `citext` is the one where a family is tempting —
+  every `String` operator means something on it, case-insensitively — and the
+  one where it would be unsound: narrowing on it would need a key that folds
+  case exactly as the database's collation-dependent `lower()` does, and a
+  JavaScript fold that disagrees for one character is under-invalidation.
+  `Opaque` keeps `eq` / `in` on it, with the database's own case-insensitive
+  equality.
 - **No `halfvec`, `sparsevec`, `bit` vectors.** They fall to `Opaque`; `Vector`
   covers the one type in production use.
 - **No exact vector equality, no `in`.** Float equality on embeddings is a trap;

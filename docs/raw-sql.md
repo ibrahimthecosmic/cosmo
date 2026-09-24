@@ -172,6 +172,40 @@ await client.post.findMany({
 });
 ```
 
+## `$sql` in `groupBy`
+
+`having` and `orderBy` on a `groupBy` take `$sql` too, for the aggregates the
+blocks cannot spell: two aggregates compared, a `count(distinct …)`, an
+aggregate `filter`. The builder is the same; what you write is an aggregate
+expression, and `col()` offers every column, since inside an aggregate any
+column is legal.
+
+```ts
+const regulars = await client.post.groupBy({
+  by: ['authorId'],
+  _count: true,
+  having: {
+    // authors with more published posts than drafts
+    $sql: (col, sql) =>
+      sql`count(*) filter (where ${col('publishedAt')} is not null)
+          > count(*) filter (where ${col('publishedAt')} is null)`,
+  },
+  orderBy: {
+    $sql: {
+      expr: (col, sql) => sql`max(${col('publishedAt')})`,
+      dir: 'desc',
+      nulls: 'last',
+    },
+  },
+});
+regulars[0]._count; // the typed blocks and `$sql` mix freely
+```
+
+Outside an aggregate, a column must be one of the `by` columns, as everywhere in
+a grouped query; Postgres enforces that one (`42803`). `reads` works here as it
+does in `where`, and a live `groupBy` treats a raw `having` like a raw `where`:
+every column of the table counts as read.
+
 ## `$raw`: a typed result from your own `SELECT`
 
 When the shape of the query itself is the problem, write the `SELECT` and let
@@ -196,6 +230,27 @@ Everything on the second argument compiles as it would in `findMany`:
 `select`/`include`/`omit`, `where` (with or without `$sql`), `orderBy`,
 `page`/`pageSize`, `lang`. The raw text only replaces the root table. Includes,
 through-tables and language laterals read their real tables.
+
+A source that returns more rows than you want in memory streams like a
+`findMany` does ([Streaming reads](streaming-reads.md)): `stream: true` or
+`{ chunk }` walks the same statement through a server-side cursor, and `page` /
+`pageSize` are rejected beside it.
+
+```ts
+for await (
+  const post of client.post.$raw(
+    (sql) => sql`select * from posts where cardinality(tags) > ${1}`,
+    { select: { id: true, slug: true }, orderBy: { id: 'asc' }, stream: true },
+  )
+) {
+  post.slug;
+}
+```
+
+Cursor (keyset) pagination is not offered on `$raw`. If the source only filters
+the model's table, write the filter as a `where.$sql` on `findMany`, which has
+cursor mode; for any other source, `where` composes on top, so the keyset can be
+written out against the last row you saw.
 
 Two things `$raw` deliberately does **not** do:
 

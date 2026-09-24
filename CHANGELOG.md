@@ -4,6 +4,14 @@
 
 ### Added
 
+- **`groupBy` takes `$sql` in `having` and `orderBy`** (B94), for the aggregates
+  the typed blocks cannot spell: two aggregates compared, a `count(distinct …)`,
+  an aggregate `filter`. The fragment builder is the one `where` takes, it
+  composes with the blocks, and `reads` names other tables as it does there.
+  Live `groupBy` queries stay correct.
+- **`$raw` sources can stream** (B95): `stream: true` (or `{ chunk }`) on `$raw`
+  walks the hand-written `SELECT` through a server-side cursor, like
+  `findMany({ stream: true })`, with the same decoding and typed rows.
 - **A `CustomSql` expression can name its own row inside a subquery** (B93). The
   expression now receives `col` as a third argument, the helper `$sql` fragments
   already had: `col('id')` is the column qualified to the alias cosmo gives the

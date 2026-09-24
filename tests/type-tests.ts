@@ -1184,6 +1184,44 @@ void client.comment.groupBy({
   // @ts-expect-error empty `by` is rejected — GROUP BY () is aggregate()'s job
   by: [],
 });
+// `$sql` in having and orderBy (B94, specs/raw-sql.md): the aggregates the
+// blocks cannot spell. `col` offers every real column — inside an aggregate
+// any column is legal, outside one Postgres holds the `by` rule.
+void client.comment.groupBy({
+  by: ['articleId'],
+  having: {
+    _count: { _all: { gt: 1 } },
+    $sql: [
+      (col, sql) => sql`count(distinct ${col('userId')}) > 1`,
+      {
+        expr: (col, sql) =>
+          sql`max(${
+            col('createdAt')
+          }) > (select min(created_at) from articles)`,
+        reads: ['article'],
+      },
+    ],
+    OR: [{ $sql: (_col, sql) => sql`true` }],
+  },
+  orderBy: {
+    $sql: {
+      expr: (col, sql) => sql`count(distinct ${col('userId')})`,
+      dir: 'desc',
+      nulls: 'last',
+    },
+    articleId: 'asc',
+  },
+});
+void client.comment.groupBy({
+  by: ['articleId'],
+  // @ts-expect-error col() takes the model's own columns
+  having: { $sql: (col, sql) => sql`max(${col('nope')}) > 1` },
+});
+void client.comment.groupBy({
+  by: ['articleId'],
+  // @ts-expect-error an order expression carries a direction
+  orderBy: { $sql: { expr: (_col, sql) => sql`count(*)` } },
+});
 
 // ---------------- Soft delete (specs/soft-delete.md) ----------------------
 
@@ -2736,8 +2774,35 @@ void client.user.findMany({
 });
 // @ts-expect-error findMany only
 void client.user.findOne({ where: { id: 1 }, stream: true });
-// @ts-expect-error not on raw sources either
-void client.user.$raw((sql) => sql`select * from users`, { stream: true });
+// A raw source streams too (B95): the same rows as its array form, and the
+// same never-blocks — no page beside a stream, no live form at all.
+const _st5 = client.user.$raw((sql) => sql`select * from users`, {
+  stream: { chunk: 500 },
+  select: { id: true },
+  orderBy: { id: 'asc' },
+});
+type _st5 = Expect<Eq<typeof _st5, RowStream<{ id: number }>>>;
+type _st6 = Expect<
+  Eq<
+    ReturnType<
+      typeof client.user.$raw<{ pageSize: 5 }>
+    >,
+    QueryPromise<Result<User>[]>
+  >
+>;
+// @ts-expect-error a stream is not a page
+void client.user.$raw((sql) => sql`select * from users`, {
+  stream: true,
+  pageSize: 10,
+});
+void client.user.$raw((sql) => sql`select * from users`, {
+  stream: true,
+  // @ts-expect-error raw sources do not subscribe
+  subscribe: true,
+});
+void client.articleStats.$raw((sql) => sql`select * from article_stats`, {
+  stream: true,
+});
 // Readonly clients (views) stream too; the array and live forms are unchanged.
 void client.articleStats.findMany({ stream: true });
 type _st4 = Expect<

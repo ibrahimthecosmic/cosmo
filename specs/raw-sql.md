@@ -47,8 +47,17 @@ scripts, results that are not one model's rows).
 - **No SQL analysis.** cosmo never parses a fragment: it cannot know which
   columns raw text reads (hence the read-set widening) or whether it is pure
   (hence the cache bypass).
-- **No `$sql` in `having`, `groupBy.orderBy` or the singular verbs'
-  `UniqueWhere`.** Wait for demand.
+- **No `$sql` in the singular verbs' `UniqueWhere`.** _Closed 2026-09-25._
+  `UniqueWhere` is a plain value object by design (`unique.md`: no operators, no
+  extra filters) because it is also the cursor anchor, the `connect` target and
+  the identity a live delta reports — a `$sql` key would have to be carved back
+  out of each. What the key would buy, "this row, only if", is spelled already:
+  `updateMany` / `deleteMany` with `where: { id, $sql }` address at most the one
+  row (the unique conjunct bounds it) and count 0 or 1, `stream:
+  true` returns
+  the row, and `ifVersion` is the optimistic-lock form. `$sql` in `having` and
+  `groupBy.orderBy`, deferred in the same bullet, is **built** (B94, "`$sql` in
+  `groupBy`" below).
 - **No cursor pagination over a `$sql` order key.** The keyset needs the anchor
   row's value of every order expression; a raw expression has none the compiler
   can read back. Typed away at the top level, runtime-rejected when nested.
@@ -90,10 +99,15 @@ export type OrderBy<Model> = OrderByScalar<Model> & { …relations } & {
 // Cursor pagination keeps the keyset readable:
 //   CursorFindManyQuery.orderBy: Omit<OrderBy<Model>, '$sql'>
 
+// groupBy (B94): the same two keys, over aggregate expressions.
+//   Having<Model, By>.$sql?: RawPredicate<Model> | RawPredicate<Model>[]
+//   OrderByGroupBy<Model, By>.$sql?: RawOrder<Model> | RawOrder<Model>[]
+
 // $raw
 export type RawSource = (sql: Sql) => unknown;
 export type RawQuery<Model, Lang, HasI18n> =
   & QueryCommon<Model, Lang, HasI18n> // select | include/omit, lang
+  & StreamMode // B95: `stream` never-blocks page / pageSize
   & { where?: Where<Model>; orderBy?: OrderBy<Model>; page?: number; pageSize?: number };
 
 // on ModelClient, ReadonlyModelClient and MaterializedViewClient:
@@ -102,7 +116,7 @@ $raw: {
   <Q extends RawQuery<Model, Lang, HasI18n>, R = Result<Model, Q['select'], Q['omit'], Q['include']>>(
     source: RawSource,
     query: Q & Strict<Q, RawQuery<Model, Lang, HasI18n>>,
-  ): QueryPromise<R[]>;
+  ): Q['stream'] extends StreamKnob ? RowStream<R> : QueryPromise<R[]>;
 };
 ```
 
@@ -213,6 +227,26 @@ an unknown one is a `CosmoError` naming the entry. The default is unchanged: a
 fragment without `reads` is taken at the documented contract, that it reads its
 own table.
 
+### `$sql` in `groupBy` (`agg.ts#compileHaving`, `agg.ts#groupOrder`)
+
+_Added 2026-09-25 (B94)._ The aggregate blocks compare one aggregate of one
+column with a constant. What they cannot spell — two aggregates compared
+(`sum(a) > sum(b)`), `count(distinct …)`, an aggregate `filter`, an ordered-set
+aggregate — was the gap; ordering groups by such an expression was the other
+half. Both keys take exactly what `where` and `orderBy` take:
+
+- `having.$sql` compiles through `rawFragments`, ANDed with the other conjuncts
+  and legal inside `AND` / `OR` / `NOT`; `orderBy.$sql` through `buildOrder`, so
+  direction, `nulls` and `reads` are validated and recorded as for findMany.
+- `col()` offers every real column, as elsewhere. Inside an aggregate any column
+  is legal; outside one only a `by` column is, and **Postgres enforces that**
+  (`42803`): cosmo does not parse the fragment, and the `groupedOnly` check
+  guards the typed keys only.
+- **Footprint** (live `groupBy`): a raw `having` decides which groups exist, so
+  it records the table with every column **counted**; a raw order places groups
+  only, so it records inside the `'order'` neutral region, like the typed order
+  keys. `reads` joins as in `where`.
+
 ### `$raw` (`compile.ts#compileRaw`, `model-client.ts`)
 
 - `compileRaw(ctx, model, source, query)`: `newScope` for the model, then
@@ -230,23 +264,32 @@ own table.
 - Dispatch: a `QueryPromise` like `findMany` (`fetchRows`: statement, plan,
   custom resolvers), op `$raw` for the query hook and metrics; adopted by
   `$transaction` like any lazy query.
+- **`stream`** (B95, added 2026-09-25): `stream: true | { chunk }` returns a
+  `RowStream` over the same statement — `model-client.ts#rowStream`, the walk
+  `findMany({ stream })` uses (`streaming-reads.md`): chunked decode, resolvers
+  per chunk, one hook event under op `$raw`, replica routing with the first-row
+  failover rule, the transaction callback form. `page` / `pageSize` are rejected
+  beside it, typed and at runtime; the source itself is the caller's to bound. A
+  source that returns more rows than a caller holds in memory was the demand —
+  an export over a CTE or a `union`, which `where.$sql` cannot express.
 
 ## Decisions
 
-| Decision               | Choice                                        | Why                                                                                                                                              |
-| ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Fragment shape         | Builder `(col, sql) => fragment`, not a value | Aliases are compiler-chosen and i18n props live on a lateral; only the compiler can hand out a correct reference. A prebuilt fragment could not. |
-| Column helper scope    | Real columns only                             | `Custom` has no SQL; `CustomSql` needs args — spell it as a typed `where` key instead.                                                           |
-| `$sql` in `select`     | No                                            | `custom-columns.md` cut ad-hoc computed fields deliberately; `CustomSql` is the typed, declared form.                                            |
-| Footprint on `$sql`    | Table's columns → `'all'`                     | The fragment can read anything; `col()` is for correctness, not a promise of completeness.                                                       |
-| Other tables (B90)     | Named by `reads` (model keys), else unwatched | The text cannot be parsed for its tables; watching every published table by default would refresh on every write for the common own-table case.  |
-| Level 3 with `$sql`    | Ignore the key                                | ANDed conjuncts: narrowing on the others can only over-invalidate.                                                                               |
-| Cache                  | Bypass                                        | User code per call, no shape contract — the CustomSql precedent.                                                                                 |
-| `$raw` source position | Root `FROM` only (`baseFrom`)                 | Includes must read their own tables; redirecting every reference is the read-back's need, not this one's.                                        |
-| `$raw` soft delete     | Not applied                                   | The caller wrote the row set; a silent extra predicate would surprise more than the missing one.                                                 |
-| `$raw` and `subscribe` | Not offered                                   | No footprint can be computed for a source cosmo did not compile.                                                                                 |
-| `$raw` pagination      | `page`/`pageSize` only                        | Cursor pagination reads anchor values through the model's compiler — sound here too, but wait for demand.                                        |
-| `$execute`             | Unchanged                                     | Still the honest escape for statements that are not one model's rows.                                                                            |
+| Decision               | Choice                                        | Why                                                                                                                                                                                                              |
+| ---------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fragment shape         | Builder `(col, sql) => fragment`, not a value | Aliases are compiler-chosen and i18n props live on a lateral; only the compiler can hand out a correct reference. A prebuilt fragment could not.                                                                 |
+| Column helper scope    | Real columns only                             | `Custom` has no SQL; `CustomSql` needs args — spell it as a typed `where` key instead.                                                                                                                           |
+| `$sql` in `select`     | No                                            | `custom-columns.md` cut ad-hoc computed fields deliberately; `CustomSql` is the typed, declared form.                                                                                                            |
+| Footprint on `$sql`    | Table's columns → `'all'`                     | The fragment can read anything; `col()` is for correctness, not a promise of completeness.                                                                                                                       |
+| Other tables (B90)     | Named by `reads` (model keys), else unwatched | The text cannot be parsed for its tables; watching every published table by default would refresh on every write for the common own-table case.                                                                  |
+| Level 3 with `$sql`    | Ignore the key                                | ANDed conjuncts: narrowing on the others can only over-invalidate.                                                                                                                                               |
+| Cache                  | Bypass                                        | User code per call, no shape contract — the CustomSql precedent.                                                                                                                                                 |
+| `$raw` source position | Root `FROM` only (`baseFrom`)                 | Includes must read their own tables; redirecting every reference is the read-back's need, not this one's.                                                                                                        |
+| `$raw` soft delete     | Not applied                                   | The caller wrote the row set; a silent extra predicate would surprise more than the missing one.                                                                                                                 |
+| `$raw` and `subscribe` | Not offered                                   | No footprint can be computed for a source cosmo did not compile.                                                                                                                                                 |
+| `$raw` pagination      | `page`/`pageSize` only; `stream` (B95)        | Closed 2026-09-25: the anchor read would re-run the source once per order key; a filtering source is `findMany`'s `where.$sql`, which has cursor mode, and `where` composes on `$raw` for a hand-written keyset. |
+| `$sql` in `groupBy`    | `having` and `orderBy` (B94)                  | The blocks cover one aggregate against a constant; comparing aggregates, `distinct` and `filter` had no spelling. Grouped discipline stays Postgres's.                                                           |
+| `$execute`             | Unchanged                                     | Still the honest escape for statements that are not one model's rows.                                                                                                                                            |
 
 ## Edge cases
 
@@ -271,3 +314,5 @@ own table.
 - **`custom-columns.md`**: `$sql` is the one-off predicate; `CustomSql` the
   declared, selectable expression.
 - **`pagination.md`**: cursor mode excludes `$sql` order keys.
+- **`aggregates.md`**: `having` and `groupBy`'s `orderBy` take `$sql` (B94).
+- **`streaming-reads.md`**: `$raw` streams (B95).

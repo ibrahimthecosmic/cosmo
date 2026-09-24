@@ -11,6 +11,7 @@ import type { RuntimeModel } from './schema.ts';
 import type { RowStream } from '../types/results.ts';
 import {
   compileCount,
+  type CompiledRead,
   compileFindMany,
   compileFindOne,
   compileRaw,
@@ -215,6 +216,7 @@ const INTAKE: ReadonlyMap<string, VerbIntake> = new Map([
       page: 'page',
       pageSize: 'pageSize',
       lock: 'free',
+      stream: 'free',
     }),
   ],
   ['count', verb(COUNT)],
@@ -715,37 +717,34 @@ export function buildModelClient(
       mutationEnv,
     );
 
-  /** `findMany({ stream })` (specs/streaming-reads.md): the array form's
-   * statement — compiled without the `stream` key, so both forms share a
-   * cache entry — walked through the driver's cursor. The knobs the type
-   * layer never-blocks beside `stream` are rejected here for untyped
-   * callers. */
-  const rowStream = (query: Rec): RowStream<Rec> => {
+  /** `findMany({ stream })` (specs/streaming-reads.md) and
+   * `$raw(source, { stream })` (B95): the array form's statement walked
+   * through the driver's cursor. `compile` builds it from the query without
+   * the `stream` key — for findMany that is the array form's cache entry.
+   * The knobs the type layer never-blocks beside `stream` (`blocked`) are
+   * rejected here for untyped callers. */
+  const rowStream = (
+    verb: 'findMany' | '$raw',
+    query: Rec,
+    blocked: readonly string[],
+    compile: (rest: Rec, sql?: Sql) => CompiledRead,
+  ): RowStream<Rec> => {
     const { stream, ...rest } = query;
     const chunk = stream === true ? DEFAULT_CHUNK : streamChunk(stream);
     if (chunk === undefined) {
       throw new CosmoError(
-        `cosmo: ${model.key}.findMany: \`stream\` takes true or { chunk: <positive integer> }`,
+        `cosmo: ${model.key}.${verb}: \`stream\` takes true or { chunk: <positive integer> }`,
       );
     }
-    for (
-      const key of ['subscribe', 'page', 'pageSize', 'cursor', 'take', 'skip']
-    ) {
+    for (const key of blocked) {
       if (rest[key] !== undefined) {
         throw new CosmoError(
-          `cosmo: ${model.key}.findMany: \`stream\` cannot be combined with \`${key}\``,
+          `cosmo: ${model.key}.${verb}: \`stream\` cannot be combined with \`${key}\``,
         );
       }
     }
-    const compile = (sql?: Sql) =>
-      compiled(
-        'findMany',
-        rest,
-        sql,
-        (ctx) => compileFindMany(ctx, model, rest),
-      );
     const walk = (sql: Sql | undefined, on: Op) => {
-      const read = compile(sql);
+      const read = compile(rest, sql);
       return runCursor(
         core,
         on,
@@ -769,7 +768,7 @@ export function buildModelClient(
           for await (
             const row of walk(node.sql, {
               model: model.key,
-              verb: 'findMany',
+              verb,
               replica: node.index,
             })
           ) {
@@ -784,11 +783,11 @@ export function buildModelClient(
           if (!router!.failed(node, error)) throw error;
         }
       }
-      yield* walk(undefined, op('findMany'));
+      yield* walk(undefined, op(verb));
     }
     return {
       [Symbol.asyncIterator]: () => routedWalk(),
-      toSQL: () => sqlOf(compile()),
+      toSQL: () => sqlOf(compile(rest)),
     };
   };
 
@@ -858,7 +857,20 @@ export function buildModelClient(
       // streamed read paginates with none of them, so "`take` needs a
       // `cursor`" would send the caller to add one and fail again on the
       // cursor. `rowStream` names `stream` as the conflict and ends it.
-      if (query.stream !== undefined) return rowStream(query);
+      if (query.stream !== undefined) {
+        return rowStream(
+          'findMany',
+          query,
+          ['subscribe', 'page', 'pageSize', 'cursor', 'take', 'skip'],
+          (rest, sql) =>
+            compiled(
+              'findMany',
+              rest,
+              sql,
+              (ctx) => compileFindMany(ctx, model, rest),
+            ),
+        );
+      }
       pageMode(model, query);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'findMany');
@@ -912,10 +924,14 @@ export function buildModelClient(
           } (specs/raw-sql.md)`,
         );
       }
-      const compile = (sql?: Sql) => {
-        const ctx = ctxFor(core, query, sql);
-        return compileRaw(ctx, model, source(ctx.sql), query);
+      const compileWith = (rest: Rec, sql?: Sql) => {
+        const ctx = ctxFor(core, rest, sql);
+        return compileRaw(ctx, model, source(ctx.sql), rest);
       };
+      if (query.stream !== undefined) {
+        return rowStream('$raw', query, ['page', 'pageSize'], compileWith);
+      }
+      const compile = (sql?: Sql) => compileWith(query, sql);
       return queryPromise(
         (sql?: Sql, _adopted?: SelfWriteContext, signal?: AbortSignal) =>
           routed('$raw', sql, async (target, on) => {
