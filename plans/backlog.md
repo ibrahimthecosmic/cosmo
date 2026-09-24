@@ -12,7 +12,28 @@ comes after the milestones.
 
 ## Found cutting v0.10.1 (2026-09-24)
 
-### B86 — on a fresh database, `migrate` pulls before the tenant-key identities exist
+### B87 — `relay_ha_preference_test.ts` "another database role" step flaked on Node
+
+- **Seen:** the Node suite during B86's gate (PG 18, 2026-09-24), 1127/1129:
+  `a relay under another database role is seen, never preferred` failed with
+  `assertion failed: once per peer, not once per poll: 2`
+  (`tests/integration/relay_ha_preference_test.ts:622`). The file alone passed
+  3/3 on Node right after; the Deno coverage run before it was green. B86
+  touches no relay code.
+- **What the assertion counts:** every line in the shared `logs` array (all the
+  set's relays log into it) that names the leader and says "runs as another
+  database role". `Supervisor.unreadable` (`src/cli/relay.ts:306`) dedupes per
+  process, so two lines mean two processes said it.
+- **Hypothesis, unverified:** `summarizePeers` (`src/relay/preference.ts`) marks
+  a peer `readable` only when one of its sessions has a non-null age
+  (`now() - state_change`). A **same-role** relay can also read null for a
+  moment (a session whose `state_change` is not yet set), so a set member logs
+  the "another role" warning about the leader once, beside the outsider's line.
+  If so, the product bug is a false warning, not only a test race. Next step:
+  log which relay wrote each matching line in the test, then rerun the step
+  alone under jitter until it reproduces.
+
+### B86 — on a fresh database, `migrate` pulls before the tenant-key identities exist (landed 2026-09-24)
 
 - **What a user hits:** following `examples/tasks/README.md` from scratch,
   `pnpm run migrate` ends by calling `src/cosmo.metadata.json` stale ("re-run
@@ -49,6 +70,23 @@ comes after the milestones.
   provisions ("run `cosmo subscription-setup`, then `cosmo pull`"); (c) at least
   fix the README order to migrate → setup → pull → generate. (b) + (c) are the
   cheap, privilege-neutral pair.
+- **Landed as (b) + (c).** `afterMigrate` asks, after the pull and the
+  publication reconcile, which tables `subscription-setup --tenant-key` would
+  still change (`subscription.ts#pendingTenantKey`, the same per-table decision
+  `provisionTenantKey` now reads through `tenantKeySkip`). When any would, it
+  skips `generate --check` and prints one line naming them
+  (`public.labels, public.tasks` in the tasks example) and the order that closes
+  the gap: `subscription-setup`, then `pull` and `generate`. Skipping, not
+  annotating: a "stale — re-run generate" verdict beside a line saying the
+  opposite is two instructions, and the verdict on an unprovisioned schema
+  carries nothing the check after `pull` will not. The pull itself still runs
+  (step 8's contract, and it is the database's truth); the example README now
+  runs migrate → setup → pull → generate. (a) stays out: provisioning is
+  `subscription-setup`'s operator step. Verified on the tasks example from this
+  checkout on a fresh PG 18 database — the message names `labels` and `tasks`,
+  and after setup → pull the tree is clean and `generate --check` reads current.
+  The e2e step fails without the fix. The `$verify()` question answers itself:
+  `src/client/verify.ts` compares relations, columns and types, never indexes.
 
 ## The Postgres version sweep (assessment 2026-09-23)
 

@@ -20,7 +20,7 @@ import {
 import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
 import { pull, type PullOptions } from './pull.ts';
 import { generate } from './generate.ts';
-import { subscriptionSetup } from './subscription.ts';
+import { pendingTenantKey, subscriptionSetup } from './subscription.ts';
 import { seed } from './seed.ts';
 import { relay, RELAY_DEFAULTS } from './relay.ts';
 import {
@@ -601,9 +601,11 @@ function pullOptions(
 }
 
 /** The hand-off after `migrate` applied something (specs/migrations.md step
- * 8): `pull` as configured, then the `generate --check` verdict — printed,
- * never an exit code. Without a configured base file there is nothing to
- * pull into; without an entry + metadata path there is nothing to check. */
+ * 8): `pull` as configured, the publication reconcile, then the
+ * `generate --check` verdict — printed, never an exit code. Without a
+ * configured base file there is nothing to pull into; without an entry +
+ * metadata path there is nothing to check; with tenant-key identities still
+ * to provision, nothing worth checking yet. */
 async function afterMigrate(
   url: string,
   values: Values,
@@ -643,6 +645,22 @@ async function afterMigrate(
         }`,
       );
     }
+  }
+  // The tenant-key identity indexes are not in migrations/: until
+  // subscription-setup creates them, the pull above cannot see the unique
+  // each adds, and a check would send the developer to `generate` — baking
+  // the gap into the artifact (backlog B86). Name the order that closes it.
+  const tenantKey = config.subscription?.tenantKey;
+  const pending = tenantKey === undefined
+    ? []
+    : await pendingTenantKey(url, tenantKey);
+  if (pending.length > 0) {
+    console.log(
+      `cosmo migrate: ${
+        pending.join(', ')
+      }: no tenant-key replica identity yet (subscription.tenantKey = ${tenantKey}), so the pull read no (pk…, ${tenantKey}) unique — run \`cosmo subscription-setup\`, then \`cosmo pull\` and \`cosmo generate\` (generate --check skipped)`,
+    );
+    return;
   }
   if (options.entryPath === undefined || metadataPath === undefined) {
     console.log(

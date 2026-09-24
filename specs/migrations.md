@@ -170,9 +170,18 @@ succeeds.
    table-list publication, and a running client's subscriptions on it would
    otherwise stay silent — `subscriptions.md` edge cases; a failure there is
    printed and does not change the exit code); then evaluate `generate --check`
-   and print its verdict. **Exit 0 regardless of drift** — the migration
-   succeeded; the artifact is the developer's to-do and CI gates it with its own
-   `generate --check`. A `pull` failure (write error) is exit 1.
+   and print its verdict. When `cosmo.json#subscription.tenantKey` is set and a
+   table still lacks the identity `subscription-setup --tenant-key` provisions
+   (a fresh database, or a migration that added a tenant-scoped table), the
+   check is skipped instead: `pull` could not see the `(pk…, key)` unique that
+   index adds, so the verdict would send the developer to `generate` and bake
+   the gap into the artifact. The line names those tables and the order that
+   closes it — `subscription-setup`, then `pull` and `generate` (backlog B86).
+   Migrate does not provision them itself: that creates indexes and changes
+   replica identities, the operator step `subscription-setup` owns. **Exit 0
+   regardless of drift** — the migration succeeded; the artifact is the
+   developer's to-do and CI gates it with its own `generate --check`. A `pull`
+   failure (write error) is exit 1.
 
 Output per applied file: `applied <name> (<n> statements, <ms> ms)`.
 

@@ -18,9 +18,10 @@ own.
 pnpm install
 export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/cosmo_example_tasks
 
-pnpm run migrate    # applies migrations/, then pulls + checks
-pnpm run generate   # the metadata artifact
+pnpm run migrate    # applies migrations/, then pulls
 pnpm run setup      # publication + replica identities (needs elevated privileges)
+pnpm run pull       # re-reads the schema, now with the identity indexes
+pnpm run generate   # the metadata artifact
 pnpm run seed       # two workspaces, three users, 24 tasks
 
 pnpm start          # one instance on a direct replication slot

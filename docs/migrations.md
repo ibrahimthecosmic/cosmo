@@ -45,6 +45,11 @@ in a running app would otherwise stay silent — see
 verdict is information, not an exit code: the migration succeeded, and
 regenerating the artifact is your next step. `--no-pull` skips the hand-off.
 
+With `subscription.tenantKey` set, the identity indexes `subscription-setup`
+creates are not in your migrations, so the first `migrate` of a tenant-scoped
+table pulls before they exist. It then names those tables and skips the check;
+run `cosmo subscription-setup`, then `cosmo pull` and `cosmo generate`.
+
 ## Files
 
 - Names are `<YYYYMMDDHHMMSS>_<slug>.sql`, UTC, slug in `a-z`, `0-9`, `_`.
