@@ -55,7 +55,10 @@ implies an external round-trip or a hidden expression evaluation.
   unverifiable documentation.
 - **No aggregates over custom columns**: excluded from the
   `_min`/`_max`/`_avg`/`_sum`/`_count` pickers. For app resolvers the DB never
-  sees the value; argless `CustomSql` aggregation waits for demand.
+  sees the value. For argless `CustomSql` — _closed 2026-09-25_: a derived value
+  worth aggregating belongs in a **generated column** (`generated-columns.md`),
+  which is a real column: it aggregates, indexes, and invalidates live queries
+  by its own name, none of which an expression re-evaluated per statement gives.
 - **No per-query ad-hoc computed fields** (Prisma `$extends`-style `addSelect`):
   every custom column is declared in the model. (One-off raw _predicates_ and
   _order expressions_ are `where.$sql` / `orderBy.$sql` — `raw-sql.md`; a
@@ -298,22 +301,22 @@ this registry and changes nothing below.
 
 ## Decisions
 
-| Decision           | Choice                                   | Why                                                                                                              |
-| ------------------ | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Flavors            | Both in one spec: `Custom` + `CustomSql` | Share the args/select machinery, split cleanly on "does the value exist in SQL".                                 |
-| Value source       | Client config, keyed by declaration      | The model owns shape (type, args); the config owns behavior (resolver/fragment); the tag stays runtime-agnostic. |
-| Selection          | Always opt-in, both flavors              | A default read must never imply an external call or hidden expression.                                           |
-| Resolver shape     | Batched-only                             | One signature; O(N) solved by construction; per-row convenience is `rows.map`.                                   |
-| Result alignment   | Positional (`values[i] ↔ rows[i]`)       | The dataloader convention; a PK-keyed Map would demand PK serialization semantics types can't check.             |
-| deps               | Select-shaped, relations included        | A column may need relational data; reusing `Select` means zero new query-shape machinery.                        |
-| deps × resolvers   | Own app-resolver keys excluded           | Resolver-on-resolver turns resolution into a dependency graph; `CustomSql` deps stay legal.                      |
-| Rows baseline      | PK row always present                    | The runtime needs row identity to merge results; a typed guarantee doubles as the registry's assignability seam. |
-| Args spelling      | `{ args }` beside operators / `dir`      | One convention across select, where, and orderBy.                                                                |
-| CustomSql carriers | Plain value types only, unbranded        | Operator dispatch is by value type; branded carriers would need the full family matrix for a corner case.        |
-| Registry           | Total, filtered to models with customs   | An unconfigured column is a guaranteed runtime error; an entry for a customless model is a dead knob.            |
-| Registry rows      | PK row + method-syntax bivariance        | TS has no existentials to correlate each entry's deps with its rows; the PK row is the honest lower bound.       |
-| Aggregates         | Excluded                                 | Post-query values can't aggregate in SQL; argless CustomSql aggregation waits for demand.                        |
-| Other tables       | `reads` (model keys), typed by registry  | The footprint cannot see into the fragment; a typed list is the one place the author can say what it reads.      |
+| Decision           | Choice                                   | Why                                                                                                                |
+| ------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Flavors            | Both in one spec: `Custom` + `CustomSql` | Share the args/select machinery, split cleanly on "does the value exist in SQL".                                   |
+| Value source       | Client config, keyed by declaration      | The model owns shape (type, args); the config owns behavior (resolver/fragment); the tag stays runtime-agnostic.   |
+| Selection          | Always opt-in, both flavors              | A default read must never imply an external call or hidden expression.                                             |
+| Resolver shape     | Batched-only                             | One signature; O(N) solved by construction; per-row convenience is `rows.map`.                                     |
+| Result alignment   | Positional (`values[i] ↔ rows[i]`)       | The dataloader convention; a PK-keyed Map would demand PK serialization semantics types can't check.               |
+| deps               | Select-shaped, relations included        | A column may need relational data; reusing `Select` means zero new query-shape machinery.                          |
+| deps × resolvers   | Own app-resolver keys excluded           | Resolver-on-resolver turns resolution into a dependency graph; `CustomSql` deps stay legal.                        |
+| Rows baseline      | PK row always present                    | The runtime needs row identity to merge results; a typed guarantee doubles as the registry's assignability seam.   |
+| Args spelling      | `{ args }` beside operators / `dir`      | One convention across select, where, and orderBy.                                                                  |
+| CustomSql carriers | Plain value types only, unbranded        | Operator dispatch is by value type; branded carriers would need the full family matrix for a corner case.          |
+| Registry           | Total, filtered to models with customs   | An unconfigured column is a guaranteed runtime error; an entry for a customless model is a dead knob.              |
+| Registry rows      | PK row + method-syntax bivariance        | TS has no existentials to correlate each entry's deps with its rows; the PK row is the honest lower bound.         |
+| Aggregates         | Excluded                                 | Post-query values can't aggregate in SQL; an aggregatable derived value is a generated column (closed 2026-09-25). |
+| Other tables       | `reads` (model keys), typed by registry  | The footprint cannot see into the fragment; a typed list is the one place the author can say what it reads.        |
 
 ## Edge cases
 

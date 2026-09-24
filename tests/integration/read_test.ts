@@ -1168,6 +1168,31 @@ test('M2 read path', async (t) => {
             [1],
             'notExtendsLeft',
           );
+          // Bound comparisons are the positional operators against an
+          // open-ended range (ranges.md "Bound filters"): "starts at or after
+          // N" is `notExtendsLeft: [N,)`. Booking 1's seats are [1,5); the
+          // other booking's are empty, which extends nowhere.
+          assertSame(
+            await byRange({
+              seats: { notExtendsLeft: { lower: 1, upper: null } },
+            }),
+            [1],
+            'lower(seats) >= 1',
+          );
+          assertSame(
+            await byRange({
+              seats: { notExtendsLeft: { lower: 2, upper: null } },
+            }),
+            [],
+            'lower(seats) >= 2',
+          );
+          assertSame(
+            await byRange({
+              seats: { notExtendsRight: { lower: null, upper: 5 } },
+            }),
+            [1],
+            'upper(seats) <= 5',
+          );
         });
 
         await t.step('PostGIS: decode, operators, distance order', async () => {
