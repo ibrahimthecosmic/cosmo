@@ -22,7 +22,7 @@ import {
   renderPrometheus,
   wantsPrometheus,
 } from '../../src/relay/prometheus.ts';
-import { parseListen } from '../../src/cli/relay.ts';
+import { parseListen, PollLoop } from '../../src/cli/relay.ts';
 import {
   parseFrame,
   type ServerFrame,
@@ -641,6 +641,66 @@ test('relay: parseListen accepts host:port and bracketed IPv6', () => {
 });
 
 // ---------------------- backpressure and shutdown ----------------------
+
+test('relay: the poll loop never runs two polls, whoever reschedules (B85)', async () => {
+  // A demotion fired mid-poll — the stall timer, while a leader's poll
+  // hangs on a partitioned database — resets the loop. That once started a
+  // second loop beside the running poll, and two standby loops race for
+  // the slot when it comes back.
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let polls = 0;
+  let active = 0;
+  let most = 0;
+  let release = () => {};
+  const loop = new PollLoop(async () => {
+    polls++;
+    most = Math.max(most, ++active);
+    if (polls === 1) {
+      loop.reset();
+      loop.schedule();
+      await new Promise<void>((r) => release = r);
+    }
+    active--;
+  }, () => 5);
+  loop.schedule();
+  loop.schedule();
+  while (polls === 0) await sleep(5);
+  await sleep(60);
+  assertEq(polls, 1, 'nothing started beside the running poll');
+  release();
+  while (polls < 3) await sleep(5);
+  loop.stop();
+  assertEq(most, 1, 'never two at once');
+});
+
+test('relay: the poll loop reads its delay per schedule, and stops', async () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let delay = 60_000;
+  let polls = 0;
+  let release = () => {};
+  const loop = new PollLoop(async () => {
+    polls++;
+    await new Promise<void>((r) => release = r);
+  }, () => delay);
+  loop.schedule();
+  // A pending poll is replaced by one on the current delay (a step-down's
+  // hold is read this way).
+  delay = 5;
+  loop.reset();
+  while (polls === 0) await sleep(5);
+  // Stopped mid-poll: the running poll finishes and schedules nothing.
+  loop.stop();
+  release();
+  await sleep(60);
+  assertEq(polls, 1, 'nothing after stop');
+  // And stop() cancels a pending one.
+  const idle = new PollLoop(() => Promise.resolve(void polls++), () => 5);
+  idle.schedule();
+  idle.stop();
+  idle.schedule();
+  await sleep(60);
+  assertEq(polls, 1, 'a pending poll is cancelled, a later schedule ignored');
+});
 
 test('relay: a connection over its backlog cap is closed, never waited for', async () => {
   const { relay } = await make({ socketBytes: 10 });

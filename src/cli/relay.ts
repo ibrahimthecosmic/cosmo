@@ -162,6 +162,69 @@ async function currentPosition(sql: Sql): Promise<string> {
   return rows[0].lsn;
 }
 
+/** The acquisition cadence (specs/relay-ha.md "Acquisition"): a pending
+ * timer or the poll it started — never both, and never two polls. A poll
+ * reschedules itself when it ends, so `schedule()` while one runs does
+ * nothing. It once started a second loop instead: a demotion fired
+ * mid-poll — the stall timer, while a leader's poll hangs on a partitioned
+ * database — and two standby loops then raced each other for the slot
+ * when it came back, the loser's 55006 demoting the winner while its
+ * stream held the slot (backlog B85). `delay` is read each time the next
+ * poll is scheduled, which is how a step-down's hold reaches the poll
+ * after a running one. */
+export class PollLoop {
+  private readonly poll: () => Promise<void>;
+  private readonly delay: () => number;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private running = false;
+  private stopped = false;
+
+  constructor(poll: () => Promise<void>, delay: () => number) {
+    this.poll = poll;
+    this.delay = delay;
+  }
+
+  /** The next poll, unless one is already pending or running. */
+  schedule(): void {
+    if (this.stopped || this.timer !== undefined || this.running) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.run();
+    }, this.delay());
+  }
+
+  /** A pending poll replaced by one on the current delay. */
+  reset(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.schedule();
+  }
+
+  /** No poll after this: a pending one is cancelled, a running one
+   * finishes and schedules nothing. */
+  stop(): void {
+    this.stopped = true;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
+  private async run(): Promise<void> {
+    // deno-coverage-ignore-start -- a timer whose callback was already
+    // queued when `stop()` cleared it: no sequencing can time it, and
+    // without the guard a closing process could take the slot it is about
+    // to abandon.
+    if (this.stopped) return;
+    // deno-coverage-ignore-stop
+    this.running = true;
+    try {
+      await this.poll();
+    } finally {
+      this.running = false;
+    }
+    this.schedule();
+  }
+}
+
 /** What one poll sees: the slot's holder and position, and the other
  * relays of the set (specs/relay-ha.md "Preference and failback"). */
 interface Observation {
@@ -197,9 +260,8 @@ class Supervisor {
       slot: string;
     }
     | undefined;
-  private acquireTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly loop: PollLoop;
   private stallTimer: ReturnType<typeof setTimeout> | undefined;
-  private closing = false;
   /** The first attempt of a process that starts with a free slot is a cold
    * start; every promotion after that is a takeover. */
   private first = true;
@@ -256,6 +318,10 @@ class Supervisor {
     this.stepDownHold = options.stepDownHoldMs ??
       RELAY_DEFAULTS.stepDownHoldMs;
     this.attemptTimeout = Math.max(2000, this.acquireInterval * 3);
+    this.loop = new PollLoop(
+      () => this.poll(),
+      () => Math.max(this.acquireInterval, this.holdUntil - Date.now()),
+    );
     this.priority = relay.priority;
     this.tag = slotTag(options.slot);
     // A peer is healthy while its probe polled within the bound a hung poll
@@ -450,27 +516,13 @@ class Supervisor {
    * slot when it is free, a leader watches for a standby it should yield
    * to. Only an `--ha` process is ever scheduled. */
   schedule(): void {
-    // deno-coverage-ignore-start -- both guards are shutdown races: a timer
-    // whose callback was already queued when `close()` cleared it, and a
-    // demotion landing on a tick's own reschedule. No sequencing can time
-    // either; without them a closing process could take the slot it is
-    // about to abandon.
-    if (this.closing || this.acquireTimer !== undefined) return;
-    // deno-coverage-ignore-stop
-    this.acquireTimer = setTimeout(() => {
-      this.acquireTimer = undefined;
-      void this.tick();
-    }, Math.max(this.acquireInterval, this.holdUntil - Date.now()));
+    this.loop.schedule();
   }
 
-  private async tick(): Promise<void> {
-    // deno-coverage-ignore-start -- the shutdown race, seen from the
-    // callback.
-    if (this.closing) return;
-    // deno-coverage-ignore-stop
+  /** One poll, in whichever role this process holds now. */
+  private async poll(): Promise<void> {
     if (this.stream !== undefined) {
       await this.oversee();
-      this.schedule();
       return;
     }
     const attempt = this.attempt();
@@ -507,7 +559,6 @@ class Supervisor {
     } finally {
       this.inflight = undefined;
     }
-    this.schedule();
   }
 
   /** The leader's poll (specs/relay-ha.md "Failback"): read the set, and
@@ -624,13 +675,6 @@ class Supervisor {
     const dying = this.stream!;
     this.stream = undefined;
     this.disarm();
-    // A leader polls too, so there is normally a timer pending — one
-    // scheduled before this demotion, without the step-down's hold-off and
-    // under the other role. Replacing it is what makes the hold real: left
-    // to fire, it would re-acquire the slot this process just handed over,
-    // ahead of the standby it handed it to.
-    clearTimeout(this.acquireTimer);
-    this.acquireTimer = undefined;
     // The role changed, so the once-per-outage report starts again: a
     // standby that cannot poll must say so even if this process already
     // said it could not read the set while leading.
@@ -640,7 +684,13 @@ class Supervisor {
     this.relay.demote(reason);
     dying.unsubscribe();
     void dying.sql.end({ timeout: 1 }).catch(() => {});
-    this.schedule();
+    // A leader polls too, so there is normally a poll pending — one
+    // scheduled before this demotion, without the step-down's hold-off and
+    // under the other role. Replacing it is what makes the hold real: left
+    // to fire, it would re-acquire the slot this process just handed over,
+    // ahead of the standby it handed it to. A poll already running is left
+    // to finish; it schedules the next one, hold and all.
+    this.loop.reset();
   }
 
   /** The replication instance for one attempt. Its startup packet carries
@@ -674,9 +724,7 @@ class Supervisor {
    * first, so the stream it may have just taken is one `release()` tears
    * down rather than one that outlives the process. */
   async shutdown(): Promise<void> {
-    this.closing = true;
-    clearTimeout(this.acquireTimer);
-    this.acquireTimer = undefined;
+    this.loop.stop();
     this.disarm();
     // An attempt in flight is bounded by its own cancel timer, so this
     // waits seconds at worst even when the database is gone.

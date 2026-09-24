@@ -26,6 +26,13 @@
   `cosmo generate --check` calls current. The check now reads the same
   publication `generate` records.
 
+- **A partition could leave a relay HA set wedged** (B85). When a leader's stall
+  timeout fired while its own poll was hanging on the unreachable database, the
+  relay started a second poll loop. Once the database came back, the two loops
+  raced for the slot and the loser demoted the winner: the process kept the slot
+  with a stream it did not serve from, refused every app, and locked the other
+  relays out until restarted. The poll loop now runs one poll at a time.
+
 ### Changed
 
 - CI runs the e2e suite and the example on **Postgres 18** (was 16). The

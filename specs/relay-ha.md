@@ -109,7 +109,9 @@ standby exactly as on a leader, so a rotated token never reads as "not leader".
 ### Acquisition
 
 The standby loop, every `acquireIntervalMs` (default 1000), on its own ordinary
-pooled connection:
+pooled connection. It is **one loop in either role**: a poll reschedules itself
+when it ends, and nothing else starts a poll while one runs — a demotion that
+fires mid-poll replaces only a _pending_ poll (backlog B85).
 
 1. `select active_pid from pg_replication_slots where slot_name = $1`.
    - A non-null `active_pid` → stay standby. The pid is logged once per leader,
@@ -623,6 +625,7 @@ them.
 | Listener                | Bound once at start, in either role                  | Promotion never rebinds, so there is no window where the port is free and no EADDRINUSE race with the process being replaced.                                  |
 | Standby errors          | Never exit; keep polling                             | A standby exists for the case where something is wrong. Only start-time configuration is fatal, as it is for a leader.                                         |
 | Hung polls              | Cancelled after `max(2 s, interval × 3)`             | _Probed:_ a connection accepted and then dropped leaves the driver queueing forever, so a poll that cannot be cancelled is a standby that never reports.       |
+| One poll at a time      | The running poll schedules the next                  | A stall demotion mid-poll once started a second loop: on recovery the loser's `55006` demoted the winner, whose stream kept the slot (B85).                    |
 | Persistent buffer       | Not built — see "Out of scope"                       | The slot re-delivers everything a current app is missing; a file would rescue only apps already behind, and only when both relays share a volume.              |
 | Step-down               | `POST /v1/step-down`, the fence's own teardown       | A planned handover and a fence differ in the trigger, not the work; reusing the path means one demotion to reason about and one to test.                       |
 | Step-down hold-off      | `stepDownHoldMs`, default 10 s, then poll again      | Without it the stepping-down process races the standby for the slot it just released. After the hold a lone process takes its own slot back.                   |

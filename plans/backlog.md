@@ -169,23 +169,37 @@ behaviour — so every difference below is a behaviour the code never asks about
   publication configured, apply a data-only migration — and fails without the
   fix.
 
-### B85 — `relay_ha_test.ts`'s demoted-leader step times out in full runs
+### B85 — a partition could wedge a relay HA set (found as a flaky `relay_ha_test.ts` step; landed 2026-09-24)
 
-- **What a user hits:** nothing — a red gate. "a leader that cannot even ask
-  demotes on the stall timeout" fails with
-  `timed out waiting: e re-acquires the slot` (the 15 s `until` after
-  `tunnel.resume()`), in 2 of 4 full `test:coverage` runs on 2026-09-23/24
-  (Postgres 18, both on B84's branch; `main` passed its one run, and B84's third
-  run passed with the code unchanged). It never failed alone, beside
-  `migrate_test.ts`, beside `relay_ha_preference_test.ts`, or under `--coverage`
-  in a pair — only in the full suite, under load.
-- **Not yet known:** whether the slot is still held after the resume (a
-  walsender the cut left behind) or the standby's poll never succeeds. The
-  standby polls every 100 ms without backoff, and `cut()` destroys the upstream
-  socket too, so neither is obvious from reading. A catch around the `until`
-  that prints `logs.slice(-25)` plus `pg_replication_slots` and the walsenders
-  in `pg_stat_activity` is the first step; it caught nothing in the one run it
-  was in, because that run passed.
+- **What a user hits:** after a network partition long enough to trip
+  `stallTimeoutMs`, the relay can come back **holding the slot with a stream it
+  does not serve from**: its core is a standby (apps get `503 not leader`), the
+  supervisor thinks it leads (so it logs nothing), and every other relay sees
+  the slot held. The set stays wedged until the process restarts. In CI it was
+  "a leader that cannot even ask demotes on the stall timeout" failing with
+  `timed out waiting: e re-acquires the slot` — 2 of 4 full runs on 2026-09-23,
+  then 1 in 13 runs the next day, never alone.
+- **Cause:** `Supervisor.schedule()` guarded a _pending_ timer, not a _running_
+  poll. The stall timer's demotion lands while the leader's poll hangs on the
+  partitioned database (cancelled only after `max(2 s, interval × 3)`), and
+  `demote()` → `schedule()` started a second loop beside it; when the hung poll
+  finished it rescheduled too. From then on two standby loops polled; on
+  recovery both attempted, the winner's subscribe promoted the relay, and the
+  loser's `55006` (the winner's own walsender) ran the catch's
+  `relay.demote('acquisition failed')` — while the winner assigned its stream.
+  Found by a diagnostic in the step (slot held by a walsender carrying the
+  relay's own instance id, confirmed position still advancing, no log line for
+  45 s), then reproduced in a harness looping just that scenario with a jittered
+  resume: wedged within 4–12 iterations, and a counter showed two concurrent
+  ticks in **every** iteration.
+- **Landed:** `PollLoop` (`src/cli/relay.ts`) owns the cadence — a pending timer
+  or the poll it started, never both, never two; `schedule()` while a poll runs
+  does nothing, `reset()` replaces only a pending poll (the step-down hold is
+  read when the running poll reschedules), `stop()` is shutdown. The harness ran
+  80 and 60 iterations clean after it. Pinned in `tests/unit/relay_test.ts`
+  without Postgres or timing luck (a reset mid-poll must start nothing; fails
+  without the guard), and recorded in `specs/relay-ha.md` (Acquisition, and a
+  decisions row).
 
 ## Three lenses in one pass (assessment 2026-09-18)
 
