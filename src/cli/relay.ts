@@ -372,7 +372,9 @@ class Supervisor {
              (select coalesce(json_agg(json_build_object(
                        'pid', a.pid,
                        'name', a.application_name,
-                       'ageMs', round(extract(epoch from now() - a.state_change) * 1000)
+                       'ageMs', round(extract(epoch from now() - a.state_change) * 1000),
+                       'readable', pg_has_role(a.usesysid, 'USAGE')
+                                   or pg_has_role('pg_read_all_stats', 'USAGE')
                      )), '[]'::json)
                 from pg_stat_activity a
                 where a.application_name like ${ADVERTISEMENT_LIKE}) as peers

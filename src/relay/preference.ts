@@ -73,11 +73,18 @@ export function parseAdvertisement(
 
 /** One row of the poll's peer column: a session whose `application_name`
  * begins with the prefix. `ageMs` is `now() - state_change` on the server,
- * null when this process's role may not read it (another role's session). */
+ * null when this process's role may not read it (another role's session)
+ * **or** when the session is still starting: Postgres shows a new session's
+ * `application_name` before its first `state_change`. `readable` is the
+ * server's permission rule applied to the session's role — false for
+ * another role, null while the role is not yet known (a session that early
+ * shows no `usesysid` either) — so a null age alone never reads as a role
+ * mismatch. */
 export interface Session {
   pid: number;
   name: string | null;
   ageMs: number | null;
+  readable: boolean | null;
 }
 
 /** Another relay of the set, as this process sees it. */
@@ -95,7 +102,8 @@ export interface Peer {
   /** One of its sessions is the slot's walsender. */
   leading: boolean;
   /** Its health is visible to this process (same role, or
-   * pg_read_all_stats); false is the inert case the log warns about. */
+   * pg_read_all_stats); false is the inert case the log warns about. A
+   * peer still starting is readable, just not yet fresh. */
   readable: boolean;
 }
 
@@ -139,9 +147,9 @@ export function summarizePeers(
     // re-labels itself every poll. Either way the leader label wins, and
     // the freshest session's number is the one an operator wants.
     if (seen.role === 'leader') peer.role = 'leader';
-    if (age !== null) {
-      peer.readable = true;
-      if (peer.ageMs === null || age < peer.ageMs) peer.ageMs = age;
+    if (age !== null || session.readable !== false) peer.readable = true;
+    if (age !== null && (peer.ageMs === null || age < peer.ageMs)) {
+      peer.ageMs = age;
     }
   }
   for (const peer of peers.values()) {
