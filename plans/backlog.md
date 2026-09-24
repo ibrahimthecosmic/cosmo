@@ -10,6 +10,46 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Found cutting v0.10.1 (2026-09-24)
+
+### B86 — on a fresh database, `migrate` pulls before the tenant-key identities exist
+
+- **What a user hits:** following `examples/tasks/README.md` from scratch,
+  `pnpm run migrate` ends by calling `src/cosmo.metadata.json` stale ("re-run
+  cosmo generate") and leaves `src/models.base.ts` and
+  `src/models.base.meta.json` modified: `labels` and `tasks` lose their
+  `labelsCosmoRi` / `tasksCosmoRi` `Unique` tag (the `(id, workspace_id)` index)
+  and the cache records `replicaIdentity: "default"` for both. Following the
+  message's advice, or the README's next line (`pnpm run generate`), bakes that
+  into the artifact; the `setup` after it creates the indexes, and nothing pulls
+  again. Reproduced on v0.10.1 against Postgres 18, on a fresh database with the
+  committed example unmodified; the same `afterMigrate` shipped in v0.10.0, so
+  it is not new.
+- **Why:** the identity indexes are not in `migrations/` — `subscription-setup`
+  creates them from `subscription.tenantKey`. `afterMigrate` (`src/cli/main.ts`)
+  runs `pull` first, then `subscriptionSetup` **without** `tenantKey`
+  (publication reconciliation only), then `generate --check`. On a database that
+  has been set up once the indexes already exist and the pull reads them, so
+  only the first migrate on a fresh database (or a migration that adds a
+  tenant-scoped table) sees the gap. The verdict is literally true — the
+  database does not match the artifact yet — but it names the wrong remedy.
+- **What it costs:** runtime matching reads only `replicaIdentity === 'full'`
+  (`src/client/matcher.ts:65`), so an `index:` → `default` flip changes no
+  routing. The loss is the compound unique in the type layer (a
+  `{ id, workspaceId }` `UniqueWhere` disappears), a dirty tree after a
+  documented command, and a message that sends the user to the wrong fix.
+  Unmeasured: whether `$verify()` reports the extra index against such an
+  artifact.
+- **Candidate fixes**, not yet weighed against `specs/migrations.md` step 8: (a)
+  reorder `afterMigrate` to reconcile first and pass the configured `tenantKey`,
+  then pull, then check — but that makes `migrate` create indexes and change
+  replica identities, which needs the elevated privileges the README says
+  `setup` needs and `migrate` so far does not; (b) keep the order and have the
+  stale verdict say when the only difference is identities `subscription-setup`
+  provisions ("run `cosmo subscription-setup`, then `cosmo pull`"); (c) at least
+  fix the README order to migrate → setup → pull → generate. (b) + (c) are the
+  cheap, privilege-neutral pair.
+
 ## The Postgres version sweep (assessment 2026-09-23)
 
 `specs/subscriptions.md:633` and `specs/read-replicas.md:55` both say cosmo
