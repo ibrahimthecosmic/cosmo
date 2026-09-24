@@ -22,10 +22,10 @@ includes (Prisma has only relation `_count`, which cosmo has; `groupBy` on the
 child), argless `CustomSql` aggregation (a generated column), enum comparisons
 and read-only transaction typing (rejected on grounds that still hold). Worth
 building: **B91** (`Decimal` update ops) and **B92** (`include` + `_count`
-membership). Found on the way: **B90**, and its follow-up **B93**. The closures
-landed in the specs themselves (each deferral now says _closed 2026-09-25_ and
-what covers it); `ranges.md` gained a "Bound filters" table, probed on Postgres
-and pinned in `read_test.ts`.
+membership). Found on the way: **B90**, and its follow-up **B93** (landed the
+same day). The closures landed in the specs themselves (each deferral now says
+_closed 2026-09-25_ and what covers it); `ranges.md` gained a "Bound filters"
+table, probed on Postgres and pinned in `read_test.ts`.
 
 ### B90 — a fragment that reads another table left live queries stale (landed 2026-09-25)
 
@@ -113,20 +113,35 @@ and pinned in `read_test.ts`.
   root's own. Spec: `subscription-membership.md` "Include plus its `_count`";
   guide: `docs/live-queries.md` "What triggers a refresh".
 
-### B93 — a `CustomSql` fragment cannot name its own row inside a subquery (open)
+### B93 — a `CustomSql` fragment cannot name its own row inside a subquery (landed 2026-09-25)
 
 - **Seen:** writing B90's guide example. An expression names its own columns
   unqualified and cannot know the alias cosmo gives its table, so in a
   correlated subquery (`select count(*) from comments where post_id = id`) the
-  outer `id` resolves to `comments.id`. Correlation works only through a column
-  the inner table does not share. `$sql` does not have the problem: its `col()`
+  outer `id` resolves to `comments.id`. Correlation worked only through a column
+  the inner table does not share. `$sql` did not have the problem: its `col()`
   qualifies.
-- **Candidate fix:** hand the expression the same helper —
-  `sql(sql, args,
-  col)` with `col(prop)` qualified to the scope, as
-  `rawColumnRef` does for `$sql` (and widening the read set the same way).
-  Additive: existing two-argument expressions keep working. Type the helper's
-  props like `RawColumnRef<Model>`.
+- **Fix:** the expression's third argument is `col`, `$sql`'s helper over the
+  same scope (`context.ts#colRef`: qualified to the use site's alias,
+  i18n-routed). Additive: two-argument expressions are unchanged, and the read
+  set is too (using the expression already widened its table to every column).
+  Typed through a third `CustomSqlResolver` parameter, `Props` (default `never`,
+  like `Keys`), which the registry fills with the model's new
+  `RawColumnProp<Model>` (what `RawColumnRef` now spells its prop as). The filed
+  candidate was "type it like `RawColumnRef<Model>`" — a `Model` parameter
+  measured covariant through that conditional, and the unannotated
+  `CustomSqlResolver` no longer assigned to the registry's slot (the type
+  suite's `ccConfig`); a plain props union measures cleanly.
+- **Pins:** unit (`tests/unit/raw_test.ts`) — `col('id')` renders `"t0"` in
+  projection and predicate, and an included model's own alias when selected
+  through `post.author`. E2e (`tests/integration/raw_test.ts`) — the fixture's
+  `place.distance` now counts the owner's bookings through `col('userId')`
+  (bookings share `user_id`); projection, predicate and order return Berlin 2,
+  Paris 0, and the unqualified spelling returns 2 for both. Type suite — `col`
+  typed to the model's columns (unknown prop and CustomSql prop rejected),
+  unannotated `col` has no props, an explicitly-propped resolver assigns to the
+  slot. Guide: `docs/custom-columns.md` "Reading other tables"; spec:
+  `specs/custom-columns.md`.
 
 ### B89 — a relay-matching exposure-mark step flaked on Node (landed 2026-09-24)
 

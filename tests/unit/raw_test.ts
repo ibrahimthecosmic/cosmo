@@ -430,6 +430,39 @@ test('raw: a CustomSql expression that names its reads puts their tables in the 
   assert(!unnamed.has('public.posts'), 'without reads, nothing past the model');
 });
 
+test('raw: a CustomSql expression names its own row through col(), qualified to the scope', () => {
+  // B93: the inner table shares `id`, so only a qualified reference
+  // correlates — and the alias is the use site's, not a fixed one.
+  const schema = withPostCount({
+    sql: (sql_: Sql, _args: unknown, col: Col) =>
+      sql_`(select count(*)::int from posts p where p.author_id = ${
+        col('id')
+      })`,
+    reads: ['post'],
+  });
+  const root = render(
+    compileFindMany(ctx({ schema }), schema.models.user, {
+      select: { id: true, postCount: true },
+      where: { postCount: { gt: 1 } },
+    }).statement,
+  );
+  const correlated = /p\.author_id = "(t\d)"\."id"/g;
+  const rootAliases = [...root.text.matchAll(correlated)].map((m) => m[1]);
+  assertEq(rootAliases, ['t0', 't0'], `projection and predicate: ${root.text}`);
+
+  const nested = render(
+    compileFindMany(ctx({ schema }), schema.models.post, {
+      select: { id: true, author: { select: { postCount: true } } },
+    }).statement,
+  );
+  const nestedAliases = [...nested.text.matchAll(correlated)].map((m) => m[1]);
+  assertEq(nestedAliases.length, 1, `one reference: ${nested.text}`);
+  assert(
+    nestedAliases[0] !== 't0',
+    `an included model's own alias, not the root's: ${nested.text}`,
+  );
+});
+
 test('raw: a CustomSql `reads` naming no model is refused at createClient', () => {
   const sqlOf = (sql_: Sql) => sql_`0`;
   assertThrowsMessage(

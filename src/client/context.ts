@@ -346,7 +346,14 @@ export function colRef(
     if (expression.reads !== undefined) {
       recordReads(ctx, expression.reads, `${scope.model.key}.${prop}`);
     }
-    return expression.sql(ctx.sql, args) as Fragment;
+    // `col` is `$sql`'s helper over the same scope: a qualified reference
+    // is what lets the fragment name its own row inside a subquery. The
+    // read set is already every column (above).
+    return expression.sql(
+      ctx.sql,
+      args,
+      (column: string) => colRef(ctx, scope, column),
+    ) as Fragment;
   }
   if (column.custom === 'app') {
     throw new CosmoError(

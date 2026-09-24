@@ -48,7 +48,15 @@ test('raw SQL: $sql fragments and $raw sources', async (t) => {
         },
         place: {
           expressions: {
-            distance: { sql: (sql_: Loose) => sql_`0` },
+            // A subquery correlated to its own row through `col` (B93):
+            // bookings share `user_id` with places, so the unqualified
+            // spelling would compare bookings.user_id with itself.
+            distance: {
+              sql: (sql_: Loose, _args: unknown, col: Loose) =>
+                sql_`(select count(*)::int from bookings
+                      where user_id = ${col('userId')})`,
+              reads: ['booking'],
+            },
             // Reads another table, and says so (B90): the live step below
             // pins that a comment write refreshes a query selecting it.
             nameLength: {
@@ -386,6 +394,25 @@ test('raw SQL: $sql fragments and $raw sources', async (t) => {
               });
             });
         };
+
+        await t.step(
+          'a CustomSql expression names its own row through col()',
+          async () => {
+            const from = { type: 'Point', coordinates: [0, 0] };
+            const rows = await client.place.findMany({
+              select: { name: true, distance: { args: { from } } },
+              where: { distance: { args: { from }, lt: 5 } },
+              orderBy: { distance: { args: { from }, dir: 'desc' } },
+            });
+            // Berlin's owner has both bookings; Paris has no owner. Read
+            // unqualified, both rows would count every owned booking.
+            same(
+              rows,
+              [{ name: 'Berlin', distance: 2 }, { name: 'Paris', distance: 0 }],
+              'projection, predicate and order each correlate to the row',
+            );
+          },
+        );
 
         // B90: a fragment that reads another table names it, and a write
         // there reaches the subscription — here as this client's own
