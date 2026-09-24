@@ -2,7 +2,13 @@
 // can raise, driven through real entry-file variants against one pulled
 // cache.
 import { test } from '../runtime.ts';
-import { copyFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import {
   assert,
@@ -789,6 +795,22 @@ export type Models = { user: ModelEntry<User> };
       const stale = await runCli([...args, '--check']);
       assert(stale.code === 1, 'stale data --check exit code');
       assertContains(stale.out, `${dataPath} is stale`);
+      // B97: a current output is not rewritten, so a watcher over the output
+      // directory does not re-trigger on generate's own run; a stale one is.
+      const mtime = (path: string) => statSync(path).mtimeMs;
+      const moduleAt = mtime(mdPath);
+      await new Promise((settle) => setTimeout(settle, 20));
+      const again = await runCli(args);
+      assert(again.code === 0, `generate failed: ${again.err}`);
+      assert(mtime(mdPath) === moduleAt, 'the current module was left alone');
+      assert(readFileSync(dataPath, 'utf8') !== '{}\n', 'the stale data was');
+      const dataAt = mtime(dataPath);
+      await new Promise((settle) => setTimeout(settle, 20));
+      await runCli(args);
+      assert(
+        mtime(mdPath) === moduleAt && mtime(dataPath) === dataAt,
+        'a second current run writes nothing',
+      );
     });
 
     await t.step('entry that the compiler cannot load', async () => {

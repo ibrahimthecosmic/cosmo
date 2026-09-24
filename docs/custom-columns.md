@@ -224,11 +224,50 @@ Rules for writing the fragment:
   orders with a plain `'asc'`/`'desc'`.
 
 Two costs to know about. A statement that uses a `CustomSql` column **bypasses
-the statement cache** (the fragment is user-built per call, so there is no shape
-to cache by). And a live query over such a statement loses **column-level
-narrowing** on the model's table: the expression's read set is unknowable, so an
-update to any column of that table refreshes the subscription (equality
-predicates on other columns still narrow as usual).
+the statement cache** unless the expression is `pure` (below): the fragment is
+user-built per call, so there is no shape to cache by. And a live query over
+such a statement loses **column-level narrowing** on the model's table: the
+expression's read set is unknowable, so an update to any column of that table
+refreshes the subscription (equality predicates on other columns still narrow as
+usual).
+
+### Caching an expression: `pure`
+
+A query that reaches a `CustomSql` column compiles fresh on every call, which
+costs tens to hundreds of microseconds against a few for a cache hit. When the
+fragment's text depends only on **which** args are present, never on their
+values, say so with `pure: true`. Each arg then arrives as a bound parameter
+rather than as its value, and the compiled statement is kept and re-bound for
+the next call:
+
+```ts
+import { defineCustom } from 'cosmo';
+import type { Models } from './models.ts';
+
+const definePure = defineCustom<Models>();
+
+const pureCustom = {
+  post: definePure('post', {
+    expressions: {
+      ageDays: {
+        pure: true,
+        sql: (sql, { asOf }) =>
+          sql`floor(extract(epoch from (${asOf}::timestamptz - created_at)) / 86400)::int`,
+      },
+    },
+  }),
+};
+void pureCustom;
+```
+
+A bound arg is only for interpolating: the builder runs once per statement
+shape, so nothing may be computed from an arg's value, and the types reject it
+(`args.from.coordinates` is not there to read). A plain-object arg, such as a
+GeoJSON point, is bound as its JSON text, ready for `ST_GeomFromGeoJSON(…)` or a
+`::jsonb` cast. Branching on whether an optional arg is present is fine:
+presence is part of the shape. An expression whose text does depend on a value,
+such as choosing a SQL function by an arg, stays un-`pure` and compiles fresh
+every time, as before.
 
 ### Reading other tables
 

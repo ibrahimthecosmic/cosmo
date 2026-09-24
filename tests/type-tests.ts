@@ -24,6 +24,7 @@
 //   on (usually the offending property), so rejections are written property-
 //   per-line to stay stable under `deno fmt`.
 
+import type { Fragment } from 'postgres';
 import type { Models } from './models.ts';
 import type {
   BrandedSameTableModels,
@@ -56,6 +57,7 @@ import type {
   AutoKey,
   AutoTag,
   BelongsTo,
+  BoundArgs,
   Client,
   ClientModel,
   CosmoMetadata,
@@ -3127,6 +3129,49 @@ const _ccColProps: CustomSqlResolver<never, never, 'name'> = {
 const _ccColAssigns: CustomConfig<Models>['place']['expressions'][
   'nameLength'
 ] = _ccColProps;
+// `pure: true` (B96): the args arrive as bound parameters — interpolated,
+// never computed from — and the compile is cached. The default spelling
+// (above) keeps the raw values.
+const _ccPure: CustomConfig<Models>['place']['expressions']['distance'] = {
+  pure: true,
+  sql: (sql, args, col) =>
+    sql`ST_Distance(${col('location')}, ST_GeomFromGeoJSON(${args.from}))`,
+};
+type _ccPureArgs = Expect<
+  Eq<
+    Parameters<
+      Extract<CustomSqlResolver<{ from: GeoShape }>, { pure: true }>['sql']
+    >[1],
+    BoundArgs<{ from: GeoShape }>
+  >
+>;
+type _ccBound = Expect<
+  Eq<BoundArgs<{ from: GeoShape; at?: Date }>['from'], Fragment>
+>;
+const _ccPureArg: CustomSqlResolver<{ from: GeoShape }> = {
+  pure: true,
+  // @ts-expect-error a bound arg is a parameter, not the value
+  sql: (sql, args) => sql`${JSON.stringify(args.from.coordinates)}`,
+};
+const _ccPureConfig: CustomConfig<Models> = {
+  user: {
+    resolvers: {
+      totalFBFriends: ccTotalFBFriends,
+      mutualFriends: ccMutualFriends,
+    },
+  },
+  place: {
+    expressions: {
+      distance: { pure: true, sql: (sql, args) => sql`${args.from}::text` },
+      nameLength: { pure: true, sql: (sql) => sql`char_length(name)` },
+    },
+  },
+};
+const _ccPureBad: CustomSqlResolver = {
+  // @ts-expect-error pure takes a boolean
+  pure: 'yes',
+  sql: (sql) => sql`0`,
+};
 const _ccNoCustoms: CustomConfig<Models> = {
   user: {
     resolvers: {

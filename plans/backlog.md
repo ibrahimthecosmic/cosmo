@@ -10,6 +10,73 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Cache and spec leftovers (assessment 2026-09-25)
+
+The last deferrals phrased "later" / "for now" in the specs, after the two
+sweeps below. Closed with reasons, each in its spec: the adaptive membership cap
+(`subscription-membership.md` — the cap is a per-registration bound the relay's
+frames lean on, and a cap moving with the trie would make one query's precision
+depend on every other), `migrate`'s additive list (`migrations.md` — seeds are
+`cosmo seed`, `status`'s CI contract is its exit code), the metadata "later
+hardening pass" (`metadata.md` — `generate --check`, `$verify()` and the intake
+already cover what a type-level correlation would), and watch mode (`cli.md` —
+the runtimes' own watchers, once **B97** stopped `generate` from re-triggering
+them). Worth building: **B96**. Found on the way: the README's Deno CLI line did
+not run (below, with B97).
+
+### B97 — `generate` rewrote current outputs, so a watcher looped (landed 2026-09-25)
+
+- **Seen:** settling `cli.md`'s "no watch mode" by probing the runtimes' own
+  watchers on a copy of `examples/blog`.
+  `node --watch-path=src node_modules/cosmo/dist/cli/main.js generate` ran 8
+  times in 15 s with no edit: `generate` rewrote `cosmo.metadata.ts` / `.json`
+  with identical bytes on every run, the watch saw its own write, and restarted.
+  Watching the entry file alone worked, but misses a `pull` rewriting the base.
+  The same probe found the README's Deno spelling,
+  `deno run -A node_modules/cosmo/src/cli/main.ts`, failing on upstream Deno
+  2.9.7 with `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` (Deno does not strip
+  types under `node_modules`); CI never runs the CLI on Deno, only the example's
+  `deno task start`, which resolves `cosmo` to `dist/`.
+- **Fix:** `generate.ts#writeOut` leaves a file alone when it already reads the
+  rendered text. The README's Deno line is `deno run -A npm:cosmo …` (the
+  package's bin through the local `node_modules`, probed), and the CLI block
+  shows both watch spellings.
+- **Pins:** e2e `generate_test.ts` (a current module keeps its mtime, a stale
+  data file is rewritten, a second current run writes nothing). Probed after the
+  fix: 0 restarts idle and one run per save, on Node 26.5 and upstream Deno
+  2.9.7.
+
+### B96 — every query over a `CustomSql` column compiled fresh (landed 2026-09-25)
+
+- **Seen:** `statement-cache.md` deferred "an opt-in pure expression
+  declaration". Any query reaching a `CustomSql` column set `rec.bypass`, so it
+  compiled on every call: `bench/compile_bench.ts` puts a hit at 7.4 µs against
+  50–320 µs for the compile it replaces. The read cache caches such reads, but
+  compiled on each of them too. The cause was narrow: the builder received its
+  args as raw values, which reach the rendered statement as constants the cache
+  cannot re-bind. Found on the way: `custom-columns.md`'s own example,
+  `ST_GeomFromGeoJSON(${args.from})`, sent `[object Object]` (probed — the
+  driver stringifies a plain-object parameter that way, tagged or `unsafe`).
+- **Fix:** `pure: true` on an expression's config. The runtime
+  (`context.ts#expressionArgs`) then hands each arg over as a `param` recorded
+  at its path in the query — the `select` / `where` / `orderBy` call sites pass
+  `argsAt` — and does not set `bypass`. A plain-object arg binds as its JSON
+  text (a `{·}` value in `markerOf`, so one decision per shape). Non-record args
+  keep the raw value and bypass. Types: `CustomSqlResolver` is a union on
+  `pure`; its `pure: true` arm hands the builder `BoundArgs<Args>` (every arg a
+  `Fragment`), so computing from a value is a compile error. `createClient`
+  refuses a non-boolean `pure`.
+- **Pins:** unit `cache_test.ts` (hit with new values bound in text order under
+  shadow mode, presence as shape, the JSON text re-bound on a hit, an impure
+  expression bypassing, non-record args bypassing, an arg-requiring builder
+  without args storing nothing); unit `raw_test.ts` (`pure: 'yes'` refused);
+  type suite (the bound-arg type, a computed arg rejected, `pure` in the
+  registry and through inference); e2e `raw_test.ts` (a real `ST_Distance` from
+  a GeoJSON arg: results equal to hand-written SQL from two origins, the second
+  a cache hit, clean under `COSMO_SHADOW_CACHE=1`). Guide:
+  `docs/custom-columns.md` "Caching an expression"; specs: `custom-columns.md`
+  "Pure expressions", `statement-cache.md`.
+
 ## Raw-SQL and contrib-type surface (assessment 2026-09-25)
 
 The "wait for demand" deferrals the type-and-query sweep below left out — the

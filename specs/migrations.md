@@ -48,7 +48,14 @@ Decided by interview on 2026-09-04 (ledger: `plans/implementation-state.md`).
   guard turns into an error rather than a feature.
 - **No partial apply (`--to <file>`)**, no seeds, no JS/TS migration files, no
   multiple directories, no schema-qualified ledger table, no `status --json`.
-  Every one of these is additive later.
+  _Closed 2026-09-25_ as non-goals rather than deferrals: seeds are `cosmo seed`
+  (`seeding.md`), a module run against a client the command builds, not a
+  migration; `status`'s CI contract is its exit code (non-zero when anything is
+  pending or modified, "CI-gateable" above), which a JSON form would restate;
+  `--to` exists for down-migration workflows this spec does not have
+  (forward-fix only); and a TS migration file or a second directory would make
+  the ledger's checksum cover something other than the SQL that ran. Each would
+  still be additive — none changes the ledger.
 
 ## Approach
 

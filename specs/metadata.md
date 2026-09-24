@@ -207,10 +207,15 @@ const client = createClient({ connection, metadata, custom: customConfig });
   drift from each other — only from the DB, which `pull` owns.
 - The reserved `base`/`unwrapped` slots in `ModelsCombined`
   (`src/types/client.ts`) remain the codegen surface: `generate` fills `base`
-  with the tagged interface and `unwrapped` with its `UnwrapModel`, and the
-  artifact's type can be correlated against them in a later hardening pass (the
-  module casts its data to `CosmoMetadata`; `generate` and the intake below are
-  what check it).
+  with the tagged interface and `unwrapped` with its `UnwrapModel`. The module
+  casts its data to `CosmoMetadata`; `generate` and the intake below are what
+  check it. The "later hardening pass" that would correlate the data's type
+  against those slots is _closed 2026-09-25_: both halves come out of one
+  `generate` run (the bullet above), so they can disagree only after a hand edit
+  to the generated module, which `generate --check` reports as a diff (`cli.md`
+  "generate", step 7); a data–database disagreement is `$verify()`'s (B78) and a
+  malformed artifact the intake's (B70). A type-level correlation would add
+  instantiations to every consumer's check to catch neither.
 
 **The options are read once, before anything is opened** (`client/options.ts`).
 `createClient` used to read its own configuration the way the verbs used to read

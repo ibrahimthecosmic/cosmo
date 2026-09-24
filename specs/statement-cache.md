@@ -41,11 +41,13 @@ would.
   prepared statements remain the server-side cache.
 - **No cross-client sharing.** Keys embed the artifact identity anyway; a
   process with several clients keeps several caches.
-- **No caching through CustomSql.** A `CustomSql` expression is user code that
-  builds a fragment per call; its text may depend on its args in ways the shape
-  key cannot see. Queries that reach a CustomSql column bypass the cache
-  (compile as today). An opt-in "pure expression" declaration is a later
-  extension.
+- **No caching through a CustomSql expression that is not `pure`.** A
+  `CustomSql` expression is user code that builds a fragment per call; its text
+  may depend on its args in ways the shape key cannot see. Queries that reach
+  such a column bypass the cache (compile as today). The opt-in "pure
+  expression" declaration this bullet deferred is **built** (B96,
+  `custom-columns.md` "Pure expressions"): `pure: true` hands the builder its
+  args as parameters recorded at their query paths, and the compile is kept.
 - **No change to SQL text.** Cached and fresh statements are the same
   statements; the existing SQL pins stay valid.
 
@@ -168,7 +170,7 @@ defaults `512` and `false`.
 | Value primitive          | `ctx.value(path, value)` at every site            | Paths recorded where the compiler already knows them; no mirror walker to keep in sync. |
 | Execution on hit         | `sql.unsafe(text, values)`                        | Same driver inference and serialization as interpolated values; no second code path.    |
 | Miss executes like a hit | Compile → text → `sql.unsafe`                     | One execution path; the compile is only ever a producer of cache entries.               |
-| CustomSql                | Bypass                                            | User-built fragments have no shape contract.                                            |
+| CustomSql                | Bypass, unless `pure` (B96)                       | User-built fragments have no shape contract; `pure` is the author's promise of one.     |
 | `$sql` / `$raw`          | Bypass                                            | The same: a fragment builder is user code per call (`raw-sql.md`).                      |
 | Key canonicalization     | `share.ts#canonical` leaf rules, insertion order  | Total and deterministic; key order is the compiler's traversal order, so it is shape.   |
 | Arrays                   | Values (one text parameter)                       | `arrayLiteral` already renders them as a single `$n::type[]`; length is not shape.      |
@@ -214,7 +216,8 @@ defaults `512` and `false`.
 
 ## Out of scope
 
-- Caching CustomSql-bearing queries (opt-in purity declaration later).
+- ~~Caching CustomSql-bearing queries (opt-in purity declaration later)~~ —
+  built 2026-09-25 (B96, `pure: true`).
 - Cross-process or persistent caches.
 - Pre-warming.
 

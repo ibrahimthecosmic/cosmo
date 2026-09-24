@@ -161,11 +161,24 @@ export type CustomSqlResolver<
   Args = never,
   Keys extends string = never,
   Props = never,
-> = {
-  // a postgres.js fragment; `col` qualifies the row's own columns (B93)
-  sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): unknown;
-  reads?: readonly Keys[];
-};
+> =
+  | {
+    // a postgres.js fragment; `col` qualifies the row's own columns (B93)
+    sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): unknown;
+    reads?: readonly Keys[];
+    pure?: false;
+  }
+  | {
+    // B96: the args arrive as bound parameters; the compile is cached
+    sql(
+      sql: Sql,
+      args: BoundArgs<Args>,
+      col: (prop: Props) => Fragment,
+    ): unknown;
+    reads?: readonly Keys[];
+    pure: true;
+  };
+export type BoundArgs<Args> = { [K in keyof Args]: Fragment };
 ```
 
 Three deliberate moves (rationale in Decisions): rows always intersect the PK
@@ -237,6 +250,49 @@ conditional measures as covariant, so a resolver annotated without it stopped
 assigning to the registry's slot. The read set is unchanged: using the
 expression already widens its table to every column.
 
+### Pure expressions
+
+_Added 2026-09-25 (B96)._ A query that reaches a `CustomSql` column used to
+bypass the statement cache unconditionally (`statement-cache.md`): the builder
+received its args as raw values and interpolated them into the text, where the
+cache — which re-binds a hit's values by their path in the query — never saw
+them become parameters. Measured on the bench fixture, a hit costs 7.4 µs and
+the compile it replaces 50–320 µs, so every call over such a column paid the
+compile. `pure: true` is the author's promise that the fragment's **text**
+depends on which args are present, never on their values, and the runtime acts
+on it (`context.ts#expressionArgs`):
+
+- Each arg is handed over as `param(ctx, [...argsAt, key], value)` — a
+  placeholder recorded at the arg's path in the query
+  (`select.distance.args.
+  from`, `where.distance.args.from`,
+  `orderBy.distance.args.from`), so a hit binds the next call's value there. The
+  call sites pass that path; the compile is kept.
+- A **plain-object** arg (anything the shape key files as `{·}`: not null, an
+  array, a date or bytes) is bound as its JSON text. The driver sends a plain
+  object as `[object Object]`, so an unpure builder had to stringify it, which a
+  pure one cannot do to a parameter it only interpolates; JSON text is what
+  `ST_GeomFromGeoJSON` and a `::jsonb` cast take (probed: a text parameter
+  resolves `ST_GeomFromGeoJSON`'s overloads).
+- An absent arg stays absent and a present one is a value of the shape: its
+  default marker (sign, zero, one, type — `cache.ts#markerOf`) splits entries as
+  for every recorded value, so presence may steer the text and the rare value
+  class does no harm.
+- `args` that is not a plain object — an untyped caller's array — has no per-key
+  paths: the builder gets it raw and the compile bypasses, as before.
+- Typed: the `pure: true` arm hands the builder `BoundArgs<Args>`, every arg a
+  `Fragment`, so computing from a value (`args.from.coordinates`) is a compile
+  error — the same promise the runtime relies on. `createClient` refuses a
+  `pure` that is not a boolean.
+
+What stays with the author: that the text does not depend on a value through a
+path the types cannot see (a closure, a cast back to the value). Shadow mode
+(`statement-cache.md` "Differential mode") compiles fresh beside every hit and
+throws on a text or parameter difference, which is the check to run a pure
+expression under once. The read cache (`read-cache.md`) caches `CustomSql` reads
+with or without `pure`; what changes for it is that its per-read compile becomes
+a hit.
+
 ### Model-author syntax and client surface
 
 ```ts
@@ -291,6 +347,9 @@ const config: CustomConfig<Models> = {
   place: {
     expressions: {
       distance: {
+        // The GeoJSON arg binds as its JSON text only under `pure` (B96);
+        // without it the builder gets the object and must stringify it.
+        pure: true,
         sql: (sql, args) =>
           sql`ST_Distance(location, ST_GeomFromGeoJSON(${args.from}))`,
       },
@@ -331,6 +390,7 @@ this registry and changes nothing below.
 | Registry rows      | PK row + method-syntax bivariance        | TS has no existentials to correlate each entry's deps with its rows; the PK row is the honest lower bound.         |
 | Aggregates         | Excluded                                 | Post-query values can't aggregate in SQL; an aggregatable derived value is a generated column (closed 2026-09-25). |
 | Other tables       | `reads` (model keys), typed by registry  | The footprint cannot see into the fragment; a typed list is the one place the author can say what it reads.        |
+| Caching (B96)      | Opt-in `pure`, args as bound parameters  | Only the author knows the text ignores values; typed `Fragment` args make the promise checkable at the call.       |
 
 ## Edge cases
 

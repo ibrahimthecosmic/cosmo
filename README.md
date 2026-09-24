@@ -172,6 +172,8 @@ npx cosmo pull --url postgres://… --base models.base.ts --entry models.ts
 #    module you import, and its data beside it as cosmo.metadata.json
 npx cosmo generate --entry models.ts --metadata cosmo.metadata.ts
 npx cosmo generate --check          # CI: fail if the artifact is stale
+# …or re-run it on every save, with the runtime's own watcher
+node --watch-path=src node_modules/cosmo/dist/cli/main.js generate
 
 # 3. Live queries need a publication over the model tables (and, optionally,
 #    replica identities); re-run after adding a model
@@ -192,8 +194,9 @@ npx cosmo seed dev/demo.ts          # or any module
 #    WebSocket to clients configured with subscribe.relay (docs/relay.md)
 COSMO_RELAY_TOKEN=… npx cosmo relay --listen 0.0.0.0:7433 --token env:COSMO_RELAY_TOKEN
 
-# Deno: same commands from the source
-deno run -A node_modules/cosmo/src/cli/main.ts pull --url postgres://…
+# Deno: the same commands through the package's bin
+deno run -A npm:cosmo pull --url postgres://…
+deno run -A --watch=src npm:cosmo generate
 ```
 
 `pull` reads tables, views, materialized views, partitions, primary/foreign

@@ -577,4 +577,11 @@ test('raw: a CustomSql `reads` naming no model is refused at createClient', () =
     'CustomSql column user.postCount reads null, which is not a model',
     'a non-string',
   );
+  // `pure` (B96) is a promise the compiler acts on: it must be a boolean.
+  assertThrowsMessage(
+    () => withPostCount({ sql: sqlOf, pure: 'yes' }),
+    'CustomSql column user.postCount: `pure` takes true or false',
+    'a non-boolean pure',
+  );
+  withPostCount({ sql: sqlOf, pure: false });
 });

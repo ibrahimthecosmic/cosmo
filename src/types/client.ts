@@ -760,21 +760,46 @@ export type CustomResolver<
 // `col`, the qualified column reference `$sql` builders get too (the
 // registry supplies the model's `RawColumnProp`s); it defaults to `never`
 // for the same reason.
+//
+// `pure: true` (B96) is the promise that the fragment's text depends on which
+// args are present, never on their values. The args then arrive as bound
+// parameters (`BoundArgs`) — interpolate them, never compute from them — and
+// a query over the column is served from the statement cache instead of
+// compiling fresh on every call.
 export type CustomSqlResolver<
   Args = never,
   Keys extends string = never,
   Props = never,
-> = {
-  /** `col(prop)` references one of the row's own columns, qualified to the
-   * alias cosmo gives its table — the spelling that stays correct inside a
-   * subquery whose table shares the column's name. */
-  sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): unknown;
-  /** The models whose tables the fragment reads beyond its own — a
-   * subquery, a join. A live query or cached read over the column is then
-   * invalidated by their writes too; a fragment that reads another table
-   * without naming it here goes stale on that table's writes. */
-  reads?: readonly Keys[];
-};
+> =
+  | {
+    /** `col(prop)` references one of the row's own columns, qualified to
+     * the alias cosmo gives its table — the spelling that stays correct
+     * inside a subquery whose table shares the column's name. */
+    sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): unknown;
+    /** The models whose tables the fragment reads beyond its own — a
+     * subquery, a join. A live query or cached read over the column is then
+     * invalidated by their writes too; a fragment that reads another table
+     * without naming it here goes stale on that table's writes. */
+    reads?: readonly Keys[];
+    pure?: false;
+  }
+  | {
+    sql(
+      sql: Sql,
+      args: BoundArgs<Args>,
+      col: (prop: Props) => Fragment,
+    ): unknown;
+    reads?: readonly Keys[];
+    /** The text depends on which args are present, never on their values:
+     * the args arrive as bound parameters and the compile is cached. */
+    pure: true;
+  };
+
+/** A pure expression's args (B96): each one a bound parameter for the
+ * fragment to interpolate. Its value is the call's, not the compile's, so
+ * nothing may be computed from it; a plain-object arg (a GeoJSON point)
+ * binds as its JSON text. */
+export type BoundArgs<Args> = { [K in keyof Args]: Fragment };
 
 type CustomArgsOf<Column> = NonNullable<Column> extends CustomTag<infer A> ? A
   : never;

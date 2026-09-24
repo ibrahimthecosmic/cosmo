@@ -676,6 +676,133 @@ test('cache: queries reaching a CustomSql column compile but are never stored', 
   assert(second.text.includes('char_length'), 'still executes the expression');
 });
 
+test('cache: a pure CustomSql expression caches, its args re-bound per call (B96)', () => {
+  const metadata: CosmoMetadata = structuredClone(METADATA);
+  (metadata.models.user.columns as Record<string, unknown>).nameScore = {
+    column: '',
+    pgType: 'int4',
+    decode: 'number',
+    nullable: false,
+    auto: false,
+    generated: false,
+    custom: 'sql',
+  };
+  let calls = 0;
+  const expression = (pure: boolean) => ({
+    pure,
+    sql: (sql: unknown, args: unknown, col: unknown) => {
+      calls++;
+      // An array stands in for a caller passing args that are no record.
+      const { weight, bias } = Array.isArray(args)
+        ? { weight: args[0] as never, bias: undefined }
+        : args as { weight: never; bias?: never };
+      const ref = (col as (prop: string) => Fragment)('name');
+      return bias === undefined
+        ? (sql as Sql)`char_length(${ref}) * ${weight}`
+        : (sql as Sql)`char_length(${ref}) * ${weight} + ${bias}`;
+    },
+  });
+  const schemaOf = (pure: boolean) =>
+    schemaFor(metadata, {
+      user: { expressions: { nameScore: expression(pure) } },
+    });
+  const schema = schemaOf(true);
+  const query = (weight: number, bias?: number) => ({
+    select: {
+      id: true,
+      nameScore: { args: bias === undefined ? { weight } : { weight, bias } },
+    },
+    where: { nameScore: { args: { weight }, gt: 10 } },
+    orderBy: { nameScore: { args: { weight: weight + 1 }, dir: 'desc' } },
+  });
+  // Shadow mode compiles fresh beside every hit and throws on any
+  // difference: the cached text with the next call's values is the fresh
+  // compile, exactly.
+  const cache = new StatementCache({ statements: 512, shadow: true });
+  const run = (q: Rec, s = schema, c = cache) =>
+    dispatched(
+      through(
+        c,
+        'user.findMany',
+        q,
+        (ctx: Ctx) => compileFindMany(ctx, s.models.user, q),
+        { schema: s },
+      ).statement,
+    );
+  const first = run(query(2));
+  const second = run(query(3));
+  assertEq(cache.stats.hits, 1, 'the second call hit');
+  assertEq(second.text, first.text, 'one statement text');
+  assertEq(second.params, [3, 3, 10, 4], 'the new args, bound in text order');
+  assert(
+    second.text.includes('char_length("t0"."name") * $1'),
+    `the arg is a placeholder: ${second.text}`,
+  );
+  // An arg spelled `undefined` is an absent one: the builder sees no value
+  // and the call shares the entry that leaves the key out.
+  const spelled = run({
+    select: { id: true, nameScore: { args: { weight: 5, bias: undefined } } },
+  });
+  const plain = run({
+    select: { id: true, nameScore: { args: { weight: 6 } } },
+  });
+  assertEq(spelled.text, plain.text, 'no bias branch, one statement');
+  assertEq(plain.params, [6], 'and the weight re-bound');
+  assertEq(cache.stats.hits, 2, 'the plain call hit the spelled one');
+  // Which args are present is shape: a new key is a new entry.
+  const biased = run(query(2, 5));
+  assert(biased.text.includes('+ $2'), 'the bias branch');
+  assertEq(cache.stats.size, 3, 'an entry of its own for the second arg set');
+  // (Values keep their default markers — sign, zero, one — like every
+  // recorded value: `bias: 1` would be an entry of its own.)
+  run(query(7, 4));
+  assertEq(cache.stats.hits, 3, 'which hits in turn');
+  const hits = cache.stats.hits;
+
+  // A plain-object arg is bound as its JSON text — the driver would send
+  // `[object Object]` — and re-bound the same way on a hit.
+  const doc = (bias: Rec) => ({
+    select: { id: true, nameScore: { args: { weight: 2, bias } } },
+  });
+  run(doc({ type: 'Point', coordinates: [1, 2] }));
+  const geo = run(doc({ type: 'Point', coordinates: [3, 4] }));
+  assertEq(
+    geo.params,
+    [2, '{"type":"Point","coordinates":[3,4]}'],
+    'JSON text, from the hit',
+  );
+  assertEq(cache.stats.hits, hits + 1, 'it was a hit');
+
+  // Not pure: the same queries compile fresh every time (a client's cache
+  // serves one schema, so this one gets its own).
+  const impure = new StatementCache({ statements: 512, shadow: true });
+  run(query(2), schemaOf(false), impure);
+  run(query(2), schemaOf(false), impure);
+  assertEq(
+    impure.stats,
+    { hits: 0, compiles: 2, bypasses: 2, size: 0 },
+    'an impure expression bypasses',
+  );
+
+  // Args that are not a plain object have no per-key paths to bind by:
+  // the builder gets the raw value and the compile bypasses.
+  calls = 0;
+  const bypasses = cache.stats.bypasses;
+  const odd = run({ select: { id: true, nameScore: { args: [2] } } });
+  assertEq(odd.params, [2], 'the raw value, bound as before');
+  assertEq(calls, 1, 'compiled once');
+  assertEq(cache.stats.bypasses, bypasses + 1, 'and not stored');
+  // No args at all is no value to depend on: the compile is kept.
+  const argless = { select: { id: true, nameScore: true } };
+  const size = cache.stats.size;
+  assertThrowsMessage(
+    () => run(argless),
+    'undefined',
+    'this builder needs its weight',
+  );
+  assertEq(cache.stats.size, size, 'a failed compile stores nothing');
+});
+
 test('cache: an uncanonical query (function inside) bypasses', () => {
   const cache = new StatementCache({ statements: 512, shadow: false });
   const query = { select: { id: true }, where: { id: 1 }, note: () => 1 };
