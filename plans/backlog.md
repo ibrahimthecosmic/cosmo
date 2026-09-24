@@ -78,6 +78,38 @@ membership). Found on the way: **B90**, and its follow-up **B93**.
   is exactly `'199.200'`. Guide: `docs/from-prisma.md` "Update payloads"; specs:
   `mutation-payloads.md`, `scalars.md`.
 
+### B92 — an include plus its own `_count` floored the child table (landed 2026-09-25)
+
+- **Seen:** `subscription-membership.md`'s single-scope rule, whose Decisions
+  row deferred "the shared-parent proof for `include + _count` until data
+  demands". The shape — the latest few children and their total — is among the
+  commonest list queries, and two scopes on the child table dropped it to the
+  floor: every child write anywhere refreshed every such subscription. Pinned as
+  such in `membership_test.ts` ("a table read by two scopes").
+- **Proof:** the embed and a **projected** `_count` read the child table through
+  the same join from the same parent rows, so a child outside those parents'
+  keys is in neither; the membership conjunct and a root pin's propagation bound
+  both. Their own `where`s bound only themselves, so both drop. Not shared: a
+  `_count` in `where` / `orderBy` (reads every candidate row's children), a
+  through relation (join rows the proof has not covered), polymorphic arms.
+- **Fix:** `footprint.ts#sharesEmbedScope` (direct `hasMany`); a projected
+  `_count` of a relation the same level embeds compiles with
+  `relationJoin(…, countScope: false)` — its columns still join the read set —
+  and `extractLiveEquality` counts the pair as one reference carrying only the
+  propagated join key.
+- **Pins:** unit (`footprint_test.ts`) — the old floor pin now expects the join
+  key only (both `where`s dropped), `_count: true` beside the embed shares, a
+  through embed + count stays at the floor; scopes: projected `_count` 1, lone
+  `_count` 1, `_count` filter 2, `_count` order 2, through 2. E2e
+  (`membership_test.ts`) — include + `_count` silent on a child of an outside
+  parent and refreshing embed and count together on an in-set child; the floor
+  role moved to a `_count` filter, which still refreshes. The silence assertion
+  fails with the source change reverted. `live_test.ts` "include precision" had
+  pinned the floor the same way (a pinned root's include + `_count` refreshed by
+  another author's article); it now expects silence there and a refresh on the
+  root's own. Spec: `subscription-membership.md` "Include plus its `_count`";
+  guide: `docs/live-queries.md` "What triggers a refresh".
+
 ### B93 — a `CustomSql` fragment cannot name its own row inside a subquery (open)
 
 - **Seen:** writing B90's guide example. An expression names its own columns

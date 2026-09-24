@@ -5,7 +5,7 @@
 // only where — they are provably extractable. Doubt at any point degrades
 // to the broader level: the invalidation invariant is "never
 // under-invalidate", so extraction has the proof obligation, not the floor.
-import type { ColumnMeta } from '../types/metadata.ts';
+import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import { columnOf } from './schema.ts';
 import type { KeySource, RowPlan } from './decode.ts';
@@ -316,8 +316,8 @@ function propagate(
 function relationEntries(
   model: RuntimeModel,
   level: Rec,
-): [string, Rec][] {
-  const entries: [string, Rec][] = [];
+): [string, Rec, 'embed' | 'count'][] {
+  const entries: [string, Rec, 'embed' | 'count'][] = [];
   const source = (level.select ?? level.include) as Rec | undefined;
   for (const [prop, value] of Object.entries(source ?? {})) {
     if (value === undefined) continue;
@@ -326,7 +326,7 @@ function relationEntries(
         // `_count: true` counts every list relation (compile.ts#buildCount).
         for (const [rel, meta] of Object.entries(model.meta.relations)) {
           if (meta.kind === 'hasMany' || meta.kind === 'hasManyThrough') {
-            entries.push([rel, {}]);
+            entries.push([rel, {}, 'count']);
           }
         }
         continue;
@@ -334,13 +334,29 @@ function relationEntries(
       const counted = (value as { select: Rec }).select;
       for (const [countProp, arg] of Object.entries(counted)) {
         if (arg === undefined) continue;
-        entries.push([countProp, arg === true ? {} : arg as Rec]);
+        entries.push([countProp, arg === true ? {} : arg as Rec, 'count']);
       }
     } else if (model.meta.relations[prop] !== undefined) {
-      entries.push([prop, value === true ? {} : value as Rec]);
+      entries.push([prop, value === true ? {} : value as Rec, 'embed']);
     }
   }
   return entries;
+}
+
+/** Whether a projected `_count` of this relation shares the embed's scope
+ * when the same level also embeds it (B92, specs/subscription-membership.md
+ * "Include plus its `_count`"). Both read the target through the same join
+ * from the same parent rows, so the hop's join-key conjuncts — root-pin
+ * propagation and the membership parent keys — bound the rows of both;
+ * neither side's own `where` bounds the other's, so those drop. Direct
+ * `hasMany` only: a through relation's count and embed reach the far table
+ * through join rows the membership proof has not been extended to, and a
+ * polymorphic relation's arms are data-dependent. A `_count` in `where` or
+ * `orderBy` reads every candidate row's children, not the result's, and is
+ * never shared — it is not a projection. */
+export function sharesEmbedScope(relation: RelationMeta): boolean {
+  return relation.kind === 'hasMany' && relation.through === undefined &&
+    relation.discriminator === undefined;
 }
 
 /** Equality conjuncts per table key for a live query: the root `where`, each
@@ -371,8 +387,35 @@ export function extractLiveEquality(
     query: Rec,
     rootPins: Map<string, Pin> | undefined,
   ): void => {
-    for (const [prop, sub] of relationEntries(level, query)) {
+    const entries = relationEntries(level, query);
+    // A relation this level both embeds and counts (projection only), on a
+    // hop whose scope the count shares: one reference, join-key conjuncts
+    // only (B92).
+    const embedded = new Set(
+      entries.filter(([, , kind]) => kind === 'embed').map(([prop]) => prop),
+    );
+    const shared = new Set(
+      entries
+        .filter(([prop, , kind]) =>
+          kind === 'count' && embedded.has(prop) &&
+          sharesEmbedScope(level.meta.relations[prop])
+        )
+        .map(([prop]) => prop),
+    );
+    for (const [prop, sub, kind] of entries) {
       const relation = level.meta.relations[prop];
+      if (shared.has(prop)) {
+        // The embed carries the reference and the propagation; the count
+        // adds nothing, and neither side's own where is kept.
+        if (kind === 'count') continue;
+        const target = schema.models[relation.target];
+        if (rootPins !== undefined) {
+          add(keyOf(target), propagate(rootPins, target, relation.pairs));
+        }
+        refer(keyOf(target));
+        walk(target, sub, undefined);
+        continue;
+      }
       if (relation.discriminator !== undefined) {
         for (const arm of Object.values(relation.discriminator.map)) {
           refer(keyOf(schema.models[arm]));

@@ -116,10 +116,49 @@ Membership rides the row surfaces (`findOne`, offset and cursor `findMany`);
   — the static conjunct is sound alone and identical in the common case, so
   there is no churn.
 - The **single-scope rule** stands: a table with more than one scope in the
-  footprint gets no conjuncts of any kind (`include` + `_count` on one table,
-  two includes of one table, self-relations).
+  footprint gets no conjuncts of any kind (two includes of one table,
+  self-relations, an include beside a `_count` filter or order on its relation).
+  An include plus its own **projected** `_count` is one scope — see below.
 - Emit suppression does not affect resync: a suppressed emit still resyncs (the
   comparison is on key sets, not payload hashes).
+
+### Include plus its `_count`
+
+_Added 2026-09-25 (B92)._
+`include: { Comments: { take: 3 }, _count: { select:
+{ Comments: true } } }` —
+the latest few children and how many there are — is among the commonest list
+shapes, and it used to put two scopes on the child table, so the single-scope
+rule floored it: every child write anywhere refreshed every such subscription.
+The proof the Decisions row deferred:
+
+- The embed and the count read the child table **through the same join from the
+  same parent rows** — the level's result rows. A child row whose join key is
+  not among those parents' keys is in neither the embedded rows nor the count,
+  before or after any change to it; so the **membership conjunct** (and a root
+  pin's first-hop propagation) bounds both, with the same soundness argument the
+  embed alone has, exposure window included.
+- The two sides' **own `where`s do not** bound each other: a comment the embed's
+  filter excludes still counts, and vice versa. In the shared case the table
+  keeps join-key conjuncts only; both `where`s drop
+  (`footprint.ts#extractLiveEquality`). Their columns stay in the level-2 read
+  set, so a change to them still marks.
+
+The rule, as built: a projected `_count` (in `select` / `include`, `true`
+included) of a relation the **same level also embeds** compiles its lateral
+without a scope of its own (`relationJoin`'s `countScope: false`, the
+polymorphic repeated-arm precedent), when the relation is a **direct `hasMany`**
+(`footprint.ts#sharesEmbedScope`). Not shared, and still floored when a second
+scope exists:
+
+- a `_count` in **`where`** or **`orderBy`** — it reads the children of every
+  candidate row, not of the result, so result-parent keys cannot bound it;
+- a **through** relation — its count and embed reach the far table through join
+  rows the proof has not been extended to;
+- a polymorphic relation — its arms' membership is data-dependent.
+
+A matching relay needs nothing new: it receives the same table registration, now
+with a conjunct where it used to get the floor.
 
 ### The cap
 
@@ -201,7 +240,7 @@ handling is unchanged.
 | Through far target | Join rows' far values, extra lateral           | Surviving target rows under-approximate (filters, windows, `limit 1`); join rows do not. |
 | i18n shadows       | Synthesized TableInfo, membership by parent FK | Translation edits are frequent in translated apps; identity makes them precise for free. |
 | Shadow eligibility | Level reads no translated prop in filters      | Filtering/ordering on the shadow lets an outside parent's translation move rows in.      |
-| Multi-scope tables | Single-scope rule kept                         | Provably safe; shared-parent proof for `include + _count` deferred until data demands.   |
+| Multi-scope tables | Single-scope rule kept                         | Provably safe. An include plus its projected `_count` is one scope (B92, proof above).   |
 | Opt-out            | `subscribe: { membership: false }`             | Same runtime-only pattern as `emitUnchanged`; matrix compares precise vs floor.          |
 | Race handling      | Issued→resynced ⇒ floor on membership tables   | Closes the snapshot/resync window with zero trie churn; queued refreshes stay precise.   |
 | Key source         | Raw rows via injected internals                | Independent of user projection, customs and tier-2 superset projection.                  |

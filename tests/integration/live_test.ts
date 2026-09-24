@@ -3371,9 +3371,10 @@ test('M4 live queries', async (t) => {
           await rev.next('data');
           rev.sub.destroy();
 
-          // Single-scope rule: an include plus its _count reference the
-          // table twice ⇒ floor; a lone _count keeps propagation and takes
-          // its own where; `_count: true` references every list relation.
+          // An include plus its own _count is one reference (B92): the
+          // pinned root's join key bounds both, so another author's article
+          // is silent; a lone _count keeps propagation and takes its own
+          // where; `_count: true` references every list relation.
           await syncStream();
           const twice = watch(
             client.user.findOne({
@@ -3416,13 +3417,15 @@ test('M4 live queries', async (t) => {
             countAll.next('data'),
           ]);
           await newArticle(2, 'm6-twice');
-          await twice.next('data');
+          await twice.quiet('data', 250, 'include + _count: other author');
           await counted.quiet('data', 250, 'count: other author');
           await countAll.quiet('data', 250, 'count-all: other author');
           const countAllRefresh = countAll.next('data');
+          const twiceRefresh = twice.next('data');
           await newArticle(1, 'm6-not-hello');
           await counted.quiet('data', 250, 'count: nested slug miss');
           await countAllRefresh;
+          await twiceRefresh;
           await admin`update articles set tags = '{m6}' where id = 1`;
           await counted.next('data');
           for (const w of [twice, counted, countAll]) w.sub.destroy();

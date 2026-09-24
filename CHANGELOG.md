@@ -4,6 +4,14 @@
 
 ### Added
 
+- **A live query that includes a relation and its `_count` is no longer
+  refreshed by every child write** (B92).
+  `include: { Comments: { take: 3 }, _count: { select: { Comments: true } } }`
+  used to read the child table as two scopes, which dropped it to table-level
+  matching: a comment anywhere refreshed every such subscription. The embed and
+  its count read the children of the same parent rows, so they now share the
+  parent-key narrowing the embed alone has. A `_count` in `where` or `orderBy`,
+  and a through relation's count, keep table-level matching.
 - **`Decimal` columns take the atomic update ops** (B91):
   `data: { balance: { increment: '0.10' } }`, with `decrement`, `multiply` and
   `divide` beside it. Operands are decimal strings like the values, and Postgres

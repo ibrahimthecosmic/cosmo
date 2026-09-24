@@ -47,7 +47,12 @@ import {
   tsQuery,
   vectorDistance,
 } from './where.ts';
-import { levelReadsShadow, recordTable, tableKey } from './footprint.ts';
+import {
+  levelReadsShadow,
+  recordTable,
+  sharesEmbedScope,
+  tableKey,
+} from './footprint.ts';
 import {
   type CustomExec,
   type Decoder,
@@ -426,11 +431,15 @@ function buildProjection(
   }
 
   if (selection.count !== undefined) {
+    // A count of a relation this level also embeds shares the embed's
+    // footprint scope (B92, footprint.ts#sharesEmbedScope).
+    const embedded = new Set(selection.relations.map(({ prop }) => prop));
     const count = buildCount(
       ctx,
       scope,
       selection.count.arg,
       selection.count.at,
+      embedded,
     );
     projection.laterals.push(...count.laterals);
     if (transport === 'native') {
@@ -669,6 +678,7 @@ function countLateral(
   prop: string,
   arg: unknown,
   at: Path,
+  embedded: ReadonlySet<string>,
 ): { lateral: Fragment; expr: Fragment } {
   const { sql } = ctx;
   const relation = scope.model.meta.relations[prop];
@@ -685,6 +695,7 @@ function countLateral(
     scope,
     relation,
     relation.target,
+    !(embedded.has(prop) && sharesEmbedScope(relation)),
   );
   const filter = arg === true ? undefined : arg as Rec;
   const preds: Fragment[] = [joined];
@@ -711,6 +722,7 @@ function buildCount(
   scope: Scope,
   arg: unknown,
   at: Path,
+  embedded: ReadonlySet<string>,
 ): { laterals: Fragment[]; entries: CountEntry[] } {
   const laterals: Fragment[] = [];
   const entries: CountEntry[] = [];
@@ -733,7 +745,7 @@ function buildCount(
       ...at,
       'select',
       prop,
-    ]);
+    ], embedded);
     laterals.push(lateral);
     entries.push({ name: prop, alias: `__cnt_${prop}`, expr });
   }
