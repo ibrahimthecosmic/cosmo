@@ -12,6 +12,27 @@ comes after the milestones.
 
 ## Found cutting v0.10.1 (2026-09-24)
 
+### B87 — `relay_ha_preference_test.ts` "another database role" step flaked on Node
+
+- **Seen:** the Node suite during B86's gate (PG 18, 2026-09-24), 1127/1129:
+  `a relay under another database role is seen, never preferred` failed with
+  `assertion failed: once per peer, not once per poll: 2`
+  (`tests/integration/relay_ha_preference_test.ts:622`). The file alone passed
+  3/3 on Node right after; the Deno coverage run before it was green. B86
+  touches no relay code.
+- **What the assertion counts:** every line in the shared `logs` array (all the
+  set's relays log into it) that names the leader and says "runs as another
+  database role". `Supervisor.unreadable` (`src/cli/relay.ts:306`) dedupes per
+  process, so two lines mean two processes said it.
+- **Hypothesis, unverified:** `summarizePeers` (`src/relay/preference.ts`) marks
+  a peer `readable` only when one of its sessions has a non-null age
+  (`now() - state_change`). A **same-role** relay can also read null for a
+  moment (a session whose `state_change` is not yet set), so a set member logs
+  the "another role" warning about the leader once, beside the outsider's line.
+  If so, the product bug is a false warning, not only a test race. Next step:
+  log which relay wrote each matching line in the test, then rerun the step
+  alone under jitter until it reproduces.
+
 ### B86 — on a fresh database, `migrate` pulls before the tenant-key identities exist (landed 2026-09-24)
 
 - **What a user hits:** following `examples/tasks/README.md` from scratch,
