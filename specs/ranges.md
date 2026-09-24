@@ -37,10 +37,15 @@ positional operators and a distinct `containsElement`.
 
 ## Non-goals
 
-- **No multirange columns** (`int4multirange`, …, Postgres 14+) — a second
-  column family this spec deliberately defers until there is demand.
+- **No multirange columns** (`int4multirange`, …, Postgres 14+) — _closed
+  2026-09-25_. `pull` already maps them to the `Opaque` pass-through
+  (`Opaque<'int4multirange'>`: text-carried, identity filters, an optional codec
+  — `extensible-scalars.md`), and `where.$sql` spells `&&` / `@>` against them.
+  A first-class family would also exist only on 14+, above the supported floor
+  of 13. Reopen on a user asking for typed multirange operators.
 - **No bound-comparison filters** (`{ period: { lower: { gte: … } } }` compiling
-  to `lower(col)`) — deferred; `$execute` covers the rare need.
+  to `lower(col)`) — _closed 2026-09-25_: the positional operators already are
+  bound comparisons, and better ones. See "Bound filters" below.
 - **No plain-value shorthand** (the Bytes/geo stance): a naked bounds object has
   no single obvious predicate — `eq`? `overlaps`? `contains`? — so the operator
   name is required.
@@ -247,10 +252,32 @@ through the `Booking` model in `tests/models.ts`.
 | Identity quartet  | Included                                      | Range equality is honest — Postgres canonicalizes before comparing (unlike geometry's serialized-form `=` trap).                                                     |
 | `containsElement` | Separate operator                             | Overloading `contains` would union the argument and blur which query was written.                                                                                    |
 | Positional four   | Included                                      | Native, index-supported, and the scheduling queries they serve (`&<` "ends before") are the feature's second-most-common use.                                        |
-| Multiranges       | Deferred                                      | A second column family; deferred until there is demand.                                                                                                              |
-| Bound filters     | Deferred                                      | `lower(col)`-style filters are expressible via `$execute`; a typed spelling waits for demand.                                                                        |
+| Multiranges       | Closed: `Opaque` pass-through                 | `pull` maps them already; `$sql` spells their operators; a typed family would be 14+ only, above the floor.                                                          |
+| Bound filters     | Closed: the positional operators              | `notExtendsLeft: [X,)` is "starts at or after X", and respects the bound's inclusivity where `lower(col) >= X` does not (probed).                                    |
 | Plain sort        | Allowed                                       | Postgres btree-orders ranges meaningfully (lower, then upper) — no geo-style trap to type away.                                                                      |
 | Shorthand         | None                                          | The Bytes/geo stance — no single obvious predicate for a naked bounds object.                                                                                        |
+
+## Bound filters
+
+_Settled 2026-09-25._ A comparison on one bound is a positional operator against
+an open-ended range — no new syntax:
+
+| Question                  | Spelling                                                   |
+| ------------------------- | ---------------------------------------------------------- |
+| starts at or after X      | `notExtendsLeft: { lower: X, upper: null }`                |
+| starts after X            | `notExtendsLeft: { lower: X, upper: null, bounds: '()' }`  |
+| ends at or before X       | `notExtendsRight: { lower: null, upper: X, bounds: '(]' }` |
+| ends before X (exclusive) | `notExtendsRight: { lower: null, upper: X }`               |
+| entirely before / after X | `strictlyLeft` / `strictlyRight` with the same shapes      |
+
+They are the better spelling, not only the available one: `&>` and `&<` compare
+**bounds**, inclusivity included, where `lower(col)` compares a raw value.
+Probed on Postgres: for `(12:00, 03:00]`, `lower(x) > '12:00'` is false — the
+stored value equals 12:00 — while `x &> '(12:00,)'` is true, because the range
+does start after 12:00. An unbounded side extends everywhere and the empty range
+nowhere, so neither matches a bound comparison, as `lower()`'s `NULL` would not
+either. `lower_inf` / `upper_inf` / `isempty` tests are `where.$sql`. The e2e
+pins the first rows of the table against the fixture (`read_test.ts`).
 
 ## Edge cases
 
@@ -266,10 +293,11 @@ through the `Booking` model in `tests/models.ts`.
   (`{ price: null }` on `Booking`) — not rejected, and not a range-specific
   concern either way: it's the pre-existing `UpdatePayload` behavior for _every_
   plain nullable scalar.
-- **`ScalarList` of a range** (`tstzrange[]` columns): unspellable —
-  `ScalarList`'s `PGScalar` bound rejects object carriers, exactly as with geo
-  types. Acceptable loss; revisit on demand. Range-shaped objects inside
-  `Json<Shape>` are just JSON — `JsonOperators`, no range filtering.
+- **`ScalarList` of a range** (`tstzrange[]` columns): not a `ScalarList` — its
+  `PGScalar` bound rejects object carriers, exactly as with geo types — so
+  `pull` maps the column to `Opaque<'tstzrange[]'>` (text-carried, identity
+  filters, an optional codec). _Closed 2026-09-25_ on that. Range-shaped objects
+  inside `Json<Shape>` are just JSON — `JsonOperators`, no range filtering.
 - **`PartitionKey<TstzRange>`** is type-legal; Postgres range-partitions on the
   column's btree order, and a range predicate on the key is the typical
   `pruned: true` filter.
@@ -300,7 +328,9 @@ through the `Booking` model in `tests/models.ts`.
   into `RangeValue` objects on read and serialize the reverse on write — the
   type layer only fixes the object shape.
 - Range functions as expressions (`lower()`, `upper()`, `range_merge()`, range
-  arithmetic) aren't modeled — the same function-expression gap every family
-  notes; revisit if/when expression support lands.
+  arithmetic) aren't operators — _closed 2026-09-25_: the expression support
+  this waited on exists. A `CustomSql` column (`custom-columns.md`) —
+  `periodStart: CustomSql<Date>` over `lower(period)` — selects, filters and
+  orders with its value type's operators.
 - DDL emission (GiST indexes, `EXCLUDE USING gist` constraints — the killer
   feature pairing) is migration-tooling territory, not this spec's.

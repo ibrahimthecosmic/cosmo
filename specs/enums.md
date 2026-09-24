@@ -43,8 +43,9 @@ arbitrary strings where a member is required.
   migration-tooling territory, not this spec's.
 - No comparison operators (`lt`/`gt`): Postgres does order enums (by declaration
   position) and comparison filters would be implementable, but "status <
-  Published" is a riddle, not a query. `orderBy` covers the real use (sorting);
-  revisit only on demand.
+  Published" is a riddle, not a query. `orderBy` covers the real use (sorting),
+  and `in` spells a range of members by naming them — which also survives a
+  member being inserted mid-order. _Closed 2026-09-25._
 - No `Enum` inside `Json` shapes or `ScalarList` element positions — see Edge
   cases.
 

@@ -22,7 +22,10 @@ includes (Prisma has only relation `_count`, which cosmo has; `groupBy` on the
 child), argless `CustomSql` aggregation (a generated column), enum comparisons
 and read-only transaction typing (rejected on grounds that still hold). Worth
 building: **B91** (`Decimal` update ops) and **B92** (`include` + `_count`
-membership). Found on the way: **B90**, and its follow-up **B93**.
+membership). Found on the way: **B90**, and its follow-up **B93**. The closures
+landed in the specs themselves (each deferral now says _closed 2026-09-25_ and
+what covers it); `ranges.md` gained a "Bound filters" table, probed on Postgres
+and pinned in `read_test.ts`.
 
 ### B90 — a fragment that reads another table left live queries stale (landed 2026-09-25)
 

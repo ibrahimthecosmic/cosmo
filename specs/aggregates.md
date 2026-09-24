@@ -466,6 +466,10 @@ operator objects and survive the widening.
 - SQL generation for filtered relation `_count` (LATERAL vs correlated subquery)
   and HAVING pushdown are runtime query-builder concerns, not typed here.
 - Aggregates inside nested relation reads (`include: { Comments: { _avg: … } }`)
-  are not modeled — a much larger join surface; revisit if demanded.
+  are not modeled — _closed 2026-09-25_. Prisma's only nested aggregate is the
+  relation `_count`, which cosmo has (select, where, orderBy); anything else is
+  a `groupBy` on the child keyed by the parent's FK (live-capable), or a
+  `CustomSql` column over a subquery that names its `reads` (B90) when it must
+  ride the parent row.
 - `subscribe` semantics for aggregate/groupBy are unchanged, owned by
   `subscriptions.md`.

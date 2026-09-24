@@ -59,8 +59,9 @@ Row locks inside a transaction (`lock` on `findOne` / `findMany`) are
   callback's client to `ReadonlyModelClient`s. Rejected — the callback parameter
   precedes the options argument, so its contextual type would need inference
   from a later argument; the ergonomic cost of options-first for every plain
-  transaction outweighs catching writes the database rejects anyway. Revisit
-  only with evidence.
+  transaction outweighs catching writes the database rejects anyway (Postgres
+  raises `25006`, which reaches the caller as the driver's error with that
+  code). _Closed 2026-09-25_ on those grounds.
 - **No `maxWait`, no whole-transaction `timeout`** (Prisma has both). `maxWait`
   is pool-acquire tuning, which belongs to the driver's own pool settings; a
   total-elapsed budget is `signal: AbortSignal.timeout(ms)`, which the platform
