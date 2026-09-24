@@ -233,8 +233,9 @@ client.article.create({ data: { deletedAt: new Date() /* … */ } }); // not wri
   branch ⇒ with live-scoped uniques the create succeeds, leaving a deleted and a
   live row sharing the key (legal by design). With `withDeleted: true` the
   update branch fires on the deleted row (no implicit restore).
-- **Singular delete/restore no-match** follows mutations.md: reject, typed error
-  TBD there; includes rows hidden by the visibility default.
+- **Singular delete/restore no-match** follows mutations.md: it rejects with
+  `NotFoundError` (`errors.md`), whose message names the visibility default — a
+  row that default hides counts as missing.
 - **`connect` targets live rows only**: connecting a deleted row is a runtime
   not-found; no `withDeleted` inside `connect` — restore first.
 - **Cursor anchored on a row that gets soft-deleted** behaves like the
@@ -266,5 +267,6 @@ client.article.create({ data: { deletedAt: new Date() /* … */ } }); // not wri
 - Cascade/propagation config stays out (product decision). First-class revision
   capture / `restore(revisionId)` was cut from the roadmap — "Revision is just a
   table" (see `tests/models.ts`) is the supported modeling.
-- Typed error objects for restore conflicts/no-match are owned with the rest of
-  the error surface by specs/mutations.md's open question.
+- Typed errors for restore come from the general surface (`errors.md`): no match
+  is `NotFoundError`, and a restore into a unique conflict is
+  `UniqueViolationError`, whose `props` name the colliding key.

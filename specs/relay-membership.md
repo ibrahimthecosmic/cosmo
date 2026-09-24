@@ -423,20 +423,34 @@ table means membership is doing its job.
 
 ## Out of scope / future work
 
-- **Suppressing exposure marks.** The relay sends them because it cannot know
-  who is exposed. An app could say so — an unacknowledged `exposed: false` hint
-  that the relay may act on only while it holds it, with the acknowledged
-  registration still the thing that closes the window. Worth it only if the
-  marks are ever measured to matter.
+- **Suppressing exposure marks — closed on its numbers** (2026-09-25). The relay
+  sends them because it cannot know who is exposed; an app could say so, with an
+  unacknowledged `exposed: false` hint the relay acts on only while it holds it.
+  `bench/sizes.ts` "Exposure marks" priced what that would save: an exposure
+  mark is the frame an ordinary mark would be, **97 bytes** against 88, and one
+  per transaction per app whatever the rows — against 1,156 for the row images
+  the table sent before its key sets moved to the relay. Dropping it is a lookup
+  in the app's exposed set. So a hint would save the same thing relay-side
+  coalescing would have — a small frame, no matching, no refresh — for a
+  protocol addition whose correctness rests on the relay honouring it only while
+  it is current. Reopen with coalescing, for a deployment where frame count is
+  the bottleneck.
 - **Membership for relation filters and relation aggregates** (`some` / `none` /
-  `every`, `_count`): out of scope app-side too (`subscription-membership.md`),
-  and for the same reason.
-- **A cross-app key-set union.** Twelve instances whose parents _nearly_ agree
-  hold twelve registrations, and the relay could notice that two of them differ
-  by one key and match the union once, narrowing per app. The delta above makes
-  the resyncs cheap, not the registrations few — but it trades precision for a
-  match, and it is speculative until a deployment shows the registrations
-  themselves are what cost.
+  `every`, `_count`) — **closed with the app side**. The relay carries only the
+  key sets the app computes, and `subscription-membership.md` rules these out
+  there; the relay has nothing to add until the app has something to send.
+  (B92's `include` + `_count` narrowing is the one `_count` the app does narrow,
+  and it travels as an ordinary membership conjunct.)
+- **A cross-app key-set union — parked on its counter** (2026-09-25). Twelve
+  instances whose parents _nearly_ agree hold twelve registrations, and the
+  relay could notice that two of them differ by one key and match the union
+  once, narrowing per app. The delta above makes the resyncs cheap, not the
+  registrations few, and each registration is already bounded by
+  `membershipCap`. **Reopen when** `cosmo_relay_membership_registrations` runs
+  close to `cosmo_relay_subscriptions` — nearly every subscription holding a
+  registration of its own, nothing deduplicated — **and** the `mode` group of
+  `bench/relay_bench.ts` puts that many registrations' match in the relay's
+  critical path. The saving is match time, never wire bytes.
 
 ## Runtime notes
 

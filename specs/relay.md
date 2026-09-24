@@ -698,8 +698,12 @@ scraper's cardinality for a number only ever read as a maximum, which
   reset is correct over-invalidation, so the trade is a crash-safe on-disk ring
   against one refresh burst for apps that were already behind. Reopen if a
   deployment shows those resets mattering (`relay-ha.md` "Out of scope").
-- **Browser consumers**: a per-user authorization layer (which tables, which
-  rows) that a shared bearer token cannot provide.
+- **Browser consumers — closed 2026-09-25, not deferred.** The authorization
+  layer they would need (which tables, which rows, per user) is not a relay
+  feature waiting to be built: cosmo is backend-only (`README.md` "Settled
+  decisions", item 4), so a browser never holds a connection to anything cosmo
+  runs. The Non-goal above stands, and an app that wants to push changes to
+  browsers does it from its own `Subscription`s, behind its own authorization.
 - ~~**Prometheus exposition** on `/metrics` behind an `Accept` header~~ and
   ~~**a kick endpoint** over `Relay.disconnect`~~ — both **landed 2026-09-16**
   ("Endpoints" and "Prometheus", above), with the step-down endpoint
