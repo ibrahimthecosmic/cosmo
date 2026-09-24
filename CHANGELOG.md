@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A project's first `cosmo migrate` no longer sends it to the wrong fix when
+  `subscription.tenantKey` is set** (B86). The identity indexes
+  `subscription-setup` creates are not in `migrations/`, so on a fresh database
+  the hand-off's `pull` ran before they existed: it dropped the `(pk…, key)`
+  unique from `models.base.ts`, and `generate --check` then called the artifact
+  stale and advised `cosmo generate`, baking the gap in. When a table still
+  lacks that identity, `migrate` now names it and skips the check: run
+  `cosmo subscription-setup`, then `cosmo pull` and `cosmo generate`.
+  `examples/tasks`' README runs its steps in that order.
+
 ## v0.10.1 — 2026-09-24
 
 The first Postgres version sweep: the suite run on every major the README

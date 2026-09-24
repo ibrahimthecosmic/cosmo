@@ -12,7 +12,7 @@ comes after the milestones.
 
 ## Found cutting v0.10.1 (2026-09-24)
 
-### B86 — on a fresh database, `migrate` pulls before the tenant-key identities exist
+### B86 — on a fresh database, `migrate` pulls before the tenant-key identities exist (landed 2026-09-24)
 
 - **What a user hits:** following `examples/tasks/README.md` from scratch,
   `pnpm run migrate` ends by calling `src/cosmo.metadata.json` stale ("re-run
@@ -49,6 +49,23 @@ comes after the milestones.
   provisions ("run `cosmo subscription-setup`, then `cosmo pull`"); (c) at least
   fix the README order to migrate → setup → pull → generate. (b) + (c) are the
   cheap, privilege-neutral pair.
+- **Landed as (b) + (c).** `afterMigrate` asks, after the pull and the
+  publication reconcile, which tables `subscription-setup --tenant-key` would
+  still change (`subscription.ts#pendingTenantKey`, the same per-table decision
+  `provisionTenantKey` now reads through `tenantKeySkip`). When any would, it
+  skips `generate --check` and prints one line naming them
+  (`public.labels, public.tasks` in the tasks example) and the order that closes
+  the gap: `subscription-setup`, then `pull` and `generate`. Skipping, not
+  annotating: a "stale — re-run generate" verdict beside a line saying the
+  opposite is two instructions, and the verdict on an unprovisioned schema
+  carries nothing the check after `pull` will not. The pull itself still runs
+  (step 8's contract, and it is the database's truth); the example README now
+  runs migrate → setup → pull → generate. (a) stays out: provisioning is
+  `subscription-setup`'s operator step. Verified on the tasks example from this
+  checkout on a fresh PG 18 database — the message names `labels` and `tasks`,
+  and after setup → pull the tree is clean and `generate --check` reads current.
+  The e2e step fails without the fix. The `$verify()` question answers itself:
+  `src/client/verify.ts` compares relations, columns and types, never indexes.
 
 ## The Postgres version sweep (assessment 2026-09-23)
 

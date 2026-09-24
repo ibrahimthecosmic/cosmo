@@ -851,6 +851,68 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
     );
 
     await t.step(
+      'tenant-key identities still to provision name setup, not generate (B86)',
+      async () => {
+        // The identity index is subscription-setup's, not a migration's:
+        // the first migrate of a tenant-scoped table pulls before it
+        // exists, and a check would call the artifact stale and send the
+        // developer to `generate` — baking the missing unique in.
+        writeConfig({ ...config, subscription: { tenantKey: 'workspace_id' } });
+        const L = '20260301000395_projects.sql';
+        write(
+          L,
+          'CREATE TABLE projects (id serial PRIMARY KEY, workspace_id int NOT NULL, name text NOT NULL);',
+        );
+        const result = await run([]);
+        assert(result.code === 0, `apply: ${result.err}\n${result.out}`);
+        assertContains(result.out, `applied ${L}`);
+        assertContains(result.out, 'cosmo pull: ');
+        assertContains(
+          result.out,
+          'cosmo migrate: public.projects: no tenant-key replica identity yet (subscription.tenantKey = workspace_id)',
+        );
+        assertContains(
+          result.out,
+          'run `cosmo subscription-setup`, then `cosmo pull` and `cosmo generate`',
+        );
+        assert(
+          !result.out.includes('cosmo generate --check:'),
+          'no verdict on the unprovisioned schema',
+        );
+        const base = () =>
+          readFileSync(join(dir, 'src/models.base.ts'), 'utf8');
+        assert(!base().includes('projectsCosmoRi'), 'pulled without it');
+
+        // The order the message names closes the gap, and the next
+        // migrate's check reads current.
+        const setup = await runCli(['subscription-setup'], { cwd: dir, env });
+        assert(setup.code === 0, `subscription-setup: ${setup.err}`);
+        assertContains(
+          setup.out,
+          'public.projects → REPLICA IDENTITY USING INDEX projects_cosmo_ri',
+        );
+        const pull = await runCli(['pull'], { cwd: dir, env });
+        assert(pull.code === 0, `pull: ${pull.err}`);
+        assertContains(base(), 'projectsCosmoRi');
+        const generated = await runCli(['generate'], { cwd: dir, env });
+        assert(generated.code === 0, `generate: ${generated.err}`);
+        const M = '20260301000396_projects_data.sql';
+        write(
+          M,
+          `INSERT INTO projects (workspace_id, name) VALUES (1, 'b86');`,
+        );
+        const after = await run([]);
+        assert(after.code === 0, `apply: ${after.err}\n${after.out}`);
+        assert(
+          !after.out.includes('no tenant-key replica identity'),
+          'nothing left to provision',
+        );
+        assertContains(after.out, 'cosmo.metadata.ts is current');
+        writeConfig(config);
+      },
+    );
+
+    await t.step(
       'hand-off variants: --no-pull, no base configured, no entry, generate failure',
       async () => {
         const E = '20260301000400_e.sql';

@@ -436,11 +436,57 @@ function tenantTables(sql: Sql, column: string): Promise<TenantTable[]> {
   `;
 }
 
-/** The USING INDEX rules Postgres enforces (unique, non-partial, plain
- * columns, all NOT NULL) hold by construction for the index we create; the
- * one input to check is the tenant column's nullability. Every table is
- * reported — provisioned, already done, or skipped with the reason — never
- * silently. */
+/** Why `subscription-setup` leaves `t` as it is — the log line — or
+ * undefined when it would provision the identity. The USING INDEX rules
+ * Postgres enforces (unique, non-partial, plain columns, all NOT NULL) hold
+ * by construction for the index we create; the one input to check is the
+ * tenant column's nullability. */
+function tenantKeySkip(t: TenantTable, column: string): string | undefined {
+  const name = `${t.schema}.${t.table}`;
+  const indexName = `${t.table}_cosmo_ri`;
+  if (t.ident === 'f') {
+    return `cosmo subscription-setup: ${name}: left alone (REPLICA IDENTITY FULL already exposes ${column})`;
+  }
+  if (t.pk.length === 0) {
+    return `cosmo subscription-setup: ${name}: skipped — no primary key (REPLICA IDENTITY USING INDEX needs a unique NOT NULL key)`;
+  }
+  if (!t.notNull) {
+    return `cosmo subscription-setup: ${name}: skipped — ${column} is nullable (ALTER TABLE ${name} ALTER COLUMN ${column} SET NOT NULL first)`;
+  }
+  if (t.pk.includes(column)) {
+    return t.ident === 'd'
+      ? `cosmo subscription-setup: ${name}: primary key already contains ${column} — the default identity exposes it`
+      : `cosmo subscription-setup: ${name}: skipped — primary key contains ${column} but the identity is ${
+        t.ident === 'n' ? 'NOTHING' : `USING INDEX ${t.riIndex}`
+      }; ALTER TABLE ${name} REPLICA IDENTITY DEFAULT restores it`;
+  }
+  if (t.hasIndex && t.riIndex === indexName) {
+    return `cosmo subscription-setup: ${name}: already provisioned (REPLICA IDENTITY USING INDEX ${indexName})`;
+  }
+  return undefined;
+}
+
+/** The tables `subscription-setup --tenant-key <column>` would still change,
+ * schema-qualified — what `migrate`'s hand-off reads before trusting a pull
+ * it just made (backlog B86): until the identity index exists, `pull` cannot
+ * see the `(pk…, column)` unique it adds. */
+export async function pendingTenantKey(
+  url: string,
+  column: string,
+): Promise<string[]> {
+  const sql = postgres(url, { prepare: false });
+  try {
+    const tables = await tenantTables(sql, column);
+    return tables
+      .filter((t) => tenantKeySkip(t, column) === undefined)
+      .map((t) => `${t.schema}.${t.table}`);
+  } finally {
+    await sql.end();
+  }
+}
+
+/** Every table is reported — provisioned, already done, or skipped with the
+ * reason — never silently. */
 async function provisionTenantKey(
   sql: Sql,
   column: string,
@@ -452,42 +498,13 @@ async function provisionTenantKey(
     return;
   }
   for (const t of tables) {
+    const skip = tenantKeySkip(t, column);
+    if (skip !== undefined) {
+      log(skip);
+      continue;
+    }
     const name = `${t.schema}.${t.table}`;
     const indexName = `${t.table}_cosmo_ri`;
-    if (t.ident === 'f') {
-      log(
-        `cosmo subscription-setup: ${name}: left alone (REPLICA IDENTITY FULL already exposes ${column})`,
-      );
-      continue;
-    }
-    if (t.pk.length === 0) {
-      log(
-        `cosmo subscription-setup: ${name}: skipped — no primary key (REPLICA IDENTITY USING INDEX needs a unique NOT NULL key)`,
-      );
-      continue;
-    }
-    if (!t.notNull) {
-      log(
-        `cosmo subscription-setup: ${name}: skipped — ${column} is nullable (ALTER TABLE ${name} ALTER COLUMN ${column} SET NOT NULL first)`,
-      );
-      continue;
-    }
-    if (t.pk.includes(column)) {
-      log(
-        t.ident === 'd'
-          ? `cosmo subscription-setup: ${name}: primary key already contains ${column} — the default identity exposes it`
-          : `cosmo subscription-setup: ${name}: skipped — primary key contains ${column} but the identity is ${
-            t.ident === 'n' ? 'NOTHING' : `USING INDEX ${t.riIndex}`
-          }; ALTER TABLE ${name} REPLICA IDENTITY DEFAULT restores it`,
-      );
-      continue;
-    }
-    if (t.hasIndex && t.riIndex === indexName) {
-      log(
-        `cosmo subscription-setup: ${name}: already provisioned (REPLICA IDENTITY USING INDEX ${indexName})`,
-      );
-      continue;
-    }
     const columns = [...t.pk, column];
     if (!t.hasIndex) {
       await sql`CREATE UNIQUE INDEX ${sql(indexName)} ON ${sql(t.schema)}.${
