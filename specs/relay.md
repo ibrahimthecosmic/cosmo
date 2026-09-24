@@ -31,10 +31,12 @@ emit and durable-slot contracts untouched:
    relay the way it reconnects to Postgres today: one `error` per outage, a
    reset only when history is genuinely gone.
 
-The relay is a transport, not an index. It knows which tables each connection
-watches and nothing about queries; the trie, share groups and refresh logic stay
-in the app (`subscription-index.md`). Moving matching into the relay is recorded
-as future work, not built.
+In this spec the relay is a transport, not an index. It knows which tables each
+connection watches and nothing about queries; the trie, share groups and refresh
+logic stay in the app (`subscription-index.md`). Matching inside the relay is a
+second, opt-in fan-out mode specified on its own in
+[`relay-matching.md`](relay-matching.md); this spec's `tx` frame stays the
+default and the fallback.
 
 ## Goals
 
@@ -673,8 +675,8 @@ scraper's cardinality for a number only ever read as a maximum, which
 
 ## Out of scope / future work
 
-- **Matching in the relay** (backlog B22 step 3): designed in
-  [`relay-matching.md`](relay-matching.md) — apps register self-describing
+- ~~**Matching in the relay**~~ (backlog B22 step 3) — **landed 2026-09-14** as
+  [`relay-matching.md`](relay-matching.md): apps register self-describing
   footprints, the relay runs one trie per database and sends stale marks
   (subscription ids + neutrality + keyed rows) instead of rows, opt-in per
   client. Share groups stay per app; tables carrying dynamic membership

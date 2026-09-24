@@ -258,7 +258,9 @@ handling is unchanged.
 - Membership for relation filters / relation aggregates in `where`/`orderBy`.
 - Cross-subscription key sharing or a global per-table value index.
 - Adaptive cap (raising it when trie size is small) — a fixed knob for now.
-- The self-write fast path (deferred; it will feed the same marks).
+- ~~The self-write fast path~~ — built as M8
+  ([`subscription-selfwrite.md`](subscription-selfwrite.md)); its marks obey the
+  exposure floor on membership tables like any other mark.
 
 ## Runtime notes
 
