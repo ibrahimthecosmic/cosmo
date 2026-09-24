@@ -345,10 +345,46 @@ a `reserve` scope.
   full TTL that no mark will ever evict again. The fix is to stamp every entry
   with the read's snapshot LSN and every eviction with the commit's, and refuse
   a write back that is older than the last eviction for those tables; that is a
-  spec of its own.
-- **A relay-hosted cache.** The relay already decodes once and matches once; it
-  could hold rows and serve them. It would stop being a control plane, which is
-  a product decision, not an optimization.
+  spec of its own — unless the store is the relay, below, where the admission
+  rule needs no stamps.
+- **A relay-hosted cache — parked on evidence.** (Assessed 2026-09-24.) The
+  relay would hold the rows apps push to it and serve them to every instance, a
+  second tier behind this one. What it buys is **database offload, not
+  latency**: a relay hit is a WebSocket round trip plus a serialization, about
+  what an indexed read costs, so the win is the expensive read (an aggregate, a
+  deep include) that N instances each re-run after every eviction and the fleet
+  would then run once. What it costs:
+  - **Read-your-writes.** A self-write evicts this client's entries at commit
+    (M8); the relay's copy dies only when the WAL reaches it. A client reading
+    through the relay after its own write needs a fence — skip the relay for
+    those tables until its commit LSN comes back on the stream, or an eviction
+    request on the wire.
+  - **A serialization contract.** An entry is the driver's parsed rows (`Date`,
+    `bigint`, `Buffer`); "Placement" chose in-process partly to have no wire
+    format for them.
+  - **The relay moves onto the read path.** Its load follows writes today; a
+    cache makes it follow reads, on the one leader a set has (`relay-ha.md`). A
+    failover empties it — correct, one burst of misses.
+  - **Matching mode only.** A table the relay cannot match (rows mode, dynamic
+    membership) cannot be hosted.
+  - **Apps push, the relay never reads.** The relay's role holds `REPLICATION`
+    and not the app's grants or row-level security, so running the statement
+    itself would widen what a read can see.
+
+  What it gets right is the admission problem the shared store above is blocked
+  on: the relay is the one place marks are produced, so this spec's own rule
+  carries over unchanged. The client registers the footprint, waits for the
+  registration's acknowledgement, runs the statement, then pushes the rows on
+  the same connection; the relay refuses the push if any mark reached that
+  registration in between. A commit at or before the relay's position at the
+  acknowledgement is in the read's snapshot, and every later one is matched
+  against the registration, so no pre-commit rows can land after their eviction.
+  A push that arrives on another connection (a failover in between) finds no
+  pending registration and is refused. A fleet-wide cache, if one is ever built,
+  belongs here rather than in a KV. **Reopen when** the fleet's
+  `$metrics().readCache.misses`, summed across instances, approach instance
+  count × one instance's `evicted` — every eviction re-read on every instance —
+  on reads the database measurably spends its time on.
 - **Stale-while-revalidate**, and negative caching with a shorter TTL.
 - **Per-model byte bounds.** `maxBytes` bounds the store; one runaway model can
   still crowd out every other. Bounding per model needs a policy for what
