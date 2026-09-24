@@ -152,6 +152,7 @@ test('relay preference: sessions fold into peers', () => {
         id: 'aaaaaaaa',
       }),
       ageMs: 5,
+      readable: true,
     },
     {
       pid: 11,
@@ -162,6 +163,7 @@ test('relay preference: sessions fold into peers', () => {
         id: 'aaaaaaaa',
       }),
       ageMs: 5,
+      readable: true,
     },
     // One peer with two sessions: its walsender (the slot's active_pid)
     // and its probe. The leader label and the youngest age win.
@@ -174,6 +176,7 @@ test('relay preference: sessions fold into peers', () => {
         id: 'bbbbbbbb',
       }),
       ageMs: 9000,
+      readable: true,
     },
     {
       pid: 21,
@@ -184,6 +187,7 @@ test('relay preference: sessions fold into peers', () => {
         id: 'bbbbbbbb',
       }),
       ageMs: 40,
+      readable: true,
     },
     // A standby polling normally.
     {
@@ -195,6 +199,7 @@ test('relay preference: sessions fold into peers', () => {
         id: 'cccccccc',
       }),
       ageMs: 900,
+      readable: true,
     },
     // A standby whose probe has not polled inside the bound.
     {
@@ -206,6 +211,7 @@ test('relay preference: sessions fold into peers', () => {
         id: 'dddddddd',
       }),
       ageMs: 9001,
+      readable: true,
     },
     // Another role's session: the name is public, the health is not.
     {
@@ -217,6 +223,32 @@ test('relay preference: sessions fold into peers', () => {
         id: 'eeeeeeee',
       }),
       ageMs: null,
+      readable: false,
+    },
+    // A same-role relay whose only session is still starting: Postgres
+    // shows its name before its first state_change, and early enough not
+    // even its role (B87). Readable, not yet fresh — never "another role".
+    {
+      pid: 52,
+      name: advertise({
+        role: 'standby',
+        priority: 3,
+        slot: SLOT,
+        id: 'eeeeeef1',
+      }),
+      ageMs: null,
+      readable: true,
+    },
+    {
+      pid: 53,
+      name: advertise({
+        role: 'standby',
+        priority: 3,
+        slot: SLOT,
+        id: 'eeeeeef2',
+      }),
+      ageMs: null,
+      readable: null,
     },
     // A relay of another set, on another slot in the same database: seen
     // by the query (pg_stat_activity is database-wide) and no peer of
@@ -231,17 +263,18 @@ test('relay preference: sessions fold into peers', () => {
         id: '99999999',
       }),
       ageMs: 5,
+      readable: true,
     },
     // Not a relay at all.
-    { pid: 60, name: 'psql', ageMs: 3 },
+    { pid: 60, name: 'psql', ageMs: 3, readable: true },
   ];
   const peers = summarizePeers(sessions, 'aaaaaaaa', 20, 3000, SLOT);
   assertEq(
     peers.map((p) => p.id),
-    ['bbbbbbbb', 'cccccccc', 'dddddddd', 'eeeeeeee'],
+    ['bbbbbbbb', 'cccccccc', 'dddddddd', 'eeeeeeee', 'eeeeeef1', 'eeeeeef2'],
     'self, strangers and another slot left out, the rest by id',
   );
-  const [b, c, d, e] = peers;
+  const [b, c, d, e, starting, early] = peers;
   assertEq(b.pids, [20, 21], 'both its sessions');
   assertEq(b.leading, true, 'the slot names its walsender');
   assertEq(b.role, 'leader', 'the leader label wins over the probe label');
@@ -258,6 +291,16 @@ test('relay preference: sessions fold into peers', () => {
     [false, false, 9],
     'unreadable health, priority still read',
   );
+  assertEq(
+    [starting.readable, starting.fresh, starting.ageMs],
+    [true, false, null],
+    'a starting session is readable, not yet fresh',
+  );
+  assertEq(
+    [early.readable, early.fresh],
+    [true, false],
+    'a role not yet known is not taken for another role',
+  );
 
   // The bound itself is inclusive: exactly at it is still fresh.
   const edge = summarizePeers(
@@ -270,6 +313,7 @@ test('relay preference: sessions fold into peers', () => {
         id: 'ffffffff',
       }),
       ageMs: 3000,
+      readable: true,
     }],
     'aaaaaaaa',
     null,
@@ -288,6 +332,7 @@ test('relay preference: sessions fold into peers', () => {
         id: 'ffffffff',
       }),
       ageMs: -5,
+      readable: true,
     }],
     'aaaaaaaa',
     null,

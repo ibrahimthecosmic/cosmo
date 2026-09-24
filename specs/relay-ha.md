@@ -479,6 +479,17 @@ _Probed_ (Postgres 16.15, the fork, two `REPLICATION` roles without superuser):
   What another role does **not** see is `backend_type`, `state` and
   `state_change`: all `null`. The same role sees everything about its own
   sessions, as does `pg_read_all_stats`.
+- _Probed later_ (13.23 and 18.6, B87): a **starting** session shows its
+  `application_name` before its first `state_change` — for a few milliseconds a
+  same-role session reads exactly like another role's, and on 18 not even its
+  `usesysid` is set yet. A null age therefore does not say "another role": the
+  poll applies the server's own permission rule to the session's role —
+  `pg_has_role(usesysid, 'USAGE') or pg_has_role('pg_read_all_stats',
+  'USAGE')`
+  — and only a `false` there makes a peer unreadable; `null` (role not known
+  yet) is a peer still starting, readable and not yet fresh. Without it, one in
+  twenty relay starts beside a polling set drew the another-role warning below,
+  once and for good.
 - The fork's walsender **carries the startup `application_name`**: it appears in
   `pg_stat_activity` as `backend_type = 'walsender'` with the name intact, and
   in `pg_stat_replication`, and its `pid` is the slot's `active_pid`. The leader

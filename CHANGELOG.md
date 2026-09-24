@@ -13,6 +13,13 @@
   lacks that identity, `migrate` now names it and skips the check: run
   `cosmo subscription-setup`, then `cosmo pull` and `cosmo generate`.
   `examples/tasks`' README runs its steps in that order.
+- **A relay HA set no longer warns that a same-role relay "runs as another
+  database role"** (B87). Postgres shows a starting session's `application_name`
+  before its first `state_change`, so a set member whose poll caught a new relay
+  mid-startup took the missing age for a role mismatch and logged the warning
+  about it, once and for good (about one start in twenty beside a polling set).
+  The poll now applies the server's own `pg_stat_activity` permission rule to
+  each session's role, and only a peer it denies is unreadable.
 
 ## v0.10.1 — 2026-09-24
 

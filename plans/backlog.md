@@ -12,26 +12,40 @@ comes after the milestones.
 
 ## Found cutting v0.10.1 (2026-09-24)
 
-### B87 — `relay_ha_preference_test.ts` "another database role" step flaked on Node
+### B87 — a starting same-role relay was warned about as "another database role" (found as a flaky `relay_ha_preference_test.ts` step; landed 2026-09-24)
 
 - **Seen:** the Node suite during B86's gate (PG 18, 2026-09-24), 1127/1129:
   `a relay under another database role is seen, never preferred` failed with
   `assertion failed: once per peer, not once per poll: 2`
   (`tests/integration/relay_ha_preference_test.ts:622`). The file alone passed
-  3/3 on Node right after; the Deno coverage run before it was green. B86
-  touches no relay code.
-- **What the assertion counts:** every line in the shared `logs` array (all the
-  set's relays log into it) that names the leader and says "runs as another
-  database role". `Supervisor.unreadable` (`src/cli/relay.ts:306`) dedupes per
-  process, so two lines mean two processes said it.
-- **Hypothesis, unverified:** `summarizePeers` (`src/relay/preference.ts`) marks
-  a peer `readable` only when one of its sessions has a non-null age
-  (`now() - state_change`). A **same-role** relay can also read null for a
-  moment (a session whose `state_change` is not yet set), so a set member logs
-  the "another role" warning about the leader once, beside the outsider's line.
-  If so, the product bug is a false warning, not only a test race. Next step:
-  log which relay wrote each matching line in the test, then rerun the step
-  alone under jitter until it reproduces.
+  3/3 right after.
+- **Cause, measured:** Postgres shows a new session's `application_name` before
+  its first `state_change` — a tight connect loop watched by a same-role poller
+  saw 74 of 1,165 samples with the name and a null `state_change` (18.6; 13.23
+  the same), and on 18 some with no `usesysid` either. `summarizePeers` took a
+  null age to mean "another role", so a set member whose poll caught a newly
+  started relay's only session mid-startup logged the another-role warning about
+  it — once per peer, so for good. In the test, the relay so named (the
+  preferred standby, started in an earlier step) was later the leader, and the
+  outsider's correct line made two. A scratch harness restarting a relay beside
+  a polling three-relay set drew the false warning on **2/40 and 3/120** starts.
+  Not only a log line: for that poll the peer's `readable` in `/health` and
+  `/metrics` was false too.
+- **Fix:** the poll reports, per session, the server's own `pg_stat_activity`
+  permission rule applied to the session's role —
+  `pg_has_role(usesysid, 'USAGE') or pg_has_role('pg_read_all_stats', 'USAGE')`
+  — and a peer is unreadable only when every session has no age **and** that
+  rule says `false`; `null` (role not known yet) is a peer still starting,
+  readable and not yet fresh. Freshness is unchanged: it still needs an age.
+  _Probed_ on 13.23 and 18.6: another role's sessions are always `false`, a
+  starting same-role session `true` or (18) `null`, never `false`; a session
+  whose role was dropped under it answers `false`, not an error. The harness
+  drew **0/400** starts with the fix. Unit pins in
+  `tests/unit/relay_preference_test.ts` (a starting session, an unknown role);
+  `specs/relay-ha.md` gained the probe. A NOINHERIT member of
+  `pg_read_all_stats` on 13/14 (where the server checked membership, not
+  privileges) still reads as readable through its sessions' ages — only its
+  startup window could warn.
 
 ### B86 — on a fresh database, `migrate` pulls before the tenant-key identities exist (landed 2026-09-24)
 
