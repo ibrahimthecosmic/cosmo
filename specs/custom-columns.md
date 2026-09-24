@@ -197,6 +197,29 @@ key an external API call, the common case); `defineCustom` (`class-statics.md`)
 is the generic function that infers `Deps` per entry, so a block written through
 it gets deps-typed rows inline — with or without a class.
 
+### Reading other tables
+
+_Added 2026-09-25 (B90)._ A `CustomSql` fragment that reads another table names
+it: `CustomSqlResolver<Args, Keys>` takes `reads?: readonly Keys[]`, where the
+registry supplies `Keys` as its model keys (`keyof M & string`), so a table name
+where a model key belongs is a compile error. `Keys` defaults to `never`: a
+resolver annotated without the registry (`CustomSqlResolver<Args>`) names no
+reads, which is what keeps it assignable to every registry's slot.
+`createClient` refuses a `reads` that is not a list of model keys.
+
+The runtime records each named model's table as one more scope reading every
+column wherever the column compiles — projection, predicate or order — exactly
+as `raw-sql.md` "Reading other tables" does for `$sql`. Without it the footprint
+saw only the model's own table (widened to `'all'` by the rule above), and a
+live query or cached read over the column went stale on the other table's
+writes.
+
+The fragment names its own row's columns unqualified (see the rules in
+`docs/custom-columns.md`), so inside a subquery a name the inner table shares
+resolves to the inner table: a subquery correlated to the row needs a column the
+inner table does not have. A `col()`-style helper for expressions is filed as
+its own item (backlog); `$sql` already has one.
+
 ### Model-author syntax and client surface
 
 ```ts
@@ -290,6 +313,7 @@ this registry and changes nothing below.
 | Registry           | Total, filtered to models with customs   | An unconfigured column is a guaranteed runtime error; an entry for a customless model is a dead knob.            |
 | Registry rows      | PK row + method-syntax bivariance        | TS has no existentials to correlate each entry's deps with its rows; the PK row is the honest lower bound.       |
 | Aggregates         | Excluded                                 | Post-query values can't aggregate in SQL; argless CustomSql aggregation waits for demand.                        |
+| Other tables       | `reads` (model keys), typed by registry  | The footprint cannot see into the fragment; a typed list is the one place the author can say what it reads.      |
 
 ## Edge cases
 

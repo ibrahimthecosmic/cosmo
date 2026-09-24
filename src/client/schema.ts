@@ -25,7 +25,10 @@ export type RuntimeCustomConfig = Readonly<
       }>
     >;
     expressions?: Readonly<
-      Record<string, { sql(sql: unknown, args: unknown): unknown }>
+      Record<string, {
+        sql(sql: unknown, args: unknown): unknown;
+        reads?: readonly string[];
+      }>
     >;
   }>
 >;
@@ -382,10 +385,31 @@ function validateColumns(
         `Custom column ${modelKey}.${prop} has no resolver configured (pass it in createClient's custom option)`,
       );
     }
-    if (column.custom === 'sql' && !custom[modelKey]?.expressions?.[prop]) {
-      fail(
-        `CustomSql column ${modelKey}.${prop} has no expression configured (pass it in createClient's custom option)`,
-      );
+    if (column.custom === 'sql') {
+      const expression = custom[modelKey]?.expressions?.[prop];
+      if (!expression) {
+        fail(
+          `CustomSql column ${modelKey}.${prop} has no expression configured (pass it in createClient's custom option)`,
+        );
+      }
+      // A `reads` entry naming no model would register nothing, and the
+      // column would go stale on the very table it was meant to watch
+      // (specs/custom-columns.md "Reading other tables").
+      const reads: unknown = expression.reads;
+      if (reads !== undefined && !Array.isArray(reads)) {
+        fail(
+          `CustomSql column ${modelKey}.${prop}: \`reads\` takes a list of model keys`,
+        );
+      }
+      for (const key of (reads ?? []) as unknown[]) {
+        if (typeof key !== 'string' || !Object.hasOwn(metadata.models, key)) {
+          fail(
+            `CustomSql column ${modelKey}.${prop} reads ${
+              String(key)
+            }, which is not a model`,
+          );
+        }
+      }
     }
   }
   for (const i18nColumn of meta.i18n?.columns ?? []) {

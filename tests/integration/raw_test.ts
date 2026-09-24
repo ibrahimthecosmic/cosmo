@@ -49,7 +49,12 @@ test('raw SQL: $sql fragments and $raw sources', async (t) => {
         place: {
           expressions: {
             distance: { sql: (sql_: Loose) => sql_`0` },
-            nameLength: { sql: (sql_: Loose) => sql_`char_length(name)` },
+            // Reads another table, and says so (B90): the live step below
+            // pins that a comment write refreshes a query selecting it.
+            nameLength: {
+              sql: (sql_: Loose) => sql_`(select count(*)::int from comments)`,
+              reads: ['comment'],
+            },
           },
         },
       };
@@ -356,6 +361,88 @@ test('raw SQL: $sql fragments and $raw sources', async (t) => {
               refreshed.data,
               [{ email: 'live@live.raw' }],
               'self-write refresh',
+            );
+            sub.destroy();
+            await sleep(50);
+          },
+        );
+
+        /** A subscription's `data` events as awaitable promises. */
+        const watch = (sub: Loose) => {
+          const waiters: ((data: Loose) => void)[] = [];
+          sub.on('data', (data: Loose) => {
+            for (const waiter of waiters.splice(0)) waiter(data);
+          });
+          sub.on('error', () => {}); // no publication here: self-write marks only
+          return () =>
+            new Promise<Loose>((resolve, reject) => {
+              const timer = setTimeout(
+                () => reject(new Error('no data')),
+                6000,
+              );
+              waiters.push((data) => {
+                clearTimeout(timer);
+                resolve(data);
+              });
+            });
+        };
+
+        // B90: a fragment that reads another table names it, and a write
+        // there reaches the subscription — here as this client's own
+        // self-write mark, which routes through the same registrations the
+        // replication stream's marks do.
+        await t.step(
+          'live: a $sql predicate that names its reads refreshes on their writes',
+          async () => {
+            const sub = client.user.findMany({
+              where: {
+                $sql: {
+                  expr: (col: Loose, s: Loose) =>
+                    s`exists (select 1 from comments c
+                              where c.user_id = ${col('id')}
+                                and c.content = ${'b90 marker'})`,
+                  reads: ['comment'],
+                },
+              },
+              select: { id: true },
+              orderBy: { id: 'asc' },
+              subscribe: true,
+            });
+            const next = watch(sub);
+            const initial = await next();
+            same(initial.data, [], 'nobody has commented the marker yet');
+            const pending = next();
+            await client.comment.create({
+              data: { userId: 2, articleId: 1, content: 'b90 marker' },
+            });
+            same(
+              (await pending).data,
+              [{ id: 2 }],
+              'the comment write marked it',
+            );
+            sub.destroy();
+            await sleep(50);
+          },
+        );
+
+        await t.step(
+          'live: a CustomSql column that names its reads refreshes on their writes',
+          async () => {
+            const sub = client.place.findMany({
+              where: { id: 1 },
+              select: { id: true, nameLength: true },
+              subscribe: true,
+            });
+            const next = watch(sub);
+            const before = (await next()).data[0].nameLength as number;
+            const pending = next();
+            await client.comment.create({
+              data: { userId: 1, articleId: 1, content: 'b90 count' },
+            });
+            same(
+              (await pending).data,
+              [{ id: 1, nameLength: before + 1 }],
+              'the expression re-ran over the new comment',
             );
             sub.destroy();
             await sleep(50);

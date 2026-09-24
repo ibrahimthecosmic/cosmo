@@ -752,9 +752,17 @@ export type CustomResolver<
 // The SQL-expression flavor: the runtime interpolates the returned fragment
 // into the SELECT/WHERE/ORDER BY position; `sql` is the client's postgres.js
 // tag. The fragment must evaluate to the column's declared value type — a
-// runtime contract, not provable in types.
-export type CustomSqlResolver<Args = never> = {
+// runtime contract, not provable in types. `Keys` is the registry's model
+// keys, which `reads` names (specs/custom-columns.md "Reading other tables");
+// it defaults to `never`, so a resolver annotated without the registry names
+// no reads and stays assignable to every registry's slot.
+export type CustomSqlResolver<Args = never, Keys extends string = never> = {
   sql(sql: Sql, args: Args): unknown;
+  /** The models whose tables the fragment reads beyond its own — a
+   * subquery, a join. A live query or cached read over the column is then
+   * invalidated by their writes too; a fragment that reads another table
+   * without naming it here goes stale on that table's writes. */
+  reads?: readonly Keys[];
 };
 
 type CustomArgsOf<Column> = NonNullable<Column> extends CustomTag<infer A> ? A
@@ -789,6 +797,7 @@ type CustomEntry<
   Model,
   Rows = Model,
   Resolvers = RegistryResolvers<Model, Rows>,
+  Keys extends string = string,
 > =
   & ([CustomKey<Model>] extends [never] ? { resolvers?: never }
     : { resolvers: Resolvers })
@@ -796,7 +805,8 @@ type CustomEntry<
     : {
       expressions: {
         [Col in CustomSqlKey<Model>]: CustomSqlResolver<
-          CustomSqlArgsOf<Model[Col]>
+          CustomSqlArgsOf<Model[Col]>,
+          Keys
         >;
       };
     });
@@ -819,7 +829,12 @@ export type CustomConfig<M extends ModelsCombined> = {
       CustomKey<RawModelOf<M, Key>>,
       CustomSqlKey<RawModelOf<M, Key>>,
     ] extends [never, never] ? never : Key
-  ]: CustomEntry<RawModelOf<M, Key>, ModelOf<M, Key>>;
+  ]: CustomEntry<
+    RawModelOf<M, Key>,
+    ModelOf<M, Key>,
+    RegistryResolvers<RawModelOf<M, Key>, ModelOf<M, Key>>,
+    keyof M & string
+  >;
 };
 
 // ---------------------- Scalar codecs (specs/extensible-scalars.md) --------
@@ -901,7 +916,12 @@ export type ScalarsOption<M extends ModelsCombined> = [
  * — and one class's `cosmo` static — must be. A model without custom columns
  * has the empty slice (`{ resolvers?: never; expressions?: never }`). */
 export type ModelCustomConfig<M extends ModelsCombined, K extends keyof M> =
-  CustomEntry<RawModelOf<M, K>, ModelOf<M, K>>;
+  CustomEntry<
+    RawModelOf<M, K>,
+    ModelOf<M, K>,
+    RegistryResolvers<RawModelOf<M, K>, ModelOf<M, K>>,
+    keyof M & string
+  >;
 
 /** The statics `customFrom` reads off a class: the model key `generate
  * --classes` emits, and — on a subclass that configures its model — the
@@ -984,7 +1004,8 @@ export type DefineCustomConfig<
 > = CustomEntry<
   RawModelOf<M, K>,
   ModelOf<M, K>,
-  PreciseResolvers<RawModelOf<M, K>, ModelOf<M, K>, D>
+  PreciseResolvers<RawModelOf<M, K>, ModelOf<M, K>, D>,
+  keyof M & string
 >;
 
 /** What `defineCustom<M>()` returns: `define(model, config)` — the model key

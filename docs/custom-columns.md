@@ -228,6 +228,33 @@ narrowing** on the model's table: the expression's read set is unknowable, so an
 update to any column of that table refreshes the subscription (equality
 predicates on other columns still narrow as usual).
 
+### Reading other tables
+
+A fragment that reads another table — a subquery, a lookup — must say so, or a
+live query or cached read over the column will not hear about that table's
+writes: cosmo sees the model's own table and nothing past the fragment text.
+`reads` names the models, typed against your registry:
+
+```ts
+import type { CustomSqlResolver } from 'cosmo';
+
+// Every row carries the site-wide comment total, so a new comment must reach
+// any subscription that selects it.
+const commentTotal: CustomSqlResolver<never, 'comment'> = {
+  sql: (sql) => sql`(select count(*)::int from comments)`,
+  reads: ['comment'],
+};
+void commentTotal;
+```
+
+Each named model's table then counts as read in full: any write to it refreshes
+a subscription over the column. One limit to know: the fragment names its own
+row's columns unqualified, so inside a subquery a column the inner table also
+has (`id`, `created_at`) resolves to the inner table. A subquery correlated to
+the row therefore needs a column the inner table does not share — or a `$sql`
+predicate, whose `col()` qualifies for you
+([raw SQL](raw-sql.md#a-predicate-that-reads-another-table)).
+
 ## Custom columns and live queries
 
 App resolvers **re-run on every refresh** of a subscription that selects them. A

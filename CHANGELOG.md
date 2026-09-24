@@ -15,6 +15,15 @@
 
 ### Fixed
 
+- **A live query or cached read over a fragment that reads another table no
+  longer goes stale on that table's writes** (B90). A `CustomSql` expression or
+  `$sql` predicate with a subquery — `(select count(*) from comments)` —
+  registered only its own model's table, so a subscription kept the old value
+  after a comment was inserted. Name the models such a fragment reads:
+  `reads: ['comment']` on the expression in `custom`, `{ expr, reads }` as a
+  `where.$sql` entry, or `reads` beside `dir` in `orderBy.$sql`. Their tables
+  are then watched in full. Keys are model keys, typed against the registry for
+  `CustomSql` and checked when the query compiles for `$sql`.
 - **A project's first `cosmo migrate` no longer sends it to the wrong fix when
   `subscription.tenantKey` is set** (B86). The identity indexes
   `subscription-setup` creates are not in `migrations/`, so on a fresh database

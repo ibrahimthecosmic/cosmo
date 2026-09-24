@@ -531,7 +531,7 @@ test('where: an operator takes the shape its own compilation needs — B69', () 
     [
       '`$sql` takes the builder, not the SQL',
       { $sql: 'age > 3' },
-      'cosmo: user: `$sql` takes a fragment builder — (col, sql) => sql`…` — got "age > 3"',
+      'cosmo: user: `$sql` takes a fragment builder — (col, sql) => sql`…` — or { expr, reads }, got "age > 3"',
     ],
   ];
   for (const [label, where, expected] of rows) {

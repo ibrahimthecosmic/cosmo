@@ -181,6 +181,38 @@ client.post.$raw(src, { subscribe: true }); // raw sources do not subscribe
   `deleteMany`, `restoreMany`, the bulk snapshot CTE); self-write images are
   unaffected (they come from the written rows, not the predicate).
 
+### Reading other tables
+
+_Added 2026-09-25 (B90)._ The footprint rule above widens the **scope's own**
+table; it cannot see past the fragment text. A predicate that reads another
+table — `exists (select 1 from comments …)` — therefore registered nothing for
+it, and a live query or cached read over it never heard of that table's writes:
+the "never under-invalidate" invariant broken without a word. Reproduced against
+Postgres: a subscription over a `CustomSql` column counting `comments` kept
+showing the old count after an insert that a fresh read reported.
+
+A fragment that reads other tables names them, by model key:
+
+- **`where.$sql`** entries may be `{ expr, reads }` beside bare builders
+  (`RawPredicate<Model>`); an object entry must carry both, and every entry is
+  checked before any builder runs.
+- **`orderBy.$sql`** entries take an optional `reads` beside `dir` / `nulls` (a
+  single key or a list).
+- **`CustomSql` expressions** take `reads` in the client config
+  (`custom-columns.md` "Reading other tables"), typed against the registry and
+  checked at `createClient`.
+
+Each named model's table joins the footprint as **one more scope reading every
+column**, in the region where the fragment sits (`context.ts#recordReads`): a
+predicate's reads decide rows, an order expression's only place them, a
+projected column's neither. The extra scope turns equality narrowing off on that
+table — the fragment reads rows no indexed conjunct filtered — so a write there
+always marks. Keys are model keys, not table names: `Where<Model>` cannot see
+the registry, so a `$sql` entry's keys are checked when the query compiles, and
+an unknown one is a `CosmoError` naming the entry. The default is unchanged: a
+fragment without `reads` is taken at the documented contract, that it reads its
+own table.
+
 ### `$raw` (`compile.ts#compileRaw`, `model-client.ts`)
 
 - `compileRaw(ctx, model, source, query)`: `newScope` for the model, then
@@ -207,6 +239,7 @@ client.post.$raw(src, { subscribe: true }); // raw sources do not subscribe
 | Column helper scope    | Real columns only                             | `Custom` has no SQL; `CustomSql` needs args — spell it as a typed `where` key instead.                                                           |
 | `$sql` in `select`     | No                                            | `custom-columns.md` cut ad-hoc computed fields deliberately; `CustomSql` is the typed, declared form.                                            |
 | Footprint on `$sql`    | Table's columns → `'all'`                     | The fragment can read anything; `col()` is for correctness, not a promise of completeness.                                                       |
+| Other tables (B90)     | Named by `reads` (model keys), else unwatched | The text cannot be parsed for its tables; watching every published table by default would refresh on every write for the common own-table case.  |
 | Level 3 with `$sql`    | Ignore the key                                | ANDed conjuncts: narrowing on the others can only over-invalidate.                                                                               |
 | Cache                  | Bypass                                        | User code per call, no shape contract — the CustomSql precedent.                                                                                 |
 | `$raw` source position | Root `FROM` only (`baseFrom`)                 | Includes must read their own tables; redirecting every reference is the read-back's need, not this one's.                                        |
