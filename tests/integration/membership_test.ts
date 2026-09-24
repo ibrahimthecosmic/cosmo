@@ -295,8 +295,11 @@ test('M7 dynamic membership', async (t) => {
           w.sub.destroy();
 
           // Where membership does not apply: a statically pinned hop (M6 wins,
-          // same keys), a table read by two scopes (include + `_count`), and
-          // the constant-`[]` embed (reads nothing, floor kept).
+          // same keys), a table a `_count` filter reads (every candidate
+          // row's children, not the result's — a second scope), and the
+          // constant-`[]` embed (reads nothing, floor kept). An embed plus its
+          // own projected `_count` DOES get membership (B92): both read the
+          // children of the same parent rows.
           await sync();
           const pinned = watch(
             client.user.findOne({
@@ -306,7 +309,7 @@ test('M7 dynamic membership', async (t) => {
             }),
             'static-pin',
           );
-          const twice = watch(
+          const counted = watch(
             client.user.findMany({
               where: { name: 'Alice' },
               include: {
@@ -315,7 +318,15 @@ test('M7 dynamic membership', async (t) => {
               },
               subscribe: true,
             }),
-            'two-scopes',
+            'embed-and-count',
+          );
+          const filtered = watch(
+            client.user.findMany({
+              where: { name: 'Alice', Articles: { _count: { gte: 0 } } },
+              include: { Articles: true },
+              subscribe: true,
+            }),
+            'count-filter',
           );
           const none = watch(
             client.user.findMany({
@@ -325,19 +336,38 @@ test('M7 dynamic membership', async (t) => {
             }),
             'page-size-0',
           );
-          await Promise.all([
+          const [, first] = await Promise.all([
             pinned.next('data'),
-            twice.next('data'),
+            counted.next('data'),
+            filtered.next('data'),
             none.next('data'),
           ]);
-          const floors = Promise.all([twice.next('data'), none.next('data')]);
+          const floors = Promise.all([
+            filtered.next('data'),
+            none.next('data'),
+          ]);
           const before = pinned.count('data');
+          const beforeCounted = counted.count('data');
           await newArticle(3, 'm7-carol2');
           await floors;
           await sync();
           assert(pinned.count('data') === before, 'static pin: outside parent');
+          assert(
+            counted.count('data') === beforeCounted,
+            "embed + its _count: an outside parent's child is silent (B92)",
+          );
+          const recount = counted.next('data');
           await affected(pinned, () => newArticle(1, 'm7-alice2'));
-          for (const x of [pinned, twice, none]) x.sub.destroy();
+          const refreshed = (await recount).args[0].data[0];
+          const articles = first.args[0].data[0].Articles.length + 1;
+          assert(
+            refreshed.Articles.length === articles &&
+              refreshed._count.Articles === articles,
+            `an in-set child refreshes embed and count together (${
+              JSON.stringify(refreshed._count)
+            }, ${refreshed.Articles.length} embedded)`,
+          );
+          for (const x of [pinned, counted, filtered, none]) x.sub.destroy();
           await admin`delete from articles where slug like 'm7-%'`;
         },
       );

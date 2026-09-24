@@ -205,6 +205,58 @@ test('footprint: a compile records tables, columns and scope counts', () => {
   );
 });
 
+test("footprint: a projected _count shares its embed's scope; a filter or order _count does not (B92)", () => {
+  const scopesOf = (query: Record<string, unknown>, table: string) => {
+    const footprint: Footprint = new Map();
+    compileFindMany(ctx({ footprint }), model('user'), query);
+    return footprint.get(table)!;
+  };
+  const shared = scopesOf({
+    select: {
+      id: true,
+      posts: { select: { title: true } },
+      _count: { select: { posts: { where: { views: 0 } } } },
+    },
+  }, 'public.posts');
+  assertEq(shared.scopes, 1, 'embed + its _count: one scope');
+  assert(
+    (shared.columns as Set<string>).has('views'),
+    "the count's where columns still join the read set",
+  );
+  assertEq(
+    scopesOf({
+      select: { id: true, _count: { select: { posts: true } } },
+    }, 'public.posts').scopes,
+    1,
+    'a lone _count is its own one scope',
+  );
+  assertEq(
+    scopesOf({
+      select: { id: true, posts: true },
+      where: { posts: { _count: { gte: 1 } } },
+    }, 'public.posts').scopes,
+    2,
+    "a _count filter reads every candidate row's children: a second scope",
+  );
+  assertEq(
+    scopesOf({
+      select: { id: true, posts: true },
+      orderBy: { posts: { _count: 'desc' } },
+    }, 'public.posts').scopes,
+    2,
+    'so does a _count order',
+  );
+  const through: Footprint = new Map();
+  compileFindMany(ctx({ footprint: through }), model('post'), {
+    select: { id: true, tags: true, _count: { select: { tags: true } } },
+  });
+  assertEq(
+    through.get('public.tags')!.scopes,
+    2,
+    'a through count is not shared',
+  );
+});
+
 test('footprint: a second scope on the same table is counted', () => {
   const footprint: Footprint = new Map();
   // The cursor anchor opens a second scope over the root table.
@@ -312,20 +364,48 @@ test('extractLiveEquality: propagation is first-hop only, nested wheres recurse'
   );
 });
 
-test('extractLiveEquality: a second reference to a table drops its conjuncts', () => {
+test('extractLiveEquality: an embed plus its own _count is one reference, join keys only (B92)', () => {
+  // Both read posts through the same join from the same parent rows, so
+  // the propagated join key bounds both; neither side's where bounds the
+  // other's rows, so the embed's `published` and the count's `views` drop.
   assertEq(
     shape(extractLiveEquality(SCHEMA, model('user'), {
       where: { id: 5 },
       include: {
         posts: { where: { published: true } },
-        _count: { select: { posts: true } },
+        _count: { select: { posts: { where: { views: 0 } } } },
       },
     })),
     {
       'public.users': [{ column: 'id', keys: ['n:5'] }],
-      'public.posts': null,
+      'public.posts': [{ column: 'author_id', keys: ['n:5'] }],
     },
-    'include + _count on one table ⇒ floor',
+    'include + its _count: the join key, nothing else',
+  );
+  assertEq(
+    shape(extractLiveEquality(SCHEMA, model('user'), {
+      where: { id: 5 },
+      select: { id: true, posts: true, _count: true },
+    })),
+    {
+      'public.users': [{ column: 'id', keys: ['n:5'] }],
+      'public.posts': [{ column: 'author_id', keys: ['n:5'] }],
+    },
+    '`_count: true` beside the embed shares the same way',
+  );
+  // A through relation is not shared: the embed and the count each open
+  // their own scope on the join table.
+  assertEq(
+    shape(extractLiveEquality(SCHEMA, model('post'), {
+      where: { id: 1 },
+      include: { tags: true, _count: { select: { tags: true } } },
+    })),
+    {
+      'public.posts': [{ column: 'id', keys: ['n:1'] }],
+      'public.post_tags': null,
+      'public.tags': null,
+    },
+    'a through embed plus its count stays at the floor',
   );
   // A lone _count still propagates and takes its own where.
   assertEq(

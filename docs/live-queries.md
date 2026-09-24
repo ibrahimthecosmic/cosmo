@@ -255,6 +255,15 @@ footprints:
   one branch per value; `null` is an indexable value.
 - **Column level** drops updates that touch none of the columns the query reads,
   where the old row is visible.
+- **Included relations** narrow to the result's own rows. A list of posts with
+  their comments is refreshed by a comment on a listed post, not by one on a
+  post outside the list — and the same holds with the relation's `_count` beside
+  it
+  (`include: { Comments: { take: 3 }, _count: { select: { Comments: true } } }`).
+  A table reached two ways falls back to table level: two paths to it, a
+  self-relation, a `_count` used in `where` or `orderBy` (it counts the children
+  of every candidate row, not just the result's), or a through relation's count
+  beside its embed.
 
 Updates and deletes only expose the columns Postgres includes in the row's
 **replica identity** (the primary key by default), so a predicate on another
