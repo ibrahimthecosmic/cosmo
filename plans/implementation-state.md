@@ -259,6 +259,13 @@ moved only the column's inputs, because level-2 matching judged "changed" over
 the streamed columns alone. Fixed in `matcher.ts#touches`; pinned in the unit
 suite and in `relay_match_test.ts` on every major. CI now runs **18**.
 
+**Every major in CI (B83, 2026-09-24).** `pg-matrix.yml` runs the Deno e2e suite
+on 13–17 (`postgis/postgis:*-3.5`) weekly, on every release tag and on pushes
+touching the version-sensitive files; `ci.yml` keeps 18 per push. Both start
+Postgres through `.github/start-postgres.sh`. Verified locally through the
+script before the push: 13.21, 14.18, 15.13, 16.9, 17.5 — 574 passed, 0 failed
+on each.
+
 ## What's next (recorded 2026-09-03, after v0.1.0)
 
 Every milestone is closed and the plan's Deferred list is empty; the next steps

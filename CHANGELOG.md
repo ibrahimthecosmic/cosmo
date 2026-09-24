@@ -37,6 +37,10 @@
 
 - CI runs the e2e suite and the example on **Postgres 18** (was 16). The
   supported range is unchanged — 13 or newer — and the README now states it.
+- **Every supported major is proven in CI** (B83): a second workflow runs the
+  e2e suite on Postgres 13, 14, 15, 16 and 17 weekly, on every release tag, and
+  on pushes that touch the catalog reads, the replication stream or the driver
+  pin. Before it, CI proved one major of the six the README claims.
 
 ## v0.10.0 — 2026-09-23
 

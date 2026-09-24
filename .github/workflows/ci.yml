@@ -3,6 +3,7 @@
 # the 100 % line/branch coverage gate against Postgres 18 with PostGIS (Deno),
 # the same suite on Node, the unit suite on Bun and the client under workerd,
 # and the consumer example installed from GitHub and run on Node, Deno and Bun.
+# The older supported majors (13-17) run in pg-matrix.yml.
 name: CI
 
 on:
@@ -66,37 +67,10 @@ jobs:
           deno-version: v2.x
       - run: pnpm install --frozen-lockfile
 
-      # A plain `docker run` rather than a service container because services
-      # cannot pass command-line flags, and live queries need wal_level=logical.
       # 18 is the newest major and the one whose publication rules differ
-      # (backlog B82); 13-17 are supported too, and B83 is the matrix over them.
+      # (backlog B82); 13-17 run in pg-matrix.yml (B83).
       - name: Start Postgres 18 + PostGIS
-        run: |
-          docker run -d --name cosmo-postgis \
-            -e POSTGRES_PASSWORD=postgres \
-            -p 5432:5432 \
-            postgis/postgis:18-3.6 \
-            -c wal_level=logical
-          wait_ready() {
-            for i in $(seq 1 60); do
-              if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
-                echo "postgres ready after ${i}s"; return 0
-              fi
-              sleep 1
-            done
-            echo "postgres did not become ready"; docker logs cosmo-postgis; exit 1
-          }
-          wait_ready
-          # pgvector for the extensible-scalars fixture (specs/extensible-scalars.md);
-          # the image carries citext/ltree already. Installed from the PGDG repo
-          # the image is built from (Debian trixie, pgdg.list already present).
-          # The install also refreshes the server's contrib libraries, which the
-          # running (older) postmaster cannot load — restart so binaries match.
-          docker exec cosmo-postgis bash -c \
-            'apt-get update -qq \
-             && apt-get install -y -qq postgresql-18-pgvector >/dev/null'
-          docker restart cosmo-postgis >/dev/null
-          wait_ready
+        run: .github/start-postgres.sh 18-3.6
 
       - name: Test with coverage gate
         run: deno task test:coverage
@@ -126,34 +100,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       # 18, the newest major: the one whose publication rules differ
-      # (backlog B82). 13-17 are supported too; B83 is the matrix over them.
+      # (backlog B82). 13-17 run in pg-matrix.yml (B83).
       - name: Start Postgres 18 + PostGIS
-        run: |
-          docker run -d --name cosmo-postgis \
-            -e POSTGRES_PASSWORD=postgres \
-            -p 5432:5432 \
-            postgis/postgis:18-3.6 \
-            -c wal_level=logical
-          wait_ready() {
-            for i in $(seq 1 60); do
-              if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
-                echo "postgres ready after ${i}s"; return 0
-              fi
-              sleep 1
-            done
-            echo "postgres did not become ready"; docker logs cosmo-postgis; exit 1
-          }
-          wait_ready
-          # pgvector for the extensible-scalars fixture (specs/extensible-scalars.md);
-          # the image carries citext/ltree already. Installed from the PGDG repo
-          # the image is built from (Debian trixie, pgdg.list already present).
-          # The install also refreshes the server's contrib libraries, which the
-          # running (older) postmaster cannot load — restart so binaries match.
-          docker exec cosmo-postgis bash -c \
-            'apt-get update -qq \
-             && apt-get install -y -qq postgresql-18-pgvector >/dev/null'
-          docker restart cosmo-postgis >/dev/null
-          wait_ready
+        run: .github/start-postgres.sh 18-3.6
 
       # `node --test` over the same files, type-stripping the source directly
       # (src/ is erasable-syntax-only; tsc pins that with erasableSyntaxOnly).
