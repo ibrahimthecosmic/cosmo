@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## v0.10.1 — 2026-09-24
+
+The first Postgres version sweep: the suite run on every major the README
+claims, 13 through 18, where CI had only ever run one. It found one real hole on
+each side of the 18 line (B82), and CI now runs every supported major (B83). Two
+fixes found along the way ship with it: a `cosmo migrate` that called a current
+artifact stale (B84), and a relay HA set that a partition could leave stuck
+(B85). No API changes.
+
+**Upgrading on Postgres 18:** run `cosmo subscription-setup` once more, so the
+publication starts publishing stored generated columns and any table it already
+made unwritable accepts `UPDATE` and `DELETE` again. A table with a _virtual_
+generated column that an earlier run set to `REPLICA IDENTITY FULL` stays
+unwritable until you run `ALTER TABLE … REPLICA IDENTITY DEFAULT` yourself;
+setup now skips such a table, but it does not undo an identity it already set.
 
 ### Fixed
 

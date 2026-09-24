@@ -27,6 +27,16 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.10.1 — 2026-09-24.** The Postgres version sweep: the suite run on 13–18
+  where CI had run one major. **B82**: on 18, `subscription-setup --full` made a
+  generated-column table refuse every `UPDATE` and `DELETE` (the publication now
+  publishes stored generated columns, gated on the catalog rather than a version
+  number, and `--full` skips a table it would lock), and on 13–17 the matcher
+  judged a change by columns replication never carries. **B83**: a 13–17 matrix
+  workflow beside the main CI's 18. Plus **B84** (`migrate`'s `generate --check`
+  ignored the configured publication) and **B85** (a relay whose stall timeout
+  fired mid-poll ran two poll loops, which wedged the HA set). The 13 floor was
+  kept by decision. No API changes.
 - **v0.10.0 — 2026-09-23.** What three lenses found, each on an axis every
   earlier round held constant: **schema drift under a running client** (B58–B63,
   B79 in the fork — a failing cached read killed a Node process, a recreated
