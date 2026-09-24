@@ -181,13 +181,14 @@ export type FindManyQuery<
 // A raw row source (specs/raw-sql.md): the caller's SELECT becomes the root
 // FROM; everything else compiles as in findMany. No `subscribe` (a source
 // cosmo did not compile has no footprint), no soft-delete filter (the source
-// is the row set), no cursor mode (wait for demand).
+// is the row set), no cursor mode (a filtering source is findMany's
+// `where.$sql`, which has one). `stream` walks it like findMany's (B95).
 export type RawSource = (sql: Sql) => unknown;
 export type RawQuery<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
-> = QueryCommon<Model, Lang, HasI18n> & {
+> = QueryCommon<Model, Lang, HasI18n> & StreamMode & {
   where?: Where<Model>;
   orderBy?: OrderBy<Model>;
   page?: number;

@@ -207,7 +207,7 @@ export interface GeographyOperators<Srid extends number = number> {
 // Extensible scalars (specs/extensible-scalars.md). Opaque columns get the
 // identity quartet over the declared carrier — the only operators every
 // Postgres type defines; comparisons mean different things per type (ltree
-// `<` is lexical) and wait for families of their own.
+// `<` is lexical), and a type's own operators are `where.$sql`.
 export interface OpaqueOperators<T> {
   eq?: T;
   neq?: T;

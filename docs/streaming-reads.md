@@ -112,6 +112,12 @@ await client.post.findMany({
 await client.post.findOne({ where: { id: 1 }, stream: true });
 ```
 
+A raw row source streams the same way:
+`client.post.$raw(source, { stream:
+true })` walks your `SELECT` through the
+cursor, with the same rules (see
+[Raw SQL](raw-sql.md#raw-a-typed-result-from-your-own-select)).
+
 ## Observability
 
 One stream is one statement. The `onQuery` hook fires once, when the stream

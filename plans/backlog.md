@@ -10,6 +10,65 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Raw-SQL and contrib-type surface (assessment 2026-09-25)
+
+The "wait for demand" deferrals the type-and-query sweep below left out — the
+ones in `raw-sql.md`, `streaming-reads.md` and `extensible-scalars.md` — settled
+the same way. Closed with the spelling that covers each: `$sql` in the singular
+verbs' `UniqueWhere` (`UniqueWhere` is a plain value object because it is also
+the cursor anchor, the `connect` target and a delta's identity; `updateMany` /
+`deleteMany` with `where: { id, $sql }` is "this row, only if", and `ifVersion`
+the optimistic form), cursor pagination over `$raw` (the anchor read would
+re-run the source once per order key; a filtering source is `findMany`'s
+`where.$sql`, which has cursor mode), and the contrib-type families (`ltree` /
+`hstore` / `inet` operators are `where.$sql` — pinned in `scalars_test.ts` with
+`<@` and a `citext` `like`; `citext` stays `Opaque` because narrowing on it
+would need JavaScript to fold case exactly as the collation-dependent `lower()`
+does). Worth building: **B94** and **B95**.
+
+### B94 — `groupBy` could not compare two aggregates (landed 2026-09-25)
+
+- **Seen:** `raw-sql.md` deferred `$sql` in `having` and `groupBy.orderBy`. The
+  `having` blocks compare one aggregate of one column with a constant, so
+  `sum(a) > sum(b)`, `count(distinct …)`, an aggregate `filter` and ordering
+  groups by any of them had no spelling short of `$execute`, which drops the
+  typed result and the live form. Both compilers already had the machinery —
+  only `groupedOnly` refused the `$sql` key.
+- **Fix:** `having.$sql` compiles through `where.ts#rawFragments` (bare
+  builders, `{ expr, reads }`, arrays, inside `AND` / `OR` / `NOT`);
+  `orderBy.$sql` through `compile.ts#buildOrder`, so direction, `nulls` and
+  `reads` are checked as in findMany. Types: `Having` and `OrderByGroupBy` gain
+  the same `$sql` members `LogicalOperator` and `OrderBy` have. `col()` offers
+  every column; outside an aggregate the `by` rule is Postgres's to enforce
+  (42803). Live: a raw `having` records the table counted with every column, a
+  raw order inside the `'order'` neutral region.
+- **Pins:** type suite (mixed entries with `reads`, an unknown column and a
+  direction-less order rejected); unit `raw_test.ts` (the statement, a string
+  where the builder belongs, a bad direction, both live footprints); e2e
+  `raw_test.ts` (groups and order equal to the hand-written SQL, and a live
+  `groupBy` whose raw `having` lets a group in on a comment write). Guide:
+  `docs/raw-sql.md` "`$sql` in `groupBy`"; specs: `raw-sql.md`, `aggregates.md`.
+
+### B95 — `$raw` had no streaming form (landed 2026-09-25)
+
+- **Seen:** `streaming-reads.md` deferred `stream` on `$raw` ("a hand-written
+  source — wait for demand"). The case `where.$sql` cannot cover — a CTE, a
+  `union`, a window over the table — is exactly the one that tends to be an
+  export, and the only way to walk it chunk by chunk was the driver's own
+  cursor, undecoded and untyped.
+- **Fix:** `RawQuery` takes `StreamMode` (so `page` / `pageSize` are blocked
+  beside `stream`), and `$raw`'s return type discriminates on `stream` like
+  findMany's. `model-client.ts#rowStream` now takes the verb, the blocked keys
+  and the compile function, so findMany and `$raw` share one walk: chunked
+  decode, resolvers per chunk, one hook event, replica failover before the first
+  row, the transaction callback form.
+- **Pins:** type suite (`RowStream<{ id: number }>`, the array form unchanged,
+  `pageSize` and `subscribe` rejected, a view's `$raw` streams); e2e
+  `stream_test.ts` (row-for-row equal to the array form, resolver once per
+  chunk, `toSQL` parity, one `$raw` hook event, inside `$transaction`, the knob
+  and `page` / `pageSize` guards). Guides: `docs/raw-sql.md`,
+  `docs/streaming-reads.md`; specs: `raw-sql.md`, `streaming-reads.md`.
+
 ## Type and query surface (assessment 2026-09-25)
 
 The specs' "waits for demand" deferrals, settled item by item. Closed with the

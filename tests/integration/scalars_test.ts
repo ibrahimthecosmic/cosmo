@@ -264,6 +264,34 @@ test('extensible scalars: Opaque pass-through and Vector, pull → generate → 
               where: { aliases: { isNull: true } },
             });
             same(nulls, 2, 'isNull');
+            // The type's own operators are `where.$sql` (the contrib-zoo
+            // closure, specs/extensible-scalars.md): an ltree ancestor test,
+            // and citext's LIKE, which is case-insensitive like its `=`.
+            const underDocs = await client.document.findMany({
+              where: {
+                $sql: (col: Loose, s: Loose) =>
+                  s`${col('path')} <@ ${'docs'}::ltree`,
+              },
+              orderBy: { id: 'asc' },
+              select: { handle: true },
+            });
+            same(
+              underDocs.map((d: Loose) => d.handle),
+              ['Readme', 'Api'],
+              'ltree ancestor through $sql',
+            );
+            const likeRe = await client.document.findMany({
+              where: {
+                $sql: (col: Loose, s: Loose) =>
+                  s`${col('handle')} like ${'re%'}`,
+              },
+              select: { handle: true },
+            });
+            same(
+              likeRe.map((d: Loose) => d.handle),
+              ['Readme'],
+              'citext like ignores case',
+            );
           },
         );
 

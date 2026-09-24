@@ -25,6 +25,7 @@ import {
   compileValueCondition,
   compileWhere,
   NUMBER_COLUMN,
+  rawFragments,
 } from './where.ts';
 import {
   buildOrder,
@@ -309,6 +310,11 @@ function compileHaving(
     } else if (key === 'NOT') {
       const inner = compileHaving(ctx, scope, value as Rec, [...at, 'NOT'], by);
       if (inner !== undefined) preds.push(sql`not (${inner})`);
+    } else if (key === '$sql') {
+      // A raw group predicate (specs/raw-sql.md): the aggregate the blocks
+      // cannot spell — two aggregates compared, a `filter`, a `distinct`.
+      // Grouped-column discipline is Postgres's to enforce (42803).
+      preds.push(...rawFragments(ctx, scope, value));
     } else if (isAggBlock(key)) {
       for (const [name, condition] of Object.entries(value as Rec)) {
         if (condition === undefined) continue;
@@ -333,7 +339,7 @@ function compileHaving(
 }
 
 /** OrderByGroupBy: scalar keys order by the grouped column; aggregate
- * blocks order by the aggregate expression. */
+ * blocks order by the aggregate expression; `$sql` by a raw expression. */
 function groupOrder(
   ctx: Ctx,
   scope: Scope,
@@ -343,7 +349,12 @@ function groupOrder(
   const orderItems: { expr: Fragment; suffix: string }[] = [];
   for (const [key, value] of Object.entries((query.orderBy ?? {}) as Rec)) {
     if (value === undefined) continue;
-    if (isAggBlock(key)) {
+    if (key === '$sql') {
+      // Raw group order expressions (specs/raw-sql.md) compile as findMany's.
+      for (const item of buildOrder(ctx, scope, { $sql: value }, ['orderBy'])) {
+        orderItems.push({ expr: item.expr, suffix: orderSuffix(item) });
+      }
+    } else if (isAggBlock(key)) {
       for (const [name, dir] of Object.entries(value as Rec)) {
         if (dir === undefined) continue;
         orderItems.push({

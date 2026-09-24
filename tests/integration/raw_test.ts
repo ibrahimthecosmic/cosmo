@@ -475,6 +475,78 @@ test('raw SQL: $sql fragments and $raw sources', async (t) => {
             await sleep(50);
           },
         );
+
+        // B94: the aggregates the blocks cannot spell, in having and orderBy.
+        await t.step(
+          'groupBy: $sql in having and orderBy, against the hand-written SQL',
+          async () => {
+            const expected = await sql`
+              select user_id as "userId", count(*)::int as n
+              from comments
+              group by user_id
+              having count(distinct article_id) >= 1
+                 and count(*) > (select count(*) from users) / 100
+              order by count(distinct article_id) desc, user_id asc`;
+            const groups = await client.comment.groupBy({
+              by: ['userId'],
+              _count: true,
+              having: {
+                $sql: [
+                  (col: Loose, s: Loose) =>
+                    s`count(distinct ${col('articleId')}) >= 1`,
+                  {
+                    expr: (_col: Loose, s: Loose) =>
+                      s`count(*) > (select count(*) from users) / 100`,
+                    reads: ['user'],
+                  },
+                ],
+              },
+              orderBy: {
+                $sql: {
+                  expr: (col: Loose, s: Loose) =>
+                    s`count(distinct ${col('articleId')})`,
+                  dir: 'desc',
+                },
+                userId: 'asc',
+              },
+            });
+            assert(expected.length > 1, 'the fixture has several groups');
+            same(
+              groups,
+              expected.map((row) => ({ _count: row.n, userId: row.userId })),
+              'same groups, same order',
+            );
+          },
+        );
+
+        await t.step(
+          'live groupBy: a $sql having moves groups in and out',
+          async () => {
+            const [{ n: before }] = await sql`
+              select count(*)::int as n from comments where user_id = 3`;
+            const sub = client.comment.groupBy({
+              by: ['userId'],
+              where: { userId: 3 },
+              having: {
+                $sql: (_col: Loose, s: Loose) => s`count(*) > ${before}`,
+              },
+              subscribe: true,
+            });
+            const next = watch(sub);
+            same((await next()).data, [], 'no group passes yet');
+            const pending = next();
+            await client.comment.create({
+              data: { userId: 3, articleId: 1, content: 'b94 group' },
+            });
+            same(
+              (await pending).data,
+              [{ userId: 3 }],
+              'the new comment lifted the group over the raw threshold',
+            );
+            sub.destroy();
+            await sleep(50);
+          },
+        );
       } finally {
         await client.$disconnect();
         await sql.end();
