@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- **A model can take its own read-cache byte bound** (B88):
+  `cache.reads.models: { post: { maxBytes: 16 << 20 } }`. One store-wide
+  `maxBytes` let a model with large, rarely re-read answers push out a small hot
+  one, since least-recently-used goes by age, not size. The per-model bound is a
+  ceiling, not a reservation: a model over it evicts only its own oldest
+  entries, room it does not use stays everyone's, and the store-wide bounds
+  still apply. A result over its model's ceiling is not held and counts in
+  `oversized`.
+
 ### Fixed
 
 - **A project's first `cosmo migrate` no longer sends it to the wrong fix when

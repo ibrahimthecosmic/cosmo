@@ -122,6 +122,28 @@ store to keep one answer); `$metrics().readCache.oversized` counts those, and
 raising `maxBytes` is the fix. Set `maxBytes: 0` to remove the byte bound and go
 back to the count alone.
 
+One bound for the whole store lets one model crowd out the rest: a model whose
+answers are large and rarely read again still pushes out a small one that is hit
+constantly, because least-recently-used goes by age, not size. A model can take
+its own `maxBytes`:
+
+```ts
+const shared = {
+  ttl: 30_000,
+  models: {
+    post: { maxBytes: 16 * 1024 * 1024 }, // big pages; at most 16 MB of them
+    author: true, // small and hot; never evicted to make room for posts
+  },
+  maxBytes: 64 * 1024 * 1024,
+};
+```
+
+It is a ceiling, not a reservation. A model over its own `maxBytes` evicts its
+own least-recently-used entries and nobody else's; nothing is set aside for it,
+so room it does not use stays available to every other model, and the store-wide
+`maxBytes` still applies on top. A result larger than its model's ceiling is not
+held, and counts in `oversized` like one larger than the store's.
+
 ```ts
 const { bytes, entries } = client.$metrics().readCache!;
 console.log(`${(bytes / 1024 / 1024).toFixed(1)} MB across ${entries} entries`);
@@ -160,8 +182,8 @@ shorter than the read interval, and the entries are dying of old age before
 anyone uses them. `refused` counts reads the admission rule turned away: a write
 landed while they ran, or the stream was not live. `bytes` is what the held
 entries are estimated to retain, and `oversized` counts results too large for
-`maxBytes` to hold at all — if that is climbing, the bound is below the size of
-the answers you are asking it to keep.
+`maxBytes` (or their model's own) to hold at all — if that is climbing, the
+bound is below the size of the answers you are asking it to keep.
 
 A cache hit runs no statement, so it appears in `readCache` and nowhere in
 `$metrics().statements` — a sudden drop in statement count with steady traffic

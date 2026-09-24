@@ -19,8 +19,12 @@ export interface ReadCacheClientOptions {
    * ever reaches must still expire. */
   ttl: number;
   /** Which models may cache — a list, or per-model overrides. A model
-   * absent from it never caches. */
-  models: readonly string[] | Record<string, boolean | { ttl?: number }>;
+   * absent from it never caches. A model's own `maxBytes` is a ceiling on
+   * what its entries may hold, never a reservation: it stops one model
+   * crowding out the rest, and the store-wide bound still applies. */
+  models:
+    | readonly string[]
+    | Record<string, boolean | ReadCacheModelOptions>;
   /** Entry cap (LRU), default 1000. */
   maxEntries?: number;
   /** Ceiling on the estimated bytes the store holds, default 64 MiB. The
@@ -29,11 +33,21 @@ export interface ReadCacheClientOptions {
   maxBytes?: number;
 }
 
+/** One model's overrides in `cache.reads.models`. */
+export interface ReadCacheModelOptions {
+  ttl?: number;
+  /** Ceiling on the estimated bytes this model's entries hold, LRU within
+   * the model. `0` (the default) leaves only the store-wide bound. */
+  maxBytes?: number;
+}
+
 /** Resolved and validated form. */
 export interface ReadCacheOptions {
   ttl: number;
   /** Per-model TTL; a model absent from it does not cache. */
   models: ReadonlyMap<string, number>;
+  /** Per-model byte ceilings; a model absent from it has none. */
+  modelBytes: ReadonlyMap<string, number>;
   maxEntries: number;
   /** `0` when the byte bound is off. */
   maxBytes: number;
@@ -54,8 +68,8 @@ export interface ReadCacheStats {
   refused: number;
   /** Entries a mark killed, plus entries the bounds pushed out. */
   evicted: number;
-  /** Reads whose rows alone exceeded `maxBytes`, so holding them would
-   * have emptied the store to store one answer. */
+  /** Reads whose rows alone exceeded `maxBytes` (the store's or their
+   * model's), so holding them would have emptied it to store one answer. */
   oversized: number;
   /** Entries that reached their TTL. */
   expired: number;
@@ -83,6 +97,8 @@ export interface CacheHost {
 
 interface Entry {
   id: number;
+  /** The model's byte ceiling, when it has one. */
+  bucket: Bucket | undefined;
   rows: Rec[];
   /** `estimateBytes(rows)`, taken once at admission: the rows are never
    * mutated afterwards (a hit copies), so the figure cannot go stale. */
@@ -90,6 +106,15 @@ interface Entry {
   /** Epoch ms; `performance.now()`-independent so a long-lived client's
    * entries expire against wall time the same way a TTL is written. */
   expires: number;
+}
+
+/** One model's share of the store under its own `maxBytes`: the ceiling,
+ * what its entries hold, and their LRU order — kept beside the store's so
+ * the victim is found without a scan. */
+interface Bucket {
+  cap: number;
+  bytes: number;
+  entries: Map<string, Entry>;
 }
 
 interface Flight {
@@ -138,7 +163,8 @@ export function resolveReadCache(
   }
   const known = new Set(modelKeys);
   const models = new Map<string, number>();
-  const add = (key: string, entry: boolean | { ttl?: number }): void => {
+  const modelBytes = new Map<string, number>();
+  const add = (key: string, entry: boolean | ReadCacheModelOptions): void => {
     if (!known.has(key)) {
       throw new CosmoError(
         `cosmo: cache.reads.models names ${key}, which is not a model`,
@@ -153,17 +179,27 @@ export function resolveReadCache(
         }`,
       );
     }
+    const bytes = entry === true ? 0 : entry.maxBytes ?? 0;
+    if (!Number.isInteger(bytes) || bytes < 0) {
+      throw new CosmoError(
+        `cosmo: cache.reads.models.${key}.maxBytes must be a non-negative integer, got ${
+          String(bytes)
+        }`,
+      );
+    }
     // `ttl: 0` disables the model, the way `keyedRefreshCap: 0` does.
-    if (own > 0) models.set(key, own);
+    if (own === 0) return;
+    models.set(key, own);
+    if (bytes > 0) modelBytes.set(key, bytes);
   };
   if (Array.isArray(options.models)) {
     for (const key of options.models) add(key, true);
   } else {
     for (const [key, entry] of Object.entries(options.models as Rec)) {
-      add(key, entry as boolean | { ttl?: number });
+      add(key, entry as boolean | ReadCacheModelOptions);
     }
   }
-  return { ttl, models, maxEntries, maxBytes };
+  return { ttl, models, modelBytes, maxEntries, maxBytes };
 }
 
 /** Rows sampled to size an entry: a result set is homogeneous by
@@ -261,6 +297,8 @@ export class ReadCache {
   private readonly flights = new Map<string, Flight>();
   /** Reverse index for eviction: a mark names a registration id. */
   private readonly byId = new Map<number, string>();
+  /** Per-model byte ceilings, by model key. */
+  private readonly buckets = new Map<string, Bucket>();
   /** One warning per client, not one per read. */
   private faulted = false;
   /** The sum of the held entries' estimates; mirrored into `stats.bytes`
@@ -283,6 +321,9 @@ export class ReadCache {
   constructor(options: ReadCacheOptions, host: CacheHost) {
     this.options = options;
     this.host = host;
+    for (const [model, cap] of options.modelBytes) {
+      this.buckets.set(model, { cap, bytes: 0, entries: new Map() });
+    }
   }
 
   /** The TTL this model caches under, or undefined when it does not. */
@@ -301,19 +342,25 @@ export class ReadCache {
       this.stats.expired++;
       return undefined;
     }
-    // LRU touch.
+    // LRU touch, in the model's order too.
     this.entries.delete(key);
     this.entries.set(key, entry);
+    if (entry.bucket !== undefined) {
+      entry.bucket.entries.delete(key);
+      entry.bucket.entries.set(key, entry);
+    }
     return entry.rows;
   }
 
   /** One cached read. `tables` and `exec` are only called on a miss, so a
-   * hit costs the key and nothing else. */
+   * hit costs the key and nothing else. `model` names the byte ceiling the
+   * entry counts against, if its model has one. */
   async read(
     key: string,
     ttl: number,
     tables: () => ReadonlyMap<string, TableReg>,
     exec: () => Promise<Rec[]>,
+    model?: string,
   ): Promise<Rec[]> {
     const hit = this.take(key);
     if (hit !== undefined) {
@@ -366,17 +413,24 @@ export class ReadCache {
     }
     this.flights.delete(key);
     const bytes = estimateBytes(result);
+    const bucket = model === undefined ? undefined : this.buckets.get(model);
     if (flight.dirty || !this.host.admits()) {
       this.stats.refused++;
       this.release(id);
-    } else if (this.overBytes(bytes)) {
+    } else if (this.overBytes(bytes, bucket)) {
       // Holding it would evict every other entry and still not fit, so
       // the store would end up empty and holding one answer. Refuse it and
       // say which bound did it; the read itself is unaffected.
       this.stats.oversized++;
       this.release(id);
     } else {
-      this.store(key, { id, rows: result, bytes, expires: Date.now() + ttl });
+      this.store(key, {
+        id,
+        bucket,
+        rows: result,
+        bytes,
+        expires: Date.now() + ttl,
+      });
       this.stats.admitted++;
     }
     settle(result);
@@ -384,8 +438,9 @@ export class ReadCache {
   }
 
   /** Whether one entry's estimate alone is more than the byte bound
-   * allows the whole store to hold. */
-  private overBytes(bytes: number): boolean {
+   * allows the whole store — or its model's share — to hold. */
+  private overBytes(bytes: number, bucket: Bucket | undefined): boolean {
+    if (bucket !== undefined && bytes > bucket.cap) return true;
     return this.options.maxBytes > 0 && bytes > this.options.maxBytes;
   }
 
@@ -398,10 +453,22 @@ export class ReadCache {
     // deno-coverage-ignore-stop
     this.entries.set(key, entry);
     this.bytes += entry.bytes;
+    const bucket = entry.bucket;
+    if (bucket !== undefined) {
+      bucket.entries.set(key, entry);
+      bucket.bytes += entry.bytes;
+      // The model's ceiling first, and only among its own entries: another
+      // model's entries are never the price of this one's growth.
+      while (bucket.bytes > bucket.cap) {
+        const oldest = bucket.entries.keys().next().value!;
+        this.drop(oldest, bucket.entries.get(oldest)!);
+        this.stats.evicted++;
+      }
+    }
     this.account();
-    // Both bounds evict the same way — least recently used first. The
+    // Every bound evicts the same way — least recently used first. The
     // entry just stored can never be the victim: `overBytes` refused it if
-    // it could not fit, so the loop reaches the bound before it reaches
+    // it could not fit, so each loop reaches its bound before it reaches
     // the newest key (specs/read-cache.md "Bounds").
     while (
       this.entries.size > this.options.maxEntries ||
@@ -425,6 +492,10 @@ export class ReadCache {
     this.entries.delete(key);
     this.release(entry.id);
     this.bytes -= entry.bytes;
+    if (entry.bucket !== undefined) {
+      entry.bucket.entries.delete(key);
+      entry.bucket.bytes -= entry.bytes;
+    }
     this.account();
   }
 

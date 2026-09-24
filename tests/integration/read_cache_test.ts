@@ -59,7 +59,13 @@ test('read cache', async (t) => {
       const client = createClient({
         cache: {
           ...CACHE_OPTIONS,
-          reads: { ttl: 60_000, models: ['article', 'user'], maxEntries: 8 },
+          reads: {
+            ttl: 60_000,
+            // A user row (jsonb, arrays, dates) costs far more than 256
+            // bytes, so the ceiling refuses every user entry that has one.
+            models: { article: true, user: { maxBytes: 256 } },
+            maxEntries: 8,
+          },
         },
         connection: sql,
         metadata,
@@ -77,7 +83,7 @@ test('read cache', async (t) => {
        * same lesson the other way round). */
       async function untilAdmitting(): Promise<void> {
         for (let attempt = 0; attempt < 400; attempt++) {
-          await client.user.findMany({ where: { id: -1 } });
+          await client.article.findMany({ where: { id: -1 } });
           if (stats().admitted > 0) return;
           await sleep(25);
         }
@@ -382,6 +388,31 @@ test('read cache', async (t) => {
             process.off('unhandledRejection', listener);
           }
         });
+
+        await t.step(
+          "a model's own maxBytes refuses its entries, and only its",
+          async () => {
+            client.$cache.clear();
+            const oversized = stats().oversized;
+            await client.article.findOne({ where: { id: 1 } });
+            const spent = statements();
+            await client.user.findOne({ where: { id: 1 } });
+            await client.user.findOne({ where: { id: 1 } });
+            assert(
+              statements() === spent + 2,
+              "a user row is over its model's ceiling, so both reads ran",
+            );
+            assert(
+              stats().oversized === oversized + 2,
+              `and each said why (${stats().oversized - oversized})`,
+            );
+            await client.article.findOne({ where: { id: 1 } });
+            assert(
+              statements() === spent + 2,
+              'the article, under no ceiling of its own, is still a hit',
+            );
+          },
+        );
 
         await t.step('a hit runs no statement, and says so in metrics', () => {
           const metrics = client.$metrics();

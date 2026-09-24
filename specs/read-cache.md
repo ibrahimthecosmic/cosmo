@@ -3,7 +3,9 @@
 > **Status (2026-09-14).** **Implemented.** Backlog **B30**, unparked: the
 > product decisions this spec records are what it was waiting on. The paragraphs
 > marked _built_ record where the build settled a detail differently from the
-> design.
+> design. _Amended 2026-09-24:_ per-model byte ceilings (**B88**, "Bounds"), and
+> the future work re-assessed — two items closed, the rest parked on the
+> evidence that would reopen each.
 
 ## Overview
 
@@ -223,7 +225,7 @@ cache: {
   reads: {
     ttl: 30_000,                 // ceiling, ms; required
     models: ['Post', 'Tag'],     // or per-model overrides:
-    // models: { Post: { ttl: 60_000 }, Tag: true },
+    // models: { Post: { ttl: 60_000, maxBytes: 16 << 20 }, Tag: true },
     maxEntries: 1000,            // default; LRU beyond it
     maxBytes: 64 * 1024 * 1024,  // default; LRU beyond it. `0` disables
   },
@@ -269,6 +271,26 @@ empty and holding one answer; `oversized` counts these, and the read is
 otherwise unaffected. `maxBytes: 0` removes the byte bound and leaves
 `maxEntries` alone.
 
+**Per-model ceilings** (B88, 2026-09-24). One store-wide bound lets one model
+crowd out every other: LRU orders by recency, not by cost, so a model whose
+entries are large and rarely re-read still pushes out a small one hit
+constantly. A model may take its own `maxBytes`, and it is a **ceiling, not a
+reservation** — which is what removes the question the future work used to park
+it on, what happens when one model's share is free and another's is full.
+Nothing is set aside, so there is no share to borrow from:
+
+- a model over its own ceiling evicts **its own** least recently used entries,
+  and only those — another model's entries are never the price of its growth;
+- the store-wide `maxBytes` and `maxEntries` still apply on top, across every
+  model, exactly as before;
+- a result whose estimate exceeds its model's ceiling is not admitted, and
+  counts in `oversized`, for the same reason one over the store's is not;
+- `0` (the default) sets no ceiling, as the store-wide `0` removes that bound.
+
+_Built:_ each capped model keeps its own LRU order beside the store's (a hit
+touches both), so the model's victim is found without a scan; a model with no
+ceiling pays nothing for the feature.
+
 ### Which reads cache
 
 `findOne`, `findMany` (offset and cursor pages alike), `count`, `aggregate` and
@@ -293,6 +315,7 @@ a `reserve` scope.
 | Eviction           | Throw the entry away; never patch it                                                                                 | Nobody is waiting on a cache entry, so a re-read is strictly cheaper than maintaining one.                                                                                     |
 | On doubt           | Clear the store, suspend admission                                                                                   | The store's form of "every registered query is stale". Reads keep working, uncached.                                                                                           |
 | Misses             | Single-flight per key                                                                                                | An expiring hot key must not start N identical statements.                                                                                                                     |
+| Per-model bound    | A ceiling per model, never a reservation                                                                             | Stops one model crowding out the rest without a borrowing policy: room a model does not use stays everyone's.                                                                  |
 | `onQuery`          | Does not fire on a hit                                                                                               | No statement ran; `$metrics().statements` must stay a count of statements. Hits are visible in `$metrics().readCache`.                                                         |
 
 ## Edge cases
@@ -345,15 +368,73 @@ a `reserve` scope.
   full TTL that no mark will ever evict again. The fix is to stamp every entry
   with the read's snapshot LSN and every eviction with the commit's, and refuse
   a write back that is older than the last eviction for those tables; that is a
-  spec of its own.
-- **A relay-hosted cache.** The relay already decodes once and matches once; it
-  could hold rows and serve them. It would stop being a control plane, which is
-  a product decision, not an optimization.
-- **Stale-while-revalidate**, and negative caching with a shorter TTL.
-- **Per-model byte bounds.** `maxBytes` bounds the store; one runaway model can
-  still crowd out every other. Bounding per model needs a policy for what
-  happens when one model's share is free and another's is full, which is a spec
-  of its own.
+  spec of its own — unless the store is the relay, below, where the admission
+  rule needs no stamps.
+- **A relay-hosted cache — parked on evidence.** (Assessed 2026-09-24.) The
+  relay would hold the rows apps push to it and serve them to every instance, a
+  second tier behind this one. What it buys is **database offload, not
+  latency**: a relay hit is a WebSocket round trip plus a serialization, about
+  what an indexed read costs, so the win is the expensive read (an aggregate, a
+  deep include) that N instances each re-run after every eviction and the fleet
+  would then run once. What it costs:
+  - **Read-your-writes.** A self-write evicts this client's entries at commit
+    (M8); the relay's copy dies only when the WAL reaches it. A client reading
+    through the relay after its own write needs a fence — skip the relay for
+    those tables until its commit LSN comes back on the stream, or an eviction
+    request on the wire.
+  - **A serialization contract.** An entry is the driver's parsed rows (`Date`,
+    `bigint`, `Buffer`); "Placement" chose in-process partly to have no wire
+    format for them.
+  - **The relay moves onto the read path.** Its load follows writes today; a
+    cache makes it follow reads, on the one leader a set has (`relay-ha.md`). A
+    failover empties it — correct, one burst of misses.
+  - **Matching mode only.** A table the relay cannot match (rows mode, dynamic
+    membership) cannot be hosted.
+  - **Apps push, the relay never reads.** The relay's role holds `REPLICATION`
+    and not the app's grants or row-level security, so running the statement
+    itself would widen what a read can see.
+
+  What it gets right is the admission problem the shared store above is blocked
+  on: the relay is the one place marks are produced, so this spec's own rule
+  carries over unchanged. The client registers the footprint, waits for the
+  registration's acknowledgement, runs the statement, then pushes the rows on
+  the same connection; the relay refuses the push if any mark reached that
+  registration in between. A commit at or before the relay's position at the
+  acknowledgement is in the read's snapshot, and every later one is matched
+  against the registration, so no pre-commit rows can land after their eviction.
+  A push that arrives on another connection (a failover in between) finds no
+  pending registration and is refused. A fleet-wide cache, if one is ever built,
+  belongs here rather than in a KV. **Reopen when** the fleet's
+  `$metrics().readCache.misses`, summed across instances, approach instance
+  count × one instance's `evicted` — every eviction re-read on every instance —
+  on reads the database measurably spends its time on.
+- **Stale-while-revalidate — closed, not deferred** (2026-09-24). Serving an
+  entry a mark has reached is the one thing "A hit is never knowingly stale"
+  rules out, and the Non-goals already say so. The variant that keeps the
+  promise — an entry whose **TTL** ran out with no mark is not known to be
+  stale, so serve it while a background read refreshes it — breaks the other
+  Non-goal instead: the cache would issue a statement no caller asked for, and
+  the TTL would stop being a ceiling. What it would save is one read's latency
+  on an expiring hot key, and single flight already holds that key to one
+  statement.
+- **Negative caching with a shorter TTL — closed** (2026-09-24). An empty result
+  is already cached ("Edge cases"), and already evicted correctly: a commit that
+  would put a row into the answer matches the footprint like any other change. A
+  shorter TTL for empties would only guard against a mark that never arrives,
+  which is what the TTL ceiling is for whatever the result's size.
+- ~~**Per-model byte bounds**~~ — **landed 2026-09-24** (B88, "Bounds"): a
+  ceiling per model, never a reservation, so no borrowing policy is needed.
+- **The snapshot refinement of admission — parked on its counter.** "Admission"
+  enforces clause 3 by ordering and refuses a read that raced a commit its own
+  snapshot already saw. Projecting the snapshot would admit those, at the cost
+  of caching changing the statement. **Reopen when** `refused` is a visible
+  share of `misses` on a model whose writes are rare enough that the refusals
+  are races, not churn.
+- **Admitting reads a replica served — parked.** Cacheable reads route to the
+  primary because a standby has no barrier to key on without a mark ("Admission"
+  _built_). A "caught up to now" probe per admission is its own design. **Reopen
+  when** the primary's share of cacheable misses is what a deployment is trying
+  to shed — the cache already cuts those to one per write or TTL.
 
 ## Runtime notes
 

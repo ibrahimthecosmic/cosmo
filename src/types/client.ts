@@ -1249,8 +1249,9 @@ export type Metrics = {
     refused: number;
     /** Entries a stale mark killed, plus entries a bound pushed out. */
     evicted: number;
-    /** Reads whose rows alone exceeded `maxBytes`, so no entry was kept:
-     * holding one would have emptied the store for a single answer. */
+    /** Reads whose rows alone exceeded `maxBytes` — the store's, or their
+     * model's own — so no entry was kept: holding one would have emptied
+     * the store (or the model's share) for a single answer. */
     oversized: number;
     /** Entries that reached their TTL. */
     expired: number;

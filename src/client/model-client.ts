@@ -593,6 +593,7 @@ export function buildModelClient(
         ttl,
         () => registrations(query, read.footprint),
         () => runStatement<Rec[]>(core, op(verb), read.statement, signal),
+        model.key,
       );
       return await shape(raw, read as unknown as B);
     })();
