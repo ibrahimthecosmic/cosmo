@@ -66,6 +66,7 @@ import type {
   CustomResolver,
   CustomSqlResolver,
   CustomStatics,
+  Decimal,
   Delta,
   DeltaEvents,
   Enum,
@@ -1529,6 +1530,40 @@ void client.payment.create({
     amount: 19.99,
   },
 });
+
+// Decimal update ops (B91): the arithmetic op object, operands as decimal
+// strings like the value itself — the tag decides, since the carrier is the
+// same string a text column has.
+void client.payment.update({
+  where: { id: uuidA },
+  data: { amount: { increment: '1.25', multiply: '1.1' } },
+});
+void client.payment.update({
+  where: { id: uuidA },
+  data: {
+    // @ts-expect-error Decimal operands are string-only, like its writes
+    amount: { decrement: 0.5 },
+  },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    // @ts-expect-error a text column has no arithmetic
+    name: { increment: '1' },
+  },
+});
+interface DecimalUpdateProbe {
+  id: PKey<Numeric<number>>;
+  balance: Nullable<Decimal>;
+}
+const _dup1: UpdatePayload<DecimalUpdateProbe> = { balance: null };
+const _dup2: UpdatePayload<DecimalUpdateProbe> = {
+  balance: { divide: '4' },
+};
+const _dup3: UpdatePayload<DecimalUpdateProbe> = {
+  // @ts-expect-error no op outside the four
+  balance: { power: '2' },
+};
 
 // bigint (specs/scalars.md): Numeric<bigint> is the spelling — bigint-typed
 // end-to-end, number rejected, _sum keeps the column's width.

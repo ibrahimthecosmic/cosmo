@@ -10,6 +10,7 @@ import type {
   CustomSqlTag,
   CustomTag,
   Decimal,
+  DecimalTag,
   DeletedAtKey,
   Enum,
   FKeyKey,
@@ -746,6 +747,17 @@ export type UpdatePayload<
       > extends Json<infer Shape extends JsonPure> ?
           | JsonUpdate<JsonShape<Shape>>
           | Extract<_ScalarPart[Key], null>
+        // Decimal is string-carried, so the value type alone cannot tell it
+        // from text: the tag decides (B91). Operands are decimal strings like
+        // the value itself — Postgres does the arithmetic, exactly.
+      : NonNullable<Model[Key]> extends DecimalTag ?
+          | _ScalarPart[Key]
+          | {
+            increment?: string;
+            decrement?: string;
+            multiply?: string;
+            divide?: string;
+          }
       : _ScalarPart[Key] extends
         | infer X
         | undefined

@@ -1858,6 +1858,22 @@ test('M3 mutations', async (t) => {
           },
           'bytes replacement + bigint/decimal ops',
         );
+        // Decimal arithmetic is Postgres's, so it is exact where a float's
+        // would drift: 199.000 + 0.1 + 0.1 (B91).
+        for (let step = 0; step < 2; step++) {
+          await client.payment.update({
+            where: { id: '00000000-0000-0000-0000-00000000aa01' },
+            data: { amount: { increment: '0.1' } },
+          });
+        }
+        assertSame(
+          await client.payment.findOne({
+            where: { id: '00000000-0000-0000-0000-00000000aa01' },
+            select: { amount: true },
+          }),
+          { amount: '199.200' },
+          'decimal increments are exact',
+        );
         const repriced = await one(() =>
           client.booking.update({
             where: { id: 1 },
