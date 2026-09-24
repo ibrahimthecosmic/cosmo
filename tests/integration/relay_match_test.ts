@@ -46,12 +46,15 @@ const custom = {
     expressions: {
       distance: { sql: (sql_: Loose) => sql_`0` },
       nameLength: {
-        // The race step arms this: a refresh that reads places then sleeps
-        // per row, so a write can commit after its snapshot and before its
-        // rows return (specs/relay-membership.md "The exposure window").
+        // The race step arms this: a refresh that reads places, then waits
+        // on an advisory lock the test holds — so a write can commit after
+        // its snapshot and before its rows return, for as long as the test
+        // needs (specs/relay-membership.md "The exposure window"). A lock,
+        // not a sleep: a sleep made the window a wall-clock bet (B89).
         sql: (sql_: Loose) =>
           slowStatement
-            ? sql_`case when pg_sleep(0.4) is null then char_length(name) end`
+            ? sql_`case when pg_advisory_xact_lock_shared(8989) is null
+                   then char_length(name) end`
             : sql_`char_length(name)`,
       },
     },
@@ -59,6 +62,9 @@ const custom = {
 };
 
 let slowStatement = false;
+/** The advisory lock key the parked refresh waits on — spelled as a
+ * literal in the fragment above, so keep the two in step. */
+const RACE_LOCK = 8989;
 
 interface Seen {
   type: string;
@@ -427,6 +433,11 @@ test('B22 step 3 relay matching', async (t) => {
             await w.next();
             assert(w.rows().length === 0, 'nobody is m3-racer yet');
             const exposedBefore = matched.$metrics().live.relay.exposed;
+            // Session-level, on one reserved connection, so the unlock
+            // lands on the session that holds it.
+            const lock = await admin.reserve();
+            await lock`select pg_advisory_lock(${RACE_LOCK})`;
+            let locked = true;
             slowStatement = true;
             try {
               const emits = w.count();
@@ -434,18 +445,42 @@ test('B22 step 3 relay matching', async (t) => {
               // issued with `places.user_id ∈ {}` still registered.
               await admin`update users set name = 'm3-racer'
                           where id = ${racer.id}`;
-              await sleep(250); // issued, and its snapshot taken
+              // A waiter on the lock is a statement past its snapshot: from
+              // here the window is open, and stays open until the unlock.
+              const deadline = Date.now() + 12000;
+              for (;;) {
+                const waiting = await admin`
+                  select 1 from pg_locks
+                  where locktype = 'advisory' and objid = ${RACE_LOCK}
+                    and not granted`;
+                if (waiting.length > 0) break;
+                if (Date.now() > deadline) {
+                  throw new Error('timed out: the refresh never parked');
+                }
+                await sleep(20);
+              }
               await admin`update places set name = 'm3 raced'
                           where id = ${place.id}`;
+              // The relay still holds the empty key set — the refresh that
+              // replaces it has not returned — so the write can reach the
+              // app only as an exposure mark.
+              await until(
+                () => matched.$metrics().live.relay.exposed > exposedBefore,
+                'the child write rode an exposure mark',
+                12000,
+              );
+              slowStatement = false;
+              await lock`select pg_advisory_unlock(${RACE_LOCK})`;
+              locked = false;
               await until(
                 () => w.count() > emits,
-                'the slow refresh emitted',
+                'the parked refresh emitted',
                 12000,
               );
               const stale = w.rows();
               assert(
                 stale[0]?.Places?.[0]?.name === 'm3 home',
-                `the slow statement predates the rename (${
+                `the parked statement predates the rename (${
                   JSON.stringify(stale[0]?.Places)
                 })`,
               );
@@ -456,11 +491,9 @@ test('B22 step 3 relay matching', async (t) => {
               );
             } finally {
               slowStatement = false;
+              if (locked) await lock`select pg_advisory_unlock(${RACE_LOCK})`;
+              lock.release();
             }
-            assert(
-              matched.$metrics().live.relay.exposed > exposedBefore,
-              'the refresh was covered by exposure marks, not by luck',
-            );
             // Settled again: a place of another user is outside the keys.
             await w.quiet(400, 'nothing more');
             await admin`update places set name = 'Berlin M3' where id = 1`;

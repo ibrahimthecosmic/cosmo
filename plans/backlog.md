@@ -10,27 +10,33 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
-## Found landing B88 (2026-09-24)
+## Found landing B88 (2026-09-24; landed the same day)
 
-### B89 — a relay-matching exposure-mark step flaked on Node (open)
+### B89 — a relay-matching exposure-mark step flaked on Node (landed 2026-09-24)
 
 - **Seen:** the Node suite during B88's gate (PG 18, 2026-09-24), 1132/1134:
   `a child write during the statement rides an exposure mark` failed with
   `the refresh was covered by exposure marks, not by luck`
   (`tests/integration/relay_match_test.ts:460`). The file alone passed 5/5 on
-  Node right after; the step uses no read cache.
-- **Hypothesis, unmeasured:** the step times the race with `sleep(250)` —
-  "issued, and its snapshot taken" — before the child write. If under full-suite
-  load the refresh finishes and the relay acknowledges its key set before that
-  write, the write is routed by an ordinary membership mark, the rerun still
-  shows the rename (the earlier asserts pass), and `exposed` never moves. That
-  would be a test that assumes the window is open rather than holding it open.
-- **Candidate fix:** hold the window deterministically — the step already has
-  `slowStatement`; gate the slow statement on a latch the test releases _after_
-  the child write commits (and assert the statement had started), instead of a
-  wall-clock sleep. Confirm first with the flake-hunting recipe: an in-test
-  diagnostic of the order (refresh start, snapshot, child commit, registration
-  acknowledgement) under a jittered single-scenario loop.
+  Node right after; the step uses no read cache. A test bug, not a runtime one.
+- **Cause, reproduced:** the step held the exposure window open with a
+  `pg_sleep(0.4)` inside the refresh and aimed the child write into it with a
+  `sleep(250)` measured from the root update. A write that lands after the
+  statement returns is matched against the key set the refresh produced — an
+  ordinary membership mark — so the rerun still shows the rename and the stale
+  assertion still passes, but `exposed` never moves. Sweeping that gap on Deno:
+  250 and 380 ms 3/3 green, 450 and 550 ms 3/3 failing with exactly the CI
+  message. A timer or round trip delayed ~200 ms under full-suite load is the
+  same failure.
+- **Fix:** a latch instead of the clock. The armed `nameLength` expression waits
+  on `pg_advisory_xact_lock_shared(8989)`; the test holds the exclusive lock on
+  a reserved connection, waits until `pg_locks` shows the refresh waiting (a
+  statement past its snapshot), commits the child write, **waits for the
+  exposure mark itself**, and only then unlocks — so the relay provably still
+  holds the empty key set when it matches the write. No sleeps remain in the
+  race. With a delay injected between park and write: 0, 600 and 1,500 ms each
+  3/3 green (600 ms failed every time before). Node: the file 5/5, then the full
+  suite.
 
 ## Read-cache future work (assessment 2026-09-24)
 
