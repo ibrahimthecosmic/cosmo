@@ -66,6 +66,7 @@ function store(
   const cache = new ReadCache({
     ttl: 1000,
     models: new Map([['post', 1000]]),
+    modelBytes: new Map(),
     maxEntries: 3,
     maxBytes: 0,
     ...overrides,
@@ -164,6 +165,44 @@ test('read cache: malformed options are refused, loudly', () => {
     () => resolveReadCache({ ttl: 1, models: { post: { ttl: -5 } } }, ['post']),
     'cache.reads.models.post.ttl',
     'a negative per-model ttl',
+  );
+  assertThrowsMessage(
+    () =>
+      resolveReadCache({ ttl: 1, models: { post: { maxBytes: -1 } } }, [
+        'post',
+      ]),
+    'cache.reads.models.post.maxBytes',
+    'a negative per-model byte ceiling',
+  );
+  assertThrowsMessage(
+    () =>
+      resolveReadCache({ ttl: 1, models: { post: { maxBytes: 0.5 } } }, [
+        'post',
+      ]),
+    'cache.reads.models.post.maxBytes',
+    'a fractional per-model byte ceiling',
+  );
+});
+
+test("read cache: a model's own maxBytes resolves as a ceiling, zero as none", () => {
+  const resolved = resolveReadCache({
+    ttl: 1000,
+    models: {
+      post: { maxBytes: 4096 },
+      user: true,
+      tag: { maxBytes: 0 },
+      note: { ttl: 0, maxBytes: 4096 },
+    },
+  }, ['post', 'user', 'tag', 'note']);
+  assertEq(resolved.modelBytes.get('post'), 4096, 'the ceiling is taken');
+  assertEq(resolved.models.get('post'), 1000, 'beside the shared ttl');
+  assert(!resolved.modelBytes.has('user'), '`true` sets no ceiling');
+  assert(!resolved.modelBytes.has('tag'), '`0` sets none either');
+  assert(!resolved.modelBytes.has('note'), 'a disabled model keeps none');
+  assertEq(
+    resolveReadCache({ ttl: 1, models: ['post'] }, ['post']).modelBytes.size,
+    0,
+    'a list sets no ceilings',
   );
 });
 
@@ -535,4 +574,80 @@ test('read cache: the byte bound has a default, and it is not the count', () => 
     'a client that names neither bound gets both',
   );
   assert(READ_CACHE_DEFAULTS.maxBytes > 0, 'and the byte one is on');
+});
+
+test("read cache: a model over its own ceiling evicts its own oldest, no one else's", async () => {
+  const big = () => [{ blob: new Uint8Array(32 * 1024) }];
+  // Room for two posts by the model's ceiling, far more by the store's.
+  const { cache } = store({
+    models: new Map([['post', 1000], ['tag', 1000]]),
+    modelBytes: new Map([['post', 80 * 1024]]),
+    maxEntries: 10,
+  });
+  // The tag is the oldest entry in the store, so a store-wide bound would
+  // take it first.
+  await cache.read('tag', 1000, tablesOf, source(big()).exec, 'tag');
+  await cache.read('a', 1000, tablesOf, source(big()).exec, 'post');
+  await cache.read('b', 1000, tablesOf, source(big()).exec, 'post');
+  assertEq(cache.stats.entries, 3, 'two posts fit beside the tag');
+  // Touch `a` so `b` is the model's oldest.
+  await cache.read('a', 1000, tablesOf, source(big()).exec, 'post');
+  await cache.read('c', 1000, tablesOf, source(big()).exec, 'post');
+  assertEq(cache.stats.entries, 3, 'the third post pushed one post out');
+  assertEq(cache.stats.evicted, 1, 'exactly one');
+  const tag = source(big());
+  await cache.read('tag', 1000, tablesOf, tag.exec, 'tag');
+  assertEq(tag.runs(), 0, 'the tag was never the price of it');
+  const a = source(big());
+  await cache.read('a', 1000, tablesOf, a.exec, 'post');
+  assertEq(a.runs(), 0, 'the post read most recently survived');
+  const b = source(big());
+  await cache.read('b', 1000, tablesOf, b.exec, 'post');
+  assertEq(b.runs(), 1, "the model's least recently used went");
+});
+
+test("read cache: an entry bigger than its model's ceiling is never held", async () => {
+  const { cache } = store({
+    modelBytes: new Map([['post', 16 * 1024]]),
+    maxEntries: 10,
+    maxBytes: 1 << 20,
+  });
+  const huge = source([{ blob: new Uint8Array(64 * 1024) }]);
+  const rows = await cache.read('huge', 1000, tablesOf, huge.exec, 'post');
+  assertEq(rows.length, 1, 'the caller still gets its answer');
+  assertEq(cache.stats.oversized, 1, "the model's ceiling refused it");
+  assertEq(cache.stats.entries, 0, 'though the store had room');
+  await cache.read('huge', 1000, tablesOf, huge.exec);
+  assertEq(cache.stats.entries, 1, 'the same rows with no model are held');
+});
+
+test("read cache: a model's share falls with every way its entries leave", async () => {
+  const big = () => [{ blob: new Uint8Array(32 * 1024) }];
+  const { cache, host } = store({
+    modelBytes: new Map([['post', 80 * 1024]]),
+    maxEntries: 10,
+  });
+  const fill = async () => {
+    await cache.read('a', 1000, tablesOf, source(big()).exec, 'post');
+    await cache.read('b', 1000, tablesOf, source(big()).exec, 'post');
+  };
+  await fill();
+  host.mark();
+  await fill();
+  assertEq(
+    cache.stats.evicted,
+    2,
+    'only the mark evicted: the share was freed',
+  );
+  cache.clear();
+  await fill();
+  await cache.read('x', 0, tablesOf, source(big()).exec, 'post');
+  await cache.read('x', 0, tablesOf, source(big()).exec, 'post');
+  assertEq(cache.stats.expired, 1, 'the first x expired on the second read');
+  assertEq(
+    cache.stats.evicted,
+    3,
+    'x pushed a out; its expiry freed the room the second x took',
+  );
+  assertEq(cache.stats.entries, 2, 'b and the second x');
 });

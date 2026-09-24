@@ -10,6 +10,40 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Read-cache future work (assessment 2026-09-24)
+
+`specs/read-cache.md`'s future work, taken item by item. The relay-hosted cache
+is parked on evidence with its admission rule written down (the relay is the one
+place marks are produced, so the in-process register-then-read rule carries over
+with no LSN stamps — which also makes it the home a shared store would have);
+stale-while-revalidate and negative caching are closed with reasons; the
+snapshot refinement and replica admission are parked on the counters that would
+reopen them. One item was worth building:
+
+### B88 — one model could crowd every other out of the read cache (landed 2026-09-24)
+
+- **Seen:** the spec's own future work — `maxBytes` bounds the store, and LRU
+  orders by recency, not cost, so a model whose answers are large and rarely
+  re-read pushes out a small one that is hit constantly. It had been parked on
+  "a policy for what happens when one model's share is free and another's is
+  full".
+- **Fix:** a per-model `maxBytes` that is a **ceiling, not a reservation** — no
+  share is set aside, so there is nothing to borrow and no policy to write. A
+  model over its ceiling evicts its own least recently used entries and only
+  those; the store-wide bounds still apply on top; a result over its model's
+  ceiling is refused as `oversized`. Each capped model keeps its own LRU order
+  beside the store's (`src/client/read-cache.ts`, `Bucket`), so the victim is
+  found without a scan and an uncapped model pays nothing. `model-client.ts`
+  passes the model key into `ReadCache.read`.
+- **Pins:** unit (`tests/unit/read_cache_test.ts`) — resolution (ceiling taken,
+  `true`/`0`/a disabled model set none, malformed refused), a model evicting its
+  own oldest and never an older entry of another model, an entry over its
+  model's ceiling refused while the store had room, the share freed by a mark,
+  `clear()` and expiry. E2e (`tests/integration/read_cache_test.ts`) — `user`
+  under a 256-byte ceiling: its reads run every time and count as `oversized`
+  while `article` beside it keeps hitting. Spec: "Bounds", the Decisions row,
+  future work; guide: `docs/read-cache.md` "How much memory it may use".
+
 ## Found cutting v0.10.1 (2026-09-24)
 
 ### B87 — a starting same-role relay was warned about as "another database role" (found as a flaky `relay_ha_preference_test.ts` step; landed 2026-09-24)
