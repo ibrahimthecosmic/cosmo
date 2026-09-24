@@ -26,7 +26,11 @@ export type RuntimeCustomConfig = Readonly<
     >;
     expressions?: Readonly<
       Record<string, {
-        sql(sql: unknown, args: unknown): unknown;
+        sql(
+          sql: unknown,
+          args: unknown,
+          col: (prop: string) => unknown,
+        ): unknown;
         reads?: readonly string[];
       }>
     >;

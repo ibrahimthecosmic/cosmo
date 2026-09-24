@@ -4,6 +4,12 @@
 
 ### Added
 
+- **A `CustomSql` expression can name its own row inside a subquery** (B93). The
+  expression now receives `col` as a third argument, the helper `$sql` fragments
+  already had: `col('id')` is the column qualified to the alias cosmo gives the
+  row's table. A subquery correlated to the row used to need a column the inner
+  table does not share, since an unqualified `id` resolves to the inner table's
+  own. Existing two-argument expressions are unchanged.
 - **A live query that includes a relation and its `_count` is no longer
   refreshed by every child write** (B92).
   `include: { Comments: { take: 3 }, _count: { select: { Comments: true } } }`

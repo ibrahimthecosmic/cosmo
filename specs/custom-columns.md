@@ -157,8 +157,14 @@ export type CustomResolver<
   ): Promise<Value[]> | Value[];
 };
 
-export type CustomSqlResolver<Args = never> = {
-  sql(sql: Sql, args: Args): unknown; // a postgres.js fragment
+export type CustomSqlResolver<
+  Args = never,
+  Keys extends string = never,
+  Props = never,
+> = {
+  // a postgres.js fragment; `col` qualifies the row's own columns (B93)
+  sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): unknown;
+  reads?: readonly Keys[];
 };
 ```
 
@@ -219,9 +225,17 @@ writes.
 
 The fragment names its own row's columns unqualified (see the rules in
 `docs/custom-columns.md`), so inside a subquery a name the inner table shares
-resolves to the inner table: a subquery correlated to the row needs a column the
-inner table does not have. A `col()`-style helper for expressions is filed as
-its own item (backlog); `$sql` already has one.
+resolves to the inner table. _Added 2026-09-25 (B93):_ the expression's third
+argument is `col`, `$sql`'s helper over the same scope — `colRef`, so the
+reference is qualified to the use site's alias (the root's, an include's, a
+relation filter's) and routes a translated prop to the i18n lateral. The
+registry types its props as `RawColumnProp<Model>` (real columns: no `Custom`,
+no `CustomSql`) through a third `Props` parameter, which defaults to `never` for
+the reason `Keys` does. `Props` is a plain props union rather than the model: TS
+measures a type argument's variance, and a model fed through `RawColumnRef`'s
+conditional measures as covariant, so a resolver annotated without it stopped
+assigning to the registry's slot. The read set is unchanged: using the
+expression already widens its table to every column.
 
 ### Model-author syntax and client surface
 

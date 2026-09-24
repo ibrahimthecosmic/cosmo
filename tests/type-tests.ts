@@ -3024,6 +3024,44 @@ const _ccReadsUnkeyed: CustomSqlResolver = {
   // @ts-expect-error no keys to name without the registry
   reads: ['comment'],
 };
+// `col` (B93): the registry types it to the model's SQL columns — the same
+// props `$sql`'s helper offers — so an expression can qualify its own row
+// inside a subquery. Custom and CustomSql props are not columns.
+const _ccCol: CustomConfig<Models>['place']['expressions']['distance'] = {
+  sql: (sql, args, col) =>
+    sql`ST_Distance(${col('location')}, ${JSON.stringify(args.from)})`,
+};
+const _ccColArgless: CustomConfig<
+  Models
+>['place']['expressions']['nameLength'] = {
+  sql: (sql, _args, col) =>
+    sql`(select count(*)::int from comments c where c.id = ${col('id')})`,
+  reads: ['comment'],
+};
+const _ccColUnknown: CustomConfig<
+  Models
+>['place']['expressions']['nameLength'] = {
+  // @ts-expect-error not a column of place
+  sql: (sql, _args, col) => sql`${col('title')}`,
+};
+const _ccColCustomSql: CustomConfig<
+  Models
+>['place']['expressions']['nameLength'] = {
+  // @ts-expect-error a CustomSql prop needs its args: not a col() prop
+  sql: (sql, _args, col) => sql`${col('distance')}`,
+};
+// Unannotated, `col` has no props (its `Props` defaults to `never`, like
+// `Keys`) — and the resolver still assigns to the registry (ccConfig above).
+const _ccColUnkeyed: CustomSqlResolver = {
+  // @ts-expect-error no props to name without the registry
+  sql: (sql, _args, col) => sql`${col('name')}`,
+};
+const _ccColProps: CustomSqlResolver<never, never, 'name'> = {
+  sql: (sql, _args, col) => sql`char_length(${col('name')})`,
+};
+const _ccColAssigns: CustomConfig<Models>['place']['expressions'][
+  'nameLength'
+] = _ccColProps;
 const _ccNoCustoms: CustomConfig<Models> = {
   user: {
     resolvers: {

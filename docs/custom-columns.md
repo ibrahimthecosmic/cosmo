@@ -210,8 +210,10 @@ client.post.findMany({ where: { ageDays: { gte: 7 } } });
 Rules for writing the fragment:
 
 - It sees the model's own columns **unqualified**, by their database names
-  (`created_at`, not `createdAt`). Do not reference a table alias: the fragment
-  is placed inside cosmo's own subqueries and the alias is not yours to know.
+  (`created_at`, not `createdAt`). Do not write a table alias: the fragment is
+  placed inside cosmo's own subqueries and the alias is not yours to know. When
+  you need a qualified reference, the third argument `col` gives one (see
+  [Reading other tables](#reading-other-tables)).
 - It must evaluate to the declared carrier. Postgres returns `numeric` for
   `extract`, `count` and division, which the driver delivers as a string, so
   cast: `::int` or `::float8` for a `number`, `::text` for a `string`.
@@ -248,12 +250,29 @@ void commentTotal;
 ```
 
 Each named model's table then counts as read in full: any write to it refreshes
-a subscription over the column. One limit to know: the fragment names its own
-row's columns unqualified, so inside a subquery a column the inner table also
-has (`id`, `created_at`) resolves to the inner table. A subquery correlated to
-the row therefore needs a column the inner table does not share — or a `$sql`
-predicate, whose `col()` qualifies for you
-([raw SQL](raw-sql.md#a-predicate-that-reads-another-table)).
+a subscription over the column.
+
+Inside a subquery, an unqualified name the inner table also has (`id`,
+`created_at`) resolves to the inner table, not to your row. A subquery
+correlated to the row names the row's columns through `col`, the third argument,
+which qualifies them to the alias cosmo gives the row's table, the same helper
+[`$sql`](raw-sql.md) fragments get. It takes property names, and offers only
+real columns:
+
+```ts
+// A per-post comment count. Inside the subquery `id` is the comment's own;
+// `col('id')` is the post's.
+const commentCount: CustomSqlResolver<never, 'comment', 'id'> = {
+  sql: (sql, _args, col) =>
+    sql`(select count(*)::int from comments where post_id = ${col('id')})`,
+  reads: ['comment'],
+};
+void commentCount;
+```
+
+Written inside `custom` (or through `define`), `col` is typed from the model
+with no annotation; standalone, its third type argument lists the props it may
+name.
 
 ## Custom columns and live queries
 

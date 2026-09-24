@@ -1,5 +1,5 @@
 // The typed client surface: per-model methods and the top-level Client.
-import type { Sql } from 'postgres';
+import type { Fragment, Sql } from 'postgres';
 import type { UnionToIntersection } from 'utility-types';
 import type {
   BelongsToTag,
@@ -53,6 +53,7 @@ import type {
   Include,
   OrderByGroupBy,
   PrimaryKeyWhere,
+  RawColumnProp,
   Select,
   SelectScalarFields,
   UniqueWhere,
@@ -755,9 +756,19 @@ export type CustomResolver<
 // runtime contract, not provable in types. `Keys` is the registry's model
 // keys, which `reads` names (specs/custom-columns.md "Reading other tables");
 // it defaults to `never`, so a resolver annotated without the registry names
-// no reads and stays assignable to every registry's slot.
-export type CustomSqlResolver<Args = never, Keys extends string = never> = {
-  sql(sql: Sql, args: Args): unknown;
+// no reads and stays assignable to every registry's slot. `Props` types
+// `col`, the qualified column reference `$sql` builders get too (the
+// registry supplies the model's `RawColumnProp`s); it defaults to `never`
+// for the same reason.
+export type CustomSqlResolver<
+  Args = never,
+  Keys extends string = never,
+  Props = never,
+> = {
+  /** `col(prop)` references one of the row's own columns, qualified to the
+   * alias cosmo gives its table — the spelling that stays correct inside a
+   * subquery whose table shares the column's name. */
+  sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): unknown;
   /** The models whose tables the fragment reads beyond its own — a
    * subquery, a join. A live query or cached read over the column is then
    * invalidated by their writes too; a fragment that reads another table
@@ -806,7 +817,8 @@ type CustomEntry<
       expressions: {
         [Col in CustomSqlKey<Model>]: CustomSqlResolver<
           CustomSqlArgsOf<Model[Col]>,
-          Keys
+          Keys,
+          RawColumnProp<Model>
         >;
       };
     });
