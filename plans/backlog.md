@@ -125,23 +125,33 @@ behaviour — so every difference below is a behaviour the code never asks about
   waits for nothing). A test that passes vacuously on one major is what B83's
   matrix is for.
 
-### B83 — the version claim is documented but CI proves one major of six
+### B83 — the version claim is documented but CI proves one major of six (landed 2026-09-24)
 
 - **What a user hits:** nothing directly; this is the reason B82 shipped. The
-  supported range is 13–18 (six majors) and CI proves one of them — since B82,
-  **18** (it was 16), the major with the extra publication rule, and the README
-  now states the range. The matrix below is what is left.
-- **Fix:** a CI job matrixed over the majors. The cost is real — the e2e job is
-  the slowest one — so the candidate is the matrix on a schedule (or on
-  `specs/`/`src/cli/subscription.ts` changes) rather than on every push, with 16
-  staying the per-push version. `postgis/postgis:{13,14,15,17,18}-3.x` all exist
-  and all carry citext/ltree; pgvector installs from PGDG on each, though 13–17
-  are Debian **bullseye** (the expired-security-repo dance `ci.yml` already
-  does) while **18 is trixie** and needs none of it.
-- **Also worth pinning:** whatever the sweep's other majors turn up. The matcher
-  hole B82's pin found is the argument for it: it was invisible on 18 and showed
-  on every major before it, so a per-push 18 alone would not have caught it (the
-  unit pin now does, version-free).
+  supported range is 13–18 (six majors) and CI proved one of them — since B82,
+  **18** (it was 16), the major with the extra publication rule.
+- **Landed:** `.github/workflows/pg-matrix.yml`, the Deno e2e suite (no coverage
+  gate — coverage is a property of the source, measured on 18) on
+  `postgis/postgis:{13,14,15,16,17}-3.5`, `fail-fast: false`. Not per push: it
+  runs weekly (Mondays 04:17 UTC), on every `v*` tag, by hand
+  (`workflow_dispatch`), and on pushes to `main` that touch what differs between
+  majors — the catalog reads (`introspect.ts`, `pgtypes.ts`, `verify.ts`), the
+  replication stream and its consumers (`subscription.ts`, `relay.ts`,
+  `src/relay/`, `matcher.ts`, `wire.ts`, `transport.ts`), `fixture.sql`, the
+  driver pin (`package.json`, `pnpm-lock.yaml`) and the matrix's own files. The
+  path list is a judgement, not a proof — the weekly run and the tag run are
+  what guarantee a regression is seen before a release.
+- **One start script for every major:** `.github/start-postgres.sh <tag>`
+  replaces the two inline copies in `ci.yml` (the example job keeps its own: it
+  needs no pgvector). It reads `VERSION_CODENAME` and drops `bullseye-security`
+  only on bullseye (13–17), then installs `postgresql-<major>-pgvector` and
+  restarts. `PG_NAME` / `PG_PORT` run it beside the local container. actionlint
+  and shellcheck clean.
+- **Verified before the push**, through the script, one major at a time on port
+  5460: 13.21, 14.18, 15.13, 16.9, 17.5 — each **574 passed, 0 failed** (~6 min
+  each). The `-3.5` images ship older patch releases than the `-3.4` ones the
+  2026-09-23 sweep used (14.18 vs 14.24): the matrix proves whatever patch the
+  image carries, which is the floor a user is likelier to run anyway.
 
 ### B84 — `migrate`'s `generate --check` calls a current artifact stale (landed 2026-09-23)
 

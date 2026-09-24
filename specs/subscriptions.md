@@ -637,17 +637,18 @@ alone, as a unique selector.
   surfaces); `compile.ts#compileLiveList` injects the key; the type layer adds
   `Delta`/`DeltaEvents` (`results.ts`) and `PrimaryKeyWhere` (`inputs.ts`).
 - Live queries need Postgres 13 or newer (`pg_current_snapshot()`); the suite
-  runs on 13–18 (the 2026-09-23 sweep) and CI runs 18. Postgres 18 is the one
-  major with a publication rule cosmo has to answer: `UPDATE`/`DELETE` are
-  refused on a table whose replica identity holds a generated column a covering
-  publication does not publish, so `subscription-setup` publishes stored
-  generated columns there and never sets FULL on a table it would lock
-  (`cli.md`, backlog B82). Modules: `snapshot.ts` (snapshot parse + visibility,
-  the `Marks` set), `live.ts` (`markStale(id, xid, neutral)`, `observe`,
-  `countNeutral`), `footprint.ts` (`counted`/`count` per entry, `Ctx.neutral`
-  regions), `matcher.ts` (the neutral collector), `compile.ts`/`agg.ts`
-  (`__snap` column, count-less variants,
-  `compileLiveOne`/`compileLiveCount`/`compileLiveAggregate`).
+  runs on 13–18: CI runs 18 on every push and 13–17 in `pg-matrix.yml` (weekly,
+  per release tag, and on changes to the version-sensitive files; backlog B83).
+  Postgres 18 is the one major with a publication rule cosmo has to answer:
+  `UPDATE`/`DELETE` are refused on a table whose replica identity holds a
+  generated column a covering publication does not publish, so
+  `subscription-setup` publishes stored generated columns there and never sets
+  FULL on a table it would lock (`cli.md`, backlog B82). Modules: `snapshot.ts`
+  (snapshot parse + visibility, the `Marks` set), `live.ts`
+  (`markStale(id, xid, neutral)`, `observe`, `countNeutral`), `footprint.ts`
+  (`counted`/`count` per entry, `Ctx.neutral` regions), `matcher.ts` (the
+  neutral collector), `compile.ts`/`agg.ts` (`__snap` column, count-less
+  variants, `compileLiveOne`/`compileLiveCount`/`compileLiveAggregate`).
 - M4's acceptance matrix: invalidation correctness per command ×
   replica-identity mode (default/FULL/index), streamed-transaction abort
   handling, reconnect reset, throttle bounds under sustained write load, and
