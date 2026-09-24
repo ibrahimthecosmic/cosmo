@@ -197,8 +197,13 @@ function readCurrent(path: string): string | undefined {
   return existsSync(path) ? readFileSync(path, 'utf8') : undefined;
 }
 
+/** An output that already reads `text` is left alone (B97): a rewrite of
+ * identical bytes still moves the mtime, and a watcher re-running generate
+ * over its own output directory (`node --watch-path=src`) restarted on
+ * every run of its own, forever. */
 function writeOut(path: string, text: string): void {
   const resolved = resolve(path);
+  if (readCurrent(resolved) === text) return;
   mkdirSync(dirname(resolved), { recursive: true });
   writeFileSync(resolved, text);
 }

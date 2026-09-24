@@ -52,7 +52,15 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
   The decorated-class _emitter_ half (shapes generated _from_ the models so
   GraphQL users don't write them twice) shipped as an **output format only**:
   `generate --classes` (`specs/decorated-classes.md`). Input stays interfaces.
-- **No watch mode / daemon** in v1.
+- **No watch mode / daemon.** _Closed 2026-09-25_: both runtimes already re-run
+  a one-shot command on a file change —
+  `node --watch-path=src node_modules/cosmo/dist/cli/main.js generate` and
+  `deno run -A --watch=src npm:cosmo generate` (probed on Node 26.5 and upstream
+  Deno 2.9.7: one run per save). What stood in the way was `generate` itself: it
+  rewrote its outputs on every run, so a watcher over the directory they live in
+  restarted on its own writes (8 runs in 15 s). A current output is now left
+  untouched (B97). `pull` reads the database, which no file watcher sees, so it
+  stays a command.
 
 ## Approach
 
@@ -376,7 +384,9 @@ their own file imports: an enum alias dodges the type layer's (`Json` →
    that is current does not vouch for the data beside it: a schema change moves
    only the data. The full-text diff is deliberate: a cosmo upgrade that changes
    either file (a new field, a changed import — or the move from a literal to
-   JSON) is drift too, and says "re-run generate" the same way.
+   JSON) is drift too, and says "re-run generate" the same way. Without
+   `--check`, a file whose rendered text is already current is not rewritten
+   (B97), so its mtime moves only when its bytes do.
 
 ### `cosmo subscription-setup`
 

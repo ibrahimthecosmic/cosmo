@@ -296,7 +296,16 @@ handling is unchanged.
 
 - Membership for relation filters / relation aggregates in `where`/`orderBy`.
 - Cross-subscription key sharing or a global per-table value index.
-- Adaptive cap (raising it when trie size is small) — a fixed knob for now.
+- Adaptive cap (raising it when trie size is small) — _closed 2026-09-25_, the
+  knob stays fixed. The cap is a per-registration bound other contracts lean on:
+  `relay-membership.md` sends at most `membershipCap` keys per registration ("No
+  new cap"), and the delta frames are sized by it. A cap that moved with the
+  trie's size would make one subscription's precision depend on every other
+  subscription in the process — the same query floored or narrowed by what else
+  happens to be live — and the relay would see registrations grow with no knob
+  bounding them. Crossing the cap floors that hop, which is correct
+  over-invalidation, and the once-per-subscription warning names the knob, so
+  raising it is a decision made on evidence.
 - ~~The self-write fast path~~ — built as M8
   ([`subscription-selfwrite.md`](subscription-selfwrite.md)); its marks obey the
   exposure floor on membership tables like any other mark.
