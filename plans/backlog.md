@@ -10,6 +10,28 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Found landing B88 (2026-09-24)
+
+### B89 — a relay-matching exposure-mark step flaked on Node (open)
+
+- **Seen:** the Node suite during B88's gate (PG 18, 2026-09-24), 1132/1134:
+  `a child write during the statement rides an exposure mark` failed with
+  `the refresh was covered by exposure marks, not by luck`
+  (`tests/integration/relay_match_test.ts:460`). The file alone passed 5/5 on
+  Node right after; the step uses no read cache.
+- **Hypothesis, unmeasured:** the step times the race with `sleep(250)` —
+  "issued, and its snapshot taken" — before the child write. If under full-suite
+  load the refresh finishes and the relay acknowledges its key set before that
+  write, the write is routed by an ordinary membership mark, the rerun still
+  shows the rename (the earlier asserts pass), and `exposed` never moves. That
+  would be a test that assumes the window is open rather than holding it open.
+- **Candidate fix:** hold the window deterministically — the step already has
+  `slowStatement`; gate the slow statement on a latch the test releases _after_
+  the child write commits (and assert the statement had started), instead of a
+  wall-clock sleep. Confirm first with the flake-hunting recipe: an in-test
+  diagnostic of the order (refresh start, snapshot, child commit, registration
+  acknowledgement) under a jittered single-scenario loop.
+
 ## Read-cache future work (assessment 2026-09-24)
 
 `specs/read-cache.md`'s future work, taken item by item. The relay-hosted cache
