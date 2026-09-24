@@ -317,11 +317,14 @@ client.comment.createMany({ data: [], select: { id: true } });
 
 ### Update payloads
 
-Numeric atomics have Prisma's names. Lists add `remove` and `set` next to
-`push`. A JSON column takes either the **whole declared shape** — a replacement,
-so keys the object leaves out are gone — or **typed patches**, which change one
-path in place (`jsonb_set`). The shape is a closed contract: an unknown key is
-rejected either way, and key deletion is not offered.
+Numeric atomics have Prisma's names, `Decimal` columns included: there the
+operands are decimal strings, like the values (`{ increment: '0.10' }` where
+Prisma takes a `Decimal.js` value), and Postgres does the arithmetic exactly.
+Lists add `remove` and `set` next to `push`. A JSON column takes either the
+**whole declared shape** — a replacement, so keys the object leaves out are gone
+— or **typed patches**, which change one path in place (`jsonb_set`). The shape
+is a closed contract: an unknown key is rejected either way, and key deletion is
+not offered.
 
 ```ts
 await client.post.update({

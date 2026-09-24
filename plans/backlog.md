@@ -59,6 +59,25 @@ membership). Found on the way: **B90**, and its follow-up **B93**.
   `{ expr }` without `reads` rejected. Guides: `docs/raw-sql.md`,
   `docs/custom-columns.md` "Reading other tables"; specs: both.
 
+### B91 — `Decimal` columns had no update ops (landed 2026-09-25)
+
+- **Seen:** `scalars.md` deferred a `Decimal` `increment` because "exact string
+  arithmetic" was out of the type layer's reach. Probed: `bigint` accepted
+  `{ increment: 1n }` while `Decimal` refused `{ increment: '1.50' }`
+  (`'{ increment: string; }' is not assignable to type 'string'`) — yet
+  `payload.ts#isOpObject` already treated the `decimal` family as numeric, the
+  validator checked its operands as decimal strings, and the e2e had run
+  `amount: { multiply: '2' }` through a loosely typed client all along. No
+  arithmetic was ever the type layer's: the compiler emits `col + $1::numeric`.
+- **Fix:** one branch in `UpdatePayload` keyed on `DecimalTag` (the carrier is
+  the same `string` a text column has, so the value type cannot decide):
+  `X | { increment / decrement / multiply / divide?: string }`.
+- **Pins:** type suite — string operands accepted, a number operand and a text
+  column's `increment` rejected, a `Nullable<Decimal>` keeping `null`, an
+  unknown op rejected. E2e (`mutation_test.ts`) — `199.000` plus `'0.1'` twice
+  is exactly `'199.200'`. Guide: `docs/from-prisma.md` "Update payloads"; specs:
+  `mutation-payloads.md`, `scalars.md`.
+
 ### B93 — a `CustomSql` fragment cannot name its own row inside a subquery (open)
 
 - **Seen:** writing B90's guide example. An expression names its own columns

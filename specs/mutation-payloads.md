@@ -18,11 +18,13 @@ payload story for the two structured column families is replacement-only:
   `jsonb_set`.
 
 Numbers already have the answer: `UpdatePayload` gives numeric columns
-`X | { increment / decrement / multiply / divide }`. This spec extends that
-established plain-value-or-ops pattern to `ScalarList` and `Json` columns —
-`push`/`remove`/`set` for lists, typed `jsonb_set` patches for JSON — with the
-JSON patch paths **derived from the column's declared `Shape`**, the same
-shape-driven philosophy as `JsonOperators` on the filter side.
+`X | { increment / decrement / multiply / divide }` — `Decimal` included since
+2026-09-25 (B91), with string operands like its values; the branch keys on
+`DecimalTag`, since the carrier is the same string a text column has. This spec
+extends that established plain-value-or-ops pattern to `ScalarList` and `Json`
+columns — `push`/`remove`/`set` for lists, typed `jsonb_set` patches for JSON —
+with the JSON patch paths **derived from the column's declared `Shape`**, the
+same shape-driven philosophy as `JsonOperators` on the filter side.
 
 ## Goals
 

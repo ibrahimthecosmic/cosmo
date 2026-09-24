@@ -4,6 +4,11 @@
 
 ### Added
 
+- **`Decimal` columns take the atomic update ops** (B91):
+  `data: { balance: { increment: '0.10' } }`, with `decrement`, `multiply` and
+  `divide` beside it. Operands are decimal strings like the values, and Postgres
+  does the arithmetic, so it is exact. The runtime already compiled and
+  validated these; only the type refused them.
 - **A model can take its own read-cache byte bound** (B88):
   `cache.reads.models: { post: { maxBytes: 16 << 20 } }`. One store-wide
   `maxBytes` let a model with large, rarely re-read answers push out a small hot

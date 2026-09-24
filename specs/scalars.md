@@ -312,9 +312,14 @@ model in `tests/models.ts`.
   narrow it) and pgvector's `Vector` (an array carrier, the `Bytes` rule).
 - **`i18n.md`**: rides on whatever scalar family a translatable column carries;
   no coupling beyond the recipe.
-- **`mutation-payloads.md`**: no op-object families for these scalars (a
-  `Decimal` `increment` would need exact string arithmetic the type layer can't
-  promise; deliberately not attempted here — revisit on demand).
+- **`mutation-payloads.md`**: `Decimal` takes the numeric op object (`increment`
+  / `decrement` / `multiply` / `divide`) with decimal-string operands — B91,
+  2026-09-25. The note this replaced deferred it because "exact string
+  arithmetic" was out of the type layer's reach; no such arithmetic is needed —
+  the compiler emits `col + $1::numeric` and Postgres computes it exactly, and
+  the runtime had compiled and validated the ops all along. Only the type was
+  missing. The other string-carried scalars (uuid, interval, time) have no
+  arithmetic ops.
 
 ## Out of scope
 
