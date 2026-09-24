@@ -24,6 +24,7 @@ import {
   param,
   params,
   type Path,
+  recordReads,
   relationJoin,
   type Scope,
   scopeFrom,
@@ -1016,10 +1017,20 @@ export function buildOrder(
         expr: RawBuilder;
         dir: unknown;
         nulls?: unknown;
+        reads?: unknown;
       }[];
       if (entries.length === 0) continue;
       const col = rawColumnRef(ctx, scope);
       for (const entry of entries) {
+        // The tables the expression reads beyond this scope's own
+        // (specs/raw-sql.md "Reading other tables").
+        if (entry.reads !== undefined) {
+          recordReads(
+            ctx,
+            Array.isArray(entry.reads) ? entry.reads : [entry.reads],
+            `${scope.model.key}.orderBy.$sql`,
+          );
+        }
         const { dir, nulls } = orderDirOf({
           dir: entry.dir,
           nulls: entry.nulls,

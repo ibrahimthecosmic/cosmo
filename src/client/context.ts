@@ -288,6 +288,33 @@ export function scopeFrom(ctx: Ctx, scope: Scope): Fragment {
   } as ${sql(scope.alias)}`;
 }
 
+/** The tables a user-built fragment reads beyond its scope's own, named by
+ * model key — `reads` on a CustomSql expression or on a `$sql` entry. Each
+ * is one more scope reading every column: a write there marks the query,
+ * and equality narrowing on that table is off, since the fragment reads rows
+ * no indexed conjunct filtered (specs/raw-sql.md "Reading other tables").
+ * Without it the footprint cannot see past the fragment, and a live query
+ * or a cached read over it would never hear of those writes. */
+export function recordReads(
+  ctx: Ctx,
+  reads: readonly unknown[],
+  where: string,
+): void {
+  for (const key of reads) {
+    if (typeof key !== 'string' || !Object.hasOwn(ctx.schema.models, key)) {
+      throw new CosmoError(
+        `cosmo: ${where}: \`reads\` names ${
+          showValue(key)
+        }, which is not a model (specs/raw-sql.md)`,
+      );
+    }
+    if (ctx.footprint === undefined) continue;
+    const meta = ctx.schema.models[key].meta;
+    recordScope(ctx.footprint, meta.schema, meta.table, ctx.neutral);
+    recordAllColumns(ctx.footprint, meta.schema, meta.table, ctx.neutral);
+  }
+}
+
 /** Reference one column. Shadow-resident props resolve through the scope's
  * i18n lateral (and mark it used); CustomSql props interpolate the
  * configured expression with the use site's args
@@ -316,6 +343,9 @@ export function colRef(
     if (ctx.rec !== undefined) ctx.rec.bypass = true;
     const expression = ctx.schema.custom[scope.model.key]!
       .expressions![prop];
+    if (expression.reads !== undefined) {
+      recordReads(ctx, expression.reads, `${scope.model.key}.${prop}`);
+    }
     return expression.sql(ctx.sql, args) as Fragment;
   }
   if (column.custom === 'app') {

@@ -18,6 +18,7 @@ import {
   markLang,
   param,
   type Path,
+  recordReads,
   relationJoin,
   type Scope,
   showPath,
@@ -794,24 +795,39 @@ export function rawColumnRef(
   return (prop) => colRef(ctx, scope, prop);
 }
 
-/** One `$sql` entry — a builder or an array of them — as parenthesized
- * fragments over the scope. */
+/** One `$sql` entry — a builder, `{ expr, reads }`, or an array of them —
+ * as parenthesized fragments over the scope. Every entry is checked before
+ * any builder runs, and the tables `reads` names join the footprint. */
 export function rawFragments(
   ctx: Ctx,
   scope: Scope,
   value: unknown,
 ): Fragment[] {
-  const builders = (Array.isArray(value) ? value : [value]) as RawBuilder[];
-  if (builders.length === 0) return [];
-  for (const build of builders) {
-    if (typeof build !== 'function') {
-      throw new CosmoError(
-        `cosmo: ${scope.model.key}: \`$sql\` takes a fragment builder — (col, sql) => sql\`…\` — got ${
-          showValue(build)
-        } (specs/raw-sql.md)`,
-      );
+  const entries = Array.isArray(value) ? value : [value];
+  if (entries.length === 0) return [];
+  const builders: RawBuilder[] = [];
+  const reads: unknown[] = [];
+  for (const entry of entries) {
+    if (typeof entry === 'function') {
+      builders.push(entry as RawBuilder);
+      continue;
     }
+    const withReads = entry as { expr?: unknown; reads?: unknown } | null;
+    if (
+      typeof withReads === 'object' && withReads !== null &&
+      typeof withReads.expr === 'function' && Array.isArray(withReads.reads)
+    ) {
+      builders.push(withReads.expr as RawBuilder);
+      reads.push(...withReads.reads);
+      continue;
+    }
+    throw new CosmoError(
+      `cosmo: ${scope.model.key}: \`$sql\` takes a fragment builder — (col, sql) => sql\`…\` — or { expr, reads }, got ${
+        showValue(entry)
+      } (specs/raw-sql.md)`,
+    );
   }
+  recordReads(ctx, reads, `${scope.model.key}.$sql`);
   const col = rawColumnRef(ctx, scope);
   return builders.map((build) => ctx.sql`(${build(col, ctx.sql)})`);
 }

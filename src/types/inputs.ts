@@ -102,14 +102,24 @@ export type RawOrder<Model> = {
   expr: RawFragment<Model>;
   dir: SortDir;
   nulls?: 'first' | 'last';
+  /** Model keys whose tables the expression reads beyond its own. */
+  reads?: readonly string[];
 };
+/** A raw predicate: the builder alone, or with the models whose tables it
+ * reads beyond its own (a subquery, an `exists`) — a live query or cached
+ * read over it is then invalidated by their writes too (specs/raw-sql.md
+ * "Reading other tables"). Model keys are checked when the query compiles:
+ * `Where<Model>` does not see the registry. */
+export type RawPredicate<Model> =
+  | RawFragment<Model>
+  | { expr: RawFragment<Model>; reads: readonly string[] };
 
 export type LogicalOperator<Model> = {
   AND?: Where<Model>[] | Where<Model>;
   OR?: Where<Model>[] | Where<Model>;
   NOT?: Where<Model>;
   /** Raw predicate(s), ANDed with the rest (specs/raw-sql.md). */
-  $sql?: RawFragment<Model> | RawFragment<Model>[];
+  $sql?: RawPredicate<Model> | RawPredicate<Model>[];
 };
 
 // Filtering by a relation's count (specs/aggregates.md): a number is

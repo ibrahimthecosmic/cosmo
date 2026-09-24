@@ -2575,6 +2575,36 @@ void client.place.findMany({
   // @ts-expect-error a CustomSql expression needs its args — use the typed key
   where: { $sql: (col, sql) => sql`${col('distance')} < 1` },
 });
+// A predicate that reads other tables names them (B90): `{ expr, reads }`,
+// mixed freely with bare builders. The keys are checked at compile time by
+// the runtime — `Where<Model>` does not see the registry — but the shape is
+// typed: an object entry must carry both.
+void client.user.findMany({
+  where: {
+    $sql: [
+      (col, sql) => sql`${col('id')} > 1`,
+      {
+        expr: (col, sql) =>
+          sql`exists (select 1 from comments where user_id = ${col('id')})`,
+        reads: ['comment'],
+      },
+    ],
+  },
+});
+void client.user.findMany({
+  // @ts-expect-error an object entry without reads is not a predicate
+  where: { $sql: { expr: (_col, sql) => sql`true` } },
+});
+void client.user.findMany({
+  orderBy: {
+    $sql: {
+      expr: (col, sql) =>
+        sql`(select count(*) from comments c where c.user_id = ${col('id')})`,
+      dir: 'desc',
+      reads: ['comment'],
+    },
+  },
+});
 // Not in select: a computed field is a declared CustomSql column.
 void client.user.findMany({
   // @ts-expect-error no raw select
@@ -2939,6 +2969,25 @@ const _ccMissing: CustomConfig<Models> = {
   // @ts-expect-error mutualFriends resolver is missing
   user: { resolvers: { totalFBFriends: ccTotalFBFriends } },
   place: { expressions: { distance: ccDistance, nameLength: ccNameLength } },
+};
+// A CustomSql expression that reads other tables names them by model key
+// (B90), typed against the registry: a table name is not a model key.
+const _ccReads: CustomConfig<Models>['place']['expressions']['nameLength'] = {
+  sql: (sql) => sql`(select count(*)::int from comments)`,
+  reads: ['comment', 'user'],
+};
+const _ccReadsBad: CustomConfig<Models>['place']['expressions']['nameLength'] =
+  {
+    sql: (sql) => sql`(select count(*)::int from comments)`,
+    // @ts-expect-error `comments` is the table; reads takes the model key
+    reads: ['comments'],
+  };
+// A resolver annotated without the registry's keys cannot name reads — its
+// `Keys` is `never` — which is what keeps it assignable to every registry.
+const _ccReadsUnkeyed: CustomSqlResolver = {
+  sql: (sql) => sql`0`,
+  // @ts-expect-error no keys to name without the registry
+  reads: ['comment'],
 };
 const _ccNoCustoms: CustomConfig<Models> = {
   user: {

@@ -12,10 +12,14 @@ import {
   assertSql,
   assertThrowsMessage,
   ctx,
+  METADATA,
   model,
   render,
+  schemaFor,
   sql,
 } from './util.ts';
+import type { CosmoMetadata } from '../../src/types/metadata.ts';
+import type { RuntimeCustomConfig } from '../../src/client/schema.ts';
 import { compileWhere } from '../../src/client/where.ts';
 import { compileFindMany, compileRaw } from '../../src/client/compile.ts';
 import { compileUpdateMany } from '../../src/client/mutate.ts';
@@ -262,5 +266,185 @@ test('raw: compileRaw puts the source in the root FROM, skips soft delete, compo
     included.text.includes('from (select * from users) as "t0"') &&
       included.text.includes('"public"."posts"'),
     `include reads the real table: ${included.text}`,
+  );
+});
+
+// ---------------------- reading other tables (B90) ----------------------
+
+const postsExist = (col: Col, sql_: Sql) =>
+  sql_`exists (select 1 from posts where posts.author_id = ${col('id')})`;
+
+test('raw: a $sql predicate that names its reads puts their tables in the footprint', () => {
+  const fp: Footprint = new Map();
+  const compiled = compileFindMany(ctx({ footprint: fp }), model('user'), {
+    select: { id: true },
+    where: {
+      $sql: [
+        (col: Col, sql_: Sql) => sql_`${col('age')} > ${18}`,
+        { expr: postsExist, reads: ['post'] },
+      ],
+    },
+  });
+  const text = render(compiled.statement).text;
+  assert(
+    text.includes(
+      '(exists (select 1 from posts where posts.author_id = "t0"."id"))',
+    ),
+    `the entry compiles like a bare builder (${text})`,
+  );
+  const posts = fp.get('public.posts');
+  assert(posts !== undefined, 'the read table joined the footprint');
+  assertEq(posts.columns, 'all', 'every column of it');
+  assertEq(posts.scopes, 1, 'as one more scope');
+  assert(posts.counted, 'and, in a predicate, one that decides rows');
+
+  const without: Footprint = new Map();
+  compileFindMany(ctx({ footprint: without }), model('user'), {
+    select: { id: true },
+    where: { $sql: postsExist },
+  });
+  assert(
+    !without.has('public.posts'),
+    'a bare builder names nothing — the contract the reads key exists for',
+  );
+  // A compile with no footprint (a plain read) still checks the keys.
+  assertSql(
+    whereSql('user', { $sql: { expr: postsExist, reads: ['post'] } })!,
+    '(exists (select 1 from posts where posts.author_id = "t0"."id"))',
+    [],
+    'no footprint, same statement',
+  );
+});
+
+test('raw: a malformed $sql entry or an unknown read is refused before any builder runs', () => {
+  let ran = false;
+  const spy = (_col: Col, sql_: Sql) => {
+    ran = true;
+    return sql_`true`;
+  };
+  assertThrowsMessage(
+    () => whereSql('user', { $sql: [spy, { expr: postsExist }] }),
+    'or { expr, reads }',
+    'an object entry without reads',
+  );
+  assert(!ran, 'the good entry never ran');
+  assertThrowsMessage(
+    () => whereSql('user', { $sql: { expr: postsExist, reads: ['posts'] } }),
+    'user.$sql: `reads` names "posts", which is not a model',
+    'a table name is not a model key',
+  );
+  assertThrowsMessage(
+    () => whereSql('user', { $sql: { expr: postsExist, reads: [7] } }),
+    '`reads` names 7, which is not a model',
+    'a non-string entry',
+  );
+});
+
+test('raw: $sql order expressions take reads too, and stay count-neutral', () => {
+  const orderBy = (reads: unknown) => ({
+    $sql: {
+      expr: (col: Col, sql_: Sql) =>
+        sql_`(select count(*) from posts where posts.author_id = ${col('id')})`,
+      dir: 'desc',
+      reads,
+    },
+  });
+  for (const reads of ['post', ['post']]) {
+    const fp: Footprint = new Map();
+    compileFindMany(ctx({ footprint: fp }), model('user'), {
+      select: { id: true },
+      orderBy: orderBy(reads),
+    });
+    const posts = fp.get('public.posts');
+    assert(posts !== undefined, `reads ${JSON.stringify(reads)} registered`);
+    assertEq(posts.columns, 'all', 'every column');
+    assert(!posts.counted, 'an order expression never moves the root count');
+    assert(posts.placed, 'but it does decide where rows sit');
+  }
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        select: { id: true },
+        orderBy: orderBy(['nope']),
+      }),
+    'user.orderBy.$sql: `reads` names "nope", which is not a model',
+    'an unknown model',
+  );
+});
+
+/** The unit fixture with a CustomSql `postCount` on users, configured by
+ * `expression`. */
+function withPostCount(
+  expression: Record<string, unknown>,
+): ReturnType<typeof schemaFor> {
+  const metadata: CosmoMetadata = structuredClone(METADATA);
+  (metadata.models.user.columns as Record<string, unknown>).postCount = {
+    column: '',
+    pgType: 'int4',
+    decode: 'number',
+    nullable: false,
+    auto: false,
+    generated: false,
+    custom: 'sql',
+  };
+  return schemaFor(metadata, {
+    user: { expressions: { postCount: expression } },
+  } as unknown as RuntimeCustomConfig);
+}
+
+test('raw: a CustomSql expression that names its reads puts their tables in the footprint', () => {
+  const schema = withPostCount({
+    sql: (sql_: Sql) =>
+      sql_`(select count(*)::int from posts where posts.author_id = "t0"."id")`,
+    reads: ['post'],
+  });
+  const projected: Footprint = new Map();
+  compileFindMany(
+    ctx({ schema, footprint: projected }),
+    schema.models.user,
+    { select: { id: true, postCount: true } },
+  );
+  const posts = projected.get('public.posts');
+  assert(posts !== undefined, 'selecting the column registers what it reads');
+  assertEq(posts.columns, 'all', 'every column');
+  assert(!posts.counted, 'in the projection it cannot move the root count');
+
+  const filtered: Footprint = new Map();
+  compileFindMany(
+    ctx({ schema, footprint: filtered }),
+    schema.models.user,
+    { select: { id: true }, where: { postCount: { gt: 1 } } },
+  );
+  assert(
+    filtered.get('public.posts')?.counted === true,
+    'in a predicate it decides rows',
+  );
+
+  const bare = withPostCount({
+    sql: (sql_: Sql) => sql_`(select count(*)::int from posts)`,
+  });
+  const unnamed: Footprint = new Map();
+  compileFindMany(ctx({ schema: bare, footprint: unnamed }), bare.models.user, {
+    select: { id: true, postCount: true },
+  });
+  assert(!unnamed.has('public.posts'), 'without reads, nothing past the model');
+});
+
+test('raw: a CustomSql `reads` naming no model is refused at createClient', () => {
+  const sqlOf = (sql_: Sql) => sql_`0`;
+  assertThrowsMessage(
+    () => withPostCount({ sql: sqlOf, reads: 'post' }),
+    'CustomSql column user.postCount: `reads` takes a list of model keys',
+    'a bare string',
+  );
+  assertThrowsMessage(
+    () => withPostCount({ sql: sqlOf, reads: ['posts'] }),
+    'CustomSql column user.postCount reads posts, which is not a model',
+    'a table name',
+  );
+  assertThrowsMessage(
+    () => withPostCount({ sql: sqlOf, reads: [null] }),
+    'CustomSql column user.postCount reads null, which is not a model',
+    'a non-string',
   );
 });

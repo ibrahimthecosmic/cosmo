@@ -10,7 +10,69 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
-## Found landing B88 (2026-09-24; landed the same day)
+## Type and query surface (assessment 2026-09-25)
+
+The specs' "waits for demand" deferrals, settled item by item. Closed with the
+spelling that already covers each: multiranges (`pull` emits
+`Opaque<'int4multirange'>`; `where.$sql` for `&&`), range bound filters (the
+positional operators express them, bound-inclusivity-aware — probed: for
+`(12:00, …]`, `lower(x) > '12:00'` is false where `&> '(12:00,)'` is true),
+range functions (`CustomSql`), range arrays (`Opaque`), aggregates inside
+includes (Prisma has only relation `_count`, which cosmo has; `groupBy` on the
+child), argless `CustomSql` aggregation (a generated column), enum comparisons
+and read-only transaction typing (rejected on grounds that still hold). Worth
+building: **B91** (`Decimal` update ops) and **B92** (`include` + `_count`
+membership). Found on the way: **B90**, and its follow-up **B93**.
+
+### B90 — a fragment that reads another table left live queries stale (landed 2026-09-25)
+
+- **Seen:** settling "aggregates inside includes", whose natural alternative is
+  a `CustomSql` subquery. The footprint records a `CustomSql` column's own table
+  with `columns: 'all'` (and `$sql` the scope's table) but nothing past the
+  fragment text, so a table a fragment reads through a subquery was never
+  registered — the "never under-invalidate" invariant broken silently. The
+  guides said a fragment "sees the model's own columns" without saying it must
+  not read other tables.
+- **Reproduced:** a scratch e2e with `place.nameLength` =
+  `(select count(*)::int from comments)`: live query showed 3, a comment insert
+  never refreshed it, a fresh read said 4. The read cache registers the same
+  footprint, so it held the stale value too.
+- **Fix:** a fragment names what it reads, by model key — `reads` on a
+  `CustomSql` expression (typed `keyof M & string` through `CustomEntry`'s new
+  `Keys` parameter; `CustomSqlResolver`'s `Keys` defaults to `never` so an
+  annotated resolver stays assignable; checked at `createClient`),
+  `{ expr, reads }` entries in `where.$sql` (`RawPredicate<Model>`), and `reads`
+  on `orderBy.$sql` entries (both checked at compile). Each named model's table
+  joins the footprint as one more scope reading every column, in the fragment's
+  region (`context.ts#recordReads`). Default unchanged: without `reads` a
+  fragment is held to its documented own-table contract — watching every table
+  by default would refresh on every write for the common case.
+- **Pins:** unit (`tests/unit/raw_test.ts`) — the footprint gains the table in
+  the right region for a predicate, an order expression (single key and list)
+  and a projected/filtered `CustomSql` column; bare builders name nothing;
+  malformed entries and unknown keys refused before any builder runs;
+  `createClient` refusals. E2e (`tests/integration/raw_test.ts`) — a `$sql`
+  `exists` over `comments` and a `CustomSql` count of `comments`, each refreshed
+  by a comment written through the client (self-write marks route through the
+  same registrations); both fail with `reads` removed. Type suite — `reads`
+  typed to model keys (a table name rejected), the unkeyed resolver's `never`,
+  `{ expr }` without `reads` rejected. Guides: `docs/raw-sql.md`,
+  `docs/custom-columns.md` "Reading other tables"; specs: both.
+
+### B93 — a `CustomSql` fragment cannot name its own row inside a subquery (open)
+
+- **Seen:** writing B90's guide example. An expression names its own columns
+  unqualified and cannot know the alias cosmo gives its table, so in a
+  correlated subquery (`select count(*) from comments where post_id = id`) the
+  outer `id` resolves to `comments.id`. Correlation works only through a column
+  the inner table does not share. `$sql` does not have the problem: its `col()`
+  qualifies.
+- **Candidate fix:** hand the expression the same helper —
+  `sql(sql, args,
+  col)` with `col(prop)` qualified to the scope, as
+  `rawColumnRef` does for `$sql` (and widening the read set the same way).
+  Additive: existing two-argument expressions keep working. Type the helper's
+  props like `RawColumnRef<Model>`.
 
 ### B89 — a relay-matching exposure-mark step flaked on Node (landed 2026-09-24)
 

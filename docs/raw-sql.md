@@ -100,6 +100,31 @@ await client.author.findMany({
 });
 ```
 
+### A predicate that reads another table
+
+A fragment may read more than its own table — an `exists`, a subquery. cosmo
+cannot see into the text, so a live query or a cached read over it hears only
+about writes to the model's own table unless you say which models the fragment
+reads. Write the entry as `{ expr, reads }`:
+
+```ts
+await client.author.findMany({
+  where: {
+    $sql: {
+      expr: (col, sql) =>
+        sql`exists (select 1 from comments c where c.author_id = ${col('id')})`,
+      reads: ['comment'],
+    },
+  },
+  subscribe: true,
+});
+```
+
+`reads` takes model keys, not table names, and they are checked when the query
+compiles. Without it the query is still correct as a plain read; what it loses
+is invalidation on `comments`, so the subscription above would never refresh for
+a new comment. Bare builders and `{ expr, reads }` entries mix in one array.
+
 ## `$sql` in `orderBy`
 
 An order key with a raw expression takes the same builder plus a direction:
@@ -115,6 +140,22 @@ const ranked = await client.post.findMany({
     id: 'asc', // a tie-breaker, like any other key
   },
   pageSize: 20,
+});
+```
+
+An order expression that reads another table takes the same `reads` key beside
+`dir`:
+
+```ts
+await client.author.findMany({
+  orderBy: {
+    $sql: {
+      expr: (col, sql) =>
+        sql`(select count(*) from comments c where c.author_id = ${col('id')})`,
+      dir: 'desc',
+      reads: ['comment'],
+    },
+  },
 });
 ```
 
@@ -179,7 +220,9 @@ await client.post.$raw((sql) => sql`select * from posts`, {
 - **Live queries.** A subscription whose `where` carries `$sql` stays correct,
   but cosmo cannot know which columns the raw text reads, so it treats every
   column of that table as read: any update to the table triggers a refresh.
-  Equality narrowing on the other conjuncts still applies.
+  Equality narrowing on the other conjuncts still applies. A table the fragment
+  reads beyond its own is watched only when `reads` names it — see
+  [A predicate that reads another table](#a-predicate-that-reads-another-table).
 
 ## Still `$execute`
 
