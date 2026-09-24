@@ -10,6 +10,42 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Cache and spec leftovers (assessment 2026-09-25)
+
+The last deferrals phrased "later" / "for now" in the specs, after the two
+sweeps below. Worth building: **B96**.
+
+### B96 — every query over a `CustomSql` column compiled fresh (landed 2026-09-25)
+
+- **Seen:** `statement-cache.md` deferred "an opt-in pure expression
+  declaration". Any query reaching a `CustomSql` column set `rec.bypass`, so it
+  compiled on every call: `bench/compile_bench.ts` puts a hit at 7.4 µs against
+  50–320 µs for the compile it replaces. The read cache caches such reads, but
+  compiled on each of them too. The cause was narrow: the builder received its
+  args as raw values, which reach the rendered statement as constants the cache
+  cannot re-bind. Found on the way: `custom-columns.md`'s own example,
+  `ST_GeomFromGeoJSON(${args.from})`, sent `[object Object]` (probed — the
+  driver stringifies a plain-object parameter that way, tagged or `unsafe`).
+- **Fix:** `pure: true` on an expression's config. The runtime
+  (`context.ts#expressionArgs`) then hands each arg over as a `param` recorded
+  at its path in the query — the `select` / `where` / `orderBy` call sites pass
+  `argsAt` — and does not set `bypass`. A plain-object arg binds as its JSON
+  text (a `{·}` value in `markerOf`, so one decision per shape). Non-record args
+  keep the raw value and bypass. Types: `CustomSqlResolver` is a union on
+  `pure`; its `pure: true` arm hands the builder `BoundArgs<Args>` (every arg a
+  `Fragment`), so computing from a value is a compile error. `createClient`
+  refuses a non-boolean `pure`.
+- **Pins:** unit `cache_test.ts` (hit with new values bound in text order under
+  shadow mode, presence as shape, the JSON text re-bound on a hit, an impure
+  expression bypassing, non-record args bypassing, an arg-requiring builder
+  without args storing nothing); unit `raw_test.ts` (`pure: 'yes'` refused);
+  type suite (the bound-arg type, a computed arg rejected, `pure` in the
+  registry and through inference); e2e `raw_test.ts` (a real `ST_Distance` from
+  a GeoJSON arg: results equal to hand-written SQL from two origins, the second
+  a cache hit, clean under `COSMO_SHADOW_CACHE=1`). Guide:
+  `docs/custom-columns.md` "Caching an expression"; specs: `custom-columns.md`
+  "Pure expressions", `statement-cache.md`.
+
 ## Raw-SQL and contrib-type surface (assessment 2026-09-25)
 
 The "wait for demand" deferrals the type-and-query sweep below left out — the

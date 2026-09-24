@@ -70,7 +70,7 @@ type Rec = Record<string, unknown>;
 
 interface Selection {
   /** SQL-projected scalar props (CustomSql included, args attached). */
-  scalars: { prop: string; args?: unknown }[];
+  scalars: { prop: string; args?: unknown; argsAt?: Path }[];
   /** App-resolver Custom props (specs/custom-columns.md) — never in SQL. */
   customs: { prop: string; args?: unknown }[];
   /** Relation embeds, each with its argument's path in the query. */
@@ -225,7 +225,11 @@ export function selectionOf(
         selection.customs.push({ prop, args: argsOf(value) });
       } else {
         selectionValue(model, value, valueAt);
-        selection.scalars.push({ prop, args: argsOf(value) });
+        selection.scalars.push({
+          prop,
+          args: argsOf(value),
+          argsAt: [...valueAt, 'args'],
+        });
       }
     }
     return selection;
@@ -282,10 +286,11 @@ export function valueExpr(
   prop: string,
   args: unknown,
   transport: Transport,
+  argsAt?: Path,
 ): Fragment {
   const { sql } = ctx;
   const column = columnOf(scope.model, prop);
-  const ref = colRef(ctx, scope, prop, args);
+  const ref = colRef(ctx, scope, prop, args, argsAt);
   const family = column.decode;
   if (family === 'geometry' || family === 'geography') {
     // `- 'crs'`: PostGIS appends a crs member for non-4326 SRIDs; the typed
@@ -373,9 +378,14 @@ function buildProjection(
   const projection: Projection = { items: [], laterals: [], plan: emptyPlan() };
   const projected = new Map<string, string>(); // prop -> row key it decodes to
 
-  const project = (prop: string, args: unknown, alias: string) => {
+  const project = (
+    prop: string,
+    args: unknown,
+    alias: string,
+    argsAt?: Path,
+  ) => {
     const column = columnOf(scope.model, prop);
-    const expr = valueExpr(ctx, scope, prop, args, transport);
+    const expr = valueExpr(ctx, scope, prop, args, transport, argsAt);
     projection.items.push(
       transport === 'native'
         ? sql`${expr} as ${sql(alias)}`
@@ -407,7 +417,9 @@ function buildProjection(
   };
   const membership: KeySource[] = [];
 
-  for (const { prop, args } of selection.scalars) project(prop, args, prop);
+  for (const { prop, args, argsAt } of selection.scalars) {
+    project(prop, args, prop, argsAt);
+  }
 
   for (const { prop, arg, at: argAt } of selection.relations) {
     const relation = scope.model.meta.relations[prop];
@@ -1187,7 +1199,10 @@ export function buildOrder(
       'args' in (value as Rec)
     ) {
       const { args, dir } = value as { args: unknown; dir: 'asc' | 'desc' };
-      items.push({ expr: colRef(ctx, scope, prop, args), dir });
+      items.push({
+        expr: colRef(ctx, scope, prop, args, [...at, prop, 'args']),
+        dir,
+      });
     } else {
       const { dir, nulls } = orderDirOf(value, [...at, prop]);
       items.push({ expr: colRef(ctx, scope, prop), dir, nulls });

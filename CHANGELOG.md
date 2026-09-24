@@ -4,6 +4,14 @@
 
 ### Added
 
+- **A `CustomSql` expression can opt into the statement cache** with
+  `pure: true` (B96). A query over a `CustomSql` column used to compile on every
+  call; a pure expression receives its args as bound parameters, so the compiled
+  statement is kept and re-bound, a hit at a few microseconds instead of a
+  compile at tens to hundreds. The promise is that the fragment's text depends
+  on which args are present, never on their values, and the types enforce most
+  of it: a pure builder's args can be interpolated, not read. A plain-object arg
+  such as a GeoJSON point is bound as its JSON text.
 - **`groupBy` takes `$sql` in `having` and `orderBy`** (B94), for the aggregates
   the typed blocks cannot spell: two aggregates compared, a `count(distinct …)`,
   an aggregate `filter`. The fragment builder is the one `where` takes, it

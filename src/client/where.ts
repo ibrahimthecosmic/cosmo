@@ -988,7 +988,7 @@ export function compileFieldCondition(
     : undefined;
   return compileValueCondition(
     ctx,
-    colRef(ctx, scope, prop, args),
+    colRef(ctx, scope, prop, args, [...at, 'args']),
     column,
     condition,
     at,

@@ -32,6 +32,10 @@ export type RuntimeCustomConfig = Readonly<
           col: (prop: string) => unknown,
         ): unknown;
         reads?: readonly string[];
+        /** The text depends on which args are present, never on their
+         * values: the args arrive as bound parameters and the statement
+         * cache keeps the compile (B96). */
+        pure?: boolean;
       }>
     >;
   }>
@@ -403,6 +407,12 @@ function validateColumns(
       if (reads !== undefined && !Array.isArray(reads)) {
         fail(
           `CustomSql column ${modelKey}.${prop}: \`reads\` takes a list of model keys`,
+        );
+      }
+      const pure: unknown = expression.pure;
+      if (pure !== undefined && typeof pure !== 'boolean') {
+        fail(
+          `CustomSql column ${modelKey}.${prop}: \`pure\` takes true or false`,
         );
       }
       for (const key of (reads ?? []) as unknown[]) {

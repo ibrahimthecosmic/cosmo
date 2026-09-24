@@ -315,6 +315,57 @@ export function recordReads(
   }
 }
 
+const JSON_TEXT: ParamOptions = { transform: (value) => JSON.stringify(value) };
+
+/** A value the shape key files as `{·}` (cache.ts#markerOf): not null, not
+ * an array, a date or bytes — so the JSON transform is one decision per
+ * shape. */
+function isPlainObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    !(value instanceof Date) && !(value instanceof Uint8Array);
+}
+
+/** The args a CustomSql expression is handed. A user-built fragment has no
+ * shape contract by default, so the statement cache must not keep the
+ * compile (specs/statement-cache.md) — the args reach the text as raw
+ * values the cache cannot re-bind. A `pure` expression promises its text
+ * depends on which args are present, never on their values: each arg is
+ * handed over as a parameter recorded at its path in the query, so a hit
+ * binds the next call's values (B96). A plain-object arg (a GeoJSON point,
+ * a filter document) is bound as its JSON text: the driver would send it as
+ * `[object Object]`, and a pure builder cannot stringify a parameter it
+ * only interpolates. An args value that is not a plain object has no
+ * per-key paths, and bypasses as before. */
+function expressionArgs(
+  ctx: Ctx,
+  pure: boolean,
+  args: unknown,
+  argsAt: Path | undefined,
+): unknown {
+  if (!pure) {
+    if (ctx.rec !== undefined) ctx.rec.bypass = true;
+    return args;
+  }
+  if (args === undefined) return undefined;
+  if (
+    argsAt === undefined || typeof args !== 'object' || args === null ||
+    Array.isArray(args)
+  ) {
+    if (ctx.rec !== undefined) ctx.rec.bypass = true;
+    return args;
+  }
+  const bound: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    bound[key] = value === undefined ? undefined : param(
+      ctx,
+      [...argsAt, key],
+      value,
+      isPlainObject(value) ? JSON_TEXT : undefined,
+    );
+  }
+  return bound;
+}
+
 /** Reference one column. Shadow-resident props resolve through the scope's
  * i18n lateral (and mark it used); CustomSql props interpolate the
  * configured expression with the use site's args
@@ -324,6 +375,7 @@ export function colRef(
   scope: Scope,
   prop: string,
   args?: unknown,
+  argsAt?: Path,
 ): Fragment {
   const column = columnOf(scope.model, prop);
   const meta = scope.model.meta;
@@ -338,9 +390,6 @@ export function colRef(
         ctx.neutral,
       );
     }
-    // A user-built fragment per call: no shape contract, so the statement
-    // cache must not keep this compile (specs/statement-cache.md).
-    if (ctx.rec !== undefined) ctx.rec.bypass = true;
     const expression = ctx.schema.custom[scope.model.key]!
       .expressions![prop];
     if (expression.reads !== undefined) {
@@ -351,7 +400,7 @@ export function colRef(
     // read set is already every column (above).
     return expression.sql(
       ctx.sql,
-      args,
+      expressionArgs(ctx, expression.pure === true, args, argsAt),
       (column: string) => colRef(ctx, scope, column),
     ) as Fragment;
   }

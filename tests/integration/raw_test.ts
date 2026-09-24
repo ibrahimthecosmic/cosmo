@@ -7,6 +7,7 @@ import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
+import { cacheOf } from '../../src/client/cache.ts';
 import {
   assert,
   CACHE_OPTIONS,
@@ -30,6 +31,11 @@ function same(actual: unknown, expected: unknown, label: string): void {
   const b = show(expected);
   assert(a === b, `${label}:\n  actual:   ${a}\n  expected: ${b}`);
 }
+
+const point = (lon: number, lat: number) => ({
+  type: 'Point',
+  coordinates: [lon, lat],
+});
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -473,6 +479,83 @@ test('raw SQL: $sql fragments and $raw sources', async (t) => {
             );
             sub.destroy();
             await sleep(50);
+          },
+        );
+
+        // B96: a pure expression's args are bound parameters, so a query over
+        // it is kept by the statement cache and re-bound per call — here a
+        // real distance, with the GeoJSON arg bound as its JSON text.
+        await t.step(
+          'a pure CustomSql expression is cached, its args re-bound',
+          async () => {
+            const pure = createClient({
+              cache: CACHE_OPTIONS,
+              connection: sql,
+              metadata,
+              custom: {
+                ...custom,
+                place: {
+                  expressions: {
+                    ...custom.place.expressions,
+                    distance: {
+                      pure: true,
+                      sql: (s: Loose, args: Loose, col: Loose) =>
+                        s`(ST_Distance(${col('location')},
+                           ST_GeomFromGeoJSON(${args.from})::geography)
+                           / 1000)::float8`,
+                    },
+                  },
+                },
+              } as never,
+              scalars: {
+                ltree: {
+                  parse: (t: string) => t.split('.'),
+                  serialize: (v: string[]) => v.join('.'),
+                },
+              },
+              defaultLang: 'en',
+            } as never) as Loose;
+            try {
+              const near = (lon: number, lat: number) =>
+                pure.place.findMany({
+                  select: {
+                    name: true,
+                    distance: { args: { from: point(lon, lat) } },
+                  },
+                  where: {
+                    distance: { args: { from: point(lon, lat) }, lt: 5000 },
+                  },
+                  orderBy: {
+                    distance: { args: { from: point(lon, lat) }, dir: 'asc' },
+                  },
+                });
+              const expected = async (lon: number, lat: number) =>
+                (await sql`
+                  select name, (ST_Distance(location,
+                    ST_SetSRID(ST_MakePoint(${lon}, ${lat}), 4326)::geography)
+                    / 1000)::float8 as distance
+                  from places
+                  where ST_Distance(location,
+                    ST_SetSRID(ST_MakePoint(${lon}, ${lat}), 4326)::geography)
+                    / 1000 < 5000
+                  order by distance`).map((row) => ({ ...row }));
+              const cache = cacheOf(pure)!;
+              const fromBerlin = await near(13.4, 52.5);
+              const before = { ...cache.stats };
+              const fromParis = await near(2.35, 48.85);
+              same(fromBerlin, await expected(13.4, 52.5), 'from Berlin');
+              same(fromParis, await expected(2.35, 48.85), 'from Paris');
+              assert(fromParis[0].name === 'Paris', 'the order moved');
+              assert(
+                cache.stats.hits === before.hits + 1 &&
+                  cache.stats.bypasses === before.bypasses,
+                `the second call hit (${JSON.stringify(before)} → ${
+                  JSON.stringify(cache.stats)
+                })`,
+              );
+            } finally {
+              await pure.$disconnect();
+            }
           },
         );
 
