@@ -213,6 +213,15 @@ table's level-1 set, then narrowed **only when narrowing is provably safe**:
      publication with `publish_generated_columns = stored` (backlog B82). The
      same rule holds for the count and placement sets below — a query ordered
      by, or counting over, an unstreamed column is never proved unmoved.
+     "Verifiably unchanged" is a change test on the two decoded images, not the
+     level-3 equality key (which may merge distinct values — a numeric through
+     `Number` — and so would under-invalidate here): equal text is one value in
+     every family the driver leaves unparsed (numeric, int8, ranges, geometry,
+     vectors, intervals, opaque), numbers only in the number families, bytes and
+     lists element by element, `jsonb` structurally with its numbers doubtful (a
+     JSON parse loses `1.0` vs `1`), and a parsed `json` never (backlog B100). A
+     `Date` compares to the millisecond, which hides a microsecond move (backlog
+     B101).
 4. **Truncate** — all subscriptions on every listed relation.
 
 Metadata's recorded `replicaIdentity` (per `metadata.md`, from `pull`) selects

@@ -25,6 +25,7 @@ import {
   type WireRowChange,
 } from '../src/client/matcher.ts';
 import { TableTrie } from '../src/client/trie.ts';
+import type { ColumnMeta } from '../src/types/metadata.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -151,6 +152,96 @@ for (const [name, wire] of kinds) {
     matchChange(routed, POSTS, wire, noWarn, new Set(), new Map());
   });
 }
+
+// ---------------------- level 2 over structured columns ----------------------
+//
+// Backlog B100: level 2 compares every column's two images under a full old
+// image, so its per-change cost grows with the columns a table carries and
+// with how deep their carriers are. A counter bump on a table that also
+// carries a range, a geometry, a text list and a jsonb document, against
+// the same bump on posts' six scalar columns. The structured images are
+// equal, so every comparison runs to the end — the worst case.
+
+const col = (column: string, pgType: string, decode: string) =>
+  ({
+    column,
+    pgType,
+    decode,
+    nullable: true,
+    auto: false,
+    generated: false,
+  }) as ColumnMeta;
+const BOOKING_METAS = [
+  col('id', 'bigint', 'bigint'),
+  col('seat', 'integer', 'number'),
+  col('period', 'tstzrange', 'range:tstz'),
+  col('place', 'geometry(Point,4326)', 'geometry'),
+  col('labels', 'text[]', 'scalarList:string'),
+  col('doc', 'jsonb', 'json'),
+];
+const BOOKINGS: TableInfo = {
+  byDbColumn: new Map(BOOKING_METAS.map((meta) => [meta.column, meta])),
+  metaFull: true,
+  warned: false,
+  publishable: true,
+};
+const BOOKING_NAMES = BOOKING_METAS.map((meta) => meta.column);
+const bookingRow = (seat: number): Rec => ({
+  id: '1',
+  seat,
+  period: '["2026-01-01 00:00:00+00","2026-02-01 00:00:00+00")',
+  place: '0101000020E6100000000000000000F03F0000000000000040',
+  labels: ['window', 'aisle', 'front'],
+  doc: {
+    guest: { name: 'Ada', tier: 'gold' },
+    notes: ['late arrival', 'vegetarian'],
+    flags: { vip: true, paid: false },
+  },
+});
+const bookingChange: WireRowChange = {
+  command: 'update',
+  row: bookingRow(2),
+  old: bookingRow(1),
+  relation: {
+    schema: 'public',
+    table: 'bookings',
+    columns: BOOKING_NAMES.map((name) => ({ name, type: 0, atttypmod: -1 })),
+    keys: BOOKING_NAMES.map((name) => ({ name, type: 0, atttypmod: -1 })),
+  } as RelationInfo,
+  xid: 1,
+};
+// One reader of the unchanged range column: level 2 drops it.
+const periodReader = new Map<number, TableReg>([[1, {
+  columns: new Set(['period']),
+  count: new Set(['period']),
+  place: new Set(['period']),
+  eq: null,
+}]]);
+const postsReader = new Map<number, TableReg>([[1, {
+  columns: new Set(['title']),
+  count: new Set(['title']),
+  place: new Set(['title']),
+  eq: null,
+}]]);
+const postsBump = change('update', row(1, 7, 101), row(1, 7, 100));
+
+Deno.bench({
+  name: 'posts: six scalar columns',
+  group: 'level 2',
+  baseline: true,
+}, () => {
+  matchChange(postsReader, POSTS, postsBump, noWarn, new Set(), new Map());
+});
+Deno.bench({ name: 'bookings: structured columns', group: 'level 2' }, () => {
+  matchChange(
+    periodReader,
+    BOOKINGS,
+    bookingChange,
+    noWarn,
+    new Set(),
+    new Map(),
+  );
+});
 
 // ---------------------- trie maintenance ----------------------
 //

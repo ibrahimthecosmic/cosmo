@@ -173,7 +173,8 @@ function sideMatches(
 }
 
 /** Whether a column's value verifiably changed between the two images;
- * unknown (TOAST, unmapped column, no canonical form) counts as changed. */
+ * unknown (TOAST, unmapped column, a carrier that may hide a difference)
+ * counts as changed. */
 function valueChanged(
   info: TableInfo,
   name: string,
@@ -184,10 +185,80 @@ function valueChanged(
   if (before === null || after === null) return before !== after;
   const column = info.byDbColumn.get(name);
   if (column === undefined) return true;
-  const beforeKey = normalizeEq(column, before);
-  const afterKey = normalizeEq(column, after);
-  if (beforeKey === undefined || afterKey === undefined) return true;
-  return beforeKey !== afterKey;
+  return !sameImage(column.decode, column.pgType, before, after);
+}
+
+/** Whether two non-null images of one column are provably the same value
+ * (backlog B100). This is a change test, not `normalizeEq`'s equality key:
+ * that key may merge distinct values (a numeric through `Number`), which
+ * over-invalidates as an index but would under-invalidate here. So two
+ * images are the same only when the carriers the driver parsed them into
+ * are equal and the parse lost nothing a query can see:
+ *
+ * - text is the column's output form, so equal text is one value — every
+ *   family the driver leaves unparsed (numeric, int8, ranges, geometry,
+ *   vectors, intervals, opaque) compares exactly, whatever its semantics;
+ * - numbers only for the number families (int2/int4/oid/float, whose text
+ *   round-trips); a number anywhere else came out of a JSON parse, and
+ *   `1.0` and `1` parse alike though `#>>` tells them apart;
+ * - bytes byte by byte, lists element by element under the element family;
+ * - `jsonb` structurally, key order included, with numbers doubtful as
+ *   above (`json` keeps its text — whitespace, duplicate keys — which the
+ *   parsed object does not, so a parsed `json` is always doubt);
+ * - anything else — an unknown carrier, differing carrier kinds — changed. */
+function sameImage(
+  family: string,
+  pgType: string,
+  a: unknown,
+  b: unknown,
+): boolean {
+  if (typeof a === 'string' || typeof a === 'boolean') return a === b;
+  if (typeof a === 'bigint') return a === b;
+  if (typeof a === 'number') return NUMBER_FAMILIES.has(family) && a === b;
+  if (a instanceof Date) {
+    return b instanceof Date && a.getTime() === b.getTime();
+  }
+  if (a instanceof Uint8Array) {
+    return b instanceof Uint8Array && a.length === b.length &&
+      a.every((byte, index) => byte === b[index]);
+  }
+  if (family === 'json') {
+    return pgType === 'jsonb' && sameJson(a, b);
+  }
+  if (!family.startsWith('scalarList:') || !Array.isArray(a)) return false;
+  if (!Array.isArray(b) || a.length !== b.length) return false;
+  const element = family.slice('scalarList:'.length);
+  const elementType = pgType.replace(/\[\]$/, '');
+  return a.every((value, index) =>
+    value === null || b[index] === null
+      ? value === b[index]
+      : sameImage(element, elementType, value, b[index])
+  );
+}
+
+const NUMBER_FAMILIES = new Set(['number', 'decimal', 'bigint']);
+
+/** Structural equality over parsed `jsonb`, key order included (`jsonb`
+ * prints its keys in one canonical order); numbers are doubt. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === null || typeof a === 'string' || typeof a === 'boolean') {
+    return a === b;
+  }
+  if (typeof a !== 'object' || typeof b !== 'object' || b === null) {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length &&
+      a.every((value, index) => sameJson(value, b[index]));
+  }
+  if (Array.isArray(b)) return false;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  return aKeys.length === bKeys.length &&
+    aKeys.every((key, index) =>
+      key === bKeys[index] &&
+      sameJson((a as Rec)[key], (b as Rec)[key])
+    );
 }
 
 /** The key of the row a change touched, as the matcher and the result side

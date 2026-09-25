@@ -10,10 +10,12 @@ import {
   buildTableInfos,
   matchChange,
   rowKey,
+  type TableInfo,
   type TableReg,
   type WireRowChange,
 } from '../../src/client/matcher.ts';
 import type { EqPredicate } from '../../src/client/footprint.ts';
+import type { ColumnMeta } from '../../src/types/metadata.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -365,7 +367,7 @@ test('matcher: keys covering every column are a complete image whatever the arti
   assertEq(partialIds, [1, 2, 3], 'default identity ⇒ level 2 off');
 });
 
-test('matcher: level 2 change detection normalizes values before comparing', () => {
+test('matcher: level 2 change detection compares carriers, never coerces', () => {
   const info = INFOS().get('public.posts')!;
   const rel = relation('posts', POST_COLUMNS, POST_COLUMNS);
   const registered = regs([1, {
@@ -374,7 +376,9 @@ test('matcher: level 2 change detection normalizes values before comparing', () 
     columns: new Set(['views']),
     eq: null,
   }]);
-  // '5' vs 5 is the same canonical key ⇒ verifiably unchanged.
+  // '5' vs 5 would share an equality key, but a change test must not merge
+  // carriers: both images come out of one parser, so differing kinds are
+  // doubt (backlog B100).
   assertEq(
     matchChange(
       registered,
@@ -382,8 +386,8 @@ test('matcher: level 2 change detection normalizes values before comparing', () 
       change('update', rel, { id: 1, views: 5 }, { id: 1, views: '5' }),
       noWarn,
     ),
-    [],
-    'type-only difference is not a change',
+    [1],
+    'differing carriers keep their readers',
   );
   // A wire column the artifact doesn't know counts as changed (doubt) even
   // when the two images carry the same value.
@@ -421,6 +425,145 @@ test('matcher: level 2 change detection normalizes values before comparing', () 
     [1],
     'invisible old value keeps its readers',
   );
+});
+
+test('matcher: level 2 proves a column unchanged only when its carrier loses nothing (B100)', () => {
+  // One FULL table with a column per carrier kind. `unchanged(name, a, b)`
+  // is whether an update from `a` to `b` in that column drops the column's
+  // only reader — i.e. level 2 proved the two images the same value.
+  const col = (column: string, pgType: string, decode: string) =>
+    ({
+      column,
+      pgType,
+      decode,
+      nullable: true,
+      auto: false,
+      generated: false,
+    }) as ColumnMeta;
+  const metas = [
+    col('id', 'integer', 'number'),
+    col('amount', 'numeric', 'decimal'),
+    col('big', 'bigint', 'bigint'),
+    col('count', 'integer', 'number'),
+    col('period', 'tstzrange', 'range:tstz'),
+    col('place', 'geometry(Point,4326)', 'geometry'),
+    col('embedding', 'vector(3)', 'vector'),
+    col('span', 'interval', 'interval'),
+    col('blob', 'bytea', 'bytes'),
+    col('doc', 'jsonb', 'json'),
+    col('raw_doc', 'json', 'json'),
+    col('labels', 'text[]', 'scalarList:string'),
+    col('sizes', 'integer[]', 'scalarList:number'),
+    col('docs', 'jsonb[]', 'scalarList:json'),
+    col('at', 'timestamp with time zone', 'date'),
+    col('other', 'mystery', 'opaque'),
+  ];
+  const info: TableInfo = {
+    byDbColumn: new Map(metas.map((meta) => [meta.column, meta])),
+    metaFull: true,
+    warned: false,
+    publishable: true,
+  };
+  const names = metas.map((meta) => meta.column);
+  const rel = relation('things', names, names);
+  const unchanged = (name: string, before: unknown, after: unknown) =>
+    matchChange(
+      regs([1, {
+        count: 'all',
+        place: 'all',
+        columns: new Set([name]),
+        eq: null,
+      }]),
+      info,
+      change('update', rel, { id: 1, [name]: after }, {
+        id: 1,
+        [name]: before,
+      }),
+      noWarn,
+    ).length === 0;
+  const bytes = (...values: number[]) => new Uint8Array(values);
+
+  // Unparsed text is the column's output form: equal text, one value.
+  for (
+    const [name, text] of [
+      ['amount', '1.50'],
+      ['big', '9007199254740993'],
+      ['period', '["2026-01-01 00:00:00+00","2026-02-01 00:00:00+00")'],
+      ['place', '0101000020E6100000000000000000F03F0000000000000040'],
+      ['embedding', '[1,2,3]'],
+      ['span', '1 day'],
+      ['other', 'x'],
+      ['raw_doc', '{"a": 1}'],
+    ]
+  ) {
+    assertEq(unchanged(name, text, text), true, `${name}: same text`);
+  }
+  // A numeric through Number would merge these; its text keeps them apart.
+  assertEq(
+    unchanged('amount', '1.00000000000000001', '1'),
+    false,
+    'numeric: distinct text',
+  );
+  assertEq(unchanged('amount', '1.0', '1'), false, 'numeric: scale differs');
+  assertEq(unchanged('big', 2n ** 60n, 2n ** 60n), true, 'bigint carrier');
+  assertEq(unchanged('big', 2n ** 60n, 1n), false, 'bigint differs');
+  assertEq(unchanged('count', 3, 3), true, 'integer: same number');
+  assertEq(unchanged('count', 3, 4), false, 'integer: differs');
+  assertEq(unchanged('count', NaN, NaN), false, 'NaN is doubt');
+  // A number outside the number families came out of a JSON parse.
+  assertEq(unchanged('doc', 1, 1), false, 'jsonb scalar number is doubt');
+  assertEq(unchanged('other', 1, 1), false, 'opaque number is doubt');
+
+  assertEq(unchanged('blob', bytes(1, 2), bytes(1, 2)), true, 'same bytes');
+  assertEq(unchanged('blob', bytes(1, 2), bytes(1, 3)), false, 'byte differs');
+  assertEq(unchanged('blob', bytes(1, 2), bytes(1)), false, 'length differs');
+  assertEq(unchanged('blob', bytes(1), 'x'), false, 'bytes vs text');
+
+  const doc = () => ({ a: 'x', b: [true, null, { c: 'y' }] });
+  assertEq(unchanged('doc', doc(), doc()), true, 'jsonb: same structure');
+  assertEq(
+    unchanged('doc', doc(), { b: doc().b, a: 'x' }),
+    false,
+    'jsonb: key order is part of the image',
+  );
+  assertEq(unchanged('doc', { a: 'x' }, { a: 'y' }), false, 'jsonb: differs');
+  assertEq(unchanged('doc', { a: 1 }, { a: 1 }), false, 'jsonb: numbers doubt');
+  assertEq(
+    unchanged('doc', { a: 'x' }, { a: 'x', b: 'y' }),
+    false,
+    'extra key',
+  );
+  assertEq(unchanged('doc', { a: 'x' }, { b: 'x' }), false, 'renamed key');
+  assertEq(unchanged('doc', ['x'], ['x']), true, 'jsonb: same array');
+  assertEq(unchanged('doc', ['x'], ['x', 'y']), false, 'jsonb: array length');
+  assertEq(unchanged('doc', ['x'], { 0: 'x' }), false, 'array vs object');
+  assertEq(unchanged('doc', { 0: 'x' }, ['x']), false, 'object vs array');
+  assertEq(unchanged('doc', { a: 'x' }, { a: null }), false, 'null member');
+  assertEq(unchanged('doc', { a: {} }, { a: 'x' }), false, 'object vs text');
+  assertEq(unchanged('doc', { a: {} }, { a: null }), false, 'object vs null');
+  assertEq(unchanged('raw_doc', { a: 'x' }, { a: 'x' }), false, 'parsed json');
+
+  assertEq(unchanged('labels', ['a', null], ['a', null]), true, 'same list');
+  assertEq(unchanged('labels', ['a', null], ['a', 'b']), false, 'null slot');
+  assertEq(unchanged('labels', ['a'], ['a', 'b']), false, 'list length');
+  assertEq(unchanged('labels', ['a'], [null]), false, 'value vs null slot');
+  assertEq(unchanged('labels', ['a'], '{a}'), false, 'list vs text');
+  assertEq(unchanged('sizes', [1, 2], [1, 2]), true, 'integer list');
+  assertEq(unchanged('sizes', [1, 2], [1, 3]), false, 'integer list differs');
+  assertEq(unchanged('docs', [{ a: 'x' }], [{ a: 'x' }]), true, 'jsonb list');
+  assertEq(unchanged('docs', [{ a: 1 }], [{ a: 1 }]), false, 'jsonb[] number');
+  assertEq(unchanged('other', ['a'], ['a']), false, 'opaque array is doubt');
+  assertEq(unchanged('other', { a: 'x' }, { a: 'x' }), false, 'opaque object');
+
+  // A Date keeps milliseconds only; the microsecond hole is B101.
+  const at = '2026-09-26T10:00:00.123Z';
+  assertEq(unchanged('at', new Date(at), new Date(at)), true, 'same instant');
+  assertEq(
+    unchanged('at', new Date(at), new Date('2026-09-26T10:00:00.124Z')),
+    false,
+    'instant differs',
+  );
+  assertEq(unchanged('at', new Date(at), at), false, 'Date vs text');
 });
 
 test('matcher: level 2 never applies without a complete old image', () => {

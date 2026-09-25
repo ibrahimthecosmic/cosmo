@@ -44,6 +44,7 @@ ceilings in the same commit.
 |                    | `hash`                             | The hash folded in place against the serialize-then-fold it replaced (**B45**).                                                   |
 | `live_bench.ts`    | `route`                            | `subscription-index.md` — the trie is a pre-filter. This is what it buys, at three population sizes.                              |
 |                    | `match`                            | The exact recheck, by change kind.                                                                                                |
+|                    | `level 2`                          | **B100** — the change test over a full old image: six scalar columns against a row with a range, a geometry, a list and a jsonb.  |
 |                    | `maintain`                         | `subscription-membership.md` — a membership resync is a branch edit, not a rebuild.                                               |
 | `relay_bench.ts`   | `fanout`                           | `relay.md` — the stream is decoded once and fanned out.                                                                           |
 |                    | `mode`                             | `relay-matching.md` — what the relay pays to match on the apps' behalf.                                                           |
