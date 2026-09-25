@@ -78,6 +78,11 @@ export interface Scope {
    * filters at its top level, set below that top only. */
   outer?: Scope;
   root?: Scope;
+  /** How a shadow-resident prop reads where the scope has no lateral to
+   * join — a write's own row (specs/column-refs.md "Writes"): the UPDATE's
+   * row reads a correlated pick of the shadow table (`shadowRead`), the
+   * shadow upsert's source row the translated values its `sel` resolved. */
+  shadow?: (prop: string) => Fragment;
 }
 
 // ---------------------- values and shape (specs/statement-cache.md) --------
@@ -417,6 +422,7 @@ export function colRef(
     );
   }
   if (scope.model.shadowProps.has(prop)) {
+    if (scope.shadow !== undefined) return scope.shadow(prop);
     const i18n = meta.i18n!;
     if (!scope.i18n!.used && ctx.footprint !== undefined) {
       // The shadow table is one more scope per model scope that reads it —
@@ -456,6 +462,24 @@ export function colRef(
 export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
   if (scope.i18n === undefined || !scope.i18n.used) return undefined;
   const { sql } = ctx;
+  return sql`left join lateral (${shadowPick(ctx, scope, sql`s.*`)}) as ${
+    sql(scope.i18n.alias)
+  } on true`;
+}
+
+/** One translated prop of a row that has no lateral to join — an UPDATE's
+ * own row, which a FROM item cannot reference: the lateral's pick as a
+ * correlated scalar, fallback chain and all. */
+export function shadowRead(ctx: Ctx, scope: Scope, prop: string): Fragment {
+  const { sql } = ctx;
+  const column = columnOf(scope.model, prop).column;
+  return sql`(${shadowPick(ctx, scope, sql`s.${sql(column)}`)})`;
+}
+
+/** `select <item> from <shadow> as s where <joined to scope's row> order by
+ * <fallback rank> limit 1`. */
+function shadowPick(ctx: Ctx, scope: Scope, item: Fragment): Fragment {
+  const { sql } = ctx;
   const i18n = scope.model.meta.i18n!;
   if (ctx.footprint !== undefined) {
     // The lateral's join and fallback-rank columns are reads too.
@@ -474,7 +498,6 @@ export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
       ctx.neutral,
     );
   }
-  const shadow = sql`${sql(scope.i18n.alias)}`;
   const lang = sql`s.${sql(i18n.langColumn)}`;
   const parentPk = columnOf(scope.model, scope.model.meta.primaryKey[0]);
   const join = sql`s.${sql(i18n.parentColumn)} = ${sql(scope.alias)}.${
@@ -508,9 +531,9 @@ export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
     : sql`case ${joinFragments(ctx, chain, ' ')} else ${
       sql.unsafe(String(chain.length))
     } end, ${lang}`;
-  return sql`left join lateral (select s.* from ${
+  return sql`select ${item} from ${
     tableRef(ctx, i18n.schema, i18n.table)
-  } as s where ${join} order by ${rank} limit 1) as ${shadow} on true`;
+  } as s where ${join} order by ${rank} limit 1`;
 }
 
 /** Soft-delete visibility (specs/soft-delete.md): the implicit filter, its

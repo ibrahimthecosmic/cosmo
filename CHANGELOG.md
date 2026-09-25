@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Column references** (B99, stages 1–3 of 5). A filter can compare a column
+- **Column references** (B99, stages 1–4 of 5). A filter can compare a column
   with another column instead of a value, as plain data:
   `{ updatedAt: { gt: { $ref: 'publishedAt' } } }`. The path reaches the row
   itself or goes through up to two to-one relations (`'Post.Author.createdAt'`).
@@ -17,11 +17,14 @@
   `is [not] distinct from`. A relation `_count` filter compares against the
   owner row's column (`Members: { _count: { gt: { $ref: 'seatLimit' } } }`), and
   a `groupBy`'s `having` against a `by` column or another aggregate
-  (`_sum: { debit: { gt: { $ref: '_sum.credit' } } }`). Before this,
-  `where.$sql` was the only way to spell a column comparison. `update` data and
-  the structured families (ranges, PostGIS, vectors, full-text,
-  list-against-list) are the stages still to come. See
-  `docs/column-references.md`.
+  (`_sum: { debit: { gt: { $ref: '_sum.credit' } } }`). `update` data takes them
+  too — `data: { publishedAt: { $ref: 'createdAt' } }`, a numeric op's operand,
+  a list's `push` / `remove` / `set` — reading the row as it was before the
+  update; a NOT NULL column takes only paths that cannot be `NULL`, and
+  validators refuse references in payloads. Before this, `where.$sql` was the
+  only way to spell a column comparison. The structured families (ranges,
+  PostGIS, vectors, full-text, list-against-list) and order operands are the
+  stage still to come. See `docs/column-references.md`.
 
 ## v0.11.0 — 2026-09-25
 

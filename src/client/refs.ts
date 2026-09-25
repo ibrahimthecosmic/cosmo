@@ -290,19 +290,19 @@ function untargetable(column: ColumnMeta): string | undefined {
   return undefined;
 }
 
-/** Resolve a reference in an operand position of class `want` (the
- * operator's name is the last step of `at`): walk the path, check the
- * target's class, and build the fragment — the column itself, through
- * `colRef` exactly as a filter on it would read it, or a scalar subquery per
- * to-one hop. */
+/** Resolve a reference in an operand position of class `want` — or of any
+ * of several, as a list `push` takes an element or a list (the operator's
+ * name is the last step of `at`): walk the path, check the target's class,
+ * and build the fragment — the column itself, through `colRef` exactly as a
+ * filter on it would read it, or a scalar subquery per to-one hop. */
 export function resolveRef(
   ctx: Ctx,
   scope: Scope,
   ref: ColumnRefValue,
   at: Path,
-  want: string,
+  want: string | readonly string[],
   model: string,
-): Fragment {
+): Resolved {
   const base = baseOf(scope, ref, at, model);
   const segments = ref.path.split('.');
   const hops: RelationMeta[] = [];
@@ -326,17 +326,40 @@ export function resolveRef(
   if (why !== undefined) {
     refuse(model, at, `references '${ref.path}', ${why}`);
   }
-  const cls = classOf(column)!;
-  if (cls !== want) {
+  const cls = checkClass(model, at, ref, classOf(column)!, want);
+  return {
+    expr: hops.length === 0
+      ? colRef(ctx, base, last)
+      : hop(ctx, base, hops, last),
+    cls,
+  };
+}
+
+/** A reference's fragment and the class it resolved in. */
+export interface Resolved {
+  expr: Fragment;
+  cls: string;
+}
+
+/** `cls`, when it is the one — or one of those — the position takes. */
+function checkClass(
+  model: string,
+  at: Path,
+  ref: ColumnRefValue,
+  cls: string,
+  want: string | readonly string[],
+): string {
+  const wants = typeof want === 'string' ? [want] : want;
+  if (!wants.includes(cls)) {
     refuse(
       model,
       at,
-      `takes ${describe(want)}; '${ref.path}' is ${describe(cls)}`,
+      `takes ${wants.map(describe).join(' or ')}; '${ref.path}' is ${
+        describe(cls)
+      }`,
     );
   }
-  return hops.length === 0
-    ? colRef(ctx, base, last)
-    : hop(ctx, base, hops, last);
+  return cls;
 }
 
 /** The row a reference starts from (specs/column-refs.md "Which row"):
@@ -416,9 +439,38 @@ export function refOperand(
   return {
     expr: 'group' in site
       ? resolveGroupRef(ctx, site.group, ref, at, want, model)
-      : resolveRef(ctx, site.scope, ref, at, want, model),
+      : resolveRef(ctx, site.scope, ref, at, want, model).expr,
     nullsEqual: ref.nullsEqual,
   };
+}
+
+/** A reference in a write's data (specs/column-refs.md "Writes"), resolved
+ * against the written row's `scope` for a position of class `want` — or
+ * refused where `scope` is undefined: a create has no row to read yet. Data
+ * reads its own row only; `$outer` / `$root` there are deferred. */
+export function dataRef(
+  ctx: Ctx,
+  scope: Scope | undefined,
+  value: unknown,
+  at: Path,
+  want: string | readonly string[],
+  model: string,
+): Resolved {
+  if (scope === undefined) {
+    refusedRef(model, at, {
+      refused:
+        'a create writes a row that does not exist yet, so there is no column to read; references in data are for `update`',
+    });
+  }
+  const ref = readRef(value as Rec, at, model, false);
+  if (ref.key !== '$ref') {
+    refuse(
+      model,
+      at,
+      `references \`${ref.key}\` in data — a write reads its own row, named with \`$ref\` (a parent row in a nested write's data is not reachable yet)`,
+    );
+  }
+  return resolveRef(ctx, scope, ref, at, want, model);
 }
 
 /** A `having` reference: a `by` column, or an aggregate of the group's rows
@@ -503,13 +555,7 @@ function resolveGroupRef(
       `references '${ref.path}', which has no comparison class`,
     );
   }
-  if (cls !== want) {
-    refuse(
-      model,
-      at,
-      `takes ${describe(want)}; '${ref.path}' is ${describe(cls)}`,
-    );
-  }
+  checkClass(model, at, ref, cls, want);
   return expr;
 }
 

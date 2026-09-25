@@ -12,7 +12,7 @@ comes after the milestones.
 
 ## Column references (requested 2026-09-25)
 
-### B99 — a filter cannot compare two columns (specified 2026-09-25; stages 1–3 of 5 built)
+### B99 — a filter cannot compare two columns (specified 2026-09-25; stages 1–4 of 5 built)
 
 - **Seen:** asked for directly — Prisma's field references
   (`prisma.product.fields.cost`) compare two columns of one row in `where`, and
@@ -99,10 +99,36 @@ comes after the milestones.
   stage 2 pins +0.7%; new `bench:types` step "a groupBy with having references"
   19.5K (ceiling 21.5K; +1.7K on any groupBy from the kit and the check). Guide:
   "Counts and groups".
-- **Next:** stage 4, writes — references in `update` data (replacements, numeric
-  ops, list ops), `upsert`, nested and bare belongs-to payloads, translated
-  reads in `UPDATE`, typed data nullability, the validators' refusal
-  (`specs/column-refs.md` § Writes); then stage 5.
+- **Stage 4 built (2026-09-25, branch `column-refs-4`):** references in `update`
+  data — replacements (uncast, so the assignment cast raises 22001 where a cast
+  constant truncates), numeric op operands, list `set` / `push` (an element or a
+  list, cast to the list's type for Postgres 13) / `remove` (an element);
+  `update`, `updateMany`, `upsert`'s update branch, nested and bare belongs-to
+  payloads, each reading its own row through its `UPDATE` alias. Translated
+  props read in an `UPDATE` through `context.ts#shadowRead` (the lateral's pick
+  as a correlated scalar — no FROM item can join the `UPDATE`'s row), wired by a
+  new `Scope.shadow` hook; a translated column written from a reference reads
+  `sel`'s copy in the shadow upsert. Creates, `$outer` / `$root` in data, and a
+  reference as an array element are refused by name; Json and `jsonb[]` keep the
+  keys as data. `createValidators` files a `type` issue on a reference in any
+  value or operand position. Types: `ColumnDataRef` / `DataRef` / `SolidPath`
+  (never-null paths for NOT NULL columns: required, monomorphic belongs-to hops
+  into models without soft delete) and `ListDataRefs` through
+  `ScalarListUpdate`'s new kit. **Found:** the first cut of `DataRef` (a
+  conditional on the paths) made every `update` compute its written columns'
+  path unions, constants included ("three more queries" 86.3K → 91.4K); an
+  object type literal with the paths inside defers them, and every existing
+  `bench:types` step is flat again. **Gap:** a translated column is typed like
+  any column, so a never-null path may reach one whose row has no translation —
+  Postgres's 23502 answers. Pins: unit (every position's SQL, translated read
+  and write, refusals, cache shape, validators), type-tests stage 4 section
+  (incl. result inference), e2e `tests/integration/refs_write_test.ts` against
+  hand-written SQL on Postgres 18 and 13. Cost: stage 3 pins +0.8%; new step "an
+  update with data references" 14.0K (ceiling 15.5K). Guide: "Writes";
+  validators and from-prisma pointers.
+- **Next:** stage 5, structured families and order operands — list-against-list,
+  ranges, geo, vector and tsvector operands in `where`; `distanceFrom` / `rank`
+  references; cursor anchors over them (`specs/column-refs.md` § Delivery).
 
 ## Future-work sections, closed out (assessment 2026-09-25)
 

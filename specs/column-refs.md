@@ -1,9 +1,9 @@
 # Column references — `$ref`, `$outer`, `$root`
 
-Status: **specified 2026-09-25; stages 1–3 of 5 built** (backlog B99) — `$ref`
+Status: **specified 2026-09-25; stages 1–4 of 5 built** (backlog B99) — `$ref`
 in `where`, the `$outer` / `$root` scope chain, relation `_count` operands and
-`having` references. Delivery is staged (§ Delivery); writes (4) and the
-structured families and order operands (5) are not built yet.
+`having` references, and references in `update` data. Delivery is staged (§
+Delivery); the structured families and order operands (5) are not built yet.
 
 ## Overview
 
@@ -379,9 +379,15 @@ await client.invoice.updateMany({
 - **Nullability is typed.** A NOT NULL column accepts only paths that cannot be
   `NULL`: a non-nullable column, reached through hops that are neither optional
   nor into a soft-deletable model (a soft-deleted parent reads as missing). A
-  numeric op's operand follows its column's rule, since `col + NULL` is `NULL`.
-  What the types cannot see (a JavaScript caller) meets Postgres's `23502` as
-  the typed `NotNullViolationError`.
+  numeric op's operand follows its column's rule, since `col + NULL` is `NULL`;
+  a list's `push` and `remove` take any path, since neither can null the column.
+  What the types cannot see — a JavaScript caller, or a translated column, typed
+  like any other though a row with no translation reads `NULL` — meets
+  Postgres's `23502` as the typed `NotNullViolationError`.
+- **A list's elements are values.** A reference is the whole list (a
+  replacement, `set`) or one element of `push` / `remove`, never an element of
+  an array: `tags: ['a', { $ref: 'slug' }]` is refused by name, where binding it
+  would stringify the object into the literal.
 - **Translated columns**: a reference to one reads it in the write's `lang`
   through the fallback chain, the value the matching read would return.
 - Not in `create` / `createMany` (no row yet), and no `$outer` / `$root` in data
@@ -459,7 +465,8 @@ the keyset's value.
 
 ## Types (`inputs.ts`, `operators.ts`, `query.ts`)
 
-Stages 1 and 2 as built (`src/types/inputs.ts` "Column references").
+Stages 1 to 4 as built (`src/types/inputs.ts` "Column references" and
+"References in data").
 
 ```ts
 /** The class a column compares in (§ Classes); `never` for a type no
@@ -579,11 +586,22 @@ type Kit<S extends RefScope, C> = [S] extends [never] ? NoRefs
   to `string`, `Q` failed its constraint and fell back to the by-wide default —
   a non-`by` reference passed and the result type widened. A conditional on `Q`
   is deferred during inference and resolves after it.
-- **`UpdatePayload`**: each scalar value slot adds
-  `{ $ref: DataPath<Model, C,
-  Nullable> }`, where `DataPath` narrows `RefPath`
-  to never-null paths for a NOT NULL column (§ Writes); numeric op operands and
-  list ops take theirs. `CreatePayload` is unchanged.
+- **`UpdatePayload`** (built in stage 4): each scalar value slot adds
+  `ColumnDataRef<Model, Key>` =
+  `DataRef<Model, RefClass<Model[Key]>,
+  Nullable>`, whose `$ref` is `RefPath`
+  for a nullable column and `SolidPath` for a NOT NULL one — `RefPath`'s shape
+  over `SolidColumn` (the class's columns without `null`) and `SolidHops`
+  (`RefHops` narrowed to required, monomorphic belongs-to hops into models
+  without a `DeletedAt` key). Numeric op operands take the column's
+  `ColumnDataRef` (its class is `numeric`). List columns pass `ListDataRefs` to
+  `ScalarListUpdate<Type, R>`'s new kit: `set` the column's own, `push` an
+  element or a list of any nullability, `remove` an element. No `$outer` /
+  `$root` arm. `CreatePayload` is unchanged. `DataRef` is an **object type
+  literal with the paths inside it**: a conditional on the paths, or an alias
+  taking them as a type argument, resolves where the slot is instantiated, so
+  every update computed the path unions of the columns it wrote, constants
+  included (§ Cost, stage 4).
 - **`OrderByScalar`**: `distanceFrom` and `rank` add
   `{ $ref: RefPath<Model,
   C> }`.
@@ -664,6 +682,21 @@ existing `bench:types` steps are unchanged within 0.2K. The new step, "a groupBy
 with having references", adds 19.5K; with constants in place of the references
 it is 19.2K, and 17.5K on the stage 2 types — the group kit and the `having`
 re-check cost +1.7K on any `groupBy`, the references +0.3K.
+
+**Cost, as built (stage 4, 2026-09-25).** `tests/type-tests.ts` 1,801,928 →
+1,816,284 on the stage 3 pins (+0.8%) with the first cut of the data types,
+1,834,482 as built with the stage 4 pins. On `bench:types`, measured against the
+stage 3 merge in the same session: as built, every existing step is flat (within
+0.1K), and the new step, "an update with data references", adds 14.0K; the same
+update with constants costs 5.7K, as it did on the stage 3 types (5.6K). The
+first cut wrapped the reference in
+`[Path] extends [never] ? never :
+{ $ref: Path }`, which resolves the paths
+wherever the slot's type is built: "three more queries" rose 86.3K → 91.4K (its
+`update` writes a constant) and the constant update to 12.8K. Spelling the paths
+inside an object type literal defers them to a comparison with a value. Routing
+them through an alias's type argument (`RefSlot<Path>`) made them eager again —
+the argument resolves on instantiation.
 
 ## Runtime
 
@@ -801,6 +834,15 @@ value, Postgres's to judge.
   `UpdatePayload<Omit<Ref,
   ReverseRel>>`, so its hop set lacks the
   back-reference.
+- As built: `payload.ts` takes a `DataRefs` (`{ scope, model }`) in every value
+  position — `scope` undefined in a create, which refuses a reference by name —
+  and resolves through `refs.ts#dataRef` (the `$ref`-only rule, then
+  `resolveRef`, which takes one class or several — `push` — and reports which
+  matched). `mutateRows` builds two scopes: the `UPDATE`'s row (its alias, and
+  `Scope.shadow` reading a translated prop through `context.ts#shadowRead`, the
+  lateral's pick as a correlated scalar) and the shadow upsert's source row
+  (`s`, whose `shadow` reads `s.__tr_<column>`). A class-less column — Json, a
+  `jsonb[]` — never reads the keys: there they are a document's own.
 
 ### Footprint and live queries
 
@@ -851,20 +893,21 @@ Every refusal is a `CosmoError` with the model, the path in the query as written
 (`showPath`), what arrived (`showValue`), and a did-you-mean (`nearestName`)
 where the input names something:
 
-| Input                                                                                 | Refused because                                                                               |
-| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| zero or two of `$ref` / `$outer` / `$root`, an empty or non-string path, an extra key | a reference is `{ $ref: 'path' }`, `{ $outer: … }` or `{ $root: … }`                          |
-| `nullsEqual` outside `eq` / `neq` / the shorthand, or not a boolean                   | the null-safe forms exist for equality only                                                   |
-| an unknown segment                                                                    | names the columns and to-one relations at that step                                           |
-| a to-many relation segment                                                            | a list has no single value: compare inside `X: { some: … }` with `$outer`                     |
-| a polymorphic relation segment                                                        | its target depends on the row: filter through `X: { … }` with `$outer`                        |
-| a segment after a column; a path ending on a relation                                 | a path steps through relations and ends on a column                                           |
-| a `Custom`, `CustomSql`, `Json` or `TsVector` target, a list of class-less elements   | no SQL value / needs its args / a document / no comparison class                              |
-| a class mismatch                                                                      | names both classes and the operator; the enum type names, SRIDs or dimensions if those differ |
-| `$outer` with no outer row; `$root` at a tree's top                                   | says which rows exist at that point                                                           |
-| a reference in a position that takes none                                             | names the position (create payloads, `isNull`, `$outer` in data, JSON is a document)          |
-| `having`: a non-`by` column, a hop, `$outer` / `$root`                                | a group's reference names a `by` column or an aggregate (the `groupedOnly` rule)              |
-| a `$ref` key in a `where` itself (`where: { $ref: … }`)                               | a reference goes in an operator's value                                                       |
+| Input                                                                                 | Refused because                                                                                |
+| ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| zero or two of `$ref` / `$outer` / `$root`, an empty or non-string path, an extra key | a reference is `{ $ref: 'path' }`, `{ $outer: … }` or `{ $root: … }`                           |
+| `nullsEqual` outside `eq` / `neq` / the shorthand, or not a boolean                   | the null-safe forms exist for equality only                                                    |
+| an unknown segment                                                                    | names the columns and to-one relations at that step                                            |
+| a to-many relation segment                                                            | a list has no single value: compare inside `X: { some: … }` with `$outer`                      |
+| a polymorphic relation segment                                                        | its target depends on the row: filter through `X: { … }` with `$outer`                         |
+| a segment after a column; a path ending on a relation                                 | a path steps through relations and ends on a column                                            |
+| a `Custom`, `CustomSql`, `Json` or `TsVector` target, a list of class-less elements   | no SQL value / needs its args / a document / no comparison class                               |
+| a class mismatch                                                                      | names both classes and the operator; the enum type names, SRIDs or dimensions if those differ  |
+| `$outer` with no outer row; `$root` at a tree's top                                   | says which rows exist at that point                                                            |
+| a reference in a position that takes none                                             | names the position (create payloads, `isNull`, `$outer` in data, JSON is a document)           |
+| a reference as an element of an array in data                                         | an array's elements are values; a reference is the whole list or one `push` / `remove` element |
+| `having`: a non-`by` column, a hop, `$outer` / `$root`                                | a group's reference names a `by` column or an aggregate (the `groupedOnly` rule)               |
+| a `$ref` key in a `where` itself (`where: { $ref: … }`)                               | a reference goes in an operator's value                                                        |
 
 Left to Postgres, as values: a cast overflow (`22003`), an over-long value in a
 `SET` (`22001`), a `NULL` into a NOT NULL column (`23502`), an undeclared
@@ -991,7 +1034,11 @@ version-specific, so they also run on Postgres 13
    as `_sum: { col }` is.
 4. **Writes**: replacements, numeric ops, list ops; `upsert`, nested and bare
    belongs-to payloads; translated reads in `UPDATE`; typed nullability; the
-   validators' refusal.
+   validators' refusal. Built 2026-09-25 (backlog B99), e2e green on Postgres 18
+   and 13 (the list casts): `tests/integration/refs_write_test.ts`. A translated
+   column is typed like any column, so a never-null path may reach one whose row
+   has no translation (§ Writes); an array element that is a reference is
+   refused by name.
 5. **Structured families and order operands**: list-against-list, ranges, geo,
    vector, tsvector operands; `distanceFrom` / `rank` references; cursor anchors
    over them.

@@ -392,8 +392,10 @@ therefore never executes.
   expressions.
 - [Column references](column-references.md) that reach through to-one relations
   (`{ $ref: 'Post.Author.createdAt' }`) and correlate a relation filter or an
-  include with the row around it (`{ $outer: 'authorId' }`, `{ $root: … }`) —
-  Prisma's field references compare fields of the same model only.
+  include with the row around it (`{ $outer: 'authorId' }`, `{ $root: … }`), and
+  write one column from another in update data
+  (`{ publishedAt: { $ref: 'createdAt' } }`) — Prisma's field references compare
+  fields of the same model, in filters only.
 - Row locks: `lock` on reads inside a transaction (`FOR UPDATE` / `SHARE`,
   `skipLocked`, `nowait`) and a claim form on `updateMany` / `deleteMany`
   (`limit`, `orderBy`, `lock`) — see [Transactions](transactions.md).

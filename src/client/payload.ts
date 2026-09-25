@@ -2,7 +2,9 @@
 // specs/query-compilation.md): the encode side of the decode families for
 // INSERT/SET positions, numeric update ops, ScalarList push/remove/set, and
 // shape-driven JSON `patch` as chained jsonb_set. Every value binds through
-// `param` with its path in the query (specs/statement-cache.md).
+// `param` with its path in the query (specs/statement-cache.md); a column
+// reference (specs/column-refs.md "Writes") compiles to the column it names
+// instead, read off the written row.
 import type { Fragment } from 'postgres';
 import type { ColumnMeta } from '../types/metadata.ts';
 import {
@@ -10,10 +12,13 @@ import {
   nearestName,
   param,
   type Path,
+  type Scope,
   showPath,
   showValue,
 } from './context.ts';
 import { CosmoError } from './errors.ts';
+import { classOf, dataRef, refusedRef } from './refs.ts';
+import { refKeyOf } from './ref-shape.ts';
 import {
   arrayLiteral,
   geoExpr,
@@ -34,6 +39,43 @@ function cast(ctx: Ctx, pgType: string): Fragment {
 }
 
 const arrayParam = (value: unknown) => arrayLiteral(value as unknown[]);
+
+// ---------------------- column references ----------------------
+
+/** What a data reference reads (specs/column-refs.md "Writes"): the written
+ * row's scope — undefined in a create, which has no row yet and refuses
+ * one by name — and the model the messages name. */
+export interface DataRefs {
+  scope: Scope | undefined;
+  model: string;
+}
+
+/** Whether `value` is a reference this column reads. A column with no
+ * class — Json, a `jsonb[]` — never does: there the keys are a document's
+ * own (specs/column-refs.md "Non-goals"). */
+function isRef(column: ColumnMeta, value: unknown): boolean {
+  return refKeyOf(value) !== undefined && classOf(column) !== undefined;
+}
+
+/** A list's elements are values: a reference replaces the whole list or is
+ * one element of a `push` / `remove`, never an element of an array — which
+ * would stringify it into the literal. */
+function refuseElementRefs(
+  column: ColumnMeta,
+  values: readonly unknown[],
+  at: Path,
+  refs: DataRefs,
+): void {
+  if (classOf(column) === undefined) return;
+  values.forEach((value, index) => {
+    if (refKeyOf(value) !== undefined) {
+      refusedRef(refs.model, [...at, index], {
+        refused:
+          "an array's elements are values; a reference stands for the whole list, or for one element of `push` / `remove`",
+      });
+    }
+  });
+}
 
 // ---------------------- update ops (B68) ----------------------
 
@@ -132,17 +174,23 @@ function checkPatches(
 /** One plain (replacement) value for a column at `at`, encoded per decode
  * family: geo carriers become geometry, ranges render as literals, JSON
  * serializes via sql.json, lists render as array literals — the rest is a
- * cast param. */
+ * cast param. A reference is the column it names, uncast: the assignment
+ * cast raises where an explicit cast to `varchar(n)` would truncate. */
 export function writeValue(
   ctx: Ctx,
   column: ColumnMeta,
   value: unknown,
   at: Path,
+  refs: DataRefs,
 ): Fragment {
   const { sql } = ctx;
   const family = column.decode;
   if (value === null) {
     return sql`${param(ctx, at, value)}${cast(ctx, column.pgType)}`;
+  }
+  if (isRef(column, value)) {
+    return dataRef(ctx, refs.scope, value, at, classOf(column)!, refs.model)
+      .expr;
   }
   // "Ops are update-only (nothing to increment, append to, or patch on a
   // row that doesn't exist)" — specs/mutation-payloads.md. `create` stored
@@ -190,6 +238,7 @@ export function writeValue(
         } (specs/mutation-payloads.md)`,
       );
     }
+    refuseElementRefs(column, value, at, refs);
     return sql`${param(ctx, at, value, { transform: arrayParam })}${
       cast(ctx, column.pgType)
     }`;
@@ -223,18 +272,23 @@ export function writeValue(
 }
 
 /** The numeric op object folds left-to-right in a fixed documented order:
- * ((current + increment − decrement) × multiply ÷ divide). */
+ * ((current + increment − decrement) × multiply ÷ divide). An operand may
+ * name a numeric column, uncast like a replacement. */
 function numericUpdate(
   ctx: Ctx,
   column: ColumnMeta,
   current: Fragment,
   ops: Rec,
   at: Path,
+  refs: DataRefs,
 ): Fragment {
   const { sql } = ctx;
   let expr = current;
   const operand = (key: string) =>
-    sql`${param(ctx, [...at, key], ops[key])}${cast(ctx, column.pgType)}`;
+    refKeyOf(ops[key]) !== undefined
+      ? dataRef(ctx, refs.scope, ops[key], [...at, key], 'numeric', refs.model)
+        .expr
+      : sql`${param(ctx, [...at, key], ops[key])}${cast(ctx, column.pgType)}`;
   if (ops.increment !== undefined) {
     expr = sql`(${expr} + ${operand('increment')})`;
   }
@@ -256,20 +310,39 @@ const pushLiteral = (value: unknown) =>
 /** ScalarList ops (specs/mutation-payloads.md): base is `set` (or the current
  * value), `remove` drops all occurrences element-by-element, `push` appends —
  * remove before push, and push coalesces NULL to '{}' while a pure remove
- * leaves NULL as NULL. */
+ * leaves NULL as NULL. A reference is the whole of `set`, an element of
+ * `remove`, and an element or a list of `push` — cast to the list's types
+ * there, since Postgres 13's array functions take no mixed element types. */
 function listUpdate(
   ctx: Ctx,
   column: ColumnMeta,
   current: Fragment,
   ops: Rec,
   at: Path,
+  refs: DataRefs,
 ): Fragment {
   const { sql } = ctx;
   const elementType = column.pgType.replace('[]', '');
+  // A reference reaches the ops below only on a column with a class.
+  const own = () => classOf(column)!;
+  const element = () => own().slice('list:'.length);
   let expr = ops.set !== undefined
-    ? writeValue(ctx, column, ops.set, [...at, 'set'])
+    ? writeValue(ctx, column, ops.set, [...at, 'set'], refs)
     : current;
-  if (ops.remove !== undefined) {
+  if (ops.remove !== undefined && isRef(column, ops.remove)) {
+    const { expr: removed } = dataRef(
+      ctx,
+      refs.scope,
+      ops.remove,
+      [...at, 'remove'],
+      element(),
+      refs.model,
+    );
+    expr = sql`array_remove(${expr}, ${removed}${cast(ctx, elementType)})`;
+  } else if (ops.remove !== undefined) {
+    if (Array.isArray(ops.remove)) {
+      refuseElementRefs(column, ops.remove, [...at, 'remove'], refs);
+    }
     // One array_remove per element, each element its own parameter — so a
     // list rides indexed paths and a bare element its own.
     const removes = Array.isArray(ops.remove)
@@ -281,7 +354,25 @@ function listUpdate(
       })`;
     }
   }
-  if (ops.push !== undefined) {
+  if (ops.push !== undefined && isRef(column, ops.push)) {
+    const pushed = dataRef(
+      ctx,
+      refs.scope,
+      ops.push,
+      [...at, 'push'],
+      [element(), own()],
+      refs.model,
+    );
+    const list = pushed.cls === own()
+      ? pushed.expr
+      : sql`array[${pushed.expr}]`;
+    expr = sql`array_cat(coalesce(${expr}, '{}'), ${list}${
+      cast(ctx, column.pgType)
+    })`;
+  } else if (ops.push !== undefined) {
+    if (Array.isArray(ops.push)) {
+      refuseElementRefs(column, ops.push, [...at, 'push'], refs);
+    }
     expr = sql`array_cat(coalesce(${expr}, '{}'), ${
       param(ctx, [...at, 'push'], ops.push, { transform: pushLiteral })
     }${cast(ctx, column.pgType)})`;
@@ -351,25 +442,31 @@ export function updateValue(
   current: Fragment,
   value: unknown,
   at: Path,
+  refs: DataRefs,
 ): Fragment {
-  if (!isOpObject(column, value)) return writeValue(ctx, column, value, at);
+  if (!isOpObject(column, value) || isRef(column, value)) {
+    return writeValue(ctx, column, value, at, refs);
+  }
   const ops = value as Rec;
   const family = column.decode;
   if (family.startsWith('scalarList:')) {
     checkOps(ops, at, LIST_OPS, 'list');
-    if (ops.set !== undefined && !Array.isArray(ops.set)) {
+    if (
+      ops.set !== undefined && !Array.isArray(ops.set) &&
+      !isRef(column, ops.set)
+    ) {
       throw new CosmoError(
         `cosmo: \`${showPath([...at, 'set'])}\` must be an array, got ${
           showValue(ops.set)
         } — \`set\` replaces the whole list (specs/mutation-payloads.md)`,
       );
     }
-    return listUpdate(ctx, column, current, ops, at);
+    return listUpdate(ctx, column, current, ops, at, refs);
   }
   if (family === 'json') {
     checkOps(ops, at, JSON_OPS, 'Json');
     return jsonPatch(ctx, column, current, checkPatches(ops.patch, at), at);
   }
   checkOps(ops, at, NUMERIC_OPS, 'numeric');
-  return numericUpdate(ctx, column, current, ops, at);
+  return numericUpdate(ctx, column, current, ops, at, refs);
 }
