@@ -42,17 +42,11 @@ Decided by interview on 2026-09-04 (ledger: `plans/implementation-state.md`).
 - **No diffing or drafting.** cosmo does not compare the database to a desired
   state (a `schema.sql`, the TS models) and does not write migration files for
   you beyond `migrate new`'s empty scaffold.
-- **No programmatic API and no `createClient` hook.** Migrations run from the
-  CLI, by an operator or a deploy step. Applying schema changes from an app's
-  boot path with N instances racing is exactly the failure mode the ledger PK
-  guard turns into an error rather than a feature. _Closed 2026-09-25_ (the
-  Decisions table had called the API "additive later"): the functions exist
-  inside the CLI and stay unexported, because the one caller outside a deploy
-  step — a test suite migrating its scratch database — is served by the CLI as a
-  subprocess, which is what `docs/testing.md` shows
-  (`cosmo migrate --url …
-  --no-pull`), and an export would put a second,
-  semver-bound surface on an operator action.
+- **No `createClient` hook.** Migrations run from the CLI, by an operator or a
+  deploy step, or from a script or test suite through `cosmo/migrate`
+  ("Programmatic API", below) — never as a side effect of connecting. Applying
+  schema changes from an app's boot path with N instances racing is exactly the
+  failure mode the ledger PK guard turns into an error rather than a feature.
 - **No partial apply (`--to <file>`)**, no seeds, no JS/TS migration files, no
   multiple directories, no schema-qualified ledger table, no `status --json`.
   _Closed 2026-09-25_ as non-goals rather than deferrals: seeds are `cosmo seed`
@@ -230,23 +224,61 @@ the pending files. Inserts one row per present file (current checksum,
 `baselined <name>`. Runs file validation first. No files → "nothing to
 baseline", exit 0.
 
+### Programmatic API: `cosmo/migrate`
+
+_Built 2026-09-25_ (the Decisions table had called it "additive later"). A
+second package entry, so an application that only queries never loads the file
+reader and the splitter:
+
+```ts
+import { migrate, MigrationError, migrationStatus } from 'cosmo/migrate';
+
+migrate({ url, dir, table, dryRun, allowOutOfOrder, log });
+// → { applied: { name, statements, ms }[], pending: string[], missing: string[] }
+migrationStatus({ url, dir, table });
+// → { applied, pending, modified, outOfOrder, missing, current }
+```
+
+- **The same core as the CLI**, not a second runner: `applyMigrations` and
+  `readStatus` in `src/cli/migrate/mod.ts` return structured results, and the
+  CLI formats them. Files, splitter, per-file transactions, checksums,
+  out-of-order refusal, the race guard and every message are shared.
+- **Options, not config.** No `cosmo.json` is read. `dir` resolves against the
+  working directory (default `migrations`), `table` must be an identifier
+  (default `cosmo_migrations`), and `url` is required. A bad option rejects
+  before anything connects.
+- **Values, not output.** Silent unless `log` is given; `log` receives the lines
+  the CLI prints, the missing-file warnings included. `pending` is the dry run's
+  plan; `missing` names ledger rows without a file (not an error, as on the
+  CLI). `migrationStatus` returns what `status` prints, and `current` is its
+  exit 0: nothing pending, modified or out of order.
+- **`MigrationError`** for every refusal (a `CliError` underneath, so the CLI
+  prints it unchanged). A failed statement sets `file`, `statement` (1-based)
+  and `line`, and the driver's error is its `cause` (`cause.code` is the
+  SQLSTATE). A lost ledger race sets `file` and `cause`. Validation and
+  integrity failures carry only the message, which lists every finding.
+- **Not exported:** `--repair`, `baseline` and `new`, which are operator actions
+  on a ledger or a working tree, and the pull hand-off (step 8), which rewrites
+  project files. A caller that wants the artifact checked runs
+  `generate --check`.
+
 ## Decisions
 
-| Decision             | Choice                                                                                 | Why                                                                                                                                                                                                          |
-| -------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Source of truth      | Hand-written SQL files; DB follows; `pull` follows DB                                  | Keeps `cli.md`'s DB-owns-structure model intact; no diff engine to trust; Postgres features (partial indexes, generated columns, PostGIS) need no cosmo vocabulary.                                          |
-| Surface              | CLI only (`migrate`, `status`, `new`, `baseline`)                                      | Schema changes are an operator action; a boot-time hook multiplies runners (see race guard). No programmatic API (Non-goals).                                                                                |
-| After apply          | Auto `pull`, publication reconcile, then report `generate --check`; exit 0 on drift    | The base file must follow the DB immediately; a recreated table must be published again before the apps notice; the artifact needs entry-file judgment, so it is reported, not forced. `--no-pull` opts out. |
-| File naming          | `YYYYMMDDHHMMSS_slug.sql`, lexical order, up-only                                      | Parallel branches rarely collide; sequential integers renumber at every merge. No downs — forward-fix.                                                                                                       |
-| Transactions         | One per file with the ledger row inside; `-- cosmo: no-transaction` opt-out            | Failure leaves nothing behind. Concurrent-index statements reject transaction blocks, hence the explicit opt-out with its documented risk.                                                                   |
-| Integrity            | Checksums + out-of-order fail; `--repair` / `--allow-out-of-order`                     | Silent re-ordering and edited history are the classic migration foot-guns; both are visible errors with an explicit override.                                                                                |
-| Missing applied file | Warn, do not fail                                                                      | Squashing/deleting old history is legitimate housekeeping; it stays visible in `status` without blocking deploys.                                                                                            |
-| Races                | Ledger PK is the guard; no advisory lock                                               | The per-file transaction plus the name PK already makes the loser roll back and fail loudly. A lock adds a session-scoped resource for one message.                                                          |
-| Ledger location      | Unqualified `cosmo_migrations` (the connection's default schema), excluded from `pull` | One table, no `CREATE SCHEMA` privilege needed, no stray `CosmoMigration` model. Name configurable.                                                                                                          |
-| Statement handling   | Split every file with a SQL-aware splitter                                             | One execution path; per-statement error reports; the splitter is exercised by every migration so it cannot rot. No-tx files need it regardless.                                                              |
-| Baseline             | Empty-ledger only, `--force` marks pending                                             | Its purpose is adoption; on a live ledger it would be "skip these", a misuse magnet.                                                                                                                         |
-| Drift exit code      | 0                                                                                      | `migrate`'s exit code answers "did the migration apply"; CI already runs `generate --check` as its own gate.                                                                                                 |
-| Example              | `examples/blog` moves from `schema.sql` to `migrations/`                               | The dogfood runs `cosmo migrate` on Node and Deno in CI, including one no-transaction file, and `pull` must still reproduce the committed base.                                                              |
+| Decision             | Choice                                                                                 | Why                                                                                                                                                                                                                  |
+| -------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Source of truth      | Hand-written SQL files; DB follows; `pull` follows DB                                  | Keeps `cli.md`'s DB-owns-structure model intact; no diff engine to trust; Postgres features (partial indexes, generated columns, PostGIS) need no cosmo vocabulary.                                                  |
+| Surface              | CLI (`migrate`, `status`, `new`, `baseline`); `cosmo/migrate` for `migrate` + `status` | Schema changes are an operator action; a boot-time hook multiplies runners (see race guard). A test suite migrating a scratch database is the one caller outside a deploy step, and it wants values, not exit codes. |
+| After apply          | Auto `pull`, publication reconcile, then report `generate --check`; exit 0 on drift    | The base file must follow the DB immediately; a recreated table must be published again before the apps notice; the artifact needs entry-file judgment, so it is reported, not forced. `--no-pull` opts out.         |
+| File naming          | `YYYYMMDDHHMMSS_slug.sql`, lexical order, up-only                                      | Parallel branches rarely collide; sequential integers renumber at every merge. No downs — forward-fix.                                                                                                               |
+| Transactions         | One per file with the ledger row inside; `-- cosmo: no-transaction` opt-out            | Failure leaves nothing behind. Concurrent-index statements reject transaction blocks, hence the explicit opt-out with its documented risk.                                                                           |
+| Integrity            | Checksums + out-of-order fail; `--repair` / `--allow-out-of-order`                     | Silent re-ordering and edited history are the classic migration foot-guns; both are visible errors with an explicit override.                                                                                        |
+| Missing applied file | Warn, do not fail                                                                      | Squashing/deleting old history is legitimate housekeeping; it stays visible in `status` without blocking deploys.                                                                                                    |
+| Races                | Ledger PK is the guard; no advisory lock                                               | The per-file transaction plus the name PK already makes the loser roll back and fail loudly. A lock adds a session-scoped resource for one message.                                                                  |
+| Ledger location      | Unqualified `cosmo_migrations` (the connection's default schema), excluded from `pull` | One table, no `CREATE SCHEMA` privilege needed, no stray `CosmoMigration` model. Name configurable.                                                                                                                  |
+| Statement handling   | Split every file with a SQL-aware splitter                                             | One execution path; per-statement error reports; the splitter is exercised by every migration so it cannot rot. No-tx files need it regardless.                                                                      |
+| Baseline             | Empty-ledger only, `--force` marks pending                                             | Its purpose is adoption; on a live ledger it would be "skip these", a misuse magnet.                                                                                                                                 |
+| Drift exit code      | 0                                                                                      | `migrate`'s exit code answers "did the migration apply"; CI already runs `generate --check` as its own gate.                                                                                                         |
+| Example              | `examples/blog` moves from `schema.sql` to `migrations/`                               | The dogfood runs `cosmo migrate` on Node and Deno in CI, including one no-transaction file, and `pull` must still reproduce the committed base.                                                                      |
 
 ## Edge cases
 
@@ -280,8 +312,10 @@ baseline", exit 0.
 ## Runtime and CLI obligations
 
 - `src/cli/migrate/` — `mod.ts` (commands), `split.ts` (splitter), `ledger.ts`
-  (DDL, read, insert). `main.ts` dispatches `migrate` and its subcommands;
-  `config.ts` validates `migrations.dir`/`migrations.table`.
+  (DDL, read, insert), `api.ts` (`cosmo/migrate`, re-exported by
+  `src/migrate.ts` and the package's `./migrate` export). `main.ts` dispatches
+  `migrate` and its subcommands; `config.ts` validates
+  `migrations.dir`/`migrations.table`.
 - `pull.ts`/`introspect.ts` skip the ledger relation by name.
 - Tests: `tests/unit/split_test.ts` (every quoting form, nested comments,
   unterminated constructs, meta-command and transaction-control detection — no
@@ -289,8 +323,12 @@ baseline", exit 0.
   failure, no-transaction partial failure and resume, checksum/out-of-order/
   missing states and their overrides, `status` exit codes, `new`, `baseline` and
   `--force`, the race guard via two connections, the pull hand-off and the
-  `--no-pull` opt-out, ledger exclusion from `pull`). The 100% line/branch gate
-  covers all of it.
+  `--no-pull` opt-out, ledger exclusion from `pull`);
+  `tests/integration/migrate_api_test.ts` (`cosmo/migrate`: option checks,
+  status before any migrate, dry run, the result and the log, a failing
+  statement's `MigrationError` fields and `cause`, integrity and
+  `allowOutOfOrder`, a missing file, a custom ledger, the defaults). The 100%
+  line/branch gate covers all of it.
 - `examples/blog`: `schema.sql` becomes `migrations/<ts>_initial_schema.sql`; a
   second no-transaction file adds a concurrent index (no model change, so the
   committed base file still round-trips); README and CI replace `psql -f` with

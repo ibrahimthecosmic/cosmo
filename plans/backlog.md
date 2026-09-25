@@ -40,9 +40,10 @@ server-side replica wait (`read-replicas.md` — Postgres 19 does ship one,
 `WAIT FOR LSN`, probed on 19beta1; polling stays, because a wait holds a pool
 connection per waiter where the shared poll is one statement per replica per
 interval, and the floor is 13), trigram similarity (`full-text-search.md` —
-`docs/raw-sql.md` already spells `%` and `similarity()` through `$sql`), and a
-programmatic migrate API (`migrations.md` — a test suite runs the CLI as a
-subprocess, as `docs/testing.md` shows). Stale rows fixed in
+`docs/raw-sql.md` already spells `%` and `similarity()` through `$sql`). The
+programmatic migrate API was closed in that pass too and reopened the same day
+on review: the argument against it (a second public surface) was weaker than the
+case for it, so it was built as **B98**, below. Stale rows fixed in
 `subscription-index.md` (dynamic membership is built), `relay.md` (HA is no
 longer the supervisor's job) and `enums.md` (its Decisions row still said "cheap
 to add later"). And the README's Deno CLI spelling, which CI had never run, is
@@ -55,6 +56,33 @@ standby (`relay-ha.md`), a shared store and a relay-hosted cache, the snapshot
 refinement of admission and admitting replica reads (`read-cache.md`), and the
 key-set union. All four turn on a deployment's counters, not on anything this
 repo can measure.
+
+### B98 — a test suite had to shell out to migrate its scratch database (landed 2026-09-25)
+
+- **Seen:** `migrations.md`'s Decisions table called a programmatic API
+  "additive later", and `docs/testing.md` built its scratch database with
+  `execFileSync('npx', ['cosmo', 'migrate', '--url', url, '--no-pull'])`: a
+  subprocess, an exit code instead of a value, and `npx`, which is not how a
+  Deno or Bun suite runs anything. The functions existed, shaped for the CLI
+  (exit codes, printed lines, `CliError`).
+- **Fix:** the core now returns values — `applyMigrations` (`ApplyResult`:
+  applied files with statement counts and durations, the dry run's plan, the
+  missing ledger rows) and `readStatus` (the `Plan`) — and the CLI formats them,
+  so there is one runner. `src/cli/migrate/api.ts` wraps them as `migrate()` /
+  `migrationStatus()`, re-exported by `src/migrate.ts` and a `./migrate` package
+  export. Every refusal is a `MigrationError` (a `CliError`, so the CLI's output
+  is byte-identical); a failed statement's carries `file`, `statement`, `line`
+  and the driver error as `cause`, a lost ledger race `file` and `cause`.
+  Options, not `cosmo.json`; silent unless `log`; no `--repair` / `baseline` /
+  `new` and no pull hand-off.
+- **Pins:** `tests/integration/migrate_api_test.ts` (option checks before any
+  connection, status on an unmigrated database, dry run, the result and the log,
+  a failing statement's error fields and `42P01` cause with the file rolled
+  back, modified + out-of-order refused then `allowOutOfOrder`, a missing file
+  reported, a custom ledger, the defaults under the working directory).
+  `docs/check.ts` maps `cosmo/migrate`; `docs/migrations.md` "From code" and
+  `docs/testing.md`'s scratch database use it, type-checked. Spec:
+  `migrations.md` "Programmatic API".
 
 ## Cache and spec leftovers (assessment 2026-09-25)
 

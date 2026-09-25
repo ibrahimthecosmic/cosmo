@@ -1,0 +1,149 @@
+// `cosmo/migrate` (specs/migrations.md "Programmatic API"): `cosmo migrate`
+// and `cosmo migrate status` as functions that return values, for the one
+// caller outside a deploy step — a test suite migrating its scratch database.
+// The same core the CLI formats (`mod.ts`), minus the operator actions
+// (`--repair`, `baseline`, `new`) and the pull hand-off, which writes project
+// files. No config file is read: every input is an option.
+import { resolve } from 'node:path';
+import {
+  DEFAULT_MIGRATIONS_DIR,
+  DEFAULT_MIGRATIONS_TABLE,
+  IDENTIFIER,
+} from '../config.ts';
+import {
+  applyMigrations,
+  MigrationError,
+  type Plan,
+  readStatus,
+} from './mod.ts';
+
+export { MigrationError };
+
+export interface MigrationOptions {
+  /** The database to migrate. */
+  url: string;
+  /** The migrations directory, resolved against the working directory
+   * (default `migrations`). */
+  dir?: string;
+  /** The ledger table, an identifier (default `cosmo_migrations`). */
+  table?: string;
+}
+
+export interface MigrateOptions extends MigrationOptions {
+  /** Report what would apply; apply nothing. */
+  dryRun?: boolean;
+  /** Apply pending files that sort before an applied one. */
+  allowOutOfOrder?: boolean;
+  /** The lines `cosmo migrate` prints, one per call. Silent by default. */
+  log?: (line: string) => void;
+}
+
+export interface AppliedMigration {
+  /** The file name — the migration's identity in the ledger. */
+  name: string;
+  statements: number;
+  ms: number;
+}
+
+export interface MigrateResult {
+  /** Files applied by this call, in order. Empty on a dry run. */
+  applied: AppliedMigration[];
+  /** A dry run: the files a real run would apply, in order. */
+  pending: string[];
+  /** Ledger rows whose file is not in `dir`. Not an error: the file may have
+   * been squashed or moved. */
+  missing: string[];
+}
+
+export interface LedgerEntry {
+  name: string;
+  appliedAt: Date;
+}
+
+export interface MigrationStatus {
+  applied: LedgerEntry[];
+  /** Files with no ledger row, in apply order. */
+  pending: string[];
+  /** Applied files whose contents changed since (checksum mismatch). */
+  modified: LedgerEntry[];
+  /** Pending files that sort before an applied one. */
+  outOfOrder: string[];
+  /** Ledger rows with no file in `dir`. */
+  missing: LedgerEntry[];
+  /** Nothing pending, modified or out of order — what `cosmo migrate status`
+   * exits 0 on. */
+  current: boolean;
+}
+
+function connection(
+  options: MigrationOptions,
+  verb: string,
+): { url: string; dir: string; table: string } {
+  if (options === null || typeof options !== 'object') {
+    throw new MigrationError(`cosmo ${verb}: options must be an object`);
+  }
+  if (typeof options.url !== 'string' || options.url === '') {
+    throw new MigrationError(`cosmo ${verb}: \`url\` is required`);
+  }
+  if (options.dir !== undefined && typeof options.dir !== 'string') {
+    throw new MigrationError(`cosmo ${verb}: \`dir\` must be a string`);
+  }
+  const table = options.table ?? DEFAULT_MIGRATIONS_TABLE;
+  if (typeof table !== 'string' || !IDENTIFIER.test(table)) {
+    throw new MigrationError(
+      `cosmo ${verb}: \`table\` must be an identifier (letters, digits, _)`,
+    );
+  }
+  return {
+    url: options.url,
+    dir: resolve(options.dir ?? DEFAULT_MIGRATIONS_DIR),
+    table,
+  };
+}
+
+/** Apply every pending migration file, each in its own transaction with its
+ * ledger row, and resolve with what ran. Rejects with a `MigrationError`:
+ * invalid files and a failed integrity check before anything runs; a failing
+ * statement with `file`, `statement`, `line` and the driver's error as
+ * `cause`, its file rolled back. */
+export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
+  const target = connection(options, 'migrate');
+  const log = options.log ?? (() => {});
+  const result = await applyMigrations({
+    ...target,
+    log,
+    warn: log,
+    dryRun: options.dryRun === true,
+    repair: false,
+    allowOutOfOrder: options.allowOutOfOrder === true,
+  });
+  return {
+    applied: result.applied,
+    pending: result.wouldApply.map((file) => file.name),
+    missing: result.missing.map((row) => row.name),
+  };
+}
+
+const entry = (
+  { file, row }: Plan['applied'][number],
+): LedgerEntry => ({ name: file.name, appliedAt: row.appliedAt });
+
+/** The ledger against the files in `dir`, read-only. A database that has
+ * never been migrated reads as every file pending. */
+export async function migrationStatus(
+  options: MigrationOptions,
+): Promise<MigrationStatus> {
+  const plan = await readStatus(connection(options, 'migrate status'));
+  return {
+    applied: plan.applied.map(entry),
+    pending: plan.pending.map((file) => file.name),
+    modified: plan.modified.map(entry),
+    outOfOrder: plan.outOfOrder.map((file) => file.name),
+    missing: plan.missing.map((row) => ({
+      name: row.name,
+      appliedAt: row.appliedAt,
+    })),
+    current: plan.pending.length + plan.modified.length +
+        plan.outOfOrder.length === 0,
+  };
+}

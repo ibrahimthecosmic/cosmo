@@ -13,7 +13,6 @@ is what makes the per-test transaction possible.
 
 ```ts
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import process from 'node:process';
 import { after, before, test } from 'node:test';
 import {
@@ -24,6 +23,7 @@ import {
   type CreatePayload,
   UniqueViolationError,
 } from 'cosmo';
+import { migrate } from 'cosmo/migrate';
 import { metadata, type Models } from './cosmo.metadata.ts';
 import { custom } from './custom.ts';
 import seed from './seed.ts';
@@ -43,9 +43,10 @@ function connect(url: string): Client<Models, Lang> {
 
 `CREATE DATABASE` cannot run inside a transaction and must be issued from a
 connection to some _other_ database, so the suite starts with an admin client on
-the server's default database, creates its own, and hands the new URL to
-`cosmo migrate`. `--no-pull` skips the hand-off that re-pulls the models and
-checks the artifact: the checkout is already current.
+the server's default database, creates its own, and migrates it with
+[`cosmo/migrate`](migrations.md#from-code-cosmomigrate), the migrator as a
+function. It is the CLI's runner without the pull hand-off, which a test does
+not want: the checkout is already current.
 
 ```ts
 // A URL to a database you are not testing in — the server's `postgres`.
@@ -62,9 +63,7 @@ async function scratchDatabase(): Promise<string> {
     await admin.$disconnect();
   }
   const url = ADMIN_URL.replace(/\/[^/]*$/, `/${SUITE_DB}`);
-  execFileSync('npx', ['cosmo', 'migrate', '--url', url, '--no-pull'], {
-    stdio: 'inherit',
-  });
+  await migrate({ url });
   return url;
 }
 ```

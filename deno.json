@@ -1,7 +1,7 @@
 {
   "nodeModulesDir": "manual",
   "tasks": {
-    "check": "deno check src/mod.ts src/cli/main.ts tests/type-tests.ts",
+    "check": "deno check src/mod.ts src/migrate.ts src/cli/main.ts tests/type-tests.ts",
     "check:docs": "deno run --allow-read --allow-write --allow-run --allow-env docs/check.ts",
     "fmt": "deno fmt",
     "lint": "deno lint",
