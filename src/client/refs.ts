@@ -96,8 +96,9 @@ const FAMILY_CLASSES: Readonly<Record<string, string>> = {
   bytes: 'bytes',
 };
 
-/** `format_type`'s spelling without its typmod: `bit(8)` → `bit`. */
-function baseType(pgType: string): string {
+/** `format_type`'s spelling without its typmod: `bit(8)` → `bit`,
+ * `character varying(20)[]` → `character varying[]`. */
+export function baseType(pgType: string): string {
   return pgType.replace(/\([^()]*\)/g, '');
 }
 
@@ -350,7 +351,7 @@ function checkClass(
   want: string | readonly string[],
 ): string {
   const wants = typeof want === 'string' ? [want] : want;
-  if (!wants.includes(cls)) {
+  if (!wants.some((wanted) => meets(cls, wanted))) {
     refuse(
       model,
       at,
@@ -360,6 +361,16 @@ function checkClass(
     );
   }
   return cls;
+}
+
+/** Whether a column of class `cls` meets a position of class `want`: the
+ * same class — or two vectors, one of them undeclared, whose dimensions
+ * pgvector checks at execution (specs/column-refs.md "Classes"). */
+function meets(cls: string, want: string): boolean {
+  if (cls === want) return true;
+  const vector = (c: string) => c.startsWith('vector:');
+  return vector(cls) && vector(want) &&
+    (cls === 'vector:*' || want === 'vector:*');
 }
 
 /** The row a reference starts from (specs/column-refs.md "Which row"):
@@ -473,6 +484,33 @@ export function dataRef(
   return resolveRef(ctx, scope, ref, at, want, model);
 }
 
+/** A reference in an order operand — `distanceFrom`, `rank`
+ * (specs/column-refs.md "Order operands"): the order key's own row, named
+ * with `$ref`, hops allowed; in a `groupBy`, a `by` column or an aggregate.
+ * An include's rows have their parent as `$outer`, but an order operand
+ * reads its own row only (the enclosing row there is deferred). */
+export function orderRef(
+  ctx: Ctx,
+  site: { scope: Scope } | { group: GroupRefs },
+  value: unknown,
+  at: Path,
+  want: string,
+  model: string,
+): Fragment {
+  const ref = readRef(value as Rec, at, model, false);
+  if ('group' in site) {
+    return resolveGroupRef(ctx, site.group, ref, at, want, model);
+  }
+  if (ref.key !== '$ref') {
+    refuse(
+      model,
+      at,
+      `references \`${ref.key}\` in an order operand — an order key reads its own row, named with \`$ref\` (an enclosing row is not reachable there yet)`,
+    );
+  }
+  return resolveRef(ctx, site.scope, ref, at, want, model).expr;
+}
+
 /** A `having` reference: a `by` column, or an aggregate of the group's rows
  * — `'_count._all'`, `'_count.<col>'`, `'_sum.<col>'`, `'_avg.<col>'`,
  * `'_min.<col>'`, `'_max.<col>'` — in the class the aggregate produces. A
@@ -565,11 +603,5 @@ export function refusedRef(
   at: Path,
   site: { refused: string },
 ): never {
-  refuse(
-    model,
-    at,
-    `does not take a column reference${
-      site.refused === '' ? '' : ` — ${site.refused}`
-    }`,
-  );
+  refuse(model, at, `does not take a column reference — ${site.refused}`);
 }

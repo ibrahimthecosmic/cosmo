@@ -1,9 +1,9 @@
 # Column references — `$ref`, `$outer`, `$root`
 
-Status: **specified 2026-09-25; stages 1–4 of 5 built** (backlog B99) — `$ref`
-in `where`, the `$outer` / `$root` scope chain, relation `_count` operands and
-`having` references, and references in `update` data. Delivery is staged (§
-Delivery); the structured families and order operands (5) are not built yet.
+Status: **specified 2026-09-25; built in five stages, 2026-09-25/26** (backlog
+B99) — `$ref` in `where`, the `$outer` / `$root` scope chain, relation `_count`
+operands and `having` references, references in `update` data, and the
+structured families' operands and order operands (§ Delivery).
 
 ## Overview
 
@@ -300,6 +300,13 @@ path casts (polymorphic operators, which need identical types):
 `in` takes one list reference or a list of values, never a list mixing constants
 and references; "equals one of these columns" is an `OR` of `eq`s.
 
+A list's `eq` / `neq` and a range's take `nullsEqual` like any equality. The
+structured families have **no equality shorthand** against a column, as they
+have none against a value: `{ slot: { $ref: 'other' } }` on a range, a list, a
+geo, vector or tsvector column is refused by name ("name the operator"). A
+nested operand object (`dWithin`) takes references in its members, never as the
+whole: `dWithin: { $ref: … }` is refused, saying it takes `{ from, distance }`.
+
 ### Nulls
 
 `eq` / `neq` against a reference follow **SQL's rule**, as they do against a
@@ -463,9 +470,18 @@ the anchor row (`compile.ts` builds the order items over an anchor scope), so a
 reference in an operand resolves to the anchor's own column, which is exactly
 the keyset's value.
 
+In a `groupBy`, the operand resolves against the group, as `having` does: a `by`
+column or an aggregate (`OrderByGroupBy`'s by-column keys come from
+`OrderByScalar` over `GroupScope`). A geo or vector `by` column is grouped by
+its projected form (GeoJSON, the vector's text), which a distance cannot read —
+`distanceFrom` in a groupBy failed with 42803 for constants too, found building
+this stage — so when the order has a distance, those columns group by themselves
+as well (`agg.ts#rawGroupKeys`; `geography`, `geometry` and `vector` all have
+btree equality).
+
 ## Types (`inputs.ts`, `operators.ts`, `query.ts`)
 
-Stages 1 to 4 as built (`src/types/inputs.ts` "Column references" and
+As built, stages 1 to 5 (`src/types/inputs.ts` "Column references" and
 "References in data").
 
 ```ts
@@ -602,9 +618,21 @@ type Kit<S extends RefScope, C> = [S] extends [never] ? NoRefs
   taking them as a type argument, resolves where the slot is instantiated, so
   every update computed the path unions of the columns it wrote, constants
   included (§ Cost, stage 4).
-- **`OrderByScalar`**: `distanceFrom` and `rank` add
-  `{ $ref: RefPath<Model,
-  C> }`.
+- **The structured families** (stage 5): `ScalarListOperators<Type, R, L>` (the
+  list's own kit `R` before `length`'s `L`), `RangeOperators<E, R, El>` (`El`
+  the element class's kit, for `containsElement`: `numeric` for the int and num
+  flavors, `date` for the rest), `GeometryOperators<Srid, R, N>` /
+  `GeographyOperators<Srid, R, N>` (`N` the numeric kit of `dWithin.distance`),
+  `VectorOperators<R, N>` and `TsVectorOperators<R>` (the string kit), every one
+  defaulting to `NoRefs`. No shorthand arm is added.
+- **Vectors meet by dimensions, loosely**: `RefColumn` sends a vector class to
+  `VectorColumn`, where either class may contain the other — the undeclared
+  `vector:${number}` meets every vector, as at runtime (`refs.ts#meets`).
+  Evaluated once per (model, class), outside the per-key mapped type.
+- **`OrderByScalar<Model, _ScalarPart, S = TopScope<Model>>`**: `distanceFrom`
+  and `rank` add `Kit<S, C>['value']` — the order key's own row (`$ref` only:
+  `TopScope` has no outer or root), and under `OrderByGroupBy` the group's paths
+  through `GroupScope<Model, By>`.
 - **`PrunedWhere`**: the partition-key conditions take no references
   (`WhereCondition<Model, never>`). Postgres prunes from comparisons with
   constants and parameters; `pruned: true` promises pruning, and a
@@ -632,7 +660,8 @@ type Kit<S extends RefScope, C> = [S] extends [never] ? NoRefs
 Two differences between the type classes and the runtime classes, both on the
 accepting side: two enum types with the same labels are one type-level class,
 and `timestamp` / `timestamptz` / `date` are all `Date`. The runtime refuses the
-first by enum type name; the second is legal (§ Classes).
+first by enum type name; the second is legal (§ Classes). Vectors agree: an
+undeclared side meets any on both.
 
 **Cost, measured on a probe (2026-09-25).** A mock of the slot types over
 `tests/models.ts` — classes, paths two hops deep, `$ref` / `$outer`, the helper
@@ -697,6 +726,15 @@ wherever the slot's type is built: "three more queries" rose 86.3K → 91.4K (it
 inside an object type literal defers them to a comparison with a value. Routing
 them through an alias's type argument (`RefSlot<Path>`) made them eager again —
 the argument resolves on instantiation.
+
+**Cost, as built (stage 5, 2026-09-26).** `tests/type-tests.ts` 1,836,711 →
+1,857,826 on the stage 4 pins (+1.1%), 1,887,634 with the stage 5 pins. Every
+existing `bench:types` step is flat (first query 50.2K → 50.3K). The new step,
+"a where with list references" (a list against a list and its `length` against a
+hop), adds 7.5K; the same filter with constants is 8.2K, against 6.5K on the
+stage 4 types — the list kit costs +1.7K on any list filter, the trade stage 1
+made for the scalar kits. The bench schema has no range, geo or vector columns;
+their kits are the same mechanism, pinned in `type-tests.ts`.
 
 ## Runtime
 
@@ -807,7 +845,7 @@ resolver picks its base row off the chain (`refs.ts#baseOf`).
 | Position                                                   | Cast                                    | Why                                                        |
 | ---------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------- |
 | comparisons, `in` / `notIn`, string operators, geo, vector | none                                    | Postgres's cross-type operators decide                     |
-| list operators in `where`                                  | the operand to the subject's array type | `anyarray` operators need identical types                  |
+| list operators in `where`                                  | the operand to the subject's array type | `anyarray` operators need identical types; typmod stripped |
 | `containsElement`                                          | the operand to the range's element type | `anyrange @> anyelement` needs the subtype                 |
 | list `push` / `remove` in data                             | to the list's type / element type       | Postgres 13's array functions take no mixed types          |
 | a `SET` replacement, numeric op operands                   | none                                    | the assignment cast raises where an explicit one truncates |
@@ -1041,7 +1079,15 @@ version-specific, so they also run on Postgres 13
    refused by name.
 5. **Structured families and order operands**: list-against-list, ranges, geo,
    vector, tsvector operands; `distanceFrom` / `rank` references; cursor anchors
-   over them.
+   over them. Built 2026-09-26 (backlog B99), e2e green on Postgres 18 and 13:
+   `tests/integration/refs_structured_test.ts`. A list operand is cast to the
+   subject's array type with its typmod stripped (a `varchar(n)[]` cast would
+   truncate the other side); order operands in a `groupBy` resolve against the
+   group. **Found:** `distanceFrom` in a groupBy never compiled (§ Order
+   operands); and a live query reading a range column is marked by every update
+   of its table under a FULL identity — level 2 has no canonical form for a
+   range (nor geo, vector, list, json, bytes or interval) and counts it changed,
+   which over-invalidates for constants too (backlog B100).
 
 **Pins, per stage**: `tests/type-tests.ts` (accepted and rejected paths per
 class, `$outer` / `$root` availability, `nullsEqual` positions, `having`'s

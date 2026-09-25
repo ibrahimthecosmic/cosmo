@@ -189,41 +189,57 @@ export type GeoArg<Srid extends number = number> =
   & GeoJsonGeometry
   & { srid?: Srid };
 
-export interface GeometryOperators<Srid extends number = number> {
-  dWithin?: { from: GeoArg<Srid>; distance: number }; // ST_DWithin — SRID units
-  intersects?: GeoArg<Srid>; // ST_Intersects
-  contains?: GeoArg<Srid>; // ST_Contains
-  within?: GeoArg<Srid>; // ST_Within
-  covers?: GeoArg<Srid>; // ST_Covers
-  coveredBy?: GeoArg<Srid>; // ST_CoveredBy
-  touches?: GeoArg<Srid>; // ST_Touches
-  crosses?: GeoArg<Srid>; // ST_Crosses
-  overlaps?: GeoArg<Srid>; // ST_Overlaps
-  disjoint?: GeoArg<Srid>; // ST_Disjoint
-  equals?: GeoArg<Srid>; // ST_Equals — spatial equality
-  bboxIntersects?: GeoArg<Srid>; // && — bounding boxes only, index-cheap
+// `R` is the kit of the column's own class (a geo column of the same SRID),
+// `N` the numeric kit of `dWithin`'s distance.
+export interface GeometryOperators<
+  Srid extends number = number,
+  R extends RefKit = NoRefs,
+  N extends RefKit = NoRefs,
+> {
+  dWithin?: {
+    from: GeoArg<Srid> | R['value'];
+    distance: number | N['value'];
+  }; // ST_DWithin — SRID units
+  intersects?: GeoArg<Srid> | R['value']; // ST_Intersects
+  contains?: GeoArg<Srid> | R['value']; // ST_Contains
+  within?: GeoArg<Srid> | R['value']; // ST_Within
+  covers?: GeoArg<Srid> | R['value']; // ST_Covers
+  coveredBy?: GeoArg<Srid> | R['value']; // ST_CoveredBy
+  touches?: GeoArg<Srid> | R['value']; // ST_Touches
+  crosses?: GeoArg<Srid> | R['value']; // ST_Crosses
+  overlaps?: GeoArg<Srid> | R['value']; // ST_Overlaps
+  disjoint?: GeoArg<Srid> | R['value']; // ST_Disjoint
+  equals?: GeoArg<Srid> | R['value']; // ST_Equals — spatial equality
+  bboxIntersects?: GeoArg<Srid> | R['value']; // && — bounding boxes only, index-cheap
   isNull?: boolean;
 
-  NOT?: Omit<GeometryOperators<Srid>, 'NOT'>;
-  AND?: GeometryOperators<Srid>[] | GeometryOperators<Srid>;
-  OR?: GeometryOperators<Srid>[] | GeometryOperators<Srid>;
+  NOT?: Omit<GeometryOperators<Srid, R, N>, 'NOT'>;
+  AND?: GeometryOperators<Srid, R, N>[] | GeometryOperators<Srid, R, N>;
+  OR?: GeometryOperators<Srid, R, N>[] | GeometryOperators<Srid, R, N>;
 }
 
 // Geography is restricted to its native operator set (the UUID-honesty
 // stance): the rest of the DE-9IM family exists only through a ::geometry
 // cast that silently defeats the geography index — reach for $execute if you
 // really mean the cast. dWithin's distance is METERS here.
-export interface GeographyOperators<Srid extends number = number> {
-  dWithin?: { from: GeoArg<Srid>; distance: number }; // ST_DWithin — meters
-  intersects?: GeoArg<Srid>;
-  covers?: GeoArg<Srid>;
-  coveredBy?: GeoArg<Srid>;
-  bboxIntersects?: GeoArg<Srid>;
+export interface GeographyOperators<
+  Srid extends number = number,
+  R extends RefKit = NoRefs,
+  N extends RefKit = NoRefs,
+> {
+  dWithin?: {
+    from: GeoArg<Srid> | R['value'];
+    distance: number | N['value'];
+  }; // ST_DWithin — meters
+  intersects?: GeoArg<Srid> | R['value'];
+  covers?: GeoArg<Srid> | R['value'];
+  coveredBy?: GeoArg<Srid> | R['value'];
+  bboxIntersects?: GeoArg<Srid> | R['value'];
   isNull?: boolean;
 
-  NOT?: Omit<GeographyOperators<Srid>, 'NOT'>;
-  AND?: GeographyOperators<Srid>[] | GeographyOperators<Srid>;
-  OR?: GeographyOperators<Srid>[] | GeographyOperators<Srid>;
+  NOT?: Omit<GeographyOperators<Srid, R, N>, 'NOT'>;
+  AND?: GeographyOperators<Srid, R, N>[] | GeographyOperators<Srid, R, N>;
+  OR?: GeographyOperators<Srid, R, N>[] | GeographyOperators<Srid, R, N>;
 }
 
 // Extensible scalars (specs/extensible-scalars.md). Opaque columns get the
@@ -249,27 +265,36 @@ export type VectorMetric = 'l2' | 'cosine' | 'innerProduct' | 'l1';
 
 // Vector columns filter by distance only (the postgis.md dWithin shape plus
 // the metric): float equality on an embedding is a trap, and `in` even more
-// so. No plain-value shorthand for the same reason.
-export interface VectorOperators {
-  dWithin?: { from: number[]; distance: number; metric?: VectorMetric }; // column <op> from <= distance
+// so. No plain-value shorthand for the same reason. `R` is the kit of the
+// column's own class (a vector of its dimensions), `N` the distance's.
+export interface VectorOperators<
+  R extends RefKit = NoRefs,
+  N extends RefKit = NoRefs,
+> {
+  dWithin?: {
+    from: number[] | R['value'];
+    distance: number | N['value'];
+    metric?: VectorMetric;
+  }; // column <op> from <= distance
   isNull?: boolean;
 
-  NOT?: Omit<VectorOperators, 'NOT'>;
-  AND?: VectorOperators[] | VectorOperators;
-  OR?: VectorOperators[] | VectorOperators;
+  NOT?: Omit<VectorOperators<R, N>, 'NOT'>;
+  AND?: VectorOperators<R, N>[] | VectorOperators<R, N>;
+  OR?: VectorOperators<R, N>[] | VectorOperators<R, N>;
 }
 
 // Full-text search (specs/full-text-search.md): one query flavor only —
 // websearch_to_tsquery semantics (safe on raw user input, never throws;
 // quoted phrases, OR, -negation come with it). Other tsquery constructors
 // wait for demand; $execute spells a raw tsquery when it's really meant.
-export interface TsVectorOperators {
-  query?: string; // column @@ websearch_to_tsquery(…)
+// `R` is the string kit: a text column holding the query (a saved search).
+export interface TsVectorOperators<R extends RefKit = NoRefs> {
+  query?: string | R['value']; // column @@ websearch_to_tsquery(…)
   isNull?: boolean;
 
-  NOT?: Omit<TsVectorOperators, 'NOT'>;
-  AND?: TsVectorOperators[] | TsVectorOperators;
-  OR?: TsVectorOperators[] | TsVectorOperators;
+  NOT?: Omit<TsVectorOperators<R>, 'NOT'>;
+  AND?: TsVectorOperators<R>[] | TsVectorOperators<R>;
+  OR?: TsVectorOperators<R>[] | TsVectorOperators<R>;
 }
 
 // Range filters (specs/ranges.md). Filter arguments follow each element
@@ -285,26 +310,32 @@ export type RangeFilterElement<Flavor extends RangeFlavor = RangeFlavor> =
 // The native roster, house shape. Equality is honest on ranges (Postgres
 // compares canonicalized values), so the identity quartet stays. No
 // plain-value shorthand (the Bytes/geo stance): a naked bounds object has no
-// single obvious predicate (eq? overlaps? contains?).
-export interface RangeOperators<E> {
-  eq?: RangeValue<E>;
-  neq?: RangeValue<E>;
-  in?: RangeValue<E>[];
-  notIn?: RangeValue<E>[];
-  overlaps?: RangeValue<E>; // &&
-  contains?: RangeValue<E>; // @> (range ⊇ range)
-  containsElement?: E; // @> (range ∋ element)
-  containedBy?: RangeValue<E>; // <@
-  adjacent?: RangeValue<E>; // -|-
-  strictlyLeft?: RangeValue<E>; // <<
-  strictlyRight?: RangeValue<E>; // >>
-  notExtendsRight?: RangeValue<E>; // &<
-  notExtendsLeft?: RangeValue<E>; // &>
+// single obvious predicate (eq? overlaps? contains?). `R` is the kit of the
+// column's own flavor, `El` the kit of its elements' class
+// (`containsElement`).
+export interface RangeOperators<
+  E,
+  R extends RefKit = NoRefs,
+  El extends RefKit = NoRefs,
+> {
+  eq?: RangeValue<E> | R['eq'];
+  neq?: RangeValue<E> | R['eq'];
+  in?: RangeValue<E>[] | R['list'];
+  notIn?: RangeValue<E>[] | R['list'];
+  overlaps?: RangeValue<E> | R['value']; // &&
+  contains?: RangeValue<E> | R['value']; // @> (range ⊇ range)
+  containsElement?: E | El['value']; // @> (range ∋ element)
+  containedBy?: RangeValue<E> | R['value']; // <@
+  adjacent?: RangeValue<E> | R['value']; // -|-
+  strictlyLeft?: RangeValue<E> | R['value']; // <<
+  strictlyRight?: RangeValue<E> | R['value']; // >>
+  notExtendsRight?: RangeValue<E> | R['value']; // &<
+  notExtendsLeft?: RangeValue<E> | R['value']; // &>
   isNull?: boolean;
 
-  NOT?: Omit<RangeOperators<E>, 'NOT'>;
-  AND?: RangeOperators<E>[] | RangeOperators<E>;
-  OR?: RangeOperators<E>[] | RangeOperators<E>;
+  NOT?: Omit<RangeOperators<E, R, El>, 'NOT'>;
+  AND?: RangeOperators<E, R, El>[] | RangeOperators<E, R, El>;
+  OR?: RangeOperators<E, R, El>[] | RangeOperators<E, R, El>;
 }
 
 export interface DateOperators<R extends RefKit = NoRefs> {
@@ -437,24 +468,26 @@ export type JsonUpdate<Shape extends JsonPure> =
   | Shape // whole replacement (existing spelling, still the full shape)
   | { patch: JsonPatch<Shape>[] };
 
-// `L` is the kit of the number `length` derives from the list.
+// `R` is the kit of the list's own class (another list of its elements'
+// class), `L` the kit of the number `length` derives from the list.
 export interface ScalarListOperators<
   Type extends PGScalar,
+  R extends RefKit = NoRefs,
   L extends RefKit = NoRefs,
 > {
-  eq?: Type[];
-  neq?: Type[];
-  lt?: Type[];
-  lte?: Type[];
-  gt?: Type[];
-  gte?: Type[];
+  eq?: Type[] | R['eq'];
+  neq?: Type[] | R['eq'];
+  lt?: Type[] | R['value'];
+  lte?: Type[] | R['value'];
+  gt?: Type[] | R['value'];
+  gte?: Type[] | R['value'];
   length?: NumberOperators<number, L>;
-  contains?: Type[];
-  containedBy?: Type[];
-  overlap?: Type[];
+  contains?: Type[] | R['value'];
+  containedBy?: Type[] | R['value'];
+  overlap?: Type[] | R['value'];
   isNull?: boolean;
 
-  NOT?: Omit<ScalarListOperators<Type, L>, 'NOT'>;
-  AND?: ScalarListOperators<Type, L>[] | ScalarListOperators<Type, L>;
-  OR?: ScalarListOperators<Type, L>[] | ScalarListOperators<Type, L>;
+  NOT?: Omit<ScalarListOperators<Type, R, L>, 'NOT'>;
+  AND?: ScalarListOperators<Type, R, L>[] | ScalarListOperators<Type, R, L>;
+  OR?: ScalarListOperators<Type, R, L>[] | ScalarListOperators<Type, R, L>;
 }

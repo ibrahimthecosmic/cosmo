@@ -4,8 +4,8 @@
 
 ### Added
 
-- **Column references** (B99, stages 1–4 of 5). A filter can compare a column
-  with another column instead of a value, as plain data:
+- **Column references** (B99). A filter can compare a column with another column
+  instead of a value, as plain data:
   `{ updatedAt: { gt: { $ref: 'publishedAt' } } }`. The path reaches the row
   itself or goes through up to two to-one relations (`'Post.Author.createdAt'`).
   `{ $outer: … }` names the row around a relation filter or an include's
@@ -22,9 +22,21 @@
   a list's `push` / `remove` / `set` — reading the row as it was before the
   update; a NOT NULL column takes only paths that cannot be `NULL`, and
   validators refuse references in payloads. Before this, `where.$sql` was the
-  only way to spell a column comparison. The structured families (ranges,
-  PostGIS, vectors, full-text, list-against-list) and order operands are the
-  stage still to come. See `docs/column-references.md`.
+  only way to spell a column comparison. The structured families take them
+  against their own kind of column: a list against a list (cast to the subject's
+  array type), a range against a range of its flavor or an element, a geometry
+  or geography against one of its SRID with a column `dWithin` distance, a
+  vector against a vector, a tsvector's `query` against a text column; and
+  `distanceFrom` / `rank` orders take one as their operand. See
+  `docs/column-references.md`.
+
+### Fixed
+
+- A `groupBy` ordered by `distanceFrom` on a geometry, geography or vector `by`
+  column failed in Postgres (42803: the column "must appear in the GROUP BY
+  clause"): those columns group by their projected form (GeoJSON, the vector's
+  text), which a distance cannot read. They now group by the column as well when
+  the order has a distance.
 
 ## v0.11.0 — 2026-09-25
 

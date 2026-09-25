@@ -354,11 +354,26 @@ type ColumnKey<Model> = {
 }[keyof Model];
 
 /** The columns of `Model` whose class is exactly `C` — both ways, so an
- * enum whose labels are a subset of another's does not pass for it. */
-type RefColumn<Model, C> = {
+ * enum whose labels are a subset of another's does not pass for it. A
+ * vector class is the exception: an undeclared vector (`vector:${number}`)
+ * meets every vector, its dimensions left to pgvector at execution. */
+type RefColumn<Model, C> = [C] extends [`vector:${number}`]
+  ? VectorColumn<Model, C>
+  : {
+    [K in ColumnKey<Model>]: RefClass<Model[K & keyof Model]> extends
+      infer Class ? [Class] extends [never] ? never
+      : [Class] extends [C] ? [C] extends [Class] ? K : never
+      : never
+      : never;
+  }[ColumnKey<Model>];
+
+/** The vector columns meeting a vector of class `C`: its own dimensions,
+ * or either side undeclared — one class within the other. */
+type VectorColumn<Model, C> = {
   [K in ColumnKey<Model>]: RefClass<Model[K & keyof Model]> extends infer Class
     ? [Class] extends [never] ? never
-    : [Class] extends [C] ? [C] extends [Class] ? K : never
+    : [Class] extends [`vector:${number}`]
+      ? [Class] extends [C] ? K : [C] extends [Class] ? K : never
     : never
     : never;
 }[ColumnKey<Model>];
@@ -519,7 +534,11 @@ export type WhereCondition<
 > = {
   [Key in keyof Model]?: Model[Key] extends infer T | null
     ? Unwrap<T, ScalarList<PGScalar>> extends ScalarList<infer Type>
-      ? ScalarListOperators<Unwrap<Type>, Kit<S, 'numeric'>>
+      ? ScalarListOperators<
+        Unwrap<Type>,
+        Kit<S, RefClass<T>>,
+        Kit<S, 'numeric'>
+      >
     : Unwrap<T, Json<JsonPure>> extends Json<infer Shape extends JsonPure>
       ? JsonOperators<JsonShape<Shape>>
       // The tag-check group — scalar families (specs/scalars.md) and Enum
@@ -551,18 +570,26 @@ export type WhereCondition<
       // Bytes stance): there is no single obvious predicate a naked GeoJSON
       // literal would mean.
     : [Unwrap<T, GeometryTag>] extends [GeometryTag<GeoSubtype, infer Srid>]
-      ? GeometryOperators<Srid>
+      ? GeometryOperators<Srid, Kit<S, `geometry:${Srid}`>, Kit<S, 'numeric'>>
     : [Unwrap<T, GeographyTag>] extends [GeographyTag<GeoSubtype, infer Srid>]
-      ? GeographyOperators<Srid>
+      ? GeographyOperators<
+        Srid,
+        Kit<S, `geography:${Srid}`>,
+        Kit<S, 'numeric'>
+      >
       // Ranges (specs/ranges.md): Till is the bare tag, the flavor infers off
       // the concrete tag and picks the filter-element convention. Bracketed —
       // the carrier is a union (bounds | empty) and must not distribute.
-    : [Unwrap<T, RangeTag>] extends [RangeTag<infer Flavor>]
-      ? RangeOperators<RangeFilterElement<Flavor>>
+    : [Unwrap<T, RangeTag>] extends [RangeTag<infer Flavor>] ? RangeOperators<
+        RangeFilterElement<Flavor>,
+        Kit<S, `range:${Flavor}`>,
+        Kit<S, Flavor extends 'int4' | 'int8' | 'num' ? 'numeric' : 'date'>
+      >
       // Full-text search (specs/full-text-search.md): the carrier is the tag
       // itself, so Till stops immediately. No shorthand — `{ query }` is the
       // only spelling.
-    : [Unwrap<T, TsVectorTag>] extends [TsVectorTag] ? TsVectorOperators
+    : [Unwrap<T, TsVectorTag>] extends [TsVectorTag]
+      ? TsVectorOperators<Kit<S, 'string'>>
       // Extensible scalars (specs/extensible-scalars.md): Opaque filters by
       // identity over the declared carrier — the plain-value shorthand only
       // for primitive carriers, since an object literal would be read as the
@@ -572,7 +599,8 @@ export type WhereCondition<
         | (Unwrap<T> extends PGScalar
           ? Unwrap<T> | Kit<S, `opaque:${BaseType<PgType>}`>['eq']
           : never)
-    : [Unwrap<T, VectorTag>] extends [VectorTag] ? VectorOperators
+    : [Unwrap<T, VectorTag>] extends [VectorTag<infer Dims>]
+      ? VectorOperators<Kit<S, `vector:${Dims}`>, Kit<S, 'numeric'>>
       // Custom columns (specs/custom-columns.md): app-resolver values are
       // computed after the query runs — no SQL to filter on — so the key is
       // never-blocked, before the plain unwrap can leak the carrier's
@@ -773,7 +801,14 @@ export type SortInput = {
   dir: SortDir;
 };
 
-export type OrderByScalar<Model, _ScalarPart = ScalarPart<Model>> = {
+// `S` is what a `distanceFrom` / `rank` operand's reference resolves against
+// (specs/column-refs.md "Order operands"): the order key's own row, or — in a
+// groupBy — the group (a `by` column or an aggregate).
+export type OrderByScalar<
+  Model,
+  _ScalarPart = ScalarPart<Model>,
+  S extends RefScope = TopScope<Model>,
+> = {
   [Key in keyof _ScalarPart]?: Unwrap<
     NonNullable<_ScalarPart[Key]>,
     ScalarList<PGScalar>
@@ -790,24 +825,32 @@ export type OrderByScalar<Model, _ScalarPart = ScalarPart<Model>> = {
     // `X | null` here, and the null member would otherwise dodge the
     // Till check and fall through to SortDir.
     : [Unwrap<NonNullable<_ScalarPart[Key]>, GeometryTag>] extends
-      [GeometryTag<GeoSubtype, infer Srid>]
-      ? { distanceFrom: GeoArg<Srid>; dir: SortDir }
+      [GeometryTag<GeoSubtype, infer Srid>] ? {
+        distanceFrom: GeoArg<Srid> | Kit<S, `geometry:${Srid}`>['value'];
+        dir: SortDir;
+      }
     : [Unwrap<NonNullable<_ScalarPart[Key]>, GeographyTag>] extends
-      [GeographyTag<GeoSubtype, infer Srid>]
-      ? { distanceFrom: GeoArg<Srid>; dir: SortDir }
+      [GeographyTag<GeoSubtype, infer Srid>] ? {
+        distanceFrom: GeoArg<Srid> | Kit<S, `geography:${Srid}`>['value'];
+        dir: SortDir;
+      }
     // TsVector columns order by rank ONLY (specs/full-text-search.md): the
     // orderBy carries its own query text (the distanceFrom template) —
     // ts_rank over the declared weights, websearch semantics. A plain
     // asc/desc on a tsvector is a lexicographic-serialization trap, typed
     // away like the geo bbox sort.
     : [Unwrap<NonNullable<_ScalarPart[Key]>, TsVectorTag>] extends [TsVectorTag]
-      ? { rank: string; dir: SortDir }
+      ? { rank: string | Kit<S, 'string'>['value']; dir: SortDir }
     // Vector columns order by distance ONLY (specs/extensible-scalars.md):
     // the geo stance — a plain sort on an embedding looks meaningful and
     // isn't. Opaque columns fall through to the plain sort (Postgres orders
     // them by their own type's ordering).
-    : [Unwrap<NonNullable<_ScalarPart[Key]>, VectorTag>] extends [VectorTag]
-      ? { distanceFrom: number[]; dir: SortDir; metric?: VectorMetric }
+    : [Unwrap<NonNullable<_ScalarPart[Key]>, VectorTag>] extends
+      [VectorTag<infer Dims>] ? {
+        distanceFrom: number[] | Kit<S, `vector:${Dims}`>['value'];
+        dir: SortDir;
+        metric?: VectorMetric;
+      }
     // Custom columns (specs/custom-columns.md): app-resolver values don't
     // exist in SQL — no ordering. CustomSql expressions order like any
     // column; args-bearing ones carry their args at the column key.
@@ -861,7 +904,7 @@ export type OrderByGroupBy<
   By extends keyof Model = ScalarKey<Model>,
   _Num = SelectScalarFields<Model, Numeric | Decimal, SortDir>,
   _MinMax = MinMaxFields<Model, SortDir>,
-  _Scalar = OrderByScalar<Model>,
+  _Scalar = OrderByScalar<Model, ScalarPart<Model>, GroupScope<Model, By>>,
 > =
   & Pick<_Scalar, By & keyof _Scalar>
   & { [K in Exclude<ScalarKey<Model>, By>]?: NotGrouped }

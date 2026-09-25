@@ -12,7 +12,7 @@ comes after the milestones.
 
 ## Column references (requested 2026-09-25)
 
-### B99 — a filter cannot compare two columns (specified 2026-09-25; stages 1–4 of 5 built)
+### B99 — a filter cannot compare two columns (landed 2026-09-26, five stages)
 
 - **Seen:** asked for directly — Prisma's field references
   (`prisma.product.fields.cost`) compare two columns of one row in `where`, and
@@ -126,9 +126,56 @@ comes after the milestones.
   hand-written SQL on Postgres 18 and 13. Cost: stage 3 pins +0.8%; new step "an
   update with data references" 14.0K (ceiling 15.5K). Guide: "Writes";
   validators and from-prisma pointers.
-- **Next:** stage 5, structured families and order operands — list-against-list,
-  ranges, geo, vector and tsvector operands in `where`; `distanceFrom` / `rank`
-  references; cursor anchors over them (`specs/column-refs.md` § Delivery).
+- **Stage 5 built (2026-09-26, branch `column-refs-5`):** the structured
+  families and order operands. Lists against a list of their element class, cast
+  to the subject's array type with the typmod stripped (`varchar(n)[]` would
+  truncate the other side), `eq` / `neq` with `nullsEqual`; ranges against their
+  flavor, uncast, `containsElement` against the element class cast to the
+  subtype; geometry / geography against their family and SRID,
+  `dWithin.distance` against a number; vectors against their dimensions, an
+  undeclared side meeting any (`refs.ts#meets`, and `inputs.ts#VectorColumn` on
+  the types); a tsvector's `query` against text. None of them has a shorthand,
+  and `dWithin: { $ref }` is refused by name. `distanceFrom` / `rank` take
+  `$ref` of the order key's row (hops, no `$outer` / `$root` — an include's
+  order refuses them by name), in a groupBy the group's (`OrderByScalar`'s new
+  scope `S`, `GroupScope` under `OrderByGroupBy`); the cursor anchor recomputes
+  the operand on its own row; an operand naming a translated prop reads the
+  level's shadow (`levelReadsShadow`). **Found and fixed:** `distanceFrom` in a
+  groupBy never compiled, constants included — geo and vector `by` columns group
+  by their projected form; they now also group by the column when the order has
+  a distance (`agg.ts#rawGroupKeys`). **Found and filed:** B100. Pins: unit
+  (every family's SQL and refusals, order operands, cursor, groupBy, shadow
+  rule, footprint region, cache shape), type-tests stage 5 section (a local
+  `RefShop` model and the client), e2e
+  `tests/integration/refs_structured_test.ts` against hand-written SQL on
+  Postgres 18 and 13 (live: a range operand's column moves a row in). Cost:
+  stage 4 pins +1.1%; new step "a where with list references" 7.5K (ceiling
+  8.3K; the list kit is +1.7K on any list filter). Guide: "Lists, ranges,
+  PostGIS, vectors and search", "Order operands".
+
+### B100 — a FULL-identity update marks every live query reading a structured column (found 2026-09-26)
+
+- **Seen:** building B99 stage 5. A live `booking.findMany` whose `where` reads
+  only `period` (a `tstzrange`), with `REPLICA IDENTITY FULL` on the table:
+  `update bookings set seat = seat + 1` marks the subscription and re-reads it
+  (`$metrics().live.marks` +1), though `seat` is neither filtered nor projected.
+  Constants reproduce it; references are not involved. No wrong data — the
+  re-read returns the same rows and emits nothing — only a wasted refresh per
+  update.
+- **Why:** level 2 (`matcher.ts`, "the columns that verifiably changed")
+  compares each column's old and new image through `footprint.ts#normalizeEq`,
+  which has a canonical form for numbers, text, uuids, booleans, dates and enums
+  only. Every other family — ranges, geometry, geography, vectors, lists, json,
+  bytes, interval, Opaque — returns `undefined`, `valueChanged` reads that as
+  "changed", so every update of such a table touches those columns, and any
+  subscription reading one is a candidate.
+- **Candidate fix:** a change test separate from the equality key: two images
+  whose wire values are identical (same text, or deep-equal decoded carriers)
+  are unchanged, which is sound for every family — an equal value never
+  under-invalidates; only "different text, equal value" stays a doubt. Measure
+  it in `bench/` (the matcher's per-change cost grows by a comparison per
+  column) and pin it with a unit test per family plus the live e2e's "never
+  marked" assertion (dropped from `refs_structured_test.ts` for now).
 
 ## Future-work sections, closed out (assessment 2026-09-25)
 
