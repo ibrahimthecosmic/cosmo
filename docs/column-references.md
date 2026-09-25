@@ -279,9 +279,117 @@ await client.comment.findMany({
 });
 ```
 
-List operators (`contains: [...]` on a list column), ranges, PostGIS, vectors
-and full-text queries take values only in a `where` for now; in update data
-every class takes a reference ([Writes](#writes)).
+## Lists, ranges, PostGIS, vectors and search
+
+The structured families take references too, each against its own kind of
+column. The blog has no such columns, so these snippets use a small schema of
+their own:
+
+```ts
+import type {
+  Client,
+  Geography,
+  Geometry,
+  Int4Range,
+  ModelEntry,
+  Numeric,
+  PKey,
+  ScalarList,
+  TstzRange,
+  TsVector,
+  Vector,
+} from 'cosmo';
+
+interface Store {
+  id: PKey<Numeric<number>>;
+  tags: ScalarList<string>;
+  featured: ScalarList<string>;
+  hours: TstzRange;
+  holiday: TstzRange;
+  seats: Int4Range;
+  booked: Numeric<number>;
+  openedAt: Date;
+  location: Geography<'Point'>;
+  depot: Geography<'Point'>;
+  radiusM: Numeric<number>;
+  lot: Geometry<'Polygon', 3857>;
+  entrance: Geometry<'Point', 3857>;
+  embedding: Vector<3>;
+  centroid: Vector<3>;
+  savedSearch: string;
+  search: TsVector<Store, { savedSearch: 'A' }>;
+}
+
+declare const shops: Client<{ store: ModelEntry<Store> }>;
+
+await shops.store.findMany({
+  where: {
+    // Lists: a list of the same element class; the other list is cast to
+    // this column's array type (`text[] @> varchar[]` has no operator).
+    tags: { contains: { $ref: 'featured' } },
+    // Ranges: a range of the same flavor; `containsElement` an element.
+    hours: {
+      NOT: { overlaps: { $ref: 'holiday' } },
+      containsElement: { $ref: 'openedAt' },
+    },
+    seats: { containsElement: { $ref: 'booked' } },
+    // PostGIS: the same family and SRID; `dWithin`'s distance may be a
+    // number column.
+    location: {
+      dWithin: { from: { $ref: 'depot' }, distance: { $ref: 'radiusM' } },
+    },
+    lot: { covers: { $ref: 'entrance' } },
+    // Vectors: the same dimensions (an undeclared `vector` meets any).
+    embedding: {
+      dWithin: { from: { $ref: 'centroid' }, distance: 0.2, metric: 'cosine' },
+    },
+    // Full-text search: a text column holding the query — a saved search.
+    search: { query: { $ref: 'savedSearch' } },
+  },
+});
+// tags @> featured::text[] and not (hours && holiday)
+//   and hours @> opened_at::timestamptz and seats @> booked::int4
+//   and ST_DWithin(location, depot, radius_m) and ST_Covers(lot, entrance)
+//   and embedding <=> centroid <= $1
+//   and search @@ websearch_to_tsquery(saved_search)
+
+await shops.store.findMany({
+  where: {
+    // @ts-expect-error another SRID: PostGIS raises on mixed SRIDs
+    location: { dWithin: { from: { $ref: 'entrance' }, distance: 5 } },
+  },
+});
+await shops.store.findMany({
+  // @ts-expect-error no shorthand: a bare range names no one predicate
+  where: { hours: { $ref: 'holiday' } },
+});
+```
+
+A list's `eq` / `neq` take `nullsEqual` like any equality. Ranges, PostGIS and
+vectors have no plain-value shorthand, so none against a column either — name
+the operator.
+
+## Order operands
+
+A distance or rank order takes a reference as its operand: the row being
+ordered, through to-one hops, never `$outer` / `$root`.
+
+```ts
+// Farthest from their depot first; then by how well each matches its own
+// saved search.
+await shops.store.findMany({
+  orderBy: {
+    location: { distanceFrom: { $ref: 'depot' }, dir: 'desc' },
+    search: { rank: { $ref: 'savedSearch' }, dir: 'desc' },
+  },
+});
+// order by location <-> depot desc,
+//   ts_rank(search, websearch_to_tsquery(saved_search)) desc
+```
+
+Cursor pagination over such an order works as over any other: the anchor row
+computes the operand from its own columns. In a `groupBy` the operand names a
+`by` column (or an aggregate), as `having`'s references do.
 
 ## Nulls
 

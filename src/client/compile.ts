@@ -53,6 +53,8 @@ import {
   sharesEmbedScope,
   tableKey,
 } from './footprint.ts';
+import { classOf, type GroupRefs, orderRef } from './refs.ts';
+import { refKeyOf } from './ref-shape.ts';
 import {
   type CustomExec,
   type Decoder,
@@ -1028,15 +1030,33 @@ export function orderSuffix(item: { dir: string; nulls?: string }): string {
 
 /** Compile one model level's OrderBy object into order items (scalar
  * columns, json paths, geo distance, tsvector rank, CustomSql, relation
- * columns via correlated subqueries, relation `_count`). */
+ * columns via correlated subqueries, relation `_count`). A `distanceFrom` /
+ * `rank` operand may name a column (specs/column-refs.md "Order operands"):
+ * of the order key's own row, or — `group` — a grouped row's `by` column
+ * or aggregate. */
 export function buildOrder(
   ctx: Ctx,
   scope: Scope,
   orderBy: Rec | undefined,
   at: Path,
+  group?: GroupRefs,
 ): OrderItem[] {
   if (orderBy === undefined) return [];
   const { sql } = ctx;
+  /** The column an operand at `operandAt` names, or undefined for a value. */
+  const operandRef = (
+    operand: unknown,
+    operandAt: Path,
+    want: string,
+  ): Fragment | undefined =>
+    refKeyOf(operand) === undefined ? undefined : orderRef(
+      ctx,
+      group === undefined ? { scope } : { group },
+      operand,
+      operandAt,
+      want,
+      scope.model.key,
+    );
   const items: OrderItem[] = [];
   for (const [prop, value] of Object.entries(orderBy)) {
     if (value === undefined) continue;
@@ -1153,9 +1173,11 @@ export function buildOrder(
         distanceFrom: Rec;
         dir: 'asc' | 'desc';
       };
+      const fromAt = [...at, prop, 'distanceFrom'];
       items.push({
         expr: sql`${colRef(ctx, scope, prop)} <-> ${
-          geoExpr(ctx, column, distanceFrom, [...at, prop, 'distanceFrom'])
+          operandRef(distanceFrom, fromAt, classOf(column)!) ??
+            geoExpr(ctx, column, distanceFrom, fromAt)
         }`,
         dir,
       });
@@ -1167,6 +1189,7 @@ export function buildOrder(
         dir: 'asc' | 'desc';
         metric?: unknown;
       };
+      const fromAt = [...at, prop, 'distanceFrom'];
       items.push({
         expr: vectorDistance(
           ctx,
@@ -1174,15 +1197,17 @@ export function buildOrder(
           colRef(ctx, scope, prop),
           distanceFrom,
           metric,
-          [...at, prop, 'distanceFrom'],
+          fromAt,
+          operandRef(distanceFrom, fromAt, classOf(column)!),
         ),
         dir,
       });
     } else if (family === 'tsvector') {
       const { rank, dir } = value as { rank: string; dir: 'asc' | 'desc' };
+      const rankAt = [...at, prop, 'rank'];
       items.push({
         expr: sql`ts_rank(${colRef(ctx, scope, prop)}, ${
-          tsQuery(ctx, column, rank, [...at, prop, 'rank'])
+          tsQuery(ctx, column, rank, rankAt, operandRef(rank, rankAt, 'string'))
         })`,
         dir,
       });

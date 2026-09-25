@@ -39,7 +39,7 @@ import {
   valueExpr,
 } from './compile.ts';
 import { type Decoder, decoderFor, type Transport } from './decode.ts';
-import type { RefSite } from './refs.ts';
+import type { GroupRefs, RefSite } from './refs.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -283,6 +283,24 @@ function groupedOnly(
   );
 }
 
+/** What a reference in a grouped query resolves against: a `by` column or
+ * an aggregate of the group's rows (specs/column-refs.md "Aggregates and
+ * counts"). */
+function groupRefs(
+  ctx: Ctx,
+  scope: Scope,
+  by: ReadonlySet<string>,
+): GroupRefs {
+  return {
+    scope,
+    by,
+    aggregate: (block, name) => {
+      const cell = aggValue(ctx, scope, block as AggBlock, name, 'native');
+      return { expr: cell.expr, column: cell.column };
+    },
+  };
+}
+
 function compileHaving(
   ctx: Ctx,
   scope: Scope,
@@ -293,16 +311,7 @@ function compileHaving(
   const { sql } = ctx;
   // References name a `by` column or an aggregate (specs/column-refs.md
   // "Aggregates and counts").
-  const refs: RefSite = {
-    group: {
-      scope,
-      by,
-      aggregate: (block, name) => {
-        const cell = aggValue(ctx, scope, block as AggBlock, name, 'native');
-        return { expr: cell.expr, column: cell.column };
-      },
-    },
-  };
+  const refs: RefSite = { group: groupRefs(ctx, scope, by) };
   const preds: Fragment[] = [];
   for (const [key, value] of Object.entries(having)) {
     if (value === undefined) continue;
@@ -381,13 +390,37 @@ function groupOrder(
     } else {
       groupedOnly(scope, by, key, ['orderBy', key]);
       for (
-        const item of buildOrder(ctx, scope, { [key]: value }, ['orderBy'])
+        const item of buildOrder(
+          ctx,
+          scope,
+          { [key]: value },
+          ['orderBy'],
+          groupRefs(ctx, scope, by),
+        )
       ) {
         orderItems.push({ expr: item.expr, suffix: orderSuffix(item) });
       }
     }
   }
   return orderItems;
+}
+
+/** A geo or vector `by` column groups by its projected form (GeoJSON, the
+ * vector's text), which a distance order cannot read: when the order has a
+ * `distanceFrom`, those columns group by themselves too, so `a <-> b` reads
+ * grouped columns — the operand's column as well as the key's. */
+function rawGroupKeys(ctx: Ctx, scope: Scope, query: Rec): Fragment[] {
+  const distance = Object.values((query.orderBy ?? {}) as Rec).some((value) =>
+    typeof value === 'object' && value !== null && 'distanceFrom' in value
+  );
+  if (!distance) return [];
+  return (query.by as string[])
+    .filter((prop) =>
+      ['geometry', 'geography', 'vector'].includes(
+        columnOf(scope.model, prop).decode,
+      )
+    )
+    .map((prop) => colRef(ctx, scope, prop));
 }
 
 export interface CompiledGroupBy {
@@ -443,7 +476,11 @@ export function compileGroupBy(
   let statement = sql`select ${joinFragments(ctx, items, ', ')} from ${from}`;
   if (wherePart !== undefined) statement = sql`${statement} where ${wherePart}`;
   statement = sql`${statement} group by ${
-    joinFragments(ctx, byItems.map((item) => item.expr), ', ')
+    joinFragments(
+      ctx,
+      [...byItems.map((item) => item.expr), ...rawGroupKeys(ctx, scope, query)],
+      ', ',
+    )
   }`;
   if (having !== undefined) statement = sql`${statement} having ${having}`;
   if (orderItems.length > 0) {

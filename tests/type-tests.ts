@@ -77,6 +77,7 @@ import type {
   FKey,
   FKeyKey,
   GeneratedKey,
+  Geography,
   Geometry,
   GeoShape,
   GroupByQuery,
@@ -86,6 +87,8 @@ import type {
   HiddenKey,
   I18nTable,
   Include,
+  Int4Range,
+  Int8Range,
   Json,
   JsonOperators,
   JsonShape,
@@ -125,6 +128,7 @@ import type {
   SubscriptionQuery,
   TransactionClient,
   TranslatableKey,
+  TstzRange,
   TsVector,
   Unique,
   UniqueGroup,
@@ -6599,3 +6603,182 @@ const _refD1 = client.comment.update({
   select: { id: true },
 });
 type _refD1k = Expect<Eq<keyof Awaited<typeof _refD1>, 'id'>>;
+
+// Column references, stage 5: the structured families and order operands
+// (specs/column-refs.md "Operator coverage", "Order operands"). Lists take a
+// list of their elements' class, ranges a range of their flavor (and
+// `containsElement` an element), geo columns a geo column of their family
+// and SRID with a numeric `dWithin.distance`, vectors a vector of their
+// dimensions — an undeclared side meets any — and a tsvector's `query` a
+// text column. No shorthand on any of them. `distanceFrom` / `rank` take a
+// `$ref` of the order key's row; in a groupBy, a `by` column.
+
+interface RefShop {
+  id: PKey<Auto<Numeric<number>>>;
+  sizes: ScalarList<number>;
+  bigSizes: Nullable<ScalarList<bigint>>;
+  labels: ScalarList<string>;
+  slot: Int4Range;
+  block: Int8Range;
+  open: TstzRange;
+  qty: Numeric<number>;
+  openedAt: Date;
+  spot: Geometry<'Point'>;
+  area: Geometry<'Polygon', 3857>;
+  home: Geography<'Point'>;
+  embedding: Vector<3>;
+  wide: Vector<4>;
+  anyVec: Vector;
+  query: string;
+  search: TsVector<RefShop, { query: 'A' }>;
+}
+
+const _refS1: Where<RefShop> = {
+  sizes: {
+    contains: { $ref: 'bigSizes' },
+    overlap: { $ref: 'sizes' },
+    eq: { $ref: 'bigSizes', nullsEqual: true },
+    length: { gt: { $ref: 'qty' } },
+  },
+  slot: {
+    overlaps: { $ref: 'slot' },
+    neq: { $ref: 'slot', nullsEqual: true },
+    containsElement: { $ref: 'qty' },
+  },
+  open: { containsElement: { $ref: 'openedAt' } },
+  spot: {
+    within: { $ref: 'spot' },
+    dWithin: { from: { $ref: 'spot' }, distance: { $ref: 'qty' } },
+  },
+  home: { dWithin: { from: { $ref: 'home' }, distance: 10 } },
+  embedding: {
+    dWithin: { from: { $ref: 'anyVec' }, distance: 1, metric: 'cosine' },
+  },
+  anyVec: { dWithin: { from: { $ref: 'wide' }, distance: { $ref: 'qty' } } },
+  search: { query: { $ref: 'query' } },
+};
+const _refS2: Where<RefShop> = {
+  // @ts-expect-error a list of text against a list of numbers
+  sizes: { contains: { $ref: 'labels' } },
+};
+const _refS3: Where<RefShop> = {
+  // @ts-expect-error an element is no list
+  sizes: { contains: { $ref: 'qty' } },
+};
+const _refS4: Where<RefShop> = {
+  // @ts-expect-error an int8range is not an int4range
+  slot: { overlaps: { $ref: 'block' } },
+};
+const _refS5: Where<RefShop> = {
+  // @ts-expect-error a tstzrange's elements are dates
+  open: { containsElement: { $ref: 'qty' } },
+};
+const _refS6: Where<RefShop> = {
+  // @ts-expect-error nullsEqual is for equality
+  slot: { overlaps: { $ref: 'slot', nullsEqual: true } },
+};
+const _refS7: Where<RefShop> = {
+  // @ts-expect-error another SRID
+  spot: { within: { $ref: 'area' } },
+};
+const _refS8: Where<RefShop> = {
+  // @ts-expect-error geography is not geometry
+  spot: { within: { $ref: 'home' } },
+};
+const _refS9: Where<RefShop> = {
+  // @ts-expect-error a distance is a number
+  home: { dWithin: { from: { $ref: 'home' }, distance: { $ref: 'query' } } },
+};
+const _refS10: Where<RefShop> = {
+  // @ts-expect-error vector(3) against vector(4)
+  embedding: { dWithin: { from: { $ref: 'wide' }, distance: 1 } },
+};
+const _refS11: Where<RefShop> = {
+  // @ts-expect-error a query is text
+  search: { query: { $ref: 'qty' } },
+};
+const _refS12: Where<RefShop> = {
+  // @ts-expect-error no shorthand on a list
+  sizes: { $ref: 'sizes' },
+};
+const _refS13: Where<RefShop> = {
+  // @ts-expect-error nor on a range
+  slot: { $ref: 'slot' },
+};
+const _refS14: Where<RefShop> = {
+  // @ts-expect-error dWithin takes { from, distance }
+  spot: { dWithin: { $ref: 'spot' } },
+};
+
+// Order operands: the order key's own row, hops included.
+const _refOp1: OrderBy<RefShop> = {
+  spot: { distanceFrom: { $ref: 'spot' }, dir: 'asc' },
+  home: { distanceFrom: { $ref: 'home' }, dir: 'desc' },
+  embedding: { distanceFrom: { $ref: 'anyVec' }, dir: 'asc', metric: 'l1' },
+  search: { rank: { $ref: 'query' }, dir: 'desc' },
+};
+const _refOp2: OrderBy<RefShop> = {
+  // @ts-expect-error another SRID
+  spot: { distanceFrom: { $ref: 'area' }, dir: 'asc' },
+};
+const _refOp3: OrderBy<RefShop> = {
+  // @ts-expect-error an order operand reads its own row
+  spot: { distanceFrom: { $outer: 'spot' }, dir: 'asc' },
+};
+void client.place.findMany({
+  where: { location: { covers: { $ref: 'location' } } },
+  orderBy: { location: { distanceFrom: { $ref: 'location' }, dir: 'asc' } },
+});
+void client.place.findMany({
+  // @ts-expect-error a 3857 geometry against a 4326 geography
+  where: { location: { covers: { $ref: 'footprint' } } },
+});
+void client.booking.findMany({
+  where: {
+    seats: { overlaps: { $ref: 'seats' }, containsElement: { $ref: 'id' } },
+    period: { containsElement: { $ref: 'createdAt' } },
+  },
+});
+void client.booking.findMany({
+  // @ts-expect-error int4range against int8range
+  where: { seats: { overlaps: { $ref: 'ticketBlock' } } },
+});
+void client.document.findMany({
+  where: {
+    embedding: {
+      dWithin: { from: { $ref: 'anyVec' }, distance: { $ref: 'id' } },
+    },
+  },
+});
+void client.article.findMany({
+  where: { search: { query: { $ref: 'title' } } },
+  orderBy: { search: { rank: { $ref: 'User.name' }, dir: 'desc' } },
+});
+void client.user.findMany({
+  where: {
+    Comments: { some: { Article: { tags: { contains: { $root: 'tags' } } } } },
+  },
+});
+void client.user.findMany({
+  include: {
+    Articles: {
+      orderBy: {
+        // @ts-expect-error an include's order operand has no `$outer`
+        search: { rank: { $outer: 'name' }, dir: 'asc' },
+      },
+    },
+  },
+});
+// A groupBy's order operand names a `by` column; `Q` stays inferred.
+const _refGo1 = client.document.groupBy({
+  by: ['embedding', 'anyVec'],
+  orderBy: { embedding: { distanceFrom: { $ref: 'anyVec' }, dir: 'asc' } },
+});
+type _refGo1k = Expect<
+  Eq<keyof Awaited<typeof _refGo1>[number], 'embedding' | 'anyVec'>
+>;
+void client.document.groupBy({
+  by: ['embedding'],
+  // @ts-expect-error not one of the by columns
+  orderBy: { embedding: { distanceFrom: { $ref: 'anyVec' }, dir: 'asc' } },
+});

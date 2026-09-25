@@ -25,7 +25,9 @@
 //     group kit, `having`'s re-check against the query's `by`, and a relation
 //     `_count` operand (stage 3); "an update with data references" — a
 //     replacement through a never-null hop, a numeric op's operand and a
-//     list `push` (stage 4).
+//     list `push` (stage 4); "a where with list references" — a structured
+//     family's kit, a list against a list and its `length` against a hop
+//     (stage 5).
 //
 // Run it with `deno task bench:types`. `--tables=N --translated=T` measures
 // one ad-hoc schema instead, every step with tsc's check time, gating
@@ -79,6 +81,7 @@ const STEPS = [
   'a where with $outer / $root',
   'a groupBy with having references',
   'an update with data references',
+  'a where with list references',
 ] as const;
 type Step = typeof STEPS[number];
 
@@ -282,6 +285,15 @@ function consumerFile(step: Step): string {
       '});',
     );
   }
+  if (at >= 9) {
+    out.push(
+      `export const listed = client.${key(12)}.findMany({`,
+      '  where: {',
+      "    tags: { overlap: { $ref: 'tags' }, length: { gt: { $ref: 'Parent.score' } } },",
+      '  },',
+      '});',
+    );
+  }
   return out.join('\n') + '\n';
 }
 
@@ -383,6 +395,11 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
       // (inputs.ts DataRef) — the first cut, a conditional on the paths, put
       // "three more queries" at 91.4K and the constant update at 12.8K.
       'an update with data references': 15_500,
+      // B99 stage 5 — a list against a list and its `length` against a hop:
+      // 7.5K at its first measurement (2026-09-26). The same filter with
+      // constants is 8.2K here and 6.5K on the stage 4 types: the list kit
+      // is +1.7K on any list filter, as the scalar kits were in stage 1.
+      'a where with list references': 8_300,
     },
   },
   {

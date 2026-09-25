@@ -587,15 +587,19 @@ function refersToShadow(model: RuntimeModel, value: unknown): boolean {
 
 /** Whether one query level's row set or window depends on its i18n shadow
  * table: a `where` (any nesting), `orderBy` or `distinct` over a translated
- * prop. When it does, a shadow row of a parent outside the result can move
- * a row into it, so membership on the shadow table is unsound for that
- * level; when it does not, shadow rows only project and the level's own
- * PKs bound exactly the shadow rows that matter. */
+ * prop — or an order operand naming one (`rank: { $ref }`). When it does, a
+ * shadow row of a parent outside the result can move a row into it, so
+ * membership on the shadow table is unsound for that level; when it does
+ * not, shadow rows only project and the level's own PKs bound exactly the
+ * shadow rows that matter. */
 export function levelReadsShadow(model: RuntimeModel, level: Rec): boolean {
   if (model.meta.i18n === undefined) return false;
   if (whereReadsShadow(model, level.where)) return true;
-  for (const prop of Object.keys((level.orderBy as Rec | undefined) ?? {})) {
-    if (model.shadowProps.has(prop)) return true;
+  const orderBy = (level.orderBy as Rec | undefined) ?? {};
+  for (const [prop, value] of Object.entries(orderBy)) {
+    if (model.shadowProps.has(prop) || refersToShadow(model, value)) {
+      return true;
+    }
   }
   for (const prop of (level.distinct as string[] | undefined) ?? []) {
     if (model.shadowProps.has(prop)) return true;

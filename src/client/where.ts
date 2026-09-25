@@ -31,6 +31,7 @@ import { columnOf } from './schema.ts';
 import { recordAllColumns } from './footprint.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
+  baseType,
   classOf,
   type RefOperand,
   refOperand,
@@ -97,13 +98,15 @@ const textOf = (build: OpBuilder) => shaped('a string', isString, build);
 // ---------------------- column references (specs/column-refs.md) ----------
 
 /** The reference operand at `at`, resolved — or undefined for a value, which
- * the builder binds. The position takes the subject's class, or a list of
- * it (`in`); only equality takes `nullsEqual`. */
+ * the builder binds. The position takes the subject's class, a list of it
+ * (`in`), or the class `want` names (a range's element, a distance); only
+ * equality takes `nullsEqual`. */
 function refAt(
   env: OpEnv,
   value: unknown,
   at: Path,
   position: 'value' | 'equality' | 'list' = 'value',
+  want?: string,
 ): RefOperand | undefined {
   if (env.refs === undefined || refKeyOf(value) === undefined) {
     return undefined;
@@ -114,39 +117,20 @@ function refAt(
     env.refs,
     value,
     at,
-    position === 'list' ? `list:${own}` : own,
+    want ?? (position === 'list' ? `list:${own}` : own),
     env.model,
     position === 'equality',
   );
 }
 
-/** A roster whose operators take no reference yet: a reference-shaped value
- * — or one directly inside a nested operand (`dWithin.from`) — is refused by
- * name before the builder could bind it. */
-function noRefs(roster: Roster): Roster {
-  const wrapped: Roster = {};
-  for (const [name, build] of Object.entries(roster)) {
-    wrapped[name] = (env, value, at) => {
-      if (env.refs !== undefined) {
-        const found = refKeyOf(value) !== undefined ? at : nestedRef(value, at);
-        if (found !== undefined) {
-          refusedRef(env.model, found, { refused: '' });
-        }
-      }
-      return build(env, value, at);
-    };
+/** An operator whose value is an object of operands (`dWithin`'s `from` and
+ * `distance`) takes a reference in each of them, never as the whole. */
+function operandsObject(env: OpEnv, value: unknown, at: Path): void {
+  if (env.refs !== undefined && refKeyOf(value) !== undefined) {
+    refusedRef(env.model, at, {
+      refused: 'it takes { from, distance }, and either may be a reference',
+    });
   }
-  return wrapped;
-}
-
-function nestedRef(value: unknown, at: Path): Path | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return undefined;
-  }
-  for (const [key, entry] of Object.entries(value)) {
-    if (refKeyOf(entry) !== undefined) return [...at, key];
-  }
-  return undefined;
 }
 
 /** Synthetic column meta for derived numeric expressions (lengths, counts) —
@@ -404,7 +388,8 @@ const VECTOR_OPERATORS: Record<string, string> = {
   l1: '<+>',
 };
 
-/** `column <op> $from::vector` for a metric (default l2). */
+/** `column <op> $from::vector` for a metric (default l2) — or, when `from`
+ * names a column (`operand`), `column <op> other`, uncast. */
 export function vectorDistance(
   ctx: Ctx,
   column: ColumnMeta,
@@ -412,14 +397,19 @@ export function vectorDistance(
   from: unknown,
   metric: unknown,
   at: Path,
+  operand?: Fragment,
 ): Fragment {
   const operator = VECTOR_OPERATORS[(metric as string | undefined) ?? 'l2'];
   if (operator === undefined) {
     throw new CosmoError(`cosmo: unknown vector metric '${metric}'`);
   }
-  return ctx.sql`${expr} ${ctx.sql.unsafe(operator)} ${
-    param(ctx, at, from, { transform: vectorLiteral(column) })
-  }${ctx.sql.unsafe(`::${column.pgType}`)}`;
+  const { sql } = ctx;
+  return sql`${expr} ${sql.unsafe(operator)} ${
+    operand ??
+      sql`${param(ctx, at, from, { transform: vectorLiteral(column) })}${
+        sql.unsafe(`::${column.pgType}`)
+      }`
+  }`;
 }
 
 /** Identity ops over the codec's text form, cast to the column's type — the
@@ -446,21 +436,34 @@ const opaqueOps: Roster = {
   notIn: inList(true, (env) => opaqueText(env.ctx, env.column)),
 };
 
-const vectorOps: Roster = noRefs({
+/** A distance operand: a number, or a numeric column. */
+function distanceOf(env: OpEnv, distance: unknown, at: Path): Fragment {
+  return refAt(env, distance, at, 'value', 'numeric')?.expr ??
+    param(env.ctx, at, distance);
+}
+
+const vectorOps: Roster = {
   dWithin: (env, value, at) => {
+    operandsObject(env, value, at);
     const { from, distance, metric } = value as {
       from: unknown;
-      distance: number;
+      distance: unknown;
       metric?: unknown;
     };
+    const fromAt = [...at, 'from'];
     return env.ctx.sql`${
-      vectorDistance(env.ctx, env.column, env.expr, from, metric, [
-        ...at,
-        'from',
-      ])
-    } <= ${param(env.ctx, [...at, 'distance'], distance)}`;
+      vectorDistance(
+        env.ctx,
+        env.column,
+        env.expr,
+        from,
+        metric,
+        fromAt,
+        refAt(env, from, fromAt)?.expr,
+      )
+    } <= ${distanceOf(env, distance, [...at, 'distance'])}`;
   },
-});
+};
 
 // ---------------------- PostGIS (specs/postgis.md) ----------------------
 
@@ -493,38 +496,44 @@ export function geoExpr(
   return column.decode === 'geography' ? sql`${geometry}::geography` : geometry;
 }
 
+/** A geo operand: a GeoJSON value, or a column of the subject's class
+ * (the same family and SRID), uncast. */
+function geoOperand(env: OpEnv, value: unknown, at: Path): Fragment {
+  return refAt(env, value, at)?.expr ??
+    geoExpr(env.ctx, env.column, value, at);
+}
+
 function geoFn(name: string): OpBuilder {
   return (env, value, at) =>
     env.ctx.sql`${env.ctx.sql.unsafe(name)}(${env.expr}, ${
-      geoExpr(env.ctx, env.column, value, at)
+      geoOperand(env, value, at)
     })`;
 }
 
-const geographyOps: Roster = noRefs({
+const geographyOps: Roster = {
   dWithin: (env, value, at) => {
-    const { from, distance } = value as { from: unknown; distance: number };
+    operandsObject(env, value, at);
+    const { from, distance } = value as { from: unknown; distance: unknown };
     return env.ctx.sql`ST_DWithin(${env.expr}, ${
-      geoExpr(env.ctx, env.column, from, [...at, 'from'])
-    }, ${param(env.ctx, [...at, 'distance'], distance)})`;
+      geoOperand(env, from, [...at, 'from'])
+    }, ${distanceOf(env, distance, [...at, 'distance'])})`;
   },
   intersects: geoFn('ST_Intersects'),
   covers: geoFn('ST_Covers'),
   coveredBy: geoFn('ST_CoveredBy'),
   bboxIntersects: (env, value, at) =>
-    env.ctx.sql`${env.expr} && ${geoExpr(env.ctx, env.column, value, at)}`,
-});
+    env.ctx.sql`${env.expr} && ${geoOperand(env, value, at)}`,
+};
 
 const geometryOps: Roster = {
   ...geographyOps,
-  ...noRefs({
-    contains: geoFn('ST_Contains'),
-    within: geoFn('ST_Within'),
-    touches: geoFn('ST_Touches'),
-    crosses: geoFn('ST_Crosses'),
-    overlaps: geoFn('ST_Overlaps'),
-    disjoint: geoFn('ST_Disjoint'),
-    equals: geoFn('ST_Equals'),
-  }),
+  contains: geoFn('ST_Contains'),
+  within: geoFn('ST_Within'),
+  touches: geoFn('ST_Touches'),
+  crosses: geoFn('ST_Crosses'),
+  overlaps: geoFn('ST_Overlaps'),
+  disjoint: geoFn('ST_Disjoint'),
+  equals: geoFn('ST_Equals'),
 };
 
 // ---------------------- ranges (specs/ranges.md) ----------------------
@@ -554,11 +563,23 @@ function rangeValue(env: OpEnv, value: unknown, at: Path): Fragment {
   }`;
 }
 
+/** A range operand: a bounds object, or a range column of the same
+ * flavor, uncast — the range operators take the pair as they are. */
 function rangeOp(operator: string): OpBuilder {
   return (env, value, at) =>
     env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
-      rangeValue(env, value, at)
+      refAt(env, value, at)?.expr ?? rangeValue(env, value, at)
     }`;
+}
+
+function rangeEq(negate: boolean): OpBuilder {
+  return (env, value, at) => {
+    const ref = refAt(env, value, at, 'equality');
+    if (ref !== undefined) return equalRef(env, ref, negate);
+    return negate
+      ? env.ctx.sql`${env.expr} <> ${rangeValue(env, value, at)}`
+      : env.ctx.sql`${env.expr} = ${rangeValue(env, value, at)}`;
+  };
 }
 
 const RANGE_ELEMENT_TYPES: Record<string, string> = {
@@ -570,15 +591,21 @@ const RANGE_ELEMENT_TYPES: Record<string, string> = {
   date: 'date',
 };
 
-const rangeOps: Roster = noRefs({
-  eq: (env, value, at) =>
-    env.ctx.sql`${env.expr} = ${rangeValue(env, value, at)}`,
-  neq: (env, value, at) =>
-    env.ctx.sql`${env.expr} <> ${rangeValue(env, value, at)}`,
-  in: (env, value, at) =>
-    anyList(env, value as unknown[], at, false, rangeLiteral),
-  notIn: (env, value, at) =>
-    anyList(env, value as unknown[], at, true, rangeLiteral),
+/** The class of a range's elements: what `containsElement` takes. */
+const RANGE_ELEMENT_CLASSES: Record<string, string> = {
+  int4: 'numeric',
+  int8: 'numeric',
+  num: 'numeric',
+  ts: 'date',
+  tstz: 'date',
+  date: 'date',
+};
+
+const rangeOps: Roster = {
+  eq: rangeEq(false),
+  neq: rangeEq(true),
+  in: inList(false, () => rangeLiteral),
+  notIn: inList(true, () => rangeLiteral),
   overlaps: rangeOp('&&'),
   contains: rangeOp('@>'),
   containedBy: rangeOp('<@'),
@@ -587,36 +614,59 @@ const rangeOps: Roster = noRefs({
   strictlyRight: rangeOp('>>'),
   notExtendsRight: rangeOp('&<'),
   notExtendsLeft: rangeOp('&>'),
+  // `anyrange @> anyelement` needs the subtype itself: a column reference is
+  // cast to it exactly as a value is.
   containsElement: (env, value, at) => {
     const flavor = env.column.decode.slice('range:'.length);
-    return env.ctx.sql`${env.expr} @> ${param(env.ctx, at, value)}${
-      env.ctx.sql.unsafe(`::${RANGE_ELEMENT_TYPES[flavor]}`)
-    }`;
+    const ref = refAt(env, value, at, 'value', RANGE_ELEMENT_CLASSES[flavor]);
+    return env.ctx.sql`${env.expr} @> ${
+      ref?.expr ?? param(env.ctx, at, value)
+    }${env.ctx.sql.unsafe(`::${RANGE_ELEMENT_TYPES[flavor]}`)}`;
   },
-});
+};
 
 // ---------------------- scalar lists ----------------------
 
-function listCompare(operator: string): OpBuilder {
-  return listOf((env, value, at) =>
+/** A list operator against an array value — or a list column of the same
+ * element class, cast to the subject's array type (typmod stripped, so a
+ * `varchar(n)[]` never truncates the other side): the `anyarray` operators
+ * need identical types, and `integer[] @> bigint[]` has no operator.
+ * `eq` / `neq` take `nullsEqual` against a column. */
+function listCompare(operator: string, equality?: 'eq' | 'neq'): OpBuilder {
+  const byValue = listOf((env, value, at) =>
     env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
       param(env.ctx, at, value, { transform: arrayParam })
     }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`
   );
+  return (env, value, at) => {
+    const ref = refAt(
+      env,
+      value,
+      at,
+      equality === undefined ? 'value' : 'equality',
+    );
+    if (ref === undefined) return byValue(env, value, at);
+    const { sql } = env.ctx;
+    const operand = sql`${ref.expr}::${
+      sql.unsafe(baseType(env.column.pgType))
+    }`;
+    if (equality !== undefined) {
+      return equalRef(env, { ...ref, expr: operand }, equality === 'neq');
+    }
+    return sql`${env.expr} ${sql.unsafe(operator)} ${operand}`;
+  };
 }
 
 const scalarListOps: Roster = {
-  ...noRefs({
-    eq: listCompare('='),
-    neq: listCompare('<>'),
-    lt: listCompare('<'),
-    lte: listCompare('<='),
-    gt: listCompare('>'),
-    gte: listCompare('>='),
-    contains: listCompare('@>'),
-    containedBy: listCompare('<@'),
-    overlap: listCompare('&&'),
-  }),
+  eq: listCompare('=', 'eq'),
+  neq: listCompare('<>', 'neq'),
+  lt: listCompare('<'),
+  lte: listCompare('<='),
+  gt: listCompare('>'),
+  gte: listCompare('>='),
+  contains: listCompare('@>'),
+  containedBy: listCompare('<@'),
+  overlap: listCompare('&&'),
   length: (env, value, at) =>
     compileOps(
       {
@@ -644,13 +694,16 @@ function tsConfigOf(column: ColumnMeta, lang: unknown): string | undefined {
 
 /** `websearch_to_tsquery` with the column's regconfig for the query's
  * resolved lang. No recorded config leaves the server's
- * `default_text_search_config` in charge. The query text sits at `at`. */
+ * `default_text_search_config` in charge. The query text sits at `at` —
+ * or is a text column, `operand` (a saved search). */
 export function tsQuery(
   ctx: Ctx,
   column: ColumnMeta,
   query: unknown,
   at: Path,
+  operand?: Fragment,
 ): Fragment {
+  const text = operand ?? param(ctx, at, query);
   const config = tsConfigOf(column, ctx.lang);
   // Whether a regconfig arm exists depends on the lang's value — a query
   // lang carries that in its shape marker (per column: configs differ).
@@ -659,16 +712,24 @@ export function tsQuery(
     of: (lang) => tsConfigOf(column, lang) === undefined ? '0' : '1',
   });
   return config === undefined
-    ? ctx.sql`websearch_to_tsquery(${param(ctx, at, query)})`
+    ? ctx.sql`websearch_to_tsquery(${text})`
     : ctx.sql`websearch_to_tsquery(${
       langParam(ctx, { transform: (lang) => tsConfigOf(column, lang) })
-    }::regconfig, ${param(ctx, at, query)})`;
+    }::regconfig, ${text})`;
 }
 
-const tsVectorOps: Roster = noRefs({
+const tsVectorOps: Roster = {
   query: (env, value, at) =>
-    env.ctx.sql`${env.expr} @@ ${tsQuery(env.ctx, env.column, value, at)}`,
-});
+    env.ctx.sql`${env.expr} @@ ${
+      tsQuery(
+        env.ctx,
+        env.column,
+        value,
+        at,
+        refAt(env, value, at, 'value', 'string')?.expr,
+      )
+    }`,
+};
 
 // ---------------------- JSON (shape-driven) ----------------------
 
@@ -1128,9 +1189,27 @@ export function compileValueCondition(
   }
   const roster = rosterFor(column);
   if (refKeyOf(condition) !== undefined) {
-    // The equality shorthand against a column (specs/column-refs.md).
+    // The equality shorthand against a column (specs/column-refs.md), where
+    // a plain-value shorthand exists: a list, a range, a geo, vector or
+    // tsvector column has none — a bare operand names no one predicate.
     const eq = roster.eq;
-    if (eq === undefined) refusedRef(model, at, { refused: '' });
+    const family = column.decode;
+    if (
+      eq === undefined || family.startsWith('scalarList:') ||
+      family.startsWith('range:')
+    ) {
+      const kind = family.startsWith('scalarList:')
+        ? 'list'
+        : family.startsWith('range:')
+        ? 'range'
+        : family;
+      refusedRef(model, at, {
+        refused:
+          `a ${kind} column has no equality shorthand — name the operator${
+            eq === undefined ? '' : ', `{ eq: { $ref: … } }`'
+          }`,
+      });
+    }
     return eq(env, condition, at);
   }
   return compileOps(env, roster, condition as Record<string, unknown>);

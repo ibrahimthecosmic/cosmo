@@ -1,7 +1,8 @@
-// Column references unit suite (specs/column-refs.md, stages 1–4): the
+// Column references unit suite (specs/column-refs.md, stages 1–5): the
 // class every column compares in, the SQL a reference compiles to per
-// operator family and per hop, the scope chain (`$outer` / `$root`), every
-// refusal, the positions that take none, JSON
+// operator family (the structured ones included) and per hop, order operands
+// (a cursor's anchor, a groupBy's grouped columns), the scope chain
+// (`$outer` / `$root`), every refusal, the positions that take none, JSON
 // keeping the keys as data, the footprint (read sets, hop scopes, the level-3
 // and shadow rules), the statement cache's shape, and references in update
 // data — replacements, numeric and list ops, translated props read and
@@ -130,6 +131,7 @@ const REFS: CosmoMetadata = {
         id: col('id', 'integer', 'number', { nullable: false }),
         title: col('title', 'text', 'string'),
         sku: col('sku', 'text', 'string'),
+        search: col('search', 'tsvector', 'tsvector'),
       },
       primaryKey: ['id'],
       uniques: {},
@@ -192,6 +194,19 @@ const REFS: CosmoMetadata = {
         mask: col('mask', 'bit(4)', 'opaque'),
         meta: col('meta', 'jsonb', 'json'),
         search: col('search', 'tsvector', 'tsvector'),
+        // The structured families' second columns (stage 5).
+        bigSizes: col('big_sizes', 'bigint[]', 'scalarList:bigint'),
+        codes: col('codes', 'character varying(20)[]', 'scalarList:string'),
+        route: col('route', 'geometry(LineString,4326)', 'geometry', {
+          srid: 4326,
+        }),
+        area: col('area', 'geometry(Polygon,3857)', 'geometry', { srid: 3857 }),
+        home: col('home', 'geography(Point,4326)', 'geography', { srid: 4326 }),
+        window: col('window', 'int4range', 'range:int4'),
+        serials: col('serials', 'int8range', 'range:int8'),
+        span: col('span', 'tstzrange', 'range:tstz'),
+        centroid: col('centroid', 'vector(3)', 'vector', { dims: 3 }),
+        wide: col('wide', 'vector(4)', 'vector', { dims: 4 }),
       },
       primaryKey: ['id'],
       uniques: { token: ['token'] },
@@ -378,6 +393,16 @@ test('refs: every column compares in its class', () => {
     mask: 'opaque:bit',
     meta: null,
     search: null,
+    bigSizes: 'list:numeric',
+    codes: 'list:string',
+    route: 'geometry:4326',
+    area: 'geometry:3857',
+    home: 'geography:4326',
+    window: 'range:int4',
+    serials: 'range:int8',
+    span: 'range:tstz',
+    centroid: 'vector:3',
+    wide: 'vector:4',
   }, 'order classes');
   assertEq(
     classOf(col('big', 'bigint', 'bigint')),
@@ -1140,41 +1165,460 @@ test('refs: a class mismatch names both classes', () => {
   for (const [where, message] of mismatches) refused(where, message);
 });
 
-test('refs: the structured families take no reference yet (stage 5)', () => {
-  const none = (at: string) => `\`${at}\` does not take a column reference`;
-  refused({ labels: { eq: { $ref: 'labels' } } }, none('where.labels.eq'));
-  refused({ labels: { $ref: 'labels' } }, none('where.labels'));
+// ---------------------- structured families (stage 5) ----------------------
+
+test('refs: list operators cast the other list to the subject array type', () => {
+  assertSql(
+    whereSql('order', {
+      sizes: {
+        contains: { $ref: 'bigSizes' },
+        overlap: { $ref: 'sizes' },
+        lt: { $ref: 'bigSizes' },
+      },
+      codes: { containedBy: { $ref: 'labels' } },
+    }),
+    '"t0"."sizes" @> "t0"."big_sizes"::integer[] and ' +
+      '"t0"."sizes" && "t0"."sizes"::integer[] and ' +
+      '"t0"."sizes" < "t0"."big_sizes"::integer[] and ' +
+      // The typmod is stripped: a varchar(20) cast would truncate.
+      '"t0"."codes" <@ "t0"."labels"::character varying[]',
+    [],
+    'integer[] against bigint[]; varchar[] against text[]',
+  );
+  assertSql(
+    whereSql('order', {
+      labels: {
+        eq: { $ref: 'codes', nullsEqual: true },
+        neq: { $ref: 'labels' },
+      },
+      tokens: { eq: { $ref: 'tokens' } },
+    }),
+    '"t0"."labels" is not distinct from "t0"."codes"::text[] and ' +
+      '"t0"."labels" <> "t0"."labels"::text[] and ' +
+      '"t0"."tokens" = "t0"."tokens"::uuid[]',
+    [],
+    'equality, null-safe under nullsEqual',
+  );
+  assertSql(
+    whereSql('order', {
+      labels: { contains: ['a'], length: { gt: { $ref: 'qty' } } },
+    }),
+    '"t0"."labels" @> $1::text[] and coalesce(cardinality("t0"."labels"), 0) > "t0"."qty"',
+    ['{"a"}'],
+    'values keep their cast',
+  );
+});
+
+test('refs: range operators take a range of the same flavor, uncast', () => {
+  assertSql(
+    whereSql('order', {
+      slot: {
+        overlaps: { $ref: 'window' },
+        contains: { $ref: 'window' },
+        containedBy: { $ref: 'window' },
+        adjacent: { $ref: 'window' },
+        strictlyLeft: { $ref: 'window' },
+        strictlyRight: { $ref: 'window' },
+        notExtendsRight: { $ref: 'window' },
+        notExtendsLeft: { $ref: 'window' },
+      },
+    }),
+    [
+      '&&',
+      '@>',
+      '<@',
+      '-|-',
+      '<<',
+      '>>',
+      '&<',
+      '&>',
+    ].map((op) => `"t0"."slot" ${op} "t0"."window"`).join(' and '),
+    [],
+    'every range operator',
+  );
+  assertSql(
+    whereSql('order', {
+      slot: {
+        eq: { $ref: 'window' },
+        neq: { $ref: 'window', nullsEqual: true },
+      },
+      window: { eq: { lower: 1, upper: 3 }, in: [{ lower: 1, upper: 2 }] },
+    }),
+    '"t0"."slot" = "t0"."window" and "t0"."slot" is distinct from "t0"."window" and ' +
+      '"t0"."window" = $1::int4range and "t0"."window" = any($2::int4range[])',
+    ['["1","3")', '{"[\\"1\\",\\"2\\")"}'],
+    'equality against a column; values keep their casts',
+  );
+  assertSql(
+    whereSql('order', {
+      slot: { containsElement: { $ref: 'qty' } },
+      serials: { containsElement: { $ref: 'total' } },
+      span: { containsElement: { $ref: 'dueOn' } },
+    }),
+    '"t0"."slot" @> "t0"."qty"::int4 and ' +
+      '"t0"."serials" @> "t0"."total"::int8 and ' +
+      '"t0"."span" @> "t0"."due_on"::timestamptz',
+    [],
+    'containsElement casts the element to the subtype',
+  );
+});
+
+test('refs: geo operators take a column of the same family and SRID', () => {
+  const fns: [string, string][] = [
+    ['intersects', 'ST_Intersects'],
+    ['contains', 'ST_Contains'],
+    ['within', 'ST_Within'],
+    ['covers', 'ST_Covers'],
+    ['coveredBy', 'ST_CoveredBy'],
+    ['touches', 'ST_Touches'],
+    ['crosses', 'ST_Crosses'],
+    ['overlaps', 'ST_Overlaps'],
+    ['disjoint', 'ST_Disjoint'],
+    ['equals', 'ST_Equals'],
+  ];
+  assertSql(
+    whereSql('order', {
+      spot: Object.fromEntries(fns.map(([op]) => [op, { $ref: 'route' }])),
+    }),
+    fns.map(([, fn]) => `${fn}("t0"."spot", "t0"."route")`).join(' and '),
+    [],
+    'every geometry predicate',
+  );
+  assertSql(
+    whereSql('order', {
+      spot: {
+        bboxIntersects: { $ref: 'route' },
+        dWithin: { from: { $ref: 'route' }, distance: { $ref: 'total' } },
+      },
+      zone: {
+        dWithin: { from: { $ref: 'home' }, distance: 100 },
+        covers: { $ref: 'home' },
+      },
+    }),
+    '"t0"."spot" && "t0"."route" and ' +
+      'ST_DWithin("t0"."spot", "t0"."route", "t0"."total") and ' +
+      'ST_DWithin("t0"."zone", "t0"."home", $1) and ST_Covers("t0"."zone", "t0"."home")',
+    [100],
+    'bbox, dWithin with either operand a column',
+  );
+  const point = { type: 'Point', coordinates: [1, 2] };
+  assertSql(
+    whereSql('order', {
+      home: { dWithin: { from: point, distance: { $ref: 'qty' } } },
+    }),
+    'ST_DWithin("t0"."home", ST_SetSRID(ST_GeomFromGeoJSON($1), $2)::geography, "t0"."qty")',
+    [JSON.stringify(point), 4326],
+    'a value from, a column distance',
+  );
+});
+
+test('refs: a vector distance takes a vector column; an undeclared side meets any', () => {
+  assertSql(
+    whereSql('order', {
+      embedding: {
+        dWithin: { from: { $ref: 'centroid' }, distance: { $ref: 'total' } },
+      },
+      centroid: {
+        dWithin: { from: { $ref: 'anyVec' }, distance: 1, metric: 'cosine' },
+      },
+      anyVec: { dWithin: { from: { $ref: 'wide' }, distance: 1 } },
+    }),
+    '"t0"."embedding" <-> "t0"."centroid" <= "t0"."total" and ' +
+      '"t0"."centroid" <=> "t0"."any_vec" <= $1 and ' +
+      '"t0"."any_vec" <-> "t0"."wide" <= $2',
+    [1, 1],
+    'declared, undeclared operand, undeclared subject',
+  );
+  assertSql(
+    whereSql('order', {
+      embedding: { dWithin: { from: [1, 2, 3], distance: { $ref: 'qty' } } },
+    }),
+    '"t0"."embedding" <-> $1::vector(3) <= "t0"."qty"',
+    ['[1,2,3]'],
+    'a value keeps its cast',
+  );
+});
+
+test('refs: a tsvector query takes a text column — a saved search', () => {
+  assertSql(
+    whereSql('order', { search: { query: { $ref: 'note' } } }),
+    '"t0"."search" @@ websearch_to_tsquery("t0"."note")',
+    [],
+    'no regconfig recorded',
+  );
+  assertSql(
+    whereSql('order', { search: { query: { $ref: 'product.title' } } }),
+    '"t0"."search" @@ websearch_to_tsquery((select "t1_i18n"."title" from "public"."products" as "t1" ' +
+      'left join lateral (select s.* from "public"."product_i18n" as s where s."product_id" = "t1"."id" order by s."lang" limit 1) as "t1_i18n" on true ' +
+      'where "t0"."product_id" = "t1"."id" limit 1))',
+    [],
+    'through a hop, to a translated prop',
+  );
+});
+
+test('refs: the structured families refuse other classes and the shorthand', () => {
+  const none = (at: string, why: string) =>
+    `\`${at}\` does not take a column reference — ${why}`;
+  const shorthand = (kind: string, eq: boolean) =>
+    `a ${kind} column has no equality shorthand — name the operator${
+      eq ? ', `{ eq: { $ref: … } }`' : ''
+    }`;
   refused(
-    { labels: { contains: { $ref: 'labels' } } },
-    none('where.labels.contains'),
+    { labels: { $ref: 'labels' } },
+    none('where.labels', shorthand('list', true)),
   );
   refused(
-    { slot: { overlaps: { $ref: 'slot' } } },
-    none('where.slot.overlaps'),
+    { slot: { $ref: 'slot' } },
+    none('where.slot', shorthand('range', true)),
   );
-  refused({ slot: { $ref: 'slot' } }, none('where.slot'));
-  refused({ spot: { within: { $ref: 'spot' } } }, none('where.spot.within'));
-  refused({ spot: { $ref: 'spot' } }, none('where.spot'));
   refused(
-    { zone: { dWithin: { from: { $ref: 'zone' }, distance: 5 } } },
-    none('where.zone.dWithin.from'),
+    { spot: { $ref: 'spot' } },
+    none('where.spot', shorthand('geometry', false)),
+  );
+  refused(
+    { embedding: { $ref: 'centroid' } },
+    none('where.embedding', shorthand('vector', false)),
+  );
+  refused(
+    { search: { $ref: 'note' } },
+    none('where.search', shorthand('tsvector', false)),
+  );
+  refused(
+    { zone: { dWithin: { $ref: 'home' } } },
+    none(
+      'where.zone.dWithin',
+      'it takes { from, distance }, and either may be a reference',
+    ),
+  );
+  refused(
+    { embedding: { dWithin: { $ref: 'centroid' } } },
+    none(
+      'where.embedding.dWithin',
+      'it takes { from, distance }, and either may be a reference',
+    ),
+  );
+  refused(
+    { sizes: { contains: { $ref: 'labels' } } },
+    "`where.sizes.contains` takes a list of numeric; 'labels' is a list of string",
+  );
+  refused(
+    { sizes: { contains: { $ref: 'qty' } } },
+    "`where.sizes.contains` takes a list of numeric; 'qty' is numeric",
+  );
+  refused(
+    { slot: { overlaps: { $ref: 'serials' } } },
+    "`where.slot.overlaps` takes range int4; 'serials' is range int8",
+  );
+  refused(
+    { slot: { overlaps: { $ref: 'serials', nullsEqual: true } } },
+    '`where.slot.overlaps.nullsEqual` is null-safe equality, which exists for `eq`, `neq` and the equality shorthand only',
+  );
+  refused(
+    { span: { containsElement: { $ref: 'qty' } } },
+    "`where.span.containsElement` takes date; 'qty' is numeric",
+  );
+  refused(
+    { slot: { in: { $ref: 'labels' } } },
+    "`where.slot.in` takes a list of range int4; 'labels' is a list of string",
+  );
+  refused(
+    { spot: { within: { $ref: 'area' } } },
+    "`where.spot.within` takes geometry (SRID 4326); 'area' is geometry (SRID 3857)",
+  );
+  refused(
+    { spot: { within: { $ref: 'home' } } },
+    "`where.spot.within` takes geometry (SRID 4326); 'home' is geography (SRID 4326)",
   );
   refused(
     {
-      zone: {
-        dWithin: {
-          from: { type: 'Point', coordinates: [0, 0] },
-          distance: { $ref: 'qty' },
-        },
-      },
+      zone: { dWithin: { from: { $ref: 'home' }, distance: { $ref: 'note' } } },
     },
-    none('where.zone.dWithin.distance'),
+    "`where.zone.dWithin.distance` takes numeric; 'note' is string",
   );
   refused(
-    { embedding: { dWithin: { from: { $ref: 'embedding' }, distance: 1 } } },
-    none('where.embedding.dWithin.from'),
+    { embedding: { dWithin: { from: { $ref: 'wide' }, distance: 1 } } },
+    "`where.embedding.dWithin.from` takes vector(3); 'wide' is vector(4)",
   );
-  refused({ search: { query: { $ref: 'note' } } }, none('where.search.query'));
+  refused(
+    { search: { query: { $ref: 'qty' } } },
+    "`where.search.query` takes string; 'qty' is numeric",
+  );
+  refused(
+    { search: { query: { $ref: 'search' } } },
+    "`where.search.query` references 'search', a TsVector column — it has no comparison class",
+  );
+});
+
+// ---------------------- order operands (stage 5) ----------------------
+
+/** The ORDER BY of a findMany over `modelKey` — the whole statement's tail
+ * from the last ` order by `, laterals and all. */
+function orderText(modelKey: string, orderBy: Rec, lang?: string): string {
+  const text = findText(modelKey, { select: { id: true }, orderBy }, lang);
+  return text.slice(text.lastIndexOf(' order by ') + ' order by '.length);
+}
+
+test("refs: distanceFrom and rank take a column of the order key's row", () => {
+  assertEq(
+    orderText('order', {
+      spot: { distanceFrom: { $ref: 'route' }, dir: 'desc' },
+    }),
+    '"t0"."spot" <-> "t0"."route" desc',
+    'geometry',
+  );
+  assertEq(
+    orderText('order', {
+      embedding: {
+        distanceFrom: { $ref: 'anyVec' },
+        metric: 'cosine',
+        dir: 'asc',
+      },
+    }),
+    '"t0"."embedding" <=> "t0"."any_vec" asc',
+    'vector, an undeclared operand',
+  );
+  assertEq(
+    orderText('order', {
+      search: { rank: { $ref: 'buyer.name' }, dir: 'desc' },
+    }),
+    'ts_rank("t0"."search", websearch_to_tsquery((select "t1"."name" from "public"."people" as "t1" where "t0"."buyer_id" = "t1"."id" limit 1))) desc',
+    'rank through a hop',
+  );
+});
+
+test('refs: an order operand refuses $outer, $root and other classes', () => {
+  const person = modelOf('person');
+  refusal(
+    () =>
+      compileFindMany(refCtx(), person, {
+        select: {
+          id: true,
+          orders: {
+            orderBy: { spot: { distanceFrom: { $outer: 'id' }, dir: 'asc' } },
+          },
+        },
+      }),
+    'cosmo: order: `select.orders.orderBy.spot.distanceFrom` references `$outer` in an order operand — an order key reads its own row, named with `$ref` (an enclosing row is not reachable there yet) (specs/column-refs.md)',
+    '$outer in an include order',
+  );
+  refusal(
+    () =>
+      orderText('order', {
+        spot: { distanceFrom: { $root: 'spot' }, dir: 'asc' },
+      }),
+    'cosmo: order: `orderBy.spot.distanceFrom` references `$root` in an order operand — an order key reads its own row, named with `$ref` (an enclosing row is not reachable there yet) (specs/column-refs.md)',
+    '$root',
+  );
+  refusal(
+    () =>
+      orderText('order', {
+        spot: { distanceFrom: { $ref: 'area' }, dir: 'asc' },
+      }),
+    "cosmo: order: `orderBy.spot.distanceFrom` takes geometry (SRID 4326); 'area' is geometry (SRID 3857) (specs/column-refs.md)",
+    'another SRID',
+  );
+  refusal(
+    () => orderText('order', { search: { rank: { $ref: 'qty' }, dir: 'asc' } }),
+    "cosmo: order: `orderBy.search.rank` takes string; 'qty' is numeric (specs/column-refs.md)",
+    'rank takes text',
+  );
+  refusal(
+    () =>
+      orderText('order', {
+        spot: { distanceFrom: { $ref: 'route', nullsEqual: true }, dir: 'asc' },
+      }),
+    'cosmo: order: `orderBy.spot.distanceFrom.nullsEqual` is null-safe equality, which exists for `eq`, `neq` and the equality shorthand only (specs/column-refs.md)',
+    'no nullsEqual',
+  );
+});
+
+test('refs: a translated rank operand reads the lateral and the level shadow', () => {
+  const text = orderText(
+    'product',
+    { search: { rank: { $ref: 'title' }, dir: 'desc' } },
+    'de',
+  );
+  assert(
+    text.endsWith(
+      'ts_rank("t0"."search", websearch_to_tsquery("t0_i18n"."title")) desc',
+    ),
+    `a translated operand reads its lateral: ${text}`,
+  );
+  const product = modelOf('product');
+  assertEq(
+    levelReadsShadow(product, {
+      orderBy: { search: { rank: { $ref: 'title' }, dir: 'asc' } },
+    }),
+    true,
+    'an order operand naming a translated prop reads the shadow',
+  );
+  assertEq(
+    levelReadsShadow(product, {
+      orderBy: { search: { rank: { $ref: 'sku' }, dir: 'asc' } },
+    }),
+    false,
+    'an untranslated one does not',
+  );
+});
+
+test("refs: a groupBy order operand names a by column; a cursor's anchor its own", () => {
+  const { text } = render(
+    compileGroupBy(refCtx(), modelOf('order'), {
+      by: ['spot', 'route'],
+      orderBy: { spot: { distanceFrom: { $ref: 'route' }, dir: 'asc' } },
+    }).statement,
+  );
+  // A geo or vector key groups by its projected form; a distance order
+  // needs the columns themselves grouped too.
+  assert(
+    text.endsWith(
+      ' end, "t0"."spot", "t0"."route" order by "t0"."spot" <-> "t0"."route" asc',
+    ),
+    `grouped: ${text}`,
+  );
+  const constant = render(
+    compileGroupBy(refCtx(), modelOf('order'), {
+      by: ['embedding', 'qty'],
+      orderBy: { embedding: { distanceFrom: [1, 2, 3], dir: 'asc' } },
+    }).statement,
+  ).text;
+  assert(
+    constant.includes(
+      'group by "t0"."embedding"::text, "t0"."qty", "t0"."embedding" order by "t0"."embedding" <-> $1::vector(3) asc',
+    ),
+    `a constant operand too: ${constant}`,
+  );
+  const plain = render(
+    compileGroupBy(refCtx(), modelOf('order'), {
+      by: ['embedding'],
+      orderBy: { _count: { _all: 'asc' } },
+    }).statement,
+  ).text;
+  assert(
+    plain.includes('group by "t0"."embedding"::text order by'),
+    `no distance order, no extra keys: ${plain}`,
+  );
+  refusal(
+    () =>
+      compileGroupBy(refCtx(), modelOf('order'), {
+        by: ['spot'],
+        orderBy: { spot: { distanceFrom: { $ref: 'route' }, dir: 'asc' } },
+      }),
+    "cosmo: order: `orderBy.spot.distanceFrom` references 'route', which is not one of the grouped columns — a group's reference names a grouped column (spot) or an aggregate — '_count._all', '_sum.<column>', '_avg.<column>', '_min.<column>', '_max.<column>', '_count.<column>' (specs/column-refs.md)",
+    'a non-by column',
+  );
+  const cursor = findText('order', {
+    select: { id: true },
+    orderBy: { spot: { distanceFrom: { $ref: 'route' }, dir: 'asc' } },
+    cursor: { id: 7 },
+    take: 2,
+  });
+  // The anchor recomputes the operand on the anchor row: its own route.
+  assert(
+    /\(select "t1"\."spot" <-> "t1"\."route" from "public"\."orders" as "t1" where "t1"\."id" = \$1 limit 1\)/
+      .test(cursor),
+    `the anchor's own operand: ${cursor}`,
+  );
 });
 
 test('refs: unique selectors and cursors take none', () => {
@@ -1643,6 +2087,50 @@ test('refs: a reference is shape — one path shares an entry, another does not'
     hit.args.filter((arg) => arg === 'fr').length,
     2,
     'the lang, twice',
+  );
+});
+
+test('refs: an order operand is shape and reads in the order region', () => {
+  const cache = new StatementCache({ statements: 64, shadow: true });
+  const order = modelOf('order');
+  const run = (query: Rec) =>
+    compileThrough(
+      cache,
+      'order.findMany',
+      query,
+      sql,
+      () => refCtx(),
+      (c) => compileFindMany(c, order, query),
+    );
+  const by = (operand: unknown) => ({
+    select: { id: true },
+    orderBy: { spot: { distanceFrom: operand, dir: 'asc' } },
+  });
+  run(by({ $ref: 'route' }));
+  run(by({ $ref: 'route' }));
+  run(by({ type: 'Point', coordinates: [2, 3] }));
+  run(by({ $ref: 'route' }));
+  assertEq(
+    cache.stats,
+    { hits: 2, compiles: 2, bypasses: 0, size: 2 },
+    'one path shares an entry; a value is another',
+  );
+  const footprint: Footprint = new Map();
+  compileLiveList(refCtx({ footprint }), order, {
+    select: { id: true },
+    orderBy: { spot: { distanceFrom: { $ref: 'route' }, dir: 'asc' } },
+    pageSize: 10,
+  });
+  const entry = footprint.get('public.orders')!;
+  assertEq(
+    [...(entry.place as Set<string>)].sort(),
+    ['route', 'spot'],
+    'the operand places rows',
+  );
+  assertEq(
+    entry.count === 'all' ? 'all' : [...entry.count].sort(),
+    [],
+    'and decides none',
   );
 });
 
