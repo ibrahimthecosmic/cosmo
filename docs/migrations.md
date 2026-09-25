@@ -135,6 +135,56 @@ later file.
 A fresh database (a CI job, a new developer) needs no baseline: `cosmo migrate`
 creates the ledger and applies every file from the start.
 
+## From code: `cosmo/migrate`
+
+A test suite that builds a scratch database, or a script that owns its own
+deploy step, can run the same migrator as a function instead of a subprocess:
+
+```ts
+import { migrate, MigrationError, migrationStatus } from 'cosmo/migrate';
+
+const url = process.env.DATABASE_URL!;
+
+const { applied } = await migrate({ url, dir: 'migrations' });
+for (const file of applied) {
+  console.log(`${file.name}: ${file.statements} statements, ${file.ms} ms`);
+}
+
+const status = await migrationStatus({ url });
+if (!status.current) {
+  throw new Error(`pending: ${status.pending.join(', ')}`);
+}
+```
+
+It is `cosmo migrate` without the command line around it. The same files, the
+same ledger and the same rules: one transaction per file with its ledger row,
+checksums, and out-of-order files refused unless `allowOutOfOrder: true`. Every
+input is an option, and no `cosmo.json` is read. `dir` defaults to `migrations`
+under the working directory, `table` to `cosmo_migrations`, and `dryRun: true`
+returns the files a run would apply in `pending`. The call is silent unless you
+pass `log`, which receives the lines the CLI would print.
+
+A failure rejects with a `MigrationError`. When a statement failed, the error
+says where, and carries the database's error as `cause`:
+
+```ts
+try {
+  await migrate({ url });
+} catch (error) {
+  if (error instanceof MigrationError && error.file !== undefined) {
+    // e.g. 20260101000300_broken.sql, statement 2 at line 3: 42P01
+    console.error(error.file, error.statement, error.line, error.cause);
+  }
+  throw error;
+}
+```
+
+Two things stay on the command line. The operator actions (`--repair`,
+`baseline`, `new`) are not exported. Neither is the hand-off after an apply, the
+pull and `generate --check`, because it rewrites project files. And this is not
+a boot hook: an app that migrates on every start runs one migrator per instance,
+and the ledger turns that race into an error for all but one of them.
+
 ## CI
 
 ```sh

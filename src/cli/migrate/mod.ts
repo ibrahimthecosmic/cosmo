@@ -4,7 +4,9 @@
 // edited or late-merged file into an error, and `status` / `new` /
 // `baseline` around it. The pull hand-off after a successful apply is the
 // caller's (`main.ts` builds it from the config) — this module knows files,
-// the ledger and the driver.
+// the ledger and the driver. `applyMigrations` and `readStatus` are the
+// structured core the CLI formats and `cosmo/migrate` (src/migrate.ts,
+// `api.ts`) returns as values.
 import {
   existsSync,
   mkdirSync,
@@ -48,13 +50,42 @@ const byName = <T extends { name: string }>(a: T, b: T): number =>
   a.name < b.name ? -1 : 1;
 const SLUG = /^[a-z0-9_]+$/;
 
+/** Every failure `migrate` reports: invalid files, a failed integrity check,
+ * a statement that failed (with `file`, `statement` — 1-based — and `line`
+ * set, and the driver's error as `cause`), a lost race for a ledger row. A
+ * `CliError`, so the CLI prints the message as it always has. */
+export class MigrationError extends CliError {
+  /** The migration file the failure is in, when it is in one. */
+  readonly file?: string;
+  /** The failing statement's position in the file, 1-based. */
+  readonly statement?: number;
+  /** The failing statement's first line in the file. */
+  readonly line?: number;
+
+  constructor(
+    message: string,
+    detail: {
+      file?: string;
+      statement?: number;
+      line?: number;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(message, 'cause' in detail ? { cause: detail.cause } : undefined);
+    this.name = 'MigrationError';
+    if (detail.file !== undefined) this.file = detail.file;
+    if (detail.statement !== undefined) this.statement = detail.statement;
+    if (detail.line !== undefined) this.line = detail.line;
+  }
+}
+
 /** Read and validate every `.sql` file in `dir` (specs/migrations.md
  * "Files"): the name pattern, the directives, the splitter, transaction
  * control inside a transactional file, `COPY … FROM STDIN`. Every finding is
  * reported together, before any connection is made. */
 export function loadMigrationFiles(dir: string): MigrationFile[] {
   if (!existsSync(dir)) {
-    throw new CliError(
+    throw new MigrationError(
       `cosmo migrate: no migrations directory at ${dir} ` +
         '(`cosmo migrate new <name>` creates it)',
     );
@@ -110,7 +141,7 @@ export function loadMigrationFiles(dir: string): MigrationFile[] {
     }
   }
   if (problems.length > 0) {
-    throw new CliError(
+    throw new MigrationError(
       `cosmo migrate: invalid migration files in ${dir}:\n  ` +
         problems.join('\n  '),
     );
@@ -161,7 +192,7 @@ export function planMigrations(
   return plan;
 }
 
-interface ConnectionOptions {
+export interface ConnectionOptions {
   url: string;
   dir: string;
   /** The ledger table name (validated as an identifier by config.ts). */
@@ -197,17 +228,33 @@ function warnMissing(plan: Plan, options: ConnectionOptions): void {
   }
 }
 
-/** Apply the pending files (specs/migrations.md "`cosmo migrate`"). Returns
- * the exit code; every failure is a `CliError` with the file, statement and
- * line named. */
-export async function migrate(options: MigrateOptions): Promise<number> {
+/** What one `applyMigrations` run did. */
+export interface ApplyResult {
+  /** Files applied, in order (empty on a dry run or a repair). */
+  applied: { name: string; statements: number; ms: number }[];
+  /** A dry run: the files a real run would apply, in order. */
+  wouldApply: MigrationFile[];
+  /** Ledger rows with no file on disk (also passed to `warn`). */
+  missing: LedgerRow[];
+}
+
+/** Apply the pending files (specs/migrations.md "`cosmo migrate`"). Every
+ * failure is a `MigrationError` with the file, statement and line named. */
+export async function applyMigrations(
+  options: Omit<MigrateOptions, 'afterApply'>,
+): Promise<ApplyResult> {
   const files = loadMigrationFiles(options.dir);
   const sql = connect(options.url);
-  let applied = 0;
+  const result: ApplyResult = {
+    applied: [],
+    wouldApply: [],
+    missing: [],
+  };
   try {
     await ensureLedger(sql, options.table);
     const plan = planMigrations(files, await readLedger(sql, options.table));
     warnMissing(plan, options);
+    result.missing = plan.missing;
 
     if (options.repair) {
       for (const { file } of plan.modified) {
@@ -220,7 +267,7 @@ export async function migrate(options: MigrateOptions): Promise<number> {
           : `cosmo migrate --repair: ${plan.modified.length} checksum(s) ` +
             're-recorded; run `cosmo migrate` to apply pending files',
       );
-      return 0;
+      return result;
     }
 
     const problems: string[] = [];
@@ -239,7 +286,7 @@ export async function migrate(options: MigrateOptions): Promise<number> {
       }
     }
     if (problems.length > 0) {
-      throw new CliError(
+      throw new MigrationError(
         `cosmo migrate: integrity check failed:\n  ${problems.join('\n  ')}`,
       );
     }
@@ -249,6 +296,7 @@ export async function migrate(options: MigrateOptions): Promise<number> {
       : plan.pending;
 
     if (options.dryRun) {
+      result.wouldApply = toApply;
       for (const file of toApply) {
         options.log(
           `would apply ${file.name} (${file.statements.length} statements, ` +
@@ -256,25 +304,36 @@ export async function migrate(options: MigrateOptions): Promise<number> {
         );
       }
       options.log(`cosmo migrate --dry-run: ${toApply.length} pending`);
-      return 0;
+      return result;
     }
 
     for (const file of toApply) {
       const ms = await applyFile(sql, options.table, file);
-      applied++;
+      result.applied.push({
+        name: file.name,
+        statements: file.statements.length,
+        ms,
+      });
       options.log(
         `applied ${file.name} (${file.statements.length} statements, ${ms} ms)`,
       );
     }
     options.log(
-      applied === 0
+      result.applied.length === 0
         ? 'cosmo migrate: nothing to apply'
-        : `cosmo migrate: ${applied} applied`,
+        : `cosmo migrate: ${result.applied.length} applied`,
     );
   } finally {
     await sql.end();
   }
-  if (applied > 0 && options.afterApply !== undefined) {
+  return result;
+}
+
+/** `cosmo migrate`: apply, then the pull hand-off when anything applied.
+ * Returns the exit code. */
+export async function migrate(options: MigrateOptions): Promise<number> {
+  const result = await applyMigrations(options);
+  if (result.applied.length > 0 && options.afterApply !== undefined) {
     await options.afterApply();
   }
   return 0;
@@ -320,11 +379,14 @@ async function applyFile(
         ? `another runner applied ${file.name}; re-run to continue${twice}`
         : `${file.name}: recording the ledger row failed: ${message}`;
       // deno-coverage-ignore-stop
-      throw new CliError(`cosmo migrate: ${reason}`);
+      throw new MigrationError(`cosmo migrate: ${reason}`, {
+        file: file.name,
+        cause: error,
+      });
     }
     const statement = file.statements[current];
     const firstLine = statement.text.split('\n')[0];
-    throw new CliError(
+    throw new MigrationError(
       `cosmo migrate: ${file.name} statement ${
         current + 1
       } (line ${statement.line}): ${message}\n  ${firstLine}` +
@@ -334,9 +396,29 @@ async function applyFile(
           : file.noTransaction
           ? '\n  no-transaction file: nothing recorded; the file stays pending'
           : '\n  rolled back; the file stays pending'),
+      {
+        file: file.name,
+        statement: current + 1,
+        line: statement.line,
+        cause: error,
+      },
     );
   }
   return Date.now() - started;
+}
+
+/** The ledger against the files, read-only: a missing ledger table reads as
+ * an empty ledger. */
+export async function readStatus(
+  options: Pick<ConnectionOptions, 'url' | 'dir' | 'table'>,
+): Promise<Plan> {
+  const files = loadMigrationFiles(options.dir);
+  const sql = connect(options.url);
+  try {
+    return planMigrations(files, await readLedger(sql, options.table));
+  } finally {
+    await sql.end();
+  }
 }
 
 /** `cosmo migrate status` — read-only listing; exit 1 when anything is
@@ -344,14 +426,7 @@ async function applyFile(
 export async function migrateStatus(
   options: ConnectionOptions,
 ): Promise<number> {
-  const files = loadMigrationFiles(options.dir);
-  const sql = connect(options.url);
-  let plan: Plan;
-  try {
-    plan = planMigrations(files, await readLedger(sql, options.table));
-  } finally {
-    await sql.end();
-  }
+  const plan = await readStatus(options);
   const lines: { name: string; text: string }[] = [];
   const at = (row: LedgerRow): string => row.appliedAt.toISOString();
   for (const { file, row } of plan.applied) {
@@ -408,7 +483,7 @@ export interface NewOptions {
 /** `cosmo migrate new <name>` — scaffold `<UTC now>_<slug>.sql`. */
 export function migrateNew(options: NewOptions): number {
   if (!SLUG.test(options.name)) {
-    throw new CliError(
+    throw new MigrationError(
       `cosmo migrate new: '${options.name}' is not a valid name (a-z, 0-9, _)`,
     );
   }
@@ -417,7 +492,7 @@ export function migrateNew(options: NewOptions): number {
   const name = `${stamp}_${options.name}.sql`;
   const path = join(options.dir, name);
   if (existsSync(path)) {
-    throw new CliError(`cosmo migrate new: ${path} already exists`);
+    throw new MigrationError(`cosmo migrate new: ${path} already exists`);
   }
   mkdirSync(options.dir, { recursive: true });
   writeFileSync(
@@ -450,7 +525,7 @@ export async function migrateBaseline(
     await ensureLedger(sql, options.table);
     const rows = await readLedger(sql, options.table);
     if (rows.length > 0 && !options.force) {
-      throw new CliError(
+      throw new MigrationError(
         `cosmo migrate baseline: the ledger already has ${rows.length} row(s); ` +
           '`--force` baselines only the files it lacks',
       );

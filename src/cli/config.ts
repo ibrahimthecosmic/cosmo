@@ -81,7 +81,8 @@ export interface CosmoConfig {
 
 export const DEFAULT_MIGRATIONS_DIR = 'migrations';
 export const DEFAULT_MIGRATIONS_TABLE = 'cosmo_migrations';
-const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** An unquoted SQL identifier: the ledger table name must be one. */
+export const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Every key the file has, per block. A key outside them is refused with the
  * nearest one (backlog B72): every known key was type-checked and nothing

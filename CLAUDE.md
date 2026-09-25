@@ -38,7 +38,7 @@ managed with **pnpm** (`nodeModulesDir: manual` — Deno resolves the pnpm
 `node_modules`).
 
 ````sh
-deno task check   # deno check src/mod.ts, src/cli/main.ts, tests/type-tests.ts
+deno task check   # deno check src/mod.ts, src/migrate.ts, src/cli/main.ts, tests/type-tests.ts
 deno task check:docs  # type-check every ```ts snippet in docs/*.md (docs/check.ts)
 deno task test    # runtime + e2e tests (deno test; needs Postgres, see below)
 deno task test:coverage  # same + enforce 100% line/branch on src/cli, src/runtime

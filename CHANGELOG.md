@@ -4,6 +4,17 @@
 
 ### Added
 
+- **`cosmo/migrate`: the migrator as functions** (B98). `migrate({ url })`
+  applies pending files and resolves with what ran (each file's name, statement
+  count and duration), and `migrationStatus({ url })` returns the ledger against
+  the files, with `current` for "nothing pending, modified or out of order". A
+  test suite migrating its scratch database used to shell out to
+  `npx cosmo migrate`. It is the CLI's own runner, with the same files, ledger,
+  transactions and integrity rules, but options instead of `cosmo.json`, silent
+  unless given `log`, and no pull hand-off. A failure rejects with
+  `MigrationError`; a failed statement's error names the `file`, `statement` and
+  `line` and carries the database error as `cause`. `--repair`, `baseline` and
+  `new` stay on the command line.
 - **A `CustomSql` expression can opt into the statement cache** with
   `pure: true` (B96). A query over a `CustomSql` column used to compile on every
   call; a pure expression receives its args as bound parameters, so the compiled

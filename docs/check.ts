@@ -1,7 +1,8 @@
 // Type-checks the guides. Every ```ts block in docs/*.md is a real snippet
 // against the examples/blog schema: the blocks of one guide are concatenated
 // (imports hoisted, `./x.ts` imports pointed at examples/blog/src, `cosmo`
-// mapped to src/mod.ts) into one probe module and `deno check`ed, so a
+// and `cosmo/migrate` mapped to src/) into one probe module and `deno
+// check`ed, so a
 // snippet that stops compiling fails `deno task check:docs`. Rejections a
 // guide demonstrates carry `// @ts-expect-error`, which fails the check when
 // the line unexpectedly compiles. A block preceded by
@@ -114,11 +115,15 @@ function main(): number {
   mkdirSync(dir);
   try {
     // The repo's own deno.json (node_modules resolution, strictness) plus an
-    // import map that spells `cosmo` as the source entry point.
+    // import map that spells `cosmo` and `cosmo/migrate` as the source entry
+    // points.
     writeFileSync(
       join(dir, 'import_map.json'),
       JSON.stringify({
-        imports: { cosmo: pathToFileURL(join(root, 'src', 'mod.ts')).href },
+        imports: {
+          cosmo: pathToFileURL(join(root, 'src', 'mod.ts')).href,
+          'cosmo/migrate': pathToFileURL(join(root, 'src', 'migrate.ts')).href,
+        },
       }),
     );
     const files = probes.map((probe) => {
