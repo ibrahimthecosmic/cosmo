@@ -13,52 +13,74 @@ import type {
 
 type JsonOperatorAs = 'string' | 'number' | 'boolean' | 'array' | 'object';
 
-export interface StringOperators {
-  eq?: string;
-  neq?: string;
-  in?: string[];
-  notIn?: string[];
-  contains?: string;
-  startsWith?: string;
-  endsWith?: string;
-  like?: string;
-  iLike?: string;
-  similarTo?: string;
-  length?: Omit<NumberOperators<number>, 'AND' | 'OR' | 'NOT'>;
+// Column references (specs/column-refs.md): an operand may name another
+// column instead of carrying a value. Each operator set takes the operand
+// kit its column's class allows — WhereCondition builds it from the model —
+// and defaults to `NoRefs`, which is how every position where a reference
+// means nothing (JSON filters, `having`, partition pruning) refuses one.
+export type RefKit = {
+  /** An ordering or pattern operand: a reference of the subject's class. */
+  value: unknown;
+  /** An equality operand: `value` plus the null-safe `nullsEqual`. */
+  eq: unknown;
+  /** An `in` / `notIn` operand: a reference to a list of that class. */
+  list: unknown;
+};
+export type NoRefs = { value: never; eq: never; list: never };
+
+// `L` is the kit of the number `length` derives from the string.
+export interface StringOperators<
+  R extends RefKit = NoRefs,
+  L extends RefKit = NoRefs,
+> {
+  eq?: string | R['eq'];
+  neq?: string | R['eq'];
+  in?: string[] | R['list'];
+  notIn?: string[] | R['list'];
+  contains?: string | R['value'];
+  startsWith?: string | R['value'];
+  endsWith?: string | R['value'];
+  like?: string | R['value'];
+  iLike?: string | R['value'];
+  similarTo?: string | R['value'];
+  length?: Omit<NumberOperators<number, L>, 'AND' | 'OR' | 'NOT'>;
   isNull?: boolean;
 
-  NOT?: Omit<StringOperators, 'NOT'>;
-  AND?: StringOperators[] | StringOperators;
-  OR?: StringOperators[] | StringOperators;
+  NOT?: Omit<StringOperators<R, L>, 'NOT'>;
+  AND?: StringOperators<R, L>[] | StringOperators<R, L>;
+  OR?: StringOperators<R, L>[] | StringOperators<R, L>;
 }
 
-export interface NumberOperators<Num extends NumericPure> {
-  eq?: Num;
-  neq?: Num;
-  in?: Num[];
-  notIn?: Num[];
-  lt?: Num;
-  lte?: Num;
-  gt?: Num;
-  gte?: Num;
+export interface NumberOperators<
+  Num extends NumericPure,
+  R extends RefKit = NoRefs,
+> {
+  eq?: Num | R['eq'];
+  neq?: Num | R['eq'];
+  in?: Num[] | R['list'];
+  notIn?: Num[] | R['list'];
+  lt?: Num | R['value'];
+  lte?: Num | R['value'];
+  gt?: Num | R['value'];
+  gte?: Num | R['value'];
   isNull?: boolean;
 
-  NOT?: Omit<NumberOperators<Num>, 'NOT'>;
-  AND?: NumberOperators<Num>[] | NumberOperators<Num>;
-  OR?: NumberOperators<Num>[] | NumberOperators<Num>;
+  NOT?: Omit<NumberOperators<Num, R>, 'NOT'>;
+  AND?: NumberOperators<Num, R>[] | NumberOperators<Num, R>;
+  OR?: NumberOperators<Num, R>[] | NumberOperators<Num, R>;
 }
 
 // Boolean columns: identity + isNull only (the Enum stance — nothing to
 // compare or pattern-match on a truth value). The plain-`boolean` shorthand
 // stays beside it in WhereCondition.
-export interface BooleanOperators {
-  eq?: boolean;
-  neq?: boolean;
+export interface BooleanOperators<R extends RefKit = NoRefs> {
+  eq?: boolean | R['eq'];
+  neq?: boolean | R['eq'];
   isNull?: boolean;
 
-  NOT?: Omit<BooleanOperators, 'NOT'>;
-  AND?: BooleanOperators[] | BooleanOperators;
-  OR?: BooleanOperators[] | BooleanOperators;
+  NOT?: Omit<BooleanOperators<R>, 'NOT'>;
+  AND?: BooleanOperators<R>[] | BooleanOperators<R>;
+  OR?: BooleanOperators<R>[] | BooleanOperators<R>;
 }
 
 // Scalar-family operator sets (specs/scalars.md). House shape throughout:
@@ -66,94 +88,94 @@ export interface BooleanOperators {
 
 // Comparison against a number is well-defined (Postgres promotes); equality
 // on a fractional `number` is the caller's own risk.
-export interface DecimalOperators {
-  eq?: string | number;
-  neq?: string | number;
-  in?: (string | number)[];
-  notIn?: (string | number)[];
-  lt?: string | number;
-  lte?: string | number;
-  gt?: string | number;
-  gte?: string | number;
+export interface DecimalOperators<R extends RefKit = NoRefs> {
+  eq?: string | number | R['eq'];
+  neq?: string | number | R['eq'];
+  in?: (string | number)[] | R['list'];
+  notIn?: (string | number)[] | R['list'];
+  lt?: string | number | R['value'];
+  lte?: string | number | R['value'];
+  gt?: string | number | R['value'];
+  gte?: string | number | R['value'];
   isNull?: boolean;
 
-  NOT?: Omit<DecimalOperators, 'NOT'>;
-  AND?: DecimalOperators[] | DecimalOperators;
-  OR?: DecimalOperators[] | DecimalOperators;
+  NOT?: Omit<DecimalOperators<R>, 'NOT'>;
+  AND?: DecimalOperators<R>[] | DecimalOperators<R>;
+  OR?: DecimalOperators<R>[] | DecimalOperators<R>;
 }
 
 // A uuid is a name, not a quantity or a text: identity operators only.
-export interface UuidOperators {
-  eq?: string;
-  neq?: string;
-  in?: string[];
-  notIn?: string[];
+export interface UuidOperators<R extends RefKit = NoRefs> {
+  eq?: string | R['eq'];
+  neq?: string | R['eq'];
+  in?: string[] | R['list'];
+  notIn?: string[] | R['list'];
   isNull?: boolean;
 
-  NOT?: Omit<UuidOperators, 'NOT'>;
-  AND?: UuidOperators[] | UuidOperators;
-  OR?: UuidOperators[] | UuidOperators;
+  NOT?: Omit<UuidOperators<R>, 'NOT'>;
+  AND?: UuidOperators<R>[] | UuidOperators<R>;
+  OR?: UuidOperators<R>[] | UuidOperators<R>;
 }
 
-export interface BytesOperators {
-  eq?: Uint8Array;
-  neq?: Uint8Array;
-  in?: Uint8Array[];
-  notIn?: Uint8Array[];
+export interface BytesOperators<R extends RefKit = NoRefs> {
+  eq?: Uint8Array | R['eq'];
+  neq?: Uint8Array | R['eq'];
+  in?: Uint8Array[] | R['list'];
+  notIn?: Uint8Array[] | R['list'];
   isNull?: boolean;
 
-  NOT?: Omit<BytesOperators, 'NOT'>;
-  AND?: BytesOperators[] | BytesOperators;
-  OR?: BytesOperators[] | BytesOperators;
+  NOT?: Omit<BytesOperators<R>, 'NOT'>;
+  AND?: BytesOperators<R>[] | BytesOperators<R>;
+  OR?: BytesOperators<R>[] | BytesOperators<R>;
 }
 
 // Interval and Time share the comparison shape over string carriers
 // (Postgres's own literal syntax is the least-opinionated carrier).
-export interface IntervalOperators {
-  eq?: string;
-  neq?: string;
-  in?: string[];
-  notIn?: string[];
-  lt?: string;
-  lte?: string;
-  gt?: string;
-  gte?: string;
+export interface IntervalOperators<R extends RefKit = NoRefs> {
+  eq?: string | R['eq'];
+  neq?: string | R['eq'];
+  in?: string[] | R['list'];
+  notIn?: string[] | R['list'];
+  lt?: string | R['value'];
+  lte?: string | R['value'];
+  gt?: string | R['value'];
+  gte?: string | R['value'];
   isNull?: boolean;
 
-  NOT?: Omit<IntervalOperators, 'NOT'>;
-  AND?: IntervalOperators[] | IntervalOperators;
-  OR?: IntervalOperators[] | IntervalOperators;
+  NOT?: Omit<IntervalOperators<R>, 'NOT'>;
+  AND?: IntervalOperators<R>[] | IntervalOperators<R>;
+  OR?: IntervalOperators<R>[] | IntervalOperators<R>;
 }
 
-export interface TimeOperators {
-  eq?: string;
-  neq?: string;
-  in?: string[];
-  notIn?: string[];
-  lt?: string;
-  lte?: string;
-  gt?: string;
-  gte?: string;
+export interface TimeOperators<R extends RefKit = NoRefs> {
+  eq?: string | R['eq'];
+  neq?: string | R['eq'];
+  in?: string[] | R['list'];
+  notIn?: string[] | R['list'];
+  lt?: string | R['value'];
+  lte?: string | R['value'];
+  gt?: string | R['value'];
+  gte?: string | R['value'];
   isNull?: boolean;
 
-  NOT?: Omit<TimeOperators, 'NOT'>;
-  AND?: TimeOperators[] | TimeOperators;
-  OR?: TimeOperators[] | TimeOperators;
+  NOT?: Omit<TimeOperators<R>, 'NOT'>;
+  AND?: TimeOperators<R>[] | TimeOperators<R>;
+  OR?: TimeOperators<R>[] | TimeOperators<R>;
 }
 
 // Enum columns (specs/enums.md): identity-only, member-typed — an enum member
 // is a name; substring/pattern/compare filters on names are bugs, and value
 // positions typed `E` (not `string`) keep non-members out.
-export interface EnumOperators<E extends string> {
-  eq?: E;
-  neq?: E;
-  in?: E[];
-  notIn?: E[];
+export interface EnumOperators<E extends string, R extends RefKit = NoRefs> {
+  eq?: E | R['eq'];
+  neq?: E | R['eq'];
+  in?: E[] | R['list'];
+  notIn?: E[] | R['list'];
   isNull?: boolean;
 
-  NOT?: Omit<EnumOperators<E>, 'NOT'>;
-  AND?: EnumOperators<E>[] | EnumOperators<E>;
-  OR?: EnumOperators<E>[] | EnumOperators<E>;
+  NOT?: Omit<EnumOperators<E, R>, 'NOT'>;
+  AND?: EnumOperators<E, R>[] | EnumOperators<E, R>;
+  OR?: EnumOperators<E, R>[] | EnumOperators<E, R>;
 }
 
 // Spatial filters (specs/postgis.md). Arguments accept ANY geometry subtype —
@@ -208,16 +230,16 @@ export interface GeographyOperators<Srid extends number = number> {
 // identity quartet over the declared carrier — the only operators every
 // Postgres type defines; comparisons mean different things per type (ltree
 // `<` is lexical), and a type's own operators are `where.$sql`.
-export interface OpaqueOperators<T> {
-  eq?: T;
-  neq?: T;
-  in?: T[];
-  notIn?: T[];
+export interface OpaqueOperators<T, R extends RefKit = NoRefs> {
+  eq?: T | R['eq'];
+  neq?: T | R['eq'];
+  in?: T[] | R['list'];
+  notIn?: T[] | R['list'];
   isNull?: boolean;
 
-  NOT?: Omit<OpaqueOperators<T>, 'NOT'>;
-  AND?: OpaqueOperators<T>[] | OpaqueOperators<T>;
-  OR?: OpaqueOperators<T>[] | OpaqueOperators<T>;
+  NOT?: Omit<OpaqueOperators<T, R>, 'NOT'>;
+  AND?: OpaqueOperators<T, R>[] | OpaqueOperators<T, R>;
+  OR?: OpaqueOperators<T, R>[] | OpaqueOperators<T, R>;
 }
 
 // pgvector distance operators: `<->` l2 (the default), `<=>` cosine distance,
@@ -285,20 +307,20 @@ export interface RangeOperators<E> {
   OR?: RangeOperators<E>[] | RangeOperators<E>;
 }
 
-export interface DateOperators {
-  eq?: Date | string;
-  neq?: Date | string;
-  in?: (Date | string)[];
-  notIn?: (Date | string)[];
-  lt?: Date | string;
-  lte?: Date | string;
-  gt?: Date | string;
-  gte?: Date | string;
+export interface DateOperators<R extends RefKit = NoRefs> {
+  eq?: Date | string | R['eq'];
+  neq?: Date | string | R['eq'];
+  in?: (Date | string)[] | R['list'];
+  notIn?: (Date | string)[] | R['list'];
+  lt?: Date | string | R['value'];
+  lte?: Date | string | R['value'];
+  gt?: Date | string | R['value'];
+  gte?: Date | string | R['value'];
   isNull?: boolean;
 
-  NOT?: Omit<DateOperators, 'NOT'>;
-  AND?: DateOperators[] | DateOperators;
-  OR?: DateOperators[] | DateOperators;
+  NOT?: Omit<DateOperators<R>, 'NOT'>;
+  AND?: DateOperators<R>[] | DateOperators<R>;
+  OR?: DateOperators<R>[] | DateOperators<R>;
 }
 
 // Advanced, structure-aware JSON filtering. A JSON column is filtered by first
@@ -406,20 +428,24 @@ export type JsonUpdate<Shape extends JsonPure> =
   | Shape // whole replacement (existing spelling, still the full shape)
   | { patch: JsonPatch<Shape>[] };
 
-export interface ScalarListOperators<Type extends PGScalar> {
+// `L` is the kit of the number `length` derives from the list.
+export interface ScalarListOperators<
+  Type extends PGScalar,
+  L extends RefKit = NoRefs,
+> {
   eq?: Type[];
   neq?: Type[];
   lt?: Type[];
   lte?: Type[];
   gt?: Type[];
   gte?: Type[];
-  length?: NumberOperators<number>;
+  length?: NumberOperators<number, L>;
   contains?: Type[];
   containedBy?: Type[];
   overlap?: Type[];
   isNull?: boolean;
 
-  NOT?: Omit<ScalarListOperators<Type>, 'NOT'>;
-  AND?: ScalarListOperators<Type>[] | ScalarListOperators<Type>;
-  OR?: ScalarListOperators<Type>[] | ScalarListOperators<Type>;
+  NOT?: Omit<ScalarListOperators<Type, L>, 'NOT'>;
+  AND?: ScalarListOperators<Type, L>[] | ScalarListOperators<Type, L>;
+  OR?: ScalarListOperators<Type, L>[] | ScalarListOperators<Type, L>;
 }

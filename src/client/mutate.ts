@@ -284,7 +284,11 @@ function uniquePredicate(
   const preds: Fragment[] = [];
   for (const [prop, value] of Object.entries(where)) {
     if (value === undefined) continue;
-    preds.push(compileFieldCondition(ctx, scope, prop, value, [...at, prop]));
+    preds.push(
+      compileFieldCondition(ctx, scope, prop, value, [...at, prop], {
+        refused: 'a unique selector names one row by value',
+      }),
+    );
   }
   if (preds.length === 0) {
     throw new CosmoError('cosmo: a unique `where` cannot be empty');

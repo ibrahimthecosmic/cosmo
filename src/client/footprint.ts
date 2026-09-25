@@ -9,6 +9,7 @@ import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import { columnOf } from './schema.ts';
 import type { KeySource, RowPlan } from './decode.ts';
+import { refColumnOf, refKeyOf } from './ref-shape.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -217,16 +218,22 @@ function keysOf(
 }
 
 /** The equality value(s) one where-entry pins its column to, or undefined
- * when the entry is not a plain equality/IN conjunct. */
+ * when the entry is not a plain equality/IN conjunct. A column reference
+ * (specs/column-refs.md) is a correlation, never a pin: `normalizeEq` cannot
+ * be trusted to refuse one — the `uuid` family stringifies whatever it is
+ * handed, and would pin the column to "[object object]". */
 function equalityValues(value: unknown): unknown[] | undefined {
   if (value === null || typeof value !== 'object' || value instanceof Date) {
     return [value];
   }
+  if (refKeyOf(value) !== undefined) return undefined;
   const condition = value as Rec;
   // Extra operator keys only make the real predicate stricter — indexing on
   // the equality conjunct alone stays sound (a superset match set can only
   // over-invalidate).
-  if (condition.eq !== undefined) return [condition.eq];
+  if (condition.eq !== undefined && refKeyOf(condition.eq) === undefined) {
+    return [condition.eq];
+  }
   if (condition.isNull === true) return [null];
   if (Array.isArray(condition.in)) return [...condition.in];
   return undefined;
@@ -554,11 +561,28 @@ function whereReadsShadow(model: RuntimeModel, where: unknown): boolean {
     if (key === 'AND' || key === 'OR' || key === 'NOT') {
       const parts = Array.isArray(value) ? value : [value];
       if (parts.some((part) => whereReadsShadow(model, part))) return true;
-    } else if (model.shadowProps.has(key)) {
+    } else if (model.shadowProps.has(key) || refersToShadow(model, value)) {
       return true;
     }
   }
   return false;
+}
+
+/** Whether a condition holds a column reference (specs/column-refs.md) that
+ * ends on one of `model`'s translated props, at any depth — operator values,
+ * nested operands, relation filters. Only the last segment is read: a
+ * reference through a hop, or one inside a relation filter naming another
+ * row, then counts too, which is the sound side — the shadow table's
+ * membership merely stays at the floor. */
+function refersToShadow(model: RuntimeModel, value: unknown): boolean {
+  if (
+    value === null || typeof value !== 'object' || value instanceof Date ||
+    value instanceof Uint8Array
+  ) return false;
+  const column = refColumnOf(value);
+  if (column !== undefined) return model.shadowProps.has(column);
+  const entries = Array.isArray(value) ? value : Object.values(value);
+  return entries.some((entry) => refersToShadow(model, entry));
 }
 
 /** Whether one query level's row set or window depends on its i18n shadow

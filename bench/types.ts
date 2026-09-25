@@ -18,6 +18,8 @@
 //     hub" — a model with N relations, so N scans of N.
 //   - **B75** (the `createClient` call): "createClient", the registry's
 //     constraint check plus `ScalarsOption`.
+//   - **B99** (column references): "a where with references" — a two-hop
+//     `$ref`, whose paths walk each model's to-one relations.
 //
 // Run it with `deno task bench:types`. `--tables=N --translated=T` measures
 // one ad-hoc schema instead, every step with tsc's check time, gating
@@ -67,6 +69,7 @@ const STEPS = [
   'first query',
   'include the hub',
   'three more queries',
+  'a where with references',
 ] as const;
 type Step = typeof STEPS[number];
 
@@ -220,6 +223,13 @@ function consumerFile(step: Step): string {
       '});',
     );
   }
+  if (at >= 5) {
+    out.push(
+      `export const refs = client.${key(5)}.findMany({`,
+      "  where: { score: { gt: { $ref: 'Parent.Parent.score' } } },",
+      '});',
+    );
+  }
   return out.join('\n') + '\n';
 }
 
@@ -288,18 +298,28 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
       'createClient': 166_000,
       // B73 — 346K before the closure learned to skip an empty start;
       // B74 — 34K before the table index replaced the structural scan.
-      'first query': 12_000,
+      // B99 — 10.6K before column references (2026-09-25): a where's
+      // reference paths read every to-one target's members, the hub's 200
+      // relations among them, so the hub's retargeting is paid here now
+      // instead of by "include the hub". The three query steps together
+      // went from 124.9K to 138.2K.
+      'first query': 55_000,
       // B74 — was quadratic, 23K at 50 tables and 4.56M at 800, near the 5M
       // cap; the table index made it linear, 30K at 200 and 118K at 800.
-      'include the hub': 33_000,
+      // B99 — 1.9K since "first query" retargets the hub (29.9K before).
+      'include the hub': 2_200,
       'three more queries': 93_000,
+      // B99 — a two-hop `$ref` on a model no step touched before.
+      'a where with references': 5_700,
     },
   },
   {
     // The closure really runs, once per registry — every model's adjacency,
-    // one index read per relation target since B74 (360K before it).
+    // one index read per relation target since B74 (360K before it). B99:
+    // 95.2K before column references — the hub's retargeting and the
+    // reference kits, as in the untranslated first query.
     schema: { tables: 200, translated: 1 },
-    ceilings: { 'first query': 105_000 },
+    ceilings: { 'first query': 146_000 },
   },
 ];
 

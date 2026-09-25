@@ -18,6 +18,7 @@ you need the exact rule.
 | [Migrations](migrations.md)                         | `cosmo migrate`: SQL migration files, per-file transactions, the ledger's checks, adopting an existing DB.                                                |
 | [Errors](errors.md)                                 | The typed error classes: unique and foreign-key violations, not-found, concurrency failures, schema drift and the `$verify()` check, what passes through. |
 | [Observability](observability.md)                   | The `onQuery` hook, `toSQL()` on every query, `$metrics()` counters for statements, cache and live queries.                                               |
+| [Column references](column-references.md)           | `{ $ref: 'Post.publishedAt' }`: compare a column with another, on the row or through to-one relations; classes, nulls, where they go.                     |
 | [Raw SQL](raw-sql.md)                               | `$sql` predicates and order expressions inside typed queries; `$raw` typed reads over your own `SELECT`; what stays `$execute`.                           |
 | [Opaque columns and vectors](extensible-scalars.md) | Types cosmo has no family for: the `Opaque` pass-through, typed codecs, and pgvector `Vector` distance queries.                                           |
 | [Timestamps and versions](timestamps-versions.md)   | `UpdatedAt` and `Version`: columns cosmo writes on every create and update, and `ifVersion` optimistic locking.                                           |

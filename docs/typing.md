@@ -201,6 +201,14 @@ async function recent(extra: Where<PostModel>) {
 }
 ```
 
+A piece takes [column references](column-references.md) like an inline `where`
+does, checked against the same model:
+
+```ts
+const edited: Where<PostModel> = { updatedAt: { gt: { $ref: 'publishedAt' } } };
+await client.post.findMany({ where: { AND: [live, edited] } });
+```
+
 A whole query object is a `FindManyQuery` (`FindOneQuery`, `CountQuery`,
 `CreateQuery`, … for the other verbs). Its second parameter is the client's
 `langs` union and its third is whether `lang` is live on the model — `true` when

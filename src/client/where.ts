@@ -3,7 +3,9 @@
 // logical closers, and relation predicates as EXISTS subqueries. Everything
 // composes into the enclosing single statement. Every query value reaches
 // its fragment through `param` with its path in the query object
-// (specs/statement-cache.md "Values and shape").
+// (specs/statement-cache.md "Values and shape"); an operand that names a
+// column instead (specs/column-refs.md) reaches it through `refAt`, never a
+// parameter.
 import type { Fragment, Sql } from 'postgres';
 import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
 import { CosmoError } from './errors.ts';
@@ -27,6 +29,14 @@ import {
 } from './context.ts';
 import { columnOf } from './schema.ts';
 import { recordAllColumns } from './footprint.ts';
+import { refKeyOf } from './ref-shape.ts';
+import {
+  classOf,
+  type RefOperand,
+  refOperand,
+  type RefSite,
+  refusedRef,
+} from './refs.ts';
 
 interface OpEnv {
   ctx: Ctx;
@@ -36,6 +46,9 @@ interface OpEnv {
   at: Path;
   /** Model key the condition belongs to — the message's subject. */
   model: string;
+  /** What a column reference here resolves against (refs.ts#RefSite);
+   * undefined inside JSON, where the keys are the document's own. */
+  refs?: RefSite;
 }
 
 /** `value` sits at `at` in the query. */
@@ -80,6 +93,61 @@ const isString = (value: unknown) => typeof value === 'string';
 
 const listOf = (build: OpBuilder) => shaped('an array', isArray, build);
 const textOf = (build: OpBuilder) => shaped('a string', isString, build);
+
+// ---------------------- column references (specs/column-refs.md) ----------
+
+/** The reference operand at `at`, resolved — or undefined for a value, which
+ * the builder binds. The position takes the subject's class, or a list of
+ * it (`in`); only equality takes `nullsEqual`. */
+function refAt(
+  env: OpEnv,
+  value: unknown,
+  at: Path,
+  position: 'value' | 'equality' | 'list' = 'value',
+): RefOperand | undefined {
+  if (env.refs === undefined || refKeyOf(value) === undefined) {
+    return undefined;
+  }
+  const own = classOf(env.column)!;
+  return refOperand(
+    env.ctx,
+    env.refs,
+    value,
+    at,
+    position === 'list' ? `list:${own}` : own,
+    env.model,
+    position === 'equality',
+  );
+}
+
+/** A roster whose operators take no reference yet: a reference-shaped value
+ * — or one directly inside a nested operand (`dWithin.from`) — is refused by
+ * name before the builder could bind it. */
+function noRefs(roster: Roster): Roster {
+  const wrapped: Roster = {};
+  for (const [name, build] of Object.entries(roster)) {
+    wrapped[name] = (env, value, at) => {
+      if (env.refs !== undefined) {
+        const found = refKeyOf(value) !== undefined ? at : nestedRef(value, at);
+        if (found !== undefined) {
+          refusedRef(env.model, found, { refused: '' });
+        }
+      }
+      return build(env, value, at);
+    };
+  }
+  return wrapped;
+}
+
+function nestedRef(value: unknown, at: Path): Path | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (refKeyOf(entry) !== undefined) return [...at, key];
+  }
+  return undefined;
+}
 
 /** Synthetic column meta for derived numeric expressions (lengths, counts) —
  * only pgType is consulted, for list casts. */
@@ -149,52 +217,127 @@ const likeEndsWith = (value: unknown) => `%${likeEscape(value as string)}`;
 
 // ---------------------- shared builders ----------------------
 
+/** `a = b` against a column, or `a is not distinct from b` under
+ * `nullsEqual` (specs/column-refs.md "Nulls"). */
+function equalRef(env: OpEnv, ref: RefOperand, negate: boolean): Fragment {
+  const { sql } = env.ctx;
+  if (ref.nullsEqual) {
+    return negate
+      ? sql`${env.expr} is distinct from ${ref.expr}`
+      : sql`${env.expr} is not distinct from ${ref.expr}`;
+  }
+  return negate
+    ? sql`${env.expr} <> ${ref.expr}`
+    : sql`${env.expr} = ${ref.expr}`;
+}
+
+/** `in` / `notIn`: a list of values, or a list column — `a = any(b)`, no
+ * cast: the cross-type `= any` takes the element pairs `=` takes.
+ * `element` maps each value before its literal renders (Opaque's codec). */
+function inList(
+  negate: boolean,
+  element?: (env: OpEnv) => (value: unknown) => unknown,
+): OpBuilder {
+  return (env, value, at) => {
+    const ref = refAt(env, value, at, 'list');
+    const { sql } = env.ctx;
+    if (ref !== undefined) {
+      return negate
+        ? sql`not (${env.expr} = any(${ref.expr}))`
+        : sql`${env.expr} = any(${ref.expr})`;
+    }
+    if (!isArray(value)) refuse(env, at, 'an array', value);
+    return anyList(env, value as unknown[], at, negate, element?.(env));
+  };
+}
+
 const identityOps: Roster = {
-  eq: (env, value, at) =>
-    env.ctx.sql`${env.expr} = ${param(env.ctx, at, value)}`,
-  neq: (env, value, at) =>
-    env.ctx.sql`${env.expr} <> ${param(env.ctx, at, value)}`,
-  in: listOf((env, value, at) => anyList(env, value as unknown[], at, false)),
-  notIn: listOf((env, value, at) => anyList(env, value as unknown[], at, true)),
+  eq: (env, value, at) => {
+    const ref = refAt(env, value, at, 'equality');
+    if (ref !== undefined) return equalRef(env, ref, false);
+    return env.ctx.sql`${env.expr} = ${param(env.ctx, at, value)}`;
+  },
+  neq: (env, value, at) => {
+    const ref = refAt(env, value, at, 'equality');
+    if (ref !== undefined) return equalRef(env, ref, true);
+    return env.ctx.sql`${env.expr} <> ${param(env.ctx, at, value)}`;
+  },
+  in: inList(false),
+  notIn: inList(true),
 };
+
+/** One ordering operator: its SQL spelling against a value or a column. */
+function compareOp(
+  build: (env: OpEnv, operand: Fragment) => Fragment,
+): OpBuilder {
+  return (env, value, at) =>
+    build(env, refAt(env, value, at)?.expr ?? param(env.ctx, at, value));
+}
 
 const compareOps: Roster = {
   ...identityOps,
-  lt: (env, value, at) =>
-    env.ctx.sql`${env.expr} < ${param(env.ctx, at, value)}`,
-  lte: (env, value, at) =>
-    env.ctx.sql`${env.expr} <= ${param(env.ctx, at, value)}`,
-  gt: (env, value, at) =>
-    env.ctx.sql`${env.expr} > ${param(env.ctx, at, value)}`,
-  gte: (env, value, at) =>
-    env.ctx.sql`${env.expr} >= ${param(env.ctx, at, value)}`,
+  lt: compareOp((env, operand) => env.ctx.sql`${env.expr} < ${operand}`),
+  lte: compareOp((env, operand) => env.ctx.sql`${env.expr} <= ${operand}`),
+  gt: compareOp((env, operand) => env.ctx.sql`${env.expr} > ${operand}`),
+  gte: compareOp((env, operand) => env.ctx.sql`${env.expr} >= ${operand}`),
 };
 
+/** A string operator whose value is text: against a column (`byRef`) or a
+ * string value (`byValue`). The subject is a string column, so the operand
+ * class is the subject's own. */
+function textOp(
+  byRef: (env: OpEnv, operand: Fragment) => Fragment,
+  byValue: OpBuilder,
+): OpBuilder {
+  const checked = textOf(byValue);
+  return (env, value, at) => {
+    const ref = refAt(env, value, at);
+    return ref === undefined ? checked(env, value, at) : byRef(env, ref.expr);
+  };
+}
+
+// Against a column, `contains` / `startsWith` / `endsWith` take the other
+// column as literal text — there is no escaping a value the statement never
+// sees, so they are the string functions, not LIKE; `like` / `iLike` /
+// `similarTo` take it as the pattern it is (specs/column-refs.md).
 const stringOps: Roster = {
   ...identityOps,
-  contains: textOf((env, value, at) =>
-    env.ctx.sql`${env.expr} like ${
-      param(env.ctx, at, value, { transform: likeContains })
-    }`
+  contains: textOp(
+    (env, operand) => env.ctx.sql`strpos(${env.expr}, ${operand}) > 0`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} like ${
+        param(env.ctx, at, value, { transform: likeContains })
+      }`,
   ),
-  startsWith: textOf((env, value, at) =>
-    env.ctx.sql`${env.expr} like ${
-      param(env.ctx, at, value, { transform: likeStartsWith })
-    }`
+  startsWith: textOp(
+    (env, operand) => env.ctx.sql`starts_with(${env.expr}, ${operand})`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} like ${
+        param(env.ctx, at, value, { transform: likeStartsWith })
+      }`,
   ),
-  endsWith: textOf((env, value, at) =>
-    env.ctx.sql`${env.expr} like ${
-      param(env.ctx, at, value, { transform: likeEndsWith })
-    }`
+  endsWith: textOp(
+    (env, operand) =>
+      env.ctx.sql`right(${env.expr}, char_length(${operand})) = ${operand}`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} like ${
+        param(env.ctx, at, value, { transform: likeEndsWith })
+      }`,
   ),
-  like: textOf((env, value, at) =>
-    env.ctx.sql`${env.expr} like ${param(env.ctx, at, value)}`
+  like: textOp(
+    (env, operand) => env.ctx.sql`${env.expr} like ${operand}`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} like ${param(env.ctx, at, value)}`,
   ),
-  iLike: textOf((env, value, at) =>
-    env.ctx.sql`${env.expr} ilike ${param(env.ctx, at, value)}`
+  iLike: textOp(
+    (env, operand) => env.ctx.sql`${env.expr} ilike ${operand}`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} ilike ${param(env.ctx, at, value)}`,
   ),
-  similarTo: textOf((env, value, at) =>
-    env.ctx.sql`${env.expr} similar to ${param(env.ctx, at, value)}`
+  similarTo: textOp(
+    (env, operand) => env.ctx.sql`${env.expr} similar to ${operand}`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} similar to ${param(env.ctx, at, value)}`,
   ),
   length: (env, value, at) =>
     compileOps(
@@ -204,6 +347,7 @@ const stringOps: Roster = {
         column: NUMBER_COLUMN,
         at,
         model: env.model,
+        refs: env.refs,
       },
       compareOps,
       value as Record<string, unknown>,
@@ -281,28 +425,28 @@ export function vectorDistance(
 /** Identity ops over the codec's text form, cast to the column's type — the
  * parameter is text, and Postgres infers nothing for an unknown type in a
  * CTE-fed position. */
+// Against a column the operand is the column itself, of the same type — no
+// codec and no cast.
 const opaqueOps: Roster = {
-  eq: (env, value, at) =>
-    env.ctx.sql`${env.expr} = ${
+  eq: (env, value, at) => {
+    const ref = refAt(env, value, at, 'equality');
+    if (ref !== undefined) return equalRef(env, ref, false);
+    return env.ctx.sql`${env.expr} = ${
       param(env.ctx, at, value, { transform: opaqueText(env.ctx, env.column) })
-    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`,
-  neq: (env, value, at) =>
-    env.ctx.sql`${env.expr} <> ${
+    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`;
+  },
+  neq: (env, value, at) => {
+    const ref = refAt(env, value, at, 'equality');
+    if (ref !== undefined) return equalRef(env, ref, true);
+    return env.ctx.sql`${env.expr} <> ${
       param(env.ctx, at, value, { transform: opaqueText(env.ctx, env.column) })
-    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`,
-  in: (env, value, at) =>
-    anyList(
-      env,
-      value as unknown[],
-      at,
-      false,
-      opaqueText(env.ctx, env.column),
-    ),
-  notIn: (env, value, at) =>
-    anyList(env, value as unknown[], at, true, opaqueText(env.ctx, env.column)),
+    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`;
+  },
+  in: inList(false, (env) => opaqueText(env.ctx, env.column)),
+  notIn: inList(true, (env) => opaqueText(env.ctx, env.column)),
 };
 
-const vectorOps: Roster = {
+const vectorOps: Roster = noRefs({
   dWithin: (env, value, at) => {
     const { from, distance, metric } = value as {
       from: unknown;
@@ -316,7 +460,7 @@ const vectorOps: Roster = {
       ])
     } <= ${param(env.ctx, [...at, 'distance'], distance)}`;
   },
-};
+});
 
 // ---------------------- PostGIS (specs/postgis.md) ----------------------
 
@@ -356,7 +500,7 @@ function geoFn(name: string): OpBuilder {
     })`;
 }
 
-const geographyOps: Roster = {
+const geographyOps: Roster = noRefs({
   dWithin: (env, value, at) => {
     const { from, distance } = value as { from: unknown; distance: number };
     return env.ctx.sql`ST_DWithin(${env.expr}, ${
@@ -368,17 +512,19 @@ const geographyOps: Roster = {
   coveredBy: geoFn('ST_CoveredBy'),
   bboxIntersects: (env, value, at) =>
     env.ctx.sql`${env.expr} && ${geoExpr(env.ctx, env.column, value, at)}`,
-};
+});
 
 const geometryOps: Roster = {
   ...geographyOps,
-  contains: geoFn('ST_Contains'),
-  within: geoFn('ST_Within'),
-  touches: geoFn('ST_Touches'),
-  crosses: geoFn('ST_Crosses'),
-  overlaps: geoFn('ST_Overlaps'),
-  disjoint: geoFn('ST_Disjoint'),
-  equals: geoFn('ST_Equals'),
+  ...noRefs({
+    contains: geoFn('ST_Contains'),
+    within: geoFn('ST_Within'),
+    touches: geoFn('ST_Touches'),
+    crosses: geoFn('ST_Crosses'),
+    overlaps: geoFn('ST_Overlaps'),
+    disjoint: geoFn('ST_Disjoint'),
+    equals: geoFn('ST_Equals'),
+  }),
 };
 
 // ---------------------- ranges (specs/ranges.md) ----------------------
@@ -424,7 +570,7 @@ const RANGE_ELEMENT_TYPES: Record<string, string> = {
   date: 'date',
 };
 
-const rangeOps: Roster = {
+const rangeOps: Roster = noRefs({
   eq: (env, value, at) =>
     env.ctx.sql`${env.expr} = ${rangeValue(env, value, at)}`,
   neq: (env, value, at) =>
@@ -447,7 +593,7 @@ const rangeOps: Roster = {
       env.ctx.sql.unsafe(`::${RANGE_ELEMENT_TYPES[flavor]}`)
     }`;
   },
-};
+});
 
 // ---------------------- scalar lists ----------------------
 
@@ -460,15 +606,17 @@ function listCompare(operator: string): OpBuilder {
 }
 
 const scalarListOps: Roster = {
-  eq: listCompare('='),
-  neq: listCompare('<>'),
-  lt: listCompare('<'),
-  lte: listCompare('<='),
-  gt: listCompare('>'),
-  gte: listCompare('>='),
-  contains: listCompare('@>'),
-  containedBy: listCompare('<@'),
-  overlap: listCompare('&&'),
+  ...noRefs({
+    eq: listCompare('='),
+    neq: listCompare('<>'),
+    lt: listCompare('<'),
+    lte: listCompare('<='),
+    gt: listCompare('>'),
+    gte: listCompare('>='),
+    contains: listCompare('@>'),
+    containedBy: listCompare('<@'),
+    overlap: listCompare('&&'),
+  }),
   length: (env, value, at) =>
     compileOps(
       {
@@ -477,6 +625,7 @@ const scalarListOps: Roster = {
         column: NUMBER_COLUMN,
         at,
         model: env.model,
+        refs: env.refs,
       },
       compareOps,
       value as Record<string, unknown>,
@@ -516,10 +665,10 @@ export function tsQuery(
     }::regconfig, ${param(ctx, at, query)})`;
 }
 
-const tsVectorOps: Roster = {
+const tsVectorOps: Roster = noRefs({
   query: (env, value, at) =>
     env.ctx.sql`${env.expr} @@ ${tsQuery(env.ctx, env.column, value, at)}`,
-};
+});
 
 // ---------------------- JSON (shape-driven) ----------------------
 
@@ -896,6 +1045,11 @@ function compileOps(
       // filtered the opposite way (specs/scalars.md: the operator is a
       // boolean).
       if (typeof value !== 'boolean') {
+        if (refKeyOf(value) !== undefined) {
+          refusedRef(env.model, [...env.at, key], {
+            refused: 'it takes true or false',
+          });
+        }
         refuse(env, [...env.at, key], 'true or false', value);
       }
       preds.push(
@@ -941,7 +1095,8 @@ function compileOps(
 /** One condition against an arbitrary expression: shorthand values mean
  * equality; operator objects dispatch through the column's family roster.
  * Shared by field conditions and HAVING's aggregate blocks. `at` is the
- * condition's path in the query. */
+ * condition's path in the query; `refs` is what a column reference in it
+ * resolves against (refs.ts#RefSite). */
 export function compileValueCondition(
   ctx: Ctx,
   expr: Fragment,
@@ -949,8 +1104,9 @@ export function compileValueCondition(
   condition: unknown,
   at: Path,
   model: string,
+  refs: RefSite,
 ): Fragment {
-  const env: OpEnv = { ctx, expr, column, at, model };
+  const env: OpEnv = { ctx, expr, column, at, model, refs };
   if (condition === null) return ctx.sql`${expr} is null`;
   if (
     typeof condition !== 'object' || condition instanceof Date ||
@@ -964,13 +1120,20 @@ export function compileValueCondition(
     );
   }
   if (column.decode === 'json') {
-    return compileJsonOperators(env, condition as Record<string, unknown>);
+    // A document's keys are its own: no reference is read inside JSON.
+    return compileJsonOperators(
+      { ...env, refs: undefined },
+      condition as Record<string, unknown>,
+    );
   }
-  return compileOps(
-    env,
-    rosterFor(column),
-    condition as Record<string, unknown>,
-  );
+  const roster = rosterFor(column);
+  if (refKeyOf(condition) !== undefined) {
+    // The equality shorthand against a column (specs/column-refs.md).
+    const eq = roster.eq;
+    if (eq === undefined) refusedRef(model, at, { refused: '' });
+    return eq(env, condition, at);
+  }
+  return compileOps(env, roster, condition as Record<string, unknown>);
 }
 
 /** One field condition; CustomSql sites pass their args into the expression
@@ -981,6 +1144,7 @@ export function compileFieldCondition(
   prop: string,
   condition: unknown,
   at: Path,
+  refs: RefSite,
 ): Fragment {
   const column = columnOf(scope.model, prop);
   const args = typeof condition === 'object' && condition !== null
@@ -993,6 +1157,7 @@ export function compileFieldCondition(
     condition,
     at,
     scope.model.key,
+    refs,
   );
 }
 
@@ -1081,6 +1246,7 @@ function countRelation(
     object === undefined ? filter : condition,
     at,
     scope.model.key,
+    { refused: '' },
   );
 }
 
@@ -1214,6 +1380,12 @@ export function compileWhere(
       if (inner !== undefined) preds.push(sql`not (${inner})`);
     } else if (key === '$sql') {
       preds.push(...rawFragments(ctx, scope, value));
+    } else if (key === '$ref' || key === '$outer' || key === '$root') {
+      throw new CosmoError(
+        `cosmo: ${scope.model.key}: \`${
+          showPath([...at, key])
+        }\`: a column reference goes in an operator's value — { col: { gt: { $ref: 'other' } } } (specs/column-refs.md)`,
+      );
     } else if (scope.model.meta.relations[key] !== undefined) {
       preds.push(
         relationPredicate(
@@ -1225,7 +1397,9 @@ export function compileWhere(
         ),
       );
     } else {
-      preds.push(compileFieldCondition(ctx, scope, key, value, [...at, key]));
+      preds.push(
+        compileFieldCondition(ctx, scope, key, value, [...at, key], { scope }),
+      );
     }
   }
   return allOf(ctx, preds);

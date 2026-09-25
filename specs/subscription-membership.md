@@ -80,12 +80,13 @@ conjunct on that table.
 
 **i18n shadow membership applies to any level whose row set and window are
 independent of the shadow** — no `where` conjunct (at any nesting), `orderBy` or
-`distinct` over a translated prop at that level. Shadow rows then only project,
-and the level's PKs bound exactly the shadow rows that can matter. A level that
-filters or orders on translated props leaves its shadow table at the floor (an
-outside parent's translation can move it into the window). The shadow table is
-one scope per model scope that reads it, so the single-scope rule applies to it
-too.
+`distinct` over a translated prop at that level; a column reference ending on
+one (`{ $ref: 'title' }`, specs/column-refs.md) counts as such a conjunct,
+wherever in the level's `where` it sits. Shadow rows then only project, and the
+level's PKs bound exactly the shadow rows that can matter. A level that filters
+or orders on translated props leaves its shadow table at the floor (an outside
+parent's translation can move it into the window). The shadow table is one scope
+per model scope that reads it, so the single-scope rule applies to it too.
 
 Values normalize with `normalizeEq` against the **child column's** meta; a value
 with no canonical form makes that hop fall back to the floor (doubt). A join

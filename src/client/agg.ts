@@ -327,12 +327,17 @@ function compileHaving(
             condition,
             [...at, key, name],
             scope.model.key,
+            { refused: '' },
           ),
         );
       }
     } else {
       groupedOnly(scope, by, key, [...at, key]);
-      preds.push(compileFieldCondition(ctx, scope, key, value, [...at, key]));
+      preds.push(
+        compileFieldCondition(ctx, scope, key, value, [...at, key], {
+          refused: '',
+        }),
+      );
     }
   }
   return allOf(ctx, preds);
