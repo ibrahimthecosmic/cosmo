@@ -34,6 +34,22 @@ text fixed on the way: `errors.md`'s future-work section held only a built item
 `mutations.md` — `NotFoundError` and `UniqueViolationError` answered it long
 ago.
 
+A second pass the same day swept the rest of the specs for softer deferral
+wording ("later", "own spec if wanted", "additive later"). Closed: the
+server-side replica wait (`read-replicas.md` — Postgres 19 does ship one,
+`WAIT FOR LSN`, probed on 19beta1; polling stays, because a wait holds a pool
+connection per waiter where the shared poll is one statement per replica per
+interval, and the floor is 13), trigram similarity (`full-text-search.md` —
+`docs/raw-sql.md` already spells `%` and `similarity()` through `$sql`), and a
+programmatic migrate API (`migrations.md` — a test suite runs the CLI as a
+subprocess, as `docs/testing.md` shows). Stale rows fixed in
+`subscription-index.md` (dynamic membership is built), `relay.md` (HA is no
+longer the supervisor's job) and `enums.md` (its Decisions row still said "cheap
+to add later"). And the README's Deno CLI spelling, which CI had never run, is
+now a step in the example job (`deno run -A npm:cosmo generate
+--check`, checked
+first on upstream Deno 2.9.7).
+
 What stays parked, each with its reopen condition in its spec: the warm mirror
 standby (`relay-ha.md`), a shared store and a relay-hosted cache, the snapshot
 refinement of admission and admitting replica reads (`read-cache.md`), and the

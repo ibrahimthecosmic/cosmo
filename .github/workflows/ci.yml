@@ -233,6 +233,12 @@ jobs:
           pnpm run check
           deno task check
 
+      # The README's Deno spelling of the CLI. Every other step runs it through
+      # `pnpm exec`; this is the one that proves `npm:cosmo` resolves the
+      # installed package's built bin on upstream Deno.
+      - name: CLI on Deno
+        run: deno run -A npm:cosmo generate --check
+
       # `cosmo seed` runs src/seed.ts against a client it builds from the
       # config — the installed package's CLI, not the repo's source.
       - name: Seed

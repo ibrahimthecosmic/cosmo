@@ -45,7 +45,14 @@ Decided by interview on 2026-09-04 (ledger: `plans/implementation-state.md`).
 - **No programmatic API and no `createClient` hook.** Migrations run from the
   CLI, by an operator or a deploy step. Applying schema changes from an app's
   boot path with N instances racing is exactly the failure mode the ledger PK
-  guard turns into an error rather than a feature.
+  guard turns into an error rather than a feature. _Closed 2026-09-25_ (the
+  Decisions table had called the API "additive later"): the functions exist
+  inside the CLI and stay unexported, because the one caller outside a deploy
+  step — a test suite migrating its scratch database — is served by the CLI as a
+  subprocess, which is what `docs/testing.md` shows
+  (`cosmo migrate --url …
+  --no-pull`), and an export would put a second,
+  semver-bound surface on an operator action.
 - **No partial apply (`--to <file>`)**, no seeds, no JS/TS migration files, no
   multiple directories, no schema-qualified ledger table, no `status --json`.
   _Closed 2026-09-25_ as non-goals rather than deferrals: seeds are `cosmo seed`
@@ -228,7 +235,7 @@ baseline", exit 0.
 | Decision             | Choice                                                                                 | Why                                                                                                                                                                                                          |
 | -------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Source of truth      | Hand-written SQL files; DB follows; `pull` follows DB                                  | Keeps `cli.md`'s DB-owns-structure model intact; no diff engine to trust; Postgres features (partial indexes, generated columns, PostGIS) need no cosmo vocabulary.                                          |
-| Surface              | CLI only (`migrate`, `status`, `new`, `baseline`)                                      | Schema changes are an operator action; a boot-time hook multiplies runners (see race guard). Programmatic API is additive later.                                                                             |
+| Surface              | CLI only (`migrate`, `status`, `new`, `baseline`)                                      | Schema changes are an operator action; a boot-time hook multiplies runners (see race guard). No programmatic API (Non-goals).                                                                                |
 | After apply          | Auto `pull`, publication reconcile, then report `generate --check`; exit 0 on drift    | The base file must follow the DB immediately; a recreated table must be published again before the apps notice; the artifact needs entry-file judgment, so it is reported, not forced. `--no-pull` opts out. |
 | File naming          | `YYYYMMDDHHMMSS_slug.sql`, lexical order, up-only                                      | Parallel branches rarely collide; sequential integers renumber at every merge. No downs — forward-fix.                                                                                                       |
 | Transactions         | One per file with the ledger row inside; `-- cosmo: no-transaction` opt-out            | Failure leaves nothing behind. Concurrent-index statements reject transaction blocks, hence the explicit opt-out with its documented risk.                                                                   |

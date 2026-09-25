@@ -44,8 +44,13 @@ payloads, or `omit`.
   per-query option.
 - **No headline/snippet surface** (`ts_headline`) — a computed, parameterized
   _result_ value, exactly the `CustomSql` shape (`custom-columns.md`).
-- **No trigram similarity** (`pg_trgm`) — a different feature, own spec if
-  wanted.
+- **No trigram similarity** (`pg_trgm`) — a different feature, and _closed
+  2026-09-25_ without a spec of its own: the raw-SQL surface already spells it.
+  `where.$sql` takes `${col('title')} % ${term}` or a `similarity(…) > x`
+  threshold, `orderBy.$sql` ranks by `similarity(…)` (`raw-sql.md`), and a
+  `CustomSql` column returns the score as a value — `docs/raw-sql.md` shows the
+  first two, type-checked. A typed operator would add only a name for `%`, and
+  the index it needs (`gin_trgm_ops`) is a migration either way.
 - **No selecting rank as a value** — `CustomSql` territory, same as headline.
 
 ## Approach
