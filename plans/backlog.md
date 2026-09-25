@@ -153,29 +153,53 @@ comes after the milestones.
   8.3K; the list kit is +1.7K on any list filter). Guide: "Lists, ranges,
   PostGIS, vectors and search", "Order operands".
 
-### B100 — a FULL-identity update marks every live query reading a structured column (found 2026-09-26)
+### B100 — a FULL-identity update marked every live query reading a structured column (found and landed 2026-09-26)
 
 - **Seen:** building B99 stage 5. A live `booking.findMany` whose `where` reads
   only `period` (a `tstzrange`), with `REPLICA IDENTITY FULL` on the table:
-  `update bookings set seat = seat + 1` marks the subscription and re-reads it
-  (`$metrics().live.marks` +1), though `seat` is neither filtered nor projected.
-  Constants reproduce it; references are not involved. No wrong data — the
-  re-read returns the same rows and emits nothing — only a wasted refresh per
-  update.
-- **Why:** level 2 (`matcher.ts`, "the columns that verifiably changed")
-  compares each column's old and new image through `footprint.ts#normalizeEq`,
-  which has a canonical form for numbers, text, uuids, booleans, dates and enums
-  only. Every other family — ranges, geometry, geography, vectors, lists, json,
-  bytes, interval, Opaque — returns `undefined`, `valueChanged` reads that as
-  "changed", so every update of such a table touches those columns, and any
-  subscription reading one is a candidate.
-- **Candidate fix:** a change test separate from the equality key: two images
-  whose wire values are identical (same text, or deep-equal decoded carriers)
-  are unchanged, which is sound for every family — an equal value never
-  under-invalidates; only "different text, equal value" stays a doubt. Measure
-  it in `bench/` (the matcher's per-change cost grows by a comparison per
-  column) and pin it with a unit test per family plus the live e2e's "never
-  marked" assertion (dropped from `refs_structured_test.ts` for now).
+  `update bookings set seat = seat + 1` marked the subscription and re-read it,
+  though `seat` is neither filtered nor projected. No wrong data, only a wasted
+  refresh per update.
+- **Why:** level 2 (`matcher.ts#valueChanged`) compared the two images through
+  `footprint.ts#normalizeEq`, which has a canonical form for the scalar families
+  only; every range, geometry, vector, list, json, bytes, interval or Opaque
+  column counted as changed on every update.
+- **Landed:** a change test of its own, `matcher.ts#sameImage`, over the decoded
+  carriers: text compares exactly in every family (the driver leaves numeric,
+  int8, ranges, geometry, vectors, intervals and opaque unparsed, and equal
+  output text is one value), numbers only in the number families, bytes byte by
+  byte, lists element by element, `jsonb` structurally (key order kept, numbers
+  doubtful — a JSON parse merges `1.0` and `1`, which `#>>` tells apart), a
+  parsed `json` never. Unknown carriers and differing kinds are changed. **Also
+  closed a real under-invalidation it found:** the old test merged numeric
+  values through `Number` (`'1.00000000000000001'` and `'1'` were "unchanged",
+  so a `gt` filter could go stale); numeric now compares by text. Pins: a
+  per-family unit test in `matcher_test.ts` (the old "'5' vs 5 is unchanged" pin
+  now reads differing carriers as doubt), and `refs_structured_test.ts`'s live
+  step asserts "never marked" again, on PG 18 and 13 (it fails without the fix).
+  Cost (`bench/live_bench.ts`, new `level 2` group): the structured row is ≈1.1
+  µs either way — now it actually drops the reader — and the scalar path halved
+  (≈890 → ≈430 ns), exact text being cheaper than `Number`/`BigInt` parsing.
+  Spec: `subscriptions.md` "Update", level 2.
+
+### B101 — level 2 compares a `Date` to the millisecond (found 2026-09-26)
+
+- **Seen:** designing B100. The driver parses `timestamp` / `timestamptz` into a
+  JS `Date`, dropping microseconds; level 2 compares the two images'
+  `getTime()`. An update that moves a timestamp by less than a millisecond is
+  "verifiably unchanged", so a subscription filtering on it at sub-ms
+  granularity (`gt` a value between the two), or ordering by it with a tie at
+  the millisecond, is dropped though its result may move: under-invalidation.
+  Pre-existing (the old `normalizeEq` compare did the same); kept in B100 by
+  decision, since treating every timestamp as changed would mark every
+  `created_at` reader on every FULL update.
+- **Candidate fix:** compare the wire text, not the parsed carrier. The relay
+  already has the text before `parseRow`; the app's direct path gets values from
+  the fork already parsed, so the fork would have to hand the raw text beside
+  the parsed value for the date OIDs (1114/1184), or the engine subscribes
+  `subscribe_raw` and parses itself as the relay path does. Either also lets
+  `jsonb` numbers compare exactly. Pin: a unit case with two images 1 µs apart,
+  and a live e2e with a sub-ms `gt` filter.
 
 ## Future-work sections, closed out (assessment 2026-09-25)
 

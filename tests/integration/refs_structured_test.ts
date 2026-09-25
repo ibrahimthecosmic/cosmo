@@ -418,14 +418,20 @@ test('column references in the structured families', async (t) => {
             }
             await sleep(300);
             assertSame(ids(events.at(-1).data), ['1', '2'], 'moved in');
-            // A column neither the predicate nor the projection reads: no new
-            // data. (The subscription is still marked and re-read: a range
-            // column has no canonical form, so level 2 cannot prove it
-            // unchanged on a FULL update — backlog B100.)
+            // A column neither the predicate nor the projection reads: level
+            // 2 proves the range columns unchanged on the FULL update (equal
+            // text is one value — backlog B100), so the subscription is never
+            // even marked. The change counter proves the update arrived.
             const settled = events.length;
+            const { changes, marks } = client.$metrics().live;
             await admin`update bookings set seat = seat + 1`;
-            await sleep(1500);
+            for (let n = 0; client.$metrics().live.changes === changes; n++) {
+              assert(n < 100, 'the update never arrived');
+              await sleep(50);
+            }
+            await sleep(300);
             assertSame(events.length, settled, 'no refresh');
+            assertSame(client.$metrics().live.marks - marks, 0, 'never marked');
             sub.destroy();
           },
         );
