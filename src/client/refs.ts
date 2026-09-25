@@ -32,10 +32,11 @@ import type { RuntimeModel } from './schema.ts';
 type Rec = Record<string, unknown>;
 
 /** What a position does with a reference: `scope` is the row `$ref` starts
- * from; `refused` keeps the keys reserved in a position that takes none — a
- * unique selector, a cursor — so a reference-shaped value is refused by
- * name instead of stringified into a parameter. JSON positions pass no site
- * at all: there the keys are a document's own. */
+ * from, and its chain holds the `$outer` and `$root` rows; `refused` keeps
+ * the keys reserved in a position that takes none — a unique selector, a
+ * cursor — so a reference-shaped value is refused by name instead of
+ * stringified into a parameter. JSON positions pass no site at all: there
+ * the keys are a document's own. */
 export type RefSite = { scope: Scope } | { refused: string };
 
 /** A reference as written, checked for shape. */
@@ -206,14 +207,14 @@ function hopOf(
     refuse(
       model,
       at,
-      `references '${ref.path}': '${segment}' is a polymorphic relation of ${current.key} — its target depends on the row; filter through \`${segment}: { … }\` instead`,
+      `references '${ref.path}': '${segment}' is a polymorphic relation of ${current.key} — its target depends on the row; filter through \`${segment}: { … }\` and name this row there with \`$outer\``,
     );
   }
   if (relation.kind === 'hasMany' || relation.kind === 'hasManyThrough') {
     refuse(
       model,
       at,
-      `references '${ref.path}': '${segment}' is a to-many relation of ${current.key} — a list has no single value; filter through \`${segment}: { some: … }\` instead`,
+      `references '${ref.path}': '${segment}' is a to-many relation of ${current.key} — a list has no single value; filter through \`${segment}: { some: … }\` and name this row there with \`$outer\``,
     );
   }
   return relation;
@@ -279,18 +280,10 @@ export function resolveRef(
   want: string,
   model: string,
 ): Fragment {
-  if (ref.key !== '$ref') {
-    refuse(
-      model,
-      at,
-      ref.key === '$outer'
-        ? 'references the enclosing row with `$outer`, which this position does not have'
-        : 'references the top row with `$root`, which this position does not have — here that row is `$ref`',
-    );
-  }
+  const base = baseOf(scope, ref, at, model);
   const segments = ref.path.split('.');
   const hops: RelationMeta[] = [];
-  let current = scope.model;
+  let current = base.model;
   for (const segment of segments.slice(0, -1)) {
     const relation = hopOf(model, at, ref, current, segment);
     hops.push(relation);
@@ -319,8 +312,37 @@ export function resolveRef(
     );
   }
   return hops.length === 0
-    ? colRef(ctx, scope, last)
-    : hop(ctx, scope, hops, last);
+    ? colRef(ctx, base, last)
+    : hop(ctx, base, hops, last);
+}
+
+/** The row a reference starts from (specs/column-refs.md "Which row"):
+ * `$ref` the condition's own, `$outer` the one enclosing it, `$root` the top
+ * of the `where` tree — refused where the chain has no such row, saying
+ * which rows there are. */
+function baseOf(
+  scope: Scope,
+  ref: ColumnRefValue,
+  at: Path,
+  model: string,
+): Scope {
+  if (ref.key === '$ref') return scope;
+  if (ref.key === '$outer') {
+    if (scope.outer !== undefined) return scope.outer;
+    refuse(
+      model,
+      at,
+      "references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where`",
+    );
+  }
+  if (scope.root !== undefined) return scope.root;
+  refuse(
+    model,
+    at,
+    `references the top row with \`$root\`, but this is the top of the \`where\` — here that row is \`$ref\`${
+      scope.outer === undefined ? '' : ', and the row enclosing it is `$outer`'
+    }`,
+  );
 }
 
 /** `(select <value> from <target> where <join> and <visible> limit 1)`,

@@ -124,10 +124,13 @@ export type RawPredicate<Model> =
   | RawFragment<Model>
   | { expr: RawFragment<Model>; reads: readonly string[] };
 
-export type LogicalOperator<Model> = {
-  AND?: Where<Model>[] | Where<Model>;
-  OR?: Where<Model>[] | Where<Model>;
-  NOT?: Where<Model>;
+export type LogicalOperator<
+  Model,
+  S extends RefScope = TopScope<Model>,
+> = {
+  AND?: WhereIn<Model, S>[] | WhereIn<Model, S>;
+  OR?: WhereIn<Model, S>[] | WhereIn<Model, S>;
+  NOT?: WhereIn<Model, S>;
   /** Raw predicate(s), ANDed with the rest (specs/raw-sql.md). */
   $sql?: RawPredicate<Model> | RawPredicate<Model>[];
 };
@@ -136,20 +139,28 @@ export type LogicalOperator<Model> = {
 // "exactly n"; the operator form takes the number operators, an inner
 // `where` so only matching related rows count, and the counted relation's
 // soft-delete flags. A count is never null and needs no nested logic — the
-// parent filter's AND/OR/NOT do that — so those keys are omitted.
-export type RelationCountFilter<Model> =
+// parent filter's AND/OR/NOT do that — so those keys are omitted. `S` is the
+// counted rows' scope: the owner row is their `$outer`.
+export type RelationCountFilter<
+  Model,
+  S extends RefScope = TopScope<Model>,
+> =
   | number
   | (
     & Omit<NumberOperators<number>, 'isNull' | 'AND' | 'OR' | 'NOT'>
-    & { where?: Where<Model> }
+    & { where?: WhereIn<Model, S> }
     & DeletedFilter<Model>
   );
 
-export type ArrayRelationOperator<Model> = {
-  some?: Where<Model>;
-  none?: Where<Model>;
-  every?: Where<Model>;
-  _count?: RelationCountFilter<Model>;
+// `S` is the related rows' scope (specs/column-refs.md "Which row").
+export type ArrayRelationOperator<
+  Model,
+  S extends RefScope = TopScope<Model>,
+> = {
+  some?: WhereIn<Model, S>;
+  none?: WhereIn<Model, S>;
+  every?: WhereIn<Model, S>;
+  _count?: RelationCountFilter<Model, S>;
 };
 
 // ---------------------- Selection -------------------------
@@ -162,8 +173,9 @@ export type ArrayRelationOperator<Model> = {
 export type CountSelect<Model, _RelPart = RelationPart<Model>> = {
   [
     Key in keyof _RelPart as _RelPart[Key] extends Array<unknown> ? Key : never
-  ]?: _RelPart[Key] extends Array<infer Ref>
-    ? true | ({ where: Where<Ref> } & DeletedFilter<Ref>)
+  ]?: _RelPart[Key] extends Array<infer Ref> ?
+      | true
+      | ({ where: WhereIn<Ref, EmbedScope<Ref, Model>> } & DeletedFilter<Ref>)
     : never;
 };
 
@@ -177,9 +189,10 @@ export type CountArg<Model> = true | { select: CountSelect<Model> };
 // (specs/pagination.md). `subscribe` is top-level-only too — the embed
 // inherits FindOneQuery's knob but nothing consumes it nested, so it's
 // tombstoned (rejected, not ignored).
-type NestedManyRead<Ref> =
+// Its `where` names the parent row as `$outer` (specs/column-refs.md).
+type NestedManyRead<Ref, Parent> =
   & SelectOmitInclude<Ref>
-  & OffsetFindManyQuery<Ref>
+  & OffsetFindManyQuery<Ref, string, false, EmbedScope<Ref, Parent>>
   & { subscribe?: never };
 
 export type Select<Model> =
@@ -196,7 +209,7 @@ export type Select<Model> =
       : NonNullable<Model[Key]> extends CustomSqlTag<infer A>
         ? ([A] extends [never] ? true : { args: A })
       : Model[Key] extends Scalar ? true
-      : Model[Key] extends Array<infer T> ? NestedManyRead<T> | true
+      : Model[Key] extends Array<infer T> ? NestedManyRead<T, Model> | true
       : NonNullable<Unwrap<Model[Key]>> extends infer Ref
         ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | true
       : never;
@@ -210,7 +223,7 @@ export type Select<Model> =
 export type Include<Model> =
   & {
     [Key in RelationKey<Model>]?: Model[Key] extends Array<infer T>
-      ? NestedManyRead<T> | true
+      ? NestedManyRead<T, Model> | true
       : NonNullable<Unwrap<Model[Key]>> extends infer Ref
         ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | true
       : never;
@@ -374,16 +387,47 @@ export type RefPath<Model, C, Depth extends 0[] = []> =
       }[keyof Hops & string]
     : never);
 
-/** The rows a reference may start from at one point of a `where` tree:
- * `$ref` the row the condition is on. */
+/** The rows a reference may start from at one point of a `where` tree
+ * (specs/column-refs.md "Which row"): `$ref` the row the condition is on,
+ * `$outer` the row one level out, `$root` the row the tree filters at its
+ * top — `never` where there is no such row. */
 export type RefScope = { self: unknown; outer: unknown; root: unknown };
-type TopScope<Model> = { self: Model; outer: never; root: never };
+export type TopScope<Model> = { self: Model; outer: never; root: never };
+
+/** One level into a relation filter from `S`, whose row is `Model`: the
+ * related row is `$ref`, `Model` is `$outer`, and the tree's top stays
+ * `$root` — `Model` itself when `S` is that top. A position without
+ * references (`S = never`) stays without them. */
+type Into<S extends RefScope, Target, Model> = [S] extends [never] ? never
+  : {
+    self: Target;
+    outer: Model;
+    root: [S['root']] extends [never] ? Model : S['root'];
+  };
+
+/** An include's or a `_count` select's `where`: its rows are the top of
+ * their own tree, their parent the row one level out. */
+type EmbedScope<Target, Parent> = {
+  self: Target;
+  outer: Parent;
+  root: never;
+};
+
+/** One key's arm of a reference: `never` without a row to start from or a
+ * path reaching the class. The other two keys are blocked, so a reference
+ * carries exactly one. */
+type RefArm<Key extends RefKeyName, Model, C> = [Model] extends [never] ? never
+  : RefPath<Model, C> extends infer Path ? [Path] extends [never] ? never
+    : { [K in Key]: Path } & { [K in Exclude<RefKeyName, Key>]?: never }
+  : never;
+type RefKeyName = '$ref' | '$outer' | '$root';
 
 /** A reference operand of class `C` in scope `S`; `never` when no path
- * reaches that class, so the operand does not appear at all. */
-export type ColumnRef<S extends RefScope, C> = RefPath<S['self'], C> extends
-  infer Path ? [Path] extends [never] ? never : { $ref: Path }
-  : never;
+ * reaches that class from any row, so the operand does not appear at all. */
+export type ColumnRef<S extends RefScope, C> =
+  | RefArm<'$ref', S['self'], C>
+  | RefArm<'$outer', S['outer'], C>
+  | RefArm<'$root', S['root'], C>;
 
 /** The operand kit of one column class (operators.ts#RefKit); `NoRefs` when
  * the position takes none (`S = never`) or the column has no class. The
@@ -527,8 +571,9 @@ export type WhereCondition<
           | Date
           | string
           | Kit<S, 'date'>['eq']
-      : T extends Array<infer Type> ? ArrayRelationOperator<Type>
-      : Where<NonNullable<U>> | null
+      : T extends Array<infer Type>
+        ? ArrayRelationOperator<Type, Into<S, Type, Model>>
+      : WhereIn<NonNullable<U>, Into<S, NonNullable<U>, Model>> | null
     : never
     : never;
 };
@@ -567,8 +612,14 @@ export type UniqueWhere<Model> =
     : never);
 
 export type Where<Model, Unique = false> = Unique extends false
-  ? WhereCondition<Model> & LogicalOperator<Model>
+  ? WhereIn<Model, TopScope<Model>>
   : UniqueWhere<Model>;
+
+/** A `where` object at one point of its tree: `S` says which rows its
+ * references start from (specs/column-refs.md "Which row"). */
+export type WhereIn<Model, S extends RefScope> =
+  & WhereCondition<Model, S>
+  & LogicalOperator<Model, S>;
 
 // ---------------------- Having (specs/aggregates.md) ----------------------
 

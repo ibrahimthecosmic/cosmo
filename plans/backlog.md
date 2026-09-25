@@ -12,7 +12,7 @@ comes after the milestones.
 
 ## Column references (requested 2026-09-25)
 
-### B99 — a filter cannot compare two columns (specified 2026-09-25; stage 1 of 5 built)
+### B99 — a filter cannot compare two columns (specified 2026-09-25; stages 1–2 of 5 built)
 
 - **Seen:** asked for directly — Prisma's field references
   (`prisma.product.fields.cost`) compare two columns of one row in `where`, and
@@ -56,9 +56,31 @@ comes after the milestones.
   ceilings reset with that reason (`bench/README.md`). A bare `Unwrap<EnumTag>`
   never terminates (TS2589 through the conditional tail count), found and
   guarded on the way; `Unwrap` itself is unchanged.
-- **Next:** stage 2, `$outer` / `$root` — the scope chain
-  (`specs/column-refs.md` § The scope chain), `Into` through `WhereIn`,
-  `NestedManyRead`, `CountSelect`; then stages 3–5.
+- **Stage 2 built (2026-09-25, branch `column-refs-2`):** `$outer` / `$root` —
+  `Scope` carries `outer` / `root`, set by `where.ts#enclose` (`some` / `none` /
+  `every`, to-one filters, each polymorphic arm, the `_count` filter's `where`)
+  and by the to-many include and `_count` select laterals (the parent as
+  `$outer`, no `$root`); `refs.ts#baseOf` picks the base row and refuses a
+  missing one saying which rows exist. A nested write's `where` and a bulk
+  mutation's top have none (`$outer` in writes stays deferred). The to-many and
+  polymorphic hop refusals now point at `$outer`. The footprint needed nothing
+  new: `colRef` records in the region the reference sits in (an include's
+  `$outer` reads the parent's column for shape only — pinned), and the shadow
+  rule already reads references at any depth. Types: `RefArm` per key (the other
+  two keys blocked), `Into` / `EmbedScope`, `WhereIn<Model, S>` (exported) under
+  `Where`, scoped `LogicalOperator` / `ArrayRelationOperator` /
+  `RelationCountFilter`, `NestedManyRead<T, Parent>` through a scope parameter
+  on `FindOneQuery` / `OffsetFindManyQuery`, `CountSelect`'s `where`. Pins: unit
+  (every site, `$root` depth, translated `$outer`, the refusals, footprint
+  regions), type-tests stage 2 section, e2e (each position against hand-written
+  SQL; live: an `$outer` column write moves a row out of a relation filter and
+  re-shapes an include). Cost: stage 1 pins +2.1% under the scoped types, +3.9%
+  with the new pins; existing `bench:types` steps flat; new step "a where with
+  $outer / $root" 12.8K (ceiling 14K). Guide: `docs/column-references.md` "The
+  enclosing row".
+- **Next:** stage 3, counts and groups — `_count` filter operands (the owner
+  row's scope, `Kit<S, 'numeric'>`) and `having` references (`by` columns and
+  aggregate paths); then stages 4–5.
 
 ## Future-work sections, closed out (assessment 2026-09-25)
 

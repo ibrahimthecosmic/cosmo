@@ -709,6 +709,8 @@ function countLateral(
     relation.target,
     !(embedded.has(prop) && sharesEmbedScope(relation)),
   );
+  // The counted rows' `where` names the counting row as `$outer`.
+  target.outer = scope;
   const filter = arg === true ? undefined : arg as Rec;
   const preds: Fragment[] = [joined];
   const softDelete = softDeletePredicate(ctx, target, filter ?? {});
@@ -888,6 +890,10 @@ function buildRelationValue(
     relation,
     relation.target,
   );
+  // The embed's `where` names its parent row as `$outer`
+  // (specs/column-refs.md "The scope chain"); the parent's FROM is assembled
+  // after its projection, so a translated prop read here has its lateral.
+  target.outer = parent;
   const core = buildLevelCore(ctx, target, query, 'json', at, from, [joined]);
   const alias = nextAlias(ctx, 'r');
   const order = core.orderAliases.length === 0

@@ -1163,6 +1163,14 @@ export function compileFieldCondition(
 
 // ---------------------- relation predicates ----------------------
 
+/** A relation filter's rows see the row enclosing them as `$outer` and the
+ * top of the `where` tree as `$root` (specs/column-refs.md "The scope
+ * chain"). */
+function enclose(target: Scope, scope: Scope): void {
+  target.outer = scope;
+  target.root = scope.root ?? scope;
+}
+
 function existsRelation(
   ctx: Ctx,
   scope: Scope,
@@ -1179,6 +1187,7 @@ function existsRelation(
     relation,
     targetKey,
   );
+  enclose(target, scope);
   const preds: Fragment[] = [joined];
   const softDelete = softDeletePredicate(ctx, target, {});
   if (softDelete !== undefined) preds.push(softDelete);
@@ -1221,6 +1230,7 @@ function countRelation(
     relation,
     relation.target,
   );
+  enclose(target, scope);
   const preds: Fragment[] = [joined];
   const softDelete = softDeletePredicate(ctx, target, {
     withDeleted,

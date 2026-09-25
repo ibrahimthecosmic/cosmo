@@ -84,8 +84,93 @@ It compiles to a correlated subquery per hop, inside the one statement:
 ```
 
 The types offer paths of up to two hops. A to-many relation is no hop — a list
-has no single value; compare inside `Comments: { some: … }` instead — and
-neither is a polymorphic one, whose target depends on the row.
+has no single value; compare inside `Comments: { some: … }` with
+[`$outer`](#the-enclosing-row-outer-and-root) instead — and neither is a
+polymorphic one, whose target depends on the row.
+
+## The enclosing row: `$outer` and `$root`
+
+Inside a relation filter, `$ref` is the related row. Two more keys name the rows
+around it:
+
+- **`$outer`** — the row one level out: the row a relation filter sits on
+  (`some`, `none`, `every`, a to-one filter, each polymorphic arm, a `_count`
+  filter's `where`), or the parent row of an include's `where`;
+- **`$root`** — the row the `where` filters at its top level, however deep the
+  reference sits.
+
+```ts
+// Posts their own author commented on.
+await client.post.findMany({
+  where: { Comments: { some: { authorId: { eq: { $outer: 'authorId' } } } } },
+});
+// exists (select 1 from comments c where c.post_id = p.id
+//            and c.author_id = p.author_id)
+
+// Posts with a comment by someone who signed up after the post went out.
+// Inside `Author` the outer row is the comment — `$root` is the post.
+await client.post.findMany({
+  where: {
+    Comments: {
+      some: { Author: { createdAt: { gt: { $root: 'publishedAt' } } } },
+    },
+  },
+});
+
+// Posts the author replied to at least twice.
+await client.post.findMany({
+  where: {
+    Comments: {
+      _count: { where: { authorId: { $outer: 'authorId' } }, gte: 2 },
+    },
+  },
+});
+```
+
+An include's `where`, and a `_count` select's, name their parent row as
+`$outer`, and are the top of their own tree — inside a relation filter there,
+`$root` is the included row, never the query's:
+
+```ts
+// Each post, with only its author's own comments.
+await client.post.findMany({
+  include: {
+    Comments: { where: { authorId: { eq: { $outer: 'authorId' } } } },
+    _count: {
+      select: {
+        Comments: { where: { authorId: { neq: { $outer: 'authorId' } } } },
+      },
+    },
+  },
+});
+```
+
+A path from `$outer` or `$root` reaches through to-one relations like any other
+(`{ $outer: 'Author.createdAt' }`), and a translated column of the outer row
+reads in the query's `lang`. Where there is no such row, the reference is a
+compile error — and a runtime refusal that says which rows exist there:
+
+```ts
+await client.post.findMany({
+  where: {
+    // @ts-expect-error no row encloses a where's top
+    authorId: { eq: { $outer: 'authorId' } },
+  },
+});
+await client.post.findMany({
+  include: {
+    Comments: {
+      where: {
+        // @ts-expect-error an include's where is the top of its own tree
+        authorId: { eq: { $root: 'authorId' } },
+      },
+    },
+  },
+});
+```
+
+A nested write's `where` has no outer row either: `$outer` in writes is deferred
+([the spec](../specs/column-refs.md#deferred)).
 
 ## Which columns can meet
 
@@ -177,8 +262,8 @@ in neither `P` nor `NOT P` — the behavior nullable columns already have.
 ## Where references go
 
 References go in a `where`: the query's own, a relation filter's, an include's,
-and the `where` of `updateMany`, `deleteMany` and the other bulk verbs. They do
-not go where a position names one row or one value:
+a `_count` select's, and the `where` of `updateMany`, `deleteMany` and the other
+bulk verbs. They do not go where a position names one row or one value:
 
 ```ts
 await client.comment.updateMany({
@@ -204,9 +289,11 @@ refused at runtime by name, never bound as a parameter.
 A reference is a read like any other: both columns join the subscription's
 footprint, and each hop's table joins it as one more table the predicate reads.
 An update to either column, or to a hop target's key or column, refreshes the
-query; an update to a column nothing reads does not. A reference to a translated
-column counts as reading the shadow table, so a translation written for a row
-outside the result can still move that row in
+query; an update to a column nothing reads does not. An `$outer` in an include's
+`where` reads the parent's column for the included rows' shape: an update to it
+re-shapes the include without being counted as moving a parent row. A reference
+to a translated column counts as reading the shadow table, so a translation
+written for a row outside the result can still move that row in
 ([live queries](live-queries.md#what-triggers-a-refresh)).
 
 In the [statement cache](../specs/statement-cache.md) a reference is part of the

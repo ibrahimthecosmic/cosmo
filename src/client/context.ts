@@ -71,6 +71,13 @@ export interface Scope {
   /** Set when the model is translated; `used` flips when a shadow-resident
    * column is referenced, which is what makes the lateral join appear. */
   i18n?: { alias: string; used: boolean };
+  /** The rows a column reference may start from beside this one
+   * (specs/column-refs.md "The scope chain"): `outer` is the row one level
+   * out — the row enclosing a relation filter, or the parent of an include's
+   * or a `_count` select's `where`; `root` is the row the enclosing `where`
+   * filters at its top level, set below that top only. */
+  outer?: Scope;
+  root?: Scope;
 }
 
 // ---------------------- values and shape (specs/statement-cache.md) --------
