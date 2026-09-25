@@ -32,32 +32,33 @@ ceilings in the same commit.
 
 ## What it measures, and which claim it answers
 
-| File               | Group                     | Claim                                                                                                                      |
-| ------------------ | ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `compile_bench.ts` | `compile`                 | `query-compilation.md` — one statement per query, whatever the include depth. This is what depth costs.                    |
-|                    | `cache`                   | `statement-cache.md` — a hit is several times cheaper than the compile it replaces.                                        |
-|                    | `footprint`               | `subscriptions.md` — the footprint walk rides along with a live compile.                                                   |
-| `decode_bench.ts`  | `decode`                  | The per-row decode, by shape.                                                                                              |
-|                    | `share`                   | `read-cache.md` — decode-per-consumer against the per-rider `structuredClone` B27 removed.                                 |
-|                    | `carrier`                 | What one copy costs by carrier kind — `structuredClone` against the `copyShared` that replaced it (B42).                   |
-|                    | `suppress`                | `subscription-index.md` — "unchanged rows cost one hash, not N decodes", against what an emit really costs.                |
-|                    | `hash`                    | The hash folded in place against the serialize-then-fold it replaced (**B45**).                                            |
-| `live_bench.ts`    | `route`                   | `subscription-index.md` — the trie is a pre-filter. This is what it buys, at three population sizes.                       |
-|                    | `match`                   | The exact recheck, by change kind.                                                                                         |
-|                    | `maintain`                | `subscription-membership.md` — a membership resync is a branch edit, not a rebuild.                                        |
-| `relay_bench.ts`   | `fanout`                  | `relay.md` — the stream is decoded once and fanned out.                                                                    |
-|                    | `mode`                    | `relay-matching.md` — what the relay pays to match on the apps' behalf.                                                    |
-|                    | `dedup`                   | `relay-matching.md` — "N instances of one query cost one match".                                                           |
-| `sizes.ts`         | Registrations             | `relay-matching.md`, `relay-membership.md` — the dictionary that lost, and the **B43** delta that shipped.                 |
-|                    | Frames per transaction    | `relay-matching.md` — relay-side coalescing, "the saving is frames, not matching".                                         |
-|                    | Exposure marks            | `relay-membership.md` — suppressing exposure marks: what the frame an unexposed app drops costs.                           |
-|                    | Read-cache entries        | `read-cache.md` — the 437× spread that opened **B44**, and the calibration of the `maxBytes` estimator.                    |
-|                    | …, by carrier             | The same, one carrier kind at a time: where serialized size stops being a proxy at all.                                    |
-| `types.ts`         | `createClient`            | **B75** — the registry checked against `ModelsCombined`, and `ScalarsOption`: linear, once per program.                    |
-|                    | `first query`             | `i18n.md` "lang reach" — the closure behind `lang`: skipped when nothing is translated (**B73**), an index read (**B74**). |
-|                    | `include the hub`         | **B74** — retargeting a model's N relations: N structural scans of N, then N index reads.                                  |
-|                    | `three more queries`      | What each further query costs once the registry is resolved.                                                               |
-|                    | `a where with references` | **B99** — `column-refs.md`: a two-hop `$ref`, whose paths walk each model's to-one relations.                              |
+| File               | Group                         | Claim                                                                                                                      |
+| ------------------ | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `compile_bench.ts` | `compile`                     | `query-compilation.md` — one statement per query, whatever the include depth. This is what depth costs.                    |
+|                    | `cache`                       | `statement-cache.md` — a hit is several times cheaper than the compile it replaces.                                        |
+|                    | `footprint`                   | `subscriptions.md` — the footprint walk rides along with a live compile.                                                   |
+| `decode_bench.ts`  | `decode`                      | The per-row decode, by shape.                                                                                              |
+|                    | `share`                       | `read-cache.md` — decode-per-consumer against the per-rider `structuredClone` B27 removed.                                 |
+|                    | `carrier`                     | What one copy costs by carrier kind — `structuredClone` against the `copyShared` that replaced it (B42).                   |
+|                    | `suppress`                    | `subscription-index.md` — "unchanged rows cost one hash, not N decodes", against what an emit really costs.                |
+|                    | `hash`                        | The hash folded in place against the serialize-then-fold it replaced (**B45**).                                            |
+| `live_bench.ts`    | `route`                       | `subscription-index.md` — the trie is a pre-filter. This is what it buys, at three population sizes.                       |
+|                    | `match`                       | The exact recheck, by change kind.                                                                                         |
+|                    | `maintain`                    | `subscription-membership.md` — a membership resync is a branch edit, not a rebuild.                                        |
+| `relay_bench.ts`   | `fanout`                      | `relay.md` — the stream is decoded once and fanned out.                                                                    |
+|                    | `mode`                        | `relay-matching.md` — what the relay pays to match on the apps' behalf.                                                    |
+|                    | `dedup`                       | `relay-matching.md` — "N instances of one query cost one match".                                                           |
+| `sizes.ts`         | Registrations                 | `relay-matching.md`, `relay-membership.md` — the dictionary that lost, and the **B43** delta that shipped.                 |
+|                    | Frames per transaction        | `relay-matching.md` — relay-side coalescing, "the saving is frames, not matching".                                         |
+|                    | Exposure marks                | `relay-membership.md` — suppressing exposure marks: what the frame an unexposed app drops costs.                           |
+|                    | Read-cache entries            | `read-cache.md` — the 437× spread that opened **B44**, and the calibration of the `maxBytes` estimator.                    |
+|                    | …, by carrier                 | The same, one carrier kind at a time: where serialized size stops being a proxy at all.                                    |
+| `types.ts`         | `createClient`                | **B75** — the registry checked against `ModelsCombined`, and `ScalarsOption`: linear, once per program.                    |
+|                    | `first query`                 | `i18n.md` "lang reach" — the closure behind `lang`: skipped when nothing is translated (**B73**), an index read (**B74**). |
+|                    | `include the hub`             | **B74** — retargeting a model's N relations: N structural scans of N, then N index reads.                                  |
+|                    | `three more queries`          | What each further query costs once the registry is resolved.                                                               |
+|                    | `a where with references`     | **B99** — `column-refs.md`: a two-hop `$ref`, whose paths walk each model's to-one relations.                              |
+|                    | `a where with $outer / $root` | **B99** stage 2 — `column-refs.md` "Which row": the scope chain through a relation filter and an include's `where`.        |
 
 ## What it found
 

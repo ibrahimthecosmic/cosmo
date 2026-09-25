@@ -19,7 +19,9 @@
 //   - **B75** (the `createClient` call): "createClient", the registry's
 //     constraint check plus `ScalarsOption`.
 //   - **B99** (column references): "a where with references" — a two-hop
-//     `$ref`, whose paths walk each model's to-one relations.
+//     `$ref`, whose paths walk each model's to-one relations; "a where with
+//     $outer / $root" — the scope chain through a relation filter and an
+//     include's `where` (stage 2).
 //
 // Run it with `deno task bench:types`. `--tables=N --translated=T` measures
 // one ad-hoc schema instead, every step with tsc's check time, gating
@@ -70,6 +72,7 @@ const STEPS = [
   'include the hub',
   'three more queries',
   'a where with references',
+  'a where with $outer / $root',
 ] as const;
 type Step = typeof STEPS[number];
 
@@ -230,6 +233,21 @@ function consumerFile(step: Step): string {
       '});',
     );
   }
+  if (at >= 6) {
+    out.push(
+      `export const outer = client.${key(6)}.findMany({`,
+      '  where: {',
+      '    Children: {',
+      '      some: {',
+      "        score: { gt: { $outer: 'score' } },",
+      "        Parent: { label: { eq: { $root: 'label' } } },",
+      '      },',
+      '    },',
+      '  },',
+      "  include: { Children: { where: { score: { lt: { $outer: 'Parent.score' } } } } },",
+      '});',
+    );
+  }
   return out.join('\n') + '\n';
 }
 
@@ -311,6 +329,11 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
       'three more queries': 93_000,
       // B99 — a two-hop `$ref` on a model no step touched before.
       'a where with references': 5_700,
+      // B99 stage 2 — `$outer` / `$root` in a `some` and a to-one filter,
+      // and `$outer` through a hop in an include's where: 12.8K at its first
+      // measurement (2026-09-25), the relation filter's and the embed's
+      // scoped where trees on a model no step touched before.
+      'a where with $outer / $root': 14_000,
     },
   },
   {

@@ -5883,7 +5883,7 @@ type _genUpdate = Expect<
 // family's identity, ordering, string, `length` and `in` positions, the
 // equality shorthand and `nullsEqual`. A path is legal exactly when its
 // target's class is the one the position takes; the classes are read off the
-// tags. `$outer` / `$root` arrive with the scope chain (stage 2).
+// tags. `$outer` / `$root` (stage 2) follow below.
 
 type _refC1 = Expect<Eq<RefClass<Payment['amount']>, 'numeric'>>;
 type _refC2 = Expect<Eq<RefClass<Payment['fee']>, 'numeric'>>;
@@ -6081,7 +6081,7 @@ void client.user.findMany({
 });
 void client.comment.findMany({
   where: {
-    // @ts-expect-error `$outer` is stage 2
+    // @ts-expect-error no row encloses a where's top
     userId: { eq: { $outer: 'userId' } },
   },
 });
@@ -6166,3 +6166,154 @@ const _refM4: WhereCondition<RefMood> = {
 };
 const _refM5: WhereCondition<RefMood> = { flag: { $ref: 'flag2' } };
 const _refM6: WhereCondition<RefMood> = { flag: { neq: { $ref: 'flag2' } } };
+
+// ---------------------------------------------------------------------------
+// Column references, stage 2: `$outer` / `$root` (specs/column-refs.md
+// "Which row"). Inside a relation filter — `some` / `none` / `every`, a
+// to-one filter, a polymorphic arm, `_count`'s `where` — `$outer` is the row
+// one level out and `$root` the row the tree filters at its top; an include's
+// and a `_count` select's `where` see their parent as `$outer` and are the
+// top of their own tree.
+
+void client.user.findMany({
+  where: {
+    Comments: {
+      some: { userId: { eq: { $outer: 'id' } } },
+      none: { createdAt: { gt: { $outer: 'Profile.createdAt' } } },
+      every: { userId: { $outer: 'id', nullsEqual: true } },
+      _count: { where: { userId: { neq: { $outer: 'id' } } }, gt: 1 },
+    },
+  },
+});
+void client.comment.findMany({
+  where: { User: { createdAt: { lt: { $outer: 'createdAt' } } } },
+});
+void client.revision.findMany({
+  where: { Record: { createdAt: { gt: { $outer: 'createdAt' } } } },
+});
+// Two levels down `$outer` is the comment, `$root` still the user.
+void client.user.findMany({
+  where: {
+    Comments: {
+      some: {
+        userId: { $root: 'id' },
+        Article: {
+          createdAt: { gt: { $root: 'createdAt' } },
+          userId: { eq: { $outer: 'userId' } },
+          OR: [{ NOT: { updatedAt: { lt: { $root: 'Profile.updatedAt' } } } }],
+        },
+      },
+    },
+  },
+});
+void client.user.findMany({
+  include: {
+    Comments: {
+      where: {
+        userId: { eq: { $outer: 'id' } },
+        // Inside the include's own relation filter, `$root` is the comment.
+        Article: { createdAt: { gt: { $root: 'createdAt' } } },
+      },
+    },
+    _count: {
+      select: { Comments: { where: { userId: { eq: { $outer: 'id' } } } } },
+    },
+  },
+});
+void client.user.findMany({
+  select: {
+    id: true,
+    Comments: { where: { createdAt: { gt: { $outer: 'createdAt' } } } },
+  },
+});
+const _refO1: Where<User> = {
+  Comments: { some: { userId: { eq: { $outer: 'id' } } } },
+};
+
+void client.comment.findMany({
+  where: {
+    // @ts-expect-error at a where's top that row is `$ref`
+    userId: { eq: { $root: 'userId' } },
+  },
+});
+void client.user.findMany({
+  include: {
+    Comments: {
+      where: {
+        // @ts-expect-error an include's where is the top of its own tree
+        userId: { eq: { $root: 'userId' } },
+      },
+    },
+  },
+});
+void client.user.findMany({
+  include: {
+    _count: {
+      select: {
+        Comments: {
+          where: {
+            // @ts-expect-error so is a _count select's
+            userId: { eq: { $root: 'userId' } },
+          },
+        },
+      },
+    },
+  },
+});
+void client.user.findMany({
+  where: {
+    Comments: {
+      some: {
+        // @ts-expect-error `content` is the comment's; `$outer` is the user
+        content: { eq: { $outer: 'content' } },
+      },
+    },
+  },
+});
+void client.user.findMany({
+  where: {
+    Comments: {
+      some: {
+        // @ts-expect-error text against the user's numeric id
+        content: { eq: { $outer: 'id' } },
+      },
+    },
+  },
+});
+void client.user.findMany({
+  where: {
+    Comments: {
+      some: {
+        // @ts-expect-error a to-many relation is no hop from `$outer` either
+        createdAt: { gt: { $outer: 'Articles.createdAt' } },
+      },
+    },
+  },
+});
+void client.user.findMany({
+  where: {
+    Comments: {
+      some: {
+        // @ts-expect-error a reference carries exactly one key
+        userId: { eq: { $ref: 'articleId', $outer: 'id' } },
+      },
+    },
+  },
+});
+void client.comment.updateMany({
+  // @ts-expect-error a bulk mutation's where has no enclosing row
+  where: { userId: { eq: { $outer: 'userId' } } },
+  data: { content: 'x' },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    Comments: {
+      update: {
+        // @ts-expect-error `$outer` in writes is deferred
+        where: { userId: { eq: { $outer: 'id' } } },
+        data: { content: 'x' },
+      },
+    },
+  },
+});

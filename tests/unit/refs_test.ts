@@ -1,6 +1,7 @@
-// Column references unit suite (specs/column-refs.md, stage 1): the class
-// every column compares in, the SQL a reference compiles to per operator
-// family and per hop, every refusal, the positions that take none, JSON
+// Column references unit suite (specs/column-refs.md, stages 1 and 2): the
+// class every column compares in, the SQL a reference compiles to per
+// operator family and per hop, the scope chain (`$outer` / `$root`), every
+// refusal, the positions that take none, JSON
 // keeping the keys as data, the footprint (read sets, hop scopes, the level-3
 // and shadow rules) and the statement cache's shape. No Postgres.
 import { test } from '../runtime.ts';
@@ -19,6 +20,7 @@ import { type Ctx, newScope } from '../../src/client/context.ts';
 import { classOf } from '../../src/client/refs.ts';
 import { refColumnOf, refKeyOf } from '../../src/client/ref-shape.ts';
 import {
+  type ColumnSet,
   extractEquality,
   type Footprint,
   levelReadsShadow,
@@ -63,7 +65,7 @@ const belongsTo = (target: string, local: string): RelationMeta => ({
 });
 
 /** Orders reach a soft-deleted account (uuid key, decimals) and its owner, a
- * translated product, a buyer who has a manager (a self-relation), a detail
+ * translated product (which lists its orders), a buyer who has a manager (a self-relation), a detail
  * row (`HasOne`) and an approver through the approvals table
  * (`HasOneThrough`); an order carries one column of every family. */
 const REFS: CosmoMetadata = {
@@ -123,7 +125,13 @@ const REFS: CosmoMetadata = {
       },
       primaryKey: ['id'],
       uniques: {},
-      relations: {},
+      relations: {
+        orders: {
+          kind: 'hasMany',
+          target: 'order',
+          pairs: [['id', 'productId']],
+        },
+      },
       i18n: {
         table: 'product_i18n',
         schema: 'public',
@@ -663,6 +671,287 @@ test('refs: $ref inside a relation filter is the related row', () => {
   );
 });
 
+// ---------------------- the scope chain (stage 2) ----------------------
+
+/** The rendered text of a findMany over `modelKey`. */
+function findText(modelKey: string, query: Rec, lang?: string): string {
+  return render(
+    compileFindMany(refCtx({ lang }), modelOf(modelKey), query).statement,
+  ).text;
+}
+
+test('refs: $outer in some / none / every is the row the filter sits on', () => {
+  assertSql(
+    whereSql('person', {
+      orders: { some: { total: { gt: { $outer: 'score' } } } },
+    }),
+    'exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      '"t1"."total" > "t0"."score")',
+    [],
+    'some',
+  );
+  assertSql(
+    whereSql('person', {
+      orders: { none: { qty: { eq: { $outer: 'score', nullsEqual: true } } } },
+    }),
+    'not exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      '"t1"."qty" is not distinct from "t0"."score")',
+    [],
+    'none, null-safe',
+  );
+  assertSql(
+    whereSql('person', { orders: { every: { note: { $outer: 'name' } } } }),
+    'not exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      'not ("t1"."note" = "t0"."name"))',
+    [],
+    'every, the shorthand',
+  );
+  assertSql(
+    whereSql('person', {
+      orders: { some: { qty: { lt: { $outer: 'manager.score' } } } },
+    }),
+    'exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      '"t1"."qty" < (select "t2"."score" from "public"."people" as "t2" ' +
+      'where "t0"."manager_id" = "t2"."id" limit 1))',
+    [],
+    'a hop from the outer row',
+  );
+});
+
+test('refs: $outer in a to-one filter, each polymorphic arm and _count where', () => {
+  assertSql(
+    whereSql('order', { buyer: { score: { gt: { $outer: 'qty' } } } }),
+    'exists (select 1 from "public"."people" as "t1" where "t0"."buyer_id" = "t1"."id" and ' +
+      '"t1"."score" > "t0"."qty")',
+    [],
+    'to-one: the outer row is the child',
+  );
+  assertSql(
+    whereSql('order', { subject: { id: { eq: { $outer: 'qty' } } } }),
+    '(("t0"."kind"::text = $1 and exists (select 1 from "public"."people" as "t1" ' +
+      'where "t0"."subject_id" = "t1"."id" and "t1"."id" = "t0"."qty")) or ' +
+      '("t0"."kind"::text = $2 and exists (select 1 from "public"."products" as "t2" ' +
+      'where "t0"."subject_id" = "t2"."id" and "t2"."id" = "t0"."qty")))',
+    ['person', 'product'],
+    'every arm sees the same outer row',
+  );
+  assertSql(
+    whereSql('person', {
+      orders: {
+        _count: { where: { qty: { gt: { $outer: 'score' } } }, gt: 1 },
+      },
+    }),
+    '(select count(*) from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      '"t1"."qty" > "t0"."score") > $1',
+    [1],
+    "_count's where: the owner row",
+  );
+});
+
+test('refs: $root is the top of the where tree, however deep', () => {
+  assertSql(
+    whereSql('person', {
+      orders: {
+        some: {
+          qty: { eq: { $root: 'score' } },
+          buyer: {
+            score: { gt: { $root: 'score' } },
+            id: { neq: { $outer: 'buyerId' } },
+          },
+        },
+      },
+    }),
+    'exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      '"t1"."qty" = "t0"."score" and ' +
+      'exists (select 1 from "public"."people" as "t2" where "t1"."buyer_id" = "t2"."id" and ' +
+      '"t2"."score" > "t0"."score" and "t2"."id" <> "t1"."buyer_id"))',
+    [],
+    'one level down $root is $outer; two down it is still the person',
+  );
+  assertSql(
+    whereSql('person', {
+      OR: [{
+        orders: { some: { NOT: { qty: { gt: { $root: 'manager.score' } } } } },
+      }],
+    }),
+    '(exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      'not ("t1"."qty" > (select "t2"."score" from "public"."people" as "t2" ' +
+      'where "t0"."manager_id" = "t2"."id" limit 1))))',
+    [],
+    'through logic, with a hop',
+  );
+});
+
+test("refs: a translated $outer reads the enclosing row's lateral", () => {
+  const text = findText('product', {
+    select: { id: true },
+    where: { orders: { some: { note: { eq: { $outer: 'title' } } } } },
+  }, 'de');
+  assert(
+    text.includes(
+      'from "public"."products" as "t0" left join lateral (select s.* from "public"."product_i18n" as s',
+    ),
+    `the root's lateral is joined: ${text}`,
+  );
+  assert(
+    text.includes('and "t1"."note" = "t0_i18n"."title")'),
+    `the reference reads it: ${text}`,
+  );
+  const included = findText('product', {
+    select: {
+      id: true,
+      orders: { select: { id: true }, where: { note: { $outer: 'title' } } },
+    },
+  }, 'de');
+  assert(
+    included.includes('"t1"."note" = "t0_i18n"."title"') &&
+      included.includes('as "t0_i18n" on true left join lateral'),
+    `an include's $outer: the parent lateral precedes the include's: ${included}`,
+  );
+});
+
+test("refs: an include's and a _count select's where name the parent as $outer", () => {
+  const text = findText('person', {
+    select: {
+      id: true,
+      orders: {
+        select: { id: true },
+        where: {
+          qty: { gt: { $outer: 'score' } },
+          buyer: {
+            score: { gt: { $root: 'qty' } },
+            id: { eq: { $outer: 'buyerId' } },
+          },
+        },
+      },
+      _count: {
+        select: { orders: { where: { total: { lt: { $outer: 'score' } } } } },
+      },
+    },
+  });
+  assert(
+    text.includes('"t1"."qty" > "t0"."score"'),
+    `include where: ${text}`,
+  );
+  // Inside the include's relation filter, $root and $outer are the
+  // included order, never the query's person.
+  assert(
+    text.includes('"t2"."score" > "t1"."qty" and "t2"."id" = "t1"."buyer_id"'),
+    `$root is the included row: ${text}`,
+  );
+  assert(
+    text.includes('"t4"."total" < "t0"."score"'),
+    `_count select where: ${text}`,
+  );
+});
+
+test('refs: $outer and $root where the chain has no such row', () => {
+  const person = modelOf('person');
+  refusal(
+    () =>
+      compileFindMany(refCtx(), person, {
+        select: {
+          id: true,
+          orders: { where: { qty: { gt: { $root: 'qty' } } } },
+        },
+      }),
+    'cosmo: order: `select.orders.where.qty.gt` references the top row with `$root`, but this is the top of the `where` — here that row is `$ref`, and the row enclosing it is `$outer` (specs/column-refs.md)',
+    "$root at an include where's top",
+  );
+  refusal(
+    () =>
+      compileUpdateMany(refCtx(), modelOf('order'), {
+        where: { qty: { gt: { $outer: 'qty' } } },
+        data: { qty: 1 },
+      }),
+    "cosmo: order: `where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where` (specs/column-refs.md)",
+    "a bulk mutation's where top",
+  );
+  refusal(
+    () =>
+      compileUpdate(refCtx(), person, {
+        where: { id: 1 },
+        data: {
+          orders: {
+            update: {
+              where: { qty: { gt: { $outer: 'score' } } },
+              data: { qty: 1 },
+            },
+          },
+        },
+      }),
+    "cosmo: order: `data.orders.update.where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where` (specs/column-refs.md)",
+    "a nested write's where (deferred: `$outer` in writes)",
+  );
+  // The subject is the condition's model; the step names the outer one.
+  const fromOrders = (where: Rec, message: string) =>
+    refusal(
+      () => whereSql('person', where),
+      `cosmo: order: ${message} (specs/column-refs.md)`,
+      message,
+    );
+  fromOrders(
+    { orders: { some: { qty: { gt: { $outer: 'scor' } } } } },
+    "`where.orders.some.qty.gt` references 'scor': person has no column or to-one relation 'scor' (did you mean 'score'?)",
+  );
+  fromOrders(
+    { orders: { some: { qty: { gt: { $outer: 'orders.qty' } } } } },
+    "`where.orders.some.qty.gt` references 'orders.qty': 'orders' is a to-many relation of person — a list has no single value; filter through `orders: { some: … }` and name this row there with `$outer`",
+  );
+  fromOrders(
+    { orders: { some: { note: { eq: { $outer: 'score' } } } } },
+    "`where.orders.some.note.eq` takes string; 'score' is numeric",
+  );
+});
+
+test('refs: an $outer in a where decides rows; in an include it shapes them', () => {
+  const inWhere: Footprint = new Map();
+  compileLiveList(refCtx({ footprint: inWhere }), modelOf('person'), {
+    select: { id: true },
+    where: { orders: { some: { qty: { gt: { $outer: 'score' } } } } },
+    pageSize: 10,
+  });
+  assertEq(
+    [...inWhere.get('public.people')!.count].sort(),
+    ['id', 'score'],
+    'a relation filter: the outer column counts',
+  );
+  const inInclude: Footprint = new Map();
+  compileLiveList(refCtx({ footprint: inInclude }), modelOf('person'), {
+    select: {
+      id: true,
+      orders: {
+        select: { id: true },
+        where: { qty: { gt: { $outer: 'score' } } },
+      },
+    },
+    pageSize: 10,
+  });
+  const people = inInclude.get('public.people')!;
+  const sorted = (set: ColumnSet) => set === 'all' ? 'all' : [...set].sort();
+  assertEq(
+    [sorted(people.columns), sorted(people.count), sorted(people.place)],
+    [['id', 'score'], [], []],
+    'read in the include region only: it shapes rows, never moves one',
+  );
+  assertEq(
+    extractEquality(modelOf('order'), {
+      id: 3,
+      token: { eq: { $outer: 'accountId' } },
+      qty: { $root: 'qty' },
+    })?.map((p) => p.column),
+    ['id'],
+    'never a level-3 pin',
+  );
+  assertEq(
+    levelReadsShadow(modelOf('product'), {
+      where: { orders: { some: { note: { $outer: 'title' } } } },
+    }),
+    true,
+    "an $outer to the level's translated prop reads its shadow",
+  );
+});
+
 // ---------------------- refusals ----------------------
 
 test('refs: a malformed reference is refused by name', () => {
@@ -724,11 +1013,11 @@ test('refs: a malformed reference is refused by name', () => {
 test('refs: $outer and $root have no row at a where top', () => {
   refused(
     { qty: { eq: { $outer: 'qty' } } },
-    '`where.qty.eq` references the enclosing row with `$outer`, which this position does not have',
+    "`where.qty.eq` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where`",
   );
   refused(
     { qty: { eq: { $root: 'qty' } } },
-    '`where.qty.eq` references the top row with `$root`, which this position does not have — here that row is `$ref`',
+    '`where.qty.eq` references the top row with `$root`, but this is the top of the `where` — here that row is `$ref`',
   );
 });
 
@@ -756,15 +1045,15 @@ test('refs: a path walks to-one relations and ends on a column', () => {
   );
   refused(
     { qty: { gt: { $ref: 'approvals.orderId' } } },
-    "`where.qty.gt` references 'approvals.orderId': 'approvals' is a to-many relation of order — a list has no single value; filter through `approvals: { some: … }` instead",
+    "`where.qty.gt` references 'approvals.orderId': 'approvals' is a to-many relation of order — a list has no single value; filter through `approvals: { some: … }` and name this row there with `$outer`",
   );
   refused(
     { qty: { gt: { $ref: 'approvers.score' } } },
-    "`where.qty.gt` references 'approvers.score': 'approvers' is a to-many relation of order — a list has no single value; filter through `approvers: { some: … }` instead",
+    "`where.qty.gt` references 'approvers.score': 'approvers' is a to-many relation of order — a list has no single value; filter through `approvers: { some: … }` and name this row there with `$outer`",
   );
   refused(
     { qty: { gt: { $ref: 'subject.id' } } },
-    "`where.qty.gt` references 'subject.id': 'subject' is a polymorphic relation of order — its target depends on the row; filter through `subject: { … }` instead",
+    "`where.qty.gt` references 'subject.id': 'subject' is a polymorphic relation of order — its target depends on the row; filter through `subject: { … }` and name this row there with `$outer`",
   );
 });
 
@@ -975,6 +1264,21 @@ test("refs: a bulk mutation's where and a _count filter's where take them", () =
       '(select count(*) from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and "t1"."qty" > "t1"."total") > $1',
     ),
     `_count where: ${counted.text}`,
+  );
+  const correlated = render(
+    compileUpdateMany(refCtx({ lang: 'de' }), modelOf('product'), {
+      where: { orders: { some: { note: { eq: { $outer: 'title' } } } } },
+      data: { sku: 'x' },
+    }).statement,
+  ).text;
+  assert(
+    correlated.includes(
+      'from "public"."products" as "t0" left join lateral (select s.* from "public"."product_i18n" as s',
+    ) &&
+      correlated.includes(
+        'exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."product_id" and "t1"."note" = "t0_i18n"."title")',
+      ),
+    `$outer to the updated row's translated prop: ${correlated}`,
   );
 });
 

@@ -1,7 +1,9 @@
 # Column references — `$ref`, `$outer`, `$root`
 
-Status: **specified 2026-09-25, not built** (backlog B99). Delivery is staged (§
-Delivery); nothing below exists in `src/` yet.
+Status: **specified 2026-09-25; stages 1–2 of 5 built** (backlog B99) — `$ref`
+in `where` and the `$outer` / `$root` scope chain. Delivery is staged (§
+Delivery); counts and `having` (3), writes (4), and the structured families and
+order operands (5) are not built yet.
 
 ## Overview
 
@@ -457,8 +459,7 @@ the keyset's value.
 
 ## Types (`inputs.ts`, `operators.ts`, `query.ts`)
 
-Stage 1 as built (`src/types/inputs.ts` "Column references"); the `$outer` /
-`$root` arms and `Into` are stage 2's, sketched below the built part.
+Stages 1 and 2 as built (`src/types/inputs.ts` "Column references").
 
 ```ts
 /** The class a column compares in (§ Classes); `never` for a type no
@@ -490,12 +491,32 @@ export type RefPath<Model, C, Depth extends 0[] = []> =
     : never);
 
 export type RefScope = { self: unknown; outer: unknown; root: unknown };
-type TopScope<Model> = { self: Model; outer: never; root: never };
+export type TopScope<Model> = { self: Model; outer: never; root: never };
 
-/** `never` when no path reaches class `C`: the operand does not appear. */
-export type ColumnRef<S extends RefScope, C> = RefPath<S['self'], C> extends
-  infer Path ? [Path] extends [never] ? never : { $ref: Path }
+/** One level into a relation filter from `S` (whose row is `Model`); a
+ * position without references (`S = never`) stays without them. */
+type Into<S extends RefScope, Target, Model> = [S] extends [never] ? never
+  : {
+    self: Target;
+    outer: Model;
+    root: [S['root']] extends [never] ? Model : S['root'];
+  };
+/** An include's or a `_count` select's `where`: the top of its own tree. */
+type EmbedScope<Target, Parent> = { self: Target; outer: Parent; root: never };
+
+/** One key's arm: `never` without a row or a path reaching `C`; the other
+ * two keys are blocked, so a reference carries exactly one. */
+type RefArm<Key extends RefKeyName, Model, C> = [Model] extends [never] ? never
+  : RefPath<Model, C> extends infer Path ? [Path] extends [never] ? never
+    : { [K in Key]: Path } & { [K in Exclude<RefKeyName, Key>]?: never }
   : never;
+
+/** `never` when no path reaches class `C` from any row: the operand does
+ * not appear. */
+export type ColumnRef<S extends RefScope, C> =
+  | RefArm<'$ref', S['self'], C>
+  | RefArm<'$outer', S['outer'], C>
+  | RefArm<'$root', S['root'], C>;
 
 /** The operand kit each operator set is instantiated with (operators.ts):
  * ordering operands, equality operands (`nullsEqual`), list operands. */
@@ -510,16 +531,6 @@ type Kit<S extends RefScope, C> = [S] extends [never] ? NoRefs
     eq: ColumnRef<S, C> & { nullsEqual?: boolean };
     list: ColumnRef<S, `list:${C & string}`>;
   };
-
-// Stage 2: one level into a relation filter from `S` (whose row is `Model`),
-// and the `$outer` / `$root` arms of ColumnRef.
-type Into<S extends RefScope, Target, Model> = {
-  self: Target;
-  outer: Model;
-  root: [S['root']] extends [never] ? Model : S['root'];
-};
-//   | ([S['outer']] extends [never] ? never : { $outer: RefPath<S['outer'], C> })
-//   | ([S['root']] extends [never] ? never : { $root: RefPath<S['root'], C> })
 ```
 
 - **Operator sets take the kit** as a defaulted parameter:
@@ -539,10 +550,16 @@ type Into<S extends RefScope, Target, Model> = {
   becomes `WhereIn<Model, TopScope<Model>>`, and `LogicalOperator`'s `AND` /
   `OR` / `NOT` recurse through `WhereIn` with the same scope.
 - **Includes**: `NestedManyRead<T, Parent>` and `CountSelect` give their `where`
-  the scope `{ self: T; outer: Parent; root: never }`. `Include<Model>` already
-  knows `Parent` — no new parameter on `Include` / `Select`. The embedded
-  `OffsetFindManyQuery` (through `FindOneQuery`) gains a defaulted scope
-  parameter for its `where`.
+  the scope `EmbedScope<T, Parent>` = `{ self: T; outer: Parent; root: never }`.
+  `Include<Model>` already knows `Parent` — no new parameter on `Include` /
+  `Select`. The embedded `OffsetFindManyQuery` (through `FindOneQuery`) gains a
+  defaulted scope parameter for its `where` (built:
+  `S extends RefScope =
+  TopScope<Model>`, after `Lang` and `HasI18n`).
+- **`ArrayRelationOperator<Model, S>`** and **`RelationCountFilter<Model, S>`**
+  take the related rows' scope, defaulted to `TopScope<Model>`;
+  `LogicalOperator<Model, S>` likewise. `WhereIn<Model, S>` is exported beside
+  `Where` for code that names a scoped `where`.
 - **`Having<Model, By>`**: operands are
   `{ $ref: (By & RefColumn<Model, C>) |
   AggPath<Model, C> }` (plus
@@ -618,6 +635,16 @@ one hop away. The new step, a two-hop `$ref`, adds 5.2K. What the probes taught:
   the bare tag when it computes a conditional branch's constraint; `Unwrap`
   makes no progress on it and hits the tail-recursion cap (TS2589 at 1000
   iterations, not the depth counter). `EnumClass` refuses the bare tag first.
+
+**Cost, as built (stage 2, 2026-09-25).** Measured in one session against the
+stage 1 merge: the stage 1 pins alone went from 1,707,426 to 1,743,028
+instantiations (+2.1%) under the scoped types, 1,773,754 with the stage 2 pins
+(+3.9%; cold check 13.2 s → 13.5 s). Every existing `bench:types` step is
+unchanged within 0.1K. The new step, "a where with $outer / $root" (`$outer`and`
+$root` in a `some` and a to-one filter, `$outer`through a hop in an include's`where`), adds 12.8K on a model no step touched before. A relation filter's`where`is a new instantiation per scope, but scopes close quickly —`
+$root` is
+fixed after one level and `$outer` is the previous model — and the checker only
+builds the members a literal touches.
 
 ## Runtime
 
@@ -706,19 +733,22 @@ t0.price < (select t1.list_price from public.products as t1
 
 `Scope` gains `outer?: Scope` and `root?: Scope`, set where scopes are made:
 
-| Site                                                                   | `outer`             | `root`                                         |
-| ---------------------------------------------------------------------- | ------------------- | ---------------------------------------------- |
-| a query level, the cursor anchor, a `$raw` source, a mutation's `sel`  | —                   | —                                              |
-| `existsRelation` (`some` / `none` / `every`, to-one, polymorphic arms) | the enclosing scope | the enclosing `root`, else the enclosing scope |
-| `countRelation` (the `_count` filter's inner `where`)                  | the owner scope     | the owner's `root`, else the owner             |
-| a to-many include lateral, a `_count` select lateral                   | the parent scope    | —                                              |
-| a hop                                                                  | —                   | —                                              |
+| Site                                                                                         | `outer`             | `root`                                         |
+| -------------------------------------------------------------------------------------------- | ------------------- | ---------------------------------------------- |
+| a query level, the cursor anchor, a `$raw` source, a mutation's `sel`, a nested write's rows | —                   | —                                              |
+| `existsRelation` (`some` / `none` / `every`, to-one, polymorphic arms)                       | the enclosing scope | the enclosing `root`, else the enclosing scope |
+| `countRelation` (the `_count` filter's inner `where`)                                        | the owner scope     | the owner's `root`, else the owner             |
+| a to-many include lateral, a `_count` select lateral                                         | the parent scope    | —                                              |
+| a hop                                                                                        | —                   | —                                              |
 
 The SQL needs nothing new: a correlated subquery may name any enclosing level's
 alias, and a lateral any `FROM` item before it (an include's parent row, the
 parent's i18n lateral). An `$outer` naming a translated prop of the parent marks
 the parent's lateral used, and the parent's `FROM` is assembled after its
-`where` and projection have compiled, so the lateral is there.
+`where` and projection have compiled, so the lateral is there. Built as
+`where.ts#enclose` (relation filters and the `_count` filter) and the two
+lateral builders in `compile.ts` (`buildRelationValue`, `countLateral`); the
+resolver picks its base row off the chain (`refs.ts#baseOf`).
 
 ### Casts
 
@@ -927,12 +957,13 @@ version-specific, so they also run on Postgres 13
    shorthand; `nullsEqual`; the resolver, the errors, the level-3 and shadow
    fixes, the cache shape; types — classes, paths, kits on the scalar operator
    sets, `PrunedWhere`; the guide's first cut and the `from-prisma.md` rows.
-   Built 2026-09-25 (backlog B99). Until stage 2 the to-many and polymorphic hop
-   refusals say "filter through `X: { some: … }`" / "`X: { … }`" without the
-   `$outer` half, and every `$outer` / `$root` is refused.
+   Built 2026-09-25 (backlog B99).
 2. **`$outer` / `$root`**: the scope chain; relation filters, polymorphic arms,
    the `_count` filter's `where`, include and `_count` select `where`s; types —
-   `RefScope` through `WhereIn`, `NestedManyRead`, `CountSelect`.
+   `RefScope` through `WhereIn`, `NestedManyRead`, `CountSelect`. Built
+   2026-09-25 (backlog B99): the to-many and polymorphic hop refusals now name
+   `$outer`; a nested write's `where` and a bulk mutation's top have no outer
+   row and refuse `$outer` there (§ Deferred).
 3. **Counts and groups**: `_count` filter operands; `having` references.
 4. **Writes**: replacements, numeric ops, list ops; `upsert`, nested and bare
    belongs-to payloads; translated reads in `UPDATE`; typed nullability; the

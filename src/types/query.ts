@@ -19,11 +19,14 @@ import type {
   OrderBy,
   OrderByGroupBy,
   PartitionPruning,
+  RefScope,
   SelectOmitInclude,
   SelectScalarFields,
+  TopScope,
   UniqueWhere,
   UpdatePayload,
   Where,
+  WhereIn,
 } from './inputs.ts';
 
 // ---------------------- Query -------------------------
@@ -102,16 +105,19 @@ export type BulkClaim<Model> =
 // and DeletedFilter (specs/soft-delete.md): `pruned: true` makes the
 // partition-key columns required in `where`; `withDeleted`/`onlyDeleted`
 // override the default exclusion of soft-deleted rows.
+// `S` is where the `where`'s references start from: the query's own row, or
+// for an include's embed its parent as `$outer` (specs/column-refs.md).
 export type FindOneQuery<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
+  S extends RefScope = TopScope<Model>,
 > =
   & QueryCommon<Model, Lang, HasI18n>
   & PartitionPruning<Model>
   & DeletedFilter<Model>
   & {
-    where?: Where<Model>;
+    where?: WhereIn<Model, S>;
     orderBy?: OrderBy<Model>;
     subscribe?: SubscribeKnob;
   };
@@ -136,7 +142,8 @@ export type OffsetFindManyQuery<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
-> = FindOneQuery<Model, Lang, HasI18n> & StreamMode & {
+  S extends RefScope = TopScope<Model>,
+> = FindOneQuery<Model, Lang, HasI18n, S> & StreamMode & {
   page?: number;
   pageSize?: number;
   distinct?: DistinctKey<Model>[];

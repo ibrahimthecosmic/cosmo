@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Column references** (B99, stages 1–2 of 5). A filter can compare a column
+  with another column instead of a value, as plain data:
+  `{ updatedAt: { gt: { $ref: 'publishedAt' } } }`. The path reaches the row
+  itself or goes through up to two to-one relations (`'Post.Author.createdAt'`).
+  `{ $outer: … }` names the row around a relation filter or an include's
+  `where`, and `{ $root: … }` the row at the top of the `where`. Paths are typed
+  and completed, and each is checked against the class of the column it is
+  compared with. A reference compiles to the column or to a correlated subquery,
+  never to a parameter. It keeps the statement cache, and a live query's
+  footprint records only the columns it reads. `nullsEqual: true` switches to
+  `is [not] distinct from`. Before this, `where.$sql` was the only way to spell
+  a column comparison. Counts and `having`, `update` data, and the structured
+  families (ranges, PostGIS, vectors, full-text, list-against-list) are the
+  stages still to come. See `docs/column-references.md`.
+
 ## v0.11.0 — 2026-09-25
 
 Where the specs said "wait for demand", this release builds what was worth

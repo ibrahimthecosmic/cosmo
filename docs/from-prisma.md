@@ -77,17 +77,17 @@ client.post.findMany({ where: { publishedAt: null } });
 
 ### Operator names
 
-| Prisma                                              | cosmo                                                                                                                                                                              |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `equals`, `not`                                     | `eq`, `neq` (`NOT: { … }` negates a whole operator object)                                                                                                                         |
-| `contains` + `mode: 'insensitive'`                  | `iLike: '%x%'` (`contains` stays case-sensitive)                                                                                                                                   |
-| `has`, `hasEvery`, `hasSome`, `isEmpty` (lists)     | `contains: [x]`, `contains: [...]`, `overlap: [...]`, `length: { eq: 0 }`                                                                                                          |
-| `path: ['a', 'b'], equals: 1` (JSON)                | `{ as: 'object', where: { filter: { key: 'a', condition: … } } }`, typed from the column's declared shape                                                                          |
-| `is` / `isNot` on a to-one relation                 | nest the filter directly; `null` tests absence                                                                                                                                     |
-| `some` / `every` / `none`                           | same                                                                                                                                                                               |
-| (no equivalent)                                     | `Comments: { _count: { gte: 3 } }` filters by how many related rows match — a number, the number operators, an inner `where`                                                       |
-| `AND` / `OR` / `NOT`                                | same; `AND`/`OR` take one object or an array                                                                                                                                       |
-| `prisma.post.fields.publishedAt` (field references) | `{ $ref: 'publishedAt' }` — plain data, also through to-one relations (`'Post.publishedAt'`), with `nullsEqual` for null-safe equality ([column references](column-references.md)) |
+| Prisma                                              | cosmo                                                                                                                                                                                                                         |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `equals`, `not`                                     | `eq`, `neq` (`NOT: { … }` negates a whole operator object)                                                                                                                                                                    |
+| `contains` + `mode: 'insensitive'`                  | `iLike: '%x%'` (`contains` stays case-sensitive)                                                                                                                                                                              |
+| `has`, `hasEvery`, `hasSome`, `isEmpty` (lists)     | `contains: [x]`, `contains: [...]`, `overlap: [...]`, `length: { eq: 0 }`                                                                                                                                                     |
+| `path: ['a', 'b'], equals: 1` (JSON)                | `{ as: 'object', where: { filter: { key: 'a', condition: … } } }`, typed from the column's declared shape                                                                                                                     |
+| `is` / `isNot` on a to-one relation                 | nest the filter directly; `null` tests absence                                                                                                                                                                                |
+| `some` / `every` / `none`                           | same                                                                                                                                                                                                                          |
+| (no equivalent)                                     | `Comments: { _count: { gte: 3 } }` filters by how many related rows match — a number, the number operators, an inner `where`                                                                                                  |
+| `AND` / `OR` / `NOT`                                | same; `AND`/`OR` take one object or an array                                                                                                                                                                                  |
+| `prisma.post.fields.publishedAt` (field references) | `{ $ref: 'publishedAt' }` — plain data, also through to-one relations (`'Post.publishedAt'`), the enclosing row with `$outer` / `$root`, with `nullsEqual` for null-safe equality ([column references](column-references.md)) |
 
 ```ts
 await client.post.findMany({
@@ -391,8 +391,9 @@ therefore never executes.
 - [Custom columns](custom-columns.md): batched app resolvers and SQL
   expressions.
 - [Column references](column-references.md) that reach through to-one relations
-  (`{ $ref: 'Post.Author.createdAt' }`) — Prisma's field references compare
-  fields of the same model only.
+  (`{ $ref: 'Post.Author.createdAt' }`) and correlate a relation filter or an
+  include with the row around it (`{ $outer: 'authorId' }`, `{ $root: … }`) —
+  Prisma's field references compare fields of the same model only.
 - Row locks: `lock` on reads inside a transaction (`FOR UPDATE` / `SHARE`,
   `skipLocked`, `nowait`) and a claim form on `updateMany` / `deleteMany`
   (`limit`, `orderBy`, `lock`) — see [Transactions](transactions.md).

@@ -1,9 +1,11 @@
-// Column references on Postgres (specs/column-refs.md, stage 1): each
-// family's operators against a column, hops (soft-deleted, translated,
-// through, self), references inside a relation filter — every result equal
-// to the hand-written SQL it compiles for — and live queries: a write to a
-// referenced column or a hop table refreshes, a write to another column does
-// not, and a translation outside the result moves a row in.
+// Column references on Postgres (specs/column-refs.md, stages 1 and 2):
+// each family's operators against a column, hops (soft-deleted, translated,
+// through, self), references inside a relation filter, the scope chain
+// (`$outer` / `$root` in relation filters, `_count` filters, includes) —
+// every result equal to the hand-written SQL it compiles for — and live
+// queries: a write to a referenced column or a hop table refreshes, a write
+// to another column does not, a translation outside the result moves a row
+// in, and a write to an `$outer` column moves rows and re-shapes includes.
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
@@ -316,6 +318,150 @@ test('column references', async (t) => {
           );
         });
 
+        await t.step('the scope chain: $outer and $root', async () => {
+          await same(
+            "some: a comment by the article's own author",
+            client.article.findMany({
+              where: {
+                Comments: { some: { userId: { eq: { $outer: 'userId' } } } },
+              },
+              select: { id: true },
+            }),
+            `select a.id from articles a where a.deleted_at is null and exists
+               (select 1 from comments c where c.article_id = a.id
+                  and c.user_id = a.user_id)`,
+            [1, 3],
+          );
+          await same(
+            'none: no comment older than its article',
+            client.article.findMany({
+              where: {
+                Comments: {
+                  none: { createdAt: { lt: { $outer: 'createdAt' } } },
+                },
+              },
+              select: { id: true },
+            }),
+            `select a.id from articles a where a.deleted_at is null and not exists
+               (select 1 from comments c where c.article_id = a.id
+                  and c.created_at < a.created_at)`,
+            [1],
+          );
+          await same(
+            'a to-one filter: the outer row is the comment',
+            client.comment.findMany({
+              where: { Article: { userId: { eq: { $outer: 'userId' } } } },
+              select: { id: true },
+            }),
+            `select c.id from comments c where exists
+               (select 1 from articles a where a.id = c.article_id
+                  and a.deleted_at is null and a.user_id = c.user_id)`,
+            [2, 3, 6],
+          );
+          await same(
+            '$root two levels down is still the user',
+            client.user.findMany({
+              where: {
+                Comments: {
+                  some: { Article: { userId: { eq: { $root: 'id' } } } },
+                },
+              },
+              select: { id: true },
+            }),
+            `select u.id from users u where u.deleted_at is null and exists
+               (select 1 from comments c where c.user_id = u.id and exists
+                 (select 1 from articles a where a.id = c.article_id
+                    and a.deleted_at is null and a.user_id = u.id))`,
+            [1],
+          );
+          await same(
+            "_count's where: the owner row",
+            client.article.findMany({
+              where: {
+                Comments: {
+                  _count: {
+                    where: { userId: { eq: { $outer: 'userId' } } },
+                    gte: 2,
+                  },
+                },
+              },
+              select: { id: true },
+            }),
+            `select a.id from articles a where a.deleted_at is null and
+               (select count(*) from comments c where c.article_id = a.id
+                  and c.user_id = a.user_id) >= 2`,
+            [1],
+          );
+          await same(
+            "a translated $outer reads the article's lateral",
+            client.article.findMany({
+              where: {
+                Comments: { some: { content: { eq: { $outer: 'title' } } } },
+              },
+              select: { id: true },
+            }),
+            `select a.id from articles a where a.deleted_at is null and exists
+               (select 1 from comments c where c.article_id = a.id
+                  and c.content = coalesce(
+                    (select i.title from articles_i18n i
+                      where i.article_id = a.id and i.lang = 'en'),
+                    (select i.title from articles_i18n i
+                      where i.article_id = a.id order by i.lang limit 1)))`,
+            [1],
+          );
+          // An include's and a _count select's where: the parent is $outer.
+          const rows = await client.article.findMany({
+            select: {
+              id: true,
+              Comments: {
+                select: { id: true },
+                where: { userId: { eq: { $outer: 'userId' } } },
+                orderBy: { id: 'asc' },
+              },
+              _count: {
+                select: {
+                  Comments: { where: { userId: { eq: { $outer: 'userId' } } } },
+                },
+              },
+            },
+            orderBy: { id: 'asc' },
+          });
+          const want = await admin`
+            select a.id,
+              coalesce(array_agg(c.id order by c.id)
+                filter (where c.id is not null), '{}') as comments
+            from articles a left join comments c
+              on c.article_id = a.id and c.user_id = a.user_id
+            where a.deleted_at is null group by a.id order by a.id`;
+          assertSame(
+            rows.map((row: Loose) => ({
+              id: String(row.id),
+              comments: row.Comments.map((c: Loose) => String(c.id)),
+              count: row._count.Comments,
+            })),
+            want.map((row: Loose) => ({
+              id: String(row.id),
+              comments: row.comments.map(String),
+              count: row.comments.length,
+            })),
+            'include and _count select',
+          );
+          assertSame(
+            rows.map((row: Loose) => row._count.Comments),
+            [2, 1],
+            'the counts',
+          );
+          // A bulk mutation's relation filter correlates to the written row,
+          // its translated title included (tags are rewritten as they are).
+          const updated = await client.article.updateMany({
+            where: {
+              Comments: { some: { content: { eq: { $outer: 'title' } } } },
+            },
+            data: { tags: ['t1'] },
+          });
+          assertSame(updated, 1, 'updateMany through $outer');
+        });
+
         await t.step(
           'a translated target reads in the query lang',
           async () => {
@@ -441,6 +587,63 @@ test('column references', async (t) => {
             }
             assertSame(ids(events.at(-1).data), ['1', '3'], 'moved in');
             sub.destroy();
+          },
+        );
+        await t.step(
+          'live: a write to an $outer column moves rows and re-shapes includes',
+          async () => {
+            const filtered: Loose[] = [];
+            const included: Loose[] = [];
+            const byAuthor = { userId: { eq: { $outer: 'userId' } } };
+            const where = client.article.findMany({
+              where: { Comments: { some: byAuthor } },
+              orderBy: { id: 'asc' },
+              select: { id: true },
+              subscribe: true,
+            });
+            const embed = client.article.findMany({
+              orderBy: { id: 'asc' },
+              select: {
+                id: true,
+                Comments: {
+                  select: { id: true },
+                  where: byAuthor,
+                  orderBy: { id: 'asc' },
+                },
+              },
+              subscribe: true,
+            });
+            where.on('data', (rows: Loose) => filtered.push(rows));
+            embed.on('data', (rows: Loose) => included.push(rows));
+            for (
+              let n = 0;
+              filtered.length === 0 || included.length === 0;
+              n++
+            ) {
+              assert(n < 200, 'no initial data');
+              await sleep(50);
+            }
+            const shape = (rows: Loose[]) =>
+              rows.map((row) =>
+                `${row.id}:${row.Comments.map((c: Loose) => c.id).join(',')}`
+              );
+            assertSame(ids(filtered[0].data), ['1', '3'], 'initial filter');
+            assertSame(shape(included[0].data), ['1:2,6', '3:3'], 'initial');
+            // Article 1 changes hands: no comment is its new author's.
+            await admin`update articles set user_id = 3 where id = 1`;
+            for (
+              let n = 0;
+              filtered.length === 1 || included.length === 1;
+              n++
+            ) {
+              assert(n < 100, 'the outer column never refreshed');
+              await sleep(50);
+            }
+            await sleep(300);
+            assertSame(ids(filtered.at(-1).data), ['3'], 'moved out');
+            assertSame(shape(included.at(-1).data), ['1:', '3:3'], 'reshaped');
+            where.destroy();
+            embed.destroy();
           },
         );
       } finally {
