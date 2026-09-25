@@ -23,7 +23,9 @@
 //     $outer / $root" — the scope chain through a relation filter and an
 //     include's `where` (stage 2); "a groupBy with having references" — the
 //     group kit, `having`'s re-check against the query's `by`, and a relation
-//     `_count` operand (stage 3).
+//     `_count` operand (stage 3); "an update with data references" — a
+//     replacement through a never-null hop, a numeric op's operand and a
+//     list `push` (stage 4).
 //
 // Run it with `deno task bench:types`. `--tables=N --translated=T` measures
 // one ad-hoc schema instead, every step with tsc's check time, gating
@@ -76,6 +78,7 @@ const STEPS = [
   'a where with references',
   'a where with $outer / $root',
   'a groupBy with having references',
+  'an update with data references',
 ] as const;
 type Step = typeof STEPS[number];
 
@@ -266,6 +269,19 @@ function consumerFile(step: Step): string {
       '});',
     );
   }
+  if (at >= 8) {
+    out.push(
+      `export const written = client.${key(9)}.update({`,
+      '  where: { id: 1 },',
+      '  data: {',
+      "    label: { $ref: 'Parent.label' },",
+      "    note: { $ref: 'Account.email' },",
+      "    score: { increment: { $ref: 'Parent.score' } },",
+      "    tags: { push: { $ref: 'label' } },",
+      '  },',
+      '});',
+    );
+  }
   return out.join('\n') + '\n';
 }
 
@@ -359,6 +375,14 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
       // that re-reads `having` against the query's `by` (client.ts
       // HavingByCheck) are +1.7K on any groupBy, the references +0.3K.
       'a groupBy with having references': 21_500,
+      // B99 stage 4 — an update whose data takes a replacement through a
+      // never-null hop, a nullable slot's reference, a numeric op's operand
+      // and a list `push`: 14.0K at its first measurement (2026-09-25); the
+      // same update with constants 5.7K, as on the stage 3 types. The paths
+      // sit inside an object type literal so a constant never computes them
+      // (inputs.ts DataRef) — the first cut, a conditional on the paths, put
+      // "three more queries" at 91.4K and the constant update at 12.8K.
+      'an update with data references': 15_500,
     },
   },
   {

@@ -60,6 +60,7 @@ ceilings in the same commit.
 |                    | `a where with references`          | **B99** — `column-refs.md`: a two-hop `$ref`, whose paths walk each model's to-one relations.                                   |
 |                    | `a where with $outer / $root`      | **B99** stage 2 — `column-refs.md` "Which row": the scope chain through a relation filter and an include's `where`.             |
 |                    | `a groupBy with having references` | **B99** stage 3 — `column-refs.md` "Aggregates and counts": `having` references, its re-check against `by`, a `_count` operand. |
+|                    | `an update with data references`   | **B99** stage 4 — `column-refs.md` "Writes": data references through a never-null hop, a numeric operand, a list `push`.        |
 
 ## What it found
 
@@ -119,7 +120,10 @@ reference paths read the members of every to-one target, so the first query on a
 model that belongs to the 200-relation hub now pays the hub's retargeting that
 "include the hub" used to: first query 10.6K → 50.1K, the include 29.9K → 1.9K,
 the three query steps together 124.9K → 138.2K. Offering one hop instead of two
-would not help, since the hub is one hop away.
+would not help, since the hub is one hop away. Stage 4's data references first
+cost every `update` its written columns' path unions, constants included ("three
+more queries" 86.3K → 91.4K); spelling the paths inside an object type literal
+defers them to a comparison with a value, and the step is back at 86.4K.
 
 Two claims came through confirmed and opened nothing: the trie's pre-filter
 (15×/44×/64× at 100/1,000/10,000 registrations) and the relay's flat fan-out (13

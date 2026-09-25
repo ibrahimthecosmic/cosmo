@@ -161,7 +161,11 @@ await client.post.update({ where: { slug: 'hello' }, data: update });
 ```
 
 An op object with no operation in it, or with a key that is not an op, is an
-issue rather than a silent no-op.
+issue rather than a silent no-op. A
+[column reference](column-references.md#writes) (`{ $ref: 'createdAt' }`) is a
+`type` issue in any value or op position: a payload that arrived must not choose
+which column a value is copied from — it could copy a hidden column into a
+visible one.
 
 ### Nested writes recurse
 

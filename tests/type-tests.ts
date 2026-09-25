@@ -6430,3 +6430,172 @@ const _refG1 = client.comment.groupBy({
 type _refG1Row = Awaited<typeof _refG1>[number];
 type _refG1k = Expect<Eq<keyof _refG1Row, 'userId' | '_count'>>;
 type _refG1u = Expect<Eq<_refG1Row['userId'], number>>;
+
+// Column references, stage 4: writes (specs/column-refs.md "Writes"). An
+// update value or op operand may name a column of the written row — `$ref`
+// only. A NOT NULL column takes only never-null paths: non-nullable
+// columns, through required belongs-to hops into models without soft
+// delete. Create payloads take none.
+
+void client.comment.update({
+  where: { id: 1 },
+  data: { content: { $ref: 'User.name' }, parentId: { $ref: 'Parent.id' } },
+});
+void client.comment.updateMany({
+  where: {},
+  data: { parentId: { $ref: 'Article.userId' } },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    resetToken: { $ref: 'Profile.bio' },
+    email: { $ref: 'name' },
+    createdAt: { $ref: 'updatedAt' },
+  },
+});
+void client.article.update({
+  where: { id: 1 },
+  data: { createdAt: { $ref: 'updatedAt' }, title: { $ref: 'slug' } },
+});
+void client.comment.update({
+  where: { id: 1 },
+  // @ts-expect-error a soft-deleted parent reads as missing: NULL
+  data: { content: { $ref: 'Article.slug' } },
+});
+void client.comment.update({
+  where: { id: 1 },
+  // @ts-expect-error an optional parent may be missing
+  data: { content: { $ref: 'Parent.content' } },
+});
+void client.user.update({
+  where: { id: 1 },
+  // @ts-expect-error a nullable column into a NOT NULL one
+  data: { name: { $ref: 'resetToken' } },
+});
+void client.user.update({
+  where: { id: 1 },
+  // @ts-expect-error a HasOne may have no row
+  data: { name: { $ref: 'Profile.bio' } },
+});
+void client.comment.update({
+  where: { id: 1 },
+  // @ts-expect-error a number into text
+  data: { content: { $ref: 'id' } },
+});
+void client.comment.update({
+  where: { id: 1 },
+  // @ts-expect-error data reads its own row only
+  data: { content: { $outer: 'content' } },
+});
+
+// Numeric ops take a numeric operand, its nullability the column's.
+void client.payment.updateMany({
+  where: {},
+  data: {
+    fee: { increment: { $ref: 'fee' } },
+    amount: { increment: { $ref: 'fee' }, multiply: '2' },
+    status: { $ref: 'status' },
+  },
+});
+void client.payment.updateMany({
+  where: {},
+  data: { amount: { $ref: 'fee' } },
+});
+void client.comment.updateMany({
+  where: {},
+  data: { parentId: { increment: { $ref: 'parentId' } } },
+});
+void client.comment.updateMany({
+  where: {},
+  // @ts-expect-error `userId + NULL` is NULL
+  data: { userId: { increment: { $ref: 'parentId' } } },
+});
+
+// Lists: the whole list for a replacement or `set`, an element or a list
+// to `push`, an element to `remove`.
+void client.user.update({
+  where: { id: 1 },
+  data: { tags: { push: { $ref: 'name' }, remove: { $ref: 'email' } } },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: { tags: { push: { $ref: 'tags' } } },
+});
+void client.user.update({ where: { id: 1 }, data: { tags: { $ref: 'tags' } } });
+void client.user.update({
+  where: { id: 1 },
+  data: { tags: { set: { $ref: 'tags' } } },
+});
+void client.user.update({
+  where: { id: 1 },
+  // @ts-expect-error `remove` takes an element
+  data: { tags: { remove: { $ref: 'tags' } } },
+});
+void client.user.update({
+  where: { id: 1 },
+  // @ts-expect-error a number onto a text list
+  data: { tags: { push: { $ref: 'id' } } },
+});
+void client.user.update({
+  where: { id: 1 },
+  // @ts-expect-error a list's elements are values
+  data: { tags: [{ $ref: 'name' }] },
+});
+void client.user.update({
+  where: { id: 1 },
+  // @ts-expect-error a Json column takes documents
+  data: { settings: { $ref: 'name' } },
+});
+
+// Nested payloads read their own rows; the back-reference is no hop there.
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    Comments: {
+      update: { where: { id: 1 }, data: { content: { $ref: 'content' } } },
+    },
+  },
+});
+void client.user.update({
+  where: { id: 1 },
+  data: {
+    Comments: {
+      update: {
+        where: { id: 1 },
+        // @ts-expect-error the nested payload omits `User`
+        data: { content: { $ref: 'User.name' } },
+      },
+    },
+  },
+});
+void client.comment.update({
+  where: { id: 1 },
+  data: { User: { name: { $ref: 'email' } } },
+});
+void client.comment.upsert({
+  where: { id: 1 },
+  update: { content: { $ref: 'User.email' } },
+  create: { userId: 1, articleId: 1, content: 'x' },
+});
+void client.comment.upsert({
+  where: { id: 1 },
+  update: {},
+  // @ts-expect-error a create has no row to read
+  create: { userId: 1, articleId: 1, content: { $ref: 'content' } },
+});
+void client.user.create({
+  data: {
+    // @ts-expect-error a create has no row to read
+    name: { $ref: 'email' },
+    email: 'x',
+    tags: [],
+    settings: { theme: 'a', notifications: true },
+  },
+});
+// A reference in data keeps `Q` inferred: the result is the query's own.
+const _refD1 = client.comment.update({
+  where: { id: 1 },
+  data: { content: { $ref: 'User.name' } },
+  select: { id: true },
+});
+type _refD1k = Expect<Eq<keyof Awaited<typeof _refD1>, 'id'>>;

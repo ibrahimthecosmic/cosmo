@@ -1,9 +1,11 @@
-// Column references unit suite (specs/column-refs.md, stages 1–3): the
+// Column references unit suite (specs/column-refs.md, stages 1–4): the
 // class every column compares in, the SQL a reference compiles to per
 // operator family and per hop, the scope chain (`$outer` / `$root`), every
 // refusal, the positions that take none, JSON
 // keeping the keys as data, the footprint (read sets, hop scopes, the level-3
-// and shadow rules) and the statement cache's shape. No Postgres.
+// and shadow rules), the statement cache's shape, and references in update
+// data — replacements, numeric and list ops, translated props read and
+// written, the refusals, the validators'. No Postgres.
 import { test } from '../runtime.ts';
 import type { Fragment, Sql } from 'postgres';
 import {
@@ -16,7 +18,7 @@ import {
   sql,
 } from './util.ts';
 import { compileWhere } from '../../src/client/where.ts';
-import { type Ctx, newScope } from '../../src/client/context.ts';
+import { type Ctx, newScope, type Path } from '../../src/client/context.ts';
 import { classOf } from '../../src/client/refs.ts';
 import { refColumnOf, refKeyOf } from '../../src/client/ref-shape.ts';
 import {
@@ -27,7 +29,13 @@ import {
 } from '../../src/client/footprint.ts';
 import { compileFindMany, compileLiveList } from '../../src/client/compile.ts';
 import { compileGroupBy } from '../../src/client/agg.ts';
-import { compileUpdate, compileUpdateMany } from '../../src/client/mutate.ts';
+import {
+  compileCreate,
+  compileUpdate,
+  compileUpdateMany,
+  compileUpsert,
+} from '../../src/client/mutate.ts';
+import { createValidators } from '../../src/client/validate.ts';
 import { compileThrough, StatementCache } from '../../src/client/cache.ts';
 import { CosmoError } from '../../src/client/errors.ts';
 import type {
@@ -1636,4 +1644,285 @@ test('refs: a reference is shape — one path shares an entry, another does not'
     2,
     'the lang, twice',
   );
+});
+
+// ---------------------- writes (stage 4) ----------------------
+
+/** The statement text of an `order.updateMany` with `data`. */
+function dataSql(data: Rec, modelKey = 'order', lang?: string): string {
+  return render(
+    compileUpdateMany(refCtx({ lang }), modelOf(modelKey), {
+      where: {},
+      data,
+    }).statement,
+  ).text;
+}
+
+/** A data refusal from `order.updateMany`. */
+function dataRefused(data: Rec, message: string, modelKey = 'order'): void {
+  refusal(
+    () => dataSql(data, modelKey),
+    `cosmo: ${modelKey}: ${message} (specs/column-refs.md)`,
+    message,
+  );
+}
+
+function includes(text: string, piece: string, label: string): void {
+  assert(text.includes(piece), `${label}: ${text}`);
+}
+
+test("refs: a replacement is the column, read off the UPDATE's own row", () => {
+  const text = dataSql({
+    note: { $ref: 'code' },
+    code: { $ref: 'note' },
+    token: { $ref: 'accountId' },
+    status: { $ref: 'target' },
+    spot: { $ref: 'spot' },
+    slot: { $ref: 'slot' },
+    flags: { $ref: 'mask' },
+    total: { $ref: 'account.balance' },
+    placedAt: null,
+  });
+  includes(
+    text,
+    'set "note" = "u2"."code", "code" = "u2"."note", "token" = "u2"."account_id", "status" = "u2"."target", "spot" = "u2"."spot", "slot" = "u2"."slot", "flags" = "u2"."mask", "total" = (select "t3"."balance" from "public"."accounts" as "t3" where "u2"."account_id" = "t3"."id" and "t3"."deleted_at" is null limit 1), "placed_at" = $1::timestamp with time zone',
+    'no cast; a hop reads the pre-update key; values keep theirs',
+  );
+});
+
+test('refs: numeric ops take a numeric column, uncast', () => {
+  includes(
+    dataSql({
+      qty: { increment: { $ref: 'buyer.score' }, multiply: 2 },
+      total: { decrement: { $ref: 'qty' }, divide: { $ref: 'total' } },
+    }),
+    'set "qty" = (("u2"."qty" + (select "t3"."score" from "public"."people" as "t3" where "u2"."buyer_id" = "t3"."id" limit 1)) * $1::integer), "total" = (("u2"."total" - "u2"."qty") / "u2"."total")',
+    'operands beside values',
+  );
+  dataRefused(
+    { qty: { increment: { $ref: 'note' } } },
+    "`data.qty.increment` takes numeric; 'note' is string",
+  );
+});
+
+test('refs: list ops — the whole list, an element, cast for Postgres 13', () => {
+  includes(
+    dataSql({
+      labels: { push: { $ref: 'note' }, remove: { $ref: 'code' } },
+      sizes: { push: { $ref: 'sizes' } },
+      tokens: { $ref: 'tokens' },
+    }),
+    'set "labels" = array_cat(coalesce(array_remove("u2"."labels", "u2"."code"::text), \'{}\'), array["u2"."note"]::text[]), "sizes" = array_cat(coalesce("u2"."sizes", \'{}\'), "u2"."sizes"::integer[]), "tokens" = "u2"."tokens"',
+    'element and list push, element remove, list replacement',
+  );
+  includes(
+    dataSql({ labels: { set: { $ref: 'labels' }, push: ['x'] } }),
+    'set "labels" = array_cat(coalesce("u2"."labels", \'{}\'), $1::text[])',
+    '`set` takes a list reference',
+  );
+  dataRefused(
+    { labels: { push: { $ref: 'qty' } } },
+    "`data.labels.push` takes string or a list of string; 'qty' is numeric",
+  );
+  dataRefused(
+    { labels: { remove: { $ref: 'labels' } } },
+    "`data.labels.remove` takes string; 'labels' is a list of string",
+  );
+  dataRefused(
+    { tokens: { $ref: 'labels' } },
+    "`data.tokens` takes a list of uuid; 'labels' is a list of string",
+  );
+});
+
+test("refs: a list's elements are values, never references", () => {
+  const why =
+    "does not take a column reference — an array's elements are values; a reference stands for the whole list, or for one element of `push` / `remove`";
+  dataRefused({ labels: ['a', { $ref: 'note' }] }, `\`data.labels[1]\` ${why}`);
+  dataRefused(
+    { labels: { push: [{ $ref: 'note' }] } },
+    `\`data.labels.push[0]\` ${why}`,
+  );
+  dataRefused(
+    { labels: { remove: ['a', { $ref: 'note' }] } },
+    `\`data.labels.remove[1]\` ${why}`,
+  );
+  dataRefused(
+    { labels: { set: [{ $ref: 'note' }] } },
+    `\`data.labels.set[0]\` ${why}`,
+  );
+});
+
+test('refs: Json and jsonb[] keep the keys as data in writes', () => {
+  const docs = render(
+    compileUpdateMany(refCtx(), modelOf('order'), {
+      where: {},
+      data: {
+        meta: { $ref: '#/defs/a' },
+        docs: [{ $ref: '#/defs/b' }],
+      },
+    }).statement,
+  );
+  includes(
+    docs.text,
+    'set "meta" = $1::jsonb, "docs" = $2::jsonb[]',
+    'bound as documents',
+  );
+  assertEq(docs.params[0], { $ref: '#/defs/a' }, 'the document');
+});
+
+test('refs: translated props read and written in an UPDATE', () => {
+  const text = dataSql({ sku: { $ref: 'title' } }, 'product', 'de');
+  includes(
+    text,
+    'update "public"."products" as "u2" set "sku" = (select s."title" from "public"."product_i18n" as s where s."product_id" = "u2"."id" order by case when s."lang" = $1 then 0 else 1 end, s."lang" limit 1)',
+    "a correlated pick: no FROM item can join the UPDATE's row",
+  );
+  const written = dataSql(
+    { title: { $ref: 'sku' }, sku: 'x' },
+    'product',
+    'de',
+  );
+  includes(
+    written,
+    'insert into "public"."product_i18n" ("product_id", "lang", "title") select s."id", $3::text, "s"."sku" from "w1" as s',
+    "the shadow upsert reads sel's copy",
+  );
+  // A translated target written from a translated prop: sel resolved it.
+  const both = render(
+    compileUpdate(refCtx({ lang: 'de' }), modelOf('product'), {
+      where: { id: 1 },
+      data: { title: { $ref: 'title' } },
+    }).statement,
+  ).text;
+  includes(both, 'select s."id", $', 'the upsert');
+  includes(both, ', s."__tr_title" from "w1" as s', "sel's translation");
+});
+
+test('refs: data reads its own row, in update positions only', () => {
+  const order = modelOf('order');
+  const noRow =
+    'does not take a column reference — a create writes a row that does not exist yet, so there is no column to read; references in data are for `update`';
+  refusal(
+    () => compileCreate(refCtx(), order, { data: { note: { $ref: 'code' } } }),
+    `cosmo: order: \`data.note\` ${noRow} (specs/column-refs.md)`,
+    'create',
+  );
+  refusal(
+    () =>
+      compileUpsert(refCtx(), order, {
+        where: { id: 1 },
+        update: { note: { $ref: 'code' } },
+        create: { qty: { $ref: 'qty' } },
+      }),
+    `cosmo: order: \`create.qty\` ${noRow} (specs/column-refs.md)`,
+    "upsert's create branch",
+  );
+  refusal(
+    () =>
+      compileCreate(refCtx({ lang: 'de' }), modelOf('product'), {
+        data: { title: { $ref: 'sku' } },
+      }),
+    `cosmo: product: \`data.title\` ${noRow} (specs/column-refs.md)`,
+    "a create's translation row",
+  );
+  includes(
+    render(
+      compileUpsert(refCtx(), order, {
+        where: { id: 1 },
+        update: { note: { $ref: 'code' } },
+        create: { note: 'x' },
+      }).statement,
+    ).text,
+    'set "note" = "u2"."code"',
+    "upsert's update branch",
+  );
+  dataRefused(
+    { note: { $outer: 'code' } },
+    "`data.note` references `$outer` in data — a write reads its own row, named with `$ref` (a parent row in a nested write's data is not reachable yet)",
+  );
+  dataRefused(
+    { note: { $ref: 'code', nullsEqual: true } },
+    '`data.note.nullsEqual` is null-safe equality, which exists for `eq`, `neq` and the equality shorthand only',
+  );
+  dataRefused(
+    { note: { $ref: 'qty' } },
+    "`data.note` takes string; 'qty' is numeric",
+  );
+});
+
+test('refs: nested and bare belongs-to payloads read their own rows', () => {
+  const text = render(
+    compileUpdate(refCtx(), modelOf('person'), {
+      where: { id: 1 },
+      data: {
+        manager: { name: { $ref: 'manager.name' } },
+        orders: {
+          update: { where: {}, data: { note: { $ref: 'product.sku' } } },
+        },
+      },
+    }).statement,
+  ).text;
+  includes(
+    text,
+    'update "public"."people" as "u5" set "name" = (select "t6"."name" from "public"."people" as "t6" where "u5"."manager_id" = "t6"."id" limit 1)',
+    "the manager's row",
+  );
+  includes(
+    text,
+    'set "note" = (select "t11"."sku" from "public"."products" as "t11" where "u10"."product_id" = "t11"."id" limit 1)',
+    "each order's row",
+  );
+});
+
+test('refs: a data reference is shape', () => {
+  const cache = new StatementCache({ statements: 64, shadow: true });
+  const order = modelOf('order');
+  const run = (data: Rec) =>
+    compileThrough(
+      cache,
+      'order.updateMany',
+      { where: {}, data },
+      sql,
+      () => refCtx(),
+      (c) => compileUpdateMany(c, order, { where: {}, data }),
+    );
+  run({ note: { $ref: 'code' }, qty: 2 });
+  run({ note: { $ref: 'code' }, qty: 3 });
+  assertEq(
+    cache.stats,
+    { hits: 1, compiles: 1, bypasses: 0, size: 1 },
+    'one path, other values: a hit',
+  );
+  run({ note: { $ref: 'kind' }, qty: 2 });
+  run({ note: 'x', qty: 2 });
+  assertEq(cache.stats.size, 3, 'another path, a value: entries');
+});
+
+test('refs: validators refuse references in data', () => {
+  // deno-lint-ignore no-explicit-any
+  const V = createValidators<any>(REFS);
+  const codes = (issues: readonly { code: string; path: Path }[]) =>
+    issues.map((issue) => `${issue.code} ${issue.path.join('.')}`);
+  const updated = V.order.update.safeParse({
+    note: { $ref: 'code' },
+    qty: { $ref: 'qty' },
+    total: { increment: { $ref: 'qty' } },
+    labels: { push: { $ref: 'note' } },
+    meta: { $ref: '#/defs/a' },
+    docs: [{ $ref: '#/defs/b' }],
+  });
+  assert(!updated.ok, 'refused');
+  assertEq(
+    codes(updated.issues),
+    ['type note', 'type qty', 'type total.increment', 'type labels.push'],
+    'every value and operand position; JSON documents pass',
+  );
+  assertEq(
+    updated.issues[0].message,
+    'cosmo: order.note takes a value, not a column reference — a payload that arrived must not choose which column a value is copied from',
+    'the message says why',
+  );
+  const created = V.order.create.safeParse({ id: 1, note: { $ref: 'code' } });
+  assert(!created.ok, 'refused');
+  assertEq(codes(created.issues), ['type note'], 'create');
 });

@@ -26,6 +26,8 @@ import type {
 } from '../types/validators.ts';
 import { CosmoError, ValidationError } from './errors.ts';
 import { isOpObject } from './payload.ts';
+import { classOf } from './refs.ts';
+import { refKeyOf } from './ref-shape.ts';
 import {
   connectShape,
   createShape,
@@ -286,7 +288,8 @@ function typeName(value: unknown): string {
 }
 
 /** One column's value: an op object on update (the compiler's own
- * discriminant), else a replacement value. */
+ * discriminant — a column reference is not one), else a replacement
+ * value. */
 function checkColumn(
   ctx: Ctx,
   plan: Plan,
@@ -296,10 +299,18 @@ function checkColumn(
   path: Path,
   issues: ValidationIssue[],
 ): unknown {
-  if (verb === 'update' && isOpObject(column, value)) {
+  if (
+    verb === 'update' && isOpObject(column, value) && !isRef(column, value)
+  ) {
     return checkOps(ctx, plan, column, value as Rec, path, issues);
   }
   return checkValue(ctx, plan, column, value, path, issues);
+}
+
+/** A reference-shaped value on a column that reads references — every
+ * column with a class; a Json document keeps the keys as its own. */
+function isRef(column: ColumnMeta, value: unknown): boolean {
+  return refKeyOf(value) !== undefined && classOf(column) !== undefined;
 }
 
 // ---------------------- values, per decode family ----------------------
@@ -392,6 +403,16 @@ function checkValue(
       path,
       'null',
       `${at} is not nullable`,
+    );
+  }
+  // specs/column-refs.md "Validators": a reference in data can read a
+  // Hidden column, and a body that arrived must not choose the copy source.
+  if (isRef(column, value)) {
+    return push(
+      issues,
+      path,
+      'type',
+      `${at} takes a value, not a column reference — a payload that arrived must not choose which column a value is copied from`,
     );
   }
   const family = column.decode;

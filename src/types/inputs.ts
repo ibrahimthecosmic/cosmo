@@ -1016,6 +1016,79 @@ export type CreatePayload<
       : never;
   };
 
+// ---------------------- References in data ----------------------
+
+// specs/column-refs.md "Writes": an update value, or an update op's operand,
+// may name a column of the written row — `$ref` only, since data reads its
+// own row. A NOT NULL column takes only paths that cannot be NULL.
+
+/** The columns of class `C` whose type has no `null` — filtered after the
+ * class, so a hub's hundreds of relations are never walked twice. */
+type SolidColumn<Model, C> = RefColumn<Model, C> extends infer K
+  ? K extends keyof Model ? null extends Model[K] ? never : K : never
+  : never;
+
+/** The hops a never-null path may take: a required, monomorphic belongs-to
+ * into a model without soft delete — a `HasOne` may have no row, and a
+ * soft-deleted parent reads as missing. */
+type SolidHops<Model> = RefHops<Model> extends infer Hops ? {
+    [K in keyof Hops]: [Hops[K]] extends [never] ? never
+      : K extends keyof Model
+        ? NonNullable<Model[K]> extends { __belongsToRef: infer Target }
+          ? null extends Target ? never
+          : [DeletedAtKey<Hops[K]>] extends [never] ? Hops[K]
+          : never
+        : never
+      : never;
+  }
+  : never;
+
+/** `RefPath` narrowed to paths that cannot be NULL. */
+type SolidPath<Model, C, Depth extends 0[] = []> =
+  | SolidColumn<Model, C>
+  | (Depth['length'] extends 2 ? never
+    : SolidHops<Model> extends infer Hops ? {
+        [K in keyof Hops & string]: [Hops[K]] extends [never] ? never
+          : `${K}.${SolidPath<Hops[K], C, [...Depth, 0]> & string}`;
+      }[keyof Hops & string]
+    : never);
+
+/** A data reference to a column of class `C`: any path when the written
+ * slot takes NULL, a never-null one when it does not. Spelled as an object
+ * type literal with the paths inside it — not a conditional on them, nor
+ * an alias taking them as an argument, both of which resolve on the spot:
+ * a member resolves only when a value is compared with it, so a slot
+ * written with a constant never computes a path (bench/types.ts). */
+type DataRef<Model, C, Nullable> = {
+  $ref: [Nullable] extends [true] ? RefPath<Model, C> : SolidPath<Model, C>;
+  $outer?: never;
+  $root?: never;
+};
+
+/** The reference a column's replacement (and a numeric op's operand, since
+ * `col + NULL` is NULL) takes: its own class, its own nullability. */
+type ColumnDataRef<Model, Key extends keyof Model> = DataRef<
+  Model,
+  RefClass<Model[Key]>,
+  null extends Model[Key] ? true : false
+>;
+
+/** A list column's reference slots: the list itself as a replacement; an
+ * element or a list to `push`, an element to `remove` — any nullability, as
+ * neither can NULL the column. */
+type ListDataRefs<Model, Key extends keyof Model> = RefClass<Model[Key]> extends
+  infer C ? {
+    set: ColumnDataRef<Model, Key>;
+    push: {
+      $ref: RefPath<Model, C> | RefPath<Model, ElementOf<C>>;
+      $outer?: never;
+      $root?: never;
+    };
+    element: DataRef<Model, ElementOf<C>, true>;
+  }
+  : never;
+type ElementOf<C> = C extends `list:${infer E}` ? E : never;
+
 export type UpdatePayload<
   Model,
   _RelPart = RelationPart<Model>,
@@ -1045,7 +1118,7 @@ export type UpdatePayload<
         NonNullable<Model[Key]>,
         ScalarList<PGScalar>
       > extends ScalarList<infer Type> ?
-          | ScalarListUpdate<Unwrap<Type>>
+          | ScalarListUpdate<Unwrap<Type>, ListDataRefs<Model, Key>>
           | Extract<_ScalarPart[Key], null>
       : Unwrap<
         NonNullable<Model[Key]>,
@@ -1058,11 +1131,12 @@ export type UpdatePayload<
         // the value itself — Postgres does the arithmetic, exactly.
       : NonNullable<Model[Key]> extends DecimalTag ?
           | _ScalarPart[Key]
+          | ColumnDataRef<Model, Key>
           | {
-            increment?: string;
-            decrement?: string;
-            multiply?: string;
-            divide?: string;
+            increment?: string | ColumnDataRef<Model, Key>;
+            decrement?: string | ColumnDataRef<Model, Key>;
+            multiply?: string | ColumnDataRef<Model, Key>;
+            divide?: string | ColumnDataRef<Model, Key>;
           }
       : _ScalarPart[Key] extends
         | infer X
@@ -1071,12 +1145,13 @@ export type UpdatePayload<
           | (X extends number | bigint ?
               | X
               | {
-                increment?: X;
-                decrement?: X;
-                multiply?: X;
-                divide?: X;
+                increment?: X | ColumnDataRef<Model, Key>;
+                decrement?: X | ColumnDataRef<Model, Key>;
+                multiply?: X | ColumnDataRef<Model, Key>;
+                divide?: X | ColumnDataRef<Model, Key>;
               }
             : X)
+          | ColumnDataRef<Model, Key>
           | Extract<_ScalarPart[Key], null>
       : never
       : never;

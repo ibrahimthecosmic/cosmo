@@ -397,12 +397,21 @@ export type JsonOperators<T extends JsonPure = JsonPure> = {
 // spelling), or atomically: `push` appends (array_cat), `remove` drops all
 // occurrences (array_remove), `set` is the explicit replacement spelling.
 // remove + push in one op is legal; remove applies first.
-export type ScalarListUpdate<Type extends PGScalar> =
+// `R` holds the column references each slot takes (specs/column-refs.md
+// "Writes"; UpdatePayload builds it): a list for a replacement, an element
+// or a list for `push`, an element for `remove`.
+export type ListUpdateRefs = { set: unknown; push: unknown; element: unknown };
+export type NoListUpdateRefs = { set: never; push: never; element: never };
+export type ScalarListUpdate<
+  Type extends PGScalar,
+  R extends ListUpdateRefs = NoListUpdateRefs,
+> =
   | Type[] // replace (existing spelling, unchanged)
+  | R['set']
   | {
-    push?: Type | Type[];
-    remove?: Type | Type[];
-    set?: Type[]; // explicit replacement, for symmetry/readability
+    push?: Type | Type[] | R['push'];
+    remove?: Type | Type[] | R['element'];
+    set?: Type[] | R['set']; // explicit replacement, for symmetry/readability
   };
 
 // One typed patch: a dotted path into Shape plus the value at that path.

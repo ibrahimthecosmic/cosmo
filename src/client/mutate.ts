@@ -23,6 +23,7 @@ import {
   type Path,
   type Scope,
   scopeFrom,
+  shadowRead,
   softDeletePredicate,
   tableRef,
 } from './context.ts';
@@ -437,7 +438,12 @@ function createChain(
   for (const [prop, value] of partition.scalars) {
     const column = columnOf(model, prop);
     columns.push(column.column);
-    values.push(writeValue(ctx, column, value, [...at, prop]));
+    values.push(
+      writeValue(ctx, column, value, [...at, prop], {
+        scope: undefined,
+        model: model.key,
+      }),
+    );
   }
   for (const [column, value] of fkValues) {
     if (columns.includes(column)) {
@@ -526,7 +532,12 @@ function createChain(
     for (const [prop, value] of partition.shadow) {
       const column = columnOf(model, prop);
       cols.push(sql`${sql(column.column)}`);
-      vals.push(writeValue(ctx, column, value, [...at, prop]));
+      vals.push(
+        writeValue(ctx, column, value, [...at, prop], {
+          scope: undefined,
+          model: model.key,
+        }),
+      );
     }
     const shadow = addCte(
       ctx,
@@ -1180,6 +1191,15 @@ function mutateRows(
           : sql`${sql(column.column)} = null`,
       );
     }
+    // References read the row through the UPDATE's own alias — the version
+    // the statement writes, as Postgres's `set a = b` does; a translated
+    // prop, which no FROM item can join to it, through a correlated pick
+    // (specs/column-refs.md "Writes").
+    const row: Scope = {
+      model,
+      alias,
+      shadow: (prop) => shadowRead(ctx, row, prop),
+    };
     for (const [prop, value] of partition.scalars) {
       const column = columnOf(model, prop);
       sets.push(
@@ -1190,6 +1210,7 @@ function mutateRows(
             sql`${sql(alias)}.${sql(column.column)}`,
             value,
             [...dataAt, prop],
+            { scope: row, model: model.key },
           )
         }`,
       );
@@ -1228,16 +1249,25 @@ function mutateRows(
     ];
     const vals: Fragment[] = [sql`s.${sql(parentPk)}`, sql`${lang}::text`];
     const conflictSets: Fragment[] = [];
+    const translated = (prop: string) =>
+      sql`s.${sql(`__tr_${columnOf(model, prop).column}`)}`;
+    // References here read `sel`'s copy of the row, the translated props as
+    // it resolved them — the snapshot the gap-fill reads too.
+    const source: Scope = { model, alias: 's', shadow: translated };
     for (const prop of i18nMeta.columns) {
       const column = columnOf(model, prop);
-      const current = sql`s.${sql(`__tr_${column.column}`)}`;
+      const current = translated(prop);
       cols.push(sql`${sql(column.column)}`);
       if (specified.has(prop)) {
         vals.push(
-          updateValue(ctx, column, current, specified.get(prop), [
-            ...dataAt,
-            prop,
-          ]),
+          updateValue(
+            ctx,
+            column,
+            current,
+            specified.get(prop),
+            [...dataAt, prop],
+            { scope: source, model: model.key },
+          ),
         );
         conflictSets.push(
           sql`${sql(column.column)} = excluded.${sql(column.column)}`,
