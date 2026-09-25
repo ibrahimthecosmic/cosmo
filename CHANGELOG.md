@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Column references** (B99, stages 1–2 of 5). A filter can compare a column
+- **Column references** (B99, stages 1–3 of 5). A filter can compare a column
   with another column instead of a value, as plain data:
   `{ updatedAt: { gt: { $ref: 'publishedAt' } } }`. The path reaches the row
   itself or goes through up to two to-one relations (`'Post.Author.createdAt'`).
@@ -14,10 +14,14 @@
   compared with. A reference compiles to the column or to a correlated subquery,
   never to a parameter. It keeps the statement cache, and a live query's
   footprint records only the columns it reads. `nullsEqual: true` switches to
-  `is [not] distinct from`. Before this, `where.$sql` was the only way to spell
-  a column comparison. Counts and `having`, `update` data, and the structured
-  families (ranges, PostGIS, vectors, full-text, list-against-list) are the
-  stages still to come. See `docs/column-references.md`.
+  `is [not] distinct from`. A relation `_count` filter compares against the
+  owner row's column (`Members: { _count: { gt: { $ref: 'seatLimit' } } }`), and
+  a `groupBy`'s `having` against a `by` column or another aggregate
+  (`_sum: { debit: { gt: { $ref: '_sum.credit' } } }`). Before this,
+  `where.$sql` was the only way to spell a column comparison. `update` data and
+  the structured families (ranges, PostGIS, vectors, full-text,
+  list-against-list) are the stages still to come. See
+  `docs/column-references.md`.
 
 ## v0.11.0 — 2026-09-25
 

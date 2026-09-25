@@ -21,7 +21,9 @@
 //   - **B99** (column references): "a where with references" — a two-hop
 //     `$ref`, whose paths walk each model's to-one relations; "a where with
 //     $outer / $root" — the scope chain through a relation filter and an
-//     include's `where` (stage 2).
+//     include's `where` (stage 2); "a groupBy with having references" — the
+//     group kit, `having`'s re-check against the query's `by`, and a relation
+//     `_count` operand (stage 3).
 //
 // Run it with `deno task bench:types`. `--tables=N --translated=T` measures
 // one ad-hoc schema instead, every step with tsc's check time, gating
@@ -73,6 +75,7 @@ const STEPS = [
   'three more queries',
   'a where with references',
   'a where with $outer / $root',
+  'a groupBy with having references',
 ] as const;
 type Step = typeof STEPS[number];
 
@@ -248,6 +251,21 @@ function consumerFile(step: Step): string {
       '});',
     );
   }
+  if (at >= 7) {
+    out.push(
+      `export const grouped = client.${key(7)}.groupBy({`,
+      "  by: ['accountId'],",
+      '  _sum: { score: true },',
+      '  having: {',
+      "    accountId: { gt: { $ref: '_min.parentId' } },",
+      "    _sum: { score: { gt: { $ref: '_avg.score' } } },",
+      '  },',
+      '});',
+      `export const counted = client.${key(8)}.findMany({`,
+      "  where: { Children: { _count: { gt: { $ref: 'score' } } } },",
+      '});',
+    );
+  }
   return out.join('\n') + '\n';
 }
 
@@ -334,6 +352,13 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
       // measurement (2026-09-25), the relation filter's and the embed's
       // scoped where trees on a model no step touched before.
       'a where with $outer / $root': 14_000,
+      // B99 stage 3 — a groupBy whose `having` references a grouped column
+      // and an aggregate, and a relation `_count` operand: 19.5K at its first
+      // measurement (2026-09-25). The same queries with constants cost 19.2K
+      // here and 17.5K on the stage 2 types: the group kit and the check type
+      // that re-reads `having` against the query's `by` (client.ts
+      // HavingByCheck) are +1.7K on any groupBy, the references +0.3K.
+      'a groupBy with having references': 21_500,
     },
   },
   {

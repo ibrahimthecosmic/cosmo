@@ -70,6 +70,21 @@ import type {
   Subscription,
 } from './results.ts';
 
+// A groupBy's `having` re-checked against the query's actual `by` columns
+// (specs/aggregates.md), once `Q` is inferred. Not a plain intersection
+// member: its references' paths depend on `Q['by']`, and as a contextual
+// type that generic path set widened a reference's literal to `string`, so
+// `Q` failed its constraint and fell back to the by-wide default — which
+// accepted a non-`by` reference and lost the result type
+// (specs/column-refs.md "Aggregates and counts"). A conditional on `Q` is
+// deferred during inference and resolves after it.
+type HavingByCheck<Model, Q> = Q extends { having: infer H; by: infer By }
+  ? By extends readonly (infer Key)[]
+    ? [H] extends [Having<Model, Key & keyof Model>] ? unknown
+    : { having?: Having<Model, Key & keyof Model> }
+  : unknown
+  : unknown;
+
 // ---------------------- Client ----------------------
 
 export interface ModelsCombined {
@@ -398,10 +413,8 @@ export type ModelClient<
     >(
       query:
         & Q
-        & {
-          having?: Having<Model, Q['by'][number]>;
-          orderBy?: OrderByGroupBy<Model, Q['by'][number]>;
-        }
+        & HavingByCheck<Model, Q>
+        & { orderBy?: OrderByGroupBy<Model, Q['by'][number]> }
         & Strict<Q, GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n>>,
     ) => Q['subscribe'] extends SubscribeKnob ? PaginatedResult<
         GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n>,

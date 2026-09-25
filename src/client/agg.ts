@@ -39,6 +39,7 @@ import {
   valueExpr,
 } from './compile.ts';
 import { type Decoder, decoderFor, type Transport } from './decode.ts';
+import type { RefSite } from './refs.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -290,6 +291,18 @@ function compileHaving(
   by: ReadonlySet<string>,
 ): Fragment | undefined {
   const { sql } = ctx;
+  // References name a `by` column or an aggregate (specs/column-refs.md
+  // "Aggregates and counts").
+  const refs: RefSite = {
+    group: {
+      scope,
+      by,
+      aggregate: (block, name) => {
+        const cell = aggValue(ctx, scope, block as AggBlock, name, 'native');
+        return { expr: cell.expr, column: cell.column };
+      },
+    },
+  };
   const preds: Fragment[] = [];
   for (const [key, value] of Object.entries(having)) {
     if (value === undefined) continue;
@@ -327,16 +340,14 @@ function compileHaving(
             condition,
             [...at, key, name],
             scope.model.key,
-            { refused: '' },
+            refs,
           ),
         );
       }
     } else {
       groupedOnly(scope, by, key, [...at, key]);
       preds.push(
-        compileFieldCondition(ctx, scope, key, value, [...at, key], {
-          refused: '',
-        }),
+        compileFieldCondition(ctx, scope, key, value, [...at, key], refs),
       );
     }
   }

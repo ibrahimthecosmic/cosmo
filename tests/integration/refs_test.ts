@@ -1,11 +1,13 @@
-// Column references on Postgres (specs/column-refs.md, stages 1 and 2):
-// each family's operators against a column, hops (soft-deleted, translated,
+// Column references on Postgres (specs/column-refs.md, stages 1–3): each
+// family's operators against a column, hops (soft-deleted, translated,
 // through, self), references inside a relation filter, the scope chain
-// (`$outer` / `$root` in relation filters, `_count` filters, includes) —
+// (`$outer` / `$root` in relation filters, `_count` filters, includes),
+// relation `_count` operands and `having` references —
 // every result equal to the hand-written SQL it compiles for — and live
 // queries: a write to a referenced column or a hop table refreshes, a write
 // to another column does not, a translation outside the result moves a row
-// in, and a write to an `$outer` column moves rows and re-shapes includes.
+// in, a write to an `$outer` column moves rows and re-shapes includes, and
+// one to a `_count` operand's column moves a row in.
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
@@ -462,6 +464,100 @@ test('column references', async (t) => {
           assertSame(updated, 1, 'updateMany through $outer');
         });
 
+        await t.step('counts and groups', async () => {
+          await same(
+            "a _count against the owner's own column",
+            client.article.findMany({
+              where: { Comments: { _count: { lt: { $ref: 'id' } } } },
+              select: { id: true },
+            }),
+            `select a.id from articles a where a.deleted_at is null and
+               (select count(*) from comments c where c.article_id = a.id) < a.id`,
+            [3],
+          );
+          await same(
+            'the shorthand, against a nullable column',
+            client.user.findMany({
+              where: { Comments: { _count: { $ref: 'tiny' } } },
+              select: { id: true },
+            }),
+            `select u.id from users u where u.deleted_at is null and
+               (select count(*) from comments c where c.user_id = u.id) = u.tiny`,
+            [1],
+          );
+          await same(
+            "an inner where's $outer beside the operand",
+            client.article.findMany({
+              where: {
+                Comments: {
+                  _count: {
+                    where: { userId: { neq: { $outer: 'userId' } } },
+                    lt: { $ref: 'id' },
+                  },
+                },
+              },
+              select: { id: true },
+            }),
+            `select a.id from articles a where a.deleted_at is null and
+               (select count(*) from comments c where c.article_id = a.id
+                  and c.user_id <> a.user_id) < a.id`,
+            [3],
+          );
+          const keys = (rows: Loose[], key: string) =>
+            rows.map((row) => String(row[key])).sort();
+          const grouped = async (
+            label: string,
+            rows: Promise<Loose[]>,
+            key: string,
+            query: string,
+            expected?: (string | number)[],
+          ) => {
+            const got = keys(await rows, key);
+            assertSame(
+              got,
+              keys(await admin.unsafe(query), 'k'),
+              `${label}: equals the hand-written SQL`,
+            );
+            if (expected !== undefined) {
+              assertSame(got, expected.map(String).sort(), label);
+            }
+          };
+          await grouped(
+            'two aggregates',
+            client.comment.groupBy({
+              by: ['articleId'],
+              having: {
+                _max: { createdAt: { gt: { $ref: '_min.createdAt' } } },
+              },
+            }),
+            'articleId',
+            `select article_id as k from comments group by article_id
+               having max(created_at) > min(created_at)`,
+            [1, 3],
+          );
+          await grouped(
+            'a grouped column against a count',
+            client.comment.groupBy({
+              by: ['userId'],
+              having: { userId: { lt: { $ref: '_count._all' } } },
+            }),
+            'userId',
+            `select user_id as k from comments group by user_id
+               having user_id < count(*)`,
+            [1],
+          );
+          await grouped(
+            'a decimal sum against a bigint sum',
+            client.payment.groupBy({
+              by: ['status'],
+              having: { _sum: { amount: { gt: { $ref: '_sum.fee' } } } },
+            }),
+            'status',
+            `select status as k from payments group by status
+               having sum(amount) > sum(fee)`,
+          );
+        });
+
         await t.step(
           'a translated target reads in the query lang',
           async () => {
@@ -644,6 +740,32 @@ test('column references', async (t) => {
             assertSame(shape(included.at(-1).data), ['1:', '3:3'], 'reshaped');
             where.destroy();
             embed.destroy();
+          },
+        );
+        await t.step(
+          "live: a write to a _count operand's column moves a row in",
+          async () => {
+            const events: Loose[] = [];
+            const sub = client.user.findMany({
+              where: { Comments: { _count: { $ref: 'tiny' } } },
+              orderBy: { id: 'asc' },
+              select: { id: true },
+              subscribe: true,
+            });
+            sub.on('data', (rows: Loose) => events.push(rows));
+            for (let n = 0; events.length === 0; n++) {
+              assert(n < 200, 'no initial data');
+              await sleep(50);
+            }
+            assertSame(ids(events[0].data), ['1'], 'initial');
+            // Bob has two comments.
+            await admin`update users set tiny = 2 where id = 2`;
+            for (let n = 0; events.length === 1; n++) {
+              assert(n < 100, 'the operand column never refreshed');
+              await sleep(50);
+            }
+            assertSame(ids(events.at(-1).data), ['1', '2'], 'moved in');
+            sub.destroy();
           },
         );
       } finally {

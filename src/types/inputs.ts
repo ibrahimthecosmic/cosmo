@@ -79,6 +79,7 @@ import type {
   OpaqueOperators,
   RangeFilterElement,
   RangeOperators,
+  RefKit,
   ScalarListOperators,
   ScalarListUpdate,
   StringOperators,
@@ -141,26 +142,36 @@ export type LogicalOperator<
 // soft-delete flags. A count is never null and needs no nested logic — the
 // parent filter's AND/OR/NOT do that — so those keys are omitted. `S` is the
 // counted rows' scope: the owner row is their `$outer`.
+// `O` is the owner row's scope: the count's operands are references there,
+// and the shorthand takes one beside a number (specs/column-refs.md
+// "Aggregates and counts").
 export type RelationCountFilter<
   Model,
   S extends RefScope = TopScope<Model>,
+  O extends RefScope = never,
 > =
   | number
+  | Kit<O, 'numeric'>['eq']
   | (
-    & Omit<NumberOperators<number>, 'isNull' | 'AND' | 'OR' | 'NOT'>
+    & Omit<
+      NumberOperators<number, Kit<O, 'numeric'>>,
+      'isNull' | 'AND' | 'OR' | 'NOT'
+    >
     & { where?: WhereIn<Model, S> }
     & DeletedFilter<Model>
   );
 
-// `S` is the related rows' scope (specs/column-refs.md "Which row").
+// `S` is the related rows' scope (specs/column-refs.md "Which row"), `O` the
+// owner row's.
 export type ArrayRelationOperator<
   Model,
   S extends RefScope = TopScope<Model>,
+  O extends RefScope = never,
 > = {
   some?: WhereIn<Model, S>;
   none?: WhereIn<Model, S>;
   every?: WhereIn<Model, S>;
-  _count?: RelationCountFilter<Model, S>;
+  _count?: RelationCountFilter<Model, S, O>;
 };
 
 // ---------------------- Selection -------------------------
@@ -429,11 +440,52 @@ export type ColumnRef<S extends RefScope, C> =
   | RefArm<'$outer', S['outer'], C>
   | RefArm<'$root', S['root'], C>;
 
+/** A grouped row's scope (`having`): no row of its own to hop from or
+ * around it — `$ref` names a `by` column or an aggregate of its rows. */
+export type GroupScope<Model, By> = {
+  self: never;
+  outer: never;
+  root: never;
+  group: { model: Model; by: By };
+};
+
+/** The `_min` / `_max` columns: every comparable scalar except UUID
+ * (Postgres has no min(uuid)). */
+type MinMaxKey<Model> = Exclude<
+  KeyOfType<Model, Numeric | string | Date>,
+  KeyOfType<Model, UuidTag>
+>;
+
+/** The aggregate paths of class `C`: counts, sums and averages are
+ * numeric; `_min` / `_max` keep the column's class. */
+type AggPath<Model, C> =
+  | ([C] extends ['numeric'] ?
+      | '_count._all'
+      | `_count.${RawColumnProp<Model> & string}`
+      | `_sum.${KeyOfType<Model, Numeric | Decimal> & string}`
+      | `_avg.${KeyOfType<Model, Numeric | Decimal> & string}`
+    : never)
+  | `${'_min' | '_max'}.${
+    & RefColumn<Pick<Model, MinMaxKey<Model>>, C>
+    & string}`;
+
+/** A `having` operand of class `C`: a `by` column or an aggregate path. */
+type GroupRef<Model, By, C> =
+  (By & RefColumn<Model, C>) | AggPath<Model, C> extends infer Path
+    ? [Path] extends [never] ? never
+    : { $ref: Path; $outer?: never; $root?: never }
+    : never;
+
 /** The operand kit of one column class (operators.ts#RefKit); `NoRefs` when
  * the position takes none (`S = never`) or the column has no class. The
  * equality shorthand takes `eq` beside the plain value. */
 type Kit<S extends RefScope, C> = [S] extends [never] ? NoRefs
   : [C] extends [never] ? NoRefs
+  : S extends { group: { model: infer M; by: infer By } } ? {
+      value: GroupRef<M, By, C>;
+      eq: GroupRef<M, By, C> & { nullsEqual?: boolean };
+      list: GroupRef<M, By, `list:${C & string}`>;
+    }
   : {
     value: ColumnRef<S, C>;
     eq: ColumnRef<S, C> & { nullsEqual?: boolean };
@@ -572,7 +624,7 @@ export type WhereCondition<
           | string
           | Kit<S, 'date'>['eq']
       : T extends Array<infer Type>
-        ? ArrayRelationOperator<Type, Into<S, Type, Model>>
+        ? ArrayRelationOperator<Type, Into<S, Type, Model>, S>
       : WhereIn<NonNullable<U>, Into<S, NonNullable<U>, Model>> | null
     : never
     : never;
@@ -625,62 +677,56 @@ export type WhereIn<Model, S extends RefScope> =
 
 // SQL allows only grouped columns or aggregates in HAVING: plain conditions
 // are restricted to the `by` columns (`By`); everything else filters through
-// the aggregate blocks. `_min`/`_max` compare in the column's own type.
-type HavingNumericOps<Keys extends PropertyKey> = {
-  [K in Keys]?: NumberOperators<number> | number;
+// the aggregate blocks. `_min`/`_max` compare in the column's own type. A
+// reference names a `by` column or an aggregate (`R`, the group's kit —
+// specs/column-refs.md "Aggregates and counts").
+type HavingNumericOps<Keys extends PropertyKey, R extends RefKit> = {
+  [K in Keys]?: NumberOperators<number, R> | number | R['eq'];
 };
 
 // avg()/sum() over a Decimal column produce numeric — comparisons follow the
 // Decimal filter convention (string | number, specs/scalars.md).
-type HavingDecimalOps<Keys extends PropertyKey> = {
-  [K in Keys]?: DecimalOperators | string | number;
+type HavingDecimalOps<Keys extends PropertyKey, R extends RefKit> = {
+  [K in Keys]?: DecimalOperators<R> | string | number | R['eq'];
 };
 
-// References in `having` name a `by` column or an aggregate
-// (specs/column-refs.md "Aggregates and counts"), not a row: the conditions
-// here are read without them.
 export type Having<Model, By extends keyof Model = never> =
-  & Pick<WhereCondition<Model, never>, By & keyof WhereCondition<Model, never>>
+  & Pick<
+    WhereCondition<Model, GroupScope<Model, By>>,
+    By & keyof WhereCondition<Model, GroupScope<Model, By>>
+  >
   // Non-`by` scalar columns are never-blocked, not just omitted: generic
   // inference through the client skips excess-property freshness (the
   // established caveat), so omission alone would let them through.
   & { [K in Exclude<ScalarKey<Model>, By>]?: never }
-  & {
-    _count?:
-      & { _all?: NumberOperators<number> | number }
-      & HavingNumericOps<ScalarKey<Model>>;
-    _avg?:
-      & HavingNumericOps<KeyOfType<Model, Numeric>>
-      & HavingDecimalOps<KeyOfType<Model, Decimal>>;
-    _sum?:
-      & HavingNumericOps<KeyOfType<Model, Numeric>>
-      & HavingDecimalOps<KeyOfType<Model, Decimal>>;
-    // UUID keys are excluded like the `_min`/`_max` pickers (MinMaxFields).
-    _min?: {
-      [
-        K in Exclude<
-          KeyOfType<Model, Numeric | string | Date>,
-          KeyOfType<Model, UuidTag>
-        >
-      ]?: WhereCondition<Model, never>[K];
-    };
-    _max?: {
-      [
-        K in Exclude<
-          KeyOfType<Model, Numeric | string | Date>,
-          KeyOfType<Model, UuidTag>
-        >
-      ]?: WhereCondition<Model, never>[K];
-    };
-    AND?: Having<Model, By>[] | Having<Model, By>;
-    OR?: Having<Model, By>[] | Having<Model, By>;
-    NOT?: Having<Model, By>;
-    /** Raw group predicate(s), ANDed with the rest (specs/raw-sql.md): what
-     * the blocks cannot spell — `sum(a) > sum(b)`, `count(distinct …)`, an
-     * aggregate `filter`. A plain column outside an aggregate must be a `by`
-     * column; Postgres enforces it (42803). */
-    $sql?: RawPredicate<Model> | RawPredicate<Model>[];
+  & HavingBlocks<Model, By, Kit<GroupScope<Model, By>, 'numeric'>>;
+
+type HavingBlocks<Model, By extends keyof Model, R extends RefKit> = {
+  _count?:
+    & { _all?: NumberOperators<number, R> | number | R['eq'] }
+    & HavingNumericOps<ScalarKey<Model>, R>;
+  _avg?:
+    & HavingNumericOps<KeyOfType<Model, Numeric>, R>
+    & HavingDecimalOps<KeyOfType<Model, Decimal>, R>;
+  _sum?:
+    & HavingNumericOps<KeyOfType<Model, Numeric>, R>
+    & HavingDecimalOps<KeyOfType<Model, Decimal>, R>;
+  // UUID keys are excluded like the `_min`/`_max` pickers (MinMaxFields).
+  _min?: {
+    [K in MinMaxKey<Model>]?: WhereCondition<Model, GroupScope<Model, By>>[K];
   };
+  _max?: {
+    [K in MinMaxKey<Model>]?: WhereCondition<Model, GroupScope<Model, By>>[K];
+  };
+  AND?: Having<Model, By>[] | Having<Model, By>;
+  OR?: Having<Model, By>[] | Having<Model, By>;
+  NOT?: Having<Model, By>;
+  /** Raw group predicate(s), ANDed with the rest (specs/raw-sql.md): what
+   * the blocks cannot spell — `count(distinct …)`, an aggregate `filter`,
+   * arithmetic. A plain column outside an aggregate must be a `by` column;
+   * Postgres enforces it (42803). */
+  $sql?: RawPredicate<Model> | RawPredicate<Model>[];
+};
 
 // ---------------------- Partition pruning (specs/partitions.md) ----------
 

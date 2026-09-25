@@ -1256,7 +1256,8 @@ function countRelation(
     object === undefined ? filter : condition,
     at,
     scope.model.key,
-    { refused: '' },
+    // The operand is the owner row's: its scope, and its chain.
+    { scope },
   );
 }
 

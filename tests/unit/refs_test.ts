@@ -1,4 +1,4 @@
-// Column references unit suite (specs/column-refs.md, stages 1 and 2): the
+// Column references unit suite (specs/column-refs.md, stages 1–3): the
 // class every column compares in, the SQL a reference compiles to per
 // operator family and per hop, the scope chain (`$outer` / `$root`), every
 // refusal, the positions that take none, JSON
@@ -1169,7 +1169,7 @@ test('refs: the structured families take no reference yet (stage 5)', () => {
   refused({ search: { query: { $ref: 'note' } } }, none('where.search.query'));
 });
 
-test('refs: unique selectors, cursors, having and _count operands take none', () => {
+test('refs: unique selectors and cursors take none', () => {
   const order = modelOf('order');
   refusal(
     () =>
@@ -1199,40 +1199,198 @@ test('refs: unique selectors, cursors, having and _count operands take none', ()
     'cosmo: order.findMany: `cursor.id` must be a plain primary-key value, got an object (specs/pagination.md)',
     'a cursor is values',
   );
-  refusal(
-    () =>
-      compileGroupBy(refCtx(), order, {
-        by: ['note'],
-        having: { note: { length: { gt: { $ref: 'qty' } } } },
-      }),
-    'cosmo: order: `having.note.length.gt` does not take a column reference (specs/column-refs.md)',
-    'having, a by column',
+});
+
+// ---------------------- counts and groups (stage 3) ----------------------
+
+test("refs: a _count operand is the owner row's", () => {
+  const count =
+    '(select count(*) from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id")';
+  assertSql(
+    whereSql('person', { orders: { _count: { gt: { $ref: 'score' } } } }),
+    `${count} > "t0"."score"`,
+    [],
+    'an operator',
+  );
+  assertSql(
+    whereSql('person', { orders: { _count: { $ref: 'score' } } }),
+    `${count} = "t0"."score"`,
+    [],
+    'the shorthand is equality',
+  );
+  assertSql(
+    whereSql('person', {
+      orders: { _count: { lte: { $ref: 'manager.score' }, gt: 1 } },
+    }),
+    `${count} <= (select "t2"."score" from "public"."people" as "t2" ` +
+      'where "t0"."manager_id" = "t2"."id" limit 1) and ' +
+      `${count} > $1`,
+    [1],
+    'a hop from the owner; values keep their slots',
+  );
+  assertSql(
+    whereSql('person', {
+      orders: {
+        _count: {
+          where: { qty: { gt: { $outer: 'score' } } },
+          lt: { $ref: 'score' },
+        },
+      },
+    }),
+    '(select count(*) from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      '"t1"."qty" > "t0"."score") < "t0"."score"',
+    [],
+    "the inner where's $outer and the operand's $ref: both the person",
+  );
+  assertSql(
+    whereSql('order', {
+      buyer: { orders: { _count: { gte: { $outer: 'qty' } } } },
+    }),
+    'exists (select 1 from "public"."people" as "t1" where "t0"."buyer_id" = "t1"."id" and ' +
+      '(select count(*) from "public"."orders" as "t2" where "t1"."id" = "t2"."buyer_id") >= "t0"."qty")',
+    [],
+    'nested: the owner is the buyer, its $outer the order',
+  );
+  const fromPerson = (where: Rec, message: string) =>
+    refused(where, message, 'person');
+  fromPerson(
+    { orders: { _count: { gt: { $ref: 'name' } } } },
+    "`where.orders._count.gt` takes numeric; 'name' is string",
+  );
+  fromPerson(
+    { orders: { _count: { gt: { $outer: 'score' } } } },
+    "`where.orders._count.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where`",
+  );
+  fromPerson(
+    { orders: { _count: { in: { $ref: 'score' } } } },
+    "`where.orders._count.in` takes a list of numeric; 'score' is numeric",
+  );
+});
+
+/** A groupBy's HAVING text over `order`. */
+function havingText(by: string[], having: Rec, modelKey = 'order'): string {
+  const { text } = render(
+    compileGroupBy(refCtx(), modelOf(modelKey), { by, having }).statement,
+  );
+  return text.slice(text.indexOf(' having ') + ' having '.length);
+}
+
+test('refs: having names a grouped column or an aggregate', () => {
+  const cases: [string[], Rec, string][] = [
+    [
+      ['buyerId', 'qty'],
+      { qty: { gt: { $ref: 'buyerId' } } },
+      '"t0"."qty" > "t0"."buyer_id"',
+    ],
+    [['qty'], { qty: { $ref: '_max.qty' } }, '"t0"."qty" = max("t0"."qty")'],
+    [
+      ['buyerId'],
+      { _sum: { total: { gt: { $ref: '_sum.qty' } } } },
+      'sum("t0"."total") > sum("t0"."qty")::float8',
+    ],
+    [
+      ['buyerId'],
+      { _count: { _all: { lt: { $ref: '_count.note' } } } },
+      'count(*) < count("t0"."note")',
+    ],
+    [
+      ['buyerId'],
+      { _max: { placedAt: { gt: { $ref: '_min.dueOn' } } } },
+      'max("t0"."placed_at") > min("t0"."due_on")',
+    ],
+    [
+      ['buyerId'],
+      { _avg: { qty: { $ref: '_avg.total', nullsEqual: true } } },
+      'avg("t0"."qty")::float8 is not distinct from avg("t0"."total")',
+    ],
+    [
+      ['buyerId'],
+      { OR: [{ NOT: { _count: { _all: { gte: { $ref: 'buyerId' } } } } }] },
+      '(not (count(*) >= "t0"."buyer_id"))',
+    ],
+  ];
+  for (const [by, having, text] of cases) {
+    assertEq(havingText(by, having), text, JSON.stringify(having));
+  }
+});
+
+test('refs: a having reference outside the group vocabulary is refused', () => {
+  const vocabulary =
+    "a group's reference names a grouped column (qty) or an aggregate — '_count._all', '_sum.<column>', '_avg.<column>', '_min.<column>', '_max.<column>', '_count.<column>'";
+  const groupRefused = (having: Rec, message: string, modelKey = 'order') =>
+    refusal(
+      () =>
+        compileGroupBy(refCtx(), modelOf(modelKey), {
+          by: modelKey === 'order' ? ['qty'] : ['name'],
+          having,
+        }),
+      `cosmo: ${modelKey}: ${message} (specs/column-refs.md)`,
+      message,
+    );
+  groupRefused(
+    { qty: { gt: { $ref: 'total' } } },
+    `\`having.qty.gt\` references 'total', which is not one of the grouped columns — ${vocabulary}`,
+  );
+  groupRefused(
+    { qty: { gt: { $ref: 'buyer.score' } } },
+    `\`having.qty.gt\` references 'buyer.score', but a group has no row to step through relations from — ${vocabulary}`,
+  );
+  groupRefused(
+    { qty: { gt: { $outer: 'qty' } } },
+    `\`having.qty.gt\` references \`$outer\`, but a group has no enclosing row — ${vocabulary}`,
+  );
+  groupRefused(
+    { qty: { gt: { $ref: '_sum' } } },
+    `\`having.qty.gt\` references '_sum' — ${vocabulary}`,
+  );
+  groupRefused(
+    { qty: { gt: { $ref: '_sum.qty.x' } } },
+    `\`having.qty.gt\` references '_sum.qty.x' — ${vocabulary}`,
+  );
+  groupRefused(
+    { qty: { gt: { $ref: '_sum.qtty' } } },
+    "`having.qty.gt` references '_sum.qtty': order has no column 'qtty' (did you mean 'qty'?)",
+  );
+  groupRefused(
+    { qty: { gt: { $ref: '_sum.zzzzzz' } } },
+    "`having.qty.gt` references '_sum.zzzzzz': order has no column 'zzzzzz'",
   );
   refusal(
     () =>
-      compileGroupBy(refCtx(), order, {
-        by: ['buyerId'],
-        having: { _sum: { qty: { gt: { $ref: 'total' } } } },
+      compileGroupBy(refCtx(), modelOf('order'), {
+        by: ['qty'],
+        having: { qty: { gt: { $ref: '_sum.note' } } },
       }),
-    'cosmo: order: `having._sum.qty.gt` does not take a column reference (specs/column-refs.md)',
-    'having, an aggregate',
+    // The aggregate compiler's own rule, as for `_sum: { note: … }`.
+    'cosmo: order: `_sum.note` needs a numeric column — it is string (specs/aggregates.md)',
+    'a sum of text',
   );
-  const person = modelOf('person');
-  refusal(
-    () =>
-      compileFindMany(refCtx(), person, {
-        where: { orders: { _count: { gt: { $ref: 'score' } } } },
-      }),
-    'cosmo: person: `where.orders._count.gt` does not take a column reference (specs/column-refs.md)',
-    '_count operand',
+  groupRefused(
+    { qty: { gt: { $ref: '_min.note' } } },
+    "`having.qty.gt` takes numeric; '_min.note' is string",
   );
   refusal(
     () =>
-      compileFindMany(refCtx(), person, {
-        where: { orders: { _count: { $ref: 'score' } } },
+      compileGroupBy(refCtx(), modelOf('order'), {
+        by: ['qty', 'meta'],
+        having: { qty: { eq: { $ref: 'meta' } } },
       }),
-    'cosmo: person: `where.orders._count` does not take a column reference (specs/column-refs.md)',
-    '_count shorthand',
+    "cosmo: order: `having.qty.eq` references 'meta', a Json column — a document has no comparison class (specs/column-refs.md)",
+    'a grouped Json column',
+  );
+  groupRefused(
+    { _max: { qty: { gt: { $ref: '_min.meta' } } } },
+    "`having._max.qty.gt` references '_min.meta', which has no comparison class",
+  );
+  groupRefused(
+    { name: { eq: { $ref: 'name', nullsEqual: 1 } } },
+    '`having.name.eq.nullsEqual` expects true or false, got 1',
+    'person',
+  );
+  groupRefused(
+    { _count: { _all: { gt: { $ref: '_count.friends' } } } },
+    "`having._count._all.gt` references '_count.friends', a Custom column, resolved in the application — it has no SQL value",
+    'person',
   );
 });
 

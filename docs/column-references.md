@@ -172,6 +172,59 @@ await client.post.findMany({
 A nested write's `where` has no outer row either: `$outer` in writes is deferred
 ([the spec](../specs/column-refs.md#deferred)).
 
+## Counts and groups
+
+A relation `_count` filter takes a reference as its operand, resolved on the row
+the relation sits on. The shorthand is equality, as `_count: 3` is:
+
+```ts
+// Posts revised more times than they have comments.
+await client.post.findMany({
+  where: { Comments: { _count: { lt: { $ref: 'version' } } } },
+});
+// (select count(*) from comments c where c.post_id = p.id) < p.version
+
+// The count's own `where` names the post as `$outer`; the operand is the
+// post's column too.
+await client.post.findMany({
+  where: {
+    Comments: {
+      _count: {
+        where: { authorId: { neq: { $outer: 'authorId' } } },
+        gte: { $ref: 'version' },
+      },
+    },
+  },
+});
+```
+
+In a `groupBy`'s `having`, a group has no row of its own: `$ref` names a `by`
+column or an aggregate of the group's rows — `'_count._all'`,
+`'_count.<column>'`, `'_sum.<column>'`, `'_avg.<column>'`, `'_min.<column>'`,
+`'_max.<column>'`. Counts, sums and averages compare as numbers; `_min` and
+`_max` keep their column's class. There are no hops and no `$outer` / `$root`.
+
+```ts
+// Posts with a comment whose body length is not known yet: count(*) counts
+// every comment, count(body_length) only the known ones.
+await client.comment.groupBy({
+  by: ['postId'],
+  having: { _count: { _all: { gt: { $ref: '_count.bodyLength' } } } },
+});
+// having count(*) > count(body_length)
+
+await client.comment.groupBy({
+  by: ['postId'],
+  having: {
+    // @ts-expect-error not a grouped column
+    postId: { eq: { $ref: 'authorId' } },
+  },
+});
+```
+
+`$sql` stays for what a reference cannot spell in `having`: arithmetic,
+`count(distinct …)`, an aggregate `filter`.
+
 ## Which columns can meet
 
 A reference is legal when its column compares the way the operator's column
@@ -279,10 +332,10 @@ await client.post.update({
 ```
 
 Nor in a `cursor`, a JSON filter (a document's `$ref` keys are its own — a JSON
-Schema stored in a `Json` column stays data), `having`, a relation `_count`'s
-operand, or a `pruned` query's `where`. In a unique selector, a cursor, `having`
-or a `_count` operand, a reference-shaped value that got past the types is
-refused at runtime by name, never bound as a parameter.
+Schema stored in a `Json` column stays data), or a `pruned` query's `where`. In
+a unique selector or a cursor, a reference-shaped value that got past the types
+is refused at runtime by name, never bound as a parameter. A relation `_count`'s
+operand and `having` take them ([Counts and groups](#counts-and-groups)).
 
 ## Live queries and the cache
 
