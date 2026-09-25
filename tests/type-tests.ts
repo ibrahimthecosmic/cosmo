@@ -6086,8 +6086,8 @@ void client.comment.findMany({
   },
 });
 
-// Bulk mutations filter with references; unique selectors, cursors, JSON,
-// `having`, `_count` operands and pruning take none.
+// Bulk mutations filter with references; unique selectors, cursors, JSON
+// and pruning take none.
 void client.comment.updateMany({
   where: { createdAt: { lt: { $ref: 'Article.createdAt' } } },
   data: { content: 'x' },
@@ -6109,19 +6109,6 @@ void client.user.findMany({
         },
       },
     },
-  },
-});
-void client.comment.groupBy({
-  by: ['userId'],
-  having: {
-    // @ts-expect-error having's references are stage 3
-    userId: { eq: { $ref: 'articleId' } },
-  },
-});
-void client.user.findMany({
-  where: {
-    // @ts-expect-error so are a relation count's operands
-    Comments: { _count: { gt: { $ref: 'id' } } },
   },
 });
 // @ts-expect-error pruning takes constants
@@ -6317,3 +6304,129 @@ void client.user.update({
     },
   },
 });
+
+// ---------------------------------------------------------------------------
+// Column references, stage 3: counts and groups (specs/column-refs.md
+// "Aggregates and counts"). A relation `_count`'s operand is the owner row's;
+// `having`'s `$ref` names a `by` column or an aggregate path, in the class the
+// aggregate produces — no hops, no `$outer` / `$root`.
+
+void client.user.findMany({
+  where: {
+    Comments: { _count: { gt: { $ref: 'id' }, lt: { $ref: 'Profile.age' } } },
+  },
+});
+void client.user.findMany({ where: { Comments: { _count: { $ref: 'id' } } } });
+void client.user.findMany({
+  where: {
+    Comments: {
+      _count: {
+        where: { userId: { eq: { $outer: 'id' } } },
+        gte: { $ref: 'id' },
+      },
+    },
+  },
+});
+// Inside `some` the owner is the comment; its `$outer` the user.
+void client.user.findMany({
+  where: {
+    Comments: {
+      some: {
+        Replies: { _count: { gte: { $outer: 'id' }, lt: { $ref: 'id' } } },
+      },
+    },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error a count against text
+    Comments: { _count: { gt: { $ref: 'name' } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error the owner is the top row here: nothing encloses it
+    Comments: { _count: { gt: { $outer: 'id' } } },
+  },
+});
+
+void client.comment.groupBy({
+  by: ['userId', 'articleId'],
+  having: {
+    userId: { eq: { $ref: 'articleId' }, lt: { $ref: '_max.id' } },
+    articleId: { $ref: 'userId', nullsEqual: true },
+    _count: {
+      _all: { gt: { $ref: '_count.parentId' } },
+      id: { $ref: '_count._all' },
+    },
+    _max: { createdAt: { gt: { $ref: '_min.updatedAt' } } },
+    _sum: { id: { gt: { $ref: '_avg.parentId' } } },
+    OR: [{ NOT: { _avg: { id: { lte: { $ref: 'userId' } } } } }],
+  },
+});
+void client.payment.groupBy({
+  by: ['status'],
+  having: {
+    _sum: { amount: { gt: { $ref: '_sum.fee' } } },
+    status: { eq: { $ref: 'status' } },
+  },
+});
+void client.comment.groupBy({
+  by: ['userId'],
+  having: {
+    // @ts-expect-error not a grouped column
+    userId: { eq: { $ref: 'articleId' } },
+  },
+});
+void client.comment.groupBy({
+  by: ['userId'],
+  having: {
+    // @ts-expect-error a group has no row to hop from
+    userId: { eq: { $ref: 'Article.userId' } },
+  },
+});
+void client.comment.groupBy({
+  by: ['userId'],
+  having: {
+    // @ts-expect-error nor a row around it
+    userId: { eq: { $outer: 'userId' } },
+  },
+});
+void client.comment.groupBy({
+  by: ['userId'],
+  having: {
+    // @ts-expect-error a date against a sum
+    _max: { createdAt: { gt: { $ref: '_sum.id' } } },
+  },
+});
+void client.comment.groupBy({
+  by: ['userId'],
+  having: {
+    // @ts-expect-error a count against text
+    _count: { _all: { gt: { $ref: '_min.content' } } },
+  },
+});
+void client.comment.groupBy({
+  by: ['userId'],
+  having: {
+    // @ts-expect-error text has no sum
+    _count: { _all: { gt: { $ref: '_sum.content' } } },
+  },
+});
+void client.comment.groupBy({
+  by: ['userId'],
+  having: {
+    // @ts-expect-error null-safe comparison is equality's
+    userId: { gt: { $ref: '_max.id', nullsEqual: true } },
+  },
+});
+// A reference in `having` keeps `Q` inferred: the result stays the query's
+// own (before the check type, the query fell back to the by-wide default).
+const _refG1 = client.comment.groupBy({
+  by: ['userId'],
+  _count: { _all: true },
+  having: { userId: { lt: { $ref: '_max.id' } } },
+});
+type _refG1Row = Awaited<typeof _refG1>[number];
+type _refG1k = Expect<Eq<keyof _refG1Row, 'userId' | '_count'>>;
+type _refG1u = Expect<Eq<_refG1Row['userId'], number>>;

@@ -37,7 +37,30 @@ type Rec = Record<string, unknown>;
  * cursor — so a reference-shaped value is refused by name instead of
  * stringified into a parameter. JSON positions pass no site at all: there
  * the keys are a document's own. */
-export type RefSite = { scope: Scope } | { refused: string };
+export type RefSite = { scope: Scope } | { refused: string } | {
+  group: GroupRefs;
+};
+
+/** What a `having` reference resolves against (specs/column-refs.md
+ * "Aggregates and counts"): the grouped row's `by` columns, and the
+ * aggregates of its rows through `aggregate` — agg.ts's own compiler, handed
+ * in so this module needs nothing of it. */
+export interface GroupRefs {
+  scope: Scope;
+  by: ReadonlySet<string>;
+  aggregate(
+    block: string,
+    name: string,
+  ): { expr: Fragment; column: ColumnMeta };
+}
+
+const AGG_BLOCKS: readonly string[] = [
+  '_count',
+  '_avg',
+  '_sum',
+  '_min',
+  '_max',
+];
 
 /** A reference as written, checked for shape. */
 export interface ColumnRefValue {
@@ -391,9 +414,103 @@ export function refOperand(
   if ('refused' in site) refusedRef(model, at, site);
   const ref = readRef(value as Rec, at, model, equality);
   return {
-    expr: resolveRef(ctx, site.scope, ref, at, want, model),
+    expr: 'group' in site
+      ? resolveGroupRef(ctx, site.group, ref, at, want, model)
+      : resolveRef(ctx, site.scope, ref, at, want, model),
     nullsEqual: ref.nullsEqual,
   };
+}
+
+/** A `having` reference: a `by` column, or an aggregate of the group's rows
+ * — `'_count._all'`, `'_count.<col>'`, `'_sum.<col>'`, `'_avg.<col>'`,
+ * `'_min.<col>'`, `'_max.<col>'` — in the class the aggregate produces. A
+ * group has no row of its own, so no hop and no `$outer` / `$root`. */
+function resolveGroupRef(
+  ctx: Ctx,
+  group: GroupRefs,
+  ref: ColumnRefValue,
+  at: Path,
+  want: string,
+  model: string,
+): Fragment {
+  const { scope, by } = group;
+  const grouped = [...by].join(', ');
+  const vocabulary =
+    `a group's reference names a grouped column (${grouped}) or an aggregate — '_count._all', '_sum.<column>', '_avg.<column>', '_min.<column>', '_max.<column>', '_count.<column>'`;
+  if (ref.key !== '$ref') {
+    refuse(
+      model,
+      at,
+      `references \`${ref.key}\`, but a group has no enclosing row — ${vocabulary}`,
+    );
+  }
+  const segments = ref.path.split('.');
+  const [head, name] = segments;
+  let expr: Fragment;
+  let column: ColumnMeta;
+  if (AGG_BLOCKS.includes(head)) {
+    if (segments.length !== 2 || name === '') {
+      refuse(model, at, `references '${ref.path}' — ${vocabulary}`);
+    }
+    if (!(head === '_count' && name === '_all')) {
+      const target = scope.model.meta.columns[name];
+      if (target === undefined) {
+        const near = nearestName(name, Object.keys(scope.model.meta.columns));
+        refuse(
+          model,
+          at,
+          `references '${ref.path}': ${scope.model.key} has no column '${name}'${
+            near === undefined ? '' : ` (did you mean '${near}'?)`
+          }`,
+        );
+      }
+      if (target.custom !== undefined) {
+        refuse(
+          model,
+          at,
+          `references '${ref.path}', ${untargetable(target)}`,
+        );
+      }
+    }
+    ({ expr, column } = group.aggregate(head, name));
+  } else {
+    if (segments.length > 1) {
+      refuse(
+        model,
+        at,
+        `references '${ref.path}', but a group has no row to step through relations from — ${vocabulary}`,
+      );
+    }
+    if (!by.has(head)) {
+      refuse(
+        model,
+        at,
+        `references '${ref.path}', which is not one of the grouped columns — ${vocabulary}`,
+      );
+    }
+    column = scope.model.meta.columns[head];
+    const why = untargetable(column);
+    if (why !== undefined) {
+      refuse(model, at, `references '${ref.path}', ${why}`);
+    }
+    expr = colRef(ctx, scope, head);
+  }
+  const cls = classOf(column);
+  if (cls === undefined) {
+    refuse(
+      model,
+      at,
+      `references '${ref.path}', which has no comparison class`,
+    );
+  }
+  if (cls !== want) {
+    refuse(
+      model,
+      at,
+      `takes ${describe(want)}; '${ref.path}' is ${describe(cls)}`,
+    );
+  }
+  return expr;
 }
 
 /** The refusal of a reference in a position that takes none. */

@@ -1,9 +1,9 @@
 # Column references — `$ref`, `$outer`, `$root`
 
-Status: **specified 2026-09-25; stages 1–2 of 5 built** (backlog B99) — `$ref`
-in `where` and the `$outer` / `$root` scope chain. Delivery is staged (§
-Delivery); counts and `having` (3), writes (4), and the structured families and
-order operands (5) are not built yet.
+Status: **specified 2026-09-25; stages 1–3 of 5 built** (backlog B99) — `$ref`
+in `where`, the `$outer` / `$root` scope chain, relation `_count` operands and
+`having` references. Delivery is staged (§ Delivery); writes (4) and the
+structured families and order operands (5) are not built yet.
 
 ## Overview
 
@@ -556,15 +556,29 @@ type Kit<S extends RefScope, C> = [S] extends [never] ? NoRefs
   defaulted scope parameter for its `where` (built:
   `S extends RefScope =
   TopScope<Model>`, after `Lang` and `HasI18n`).
-- **`ArrayRelationOperator<Model, S>`** and **`RelationCountFilter<Model, S>`**
-  take the related rows' scope, defaulted to `TopScope<Model>`;
-  `LogicalOperator<Model, S>` likewise. `WhereIn<Model, S>` is exported beside
-  `Where` for code that names a scoped `where`.
+- **`ArrayRelationOperator<Model, S, O>`** and
+  **`RelationCountFilter<Model, S, O>`** take the related rows' scope `S`,
+  defaulted to `TopScope<Model>`, and the owner row's scope `O` (default
+  `never`: no references) for the count's operands and its shorthand, which
+  takes `Kit<O, 'numeric'>['eq']` beside a number; `LogicalOperator<Model, S>`
+  likewise. `WhereIn<Model, S>` is exported beside `Where` for code that names a
+  scoped `where`.
 - **`Having<Model, By>`**: operands are
   `{ $ref: (By & RefColumn<Model, C>) |
   AggPath<Model, C> }` (plus
   `nullsEqual` on equality), `AggPath` spelling the aggregate paths of §
-  Aggregates and counts.
+  Aggregates and counts. Built as a scope, `GroupScope<Model, By>` (`self`,
+  `outer`, `root` all `never`, plus a `group` member), which `Kit` recognizes
+  and answers with the group's paths; the by-column conditions are
+  `WhereCondition<Model, GroupScope<Model, By>>`, and the aggregate blocks
+  instantiate their operator sets with the group's numeric kit.
+- **The client's `groupBy`** re-checks `having` against the query's own `by`
+  with a check type (`client.ts#HavingByCheck`), not the plain intersection
+  member it used before. Found building stage 3: as a contextual type, the
+  generic path set (`Q['by'][number] & RefColumn`) widened a reference's literal
+  to `string`, `Q` failed its constraint and fell back to the by-wide default —
+  a non-`by` reference passed and the result type widened. A conditional on `Q`
+  is deferred during inference and resolves after it.
 - **`UpdatePayload`**: each scalar value slot adds
   `{ $ref: DataPath<Model, C,
   Nullable> }`, where `DataPath` narrows `RefPath`
@@ -573,8 +587,6 @@ type Kit<S extends RefScope, C> = [S] extends [never] ? NoRefs
 - **`OrderByScalar`**: `distanceFrom` and `rank` add
   `{ $ref: RefPath<Model,
   C> }`.
-- **`Having`** (stage 1): by-column and aggregate conditions are
-  `WhereCondition<Model, never>` — no references until stage 3.
 - **`PrunedWhere`**: the partition-key conditions take no references
   (`WhereCondition<Model, never>`). Postgres prunes from comparisons with
   constants and parameters; `pruned: true` promises pruning, and a
@@ -645,6 +657,13 @@ $root` in a `some` and a to-one filter, `$outer`through a hop in an include's`wh
 $root` is
 fixed after one level and `$outer` is the previous model — and the checker only
 builds the members a literal touches.
+
+**Cost, as built (stage 3, 2026-09-25).** `tests/type-tests.ts` 1,773,754 →
+1,786,990 on the stage 2 pins (+0.7%), 1,801,899 with the stage 3 pins. The
+existing `bench:types` steps are unchanged within 0.2K. The new step, "a groupBy
+with having references", adds 19.5K; with constants in place of the references
+it is 19.2K, and 17.5K on the stage 2 types — the group kit and the `having`
+re-check cost +1.7K on any `groupBy`, the references +0.3K.
 
 ## Runtime
 
@@ -964,7 +983,12 @@ version-specific, so they also run on Postgres 13
    2026-09-25 (backlog B99): the to-many and polymorphic hop refusals now name
    `$outer`; a nested write's `where` and a bulk mutation's top have no outer
    row and refuse `$outer` there (§ Deferred).
-3. **Counts and groups**: `_count` filter operands; `having` references.
+3. **Counts and groups**: `_count` filter operands; `having` references. Built
+   2026-09-25 (backlog B99): the `_count` operand's site is the owner row's
+   scope; `having` resolves against a group site (`refs.ts#GroupRefs`: the `by`
+   columns and agg.ts's own aggregate compiler, handed in). A `_sum` / `_avg`
+   path over a non-numeric column is refused by the aggregate compiler's rule,
+   as `_sum: { col }` is.
 4. **Writes**: replacements, numeric ops, list ops; `upsert`, nested and bare
    belongs-to payloads; translated reads in `UPDATE`; typed nullability; the
    validators' refusal.

@@ -12,7 +12,7 @@ comes after the milestones.
 
 ## Column references (requested 2026-09-25)
 
-### B99 — a filter cannot compare two columns (specified 2026-09-25; stages 1–2 of 5 built)
+### B99 — a filter cannot compare two columns (specified 2026-09-25; stages 1–3 of 5 built)
 
 - **Seen:** asked for directly — Prisma's field references
   (`prisma.product.fields.cost`) compare two columns of one row in `where`, and
@@ -78,9 +78,31 @@ comes after the milestones.
   with the new pins; existing `bench:types` steps flat; new step "a where with
   $outer / $root" 12.8K (ceiling 14K). Guide: `docs/column-references.md` "The
   enclosing row".
-- **Next:** stage 3, counts and groups — `_count` filter operands (the owner
-  row's scope, `Kit<S, 'numeric'>`) and `having` references (`by` columns and
-  aggregate paths); then stages 4–5.
+- **Stage 3 built (2026-09-25, branch `column-refs-3`):** a relation `_count`
+  filter's operands and shorthand resolve on the owner row (`countRelation`
+  hands the owner's scope, chain included, so `$outer` there is the owner's own
+  outer row); `having` resolves through a third site kind, `{ group }`
+  (`refs.ts#GroupRefs`): a `by` column, or `'_count._all'` / `'_count.<col>'` /
+  `'_sum.<col>'` / `'_avg.<col>'` / `'_min.<col>'` / `'_max.<col>'`, classed by
+  the aggregate agg.ts compiles; no hops, no `$outer` / `$root`, refusals naming
+  the group's vocabulary. Types: `GroupScope<Model, By>` recognized by `Kit`,
+  `AggPath`, `MinMaxKey`, the aggregate blocks on the group's numeric kit;
+  `RelationCountFilter` / `ArrayRelationOperator` gain the owner scope `O`.
+  **Found:** the client's groupBy narrowed `having` through a plain intersection
+  member whose reference paths depend on `Q['by']`; as a contextual type it
+  widened a reference's literal, `Q` fell back to its by-wide default, and a
+  non-`by` reference passed with the result type widened — now
+  `client.ts#HavingByCheck`, a conditional resolved after inference (both pins
+  fail on the old form). Pins: unit (operands, shorthand, nested owners, every
+  group path and refusal), type-tests stage 3 section, e2e (each against
+  hand-written SQL; live: a `_count` operand's column moves a row in). Cost:
+  stage 2 pins +0.7%; new `bench:types` step "a groupBy with having references"
+  19.5K (ceiling 21.5K; +1.7K on any groupBy from the kit and the check). Guide:
+  "Counts and groups".
+- **Next:** stage 4, writes — references in `update` data (replacements, numeric
+  ops, list ops), `upsert`, nested and bare belongs-to payloads, translated
+  reads in `UPDATE`, typed data nullability, the validators' refusal
+  (`specs/column-refs.md` § Writes); then stage 5.
 
 ## Future-work sections, closed out (assessment 2026-09-25)
 
