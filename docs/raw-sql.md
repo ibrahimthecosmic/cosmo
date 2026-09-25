@@ -12,6 +12,10 @@ decoding and the live-query wiring, cosmo lets raw SQL in at two places:
   projects it through the model's decode plan and lets `select`, `include`,
   `where`, `orderBy` and pagination compose on top.
 
+Comparing one column with another needs neither: a
+[column reference](column-references.md) (`{ $ref: 'publishedAt' }`) says it in
+the typed blocks, through relations too.
+
 The contract is [`specs/raw-sql.md`](../specs/raw-sql.md); the snippets run
 against [`examples/blog/`](../examples/blog/).
 

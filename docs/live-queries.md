@@ -254,7 +254,9 @@ footprints:
   an insert into `comments` with `post_id = 2`. `in` lists join the index with
   one branch per value; `null` is an indexable value.
 - **Column level** drops updates that touch none of the columns the query reads,
-  where the old row is visible.
+  where the old row is visible. A
+  [column reference](column-references.md#live-queries-and-the-cache) reads both
+  of its columns, and each hop's table joins the footprint.
 - **Included relations** narrow to the result's own rows. A list of posts with
   their comments is refreshed by a comment on a listed post, not by one on a
   post outside the list — and the same holds with the relation's `_count` beside

@@ -58,6 +58,7 @@ import type {
   AutoTag,
   BelongsTo,
   BoundArgs,
+  Bytes,
   Client,
   ClientModel,
   CosmoMetadata,
@@ -104,6 +105,8 @@ import type {
   PrimaryKeyWhere,
   QueryPromise,
   RangeValue,
+  RefClass,
+  RefPath,
   RelationKey,
   RestoreManyQuery,
   RestoreQuery,
@@ -139,6 +142,7 @@ import type {
   Vector,
   VersionKey,
   Where,
+  WhereCondition,
 } from '../src/types/mod.ts';
 
 type Eq<A, B> = [A] extends [B] ? [B] extends [A] ? true : false : false;
@@ -5872,3 +5876,293 @@ type _genUpdate = Expect<
     never
   >
 >;
+
+// ---------------------------------------------------------------------------
+// Column references (specs/column-refs.md, backlog B99), stage 1: `$ref` in
+// `where` — the row itself and up to two to-one hops — in every scalar
+// family's identity, ordering, string, `length` and `in` positions, the
+// equality shorthand and `nullsEqual`. A path is legal exactly when its
+// target's class is the one the position takes; the classes are read off the
+// tags. `$outer` / `$root` arrive with the scope chain (stage 2).
+
+type _refC1 = Expect<Eq<RefClass<Payment['amount']>, 'numeric'>>;
+type _refC2 = Expect<Eq<RefClass<Payment['fee']>, 'numeric'>>;
+type _refC3 = Expect<Eq<RefClass<Payment['id']>, 'uuid'>>;
+type _refC4 = Expect<
+  Eq<
+    RefClass<Payment['status']>,
+    'enum:pending' | 'enum:settled' | 'enum:failed'
+  >
+>;
+type _refC5 = Expect<Eq<RefClass<User['tags']>, 'list:string'>>;
+type _refC6 = Expect<Eq<RefClass<User['createdAt']>, 'date'>>;
+type _refC7 = Expect<Eq<RefClass<User['resetToken']>, 'string'>>;
+type _refC8 = Expect<Eq<RefClass<Payment['receipt']>, 'bytes'>>;
+type _refC9 = Expect<Eq<RefClass<Payment['settlesAt']>, 'time'>>;
+type _refC10 = Expect<Eq<RefClass<Payment['processingTime']>, 'interval'>>;
+// No class, so never a target: Json and Custom.
+type _refC11 = Expect<Eq<RefClass<User['settings']>, never>>;
+type _refC12 = Expect<Eq<RefClass<User['totalFBFriends']>, never>>;
+
+// Paths: columns of the class, through BelongsTo / HasOne / HasOneThrough,
+// two hops at most; never through a to-many or polymorphic relation.
+type CommentDates = RefPath<CommentM, 'date'>;
+type _refP1 = Expect<Eq<'createdAt' extends CommentDates ? true : false, true>>;
+type _refP2 = Expect<
+  Eq<'Article.createdAt' extends CommentDates ? true : false, true>
+>;
+type _refP3 = Expect<
+  Eq<'Article.User.createdAt' extends CommentDates ? true : false, true>
+>;
+type _refP4 = Expect<
+  Eq<'Parent.Parent.createdAt' extends CommentDates ? true : false, true>
+>;
+type _refP5 = Expect<
+  Eq<
+    'Parent.Parent.Parent.createdAt' extends CommentDates ? true : false,
+    false
+  >
+>;
+type _refP6 = Expect<
+  Eq<'Replies.createdAt' extends CommentDates ? true : false, false>
+>;
+type _refP7 = Expect<
+  Eq<'Revisions.createdAt' extends CommentDates ? true : false, false>
+>;
+type _refP8 = Expect<Eq<'content' extends CommentDates ? true : false, false>>;
+
+// Operator values, the same row and hops.
+void client.article.findMany({
+  where: { updatedAt: { gt: { $ref: 'createdAt' } } },
+});
+void client.comment.findMany({
+  where: { createdAt: { lt: { $ref: 'Article.User.createdAt' } } },
+});
+void client.article.findMany({
+  where: { createdAt: { gt: { $ref: 'Editor.createdAt' } } },
+});
+void client.user.findMany({ where: { id: { gt: { $ref: 'Profile.age' } } } });
+void client.article.findMany({
+  where: { createdAt: { NOT: { gt: { $ref: 'updatedAt' } } } },
+});
+void client.comment.findMany({
+  where: {
+    // @ts-expect-error three hops: the types offer two
+    createdAt: { lt: { $ref: 'Parent.Article.User.createdAt' } },
+  },
+});
+void client.comment.findMany({
+  where: {
+    // @ts-expect-error no such column
+    createdAt: { lt: { $ref: 'nonsense' } },
+  },
+});
+void client.comment.findMany({
+  where: {
+    // @ts-expect-error a date against text
+    createdAt: { lt: { $ref: 'content' } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error a Custom column has no SQL value
+    name: { eq: { $ref: 'totalFBFriends' } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error a Json column has no class
+    name: { eq: { $ref: 'settings' } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error a to-many relation is no hop
+    createdAt: { gt: { $ref: 'Comments.createdAt' } },
+  },
+});
+void client.revision.findMany({
+  where: {
+    // @ts-expect-error nor is a polymorphic one
+    createdAt: { gt: { $ref: 'Record.createdAt' } },
+  },
+});
+
+// The shorthand and `nullsEqual`, on equality only.
+void client.comment.findMany({ where: { userId: { $ref: 'Article.userId' } } });
+void client.comment.findMany({
+  where: { userId: { $ref: 'Article.userId', nullsEqual: true } },
+});
+void client.comment.findMany({
+  where: { userId: { neq: { $ref: 'Article.userId', nullsEqual: true } } },
+});
+void client.comment.findMany({
+  where: {
+    // @ts-expect-error null-safe comparison is equality's
+    userId: { lt: { $ref: 'Article.userId', nullsEqual: true } },
+  },
+});
+void client.comment.findMany({
+  where: {
+    // @ts-expect-error a reference is the whole operand
+    userId: { $ref: 'articleId', gt: 5 },
+  },
+});
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error Bytes has no shorthand, so no reference shorthand
+    receipt: { $ref: 'receipt' },
+  },
+});
+
+// `in` takes one list column; the string operators and `length`.
+void client.user.findMany({ where: { name: { in: { $ref: 'tags' } } } });
+void client.user.findMany({
+  where: {
+    // @ts-expect-error `in` takes a list
+    name: { in: { $ref: 'email' } },
+  },
+});
+void client.user.findMany({
+  where: {
+    name: {
+      contains: { $ref: 'email' },
+      startsWith: { $ref: 'Profile.bio' },
+      length: { gt: { $ref: 'Profile.age' } },
+    },
+  },
+});
+void client.user.findMany({
+  where: { tags: { length: { gt: { $ref: 'id' } } } },
+});
+
+// The other scalar families: enum, decimal, time, interval, bytes, Opaque
+// (the same Postgres type), a CustomSql subject.
+void client.payment.findMany({ where: { status: { eq: { $ref: 'status' } } } });
+void client.payment.findMany({ where: { amount: { gt: { $ref: 'fee' } } } });
+void client.payment.findMany({
+  where: { settlesAt: { lt: { $ref: 'settlesAt' } } },
+});
+void client.payment.findMany({
+  where: {
+    // @ts-expect-error an interval against a time
+    processingTime: { eq: { $ref: 'settlesAt' } },
+  },
+});
+void client.payment.findMany({
+  where: { receipt: { eq: { $ref: 'receipt' } } },
+});
+void client.document.findMany({
+  where: { handle: { eq: { $ref: 'handle' } } },
+});
+void client.document.findMany({
+  where: {
+    // @ts-expect-error ltree against citext
+    path: { eq: { $ref: 'handle' } },
+  },
+});
+void client.place.findMany({ where: { nameLength: { gt: { $ref: 'id' } } } });
+
+// Inside a relation filter, `$ref` is the related row.
+void client.user.findMany({
+  where: {
+    Comments: { some: { createdAt: { gt: { $ref: 'Article.createdAt' } } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    Comments: {
+      some: {
+        // @ts-expect-error `email` is the user's; here `$ref` is a comment
+        content: { eq: { $ref: 'email' } },
+      },
+    },
+  },
+});
+void client.comment.findMany({
+  where: {
+    // @ts-expect-error `$outer` is stage 2
+    userId: { eq: { $outer: 'userId' } },
+  },
+});
+
+// Bulk mutations filter with references; unique selectors, cursors, JSON,
+// `having`, `_count` operands and pruning take none.
+void client.comment.updateMany({
+  where: { createdAt: { lt: { $ref: 'Article.createdAt' } } },
+  data: { content: 'x' },
+});
+void client.user.update({
+  // @ts-expect-error a unique selector names one row by value
+  where: { id: { $ref: 'id' } },
+  data: { name: 'x' },
+});
+void client.user.findMany({
+  where: {
+    settings: {
+      as: 'object',
+      where: {
+        filter: {
+          key: 'theme',
+          // @ts-expect-error a document's keys are its own
+          condition: { eq: { $ref: 'name' } },
+        },
+      },
+    },
+  },
+});
+void client.comment.groupBy({
+  by: ['userId'],
+  having: {
+    // @ts-expect-error having's references are stage 3
+    userId: { eq: { $ref: 'articleId' } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error so are a relation count's operands
+    Comments: { _count: { gt: { $ref: 'id' } } },
+  },
+});
+// @ts-expect-error pruning takes constants
+void client.pageView.findMany({
+  pruned: true,
+  where: { occurredAt: { gt: { $ref: 'occurredAt' } } },
+});
+
+// Direct assignment.
+const _refW1: Where<User> = { name: { eq: { $ref: 'email' } } };
+const _refW2: Where<User> = {
+  // @ts-expect-error no such column
+  name: { eq: { $ref: 'nope' } },
+};
+
+// Enum classes are per label set; uuid never meets text.
+interface RefMood {
+  id: PKey<Numeric<number>>;
+  now: Enum<'happy' | 'sad'>;
+  then: Enum<'happy' | 'sad'>;
+  other: Enum<'happy' | 'sad' | 'meh'>;
+  key: UUID;
+  label: string;
+  flag: boolean;
+  flag2: Nullable<boolean>;
+  keys: ScalarList<string>;
+  bytes: Bytes;
+  ownerId: FKey<Numeric<number>>;
+}
+const _refM1: WhereCondition<RefMood> = { now: { eq: { $ref: 'then' } } };
+const _refM2: WhereCondition<RefMood> = {
+  // @ts-expect-error another label set
+  now: { eq: { $ref: 'other' } },
+};
+const _refM3: WhereCondition<RefMood> = {
+  // @ts-expect-error uuid against text
+  key: { eq: { $ref: 'label' } },
+};
+const _refM4: WhereCondition<RefMood> = {
+  // @ts-expect-error text against uuid
+  label: { eq: { $ref: 'key' } },
+};
+const _refM5: WhereCondition<RefMood> = { flag: { $ref: 'flag2' } };
+const _refM6: WhereCondition<RefMood> = { flag: { neq: { $ref: 'flag2' } } };

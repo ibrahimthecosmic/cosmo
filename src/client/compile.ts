@@ -1566,7 +1566,9 @@ function cursorAnchorExpr(
   const anchor = newScope(ctx, model);
   const item = buildOrder(ctx, anchor, orderBy, ['orderBy'])[index];
   const preds = Object.entries(cursor).map(([prop, value]) =>
-    compileFieldCondition(ctx, anchor, prop, value, ['cursor', prop])
+    compileFieldCondition(ctx, anchor, prop, value, ['cursor', prop], {
+      refused: 'a cursor names its anchor row by value',
+    })
   );
   const i18n = i18nLateral(ctx, anchor);
   const source = i18n === undefined

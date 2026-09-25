@@ -5,6 +5,7 @@ import type {
   AutoPart,
   BelongsToTag,
   Bytes,
+  BytesTag,
   CustomKey,
   CustomSqlKey,
   CustomSqlTag,
@@ -13,6 +14,7 @@ import type {
   DecimalTag,
   DeletedAtKey,
   Enum,
+  EnumTag,
   FKeyKey,
   FKeyPart,
   GeneratedKey,
@@ -24,9 +26,11 @@ import type {
   HasOne,
   HasOneThroughTag,
   Interval,
+  IntervalTag,
   Json,
   JsonPure,
   JsonShape,
+  JsonTag,
   KeyOfType,
   NullableKey,
   Numeric,
@@ -41,9 +45,11 @@ import type {
   Scalar,
   ScalarKey,
   ScalarList,
+  ScalarListTag,
   ScalarPart,
   SingleUniqueKey,
   Time,
+  TimeTag,
   TsVectorKey,
   TsVectorTag,
   UniqueGroup,
@@ -68,6 +74,7 @@ import type {
   IntervalOperators,
   JsonOperators,
   JsonUpdate,
+  NoRefs,
   NumberOperators,
   OpaqueOperators,
   RangeFilterElement,
@@ -243,28 +250,180 @@ export type SelectOmitInclude<Model> =
     omit?: SelectScalarFields<Model>;
   };
 
+// ---------------------- Column references (specs/column-refs.md) ----------
+
+// A reference names a column by a dotted path — `'publishedAt'`,
+// `'Post.publishedAt'` — and is legal where the operator takes the class the
+// path ends on. Every union below is computed per (model, class) pair and
+// cached by the checker, so a model pays once per class its filters use.
+
+/** An Opaque column's type without `format_type`'s typmod, so `bit(8)` and
+ * `bit(4)` are one class, as they are at runtime. */
+type BaseType<PgType extends string> = PgType extends
+  `${infer Head}(${string})${infer Tail}` ? `${Head}${Tail}`
+  : PgType;
+
+/** The class a column compares in (specs/column-refs.md "Classes"): two
+ * columns meet when their classes are equal. `never` for what a reference
+ * never names — Json, TsVector, Custom, CustomSql. Read off the family tags
+ * directly: WhereCondition's `Unwrap` chain costs thousands of
+ * instantiations per column type, and a path union classes every column it
+ * reaches. Distributes, so an enum's class is one member per label. */
+export type RefClass<T> = RefClassOf<NonNullable<T>>;
+
+/** An enum's class: one member per label, which only `Unwrap` recovers.
+ * The bare tag is refused first: it is what the checker substitutes when it
+ * computes the constraint of RefClassOf's branch, and `Unwrap` makes no
+ * progress on a bare tag. */
+type EnumClass<T> = [EnumTag] extends [T] ? never
+  : Unwrap<T> extends infer Label extends string ? `enum:${Label}`
+  : never;
+
+/** A list element's class: `ScalarList` is bounded by `PGScalar`. */
+type ElementClass<E> = E extends UuidTag ? 'uuid'
+  : E extends EnumTag ? EnumClass<E>
+  : E extends string ? 'string'
+  : E extends boolean ? 'boolean'
+  : E extends NumericPure ? 'numeric'
+  : never;
+
+type RefClassOf<T> = T extends CustomTag | CustomSqlTag | JsonTag | TsVectorTag
+  ? never
+  : T extends ScalarListTag
+    ? T extends readonly (infer Element)[] ? `list:${ElementClass<Element>}`
+    : never
+  : T extends UuidTag ? 'uuid'
+  : T extends DecimalTag ? 'numeric'
+  : T extends BytesTag ? 'bytes'
+  : T extends IntervalTag ? 'interval'
+  : T extends TimeTag ? 'time'
+  : T extends EnumTag ? EnumClass<T>
+  : T extends GeometryTag<GeoSubtype, infer Srid> ? `geometry:${Srid}`
+  : T extends GeographyTag<GeoSubtype, infer Srid> ? `geography:${Srid}`
+  : T extends RangeTag<infer Flavor> ? `range:${Flavor}`
+  : T extends OpaqueTag<infer PgType> ? `opaque:${BaseType<PgType>}`
+  : T extends VectorTag<infer Dims> ? `vector:${Dims}`
+  : T extends string ? 'string'
+  : T extends boolean ? 'boolean'
+  : T extends NumericPure ? 'numeric'
+  : T extends Date ? 'date'
+  : never;
+
+// Members are sorted without `RelationKey` / `ScalarKey`: their `Scalar`
+// test compares every member with object types, and a to-many relation on a
+// client model is an array intersection whose every method TypeScript then
+// builds — per relation, for a hub's hundreds, on a path that merely passes
+// through it (bench/types.ts). Array-ness is decided first, by element type
+// against primitives only; the rest by the to-one tags' marker properties.
+type ToOneMarker =
+  | { __belongsTo: true }
+  | { __hasOne: true }
+  | { __oneThrough: true };
+
+/** The keys of `Model` that are not relations. A list column's elements are
+ * primitives; a to-many relation's are rows. */
+type ColumnKey<Model> = {
+  [K in keyof Model]-?: NonNullable<Model[K]> extends readonly unknown[]
+    ? NonNullable<Model[K]> extends readonly (PGScalar | null)[] ? K : never
+    : NonNullable<Model[K]> extends ToOneMarker ? never
+    : K;
+}[keyof Model];
+
+/** The columns of `Model` whose class is exactly `C` — both ways, so an
+ * enum whose labels are a subset of another's does not pass for it. */
+type RefColumn<Model, C> = {
+  [K in ColumnKey<Model>]: RefClass<Model[K & keyof Model]> extends infer Class
+    ? [Class] extends [never] ? never
+    : [Class] extends [C] ? [C] extends [Class] ? K : never
+    : never
+    : never;
+}[ColumnKey<Model>];
+
+/** The relations a path steps through, each to its target: to-one and
+ * monomorphic — a list has no single value, and a polymorphic target
+ * depends on the row. The target comes off the tag's own `Ref` member. */
+type RefHops<Model> = {
+  [K in keyof Model]-?: NonNullable<Model[K]> extends readonly unknown[] ? never
+    : NonNullable<Model[K]> extends { __belongsToRef: infer Target }
+      ? NonNullable<Model[K]> extends BelongsToTag<
+        unknown,
+        unknown,
+        unknown,
+        unknown,
+        unknown,
+        unknown,
+        infer DiscMap
+      > ? [DiscMap] extends [never] ? NonNullable<Target> : never
+      : never
+    : NonNullable<Model[K]> extends { __hasOneRef: infer Target }
+      ? NonNullable<Target>
+    : NonNullable<Model[K]> extends { __oneThroughRef: infer Target }
+      ? NonNullable<Target>
+    : never;
+};
+
+/** Dotted paths from `Model` to a column of class `C`, through at most two
+ * to-one hops (the runtime takes any depth; the cap keeps the union's growth,
+ * fan-out to the power of the depth, off the checker). */
+export type RefPath<Model, C, Depth extends 0[] = []> =
+  | RefColumn<Model, C>
+  | (Depth['length'] extends 2 ? never
+    : RefHops<Model> extends infer Hops ? {
+        [K in keyof Hops & string]: [Hops[K]] extends [never] ? never
+          : `${K}.${RefPath<Hops[K], C, [...Depth, 0]> & string}`;
+      }[keyof Hops & string]
+    : never);
+
+/** The rows a reference may start from at one point of a `where` tree:
+ * `$ref` the row the condition is on. */
+export type RefScope = { self: unknown; outer: unknown; root: unknown };
+type TopScope<Model> = { self: Model; outer: never; root: never };
+
+/** A reference operand of class `C` in scope `S`; `never` when no path
+ * reaches that class, so the operand does not appear at all. */
+export type ColumnRef<S extends RefScope, C> = RefPath<S['self'], C> extends
+  infer Path ? [Path] extends [never] ? never : { $ref: Path }
+  : never;
+
+/** The operand kit of one column class (operators.ts#RefKit); `NoRefs` when
+ * the position takes none (`S = never`) or the column has no class. The
+ * equality shorthand takes `eq` beside the plain value. */
+type Kit<S extends RefScope, C> = [S] extends [never] ? NoRefs
+  : [C] extends [never] ? NoRefs
+  : {
+    value: ColumnRef<S, C>;
+    eq: ColumnRef<S, C> & { nullsEqual?: boolean };
+    list: ColumnRef<S, `list:${C & string}`>;
+  };
+
 // ---------------------- Filter -------------------------
 
 // CustomSql filters (specs/custom-columns.md): the operator set derives from
 // the column's plain value type — CustomSql carriers are unbranded on purpose
 // (a computed expression has no column tags of its own). Args-bearing columns
 // take their `args` beside the operators, and the args are required.
-type CustomSqlOperators<V> = [V] extends [string] ? StringOperators
-  : [V] extends [number] ? NumberOperators<number>
-  : [V] extends [bigint] ? NumberOperators<bigint>
-  : [V] extends [boolean] ? { eq?: boolean; neq?: boolean }
-  : [V] extends [Date] ? DateOperators
+type CustomSqlOperators<V, S extends RefScope> = [V] extends [string]
+  ? StringOperators<Kit<S, 'string'>, Kit<S, 'numeric'>>
+  : [V] extends [number] ? NumberOperators<number, Kit<S, 'numeric'>>
+  : [V] extends [bigint] ? NumberOperators<bigint, Kit<S, 'numeric'>>
+  : [V] extends [boolean] ? BooleanOperators<Kit<S, 'boolean'>>
+  : [V] extends [Date] ? DateOperators<Kit<S, 'date'>>
   : never;
 
-type CustomSqlCondition<V, Args> = [Args] extends [never] ? CustomSqlOperators<
-    V
-  >
-  : CustomSqlOperators<V> & { args: Args };
+type CustomSqlCondition<V, Args, S extends RefScope> = [Args] extends [never]
+  ? CustomSqlOperators<V, S>
+  : CustomSqlOperators<V, S> & { args: Args };
 
-export type WhereCondition<Model> = {
+// `S` is where references start from (specs/column-refs.md "Which row");
+// `never` takes none — `having` and partition pruning read the conditions
+// without them.
+export type WhereCondition<
+  Model,
+  S extends RefScope = TopScope<Model>,
+> = {
   [Key in keyof Model]?: Model[Key] extends infer T | null
     ? Unwrap<T, ScalarList<PGScalar>> extends ScalarList<infer Type>
-      ? ScalarListOperators<Unwrap<Type>>
+      ? ScalarListOperators<Unwrap<Type>, Kit<S, 'numeric'>>
     : Unwrap<T, Json<JsonPure>> extends Json<infer Shape extends JsonPure>
       ? JsonOperators<JsonShape<Shape>>
       // The tag-check group — scalar families (specs/scalars.md) and Enum
@@ -273,12 +432,22 @@ export type WhereCondition<Model> = {
       // StringOperators. Mutually exclusive tags, so order-free among
       // themselves. Plain-value shorthands follow the StringOperators | string
       // convention; Bytes deliberately has none (equality-by-content on a
-      // binary blob is almost never a real query).
-    : Unwrap<T, UUID> extends UUID ? UuidOperators | string
-    : Unwrap<T, Decimal> extends Decimal ? DecimalOperators | string | number
-    : Unwrap<T, Bytes> extends Bytes ? BytesOperators
-    : Unwrap<T, Interval> extends Interval ? IntervalOperators | string
-    : Unwrap<T, Time> extends Time ? TimeOperators | string
+      // binary blob is almost never a real query). A reference takes the
+      // shorthand's place wherever a plain value does (specs/column-refs.md).
+    : Unwrap<T, UUID> extends UUID
+      ? UuidOperators<Kit<S, 'uuid'>> | string | Kit<S, 'uuid'>['eq']
+    : Unwrap<T, Decimal> extends Decimal ?
+        | DecimalOperators<Kit<S, 'numeric'>>
+        | string
+        | number
+        | Kit<S, 'numeric'>['eq']
+    : Unwrap<T, Bytes> extends Bytes ? BytesOperators<Kit<S, 'bytes'>>
+    : Unwrap<T, Interval> extends Interval ?
+        | IntervalOperators<Kit<S, 'interval'>>
+        | string
+        | Kit<S, 'interval'>['eq']
+    : Unwrap<T, Time> extends Time
+      ? TimeOperators<Kit<S, 'time'>> | string | Kit<S, 'time'>['eq']
       // PostGIS (specs/postgis.md): Till is the bare tag — a geo column is an
       // intersection carrying it, so Unwrap stops immediately and the SRID
       // infers off the concrete tag. Bracketed: a bare Geometry (subtype-
@@ -302,9 +471,10 @@ export type WhereCondition<Model> = {
       // identity over the declared carrier — the plain-value shorthand only
       // for primitive carriers, since an object literal would be read as the
       // operator object at runtime. Vector filters by distance only.
-    : [Unwrap<T, OpaqueTag>] extends [OpaqueTag] ?
-        | OpaqueOperators<Unwrap<T>>
-        | (Unwrap<T> extends PGScalar ? Unwrap<T>
+    : [Unwrap<T, OpaqueTag>] extends [OpaqueTag<infer PgType>] ?
+        | OpaqueOperators<Unwrap<T>, Kit<S, `opaque:${BaseType<PgType>}`>>
+        | (Unwrap<T> extends PGScalar
+          ? Unwrap<T> | Kit<S, `opaque:${BaseType<PgType>}`>['eq']
           : never)
     : [Unwrap<T, VectorTag>] extends [VectorTag] ? VectorOperators
       // Custom columns (specs/custom-columns.md): app-resolver values are
@@ -314,26 +484,49 @@ export type WhereCondition<Model> = {
       // the value type's operator set, args required beside the operators.
     : [Unwrap<T, CustomTag>] extends [CustomTag] ? never
     : [Unwrap<T, CustomSqlTag>] extends [CustomSqlTag<infer A>]
-      ? CustomSqlCondition<Unwrap<T>, A>
+      ? CustomSqlCondition<Unwrap<T>, A, S>
       // Bracketed on purpose: Enum<'a' | 'b'> is itself a union (the tag
       // intersection distributes over the members), so a naked extends splits
       // it and pins each `in:` element to a different single member. The value
       // type is the full unwrap — the plain member type; `& string`
       // re-satisfies the bound after the unconstrained Unwrap.
-    : [Unwrap<T, Enum<string>>] extends [Enum<string>]
-      ? EnumOperators<Unwrap<T> & string> | (Unwrap<T> & string)
+    : [Unwrap<T, Enum<string>>] extends [Enum<string>] ?
+        | EnumOperators<
+          Unwrap<T> & string,
+          Kit<S, `enum:${Unwrap<T> & string}`>
+        >
+        | (Unwrap<T> & string)
+        | Kit<S, `enum:${Unwrap<T> & string}`>['eq']
       // Compute the plain unwrapped type once; `[U] extends [...]` keeps the
       // original non-distributive comparison semantics.
-    : Unwrap<T> extends infer U
-      ? [U] extends [string] ? StringOperators | string
-      : [U] extends [boolean] ? BooleanOperators | boolean
-      : [U] extends [number] ? NumberOperators<number> | number
-      : [U] extends [bigint] ? NumberOperators<bigint> | bigint
+    : Unwrap<T> extends infer U ? [U] extends [string] ?
+          | StringOperators<Kit<S, 'string'>, Kit<S, 'numeric'>>
+          | string
+          | Kit<S, 'string'>['eq']
+      : [U] extends [boolean] ?
+          | BooleanOperators<Kit<S, 'boolean'>>
+          | boolean
+          | Kit<S, 'boolean'>['eq']
+      : [U] extends [number] ?
+          | NumberOperators<number, Kit<S, 'numeric'>>
+          | number
+          | Kit<S, 'numeric'>['eq']
+      : [U] extends [bigint] ?
+          | NumberOperators<bigint, Kit<S, 'numeric'>>
+          | bigint
+          | Kit<S, 'numeric'>['eq']
         // Bare `Numeric` unwraps to the full number | bigint union, failing
         // both width checks above — catch it before the relation fallthrough
         // (audit B-7).
-      : [U] extends [NumericPure] ? NumberOperators<NumericPure> | NumericPure
-      : [U] extends [Date] ? DateOperators | Date | string
+      : [U] extends [NumericPure] ?
+          | NumberOperators<NumericPure, Kit<S, 'numeric'>>
+          | NumericPure
+          | Kit<S, 'numeric'>['eq']
+      : [U] extends [Date] ?
+          | DateOperators<Kit<S, 'date'>>
+          | Date
+          | string
+          | Kit<S, 'date'>['eq']
       : T extends Array<infer Type> ? ArrayRelationOperator<Type>
       : Where<NonNullable<U>> | null
     : never
@@ -392,8 +585,11 @@ type HavingDecimalOps<Keys extends PropertyKey> = {
   [K in Keys]?: DecimalOperators | string | number;
 };
 
+// References in `having` name a `by` column or an aggregate
+// (specs/column-refs.md "Aggregates and counts"), not a row: the conditions
+// here are read without them.
 export type Having<Model, By extends keyof Model = never> =
-  & Pick<WhereCondition<Model>, By & keyof WhereCondition<Model>>
+  & Pick<WhereCondition<Model, never>, By & keyof WhereCondition<Model, never>>
   // Non-`by` scalar columns are never-blocked, not just omitted: generic
   // inference through the client skips excess-property freshness (the
   // established caveat), so omission alone would let them through.
@@ -415,7 +611,7 @@ export type Having<Model, By extends keyof Model = never> =
           KeyOfType<Model, Numeric | string | Date>,
           KeyOfType<Model, UuidTag>
         >
-      ]?: WhereCondition<Model>[K];
+      ]?: WhereCondition<Model, never>[K];
     };
     _max?: {
       [
@@ -423,7 +619,7 @@ export type Having<Model, By extends keyof Model = never> =
           KeyOfType<Model, Numeric | string | Date>,
           KeyOfType<Model, UuidTag>
         >
-      ]?: WhereCondition<Model>[K];
+      ]?: WhereCondition<Model, never>[K];
     };
     AND?: Having<Model, By>[] | Having<Model, By>;
     OR?: Having<Model, By>[] | Having<Model, By>;
@@ -439,8 +635,12 @@ export type Having<Model, By extends keyof Model = never> =
 
 // Under `pruned: true`, every partition-key column must appear at the top
 // level of `where` (operators allowed — a range is the typical predicate).
+// Against constants only: Postgres prunes from comparisons with values, and a
+// column-to-column comparison prunes nothing (specs/column-refs.md).
 export type PrunedWhere<Model> = {
-  [Key in PartitionKeyKey<Model>]-?: NonNullable<WhereCondition<Model>[Key]>;
+  [Key in PartitionKeyKey<Model>]-?: NonNullable<
+    WhereCondition<Model, never>[Key]
+  >;
 };
 
 // Intersected onto every where-bearing query type. On non-partitioned models

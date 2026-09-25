@@ -1,0 +1,1177 @@
+// Column references unit suite (specs/column-refs.md, stage 1): the class
+// every column compares in, the SQL a reference compiles to per operator
+// family and per hop, every refusal, the positions that take none, JSON
+// keeping the keys as data, the footprint (read sets, hop scopes, the level-3
+// and shadow rules) and the statement cache's shape. No Postgres.
+import { test } from '../runtime.ts';
+import type { Fragment, Sql } from 'postgres';
+import {
+  assert,
+  assertEq,
+  assertSql,
+  ctx,
+  render,
+  schemaFor,
+  sql,
+} from './util.ts';
+import { compileWhere } from '../../src/client/where.ts';
+import { type Ctx, newScope } from '../../src/client/context.ts';
+import { classOf } from '../../src/client/refs.ts';
+import { refColumnOf, refKeyOf } from '../../src/client/ref-shape.ts';
+import {
+  extractEquality,
+  type Footprint,
+  levelReadsShadow,
+} from '../../src/client/footprint.ts';
+import { compileFindMany, compileLiveList } from '../../src/client/compile.ts';
+import { compileGroupBy } from '../../src/client/agg.ts';
+import { compileUpdate, compileUpdateMany } from '../../src/client/mutate.ts';
+import { compileThrough, StatementCache } from '../../src/client/cache.ts';
+import { CosmoError } from '../../src/client/errors.ts';
+import type {
+  ColumnMeta,
+  CosmoMetadata,
+  DecodeFamily,
+  RelationMeta,
+} from '../../src/types/metadata.ts';
+
+type Rec = Record<string, unknown>;
+
+// ---------------------- the fixture ----------------------
+
+function col(
+  column: string,
+  pgType: string,
+  decode: DecodeFamily,
+  extra: Partial<ColumnMeta> = {},
+): ColumnMeta {
+  return {
+    column,
+    pgType,
+    decode,
+    nullable: true,
+    auto: false,
+    generated: false,
+    ...extra,
+  };
+}
+
+const belongsTo = (target: string, local: string): RelationMeta => ({
+  kind: 'belongsTo',
+  target,
+  pairs: [[local, 'id']],
+});
+
+/** Orders reach a soft-deleted account (uuid key, decimals) and its owner, a
+ * translated product, a buyer who has a manager (a self-relation), a detail
+ * row (`HasOne`) and an approver through the approvals table
+ * (`HasOneThrough`); an order carries one column of every family. */
+const REFS: CosmoMetadata = {
+  version: 1,
+  sourceHash: 'refs-fixture',
+  models: {
+    account: {
+      table: 'accounts',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: col('id', 'uuid', 'uuid', { nullable: false }),
+        ownerId: col('owner_id', 'integer', 'number'),
+        currency: col('currency', 'text', 'string'),
+        balance: col('balance', 'numeric(12,2)', 'decimal'),
+        creditLimit: col('credit_limit', 'numeric(12,2)', 'decimal'),
+        deletedAt: col('deleted_at', 'timestamp with time zone', 'date'),
+      },
+      primaryKey: ['id'],
+      uniques: {},
+      deletedAt: 'deletedAt',
+      relations: { owner: belongsTo('person', 'ownerId') },
+      replicaIdentity: 'default',
+    },
+    person: {
+      table: 'people',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: col('id', 'integer', 'number', { nullable: false }),
+        name: col('name', 'text', 'string'),
+        managerId: col('manager_id', 'integer', 'number'),
+        score: col('score', 'bigint', 'bigint'),
+        friends: col('', 'integer', 'number', { custom: 'app' }),
+        rank: col('', 'integer', 'number', { custom: 'sql' }),
+      },
+      primaryKey: ['id'],
+      uniques: {},
+      relations: {
+        manager: belongsTo('person', 'managerId'),
+        orders: {
+          kind: 'hasMany',
+          target: 'order',
+          pairs: [['id', 'buyerId']],
+        },
+      },
+      replicaIdentity: 'default',
+    },
+    product: {
+      table: 'products',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: col('id', 'integer', 'number', { nullable: false }),
+        title: col('title', 'text', 'string'),
+        sku: col('sku', 'text', 'string'),
+      },
+      primaryKey: ['id'],
+      uniques: {},
+      relations: {},
+      i18n: {
+        table: 'product_i18n',
+        schema: 'public',
+        langColumn: 'lang',
+        parentColumn: 'product_id',
+        columns: ['title'],
+      },
+      replicaIdentity: 'default',
+    },
+    order: {
+      table: 'orders',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: col('id', 'integer', 'number', { nullable: false }),
+        accountId: col('account_id', 'uuid', 'uuid'),
+        productId: col('product_id', 'integer', 'number'),
+        buyerId: col('buyer_id', 'integer', 'number'),
+        kind: col('kind', 'text', 'string'),
+        subjectId: col('subject_id', 'integer', 'number'),
+        qty: col('qty', 'integer', 'number'),
+        total: col('total', 'numeric(12,2)', 'decimal'),
+        note: col('note', 'text', 'string'),
+        code: col('code', 'character varying(20)', 'string'),
+        paid: col('paid', 'boolean', 'boolean'),
+        gift: col('gift', 'boolean', 'boolean'),
+        status: col('status', 'order_status', 'enum:status'),
+        target: col('target', 'order_status', 'enum:status'),
+        mood: col('mood', 'mood', 'enum:mood'),
+        placedAt: col('placed_at', 'timestamp with time zone', 'date'),
+        dueOn: col('due_on', 'date', 'date'),
+        cutoff: col('cutoff', 'time without time zone', 'time'),
+        opensAt: col('opens_at', 'time with time zone', 'time'),
+        lead: col('lead', 'interval', 'interval'),
+        token: col('token', 'uuid', 'uuid'),
+        payload: col('payload', 'bytea', 'bytes'),
+        digest: col('digest', 'bytea', 'bytes'),
+        labels: col('labels', 'text[]', 'scalarList:string'),
+        sizes: col('sizes', 'integer[]', 'scalarList:number'),
+        tokens: col('tokens', 'uuid[]', 'scalarList:string'),
+        docs: col('docs', 'jsonb[]', 'scalarList:json'),
+        spot: col('spot', 'geometry(Point,4326)', 'geometry', { srid: 4326 }),
+        zone: col('zone', 'geography(Polygon,4326)', 'geography', {
+          srid: 4326,
+        }),
+        slot: col('slot', 'int4range', 'range:int4'),
+        embedding: col('embedding', 'vector(3)', 'vector', { dims: 3 }),
+        anyVec: col('any_vec', 'vector', 'vector'),
+        flags: col('flags', 'bit(8)', 'opaque'),
+        mask: col('mask', 'bit(4)', 'opaque'),
+        meta: col('meta', 'jsonb', 'json'),
+        search: col('search', 'tsvector', 'tsvector'),
+      },
+      primaryKey: ['id'],
+      uniques: { token: ['token'] },
+      relations: {
+        account: belongsTo('account', 'accountId'),
+        product: belongsTo('product', 'productId'),
+        buyer: belongsTo('person', 'buyerId'),
+        detail: {
+          kind: 'hasOne',
+          target: 'orderDetail',
+          pairs: [['id', 'orderId']],
+        },
+        approver: {
+          kind: 'hasOneThrough',
+          target: 'person',
+          through: 'approval',
+          pairs: [['id', 'orderId']],
+          targetPairs: [['personId', 'id']],
+        },
+        approvals: {
+          kind: 'hasMany',
+          target: 'approval',
+          pairs: [['id', 'orderId']],
+        },
+        approvers: {
+          kind: 'hasManyThrough',
+          target: 'person',
+          through: 'approval',
+          pairs: [['id', 'orderId']],
+          targetPairs: [['personId', 'id']],
+        },
+        subject: {
+          kind: 'belongsTo',
+          target: 'person',
+          pairs: [['subjectId', 'id']],
+          discriminator: {
+            column: 'kind',
+            map: { person: 'person', product: 'product' },
+          },
+        },
+      },
+      replicaIdentity: 'default',
+    },
+    orderDetail: {
+      table: 'order_details',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        id: col('id', 'integer', 'number', { nullable: false }),
+        orderId: col('order_id', 'integer', 'number'),
+        weight: col('weight', 'numeric', 'decimal'),
+      },
+      primaryKey: ['id'],
+      uniques: {},
+      relations: { order: belongsTo('order', 'orderId') },
+      replicaIdentity: 'default',
+    },
+    approval: {
+      table: 'approvals',
+      schema: 'public',
+      kind: 'table',
+      columns: {
+        orderId: col('order_id', 'integer', 'number', { nullable: false }),
+        personId: col('person_id', 'integer', 'number', { nullable: false }),
+      },
+      primaryKey: ['orderId', 'personId'],
+      uniques: {},
+      relations: {},
+      replicaIdentity: 'default',
+    },
+  },
+  // Two enum types with the same labels: still two classes.
+  enums: {
+    status: {
+      kind: 'enum',
+      pgName: 'order_status',
+      schema: 'public',
+      members: ['open', 'closed'],
+    },
+    mood: {
+      kind: 'enum',
+      pgName: 'mood',
+      schema: 'public',
+      members: ['open', 'closed'],
+    },
+  },
+};
+
+const SCHEMA = schemaFor(REFS, {
+  person: {
+    resolvers: { friends: { resolve: (rows) => rows.map(() => 0) } },
+    expressions: {
+      rank: {
+        sql: (sql, _args, col) => (sql as Sql)`${col('score') as Fragment} * 2`,
+      },
+    },
+  },
+});
+
+const refCtx = (overrides: Partial<Ctx> = {}): Ctx =>
+  ctx({ schema: SCHEMA, ...overrides });
+
+const modelOf = (key: string) => SCHEMA.models[key];
+
+function whereSql(modelKey: string, where: Rec, lang?: string): Fragment {
+  const c = refCtx({ lang });
+  const compiled = compileWhere(
+    c,
+    newScope(c, modelOf(modelKey)),
+    where,
+    ['where'],
+  );
+  if (compiled === undefined) throw new Error('expected a predicate');
+  return compiled;
+}
+
+/** The exact refusal `run` throws: a CosmoError, message and all. */
+function refusal(run: () => unknown, message: string, label: string): void {
+  try {
+    run();
+  } catch (error) {
+    assert(error instanceof CosmoError, `${label}: not a CosmoError: ${error}`);
+    assertEq(error.message, message, label);
+    return;
+  }
+  throw new Error(`${label}: expected a refusal, got none`);
+}
+
+/** A reference refusal from `order`'s (or another model's) where: the
+ * message between the model and the spec pointer. */
+function refused(where: Rec, message: string, modelKey = 'order'): void {
+  refusal(
+    () => whereSql(modelKey, where),
+    `cosmo: ${modelKey}: ${message} (specs/column-refs.md)`,
+    message,
+  );
+}
+
+// ---------------------- classes ----------------------
+
+test('refs: every column compares in its class', () => {
+  const classes = Object.fromEntries(
+    Object.entries(REFS.models.order.columns).map((
+      [prop, column],
+    ) => [prop, classOf(column) ?? null]),
+  );
+  assertEq(classes, {
+    id: 'numeric',
+    accountId: 'uuid',
+    productId: 'numeric',
+    buyerId: 'numeric',
+    kind: 'string',
+    subjectId: 'numeric',
+    qty: 'numeric',
+    total: 'numeric',
+    note: 'string',
+    code: 'string',
+    paid: 'boolean',
+    gift: 'boolean',
+    status: 'enum:status',
+    target: 'enum:status',
+    mood: 'enum:mood',
+    placedAt: 'date',
+    dueOn: 'date',
+    cutoff: 'time',
+    opensAt: 'time',
+    lead: 'interval',
+    token: 'uuid',
+    payload: 'bytes',
+    digest: 'bytes',
+    labels: 'list:string',
+    sizes: 'list:numeric',
+    // `pull` carries `uuid[]` as a list of strings; the element's type
+    // refines it.
+    tokens: 'list:uuid',
+    docs: null,
+    spot: 'geometry:4326',
+    zone: 'geography:4326',
+    slot: 'range:int4',
+    embedding: 'vector:3',
+    anyVec: 'vector:*',
+    // Typmods ignored: `bit(8)` and `bit(4)` are one class.
+    flags: 'opaque:bit',
+    mask: 'opaque:bit',
+    meta: null,
+    search: null,
+  }, 'order classes');
+  assertEq(
+    classOf(col('big', 'bigint', 'bigint')),
+    'numeric',
+    'bigint is numeric too',
+  );
+});
+
+// ---------------------- recognizing a reference ----------------------
+
+test('refs: a reference is a plain object with an own, set key', () => {
+  assertEq(refKeyOf({ $ref: 'a' }), '$ref', '$ref');
+  assertEq(refKeyOf({ $ref: undefined, $root: 'a' }), '$root', 'unset skipped');
+  assertEq(refKeyOf({ $outer: 'a', $ref: 'b' }), '$ref', 'first in key order');
+  assertEq(refKeyOf(Object.create({ $ref: 'a' })), undefined, 'inherited');
+  for (const value of ['$ref', null, 5, [{ $ref: 'a' }], new Date(0)]) {
+    assertEq(refKeyOf(value), undefined, `not a reference: ${String(value)}`);
+  }
+  assertEq(refKeyOf(new Uint8Array([1])), undefined, 'bytes');
+  assertEq(refColumnOf({ $ref: 'Rel.Other.col' }), 'col', 'last segment');
+  assertEq(refColumnOf({ $ref: 5 }), undefined, 'no string path');
+  assertEq(refColumnOf({ col: 'x' }), undefined, 'not a reference');
+});
+
+// ---------------------- operator families ----------------------
+
+test('refs: numeric, date, time and interval operands compare in place', () => {
+  assertSql(
+    whereSql('order', {
+      qty: { lt: { $ref: 'total' }, gte: { $ref: 'buyerId' } },
+    }),
+    '"t0"."qty" < "t0"."total" and "t0"."qty" >= "t0"."buyer_id"',
+    [],
+    'integer against numeric and integer',
+  );
+  assertSql(
+    whereSql('order', { placedAt: { lt: { $ref: 'dueOn' } } }),
+    '"t0"."placed_at" < "t0"."due_on"',
+    [],
+    'timestamptz against date',
+  );
+  assertSql(
+    whereSql('order', { cutoff: { lte: { $ref: 'opensAt' } } }),
+    '"t0"."cutoff" <= "t0"."opens_at"',
+    [],
+    'time against timetz',
+  );
+  assertSql(
+    whereSql('order', { lead: { gt: { $ref: 'lead' } } }),
+    '"t0"."lead" > "t0"."lead"',
+    [],
+    'interval',
+  );
+});
+
+test('refs: equality — SQL nulls by default, null-safe under nullsEqual', () => {
+  assertSql(
+    whereSql('order', { token: { $ref: 'accountId' } }),
+    '"t0"."token" = "t0"."account_id"',
+    [],
+    'the shorthand is eq',
+  );
+  assertSql(
+    whereSql('order', { paid: { $ref: 'gift', nullsEqual: true } }),
+    '"t0"."paid" is not distinct from "t0"."gift"',
+    [],
+    'shorthand, null-safe',
+  );
+  assertSql(
+    whereSql('order', {
+      paid: { neq: { $ref: 'gift', nullsEqual: false } },
+      payload: { neq: { $ref: 'digest' } },
+    }),
+    '"t0"."paid" <> "t0"."gift" and "t0"."payload" <> "t0"."digest"',
+    [],
+    'nullsEqual: false is the SQL rule',
+  );
+  assertSql(
+    whereSql('order', {
+      flags: { neq: { $ref: 'mask', nullsEqual: true } },
+      status: { eq: { $ref: 'target', nullsEqual: undefined } },
+    }),
+    '"t0"."flags" is distinct from "t0"."mask" and "t0"."status" = "t0"."target"',
+    [],
+    'Opaque across typmods; an enum against its own type',
+  );
+  assertSql(
+    whereSql('order', {
+      flags: { eq: { $ref: 'mask' } },
+      qty: { neq: 3 },
+      mask: { neq: '0101' },
+    }),
+    '"t0"."flags" = "t0"."mask" and "t0"."qty" <> $1 and "t0"."mask" <> $2::bit(4)',
+    [3, '0101'],
+    'no cast against a column; values keep theirs',
+  );
+});
+
+test('refs: in / notIn take one list column — no cast', () => {
+  assertSql(
+    whereSql('order', {
+      note: { in: { $ref: 'labels' } },
+      token: { notIn: { $ref: 'tokens' } },
+      flags: { in: ['00000001'] },
+    }),
+    '"t0"."note" = any("t0"."labels") and ' +
+      'not ("t0"."token" = any("t0"."tokens")) and ' +
+      '"t0"."flags" = any($1::bit(8)[])',
+    ['{"00000001"}'],
+    'list references beside a value list',
+  );
+});
+
+test('refs: string operators take the other column as text, patterns as patterns', () => {
+  assertSql(
+    whereSql('order', {
+      note: {
+        contains: { $ref: 'code' },
+        startsWith: { $ref: 'kind' },
+        endsWith: { $ref: 'code' },
+        like: { $ref: 'code' },
+        iLike: { $ref: 'code' },
+        similarTo: { $ref: 'code' },
+      },
+    }),
+    'strpos("t0"."note", "t0"."code") > 0 and ' +
+      'starts_with("t0"."note", "t0"."kind") and ' +
+      'right("t0"."note", char_length("t0"."code")) = "t0"."code" and ' +
+      '"t0"."note" like "t0"."code" and "t0"."note" ilike "t0"."code" and ' +
+      '"t0"."note" similar to "t0"."code"',
+    [],
+    'string operators',
+  );
+  assertSql(
+    whereSql('order', { note: { contains: 'a%' } }),
+    '"t0"."note" like $1',
+    ['%a\\%%'],
+    'a value still goes through LIKE, escaped',
+  );
+});
+
+test('refs: length compares against a numeric reference', () => {
+  assertSql(
+    whereSql('order', {
+      note: { length: { gt: { $ref: 'qty' } } },
+      labels: { length: { lte: { $ref: 'detail.weight' } } },
+    }),
+    'char_length("t0"."note") > "t0"."qty" and ' +
+      'coalesce(cardinality("t0"."labels"), 0) <= (select "t1"."weight" from "public"."order_details" as "t1" where "t0"."id" = "t1"."order_id" limit 1)',
+    [],
+    'string and list lengths',
+  );
+});
+
+test('refs: operator logic nests around references; values keep their slots', () => {
+  assertSql(
+    whereSql('order', {
+      qty: {
+        NOT: { gt: { $ref: 'buyerId' } },
+        OR: [{ eq: { $ref: 'productId' } }, { lt: 3 }],
+        in: [1, 2],
+      },
+    }),
+    'not ("t0"."qty" > "t0"."buyer_id") and ' +
+      '("t0"."qty" = "t0"."product_id" or "t0"."qty" < $1) and ' +
+      '"t0"."qty" = any($2::integer[])',
+    [3, '{"1","2"}'],
+    'NOT / OR',
+  );
+});
+
+test('refs: a CustomSql subject compares its expression', () => {
+  assertSql(
+    whereSql('person', { rank: { gt: { $ref: 'score' } } }),
+    '"t0"."score" * 2 > "t0"."score"',
+    [],
+    'CustomSql subject',
+  );
+});
+
+// ---------------------- hops ----------------------
+
+test('refs: a hop is a correlated scalar subquery; soft-deleted rows are missing', () => {
+  assertSql(
+    whereSql('order', { total: { lte: { $ref: 'account.balance' } } }),
+    '"t0"."total" <= (select "t1"."balance" from "public"."accounts" as "t1" ' +
+      'where "t0"."account_id" = "t1"."id" and "t1"."deleted_at" is null limit 1)',
+    [],
+    'belongsTo into a soft-delete model',
+  );
+  assertSql(
+    whereSql('order', { qty: { gt: { $ref: 'account.owner.score' } } }),
+    '"t0"."qty" > (select (select "t2"."score" from "public"."people" as "t2" ' +
+      'where "t1"."owner_id" = "t2"."id" limit 1) ' +
+      'from "public"."accounts" as "t1" ' +
+      'where "t0"."account_id" = "t1"."id" and "t1"."deleted_at" is null limit 1)',
+    [],
+    'two hops nest',
+  );
+  assertSql(
+    whereSql('order', {
+      NOT: { token: { eq: { $ref: 'account.id', nullsEqual: true } } },
+    }),
+    'not ("t0"."token" is not distinct from (select "t1"."id" from "public"."accounts" as "t1" ' +
+      'where "t0"."account_id" = "t1"."id" and "t1"."deleted_at" is null limit 1))',
+    [],
+    'under NOT, null-safe',
+  );
+});
+
+test('refs: HasOne, HasOneThrough and self-relation hops', () => {
+  assertSql(
+    whereSql('order', { note: { eq: { $ref: 'detail.order.note' } } }),
+    '"t0"."note" = (select (select "t2"."note" from "public"."orders" as "t2" ' +
+      'where "t1"."order_id" = "t2"."id" limit 1) ' +
+      'from "public"."order_details" as "t1" where "t0"."id" = "t1"."order_id" limit 1)',
+    [],
+    'hasOne, then belongsTo back',
+  );
+  assertSql(
+    whereSql('order', { qty: { eq: { $ref: 'approver.score' } } }),
+    '"t0"."qty" = (select "t1"."score" from "public"."approvals" as "t2" ' +
+      'join "public"."people" as "t1" on "t2"."person_id" = "t1"."id" ' +
+      'where "t0"."id" = "t2"."order_id" limit 1)',
+    [],
+    'through the join table',
+  );
+  assertSql(
+    whereSql('person', { score: { gt: { $ref: 'manager.manager.score' } } }),
+    '"t0"."score" > (select (select "t2"."score" from "public"."people" as "t2" ' +
+      'where "t1"."manager_id" = "t2"."id" limit 1) ' +
+      'from "public"."people" as "t1" where "t0"."manager_id" = "t1"."id" limit 1)',
+    [],
+    'a self-relation, twice',
+  );
+});
+
+test('refs: a translated target reads through its own lateral in the hop', () => {
+  const lateral = (order: string) =>
+    '"t0"."note" = (select "t1_i18n"."title" from "public"."products" as "t1" ' +
+    'left join lateral (select s.* from "public"."product_i18n" as s ' +
+    `where s."product_id" = "t1"."id" order by ${order} limit 1) ` +
+    'as "t1_i18n" on true where "t0"."product_id" = "t1"."id" limit 1)';
+  assertSql(
+    whereSql('order', { note: { eq: { $ref: 'product.title' } } }, 'de'),
+    lateral('case when s."lang" = $1 then 0 else 1 end, s."lang"'),
+    ['de'],
+    'the query lang first',
+  );
+  assertSql(
+    whereSql('order', { note: { eq: { $ref: 'product.title' } } }),
+    lateral('s."lang"'),
+    [],
+    'no lang: the oldest translation',
+  );
+});
+
+test('refs: $ref inside a relation filter is the related row', () => {
+  assertSql(
+    whereSql('person', {
+      orders: { some: { total: { gt: { $ref: 'account.creditLimit' } } } },
+    }),
+    'exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      '"t1"."total" > (select "t2"."credit_limit" from "public"."accounts" as "t2" ' +
+      'where "t1"."account_id" = "t2"."id" and "t2"."deleted_at" is null limit 1))',
+    [],
+    'some',
+  );
+  assertSql(
+    whereSql('person', { orders: { every: { note: { $ref: 'buyer.name' } } } }),
+    'not exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      'not ("t1"."note" = (select "t2"."name" from "public"."people" as "t2" ' +
+      'where "t1"."buyer_id" = "t2"."id" limit 1)))',
+    [],
+    'every',
+  );
+  assertSql(
+    whereSql('order', { buyer: { score: { gt: { $ref: 'manager.score' } } } }),
+    'exists (select 1 from "public"."people" as "t1" where "t0"."buyer_id" = "t1"."id" and ' +
+      '"t1"."score" > (select "t2"."score" from "public"."people" as "t2" ' +
+      'where "t1"."manager_id" = "t2"."id" limit 1))',
+    [],
+    'a to-one filter',
+  );
+  assertSql(
+    whereSql('order', { subject: { id: { gt: { $ref: 'id' } } } }),
+    '(("t0"."kind"::text = $1 and exists (select 1 from "public"."people" as "t1" ' +
+      'where "t0"."subject_id" = "t1"."id" and "t1"."id" > "t1"."id")) or ' +
+      '("t0"."kind"::text = $2 and exists (select 1 from "public"."products" as "t2" ' +
+      'where "t0"."subject_id" = "t2"."id" and "t2"."id" > "t2"."id")))',
+    ['person', 'product'],
+    'each polymorphic arm resolves against its own model',
+  );
+  refusal(
+    () =>
+      whereSql('order', { subject: { id: { gt: { $ref: 'manager.score' } } } }),
+    "cosmo: product: `where.subject.id.gt` references 'manager.score': product has no column or to-one relation 'manager' (specs/column-refs.md)",
+    'a path every arm must have',
+  );
+});
+
+// ---------------------- refusals ----------------------
+
+test('refs: a malformed reference is refused by name', () => {
+  refused(
+    { qty: { eq: { $ref: 'qty', $outer: 'qty' } } },
+    "`where.qty.eq` carries both `$ref` and `$outer` — a reference is exactly one of { $ref: 'path' }, { $outer: 'path' } and { $root: 'path' }",
+  );
+  refused(
+    { qty: { eq: { $ref: 'qty', nullsEqual: false, $root: null } } },
+    "`where.qty.eq` carries both `$ref` and `$root` — a reference is exactly one of { $ref: 'path' }, { $outer: 'path' } and { $root: 'path' }",
+  );
+  refused(
+    { qty: { eq: { $ref: 'qty', x: 1 } } },
+    "`where.qty.eq` has 'x' beside `$ref` — a reference carries its path and `nullsEqual`, and an operator takes it as its value",
+  );
+  refused(
+    { qty: { gt: { $ref: 'qty', x: 1 } } },
+    "`where.qty.gt` has 'x' beside `$ref` — a reference carries its path, and an operator takes it as its value",
+  );
+  refused(
+    { qty: { gt: { $ref: 'qty', nullsEqual: true } } },
+    '`where.qty.gt.nullsEqual` is null-safe equality, which exists for `eq`, `neq` and the equality shorthand only',
+  );
+  refused(
+    { qty: { in: { $ref: 'sizes', nullsEqual: true } } },
+    '`where.qty.in.nullsEqual` is null-safe equality, which exists for `eq`, `neq` and the equality shorthand only',
+  );
+  refused(
+    { qty: { eq: { $ref: 'qty', nullsEqual: 'yes' } } },
+    '`where.qty.eq.nullsEqual` expects true or false, got "yes"',
+  );
+  refused(
+    { qty: { eq: { $ref: '' } } },
+    "`where.qty.eq.$ref` expects a dotted path — 'column' or 'Relation.column' — got \"\"",
+  );
+  refused(
+    { qty: { $ref: 5 } },
+    "`where.qty.$ref` expects a dotted path — 'column' or 'Relation.column' — got 5",
+  );
+  refused(
+    { $ref: 'qty' },
+    "`where.$ref`: a column reference goes in an operator's value — { col: { gt: { $ref: 'other' } } }",
+  );
+  refused(
+    { $root: 'qty' },
+    "`where.$root`: a column reference goes in an operator's value — { col: { gt: { $ref: 'other' } } }",
+  );
+  refused(
+    { qty: { isNull: { $ref: 'qty' } } },
+    '`where.qty.isNull` does not take a column reference — it takes true or false',
+  );
+  refused(
+    { rank: { $ref: 'score', args: {} } },
+    "`where.rank` has 'args' beside `$ref` — a reference carries its path and `nullsEqual`, and an operator takes it as its value",
+    'person',
+  );
+});
+
+test('refs: $outer and $root have no row at a where top', () => {
+  refused(
+    { qty: { eq: { $outer: 'qty' } } },
+    '`where.qty.eq` references the enclosing row with `$outer`, which this position does not have',
+  );
+  refused(
+    { qty: { eq: { $root: 'qty' } } },
+    '`where.qty.eq` references the top row with `$root`, which this position does not have — here that row is `$ref`',
+  );
+});
+
+test('refs: a path walks to-one relations and ends on a column', () => {
+  refused(
+    { qty: { gt: { $ref: 'buyer.nam' } } },
+    "`where.qty.gt` references 'buyer.nam': person has no column or to-one relation 'nam' (did you mean 'name'?)",
+  );
+  refused(
+    { qty: { gt: { $ref: 'approvls.orderId' } } },
+    // A to-many relation is no candidate: the nearest is the to-one one.
+    "`where.qty.gt` references 'approvls.orderId': order has no column or to-one relation 'approvls' (did you mean 'approver'?)",
+  );
+  refused(
+    { qty: { gt: { $ref: 'zzzzzz' } } },
+    "`where.qty.gt` references 'zzzzzz': order has no column or to-one relation 'zzzzzz'",
+  );
+  refused(
+    { qty: { gt: { $ref: 'qty.x' } } },
+    "`where.qty.gt` references 'qty.x': 'qty' is a column of order, not a relation — a path steps through to-one relations and ends on a column",
+  );
+  refused(
+    { qty: { gt: { $ref: 'buyer' } } },
+    "`where.qty.gt` references 'buyer': 'buyer' is a relation of order — a path ends on a column",
+  );
+  refused(
+    { qty: { gt: { $ref: 'approvals.orderId' } } },
+    "`where.qty.gt` references 'approvals.orderId': 'approvals' is a to-many relation of order — a list has no single value; filter through `approvals: { some: … }` instead",
+  );
+  refused(
+    { qty: { gt: { $ref: 'approvers.score' } } },
+    "`where.qty.gt` references 'approvers.score': 'approvers' is a to-many relation of order — a list has no single value; filter through `approvers: { some: … }` instead",
+  );
+  refused(
+    { qty: { gt: { $ref: 'subject.id' } } },
+    "`where.qty.gt` references 'subject.id': 'subject' is a polymorphic relation of order — its target depends on the row; filter through `subject: { … }` instead",
+  );
+});
+
+test('refs: Custom, CustomSql, Json, TsVector and class-less lists are no targets', () => {
+  refused(
+    { qty: { gt: { $ref: 'buyer.friends' } } },
+    "`where.qty.gt` references 'buyer.friends', a Custom column, resolved in the application — it has no SQL value",
+  );
+  refused(
+    { rank: { $ref: 'manager.rank' } },
+    "`where.rank` references 'manager.rank', a CustomSql column — its expression takes arguments a reference cannot carry",
+    'person',
+  );
+  refused(
+    { note: { eq: { $ref: 'meta' } } },
+    "`where.note.eq` references 'meta', a Json column — a document has no comparison class",
+  );
+  refused(
+    { note: { eq: { $ref: 'search' } } },
+    "`where.note.eq` references 'search', a TsVector column — it has no comparison class",
+  );
+  refused(
+    { note: { eq: { $ref: 'docs' } } },
+    "`where.note.eq` references 'docs', a jsonb[] column — its elements have no comparison class",
+  );
+});
+
+test('refs: a class mismatch names both classes', () => {
+  const mismatches: [Rec, string][] = [
+    // Identical labels, two types: Postgres has no operator between them.
+    [
+      { status: { eq: { $ref: 'mood' } } },
+      "`where.status.eq` takes enum status; 'mood' is enum mood",
+    ],
+    [
+      { token: { eq: { $ref: 'note' } } },
+      "`where.token.eq` takes uuid; 'note' is string",
+    ],
+    [
+      { qty: { gt: { $ref: 'sizes' } } },
+      "`where.qty.gt` takes numeric; 'sizes' is a list of numeric",
+    ],
+    [
+      { qty: { in: { $ref: 'labels' } } },
+      "`where.qty.in` takes a list of numeric; 'labels' is a list of string",
+    ],
+    [
+      { flags: { in: { $ref: 'labels' } } },
+      "`where.flags.in` takes a list of bit; 'labels' is a list of string",
+    ],
+    [
+      { qty: { eq: { $ref: 'spot' } } },
+      "`where.qty.eq` takes numeric; 'spot' is geometry (SRID 4326)",
+    ],
+    [
+      { qty: { eq: { $ref: 'zone' } } },
+      "`where.qty.eq` takes numeric; 'zone' is geography (SRID 4326)",
+    ],
+    [
+      { qty: { eq: { $ref: 'embedding' } } },
+      "`where.qty.eq` takes numeric; 'embedding' is vector(3)",
+    ],
+    [
+      { qty: { eq: { $ref: 'anyVec' } } },
+      "`where.qty.eq` takes numeric; 'anyVec' is vector",
+    ],
+    [
+      { qty: { eq: { $ref: 'slot' } } },
+      "`where.qty.eq` takes numeric; 'slot' is range int4",
+    ],
+    [
+      { note: { length: { gt: { $ref: 'code' } } } },
+      "`where.note.length.gt` takes numeric; 'code' is string",
+    ],
+  ];
+  for (const [where, message] of mismatches) refused(where, message);
+});
+
+test('refs: the structured families take no reference yet (stage 5)', () => {
+  const none = (at: string) => `\`${at}\` does not take a column reference`;
+  refused({ labels: { eq: { $ref: 'labels' } } }, none('where.labels.eq'));
+  refused({ labels: { $ref: 'labels' } }, none('where.labels'));
+  refused(
+    { labels: { contains: { $ref: 'labels' } } },
+    none('where.labels.contains'),
+  );
+  refused(
+    { slot: { overlaps: { $ref: 'slot' } } },
+    none('where.slot.overlaps'),
+  );
+  refused({ slot: { $ref: 'slot' } }, none('where.slot'));
+  refused({ spot: { within: { $ref: 'spot' } } }, none('where.spot.within'));
+  refused({ spot: { $ref: 'spot' } }, none('where.spot'));
+  refused(
+    { zone: { dWithin: { from: { $ref: 'zone' }, distance: 5 } } },
+    none('where.zone.dWithin.from'),
+  );
+  refused(
+    {
+      zone: {
+        dWithin: {
+          from: { type: 'Point', coordinates: [0, 0] },
+          distance: { $ref: 'qty' },
+        },
+      },
+    },
+    none('where.zone.dWithin.distance'),
+  );
+  refused(
+    { embedding: { dWithin: { from: { $ref: 'embedding' }, distance: 1 } } },
+    none('where.embedding.dWithin.from'),
+  );
+  refused({ search: { query: { $ref: 'note' } } }, none('where.search.query'));
+});
+
+test('refs: unique selectors, cursors, having and _count operands take none', () => {
+  const order = modelOf('order');
+  refusal(
+    () =>
+      compileUpdate(refCtx(), order, {
+        where: { token: { $ref: 'accountId' } },
+        data: { qty: 1 },
+      }),
+    'cosmo: order: `where.token` does not take a column reference — a unique selector names one row by value (specs/column-refs.md)',
+    'unique shorthand',
+  );
+  refusal(
+    () =>
+      compileUpdate(refCtx(), order, {
+        where: { id: { eq: { $ref: 'qty' } } },
+        data: { qty: 1 },
+      }),
+    'cosmo: order: `where.id.eq` does not take a column reference — a unique selector names one row by value (specs/column-refs.md)',
+    'unique eq',
+  );
+  refusal(
+    () =>
+      compileFindMany(refCtx(), order, {
+        cursor: { id: { $ref: 'qty' } },
+        orderBy: { id: 'asc' },
+        take: 2,
+      }),
+    'cosmo: order.findMany: `cursor.id` must be a plain primary-key value, got an object (specs/pagination.md)',
+    'a cursor is values',
+  );
+  refusal(
+    () =>
+      compileGroupBy(refCtx(), order, {
+        by: ['note'],
+        having: { note: { length: { gt: { $ref: 'qty' } } } },
+      }),
+    'cosmo: order: `having.note.length.gt` does not take a column reference (specs/column-refs.md)',
+    'having, a by column',
+  );
+  refusal(
+    () =>
+      compileGroupBy(refCtx(), order, {
+        by: ['buyerId'],
+        having: { _sum: { qty: { gt: { $ref: 'total' } } } },
+      }),
+    'cosmo: order: `having._sum.qty.gt` does not take a column reference (specs/column-refs.md)',
+    'having, an aggregate',
+  );
+  const person = modelOf('person');
+  refusal(
+    () =>
+      compileFindMany(refCtx(), person, {
+        where: { orders: { _count: { gt: { $ref: 'score' } } } },
+      }),
+    'cosmo: person: `where.orders._count.gt` does not take a column reference (specs/column-refs.md)',
+    '_count operand',
+  );
+  refusal(
+    () =>
+      compileFindMany(refCtx(), person, {
+        where: { orders: { _count: { $ref: 'score' } } },
+      }),
+    'cosmo: person: `where.orders._count` does not take a column reference (specs/column-refs.md)',
+    '_count shorthand',
+  );
+});
+
+test("refs: a bulk mutation's where and a _count filter's where take them", () => {
+  const { text } = render(
+    compileUpdateMany(refCtx(), modelOf('order'), {
+      where: { qty: { gt: { $ref: 'buyer.score' } } },
+      data: { qty: 1 },
+    }).statement,
+  );
+  assert(
+    text.includes(
+      'where "t0"."qty" > (select "t1"."score" from "public"."people" as "t1" where "t0"."buyer_id" = "t1"."id" limit 1)',
+    ),
+    `updateMany: ${text}`,
+  );
+  const counted = render(
+    compileFindMany(refCtx(), modelOf('person'), {
+      select: { id: true },
+      where: {
+        orders: {
+          _count: { where: { qty: { gt: { $ref: 'total' } } }, gt: 1 },
+        },
+      },
+    }).statement,
+  );
+  assert(
+    counted.text.includes(
+      '(select count(*) from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and "t1"."qty" > "t1"."total") > $1',
+    ),
+    `_count where: ${counted.text}`,
+  );
+});
+
+test('refs: JSON keeps the keys as data', () => {
+  assertSql(
+    whereSql('order', { meta: { where: { eq: { $ref: '#/defs/a' } } } }),
+    '("t0"."meta")::jsonb = $1::jsonb',
+    [{ $ref: '#/defs/a' }],
+    'a document with a $ref key',
+  );
+  assertSql(
+    whereSql('order', {
+      meta: {
+        as: 'object',
+        where: { filter: { key: '$ref', condition: { eq: { $ref: 'note' } } } },
+      },
+    }),
+    '("t0"."meta")::jsonb -> $1::text = $2::jsonb',
+    ['$ref', { $ref: 'note' }],
+    'a nested key and value',
+  );
+});
+
+// ---------------------- footprint ----------------------
+
+test('refs: a reference is never a level-3 pin (the uuid regression)', () => {
+  const order = modelOf('order');
+  // `uuid` normalizes `String(value)`: an object pinned "[object object]"
+  // and the subscription never matched a real change.
+  assertEq(
+    extractEquality(order, { token: { eq: { $ref: 'accountId' } } }),
+    null,
+    'eq',
+  );
+  assertEq(
+    extractEquality(order, { token: { $ref: 'accountId' } }),
+    null,
+    'shorthand',
+  );
+  assertEq(
+    extractEquality(order, {
+      id: 7,
+      token: { in: { $ref: 'tokens' } },
+      accountId: { eq: { $ref: 'token', nullsEqual: true } },
+    })?.map((p) => ({ column: p.column, keys: [...p.keys] })),
+    [{ column: 'id', keys: ['n:7'] }],
+    'the values still pin',
+  );
+  assertEq(
+    extractEquality(order, {
+      token: { eq: '00000000-0000-0000-0000-00000000000A' },
+    })?.map((p) => [...p.keys]),
+    [['s:00000000-0000-0000-0000-00000000000a']],
+    'a uuid value pins',
+  );
+});
+
+function countSets(footprint: Footprint) {
+  return [...footprint].map(([key, entry]) => [key, {
+    scopes: entry.scopes,
+    counted: entry.counted,
+    count: entry.count === 'all' ? 'all' : [...entry.count].sort(),
+  }]);
+}
+
+test('refs: footprint — a reference reads in its region; a hop is a counted scope', () => {
+  const footprint: Footprint = new Map();
+  compileLiveList(refCtx({ footprint }), modelOf('order'), {
+    select: { id: true },
+    where: { qty: { gt: { $ref: 'account.owner.score' } } },
+    pageSize: 10,
+  });
+  assertEq(countSets(footprint), [
+    ['public.orders', {
+      scopes: 1,
+      counted: true,
+      count: ['account_id', 'qty'],
+    }],
+    ['public.accounts', {
+      scopes: 1,
+      counted: true,
+      count: ['deleted_at', 'id', 'owner_id'],
+    }],
+    ['public.people', { scopes: 1, counted: true, count: ['id', 'score'] }],
+  ], 'where references decide rows');
+  const self: Footprint = new Map();
+  compileLiveList(refCtx({ footprint: self }), modelOf('person'), {
+    select: { id: true },
+    where: { score: { gt: { $ref: 'manager.score' } } },
+    pageSize: 10,
+  });
+  assertEq(
+    self.get('public.people')!.scopes,
+    2,
+    'a self-hop is a second scope: narrowing off for the table',
+  );
+});
+
+test('refs: footprint — a translated hop is one more shadow scope', () => {
+  const footprint: Footprint = new Map();
+  compileLiveList(
+    refCtx({ footprint, lang: 'de', membership: true }),
+    modelOf('order'),
+    {
+      select: { id: true, product: { select: { title: true } } },
+      where: { note: { eq: { $ref: 'product.title' } } },
+      pageSize: 10,
+    },
+  );
+  // The include's lateral and the hop's: the single-scope rule keeps
+  // membership conjuncts off the shadow table, so a translation of a
+  // product outside the result still reaches the query.
+  assertEq(
+    footprint.get('public.product_i18n')!.scopes,
+    2,
+    'two shadow scopes',
+  );
+  assertEq(footprint.get('public.products')!.scopes, 2, 'two product scopes');
+});
+
+test('refs: a reference to a translated prop reads the level shadow', () => {
+  const product = modelOf('product');
+  const reads = (where: Rec) => levelReadsShadow(product, { where });
+  assertEq(reads({ sku: { eq: { $ref: 'title' } } }), true, 'eq');
+  assertEq(
+    reads({ sku: { $ref: 'title', nullsEqual: true } }),
+    true,
+    'shorthand',
+  );
+  assertEq(reads({ sku: { NOT: { in: { $ref: 'title' } } } }), true, 'nested');
+  assertEq(reads({ OR: [{ sku: { lt: { $ref: 'title' } } }] }), true, 'OR');
+  // Only the last segment is read: over-approximating is the sound side.
+  assertEq(reads({ sku: { eq: { $ref: 'x.title' } } }), true, 'through a hop');
+  assertEq(reads({ sku: { eq: { $ref: 'sku' } } }), false, 'untranslated');
+  assertEq(reads({ sku: { in: ['a', { b: 1 }] } }), false, 'values');
+  assertEq(reads({ sku: { eq: { $ref: 5 } } }), false, 'no string path');
+  assertEq(
+    reads({ sku: new Date(0), id: new Uint8Array([1]), title2: null }),
+    false,
+    'leaves',
+  );
+});
+
+// ---------------------- statement cache ----------------------
+
+test('refs: a reference is shape — one path shares an entry, another does not', () => {
+  const cache = new StatementCache({ statements: 64, shadow: true });
+  const order = modelOf('order');
+  const run = (query: Rec) =>
+    compileThrough(
+      cache,
+      'order.findMany',
+      query,
+      sql,
+      () =>
+        refCtx({
+          lang: query.lang as string | undefined,
+          langFromQuery: query.lang !== undefined,
+        }),
+      (c) => compileFindMany(c, order, query),
+    ).statement as unknown as { args: unknown[] };
+  const byPath = (path: string, qty: number) => ({
+    select: { id: true },
+    where: { total: { gt: { $ref: path } }, qty },
+  });
+  run(byPath('account.balance', 2));
+  run(byPath('account.balance', 3));
+  assertEq(
+    cache.stats,
+    { hits: 1, compiles: 1, bypasses: 0, size: 1 },
+    'one path, other values: a hit',
+  );
+  run(byPath('account.creditLimit', 2));
+  run({ select: { id: true }, where: { total: { gt: 5 }, qty: 2 } });
+  run({
+    select: { id: true },
+    where: { total: { eq: { $ref: 'account.balance', nullsEqual: true } } },
+  });
+  run({
+    select: { id: true },
+    where: { total: { eq: { $ref: 'account.balance' } } },
+  });
+  assertEq(cache.stats.size, 5, 'another path, a value, nullsEqual: entries');
+  // `endsWith` renders its operand twice; a translated hop carries the
+  // query lang, so the hit re-binds it in both places (shadow mode checks
+  // the hit against a fresh compile).
+  const ends = (lang: string) => ({
+    lang,
+    select: { id: true },
+    where: { note: { endsWith: { $ref: 'product.title' } } },
+  });
+  run(ends('de'));
+  const hit = run(ends('fr'));
+  assertEq(cache.stats.hits, 2, 'a hit');
+  assertEq(
+    hit.args.filter((arg) => arg === 'fr').length,
+    2,
+    'the lang, twice',
+  );
+});

@@ -1,0 +1,235 @@
+# Column references
+
+Most filters compare a column with a value. Some compare it with another column:
+posts edited after they were published, comments written before their post went
+out, an order total above the account's credit limit. SQL writes these as
+`a > b`; cosmo writes them as a value that names a column:
+
+```ts
+import process from 'node:process';
+import { createClient } from 'cosmo';
+import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
+
+const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+  },
+);
+
+// Posts edited after they were published.
+await client.post.findMany({
+  where: { updatedAt: { gt: { $ref: 'publishedAt' } } },
+});
+// updated_at > published_at
+```
+
+`{ $ref: 'publishedAt' }` is plain data: it goes wherever the operator takes a
+value, the path is checked against the model (the editor completes it), and it
+compiles to the column itself, never to a parameter. The contract is
+[`specs/column-refs.md`](../specs/column-refs.md); the snippets run against
+[`examples/blog/`](../examples/blog/).
+
+## Reaching through relations
+
+A path steps through **to-one** relations — `BelongsTo`, `HasOne`,
+`HasOneThrough` — and ends on a column:
+
+```ts
+// Comments written before their post was published.
+await client.comment.findMany({
+  where: { createdAt: { lt: { $ref: 'Post.publishedAt' } } },
+});
+
+// Comments dated before the post's author even signed up: imported data
+// worth a look. Two hops, comment → post → author.
+await client.comment.findMany({
+  where: { createdAt: { lt: { $ref: 'Post.Author.createdAt' } } },
+});
+```
+
+`$ref` starts from the row the condition is on. Inside a relation filter that is
+the related row:
+
+```ts
+// Authors who commented on some post before it was published: `$ref` names
+// the comment's columns here, not the author's.
+await client.author.findMany({
+  where: {
+    Comments: { some: { createdAt: { lt: { $ref: 'Post.publishedAt' } } } },
+  },
+});
+```
+
+Each hop reads the related row the way a relation filter reads it:
+
+- a **soft-deleted** row is missing, so a comment on a deleted post has no
+  `Post.publishedAt`;
+- a **translated** column reads in the query's `lang`, through the fallback
+  chain, exactly as a filter on it would;
+- a **missing** row anywhere on the path makes the value `NULL`, and the
+  comparison is unknown (see [Nulls](#nulls)).
+
+It compiles to a correlated subquery per hop, inside the one statement:
+
+<!-- docs-check: skip -->
+
+```sql
+-- comment: createdAt < { $ref: 'Post.publishedAt' }
+"t0"."created_at" < (select "t1"."published_at" from "public"."posts" as "t1"
+  where "t0"."post_id" = "t1"."id" and "t1"."deleted_at" is null limit 1)
+```
+
+The types offer paths of up to two hops. A to-many relation is no hop — a list
+has no single value; compare inside `Comments: { some: … }` instead — and
+neither is a polymorphic one, whose target depends on the row.
+
+## Which columns can meet
+
+A reference is legal when its column compares the way the operator's column
+does. Numbers meet numbers (`integer`, `bigint`, `numeric`, `double`), text
+meets text, timestamps meet timestamps and dates, and each other family meets
+itself: booleans, times, intervals, UUIDs, bytes, the same enum type, the same
+Opaque type. A mismatch is a compile error that names the path:
+
+```ts
+await client.post.findMany({
+  where: {
+    // @ts-expect-error a timestamp against text
+    publishedAt: { gt: { $ref: 'slug' } },
+  },
+});
+await client.author.findMany({
+  where: {
+    // @ts-expect-error a list of comments has no single value
+    createdAt: { gt: { $ref: 'Comments.createdAt' } },
+  },
+});
+```
+
+A `Json`, `TsVector`, `Custom` or `CustomSql` column is never the target of a
+reference. A `CustomSql` column can be the subject — its expression is compared
+with the other column.
+
+The operators that take one:
+
+| Operators                            | Against a column                                                                  |
+| ------------------------------------ | --------------------------------------------------------------------------------- |
+| `eq`, `neq`, the shorthand           | `a = b`, `a <> b`; with `nullsEqual`, `is not distinct from` / `is distinct from` |
+| `lt`, `lte`, `gt`, `gte`             | `a < b` … (numbers, dates, times, intervals)                                      |
+| `in`, `notIn`                        | a **list** column: `a = any(b)`                                                   |
+| `contains`, `startsWith`, `endsWith` | the other column as literal text — no `%` or `_` in it is a wildcard              |
+| `like`, `iLike`, `similarTo`         | the other column as the pattern                                                   |
+| `length`                             | a number column: `char_length(a) > b`, or a list's length                         |
+
+```ts
+// The shorthand is equality: comments the post's author left on it.
+await client.comment.findMany({
+  where: { authorId: { $ref: 'Post.authorId' } },
+});
+
+// Posts one of whose tags is their own slug.
+await client.post.findMany({ where: { slug: { in: { $ref: 'tags' } } } });
+
+// Comments that quote their post's title, in the reader's language.
+await client.comment.findMany({
+  where: { body: { contains: { $ref: 'Post.title' } } },
+  lang: 'bn',
+});
+```
+
+List operators (`contains: [...]` on a list column), ranges, PostGIS, vectors
+and full-text queries take values only for now.
+
+## Nulls
+
+A comparison with a reference follows SQL's rule, as a comparison with a
+constant does: if either side is `NULL` the row is not returned. With
+`nullsEqual: true` on the reference, `eq` and `neq` take the null-safe forms:
+
+```ts
+// Posts whose publish time is not their creation time — including the
+// unpublished ones, where publishedAt is NULL.
+await client.post.findMany({
+  where: { publishedAt: { neq: { $ref: 'createdAt', nullsEqual: true } } },
+});
+// published_at is distinct from created_at
+```
+
+`nullsEqual` exists on `eq`, `neq` and the shorthand only; the ordering
+operators and `in` keep SQL's rule.
+
+```ts
+await client.post.findMany({
+  where: {
+    // @ts-expect-error null-safe comparison is equality's
+    publishedAt: { gt: { $ref: 'createdAt', nullsEqual: true } },
+  },
+});
+```
+
+`NOT` over an unknown comparison stays unknown, so a post with a `NULL` side is
+in neither `P` nor `NOT P` — the behavior nullable columns already have.
+
+## Where references go
+
+References go in a `where`: the query's own, a relation filter's, an include's,
+and the `where` of `updateMany`, `deleteMany` and the other bulk verbs. They do
+not go where a position names one row or one value:
+
+```ts
+await client.comment.updateMany({
+  where: { createdAt: { lt: { $ref: 'Post.publishedAt' } } },
+  data: { body: '[removed: posted before the article]' },
+});
+
+await client.post.update({
+  // @ts-expect-error a unique selector names one row by value
+  where: { id: { $ref: 'authorId' } },
+  data: { slug: 'x' },
+});
+```
+
+Nor in a `cursor`, a JSON filter (a document's `$ref` keys are its own — a JSON
+Schema stored in a `Json` column stays data), `having`, a relation `_count`'s
+operand, or a `pruned` query's `where`. In a unique selector, a cursor, `having`
+or a `_count` operand, a reference-shaped value that got past the types is
+refused at runtime by name, never bound as a parameter.
+
+## Live queries and the cache
+
+A reference is a read like any other: both columns join the subscription's
+footprint, and each hop's table joins it as one more table the predicate reads.
+An update to either column, or to a hop target's key or column, refreshes the
+query; an update to a column nothing reads does not. A reference to a translated
+column counts as reading the shadow table, so a translation written for a row
+outside the result can still move that row in
+([live queries](live-queries.md#what-triggers-a-refresh)).
+
+In the [statement cache](../specs/statement-cache.md) a reference is part of the
+query's shape: `gt: 5` and `gt: { $ref: 'x' }` are two statements, two paths are
+two statements, and one path with different constants elsewhere is one.
+
+## Coming from `$sql`
+
+Before references, comparing two columns meant a [raw predicate](raw-sql.md):
+
+```ts
+await client.post.findMany({
+  where: {
+    $sql: (col, sql) => sql`${col('updatedAt')} > ${col('publishedAt')}`,
+  },
+});
+```
+
+The reference is checked, completed, reaches through relations, keeps the
+statement cache and keeps a live query's footprint precise — a `$sql` predicate
+counts every column of its table as read. `$sql` stays for what the blocks
+cannot spell: expressions, functions, aggregates.
+
+```ts
+await client.$disconnect();
+```

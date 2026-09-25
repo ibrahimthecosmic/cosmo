@@ -10,6 +10,56 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Column references (requested 2026-09-25)
+
+### B99 — a filter cannot compare two columns (specified 2026-09-25; stage 1 of 5 built)
+
+- **Seen:** asked for directly — Prisma's field references
+  (`prisma.product.fields.cost`) compare two columns of one row in `where`, and
+  cosmo's only spelling was `where.$sql`: no statement cache, a footprint
+  widened to every column, nothing typed or checked. The ask was to go past
+  Prisma, relations included.
+- **Spec:** `specs/column-refs.md` — `{ $ref: 'path' }` (the row, or through
+  to-one hops), `{ $outer: … }` (the row enclosing a relation filter or an
+  include), `{ $root: … }` (the top of the enclosing `where`) as plain-data
+  operands; comparison classes; update data; `_count` operands; `having`
+  references; order operands; five delivery stages with pins and a type budget.
+  Decided with the user: SQL's null rule by default, `nullsEqual: true` for
+  `is
+  [not] distinct from`; the key names `$ref` / `$outer` / `$root`.
+- **Found while specifying (fix inside stage 1, pinned):** level-3 extraction
+  (`footprint.ts#equalityValues`) reads `eq`'s value off the `where` object and
+  relies on `normalizeEq` failing for non-values — but the `uuid` branch
+  normalizes `String(value)`, so `{ eq: { $ref } }` on a uuid column would pin
+  the subscription to `"[object object]"` and it would miss every change. And
+  `whereReadsShadow` looks at keys only, so a reference to a translated prop
+  would leave i18n shadow membership narrowed while the level's rows depend on
+  the shadow table.
+- **Stage 1 built (2026-09-25, branch `column-refs`):** `$ref` in `where` — the
+  row and up to two to-one hops (nested scalar subqueries with each hop's
+  soft-delete and i18n lateral), every scalar family's identity, ordering,
+  string, `length` and `in`-a-list-column operators, the shorthand,
+  `nullsEqual`. Types: kits on the scalar operator sets, classes read off the
+  tag markers, `RefPath`; `Having` and `PrunedWhere` take none. Runtime:
+  `src/client/refs.ts` (resolver, classes, refusals), `src/client/ref-shape.ts`
+  (recognition, a leaf so footprint.ts can read it). Positions that take none
+  refuse by name: unique selectors, cursors, `having`, `_count` operands,
+  `isNull`, and ranges / geo / vector / tsvector / list-against-list until
+  stage 5. Both footprint fixes landed and are pinned (unit and live e2e: the
+  translation test fails with the shadow rule disabled). Pins:
+  `tests/unit/refs_test.ts`, the type-tests B99 section,
+  `tests/integration/refs_test.ts` (every result equal to hand-written SQL),
+  `bench:types` step "a where with references". Guide:
+  `docs/column-references.md`. Type cost: type-tests +3.3% instantiations; on
+  `bench:types` the hub's relation retargeting moved from "include the hub" into
+  "first query" (10.6K → 50.1K; the three query steps together +10.6%) —
+  ceilings reset with that reason (`bench/README.md`). A bare `Unwrap<EnumTag>`
+  never terminates (TS2589 through the conditional tail count), found and
+  guarded on the way; `Unwrap` itself is unchanged.
+- **Next:** stage 2, `$outer` / `$root` — the scope chain
+  (`specs/column-refs.md` § The scope chain), `Into` through `WhereIn`,
+  `NestedManyRead`, `CountSelect`; then stages 3–5.
+
 ## Future-work sections, closed out (assessment 2026-09-25)
 
 The specs' "Future work" and "Out of scope / future work" sections, taken to a

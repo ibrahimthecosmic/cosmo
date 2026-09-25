@@ -1,0 +1,390 @@
+// Column references (specs/column-refs.md): an operand that names a column
+// instead of carrying a value. `{ $ref: 'path' }` reads the row the
+// condition is on, or a row reached from it through to-one relations; the
+// reference is checked against the class its operand position takes, and
+// compiles to the column itself or to a correlated scalar subquery per hop —
+// inside the one statement, never a parameter. Everything the compile reads
+// here (the key, the path, `nullsEqual`) stays literal in the statement
+// cache's shape key.
+import type { Fragment } from 'postgres';
+import type {
+  ColumnMeta,
+  DecodeFamily,
+  RelationMeta,
+} from '../types/metadata.ts';
+import { CosmoError } from './errors.ts';
+import {
+  colRef,
+  type Ctx,
+  i18nLateral,
+  joinFragments,
+  nearestName,
+  type Path,
+  relationJoin,
+  type Scope,
+  showPath,
+  showValue,
+  softDeletePredicate,
+} from './context.ts';
+import { REF_KEYS, type RefKey, refKeyOf } from './ref-shape.ts';
+import type { RuntimeModel } from './schema.ts';
+
+type Rec = Record<string, unknown>;
+
+/** What a position does with a reference: `scope` is the row `$ref` starts
+ * from; `refused` keeps the keys reserved in a position that takes none — a
+ * unique selector, a cursor — so a reference-shaped value is refused by
+ * name instead of stringified into a parameter. JSON positions pass no site
+ * at all: there the keys are a document's own. */
+export type RefSite = { scope: Scope } | { refused: string };
+
+/** A reference as written, checked for shape. */
+export interface ColumnRefValue {
+  key: RefKey;
+  path: string;
+  nullsEqual: boolean;
+}
+
+/** A resolved reference operand. */
+export interface RefOperand {
+  expr: Fragment;
+  nullsEqual: boolean;
+}
+
+function refuse(model: string, at: Path, message: string): never {
+  throw new CosmoError(
+    `cosmo: ${model}: \`${showPath(at)}\` ${message} (specs/column-refs.md)`,
+  );
+}
+
+// ---------------------- classes ----------------------
+
+const FAMILY_CLASSES: Readonly<Record<string, string>> = {
+  number: 'numeric',
+  bigint: 'numeric',
+  decimal: 'numeric',
+  string: 'string',
+  boolean: 'boolean',
+  date: 'date',
+  time: 'time',
+  interval: 'interval',
+  uuid: 'uuid',
+  bytes: 'bytes',
+};
+
+/** `format_type`'s spelling without its typmod: `bit(8)` → `bit`. */
+function baseType(pgType: string): string {
+  return pgType.replace(/\([^()]*\)/g, '');
+}
+
+/** The class a column compares in (specs/column-refs.md "Classes"): its
+ * decode family, refined by what the metadata knows and the types cannot —
+ * the enum type, the SRID, the declared dimensions, the Opaque type, and a
+ * `uuid[]`, which `pull` carries as a list of strings. Undefined for a
+ * family no reference names (json, tsvector). A CustomSql column's family is
+ * its value type's, which is its class as a subject. */
+export function classOf(column: ColumnMeta): string | undefined {
+  const family = column.decode;
+  // A list element's pgType, below: `uuid[]` rides `scalarList:string`.
+  if (family === 'string' && column.pgType === 'uuid') return 'uuid';
+  const plain = FAMILY_CLASSES[family];
+  if (plain !== undefined) return plain;
+  if (family.startsWith('enum:') || family.startsWith('range:')) return family;
+  if (family === 'geometry' || family === 'geography') {
+    return `${family}:${column.srid}`;
+  }
+  if (family === 'vector') return `vector:${column.dims ?? '*'}`;
+  if (family === 'opaque') return `opaque:${baseType(column.pgType)}`;
+  if (family.startsWith('scalarList:')) {
+    const element = classOf({
+      ...column,
+      decode: family.slice('scalarList:'.length) as DecodeFamily,
+      pgType: column.pgType.slice(0, -'[]'.length),
+    });
+    return element === undefined ? undefined : `list:${element}`;
+  }
+  return undefined;
+}
+
+/** A class as a message spells it. */
+function describe(cls: string): string {
+  if (cls.startsWith('list:')) return `a list of ${describe(cls.slice(5))}`;
+  const colon = cls.indexOf(':');
+  if (colon === -1) return cls;
+  const kind = cls.slice(0, colon);
+  const detail = cls.slice(colon + 1);
+  if (kind === 'geometry' || kind === 'geography') {
+    return `${kind} (SRID ${detail})`;
+  }
+  if (kind === 'vector') {
+    return detail === '*' ? 'vector' : `vector(${detail})`;
+  }
+  return kind === 'opaque' ? detail : `${kind} ${detail}`;
+}
+
+// ---------------------- reading ----------------------
+
+/** Check a reference-shaped value's shape: exactly one of the three keys
+ * with a non-empty string path, and nothing else but a boolean
+ * `nullsEqual` in an equality position. */
+export function readRef(
+  value: Rec,
+  at: Path,
+  model: string,
+  equality: boolean,
+): ColumnRefValue {
+  const key = refKeyOf(value)!;
+  for (const [name, entry] of Object.entries(value)) {
+    if (entry === undefined || name === key) continue;
+    if ((REF_KEYS as readonly string[]).includes(name)) {
+      refuse(
+        model,
+        at,
+        `carries both \`${key}\` and \`${name}\` — a reference is exactly one of { $ref: 'path' }, { $outer: 'path' } and { $root: 'path' }`,
+      );
+    }
+    if (name !== 'nullsEqual') {
+      refuse(
+        model,
+        at,
+        `has '${name}' beside \`${key}\` — a reference carries its path${
+          equality ? ' and `nullsEqual`' : ''
+        }, and an operator takes it as its value`,
+      );
+    }
+    if (!equality) {
+      refuse(
+        model,
+        [...at, name],
+        'is null-safe equality, which exists for `eq`, `neq` and the equality shorthand only',
+      );
+    }
+    if (typeof entry !== 'boolean') {
+      refuse(
+        model,
+        [...at, name],
+        `expects true or false, got ${showValue(entry)}`,
+      );
+    }
+  }
+  const path = value[key];
+  if (typeof path !== 'string' || path === '') {
+    refuse(
+      model,
+      [...at, key],
+      `expects a dotted path — 'column' or 'Relation.column' — got ${
+        showValue(path)
+      }`,
+    );
+  }
+  return { key, path, nullsEqual: value.nullsEqual === true };
+}
+
+// ---------------------- resolving ----------------------
+
+/** The to-one relation a path segment steps through, refusing everything
+ * else by name. */
+function hopOf(
+  model: string,
+  at: Path,
+  ref: ColumnRefValue,
+  current: RuntimeModel,
+  segment: string,
+): RelationMeta {
+  const relation = current.meta.relations[segment];
+  if (relation === undefined) {
+    if (current.meta.columns[segment] !== undefined) {
+      refuse(
+        model,
+        at,
+        `references '${ref.path}': '${segment}' is a column of ${current.key}, not a relation — a path steps through to-one relations and ends on a column`,
+      );
+    }
+    unknownSegment(model, at, ref, current, segment);
+  }
+  if (relation.discriminator !== undefined) {
+    refuse(
+      model,
+      at,
+      `references '${ref.path}': '${segment}' is a polymorphic relation of ${current.key} — its target depends on the row; filter through \`${segment}: { … }\` instead`,
+    );
+  }
+  if (relation.kind === 'hasMany' || relation.kind === 'hasManyThrough') {
+    refuse(
+      model,
+      at,
+      `references '${ref.path}': '${segment}' is a to-many relation of ${current.key} — a list has no single value; filter through \`${segment}: { some: … }\` instead`,
+    );
+  }
+  return relation;
+}
+
+function unknownSegment(
+  model: string,
+  at: Path,
+  ref: ColumnRefValue,
+  current: RuntimeModel,
+  segment: string,
+): never {
+  const known = [
+    ...Object.keys(current.meta.columns),
+    ...Object.entries(current.meta.relations)
+      .filter(([, relation]) =>
+        relation.discriminator === undefined &&
+        relation.kind !== 'hasMany' && relation.kind !== 'hasManyThrough'
+      )
+      .map(([name]) => name),
+  ];
+  const near = nearestName(segment, known);
+  refuse(
+    model,
+    at,
+    `references '${ref.path}': ${current.key} has no column or to-one relation '${segment}'${
+      near === undefined ? '' : ` (did you mean '${near}'?)`
+    }`,
+  );
+}
+
+/** Why a column is no reference's target, or undefined when it is one. */
+function untargetable(column: ColumnMeta): string | undefined {
+  if (column.custom === 'app') {
+    return 'a Custom column, resolved in the application — it has no SQL value';
+  }
+  if (column.custom === 'sql') {
+    return 'a CustomSql column — its expression takes arguments a reference cannot carry';
+  }
+  if (column.decode === 'json') {
+    return 'a Json column — a document has no comparison class';
+  }
+  if (column.decode === 'tsvector') {
+    return 'a TsVector column — it has no comparison class';
+  }
+  if (classOf(column) === undefined) {
+    // A list of an element with no class: `jsonb[]`.
+    return `a ${column.pgType} column — its elements have no comparison class`;
+  }
+  return undefined;
+}
+
+/** Resolve a reference in an operand position of class `want` (the
+ * operator's name is the last step of `at`): walk the path, check the
+ * target's class, and build the fragment — the column itself, through
+ * `colRef` exactly as a filter on it would read it, or a scalar subquery per
+ * to-one hop. */
+export function resolveRef(
+  ctx: Ctx,
+  scope: Scope,
+  ref: ColumnRefValue,
+  at: Path,
+  want: string,
+  model: string,
+): Fragment {
+  if (ref.key !== '$ref') {
+    refuse(
+      model,
+      at,
+      ref.key === '$outer'
+        ? 'references the enclosing row with `$outer`, which this position does not have'
+        : 'references the top row with `$root`, which this position does not have — here that row is `$ref`',
+    );
+  }
+  const segments = ref.path.split('.');
+  const hops: RelationMeta[] = [];
+  let current = scope.model;
+  for (const segment of segments.slice(0, -1)) {
+    const relation = hopOf(model, at, ref, current, segment);
+    hops.push(relation);
+    current = ctx.schema.models[relation.target];
+  }
+  const last = segments[segments.length - 1];
+  if (current.meta.relations[last] !== undefined) {
+    refuse(
+      model,
+      at,
+      `references '${ref.path}': '${last}' is a relation of ${current.key} — a path ends on a column`,
+    );
+  }
+  const column = current.meta.columns[last];
+  if (column === undefined) unknownSegment(model, at, ref, current, last);
+  const why = untargetable(column);
+  if (why !== undefined) {
+    refuse(model, at, `references '${ref.path}', ${why}`);
+  }
+  const cls = classOf(column)!;
+  if (cls !== want) {
+    refuse(
+      model,
+      at,
+      `takes ${describe(want)}; '${ref.path}' is ${describe(cls)}`,
+    );
+  }
+  return hops.length === 0
+    ? colRef(ctx, scope, last)
+    : hop(ctx, scope, hops, last);
+}
+
+/** `(select <value> from <target> where <join> and <visible> limit 1)`,
+ * one level per hop: each is a counted scope on its table, reads the target
+ * the way a relation filter does (a soft-deleted row is missing), and a
+ * missing row anywhere makes the value NULL. `limit 1` keeps a `HasOne` the
+ * database does not constrain from raising 21000. */
+function hop(
+  ctx: Ctx,
+  scope: Scope,
+  hops: RelationMeta[],
+  prop: string,
+): Fragment {
+  const { sql } = ctx;
+  const [relation, ...rest] = hops;
+  const { target, from, joined } = relationJoin(
+    ctx,
+    scope,
+    relation,
+    relation.target,
+  );
+  const value = rest.length === 0
+    ? colRef(ctx, target, prop)
+    : hop(ctx, target, rest, prop);
+  const preds = [joined];
+  const soft = softDeletePredicate(ctx, target, {});
+  if (soft !== undefined) preds.push(soft);
+  const i18n = i18nLateral(ctx, target);
+  const source = i18n === undefined ? from : sql`${from} ${i18n}`;
+  return sql`(select ${value} from ${source} where ${
+    joinFragments(ctx, preds, ' and ')
+  } limit 1)`;
+}
+
+/** The reference-shaped `value` at `at`, resolved for a position of class
+ * `want` — or refused, where the position takes none. */
+export function refOperand(
+  ctx: Ctx,
+  site: RefSite,
+  value: unknown,
+  at: Path,
+  want: string,
+  model: string,
+  equality: boolean,
+): RefOperand {
+  if ('refused' in site) refusedRef(model, at, site);
+  const ref = readRef(value as Rec, at, model, equality);
+  return {
+    expr: resolveRef(ctx, site.scope, ref, at, want, model),
+    nullsEqual: ref.nullsEqual,
+  };
+}
+
+/** The refusal of a reference in a position that takes none. */
+export function refusedRef(
+  model: string,
+  at: Path,
+  site: { refused: string },
+): never {
+  refuse(
+    model,
+    at,
+    `does not take a column reference${
+      site.refused === '' ? '' : ` — ${site.refused}`
+    }`,
+  );
+}
