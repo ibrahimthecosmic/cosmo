@@ -51,12 +51,22 @@ the fork reports each transaction's commit LSN (`TransactionInfo.lsn`), and
 - **No load metric.** Round-robin, not least-outstanding or latency-weighted:
   cosmo sees its own traffic only, so a "smart" policy would be guessing from a
   fraction of the picture. A caller who needs more puts a pooler in front.
-- **No server-side wait.** A `pg_wal_replay_wait()` procedure was proposed for
-  exactly this wait, but no release through 18 ships it (probed: absent on 17.5
-  and 18.6), cosmo supports Postgres 13 (`subscriptions.md`), and such a
-  procedure cannot be called inside a transaction block. Polling
-  `pg_last_wal_replay_lsn()` works everywhere and is one statement; the
-  procedure is a later optimization, not a second code path to carry now.
+- **No server-side wait — closed 2026-09-25, on Postgres 19's own spelling.**
+  The `pg_wal_replay_wait()` procedure proposed for this wait never shipped
+  (probed: absent on 17.5 and 18.6); Postgres 19 ships a statement instead,
+  `WAIT FOR LSN 'X/Y' WITH (MODE 'standby_replay', TIMEOUT …)` (probed on
+  19beta1: it runs inside a transaction block, and as a utility statement it
+  cannot be prepared, so the LSN would be inlined — the `primary_flush` mode was
+  exercised on a primary; the standby modes were not run against a standby).
+  Polling stays, even where 19 is available. A poll is one statement per replica
+  per `lsnInterval` whatever the number of waiters, and its answer is cached
+  ("Live refreshes"); `WAIT FOR` blocks the connection it runs on, so 200
+  refreshes waiting on one commit would hold 200 pool connections for the length
+  of the wait, or be coalesced into one wait on the maximum barrier — which is
+  the shared poll again, minus up to one interval of latency. And while the
+  floor is Postgres 13 (`subscriptions.md`), it would be a second code path for
+  one major. **Reopen when** the floor reaches 19 and a deployment's
+  `lsnInterval` is the latency it is trying to shed.
 - **No read-your-writes by default.** Routing every read that follows a mutation
   to the primary would need a session-wide LSN watermark and would make the
   replicas useless for exactly the workload that has writes in it. `$primary` is

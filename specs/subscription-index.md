@@ -369,7 +369,7 @@ Rules:
 | Scheduling              | Opportunistic ride-along, per-sub windows kept        | Honors per-subscription throttle contract; no group-level cadence.                                                         |
 | Unserializable keys     | Unshareable (group of one)                            | A wrong group could cross-talk results; a lonely group only loses an optimization.                                         |
 | Nested-where extraction | Per include target, same extractor                    | Predicates AND — any conjunct subset is a sound narrowing on the include table.                                            |
-| Join-key propagation    | First hop only, near column pinned by eq              | Statically known far value; deeper hops are sets (dynamic membership, later).                                              |
+| Join-key propagation    | First hop only, near column pinned by eq              | Statically known far value; deeper hops are sets — built as dynamic membership (`subscription-membership.md`).             |
 | Tenant identity         | `USING INDEX (pk…, tenant)` via the CLI               | Old-side visibility without FULL's write amplification; runtime unchanged.                                                 |
 | Emit suppression        | Hash of final payload; settled-guarded                | Over-invalidation costs a SELECT, not a render; UIs still get `last: true`.                                                |
 | The hash itself         | FNV folded over the canonical walk, no string built   | The digest is per-process, so it need not be readable; on a payload the string is the payload again. 1.25–1.36×, measured. |
