@@ -1,6 +1,23 @@
 # Changelog
 
-## Unreleased
+## v0.11.0 — 2026-09-25
+
+Where the specs said "wait for demand", this release builds what was worth
+building and settles the rest. The raw-SQL surface reaches the places it could
+not: `$sql` in `groupBy`'s `having` and `orderBy` (B94), streaming `$raw`
+sources (B95), and a `CustomSql` expression that can name its own row inside a
+subquery (B93). A `CustomSql` column can join the statement cache with
+`pure: true` (B96), `Decimal` columns take the atomic update ops (B91), and the
+read cache takes a byte bound per model (B88). The migrator is importable as
+`cosmo/migrate` (B98). Live queries got more precise in both directions: an
+include plus its own `_count` no longer refreshes on every child write (B92),
+and a fragment that reads another table no longer goes stale on its writes
+(B90). No breaking changes.
+
+**Upgrading:** a `CustomSql` expression or a `$sql` fragment that reads another
+table (a subquery, an `exists`) needs `reads` to invalidate on that table's
+writes. See B90 below. Without it the read is still correct, but a live query or
+cached read over it only hears about its own model's table, as before.
 
 ### Added
 

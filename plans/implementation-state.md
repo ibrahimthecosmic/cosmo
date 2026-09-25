@@ -27,6 +27,20 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.11.0 — 2026-09-25.** The specs' "wait for demand" deferrals, settled:
+  built where worth it, closed with a reason or parked on a named counter where
+  not. Built: **B88** (a read-cache byte bound per model), **B91** (`Decimal`
+  update ops), **B93** (`col` for a `CustomSql` expression's own row), **B94**
+  (`$sql` in `groupBy` `having` / `orderBy`), **B95** (streaming `$raw`),
+  **B96** (`pure: true`: a `CustomSql` column in the statement cache) and
+  **B98** (`cosmo/migrate`, the migrator as functions). Fixed: **B86**
+  (`migrate` on a fresh database with a tenant key), **B87** (a false "another
+  database role" warning in an HA set), **B89** (a relay-matching test flake),
+  **B90** (a fragment reading another table went stale live), **B92** (an
+  include plus its `_count` floored the child table) and **B97** (`generate`
+  rewrote current outputs, looping a watcher). Every spec future-work section
+  now reads built, closed or parked; exposure marks were measured and closed
+  (`bench/sizes.ts`). No breaking changes.
 - **v0.10.1 — 2026-09-24.** The Postgres version sweep: the suite run on 13–18
   where CI had run one major. **B82**: on 18, `subscription-setup --full` made a
   generated-column table refuse every `UPDATE` and `DELETE` (the publication now
