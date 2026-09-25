@@ -32,8 +32,11 @@ export const custom = {
     expressions: {
       // A SQL expression is interpolated into the statement wherever the
       // column is used; it sees the model's own columns unqualified, and must
-      // evaluate to the declared carrier (`::int` → number).
+      // evaluate to the declared carrier (`::int` → number). `pure`: the text
+      // never depends on `asOf`'s value, so `asOf` is bound as a parameter and
+      // the compiled statement is cached like any other query's.
       ageDays: {
+        pure: true,
         sql: (sql, { asOf }) =>
           sql`floor(extract(epoch from (${asOf}::timestamptz - created_at)) / 86400)::int`,
       },
