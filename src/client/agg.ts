@@ -19,8 +19,8 @@ import {
   softDeletePredicate,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
-import type { ColumnMeta } from '../types/metadata.ts';
 import {
+  aggregateExpr,
   compileFieldCondition,
   compileValueCondition,
   compileWhere,
@@ -59,37 +59,12 @@ interface AggValue {
 
 const countNumber: Decoder = (value) => Number(value);
 
-/** The SQL expression + decode for one aggregate cell. `_avg` casts plain
- * numerics to float8 (JS number carrier) but leaves Decimal's exact string;
- * `_sum` keeps the column's width (bigint stays bigint). On the JSON
- * transport (live groupBy pages) exact carriers ride as text — jsonb would
- * flatten bigint sums and decimal strings into lossy JSON numbers. */
-/** What the type layer already says `_avg` and `_sum` take —
- * `SelectScalarFields<Model, Numeric | Decimal>` (specs/aggregates.md) —
- * enforced again at runtime, for the caller who reached the client through
- * `as never` or from plain JS. Postgres also averages and sums `interval`,
- * but this compiler casts a non-decimal average to `float8` and interval
- * has no such cast, so it is not one of ours. An `opaque` column is not
- * judged here: cosmo does not know its type, so the database is the only
- * thing that can. */
-const NUMERIC_AGG: ReadonlySet<string> = new Set([
-  'number',
-  'bigint',
-  'decimal',
-  'opaque',
-]);
-
-function numericOnly(
-  scope: Scope,
-  block: AggBlock,
-  column: ColumnMeta,
-): void {
-  if (NUMERIC_AGG.has(column.decode)) return;
-  throw new CosmoError(
-    `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a numeric column — it is ${column.decode} (specs/aggregates.md)`,
-  );
-}
-
+/** The SQL expression + decode for one aggregate cell, over
+ * where.ts#aggregateExpr (the cast rules and the column checks the relation
+ * filter shares). On the JSON transport (live groupBy pages) exact carriers
+ * ride as text — jsonb would flatten bigint sums and decimal strings into
+ * lossy JSON numbers — and the text is taken of the aggregate, never
+ * aggregated: `max(x::text)` is `'9'` over 9 and 10. */
 function aggValue(
   ctx: Ctx,
   scope: Scope,
@@ -104,38 +79,28 @@ function aggValue(
       : sql`count(${colRef(ctx, scope, name)})`;
     return { expr, decode: countNumber, column: NUMBER_COLUMN };
   }
-  const column = columnOf(scope.model, name);
-  const ref = colRef(ctx, scope, name);
-  const exact = transport === 'json' ? sql`::text` : sql``;
-  if (block === '_avg' || block === '_sum') numericOnly(scope, block, column);
-  if (block === '_avg') {
-    return column.decode === 'decimal'
-      ? { expr: sql`avg(${ref})${exact}`, decode: undefined, column }
-      : {
-        expr: sql`avg(${ref})::float8`,
-        decode: undefined,
-        column: NUMBER_COLUMN,
-      };
+  const { expr, column } = aggregateExpr(ctx, scope, block, name);
+  const exact = transport === 'json' &&
+    (column.decode === 'bigint' || column.decode === 'decimal');
+  if (block === '_avg' || block === '_sum') {
+    return {
+      expr: exact ? sql`${expr}::text` : expr,
+      decode: column.decode === 'bigint'
+        ? decoderFor('bigint', transport, '_count')
+        : undefined,
+      column,
+    };
   }
-  if (block === '_sum') {
-    if (column.decode === 'bigint') {
-      return {
-        expr: sql`sum(${ref})${exact}`,
-        decode: decoderFor('bigint', transport, '_count'),
-        column,
-      };
-    }
-    return column.decode === 'decimal'
-      ? { expr: sql`sum(${ref})${exact}`, decode: undefined, column }
-      : {
-        expr: sql`sum(${ref})::float8`,
-        decode: undefined,
-        column: NUMBER_COLUMN,
-      };
-  }
-  const fn = block === '_min' ? sql`min` : sql`max`;
   return {
-    expr: sql`${fn}(${valueExpr(ctx, scope, name, undefined, transport)})`,
+    // An opaque column reads in its text form on both transports, as a
+    // plain read does (compile.ts#valueExpr).
+    expr: column.decode === 'opaque'
+      ? sql`${block === '_min' ? sql`min` : sql`max`}(${
+        valueExpr(ctx, scope, name, undefined, transport)
+      })`
+      : exact
+      ? sql`${expr}::text`
+      : expr,
     decode: valueDecoder(ctx, column, transport, `${scope.model.key}.${name}`),
     column,
   };

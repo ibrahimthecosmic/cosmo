@@ -198,6 +198,25 @@ await client.post.findMany({
 });
 ```
 
+The relation aggregates (`_avg`, `_sum`, `_min`, `_max`) take references the
+same way: the operand is the owner row's, and the aggregate's own `where` sees
+the related rows, the owner as `$outer`
+([relation aggregates](../specs/relation-aggregates.md)).
+
+```ts
+// Comments longer than their post's average comment: the owner is the post,
+// `$root` the comment the query filters.
+await client.comment.findMany({
+  where: {
+    Post: {
+      Comments: { _avg: { bodyLength: { lt: { $root: 'bodyLength' } } } },
+    },
+  },
+});
+// (select avg(c2.body_length)::float8 < c.body_length from comments c2
+//  where c2.post_id = p.id)
+```
+
 In a `groupBy`'s `having`, a group has no row of its own: `$ref` names a `by`
 column or an aggregate of the group's rows — `'_count._all'`,
 `'_count.<column>'`, `'_sum.<column>'`, `'_avg.<column>'`, `'_min.<column>'`,

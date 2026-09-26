@@ -342,6 +342,45 @@ test('cache: a hit reproduces a fresh compile — nested where, extraction in te
   );
 });
 
+test('cache: a relation aggregate is shape; its operand a value (B102)', () => {
+  const cache = new StatementCache({ statements: 512, shadow: true });
+  const shape = (views: number, published: boolean) => ({
+    select: { id: true },
+    where: {
+      posts: { _avg: { views: { gt: views, where: { published } } } },
+    },
+  });
+  const hit = missThenHit(
+    cache,
+    'user.findMany',
+    shape(3, true),
+    shape(7, false),
+    (query) => findMany(query),
+  );
+  assertEq(hit.params, [7, false], 'extracted values');
+  through(
+    cache,
+    'user.findMany',
+    {
+      select: { id: true },
+      where: {
+        posts: { _sum: { views: { gt: 3, where: { published: true } } } },
+      },
+    },
+    findMany({
+      select: { id: true },
+      where: {
+        posts: { _sum: { views: { gt: 3, where: { published: true } } } },
+      },
+    }),
+  );
+  assertEq(
+    cache.stats,
+    { hits: 1, compiles: 2, bypasses: 0, size: 2 },
+    'another block is another statement',
+  );
+});
+
 test('cache: every read/mutation surface hits under shadow mode', () => {
   const cache = new StatementCache({ statements: 512, shadow: true });
   missThenHit(

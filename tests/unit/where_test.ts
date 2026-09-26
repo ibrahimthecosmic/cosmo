@@ -451,18 +451,20 @@ test('where: JSON rejects unknown operators and empty filter conditions', () => 
 test('where: a relation _count is a correlated count compared through the number roster', () => {
   // specs/aggregates.md: the `some` join geometry with count(*) in place of
   // exists; a plain number is equality; the counted relation keeps its
-  // soft-delete guard unless the filter's flags say otherwise.
+  // soft-delete guard unless the filter's flags say otherwise. The
+  // condition sits in the subquery's select list: one SubPlan however many
+  // operators (specs/relation-aggregates.md "Compile").
   assertSql(
     whereSql('user', { posts: { _count: { gte: 3 } } }),
-    '(select count(*) from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
-      '"t1"."deleted_at" is null) >= $1',
+    '(select count(*) >= $1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
+      '"t1"."deleted_at" is null)',
     [3],
     'gte',
   );
   assertSql(
     whereSql('user', { posts: { _count: 2 } }),
-    '(select count(*) from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
-      '"t1"."deleted_at" is null) = $1',
+    '(select count(*) = $1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
+      '"t1"."deleted_at" is null)',
     [2],
     'plain number is equality',
   );
@@ -473,17 +475,17 @@ test('where: a relation _count is a correlated count compared through the number
         some: { title: 'x' },
       },
     }),
-    '(select count(*) from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
-      '"t1"."published" = $1) < $2 and ' +
+    '(select count(*) < $1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
+      '"t1"."published" = $2) and ' +
       'exists (select 1 from "public"."posts" as "t2" where "t0"."id" = "t2"."author_id" and ' +
       '"t2"."deleted_at" is null and "t2"."title" = $3)',
-    [true, 5, 'x'],
+    [5, true, 'x'],
     'inner where, withDeleted, beside some',
   );
   assertSql(
     whereSql('post', { tags: { _count: { gt: 0 } } }),
-    '(select count(*) from "public"."post_tags" as "t2" join "public"."tags" as "t1" on ' +
-      '"t2"."tag_id" = "t1"."id" where "t0"."id" = "t2"."post_id") > $1',
+    '(select count(*) > $1 from "public"."post_tags" as "t2" join "public"."tags" as "t1" on ' +
+      '"t2"."tag_id" = "t1"."id" where "t0"."id" = "t2"."post_id")',
     [0],
     'through relation',
   );

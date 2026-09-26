@@ -45,8 +45,10 @@ has at least one row) unless the column itself is nullable.
   with at least three comments" is `where: { Comments: { _count: { gte: 3 } } }`
   — a plain number for equality, the number operators otherwise, an inner
   `where` to count only matching rows, and the counted relation's soft-delete
-  flags. Compiled as a correlated `(select count(*) …) >= $n`, the shape `some`
-  already emits with `exists`.
+  flags. Compiled as a correlated `(select count(*) >= $n from …)`, the shape
+  `some` already emits with `exists`. Beside it, `_avg` / `_sum` / `_min` /
+  `_max` test what the related rows add up to, in `where` and `orderBy`
+  ([`relation-aggregates.md`](relation-aggregates.md), B102).
 
 ## Non-goals
 
@@ -54,8 +56,10 @@ has at least one row) unless the column itself is nullable.
   of a column belongs to `aggregate()`'s `_count` field picker, unchanged.
 - **No `_count` on to-one relations** (matches Prisma): counting a
   `HasOne`/`BelongsTo` is 0/1 and better expressed as a null check.
-- **No aggregation over relation columns** (`_avg` of `Comments.score`) — not in
-  Prisma either; requires a join surface this spec doesn't open.
+- **No aggregation over relation columns in `include` / `select`** (projecting
+  `_avg` of `Comments.score`): deferred in
+  [`relation-aggregates.md`](relation-aggregates.md). Filters and `orderBy` over
+  them are built there (B102).
 - **No new aggregate functions** (median, percentile, bool_and, …) and no window
   functions.
 - **No `having` on `aggregate()`** — SQL requires GROUP BY for HAVING to be
@@ -114,6 +118,12 @@ export type ArrayRelationOperator<Model> = {
   none?: Where<Model>;
   every?: Where<Model>;
   _count?: RelationCountFilter<Model>;
+  // specs/relation-aggregates.md (B102): one related column each, compared
+  // through its own operators plus the same rows clause.
+  _avg?: RelationAggNumeric<Model>;
+  _sum?: RelationAggNumeric<Model>;
+  _min?: RelationAggMinMax<Model>;
+  _max?: RelationAggMinMax<Model>;
 };
 ```
 
@@ -125,11 +135,16 @@ with the existence operators in one object: `{ some: P, _count: { lt: 10 } }` is
 **Compile** (`where.ts#relationPredicate`): the same join geometry as `some` —
 `relationJoin` for the target (or the through table and target), the target's
 soft-delete predicate unless the flags say otherwise, the inner `where` — but
-`(select count(*) from … where …)` instead of `exists (select 1 …)`, then the
-condition through `compileValueCondition` with the count column descriptor the
-`having` compiler uses, so every number operator and the plain-value shorthand
-behave exactly as in `having._count._all`. Polymorphic `BelongsTo` is to-one and
-does not take it.
+`(select <condition over count(*)> from … where …)` instead of
+`exists (select 1 …)`: the condition goes through `compileValueCondition` with
+the count column descriptor the `having` compiler uses, so every number operator
+and the plain-value shorthand behave exactly as in `having._count._all`. It sits
+in the subquery's select list (since B102;
+`(select count(*) …) > $1 and (…) <
+$2` planned one SubPlan per operator), and
+an ungrouped aggregate always yields one row, so the answer is unchanged. The
+relation aggregates share this shape (`where.ts#aggregateRows`). Polymorphic
+`BelongsTo` is to-one and does not take it.
 
 **Live queries**: the subquery reads the target table through the same scope
 machinery, so the footprint records its table and columns as it does for `some`,

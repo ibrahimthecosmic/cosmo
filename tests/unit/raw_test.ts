@@ -366,6 +366,20 @@ test('raw: compileRaw puts the source in the root FROM, skips soft delete, compo
   );
 });
 
+test('raw: a relation aggregate from a raw source reads the real target table (B102)', () => {
+  const text = render(
+    compileRaw(ctx(), model('user'), sql`select * from users`, {
+      where: { posts: { _max: { views: { gt: 3 } } } },
+    }).statement,
+  ).text;
+  assert(
+    text.includes(
+      'from (select * from users) as "t0" where (select max("t1"."views") > $1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and "t1"."deleted_at" is null)',
+    ),
+    `the aggregate reads posts: ${text}`,
+  );
+});
+
 // ---------------------- reading other tables (B90) ----------------------
 
 const postsExist = (col: Col, sql_: Sql) =>

@@ -29,8 +29,30 @@
   vector against a vector, a tsvector's `query` against a text column; and
   `distanceFrom` / `rank` orders take one as their operand. See
   `docs/column-references.md`.
+- **Relation aggregates** (B102). A list relation's filter takes `_avg`, `_sum`,
+  `_min` and `_max` beside `_count`:
+  `where: { Posts: { _max: { publishedAt: { lt: yearAgo } } } }`. Each maps a
+  related column to that column's own operators, with a `where` and the
+  soft-delete flags inside the same object to pick the aggregated rows, and an
+  operand may be a reference to the owner row (`{ lt: { $root: 'price' } }`). An
+  empty relation aggregates to `NULL` and matches neither `P` nor `NOT P`;
+  `isNull: true` finds it. `orderBy` takes the same blocks, with `nulls`
+  placement and cursor paging. A live query's footprint reads only the
+  aggregated column. See `docs/from-prisma.md` and
+  `specs/relation-aggregates.md`.
 
 ### Fixed
+
+- A relation `_count` filter with two operators (`{ gt: 2, lt: 9 }`) ran its
+  count subquery once per operator; the condition now sits inside one subquery.
+- A live `groupBy` page's `_min` / `_max` of a bigint or decimal column took the
+  minimum of the column's text (`max` over 9 and 10 was 9); it now takes the
+  aggregate's text.
+- `in` / `notIn` against a plain numeric `_avg` or `_sum` in `having` cast the
+  list to `int8[]`, so `in: [1.5]` failed in Postgres; it casts to `float8[]`.
+- A plain-JS `aggregate()` / `groupBy` `_min` or `_max` of a uuid, JSON, range
+  or other unorderable column reached Postgres as a bare 42883; it is refused by
+  name before any SQL runs.
 
 - A `groupBy` ordered by `distanceFrom` on a geometry, geography or vector `by`
   column failed in Postgres (42803: the column "must appear in the GROUP BY

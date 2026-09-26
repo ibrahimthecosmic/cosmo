@@ -1,0 +1,378 @@
+// Relation aggregates in where and orderBy (specs/relation-aggregates.md,
+// backlog B102) against the seeded fixture: each block, an empty relation
+// in neither P nor NOT P, the rows clause and soft-delete flags, a `$root`
+// comparison through a to-one hop, order keys with cursor paging across
+// NULLs and ties, and a live query that moves on an aggregated value and
+// never marks on a column it does not read.
+import { test } from '../runtime.ts';
+import { rmSync } from 'node:fs';
+import postgres from 'postgres';
+import { createClient } from '../../src/mod.ts';
+import {
+  assert,
+  CACHE_OPTIONS,
+  generateFixtureArtifacts,
+  readFixtureSql,
+  readSeedSql,
+  runCli,
+  withDatabase,
+} from './util.ts';
+import { assertSame } from './asserts.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const CUSTOM: Loose = {
+  user: {
+    resolvers: {
+      totalFBFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+      mutualFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+    },
+  },
+  place: {
+    expressions: {
+      distance: { sql: (s: Loose) => s`0` },
+      nameLength: { sql: (s: Loose) => s`length(name)` },
+    },
+  },
+};
+
+// The seed: article 1 (user 1) has comments 1 (01-10) and 2 (01-11),
+// article 3 (user 1) comment 3 (01-12), article 2 (user 2) is soft-deleted
+// with none. Two more articles give the order keys ties: 4 has a comment on
+// 01-11 (ties article 1), 5 has none (ties article 2's NULL). Comments get
+// FULL identity and an unread column, so level 2 can prove it unchanged.
+const EXTRA = `
+INSERT INTO articles (user_id, slug, tags, created_at, version) VALUES
+  (1, 'fourth', '{}', '2026-01-08T00:00:00Z', 3),
+  (1, 'fifth', '{}', '2026-01-09T00:00:00Z', 1);
+INSERT INTO comments (user_id, article_id, parent_id, content, created_at)
+VALUES (2, 4, NULL, 'on fourth', '2026-01-11T00:00:00Z');
+ALTER TABLE comments ADD COLUMN note text;
+ALTER TABLE comments REPLICA IDENTITY FULL;
+`;
+
+test('relation aggregates in where and orderBy', async (t) => {
+  await withDatabase(
+    'relation_agg',
+    `${readFixtureSql()}\n${readSeedSql()}\n${EXTRA}`,
+    async (url) => {
+      const admin = postgres(url, { prepare: false });
+      const { dir, metadata, metadataPath } = await generateFixtureArtifacts(
+        url,
+      );
+      const setup = await runCli([
+        'subscription-setup',
+        '--url',
+        url,
+        '--publication',
+        'cosmo',
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
+      const client: Loose = createClient({
+        cache: CACHE_OPTIONS,
+        connection: url,
+        metadata,
+        custom: CUSTOM,
+        defaultLang: 'en',
+        subscribe: { throttle: 40 },
+      } as never);
+      const ids = (rows: Loose[]) => rows.map((row) => row.id).sort();
+      const users = async (where: Loose, extra: Loose = {}) =>
+        ids(
+          await client.user.findMany({ where, select: { id: true }, ...extra }),
+        );
+      const articles = async (where: Loose, extra: Loose = {}) =>
+        ids(
+          await client.article.findMany({
+            where,
+            select: { id: true },
+            ...extra,
+          }),
+        );
+
+      try {
+        await t.step('each block against the seed', async () => {
+          // Payments: user 1 pays 12.345 with a fee of 2^53 + 1, user 2
+          // pays 5 with a fee of 1.
+          assertSame(
+            await users({
+              Payments: { _sum: { fee: { gt: 9007199254740992 } } },
+            }),
+            [1],
+            'a bigint sum compares at its own width, past 2^53',
+          );
+          assertSame(
+            await users({ Payments: { _avg: { amount: { gt: '12.3' } } } }),
+            [1],
+            'a decimal average compares exactly',
+          );
+          assertSame(
+            await users({ Articles: { _avg: { version: { gt: 1 } } } }),
+            [1],
+            "user 1's articles average version 5/4",
+          );
+          assertSame(
+            await users({
+              Comments: {
+                _max: { createdAt: { gte: new Date('2026-01-12T00:00:00Z') } },
+              },
+            }),
+            [1],
+            'a latest date',
+          );
+          assertSame(
+            await users({
+              Comments: {
+                _min: { createdAt: new Date('2026-01-10T00:00:00Z') },
+              },
+            }),
+            [2],
+            'a Date shorthand is equality',
+          );
+          // Article 1 is 'Hello' (en) / 'Halo' (bn); article 3 has only bn
+          // 'Tritiyo'. The lang chain picks each row's value as a read does.
+          assertSame(
+            await users({ Articles: { _min: { title: 'Hello' } } }),
+            [1],
+            'a translated min in the default lang',
+          );
+          assertSame(
+            await users({ Articles: { _min: { title: 'Halo' } } }, {
+              lang: 'bn',
+            }),
+            [1],
+            'the same min in bn',
+          );
+          assertSame(
+            await users({ Articles: { _min: { title: 'Halo' } } }),
+            [],
+            'the bn title is not the en min',
+          );
+        });
+
+        await t.step(
+          'an empty relation is in neither P nor NOT P',
+          async () => {
+            // User 2's only article is soft-deleted: its aggregate is NULL.
+            assertSame(
+              await users({ Articles: { _max: { version: { gte: 1 } } } }),
+              [1],
+              'P',
+            );
+            assertSame(
+              await users({
+                NOT: { Articles: { _max: { version: { gte: 1 } } } },
+              }),
+              [],
+              'NOT P excludes the NULL owner too',
+            );
+            assertSame(
+              await users({
+                Articles: { _max: { version: { isNull: true } } },
+              }),
+              [2],
+              'isNull finds it',
+            );
+            assertSame(
+              await users({
+                OR: [
+                  { Articles: { _sum: { version: { lt: 3 } } } },
+                  { Articles: { none: {} } },
+                ],
+              }),
+              [2],
+              'the OR … none idiom keeps empty relations in',
+            );
+            assertSame(
+              await users({ Articles: { _sum: { version: 0 } } }),
+              [],
+              'a sum over no rows is NULL, not 0',
+            );
+          },
+        );
+
+        await t.step('the rows clause and the soft-delete flags', async () => {
+          assertSame(
+            await users({
+              Articles: {
+                _max: { version: { gte: 1, withDeleted: true } },
+              },
+            }),
+            [1, 2],
+            'withDeleted aggregates the deleted article',
+          );
+          assertSame(
+            await users({
+              Articles: { _max: { version: { eq: 1, onlyDeleted: true } } },
+            }),
+            [2],
+            'onlyDeleted aggregates nothing else',
+          );
+          assertSame(
+            await articles({
+              Comments: {
+                _count: { gte: 1 },
+                _max: {
+                  createdAt: {
+                    lt: new Date('2026-01-11T00:00:00Z'),
+                    where: { parentId: { isNull: true } },
+                  },
+                },
+              },
+            }),
+            [1],
+            "article 1's top-level comments end on 01-10; beside _count",
+          );
+          assertSame(
+            await articles({
+              Comments: {
+                _max: {
+                  createdAt: {
+                    gte: new Date('2026-01-10T00:00:00Z'),
+                    where: { userId: { neq: { $outer: 'userId' } } },
+                  },
+                },
+              },
+            }),
+            [1, 4],
+            // Article 3's only comment is its author's: no rows, NULL.
+            "the rows clause's $outer is the article",
+          );
+        });
+
+        await t.step('a $root comparison through a to-one hop', async () => {
+          // Comments that are their article's latest.
+          const latest = ids(
+            await client.comment.findMany({
+              where: {
+                Article: {
+                  Comments: { _max: { createdAt: { $root: 'createdAt' } } },
+                },
+              },
+              select: { id: true },
+            }),
+          );
+          assertSame(latest, [2, 3, 4], 'the latest comment of each article');
+        });
+
+        await t.step(
+          'orderBy with nulls last, paged by cursor both ways',
+          async () => {
+            // Latest comment per article, newest first, empty last, id ties:
+            // 3 (01-12), 1 and 4 (01-11), then 2 and 5 (none).
+            const orderBy = {
+              Comments: {
+                _max: { createdAt: { dir: 'desc', nulls: 'last' } },
+              },
+              id: 'asc',
+            };
+            const page = (extra: Loose) =>
+              client.article.findMany({
+                orderBy,
+                withDeleted: true,
+                select: { id: true },
+                ...extra,
+              }).then((rows: Loose[]) => rows.map((row) => row.id));
+            assertSame(await page({}), [3, 1, 4, 2, 5], 'the full order');
+            assertSame(
+              await page({ cursor: { id: 1 }, take: 3 }),
+              [1, 4, 2],
+              'forward across the tie and into the NULLs',
+            );
+            assertSame(
+              await page({ cursor: { id: 2 }, take: 2, skip: 1 }),
+              [5],
+              'forward within the NULLs',
+            );
+            assertSame(
+              await page({ cursor: { id: 2 }, take: -3 }),
+              [1, 4, 2],
+              'backward out of the NULLs',
+            );
+            assertSame(
+              await page({ cursor: { id: 4 }, take: -2, skip: 1 }),
+              [3, 1],
+              'backward across the tie',
+            );
+            assertSame(
+              await client.article.findMany({
+                orderBy: {
+                  Comments: { _max: { createdAt: 'desc' } },
+                  id: 'asc',
+                },
+                withDeleted: true,
+                select: { id: true },
+              }).then((rows: Loose[]) => rows.map((row) => row.id)),
+              [2, 5, 3, 1, 4],
+              "Postgres's default puts empty relations first under desc",
+            );
+          },
+        );
+
+        await t.step(
+          'live: membership moves on an aggregated value; an unread column never marks',
+          async () => {
+            const events: Loose[] = [];
+            const sub = client.user.findMany({
+              where: {
+                Comments: {
+                  _max: {
+                    createdAt: { gte: new Date('2026-01-12T00:00:00Z') },
+                  },
+                },
+              },
+              select: { id: true },
+              subscribe: true,
+            });
+            sub.on('data', (rows: Loose) => events.push(rows));
+            for (let n = 0; events.length === 0; n++) {
+              assert(n < 200, 'no initial data');
+              await sleep(50);
+            }
+            assertSame(ids(events[0].data), [1], 'initial membership');
+            // A write before the walsender streams is never delivered.
+            for (let n = 0;; n++) {
+              const [{ n: streaming }] = await admin`
+              select count(*)::int as n from pg_stat_replication
+              where state = 'streaming'`;
+              if (streaming > 0) break;
+              assert(n < 200, 'the stream never went live');
+              await sleep(50);
+            }
+            // User 2's latest comment moves past the bar.
+            await admin`update comments set created_at = '2026-02-01T00:00:00Z'
+            where id = 1`;
+            for (let n = 0; events.length === 1; n++) {
+              assert(n < 100, 'the aggregate move never refreshed');
+              await sleep(50);
+            }
+            await sleep(300); // drain the throttle window
+            assertSame(ids(events.at(-1).data), [1, 2], 'user 2 joined');
+            // The footprint reads user_id and created_at of comments, not
+            // note or content: level 2 proves those writes unchanged.
+            const settled = events.length;
+            const { changes, marks } = client.$metrics().live;
+            await admin`update comments set note = 'x', content = 'edited'`;
+            for (let n = 0; client.$metrics().live.changes === changes; n++) {
+              assert(n < 100, 'the update never arrived');
+              await sleep(50);
+            }
+            await sleep(300);
+            assertSame(events.length, settled, 'no refresh');
+            assertSame(client.$metrics().live.marks - marks, 0, 'never marked');
+            sub.destroy();
+          },
+        );
+      } finally {
+        await client.$disconnect();
+        await admin.end();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+});
