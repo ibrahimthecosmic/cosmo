@@ -6782,3 +6782,181 @@ void client.document.groupBy({
   // @ts-expect-error not one of the by columns
   orderBy: { embedding: { distanceFrom: { $ref: 'anyVec' }, dir: 'asc' } },
 });
+
+// ---------------------------------------------------------------------------
+// Relation aggregates (specs/relation-aggregates.md, backlog B102): a list
+// relation's filter takes `_avg` / `_sum` (numeric and decimal columns) and
+// `_min` / `_max` (every comparable scalar) beside `_count`. Each maps a
+// related column to its own operator object minus nested logic, plus the
+// rows clause (`where`, soft-delete flags); operands are the owner row's.
+
+const raDate = new Date();
+void client.user.findMany({
+  where: { Articles: { _avg: { version: { gt: 2 } } } },
+});
+void client.user.findMany({ where: { Articles: { _sum: { version: 3 } } } });
+void client.user.findMany({
+  where: {
+    Articles: {
+      _sum: {
+        version: {
+          gte: 1,
+          lt: 9,
+          where: { slug: { startsWith: 'a' } },
+          withDeleted: true,
+        },
+      },
+    },
+  },
+});
+void client.user.findMany({
+  where: { Articles: { _max: { createdAt: { gt: raDate } } } },
+});
+void client.user.findMany({
+  where: { Articles: { _max: { createdAt: raDate } } },
+});
+void client.user.findMany({
+  where: {
+    Articles: {
+      _min: { slug: { startsWith: 'a', where: { version: { gt: 1 } } } },
+    },
+  },
+});
+// Translated strings order like any string.
+void client.user.findMany({ where: { Articles: { _min: { title: 'x' } } } });
+// Owner-row references, as an operator operand and as the shorthand.
+void client.user.findMany({
+  where: { Articles: { _avg: { version: { lt: { $ref: 'id' } } } } },
+});
+void client.user.findMany({
+  where: { Articles: { _sum: { version: { $ref: 'id' } } } },
+});
+void client.user.findMany({
+  where: {
+    Articles: { _max: { createdAt: { gt: { $ref: 'createdAt' } } } },
+  },
+});
+// A nullable column and a nullable reference path.
+void client.user.findMany({
+  where: {
+    Comments: { _max: { parentId: { lt: { $ref: 'Profile.age' } } } },
+  },
+});
+// An aggregate can be NULL: no rows, or none with a value.
+void client.user.findMany({
+  where: { Articles: { _max: { createdAt: { isNull: true } } } },
+});
+// The rows clause sees the related rows; its `$outer` is the owner.
+void client.user.findMany({
+  where: {
+    Comments: {
+      _avg: {
+        parentId: { gt: 1, where: { userId: { neq: { $outer: 'id' } } } },
+      },
+    },
+  },
+});
+// `$root` through a to-one hop: the owner is the article, `$root` the comment.
+void client.comment.findMany({
+  where: {
+    Article: { Comments: { _max: { id: { gt: { $root: 'id' } } } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    Articles: {
+      _count: { gte: 1 },
+      _avg: { version: { gt: 1 } },
+      some: { slug: 'x' },
+    },
+  },
+});
+
+void client.user.findMany({
+  where: {
+    // @ts-expect-error `_avg` of a text column
+    Articles: { _avg: { slug: { gt: 1 } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error Postgres has no min(jsonb)
+    Articles: { _min: { meta: { equals: {} } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error no nested logic inside the operator object
+    Articles: { _avg: { version: { AND: [{ gt: 1 }] } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error a numeric aggregate against a text reference
+    Articles: { _avg: { version: { gt: { $ref: 'name' } } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error the owner is the top row here: nothing encloses it
+    Articles: { _avg: { version: { gt: { $outer: 'id' } } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error Comment has no DeletedAt column
+    Comments: { _avg: { parentId: { gt: 1, withDeleted: true } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error a reference carries no rows clause
+    Articles: { _sum: { version: { $ref: 'id', where: {} } } },
+  },
+});
+void client.article.findMany({
+  where: {
+    // @ts-expect-error a to-one relation has no aggregate
+    User: { _avg: { id: { gt: 1 } } },
+  },
+});
+void client.user.findMany({
+  where: {
+    Articles: {
+      // @ts-expect-error the rows clause names Article's columns
+      _avg: { version: { gt: 1, where: { nope: 1 } } },
+    },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error a Date operand to a numeric aggregate
+    Articles: { _avg: { version: { gt: raDate } } },
+  },
+});
+
+// orderBy: a list relation orders by `_count` or one of the four blocks.
+void client.user.findMany({
+  orderBy: { Articles: { _max: { createdAt: 'desc' } } },
+});
+void client.user.findMany({
+  orderBy: {
+    Articles: {
+      _max: { createdAt: { dir: 'desc', nulls: 'last' } },
+      _count: 'desc',
+    },
+  },
+});
+void client.user.findMany({
+  orderBy: { Articles: { _avg: { version: 'asc' } } },
+  cursor: { id: 1 },
+  take: 10,
+});
+void client.user.findMany({
+  // @ts-expect-error `_avg` of a text column
+  orderBy: { Articles: { _avg: { slug: 'asc' } } },
+});
+void client.article.findMany({
+  // @ts-expect-error a to-one relation orders by its columns
+  orderBy: { User: { _avg: { id: 'asc' } } },
+});

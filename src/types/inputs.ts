@@ -172,6 +172,61 @@ export type ArrayRelationOperator<
   none?: WhereIn<Model, S>;
   every?: WhereIn<Model, S>;
   _count?: RelationCountFilter<Model, S, O>;
+  _avg?: RelationAggNumeric<Model, S, O>;
+  _sum?: RelationAggNumeric<Model, S, O>;
+  _min?: RelationAggMinMax<Model, S, O>;
+  _max?: RelationAggMinMax<Model, S, O>;
+};
+
+// Relation aggregates (specs/relation-aggregates.md): `_avg` / `_sum` /
+// `_min` / `_max` of one related column, compared through that column's
+// operator object — minus its nested logic, plus the `where` and soft-delete
+// flags that pick the aggregated rows, as `_count`'s. Operands are the owner
+// row's references (`O`); the inner `where` sees the related rows (`S`).
+type RelationAggRows<Model, S extends RefScope> =
+  & { where?: WhereIn<Model, S> }
+  & DeletedFilter<Model>;
+
+// Distributes over a column condition: the operator object takes the rows
+// clause; a shorthand value (a primitive, a `Date`) and a reference (a
+// `$ref`-keyed arm) stay as they are.
+type RelationAggOps<T, Model, S extends RefScope> = T extends Date ? T
+  : T extends object ? '$ref' extends keyof T ? T
+    : Omit<T, 'AND' | 'OR' | 'NOT'> & RelationAggRows<Model, S>
+  : T;
+
+type RelationAggKey<Model> = Exclude<
+  keyof Model,
+  CustomKey<Model> | CustomSqlKey<Model>
+>;
+
+type RelationAggNumeric<Model, S extends RefScope, O extends RefScope> =
+  & {
+    [K in KeyOfType<Model, Numeric> & RelationAggKey<Model>]?: RelationAggOps<
+      | NumberOperators<number, Kit<O, 'numeric'>>
+      | number
+      | Kit<O, 'numeric'>['eq'],
+      Model,
+      S
+    >;
+  }
+  & {
+    [K in KeyOfType<Model, Decimal> & RelationAggKey<Model>]?: RelationAggOps<
+      | DecimalOperators<Kit<O, 'numeric'>>
+      | string
+      | number
+      | Kit<O, 'numeric'>['eq'],
+      Model,
+      S
+    >;
+  };
+
+type RelationAggMinMax<Model, S extends RefScope, O extends RefScope> = {
+  [K in MinMaxKey<Model> & RelationAggKey<Model>]?: RelationAggOps<
+    WhereCondition<Model, O>[K],
+    Model,
+    S
+  >;
 };
 
 // ---------------------- Selection -------------------------
@@ -862,14 +917,25 @@ export type OrderByScalar<
     : SortDir | SortInput;
 };
 
+type RelationAggOrder<Model, Keys> = {
+  [K in Keys & RelationAggKey<Model>]?: SortDir | SortInput;
+};
+
 export type OrderBy<
   Model,
   _RelationPart = RelationPart<Model>,
 > =
   & OrderByScalar<Model>
   & {
-    [Key in keyof _RelationPart]?: _RelationPart[Key] extends Array<unknown> ? {
+    // A list relation orders by its size or an aggregate of one column
+    // (specs/relation-aggregates.md "orderBy").
+    [Key in keyof _RelationPart]?: _RelationPart[Key] extends Array<infer Ref>
+      ? {
         _count?: SortDir;
+        _avg?: RelationAggOrder<Ref, KeyOfType<Ref, Numeric | Decimal>>;
+        _sum?: RelationAggOrder<Ref, KeyOfType<Ref, Numeric | Decimal>>;
+        _min?: RelationAggOrder<Ref, MinMaxKey<Ref>>;
+        _max?: RelationAggOrder<Ref, MinMaxKey<Ref>>;
       }
       : OrderBy<NonNullable<Unwrap<_RelationPart[Key]>>>;
   }

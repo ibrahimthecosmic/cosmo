@@ -12,7 +12,7 @@ comes after the milestones.
 
 ## Relation aggregates (requested 2026-09-26)
 
-### B102 — a relation filter cannot test what its rows add up to (specified 2026-09-26, open)
+### B102 — a relation filter cannot test what its rows add up to (landed 2026-09-26)
 
 - **Seen:** `column-refs.md` § Deferred ("relation aggregate filters — its own
   spec; references make it worth writing"), picked as the next item after
@@ -31,7 +31,24 @@ comes after the milestones.
   select list for all five blocks. A plain-JS `_min` over a uuid column in
   `aggregate()` / `groupBy` reaches Postgres as a bare `42883`; the shared
   `minMaxOnly` refuses it by name.
-- **Build:** one stage on branch `relation-aggregates` (spec § Delivery).
+- **Landed:** one stage on branch `relation-aggregates`, the spec's § Types
+  sketch as written. `where.ts#aggregateExpr` holds the cast rules and the
+  column checks (`numericOnly`, new `minMaxOnly`) for the filter, its `orderBy`
+  and `agg.ts#aggValue`; `where.ts#aggregateRows` is the one subquery shape
+  `_count`, the four blocks and both order keys share, the condition in its
+  select list. Found and fixed in passing, beyond the spec: a live `groupBy`
+  page took `max(x::text)` of a bigint / decimal (lexicographic), now
+  `max(x)::text`; a float8 aggregate's `in` list cast to `int8[]`, now
+  `float8[]` (`where.ts#FLOAT_COLUMN`). Deviation: `minMaxOnly` lets `opaque`
+  through, as `numericOnly` does (the database judges a type cosmo does not
+  know). Pins: `tests/type-tests.ts` "Relation aggregates (B102)", a new
+  `tests/unit/relation_agg_test.ts` (its own fixture: every block, the refusals,
+  footprint, the in-passing fixes), `cache_test.ts`, `raw_test.ts`, the
+  re-recorded `_count` pins, and the e2e `relation_agg_test.ts` (each block,
+  NULL owners, rows clause, `$root` hop, cursor paging over NULLs and ties, a
+  live move and a never-marking write on a FULL-identity table).
+  `bench/types.ts` step "a where with relation aggregates": 15.8K, ceiling
+  17.5K.
 
 ## Column references (requested 2026-09-25)
 

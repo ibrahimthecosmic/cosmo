@@ -28,6 +28,8 @@
 //     list `push` (stage 4); "a where with list references" — a structured
 //     family's kit, a list against a list and its `length` against a hop
 //     (stage 5).
+//   - **B102** (relation aggregates): "a where with relation aggregates" —
+//     an `_avg` with an owner `$ref` and a `_max` with a rows clause.
 //
 // Run it with `deno task bench:types`. `--tables=N --translated=T` measures
 // one ad-hoc schema instead, every step with tsc's check time, gating
@@ -82,6 +84,7 @@ const STEPS = [
   'a groupBy with having references',
   'an update with data references',
   'a where with list references',
+  'a where with relation aggregates',
 ] as const;
 type Step = typeof STEPS[number];
 
@@ -294,6 +297,18 @@ function consumerFile(step: Step): string {
       '});',
     );
   }
+  if (at >= 10) {
+    out.push(
+      `export const aggregated = client.${key(13)}.findMany({`,
+      '  where: {',
+      '    Children: {',
+      "      _avg: { score: { gt: { $ref: 'score' } } },",
+      "      _max: { createdAt: { gt: new Date(), where: { label: 'a' } } },",
+      '    },',
+      '  },',
+      '});',
+    );
+  }
   return out.join('\n') + '\n';
 }
 
@@ -400,6 +415,10 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
       // constants is 8.2K here and 6.5K on the stage 4 types: the list kit
       // is +1.7K on any list filter, as the scalar kits were in stage 1.
       'a where with list references': 8_300,
+      // B102 — an `_avg` with an owner `$ref` and a `_max` with a rows
+      // clause: 15.8K at its first measurement (2026-09-26), the rows
+      // clause's `where` over a model no step touched before most of it.
+      'a where with relation aggregates': 17_500,
     },
   },
   {

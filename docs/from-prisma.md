@@ -85,7 +85,7 @@ client.post.findMany({ where: { publishedAt: null } });
 | `path: ['a', 'b'], equals: 1` (JSON)                | `{ as: 'object', where: { filter: { key: 'a', condition: … } } }`, typed from the column's declared shape                                                                                                                     |
 | `is` / `isNot` on a to-one relation                 | nest the filter directly; `null` tests absence                                                                                                                                                                                |
 | `some` / `every` / `none`                           | same                                                                                                                                                                                                                          |
-| (no equivalent)                                     | `Comments: { _count: { gte: 3 } }` filters by how many related rows match — a number, the number operators, an inner `where`                                                                                                  |
+| (no equivalent)                                     | `Comments: { _count: { gte: 3 } }` filters by how many related rows match — a number, the number operators, an inner `where`; `_avg` / `_sum` / `_min` / `_max` filter by what they add up to                                 |
 | `AND` / `OR` / `NOT`                                | same; `AND`/`OR` take one object or an array                                                                                                                                                                                  |
 | `prisma.post.fields.publishedAt` (field references) | `{ $ref: 'publishedAt' }` — plain data, also through to-one relations (`'Post.publishedAt'`), the enclosing row with `$outer` / `$root`, with `nullsEqual` for null-safe equality ([column references](column-references.md)) |
 
@@ -105,7 +105,7 @@ await client.post.findMany({
 });
 ```
 
-### Filtering by a relation's count
+### Filtering by a relation's count or aggregate
 
 Prisma can test that related rows exist (`some`) or do not (`none`); it cannot
 say "at least three". cosmo's relation filter takes `_count`: a number for
@@ -123,11 +123,58 @@ await client.author.findMany({ where: { Posts: { _count: 0 } } }); // no posts a
 client.post.findMany({ where: { Comments: { _count: { isNull: true } } } });
 ```
 
+Beside `_count`, a list relation takes `_avg` and `_sum` (numeric columns) and
+`_min` and `_max` (any column Postgres can order: numbers, strings, dates,
+enums, intervals, times). Each maps a related column to that column's own
+operators, compared with the aggregate of the related rows; the same object
+takes a `where` and the soft-delete flags to pick which rows are aggregated
+([the spec](../specs/relation-aggregates.md)).
+
+```ts
+// Posts whose exclamatory comments average 200+ characters.
+await client.post.findMany({
+  where: {
+    Comments: {
+      _avg: { bodyLength: { gte: 200, where: { body: { contains: '!' } } } },
+    },
+  },
+});
+// Authors who have not published since the start of the year.
+await client.author.findMany({
+  where: { Posts: { _max: { publishedAt: { lt: new Date('2026-01-01') } } } },
+});
+// @ts-expect-error `_avg` needs a numeric column
+client.post.findMany({ where: { Comments: { _avg: { body: { gt: 1 } } } } });
+```
+
+An aggregate over no rows is `NULL`, as in SQL and as `aggregate()` returns it —
+`_sum` too, not `0`. A comparison with `NULL` matches nothing, so an author with
+no posts is in neither `P` nor `NOT: P`. `isNull: true` finds them
+(`_max: { publishedAt: { isNull: true } }` is "never published"), and a
+comparison that should keep them says so:
+
+```ts
+// Authors whose comments total under 3,000 characters, or who never commented.
+await client.author.findMany({
+  where: {
+    OR: [
+      { Comments: { _sum: { bodyLength: { lt: 3000 } } } },
+      { Comments: { none: {} } },
+    ],
+  },
+});
+```
+
+A plain numeric average compares as a float, so prefer `gte` / `lte` to equality
+on `_avg`.
+
 ### Ordering is one object
 
 `orderBy` takes an object; its key order is the sort order. There is no array
 form. Sorting on a to-one relation nests; `_count` sorts a list relation by its
-count.
+count, and `_avg` / `_sum` / `_min` / `_max` by an aggregate of one column. An
+author with no posts has a `NULL` aggregate, which Postgres sorts first under
+`desc`: say `nulls: 'last'`.
 
 ```ts
 await client.post.findMany({
@@ -137,6 +184,12 @@ await client.post.findMany({
   },
 });
 await client.author.findMany({ orderBy: { Posts: { _count: 'desc' } } });
+// Most recently published authors first, the unpublished last.
+await client.author.findMany({
+  orderBy: {
+    Posts: { _max: { publishedAt: { dir: 'desc', nulls: 'last' } } },
+  },
+});
 ```
 
 ### Pagination

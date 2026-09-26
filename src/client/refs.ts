@@ -389,7 +389,7 @@ function baseOf(
     refuse(
       model,
       at,
-      "references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where`",
+      "references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where`",
     );
   }
   if (scope.root !== undefined) return scope.root;
@@ -561,6 +561,17 @@ function resolveGroupRef(
           `references '${ref.path}', ${untargetable(target)}`,
         );
       }
+      // Before the aggregate is built: its own refusal (a family Postgres
+      // cannot order) would not say where the reference sits.
+      if (
+        (head === '_min' || head === '_max') && classOf(target) === undefined
+      ) {
+        refuse(
+          model,
+          at,
+          `references '${ref.path}', which has no comparison class`,
+        );
+      }
     }
     ({ expr, column } = group.aggregate(head, name));
   } else {
@@ -585,15 +596,9 @@ function resolveGroupRef(
     }
     expr = colRef(ctx, scope, head);
   }
-  const cls = classOf(column);
-  if (cls === undefined) {
-    refuse(
-      model,
-      at,
-      `references '${ref.path}', which has no comparison class`,
-    );
-  }
-  checkClass(model, at, ref, cls, want);
+  // Every column reaching here has a class: a `by` column passed
+  // `untargetable`, an aggregate's column the check above.
+  checkClass(model, at, ref, classOf(column)!, want);
   return expr;
 }
 

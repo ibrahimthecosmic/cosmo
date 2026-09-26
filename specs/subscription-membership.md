@@ -152,8 +152,10 @@ polymorphic repeated-arm precedent), when the relation is a **direct `hasMany`**
 (`footprint.ts#sharesEmbedScope`). Not shared, and still floored when a second
 scope exists:
 
-- a `_count` in **`where`** or **`orderBy`** — it reads the children of every
-  candidate row, not of the result, so result-parent keys cannot bound it;
+- a `_count` or a relation aggregate (`_avg`, `_max`, …,
+  `relation-aggregates.md`) in **`where`** or **`orderBy`** — it reads the
+  children of every candidate row, not of the result, so result-parent keys
+  cannot bound it;
 - a **through** relation — its count and embed reach the far table through join
   rows the proof has not been extended to;
 - a polymorphic relation — its arms' membership is data-dependent.

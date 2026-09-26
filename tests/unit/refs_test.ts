@@ -774,8 +774,8 @@ test('refs: $outer in a to-one filter, each polymorphic arm and _count where', (
         _count: { where: { qty: { gt: { $outer: 'score' } } }, gt: 1 },
       },
     }),
-    '(select count(*) from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
-      '"t1"."qty" > "t0"."score") > $1',
+    '(select count(*) > $1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      '"t1"."qty" > "t0"."score")',
     [1],
     "_count's where: the owner row",
   );
@@ -897,7 +897,7 @@ test('refs: $outer and $root where the chain has no such row', () => {
         where: { qty: { gt: { $outer: 'qty' } } },
         data: { qty: 1 },
       }),
-    "cosmo: order: `where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where` (specs/column-refs.md)",
+    "cosmo: order: `where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where` (specs/column-refs.md)",
     "a bulk mutation's where top",
   );
   refusal(
@@ -913,7 +913,7 @@ test('refs: $outer and $root where the chain has no such row', () => {
           },
         },
       }),
-    "cosmo: order: `data.orders.update.where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where` (specs/column-refs.md)",
+    "cosmo: order: `data.orders.update.where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where` (specs/column-refs.md)",
     "a nested write's where (deferred: `$outer` in writes)",
   );
   // The subject is the condition's model; the step names the outer one.
@@ -1046,7 +1046,7 @@ test('refs: a malformed reference is refused by name', () => {
 test('refs: $outer and $root have no row at a where top', () => {
   refused(
     { qty: { eq: { $outer: 'qty' } } },
-    "`where.qty.eq` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where`",
+    "`where.qty.eq` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where`",
   );
   refused(
     { qty: { eq: { $root: 'qty' } } },
@@ -1656,17 +1656,17 @@ test('refs: unique selectors and cursors take none', () => {
 // ---------------------- counts and groups (stage 3) ----------------------
 
 test("refs: a _count operand is the owner row's", () => {
-  const count =
-    '(select count(*) from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id")';
+  const count = (test: string) =>
+    `(select ${test} from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id")`;
   assertSql(
     whereSql('person', { orders: { _count: { gt: { $ref: 'score' } } } }),
-    `${count} > "t0"."score"`,
+    count('count(*) > "t0"."score"'),
     [],
     'an operator',
   );
   assertSql(
     whereSql('person', { orders: { _count: { $ref: 'score' } } }),
-    `${count} = "t0"."score"`,
+    count('count(*) = "t0"."score"'),
     [],
     'the shorthand is equality',
   );
@@ -1674,9 +1674,10 @@ test("refs: a _count operand is the owner row's", () => {
     whereSql('person', {
       orders: { _count: { lte: { $ref: 'manager.score' }, gt: 1 } },
     }),
-    `${count} <= (select "t2"."score" from "public"."people" as "t2" ` +
-      'where "t0"."manager_id" = "t2"."id" limit 1) and ' +
-      `${count} > $1`,
+    count(
+      'count(*) <= (select "t2"."score" from "public"."people" as "t2" ' +
+        'where "t0"."manager_id" = "t2"."id" limit 1) and count(*) > $1',
+    ),
     [1],
     'a hop from the owner; values keep their slots',
   );
@@ -1689,8 +1690,8 @@ test("refs: a _count operand is the owner row's", () => {
         },
       },
     }),
-    '(select count(*) from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
-      '"t1"."qty" > "t0"."score") < "t0"."score"',
+    '(select count(*) < "t0"."score" from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
+      '"t1"."qty" > "t0"."score")',
     [],
     "the inner where's $outer and the operand's $ref: both the person",
   );
@@ -1699,7 +1700,7 @@ test("refs: a _count operand is the owner row's", () => {
       buyer: { orders: { _count: { gte: { $outer: 'qty' } } } },
     }),
     'exists (select 1 from "public"."people" as "t1" where "t0"."buyer_id" = "t1"."id" and ' +
-      '(select count(*) from "public"."orders" as "t2" where "t1"."id" = "t2"."buyer_id") >= "t0"."qty")',
+      '(select count(*) >= "t0"."qty" from "public"."orders" as "t2" where "t1"."id" = "t2"."buyer_id"))',
     [],
     'nested: the owner is the buyer, its $outer the order',
   );
@@ -1711,7 +1712,7 @@ test("refs: a _count operand is the owner row's", () => {
   );
   fromPerson(
     { orders: { _count: { gt: { $outer: 'score' } } } },
-    "`where.orders._count.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s `where`) and in an include's or a `_count` select's `where`",
+    "`where.orders._count.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where`",
   );
   fromPerson(
     { orders: { _count: { in: { $ref: 'score' } } } },
@@ -1871,7 +1872,7 @@ test("refs: a bulk mutation's where and a _count filter's where take them", () =
   );
   assert(
     counted.text.includes(
-      '(select count(*) from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and "t1"."qty" > "t1"."total") > $1',
+      '(select count(*) > $1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and "t1"."qty" > "t1"."total")',
     ),
     `_count where: ${counted.text}`,
   );

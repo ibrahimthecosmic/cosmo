@@ -437,7 +437,7 @@ test('read: a relation in orderBy is ordered by the shape it has', () => {
   // `unknown column user.0` (B69).
   assertThrowsMessage(
     () => compileFindMany(ctx(), model('user'), { orderBy: { posts: 'asc' } }),
-    '`orderBy.posts` is a to-many relation — order by its size, `{ posts: { _count: \'asc\' } }`, got "asc"',
+    "`orderBy.posts` is a to-many relation — order by its size or an aggregate of one column, `{ posts: { _count: 'asc' } }` / `{ posts: { _avg: { <column>: 'desc' } } }`, got \"asc\"",
     'to-many given a direction',
   );
   assertThrowsMessage(

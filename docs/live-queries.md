@@ -263,9 +263,9 @@ footprints:
   it
   (`include: { Comments: { take: 3 }, _count: { select: { Comments: true } } }`).
   A table reached two ways falls back to table level: two paths to it, a
-  self-relation, a `_count` used in `where` or `orderBy` (it counts the children
-  of every candidate row, not just the result's), or a through relation's count
-  beside its embed.
+  self-relation, a `_count` or an aggregate (`_avg`, `_max`, …) used in `where`
+  or `orderBy` (it reads the children of every candidate row, not just the
+  result's), or a through relation's count beside its embed.
 
 Updates and deletes only expose the columns Postgres includes in the row's
 **replica identity** (the primary key by default), so a predicate on another

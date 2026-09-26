@@ -144,6 +144,11 @@ export const NUMBER_COLUMN: ColumnMeta = {
   generated: false,
 };
 
+/** The same for a `float8` aggregate (a plain numeric `avg` / `sum`): an
+ * `in` list casts to `float8[]`, so `in: [1.5]` is not refused by an
+ * `int8[]` cast as it was. */
+export const FLOAT_COLUMN: ColumnMeta = { ...NUMBER_COLUMN, pgType: 'float8' };
+
 // ---------------------- parameter shaping ----------------------
 
 /** Postgres array-literal text for a JS array. Rendered by the compiler
@@ -1240,6 +1245,96 @@ export function compileFieldCondition(
   );
 }
 
+// ---------------------- aggregate expressions ----------------------
+
+/** The four column aggregates (`_count` is a row count, not a column's). */
+export type ColumnAggregate = '_avg' | '_sum' | '_min' | '_max';
+
+/** What the type layer already says `_avg` and `_sum` take —
+ * `KeyOfType<Model, Numeric | Decimal>` (specs/aggregates.md) — enforced
+ * again at runtime, for the caller who reached the client through `as never`
+ * or from plain JS. Postgres also averages and sums `interval`, but this
+ * compiler casts a non-decimal average to `float8` and interval has no such
+ * cast, so it is not one of ours. An `opaque` column is not judged here:
+ * cosmo does not know its type, so the database is the only thing that can. */
+const NUMERIC_AGG: ReadonlySet<string> = new Set([
+  'number',
+  'bigint',
+  'decimal',
+  'opaque',
+]);
+
+/** The families Postgres has `min` / `max` for (probed on 18: none for uuid,
+ * jsonb or ranges — 42883), the type layer's `MinMaxKey`. `opaque` is the
+ * database's judgement, as for `_avg`. */
+const MIN_MAX_AGG: ReadonlySet<string> = new Set([
+  'number',
+  'bigint',
+  'decimal',
+  'string',
+  'date',
+  'interval',
+  'time',
+  'opaque',
+]);
+
+function numericOnly(
+  scope: Scope,
+  block: ColumnAggregate,
+  column: ColumnMeta,
+): void {
+  if (NUMERIC_AGG.has(column.decode)) return;
+  throw new CosmoError(
+    `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a numeric column — it is ${column.decode} (specs/aggregates.md)`,
+  );
+}
+
+function minMaxOnly(
+  scope: Scope,
+  block: ColumnAggregate,
+  column: ColumnMeta,
+): void {
+  if (MIN_MAX_AGG.has(column.decode) || column.decode.startsWith('enum:')) {
+    return;
+  }
+  throw new CosmoError(
+    `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a column Postgres can order — it is ${column.decode} (specs/relation-aggregates.md)`,
+  );
+}
+
+/** One column aggregate as a native SQL value, with the column descriptor
+ * whose operator roster compares it: `avg()::float8` for plain numerics and
+ * exact `avg()` for decimals; `sum()` at the column's width for bigint
+ * (Postgres returns numeric) and decimals, `::float8` otherwise; `min` /
+ * `max` in the column's own type. The one source of these rules for the
+ * relation filter, its `orderBy` and `aggregate()` / `groupBy`
+ * (agg.ts#aggValue wraps it for the JSON transport). Regions set
+ * `ctx.neutral`; this never does. */
+export function aggregateExpr(
+  ctx: Ctx,
+  scope: Scope,
+  block: ColumnAggregate,
+  name: string,
+): { expr: Fragment; column: ColumnMeta } {
+  const { sql } = ctx;
+  const column = columnOf(scope.model, name);
+  const ref = colRef(ctx, scope, name);
+  if (block === '_min' || block === '_max') {
+    minMaxOnly(scope, block, column);
+    const fn = block === '_min' ? sql`min` : sql`max`;
+    return { expr: sql`${fn}(${ref})`, column };
+  }
+  numericOnly(scope, block, column);
+  const fn = block === '_avg' ? sql`avg` : sql`sum`;
+  if (
+    column.decode === 'decimal' ||
+    (block === '_sum' && column.decode === 'bigint')
+  ) {
+    return { expr: sql`${fn}(${ref})`, column };
+  }
+  return { expr: sql`${fn}(${ref})::float8`, column: FLOAT_COLUMN };
+}
+
 // ---------------------- relation predicates ----------------------
 
 /** A relation filter's rows see the row enclosing them as `$outer` and the
@@ -1285,24 +1380,53 @@ function existsRelation(
   return options.negate === true ? sql`not ${exists}` : exists;
 }
 
-/** `_count` on a list relation (specs/aggregates.md): the `some` join
- * geometry with `count(*)` in place of `exists`, compared through the
- * number roster the `having` compiler uses — a plain number is equality.
- * The filter object's own `where` narrows the counted rows; its soft-delete
- * flags apply to the counted relation. */
-function countRelation(
+/** The rows clause of a relation `_count` or aggregate condition
+ * (specs/relation-aggregates.md "Spelling"): only a plain operator object
+ * carries one — a number, a `Date`, bytes or a reference is the condition
+ * whole, so `{ ...date }` never turns a shorthand into `{}`. */
+function splitRows(
+  value: unknown,
+): { rows: Record<string, unknown>; condition: unknown } {
+  if (
+    typeof value !== 'object' || value === null || value instanceof Date ||
+    value instanceof Uint8Array || refKeyOf(value) !== undefined
+  ) {
+    return { rows: {}, condition: value };
+  }
+  const { where, withDeleted, onlyDeleted, ...condition } = value as Record<
+    string,
+    unknown
+  >;
+  return { rows: { where, withDeleted, onlyDeleted }, condition };
+}
+
+/** A condition that compares nothing: an operator object with no defined
+ * operator (`{}`, or only a rows clause). It compiles to no predicate, as an
+ * empty `where` does. */
+function comparesNothing(condition: unknown): boolean {
+  return typeof condition === 'object' && condition !== null &&
+    !(condition instanceof Date) && !(condition instanceof Uint8Array) &&
+    refKeyOf(condition) === undefined &&
+    Object.values(condition).every((entry) => entry === undefined);
+}
+
+/** One scalar subquery over a list relation's rows, `select` in its select
+ * list: the `some` join geometry, the rows clause's soft-delete flags and
+ * inner `where` (which sees the related rows, the owner as `$outer`), and the
+ * i18n lateral when anything read a translated column. An ungrouped
+ * aggregate yields exactly one row, so a condition in the select list keeps
+ * the empty-set answer (NULL) and is one SubPlan however many operators it
+ * has (specs/relation-aggregates.md "Compile"). `at` is the condition's
+ * path. */
+export function aggregateRows(
   ctx: Ctx,
   scope: Scope,
   relation: RelationMeta,
-  filter: unknown,
+  rows: Record<string, unknown>,
   at: Path,
+  select: (target: Scope) => Fragment,
 ): Fragment {
   const { sql } = ctx;
-  const object = typeof filter === 'object' && filter !== null
-    ? filter as Record<string, unknown>
-    : undefined;
-  const { where: innerWhere, withDeleted, onlyDeleted, ...condition } =
-    object ?? {};
   const { target, from, joined } = relationJoin(
     ctx,
     scope,
@@ -1311,33 +1435,141 @@ function countRelation(
   );
   enclose(target, scope);
   const preds: Fragment[] = [joined];
-  const softDelete = softDeletePredicate(ctx, target, {
-    withDeleted,
-    onlyDeleted,
-  });
+  const softDelete = softDeletePredicate(ctx, target, rows);
   if (softDelete !== undefined) preds.push(softDelete);
   const inner = compileWhere(
     ctx,
     target,
-    innerWhere as Record<string, unknown> | undefined,
+    rows.where as Record<string, unknown> | undefined,
     [...at, 'where'],
   );
   if (inner !== undefined) preds.push(inner);
+  const selected = select(target);
   const i18n = i18nLateral(ctx, target);
   const source = i18n === undefined ? from : sql`${from} ${i18n}`;
-  const count = sql`(select count(*) from ${source} where ${
+  return sql`(select ${selected} from ${source} where ${
     joinFragments(ctx, preds, ' and ')
   })`;
-  return compileValueCondition(
+}
+
+/** `_count` on a list relation (specs/aggregates.md): `count(*)` of the
+ * related rows, compared through the number roster the `having` compiler
+ * uses — a plain number is equality. The operand is the owner row's. */
+function countRelation(
+  ctx: Ctx,
+  scope: Scope,
+  relation: RelationMeta,
+  filter: unknown,
+  at: Path,
+): Fragment | undefined {
+  const { rows, condition } = splitRows(filter);
+  if (comparesNothing(condition)) return undefined;
+  return aggregateRows(
     ctx,
-    count,
-    NUMBER_COLUMN,
-    object === undefined ? filter : condition,
+    scope,
+    relation,
+    rows,
     at,
-    scope.model.key,
-    // The operand is the owner row's: its scope, and its chain.
-    { scope },
+    () =>
+      compileValueCondition(
+        ctx,
+        ctx.sql`count(*)`,
+        NUMBER_COLUMN,
+        condition,
+        at,
+        scope.model.key,
+        // The operand is the owner row's: its scope, and its chain.
+        { scope },
+      ),
   );
+}
+
+/** `_avg` / `_sum` / `_min` / `_max` on a list relation
+ * (specs/relation-aggregates.md): each column's condition compares the
+ * aggregate of that column over the related rows, one subquery per
+ * operator object. */
+function aggregateRelation(
+  ctx: Ctx,
+  scope: Scope,
+  relation: RelationMeta,
+  block: ColumnAggregate,
+  value: unknown,
+  at: Path,
+): Fragment[] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new CosmoError(
+      `cosmo: ${scope.model.key}: \`${
+        showPath(at)
+      }\` takes { <column>: <condition> }, got ${showValue(value)}`,
+    );
+  }
+  const preds: Fragment[] = [];
+  for (const [name, entry] of Object.entries(value)) {
+    if (entry === undefined) continue;
+    const entryAt = [...at, name];
+    const { rows, condition } = splitRows(entry);
+    if (comparesNothing(condition)) continue;
+    preds.push(aggregateRows(ctx, scope, relation, rows, entryAt, (target) => {
+      const { expr, column } = aggregateOf(ctx, target, block, name, at);
+      return compileValueCondition(
+        ctx,
+        expr,
+        column,
+        condition,
+        entryAt,
+        scope.model.key,
+        { scope },
+      );
+    }));
+  }
+  return preds;
+}
+
+/** `aggregateExpr` for a relation aggregate's column: an application
+ * (Custom) or CustomSql column has no value to aggregate here. `at` is the
+ * block's path. */
+export function aggregateOf(
+  ctx: Ctx,
+  target: Scope,
+  block: ColumnAggregate,
+  name: string,
+  at: Path,
+): { expr: Fragment; column: ColumnMeta } {
+  if (columnOf(target.model, name).custom !== undefined) {
+    throw new CosmoError(
+      `cosmo: ${target.model.key}: \`${
+        showPath([...at, name])
+      }\` is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)`,
+    );
+  }
+  return aggregateExpr(ctx, target, block, name);
+}
+
+const RELATION_AGGREGATES: ReadonlySet<string> = new Set([
+  '_count',
+  '_avg',
+  '_sum',
+  '_min',
+  '_max',
+]);
+
+/** A to-one filter naming `_count` or an aggregate: it has one row, whose
+ * columns filter directly. */
+function refuseToOneAggregate(
+  scope: Scope,
+  prop: string,
+  value: unknown,
+  at: Path,
+): void {
+  if (typeof value !== 'object' || value === null) return;
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry === undefined || !RELATION_AGGREGATES.has(key)) continue;
+    throw new CosmoError(
+      `cosmo: ${scope.model.key}: \`${
+        showPath([...at, key])
+      }\` aggregates a list relation's rows — ${prop} is to-one: filter its columns directly, \`{ ${prop}: { col: … } }\` (specs/relation-aggregates.md)`,
+    );
+  }
 }
 
 function relationPredicate(
@@ -1348,6 +1580,9 @@ function relationPredicate(
   at: Path,
 ): Fragment {
   const { sql } = ctx;
+  const many = relation.kind === 'hasMany' ||
+    relation.kind === 'hasManyThrough';
+  if (!many) refuseToOneAggregate(scope, String(at.at(-1)), value, at);
   if (relation.discriminator !== undefined) {
     // Polymorphic BelongsTo (specs/polymorphic-relations.md): the filter is
     // over the members' common keys, compiled per arm and gated on the
@@ -1363,7 +1598,7 @@ function relationPredicate(
     const anyArm = sql`(${joinFragments(ctx, arms, ' or ')})`;
     return value === null ? sql`not ${anyArm}` : anyArm;
   }
-  if (relation.kind === 'hasMany' || relation.kind === 'hasManyThrough') {
+  if (many) {
     const preds: Fragment[] = [];
     for (
       const [key, inner] of Object.entries(
@@ -1401,7 +1636,14 @@ function relationPredicate(
           ),
         );
       } else if (key === '_count') {
-        preds.push(countRelation(ctx, scope, relation, inner, innerAt));
+        const count = countRelation(ctx, scope, relation, inner, innerAt);
+        if (count !== undefined) preds.push(count);
+      } else if (
+        key === '_avg' || key === '_sum' || key === '_min' || key === '_max'
+      ) {
+        preds.push(
+          ...aggregateRelation(ctx, scope, relation, key, inner, innerAt),
+        );
       } else {
         throw new CosmoError(`cosmo: unknown relation filter '${key}'`);
       }

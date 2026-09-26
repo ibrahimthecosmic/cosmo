@@ -1,8 +1,8 @@
 # Relation aggregates — `_avg` / `_sum` / `_min` / `_max` over a list relation
 
-Status: **specified 2026-09-26** (backlog B102) — not built. One stage (§
-Delivery). The user's decisions are recorded in § Decisions; the type sketch in
-§ Types was probed against `tests/models.ts` and measured (§ Type cost).
+Status: **built 2026-09-26** (backlog B102), one stage (§ Delivery). The user's
+decisions are recorded in § Decisions; the type sketch in § Types landed as
+written. § Build notes lists what the build found beyond the spec.
 
 ## Overview
 
@@ -667,6 +667,31 @@ gated as `CLAUDE.md` "How work lands here" says: `deno task check`,
        live e2e streaming gate).
 6. **Docs and spec sync**: § Interactions. Then the `plans/backlog.md` B102
    entry and `specs/README.md` status.
+
+## Build notes (2026-09-26)
+
+- **`aggregateRows`** takes a `select` callback rather than returning
+  `{ source, preds, target }`: the i18n lateral is decided after the select list
+  reads its column, so the helper builds the whole subquery. The `orderBy` keys
+  call it too, with an empty rows clause.
+- **`minMaxOnly` lets `opaque` through**, as `numericOnly` does: cosmo does not
+  know the type, so the database judges it. The refused set is uuid, boolean,
+  json, bytes, ranges, geo, tsvector, vector and lists.
+- **The JSON transport's `_min` / `_max`** took `max(x::text)` for bigint and
+  decimal columns (valueExpr's text form, aggregated), which is lexicographic;
+  `aggValue` now takes `max(x)::text`. Opaque columns keep their text form
+  inside the aggregate, as before.
+- **A float8 aggregate compares through `FLOAT_COLUMN`** (`pgType` float8):
+  `NUMBER_COLUMN`'s int8 made `in: [1.5]` against an `_avg` cast to `int8[]` and
+  fail — in `having` too, before this.
+- **A `having` reference to `_min.<json column>`** keeps its reference message
+  ("which has no comparison class"): `refs.ts` checks the class before the
+  aggregate is built, so `minMaxOnly` does not answer first.
+- **The unit pins** live in a new `tests/unit/relation_agg_test.ts` with its own
+  fixture (a decimal, a bigint, an enum, an interval, a translated column, a
+  uuid, custom columns and a through relation on one owner), rather than in
+  `where_test.ts`, whose fixture has none of the decimal / translated targets.
+- **A polymorphic `BelongsTo`** gets the to-one refusal like any to-one.
 
 ## Deferred
 

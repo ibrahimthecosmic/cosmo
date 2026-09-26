@@ -192,11 +192,11 @@ unreachable by reference.
 
 ### Which row: `$ref`, `$outer`, `$root`
 
-| Key      | Starts from                                                                                                                                                                                                                        | Offered                                            |
-| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| `$ref`   | the row the condition is on                                                                                                                                                                                                        | every position that takes a reference              |
-| `$outer` | the row one level out: the row enclosing a relation filter (`some` / `every` / `none`, a to-one filter, each polymorphic arm, a relation `_count`'s inner `where`), or the parent row of an include's or `_count` select's `where` | inside those `where`s                              |
-| `$root`  | the row the enclosing `where` object filters at its **top level**: the query's own row for the query's `where`, the included row for an include's `where`, the counted row for a `_count` select's `where`                         | inside a relation filter (at the top it is `$ref`) |
+| Key      | Starts from                                                                                                                                                                                                                                       | Offered                                            |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `$ref`   | the row the condition is on                                                                                                                                                                                                                       | every position that takes a reference              |
+| `$outer` | the row one level out: the row enclosing a relation filter (`some` / `every` / `none`, a to-one filter, each polymorphic arm, a relation `_count`'s or aggregate's inner `where`), or the parent row of an include's or `_count` select's `where` | inside those `where`s                              |
+| `$root`  | the row the enclosing `where` object filters at its **top level**: the query's own row for the query's `where`, the included row for an include's `where`, the counted row for a `_count` select's `where`                                        | inside a relation filter (at the top it is `$ref`) |
 
 ```ts
 await client.post.findMany({
@@ -1135,7 +1135,7 @@ Each with what would reopen it:
   average" is
   `Category: { Products: { _avg: { price: { lt: { $root: 'price'
   } } } } }`):
-  its own spec; references make it worth writing. **Specified 2026-09-26** in
+  its own spec; references make it worth writing. **Built 2026-09-26** in
   [`relation-aggregates.md`](relation-aggregates.md) (B102), together with the
   same blocks in `orderBy`.
 - **`$outer` in an include's order operands** (comments ordered by distance from

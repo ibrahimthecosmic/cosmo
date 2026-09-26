@@ -39,6 +39,9 @@ import {
   type RuntimeModel,
 } from './schema.ts';
 import {
+  aggregateOf,
+  aggregateRows,
+  type ColumnAggregate,
   compileFieldCondition,
   compileWhere,
   geoExpr,
@@ -1022,6 +1025,15 @@ export function orderDirOf(value: unknown, at: Path): {
   return { dir: input.dir, nulls: input.nulls as 'first' | 'last' | undefined };
 }
 
+/** What a to-many relation's order object takes. */
+const RELATION_ORDER_KEYS: ReadonlySet<string> = new Set([
+  '_count',
+  '_avg',
+  '_sum',
+  '_min',
+  '_max',
+]);
+
 export function orderSuffix(item: { dir: string; nulls?: string }): string {
   return item.nulls === undefined
     ? item.dir
@@ -1094,44 +1106,74 @@ export function buildOrder(
       const many = relation.kind === 'hasMany' ||
         relation.kind === 'hasManyThrough';
       if (many) {
-        // A to-many relation has no single row to read a column from: the
-        // one thing it can be ordered by is how many rows it has.
-        const byCount = () => {
-          if (typeof value !== 'object' || value === null) return false;
-          const keys = Object.keys(value as Rec).filter((key) =>
+        // A to-many relation has no single row to read a column from: it
+        // orders by how many rows it has, or by an aggregate of one column
+        // (specs/relation-aggregates.md "orderBy"). Keys are sort keys in
+        // object order, and columns in key order within a block.
+        const keys = typeof value === 'object' && value !== null
+          ? Object.keys(value as Rec).filter((key) =>
             (value as Rec)[key] !== undefined
-          );
-          return keys.length === 1 && keys[0] === '_count';
-        };
-        if (!byCount()) {
+          )
+          : [];
+        const blocks = keys.map((key) => [key, (value as Rec)[key]] as const);
+        if (
+          keys.length === 0 ||
+          blocks.some(([key, block]) =>
+            !RELATION_ORDER_KEYS.has(key) ||
+            (key !== '_count' &&
+              (typeof block !== 'object' || block === null ||
+                Array.isArray(block)))
+          )
+        ) {
           throw new CosmoError(
             `cosmo: \`${
               showPath([...at, prop])
-            }\` is a to-many relation — order by its size, \`{ ${prop}: { _count: 'asc' } }\`, got ${
+            }\` is a to-many relation — order by its size or an aggregate of one column, \`{ ${prop}: { _count: 'asc' } }\` / \`{ ${prop}: { _avg: { <column>: 'desc' } } }\`, got ${
               showValue(value)
             }`,
           );
         }
-        const { dir } = orderDirOf((value as Rec)._count, [
-          ...at,
-          prop,
-          '_count',
-        ]);
-        const { target, from, joined } = relationJoin(
-          ctx,
-          scope,
-          relation,
-          relation.target,
-        );
-        const preds: Fragment[] = [joined];
-        const softDelete = softDeletePredicate(ctx, target, {});
-        if (softDelete !== undefined) preds.push(softDelete);
-        items.push({
-          expr: sql`(select count(*) from ${from} where ${
-            joinFragments(ctx, preds, ' and ')
-          })`,
-          dir,
-        });
+        for (const [key, block] of blocks) {
+          if (key === '_count') {
+            const { dir } = orderDirOf(block, [...at, prop, '_count']);
+            items.push({
+              expr: aggregateRows(
+                ctx,
+                scope,
+                relation,
+                {},
+                [...at, prop, '_count'],
+                () => sql`count(*)`,
+              ),
+              dir,
+            });
+            continue;
+          }
+          for (const [name, entry] of Object.entries(block as Rec)) {
+            if (entry === undefined) continue;
+            const { dir, nulls } = orderDirOf(entry, [...at, prop, key, name]);
+            items.push({
+              // Live rows only: an order key has no rows clause.
+              expr: aggregateRows(
+                ctx,
+                scope,
+                relation,
+                {},
+                [...at, prop, key, name],
+                (target) =>
+                  aggregateOf(
+                    ctx,
+                    target,
+                    key as ColumnAggregate,
+                    name,
+                    [...at, prop, key],
+                  ).expr,
+              ),
+              dir,
+              nulls,
+            });
+          }
+        }
       } else {
         // to-one: recurse into the target's OrderBy; each leaf becomes a
         // correlated scalar subquery. A direction given here would recurse
