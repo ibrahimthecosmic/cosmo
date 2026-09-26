@@ -11,6 +11,7 @@ import {
   encodeTx,
   formatLsn,
   frameTables,
+  parseChange,
   parseFrame,
   parseLsn,
   type Parser,
@@ -261,6 +262,65 @@ test('wire: values parse as the driver would', () => {
     parseValue(parsers, 1009, '{a,b}'),
     ['a', 'b'],
     'an array parser takes the text without its leading brace',
+  );
+});
+
+test('wire: parseChange parses a raw change as the fork would have (B101)', () => {
+  const rel = relation('posts');
+  const abort: TransactionChange = { command: 'abort', xid: 2 };
+  assert(parseChange(abort, parsers) === abort, 'an abort passes as is');
+  const truncate: TransactionChange = {
+    command: 'truncate',
+    relations: [rel],
+    cascade: false,
+    restartIdentity: false,
+    xid: 1,
+  };
+  assert(parseChange(truncate, parsers) === truncate, 'a truncate passes');
+  assertEq(
+    parseChange({
+      command: 'insert',
+      row: { id: '7', title: 't', tags: '{a,b}' },
+      old: null,
+      relation: rel,
+      xid: 1,
+    } as TransactionChange, parsers),
+    {
+      command: 'insert',
+      row: { id: 7, title: 't', tags: ['a', 'b'] },
+      old: null,
+      relation: rel,
+      xid: 1,
+    },
+    'values parse by column OID',
+  );
+  assertEq(
+    parseChange({
+      command: 'update',
+      row: { id: '7', title: null, tags: undefined },
+      old: { id: '7', title: 'x', tags: '{a}' },
+      relation: rel,
+      xid: 1,
+    } as TransactionChange, parsers),
+    {
+      command: 'update',
+      row: { id: 7, title: null, tags: undefined },
+      old: { id: 7, title: 'x', tags: ['a'] },
+      relation: rel,
+      xid: 1,
+    },
+    'null and TOAST pass',
+  );
+  assertEq(
+    parseChange({
+      command: 'delete',
+      row: null,
+      old: null,
+      relation: rel,
+      xid: 1,
+    } as TransactionChange, parsers),
+    { command: 'delete', row: null, old: null, relation: rel, xid: 1 },
+    'a delete with no image (REPLICA IDENTITY NOTHING)',
   );
 });
 

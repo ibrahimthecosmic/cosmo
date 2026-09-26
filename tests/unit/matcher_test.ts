@@ -4,7 +4,7 @@
 // read-sets, level 3 equality predicates) applies only where the row images
 // prove it safe, and every unknowable value degrades to candidacy.
 import { test } from '../runtime.ts';
-import type { RelationInfo } from 'postgres';
+import type { RelationInfo, TransactionChange } from 'postgres';
 import { assertEq, SCHEMA } from './util.ts';
 import {
   buildTableInfos,
@@ -15,6 +15,12 @@ import {
   type WireRowChange,
 } from '../../src/client/matcher.ts';
 import type { EqPredicate } from '../../src/client/footprint.ts';
+import {
+  decodeTx,
+  parseChange,
+  type Parser,
+  type TxFrame,
+} from '../../src/client/wire.ts';
 import type { ColumnMeta } from '../../src/types/metadata.ts';
 
 type Rec = Record<string, unknown>;
@@ -555,7 +561,8 @@ test('matcher: level 2 proves a column unchanged only when its carrier loses not
   assertEq(unchanged('other', ['a'], ['a']), false, 'opaque array is doubt');
   assertEq(unchanged('other', { a: 'x' }, { a: 'x' }), false, 'opaque object');
 
-  // A Date keeps milliseconds only; the microsecond hole is B101.
+  // A parsed Date keeps milliseconds only: without wire text (a caller's
+  // instance, self-write images) a microsecond move stays hidden — B101.
   const at = '2026-09-26T10:00:00.123Z';
   assertEq(unchanged('at', new Date(at), new Date(at)), true, 'same instant');
   assertEq(
@@ -564,6 +571,132 @@ test('matcher: level 2 proves a column unchanged only when its carrier loses not
     'instant differs',
   );
   assertEq(unchanged('at', new Date(at), at), false, 'Date vs text');
+});
+
+test('matcher: level 2 compares the wire text a transport kept (B101)', () => {
+  // The direct stream (`parseChange` over `subscribe_raw` rows) and the
+  // relay's `tx` frames (`decodeTx`) both parse wire text themselves and keep
+  // an update's two texts beside its images: level 2 compares those, so a
+  // timestamp a microsecond apart is changed though its Dates are equal.
+  const col = (column: string, pgType: string, decode: string) =>
+    ({
+      column,
+      pgType,
+      decode,
+      nullable: true,
+      auto: false,
+      generated: false,
+    }) as ColumnMeta;
+  const metas = [
+    col('id', 'integer', 'number'),
+    col('at', 'timestamp with time zone', 'date'),
+    col('doc', 'jsonb', 'json'),
+    col('note', 'text', 'string'),
+  ];
+  const info: TableInfo = {
+    byDbColumn: new Map(metas.map((meta) => [meta.column, meta])),
+    metaFull: true,
+    warned: false,
+    publishable: true,
+  };
+  const types: Record<string, number> = { id: 23, at: 1184, doc: 3802 };
+  const columns = metas.map((meta) => ({
+    key: 1,
+    name: meta.column,
+    type: types[meta.column] ?? 25,
+    atttypmod: -1,
+  }));
+  const rel = { schema: 'public', table: 'things', columns, keys: columns };
+  const parsers: Record<number, Parser> = {
+    23: (text) => Number(text),
+    1184: (text) => new Date(text),
+    3802: (text) => JSON.parse(text),
+  };
+  const reader = (name: string) =>
+    regs([1, {
+      count: 'all',
+      place: 'all',
+      columns: new Set([name]),
+      eq: null,
+    }]);
+  const direct = (name: string, before: unknown, after: unknown) => {
+    const parsed = parseChange({
+      command: 'update',
+      row: { id: '1', [name]: after },
+      old: { id: '1', [name]: before },
+      relation: rel,
+      xid: 1,
+    } as TransactionChange, parsers) as WireRowChange;
+    return matchChange(reader(name), info, parsed, noWarn).length === 0;
+  };
+  const relayed = (name: string, before: unknown, after: unknown) => {
+    const index = columns.findIndex((column) => column.name === name);
+    const image = (value: unknown) =>
+      columns.map((_, at) => at === 0 ? '1' : at === index ? value : null);
+    const [parsed] = decodeTx({
+      t: 'tx',
+      xid: 1,
+      lsn: '0/1',
+      date: 0,
+      relations: {
+        '1': {
+          schema: 'public',
+          table: 'things',
+          keys: columns.map((column) => column.name),
+          columns: columns.map(({ name, type, atttypmod }) => ({
+            name,
+            type,
+            atttypmod,
+          })),
+        },
+      },
+      changes: [{
+        c: 'u',
+        r: '1',
+        xid: 1,
+        row: image(after) as string[],
+        old: image(before) as string[],
+        ...(after === undefined ? { unchanged: [index] } : {}),
+      }],
+    } as TxFrame, parsers) as WireRowChange[];
+    return matchChange(reader(name), info, parsed, noWarn).length === 0;
+  };
+
+  for (
+    const [path, unchanged] of [['direct', direct], ['relay', relayed]] as const
+  ) {
+    const at = '2026-09-26 10:00:00.123456+00';
+    const later = '2026-09-26 10:00:00.123457+00';
+    assertEq(unchanged('at', at, at), true, `${path}: same text`);
+    assertEq(unchanged('at', at, later), false, `${path}: a microsecond apart`);
+    // jsonb keeps a number's scale; the parse would merge 1.0 and 1.
+    assertEq(
+      unchanged('doc', '{"a": 1.0}', '{"a": 1.0}'),
+      true,
+      `${path}: jsonb`,
+    );
+    assertEq(
+      unchanged('doc', '{"a": 1.0}', '{"a": 1}'),
+      false,
+      `${path}: scale`,
+    );
+    assertEq(unchanged('note', null, null), true, `${path}: null to null`);
+    assertEq(unchanged('note', null, 'x'), false, `${path}: null to text`);
+    assertEq(unchanged('note', 'x', undefined), false, `${path}: TOASTed`);
+  }
+  // Nothing kept (a caller's instance parses in the fork; self-write rows):
+  // the parsed carriers decide, and a Date still merges the microsecond.
+  const both = new Date('2026-09-26T10:00:00.123Z');
+  assertEq(
+    matchChange(
+      reader('at'),
+      info,
+      change('update', rel, { id: 1, at: both }, { id: 1, at: new Date(both) }),
+      noWarn,
+    ).length,
+    0,
+    'parsed carriers: millisecond compare',
+  );
 });
 
 test('matcher: level 2 never applies without a complete old image', () => {

@@ -70,7 +70,8 @@ on:
   `{ command: insert|update|delete, row, old, relation, xid }`, plus `truncate`
   (with `relations`) and subtransaction `abort` markers; `relation` carries
   schema/table/columns/replica-identity keys, and values arrive parsed by the
-  driver's own parsers.
+  driver's own parsers — or, under `subscribe_raw`, as their text, for the
+  consumer to parse (see "Wire text").
 - Iterator end = COMMIT; iterator rejection = whole-transaction abort or
   connection loss. Streamed transactions (> `logical_decoding_work_mem`) yield
   changes **before** commit is known.
@@ -102,6 +103,21 @@ alongside whatever changes the app still matches for itself, and they merge into
 one per-transaction buffer. That is opt-in, and it changes nothing below this
 seam either — the marks a relay produces are the marks this engine's own matcher
 would have produced from the same transaction, because it is the same matcher.
+
+### Wire text
+
+An instance cosmo builds streams with the fork's `subscribe_raw`: values arrive
+as pgoutput text, and the direct transport parses them itself
+(`wire.ts#parseChange`) through the instance's own `options.parsers` — the
+function the fork would have called, so the engine sees the same values; the
+relay path already worked this way on both of its sides. What that buys is the
+text itself: an update's two images keep theirs beside the parsed rows, and
+level 2 compares it (backlog B101). Only updates keep text, and only while the
+change lives (a weak map keyed by the old image). A caller's own `Sql` is left
+alone — `subscribe_raw` changes the whole stream, subscribers of its own
+included — so on one the fork parses and level 2 compares carriers, a `Date` to
+the millisecond. Pin: `precision_test.ts` (a `timestamptz` moved by 100 µs on a
+FULL table leaves a `gt` result; without raw text it never refreshed).
 
 ### The publication name
 
@@ -213,15 +229,22 @@ table's level-1 set, then narrowed **only when narrowing is provably safe**:
      publication with `publish_generated_columns = stored` (backlog B82). The
      same rule holds for the count and placement sets below — a query ordered
      by, or counting over, an unstreamed column is never proved unmoved.
-     "Verifiably unchanged" is a change test on the two decoded images, not the
-     level-3 equality key (which may merge distinct values — a numeric through
-     `Number` — and so would under-invalidate here): equal text is one value in
-     every family the driver leaves unparsed (numeric, int8, ranges, geometry,
-     vectors, intervals, opaque), numbers only in the number families, bytes and
-     lists element by element, `jsonb` structurally with its numbers doubtful (a
-     JSON parse loses `1.0` vs `1`), and a parsed `json` never (backlog B100). A
-     `Date` compares to the millisecond, which hides a microsecond move (backlog
-     B101).
+     "Verifiably unchanged" is a change test on the two images, not the level-3
+     equality key (which may merge distinct values — a numeric through `Number`
+     — and so would under-invalidate here). Where the transport kept the images'
+     **wire text** — the direct stream of an instance cosmo built, and the relay
+     in both modes (see "Wire text" below) — it compares that: equal output text
+     is one value in every family, and anything else is changed. That is exact
+     where a parsed carrier is not: a `Date` keeps milliseconds only, so a
+     `timestamptz` moved by a microsecond parsed to equal images and a
+     sub-millisecond `gt` went stale (backlog B101); a JSON parse merges
+     `jsonb`'s `1.0` and `1`. Without text (a caller's own instance, self-write
+     images) it compares the decoded carriers: equal text in every family the
+     driver leaves unparsed (numeric, int8, ranges, geometry, vectors,
+     intervals, opaque), numbers only in the number families, bytes and lists
+     element by element, `jsonb` structurally with its numbers doubtful, a
+     parsed `json` never (backlog B100), and a `Date` to the millisecond — the
+     one residual hole, closed wherever text is available.
 4. **Truncate** — all subscriptions on every listed relation.
 
 Metadata's recorded `replicaIdentity` (per `metadata.md`, from `pull`) selects

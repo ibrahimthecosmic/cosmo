@@ -8,6 +8,7 @@
 import type { ColumnInfo, RelationInfo, TransactionChange } from 'postgres';
 import type { WireMembershipDelta, WireRegistration } from './registration.ts';
 import { parseLsn } from './replicas.ts';
+import { keepText } from './matcher.ts';
 
 export { parseLsn };
 
@@ -471,25 +472,76 @@ export function parseValue(
   return parser.array === true ? parser(text.slice(1)) : parser(text);
 }
 
+/** One raw (`subscribe_raw`) row, keyed by column name, parsed through
+ * `parsers`: null and undefined (an unchanged TOASTed column) pass. */
+function parseRow(
+  parsers: Readonly<Record<number, Parser>>,
+  relation: RelationInfo,
+  row: Readonly<Record<string, unknown>>,
+): RawRow {
+  const out: RawRow = {};
+  for (const column of relation.columns) {
+    const value = row[column.name];
+    out[column.name] = typeof value === 'string'
+      ? parseValue(parsers, column.type, value)
+      : value;
+  }
+  return out;
+}
+
+/** A raw change as the fork delivers it without `subscribe_raw`, values
+ * parsed through `parsers` — the one decode both the direct stream and the
+ * relay's own matching run. An update's two images keep their wire text
+ * beside (`matcher.ts#keepText`, backlog B101). */
+export function parseChange(
+  change: TransactionChange,
+  parsers: Readonly<Record<number, Parser>>,
+): TransactionChange {
+  if (change.command === 'abort' || change.command === 'truncate') {
+    return change;
+  }
+  const { relation } = change;
+  const row = change.row === null
+    ? null
+    : parseRow(parsers, relation, change.row);
+  const old = change.old === null
+    ? null
+    : parseRow(parsers, relation, change.old);
+  if (old !== null && row !== null) keepText(old, change.old!, change.row!);
+  return { ...change, row, old } as TransactionChange;
+}
+
+/** `parseChange` over a transaction's change iterable, lazily — the fork's
+ * backpressure and the consumer's ack still ride the one iteration. */
+export async function* parseChanges(
+  changes: AsyncIterable<TransactionChange>,
+  parsers: Readonly<Record<number, Parser>>,
+): AsyncIterable<TransactionChange> {
+  for await (const change of changes) yield parseChange(change, parsers);
+}
+
 function decodeRow(
   parsers: Readonly<Record<number, Parser>>,
   relation: RelationInfo,
   row: readonly WireValue[],
   unchanged: readonly number[] | undefined,
-): RawRow {
-  const out: RawRow = {};
+): { parsed: RawRow; text: Record<string, WireValue | undefined> } {
+  const parsed: RawRow = {};
+  const text: Record<string, WireValue | undefined> = {};
   const toasted = unchanged === undefined ? undefined : new Set(unchanged);
   relation.columns.forEach((column, index) => {
     if (toasted?.has(index)) {
-      out[column.name] = undefined;
+      parsed[column.name] = undefined;
+      text[column.name] = undefined;
       return;
     }
     const value = row[index];
-    out[column.name] = value === null
+    text[column.name] = value;
+    parsed[column.name] = value === null
       ? null
       : parseValue(parsers, column.type, value);
   });
-  return out;
+  return { parsed, text };
 }
 
 /** The fork's `TransactionChange` shapes back out of a frame, values parsed
@@ -557,7 +609,7 @@ export function decodeTx(
         const rel = relation(change.r);
         out.push({
           command: 'insert',
-          row: decodeRow(parsers, rel, change.row, change.unchanged),
+          row: decodeRow(parsers, rel, change.row, change.unchanged).parsed,
           old: null,
           relation: rel,
           xid: change.xid,
@@ -566,12 +618,16 @@ export function decodeTx(
       }
       case 'u': {
         const rel = relation(change.r);
+        const row = decodeRow(parsers, rel, change.row, change.unchanged);
+        const old = change.old === null
+          ? null
+          : decodeRow(parsers, rel, change.old, undefined);
+        // Level 2 compares the images' wire text (backlog B101).
+        if (old !== null) keepText(old.parsed, old.text, row.text);
         out.push({
           command: 'update',
-          row: decodeRow(parsers, rel, change.row, change.unchanged),
-          old: change.old === null
-            ? null
-            : decodeRow(parsers, rel, change.old, undefined),
+          row: row.parsed,
+          old: old === null ? null : old.parsed,
           relation: rel,
           xid: change.xid,
         });
@@ -583,7 +639,7 @@ export function decodeTx(
           command: 'delete',
           row: change.old === null
             ? null
-            : decodeRow(parsers, rel, change.old, undefined),
+            : decodeRow(parsers, rel, change.old, undefined).parsed,
           old: null,
           relation: rel,
           xid: change.xid,

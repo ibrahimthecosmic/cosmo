@@ -182,24 +182,38 @@ comes after the milestones.
   (≈890 → ≈430 ns), exact text being cheaper than `Number`/`BigInt` parsing.
   Spec: `subscriptions.md` "Update", level 2.
 
-### B101 — level 2 compares a `Date` to the millisecond (found 2026-09-26)
+### B101 — level 2 compared a `Date` to the millisecond (found and landed 2026-09-26)
 
 - **Seen:** designing B100. The driver parses `timestamp` / `timestamptz` into a
-  JS `Date`, dropping microseconds; level 2 compares the two images'
-  `getTime()`. An update that moves a timestamp by less than a millisecond is
+  JS `Date`, dropping microseconds; level 2 compared the two images'
+  `getTime()`. An update that moved a timestamp by less than a millisecond was
   "verifiably unchanged", so a subscription filtering on it at sub-ms
   granularity (`gt` a value between the two), or ordering by it with a tie at
-  the millisecond, is dropped though its result may move: under-invalidation.
-  Pre-existing (the old `normalizeEq` compare did the same); kept in B100 by
-  decision, since treating every timestamp as changed would mark every
-  `created_at` reader on every FULL update.
-- **Candidate fix:** compare the wire text, not the parsed carrier. The relay
-  already has the text before `parseRow`; the app's direct path gets values from
-  the fork already parsed, so the fork would have to hand the raw text beside
-  the parsed value for the date OIDs (1114/1184), or the engine subscribes
-  `subscribe_raw` and parses itself as the relay path does. Either also lets
-  `jsonb` numbers compare exactly. Pin: a unit case with two images 1 µs apart,
-  and a live e2e with a sub-ms `gt` filter.
+  the millisecond, was dropped though its result moved: under-invalidation.
+  Pre-existing (the old `normalizeEq` compare did the same).
+- **Landed:** level 2 compares the images' **wire text** wherever the transport
+  has it — exact in every family, and it also stops a JSON parse merging
+  `jsonb`'s `1.0` and `1`. An instance cosmo builds now streams with the fork's
+  `subscribe_raw` and the direct transport parses the text itself
+  (`wire.ts#parseChange`, through the instance's own `options.parsers`), so the
+  engine sees the same values as before; the relay's own matching now shares
+  that function instead of its private `parseRow`, and the app's `decodeTx`
+  keeps the frame text of an update. An update's two texts sit in a weak map
+  keyed by its old image (`matcher.ts#keepText`); level 2 reads them first and
+  falls back to B100's `sameImage` when there are none. No fork change was
+  needed. Left as it was, by design: a caller's own `Sql` (raw mode changes the
+  whole stream, their subscribers' included — its `Date`s still compare to the
+  millisecond) and self-write images, which are jsonb (their timestamps are
+  already full-precision strings; a `numeric` / `int8` there goes through a JSON
+  number, so a scale-only or beyond-double change can be missed by the fast
+  path. That only delays the refresh: the replicated copy still marks,
+  `subscription-selfwrite.md` "No suppression"). Pins: `matcher_test.ts` "level
+  2 compares the wire text a transport kept" (direct and relay decodes, a µs
+  apart, jsonb scale, null, TOAST; fails with the text read disabled) and a new
+  e2e, `precision_test.ts`: a `timestamptz` moved 100 µs back onto a `gt`
+  boundary on a FULL table leaves the result, and a write to another column
+  never marks it (with `subscribe_raw` off it never refreshed). Spec:
+  `subscriptions.md` "Wire text" and "Update", level 2.
 
 ## Future-work sections, closed out (assessment 2026-09-25)
 
