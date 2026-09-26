@@ -172,6 +172,26 @@ function sideMatches(
   return true;
 }
 
+/** One image's wire text, keyed by column name: pgoutput's text form, null
+ * for SQL NULL, undefined for an unchanged TOASTed column. */
+export type TextRow = Readonly<Record<string, unknown>>;
+
+/** The wire text of an update's two images, keyed by its old-image object
+ * (backlog B101). The transports that parse wire text themselves — the
+ * direct stream under `subscribe_raw`, the relay's `tx` frames and its own
+ * matching — record it here; level 2 then compares text, which is exact in
+ * every family: a parsed `Date` keeps milliseconds only, and a JSON parse
+ * merges numbers `jsonb` keeps apart. Images without it (self-write rows, a
+ * caller's postgres() instance that parses in the fork) fall back to
+ * `sameImage`. Weak, so it lives exactly as long as the change does. */
+const imageTexts = new WeakMap<object, { before: TextRow; after: TextRow }>();
+
+/** Keep `before` / `after` as the wire text of the update whose parsed old
+ * image is `old`. */
+export function keepText(old: object, before: TextRow, after: TextRow): void {
+  imageTexts.set(old, { before, after });
+}
+
 /** Whether a column's value verifiably changed between the two images;
  * unknown (TOAST, unmapped column, a carrier that may hide a difference)
  * counts as changed. */
@@ -384,8 +404,16 @@ export function matchChange(
     change.old !== null && change.row !== null
   ) {
     changed = new Set();
+    // Equal wire text is one value; anything else — a differing text, an
+    // unchanged TOASTed column (undefined) — counts as changed.
+    const texts = imageTexts.get(change.old);
     for (const { name } of relation.columns) {
-      if (valueChanged(info, name, change.old[name], change.row[name])) {
+      if (
+        texts !== undefined
+          ? texts.before[name] === undefined ||
+            texts.before[name] !== texts.after[name]
+          : valueChanged(info, name, change.old[name], change.row[name])
+      ) {
         changed.add(name);
       }
     }

@@ -13,7 +13,7 @@ import type {
 } from 'postgres';
 import { CosmoError } from './errors.ts';
 import type { WireRegistration } from './registration.ts';
-import type { WireMark } from './wire.ts';
+import { parseChanges, type Parser, type WireMark } from './wire.ts';
 
 /** What a transport calls back into. */
 export interface TransportSink {
@@ -149,9 +149,20 @@ export class DirectTransport implements Transport {
     // discipline"): consume() places every stale mark before it resolves,
     // so a durable slot never advances past a transaction we have not
     // marked. Nothing else is needed for that guarantee.
+    // An instance cosmo built streams raw text (`subscribe_raw`) and parses
+    // it here, so level 2 can compare the images' wire text (backlog B101);
+    // a caller's instance parses in the fork and compares parsed carriers.
+    const options = this.sql.options as unknown as {
+      subscribe_raw: boolean;
+      parsers: Readonly<Record<number, Parser>>;
+    };
+    const parse = options.subscribe_raw
+      ? (changes: AsyncIterable<TransactionChange>) =>
+        parseChanges(changes, options.parsers)
+      : (changes: AsyncIterable<TransactionChange>) => changes;
     const handle = await this.sql.subscribe(
       'transaction',
-      (changes, info) => sink.consume(changes, info),
+      (changes, info) => sink.consume(parse(changes), info),
       (info) => sink.subscribed(info),
       (error) => sink.lost(error),
       slot === null ? undefined : { slot },

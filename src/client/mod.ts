@@ -325,6 +325,9 @@ export function createClient<
           // subscribers of its own, and this narrows the whole stream.
           subscribe_tables: (schema: string, table: string) =>
             transport.engine!.watches(tableKey(schema, table)),
+          // Text in, parsed by the transport through this instance's own
+          // parsers: level 2 compares the wire text (backlog B101).
+          subscribe_raw: true,
         }
         : {},
     );

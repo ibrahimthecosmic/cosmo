@@ -21,7 +21,7 @@ import { TableTrie } from '../client/trie.ts';
 import type { DecodedTableReg, WireTableReg } from '../client/registration.ts';
 import { floorEntry, registrationKey } from '../client/registration.ts';
 import type { WireMark } from '../client/wire.ts';
-import { type Parser, parseValue } from '../client/wire.ts';
+import { parseChange, type Parser } from '../client/wire.ts';
 
 /** One deduplicated registration on one table: the trie holds its `id`, and
  * `members` are the (connection, subscription) pairs behind it. A dynamic
@@ -110,8 +110,6 @@ export interface MatchCounters {
   deltas: number;
   resends: number;
 }
-
-type ParsedRow = Record<string, unknown>;
 
 export class MatchRegistry {
   private readonly tables = new Map<string, TableState>();
@@ -415,24 +413,6 @@ export class MatchRegistry {
     return info;
   }
 
-  /** Wire text → the values `matchChange` compares, through the driver's
-   * own parser for the column's OID — the same function the app's transport
-   * uses, so both sides canonicalize identically. */
-  private parseRow(
-    relation: RelationInfo,
-    row: Record<string, unknown> | null,
-  ): ParsedRow | null {
-    if (row === null) return null;
-    const out: ParsedRow = {};
-    for (const column of relation.columns) {
-      const value = row[column.name];
-      out[column.name] = typeof value === 'string'
-        ? parseValue(this.parsers, column.type, value)
-        : value;
-    }
-    return out;
-  }
-
   /** Match one committed transaction. Returns the marks (and the rows-mode
    * changes) for every connection the transaction concerns; connections it
    * does not concern are absent. */
@@ -535,13 +515,11 @@ export class MatchRegistry {
       if (state === undefined || state.byId.size === 0) continue;
       this.counters.matched++;
       const info = this.infoFor(state, change.relation);
-      const parsed: WireRowChange = {
-        command: change.command,
-        row: this.parseRow(change.relation, change.row),
-        old: this.parseRow(change.relation, change.old),
-        relation: change.relation,
-        xid: change.xid,
-      };
+      // Wire text → the values `matchChange` compares, through the driver's
+      // own parser for the column's OID — the same function the app's
+      // transport uses, so both sides canonicalize identically; an update
+      // keeps its text for level 2 (backlog B101).
+      const parsed = parseChange(change, this.parsers) as WireRowChange;
       const neutral = new Set<number>();
       const keyed = new Map<number, string>();
       const ids = matchChange(
