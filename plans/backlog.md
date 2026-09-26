@@ -10,6 +10,29 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Relation aggregates (requested 2026-09-26)
+
+### B102 — a relation filter cannot test what its rows add up to (specified 2026-09-26, open)
+
+- **Seen:** `column-refs.md` § Deferred ("relation aggregate filters — its own
+  spec; references make it worth writing"), picked as the next item after
+  B99–B101. "Products priced above their category's average" or "authors who
+  have not published in a year" is `where.$sql` today: no statement cache, a
+  footprint widened to every column, nothing checked.
+- **Spec:** [`specs/relation-aggregates.md`](../specs/relation-aggregates.md).
+  `_avg` / `_sum` / `_min` / `_max` beside `_count` in a list relation's filter.
+  Each block maps a related column to that column's operator object (`having`'s
+  blocks with the owner's reference kit) plus a rows clause (`where`,
+  soft-delete flags). The same blocks work in `orderBy` with `nulls`. User
+  decisions: filters + `orderBy` (projection deferred), the rows clause inside
+  the operator object, and SQL `NULL` for empty relations in all four blocks.
+- **Found while specifying:** `_count: { gt, lt }` renders its subquery once per
+  operator (two SubPlans). The spec moves the condition into the subquery's
+  select list for all five blocks. A plain-JS `_min` over a uuid column in
+  `aggregate()` / `groupBy` reaches Postgres as a bare `42883`; the shared
+  `minMaxOnly` refuses it by name.
+- **Build:** one stage on branch `relation-aggregates` (spec § Delivery).
+
 ## Column references (requested 2026-09-25)
 
 ### B99 — a filter cannot compare two columns (landed 2026-09-26, five stages)

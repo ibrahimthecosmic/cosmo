@@ -1135,6 +1135,8 @@ Each with what would reopen it:
   average" is
   `Category: { Products: { _avg: { price: { lt: { $root: 'price'
   } } } } }`):
-  its own spec; references make it worth writing.
+  its own spec; references make it worth writing. **Specified 2026-09-26** in
+  [`relation-aggregates.md`](relation-aggregates.md) (B102), together with the
+  same blocks in `orderBy`.
 - **`$outer` in an include's order operands** (comments ordered by distance from
   their post's location): a request.
