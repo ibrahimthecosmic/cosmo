@@ -592,8 +592,14 @@ function buildProjection(
       const pairs = count.entries.map((entry) =>
         sql`${constant(entry.name)}::text, ${entry.expr}`
       );
+      // A `_count` that counts nothing (`{ select: {} }`, or `true` on a
+      // model with no list relation) is `{}`, as it is natively (B114).
       projection.items.push(
-        sql`'_count', jsonb_build_object(${joinFragments(ctx, pairs, ', ')})`,
+        pairs.length === 0
+          ? sql`'_count', jsonb_build_object()`
+          : sql`'_count', jsonb_build_object(${
+            joinFragments(ctx, pairs, ', ')
+          })`,
       );
       projection.plan.props['_count'] = {
         kind: 'count',

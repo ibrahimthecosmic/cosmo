@@ -21,6 +21,11 @@
   condition now compiles to its constant, in `findMany`, `count`, `aggregate`
   and `groupBy`. An empty `in` / `notIn` list elsewhere folds with the
   conditions beside it too, so `{ a: { in: [] }, b: 1 }` renders `where false`.
+- **A `_count` that counts nothing** (B114). `_count: { select: {} }` inside an
+  embed, or `_count: true` on a model with no list relations, threw
+  `cosmo: internal: joinFragments over an empty list`. So did either shape at
+  the top of a live query. It is now `{}` everywhere, as it already was at the
+  top of a plain read.
 
 ## v0.12.0 — 2026-09-27
 

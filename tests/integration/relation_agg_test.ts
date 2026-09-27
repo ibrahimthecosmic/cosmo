@@ -613,6 +613,55 @@ test('relation aggregates in where and orderBy', async (t) => {
             sub.destroy();
           },
         );
+
+        await t.step(
+          'a _count that counts nothing is {} everywhere, live too (B114)',
+          async () => {
+            await admin`insert into counters default values`;
+            const counters = { include: { _count: true } };
+            const embed = {
+              where: { id: 1 },
+              select: {
+                id: true,
+                Articles: {
+                  where: { id: 1 },
+                  select: { id: true, _count: { select: {} } },
+                },
+              },
+            };
+            const embedRows = [{ id: 1, Articles: [{ id: 1, _count: {} }] }];
+            const [counter] = await client.counter.findMany(counters);
+            assertSame(counter._count, {}, 'no list relation, top level');
+            assertSame(
+              await client.user.findMany(embed),
+              embedRows,
+              'select: {} in an embed',
+            );
+            const first = async (query: Loose) => {
+              const sub = client[query.model].findMany({
+                ...query.args,
+                subscribe: true,
+              });
+              const got: Loose[] = [];
+              sub.on('data', (event: Loose) => got.push(event.data));
+              sub.on('error', (error: Loose) => got.push(error));
+              for (let n = 0; got.length === 0; n++) {
+                assert(n < 200, 'no initial data');
+                await sleep(50);
+              }
+              sub.destroy();
+              if (got[0] instanceof Error) throw got[0];
+              return got[0];
+            };
+            const live = await first({ model: 'counter', args: counters });
+            assertSame(live[0]._count, {}, 'live, top level');
+            assertSame(
+              await first({ model: 'user', args: embed }),
+              embedRows,
+              'live, in an embed',
+            );
+          },
+        );
       } finally {
         await client.$disconnect();
         await admin.end();
