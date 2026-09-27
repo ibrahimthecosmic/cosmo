@@ -203,7 +203,8 @@ export function decoderFor(
 /** How one result property decodes. `value`: a projected column under
  * `alias`; `row`: a relation lateral's jsonb (object per row, or array via
  * jsonb_agg); `count`: the `_count` pseudo-field assembled from per-relation
- * scalar aliases. */
+ * scalar aliases; `aggregate`: one relation-aggregate block (`_avg`, …),
+ * relation → column → value (specs/relation-aggregates.md "Projection"). */
 export type PropPlan =
   | {
     kind: 'value';
@@ -220,6 +221,14 @@ export type PropPlan =
     kind: 'count';
     alias?: never;
     entries: { name: string; alias: string }[];
+  }
+  | {
+    kind: 'aggregate';
+    alias?: never;
+    relations: {
+      name: string;
+      entries: { name: string; alias: string; decode: Decoder | undefined }[];
+    }[];
   };
 
 /** Custom app-resolver execution at one row level
@@ -309,6 +318,27 @@ function decodeValue(
     : value;
 }
 
+/** One relation-aggregate block: relation → column → decoded value. `read`
+ * finds a cell — by its own alias in a native row, under its relation in a
+ * JSON level's object. */
+function aggregates(
+  plan: Extract<PropPlan, { kind: 'aggregate' }>,
+  read: (relation: string, alias: string) => unknown,
+): Record<string, Record<string, unknown>> {
+  const block: Record<string, Record<string, unknown>> = {};
+  for (const relation of plan.relations) {
+    const values: Record<string, unknown> = {};
+    for (const entry of relation.entries) {
+      const value = read(relation.name, entry.alias);
+      values[entry.name] = entry.decode === undefined
+        ? value
+        : entry.decode(value);
+    }
+    block[relation.name] = values;
+  }
+  return block;
+}
+
 function decodeJsonValue(
   plan: PropPlan,
   value: unknown,
@@ -325,9 +355,15 @@ function decodeJsonValue(
       ? null
       : decodeJsonRow(plan.row, value as Record<string, unknown>, copy);
   }
+  const source = value as Record<string, unknown>;
+  if (plan.kind === 'aggregate') {
+    return aggregates(
+      plan,
+      (relation, alias) => (source[relation] as Record<string, unknown>)[alias],
+    );
+  }
   // kind === 'count': nested _count rides a pre-built jsonb object of
   // bigint counts, which jsonb carries as exact numbers.
-  const source = value as Record<string, unknown>;
   const counts: Record<string, number> = {};
   for (const entry of plan.entries) {
     counts[entry.name] = Number(source[entry.alias]);
@@ -369,6 +405,8 @@ export function decodeRow(
       row[prop] = decodeValue(propPlan, source[propPlan.alias], copy);
     } else if (propPlan.kind === 'row') {
       row[prop] = decodeJsonValue(propPlan, source[propPlan.alias], copy);
+    } else if (propPlan.kind === 'aggregate') {
+      row[prop] = aggregates(propPlan, (_, alias) => source[alias]);
     } else {
       const counts: Record<string, number> = {};
       for (const entry of propPlan.entries) {

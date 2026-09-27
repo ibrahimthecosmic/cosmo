@@ -1,6 +1,7 @@
 // Relation aggregates unit suite (specs/relation-aggregates.md, backlog
-// B102): the SQL each `_avg` / `_sum` / `_min` / `_max` filter and order key
-// compiles to, the refusals, the footprint, the statement cache. Its own
+// B102, B103): the SQL each `_avg` / `_sum` / `_min` / `_max` filter, order
+// key and projected value compiles to, the refusals, the decode, the
+// footprint, the statement cache. Its own
 // fixture: a shop lists items (one column of each aggregate family, a
 // translated name, soft-deletable) and tags through a join table.
 import type { Fragment, Sql } from 'postgres';
@@ -9,13 +10,17 @@ import { assert, assertEq, assertSql, ctx, render, schemaFor } from './util.ts';
 import { compileWhere } from '../../src/client/where.ts';
 import { type Ctx, newScope } from '../../src/client/context.ts';
 import { compileFindMany, compileLiveList } from '../../src/client/compile.ts';
+import { decodeRow } from '../../src/client/decode.ts';
 import {
   compileAggregate,
   compileGroupBy,
   compileGroupByLive,
 } from '../../src/client/agg.ts';
 import { CosmoError } from '../../src/client/errors.ts';
-import type { Footprint } from '../../src/client/footprint.ts';
+import {
+  extractLiveEquality,
+  type Footprint,
+} from '../../src/client/footprint.ts';
 import type {
   ColumnMeta,
   CosmoMetadata,
@@ -577,4 +582,280 @@ test('relation aggregates: the shared expression fixes two aggregate() casts in 
     having.text.includes('avg("t0"."qty")::float8 = any($1::float8[])'),
     `float8 list: ${having.text}`,
   );
+});
+
+// ---------------------- projection (B103) ----------------------
+
+const lateral = (alias: string, list: string, target = 't1', extra = '') =>
+  `left join lateral (select ${list} from "public"."items" as "${target}" where "t0"."id" = "${target}"."shop_id"${extra}) as "${alias}" on true`;
+
+test('aggregate projection: the true picks of a relation share one lateral; a rows clause has its own', () => {
+  const { statement, plan } = compileFindMany(aggCtx(), modelOf('shop'), {
+    select: {
+      id: true,
+      _avg: {
+        select: {
+          items: { qty: true, price: { where: undefined }, sku: undefined },
+          tags: undefined,
+        },
+      },
+      _sum: {
+        select: {
+          items: {
+            views: true,
+            qty: { where: { sku: 'a' }, withDeleted: true },
+          },
+        },
+      },
+      _max: { select: { items: { addedAt: true }, tags: { weight: true } } },
+      _min: { select: { items: { status: {}, lead: undefined } } },
+    },
+  });
+  assertSql(
+    statement,
+    'select "t0"."id" as "id", "c2"."v0" as "__agg0", "c2"."v1" as "__agg1", ' +
+      '"c2"."v2" as "__agg2", "c4"."v0" as "__agg3", "c2"."v3" as "__agg4", ' +
+      '"c7"."v0" as "__agg5", "c2"."v4" as "__agg6" from "public"."shops" as "t0" ' +
+      lateral(
+        'c2',
+        'avg("t1"."qty")::float8 as "v0", avg("t1"."price") as "v1", sum("t1"."views") as "v2", max("t1"."added_at") as "v3", min("t1"."status") as "v4"',
+        't1',
+        ' and "t1"."deleted_at" is null',
+      ) + ' ' +
+      lateral(
+        'c4',
+        'sum("t3"."qty")::float8 as "v0"',
+        't3',
+        ' and "t3"."sku" = $1',
+      ) +
+      ' left join lateral (select max("t5"."weight") as "v0" from "public"."shop_tags" as "t6" ' +
+      'join "public"."tags" as "t5" on "t6"."tag_id" = "t5"."id" where "t0"."id" = "t6"."shop_id") as "c7" on true',
+    ['a'],
+    'native: one aliased value per cell, blocks and relations in query order',
+  );
+  // The native row: float8 numbers, a decimal string, a bigint sum as the
+  // numeric text Postgres returns for sum(int8), an empty relation's NULLs.
+  assertEq(
+    decodeRow(plan, {
+      id: 1,
+      __agg0: 2.5,
+      __agg1: '10.25',
+      __agg2: '9007199254740993',
+      __agg3: null,
+      __agg4: new Date(0),
+      __agg5: 4,
+      __agg6: 'new',
+    }),
+    {
+      id: 1,
+      _avg: { items: { qty: 2.5, price: '10.25' } },
+      _sum: { items: { views: 9007199254740993n, qty: null } },
+      _max: { items: { addedAt: new Date(0) }, tags: { weight: 4 } },
+      _min: { items: { status: 'new' } },
+    },
+    'decoded into block → relation → column',
+  );
+});
+
+test('aggregate projection: a nested level rides the JSON transport with exact text carriers', () => {
+  const { statement, plan } = compileFindMany(aggCtx(), modelOf('shop'), {
+    select: {
+      id: true,
+      owner: {
+        select: {
+          _sum: { select: { items: { views: true, price: true } } },
+          _min: { select: { items: { addedAt: { withDeleted: true } } } },
+        },
+      },
+    },
+  });
+  assertSql(
+    statement,
+    'select "t0"."id" as "id", "r6".v as "owner" from "public"."shops" as "t0" left join lateral ' +
+      '(select jsonb_build_object($1::text, jsonb_build_object($2::text, jsonb_build_object($3::text, "c3"."v0", $4::text, "c3"."v1")), ' +
+      '$5::text, jsonb_build_object($6::text, jsonb_build_object($7::text, "c5"."v0"))) as v from "public"."shops" as "t1" ' +
+      'left join lateral (select sum("t2"."views")::text as "v0", sum("t2"."price")::text as "v1" from "public"."items" as "t2" ' +
+      'where "t1"."id" = "t2"."shop_id" and "t2"."deleted_at" is null) as "c3" on true ' +
+      'left join lateral (select min("t4"."added_at") as "v0" from "public"."items" as "t4" where "t1"."id" = "t4"."shop_id") as "c5" on true ' +
+      'where "t0"."owner_id" = "t1"."id" limit 1) as "r6" on true',
+    ['_sum', 'items', 'views', 'price', '_min', 'items', 'addedAt'],
+    'json: the block is an object of relation objects',
+  );
+  assertEq(
+    decodeRow(plan, {
+      id: 1,
+      owner: {
+        _sum: { items: { views: '12', price: '3.50' } },
+        _min: { items: { addedAt: '1970-01-01T00:00:00+00:00' } },
+      },
+    }),
+    {
+      id: 1,
+      owner: {
+        _sum: { items: { views: 12n, price: '3.50' } },
+        _min: { items: { addedAt: new Date(0) } },
+      },
+    },
+    'the text carriers rehydrate; a JSON timestamp becomes a Date',
+  );
+});
+
+test('aggregate projection: a translated column reads through the lang chain', () => {
+  const text = render(
+    compileFindMany(aggCtx({ lang: 'de' }), modelOf('shop'), {
+      select: { _max: { select: { items: { name: true } } } },
+    }).statement,
+  ).text;
+  assert(
+    text.includes('max("t1_i18n"."name") as "v0"') &&
+      text.includes('left join lateral (select s.* from "public"."item_i18n"'),
+    `the i18n lateral rides the aggregate's lateral: ${text}`,
+  );
+});
+
+test('aggregate projection: refusals, before any SQL', () => {
+  const find = (select: Rec) => () =>
+    compileFindMany(aggCtx(), modelOf('shop'), { select });
+  refusal(
+    find({ _avg: true }),
+    'cosmo: shop: `select._avg` must be { select: { <relation>: { <column>: true } } }, got true (specs/relation-aggregates.md)',
+    'no true shorthand',
+  );
+  refusal(
+    () =>
+      compileFindMany(aggCtx(), modelOf('shop'), {
+        include: { _max: { select: { items: { qty: true } }, where: {} } },
+      }),
+    "cosmo: shop: `include._max` has no option 'where' — `_max` takes { select }",
+    'an option beside select',
+  );
+  refusal(
+    find({ _min: { select: { owner: { rating: true } } } }),
+    "cosmo: _min needs a list relation, got 'shop.owner'",
+    'a to-one relation',
+  );
+  refusal(
+    find({ _min: { select: { nope: { qty: true } } } }),
+    "cosmo: _min needs a list relation, got 'shop.nope'",
+    'an unknown relation',
+  );
+  refusal(
+    find({ _sum: { select: { items: true } } }),
+    'cosmo: shop: `select._sum.select.items` takes { <column>: true }, got true',
+    'a relation without columns',
+  );
+  refusal(
+    find({ _sum: { select: { items: { qty: false } } } }),
+    'cosmo: shop: `select._sum.select.items.qty` must be true or { where?, withDeleted?, onlyDeleted? }, got false (specs/relation-aggregates.md)',
+    'false is not a pick',
+  );
+  refusal(
+    find({ _sum: { select: { items: { qty: { wher: {} } } } } }),
+    "cosmo: shop: `select._sum.select.items.qty` has no option 'wher' (did you mean 'where'?) — an aggregated column takes true or where, withDeleted, onlyDeleted",
+    'an unknown rows-clause key',
+  );
+  refusal(
+    find({ _sum: { select: { items: { qty: { zzzzzz: 1 } } } } }),
+    "cosmo: shop: `select._sum.select.items.qty` has no option 'zzzzzz' — an aggregated column takes true or where, withDeleted, onlyDeleted",
+    'an unknown rows-clause key, nothing near it',
+  );
+  refusal(
+    find({ _avg: { select: { items: { sku: true } } } }),
+    'cosmo: item: `_avg.sku` needs a numeric column — it is string (specs/aggregates.md)',
+    'avg of text',
+  );
+  refusal(
+    find({ _max: { select: { items: { token: true } } } }),
+    'cosmo: item: `_max.token` needs a column Postgres can order — it is uuid (specs/relation-aggregates.md)',
+    'max of uuid',
+  );
+  refusal(
+    find({ _sum: { select: { items: { rank: true } } } }),
+    'cosmo: item: `select._sum.select.items.rank` is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
+    'a CustomSql column',
+  );
+  refusal(
+    find({ _max: { select: { items: { nope: true } } } }),
+    'cosmo: unknown column item.nope',
+    'an unknown column',
+  );
+});
+
+test('aggregate projection: count-neutral scopes; one beside its embed shares the scope (B92)', () => {
+  const alone: Footprint = new Map();
+  compileLiveList(aggCtx({ footprint: alone }), modelOf('shop'), {
+    select: {
+      id: true,
+      _avg: { select: { items: { qty: true } } },
+      _max: {
+        select: { items: { addedAt: true, views: { where: { sku: 'a' } } } },
+      },
+    },
+    pageSize: 10,
+  });
+  assertEq(countSets(alone), [
+    ['public.shops', { scopes: 1, count: [], columns: ['id'] }],
+    ['public.items', {
+      scopes: 2,
+      count: [],
+      columns: ['added_at', 'deleted_at', 'qty', 'shop_id', 'sku', 'views'],
+    }],
+  ], 'one scope per lateral, none of them deciding rows');
+  const embedded: Footprint = new Map();
+  const query = {
+    where: { id: 3 },
+    include: {
+      items: { pageSize: 3 },
+      _avg: {
+        select: { items: { qty: true, views: { where: { sku: 'a' } } } },
+      },
+    },
+    pageSize: 10,
+  };
+  compileLiveList(aggCtx({ footprint: embedded }), modelOf('shop'), query);
+  assertEq(
+    embedded.get('public.items')!.scopes,
+    1,
+    'the embed carries the one scope',
+  );
+  const equality = extractLiveEquality(SCHEMA, modelOf('shop'), query);
+  assertEq(
+    equality.get('public.items')?.map((p) => [p.column, [...p.keys]]),
+    [['shop_id', ['n:3']]],
+    "the pinned root propagates; the rows clause's where does not",
+  );
+  const unshared = extractLiveEquality(SCHEMA, modelOf('shop'), {
+    where: { id: 3 },
+    include: {
+      _avg: {
+        select: {
+          items: {
+            qty: true,
+            sku: undefined,
+            price: { where: undefined },
+            views: { where: { sku: 'a' } },
+          },
+          tags: undefined,
+        },
+      },
+    },
+  });
+  assertEq(
+    unshared.get('public.items'),
+    null,
+    'two laterals, two references: the floor',
+  );
+});
+
+test('aggregate projection: values are parameters, picks are shape', () => {
+  const text = (sku: string) =>
+    render(
+      compileFindMany(aggCtx(), modelOf('shop'), {
+        select: { _avg: { select: { items: { qty: { where: { sku } } } } } },
+      }).statement,
+    );
+  const a = text('a');
+  const b = text('b');
+  assertEq(a.text, b.text, 'one statement');
+  assertEq([a.params, b.params], [['a'], ['b']], 'the rows clause binds');
 });

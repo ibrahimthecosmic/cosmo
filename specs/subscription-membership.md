@@ -146,8 +146,9 @@ The proof the Decisions row deferred:
   set, so a change to them still marks.
 
 The rule, as built: a projected `_count` (in `select` / `include`, `true`
-included) of a relation the **same level also embeds** compiles its lateral
-without a scope of its own (`relationJoin`'s `countScope: false`, the
+included) — or a projected relation aggregate (`_avg`, `_max`, …, B103, every
+lateral of it) — of a relation the **same level also embeds** compiles its
+lateral without a scope of its own (`relationJoin`'s `countScope: false`, the
 polymorphic repeated-arm precedent), when the relation is a **direct `hasMany`**
 (`footprint.ts#sharesEmbedScope`). Not shared, and still floored when a second
 scope exists:

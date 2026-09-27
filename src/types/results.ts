@@ -102,6 +102,30 @@ type ResolveCount<Model, Arg> = Arg extends true
   : Arg extends { select: infer S } ? { [K in keyof S]: number }
   : never;
 
+// Relation aggregates (specs/relation-aggregates.md "Projection"): one value
+// per picked column, typed as `aggregate()` types it over a set that can be
+// empty — an empty relation, or one whose values are all NULL, is `null`.
+// `_avg` is a number (a Decimal column keeps its exact string carrier);
+// `_sum` keeps the column's width, `_min` / `_max` its type.
+type RelationAggBlock = '_avg' | '_sum' | '_min' | '_max';
+
+type RelationAggValue<Ref, K, Block> =
+  | (K extends keyof Ref
+    ? Block extends '_avg'
+      ? NonNullable<Ref[K]> extends DecimalTag ? string : number
+    : NonNullable<Unwrap<Ref[K]>>
+    : never)
+  | null;
+
+type ResolveAgg<Model, Block, Arg> = Arg extends { select: infer S } ? {
+    [R in keyof S]: R extends keyof Model
+      ? Model[R] extends Array<infer Ref>
+        ? { [K in keyof S[R]]: RelationAggValue<Ref, K, Block> }
+      : never
+      : never;
+  }
+  : never;
+
 export type SelectResult<
   Model,
   _Select extends Select<Model> | undefined = undefined,
@@ -109,6 +133,7 @@ export type SelectResult<
   : {
     [Key in keyof _Select]: Key extends '_count'
       ? ResolveCount<Model, _Select[Key]>
+      : Key extends RelationAggBlock ? ResolveAgg<Model, Key, _Select[Key]>
       : Key extends keyof Model ? Model[Key] extends Scalar ? Unwrap<Model[Key]>
         : ResolveRelation<Model[Key], _Select[Key]>
       : never;
@@ -117,6 +142,7 @@ export type SelectResult<
 export type IncludeResult<Model, _Include extends Include<Model>> = {
   [Key in keyof _Include]: Key extends '_count'
     ? ResolveCount<Model, _Include[Key]>
+    : Key extends RelationAggBlock ? ResolveAgg<Model, Key, _Include[Key]>
     : Key extends keyof Model ? ResolveRelation<Model[Key], _Include[Key]>
     : never;
 };

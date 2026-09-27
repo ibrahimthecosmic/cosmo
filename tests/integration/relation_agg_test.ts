@@ -1,9 +1,10 @@
-// Relation aggregates in where and orderBy (specs/relation-aggregates.md,
-// backlog B102) against the seeded fixture: each block, an empty relation
-// in neither P nor NOT P, the rows clause and soft-delete flags, a `$root`
-// comparison through a to-one hop, order keys with cursor paging across
-// NULLs and ties, and a live query that moves on an aggregated value and
-// never marks on a column it does not read.
+// Relation aggregates in where, orderBy and the projection
+// (specs/relation-aggregates.md, backlog B102 / B103) against the seeded
+// fixture: each block, an empty relation in neither P nor NOT P, the rows
+// clause and soft-delete flags, a `$root` comparison through a to-one hop,
+// order keys with cursor paging across NULLs and ties, projected values on
+// both transports, and live queries that move on an aggregated value and
+// never mark on a column they do not read.
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
@@ -114,7 +115,7 @@ test('relation aggregates in where and orderBy', async (t) => {
           assertSame(
             await users({ Articles: { _avg: { version: { gt: 1 } } } }),
             [1],
-            "user 1's articles average version 5/4",
+            "user 1's articles average version 6/4",
           );
           assertSame(
             await users({
@@ -315,6 +316,140 @@ test('relation aggregates in where and orderBy', async (t) => {
         );
 
         await t.step(
+          'projection: each block, exact carriers on both transports',
+          async () => {
+            const select = {
+              _avg: { select: { Articles: { version: true } } },
+              _sum: { select: { Payments: { fee: true, amount: true } } },
+              _min: {
+                select: {
+                  Comments: { createdAt: true },
+                  Articles: { title: true },
+                },
+              },
+              _max: {
+                select: { Articles: { version: { withDeleted: true } } },
+              },
+            };
+            // User 1: live articles at versions 1, 1, 3, 1 (the translated
+            // min is 'Hello' in en); payments 12.345 and a fee of 2^53 + 1.
+            // User 2: only a soft-deleted article (version 1), so its live
+            // aggregates are NULL.
+            const user1 = {
+              _avg: { Articles: { version: 1.5 } },
+              _sum: { Payments: { fee: 9007199254740993n, amount: '12.345' } },
+              _min: {
+                Comments: { createdAt: new Date('2026-01-11T00:00:00Z') },
+                Articles: { title: 'Hello' },
+              },
+              _max: { Articles: { version: 3 } },
+            };
+            const rows = await client.user.findMany({
+              orderBy: { id: 'asc' },
+              select: { id: true, ...select },
+            });
+            assertSame(rows, [{ id: 1, ...user1 }, {
+              id: 2,
+              _avg: { Articles: { version: null } },
+              _sum: { Payments: { fee: 1n, amount: '5' } },
+              _min: {
+                Comments: { createdAt: new Date('2026-01-10T00:00:00Z') },
+                Articles: { title: null },
+              },
+              _max: { Articles: { version: 1 } },
+            }], 'native: an empty relation is null; withDeleted reads it');
+            assertSame(
+              Object.keys(rows[0]._min),
+              ['Comments', 'Articles'],
+              'relations in the order the query named them',
+            );
+            assertSame(
+              await client.article.findMany({
+                where: { id: 1 },
+                select: { id: true, User: { select } },
+              }),
+              [{ id: 1, User: user1 }],
+              'json: the same values, the bigint sum exact past 2^53',
+            );
+            assertSame(
+              await client.user.findMany({
+                orderBy: { id: 'asc' },
+                select: { _min: { select: { Articles: { title: true } } } },
+                lang: 'bn',
+              }),
+              [
+                { _min: { Articles: { title: 'Halo' } } },
+                { _min: { Articles: { title: null } } },
+              ],
+              'a translated min reads the lang chain',
+            );
+          },
+        );
+
+        await t.step(
+          'projection: rows clauses beside _count and an embed; a mutation returns it',
+          async () => {
+            assertSame(
+              await client.article.findOne({
+                where: { id: 1 },
+                include: {
+                  Comments: { select: { id: true }, orderBy: { id: 'asc' } },
+                  _count: { select: { Comments: true } },
+                  _max: {
+                    select: {
+                      Comments: {
+                        createdAt: true,
+                        id: {
+                          where: { userId: { neq: { $outer: 'userId' } } },
+                        },
+                      },
+                    },
+                  },
+                },
+              }).then((row: Loose) => ({
+                Comments: row.Comments,
+                _count: row._count,
+                _max: row._max,
+              })),
+              {
+                Comments: [{ id: 1 }, { id: 2 }],
+                _count: { Comments: 2 },
+                _max: {
+                  Comments: {
+                    createdAt: new Date('2026-01-11T00:00:00Z'),
+                    id: 1,
+                  },
+                },
+              },
+              "the rows clause's $outer is the article",
+            );
+            assertSame(
+              await client.comment.update({
+                where: { id: 4 },
+                data: { content: 'on fourth' },
+                select: {
+                  id: true,
+                  Article: {
+                    select: {
+                      _min: { select: { Comments: { createdAt: true } } },
+                    },
+                  },
+                },
+              }),
+              {
+                id: 4,
+                Article: {
+                  _min: {
+                    Comments: { createdAt: new Date('2026-01-11T00:00:00Z') },
+                  },
+                },
+              },
+              "an update's returned row",
+            );
+          },
+        );
+
+        await t.step(
           'live: membership moves on an aggregated value; an unread column never marks',
           async () => {
             const events: Loose[] = [];
@@ -358,6 +493,69 @@ test('relation aggregates in where and orderBy', async (t) => {
             const settled = events.length;
             const { changes, marks } = client.$metrics().live;
             await admin`update comments set note = 'x', content = 'edited'`;
+            for (let n = 0; client.$metrics().live.changes === changes; n++) {
+              assert(n < 100, 'the update never arrived');
+              await sleep(50);
+            }
+            await sleep(300);
+            assertSame(events.length, settled, 'no refresh');
+            assertSame(client.$metrics().live.marks - marks, 0, 'never marked');
+            sub.destroy();
+          },
+        );
+
+        await t.step(
+          'live: a projected aggregate refreshes on its column, never on an unread one',
+          async () => {
+            const events: Loose[] = [];
+            const sub = client.user.findMany({
+              where: { id: 1 },
+              select: {
+                id: true,
+                _max: { select: { Comments: { createdAt: true } } },
+              },
+              subscribe: true,
+            });
+            sub.on('data', (rows: Loose) => events.push(rows));
+            for (let n = 0; events.length === 0; n++) {
+              assert(n < 200, 'no initial data');
+              await sleep(50);
+            }
+            const [{ at }] = await admin`
+            select max(created_at) as at from comments where user_id = 1`;
+            assertSame(
+              events[0].data,
+              [{ id: 1, _max: { Comments: { createdAt: at } } }],
+              'initial value',
+            );
+            for (let n = 0;; n++) {
+              const [{ n: streaming }] = await admin`
+              select count(*)::int as n from pg_stat_replication
+              where state = 'streaming'`;
+              if (streaming > 0) break;
+              assert(n < 200, 'the stream never went live');
+              await sleep(50);
+            }
+            await admin`update comments set created_at = '2026-03-01T00:00:00Z'
+            where id = (select min(id) from comments where user_id = 1)`;
+            for (let n = 0; events.length === 1; n++) {
+              assert(n < 100, 'the aggregated column never refreshed');
+              await sleep(50);
+            }
+            await sleep(300); // drain the throttle window
+            assertSame(
+              events.at(-1).data,
+              [{
+                id: 1,
+                _max: {
+                  Comments: { createdAt: new Date('2026-03-01T00:00:00Z') },
+                },
+              }],
+              'the new latest comment',
+            );
+            const settled = events.length;
+            const { changes, marks } = client.$metrics().live;
+            await admin`update comments set note = 'y'`;
             for (let n = 0; client.$metrics().live.changes === changes; n++) {
               assert(n < 100, 'the update never arrived');
               await sleep(50);

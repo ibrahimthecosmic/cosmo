@@ -39,6 +39,7 @@ import {
   type RuntimeModel,
 } from './schema.ts';
 import {
+  aggregateExpr,
   aggregateOf,
   aggregateRows,
   type ColumnAggregate,
@@ -81,6 +82,9 @@ interface Selection {
   /** Relation embeds, each with its argument's path in the query. */
   relations: { prop: string; arg: unknown; at: Path }[];
   count?: { arg: unknown; at: Path };
+  /** Relation aggregates (`_avg` / `_sum` / `_min` / `_max`), in the
+   * order the query wrote them. */
+  aggregates: { block: ColumnAggregate; select: Rec; at: Path }[];
 }
 
 function argsOf(value: unknown): unknown {
@@ -189,6 +193,43 @@ function countArg(model: RuntimeModel, value: unknown, at: Path): void {
   );
 }
 
+const PROJECTION_AGGREGATES: ReadonlySet<string> = new Set([
+  '_avg',
+  '_sum',
+  '_min',
+  '_max',
+]);
+
+/** A relation aggregate in `select` / `include` is `{ select: { <relation>:
+ * { <column>: true | <rows clause> } } }` (specs/relation-aggregates.md
+ * "Projection"): there is no `true` shorthand — no column is implied. */
+function aggregateArg(
+  model: RuntimeModel,
+  block: string,
+  value: unknown,
+  at: Path,
+): Rec {
+  if (plainObject(value) && plainObject((value as Rec).select)) {
+    for (const key of Object.keys(value as Rec)) {
+      if (key !== 'select' && (value as Rec)[key] !== undefined) {
+        throw new CosmoError(
+          `cosmo: ${model.key}: \`${
+            showPath(at)
+          }\` has no option '${key}' — \`${block}\` takes { select }`,
+        );
+      }
+    }
+    return (value as Rec).select as Rec;
+  }
+  throw new CosmoError(
+    `cosmo: ${model.key}: \`${
+      showPath(at)
+    }\` must be { select: { <relation>: { <column>: true } } }, got ${
+      showValue(value)
+    } (specs/relation-aggregates.md)`,
+  );
+}
+
 /** Normalize select XOR include/omit into one picked shape
  * (src/types/inputs.ts SelectOmitInclude). */
 export function selectionOf(
@@ -196,7 +237,12 @@ export function selectionOf(
   query: Rec,
   at: Path,
 ): Selection {
-  const selection: Selection = { scalars: [], customs: [], relations: [] };
+  const selection: Selection = {
+    scalars: [],
+    customs: [],
+    relations: [],
+    aggregates: [],
+  };
   const select = query.select as Rec | undefined;
   if (select !== undefined) {
     // Mutually exclusive by contract (src/types/inputs.ts
@@ -217,6 +263,12 @@ export function selectionOf(
       if (prop === '_count') {
         countArg(model, value, valueAt);
         selection.count = { arg: value, at: valueAt };
+      } else if (PROJECTION_AGGREGATES.has(prop)) {
+        selection.aggregates.push({
+          block: prop as ColumnAggregate,
+          select: aggregateArg(model, prop, value, valueAt),
+          at: valueAt,
+        });
       } else if (model.meta.relations[prop] !== undefined) {
         selectionValue(model, value, valueAt);
         relationArgs(model, prop, value, valueAt);
@@ -262,6 +314,13 @@ export function selectionOf(
     if (prop === '_count') {
       countArg(model, value, [...at, 'include', '_count']);
       selection.count = { arg: value, at: [...at, 'include', '_count'] };
+    } else if (PROJECTION_AGGREGATES.has(prop)) {
+      const valueAt = [...at, 'include', prop];
+      selection.aggregates.push({
+        block: prop as ColumnAggregate,
+        select: aggregateArg(model, prop, value, valueAt),
+        at: valueAt,
+      });
     } else {
       // An include key can only be a relation — there is no column arm to
       // fall through to, so this is where an unknown one is caught (B50).
@@ -334,6 +393,53 @@ export function valueDecoder(
     transport,
     `${label} (${column.pgType} in the metadata artifact)`,
   );
+}
+
+/** One column aggregate as a projected cell (specs/aggregates.md,
+ * specs/relation-aggregates.md "Projection"), over where.ts#aggregateExpr
+ * (the cast rules and the column checks the relation filter shares). On the
+ * JSON transport (live groupBy pages, a nested level's projection) exact
+ * carriers ride as text — jsonb would flatten bigint sums and decimal
+ * strings into lossy JSON numbers — and the text is taken of the aggregate,
+ * never aggregated: `max(x::text)` is `'9'` over 9 and 10. `at`, the
+ * block's path, marks a relation aggregate, which refuses custom columns
+ * (where.ts#aggregateOf). */
+export function aggregateValue(
+  ctx: Ctx,
+  scope: Scope,
+  block: ColumnAggregate,
+  name: string,
+  transport: Transport,
+  at?: Path,
+): { expr: Fragment; decode: Decoder | undefined; column: ColumnMeta } {
+  const { sql } = ctx;
+  const { expr, column } = at === undefined
+    ? aggregateExpr(ctx, scope, block, name)
+    : aggregateOf(ctx, scope, block, name, at);
+  const exact = transport === 'json' &&
+    (column.decode === 'bigint' || column.decode === 'decimal');
+  if (block === '_avg' || block === '_sum') {
+    return {
+      expr: exact ? sql`${expr}::text` : expr,
+      decode: column.decode === 'bigint'
+        ? decoderFor('bigint', transport, block)
+        : undefined,
+      column,
+    };
+  }
+  return {
+    // An opaque column reads in its text form on both transports, as a
+    // plain read does (valueExpr).
+    expr: column.decode === 'opaque'
+      ? sql`${block === '_min' ? sql`min` : sql`max`}(${
+        valueExpr(ctx, scope, name, undefined, transport)
+      })`
+      : exact
+      ? sql`${expr}::text`
+      : expr,
+    decode: valueDecoder(ctx, column, transport, `${scope.model.key}.${name}`),
+    column,
+  };
 }
 
 /** Families whose transported value is an object rather than a primitive —
@@ -479,6 +585,19 @@ function buildProjection(
         entries: count.entries.map(({ name }) => ({ name, alias: name })),
       };
     }
+  }
+
+  if (selection.aggregates.length > 0) {
+    const embedded = new Set(selection.relations.map(({ prop }) => prop));
+    const { laterals, cells } = buildAggregates(
+      ctx,
+      scope,
+      selection.aggregates,
+      transport,
+      embedded,
+    );
+    projection.laterals.push(...laterals);
+    projectAggregates(ctx, projection, cells, transport);
   }
 
   // App resolvers: PK + deps ride the statement (internal aliases when the
@@ -689,6 +808,68 @@ interface CountEntry {
   expr: Fragment;
 }
 
+/** One projection lateral over a list relation's rows — a `_count` entry,
+ * or the relation aggregates sharing one rows clause: the join, the rows
+ * clause's soft-delete flags and `where` (which names the owner as
+ * `$outer`), and the i18n lateral when the select list or the `where` read
+ * a translated column. A relation the level also embeds shares the embed's
+ * footprint scope (B92, footprint.ts#sharesEmbedScope). */
+function relationLateral(
+  ctx: Ctx,
+  scope: Scope,
+  relation: RelationMeta,
+  rows: Rec,
+  at: Path,
+  shared: boolean,
+  select: (target: Scope) => Fragment,
+): { lateral: Fragment; alias: string } {
+  const { sql } = ctx;
+  const { target, from, joined } = relationJoin(
+    ctx,
+    scope,
+    relation,
+    relation.target,
+    !shared,
+  );
+  target.outer = scope;
+  const preds: Fragment[] = [joined];
+  const softDelete = softDeletePredicate(ctx, target, rows);
+  if (softDelete !== undefined) preds.push(softDelete);
+  const where = compileWhere(ctx, target, rows.where as Rec | undefined, [
+    ...at,
+    'where',
+  ]);
+  if (where !== undefined) preds.push(where);
+  const selected = select(target);
+  const i18n = i18nLateral(ctx, target);
+  const source = i18n === undefined ? from : sql`${from} ${i18n}`;
+  const alias = nextAlias(ctx, 'c');
+  return {
+    lateral: sql`left join lateral (select ${selected} from ${source} where ${
+      joinFragments(ctx, preds, ' and ')
+    }) as ${sql(alias)} on true`,
+    alias,
+  };
+}
+
+/** The list relation a `_count` or aggregate entry names. */
+function listRelation(
+  scope: Scope,
+  block: string,
+  prop: string,
+): RelationMeta {
+  const relation = scope.model.meta.relations[prop];
+  if (
+    relation === undefined ||
+    (relation.kind !== 'hasMany' && relation.kind !== 'hasManyThrough')
+  ) {
+    throw new CosmoError(
+      `cosmo: ${block} needs a list relation, got '${scope.model.key}.${prop}'`,
+    );
+  }
+  return relation;
+}
+
 function countLateral(
   ctx: Ctx,
   scope: Scope,
@@ -698,42 +879,17 @@ function countLateral(
   embedded: ReadonlySet<string>,
 ): { lateral: Fragment; expr: Fragment } {
   const { sql } = ctx;
-  const relation = scope.model.meta.relations[prop];
-  if (
-    relation === undefined ||
-    (relation.kind !== 'hasMany' && relation.kind !== 'hasManyThrough')
-  ) {
-    throw new CosmoError(
-      `cosmo: _count needs a list relation, got '${scope.model.key}.${prop}'`,
-    );
-  }
-  const { target, from, joined } = relationJoin(
+  const relation = listRelation(scope, '_count', prop);
+  const { lateral, alias } = relationLateral(
     ctx,
     scope,
     relation,
-    relation.target,
-    !(embedded.has(prop) && sharesEmbedScope(relation)),
+    arg === true ? {} : arg as Rec,
+    at,
+    embedded.has(prop) && sharesEmbedScope(relation),
+    () => sql`count(*) as n`,
   );
-  // The counted rows' `where` names the counting row as `$outer`.
-  target.outer = scope;
-  const filter = arg === true ? undefined : arg as Rec;
-  const preds: Fragment[] = [joined];
-  const softDelete = softDeletePredicate(ctx, target, filter ?? {});
-  if (softDelete !== undefined) preds.push(softDelete);
-  const where = compileWhere(ctx, target, filter?.where as Rec | undefined, [
-    ...at,
-    'where',
-  ]);
-  if (where !== undefined) preds.push(where);
-  const i18n = i18nLateral(ctx, target);
-  const source = i18n === undefined ? from : sql`${from} ${i18n}`;
-  const alias = nextAlias(ctx, 'c');
-  return {
-    lateral: sql`left join lateral (select count(*) as n from ${source} where ${
-      joinFragments(ctx, preds, ' and ')
-    }) as ${sql(alias)} on true`,
-    expr: sql`${sql(alias)}.n`,
-  };
+  return { lateral, expr: sql`${sql(alias)}.n` };
 }
 
 function buildCount(
@@ -769,6 +925,227 @@ function buildCount(
     entries.push({ name: prop, alias: `__cnt_${prop}`, expr });
   }
   return { laterals, entries };
+}
+
+// ---------------------- relation aggregates (projection) -----------------
+
+const ROWS_CLAUSE = ['where', 'withDeleted', 'onlyDeleted'];
+
+interface AggregateCell {
+  /** The pick's position in the query, which orders the result's keys. */
+  seq: number;
+  block: ColumnAggregate;
+  relation: string;
+  name: string;
+  /** Where the cell's value sits: the lateral's output column. */
+  expr: Fragment;
+  decode: Decoder | undefined;
+}
+
+/** A column's pick: `true`, or a rows clause (`where` and the soft-delete
+ * flags) — the `_count` select's filtered entry, per column. A clause with
+ * nothing defined is `true`. */
+function aggregatePick(
+  model: RuntimeModel,
+  value: unknown,
+  at: Path,
+): Rec | undefined {
+  if (value === true) return undefined;
+  if (!plainObject(value)) {
+    throw new CosmoError(
+      `cosmo: ${model.key}: \`${
+        showPath(at)
+      }\` must be true or { where?, withDeleted?, onlyDeleted? }, got ${
+        showValue(value)
+      } (specs/relation-aggregates.md)`,
+    );
+  }
+  let defined = false;
+  for (const [key, entry] of Object.entries(value as Rec)) {
+    if (entry === undefined) continue;
+    if (!ROWS_CLAUSE.includes(key)) {
+      const near = nearestName(key, ROWS_CLAUSE);
+      throw new CosmoError(
+        `cosmo: ${model.key}: \`${showPath(at)}\` has no option '${key}'${
+          near === undefined ? '' : ` (did you mean '${near}'?)`
+        } — an aggregated column takes true or ${ROWS_CLAUSE.join(', ')}`,
+      );
+    }
+    defined = true;
+  }
+  return defined ? value as Rec : undefined;
+}
+
+/** The projected relation aggregates of one level
+ * (specs/relation-aggregates.md "Projection"): per relation, every column
+ * picked with `true` — across the four blocks — rides one lateral; a column
+ * with its own rows clause rides its own. */
+function buildAggregates(
+  ctx: Ctx,
+  scope: Scope,
+  aggregates: Selection['aggregates'],
+  transport: Transport,
+  embedded: ReadonlySet<string>,
+): { laterals: Fragment[]; cells: AggregateCell[] } {
+  const { sql } = ctx;
+  interface Pick {
+    seq: number;
+    block: ColumnAggregate;
+    relation: string;
+    name: string;
+    at: Path;
+  }
+  // One group per lateral, in the order the query first names it.
+  const groups: { relation: string; rows: Rec; at: Path; picks: Pick[] }[] = [];
+  const plain = new Map<string, Pick[]>();
+  let picks = 0;
+  for (const { block, select, at } of aggregates) {
+    for (const [prop, columns] of Object.entries(select)) {
+      if (columns === undefined) continue;
+      const relationAt = [...at, 'select', prop];
+      listRelation(scope, block, prop);
+      if (!plainObject(columns)) {
+        throw new CosmoError(
+          `cosmo: ${scope.model.key}: \`${
+            showPath(relationAt)
+          }\` takes { <column>: true }, got ${showValue(columns)}`,
+        );
+      }
+      for (const [name, value] of Object.entries(columns as Rec)) {
+        if (value === undefined) continue;
+        const pick = {
+          seq: picks++,
+          block,
+          relation: prop,
+          name,
+          at: relationAt,
+        };
+        const rows = aggregatePick(scope.model, value, [...relationAt, name]);
+        if (rows !== undefined) {
+          groups.push({
+            relation: prop,
+            rows,
+            at: [...relationAt, name],
+            picks: [pick],
+          });
+          continue;
+        }
+        let shared = plain.get(prop);
+        if (shared === undefined) {
+          shared = [];
+          plain.set(prop, shared);
+          groups.push({
+            relation: prop,
+            rows: {},
+            at: relationAt,
+            picks: shared,
+          });
+        }
+        shared.push(pick);
+      }
+    }
+  }
+  const laterals: Fragment[] = [];
+  const cells: AggregateCell[] = [];
+  for (const group of groups) {
+    const relation = scope.model.meta.relations[group.relation];
+    const values: { pick: Pick; decode: Decoder | undefined }[] = [];
+    const { lateral, alias } = relationLateral(
+      ctx,
+      scope,
+      relation,
+      group.rows,
+      group.at,
+      embedded.has(group.relation) && sharesEmbedScope(relation),
+      (target) =>
+        joinFragments(
+          ctx,
+          group.picks.map((pick, index) => {
+            const value = aggregateValue(
+              ctx,
+              target,
+              pick.block,
+              pick.name,
+              transport,
+              pick.at,
+            );
+            values.push({ pick, decode: value.decode });
+            return sql`${value.expr} as ${sql(`v${index}`)}`;
+          }),
+          ', ',
+        ),
+    );
+    laterals.push(lateral);
+    values.forEach(({ pick, decode }, index) =>
+      cells.push({
+        seq: pick.seq,
+        block: pick.block,
+        relation: pick.relation,
+        name: pick.name,
+        expr: sql`${sql(alias)}.${sql(`v${index}`)}`,
+        decode,
+      })
+    );
+  }
+  return { laterals, cells: cells.sort((a, b) => a.seq - b.seq) };
+}
+
+/** The decode plan (and, on the JSON transport, the nested object) of the
+ * projected aggregates: `row._avg.<relation>.<column>`, blocks and
+ * relations in the order the query named them. */
+function projectAggregates(
+  ctx: Ctx,
+  projection: Projection,
+  cells: AggregateCell[],
+  transport: Transport,
+): void {
+  const { sql } = ctx;
+  const blocks = new Map<string, Map<string, AggregateCell[]>>();
+  for (const cell of cells) {
+    let relations = blocks.get(cell.block);
+    if (relations === undefined) {
+      relations = new Map();
+      blocks.set(cell.block, relations);
+    }
+    relations.set(cell.relation, [
+      ...(relations.get(cell.relation) ?? []),
+      cell,
+    ]);
+  }
+  let index = 0;
+  for (const [block, relations] of blocks) {
+    const plan: Extract<PropPlan, { kind: 'aggregate' }> = {
+      kind: 'aggregate',
+      relations: [],
+    };
+    const pairs: Fragment[] = [];
+    for (const [relation, group] of relations) {
+      const entries = group.map((cell) => ({
+        name: cell.name,
+        alias: transport === 'native' ? `__agg${index++}` : cell.name,
+        decode: cell.decode,
+      }));
+      plan.relations.push({ name: relation, entries });
+      if (transport === 'native') {
+        group.forEach((cell, i) =>
+          projection.items.push(sql`${cell.expr} as ${sql(entries[i].alias)}`)
+        );
+      } else {
+        const columns = group.map((cell) =>
+          sql`${constant(cell.name)}::text, ${cell.expr}`
+        );
+        pairs.push(
+          sql`${constant(relation)}::text, ${jsonObject(ctx, columns)}`,
+        );
+      }
+    }
+    if (transport !== 'native') {
+      projection.items.push(
+        sql`${constant(block)}::text, ${jsonObject(ctx, pairs)}`,
+      );
+    }
+    projection.plan.props[block] = plan;
+  }
 }
 
 // ---------------------- relation values ----------------------

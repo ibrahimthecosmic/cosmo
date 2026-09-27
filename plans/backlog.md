@@ -50,6 +50,35 @@ comes after the milestones.
   `bench/types.ts` step "a where with relation aggregates": 15.8K, ceiling
   17.5K.
 
+### B103 — a relation aggregate could be filtered and ordered on, never read (landed 2026-09-27)
+
+- **Seen:** B102 deferred projection (`relation-aggregates.md` § Deferred); the
+  user picked it next. "Each author with their latest post date" filtered and
+  sorted by `Posts._max.publishedAt` but read it back only through `$sql` or a
+  second query.
+- **Spec:** [`specs/relation-aggregates.md`](../specs/relation-aggregates.md) §
+  Projection. `select` / `include` take `_avg` / `_sum` / `_min` / `_max` beside
+  `_count`:
+  `{ select: { <list relation>: { <column>: true | <rows
+  clause> } } }`,
+  values typed as `aggregate()` types them over a possibly empty set (all
+  nullable). No `true` shorthand; the rows clause per column, as in the filter.
+- **Landed:** per relation, the `true` picks of all four blocks ride one
+  lateral, a rows clause its own (`compile.ts#buildAggregates`, over
+  `relationLateral`, which `_count` now shares). `compile.ts#aggregateValue` is
+  the one cell source for `aggregate()` and the projection (the JSON half of
+  `agg.ts#aggValue` moved there). New plan kind `aggregate` (`decode.ts`); keys
+  in query order. Live: one reference per lateral
+  (`footprint.ts#relationEntries`), sharing the embed's scope beside it (B92).
+  Every existing SQL pin unchanged. Type cost: the four pseudo-field slots add
+  ~3K to reading any include result (56.0K → 59.0K); three alternative shapes
+  measured worse (spec § Type cost). `bench/types.ts` step "an include with
+  relation aggregates": 61.0K, ceiling 67K. Pins: `tests/type-tests.ts`
+  "Relation aggregates in the projection", `tests/unit/relation_agg_test.ts`
+  (SQL + decode on both transports, refusals, footprint, cache), e2e
+  `relation_agg_test.ts` (every block on both transports, rows clauses, an
+  update's returned row, a live refresh and a never-marking write).
+
 ## Column references (requested 2026-09-25)
 
 ### B99 — a filter cannot compare two columns (landed 2026-09-26, five stages)

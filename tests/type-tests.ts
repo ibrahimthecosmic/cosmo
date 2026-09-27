@@ -70,6 +70,7 @@ import type {
   CustomSqlResolver,
   CustomStatics,
   Decimal,
+  DeletedAt,
   Delta,
   DeltaEvents,
   Enum,
@@ -6959,4 +6960,207 @@ void client.user.findMany({
 void client.article.findMany({
   // @ts-expect-error a to-one relation orders by its columns
   orderBy: { User: { _avg: { id: 'asc' } } },
+});
+
+// ---------------------------------------------------------------------------
+// Relation aggregates in the projection (specs/relation-aggregates.md
+// "Projection", backlog B103): `select` / `include` take `_avg` / `_sum` /
+// `_min` / `_max` beside `_count`, `{ select: { <list relation>: { <column>:
+// true | <rows clause> } } }` over the filter's column sets. Every value is
+// nullable (an empty relation aggregates to NULL); `_avg` is a number (a
+// Decimal keeps its string), `_sum` the column's width, `_min` / `_max` its
+// type.
+
+const apInclude = client.user.findOne({
+  where: { id: 1 },
+  include: {
+    _avg: { select: { Articles: { version: true } } },
+    _sum: { select: { Articles: { version: { where: { slug: 'a' } } } } },
+    _min: {
+      select: { Articles: { createdAt: true, slug: true, title: true } },
+    },
+    _max: {
+      select: {
+        Articles: { createdAt: { withDeleted: true } },
+        Comments: { parentId: true },
+      },
+    },
+    _count: { select: { Articles: true } },
+  },
+});
+type ApInclude = NonNullable<Awaited<typeof apInclude>>;
+type _ap1 = Expect<
+  Eq<ApInclude['_avg'], { Articles: { version: number | null } }>
+>;
+type _ap2 = Expect<
+  Eq<ApInclude['_sum'], { Articles: { version: number | null } }>
+>;
+type _ap3 = Expect<
+  Eq<
+    ApInclude['_min'],
+    {
+      Articles: {
+        createdAt: Date | null;
+        slug: string | null;
+        title: string | null;
+      };
+    }
+  >
+>;
+type _ap4 = Expect<
+  Eq<
+    ApInclude['_max'],
+    {
+      Articles: { createdAt: Date | null };
+      Comments: { parentId: number | null };
+    }
+  >
+>;
+type _ap5 = Expect<Eq<ApInclude['_count'], { Articles: number }>>;
+
+// In `select`, with `$outer` (the owner) in the rows clause.
+const apSelect = client.user.findMany({
+  select: {
+    id: true,
+    _max: {
+      select: {
+        Articles: { version: { where: { userId: { $outer: 'id' } } } },
+      },
+    },
+  },
+});
+type _ap6 = Expect<
+  Eq<
+    Awaited<typeof apSelect>[number],
+    { id: number; _max: { Articles: { version: number | null } } }
+  >
+>;
+
+// Inside an embed.
+const apNested = client.user.findMany({
+  include: {
+    Articles: { include: { _avg: { select: { Comments: { id: true } } } } },
+  },
+});
+type _ap7 = Expect<
+  Eq<
+    Awaited<typeof apNested>[number]['Articles'][number]['_avg'],
+    { Comments: { id: number | null } }
+  >
+>;
+
+// Decimal and bigint carriers: no fixture model has a list relation to one,
+// so a synthetic pair pins them.
+interface ApOwner {
+  id: PKey<Auto<Numeric<number>>>;
+  Lines: HasMany<ApLine, 'Owner'>;
+}
+interface ApLine {
+  id: PKey<Auto<Numeric<number>>>;
+  ownerId: FKey<Numeric<number>>;
+  amount: Decimal;
+  fee: Numeric<bigint>;
+  deletedAt: DeletedAt<Date>;
+  Owner: BelongsTo<ApOwner, 'id', 'Lines', ApLine, 'ownerId'>;
+}
+type ApLines = Result<ApOwner, {
+  _avg: { select: { Lines: { amount: true; fee: true } } };
+  _sum: {
+    select: { Lines: { amount: true; fee: { onlyDeleted: true } } };
+  };
+}>;
+type _ap8 = Expect<
+  Eq<ApLines['_avg'], { Lines: { amount: string | null; fee: number | null } }>
+>;
+type _ap9 = Expect<
+  Eq<ApLines['_sum'], { Lines: { amount: string | null; fee: bigint | null } }>
+>;
+const _ap10: Select<ApOwner> = {
+  _min: { select: { Lines: { amount: true, fee: true } } },
+};
+const _ap11: Include<ApOwner> = {
+  _max: { select: { Lines: { amount: { where: { fee: { gt: 3n } } } } } },
+};
+
+void client.user.findOne({
+  include: {
+    // @ts-expect-error no `true` shorthand: no column is implied
+    _avg: true,
+  },
+});
+void client.user.findOne({
+  include: {
+    _avg: {
+      select: {
+        Articles: {
+          // @ts-expect-error `_avg` of a text column
+          slug: true,
+        },
+      },
+    },
+  },
+});
+void client.user.findOne({
+  include: {
+    _min: {
+      select: {
+        Articles: {
+          // @ts-expect-error `_min` of a JSON column
+          meta: true,
+        },
+      },
+    },
+  },
+});
+void client.user.findOne({
+  include: {
+    _min: {
+      select: {
+        // @ts-expect-error a to-one relation has one row: select its column
+        Profile: { age: true },
+      },
+    },
+  },
+});
+void client.comment.findOne({
+  include: {
+    _max: {
+      select: {
+        Revisions: {
+          // @ts-expect-error withDeleted on a model without DeletedAt
+          id: { withDeleted: true },
+        },
+      },
+    },
+  },
+});
+void client.user.findOne({
+  include: {
+    _max: {
+      select: {
+        Articles: {
+          // @ts-expect-error an unknown column in the rows clause
+          version: { where: { nope: 1 } },
+        },
+      },
+    },
+  },
+});
+void client.user.findOne({
+  include: {
+    _sum: {
+      select: {
+        Articles: {
+          // @ts-expect-error `false` is not a pick
+          version: false,
+        },
+      },
+    },
+  },
+});
+void client.user.findOne({
+  include: {
+    // @ts-expect-error an option beside `select`
+    _avg: { select: { Articles: { version: true } }, where: {} },
+  },
 });

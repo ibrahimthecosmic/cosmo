@@ -56,10 +56,9 @@ has at least one row) unless the column itself is nullable.
   of a column belongs to `aggregate()`'s `_count` field picker, unchanged.
 - **No `_count` on to-one relations** (matches Prisma): counting a
   `HasOne`/`BelongsTo` is 0/1 and better expressed as a null check.
-- **No aggregation over relation columns in `include` / `select`** (projecting
-  `_avg` of `Comments.score`): deferred in
-  [`relation-aggregates.md`](relation-aggregates.md). Filters and `orderBy` over
-  them are built there (B102).
+- **Aggregation over relation columns** (`_avg` of `Comments.score`) lives in
+  [`relation-aggregates.md`](relation-aggregates.md): filters and `orderBy`
+  (B102), and projection in `include` / `select` beside `_count` (B103).
 - **No new aggregate functions** (median, percentile, bool_and, …) and no window
   functions.
 - **No `having` on `aggregate()`** — SQL requires GROUP BY for HAVING to be
