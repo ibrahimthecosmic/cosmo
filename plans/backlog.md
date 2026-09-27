@@ -63,6 +63,26 @@ a serialization failure as `ConcurrencyError(40001)`, and `retry` resolves the
 write skew. With the ledger present, a racing data migration applies once and
 the losers get the race-guard message. A BOM does not break a directive.
 
+**Decided 2026-09-28** (the user delegated every open choice; each item's
+"Decided" bullet is its contract, and the owning spec is updated as the item
+lands). Build order, one branch per item, gated and merged in turn:
+
+1. **B120**: row addressing (mutate.ts write CTEs, bulk counts). Everything
+   below compiles against it.
+2. **B121**: the in-statement check mechanism (mutate.ts close, execute.ts
+   mapping).
+3. **B123**: the overlap check, on B121's mechanism.
+4. **B128**: to-one nested update must-match, on B121's mechanism.
+5. **B122**: branch-gated checks plus the selector-race retry (execute.ts,
+   errors.md).
+6. **B129**, **B127**: small compiler changes.
+7. **B126**, **B130**: transaction client and live surface.
+8. **B124**, **B125**, **B131**: migrate and messages.
+
+B120, B122, B123, B128, B129 and B130 change behaviour. Ship them in v0.13.0
+beside B117, with one upgrading note each. v0.13.0 has not been cut, so the
+release waits for this list.
+
 Seen and not filed: a query built inside a `$transaction` callback and never
 awaited is never sent. That is the lazy `QueryPromise` contract, and Prisma
 behaves the same way. Using the outer client inside a callback on a
@@ -112,6 +132,25 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   above as e2e tests with a lock-holding raw transaction, deterministic (no
   timing races needed).
 
+- **Decided (2026-09-28, delegated to Claude):** address by primary key. Every
+  write CTE targets
+  `where (pk…) in (select pk… from w1) and <the
+  query's own where + soft-delete scope, compiled against the write's alias>`.
+  Postgres then re-checks the row by identity and re-evaluates the filter on the
+  new version, which is exactly a plain `UPDATE … WHERE`: a row that still
+  matches is written, and one that stopped matching is skipped. The bulk count
+  comes from the write CTE (`count(*) from w3`), never from `w1`. `w1` stays for
+  the cardinality guard, `__matched` and the self-write images; the images read
+  the write's `RETURNING`. `tableoid` goes, since a partitioned table's PK
+  carries the partition key. A model with no primary key keeps `ctid` plus the
+  re-applied `where`. A concurrent update there skips the row, and the count
+  says so truthfully, as `specs/query-compilation.md` will document. Covers
+  `update`/`updateMany`/`delete`/`deleteMany`/`restore`/`restoreMany`, the
+  upsert update branch, and every nested write that addresses existing rows
+  (`disconnect`, `set`'s detach, nested `update`/`delete`, `connect`'s FK
+  update). **Upgrading note:** bulk counts can now come back lower than the
+  matched rows, because they are true.
+
 ### B121 — a failed nested write commits the rest of the statement outside `$transaction`
 
 - **Seen:** `specs/query-compilation.md` promises nested writes are one
@@ -142,6 +181,20 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   way the cardinality guard gates the root. Pins: the three repros above outside
   a transaction, asserting the database is unchanged.
 
+- **Decided (2026-09-28, delegated to Claude):** raise inside the statement
+  whenever the chain holds more than the root write. The final select gains one
+  `case when <failed> then ('cosmo:check:<n>')::int end` column per check. The
+  `22P02` that produces aborts the statement (the WITH writes have run, and the
+  error rolls them back), and `execute.ts` maps the `cosmo:check:<n>` marker
+  back to the error the JS-side check throws today, with the same class and
+  message. Checks raised this way: every `connect` must-match, the root's
+  not-found, the `ifVersion` conflict, and the cardinality guard. A chain that
+  is only the root write keeps today's JS-side path, since nothing was written
+  either way, so its SQL text and pins do not move. The root's not-found is
+  raised in-statement, and that is also what keeps the root-independent nested
+  writes from committing, so no separate gating is needed. B122, B123 and B128
+  reuse this mechanism, so it lands first after B120.
+
 ### B122 — `upsert`: the create branch fails on the update branch's `connect`, and the selector races
 
 - **Seen:**
@@ -166,6 +219,25 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   visibility needs thought), or correct the spec and document the race with
   `retry` as the answer. Needs a decision.
 
+- **Decided (2026-09-28, delegated to Claude):**
+  - the update branch's connect/set checks are gated on the update CTE having
+    written a row (`exists (select 1 from w_update)`), and the create branch's
+    on the insert's.
+  - the race: **no `ON CONFLICT`**. The selector can be a partial or compound
+    unique (`specs/unique.md`), soft-delete visibility decides the branch, and
+    both branches carry nested writes, so a conflict target would have to
+    re-derive all of that. Instead, a `23505` whose constraint is the selector's
+    own unique (known from the artifact) means the race was lost. Outside a
+    transaction the executor re-runs the statement, up to 3 attempts. The failed
+    attempt rolled back whole (B121), and a new READ COMMITTED statement sees
+    the winner's row, so the update branch runs. Inside a transaction it cannot
+    re-run (the error aborted the transaction), so it rejects with
+    `ConcurrencyError` (retryable), which `$transaction({ retry })` already
+    handles. A `connect: { where, create }` that loses the same race on its
+    `where`'s unique gets the same treatment. `specs/errors.md` "Upsert racing
+    an insert" is rewritten to say so. **Upgrading note:** inside a transaction
+    the lost race is a `ConcurrencyError`, not a `UniqueViolationError`.
+
 ### B123 — two nested ops that hit one row in one statement: one of them is silently lost
 
 - **Seen:**
@@ -182,6 +254,21 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   reads the earlier one's `RETURNING` (a defined order, as Prisma documents), or
   refuse at runtime when two write CTEs touched one key (the close can compare
   their key sets). Either way, document the snapshot rule.
+
+- **Decided (2026-09-28, delegated to Claude):** refuse, don't order. Chaining
+  ops into a defined order makes each later op re-derive its target set from the
+  earlier op's `RETURNING`: a large compiler change for a payload that is almost
+  always a mistake. When two write CTEs in one chain target the same table, the
+  close gets one in-statement check per pair (B121's mechanism):
+  `exists (select 1 from wA join wB using (pk…))`. It raises a `CosmoError`
+  naming both ops and the key ("`Posts.delete` and `Posts.update` both reach
+  post id 7; one statement can apply only one of them — split the call, in a
+  `$transaction` if they must commit together"). This includes the root write
+  against a nested one on a self relation. Only chains with such a pair pay for
+  the check. `docs/querying.md` "Nested writes" gains the snapshot rule: filter
+  ops see the rows as they were before the call, so a row created in the same
+  payload is out of their reach. **Upgrading note:** a payload that silently
+  lost a write now throws.
 
 ### B124 — `migrate`: a file that sets `search_path` or a role can never be recorded
 
@@ -204,6 +291,17 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   statements or the next file. Pins: a pg_dump-shaped file and a `SET ROLE`
   file.
 
+- **Decided (2026-09-28, delegated to Claude):** resolve the ledger's schema
+  once at connect (`select current_schema()`, before any file runs) and
+  schema-qualify every ledger statement. Run `reset role` right before the
+  ledger insert (inside the file's transaction), so a file's `SET ROLE` never
+  applies to the insert. Between files, run `reset all; reset role` on the
+  session, so a no-transaction file's settings never reach the next file. The
+  migration SQL itself is untouched: a file that sets `search_path` still gets
+  it for its own statements. Pins: a pg_dump-shaped first file
+  (`set_config('search_path', '', false)` + qualified DDL), a `SET ROLE` file,
+  and a no-transaction file whose `SET` must not reach the next file.
+
 ### B125 — the migration splitter breaks `BEGIN ATOMIC` bodies and multi-action rules
 
 - **Seen:**
@@ -220,6 +318,11 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   only at depth 0), and after `BEGIN ATOMIC` hold `;` until the matching `END`
   (nested `CASE … END` counts). Pins in the splitter's unit suite.
 
+- **Decided (2026-09-28, delegated to Claude):** as the candidate fix. Paren
+  depth, plus `BEGIN ATOMIC … END` held open with nested `CASE … END` counted.
+  The keywords are only recognized at token boundaries outside quotes and
+  comments, the way the splitter already treats everything else.
+
 ### B126 — a query awaited after its `$transaction` ended runs outside it
 
 - **Seen:**
@@ -232,6 +335,11 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   commit/rollback, and a dispatch after that rejects with a `CosmoError`
   ("created inside a transaction that has already committed"). This matches what
   `specs/transactions.md` already does for dead savepoint handles.
+
+- **Decided (2026-09-28, delegated to Claude):** as the candidate fix, rejecting
+  with `CosmoError`. It applies to all three forms (callback, batch, manual
+  after `$commit`/`$rollback`). A `QueryPromise` created inside and first
+  awaited inside still behaves as today.
 
 ### B127 — a JSON patch under a missing optional parent does nothing
 
@@ -246,6 +354,15 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   parents (`jsonb_set(doc, '{b}', coalesce(doc->'b', '{}'))` before the leaf),
   then correct the spec's sentence.
 
+- **Decided (2026-09-28, delegated to Claude):** create missing parents. For
+  each patch, every intermediate prefix of the path is first set to
+  `coalesce(doc #> '{prefix}', <empty>)`, where `<empty>` is `'[]'` when the
+  next segment is numeric and `'{}'` otherwise. The runtime reads that from the
+  path, so no shape is needed in the artifact. The result is that a typed patch
+  always lands. An intermediate that exists but holds a scalar or null (a shape
+  violation already in the data) keeps today's behaviour. Correct the sentence
+  in `specs/mutation-payloads.md`.
+
 ### B128 — a to-one nested `update` with nothing to update is a silent no-op
 
 - **Seen:** `author.update({ data: { Profile: { update: { bio } } } })` for an
@@ -258,6 +375,16 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   (raised in-statement once B121 lands), or documenting the no-op in
   `docs/querying.md` "Nested writes".
 
+- **Decided (2026-09-28, delegated to Claude):** throw `NotFoundError`, as
+  `connect` does and Prisma does, raised in-statement through B121's mechanism
+  so nothing else commits. This covers hasOne/hasOneThrough `update` with no
+  related row, and belongsTo bare-payload `update` with a null FK or a parent
+  that soft-delete hides. The message names the relation ("`update` on
+  author.Profile matched no row (missing, or soft-deleted)"). hasMany
+  `update: { where, data }` stays a filter, so matching zero rows is fine.
+  **Upgrading note:** a nested to-one update that silently did nothing now
+  throws.
+
 ### B129 — re-deleting a soft-deleted row moves its `deletedAt`
 
 - **Seen:** `post.delete({ where, withDeleted: true })` on an already-deleted
@@ -265,6 +392,10 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   and a purge by age (`deletedAt < …`) then keeps a row it should have removed.
 - **Candidate fix:** `set deleted_at = coalesce(deleted_at, now())`, for the
   singular and the bulk verbs.
+
+- **Decided (2026-09-28, delegated to Claude):** as the candidate fix. A
+  re-delete keeps the first deletion time. **Upgrading note** (behaviour change,
+  one line).
 
 ### B130 — `patch()` on a paginated live query drops `pageSize`, and the next page move throws
 
@@ -275,6 +406,14 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
 - **Candidate fix:** carry the surface's `page`/`pageSize` across a patch that
   omits them (patch is for filter and order, and the guide reads it that way),
   or reject the patch up front. Needs a decision; then fix the guide either way.
+
+- **Decided (2026-09-28, delegated to Claude):** `patch()` keeps paging. When
+  the patch omits them, `pageSize` (offset surfaces) and `take` (cursor
+  surfaces) carry over from the current query. `page` resets to 1 and a cursor
+  window restarts from the top, because a new filter or order makes the old
+  position meaningless. Passing them in the patch sets them explicitly. The
+  `docs/live-queries.md` sentence on `patch()` says so, and its example then
+  runs as written. **Upgrading note:** `patch()` returns to the first page.
 
 ### B131 — messages and a guide nit found running things
 
@@ -290,6 +429,11 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
 - `docs/errors.md` shows `updateMany({ where: {}, data: { slug: 'x' } })` as the
   every-row spelling. Run against any table with two rows it is a unique
   violation. Use a non-unique column.
+
+- **Decided (2026-09-28, delegated to Claude):** all three as written. The
+  replicas message names the index and the value's type. The ledger create
+  catches `23505`/`42P07`, re-reads, and continues, because the table now
+  exists. The guide uses `data: { tags: [] }`.
 
 ## CI on the self-hosted runner (requested 2026-09-27)
 
