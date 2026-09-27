@@ -2,7 +2,9 @@
 
 Status: **built 2026-09-26** (backlog B102), one stage (§ Delivery). The user's
 decisions are recorded in § Decisions; the type sketch in § Types landed as
-written. § Build notes lists what the build found beyond the spec.
+written. § Build notes lists what the build found beyond the spec. **Projection
+built 2026-09-27** (backlog B103, § Projection): the same four blocks in
+`select` / `include`, read back as values.
 
 ## Overview
 
@@ -69,7 +71,8 @@ await client.author.findMany({
   (`include: { _avg: { select: { Products: {
   price: true } } } }` →
   `row._avg.Products.price`). That needs result types, per-transport decoding
-  and a projection region. It is deferred by user decision (§ Deferred).
+  and a projection region. It was deferred by user decision, and **built
+  2026-09-27** as B103 (§ Projection).
 - **Aggregates over a to-one relation.** A to-one has one row: filter its column
   directly. The runtime refuses with that advice (§ Errors), which also replaces
   today's `unknown column user._count` for `_count` on a to-one.
@@ -693,17 +696,161 @@ gated as `CLAUDE.md` "How work lands here" says: `deno task check`,
   `where_test.ts`, whose fixture has none of the decimal / translated targets.
 - **A polymorphic `BelongsTo`** gets the to-one refusal like any to-one.
 
+## Projection (B103, built 2026-09-27)
+
+The deferred half: the four blocks in `select` / `include`, beside `_count`, so
+the value a filter or an order key compares can be read back.
+
+### Spelling
+
+```ts
+const authors = await client.author.findMany({
+  include: {
+    _count: { select: { Posts: true } },
+    _max: { select: { Posts: { publishedAt: true } } },
+    _avg: {
+      select: {
+        Comments: { bodyLength: { where: { approved: true } } },
+      },
+    },
+  },
+});
+authors[0]._max.Posts.publishedAt; // Date | null
+authors[0]._avg.Comments.bodyLength; // number | null
+```
+
+- A block is `{ select: { <list relation>: { <column>: pick } } }`, the shape of
+  `_count`'s `{ select: { <relation>: … } }` with one more level for the column.
+  There is **no `true` shorthand**: `_count: true` counts every list relation,
+  but no column is implied for an average.
+- A **pick** is `true` or a **rows clause**:
+  `{ where?, withDeleted?,
+  onlyDeleted? }`, the `_count` select's filtered
+  entry, per column. This follows the filter's decision (the rows clause lives
+  with the column's condition), so two columns of one relation can aggregate
+  different rows. The inner `where` names the owner row as `$outer`, as an
+  include's and a `_count` select's do (`EmbedScope`: no `$root`).
+- The **column sets** are the filter's (§ Operators per block): `_avg` / `_sum`
+  take `Numeric` and `Decimal` columns; `_min` / `_max` take `MinMaxKey`. Custom
+  and `CustomSql` columns are out.
+- It works wherever `select` / `include` does: at the top, inside an embed at
+  any depth, in a mutation's returned row, on a live query.
+
+### Result types (`results.ts`)
+
+The values `aggregate()` gives over a set that can be empty (its
+`Grouped =
+false` rules), since a relation can be empty:
+
+| Block           | Value                                                                     |
+| --------------- | ------------------------------------------------------------------------- |
+| `_avg`          | `number \| null`; a `Decimal` column `string \| null` (exact)             |
+| `_sum`          | the column's width: `number`, `bigint`, a `Decimal`'s `string`; `\| null` |
+| `_min` / `_max` | the column's type (`Date`, a string, an enum member, …) `\| null`         |
+
+`null` means no rows, or no non-NULL values: § Nulls and empty relations holds
+here as in the filter. `_sum` over no rows is `null`, not `0`.
+
+`SelectResult` / `IncludeResult` resolve the four keys beside `_count`
+(`ResolveAgg`): block → relation → column, typed from the related model.
+
+### Compile
+
+- `selectionOf` collects each block (`aggregateArg` refuses anything but
+  `{ select }`), and `buildProjection` hands them to `buildAggregates` after
+  `_count`.
+- **One lateral per rows clause.** Per relation, every column picked with `true`
+  — across all four blocks — rides **one** lateral:
+  `left join lateral (select avg(t.qty)::float8 as v0, max(t.added_at) as v1
+  from items t where <join> and <live rows>) as c on true`.
+  A column with its own rows clause rides its own lateral. `_count`'s lateral
+  and the aggregate laterals now share one builder (`relationLateral`): the
+  join, the soft-delete flags, the inner `where`, and the i18n lateral when a
+  translated column is read.
+- **The cell is `aggregate()`'s.** `compile.ts#aggregateValue` is the one source
+  for both (`agg.ts#aggValue` now calls it): `where.ts#aggregateExpr`'s native
+  expression and cast rules, the JSON transport's exact text carriers (a bigint
+  sum or a decimal as `::text`, taken of the aggregate), the opaque text form,
+  and the decoder. With a path it refuses custom columns
+  (`where.ts#aggregateOf`), as the filter does.
+- **Native** (the top level): each cell is `"c".vN as "__aggN"`, and the plan
+  kind `aggregate` rebuilds `block → relation → column`. **JSON** (inside an
+  embed): the block is
+  `jsonb_build_object(relation, jsonb_build_object(column,
+  value))`, decoded
+  by the same plan. Keys come out in the order the query names them.
+- The projection region is count-neutral (`ctx.neutral = true`), so the
+  aggregated columns join the level-2 read set and neither `count` nor `place`.
+
+### Live queries
+
+- Each lateral is one scope on the related table, as a projected `_count` is.
+  **Beside its embed** (a direct `hasMany` the same level also includes), it
+  shares the embed's scope, by the B92 argument (`subscription-membership.md`
+  "Include plus its `_count`"): the same join from the same parent rows, so the
+  membership conjunct bounds it; the rows clause's own `where` does not bound
+  the embed and is dropped from the equality conjuncts
+  (`footprint.ts#relationEntries` lists one reference per lateral, exactly as
+  `buildAggregates` groups them).
+- It is not a membership hop (it has no rows), so a relation projected with two
+  laterals, or without its embed, keeps its table at the level-2 floor — unless
+  the root pins it and first-hop propagation narrows it.
+- A write to a column the lateral does not read (not the aggregated column, the
+  join keys, the rows clause's columns or the soft-delete column) never marks.
+
+### Errors
+
+| Input                                                  | Message (shape)                                                                                                       |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| `_avg: true`, a block that is not `{ select }`         | ``cosmo: shop: `select._avg` must be { select: { <relation>: { <column>: true } } }, got true``                       |
+| an option beside `select`                              | ``… `include._max` has no option 'where' — `_max` takes { select }``                                                  |
+| a to-one or unknown relation                           | `cosmo: _min needs a list relation, got 'shop.owner'` (`_count`'s message, block named)                               |
+| a relation mapped to anything but an object            | ``… `select._sum.select.items` takes { <column>: true }, got true``                                                   |
+| a pick that is not `true` or an object (`false`)       | ``… `select._sum.select.items.qty` must be true or { where?, withDeleted?, onlyDeleted? }, got false``                |
+| an unknown rows-clause key                             | `… has no option 'wher' (did you mean 'where'?) — an aggregated column takes true or where, withDeleted, onlyDeleted` |
+| a non-numeric `_avg` / `_sum`, a `_min` Postgres lacks | the filter's `numericOnly` / `minMaxOnly` messages                                                                    |
+| a custom column                                        | the filter's `… is a custom column — it has no value to aggregate here`                                               |
+| an unknown column                                      | `cosmo: unknown column item.nope`                                                                                     |
+
+### Type cost
+
+`bench/types.ts` gained "an include with relation aggregates" (an `_avg` and a
+`_max` with a rows clause, one value read back): **61.0K**, ceiling 67K. Almost
+all of it is reading an include's result at all. The same read over
+`include:
+{ Children: true }` measures 59.0K on this branch and 56.0K before it:
+the four new pseudo-field slots in `Select` / `Include` / their results cost
+every include result about 3K (5%), and the aggregates themselves about 2K more.
+Three cheaper-looking shapes measured worse and were dropped: one conditional
+for every pseudo-field (+0.5K), the four blocks as one mapped type (+1.4K), and
+testing model keys first in the result mappers (+8.5K). Every other step is
+unchanged.
+
+### Tests
+
+- `tests/type-tests.ts` § "Relation aggregates in the projection": each block in
+  `include` and `select`, inside an embed, `$outer` in the rows clause, the
+  Decimal and bigint carriers on a synthetic pair; rejected: `true`, a text
+  `_avg`, a JSON `_min`, a to-one relation, `withDeleted` without `DeletedAt`,
+  an unknown rows-clause column, `false`, an option beside `select`.
+- `tests/unit/relation_agg_test.ts`: the native and JSON SQL with their decodes,
+  the translated lateral, every row of § Errors, the footprint's scopes
+  (count-neutral; shared beside the embed; the propagated conjunct), the
+  statement cache.
+- `tests/integration/relation_agg_test.ts`: every block on both transports
+  against the seed (a bigint sum past 2^53, a decimal sum, an empty relation's
+  nulls, a translated min in two langs), rows clauses beside `_count` and an
+  embed, an update's returned row, and a live query that refreshes on the
+  aggregated column and never marks on an unread one.
+
 ## Deferred
 
 Each with what would reopen it:
 
-- **Projection** (`include` / `select`
-  `_avg: { select: { Products: { price:
-  true } } }`, result
-  `_avg: { Products: { price: number | null } }`): user decision 2026-09-26.
-  Reopen on a request. It needs `results.ts` types, a per-transport decode
-  (bigint sums, decimals as text on the JSON transport, `agg.ts#aggValue`'s JSON
-  half) and a projection lateral like `_count`'s.
+- **Projection**: **built 2026-09-27** (B103, § Projection).
+- **Sharing one lateral across identical rows clauses** in the projection (two
+  columns, each `{ where: { a: 1 } }`): reopen on a benchmark. Each rows clause
+  has its own lateral today; the `true` picks already share one.
 - **One subquery for several blocks** that share a rows clause
   (`(select
   count(*) > 2 and avg(x) > 1 from …)`): reopen on a benchmark where

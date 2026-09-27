@@ -247,6 +247,41 @@ export type CountSelect<Model, _RelPart = RelationPart<Model>> = {
 
 export type CountArg<Model> = true | { select: CountSelect<Model> };
 
+// Relation aggregates in the projection (specs/relation-aggregates.md
+// "Projection"): `_avg` / `_sum` / `_min` / `_max` of a list relation's
+// columns, over the column sets the relation filter takes. Each column is
+// `true` or a rows clause — the `_count` select's filtered entry, per
+// column as in the filter's operator object.
+type AggProjectionRows<Ref, Model> =
+  | true
+  | ({ where?: WhereIn<Ref, EmbedScope<Ref, Model>> } & DeletedFilter<Ref>);
+
+type AggProjectionKey<Ref, Block> = Block extends '_avg' | '_sum'
+  ? KeyOfType<Ref, Numeric | Decimal>
+  : MinMaxKey<Ref>;
+
+export type AggSelect<Model, Block, _RelPart = RelationPart<Model>> = {
+  [
+    Key in keyof _RelPart as _RelPart[Key] extends Array<unknown> ? Key : never
+  ]?: _RelPart[Key] extends Array<infer Ref> ? {
+      [K in AggProjectionKey<Ref, Block> & RelationAggKey<Ref>]?:
+        AggProjectionRows<Ref, Model>;
+    }
+    : never;
+};
+
+export type AggArg<Model, Block> = { select: AggSelect<Model, Block> };
+
+/** The pseudo-fields `select` and `include` share: the relation `_count`
+ * and the four relation aggregates. */
+type ProjectionAggregates<Model> = {
+  _count?: CountArg<Model>;
+  _avg?: AggArg<Model, '_avg'>;
+  _sum?: AggArg<Model, '_sum'>;
+  _min?: AggArg<Model, '_min'>;
+  _max?: AggArg<Model, '_max'>;
+};
+
 // To-many nested reads inherit `withDeleted`/`onlyDeleted` through the
 // embedded OffsetFindManyQuery; the to-one branches intersect DeletedFilter
 // directly (specs/soft-delete.md).
@@ -280,12 +315,12 @@ export type Select<Model> =
         ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | true
       : never;
   }
-  & { _count?: CountArg<Model> };
+  & ProjectionAggregates<Model>;
 
 // Mapped over `RelationKey` directly (no `Part = RelationPart<Model>`
 // indirection like the sibling types): the extra defaulted parameter kept
 // WebStorm from enumerating the relation keys in completions, offering only
-// the literal `_count` half of the intersection.
+// the pseudo-field half of the intersection (`_count`, `_avg`, …).
 export type Include<Model> =
   & {
     [Key in RelationKey<Model>]?: Model[Key] extends Array<infer T>
@@ -294,7 +329,7 @@ export type Include<Model> =
         ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | true
       : never;
   }
-  & { _count?: CountArg<Model> };
+  & ProjectionAggregates<Model>;
 
 // TsVector and custom keys are excluded (specs/full-text-search.md,
 // specs/custom-columns.md): neither is ever in a default result, so

@@ -315,16 +315,50 @@ function propagate(
   return predicates.length === 0 ? null : predicates;
 }
 
+const AGGREGATE_BLOCKS: ReadonlySet<string> = new Set([
+  '_avg',
+  '_sum',
+  '_min',
+  '_max',
+]);
+
+/** A projected relation aggregate's references, one per lateral as
+ * compile.ts#buildAggregates groups them: per relation, the columns picked
+ * with `true` share one (`plain` tracks which relations have it across the
+ * four blocks); a column with its own rows clause has its own. */
+function aggregateEntries(
+  value: { select: Rec },
+  plain: Set<string>,
+  entries: [string, Rec, 'embed' | 'count'][],
+): void {
+  for (const [prop, columns] of Object.entries(value.select)) {
+    if (columns === undefined) continue;
+    for (const pick of Object.values(columns as Rec)) {
+      if (pick === undefined) continue;
+      const rows = pick === true ? undefined : pick as Rec;
+      if (
+        rows !== undefined && Object.values(rows).some((v) => v !== undefined)
+      ) {
+        entries.push([prop, rows, 'count']);
+      } else if (!plain.has(prop)) {
+        plain.add(prop);
+        entries.push([prop, {}, 'count']);
+      }
+    }
+  }
+}
+
 /** The relation references one query level makes: `select`'s relation props
  * (a `select` ignores `include`, as selectionOf does), else `include`'s;
  * `_count` entries count as references too — a count lateral reads the
  * target with the same join and its own `where` (`_count: true` reads every
- * list relation). */
+ * list relation) — and so do the relation aggregates' laterals. */
 function relationEntries(
   model: RuntimeModel,
   level: Rec,
 ): [string, Rec, 'embed' | 'count'][] {
   const entries: [string, Rec, 'embed' | 'count'][] = [];
+  const plain = new Set<string>();
   const source = (level.select ?? level.include) as Rec | undefined;
   for (const [prop, value] of Object.entries(source ?? {})) {
     if (value === undefined) continue;
@@ -343,6 +377,8 @@ function relationEntries(
         if (arg === undefined) continue;
         entries.push([countProp, arg === true ? {} : arg as Rec, 'count']);
       }
+    } else if (AGGREGATE_BLOCKS.has(prop)) {
+      aggregateEntries(value as { select: Rec }, plain, entries);
     } else if (model.meta.relations[prop] !== undefined) {
       entries.push([prop, value === true ? {} : value as Rec, 'embed']);
     }

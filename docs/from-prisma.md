@@ -237,6 +237,32 @@ counts list relations, optionally filtered. Two additions are never in a default
 read and must be selected explicitly: custom columns, and columns tagged
 [`Hidden`](hidden-columns.md) — cosmo's answer to Prisma's client-level `omit`.
 
+Beside `_count`, `select` and `include` take `_avg`, `_sum`, `_min` and `_max`
+of a list relation's columns — the values the filters above compare. Each column
+is `true` or picks its rows with a `where` and the soft-delete flags. Every
+value is nullable: a relation with no rows (or no values) aggregates to `null`,
+`_sum` included.
+
+```ts
+const authors = await client.author.findMany({
+  include: {
+    _count: { select: { Posts: true } },
+    _max: { select: { Posts: { publishedAt: true } } },
+    _avg: {
+      select: {
+        Comments: { bodyLength: { where: { body: { contains: '!' } } } },
+      },
+    },
+  },
+});
+const latest: Date | null = authors[0]._max.Posts.publishedAt;
+const average: number | null = authors[0]._avg.Comments.bodyLength;
+client.author.findMany({
+  // @ts-expect-error no `true` shorthand: name the columns
+  include: { _max: true },
+});
+```
+
 ## Writing
 
 ### Bulk mutations spell their `where`

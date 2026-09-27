@@ -30,6 +30,8 @@
 //     (stage 5).
 //   - **B102** (relation aggregates): "a where with relation aggregates" —
 //     an `_avg` with an owner `$ref` and a `_max` with a rows clause.
+//   - **B103** (their projection): "an include with relation aggregates" —
+//     an `_avg` and a `_max` with a rows clause, one value read back.
 //
 // Run it with `deno task bench:types`. `--tables=N --translated=T` measures
 // one ad-hoc schema instead, every step with tsc's check time, gating
@@ -85,6 +87,7 @@ const STEPS = [
   'an update with data references',
   'a where with list references',
   'a where with relation aggregates',
+  'an include with relation aggregates',
 ] as const;
 type Step = typeof STEPS[number];
 
@@ -309,6 +312,17 @@ function consumerFile(step: Step): string {
       '});',
     );
   }
+  if (at >= 11) {
+    out.push(
+      `export const projected = client.${key(14)}.findMany({`,
+      '  include: {',
+      '    _avg: { select: { Children: { score: true } } },',
+      "    _max: { select: { Children: { createdAt: { where: { label: 'a' } } } } },",
+      '  },',
+      '});',
+      'export const latest = projected.then((rows) => rows[0]._max.Children.createdAt);',
+    );
+  }
   return out.join('\n') + '\n';
 }
 
@@ -419,6 +433,13 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
       // clause: 15.8K at its first measurement (2026-09-26), the rows
       // clause's `where` over a model no step touched before most of it.
       'a where with relation aggregates': 17_500,
+      // B103 — an include projecting an `_avg` and a `_max` with a rows
+      // clause, one value read back: 61.0K at its first measurement
+      // (2026-09-27). Almost all of it is reading an include's result at
+      // all: the same read over `include: { Children: true }` is 59.0K here
+      // and 56.0K before B103 — the four new pseudo-field slots cost every
+      // include result ~3K; the aggregates themselves ~2K.
+      'an include with relation aggregates': 67_000,
     },
   },
   {

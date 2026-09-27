@@ -259,8 +259,8 @@ footprints:
   of its columns, and each hop's table joins the footprint.
 - **Included relations** narrow to the result's own rows. A list of posts with
   their comments is refreshed by a comment on a listed post, not by one on a
-  post outside the list — and the same holds with the relation's `_count` beside
-  it
+  post outside the list — and the same holds with the relation's `_count` or a
+  projected aggregate (`_max`, …) beside it
   (`include: { Comments: { take: 3 }, _count: { select: { Comments: true } } }`).
   A table reached two ways falls back to table level: two paths to it, a
   self-relation, a `_count` or an aggregate (`_avg`, `_max`, …) used in `where`

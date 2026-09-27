@@ -20,7 +20,6 @@ import {
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import {
-  aggregateExpr,
   compileFieldCondition,
   compileValueCondition,
   compileWhere,
@@ -28,6 +27,7 @@ import {
   rawFragments,
 } from './where.ts';
 import {
+  aggregateValue,
   buildOrder,
   liveListStatement,
   orderDirOf,
@@ -38,7 +38,7 @@ import {
   valueDecoder,
   valueExpr,
 } from './compile.ts';
-import { type Decoder, decoderFor, type Transport } from './decode.ts';
+import type { Decoder, Transport } from './decode.ts';
 import type { GroupRefs, RefSite } from './refs.ts';
 
 type Rec = Record<string, unknown>;
@@ -59,12 +59,9 @@ interface AggValue {
 
 const countNumber: Decoder = (value) => Number(value);
 
-/** The SQL expression + decode for one aggregate cell, over
- * where.ts#aggregateExpr (the cast rules and the column checks the relation
- * filter shares). On the JSON transport (live groupBy pages) exact carriers
- * ride as text — jsonb would flatten bigint sums and decimal strings into
- * lossy JSON numbers — and the text is taken of the aggregate, never
- * aggregated: `max(x::text)` is `'9'` over 9 and 10. */
+/** The SQL expression + decode for one aggregate cell: `count` here, the
+ * column aggregates through compile.ts#aggregateValue (the relation
+ * projection's source too). */
 function aggValue(
   ctx: Ctx,
   scope: Scope,
@@ -79,31 +76,7 @@ function aggValue(
       : sql`count(${colRef(ctx, scope, name)})`;
     return { expr, decode: countNumber, column: NUMBER_COLUMN };
   }
-  const { expr, column } = aggregateExpr(ctx, scope, block, name);
-  const exact = transport === 'json' &&
-    (column.decode === 'bigint' || column.decode === 'decimal');
-  if (block === '_avg' || block === '_sum') {
-    return {
-      expr: exact ? sql`${expr}::text` : expr,
-      decode: column.decode === 'bigint'
-        ? decoderFor('bigint', transport, '_count')
-        : undefined,
-      column,
-    };
-  }
-  return {
-    // An opaque column reads in its text form on both transports, as a
-    // plain read does (compile.ts#valueExpr).
-    expr: column.decode === 'opaque'
-      ? sql`${block === '_min' ? sql`min` : sql`max`}(${
-        valueExpr(ctx, scope, name, undefined, transport)
-      })`
-      : exact
-      ? sql`${expr}::text`
-      : expr,
-    decode: valueDecoder(ctx, column, transport, `${scope.model.key}.${name}`),
-    column,
-  };
+  return aggregateValue(ctx, scope, block, name, transport);
 }
 
 interface AggEntry {
