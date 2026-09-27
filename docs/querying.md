@@ -1,0 +1,597 @@
+# Querying and writing
+
+This is the core query surface: the verbs, `where`, projection, ordering,
+pagination, aggregates and nested writes. It stands on its own — if you also
+know Prisma, [Coming from Prisma](from-prisma.md) is a faster read that shows
+only where a Prisma reflex needs to change. This guide follows the blog
+example's `Author`, `Post` and `Comment`; the contracts behind it are
+[`specs/query-compilation.md`](../specs/query-compilation.md),
+[`specs/mutations.md`](../specs/mutations.md),
+[`specs/mutation-payloads.md`](../specs/mutation-payloads.md),
+[`specs/pagination.md`](../specs/pagination.md),
+[`specs/aggregates.md`](../specs/aggregates.md) and
+[`specs/relation-aggregates.md`](../specs/relation-aggregates.md).
+
+Topics owned by their own guide are linked, not repeated:
+[live queries](live-queries.md), [transactions](transactions.md),
+[raw SQL](raw-sql.md), [column references](column-references.md),
+[streaming reads](streaming-reads.md), [soft delete](soft-delete.md) and
+[errors](errors.md).
+
+```ts
+import process from 'node:process';
+import { createClient } from 'cosmo';
+import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
+
+const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+  },
+);
+```
+
+## The client and its verbs
+
+`client.<model>` exposes one method per verb. Every read is lazy: building the
+call runs nothing until it is awaited (or adopted by a `$transaction` batch).
+
+| Verb         | Shape                                     | Returns                                        |
+| ------------ | ----------------------------------------- | ---------------------------------------------- |
+| `findOne`    | `{ where?, orderBy?, … }`                 | `Result \| null`                               |
+| `findMany`   | `{ where?, orderBy?, … }`                 | `Result[]` (or a paginated/live surface below) |
+| `count`      | `{ where? }`                              | `number`                                       |
+| `aggregate`  | `{ _count?, _avg?, _sum?, _min?, _max? }` | one row of the requested aggregates            |
+| `groupBy`    | `{ by, having?, … }`                      | one row per group                              |
+| `create`     | `{ data }`                                | the created row                                |
+| `createMany` | `{ data: [] }`                            | affected-row `number` (or a stream, below)     |
+| `update`     | `{ where, data }`                         | the updated row                                |
+| `updateMany` | `{ where, data }`                         | affected-row `number` (or a stream)            |
+| `upsert`     | `{ where, update, create }`               | the settled row                                |
+| `delete`     | `{ where }`                               | the deleted row                                |
+| `deleteMany` | `{ where }`                               | affected-row `number` (or a stream)            |
+
+`findOne` is the only point read — there is no `findFirst`/`findUnique` split.
+It takes any `where`, not just a unique one:
+
+```ts
+const bySlug = await client.post.findOne({ where: { slug: 'hello-cosmo' } });
+const newest = await client.post.findOne({
+  where: { publishedAt: { isNull: false } },
+  orderBy: { publishedAt: 'desc' },
+});
+bySlug?.title;
+newest?.slug;
+```
+
+Bulk `updateMany`/`deleteMany` require `where` — touching every row is the
+explicit `where: {}`, never an omission:
+
+```ts
+const touched: number = await client.comment.updateMany({
+  where: { body: { contains: 'spam' } },
+  data: { body: '[removed]' },
+});
+// @ts-expect-error `where` is required on a bulk mutation
+client.comment.deleteMany({});
+```
+
+`update`, `delete` and `upsert` address exactly one row: `where` is a
+`UniqueWhere` — the full primary key, a `Unique` column, or every column of one
+compound unique group, spelled flat and plain (no operators). A `where` that
+doesn't identify a unique row is a compile error, and a stale one — a unique the
+database has since lost — fails at runtime rather than silently touching more
+than one row.
+
+```ts
+await client.post.update({
+  where: { slug: 'hello-cosmo' },
+  data: { tags: ['orm'] },
+});
+// @ts-expect-error `authorId` is not a unique column
+client.post.update({ where: { authorId: 1 }, data: {} });
+```
+
+`create` returns the row `Promise<Result>` — not `null` — because it always
+succeeds or throws; `update`/`delete`/`upsert` likewise throw `NotFoundError`
+when their `where` matches nothing ([errors](errors.md)).
+
+## Filters (`where`)
+
+Every scalar column takes an operator object. The families that matter here:
+
+| Family          | Operators                                                                                                                                                   |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| String          | `eq`, `neq`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte` (collation order), `contains`, `startsWith`, `endsWith`, `like`, `iLike`, `similarTo`, `length`, `isNull` |
+| Number / Date   | `eq`, `neq`, `in`, `notIn`, `lt`, `lte`, `gt`, `gte`, `isNull`                                                                                              |
+| `ScalarList<T>` | `eq`, `neq`, `lt`/`lte`/`gt`/`gte` (array order), `contains`, `containedBy`, `overlap`, `length`, `isNull`                                                  |
+| `Json<Shape>`   | `as` (which shape to read the value as) plus a `where` typed from that shape; see below                                                                     |
+
+A plain value is always equality shorthand: `{ title: 'x' }` is
+`{ title: { eq: 'x' } }`. A null test is the `isNull` operator, not
+`null`/`{ not: null }` — Postgres's three-valued logic makes a dedicated
+operator safer than overloading a value position:
+
+```ts
+await client.post.findMany({ where: { publishedAt: { isNull: false } } });
+// @ts-expect-error null is not a filter value — use isNull
+client.post.findMany({ where: { publishedAt: null } });
+```
+
+`AND`/`OR`/`NOT` combine conditions with SQL's own semantics for the empty case:
+`{}` is true, so `OR: []` matches nothing and `NOT: {}` matches nothing.
+`AND`/`OR` take one object or an array; `NOT` takes one object.
+
+```ts
+await client.post.findMany({
+  where: {
+    AND: [
+      { publishedAt: { isNull: false } },
+      {
+        OR: [{ tags: { contains: ['postgres'] } }, {
+          tags: { overlap: ['sql', 'orm'] },
+        }],
+      },
+    ],
+    NOT: { slug: { eq: 'draft-only' } },
+  },
+});
+```
+
+### `ScalarList` and `Json`
+
+Lists filter as a set: `contains` is "has every one of these", `overlap` is "has
+any of these".
+
+```ts
+await client.post.findMany({ where: { tags: { contains: ['postgres'] } } });
+```
+
+`Json<Shape>` columns are filtered by first declaring **how to read** the value
+(`as`), then a `where` typed from the column's own declared shape — `Post.meta`
+is `Json<{ readingMinutes?: number; cover?: string }>`:
+
+```ts
+await client.post.findMany({
+  where: {
+    meta: {
+      as: 'object',
+      where: { filter: { key: 'readingMinutes', condition: { gte: 3 } } },
+    },
+  },
+});
+client.post.findMany({
+  where: {
+    meta: {
+      as: 'object',
+      // @ts-expect-error `readingCount` is not a key of the declared shape
+      where: { filter: { key: 'readingCount', condition: {} } },
+    },
+  },
+});
+```
+
+### Relation filters
+
+A **to-one** relation (`BelongsTo`/`HasOne`) filters by nesting the related
+model's own `where` directly — no `is`/`isNot` wrapper:
+
+```ts
+await client.post.findMany({
+  where: { Author: { email: { endsWith: '@example.blog' } } },
+});
+```
+
+A **list** relation (`HasMany`) takes `some`/`every`/`none`, each a `where` on
+the related model:
+
+```ts
+await client.post.findMany({
+  where: { Comments: { none: { body: { contains: 'spam' } } } },
+});
+await client.author.findMany({
+  where: { Posts: { every: { publishedAt: { isNull: false } } } }, // nothing unpublished
+});
+```
+
+Beside those, a list relation takes `_count` — a plain number for "exactly this
+many", the number operators otherwise, and an inner `where`/soft-delete flags to
+count only some of the related rows — and `_avg`/`_sum`/`_min`/`_max`, which
+compare what the related rows **add up to** rather than how many there are:
+
+```ts
+// Posts with three or more comments.
+await client.post.findMany({ where: { Comments: { _count: { gte: 3 } } } });
+// Authors with no posts at all.
+await client.author.findMany({ where: { Posts: { _count: 0 } } });
+
+// Posts whose approved comments average 200+ characters long.
+await client.post.findMany({
+  where: {
+    Comments: {
+      _avg: { bodyLength: { gte: 200, where: { body: { contains: '!' } } } },
+    },
+  },
+});
+// Authors who have not published since the start of the year.
+await client.author.findMany({
+  where: { Posts: { _max: { publishedAt: { lt: new Date('2026-01-01') } } } },
+});
+```
+
+An aggregate over zero rows is SQL's `NULL`, which a comparison never matches —
+`_max: { publishedAt: { isNull: true } }` finds "never published"; a comparison
+meant to include empty relations needs an explicit `OR`. This and comparing a
+filter against another column of the row it filters (`$ref`, `$outer`, `$root`)
+are [column references](column-references.md)'s territory.
+
+## Projection: `select`, `include`, `omit`, `_count`
+
+`select` picks exactly the columns and relations named; `include` starts from
+the default row and adds relations on top; the two are mutually exclusive.
+`omit` removes named columns from the default row. Two things are never in a
+default read regardless: [custom columns](custom-columns.md) and columns tagged
+[`Hidden`](hidden-columns.md) — `Author.avatarUrl` and `Author.passwordHash`
+here.
+
+```ts
+const bySelect = await client.post.findOne({
+  where: { id: 1 },
+  select: { title: true, Author: { select: { name: true } } },
+});
+bySelect?.title;
+// @ts-expect-error select is exclusive with include
+client.post.findOne({ select: { title: true }, include: { Author: true } });
+
+const byOmit = await client.author.findMany({ omit: { createdAt: true } });
+byOmit[0].email; // everything else stays
+```
+
+`_count` is a pseudo-field beside the real columns, counting a model's list
+relations — `true` for every one, or
+`{ select: { <relation>: true | { where } } }` per relation:
+
+```ts
+const withCounts = await client.author.findOne({
+  where: { id: 1 },
+  include: {
+    _count: {
+      select: { Posts: { where: { publishedAt: { isNull: false } } } },
+    },
+  },
+});
+withCounts?._count.Posts; // number
+```
+
+`_avg`/`_sum`/`_min`/`_max` project the same aggregates `where` can filter by,
+read back as values — one block per aggregate,
+`{ select: { <relation>: { <column>: true | { where } } } }`:
+
+```ts
+const withAgg = await client.author.findMany({
+  include: {
+    _max: { select: { Posts: { publishedAt: true } } },
+    _avg: {
+      select: {
+        Comments: { bodyLength: { where: { body: { contains: '!' } } } },
+      },
+    },
+  },
+});
+const latest: Date | null = withAgg[0]._max.Posts.publishedAt;
+const average: number | null = withAgg[0]._avg.Comments.bodyLength;
+// @ts-expect-error no `true` shorthand — an average needs a column
+client.author.findMany({ include: { _avg: true } });
+```
+
+Every aggregate value is nullable: a relation with no matching rows aggregates
+to `null` (`_sum` included — that is Postgres's answer, not `0`).
+
+## `orderBy`
+
+`orderBy` is one object; key order is sort order — there is no array form.
+Sorting through a to-one relation nests the same way filtering does; a list
+relation sorts by `_count` or one of the four aggregate blocks. An empty
+relation's aggregate is `NULL`, which Postgres's `desc` puts **first** by
+default — `nulls: 'last'` is usually what you want:
+
+```ts
+await client.post.findMany({
+  orderBy: {
+    publishedAt: { dir: 'desc', nulls: 'last' },
+    Author: { name: 'asc' },
+  },
+});
+await client.author.findMany({ orderBy: { Posts: { _count: 'desc' } } });
+await client.author.findMany({
+  orderBy: { Posts: { _max: { publishedAt: { dir: 'desc', nulls: 'last' } } } },
+});
+```
+
+## Pagination
+
+`findMany` paginates two ways, and the two are mutually exclusive at the type
+level.
+
+**Offset** is `page`/`pageSize` (1-based). It is the default shape and works on
+every read, including nested ones:
+
+```ts
+const second = await client.post.findMany({
+  page: 2,
+  pageSize: 20,
+  orderBy: { id: 'asc' },
+});
+```
+
+**Cursor** anchors on a row's primary key and walks forward or backward from it
+with `take` (signed — negative walks backward) and optional `skip`. `orderBy` is
+required — there is no stable cursor without a stable order:
+
+```ts
+const after = await client.post.findMany({
+  cursor: { id: 42 },
+  take: 20,
+  skip: 1, // exclude the cursor row itself; the cursor is inclusive by default
+  orderBy: { id: 'asc' },
+});
+// @ts-expect-error `take` needs a `cursor`
+client.post.findMany({ take: 20 });
+// @ts-expect-error cursor mode needs `orderBy` — no stable order, no stable cursor
+client.post.findMany({ cursor: { id: 42 }, take: 20 });
+// @ts-expect-error mixing offset and cursor fields
+client.post.findMany({
+  cursor: { id: 42 },
+  take: 20,
+  page: 1,
+  orderBy: { id: 'asc' },
+});
+```
+
+`distinct` (an array of scalar columns, `DISTINCT ON`-style) is available in
+both modes.
+
+Add `subscribe: true` and `findMany` stops being an awaitable array: it becomes
+a reactive object that re-runs on every relevant write. The contract for _when_
+it re-runs, throttling and reconnects is [live queries](live-queries.md) — the
+shapes below are what pagination adds to that surface. Offset mode returns a
+`PaginatedResult`:
+
+```ts
+const page = client.post.findMany({
+  where: { tags: { overlap: ['postgres'] } },
+  orderBy: { createdAt: 'desc' },
+  pageSize: 20,
+  subscribe: true,
+});
+page.on('data', ({ data, count }) => {/* … */});
+page.pages; // total pages, from `count`
+page.hasNext;
+page.next(); // also: prev(), first(), last(), jump(n)
+page.destroy();
+```
+
+Cursor mode returns a `CursorPaginatedResult` instead — no `count`/`pages`
+(avoiding a total count is half the point of a cursor), `next()`/`prev()` are
+sugar for re-anchoring at the window's edge:
+
+```ts
+const feed = client.post.findMany({
+  cursor: { id: 42 },
+  take: 20,
+  orderBy: { id: 'asc' },
+  subscribe: true,
+});
+feed.hasNext;
+feed.endCursor; // UniqueWhere<Post> | null — null on an empty page
+feed.next(); // re-anchors at endCursor
+feed.destroy();
+```
+
+`groupBy` paginates the offset way too (`page`/`pageSize`, plain or
+`subscribe: true`) — groups have no row identity, so there is no cursor form for
+it.
+
+## Aggregates and `groupBy`
+
+`aggregate()` takes `_count`/`_avg`/`_sum`/`_min`/`_max` field pickers and
+returns one row. An empty table nulls every aggregate except `_count`:
+
+```ts
+const totals = await client.post.aggregate({
+  _count: true,
+  _avg: { version: true },
+  _max: { publishedAt: true },
+});
+totals._avg.version; // number | null — null over an empty table
+totals._max.publishedAt; // Date | null
+// @ts-expect-error `_avg` needs a numeric column
+client.post.aggregate({ _avg: { title: true } });
+```
+
+`groupBy` reuses the same field pickers plus `by` (non-empty) and `having`. A
+group is never empty, so its aggregate results are non-null (unless the column
+itself is nullable):
+
+```ts
+const perAuthor = await client.post.groupBy({
+  by: ['authorId'],
+  _count: true,
+  _max: { publishedAt: true },
+  having: {
+    _count: { _all: { gt: 5 } },
+    _max: { publishedAt: { gt: new Date('2026-01-01') } },
+  },
+  orderBy: { _count: { authorId: 'desc' } },
+  page: 1,
+  pageSize: 10,
+});
+perAuthor[0]._max.publishedAt; // Date — a group always has rows
+```
+
+`having` only accepts aggregate blocks and plain conditions on the columns
+listed in `by` — the SQL rule, enforced at compile time:
+
+```ts
+// @ts-expect-error `title` is not a `by` column
+client.post.groupBy({ by: ['authorId'], having: { title: { contains: 'x' } } });
+```
+
+## Nested writes
+
+A relation's payload nests inside `data` (`create`) or `update`/`upsert`'s
+`update`/`create` halves. The verbs available depend on the relation kind:
+
+| Verb                 | On                                                    | Does                                              |
+| -------------------- | ----------------------------------------------------- | ------------------------------------------------- |
+| `create`             | any relation                                          | insert a new related row                          |
+| `connect`            | any relation                                          | `{ where: UniqueWhere }` — attach an existing row |
+| `connect` + `create` | any relation                                          | connect-or-create: `{ where, create }`            |
+| `set`                | `HasMany`                                             | replace the whole membership list                 |
+| `disconnect`         | `HasMany` (a `where` filter, not a selector)          | detach matching rows                              |
+| `update`             | `HasMany` (`{ where, data }`) / to-one (bare payload) | update matching related row(s)                    |
+| `delete`             | `HasMany`                                             | delete matching related rows                      |
+
+```ts
+const author = await client.author.create({
+  data: {
+    email: 'grace@example.blog',
+    name: 'Grace',
+    Posts: {
+      create: {
+        data: [{
+          slug: 'from-scratch',
+          title: 'From Scratch',
+          body: '…',
+          tags: [],
+        }],
+      },
+    },
+  },
+  include: { Posts: { select: { id: true } } },
+});
+
+await client.comment.create({
+  data: {
+    body: 'Welcome!',
+    Post: { connect: { where: { slug: 'from-scratch' } } },
+    // connect-or-create: attach an existing author, or make one on the spot.
+    Author: {
+      connect: {
+        where: { email: 'guest@example.blog' },
+        create: { email: 'guest@example.blog', name: 'Guest' },
+      },
+    },
+  },
+});
+
+await client.author.update({
+  where: { id: author.id },
+  data: {
+    // A `BelongsTo`/`HasOne` update takes the bare payload directly.
+    Posts: {
+      update: { where: { slug: 'from-scratch' }, data: { tags: ['intro'] } },
+      delete: { slug: { eq: 'orphaned-draft' } },
+    },
+  },
+});
+```
+
+Foreign keys are optional on `create`: pass the raw column (`authorId: 1`) or
+wire the row through `connect` — whichever reads better at the call site.
+
+### Atomic update ops
+
+Numeric columns take a plain replacement or an ops object
+(`increment`/`decrement`/`multiply`/`divide`) so the database does the
+arithmetic — no read-modify-write race:
+
+```ts
+import type { Client, Decimal, ModelEntry, Numeric, PKey } from 'cosmo';
+
+interface Product {
+  id: PKey<Numeric<number>>;
+  stock: Numeric<number>;
+  price: Decimal;
+}
+declare const shop: Client<{ product: ModelEntry<Product> }>;
+
+await shop.product.update({
+  where: { id: 1 },
+  data: { stock: { decrement: 1 } },
+});
+// Decimal columns take decimal-string operands, like their values.
+await shop.product.update({
+  where: { id: 1 },
+  data: { price: { increment: '5.00' } },
+});
+```
+
+`ScalarList` columns get `push`/`remove`/`set` instead of read-modify-write;
+`remove` drops every occurrence and applies before `push` when both are given:
+
+```ts
+await client.post.update({
+  where: { slug: 'hello-cosmo' },
+  data: { tags: { remove: 'draft', push: ['published', 'orm'] } },
+});
+```
+
+`Json<Shape>` columns get `{ patch: [...] }`: an ordered list of typed
+`{ path, value }` pairs, applied as chained `jsonb_set` calls — the path is
+computed from the column's own declared shape, so only real paths compile:
+
+```ts
+await client.post.update({
+  where: { id: 1 },
+  data: { meta: { patch: [{ path: '.readingMinutes', value: 4 }] } },
+});
+client.post.update({
+  where: { id: 1 },
+  // @ts-expect-error the shape is closed — no such key to patch
+  data: { meta: { patch: [{ path: '.subtitle', value: 'x' }] } },
+});
+// Plain assignment is still whole-shape replacement — patch is the partial spelling.
+await client.post.update({
+  where: { id: 1 },
+  data: { meta: { cover: 'x.png' } },
+});
+```
+
+## Row-returning bulk writes
+
+`createManyAndReturn`/`updateManyAndReturn` don't exist as such — `stream: true`
+on any bulk verb switches its return from `Promise<number>` to a
+`MutationStream<Result>` emitter, unlocking `select`/`include` on it. Rows
+mutate one by one inside a single transaction; by default any row's failure
+rolls the whole batch back, and `continueOnError: true` commits the survivors
+instead.
+
+```ts
+const stream = client.comment.createMany({
+  data: [{ body: 'first', postId: 1, authorId: 1 }, {
+    body: 'second',
+    postId: 1,
+    authorId: 1,
+  }],
+  stream: true,
+  select: { id: true },
+});
+stream.on('data', (row, index) => console.log(index, row.id));
+stream.on('error', (error, index) => console.error(index, error));
+stream.on('finish', (count, committed) => console.log(count, committed));
+
+// @ts-expect-error a projection on a count is a dead knob — needs `stream: true`
+client.comment.createMany({ data: [], select: { id: true } });
+```
+
+For [streaming reads](streaming-reads.md), `findMany({ stream: true })` is the
+unrelated read-side form: an async iterable over a server-side cursor, not an
+emitter.
+
+```ts
+await client.$disconnect();
+```
