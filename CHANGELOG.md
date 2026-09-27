@@ -33,6 +33,13 @@
   the author as absent too, so it sorts as NULL (last ascending, first
   descending, or where `nulls` puts it). **Upgrading:** results sorted by a
   deleted parent's column change order.
+- **A cursor page anchored on an invisible row dropped a row** (B112). With post
+  10 soft-deleted, `findMany({ cursor: { id: 10 }, take: 3, skip: 1 })` returned
+  `[12, 13, 14]` and lost 11. A row that fails `where` did the same. That is the
+  usual stateless-paging shape: the next request hands back `endCursor` with
+  `skip: 1`, and the end row was edited out in between. The anchor now counts
+  toward `skip` only when the query can see it. An invisible anchor still pages
+  from its position (a hard-deleted one still yields no rows).
 
 ### Added
 

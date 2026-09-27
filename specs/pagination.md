@@ -159,11 +159,22 @@ client.user.upsert({ where: {}, update: {}, create: /* … */ }); // now rejecte
 
 ## Edge cases
 
-- **Cursor row missing** (deleted, or filtered out by `where`): runtime follows
-  Prisma — returns no rows. `startCursor`/`endCursor` are `null` on an empty
-  page.
+- **Cursor row gone** (hard-deleted, no such key): no rows.
+  `startCursor`/`endCursor` are `null` on an empty page. The keyset reads the
+  anchor's order values from the row itself, and there is none.
+- **Cursor row invisible** (soft-deleted, or filtered out by `where`; user
+  decision 2026-09-27, B112): the page starts at the row's position, since the
+  row still has order values. An empty page here would read as "no more rows"
+  and end a walk whose next rows exist. The spec used to promise that empty page
+  "following Prisma", but the runtime never did it.
 - **`skip` semantics**: cursor row included by default; `skip: 1` excludes it
-  (Prisma idiom). `skip > 1` offsets further from the anchor.
+  (Prisma idiom). `skip > 1` offsets further from the anchor. **The anchor
+  counts toward `skip` only when the query sees it**. Against an invisible
+  anchor, `skip: n` offsets `n - 1`, so the `endCursor` + `skip: 1` idiom never
+  drops a row when the end row is deleted or edited out of the filter between
+  requests (B112). Compiled as
+  `offset ($skip - (not exists(<anchor row under the query's where and
+  soft-delete>))::int)`.
 - **Negative `take`** reverses walk direction. `take: 0` is type-legal but
   meaningless; runtime should reject it.
 - **Non-unique `orderBy`**: types require _an_ `orderBy` but can't prove it's a

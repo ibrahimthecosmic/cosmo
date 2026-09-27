@@ -2100,6 +2100,47 @@ function buildKeyset(
   return sql`(${joinFragments(ctx, branches, ' or ')})`;
 }
 
+/** `offset` for a cursor page's `skip`. The keyset is inclusive, so a
+ * visible anchor row is the page's first row and `skip: 1` steps past it.
+ * An anchor the query cannot see (soft-deleted, or failing `where`) is not
+ * in the page, so it takes no part of the skip: `skip: n` offsets `n - 1`
+ * there (B112). Stateless paging hands back the last page's end row; when
+ * that row is deleted or edited out of the filter in between, `skip: 1`
+ * used to drop the next live row. `skip` is at least 1 here. */
+function cursorOffset(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+  cursor: Rec,
+  skip: number,
+): Fragment {
+  const { sql } = ctx;
+  const anchor = newScope(ctx, model);
+  const preds = Object.entries(cursor).map(([prop, value]) =>
+    compileFieldCondition(ctx, anchor, prop, value, ['cursor', prop], {
+      refused: 'a cursor names its anchor row by value',
+    })
+  );
+  const softDelete = softDeletePredicate(ctx, anchor, query);
+  if (softDelete !== undefined) preds.push(softDelete);
+  const where = compileWhere(
+    ctx,
+    anchor,
+    query.where as Rec | undefined,
+    ['where'],
+  );
+  if (where !== undefined) preds.push(where);
+  const i18n = i18nLateral(ctx, anchor);
+  const from = i18n === undefined
+    ? scopeFrom(ctx, anchor)
+    : sql`${scopeFrom(ctx, anchor)} ${i18n}`;
+  return sql`(${
+    param(ctx, ['skip'], skip)
+  } - (not exists(select 1 from ${from} where ${
+    joinFragments(ctx, preds, ' and ')
+  }))::int)`;
+}
+
 /** Cursor pagination needs row identity for the keyset anchor
  * (specs/metadata.md edge cases — PK-less models reject it loudly). */
 function requireCursorPk(model: RuntimeModel): void {
@@ -2238,7 +2279,9 @@ function compileCursorFind(
   const limit = param(ctx, ['take'], take, { transform: absOf });
   const bounded = skip === 0
     ? sql`${core.query} limit ${limit}`
-    : sql`${core.query} limit ${limit} offset ${param(ctx, ['skip'], skip)}`;
+    : sql`${core.query} limit ${limit} offset ${
+      cursorOffset(ctx, model, query, cursor, skip)
+    }`;
   const lock = lockClause(ctx, scope, query);
   const statement = lock === undefined ? bounded : sql`${bounded} ${lock}`;
   return { statement, plan: core.plan, reversed };
@@ -2620,7 +2663,7 @@ export function compileLiveCursor(
     }) as unknown as Fragment,
   };
   if (skip !== 0) {
-    limit.offset = param(ctx, ['skip'], skip) as unknown as Fragment;
+    limit.offset = cursorOffset(ctx, model, query, cursor, skip);
   }
   const statement = liveListStatement(
     ctx,

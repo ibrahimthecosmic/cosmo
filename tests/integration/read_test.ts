@@ -2021,6 +2021,27 @@ test('M2 read path', async (t) => {
             })
           );
           assertSame(missing, [], 'missing anchor yields nothing');
+          // Article 2 is soft-deleted; 1 and 3 are live. A page anchored on
+          // an invisible row starts at its position, and `skip: 1` (the
+          // `endCursor` idiom) has nothing to step past (B112).
+          const page = (cursor: number, skip: number, where: Loose = {}) =>
+            client.article.findMany({
+              cursor: { id: cursor },
+              take: 3,
+              skip,
+              where,
+              orderBy: { id: 'asc' },
+              select,
+            }).then((rows: Loose[]) => rows.map((a: Loose) => a.id));
+          assertSame(await page(2, 0), [3], 'a soft-deleted anchor, skip 0');
+          assertSame(await page(2, 1), [3], 'a soft-deleted anchor, skip 1');
+          assertSame(await page(2, 2), [], '…and skip 2 steps past 3');
+          assertSame(
+            await page(1, 1, { slug: { neq: 'hello' } }),
+            [3],
+            'an anchor its where filters out',
+          );
+          assertSame(await page(1, 1), [3], 'a visible anchor is skipped');
           const multiKey = await one(() =>
             client.comment.findMany({
               cursor: { id: 2 },

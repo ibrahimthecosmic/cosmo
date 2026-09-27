@@ -297,6 +297,24 @@ test('read: cursor pagination builds the inclusive keyset anchor', () => {
   assertEq(compiled.reversed, false, 'forward is not reversed');
 });
 
+test('read: a cursor skip counts the anchor only when the query sees it (B112)', () => {
+  const compiled = compileFindMany(ctx(), model('post'), {
+    select: { id: true },
+    cursor: { id: 10 },
+    take: 3,
+    skip: 1,
+    where: { title: { startsWith: 'a' } },
+    orderBy: { id: 'asc' },
+  });
+  const text = render(compiled.statement).text;
+  const offset = text.slice(text.indexOf(' offset '));
+  assertEq(
+    offset,
+    ' offset ($6 - (not exists(select 1 from "public"."posts" as "t2" where "t2"."id" = $7 and "t2"."deleted_at" is null and "t2"."title" like $8))::int)',
+    'the anchor’s visibility: soft-delete and where',
+  );
+});
+
 test('read: negative take flips the walk and reports reversed', () => {
   const compiled = compileFindMany(ctx(), model('user'), {
     cursor: { id: 5 },
