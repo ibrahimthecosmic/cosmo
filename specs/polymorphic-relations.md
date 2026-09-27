@@ -225,7 +225,7 @@ client.revision.findMany({
 });
 ```
 
-## The inverse side (B105, specified 2026-09-27)
+## The inverse side (B105, specified and built 2026-09-27)
 
 Everything above is about the owning side, `Revision.Record`. Its inverse,
 `Article.Revisions: HasMany<Revision, 'Record'>` (and a `HasOne` the same way),
@@ -349,8 +349,55 @@ inverse fixes the direction whose owner is known from the relation itself.
   subscription.
 - **e2e (through case):** a `taggings` join model in the fixture covering the
   through hops.
-- **Unit:** SQL pins in `compile_test.ts` / `relation_agg_test.ts`.
+- **Unit:** `tests/unit/polymorphic_inverse_test.ts`, on its own fixture
+  (`poly_fixture.ts`): intake, SQL pins for every reader and nested write, the
+  footprint conjunct, the validators, the statement-cache marker.
 - **Types (`type-tests.ts`):** the payload types, both directions.
+
+### As built
+
+- The derivation is `src/client/arms.ts#withArms`, one pure function over the
+  artifact's models. Three readers call it: `buildSchema` (the client's intake),
+  `createValidators` (which reads the artifact without a client), and, through
+  the same rule on the entry file's tags, `extract.ts#checkArm`. The relation
+  type the client holds is `RuntimeRelation` (arms.ts), the artifact's
+  `RelationMeta` plus `arm` / `throughArms`.
+- The refusal at intake reads
+  `relation video.revisions is the inverse of revision.record, whose
+  discriminator map {…} names no value for 'video'`;
+  `generate`'s reads
+  `relation user.Links: tagLink.Owner is polymorphic, and its DiscMap maps no
+  value to 'user'`,
+  or `box.Owners: tagLink's 'ownerId' is polymorphic, …` for a through hop.
+- `context.ts#armPredicate` is the one predicate: `<column> in ($1, …)` with
+  client constants, so the text depends on the relation only. `relationJoin`
+  puts it on the target, or on the join rows (the far arm inside the join's
+  `on`, the near arm beside the near pairs). The membership lateral of a through
+  hop (`compile.ts#hopSources`) filters its join rows by both arms.
+- Every nested write that selects join rows of a through relation starts from
+  one predicate carrying the parent join and both arms, so `set`, `disconnect`,
+  `update`'s join payload and `delete`'s join cleanup never reach another arm's
+  rows under the same key.
+- A connect with several arm values adds the arm to its match; the must-match
+  check carries the reason, and the `NotFoundError` reads
+  `matched no row
+  (missing, soft-deleted, or its entity is not 'Comment', 'legacy-note')`.
+- In or out of the arm is part of a create's statement-cache shape (a marker on
+  the discriminator's value): a cached statement compiled for an in-arm value
+  never serves an out-of-arm one, whose compile refuses it.
+- The static conjunct only narrows where the change carries the column: an
+  `UPDATE` under `DEFAULT` replica identity has no old image, so it still marks
+  (the membership e2e sets `FULL` on `revisions` and `taggings`).
+- Types: a text discriminator narrows to the map keys themselves (`ArmColumn`).
+  A nested owner is an `Omit` of its model, which no map value equals;
+  `ArmValues` is then empty and the column keeps its declared type (the runtime
+  still stamps and checks it). Both are pinned in `type-tests.ts`.
+- Found while building the through fixture: `extract.ts` read an authored
+  through relation's near and far columns in `ThroughCal`'s union order, which
+  is the order the checker first met the literals, not the written order. It now
+  takes as near the column whose `BelongsTo` on the join model points back at
+  the owner (a polymorphic one through its map), and the written order only when
+  both or neither do.
 
 ## Decisions
 

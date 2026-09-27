@@ -628,6 +628,7 @@ class Extractor {
       if (reverseTag === undefined) {
         return fail(`reverse relation '${reverse}' not found on '${target}'`);
       }
+      this.checkArm(reverseTag, `${target}.${reverse}`, handle.key, fail);
       // Invert the reverse BelongsTo: its selfCal columns live on the target.
       const selfCals = literalsOf(
         this.propType(reverseTag, '__belongsToSelfCal'),
@@ -665,7 +666,15 @@ class Extractor {
           'one near and one far column',
       );
     }
-    const [near, far] = throughCals;
+    // `ThroughCal`'s two literals come back in union order, which is the
+    // order the checker first met them, not the order they were written. The
+    // near one is whichever the join model points back at this model through
+    // — unless both do (a self-relation through a join table), where the
+    // written order is all there is.
+    const [first, second] = throughCals;
+    const swap = !this.pointsAt(through, first, handle.key) &&
+      this.pointsAt(through, second, handle.key);
+    const [near, far] = swap ? [second, first] : [first, second];
     // The through model's BelongsTo with selfCal == near points back at
     // this model; its refCal is the near-side key here.
     const nearTag = this.belongsToWithSelfCal(through, near);
@@ -673,6 +682,13 @@ class Extractor {
       return fail(`no BelongsTo on '${through}' uses '${near}'`);
     }
     const nearRef = literalsOf(this.propType(nearTag, '__belongsToRefCal'))[0];
+    this.checkArm(nearTag, `${through}'s '${near}'`, handle.key, fail);
+    this.checkArm(
+      this.belongsToWithSelfCal(through, far),
+      `${through}'s '${far}'`,
+      target,
+      fail,
+    );
     return {
       kind,
       target,
@@ -688,7 +704,7 @@ class Extractor {
    * `HasMany`, say — and a `BelongsTo` whose key parameter is the `never`
    * that means "no discriminator" both answer `undefined`. */
   private discriminatorOf(
-    nonNull: ts.Type,
+    nonNull: ts.Type | undefined,
   ): RelationMeta['discriminator'] | undefined {
     const [signature] =
       this.propType(nonNull, '__belongsToDisc')?.getCallSignatures() ?? [];
@@ -702,6 +718,34 @@ class Extractor {
       if (target !== undefined) map[value.getName()] = target;
     }
     return { column, map };
+  }
+
+  /** Whether `modelKey`'s BelongsTo over `selfCal` can point at `target`:
+   * its target, or one of its polymorphic map's. No such BelongsTo points
+   * nowhere. */
+  private pointsAt(modelKey: string, selfCal: string, target: string): boolean {
+    const tag = this.belongsToWithSelfCal(modelKey, selfCal);
+    const discriminator = this.discriminatorOf(tag);
+    return discriminator === undefined
+      ? this.targetKeyOf(this.propType(tag, '__belongsToRef')) === target
+      : Object.values(discriminator.map).includes(target);
+  }
+
+  /** A has-relation onto a polymorphic BelongsTo reaches the rows whose
+   * discriminator names `side` (specs/polymorphic-relations.md "The inverse
+   * side"): a map naming no value for it would give the relation no rows at
+   * all, so the entry file is refused here rather than at every client's
+   * intake. */
+  private checkArm(
+    owning: ts.Type | undefined,
+    what: string,
+    side: string,
+    fail: (reason: string) => never,
+  ): void {
+    const discriminator = this.discriminatorOf(owning);
+    if (discriminator === undefined) return;
+    if (Object.values(discriminator.map).includes(side)) return;
+    fail(`${what} is polymorphic, and its DiscMap maps no value to '${side}'`);
   }
 
   /** The declared type of `model`'s relation property `prop`. */

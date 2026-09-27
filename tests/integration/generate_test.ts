@@ -65,6 +65,13 @@ const FIXTURE = `
     box_id integer NOT NULL REFERENCES box(id),
     legacy_payload_column_with_an_extremely_long_name d_weird_xml
   );
+  -- Polymorphic rows (B105): owner_type / owner_id carry no foreign key.
+  CREATE TABLE tag_links (
+    id serial PRIMARY KEY,
+    box_id integer NOT NULL REFERENCES box(id),
+    owner_type text NOT NULL,
+    owner_id integer NOT NULL
+  );
   CREATE TABLE foo_bar (id serial PRIMARY KEY);
   CREATE TABLE foobar (id serial PRIMARY KEY);
   CREATE TABLE "FooBar" (id serial PRIMARY KEY);
@@ -176,6 +183,7 @@ import type {
   MembershipsBase,
   NotesForFullTextSearchBase,
   PostsBase,
+  TagLinksBase,
   UsersBase,
   VPostsBase,
 } from './models.base.ts';
@@ -397,6 +405,44 @@ export type Models = {
       "cosmo: relation user.Extra: reverse relation 'Nope' not found on 'post'",
     );
 
+    // B105: a has-relation onto a polymorphic BelongsTo reaches the rows its
+    // DiscMap maps to the owner — a map with none is refused here.
+    const tagLink = (map: string) =>
+      `export interface TagLink extends TagLinksBase {
+  Owner: BelongsTo<User | Post, 'id', 'Memberships', TagLink, 'ownerId', 'ownerType', ${map}>;
+}
+`;
+    await expectError(
+      'an inverse whose polymorphic map names no value for its owner',
+      `${tagLink('{ post: Post }')}export interface User extends UsersBase {
+  Links: HasMany<TagLink, 'Owner'>;
+}
+export interface Post extends PostsBase {}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+  tagLink: ModelEntry<TagLink>;
+};
+`,
+      "cosmo: relation user.Links: tagLink.Owner is polymorphic, and its DiscMap maps no value to 'user'",
+    );
+    await expectError(
+      'a through hop onto a polymorphic end its map does not reach',
+      `${tagLink('{ post: Post }')}export interface User extends UsersBase {}
+export interface Post extends PostsBase {}
+export interface Box extends BoxBase {
+  Owners: HasManyThrough<User, 'id', 'Posts', TagLink, 'ownerId' | 'boxId'>;
+}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+  box: ModelEntry<Box>;
+  tagLink: ModelEntry<TagLink>;
+};
+`,
+      "cosmo: relation box.Owners: tagLink's 'ownerId' is polymorphic, and its DiscMap maps no value to 'user'",
+    );
+
     await expectError(
       'authored through relation with compound columns',
       `export interface Post extends PostsBase {}
@@ -498,7 +544,7 @@ export type Models = { user: ModelEntry<User> };
 }
 export type Models = { user: ModelEntry<User> };
 `,
-      "models.ts(27,18): error TS2430: Interface 'User' incorrectly extends " +
+      "models.ts(28,18): error TS2430: Interface 'User' incorrectly extends " +
         "interface 'UsersBase'.",
     );
 
@@ -522,7 +568,7 @@ export type Models = { user: ModelEntry<User>; post: ModelEntry<Post> };
       'an entry file that does not parse',
       `export type Models = {
 `,
-      "models.ts(28,1): error TS1005: '}' expected.",
+      "models.ts(29,1): error TS1005: '}' expected.",
     );
 
     await t.step(

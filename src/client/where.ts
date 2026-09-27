@@ -7,7 +7,8 @@
 // column instead (specs/column-refs.md) reaches it through `refAt`, never a
 // parameter.
 import type { Fragment, Sql } from 'postgres';
-import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
+import type { ColumnMeta } from '../types/metadata.ts';
+import type { RuntimeRelation } from './arms.ts';
 import { CosmoError } from './errors.ts';
 import {
   colRef,
@@ -1360,7 +1361,7 @@ function enclose(target: Scope, scope: Scope): void {
 function existsRelation(
   ctx: Ctx,
   scope: Scope,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   targetKey: string,
   innerWhere: Record<string, unknown> | undefined,
   at: Path,
@@ -1433,7 +1434,7 @@ function comparesNothing(condition: unknown): boolean {
 export function aggregateRows(
   ctx: Ctx,
   scope: Scope,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   rows: Record<string, unknown>,
   at: Path,
   select: (target: Scope) => Fragment,
@@ -1470,7 +1471,7 @@ export function aggregateRows(
 function countRelation(
   ctx: Ctx,
   scope: Scope,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   filter: unknown,
   at: Path,
 ): Fragment | undefined {
@@ -1503,7 +1504,7 @@ function countRelation(
 function aggregateRelation(
   ctx: Ctx,
   scope: Scope,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   block: ColumnAggregate,
   value: unknown,
   at: Path,
@@ -1587,7 +1588,7 @@ function refuseToOneAggregate(
 function relationPredicate(
   ctx: Ctx,
   scope: Scope,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   value: unknown,
   at: Path,
 ): Fragment {

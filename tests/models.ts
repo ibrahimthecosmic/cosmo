@@ -255,7 +255,14 @@ interface Revision {
     Revision,
     'id',
     'entity',
-    { Article: Article; Video: Video; Comment: Comment }
+    {
+      Article: Article;
+      Video: Video;
+      Comment: Comment;
+      // Two values share Comment's arm: a revision created through
+      // `Comment.Revisions` must say which (B105).
+      'legacy-note': Comment;
+    }
   >;
 }
 
@@ -263,6 +270,7 @@ enum RevisionTable {
   Article = 'Article',
   Video = 'Video',
   Comment = 'Comment',
+  LegacyNote = 'legacy-note',
 }
 
 // The scalar families (specs/scalars.md): uuid PK (DB-generated), exact

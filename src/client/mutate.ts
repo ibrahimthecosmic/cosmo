@@ -6,16 +6,19 @@
 // invisible to same-statement table reads, so the read-back re-routes every
 // written table to a snapshot ∪ CTE-delta source (Ctx.tableOverrides).
 import type { Fragment } from 'postgres';
-import type { RelationMeta } from '../types/metadata.ts';
+import { type Arm, inArm, type RuntimeRelation, showArm } from './arms.ts';
 import { CosmoError } from './errors.ts';
 import {
   allOf,
+  armPredicate,
+  asConstant,
   colRef,
   constant,
   type Ctx,
   i18nLateral,
   joinFragments,
   langParam,
+  mark,
   modelOf,
   newScope,
   nextAlias,
@@ -25,8 +28,11 @@ import {
   type Scope,
   scopeFrom,
   shadowRead,
+  showPath,
+  showValue,
   softDeletePredicate,
   tableRef,
+  withArm,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import { arrayLiteral, compileFieldCondition, compileWhere } from './where.ts';
@@ -37,7 +43,7 @@ import {
   orderSuffix,
 } from './compile.ts';
 import { batchColumn, updateValue, writeValue } from './payload.ts';
-import { checkRelationOp, type Verb } from './relation-ops.ts';
+import { checkRelationOp, joinArms, type Verb } from './relation-ops.ts';
 import type { RowPlan } from './decode.ts';
 
 type Rec = Record<string, unknown>;
@@ -80,6 +86,9 @@ export interface Check {
   expected: number;
   label: string;
   alias: string;
+  /** A third reason the row may not have matched, beside missing and
+   * soft-deleted: a polymorphic arm it is not in (B105). */
+  hint?: string;
 }
 
 interface Chain {
@@ -155,9 +164,16 @@ function addCheck(
   cte: string,
   expected: number,
   label: string,
+  hint?: string,
 ): void {
   const alias = `__chk${chain.checks.length}`;
-  chain.checks.push({ cte, expected, label, alias });
+  chain.checks.push({
+    cte,
+    expected,
+    label,
+    alias,
+    ...(hint === undefined ? {} : { hint }),
+  });
 }
 
 /** `with a as (…), b as (…) <final>` — or the bare final when the chain is
@@ -175,7 +191,7 @@ function assemble(ctx: Ctx, chain: Chain, final: Fragment): Fragment {
 interface Partition {
   scalars: [string, unknown][];
   shadow: [string, unknown][];
-  relations: [string, RelationMeta, unknown][];
+  relations: [string, RuntimeRelation, unknown][];
 }
 
 function partitionData(
@@ -381,6 +397,74 @@ interface CreateOptions {
   parents?: ParentLink[];
   /** `skipDuplicates` → ON CONFLICT DO NOTHING. */
   onConflictNothing?: boolean;
+  /** The polymorphic arms the row joins, and the relation that reaches it
+   * (armStamps). */
+  stamp?: Stamp;
+}
+
+/** A row created through the inverse of a polymorphic belongsTo
+ * (specs/polymorphic-relations.md "Writes"): `label` names the relation,
+ * `arms` the discriminators the row must carry — a child's one, or a join
+ * row's near and far. */
+interface Stamp {
+  label: string;
+  arms: readonly Arm[];
+}
+
+function stampOf(label: string, arms: readonly Arm[]): Stamp | undefined {
+  return arms.length === 0 ? undefined : { label, arms };
+}
+
+/** The discriminator columns a create writes for its arms: one arm value is
+ * cosmo's to write; several make the payload choose, within the arm; a
+ * value outside the arm is refused, typed or not. Returns the columns the
+ * payload left to cosmo. */
+function armStamps(
+  ctx: Ctx,
+  model: RuntimeModel,
+  scalars: readonly [string, unknown][],
+  at: Path,
+  stamp: Stamp | undefined,
+): [string, Fragment][] {
+  const out: [string, Fragment][] = [];
+  for (const arm of stamp?.arms ?? []) {
+    const given = scalars.find(([prop]) => prop === arm.column);
+    if (given !== undefined) {
+      // In or out of the arm is shape: a cached statement never takes a
+      // value this compile would refuse.
+      mark(ctx, [...at, arm.column], {
+        name: `arm:${JSON.stringify(arm.values)}`,
+        of: (value) => inArm(arm, value) ? 'in' : 'out',
+      });
+      if (inArm(arm, given[1])) continue;
+      throw new CosmoError(
+        `cosmo: \`${showPath([...at, arm.column])}\`: ${
+          stamp!.label
+        } reaches the ${model.key} rows whose ${arm.column} is ${
+          showArm(arm)
+        } — got ${showValue(given[1])}`,
+      );
+    }
+    if (arm.values.length > 1) {
+      throw new CosmoError(
+        `cosmo: \`${showPath(at)}\` needs \`${arm.column}\` — ${
+          stamp!.label
+        } reaches the ${model.key} rows whose ${arm.column} is one of ${
+          showArm(arm)
+        }, and cosmo cannot choose`,
+      );
+    }
+    const column = columnOf(model, arm.column);
+    out.push([
+      column.column,
+      asConstant(ctx, () =>
+        writeValue(ctx, column, arm.values[0], at, {
+          scope: undefined,
+          model: model.key,
+        })),
+    ]);
+  }
+  return out;
 }
 
 /** Compile one model row's create (plus its nested writes) into the chain;
@@ -452,6 +536,18 @@ function createChain(
         `cosmo: ${model.key} create sets column '${column}' both directly and through a relation`,
       );
     }
+    columns.push(column);
+    values.push(value);
+  }
+  for (
+    const [column, value] of armStamps(
+      ctx,
+      model,
+      partition.scalars,
+      at,
+      options.stamp,
+    )
+  ) {
     columns.push(column);
     values.push(value);
   }
@@ -591,7 +687,7 @@ function connectPaths(
 function childLink(
   cte: string,
   model: RuntimeModel,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
 ): ParentLink {
   return {
     cte,
@@ -602,13 +698,61 @@ function childLink(
   };
 }
 
+/** What a connect through the inverse of a polymorphic belongsTo does to
+ * the discriminator (specs/polymorphic-relations.md "Writes"): one arm value
+ * is written, so connecting a row re-arms it; with several, cosmo cannot
+ * choose — the row keeps its value if it is in the arm, and does not match
+ * otherwise. */
+function connectArm(
+  ctx: Ctx,
+  target: RuntimeModel,
+  scope: Scope,
+  relation: RuntimeRelation,
+  sets: Fragment[],
+  preds: Fragment[],
+): void {
+  const arm = relation.arm;
+  if (arm === undefined) return;
+  if (arm.values.length > 1) {
+    preds.push(armPredicate(ctx, scope, arm));
+    return;
+  }
+  const column = columnOf(target, arm.column);
+  sets.push(
+    ctx.sql`${ctx.sql(column.column)} = ${
+      asConstant(ctx, () =>
+        writeValue(ctx, column, arm.values[0], [], {
+          scope: undefined,
+          model: target.key,
+        }))
+    }`,
+  );
+}
+
+/** The refusal a connect's must-match check adds when the arm can keep a
+ * row out (connectArm). */
+function armHint(relation: RuntimeRelation): string | undefined {
+  const arm = relation.arm;
+  return arm === undefined || arm.values.length === 1
+    ? undefined
+    : `its ${arm.column} is not ${showArm(arm)}`;
+}
+
+/** A direct child's stamp: its one arm, when the relation has one. */
+function childStamp(
+  label: string,
+  relation: RuntimeRelation,
+): Stamp | undefined {
+  return stampOf(label, relation.arm === undefined ? [] : [relation.arm]);
+}
+
 /** `UPDATE target SET fk = parent.pk WHERE unique AND live` — the to-many /
  * hasOne connect (attach an existing row by re-pointing its FK). */
 function connectByFk(
   ctx: Ctx,
   chain: Chain,
   parentModel: RuntimeModel,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   target: RuntimeModel,
   parentCte: string,
   where: Rec,
@@ -625,6 +769,7 @@ function connectByFk(
   const preds: Fragment[] = [uniquePredicate(ctx, scope, where, whereAt)];
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
+  connectArm(ctx, target, scope, relation, sets, preds);
   const cte = addCte(
     ctx,
     chain,
@@ -639,7 +784,7 @@ function connectByFk(
     kind: 'upsert',
     keyColumns: keyColumnsOf(target),
   });
-  addCheck(chain, cte, 1, label);
+  addCheck(chain, cte, 1, label, armHint(relation));
   return cte;
 }
 
@@ -649,7 +794,8 @@ function insertJoinRow(
   ctx: Ctx,
   chain: Chain,
   parentModel: RuntimeModel,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
+  label: string,
   parentCte: string,
   targetCte: string,
   joinData: Rec | undefined,
@@ -676,6 +822,7 @@ function insertJoinRow(
       },
     ],
     onConflictNothing: options.onConflictNothing,
+    stamp: stampOf(label, joinArms(relation)),
   });
 }
 
@@ -686,7 +833,7 @@ function applyCreateRelationOp(
   chain: Chain,
   model: RuntimeModel,
   prop: string,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   op: Rec,
   at: Path,
   root: string,
@@ -702,6 +849,7 @@ function applyCreateRelationOp(
     if (entry.create !== undefined) {
       createChain(ctx, chain, target, entry.create, [...at, 'create'], {
         parents: [childLink(root, model, relation)],
+        stamp: childStamp(label, relation),
       });
     }
     if (entry.connect !== undefined) {
@@ -753,6 +901,7 @@ function applyCreateRelationOp(
         ], {
           parents: [childLink(root, model, relation)],
           onConflictNothing: entry.create!.skipDuplicates,
+          stamp: childStamp(label, relation),
         });
       });
     }
@@ -775,6 +924,7 @@ function applyCreateRelationOp(
         chain,
         model,
         relation,
+        label,
         root,
         created,
         entry.create.join,
@@ -836,6 +986,7 @@ function applyCreateRelationOp(
         chain,
         model,
         relation,
+        label,
         root,
         created,
         element.join,
@@ -852,7 +1003,7 @@ function connectOrCreateByFk(
   ctx: Ctx,
   chain: Chain,
   model: RuntimeModel,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   target: RuntimeModel,
   root: string,
   connect: { where: Rec; create?: Rec },
@@ -887,6 +1038,7 @@ function connectOrCreateByFk(
   ];
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
+  connectArm(ctx, target, scope, relation, sets, preds);
   const updated = addCte(
     ctx,
     chain,
@@ -904,6 +1056,7 @@ function connectOrCreateByFk(
   createChain(ctx, chain, target, connect.create, at.create, {
     parents: [childLink(root, model, relation)],
     guards: [sql`not exists (select 1 from ${sql(updated)})`],
+    stamp: childStamp(label, relation),
   });
 }
 
@@ -913,7 +1066,7 @@ function connectThrough(
   ctx: Ctx,
   chain: Chain,
   model: RuntimeModel,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   root: string,
   connect: { where: Rec; create?: { relation: Rec; join?: Rec } },
   at: { where: Path; create: Path },
@@ -937,6 +1090,7 @@ function connectThrough(
     chain,
     model,
     relation,
+    label,
     root,
     resolved,
     connect.create?.join,
@@ -1053,7 +1207,7 @@ function mutateRows(
   // belongsTo ops inside update data: `connect` re-points the root's own FK
   // (a parent SET); the bare payload updates the related row (after sel).
   const fkSets: [string, Fragment][] = [];
-  const bareBelongsTo: [string, RelationMeta, Rec][] = [];
+  const bareBelongsTo: [string, RuntimeRelation, Rec][] = [];
   const guards: Fragment[] = [];
   for (const [prop, relation, op] of partition.relations) {
     if (relation.kind !== 'belongsTo') continue;
@@ -1391,7 +1545,7 @@ function applyUpdateRelationOp(
   chain: Chain,
   model: RuntimeModel,
   prop: string,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   op: Rec,
   at: Path,
   parentCte: string,
@@ -1402,7 +1556,12 @@ function applyUpdateRelationOp(
   const direct = relation.kind === 'hasOne' || relation.kind === 'hasMany';
   const link = childLink(parentCte, model, relation);
   const parentJoin = (scope: Scope) =>
-    rowIn(ctx, scope, target, link.pairs, parentCte, model);
+    withArm(
+      ctx,
+      rowIn(ctx, scope, target, link.pairs, parentCte, model),
+      scope,
+      relation.arm,
+    );
 
   if (direct) {
     const entry = op as {
@@ -1492,6 +1651,7 @@ function applyUpdateRelationOp(
           [...at, 'create'],
           {
             parents: [link],
+            stamp: childStamp(label, relation),
           },
         );
       } else {
@@ -1508,6 +1668,7 @@ function applyUpdateRelationOp(
           ], {
             parents: [link],
             onConflictNothing: scoped.skipDuplicates,
+            stamp: childStamp(label, relation),
           });
         });
       }
@@ -1547,8 +1708,12 @@ function applyUpdateRelationOp(
 
   // Through kinds.
   const through = modelOf(ctx, relation.through!);
-  const throughParentJoin = (scope: Scope) =>
-    rowIn(
+  // This relation's join rows: the parent's, and — when an end is
+  // polymorphic — only the ones naming the owner's and the target's types.
+  // Every join-row selection below starts here, so a `set` or a delete
+  // never reaches another arm's rows that share the key.
+  const throughParentJoin = (scope: Scope) => {
+    let joined = rowIn(
       ctx,
       scope,
       through,
@@ -1558,6 +1723,11 @@ function applyUpdateRelationOp(
       parentCte,
       model,
     );
+    for (const arm of joinArms(relation)) {
+      joined = withArm(ctx, joined, scope, arm);
+    }
+    return joined;
+  };
   const farJoin = (joinScope: Scope, targetScope: Scope) =>
     joinFragments(
       ctx,
@@ -1655,6 +1825,7 @@ function applyUpdateRelationOp(
         chain,
         model,
         relation,
+        label,
         parentCte,
         resolved,
         undefined,
@@ -1722,6 +1893,7 @@ function applyUpdateRelationOp(
         chain,
         model,
         relation,
+        label,
         parentCte,
         created,
         element.join,
@@ -1781,6 +1953,7 @@ function applyUpdateRelationOp(
           chain,
           model,
           relation,
+          label,
           parentCte,
           created,
           undefined,
@@ -1842,7 +2015,7 @@ function applyUpdateRelationOp(
 function detachChildren(
   ctx: Ctx,
   chain: Chain,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   target: RuntimeModel,
   preds: (scope: Scope) => Fragment[],
 ): void {

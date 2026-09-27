@@ -5,7 +5,8 @@
 // only where — they are provably extractable. Doubt at any point degrades
 // to the broader level: the invalidation invariant is "never
 // under-invalidate", so extraction has the proof obligation, not the floor.
-import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
+import type { ColumnMeta } from '../types/metadata.ts';
+import type { Arm, RuntimeRelation } from './arms.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import { columnOf } from './schema.ts';
 import type { KeySource, RowPlan } from './decode.ts';
@@ -463,6 +464,21 @@ function propagate(
   return predicates.length === 0 ? null : predicates;
 }
 
+/** A polymorphic relation's arm as a static conjunct on the table its column
+ * sits on (B105, specs/polymorphic-relations.md "Live queries"): a write to
+ * another arm's rows never marks this reference. Null when there is no arm,
+ * or its column has no reliable key form. */
+function armConjunct(
+  model: RuntimeModel,
+  arm: Arm | undefined,
+  types: TypeOf,
+): EqPredicate[] | null {
+  if (arm === undefined) return null;
+  const column = columnOf(model, arm.column);
+  const keys = keysOf(column, [...arm.values], types);
+  return keys === undefined ? null : [{ column: column.column, keys }];
+}
+
 const AGGREGATE_BLOCKS: ReadonlySet<string> = new Set([
   '_avg',
   '_sum',
@@ -545,7 +561,7 @@ function relationEntries(
  * polymorphic relation's arms are data-dependent. A `_count` in `where` or
  * `orderBy` reads every candidate row's children, not the result's, and is
  * never shared — it is not a projection. */
-export function sharesEmbedScope(relation: RelationMeta): boolean {
+export function sharesEmbedScope(relation: RuntimeRelation): boolean {
   return relation.kind === 'hasMany' && relation.through === undefined &&
     relation.discriminator === undefined;
 }
@@ -556,7 +572,8 @@ export function sharesEmbedScope(relation: RelationMeta): boolean {
  * relation path (two includes, a self-relation, an include plus its
  * `_count`) maps to null — one reference's conjuncts do not bound the other
  * reference's rows. Polymorphic includes contribute nothing: their arms'
- * membership is data-dependent. */
+ * membership is data-dependent. The inverse of one does: its arm is a
+ * static conjunct on the table the discriminator sits on (armConjunct). */
 export function extractLiveEquality(
   schema: RuntimeSchema,
   model: RuntimeModel,
@@ -607,6 +624,7 @@ export function extractLiveEquality(
             propagate(rootPins, target, relation.pairs, types),
           );
         }
+        add(keyOf(target), armConjunct(target, relation.arm, types));
         refer(keyOf(target));
         walk(target, sub, undefined);
         continue;
@@ -627,8 +645,17 @@ export function extractLiveEquality(
             propagate(rootPins, through, relation.pairs, types),
           );
         }
-      } else if (rootPins !== undefined) {
-        add(keyOf(target), propagate(rootPins, target, relation.pairs, types));
+        const arms = relation.throughArms;
+        add(keyOf(through), armConjunct(through, arms?.near, types));
+        add(keyOf(through), armConjunct(through, arms?.far, types));
+      } else {
+        if (rootPins !== undefined) {
+          add(
+            keyOf(target),
+            propagate(rootPins, target, relation.pairs, types),
+          );
+        }
+        add(keyOf(target), armConjunct(target, relation.arm, types));
       }
       refer(keyOf(target));
       add(

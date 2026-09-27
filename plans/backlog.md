@@ -50,11 +50,12 @@ and merged in turn:
 4. **B107**: projection and decode. Landed 2026-09-27.
 5. **B106**: key rendering, plus `pull`'s collation fact; it relies on B107's
    "naive never pins". Landed 2026-09-27.
-6. **B105**: the largest (intake, every join site, nested writes, types). Give
-   it its own session.
+6. **B105**: the largest (intake, every join site, nested writes, types). Landed
+   2026-09-27.
 
-B107 and B109 break current behavior and need changelog entries. Cut v0.12.0
-first, or ship them in it; that is the user's call when the builds land.
+B105, B107 and B109 break current behavior and carry changelog entries. Cut
+v0.12.0 first, or ship them in it; that is the user's call now that every build
+has landed.
 
 ### B104 — destroying a live query whose refresh is queued crashes the process (landed 2026-09-27)
 
@@ -104,7 +105,7 @@ first, or ship them in it; that is the user's call when the builds land.
   that falls back). All four e2e steps fail on the old code: 32 unhandled
   `causes` TypeErrors in the burst, and phantom `refreshErrors`.
 
-### B105 — the inverse of a polymorphic `BelongsTo` ignores the discriminator
+### B105 — the inverse of a polymorphic `BelongsTo` ignores the discriminator (landed 2026-09-27)
 
 - **Seen:** `Article.Revisions: HasMany<Revision, 'Record'>` (the fixture's
   shape, derived from `Revision.Record`'s reverse) joins on `record_id` alone.
@@ -141,6 +142,30 @@ first, or ship them in it; that is the user's call when the builds land.
   `DiscMap`, with no artifact change. User decision: one arm value is stamped,
   several make the column required and narrowed to the arm. The type-level
   `ArmValues` was verified by probe.
+- **Landed:** `src/client/arms.ts` derives each has-relation's arm (a through
+  relation's near and far arms, both on the join rows) from the owning side's
+  map; `buildSchema`, `createValidators` and `generate` (`extract.ts#checkArm`)
+  share the rule, and an inconsistent map is refused by all three.
+  `relationJoin` adds `context.ts#armPredicate`, so every reader follows; the
+  membership lateral of a through hop filters its join rows too. Nested creates
+  stamp one value or take one of several (a statement-cache marker keeps an
+  out-of-arm value off a cached statement); `connect` re-arms, or with several
+  values matches only in-arm rows (the not-found says why); `set` / `disconnect`
+  / `update` / `delete` select the arm, and a through relation's join-row
+  selections carry both arms. `footprint.ts#armConjunct` pins the arm on a live
+  query's registration. Types: `ArmValues` / `ChildCreate` in `inputs.ts` (a
+  text discriminator narrows to the map keys; a nested `Omit` owner keeps the
+  column as declared). Found and fixed in passing: `extract.ts` read an authored
+  through relation's near/far columns in union order (the order TypeScript met
+  the literals); it now picks near by which `BelongsTo` points back at the
+  owner. Pins: `tests/unit/polymorphic_inverse_test.ts` (own fixture), e2e
+  `read_test.ts` (the `_count` workaround dropped; include, `_count`, `_max`,
+  `some`/`every`/`none`, `_count` filter and order for article, video and
+  comment; both through directions over a new `topics`/`taggings` fixture),
+  `mutation_test.ts` (stamp, choose, refuse, re-arm, keep, `set: []`/`delete`
+  leave another arm, through `set` / `disconnect` / `create`),
+  `membership_test.ts` (another arm's write never marks; fails without the
+  conjunct), `generate_test.ts` (two refusals), and `type-tests.ts`.
 
 ### B106 — the equality index disagrees with Postgres `=` for seven column kinds (landed 2026-09-27)
 

@@ -207,6 +207,7 @@ import type {
   DeletedAt,
   GeoArg,
   HasMany,
+  HasManyThrough,
   I18nTable,
   Json,
   MaterializedView,
@@ -238,7 +239,9 @@ import type {
   PlacesBase,
   ProfilesBase,
   RevisionsBase,
+  TaggingsBase,
   TicketsBase,
+  TopicsBase,
   TrendingArticlesBase,
   UsersBase,
   VideosBase,
@@ -262,6 +265,14 @@ export interface Article extends ArticlesBase {
   content: string;
   search: TsVector<Article, { title: 'A'; content: 'B' }>;
   Revisions: HasMany<Revision, 'Record'>;
+  Taggings: HasMany<Tagging, 'Taggable'>;
+  Topics: HasManyThrough<
+    Topic,
+    'id',
+    'Articles',
+    Tagging,
+    'taggableId' | 'topicId'
+  >;
 }
 export type ArticleI18n = I18nTable<
   Article,
@@ -270,6 +281,41 @@ export type ArticleI18n = I18nTable<
 >;
 export interface Video extends VideosBase {
   Revisions: HasMany<Revision, 'Record'>;
+  Taggings: HasMany<Tagging, 'Taggable'>;
+  Topics: HasManyThrough<
+    Topic,
+    'id',
+    'Videos',
+    Tagging,
+    'taggableId' | 'topicId'
+  >;
+}
+export interface Topic extends TopicsBase {
+  Articles: HasManyThrough<
+    Article,
+    'id',
+    'Topics',
+    Tagging,
+    'topicId' | 'taggableId'
+  >;
+  Videos: HasManyThrough<
+    Video,
+    'id',
+    'Topics',
+    Tagging,
+    'topicId' | 'taggableId'
+  >;
+}
+export interface Tagging extends TaggingsBase {
+  Taggable: BelongsTo<
+    Article | Video,
+    'id',
+    'Taggings',
+    Tagging,
+    'taggableId',
+    'taggableType',
+    { Article: Article; Video: Video }
+  >;
 }
 export interface Comment extends CommentsBase {
   Revisions: HasMany<Revision, 'Record'>;
@@ -340,6 +386,8 @@ export type Models = {
   articleLabel: ModelEntry<ArticleLabel>;
   document: ModelEntry<Document>;
   ticket: ModelEntry<Ticket>;
+  topic: ModelEntry<Topic>;
+  tagging: ModelEntry<Tagging>;
 };
 `;
 }
