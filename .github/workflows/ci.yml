@@ -5,10 +5,12 @@
 # and the consumer example installed from GitHub and run on Node, Deno and Bun.
 # The older supported majors (13-17) run in pg-matrix.yml.
 #
-# Every job runs on the self-hosted runner (`khidmat`, a persistent Ubuntu
-# machine; see .github/start-postgres.sh for what that changes). Setting the
-# repository variable RUNS_ON to `ubuntu-latest` moves them back to GitHub's
-# runners without a commit, for when the machine is down.
+# The jobs run on the self-hosted runners (`khidmat`, a persistent Ubuntu
+# machine with several runner instances; see .github/start-postgres.sh for what
+# that changes), except the e2e + coverage job: the longest one, and ~1.7x
+# slower on khidmat's cores, so it runs on GitHub's while the rest run beside
+# it. Setting the repository variable RUNS_ON (e.g. to `ubuntu-latest`) sends
+# every job there without a commit, for when the machine is down.
 name: CI
 
 on:
@@ -27,11 +29,13 @@ jobs:
     runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6 # version from package.json#packageManager
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -57,14 +61,16 @@ jobs:
 
   e2e:
     name: e2e + coverage gate
-    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -99,11 +105,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       # Deno stays installed: the suite shells out to `deno check` / `deno fmt`
       # to assert emitted code is check- and fmt-clean on either runtime.
       - uses: denoland/setup-deno@v2
@@ -139,11 +147,13 @@ jobs:
     runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -162,11 +172,13 @@ jobs:
     runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - run: pnpm install --frozen-lockfile
       # wrangler (and the workerd binary it ships) lives in its own package
       # so a git install of cosmo never downloads it: `prepare` installs the
@@ -191,7 +203,7 @@ jobs:
         working-directory: examples/blog
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26

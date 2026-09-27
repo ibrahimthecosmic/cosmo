@@ -43,6 +43,37 @@ else
   labels=()
 fi
 
+# The image: postgis/postgis:<tag> plus pgvector from the PGDG repo the image is
+# built from (pgdg.list is already present). The 13-17 images are Debian
+# bullseye, whose security repo stopped being signed when its LTS ended
+# (2026-08-31): `apt-get update` fails on the expired Release file, so that
+# source is dropped first. The main repo stays — the install upgrades the server
+# package from it. 18 is trixie and needs none of it.
+#
+# Built once and kept, rather than installed into every container: on the
+# self-hosted runner that saves each job the apt round trip and a server restart.
+# It is rebuilt when this recipe changes (the label holds its hash) and once it
+# is a week old, pulling the base again so a new minor release arrives.
+image="cosmo-postgres:$tag"
+recipe="FROM postgis/postgis:$tag
+RUN set -e; . /etc/os-release; \\
+  if [ \"\$VERSION_CODENAME\" = bullseye ]; then \\
+    sed -i '/bullseye-security/d' /etc/apt/sources.list; \\
+  fi; \\
+  apt-get update -qq; \\
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-$major-pgvector >/dev/null; \\
+  rm -rf /var/lib/apt/lists/*"
+hash="$(printf '%s' "$recipe" | sha256sum | cut -c1-16)"
+built="$(docker image inspect -f '{{index .Config.Labels "cosmo.recipe"}} {{.Created}}' "$image" 2>/dev/null || true)"
+if [ "${built%% *}" != "$hash" ] ||
+  [ "$(date -d "${built#* }" +%s)" -lt "$(($(date +%s) - 7 * 86400))" ]; then
+  echo "building $image"
+  printf '%s\n' "$recipe" |
+    docker build --pull -q --label "cosmo.recipe=$hash" -t "$image" - >/dev/null
+  # The image this one replaced, now untagged.
+  docker image prune -f --filter label=cosmo.recipe >/dev/null
+fi
+
 if [ "$port" = 0 ]; then
   publish="127.0.0.1::5432"
 else
@@ -52,48 +83,27 @@ fi
 docker run -d --name "$name" "${labels[@]}" \
   -e POSTGRES_PASSWORD=postgres \
   -p "$publish" \
-  "postgis/postgis:$tag" \
+  "$image" \
   -c wal_level=logical >/dev/null
 
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "PG_NAME=$name" >>"$GITHUB_ENV"
 fi
 
-wait_ready() {
-  for i in $(seq 1 60); do
-    if docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
-      echo "postgres $major ready after ${i}s"
-      return 0
-    fi
-    sleep 1
-  done
-  echo "postgres did not become ready"
-  docker logs "$name"
-  exit 1
-}
-wait_ready
-
-# pgvector from the PGDG repo the image is built from (pgdg.list is already
-# present). The 13-17 images are Debian bullseye, whose security repo stopped
-# being signed when its LTS ended (2026-08-31): `apt-get update` fails on the
-# expired Release file, so that source is dropped first. The main repo stays —
-# the install upgrades the server package from it. 18 is trixie and needs none
-# of it. The install also refreshes the server's contrib libraries, which the
-# running (older) postmaster cannot load — restart so binaries match.
-docker exec -e DEBIAN_FRONTEND=noninteractive "$name" bash -c "
-  set -e
-  . /etc/os-release
-  if [ \"\$VERSION_CODENAME\" = bullseye ]; then
-    sed -i '/bullseye-security/d' /etc/apt/sources.list
+for i in $(seq 1 60); do
+  if docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+    echo "postgres $major ready after ${i}s"
+    break
   fi
-  apt-get update -qq
-  apt-get install -y -qq postgresql-$major-pgvector >/dev/null
-"
-docker restart "$name" >/dev/null
-wait_ready
+  if [ "$i" = 60 ]; then
+    echo "postgres did not become ready"
+    docker logs "$name"
+    exit 1
+  fi
+  sleep 1
+done
 docker exec "$name" psql -U postgres -tAc 'show server_version'
 
-# Read after the restart: a port Docker picked can change across one.
 port="$(docker port "$name" 5432/tcp | head -1)"
 port="${port##*:}"
 if [ -n "${GITHUB_ENV:-}" ]; then

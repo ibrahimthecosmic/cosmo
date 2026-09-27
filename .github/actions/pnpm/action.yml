@@ -1,0 +1,26 @@
+# pnpm at the version package.json#packageManager pins, from the runner's tool
+# cache. pnpm/action-setup npm-installs pnpm into a fresh directory on every
+# job (~30 s); the standalone release binary, kept per version under
+# $RUNNER_TOOL_CACHE, costs one download per runner — on a GitHub-hosted runner
+# that is every job, on the self-hosted one it is once.
+name: pnpm
+description: Put the pinned pnpm on PATH, downloading it only when the tool cache lacks it.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        version="$(sed -n 's/.*"packageManager": *"pnpm@\([^"+]*\).*/\1/p' "$GITHUB_WORKSPACE/package.json")"
+        [ -n "$version" ] || { echo "no pnpm pin in package.json#packageManager"; exit 1; }
+        dir="$RUNNER_TOOL_CACHE/pnpm/$version/x64"
+        if [ ! -x "$dir/pnpm" ]; then
+          # Unpacked beside the target and renamed into place, so a job that
+          # dies mid-download never leaves a half-written pnpm to be reused.
+          tmp="$(mktemp -d "$RUNNER_TOOL_CACHE/pnpm-XXXXXX")"
+          curl -fsSL "https://github.com/pnpm/pnpm/releases/download/v$version/pnpm-linux-x64.tar.gz" |
+            tar xz -C "$tmp"
+          mkdir -p "$(dirname "$dir")"
+          mv -T "$tmp" "$dir" 2>/dev/null || rm -rf "$tmp"
+        fi
+        echo "$dir" >>"$GITHUB_PATH"
+        "$dir/pnpm" --version
