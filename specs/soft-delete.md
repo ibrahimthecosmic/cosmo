@@ -242,6 +242,11 @@ client.article.create({ data: { deletedAt: new Date() /* … */ } }); // not wri
   deleted-anchor case in specs/pagination.md; no new machinery.
 - **Relation `_count`** (specs/aggregates.md) counts live rows on tagged
   relations; the filtered-count object carries the same nested `DeletedFilter`.
+- **Ordering through a to-one relation** (`orderBy: { Author: { name } }`) reads
+  a live target only. A soft-deleted target is absent to the order key as it is
+  to a filter (`{ Author: null }`) and to an include (`Author: null`), so it
+  sorts as NULL under the key's nulls placement (B113; it sorted by the deleted
+  row's column before).
 - **Aggregates/groupBy** exclude deleted rows by default; `groupBy` with
   `onlyDeleted: true` + `by: ['deletedAt']` is a valid trash report.
 - **Views over soft-deletable tables** are separate models with no tag — nothing

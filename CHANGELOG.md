@@ -26,6 +26,13 @@
   `cosmo: internal: joinFragments over an empty list`. So did either shape at
   the top of a live query. It is now `{}` everywhere, as it already was at the
   top of a plain read.
+- **Ordering through a to-one relation skipped soft-delete** (B113).
+  `orderBy: { Author: { name: 'asc' } }` sorted a post whose author is
+  soft-deleted by that author's name. The same post matched
+  `where: { Author: null }` and read back `Author: null`. The order key now sees
+  the author as absent too, so it sorts as NULL (last ascending, first
+  descending, or where `nulls` puts it). **Upgrading:** results sorted by a
+  deleted parent's column change order.
 
 ### Added
 

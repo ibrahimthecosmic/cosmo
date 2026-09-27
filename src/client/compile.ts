@@ -1596,6 +1596,12 @@ export function buildOrder(
           relation,
           relation.target,
         );
+        // A soft-deleted target is absent, as it is to a filter
+        // (`{ Author: null }`) and to an include: it orders as NULL (B113).
+        const softDelete = softDeletePredicate(ctx, target, {});
+        const where = softDelete === undefined
+          ? joined
+          : sql`${joined} and ${softDelete}`;
         for (
           const leaf of buildOrder(ctx, target, value as Rec, [...at, prop])
         ) {
@@ -1603,7 +1609,7 @@ export function buildOrder(
           const source = i18n === undefined ? from : sql`${from} ${i18n}`;
           items.push({
             expr:
-              sql`(select ${leaf.expr} from ${source} where ${joined} limit 1)`,
+              sql`(select ${leaf.expr} from ${source} where ${where} limit 1)`,
             dir: leaf.dir,
             nulls: leaf.nulls,
           });

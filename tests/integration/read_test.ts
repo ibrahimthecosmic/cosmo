@@ -592,6 +592,28 @@ test('M2 read path', async (t) => {
             [2, 3, 1],
             'order via relation',
           );
+          // Carol is soft-deleted: a filter and an include see her article's
+          // User as absent, and so does the order key — NULL, placed first
+          // here (B113). It sorted by her name before.
+          const [{ id }] = await sql`
+            insert into articles (user_id, slug, tags)
+            values (3, 'orphaned', '{}') returning id`;
+          try {
+            const ordered = await client.article.findMany({
+              select: { id: true, User: { select: { name: true } } },
+              orderBy: {
+                User: { name: { dir: 'asc', nulls: 'first' } },
+                id: 'asc',
+              },
+            });
+            assertSame(
+              ordered.map((a: Loose) => [a.id, a.User?.name ?? null]),
+              [[id, null], [1, 'Alice'], [3, 'Alice']],
+              'a soft-deleted target orders as NULL',
+            );
+          } finally {
+            await sql`delete from articles where id = ${id}`;
+          }
         });
 
         await t.step('i18n: fallback chain, filters, ordering', async () => {
