@@ -277,6 +277,14 @@ export class LockTimeoutError extends DatabaseError {
   override name = 'LockTimeoutError';
 }
 
+/** SQLSTATE 55000 on a materialized view created `WITH NO DATA` and never
+ * refreshed: the model's own `$refresh()` is the fix, so the message names
+ * it (B118). Any other 55000 (object not in prerequisite state) passes
+ * through. */
+export class ViewNotPopulatedError extends DatabaseError {
+  override name = 'ViewNotPopulatedError';
+}
+
 /** SQLSTATE class 22 — a value Postgres rejected (too long, out of range,
  * malformed). */
 export class DataError extends DatabaseError {
@@ -316,6 +324,7 @@ export function keyColumns(detail: string | undefined): string[] | undefined {
 const MISSING_COLUMN =
   /^column (?:"([^"]+)"|(?:[^". ]+\.)?([^". ]+))(?: of relation "([^"]+)")? does not exist/;
 const MISSING_RELATION = /^relation "([^"]+)" does not exist/;
+const NOT_POPULATED = /^materialized view "([^"]+)" has not been populated/;
 
 const DRIFT_HINT =
   'the schema changed under this client; re-run `cosmo pull` + `cosmo generate`';
@@ -415,6 +424,39 @@ function propList(
   return names.map((name) => `${owner}.${name}`).join(', ');
 }
 
+/** 55000 for a materialized view nobody refreshed yet. The server names the
+ * view by relname alone; the op's model is preferred when it is that view,
+ * else the one materialized-view model of that name. */
+function notPopulated(
+  schema: RuntimeSchema,
+  wire: Error & Wire,
+  info: DatabaseErrorInfo,
+  opModel: string | undefined,
+): unknown {
+  const match = NOT_POPULATED.exec(wire.message);
+  if (match === null) return wire;
+  const view = match[1];
+  const isView = (model: RuntimeModel | undefined) =>
+    model !== undefined && model.meta.kind === 'materializedView' &&
+    model.meta.table === view;
+  const op = opModel === undefined ? undefined : schema.models[opModel];
+  const candidates = Object.values(schema.models).filter(isView);
+  const model = isView(op)
+    ? op
+    : candidates.length === 1
+    ? candidates[0]
+    : undefined;
+  const fix = model === undefined
+    ? '`REFRESH MATERIALIZED VIEW` it'
+    : `\`await client.${model.key}.$refresh()\``;
+  return new ViewNotPopulatedError(
+    `cosmo: materialized view "${view}"${
+      model === undefined ? '' : ` (model ${model.key})`
+    } has never been refreshed, so it has no rows to read — ${fix} first (SQLSTATE 55000)`,
+    { ...info, model: model?.key, table: view },
+  );
+}
+
 /** Map a driver error to its cosmo class, or return it unchanged: anything
  * that is not a PostgresError of a listed SQLSTATE class passes through
  * (specs/errors.md "Non-goals"). */
@@ -457,6 +499,7 @@ export function mapError(
   if (code === '42703' || code === '42P01') {
     return schemaDrift(schema, wire, info, opModel);
   }
+  if (code === '55000') return notPopulated(schema, wire, info, opModel);
   switch (code) {
     case '23505': {
       let group: string | undefined;

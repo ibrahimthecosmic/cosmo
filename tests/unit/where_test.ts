@@ -15,6 +15,7 @@ import {
 } from './util.ts';
 import {
   arrayLiteral,
+  compileFieldCondition,
   compileValueCondition,
   compileWhere,
   rangeLiteral,
@@ -33,6 +34,61 @@ function whereSql(modelKey: string, where: Rec): Fragment {
   if (compiled === undefined) throw new Error('expected a predicate');
   return compiled;
 }
+
+/** A where that folds to TRUE: no clause at all (the caller skips it). */
+function assertNoClause(modelKey: string, where: Rec, label: string): void {
+  const c = ctx();
+  const compiled = compileWhere(c, newScope(c, model(modelKey)), where, [
+    'where',
+  ]);
+  if (compiled !== undefined) throw new Error(`${label}: expected no clause`);
+}
+
+test('where: text orders by the column collation (B116)', () => {
+  assertSql(
+    whereSql('user', { name: { gte: 'm', lt: { $ref: 'email' } } }),
+    '"t0"."name" >= $1 and "t0"."name" < "t0"."email"',
+    ['m'],
+    'a value and a column',
+  );
+  assertThrowsMessage(
+    () => whereSql('user', { name: { gt: 5 } }),
+    '`where.name.gt` expects a string, got 5',
+    'a number is refused',
+  );
+});
+
+test('where: a condition that folds to TRUE is the literal true to a caller that needs a clause', () => {
+  // `having` and the cursor anchor take a fragment, never "no clause".
+  const c = ctx();
+  assertSql(
+    compileValueCondition(
+      c,
+      sql`sum("t0"."age")`,
+      model('user').meta.columns.age,
+      { notIn: [] },
+      ['having', '_sum', 'age'],
+      'user',
+      { refused: '' },
+    ),
+    'true',
+    [],
+    'a value condition',
+  );
+  assertSql(
+    compileFieldCondition(
+      c,
+      newScope(c, model('user')),
+      'age',
+      { AND: [] },
+      ['where', 'age'],
+      { refused: '' },
+    ),
+    'true',
+    [],
+    'a field condition',
+  );
+});
 
 test('where: shorthand value means equality', () => {
   assertSql(
@@ -94,12 +150,7 @@ test('where: string length delegates to the numeric roster', () => {
 
 test('where: empty in/notIn short-circuit to constants', () => {
   assertSql(whereSql('user', { age: { in: [] } }), 'false', [], 'empty in');
-  assertSql(
-    whereSql('user', { age: { notIn: [] } }),
-    'true',
-    [],
-    'empty notIn',
-  );
+  assertNoClause('user', { age: { notIn: [] } }, 'empty notIn');
 });
 
 test('where: notIn wraps the ANY in a negation', () => {
@@ -186,16 +237,10 @@ test('where: operator-level logical blocks follow the same algebra', () => {
     [],
     'operator NOT {}',
   );
-  assertSql(
-    whereSql('user', { name: {} }),
-    'true',
-    [],
-    'an empty operator object',
-  );
-  assertSql(
-    whereSql('user', { name: { OR: [{}, { eq: 'a' }] } }),
-    'true',
-    [],
+  assertNoClause('user', { name: {} }, 'an empty operator object');
+  assertNoClause(
+    'user',
+    { name: { OR: [{}, { eq: 'a' }] } },
     'operator OR with an empty entry',
   );
   assertSql(
@@ -222,12 +267,7 @@ test('where: operator-level logical blocks follow the same algebra', () => {
     [],
     'JSON NOT {}',
   );
-  assertSql(
-    whereSql('user', { profile: {} }),
-    'true',
-    [],
-    'an empty JSON operator object',
-  );
+  assertNoClause('user', { profile: {} }, 'an empty JSON operator object');
 });
 
 test('where: relation filters wrap a false or true inner block', () => {

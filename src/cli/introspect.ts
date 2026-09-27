@@ -45,11 +45,17 @@ export interface IntrospectedTable {
   uniques: IntrospectedUnique[];
   /** relreplident, with the identity index named when one is set. */
   replicaIdentity: IntrospectedReplicaIdentity;
-  foreignKeys: {
-    table: string;
-    schema: string;
-    columns: Record<string, string>;
-  }[];
+  foreignKeys: IntrospectedForeignKey[];
+}
+
+export interface IntrospectedForeignKey {
+  table: string;
+  schema: string;
+  columns: Record<string, string>;
+  /** Declared on partitions of this (partitioned) table and not on the
+   * table itself, and lifted onto it by pull (backlog B115): how many of
+   * its partitions declare it. */
+  lifted?: { declaring: number; partitions: number };
 }
 
 export interface IntrospectedType {
@@ -88,7 +94,9 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                WHEN 'i' THEN 'index:' || COALESCE(ri_index.relname, '')
                ELSE 'default'
              END,
-             'foreignKeys', COALESCE(foreign_key_info.foreignKeys, '[]'::json)
+             'foreignKeys', COALESCE(foreign_key_info.foreignKeys, '[]'::json),
+             'partitionForeignKeys',
+             COALESCE(partition_fk_info.foreignKeys, '[]'::json)
            ) AS _
     FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -210,6 +218,44 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
         WHERE fkc.conrelid = c.oid
           AND fkc.contype = 'f'
       ) foreign_key_info ON true
+      -- Foreign keys the direct partitions declare themselves (conparentid =
+      -- 0: not a copy of the parent's), with how many declare each — the
+      -- only way to have them before Postgres 11, and dump and restore carry
+      -- the shape forward (backlog B115; liftPartitionKeys decides).
+      LEFT JOIN LATERAL (
+        SELECT json_agg(
+                 json_build_object(
+                   'table', lifted.target,
+                   'schema', lifted.target_schema,
+                   'columns', lifted.columns,
+                   'declaring', lifted.declaring
+                 )
+               ) AS foreignKeys
+        FROM (
+          SELECT ft.relname AS target,
+                 fn.nspname AS target_schema,
+                 (
+                   SELECT jsonb_object_agg(local_att.attname, foreign_att.attname)
+                   FROM generate_subscripts(fkc.conkey, 1) AS s(i)
+                     JOIN pg_attribute local_att
+                       ON local_att.attrelid = fkc.conrelid
+                         AND local_att.attnum = fkc.conkey[s.i]
+                     JOIN pg_attribute foreign_att
+                       ON foreign_att.attrelid = fkc.confrelid
+                         AND foreign_att.attnum = fkc.confkey[s.i]
+                 ) AS columns,
+                 count(DISTINCT fkc.conrelid) AS declaring
+          FROM pg_inherits inh
+            JOIN pg_constraint fkc
+              ON fkc.conrelid = inh.inhrelid
+                AND fkc.contype = 'f'
+                AND fkc.conparentid = 0
+            JOIN pg_class ft ON ft.oid = fkc.confrelid
+            JOIN pg_namespace fn ON fn.oid = ft.relnamespace
+          WHERE c.relkind = 'p' AND inh.inhparent = c.oid
+          GROUP BY 1, 2, 3
+        ) lifted
+      ) partition_fk_info ON true
     -- Postgres reserves the pg_ prefix. This read NOT LIKE 'pg_%', whose _ is
     -- a wildcard, so a user schema named pgboss was skipped in silence.
     WHERE left(n.nspname, 3) <> 'pg_'
@@ -227,7 +273,36 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
           AND dep.deptype = 'e'
       )
   `;
-  return rows.map((r) => r._ as IntrospectedTable);
+  return rows.map((r) => liftPartitionKeys(r._));
+}
+
+/** Lift the foreign keys a partitioned table's partitions declare onto it,
+ * marked with how many partitions carry each (backlog B115). A reference is
+ * one fact about a column, whichever partition enforces it: Pagila's
+ * `payment` declares its three on 6 of its 55 partitions (the ones loaded
+ * when the dump was made). Not lifted: columns the parent's own foreign key
+ * covers, and columns the partitions point at more than one target. */
+function liftPartitionKeys(
+  row: IntrospectedTable & {
+    partitionForeignKeys: (IntrospectedForeignKey & { declaring: number })[];
+  },
+): IntrospectedTable {
+  const { partitionForeignKeys, ...table } = row;
+  const local = (fk: IntrospectedForeignKey) =>
+    JSON.stringify(Object.keys(fk.columns));
+  const own = new Set(table.foreignKeys.map(local));
+  const targets = new Map<string, number>();
+  for (const fk of partitionForeignKeys) {
+    targets.set(local(fk), (targets.get(local(fk)) ?? 0) + 1);
+  }
+  for (const { declaring, ...fk } of partitionForeignKeys) {
+    if (own.has(local(fk)) || targets.get(local(fk))! > 1) continue;
+    table.foreignKeys.push({
+      ...fk,
+      lifted: { declaring, partitions: table.partitions.length },
+    });
+  }
+  return table;
 }
 
 /** Every schema, and whether it is one of Postgres's own — the prefix and

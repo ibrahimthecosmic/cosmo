@@ -20,6 +20,7 @@ import {
   NotNullViolationError,
   SchemaDriftError,
   UniqueViolationError,
+  ViewNotPopulatedError,
 } from '../../src/mod.ts';
 import {
   assert,
@@ -483,6 +484,39 @@ test('errors: typed database errors', async (t) => {
             `$execute passes through, got ${raw?.constructor?.name}`,
           );
           assertSame(raw.code, '42703', "the driver's own error");
+        },
+      );
+
+      await t.step(
+        'an unpopulated materialized view names $refresh (B118)',
+        async () => {
+          await admin.unsafe(`
+            drop materialized view trending_articles;
+            create materialized view trending_articles as
+              select id as article_id, slug from articles with no data;
+          `);
+          const error = await thrown(() => client.trendingArticle.findMany());
+          assert(
+            error instanceof ViewNotPopulatedError,
+            `a ViewNotPopulatedError, got ${error?.constructor?.name}`,
+          );
+          assert(error instanceof DatabaseError, 'a DatabaseError');
+          assertSame(error.code, '55000', 'the SQLSTATE');
+          assertSame(error.model, 'trendingArticle', 'the model');
+          assertSame(
+            (error.cause as Loose)?.code,
+            '55000',
+            "the driver's error as cause",
+          );
+          assert(
+            error.message.includes('client.trendingArticle.$refresh()'),
+            `the message names the fix, got ${error.message}`,
+          );
+          await client.trendingArticle.$refresh();
+          assert(
+            (await client.trendingArticle.findMany()).length > 0,
+            'rows after the refresh',
+          );
         },
       );
 

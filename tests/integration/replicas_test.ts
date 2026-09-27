@@ -834,10 +834,11 @@ test('read replicas: the edges of routing a read', async (t) => {
           await node.end({ timeout: 0 }).catch(() => {});
           assertSame(rows.length, 1, 'exactly the rows it had already given');
           assert(caught !== undefined, 'and the loss surfaced');
-          // The same predicate the router fails over on: whether the driver
-          // notices the kill as a close (`CONNECTION_*`) or its next fetch
-          // writes into the dead socket first (`EPIPE`, seen on CI — and on
-          // upstream Deno with no `syscall`) is a race.
+          // The same predicate the router fails over on. From fork 3.8.4 the
+          // cursor gets the server's 57P01; before, whether the driver
+          // noticed the kill as a close (`CONNECTION_*`) or its next fetch
+          // wrote into the dead socket first (`EPIPE`, seen on CI, and on
+          // upstream Deno with no `syscall`) was a race.
           assert(
             isConnectionError(caught),
             `a connection loss, got ${caught?.name}: code ${
@@ -845,6 +846,58 @@ test('read replicas: the edges of routing a read', async (t) => {
             }, syscall ${String(caught.syscall)}`,
           );
           await client.$disconnect();
+        },
+      );
+
+      await t.step(
+        'a read whose node is terminated mid-statement fails over',
+        async () => {
+          // From fork 3.8.4 the statement gets the server's 57P01, not
+          // CONNECTION_CLOSED: still the node going, never the statement's
+          // answer, so the primary serves it (B110).
+          const NAME = 'cosmo_replica_killed';
+          const node = postgres(url, {
+            prepare: false,
+            max: 1,
+            connection: { application_name: NAME },
+          });
+          const admin = postgres(url, { prepare: false });
+          const client: Loose = createClient({
+            cache: CACHE_OPTIONS,
+            connection: { primary: url, replicas: [node] },
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM as Loose,
+            subscribe: { selfWrite: false },
+          });
+          const reading = Promise.resolve(client.label.count({
+            where: {
+              $sql: (_col: Loose, s: Loose) =>
+                s`(select true from pg_sleep(1))`,
+            },
+          }));
+          let killed = 0;
+          for (let i = 0; i < 200 && killed === 0; i++) {
+            const [row] = await admin`
+              select count(pg_terminate_backend(pid))::int as n
+              from pg_stat_activity
+              where application_name = ${NAME} and state = 'active'
+                and query like '%pg_sleep%'
+            `;
+            killed = row.n;
+            if (killed === 0) await sleep(10);
+          }
+          assertSame(killed, 1, 'the node’s backend was running the read');
+          const [{ n }] = await admin`select count(*)::int as n from labels`;
+          assertSame(await reading, n, 'the primary answered');
+          assertSame(
+            client.$metrics().replicas.failovers,
+            1,
+            'counted as a failover',
+          );
+          await admin.end();
+          await client.$disconnect();
+          await node.end({ timeout: 0 }).catch(() => {});
         },
       );
 

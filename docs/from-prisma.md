@@ -80,6 +80,7 @@ client.post.findMany({ where: { publishedAt: null } });
 | Prisma                                              | cosmo                                                                                                                                                                                                                         |
 | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `equals`, `not`                                     | `eq`, `neq` (`NOT: { … }` negates a whole operator object)                                                                                                                                                                    |
+| `lt` / `lte` / `gt` / `gte` on a string             | same, compared under the column's collation (the order `orderBy` gives it)                                                                                                                                                    |
 | `contains` + `mode: 'insensitive'`                  | `iLike: '%x%'` (`contains` stays case-sensitive)                                                                                                                                                                              |
 | `has`, `hasEvery`, `hasSome`, `isEmpty` (lists)     | `contains: [x]`, `contains: [...]`, `overlap: [...]`, `length: { eq: 0 }`                                                                                                                                                     |
 | `path: ['a', 'b'], equals: 1` (JSON)                | `{ as: 'object', where: { filter: { key: 'a', condition: … } } }`, typed from the column's declared shape                                                                                                                     |
@@ -207,7 +208,9 @@ const second = await client.post.findMany({
 const after = await client.post.findMany({
   cursor: { id: 42 },
   take: 20,
-  skip: 1, // exclude the cursor row, as in Prisma
+  // Exclude the cursor row, as in Prisma. If that row has since been
+  // soft-deleted or no longer matches `where`, nothing is skipped.
+  skip: 1,
   orderBy: { id: 'asc' },
 });
 second.length + after.length;

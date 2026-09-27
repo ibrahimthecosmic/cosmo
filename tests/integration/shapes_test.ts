@@ -135,6 +135,45 @@ CREATE TABLE memberships (
 CREATE UNIQUE INDEX memberships_live ON memberships (org_id, email)
   WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX memberships_email_lower ON memberships (lower(email));
+
+-- Foreign keys partitions declare and the parent does not (B115): the pre-11
+-- shape dump and restore keep. Lifted, with how many partitions carry it.
+CREATE TABLE customers (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name text NOT NULL
+);
+CREATE TABLE staff (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+CREATE TABLE payments (
+  id integer GENERATED ALWAYS AS IDENTITY,
+  customer_id integer NOT NULL,
+  staff_id integer,
+  paid_on date NOT NULL,
+  PRIMARY KEY (id, paid_on)
+) PARTITION BY RANGE (paid_on);
+CREATE TABLE payments_2026_01 PARTITION OF payments
+  FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+CREATE TABLE payments_2026_02 PARTITION OF payments
+  FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+ALTER TABLE payments_2026_01
+  ADD FOREIGN KEY (customer_id) REFERENCES customers (id);
+ALTER TABLE payments_2026_02
+  ADD FOREIGN KEY (customer_id) REFERENCES customers (id);
+-- One column, two targets across the partitions: no single reference to
+-- lift.
+ALTER TABLE payments_2026_01 ADD FOREIGN KEY (staff_id) REFERENCES staff (id);
+ALTER TABLE payments_2026_02
+  ADD FOREIGN KEY (staff_id) REFERENCES customers (id);
+-- The parent's own foreign key, declared again by hand on its partition:
+-- it stays the parent's, one relation.
+CREATE TABLE refunds (
+  id integer GENERATED ALWAYS AS IDENTITY,
+  customer_id integer NOT NULL REFERENCES customers (id),
+  made_on date NOT NULL,
+  PRIMARY KEY (id, made_on)
+) PARTITION BY RANGE (made_on);
+CREATE TABLE refunds_all PARTITION OF refunds DEFAULT;
+ALTER TABLE refunds_all ADD CONSTRAINT refunds_all_customer_again
+  FOREIGN KEY (customer_id) REFERENCES customers (id);
 `;
 
 test('schema shapes: pull, generate and query the awkward ones', async (t) => {
@@ -259,6 +298,39 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
       assertContains(usersBlock[0], 'ProfilesViaUser: HasMany<');
     });
 
+    await t.step(
+      'a foreign key its partitions declare is lifted (B115)',
+      () => {
+        const block = (name: string) => {
+          const found = new RegExp(`export interface ${name}Base \\{[^}]*\\}`)
+            .exec(baseText);
+          assert(found !== null, `${name}Base emitted`);
+          return found[0];
+        };
+        const note =
+          'From a foreign key declared on partitions of public.payments (2 of 2), not on the table itself.';
+        const payments = block('Payments');
+        assertContains(
+          payments,
+          `  /** ${note} */\n  Customer: BelongsTo<`,
+        );
+        assert(!payments.includes('Staff'), 'a column with two targets is not');
+        const customers = block('Customers');
+        assertContains(
+          customers,
+          `  /** ${note} */\n  Payments: HasMany<PaymentsBase, 'Customer'>;`,
+        );
+        const refunds = block('Refunds');
+        assertContains(refunds, '  Customer: BelongsTo<');
+        assert(
+          !refunds.includes('From a foreign key') &&
+            !refunds.includes('CustomerRef'),
+          'the parent’s own key, once',
+        );
+        assert(!block('Staff').includes('Payments'), 'no inverse either');
+      },
+    );
+
     await t.step('no Unique tag from a partial or expression index', () => {
       const block = /export interface MembershipsBase \{[^}]*\}/.exec(baseText);
       assert(block !== null, 'MembershipsBase emitted');
@@ -334,6 +406,32 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
           select: { 'order#': true, _: true },
         });
         assert(found.length === 1 && found[0]._ === 'underscore', 'select');
+      });
+
+      await t.step('a lifted relation reads both ways (B115)', async () => {
+        const ada = await client.customer.create({ data: { name: 'Ada' } });
+        await client.payment.createMany({
+          data: [
+            { customerId: ada.id, paidOn: new Date('2026-01-05') },
+            { customerId: ada.id, paidOn: new Date('2026-02-05') },
+          ],
+        });
+        const found = await client.customer.findMany({
+          where: { Payments: { _count: 2 } },
+          select: { name: true, _count: { select: { Payments: true } } },
+        });
+        assert(
+          found.length === 1 && found[0]._count.Payments === 2,
+          `through the inverse: ${JSON.stringify(found)}`,
+        );
+        const paid = await client.payment.findMany({
+          where: { Customer: { name: 'Ada' } },
+          select: { Customer: { select: { name: true } } },
+        });
+        assert(
+          paid.length === 2 && paid[0].Customer.name === 'Ada',
+          `through the belongsTo: ${JSON.stringify(paid)}`,
+        );
       });
 
       await t.step('a generated column reads but never writes', async () => {

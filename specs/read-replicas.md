@@ -156,7 +156,7 @@ A statement dispatched to a replica that rejects with a **connection-level**
 error is retried once on the primary, and that replica is parked for `cooldown`
 ms.
 
-- Connection-level means one of exactly two shapes. **The socket or DNS never
+- Connection-level means one of exactly three shapes. **The socket or DNS never
   got there**: Node stamps the failed `syscall` on `ECONNREFUSED`, `ENOTFOUND`,
   `ECONNRESET` and the rest, and the driver passes those through unchanged —
   which is what a replica whose host is down actually raises (verified against
@@ -168,10 +168,15 @@ ms.
   counts on its own; no SQLSTATE class begins with `E`. Or **the driver's own
   loss**, from `Errors.connection`: `code` is `CONNECT_TIMEOUT` or begins
   `CONNECTION_` (`CONNECTION_CLOSED`, `CONNECTION_DESTROYED`,
-  `CONNECTION_ENDED`).
-- Everything the server answered is excluded by construction: a `PostgresError`
-  — and the cosmo class `errors.md` maps it to — carries a five-character
-  SQLSTATE and no `syscall`.
+  `CONNECTION_ENDED`). Or **the server saying the node is going**: SQLSTATE
+  class `08` (connection exception) or `57P01` / `57P02` / `57P03` (admin
+  shutdown, crash shutdown, not accepting connections). These describe the node,
+  never the statement. From driver fork 3.8.4 a backend terminated under a
+  statement (a restart, a failover, `pg_terminate_backend`) hands that statement
+  the server's `57P01`, where it used to get `CONNECTION_CLOSED` (backlog B110),
+  so without this shape a replica going down mid-read would stop failing over.
+- Every other server answer is excluded: a `PostgresError` (and the cosmo class
+  `errors.md` maps it to) carries a five-character SQLSTATE and no `syscall`.
 - **A server error never fails over.** A syntax error, a permission error, a
   statement timeout is the same on every node; retrying it on the primary buys a
   second failure and hides which node answered.

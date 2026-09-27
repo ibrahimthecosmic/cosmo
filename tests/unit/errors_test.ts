@@ -3,7 +3,7 @@
 // pass-through rule for everything else. Errors are hand-built in the
 // driver's shape (`name: 'PostgresError'` + the server's fields).
 import { test } from '../runtime.ts';
-import { assert, assertEq, SCHEMA, sql } from './util.ts';
+import { assert, assertEq, METADATA, SCHEMA, schemaFor, sql } from './util.ts';
 import {
   CheckViolationError,
   ConcurrencyError,
@@ -18,9 +18,13 @@ import {
   NotNullViolationError,
   SchemaDriftError,
   UniqueViolationError,
+  ViewNotPopulatedError,
 } from '../../src/client/errors.ts';
 import { describe } from '../../src/client/cache.ts';
 import { queryPromise } from '../../src/client/query-promise.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
 
 function pg(fields: Record<string, unknown>): Error {
   const error = new Error(String(fields.message ?? 'pg failure'));
@@ -492,4 +496,55 @@ test('errors: 42P01 names the model whose table vanished', () => {
   const gone = drift('relation "public.nowhere" does not exist');
   assertEq(gone.model, undefined, 'no model claims it');
   assert(!gone.message.includes('declares'), 'and none is invented');
+});
+
+test('errors: an unpopulated materialized view names its $refresh (B118)', () => {
+  const view = (schema: string) => ({
+    ...METADATA.models.user,
+    table: 'daily',
+    schema,
+    kind: 'materializedView' as const,
+    relations: {},
+  });
+  // Two views named `daily`: the server names neither schema.
+  const schema = schemaFor({
+    ...METADATA,
+    models: {
+      ...METADATA.models,
+      daily: view('public'),
+      dailyArchive: view('archive'),
+    },
+  });
+  const message = 'materialized view "daily" has not been populated';
+  const mapped = (models: typeof schema, opModel?: string) =>
+    mapError(models, pg({ code: '55000', message }), opModel) as Loose;
+
+  const own = mapped(schema, 'dailyArchive');
+  assert(own instanceof ViewNotPopulatedError, 'the class');
+  assert(own instanceof DatabaseError, 'a DatabaseError');
+  assertEq(own.code, '55000', 'code');
+  assertEq(own.model, 'dailyArchive', "the op's own view wins");
+  assertEq(own.table, 'daily', 'table');
+  assertEq(
+    own.message,
+    'cosmo: materialized view "daily" (model dailyArchive) has never been refreshed, so it has no rows to read — `await client.dailyArchive.$refresh()` first (SQLSTATE 55000)',
+    'message',
+  );
+  const ambiguous = mapped(schema, 'user');
+  assertEq(ambiguous.model, undefined, 'two candidates, neither the op');
+  assert(
+    ambiguous.message.includes('`REFRESH MATERIALIZED VIEW` it first'),
+    ambiguous.message,
+  );
+  const single = schemaFor({
+    ...METADATA,
+    models: { ...METADATA.models, daily: view('public') },
+  });
+  assertEq(mapped(single).model, 'daily', 'the one view of that name');
+
+  const other = pg({
+    code: '55000',
+    message: 'cannot execute LOCK TABLE during recovery',
+  });
+  assert(mapError(schema, other) === other, 'any other 55000 passes through');
 });

@@ -303,6 +303,29 @@ test('M2 read path', async (t) => {
             })
           );
           assertSame(ops.map((u: Loose) => u.name), ['Alice', 'Bob'], 'logic');
+          // Text ordering (B116), by value, by column, and on a relation
+          // aggregate: Alice's articles are 'hello' and 'third'.
+          const named = async (where: Loose) =>
+            (await client.user.findMany({ where, orderBy: { id: 'asc' } }))
+              .map((u: Loose) => u.name);
+          assertSame(await named({ name: { gte: 'B' } }), ['Bob'], 'gte');
+          assertSame(
+            await named({ name: { gt: 'Alice', lte: 'Bob' } }),
+            ['Bob'],
+            'gt + lte',
+          );
+          assertSame(
+            await named({ name: { lt: { $ref: 'email' } } }),
+            ['Alice', 'Bob'],
+            // Each name is its email's prefix, capitalized: first under C
+            // and under a linguistic collation alike.
+            'against a column',
+          );
+          assertSame(
+            await named({ Articles: { _min: { slug: { lt: 'i' } } } }),
+            ['Alice'],
+            'a relation aggregate’s text condition',
+          );
           const inList = await one(() =>
             client.user.findMany({ where: { id: { in: [1, 3] } } })
           );
@@ -437,7 +460,7 @@ test('M2 read path', async (t) => {
                   where: { parentId: { isNull: true } },
                   select: { id: true, content: true },
                 },
-                UsersViaAssignments: { select: { id: true, name: true } },
+                UserViaAssignments: { select: { id: true, name: true } },
               },
             })
           );
@@ -448,7 +471,7 @@ test('M2 read path', async (t) => {
             'hasMany filtered embed',
           );
           assertSame(
-            article.UsersViaAssignments,
+            article.UserViaAssignments,
             { id: 2, name: 'Bob' },
             'hasOneThrough',
           );
@@ -456,7 +479,7 @@ test('M2 read path', async (t) => {
             client.user.findOne({
               where: { id: 1 },
               include: {
-                Profiles: true,
+                Profile: true,
                 UsersViaFriendShipsUser: {
                   select: { id: true, name: true },
                   orderBy: { id: 'asc' },
@@ -464,7 +487,7 @@ test('M2 read path', async (t) => {
               },
             })
           );
-          assertSame(user.Profiles.age, 30, 'hasOne');
+          assertSame(user.Profile.age, 30, 'hasOne');
           // User 1 befriended 2 and 3 (soft-deleted Carol still a row in the
           // through table; target visibility applies).
           assertSame(
@@ -475,10 +498,10 @@ test('M2 read path', async (t) => {
           const bob = await one(() =>
             client.user.findOne({
               where: { id: 2 },
-              include: { Profiles: true },
+              include: { Profile: true },
             })
           );
-          assertSame(bob.Profiles, null, 'missing to-one is null');
+          assertSame(bob.Profile, null, 'missing to-one is null');
         });
 
         await t.step('nested embeds: order, page, empty pageSize', async () => {
@@ -539,7 +562,7 @@ test('M2 read path', async (t) => {
               'to-one condition',
             );
             const noProfile = await one(() =>
-              client.user.findMany({ where: { Profiles: null } })
+              client.user.findMany({ where: { Profile: null } })
             );
             assertSame(noProfile.map((u: Loose) => u.id), [2], 'to-one null');
           },
@@ -592,6 +615,28 @@ test('M2 read path', async (t) => {
             [2, 3, 1],
             'order via relation',
           );
+          // Carol is soft-deleted: a filter and an include see her article's
+          // User as absent, and so does the order key — NULL, placed first
+          // here (B113). It sorted by her name before.
+          const [{ id }] = await sql`
+            insert into articles (user_id, slug, tags)
+            values (3, 'orphaned', '{}') returning id`;
+          try {
+            const ordered = await client.article.findMany({
+              select: { id: true, User: { select: { name: true } } },
+              orderBy: {
+                User: { name: { dir: 'asc', nulls: 'first' } },
+                id: 'asc',
+              },
+            });
+            assertSame(
+              ordered.map((a: Loose) => [a.id, a.User?.name ?? null]),
+              [[id, null], [1, 'Alice'], [3, 'Alice']],
+              'a soft-deleted target orders as NULL',
+            );
+          } finally {
+            await sql`delete from articles where id = ${id}`;
+          }
         });
 
         await t.step('i18n: fallback chain, filters, ordering', async () => {
@@ -1999,6 +2044,27 @@ test('M2 read path', async (t) => {
             })
           );
           assertSame(missing, [], 'missing anchor yields nothing');
+          // Article 2 is soft-deleted; 1 and 3 are live. A page anchored on
+          // an invisible row starts at its position, and `skip: 1` (the
+          // `endCursor` idiom) has nothing to step past (B112).
+          const page = (cursor: number, skip: number, where: Loose = {}) =>
+            client.article.findMany({
+              cursor: { id: cursor },
+              take: 3,
+              skip,
+              where,
+              orderBy: { id: 'asc' },
+              select,
+            }).then((rows: Loose[]) => rows.map((a: Loose) => a.id));
+          assertSame(await page(2, 0), [3], 'a soft-deleted anchor, skip 0');
+          assertSame(await page(2, 1), [3], 'a soft-deleted anchor, skip 1');
+          assertSame(await page(2, 2), [], '…and skip 2 steps past 3');
+          assertSame(
+            await page(1, 1, { slug: { neq: 'hello' } }),
+            [3],
+            'an anchor its where filters out',
+          );
+          assertSame(await page(1, 1), [3], 'a visible anchor is skipped');
           const multiKey = await one(() =>
             client.comment.findMany({
               cursor: { id: 2 },
@@ -2462,10 +2528,10 @@ test('M2 read path', async (t) => {
           const skipInclude = await one(() =>
             client.user.findOne({
               where: { id: 1 },
-              include: { Profiles: undefined },
+              include: { Profile: undefined },
             })
           );
-          assert(!('Profiles' in skipInclude), 'undefined include skipped');
+          assert(!('Profile' in skipInclude), 'undefined include skipped');
           assertSame(
             (await one(() =>
               client.user.findMany({ where: { id: { notIn: [] } } })

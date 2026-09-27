@@ -182,7 +182,10 @@ say:
   parts drop, and no parts left makes it `FALSE`. `AND` is the mirror. `NOT`
   flips `TRUE`/`FALSE`. A `FALSE` at the top of a `where` compiles to
   `where false`: one statement, no special case in the executor. Relation
-  filters (`some`/`every`/`none`) wrap their inner result as today.
+  filters (`some`/`every`/`none`) wrap their inner result as today. An empty
+  `in` / `notIn` list is the same kind of constant (B111): `in: []` is `FALSE`,
+  `notIn: []` is `TRUE`, so it folds with its neighbours instead of rendering
+  `false and …`.
 - **`NOT` takes one object**, which is its type (`WhereIn`, `Having`). An array
   there compiled as an empty object (true), so `NOT: [a, b]` read as `NOT {}`.
   It is now refused at the walker with a message naming both readings

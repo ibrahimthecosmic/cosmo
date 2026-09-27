@@ -180,22 +180,22 @@ test('hidden: columns out of every default projection', async (t) => {
         await t.step('relations: the default shape drops it too', async () => {
           const included = await client.user.findOne({
             where: { id: 1 },
-            include: { Profiles: true },
+            include: { Profile: true },
           });
-          assert(included.Profiles !== null, 'the profile is there');
+          assert(included.Profile !== null, 'the profile is there');
           assert(
-            !('bio' in included.Profiles),
+            !('bio' in included.Profile),
             `relation default drops its hidden column, got ${
-              Object.keys(included.Profiles).join(',')
+              Object.keys(included.Profile).join(',')
             }`,
           );
           const selected = await client.user.findOne({
             where: { id: 1 },
-            select: { id: true, Profiles: { select: { bio: true } } },
+            select: { id: true, Profile: { select: { bio: true } } },
           });
           assertSame(
             selected,
-            { id: 1, Profiles: { bio: 'hi there' } },
+            { id: 1, Profile: { bio: 'hi there' } },
             'selecting through the relation reaches it',
           );
         });

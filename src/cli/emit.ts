@@ -577,10 +577,18 @@ function renderRelation(
 
   const member = propertyName(rel.prop);
   const oneLine = `  ${member}: ${tag}<${args.join(', ')}>;`;
-  const lines = oneLine.length <= 80 ? [oneLine] : [
-    `  ${member}: ${tag}<`,
-    ...args.map((arg, i) => `    ${arg}${i < args.length - 1 ? ',' : ''}`),
-    '  >;',
+  const lines = [
+    ...renderDoc(
+      rel.liftedFrom === undefined
+        ? undefined
+        : `From a foreign key declared on partitions of ${rel.liftedFrom}, not on the table itself.`,
+      '  ',
+    ),
+    ...(oneLine.length <= 80 ? [oneLine] : [
+      `  ${member}: ${tag}<`,
+      ...args.map((arg, i) => `    ${arg}${i < args.length - 1 ? ',' : ''}`),
+      '  >;',
+    ]),
   ];
   return { lines, imports, modelRefs };
 }

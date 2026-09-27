@@ -1,5 +1,79 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A connection that dies mid-operation** (B110; driver fork v3.8.4). When a
+  backend was terminated (a restart, a failover, `pg_terminate_backend`), four
+  things went wrong in the driver. A `$transaction` crashed the process with an
+  uncaught `TypeError`. A `findMany({ stream })` ended as though it had
+  finished, without its remaining rows. The next query on the pool got the dead
+  backend's `57P01` instead of its own answer. `$disconnect` could hang. Now the
+  stream throws, the transaction rejects, the next query runs, and `$disconnect`
+  settles. The fork also stopped printing its own line on every lost replication
+  stream, beside cosmo's one error event. A read on a replica whose backend is
+  terminated mid-statement now gets the server's `57P01` rather than
+  `CONNECTION_CLOSED`, and still fails over to the primary: the router counts
+  class `08` and `57P01`–`57P03` as the node going, never as the statement's
+  answer.
+- **A relation aggregate condition that folds to a constant** (B111).
+  `where: { Tags: { _max: { postId: { in: [] } } } }` failed with Postgres
+  `21000` ("more than one row returned by a subquery") once a row had two
+  related rows, and matched nothing where it should have with none. The same
+  happened for `_count: { in: [] }`, `notIn: []`, `OR: []` and `NOT: {}`. Such a
+  condition now compiles to its constant, in `findMany`, `count`, `aggregate`
+  and `groupBy`. An empty `in` / `notIn` list elsewhere folds with the
+  conditions beside it too, so `{ a: { in: [] }, b: 1 }` renders `where false`.
+- **A `_count` that counts nothing** (B114). `_count: { select: {} }` inside an
+  embed, or `_count: true` on a model with no list relations, threw
+  `cosmo: internal: joinFragments over an empty list`. So did either shape at
+  the top of a live query. It is now `{}` everywhere, as it already was at the
+  top of a plain read.
+- **Ordering through a to-one relation skipped soft-delete** (B113).
+  `orderBy: { Author: { name: 'asc' } }` sorted a post whose author is
+  soft-deleted by that author's name. The same post matched
+  `where: { Author: null }` and read back `Author: null`. The order key now sees
+  the author as absent too, so it sorts as NULL (last ascending, first
+  descending, or where `nulls` puts it). **Upgrading:** results sorted by a
+  deleted parent's column change order.
+- **A cursor page anchored on an invisible row dropped a row** (B112). With post
+  10 soft-deleted, `findMany({ cursor: { id: 10 }, take: 3, skip: 1 })` returned
+  `[12, 13, 14]` and lost 11. A row that fails `where` did the same. That is the
+  usual stateless-paging shape: the next request hands back `endCursor` with
+  `skip: 1`, and the end row was edited out in between. The anchor now counts
+  toward `skip` only when the query can see it. An invisible anchor still pages
+  from its position (a hard-deleted one still yields no rows).
+
+### Added
+
+- **`ViewNotPopulatedError`** (B118). Reading a materialized view created
+  `WITH NO DATA` and never refreshed passed the driver's `55000` through. It is
+  now a `DatabaseError` naming the model and the fix,
+  `await client.<model>.$refresh()`, with the driver's error as `cause`.
+- **Text comparisons** (B116). String columns take `lt`, `lte`, `gt` and `gte`,
+  with a value or a column reference, compared under the column's collation (the
+  order `orderBy` already gives it). They also work in a relation aggregate's
+  `_min` / `_max` filter, in `having`, and on a JSON string leaf. Prisma has the
+  same four.
+- **`pull` lifts foreign keys declared on partitions** (B115). A partitioned
+  table whose foreign keys sit on its partitions rather than on itself (the
+  pre-Postgres-11 shape, which dump and restore keep, as in Pagila's `payment`)
+  had no relations, with no hint why. `pull` now lifts each such key onto the
+  parent, with its inverse, and marks it in the base file with how many
+  partitions declare it. A key the parent declares itself, or columns the
+  partitions point at different targets, are left alone.
+
+### Breaking
+
+- **A hasOne relation is named in the singular** (B117). `pull` named the
+  inverse of a unique foreign key after the owner's table as it is, so one row
+  sat under a plural name: `User.Profiles: HasOne<…>`. It is now `User.Profile`,
+  and a `HasOneThrough` likewise (`Article.UserViaAssignments`, was
+  `UsersViaAssignments`). **Upgrading:** re-run `cosmo pull`. It names every
+  relation it renamed (`relation User.Profiles is now User.Profile`); rename
+  those in the entry file and at call sites, then `cosmo generate`.
+
 ## v0.12.0 — 2026-09-27
 
 Two query features, and a round of agreement with Postgres. A filter can compare

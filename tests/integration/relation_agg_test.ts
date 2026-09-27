@@ -157,6 +157,53 @@ test('relation aggregates in where and orderBy', async (t) => {
         });
 
         await t.step(
+          'a condition that folds to a constant is that constant (B111)',
+          async () => {
+            // User 1 has four articles: the subquery built around a folded
+            // condition returned one row per article (21000).
+            const all = await users({});
+            for (
+              const where of [
+                { Articles: { _max: { version: { in: [] } } } },
+                { Articles: { _count: { in: [] } } },
+                { Articles: { _avg: { version: { OR: [] } } } },
+                { Articles: { _sum: { version: { NOT: {} } } } },
+              ]
+            ) {
+              assertSame(await users(where), [], JSON.stringify(where));
+              assertSame(
+                await client.user.count({ where }),
+                0,
+                `count ${JSON.stringify(where)}`,
+              );
+            }
+            assertSame(
+              await users({ Articles: { _max: { version: { notIn: [] } } } }),
+              all,
+              'notIn [] holds for every user, one with no articles too',
+            );
+            assertSame(
+              await users({ NOT: { Articles: { _count: { in: [] } } } }),
+              all,
+              'NOT of a false condition',
+            );
+            const grouped = await client.article.groupBy({
+              by: ['userId'],
+              where: {
+                User: { Articles: { _max: { version: { in: [] } } } },
+              },
+              _count: { _all: true },
+            });
+            assertSame(grouped, [], 'a groupBy where');
+            const summed = await client.user.aggregate({
+              where: { Articles: { _count: { notIn: [] } } },
+              _count: { _all: true },
+            });
+            assertSame(summed._count._all, all.length, 'an aggregate where');
+          },
+        );
+
+        await t.step(
           'an empty relation is in neither P nor NOT P',
           async () => {
             // User 2's only article is soft-deleted: its aggregate is NULL.
@@ -564,6 +611,55 @@ test('relation aggregates in where and orderBy', async (t) => {
             assertSame(events.length, settled, 'no refresh');
             assertSame(client.$metrics().live.marks - marks, 0, 'never marked');
             sub.destroy();
+          },
+        );
+
+        await t.step(
+          'a _count that counts nothing is {} everywhere, live too (B114)',
+          async () => {
+            await admin`insert into counters default values`;
+            const counters = { include: { _count: true } };
+            const embed = {
+              where: { id: 1 },
+              select: {
+                id: true,
+                Articles: {
+                  where: { id: 1 },
+                  select: { id: true, _count: { select: {} } },
+                },
+              },
+            };
+            const embedRows = [{ id: 1, Articles: [{ id: 1, _count: {} }] }];
+            const [counter] = await client.counter.findMany(counters);
+            assertSame(counter._count, {}, 'no list relation, top level');
+            assertSame(
+              await client.user.findMany(embed),
+              embedRows,
+              'select: {} in an embed',
+            );
+            const first = async (query: Loose) => {
+              const sub = client[query.model].findMany({
+                ...query.args,
+                subscribe: true,
+              });
+              const got: Loose[] = [];
+              sub.on('data', (event: Loose) => got.push(event.data));
+              sub.on('error', (error: Loose) => got.push(error));
+              for (let n = 0; got.length === 0; n++) {
+                assert(n < 200, 'no initial data');
+                await sleep(50);
+              }
+              sub.destroy();
+              if (got[0] instanceof Error) throw got[0];
+              return got[0];
+            };
+            const live = await first({ model: 'counter', args: counters });
+            assertSame(live[0]._count, {}, 'live, top level');
+            assertSame(
+              await first({ model: 'user', args: embed }),
+              embedRows,
+              'live, in an embed',
+            );
           },
         );
       } finally {

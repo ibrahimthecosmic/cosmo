@@ -17,6 +17,9 @@ had used. The probes live in a git-excluded `probe/` directory, with the scratch
 databases `cosmo_probe_diff` and `cosmo_probe_pagila`, until these items land;
 each item carries its own repro.
 
+All nine landed on 2026-09-27 in one pass (branch `second-lenses-fixes`). B117
+breaks current behavior and goes in the next minor's upgrading note.
+
 1. **Random reads against a reference.** A six-table schema (soft-delete on two,
    a nullable hasOne, two FKs to one table, a self relation, a through table)
    with NULLs, ties and LIKE metacharacters in the data, in a C-collation
@@ -55,7 +58,7 @@ a `$transaction` open. Pagila needed no entry-file edit to type-check and run a
 realistic script. Live queries on its partitioned table work, including through
 an entry-authored relation.
 
-### B110 — a connection that dies mid-operation: a crash, a silently truncated stream, a stale error, a hung `end()`
+### B110 — a connection that dies mid-operation: a crash, a silently truncated stream, a stale error, a hung `end()` (landed 2026-09-27, `5eb09ea`)
 
 All four reproduce on the bare driver fork (`github:ibrahimthecosmic/postgres`
 at `52ef1bd`) with `max: 1`, `pg_terminate_backend` on the query's backend. A
@@ -107,8 +110,18 @@ none of this needs an administrator.
   `return()` keeps its pool connection checked out. With `max: 1` the next read
   waits forever. `docs/streaming-reads.md` covers `break`/`return` in
   `for await` only; a line for the hand-driven case would do.
+- **Landed:** The fork's v3.8.4 carries the fixes (#6–#9 closed); `package.json`
+  pins it. `tests/integration/faults_test.ts` kills a `max: 1` pool's backend
+  mid-stream, mid-`$transaction` and mid-read, and a URL client's before
+  `$disconnect`. Against v3.8.3 the stream step fails and the transaction step
+  takes the process down with the `TypeError`. `docs/streaming-reads.md` covers
+  the hand-driven iterator and the stream that throws. The full gate found one
+  consequence (`636a8e6`): a replica read killed mid-statement now gets `57P01`,
+  which the router counted as a server answer, so it stopped failing over.
+  `replicas.ts#isConnectionError` now counts SQLSTATE class 08 and 57P01–57P03,
+  and a new e2e step kills a real replica backend mid-read.
 
-### B111 — a relation `_count` / aggregate condition that folds to a constant loses its aggregate
+### B111 — a relation `_count` / aggregate condition that folds to a constant loses its aggregate (landed 2026-09-27, `5badfa8`)
 
 - **Seen:**
   `tag.findMany({ where: { PostTags: { _max: { postId: { in: [] } } } } })`
@@ -126,8 +139,13 @@ none of this needs an administrator.
   `notIn: []` is `true`, and a false or true logic block likewise. Emit the
   constant, with no subquery. Pin each shape against `_count` and all four
   aggregates in `relation_agg_test.ts` / `count_filter_test.ts`.
+- **Landed:** Operator builders return a `Term`, so `in: []` / `notIn: []` fold
+  like B109's blocks. `where.ts#aggregateTerm` returns the constant instead of
+  building the subquery around it. A TRUE field condition now drops from the
+  `where` instead of rendering `true`. Unit pins every shape; e2e runs findMany,
+  count, groupBy and aggregate on user 1's four articles (21000 before).
 
-### B112 — a cursor whose row is filtered out pages from its position, and `skip: 1` then drops a row
+### B112 — a cursor whose row is filtered out pages from its position, and `skip: 1` then drops a row (landed 2026-09-27, `02c27b8`)
 
 - **Seen:** post 10 is soft-deleted, and 11, 12, … are live.
   `findMany({ cursor: { id: 10 }, take: 3, skip: 1, orderBy: { id: 'asc' } })`
@@ -153,8 +171,14 @@ none of this needs an administrator.
   correct the spec's sentence. Needs a decision: position plus a
   visibility-aware skip (recommended), the spec's empty page, or Prisma's
   behaviour unchanged.
+- **Landed:** User decision: position + visibility-aware skip.
+  `compile.ts#cursorOffset` compiles
+  `offset ($skip - (not exists(<anchor under where + soft-delete>))::int)` for
+  the plain and the live cursor. `specs/pagination.md` now says so; "no rows"
+  stays for an anchor that does not exist. Whether Prisma's engine does the same
+  was not probed.
 
-### B113 — ordering through a to-one relation reads a soft-deleted target
+### B113 — ordering through a to-one relation reads a soft-deleted target (landed 2026-09-27, `bb4a39b`)
 
 - **Seen:** `post.findMany({ orderBy: { Author: { name: 'asc' } } })` sorts a
   post whose author is soft-deleted by that author's name. For the same row,
@@ -171,8 +195,11 @@ none of this needs an administrator.
   changes results for anyone sorting by a deleted parent's column; it goes in
   the changelog. The cursor keyset reads the same expression, so B112's tests
   should cover the pair.
+- **Landed:** `buildOrder`'s to-one subquery carries `softDeletePredicate`. e2e:
+  an article by soft-deleted Carol sorts as NULL. Changelog marks the order
+  change.
 
-### B114 — a `_count` that counts nothing: an internal error in an embed and on every live query
+### B114 — a `_count` that counts nothing: an internal error in an embed and on every live query (landed 2026-09-27, `1dff9f1`)
 
 - **Seen:** `_count: { select: {} }` inside an embed, or `_count: true` on a
   model with no list relations (a join table, `postTag`), throws
@@ -184,8 +211,10 @@ none of this needs an administrator.
   already does. A code generator (or a `_count: true` spread over every model)
   reaches this shape naturally, so it should not throw. Pin the embed, the live
   top level and the live embed.
+- **Landed:** An empty `_count` is `jsonb_build_object()` on the JSON transport.
+  e2e pins the plain top level, the embed and both live shapes.
 
-### B115 — `pull` does not see foreign keys declared on a table's partitions
+### B115 — `pull` does not see foreign keys declared on a table's partitions (landed 2026-09-27, `52d6d79`)
 
 - **Seen:** Pagila's `payment` is partitioned, and its FKs
   (`customer_id → customer`, `rental_id → rental`, `staff_id → staff`) are
@@ -203,8 +232,14 @@ none of this needs an administrator.
   the base file. Or at least print a `pull` note naming the table and the entry
   file lines to write. Needs a decision: lift (recommended; partitions are
   pull's already, `specs/partitions.md`) or note.
+- **Landed:** User decision: lift. The filed "every partition" rule was wrong
+  for the motivating case: Pagila declares the three keys on 6 of 55 partitions.
+  A key lifts unless the parent's own key covers those columns or the partitions
+  point them at two targets. `introspect.ts#liftPartitionKeys`; a JSDoc line on
+  each lifted relation gives `(N of M)`. The Pagila scratch pull lifts Customer,
+  Rental and Staff with their inverses.
 
-### B116 — no `lt`/`lte`/`gt`/`gte` on text columns
+### B116 — no `lt`/`lte`/`gt`/`gte` on text columns (landed 2026-09-27, `3b88a9b`)
 
 - **Seen:** `StringOperators` has identity, pattern and `length` operators only,
   so `where: { title: { gte: 'm' } }` is a type error and a runtime
@@ -217,8 +252,11 @@ none of this needs an administrator.
   reference operands, as the other ordering operators take). The comparison is
   the column's collation, which the docs should say, as they do for `orderBy`.
   The alternative is a row in the Prisma guide saying why not.
+- **Landed:** `StringOperators` and the runtime string roster take
+  `lt`/`lte`/`gt`/`gte` (value or string-column reference), compared under the
+  column's collation. JSON string leaves share the roster.
 
-### B117 — a hasOne inverse is named after the table, so it reads plural
+### B117 — a hasOne inverse is named after the table, so it reads plural (landed 2026-09-27, `3086685`)
 
 - **Seen:** a unique FK `profiles.user_id → users` gives
   `User.Profiles:
@@ -233,8 +271,14 @@ none of this needs an administrator.
   entry files and call sites. It goes in the changelog, with `pull` naming the
   rename. Needs a decision: rename (a breaking change in the next minor) or
   leave it.
+- **Landed:** User decision: rename, since the singular is the better long-term
+  name. hasOne and hasOneThrough (and the through reverse) are singularized.
+  `pull` compares the previous cache with the new one and names each renamed
+  relation (`cache.ts#relationRenames`). The e2e fixture follows:
+  `User.Profile`, `Article.UserViaAssignments`. Listed under Breaking in the
+  changelog.
 
-### B118 — reading an unpopulated materialized view passes the raw `55000` through
+### B118 — reading an unpopulated materialized view passes the raw `55000` through (landed 2026-09-27, `3cf80d8`)
 
 - **Seen:** Pagila creates `rental_by_category` `WITH NO DATA`.
   `rentalByCategory.findMany()` throws the driver's `PostgresError`
@@ -244,6 +288,8 @@ none of this needs an administrator.
   `CosmoError` naming the model and `client.<model>.$refresh()`, with the
   driver's error as `cause` (`specs/errors.md`'s schema-drift exception is the
   precedent). Small.
+- **Landed:** `ViewNotPopulatedError` (a `DatabaseError`, SQLSTATE 55000) names
+  the model and `$refresh()`. Any other 55000 passes through.
 
 ## Three more lenses (assessment 2026-09-27)
 

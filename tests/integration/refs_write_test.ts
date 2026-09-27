@@ -149,7 +149,7 @@ test('column references in writes', async (t) => {
             where: { id: 1 },
             data: {
               scores: { remove: { $ref: 'tiny' } },
-              tags: { set: { $ref: 'Profiles.User.tags' } },
+              tags: { set: { $ref: 'Profile.User.tags' } },
             },
           });
           const [again] = plain(

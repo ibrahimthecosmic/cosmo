@@ -15,6 +15,7 @@ import {
   conjunction,
   constant,
   type Ctx,
+  FALSE,
   foldLogic,
   i18nLateral,
   joinFragments,
@@ -58,8 +59,10 @@ interface OpEnv {
   refs?: RefSite;
 }
 
-/** `value` sits at `at` in the query. */
-type OpBuilder = (env: OpEnv, value: unknown, at: Path) => Fragment;
+/** `value` sits at `at` in the query. A builder may fold to TRUE
+ * (`undefined`) or FALSE: `in: []` holds for no row, `notIn: []` for every
+ * one, NULL included (`= any('{}')` is false). */
+type OpBuilder = (env: OpEnv, value: unknown, at: Path) => Term;
 type Roster = Record<string, OpBuilder>;
 
 // ---------------------- operator values (B69) ----------------------
@@ -189,9 +192,9 @@ function anyList(
   at: Path,
   negate: boolean,
   element?: (value: unknown) => unknown,
-): Fragment {
+): Term {
   const { sql } = env.ctx;
-  if (values.length === 0) return negate ? sql`true` : sql`false`;
+  if (values.length === 0) return negate ? undefined : FALSE;
   const cast = sql.unsafe(`::${env.column.pgType}[]`);
   const transform = element === undefined
     ? arrayParam
@@ -295,8 +298,20 @@ function textOp(
 // column as literal text — there is no escaping a value the statement never
 // sees, so they are the string functions, not LIKE; `like` / `iLike` /
 // `similarTo` take it as the pattern it is (specs/column-refs.md).
+/** Text ordering (B116): the column's collation decides, as it does for
+ * `orderBy` and `_min` / `_max` over the same column. */
+function textCompare(operator: string): OpBuilder {
+  const op = (env: OpEnv, operand: Fragment) =>
+    env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${operand}`;
+  return textOp(op, (env, value, at) => op(env, param(env.ctx, at, value)));
+}
+
 const stringOps: Roster = {
   ...identityOps,
+  lt: textCompare('<'),
+  lte: textCompare('<='),
+  gt: textCompare('>'),
+  gte: textCompare('>='),
   contains: textOp(
     (env, operand) => env.ctx.sql`strpos(${env.expr}, ${operand}) > 0`,
     (env, value, at) =>
@@ -927,13 +942,6 @@ function jsonPredicate(
   return joinFragments(env.ctx, preds, ' and ');
 }
 
-function compileJsonOperators(
-  env: OpEnv,
-  cond: Record<string, unknown>,
-): Fragment {
-  return termClause(env.ctx, jsonOpsTerm(env, cond)) ?? env.ctx.sql`true`;
-}
-
 function jsonOpsTerm(
   env: OpEnv,
   cond: Record<string, unknown>,
@@ -1185,6 +1193,25 @@ export function compileValueCondition(
   model: string,
   refs: RefSite,
 ): Fragment {
+  return termClause(
+    ctx,
+    valueConditionTerm(ctx, expr, column, condition, at, model, refs),
+  ) ?? ctx.sql`true`;
+}
+
+/** `compileValueCondition` before it becomes a clause: a condition that
+ * folds to a constant (`in: []`, `OR: []`, …) says so, so a caller can drop
+ * the expression it would have compared (a relation aggregate's subquery,
+ * B111). */
+function valueConditionTerm(
+  ctx: Ctx,
+  expr: Fragment,
+  column: ColumnMeta,
+  condition: unknown,
+  at: Path,
+  model: string,
+  refs: RefSite,
+): Term {
   const env: OpEnv = { ctx, expr, column, at, model, refs };
   if (condition === null) return ctx.sql`${expr} is null`;
   if (
@@ -1200,7 +1227,7 @@ export function compileValueCondition(
   }
   if (column.decode === 'json') {
     // A document's keys are its own: no reference is read inside JSON.
-    return compileJsonOperators(
+    return jsonOpsTerm(
       { ...env, refs: undefined },
       condition as Record<string, unknown>,
     );
@@ -1230,7 +1257,7 @@ export function compileValueCondition(
     }
     return eq(env, condition, at);
   }
-  return compileOps(env, roster, condition as Record<string, unknown>);
+  return opsTerm(env, roster, condition as Record<string, unknown>);
 }
 
 /** One field condition; CustomSql sites pass their args into the expression
@@ -1243,11 +1270,25 @@ export function compileFieldCondition(
   at: Path,
   refs: RefSite,
 ): Fragment {
+  return termClause(
+    ctx,
+    fieldConditionTerm(ctx, scope, prop, condition, at, refs),
+  ) ?? ctx.sql`true`;
+}
+
+function fieldConditionTerm(
+  ctx: Ctx,
+  scope: Scope,
+  prop: string,
+  condition: unknown,
+  at: Path,
+  refs: RefSite,
+): Term {
   const column = columnOf(scope.model, prop);
   const args = typeof condition === 'object' && condition !== null
     ? (condition as Record<string, unknown>).args
     : undefined;
-  return compileValueCondition(
+  return valueConditionTerm(
     ctx,
     colRef(ctx, scope, prop, args, [...at, 'args']),
     column,
@@ -1439,6 +1480,22 @@ export function aggregateRows(
   at: Path,
   select: (target: Scope) => Fragment,
 ): Fragment {
+  return aggregateTerm(ctx, scope, relation, rows, at, select) as Fragment;
+}
+
+/** `aggregateRows` for a condition, which may fold to a constant: `in: []`
+ * against a count or an aggregate is false whatever the value, `notIn: []`
+ * true, and so on through the logic blocks. The constant is the answer, with
+ * no subquery — built around it, the select list would have no aggregate
+ * left and yield one row per related row (B111). */
+function aggregateTerm(
+  ctx: Ctx,
+  scope: Scope,
+  relation: RuntimeRelation,
+  rows: Record<string, unknown>,
+  at: Path,
+  select: (target: Scope) => Term,
+): Term {
   const { sql } = ctx;
   const { target, from, joined } = relationJoin(
     ctx,
@@ -1458,6 +1515,7 @@ export function aggregateRows(
   );
   if (inner !== undefined) preds.push(inner);
   const selected = select(target);
+  if (selected === undefined || selected === FALSE) return selected;
   const i18n = i18nLateral(ctx, target);
   const source = i18n === undefined ? from : sql`${from} ${i18n}`;
   return sql`(select ${selected} from ${source} where ${
@@ -1474,17 +1532,17 @@ function countRelation(
   relation: RuntimeRelation,
   filter: unknown,
   at: Path,
-): Fragment | undefined {
+): Term {
   const { rows, condition } = splitRows(filter);
   if (comparesNothing(condition)) return undefined;
-  return aggregateRows(
+  return aggregateTerm(
     ctx,
     scope,
     relation,
     rows,
     at,
     () =>
-      compileValueCondition(
+      valueConditionTerm(
         ctx,
         ctx.sql`count(*)`,
         NUMBER_COLUMN,
@@ -1508,7 +1566,7 @@ function aggregateRelation(
   block: ColumnAggregate,
   value: unknown,
   at: Path,
-): Fragment[] {
+): Term[] {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new CosmoError(
       `cosmo: ${scope.model.key}: \`${
@@ -1516,15 +1574,15 @@ function aggregateRelation(
       }\` takes { <column>: <condition> }, got ${showValue(value)}`,
     );
   }
-  const preds: Fragment[] = [];
+  const preds: Term[] = [];
   for (const [name, entry] of Object.entries(value)) {
     if (entry === undefined) continue;
     const entryAt = [...at, name];
     const { rows, condition } = splitRows(entry);
     if (comparesNothing(condition)) continue;
-    preds.push(aggregateRows(ctx, scope, relation, rows, entryAt, (target) => {
+    preds.push(aggregateTerm(ctx, scope, relation, rows, entryAt, (target) => {
       const { expr, column } = aggregateOf(ctx, target, block, name, at);
-      return compileValueCondition(
+      return valueConditionTerm(
         ctx,
         expr,
         column,
@@ -1591,7 +1649,7 @@ function relationPredicate(
   relation: RuntimeRelation,
   value: unknown,
   at: Path,
-): Fragment {
+): Term {
   const { sql } = ctx;
   const many = relation.kind === 'hasMany' ||
     relation.kind === 'hasManyThrough';
@@ -1612,7 +1670,7 @@ function relationPredicate(
     return value === null ? sql`not ${anyArm}` : anyArm;
   }
   if (many) {
-    const preds: Fragment[] = [];
+    const preds: Term[] = [];
     for (
       const [key, inner] of Object.entries(
         value as Record<string, Record<string, unknown>>,
@@ -1649,8 +1707,7 @@ function relationPredicate(
           ),
         );
       } else if (key === '_count') {
-        const count = countRelation(ctx, scope, relation, inner, innerAt);
-        if (count !== undefined) preds.push(count);
+        preds.push(countRelation(ctx, scope, relation, inner, innerAt));
       } else if (
         key === '_avg' || key === '_sum' || key === '_min' || key === '_max'
       ) {
@@ -1661,8 +1718,7 @@ function relationPredicate(
         throw new CosmoError(`cosmo: unknown relation filter '${key}'`);
       }
     }
-    if (preds.length === 0) return sql`true`;
-    return joinFragments(ctx, preds, ' and ');
+    return conjunction(ctx, preds);
   }
   // to-one: null means "no related row"; an object is a condition on it.
   if (value === null) {
@@ -1748,7 +1804,7 @@ function whereTerm(
       );
     } else {
       terms.push(
-        compileFieldCondition(ctx, scope, key, value, [...at, key], { scope }),
+        fieldConditionTerm(ctx, scope, key, value, [...at, key], { scope }),
       );
     }
   }

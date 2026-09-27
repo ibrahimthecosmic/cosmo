@@ -210,6 +210,12 @@ results as nullable for the same reason.
 - `_sum` over no rows is `NULL`, not `0`. That is Postgres's answer, and
   `aggregate()` already returns it. The guide says so next to the example above.
 - `_count` is unchanged: a count is never NULL, so it still takes no `isNull`.
+- A condition that holds whatever the value is that constant, empty relation
+  included. `in: []` is false (`= any('{}')` is false even for NULL),
+  `notIn: []` is true, and so are the logic blocks that fold (`OR: []`,
+  `NOT: {}`, `AND: []`). It compiles to the constant with no subquery (B111).
+  Built around the constant, the subquery kept no aggregate, so it returned one
+  row per related row (`21000`) or NULL for none.
 
 ### `orderBy`
 

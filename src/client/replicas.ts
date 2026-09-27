@@ -88,6 +88,11 @@ const SOCKET_CODES: ReadonlySet<string> = new Set([
   'ETIMEDOUT',
 ]);
 
+/** SQLSTATEs about the node rather than the statement: connection
+ * exceptions (class 08) and operator intervention's shutdown / crash / not
+ * accepting connections. */
+const NODE_GONE = /^(08[0-9A-Z]{3}|57P0[123])$/;
+
 /** Whether a rejection means the node could not be reached, rather than the
  * statement being wrong (specs/read-replicas.md "Failover"). Three shapes,
  * and only three:
@@ -98,19 +103,23 @@ const SOCKET_CODES: ReadonlySet<string> = new Set([
  * - the same failure without the `syscall`: one of `SOCKET_CODES` as the
  *   `code`, which is how upstream Deno reports some of them;
  * - the driver's own losses, from `Errors.connection`: `CONNECT_TIMEOUT` and
- *   the `CONNECTION_*` family.
+ *   the `CONNECTION_*` family;
+ * - the server saying the node is going or gone: SQLSTATE class 08
+ *   (connection exception) and `57P01`–`57P03` (shutdown, crash, not
+ *   accepting connections). From fork 3.8.4 a backend terminated under a
+ *   statement hands that statement the server's `57P01`, where it used to
+ *   get `CONNECTION_CLOSED` (backlog B110).
  *
- * Everything the server itself answered is excluded by construction: a
- * `PostgresError` — and the cosmo class `mapError` turns it into — carries a
- * five-character SQLSTATE and no `syscall`, and the same statement gets the
- * same answer on every node. */
+ * Every other server answer is excluded: a `PostgresError` — and the cosmo
+ * class `mapError` turns it into — carries a five-character SQLSTATE and no
+ * `syscall`, and the same statement gets the same answer on every node. */
 export function isConnectionError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   if (typeof (error as { syscall?: unknown }).syscall === 'string') return true;
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' &&
     (code === 'CONNECT_TIMEOUT' || code.startsWith('CONNECTION_') ||
-      SOCKET_CODES.has(code));
+      SOCKET_CODES.has(code) || NODE_GONE.test(code));
 }
 
 const delay = (ms: number) =>

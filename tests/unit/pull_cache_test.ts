@@ -7,6 +7,7 @@ import {
   type CacheColumn,
   parseCache,
   type PullCache,
+  relationRenames,
   renderCache,
 } from '../../src/cli/cache.ts';
 
@@ -125,5 +126,51 @@ test('parseCache: an unknown format is refused', () => {
     'cosmo: unsupported introspection cache version in ' +
       'src/models.base.meta.json — re-run `cosmo pull`',
     'format 3',
+  );
+});
+
+test('relationRenames: the same relation under a new property (B117)', () => {
+  const withRelations = (
+    relations: PullCache['models'][string]['relations'],
+  ): PullCache => ({
+    ...cache,
+    models: {
+      PostsBase: { ...cache.models.PostsBase, relations },
+    },
+  });
+  const one = (target: string, pairs: [string, string][]) => ({
+    kind: 'hasOne' as const,
+    target,
+    pairs,
+  });
+  const before = withRelations({
+    Profiles: one('ProfilesBase', [['id', 'postId']]),
+    Stats: one('StatsBase', [['id', 'postId']]),
+    Gone: one('GoneBase', [['id', 'postId']]),
+  });
+  const after = withRelations({
+    Profile: one('ProfilesBase', [['id', 'postId']]),
+    Stats: one('StatsBase', [['id', 'postId']]),
+    Came: one('CameBase', [['id', 'postId']]),
+  });
+  assertEq(
+    relationRenames(before, after),
+    [{ model: 'Posts', from: 'Profiles', to: 'Profile' }],
+    'one rename; an unchanged, a removed and an added relation are not',
+  );
+  // Two old names for one shape, or two new ones: not a rename to name.
+  const twins = withRelations({
+    A: one('ProfilesBase', [['id', 'postId']]),
+    B: one('ProfilesBase', [['id', 'postId']]),
+  });
+  const renamedTwins = withRelations({
+    C: one('ProfilesBase', [['id', 'postId']]),
+    D: one('ProfilesBase', [['id', 'postId']]),
+  });
+  assertEq(relationRenames(twins, renamedTwins), [], 'ambiguous');
+  assertEq(
+    relationRenames({ ...cache, models: {} }, after),
+    [],
+    'a model the previous pull did not have',
   );
 });

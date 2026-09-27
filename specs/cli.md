@@ -296,16 +296,24 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
    B53). Naming: a `BelongsTo` drops the referenced column's suffix (`user_id` →
    `User`, and `warehouse_code` → `warehouses(code)` → `Warehouse`), falling
    back to the target model's name **singularized** — the relation holds one
-   row. An inverse takes the owner's model name, pluralized for a `HasMany`, and
-   the `Via<belongsToProp>` form whenever the plain name would be ambiguous:
-   several FKs share it, a `BelongsTo` on the same model already claims it
-   (backlog B54 — two properties of one name do not compile), or the relation
-   points at its own model (`categories.parent_id` gives `Parent` and
-   `CategoriesViaParent`, never `Categories`). A to-one `Ref` is `Nullable<…>`
-   when the related row may be absent: always for a `HasOne`/`HasOneThrough`
-   inverse, and for a `BelongsTo` exactly when one of its FK columns is nullable
-   — Postgres's default MATCH SIMPLE satisfies the constraint with no referenced
-   row at all (backlog B47).
+   row. An inverse takes the owner's model name, pluralized for a `HasMany` and
+   singularized for a `HasOne` (`profiles.user_id` unique → `User.Profile`;
+   `HasOneThrough` likewise, backlog B117 — it was the table's name as is, so
+   one row read plural), and the `Via<belongsToProp>` form whenever the plain
+   name would be ambiguous: several FKs share it, a `BelongsTo` on the same
+   model already claims it (backlog B54 — two properties of one name do not
+   compile), or the relation points at its own model (`categories.parent_id`
+   gives `Parent` and `CategoriesViaParent`, never `Categories`). A to-one `Ref`
+   is `Nullable<…>` when the related row may be absent: always for a
+   `HasOne`/`HasOneThrough` inverse, and for a `BelongsTo` exactly when one of
+   its FK columns is nullable — Postgres's default MATCH SIMPLE satisfies the
+   constraint with no referenced row at all (backlog B47). A relation the
+   previous pull emitted under another property (the same kind, target and key
+   pairs) is named on stderr,
+   `relation User.Profiles is now User.Profile — rename it in the entry file and
+   wherever a query names it`:
+   the entry file and call sites that still say the old name stop compiling, and
+   the line says why (B117).
 4. Emit base file (+ entry-file scaffold stubs), `deno fmt`-clean. Database
    comments (`COMMENT ON TABLE / COLUMN / TYPE`, read as `obj_description` /
    `col_description`) become `/** … */` JSDoc on the interface, the property and

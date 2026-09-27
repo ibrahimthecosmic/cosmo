@@ -42,7 +42,10 @@ cosmo's to reword.
   do not mean "the caller wrote a bad query" — they mean the artifact and the
   database disagree, which is a cosmo-level fact cosmo can name (and, alone
   among the pass-through codes, one whose fix is a cosmo command). A message in
-  a shape the mapping does not recognize still passes through.
+  a shape the mapping does not recognize still passes through. **A third, added
+  for materialized views** (B118): `55000` whose message is
+  `materialized view "…" has not been populated`. The fix is the model's own
+  `$refresh()`, which the message names. Every other `55000` passes through.
 - **No mapping of `$execute` errors.** Raw SQL is the driver's tagged template
   itself (`transactions.md`); cosmo never sees its statements or its errors.
 - **No retry here.** `ConcurrencyError.retryable` says a retry is sound;
@@ -79,6 +82,7 @@ CosmoError                       every deliberate cosmo failure (unchanged)
       ├── QueryCancelledError    57014   the server stopped the statement
       ├── LockTimeoutError       55P03   a lock wait gave up
       ├── SchemaDriftError       42703 | 42P01   prop?, column?, relation?
+      ├── ViewNotPopulatedError  55000   a materialized view never refreshed (B118)
       └── DataError              22xxx (data exception class)
 ```
 
@@ -170,22 +174,23 @@ always carries the `still referenced` detail.
 
 Cosmo-worded, model vocabulary first, the raw handle in parentheses:
 
-| Class                        | Message                                                                                                                                                                                                          |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `UniqueViolationError`       | `cosmo: user.email must be unique (constraint users_email_key)`; several props: `video.authorId, video.title must be unique together (…)`                                                                        |
-| `ForeignKeyError` missing    | `cosmo: article.userId references a user row that does not exist (constraint articles_user_id_fkey)`                                                                                                             |
-| `ForeignKeyError` referenced | `cosmo: the row is still referenced by article.Author (constraint articles_user_id_fkey)`; no relation resolved: `… referenced by article (…)`                                                                   |
-| `NotNullViolationError`      | `cosmo: user.name must not be null`                                                                                                                                                                              |
-| `CheckViolationError`        | `cosmo: check constraint "users_age_check" violated on user`                                                                                                                                                     |
-| `ExclusionViolationError`    | `cosmo: exclusion constraint "rooms_no_overlap" violated on booking`                                                                                                                                             |
-| `ConcurrencyError`           | `cosmo: transaction failed on a concurrent write (serialization failure) — retry the transaction`; deadlock likewise                                                                                             |
-| `DataError`                  | `cosmo: invalid data for Postgres — smallint out of range (SQLSTATE 22003)`                                                                                                                                      |
-| `QueryCancelledError`        | `cosmo: the server cancelled the statement — canceling statement due to statement timeout (SQLSTATE 57014)`                                                                                                      |
-| `LockTimeoutError`           | `cosmo: could not acquire a lock — canceling statement due to lock timeout (SQLSTATE 55P03)`                                                                                                                     |
-| `NotFoundError`              | unchanged text: `cosmo: user.update matched no row (missing, or hidden by soft-delete visibility)`                                                                                                               |
-| `SchemaDriftError` 42703     | `cosmo: the database has no column "body" (the metadata artifact declares comment.body) — the schema changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``                                      |
-| `SchemaDriftError` 42P01     | `cosmo: the database has no relation "public.page_views" (the metadata artifact declares model pageView on it) — …` (same hint)                                                                                  |
-| `SchemaMismatchError`        | `cosmo: the database does not match the metadata artifact (3 differences) — re-run \`cosmo pull\` + \`cosmo generate\`, or start this build against the schema it was generated from:` + one line per difference |
+| Class                        | Message                                                                                                                                                                                                                                                              |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UniqueViolationError`       | `cosmo: user.email must be unique (constraint users_email_key)`; several props: `video.authorId, video.title must be unique together (…)`                                                                                                                            |
+| `ForeignKeyError` missing    | `cosmo: article.userId references a user row that does not exist (constraint articles_user_id_fkey)`                                                                                                                                                                 |
+| `ForeignKeyError` referenced | `cosmo: the row is still referenced by article.Author (constraint articles_user_id_fkey)`; no relation resolved: `… referenced by article (…)`                                                                                                                       |
+| `NotNullViolationError`      | `cosmo: user.name must not be null`                                                                                                                                                                                                                                  |
+| `CheckViolationError`        | `cosmo: check constraint "users_age_check" violated on user`                                                                                                                                                                                                         |
+| `ExclusionViolationError`    | `cosmo: exclusion constraint "rooms_no_overlap" violated on booking`                                                                                                                                                                                                 |
+| `ConcurrencyError`           | `cosmo: transaction failed on a concurrent write (serialization failure) — retry the transaction`; deadlock likewise                                                                                                                                                 |
+| `DataError`                  | `cosmo: invalid data for Postgres — smallint out of range (SQLSTATE 22003)`                                                                                                                                                                                          |
+| `QueryCancelledError`        | `cosmo: the server cancelled the statement — canceling statement due to statement timeout (SQLSTATE 57014)`                                                                                                                                                          |
+| `LockTimeoutError`           | `cosmo: could not acquire a lock — canceling statement due to lock timeout (SQLSTATE 55P03)`                                                                                                                                                                         |
+| `NotFoundError`              | unchanged text: `cosmo: user.update matched no row (missing, or hidden by soft-delete visibility)`                                                                                                                                                                   |
+| `SchemaDriftError` 42703     | `cosmo: the database has no column "body" (the metadata artifact declares comment.body) — the schema changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``                                                                                          |
+| `SchemaDriftError` 42P01     | `cosmo: the database has no relation "public.page_views" (the metadata artifact declares model pageView on it) — …` (same hint)                                                                                                                                      |
+| `ViewNotPopulatedError`      | `cosmo: materialized view "rental_by_category" (model rentalByCategory) has never been refreshed, so it has no rows to read — \`await client.rentalByCategory.$refresh()\` first (SQLSTATE 55000)`; no model resolved:`… — \`REFRESH MATERIALIZED VIEW\` it first …` |
+| `SchemaMismatchError`        | `cosmo: the database does not match the metadata artifact (3 differences) — re-run \`cosmo pull\` + \`cosmo generate\`, or start this build against the schema it was generated from:` + one line per difference                                                     |
 
 When `model` could not be resolved the message falls back to the table name;
 when neither is known, to the driver's message.
