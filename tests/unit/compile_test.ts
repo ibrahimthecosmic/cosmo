@@ -214,6 +214,25 @@ test('read: translated columns route through the i18n fallback lateral', () => {
   );
 });
 
+test('read: a cursor skip reads the anchor through the i18n lateral (B112)', () => {
+  const text = render(
+    compileFindMany(ctx({ lang: 'de' }), model('article'), {
+      select: { id: true },
+      cursor: { id: 1 },
+      take: 2,
+      skip: 1,
+      where: { title: 'Hallo' },
+      orderBy: { id: 'asc' },
+    }).statement,
+  ).text;
+  const offset = text.slice(text.indexOf(' offset '));
+  assert(
+    offset.includes('from "public"."articles" as "t2" left join lateral') &&
+      offset.includes('"t2_i18n"."title" = '),
+    offset,
+  );
+});
+
 test('read: untouched shadow columns leave the lateral out', () => {
   assertSql(
     compileFindMany(ctx({ lang: 'de' }), model('article'), {

@@ -15,6 +15,7 @@ import {
 } from './util.ts';
 import {
   arrayLiteral,
+  compileFieldCondition,
   compileValueCondition,
   compileWhere,
   rangeLiteral,
@@ -54,6 +55,38 @@ test('where: text orders by the column collation (B116)', () => {
     () => whereSql('user', { name: { gt: 5 } }),
     '`where.name.gt` expects a string, got 5',
     'a number is refused',
+  );
+});
+
+test('where: a condition that folds to TRUE is the literal true to a caller that needs a clause', () => {
+  // `having` and the cursor anchor take a fragment, never "no clause".
+  const c = ctx();
+  assertSql(
+    compileValueCondition(
+      c,
+      sql`sum("t0"."age")`,
+      model('user').meta.columns.age,
+      { notIn: [] },
+      ['having', '_sum', 'age'],
+      'user',
+      { refused: '' },
+    ),
+    'true',
+    [],
+    'a value condition',
+  );
+  assertSql(
+    compileFieldCondition(
+      c,
+      newScope(c, model('user')),
+      'age',
+      { AND: [] },
+      ['where', 'age'],
+      { refused: '' },
+    ),
+    'true',
+    [],
+    'a field condition',
   );
 });
 
