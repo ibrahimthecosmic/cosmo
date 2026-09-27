@@ -190,6 +190,15 @@ function whereSql(where: Rec, modelKey = 'shop', lang?: string): Fragment {
   return compiled;
 }
 
+/** A where that folds to TRUE: no clause at all (the caller skips it). */
+function assertNoClause(where: Rec, label: string): void {
+  const c = aggCtx({});
+  const compiled = compileWhere(c, newScope(c, modelOf('shop')), where, [
+    'where',
+  ]);
+  if (compiled !== undefined) throw new Error(`${label}: expected no clause`);
+}
+
 function findText(query: Rec, modelKey = 'shop', lang?: string): string {
   return render(
     compileFindMany(aggCtx({ lang }), modelOf(modelKey), {
@@ -305,17 +314,15 @@ test('relation aggregates: each block compiles to one subquery per operator obje
 });
 
 test('relation aggregates: a condition that compares nothing compiles to nothing', () => {
-  assertSql(
-    whereSql({
+  assertNoClause(
+    {
       items: {
         _avg: {},
         _sum: { qty: undefined },
         _max: { qty: { where: { qty: 1 } } },
         _count: {},
       },
-    }),
-    'true',
-    [],
+    },
     'an empty block, an undefined column, a rows clause alone, an empty _count',
   );
   assertSql(
@@ -323,6 +330,35 @@ test('relation aggregates: a condition that compares nothing compiles to nothing
     items('min("t1"."qty") = $1'),
     [1],
     'only the comparing block renders',
+  );
+});
+
+test('relation aggregates: a condition that folds to a constant is the constant, with no subquery (B111)', () => {
+  // Built around the constant, the subquery's select list had no aggregate
+  // left: one row per related row (21000), or NULL for none.
+  for (
+    const [where, label] of [
+      [{ items: { _max: { qty: { in: [] } } } }, '_max in []'],
+      [{ items: { _count: { in: [] } } }, '_count in []'],
+      [{ items: { _count: { OR: [] } } }, '_count OR []'],
+      [{ items: { _sum: { qty: { NOT: {} } } } }, '_sum NOT {}'],
+      [{ items: { _avg: { qty: { gt: 1, in: [] } } } }, 'false beside a test'],
+      [
+        { items: { _min: { qty: { in: [], where: { qty: 1 } } } } },
+        'a rows clause beside it',
+      ],
+    ] as [Rec, string][]
+  ) {
+    assertSql(whereSql(where), 'false', [], label);
+  }
+  assertNoClause({ items: { _max: { qty: { notIn: [] } } } }, '_max notIn []');
+  assertNoClause({ items: { _count: { AND: [] } } }, '_count AND []');
+  assertSql(
+    whereSql({ items: { _count: { notIn: [] }, _min: { qty: 1 } } }),
+    // The folded block's join was built before its condition folded.
+    items('min("t2"."qty") = $1', 't2'),
+    [1],
+    'a true block drops beside a comparing one',
   );
 });
 

@@ -157,6 +157,53 @@ test('relation aggregates in where and orderBy', async (t) => {
         });
 
         await t.step(
+          'a condition that folds to a constant is that constant (B111)',
+          async () => {
+            // User 1 has four articles: the subquery built around a folded
+            // condition returned one row per article (21000).
+            const all = await users({});
+            for (
+              const where of [
+                { Articles: { _max: { version: { in: [] } } } },
+                { Articles: { _count: { in: [] } } },
+                { Articles: { _avg: { version: { OR: [] } } } },
+                { Articles: { _sum: { version: { NOT: {} } } } },
+              ]
+            ) {
+              assertSame(await users(where), [], JSON.stringify(where));
+              assertSame(
+                await client.user.count({ where }),
+                0,
+                `count ${JSON.stringify(where)}`,
+              );
+            }
+            assertSame(
+              await users({ Articles: { _max: { version: { notIn: [] } } } }),
+              all,
+              'notIn [] holds for every user, one with no articles too',
+            );
+            assertSame(
+              await users({ NOT: { Articles: { _count: { in: [] } } } }),
+              all,
+              'NOT of a false condition',
+            );
+            const grouped = await client.article.groupBy({
+              by: ['userId'],
+              where: {
+                User: { Articles: { _max: { version: { in: [] } } } },
+              },
+              _count: { _all: true },
+            });
+            assertSame(grouped, [], 'a groupBy where');
+            const summed = await client.user.aggregate({
+              where: { Articles: { _count: { notIn: [] } } },
+              _count: { _all: true },
+            });
+            assertSame(summed._count._all, all.length, 'an aggregate where');
+          },
+        );
+
+        await t.step(
           'an empty relation is in neither P nor NOT P',
           async () => {
             // User 2's only article is soft-deleted: its aggregate is NULL.

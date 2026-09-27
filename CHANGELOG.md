@@ -7,12 +7,20 @@
 - **A connection that dies mid-operation** (B110; driver fork v3.8.4). When a
   backend was terminated (a restart, a failover, `pg_terminate_backend`), four
   things went wrong in the driver. A `$transaction` crashed the process with an
-  uncaught `TypeError`. A `findMany({ stream })` ended as though it had finished,
-  without its remaining rows. The next query on the pool got the dead backend's
-  `57P01` instead of its own answer. `$disconnect` could hang. Now the stream
-  throws, the transaction rejects, the next query runs, and `$disconnect`
-  settles. The fork also stopped printing its own line on every lost
-  replication stream, beside cosmo's one error event.
+  uncaught `TypeError`. A `findMany({ stream })` ended as though it had
+  finished, without its remaining rows. The next query on the pool got the dead
+  backend's `57P01` instead of its own answer. `$disconnect` could hang. Now the
+  stream throws, the transaction rejects, the next query runs, and `$disconnect`
+  settles. The fork also stopped printing its own line on every lost replication
+  stream, beside cosmo's one error event.
+- **A relation aggregate condition that folds to a constant** (B111).
+  `where: { Tags: { _max: { postId: { in: [] } } } }` failed with Postgres
+  `21000` ("more than one row returned by a subquery") once a row had two
+  related rows, and matched nothing where it should have with none. The same
+  happened for `_count: { in: [] }`, `notIn: []`, `OR: []` and `NOT: {}`. Such a
+  condition now compiles to its constant, in `findMany`, `count`, `aggregate`
+  and `groupBy`. An empty `in` / `notIn` list elsewhere folds with the
+  conditions beside it too, so `{ a: { in: [] }, b: 1 }` renders `where false`.
 
 ## v0.12.0 — 2026-09-27
 

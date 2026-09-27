@@ -73,7 +73,7 @@ test('scalars: opaque identity filters bind the codec text, cast to the type', (
   );
   assertSql(
     whereSql({ path: { in: [] }, handle: { isNull: false } }),
-    'false and "t0"."handle" is not null',
+    'false',
     [],
     'empty in',
   );

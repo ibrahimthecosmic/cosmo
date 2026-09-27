@@ -34,6 +34,15 @@ function whereSql(modelKey: string, where: Rec): Fragment {
   return compiled;
 }
 
+/** A where that folds to TRUE: no clause at all (the caller skips it). */
+function assertNoClause(modelKey: string, where: Rec, label: string): void {
+  const c = ctx();
+  const compiled = compileWhere(c, newScope(c, model(modelKey)), where, [
+    'where',
+  ]);
+  if (compiled !== undefined) throw new Error(`${label}: expected no clause`);
+}
+
 test('where: shorthand value means equality', () => {
   assertSql(
     whereSql('user', { name: 'ada' }),
@@ -94,12 +103,7 @@ test('where: string length delegates to the numeric roster', () => {
 
 test('where: empty in/notIn short-circuit to constants', () => {
   assertSql(whereSql('user', { age: { in: [] } }), 'false', [], 'empty in');
-  assertSql(
-    whereSql('user', { age: { notIn: [] } }),
-    'true',
-    [],
-    'empty notIn',
-  );
+  assertNoClause('user', { age: { notIn: [] } }, 'empty notIn');
 });
 
 test('where: notIn wraps the ANY in a negation', () => {
@@ -186,16 +190,10 @@ test('where: operator-level logical blocks follow the same algebra', () => {
     [],
     'operator NOT {}',
   );
-  assertSql(
-    whereSql('user', { name: {} }),
-    'true',
-    [],
-    'an empty operator object',
-  );
-  assertSql(
-    whereSql('user', { name: { OR: [{}, { eq: 'a' }] } }),
-    'true',
-    [],
+  assertNoClause('user', { name: {} }, 'an empty operator object');
+  assertNoClause(
+    'user',
+    { name: { OR: [{}, { eq: 'a' }] } },
     'operator OR with an empty entry',
   );
   assertSql(
@@ -222,12 +220,7 @@ test('where: operator-level logical blocks follow the same algebra', () => {
     [],
     'JSON NOT {}',
   );
-  assertSql(
-    whereSql('user', { profile: {} }),
-    'true',
-    [],
-    'an empty JSON operator object',
-  );
+  assertNoClause('user', { profile: {} }, 'an empty JSON operator object');
 });
 
 test('where: relation filters wrap a false or true inner block', () => {
