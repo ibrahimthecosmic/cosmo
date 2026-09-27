@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A connection that dies mid-operation** (B110; driver fork v3.8.4). When a
+  backend was terminated (a restart, a failover, `pg_terminate_backend`), four
+  things went wrong in the driver. A `$transaction` crashed the process with an
+  uncaught `TypeError`. A `findMany({ stream })` ended as though it had finished,
+  without its remaining rows. The next query on the pool got the dead backend's
+  `57P01` instead of its own answer. `$disconnect` could hang. Now the stream
+  throws, the transaction rejects, the next query runs, and `$disconnect`
+  settles. The fork also stopped printing its own line on every lost
+  replication stream, beside cosmo's one error event.
+
 ## v0.12.0 — 2026-09-27
 
 Two query features, and a round of agreement with Postgres. A filter can compare

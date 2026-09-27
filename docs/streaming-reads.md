@@ -69,6 +69,15 @@ for await (const post of client.post.findMany({ stream: true })) {
 }
 ```
 
+`for await` calls the iterator's `return()` for you. If you drive the iterator
+by hand, with `[Symbol.asyncIterator]()` and `next()`, call `return()` yourself
+when you stop before the end. An abandoned iterator keeps its connection checked
+out, and on a small pool the next query waits for it.
+
+If the connection dies partway through, because of a restart, a failover or a
+terminated backend, the stream throws the driver's error. It never ends early as
+though it had finished.
+
 A stream is lazy like every other query: nothing is sent until the first row is
 asked for, and `toSQL()` shows the statement without running it. It is the
 statement the array form would run — `stream` changes delivery, not the query.
