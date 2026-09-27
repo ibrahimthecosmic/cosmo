@@ -10,6 +10,217 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Three more lenses (assessment 2026-09-27)
+
+B99–B103 emptied the list, so this pass looked at three axes no earlier round
+had covered:
+
+1. **Differential against Postgres.** Postgres decides each case, and cosmo's JS
+   side has to agree: the matcher's equality keys against Postgres `=` (35
+   column/value pairs, a live query per pair, then an insert Postgres calls
+   equal, then a comparison with a fresh read), and filter operators at their
+   edges (empty branches, `%`/`_`/`\` escaping, NaN/±Infinity/-0, NULL in
+   lists). Filed **B106** and **B109**, and **B107** as a by-product.
+2. **Composition.** The new surface (relation aggregates, column references)
+   combined with the old: i18n, soft-delete, through, self and polymorphic
+   relations, `$outer`/`$root`, nested includes, streams, transactions, mutation
+   returns, `count`/`groupBy`/`aggregate()`, the read cache. Filed **B105**.
+3. **A long-running client.** Subscription churn, statement-text stability under
+   varying inputs, bulk sizes. Filed **B104** and **B108**.
+
+What holds: 3,000 live-query create/destroy cycles (with 50 live at a time and
+writes in between) leave the heap flat (37 MB at every tenth round), the
+subscription count back at its base and the statement cache at 17 entries. One
+SQL text serves every `in` length, value, cursor and `contains` needle, so
+prepared statements don't grow with the data. Relation aggregates agree with
+hand-written SQL across every combination listed above, including the i18n
+fallback chain and `withDeleted`. The read cache evicts an aggregate projection
+on a child write. Every escaping and float edge matched Postgres. The probes
+lived in a throwaway `probe/` directory and are gone. Each item below carries
+its repro.
+
+### B104 — destroying a live query whose refresh is queued crashes the process
+
+- **Seen:** the churn soak died on its first run with
+  `TypeError: Cannot read
+  properties of undefined (reading 'causes')` at
+  `live.ts#keyedMarks`, an unhandled rejection. Minimal repro: 40 live queries
+  on one table, one write that marks all of them, `destroy()` on all 40 as soon
+  as the first refresh starts. Every run produced 32 unhandled rejections (40
+  minus the default `concurrency: 8`). Deno and Node both exit on an unhandled
+  rejection by default. A server that tears down a client's live queries when
+  its socket closes hits this under any write burst.
+- **Why:** `LiveEngine.run` calls `begin(state)` and then waits for a
+  concurrency slot. A `destroy()` during that wait removes the state from
+  `byId`, and `refresh()` → `keyedPlan()` → `engine.keyedMarks(id)` then
+  dereferences `this.byId.get(id)!`. `countNeutral` has the same `!`. The
+  `finally` already handles "gone mid-refresh", but the throw escapes through
+  `void this.run(state)` (`schedule`, `runNowUnblocked`).
+- **Fix:** re-check `byId` after the slot wait and return without refreshing.
+  Make `keyedMarks`/`countNeutral` tolerate a missing state, and put a `catch`
+  on both `void this.run(...)` sites so no future throw can escape as an
+  unhandled rejection. Also looked at: the 8 in-flight refreshes cancelled by
+  the same destroys count as `refreshErrors`, which is noise in the metric.
+  Decide whether a refresh cancelled by its own destroy counts.
+- **Pin:** a unit test on `LiveEngine` with `concurrency: 1`, two marked
+  queries, destroying the queued one: no rejection, no refresh statement.
+
+### B105 — the inverse of a polymorphic `BelongsTo` ignores the discriminator
+
+- **Seen:** `Article.Revisions: HasMany<Revision, 'Record'>` (the fixture's
+  shape, derived from `Revision.Record`'s reverse) joins on `record_id` alone.
+  With the seed's revisions `(Article, 1)`, `(Video, 1)`, `(Comment, 2)`,
+  `(legacy-note, 1)`:
+  - `article.findMany({ select: { Revisions: … } })` gives article 1 all three
+    `record_id = 1` rows: its own, video 1's and the legacy note.
+  - `video` 1 gets the same three. `comment` 1 gets them too, and `comment` 2
+    gets the Comment row.
+  - `_count` (3), `some`, `every` (false for article 1), `_max.Revisions.id` (4)
+    and ordering by `_count` all read the same wrong set.
+  - Writes:
+    `article.update({ data: { Revisions: { create: { data: [{ … }] } } } })`
+    doesn't stamp `entity`. Without it the insert fails on NOT NULL; with
+    `entity: 'Video'` it creates a Video revision pointing at an article id.
+  - Membership (`subscription-membership.md`) keys the inverse on `record_id`
+    alone too, so it over-invalidates rather than under — the one path the bug
+    doesn't make wrong.
+- **Known in passing, never filed:** `read_test.ts` "relation _count" spells
+  `Revisions: { where: { entity: 'Article' } }`, and a `membership_test.ts`
+  comment counts video rows under an article. No doc or spec says the inverse is
+  unfiltered. `polymorphic-relations.md` covers only the owning side.
+- **Fix:** carry the discriminator onto the reverse relation in the artifact.
+  `generate` knows each arm's discriminator values: `Article` ↦ `['Article']`,
+  `Comment` ↦ `['Comment', 'legacy-note']`, from `DiscMap`. The relation join
+  (`relationJoin`, the lateral builders, `countRelation`, `aggregateRows`,
+  nested writes, membership) would add `disc_col = any(values)` and stamp the
+  column on nested create/connect. A metadata shape change, so check
+  `generate --check` staleness and the relay registration shape. Settle in the
+  spec whether a `DiscMap` entry mapping two values to one model stamps the
+  first value.
+
+### B106 — the equality index disagrees with Postgres `=` for seven column kinds
+
+- **Seen:** the differential probe. For each pair, a live
+  `findMany({ where: { col: param } })` and an insert Postgres calls equal. A
+  fresh read returns the new row, but the live query never refreshed:
+
+  | Column                                 | Param                       | Stored / wire                       |
+  | -------------------------------------- | --------------------------- | ----------------------------------- |
+  | `char(4)`                              | `'ab'`                      | `'ab  '` (bpchar pads)              |
+  | text with a nondeterministic collation | `'Ab'`                      | `'aB'`                              |
+  | `time`                                 | `'12:00'`, `'12:00:00.000'` | `'12:00:00'`                        |
+  | `timetz`                               | `'12:00+00'`                | `'12:00:00+00'`                     |
+  | `real`                                 | `0.1000000001`, `16777217`  | `0.1`, `16777216` (float4 rounding) |
+  | `uuid`                                 | unhyphenated or `{…}`       | canonical text                      |
+  | `timestamp` (no tz)                    | a `Date`, host not UTC      | parsed as host-local (B107)         |
+
+  The same keys drive the read cache (`registerCache` → the table tries) and
+  relay matching (`registration.ts` ships `normalizeEq` output). Probed on the
+  read cache: a cached `findMany({ where: { c: 'ab' } })` over `char(4)` and a
+  `time` pin both kept serving the old rows after a matching insert, up to the
+  TTL. Updates under default identity escaped only because the unknown old image
+  routes as doubt. A FULL-identity table would miss those too. citext is safe
+  (it maps to `opaque`, which never pins). varchar, text, numeric, int, int8,
+  float8 (-0 as well), bool, enum, domains, `date` and `timestamptz` all agreed.
+- **Why:** `footprint.ts#normalizeEq` canonicalizes by decode family. The
+  `string` family is `s:${value}`, which is byte equality, but bpchar and
+  nondeterministic collations aren't. `time` is also plain text, while Postgres
+  parses. `number` is `Number()`, but a float4 param rounds on the server. uuid
+  only lowercases.
+- **Fix:** canonicalize both sides per Postgres type. bpchar: strip trailing
+  spaces (`ColumnMeta.pgType` already says `character`). `time`/`timetz`: parse
+  to microseconds (plus the offset for timetz). float4: `Math.fround` on both
+  sides. uuid: strip braces and hyphens, then lowercase. For a column with a
+  nondeterministic collation, and for anything without a proven canonical form,
+  refuse to pin (`normalizeEq` → `undefined`, the family's existing doubt path).
+  That needs `pull` to record a column's collation when it isn't the default
+  deterministic one. It's a metadata field, so it rides the `generate` staleness
+  check. Pin the whole differential table as an e2e test (one live query and one
+  cached read per row).
+
+### B107 — `timestamp without time zone` shifts by the host's offset on a round trip
+
+- **Seen:** on a host with `TZ=America/New_York`,
+  `create({ data: { ts: new
+  Date('2024-01-01T00:00:00Z') } })` stores
+  `2024-01-01 00:00:00`, but both the returned row and a re-read give
+  `2024-01-01T05:00:00.000Z`. A `where: { ts: row.ts }` built from the value
+  just read finds nothing. Under `TZ=UTC` everything agrees, and that's the only
+  setting CI has ever run.
+- **Why:** the driver serializes a `Date` with `toISOString()` (UTC wall clock),
+  and Postgres drops the zone for a naive column. Reading goes through
+  `new Date('2024-01-01 00:00:00')`, which ECMAScript parses as _local_ time.
+  `read_test.ts` pins the local reading (`new Date('2026-03-01T10:00:00')`), and
+  `mutation_test.ts` compares the create's result with a re-read, never with the
+  input, so the asymmetry has no pin. The `ts` range flavor
+  (`decode.ts#timestampText`) reads bounds the same local way. It's also one row
+  of B106.
+- **Fix:** pick one convention and apply it both ways. UTC wall clock is the one
+  that makes a round trip exact on every host: read naive text as `…Z`, which
+  needs a parser override for oid 1114 (and 1115 for arrays) in the client's
+  `types`. `live.ts` parsers inherit the same table. Document the choice in
+  `scalars.md` and `docs/typing.md`. This is a breaking change for any non-UTC
+  deployment that has adapted to the current skew, so it goes in the changelog
+  and needs a user decision.
+
+### B108 — `createMany` stops working at a few thousand rows
+
+- **Seen:** 5 columns × N rows. 1,000 rows take 561 ms, 2,000 take 1,259 ms. At
+  4,000 and 8,000 Postgres fails with `stack depth limit exceeded`, and at 6,000
+  and above the client fails first with
+  `RangeError: Maximum call stack
+  size exceeded`. On timing: 250 → 102 ms, 500
+  → 126 ms, 1,000 → 363 ms, 2,000 → 1,020 ms, so it grows faster than linearly.
+  `where: { OR: [70,000
+  entries] }` hits the same JS stack overflow. An `in`
+  of 70,000 is fine, because it's one array parameter.
+- **Why:** `mutate.ts#compileCreateMany` builds one CTE per element (each
+  element can carry nested creates) and sums the counts as a chain:
+  `(select count(*) from w0) + (select count(*) from w1) + …`, an expression N
+  deep. `context.ts#joinFragments` folds any list with `reduce` into a left-deep
+  fragment tree, so every long `and`/`or`/`,`/`union all` list is N deep in JS
+  too. Separately, the per-row shape makes each distinct length its own SQL
+  text: 40 lengths gave 40 prepared statements per pool connection.
+- **Fix:** join lists flat: one fragment over N parts, not N nested pairs. Sum
+  counts with one `select count(*) from (w0 union all …)`, or better, compile a
+  flat batch (rows with no nested writes, the same column set) as one
+  `insert … select * from unnest($1::t1[], $2::t2[], …)`. That's one SQL text
+  for any length, far fewer parameters and linear time. Keep the per-element CTE
+  path for elements with nested writes, and split around Postgres's
+  65,535-parameter ceiling, or refuse past it with a message that names the
+  ceiling. Add sizes (1k/10k/50k) to the benches.
+
+### B109 — empty logical branches match everything, and an operator-level `OR: []` crashes
+
+- **Seen** (the ops probe, nine rows, one NULL):
+  - `where: { OR: [] }` returns every row. Prisma returns none, and
+    `docs/from-prisma.md` lists `AND`/`OR`/`NOT` as "same". The common shape it
+    breaks is access-control style:
+    `where: { OR: allowed.map((id) => ({
+    projectId: id })) }` with nothing
+    allowed returns everything.
+  - `OR: [{}, { s: 'a' }]` returns only the `a` row, where `{}` means "any row",
+    so the disjunction should be every row. `OR: [{ s: undefined }, …]` does the
+    same.
+  - `NOT: {}` returns every row.
+  - `where: { s: { OR: [] } }` throws a raw
+    `TypeError: Reduce of empty array
+    with no initial value` instead of a
+    `CosmoError`.
+- **Why:** `where.ts#compileWhere` drops an entry that compiles to nothing and
+  skips a logical block whose parts are all empty. That's right for `AND`, but
+  the identity element of `OR` is _false_. `NOT` of an empty (true) block is
+  false too. The operator-level `AND`/`OR` (`compileOps`) hands an empty list to
+  `joinFragments`, which uses `reduce` with no seed.
+- **Fix:**
+  - `OR: []` → `false`, following Prisma. An `OR` with any empty entry → `true`.
+    `NOT: {}` → `false`. The operator-level forms follow the same rules.
+  - The footprint and the equality extraction already ignore logical blocks, so
+    `false` can only over-invalidate.
+  - Fix the `from-prisma.md` row and pin all four shapes in `where_test.ts` /
+    `read_test.ts`. This changes results for any caller relying on today's empty
+    `OR`, so it goes in the changelog.
+
 ## Relation aggregates (requested 2026-09-26)
 
 ### B102 — a relation filter cannot test what its rows add up to (landed 2026-09-26)
