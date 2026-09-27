@@ -36,10 +36,20 @@ import {
 const MATCHED = (cte?: string) =>
   cte === undefined ? '' : `(select count(*) from "${cte}") as __matched, `;
 
-const TAG_READBACK = (source: string, alias: string, matched?: string) =>
+// A chain of more than one write raises its checks and its not-found inside
+// the statement (B121): the root's marker carries `__matched`.
+const ROOT = (source: string, matched: string) =>
+  `case when not exists (select 1 from (${source}) as f) then (select 'cosmo:check:root:'::text || (select count(*) from "${matched}") || ':' || '')::int end as __root, `;
+
+const TAG_READBACK = (
+  source: string,
+  alias: string,
+  matched?: string,
+  raising = false,
+) =>
   `select exists (select 1 from (${source}) as f) as __found, ${
     MATCHED(matched)
-  }q.* from (select 1) as __one ` +
+  }${raising ? ROOT(source, matched!) : ''}q.* from (select 1) as __one ` +
   `left join (select "${alias}"."id" as "id", "${alias}"."label" as "label" from (${source}) as "${alias}") as q on true`;
 
 const POST_COLUMNS =
@@ -53,10 +63,11 @@ const POST_READBACK = (source: string, alias: string, matched?: string) =>
   `"${alias}"."published" as "published", "${alias}"."deleted_at" as "deletedAt" ` +
   `from (${source}) as "${alias}") as q on true`;
 
-// Bulk verbs snapshot the target rows by (tableoid, ctid) first, then write
-// through that set.
+// Writes snapshot the target rows first, then address them by primary key
+// with the addressing re-applied (B120), so a concurrent update is re-checked
+// on the row's new version.
 const POST_SNAPSHOT = (where: string) =>
-  `with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ` +
+  `with "w1" as (select "t0".* ` +
   `from "public"."posts" as "t0" where ${where})`;
 
 test('mutate: create is one insert CTE plus the read-back', () => {
@@ -122,22 +133,28 @@ test('mutate: belongsTo connect resolves the target and registers a count check'
   );
   assertEq(
     compiled.checks,
-    [{ cte: 'w1', expected: 1, label: 'post.author', alias: '__chk0' }],
+    [{
+      kind: 'connect',
+      cte: 'w1',
+      expected: 1,
+      label: 'post.author',
+      alias: '__chk0',
+    }],
     'connect check',
   );
 });
 
-test('mutate: update snapshots by ctid, updates through it, reads back', () => {
+test('mutate: update snapshots, updates by key with the addressing re-applied, reads back', () => {
   assertSql(
     compileUpdate(ctx(), model('user'), {
       where: { id: 1 },
       data: { name: 'Bob' },
     })
       .statement,
-    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
+    'with "w1" as (select "t0".* ' +
       'from "public"."users" as "t0" where "t0"."id" = $1), ' +
       '"w3" as (update "public"."users" as "u2" set "name" = $2::text ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) ' +
+      'where ("u2"."id") in (select "id" from "w1") and (select count(*) from "w1") = 1 and "u2"."id" = $3 returning "u2".*) ' +
       'select exists (select 1 from (select "id", "email", "name", "age", "active", "role", ' +
       '"tags", "profile", "secret", "created_at" from "w3") as f) as __found, ' +
       '(select count(*) from "w1") as __matched, q.* from (select 1) as __one ' +
@@ -146,12 +163,12 @@ test('mutate: update snapshots by ctid, updates through it, reads back', () => {
       '"t4"."profile" as "profile", "t4"."created_at" as "createdAt" ' +
       'from (select "id", "email", "name", "age", "active", "role", "tags", "profile", "secret", "created_at" ' +
       'from "w3") as "t4") as q on true',
-    [1, 'Bob'],
+    [1, 'Bob', 1],
     'update',
   );
 });
 
-test('mutate: updateMany counts the snapshot, not the returning set', () => {
+test('mutate: updateMany counts the rows it wrote, not the snapshot', () => {
   assertSql(
     compileUpdateMany(ctx(), model('post'), {
       where: { published: false },
@@ -159,9 +176,9 @@ test('mutate: updateMany counts the snapshot, not the returning set', () => {
     }).statement,
     POST_SNAPSHOT('"t0"."deleted_at" is null and "t0"."published" = $1') +
       ', "w3" as (update "public"."posts" as "u2" set "published" = $2::boolean ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
-      'select (select count(*) from "w1") as n',
-    [false, true],
+      'where ("u2"."id") in (select "id" from "w1") and "u2"."deleted_at" is null and "u2"."published" = $3 returning "u2".*) ' +
+      'select (select count(*) from "w3") as n',
+    [false, true, false],
     'updateMany',
   );
 });
@@ -170,10 +187,10 @@ test('mutate: delete on a soft-delete model routes to a deleted_at update', () =
   assertSql(
     compileDelete(ctx(), model('post'), { where: { id: 1 } }).statement,
     POST_SNAPSHOT('"t0"."id" = $1 and "t0"."deleted_at" is null') +
-      ', "w3" as (update "public"."posts" as "u2" set "deleted_at" = now() ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) ' +
+      ', "w3" as (update "public"."posts" as "u2" set "deleted_at" = coalesce("u2"."deleted_at", now()) ' +
+      'where ("u2"."id") in (select "id" from "w1") and (select count(*) from "w1") = 1 and "u2"."id" = $2 and "u2"."deleted_at" is null returning "u2".*) ' +
       POST_READBACK(`select ${POST_COLUMNS} from "w3"`, 't4', 'w1'),
-    [1],
+    [1, 1],
     'soft delete',
   );
 });
@@ -184,9 +201,9 @@ test('mutate: force delete hard-deletes even with deletedAt tagged', () => {
       .statement,
     POST_SNAPSHOT('"t0"."id" = $1 and "t0"."deleted_at" is null') +
       ', "w3" as (delete from "public"."posts" as "u2" ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) ' +
+      'where ("u2"."id") in (select "id" from "w1") and (select count(*) from "w1") = 1 and "u2"."id" = $2 and "u2"."deleted_at" is null returning "u2".*) ' +
       POST_READBACK(`select ${POST_COLUMNS} from "w3"`, 't4', 'w1'),
-    [1],
+    [1, 1],
     'force delete',
   );
 });
@@ -194,12 +211,12 @@ test('mutate: force delete hard-deletes even with deletedAt tagged', () => {
 test('mutate: deleteMany on an untagged model is a hard delete count', () => {
   assertSql(
     compileDeleteMany(ctx(), model('tag'), { where: { label: 'x' } }).statement,
-    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
+    'with "w1" as (select "t0".* ' +
       'from "public"."tags" as "t0" where "t0"."label" = $1), ' +
       '"w3" as (delete from "public"."tags" as "u2" ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
-      'select (select count(*) from "w1") as n',
-    ['x'],
+      'where ("u2"."id") in (select "id" from "w1") and "u2"."label" = $2 returning "u2".*) ' +
+      'select (select count(*) from "w3") as n',
+    ['x', 'x'],
     'deleteMany hard',
   );
 });
@@ -209,9 +226,9 @@ test('mutate: restore targets only-deleted rows and clears deleted_at', () => {
     compileRestore(ctx(), model('post'), { where: { id: 1 } }).statement,
     POST_SNAPSHOT('"t0"."id" = $1 and "t0"."deleted_at" is not null') +
       ', "w3" as (update "public"."posts" as "u2" set "deleted_at" = null ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) ' +
+      'where ("u2"."id") in (select "id" from "w1") and (select count(*) from "w1") = 1 and "u2"."id" = $2 and "u2"."deleted_at" is not null returning "u2".*) ' +
       POST_READBACK(`select ${POST_COLUMNS} from "w3"`, 't4', 'w1'),
-    [1],
+    [1, 1],
     'restore',
   );
 });
@@ -223,18 +240,19 @@ test('mutate: upsert unions the update branch with a guarded insert', () => {
       update: { label: 'news2' },
       create: { label: 'news' },
     }).statement,
-    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
+    'with "w1" as (select "t0".* ' +
       'from "public"."tags" as "t0" where "t0"."label" = $1), ' +
       '"w3" as (update "public"."tags" as "u2" set "label" = $2::text ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*), ' +
-      '"w4" as (insert into "public"."tags" ("label") select $3::text ' +
+      'where ("u2"."id") in (select "id" from "w1") and (select count(*) from "w1") = 1 and "u2"."label" = $3 returning "u2".*), ' +
+      '"w4" as (insert into "public"."tags" ("label") select $4::text ' +
       'where not exists (select 1 from "w1") returning *) ' +
       TAG_READBACK(
         'select "id", "label" from "w3" union all select "id", "label" from "w4"',
         't5',
         'w1',
+        true,
       ),
-    ['news', 'news2', 'news'],
+    ['news', 'news2', 'news', 'news'],
     'upsert',
   );
 });
@@ -500,8 +518,8 @@ test('mutate: self-write images ride the closer for watched tables only', () => 
   );
   assertSql(
     updated.statement,
-    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* from "public"."posts" as "t0" where "t0"."id" = $1 and "t0"."deleted_at" is null), "w3" as (update "public"."posts" as "u2" set "title" = $2::text where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") and (select count(*) from "w1") = 1 returning "u2".*) select exists (select 1 from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as f) as __found, (select count(*) from "w1") as __matched, (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w3" as s limit $3) as x) as "__sw5_new", (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w1" as s limit $4) as x) as "__sw5_old", q.* from (select 1) as __one left join (select "t4"."id" as "id" from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as "t4") as q on true',
-    [1, 'x', 3, 3],
+    'with "w1" as (select "t0".* from "public"."posts" as "t0" where "t0"."id" = $1 and "t0"."deleted_at" is null), "w3" as (update "public"."posts" as "u2" set "title" = $2::text where ("u2"."id") in (select "id" from "w1") and (select count(*) from "w1") = 1 and "u2"."id" = $3 and "u2"."deleted_at" is null returning "u2".*) select exists (select 1 from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as f) as __found, (select count(*) from "w1") as __matched, (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w3" as s limit $4) as x) as "__sw5_new", (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w1" as s limit $5) as x) as "__sw5_old", q.* from (select 1) as __one left join (select "t4"."id" as "id" from (select "id", "author_id", "title", "views", "published", "deleted_at" from "w3") as "t4") as q on true',
+    [1, 'x', 1, 3, 3],
     'update: post-images from the update CTE, pre-images from sel, cap + 1',
   );
   assertEq(
@@ -533,8 +551,8 @@ test('mutate: self-write images ride the closer for watched tables only', () => 
   );
   assertSql(
     deleted.statement,
-    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* from "public"."users" as "t0" where "t0"."age" = $1), "w3" as (delete from "public"."users" as "u2" where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) select (select count(*) from "w1") as n, (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w3" as s limit $2) as x) as "__sw4_del"',
-    [3, 3],
+    'with "w1" as (select "t0".* from "public"."users" as "t0" where "t0"."age" = $1), "w3" as (delete from "public"."users" as "u2" where ("u2"."id") in (select "id" from "w1") and "u2"."age" = $2 returning "u2".*) select (select count(*) from "w3") as n, (select coalesce(jsonb_agg(x.j), \'[]\'::jsonb) from (select to_jsonb(s) as j from "w3" as s limit $3) as x) as "__sw4_del"',
+    [3, 3, 3],
     'deleteMany: the delete CTE returns the old rows',
   );
   assertEq(deleted.images.map((i) => i.kind), ['del'], 'delete kind');
@@ -610,9 +628,9 @@ test('mutate: the claim form orders, bounds and locks the snapshot', () => {
         'order by "t0"."id" asc limit $2 for update of "t0" skip locked',
     ) +
       ', "w3" as (update "public"."posts" as "u2" set "published" = $3::boolean ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
-      'select (select count(*) from "w1") as n',
-    [false, 10, true],
+      'where ("u2"."id") in (select "id" from "w1") and "u2"."deleted_at" is null and "u2"."published" = $4 returning "u2".*) ' +
+      'select (select count(*) from "w3") as n',
+    [false, 10, true, false],
     'order + limit + skip locked',
   );
   // A bound alone still locks its pick: two claimants must not agree on
@@ -623,11 +641,11 @@ test('mutate: the claim form orders, bounds and locks the snapshot', () => {
       data: { label: 'x' },
       limit: 3,
     }).statement,
-    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
+    'with "w1" as (select "t0".* ' +
       'from "public"."tags" as "t0" limit $1 for update of "t0"), ' +
       '"w3" as (update "public"."tags" as "u2" set "label" = $2::text ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
-      'select (select count(*) from "w1") as n',
+      'where ("u2"."id") in (select "id" from "w1") returning "u2".*) ' +
+      'select (select count(*) from "w3") as n',
     [3, 'x'],
     'limit only',
   );
@@ -636,12 +654,12 @@ test('mutate: the claim form orders, bounds and locks the snapshot', () => {
       where: { label: 'x' },
       lock: { nowait: true },
     }).statement,
-    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* ' +
+    'with "w1" as (select "t0".* ' +
       'from "public"."tags" as "t0" where "t0"."label" = $1 for update of "t0" nowait), ' +
       '"w3" as (delete from "public"."tags" as "u2" ' +
-      'where ("u2".tableoid, "u2".ctid) in (select __toid, __tid from "w1") returning "u2".*) ' +
-      'select (select count(*) from "w1") as n',
-    ['x'],
+      'where ("u2"."id") in (select "id" from "w1") and "u2"."label" = $2 returning "u2".*) ' +
+      'select (select count(*) from "w3") as n',
+    ['x', 'x'],
     'lock only',
   );
   assertThrowsMessage(
@@ -975,4 +993,109 @@ test('payload: a written value matches the column it is written to — B69', () 
     true,
     'Date, JSON and list carriers still compile',
   );
+});
+
+test('mutate: a nested JSON patch creates its missing parents first (B127)', () => {
+  const statement = compileUpdateMany(ctx(), model('user'), {
+    where: { id: 1 },
+    data: {
+      profile: {
+        patch: [
+          { path: '.bio', value: 'x' },
+          { path: '.links.0.url', value: 'u' },
+        ],
+      },
+    },
+  }).statement;
+  const { text, params } = render(statement);
+  // A one-segment patch stays one jsonb_set; a deeper one names the
+  // document once, in a sub-select, and coalesces each parent into being —
+  // an array where the next segment is an index.
+  assert(
+    text.includes(
+      '"profile" = (select jsonb_set(jsonb_set(jsonb_set(d, $2::text[], coalesce(d #> $3::text[], \'[]\'::jsonb), true), ' +
+        "$4::text[], coalesce(d #> $5::text[], '{}'::jsonb), true), $6::text[], $7::jsonb, true) " +
+        'from (select jsonb_set("u2"."profile", $8::text[], $9::jsonb, true) as d) as __doc)',
+    ),
+    `nested patch SQL: ${text}`,
+  );
+  assertEq(
+    params.slice(1, 9),
+    [
+      ['links'],
+      ['links'],
+      ['links', '0'],
+      ['links', '0'],
+      ['links', '0', 'url'],
+      'u',
+      ['bio'],
+      'x',
+    ],
+    'paths and values',
+  );
+});
+
+test('mutate: a direct write re-reads its rows for the overlap refusal (B123)', () => {
+  // A connect's FK update and a nested update of the same table: the connect
+  // is compared on the rows its `where` names (live ones), not on RETURNING.
+  const connect = render(
+    compileUpdate(ctx(), model('user'), {
+      where: { id: 1 },
+      data: {
+        posts: {
+          connect: { where: [{ id: 5 }] },
+          update: { where: { id: 5 }, data: { title: 'x' } },
+        },
+      },
+    }).statement,
+  ).text;
+  assert(
+    connect.includes('as __a join') &&
+      /"w\d+" as \(select "t\d+"\.\* from "public"\."posts" as "t\d+" where "t\d+"\."id" = \$\d+ and "t\d+"\."deleted_at" is null\) select/
+        .test(connect),
+    `connect pick: ${connect}`,
+  );
+  // Connect-or-create's FK update is compared the same way.
+  const orCreate = render(
+    compileUpdate(ctx(), model('user'), {
+      where: { id: 1 },
+      data: {
+        posts: {
+          connect: {
+            where: [{ id: 5 }],
+            create: [{ title: 'n', views: 1n, published: false }],
+          },
+          update: { where: { id: 5 }, data: { title: 'x' } },
+        },
+      },
+    }).statement,
+  ).text;
+  assert(orCreate.includes('as __a join'), `connect-or-create: ${orCreate}`);
+});
+
+test('mutate: a translated-only singular update guards its shadow upsert on the count', () => {
+  // No parent SET to follow: the shadow upsert reads `sel` under the
+  // cardinality guard, as before.
+  const text = render(
+    compileUpdate(ctx({ lang: 'en' }), model('article'), {
+      where: { id: 1 },
+      data: { title: 'x' },
+    }).statement,
+  ).text;
+  assert(
+    text.includes(
+      'from "w1" as s where (select count(*) from "w1") = 1 on conflict',
+    ),
+    text,
+  );
+});
+
+test('mutate: a translated-only updateMany upserts every matched shadow row', () => {
+  const text = render(
+    compileUpdateMany(ctx({ lang: 'en' }), model('article'), {
+      where: { slug: 'a' },
+      data: { title: 'x' },
+    }).statement,
+  ).text;
+  assert(text.includes('from "w1" as s on conflict'), text);
 });

@@ -24,6 +24,7 @@ import {
   type LedgerRow,
   type Queryable,
   readLedger,
+  resolveLedger,
   updateChecksum,
 } from './ledger.ts';
 import {
@@ -251,14 +252,15 @@ export async function applyMigrations(
     missing: [],
   };
   try {
-    await ensureLedger(sql, options.table);
-    const plan = planMigrations(files, await readLedger(sql, options.table));
+    const ledger = await resolveLedger(sql, options.table);
+    await ensureLedger(sql, ledger);
+    const plan = planMigrations(files, await readLedger(sql, ledger));
     warnMissing(plan, options);
     result.missing = plan.missing;
 
     if (options.repair) {
       for (const { file } of plan.modified) {
-        await updateChecksum(sql, options.table, file.name, file.checksum);
+        await updateChecksum(sql, ledger, file.name, file.checksum);
         options.log(`repaired ${file.name}`);
       }
       options.log(
@@ -308,7 +310,7 @@ export async function applyMigrations(
     }
 
     for (const file of toApply) {
-      const ms = await applyFile(sql, options.table, file);
+      const ms = await applyFile(sql, ledger, file);
       result.applied.push({
         name: file.name,
         statements: file.statements.length,
@@ -344,7 +346,7 @@ export async function migrate(options: MigrateOptions): Promise<number> {
  * ledger insert is another runner having applied the file first. */
 async function applyFile(
   sql: Sql,
-  table: string,
+  ledger: string,
   file: MigrationFile,
 ): Promise<number> {
   const started = Date.now();
@@ -356,7 +358,10 @@ async function applyFile(
       await tx.unsafe(file.statements[index].text);
     }
     current = -1;
-    await insertLedgerRow(tx, table, {
+    // The file's `SET ROLE` is its own, not the ledger's: a less
+    // privileged role could not record the row (B124).
+    await tx.unsafe('RESET ROLE');
+    await insertLedgerRow(tx, ledger, {
       name: file.name,
       checksum: file.checksum,
       durationMs: Date.now() - started,
@@ -365,6 +370,10 @@ async function applyFile(
   try {
     if (file.noTransaction) await run(sql);
     else await sql.begin((tx) => run(tx));
+    // Session state a file set (a plain `SET` outlives its transaction)
+    // never reaches the next file. `RESET ALL` leaves the role alone.
+    await sql.unsafe('RESET ALL');
+    await sql.unsafe('RESET ROLE');
   } catch (error) {
     const message = (error as Error).message;
     if (current === -1) {
@@ -415,7 +424,10 @@ export async function readStatus(
   const files = loadMigrationFiles(options.dir);
   const sql = connect(options.url);
   try {
-    return planMigrations(files, await readLedger(sql, options.table));
+    return planMigrations(
+      files,
+      await readLedger(sql, await resolveLedger(sql, options.table)),
+    );
   } finally {
     await sql.end();
   }
@@ -522,8 +534,9 @@ export async function migrateBaseline(
   const files = loadMigrationFiles(options.dir);
   const sql = connect(options.url);
   try {
-    await ensureLedger(sql, options.table);
-    const rows = await readLedger(sql, options.table);
+    const ledger = await resolveLedger(sql, options.table);
+    await ensureLedger(sql, ledger);
+    const rows = await readLedger(sql, ledger);
     if (rows.length > 0 && !options.force) {
       throw new MigrationError(
         `cosmo migrate baseline: the ledger already has ${rows.length} row(s); ` +
@@ -539,7 +552,7 @@ export async function migrateBaseline(
     }
     await sql.begin(async (tx) => {
       for (const file of toMark) {
-        await insertLedgerRow(tx, options.table, {
+        await insertLedgerRow(tx, ledger, {
           name: file.name,
           checksum: file.checksum,
           durationMs: 0,

@@ -192,7 +192,11 @@ test('scalars: writes bind codec text and vector literals cast to the type', () 
       ),
     'update SET casts both',
   );
-  assertEq(render(updated.statement).params, [1, 'x', null], 'update params');
+  assertEq(
+    render(updated.statement).params,
+    [1, 'x', null, 1],
+    'update params (the addressing re-applied, B120)',
+  );
 });
 
 test('scalars: both families project as text; vectors decode, opaque only through a codec', () => {

@@ -1319,14 +1319,37 @@ test('M4 live queries', async (t) => {
           anchored.sub.next(); // no-op on the null-cursor state
           anchored.sub.prev();
 
-          // patch validation: cursor mode cannot lose its cursor.
-          let refused = '';
-          try {
-            w.sub.patch({ where: { name: { startsWith: 'page-' } } });
-          } catch (error) {
-            refused = (error as Error).message;
-          }
-          assert(refused.includes('cursor'), 'cursor patch re-validated');
+          // A patch is for filter and order (B130): one that leaves out the
+          // cursor restarts from the cursor the surface was opened on, reading
+          // forward, and keeps the window size — here after a prev() had
+          // turned the window backward.
+          w.sub.patch({
+            where: { name: { startsWith: 'page-' } },
+            orderBy: { name: 'asc' },
+          });
+          const restarted = await w.next('data');
+          assert(
+            (w.sub.query as Loose).cursor.id === rows[0].id &&
+              (w.sub.query as Loose).take === 3,
+            'the opening cursor and take carried over',
+          );
+          assert(
+            restarted.args[0].data.map((row: Loose) => row.name).join() ===
+              'page-1,page-2,page-3',
+            'the window restarted from the top',
+          );
+          // A patch naming a cursor but no take keeps the window size.
+          w.sub.patch({
+            where: { name: { startsWith: 'page-' } },
+            orderBy: { name: 'asc' },
+            cursor: { id: rows[1].id },
+          });
+          const moved = await w.next('data');
+          assert(
+            (w.sub.query as Loose).take === 3 &&
+              moved.args[0].data[0].name === 'page-2',
+            'take carried beside a new cursor',
+          );
 
           w.sub.destroy();
           skipped.sub.destroy();
@@ -1454,6 +1477,20 @@ test('M4 live queries', async (t) => {
           modeError = (error as Error).message;
         }
         assert(modeError.includes('cursor mode'), 'mode switch refused');
+
+        // A patch keeps the page size and returns to page 1 (B130): the
+        // live-queries guide patches a paginated list, then jumps.
+        list.sub.jump(2);
+        await list.next('data');
+        list.sub.patch({ orderBy: { name: 'desc' } });
+        await list.next('data');
+        assert(
+          list.sub.pageSize === 2 && list.sub.page === 1,
+          `pageSize kept, back on page 1 (got ${list.sub.pageSize}, ${list.sub.page})`,
+        );
+        list.sub.jump(2); // "`page` requires `pageSize`" before B130
+        const second = await list.next('data');
+        assert(second.args[0].data.length <= 2, 'page 2 of 2-row pages');
 
         w.sub.destroy();
         groups.sub.destroy();

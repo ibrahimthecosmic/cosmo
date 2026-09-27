@@ -209,7 +209,10 @@ recent.destroy(); // deregister; emits `destroy`
 
 `patch()` takes the query minus its projection (`select`/`include`/`omit`) and
 minus `subscribe`. It re-validates the query at runtime, recompiles, swaps the
-registration atomically, and emits `loading` followed by fresh `data`. Page
+registration atomically, and emits `loading` followed by fresh `data`. A patch
+is for filter and order: a paginated surface keeps its `pageSize` (a cursor
+surface its `take`) and goes back to the first page, since the old position
+means nothing under a new filter. Pass `page`/`pageSize` to set them. Page
 navigation re-queries immediately and moves the registration to the new page.
 
 The paginated surface also exposes `page`, `pageSize`, `pages`, `count`,

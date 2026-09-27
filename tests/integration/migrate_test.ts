@@ -25,6 +25,7 @@ import {
 } from './util.ts';
 import { checksum } from '../../src/cli/migrate/split.ts';
 import { migrateNew } from '../../src/cli/migrate/mod.ts';
+import { resolveLedger } from '../../src/cli/migrate/ledger.ts';
 
 const LEDGER = 'cosmo_migrations';
 
@@ -526,6 +527,209 @@ COMMIT;`,
     });
 
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+test('cosmo migrate: racing ledger create, session state a file sets, splitter bodies', async (t) => {
+  await withDatabase('migrate_session', undefined, async (url) => {
+    const dir = makeProjectDir();
+    const migrations = join(dir, 'migrations');
+    mkdirSync(migrations, { recursive: true });
+    const base = ['migrate', '--url', url, '--dir', migrations, '--no-pull'];
+    const write = (name: string, text: string): void =>
+      writeFileSync(join(migrations, name), text);
+    const admin = postgres(url, { prepare: false, max: 2, onnotice: () => {} });
+    // Roles are cluster-wide: a name of this file's own, dropped below.
+    const ROLE = 'cosmo_e2e_b124_limited';
+    try {
+      await t.step(
+        'B131: a runner that loses the ledger create race continues',
+        async () => {
+          write('20260201000000_first.sql', 'CREATE TABLE first_t (id int);');
+          // Another runner is creating the ledger, uncommitted: ours waits on
+          // the catalog, then loses with a 23505 once that commits.
+          const holder = await admin.reserve();
+          try {
+            await holder.unsafe('BEGIN');
+            await holder.unsafe(`CREATE TABLE ${LEDGER} (
+              name text PRIMARY KEY, checksum text NOT NULL,
+              applied_at timestamptz NOT NULL DEFAULT now(),
+              duration_ms integer NOT NULL)`);
+            const running = runCli(base);
+            // Deterministic: commit only once our create waits on the lock.
+            for (let tries = 0;; tries++) {
+              const [{ waiting }] = await admin.unsafe(
+                `SELECT count(*)::int AS waiting FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+              );
+              if (waiting > 0) break;
+              assert(tries < 1000, 'the runner never waited on the ledger');
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            await holder.unsafe('COMMIT');
+            const result = await running;
+            assert(
+              result.code === 0,
+              `the loser carried on: ${result.err}${result.out}`,
+            );
+            assertContains(result.out, 'applied 20260201000000_first.sql');
+          } finally {
+            holder.release();
+          }
+        },
+      );
+
+      await t.step(
+        'the ledger resolves to the current schema, bare when there is none',
+        async () => {
+          // One connection, so the SET holds for the call after it.
+          const bare = postgres(url, { prepare: false, max: 1 });
+          try {
+            await bare.unsafe("SET search_path = ''");
+            assert(
+              (await resolveLedger(bare, LEDGER)) === `"${LEDGER}"`,
+              'no current schema: the bare name',
+            );
+            assert(
+              (await resolveLedger(admin, LEDGER)) === `"public"."${LEDGER}"`,
+              'qualified by the current schema',
+            );
+          } finally {
+            await bare.end();
+          }
+        },
+      );
+
+      await t.step(
+        'a ledger create failing for another reason is the driver error',
+        async () => {
+          await withDatabase(
+            'migrate_ledger_type',
+            undefined,
+            async (other) => {
+              const sql = postgres(other, {
+                prepare: false,
+                onnotice: () => {},
+              });
+              try {
+                // A domain of the ledger's name: IF NOT EXISTS checks
+                // relations, and the table's row type then collides with it.
+                await sql.unsafe(`CREATE DOMAIN ${LEDGER} AS int`);
+              } finally {
+                await sql.end();
+              }
+              const result = await runCli([
+                'migrate',
+                '--url',
+                other,
+                '--dir',
+                migrations,
+                '--no-pull',
+              ]);
+              assert(result.code === 1, 'the create failed');
+              assertContains(result.err, 'already exists');
+            },
+          );
+        },
+      );
+
+      await t.step(
+        'B124: a pg_dump-shaped file empties search_path and still records',
+        async () => {
+          write(
+            '20260201000100_dump.sql',
+            "SELECT pg_catalog.set_config('search_path', '', false);\n" +
+              'CREATE TABLE public.dumped (id integer);\n',
+          );
+          const result = await runCli(base);
+          assert(result.code === 0, `dump applied: ${result.err}`);
+          assert(
+            (await ledgerNames(url)).includes('20260201000100_dump.sql'),
+            'recorded in the ledger',
+          );
+        },
+      );
+
+      await t.step(
+        'B124: a file that sets a less privileged role still records',
+        async () => {
+          await admin.unsafe(
+            `DO $$ BEGIN CREATE ROLE ${ROLE}; EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+          );
+          await admin.unsafe(`GRANT USAGE, CREATE ON SCHEMA public TO ${ROLE}`);
+          write(
+            '20260201000200_role.sql',
+            `SET ROLE ${ROLE};\nCREATE TABLE limited_t (id int);\n`,
+          );
+          const result = await runCli(base);
+          assert(result.code === 0, `role file applied: ${result.err}`);
+          const [{ owner }] = await admin.unsafe(
+            "SELECT tableowner AS owner FROM pg_tables WHERE tablename = 'limited_t'",
+          );
+          assert(owner === ROLE, 'the file ran as its role');
+        },
+      );
+
+      await t.step(
+        "B124: a no-transaction file's SET never reaches the next file",
+        async () => {
+          write(
+            '20260201000300_set.sql',
+            "-- cosmo: no-transaction\nSET application_name = 'leaked';\n",
+          );
+          write(
+            '20260201000400_after.sql',
+            "CREATE TABLE leak_check AS SELECT current_setting('application_name') AS v;\n",
+          );
+          const result = await runCli(base);
+          assert(result.code === 0, `applied: ${result.err}`);
+          const [{ v }] = await admin.unsafe('SELECT v FROM leak_check');
+          assert(v !== 'leaked', `the setting was reset, got ${v}`);
+        },
+      );
+
+      await t.step(
+        'B125: a multi-action rule and a BEGIN ATOMIC body apply whole',
+        async () => {
+          const [{ version }] = await admin.unsafe(
+            "SELECT current_setting('server_version_num')::int AS version",
+          );
+          write(
+            '20260201000500_bodies.sql',
+            'CREATE TABLE ra (id int);\nCREATE TABLE rb (id int);\nCREATE TABLE rc (id int);\n' +
+              'CREATE RULE r AS ON INSERT TO ra DO ALSO (\n' +
+              '  INSERT INTO rb VALUES (new.id);\n  INSERT INTO rc VALUES (new.id)\n);\n' +
+              // SQL-standard bodies arrived in Postgres 14; the floor is 13.
+              (version >= 140000
+                ? 'CREATE FUNCTION one() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n' +
+                  '  SELECT CASE WHEN true THEN 1 ELSE 2 END;\nEND;\n'
+                : ''),
+          );
+          const result = await runCli(base);
+          assert(result.code === 0, `bodies applied: ${result.err}`);
+          await admin.unsafe('INSERT INTO ra VALUES (7)');
+          const [{ rb }] = await admin.unsafe(
+            'SELECT count(*)::int AS rb FROM rb',
+          );
+          const [{ rc }] = await admin.unsafe(
+            'SELECT count(*)::int AS rc FROM rc',
+          );
+          assert(rb === 1 && rc === 1, 'both rule actions ran');
+          if (version >= 140000) {
+            const [{ one }] = await admin.unsafe('SELECT one() AS one');
+            assert(one === 1, 'the function body is whole');
+          }
+        },
+      );
+    } finally {
+      await admin.unsafe(
+        `DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ROLE}') THEN
+           DROP OWNED BY ${ROLE}; DROP ROLE ${ROLE};
+         END IF; END $$`,
+      );
+      await admin.end();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

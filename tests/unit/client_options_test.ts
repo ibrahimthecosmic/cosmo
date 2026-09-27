@@ -173,7 +173,15 @@ test('client options: `connection` is one of its three forms', () => {
     [
       'replicas: [5]',
       { connection: { primary: URL, replicas: [5] }, metadata: METADATA },
-      'cosmo: createClient: `connection.replicas` must be an array of connection URLs or postgres() instances, got an array',
+      'cosmo: createClient: `connection.replicas[0]` must be a connection URL or a postgres() instance, got 5',
+    ],
+    [
+      "replicas: [URL, process.env.B!] with B unset — the element is named, not 'an array' (B131)",
+      {
+        connection: { primary: URL, replicas: [URL, undefined] },
+        metadata: METADATA,
+      },
+      'cosmo: createClient: `connection.replicas[1]` must be a connection URL or a postgres() instance, got undefined',
     ],
     [
       'cooldown: -1 would park a failed node into the past',

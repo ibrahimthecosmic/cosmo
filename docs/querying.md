@@ -503,6 +503,20 @@ await client.author.update({
 Foreign keys are optional on `create`: pass the raw column (`authorId: 1`) or
 wire the row through `connect` — whichever reads better at the call site.
 
+The whole payload is one statement, so it commits whole or not at all, inside a
+`$transaction` or not: a `connect` that matches nothing throws `NotFoundError`
+and nothing else in the call is kept. The same holds for a to-one `update` (a
+`HasOne`, or a `BelongsTo`'s bare payload) with no related row to update — it
+throws rather than doing nothing. A `HasMany` `update: { where, data }` is a
+filter, and matching no rows is fine.
+
+Filter ops — `disconnect`, `update`, `delete`, and `set`'s detach — see the rows
+as they were before the call, so a row created in the same payload is out of
+their reach. And one statement can apply only one change to a row: two ops that
+reach the same row (a `delete` and an `update` of one post, an `update` and a
+`disconnect`) throw a `CosmoError` naming both, and nothing is written. Split
+the call, in a `$transaction` if the two must commit together.
+
 ### Atomic update ops
 
 Numeric columns take a plain replacement or an ops object

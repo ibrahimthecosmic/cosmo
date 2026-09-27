@@ -69,8 +69,12 @@ const isIdentChar = (c: string): boolean => /[A-Za-z0-9_]/.test(c);
 
 /** Split `source` into statements on top-level `;`, honoring `'…'` (with
  * `''`), `E'…'` (backslash escapes), `"…"` identifiers, dollar-quoted bodies,
- * `--` comments and nested `/* … *\/` comments. Empty statements are dropped;
- * a psql meta-command line (`\…`) and an unterminated construct are errors. */
+ * `--` comments and nested `/* … *\/` comments. Top level also means outside
+ * parentheses (a multi-action rule's `(…; …)`) and outside a `BEGIN ATOMIC …
+ * END` function body, where a nested `CASE … END` counts — psql's lexer
+ * rules (B125). Keywords are words at token boundaries, never inside quotes
+ * or comments. Empty statements are dropped; a psql meta-command line
+ * (`\…`) and an unterminated construct are errors. */
 export function splitStatements(source: string): Statement[] {
   const statements: Statement[] = [];
   const n = source.length;
@@ -79,6 +83,9 @@ export function splitStatements(source: string): Statement[] {
   let start = 0; // index where the current statement's text begins
   let firstTokenLine = 0; // 0 = no token seen yet in this statement
   let lineStart = true; // only whitespace seen since the last newline
+  let depth = 0; // open parentheses
+  let atomic = 0; // open `BEGIN ATOMIC` / nested `CASE` blocks
+  let previous = ''; // the statement's last keyword-shaped word
 
   const flush = (end: number): void => {
     if (firstTokenLine !== 0) {
@@ -88,6 +95,9 @@ export function splitStatements(source: string): Statement[] {
       });
     }
     firstTokenLine = 0;
+    depth = 0;
+    atomic = 0;
+    previous = '';
   };
   const token = (): void => {
     if (firstTokenLine === 0) {
@@ -148,7 +158,7 @@ export function splitStatements(source: string): Statement[] {
         line,
       );
     }
-    if (c === ';') {
+    if (c === ';' && depth === 0 && atomic === 0) {
       flush(i);
       i++;
       lineStart = false;
@@ -156,6 +166,24 @@ export function splitStatements(source: string): Statement[] {
     }
 
     token();
+
+    if (c === '(') depth++;
+    else if (c === ')' && depth > 0) depth--;
+    else if (/[A-Za-z_]/.test(c) && (i === 0 || !isIdentChar(source[i - 1]))) {
+      let end = i + 1;
+      while (end < n && /[A-Za-z0-9_$]/.test(source[end])) end++;
+      const word = source.slice(i, end).toUpperCase();
+      if (atomic > 0) {
+        if (word === 'CASE') atomic++;
+        else if (word === 'END') atomic--;
+      } else if (word === 'ATOMIC' && previous === 'BEGIN') {
+        atomic = 1;
+      }
+      previous = word;
+      // A string prefix (`E'…'`) is read back by the quote branch.
+      i = end;
+      continue;
+    }
 
     if (c === "'" || (c === '"')) {
       // `E'…'` (or `e'…'`) is a string with backslash escapes; a plain quote

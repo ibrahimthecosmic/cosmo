@@ -962,6 +962,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       if (this.query[key] !== undefined) merged[key] = this.query[key];
       else delete merged[key];
     }
+    this.carryPaging(merged);
     this.validate(merged);
     this.emit('patch', merged);
     this.move(merged);
@@ -982,6 +983,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     this.emit('destroy');
     this.removeAllListeners();
   }
+
+  /** Fill the paging a patch left out (B130): patch is for filter and
+   * order, so the page size carries over — the position does not, since a
+   * new filter or order makes it meaningless. */
+  protected carryPaging(_merged: Rec): void {}
 
   /** Swap to a new query (patch, page navigation): atomically re-register
    * the recompiled footprint (and re-key the share group — the query is the
@@ -1165,6 +1171,16 @@ abstract class PaginatedLive extends BaseLive {
     this.page = (query.page as number | undefined) ?? 1;
     super.move(query);
   }
+
+  /** An offset surface keeps its `pageSize` and returns to page 1. */
+  protected override carryPaging(merged: Rec): void {
+    if (merged.pageSize === undefined && this.query.pageSize !== undefined) {
+      merged.pageSize = this.query.pageSize;
+    }
+    if (merged.pageSize !== undefined && merged.page === undefined) {
+      merged.page = 1;
+    }
+  }
 }
 
 class ListLive extends PaginatedLive {
@@ -1290,6 +1306,26 @@ class CursorLive extends BaseLive {
   endCursor: Rec | null = null;
 
   protected override readonly kind = 'cursor';
+
+  /** The window the surface was opened on: a patch that leaves out the
+   * cursor restarts there (B130). */
+  private readonly opened: { cursor: unknown; take: unknown };
+
+  constructor(live: LiveContext, model: RuntimeModel, query: Rec) {
+    super(live, model, query);
+    this.opened = { cursor: query.cursor, take: query.take };
+  }
+
+  /** A cursor surface keeps its window size (`take`) and restarts from the
+   * cursor it was opened on, reading forward as it did then. */
+  protected override carryPaging(merged: Rec): void {
+    if (merged.cursor === undefined) {
+      merged.cursor = this.opened.cursor;
+      delete merged.skip;
+      if (merged.take === undefined) merged.take = this.opened.take;
+    }
+    if (merged.take === undefined) merged.take = this.query.take;
+  }
 
   protected override get rowSurface(): boolean {
     return true;

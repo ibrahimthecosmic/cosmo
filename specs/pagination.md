@@ -111,7 +111,9 @@ pagination exists to avoid total counts and random access on large or moving
 data; callers needing a total call `model.count()`. Subscription payload is
 `{ data: Result[] }`, not `{ data, count }`. `patch()` (inherited) still allows
 changing `where`/`orderBy`/`cursor`/`take`/`skip`; `next()`/`prev()` are sugar
-over patching the cursor.
+over patching the cursor. A patch that leaves out `take` keeps the window size,
+and one that leaves out `cursor` restarts from the cursor the surface was opened
+on (B130, `subscriptions.md`).
 
 `subscribe` is the outer discriminator, the same `Q['subscribe'] extends true`
 pattern `findOne`/`count`/`aggregate` use: omitted, `findMany` is a plain

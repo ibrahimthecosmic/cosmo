@@ -48,7 +48,8 @@ Decided by interview on 2026-09-04 (ledger: `plans/implementation-state.md`).
   schema changes from an app's boot path with N instances racing is exactly the
   failure mode the ledger PK guard turns into an error rather than a feature.
 - **No partial apply (`--to <file>`)**, no seeds, no JS/TS migration files, no
-  multiple directories, no schema-qualified ledger table, no `status --json`.
+  multiple directories, no configurable ledger schema (the ledger lives in the
+  connection's current schema, resolved at connect — B124), no `status --json`.
   _Closed 2026-09-25_ as non-goals rather than deferrals: seeds are `cosmo seed`
   (`seeding.md`), a module run against a client the command builds, not a
   migration; `status`'s CI contract is its exit code (non-zero when anything is
@@ -122,7 +123,13 @@ splitter is exercised by every migration:
 - Splits on `;` at top level. Never inside `'…'` (with `''` escapes), `E'…'`
   (backslash escapes), `"…"` identifiers, dollar-quoted bodies (`$$…$$`,
   `$tag$…$tag$`), `--` line comments, or `/* … */` block comments (nested, as
-  Postgres nests them).
+  Postgres nests them). Top level also means **outside parentheses** (a
+  multi-action rule's `do also (…; …)`) and **outside a `BEGIN ATOMIC … END`**
+  SQL-standard function body (Postgres 14+), where a nested `CASE … END` counts
+  toward the matching `END` — psql's lexer rules (B125). The keywords are words
+  at token boundaries, never inside quotes or comments. Before this, the
+  splitter broke both at their inner `;`, and a function body's trailing `END`
+  then read as transaction control, pointing at the wrong opt-out.
 - Statements that are empty after stripping comments and whitespace are dropped.
   A file with zero statements is an error.
 - An unterminated quote, dollar body or block comment is an error naming the
@@ -142,6 +149,18 @@ statement of the same transaction. A no-transaction file runs statement by
 statement on the plain connection and inserts the ledger row after the last one
 succeeds.
 
+A file's session state is its own (B124). The ledger's schema is resolved once
+at connect (`current_schema()`, before any file runs) and every ledger statement
+names the table schema-qualified, so a file that sets `search_path` — a
+`pg_dump` output starts `set_config('search_path', '', false)`, the usual
+adoption path beside `baseline` — still records. `RESET ROLE` runs right before
+the ledger insert, inside the file's transaction, so a file's `SET ROLE` to a
+less privileged role never applies to it. After each file the session runs
+`RESET ALL` and `RESET ROLE` (`RESET ALL` leaves the role alone), so a plain
+`SET` — which outlives its transaction — never reaches the next file. The
+migration SQL itself is untouched: a file that sets `search_path` still gets it
+for its own statements.
+
 ### `cosmo migrate`
 
 1. Load config, resolve the URL, read the directory. A missing directory is an
@@ -149,7 +168,10 @@ succeeds.
    it"); an empty one means nothing to do (exit 0).
 2. Validate every file (names, directives, splitter) — all findings reported
    together, before any connection.
-3. Connect, `CREATE TABLE IF NOT EXISTS` the ledger, read its rows.
+3. Connect, `CREATE TABLE IF NOT EXISTS` the ledger, read its rows. Runners
+   racing to create it on a fresh database race inside Postgres: the losers get
+   a `23505` on the catalog (or `42P07`), which now means the table exists, and
+   they carry on (B131). The file race below is still guarded by the ledger PK.
 4. **Integrity**, all findings reported together, exit 1 on any:
    - an applied file whose checksum differs from the ledger → "modified after
      apply". `--repair` re-records the current checksums for modified files

@@ -215,6 +215,50 @@ say:
   soft-delete rewriting `delete` → `UPDATE … SET deletedAt` unless `force`
   (`soft-delete.md`).
 - Bulk count-returning forms: one statement, `RETURNING` only the count.
+- **Row addressing (B120).** A write that reaches existing rows reads them in a
+  `sel` CTE (the full read machinery: visibility, relation filters, i18n), then
+  targets them **by primary key**, with the addressing — the unique `where`, the
+  parent joins, the visibility scope, the caller's `where`, the version guard —
+  compiled a second time against the write's own row:
+  `update t as u set … where (u.pk…) in (select pk… from sel) and <addressing
+  over u>`.
+  In READ COMMITTED, a row another transaction updated while this statement
+  waited for its lock is then found by identity and re-checked on its new
+  version, exactly as a plain `UPDATE … WHERE` is: a row that still matches is
+  written, one that stopped matching is skipped. The first cut addressed by
+  `(tableoid, ctid)`, and a concurrently updated row has a new `ctid`, so it was
+  silently skipped: lost increments, a false `NotFoundError` on a singular verb,
+  a `deleteMany` that deleted nothing. Locking the pick does not fix that
+  (measured). A **bulk count is the rows the write changed** (`count(*)` over
+  the write CTE), never the rows `sel` matched, so a row a concurrent
+  transaction moved out of the filter is not counted. A model with **no primary
+  key** keeps `(tableoid, ctid)` plus the re-applied addressing: a concurrent
+  update there skips the row, and the count says so. `sel` stays the source of
+  the cardinality guard, `__matched` and the self-write pre-images.
+- **Checks raise inside the statement (B121).** A chain holding more than one
+  write raises its must-match checks — every `connect` and `set` target, a
+  to-one nested `update`'s row (B128), the root's not-found (with the stale
+  unique and `ifVersion` conflict it can stand for) and the overlap refusal
+  below — in its final select:
+  `case when <failed> then (select
+  'cosmo:check:<n>')::int end`. The `22P02`
+  aborts the statement, and every write it made rolls back with it; the executor
+  maps the marker back to the error the check stands for, with the same class
+  and message as before. The marker sits in a sub-select because the planner
+  folds a constant cast in a `CASE` arm at plan time. A chain holding one write
+  projects its checks and the runtime throws, as before: nothing was written
+  either way. Before this, the checks ran in JS after the statement had
+  autocommitted, so a failed `connect` kept every other write in the payload.
+- **Two writes to one row refuse (B123).** Postgres applies one modification per
+  row per statement, and which one wins is the plan's choice. When two write
+  CTEs of a chain can reach the same table (a keyed model; inserts excepted — a
+  statement cannot see its own inserts), the close checks each pair for a shared
+  key and raises a `CosmoError` naming both ops and the key. The pair is
+  compared on the rows each write _meant_ to reach — its `sel`, or a re-read of
+  a direct write's `where` — not their `RETURNING`: the losing write's
+  `RETURNING` silently lacks the row. Ops that filter (`disconnect`, `update`,
+  `delete`, `set`'s detach) see the rows as they were before the statement, so a
+  row created in the same payload is out of their reach.
 - Ordering within a chain follows FK dependency order, computed from metadata's
   relation graph at compile time.
 - Lists are flat. A joined list of any length (`joinFragments`: `and`, `or`,

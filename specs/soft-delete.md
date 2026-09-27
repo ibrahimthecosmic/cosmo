@@ -113,8 +113,10 @@ export type DeleteQuery<Model> =
 - `force: true, withDeleted: true`: hard DELETE addressing all rows — the
   **purge** spelling for physically removing already-soft-deleted rows.
 - `withDeleted`/`onlyDeleted` without `force` re-scope which rows the soft
-  delete addresses (re-deleting a deleted row is a timestamp no-op; the singular
-  form still reports not-found if `where` matches nothing visible).
+  delete addresses (re-deleting a deleted row is a timestamp no-op: the write is
+  `deletedAt = coalesce(deletedAt, now())`, so the first deletion time stands
+  and a purge by age still sees the row's real age — B129; the singular form
+  still reports not-found if `where` matches nothing visible).
 
 ### Restore verbs (`src/types/query.ts`, `src/types/client.ts`)
 

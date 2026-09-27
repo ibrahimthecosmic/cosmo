@@ -229,7 +229,15 @@ client.user.create({ data: { /* … */ tags: { push: 'a' } } }); // ops are upda
   NULL yields a one-element list. `remove` on NULL stays NULL.
 - **Patching an optional `Shape` key**: legal — `jsonb_set`'s `create_missing`
   default inserts it. Paths are shape-derived, so a patch can never address a
-  path whose _parents_ are absent-by-type.
+  path whose _parents_ are absent-by-type — but an optional parent is absent at
+  runtime, and `jsonb_set` creates only the last key: under a missing parent it
+  returned the document unchanged (B127). Each deeper patch therefore first sets
+  every missing parent, `coalesce(doc #> '{prefix}', <empty>)` with `'[]'` when
+  the next segment is an index and `'{}'` otherwise, read off the path alone.
+  The document is named once, in a sub-select, so a chain of patches never
+  repeats it. A typed patch always lands. A parent that exists but holds a
+  scalar or JSON `null` (a shape violation already in the data) keeps
+  `jsonb_set`'s behaviour: nothing changes.
 - **Array-index paths past the end** (`.keywords.99` on a 2-element array):
   type-legal (`${number}` can't know lengths); `jsonb_set` appends at the end
   for out-of-range indices — documented runtime semantics, not a type error.

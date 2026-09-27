@@ -25,9 +25,12 @@ import {
   ctxFor,
   executeCount,
   executeSingular,
+  lostRace,
   mutationEnv,
   notFound,
   type Op,
+  RACE_ATTEMPTS,
+  raceError,
   runCursor,
   runStatement,
   type SelfWriteContext,
@@ -675,16 +678,38 @@ export function buildModelClient(
     queryPromise(
       async (sql?: Sql, adopted?: SelfWriteContext, signal?: AbortSignal) => {
         const selfWrite = sql === undefined ? core.selfWrite : adopted;
-        const { row, images } = await executeSingular(
-          core,
-          op(verb),
-          mutation(verb, query, sql, compile, selfWrite),
-          query.ifVersion as number | undefined,
-          signal,
-        );
-        selfWrite?.push(images);
-        if (row === null) notFound(model, verb);
-        return row;
+        // Outside a transaction a lost insert race re-runs the statement
+        // (B122); inside one the violation aborted the transaction, so it
+        // surfaces as the retryable ConcurrencyError.
+        const inside = sql !== undefined || core.transaction === true;
+        for (let attempt = 1;; attempt++) {
+          const compiled = mutation(verb, query, sql, compile, selfWrite);
+          let result;
+          try {
+            result = await executeSingular(
+              core,
+              op(verb),
+              compiled,
+              query.ifVersion as number | undefined,
+              signal,
+            );
+            if (result.row === null) notFound(model, verb);
+          } catch (error) {
+            const race = lostRace(compiled, error);
+            if (race === false) throw error;
+            if (inside) {
+              // A row soft-delete hid may be the cause: that is no race,
+              // and re-running the transaction would not change it.
+              throw race === 'certain'
+                ? raceError(op(verb), error as Error)
+                : error;
+            }
+            if (attempt === RACE_ATTEMPTS) throw error;
+            continue;
+          }
+          selfWrite?.push(result.images);
+          return result.row;
+        }
       },
       () => sqlOf(mutation(verb, query, undefined, compile, core.selfWrite)),
       signalOf(query),

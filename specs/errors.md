@@ -289,8 +289,25 @@ carry and `code` stays undefined.
 - **`skipDuplicates`**: no error is raised in the first place
   (`ON CONFLICT DO
   NOTHING`); this spec changes nothing there.
-- **Upsert racing an insert**: `upsert` compiles to `INSERT … ON CONFLICT`, so a
-  duplicate on the upsert's own selector never raises; a duplicate on a
+- **Upsert racing an insert** (B122): `upsert` compiles to a guarded update plus
+  an `insert … where not exists`, not `INSERT … ON CONFLICT` — the selector may
+  be a partial or compound unique (`unique.md`), soft-delete visibility decides
+  the branch, and both branches carry nested writes, which a conflict target
+  would have to re-derive. So two upserts on one new key can both take the
+  create branch, and the loser's insert hits the selector's own unique. That
+  `23505` (on exactly the selector's props, as the artifact names them) is read
+  as a lost race. Outside a transaction the statement re-runs, up to 3 attempts:
+  the failed attempt rolled back whole (`query-compilation.md`, B121), and a new
+  READ COMMITTED statement sees the winner's row, so the update branch runs.
+  Inside a transaction it cannot re-run (the error aborted the transaction), so
+  it rejects with `ConcurrencyError` — retryable, which
+  `$transaction({ retry })` handles. An upsert whose update branch found its row
+  changed or gone by the time it wrote is the same race and gets the same
+  treatment, and so does a connect-or-create that loses on its `where`'s unique.
+  When soft-delete can hide a row from the lookup (a soft-deletable model
+  without `withDeleted`), the `23505` may be that hidden row rather than a race:
+  outside a transaction it still re-runs and then surfaces as the
+  `UniqueViolationError`; inside one it surfaces as is. A duplicate on a
   _different_ unique constraint raises `UniqueViolationError` naming that one.
 - **Errors inside `$transaction`**: mapped where they occur; the callback form
   rolls back and rethrows the mapped error; the batch form likewise. A
