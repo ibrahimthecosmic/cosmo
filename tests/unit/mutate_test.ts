@@ -23,6 +23,9 @@ import {
   compileUpdate,
   compileUpdateMany,
   compileUpsert,
+  createManyChunks,
+  PARAM_CEILING,
+  PER_ROW_CHUNK,
 } from '../../src/client/mutate.ts';
 
 // The singular read-back tail: `__found` + a left-joined projection, so the
@@ -236,17 +239,175 @@ test('mutate: upsert unions the update branch with a guarded insert', () => {
   );
 });
 
-test('mutate: createMany sums per-element root counts; skipDuplicates adds ON CONFLICT', () => {
+// specs/mutations.md "`createMany` at scale" (B108).
+test('mutate: createMany batches a column set through unnest; skipDuplicates adds ON CONFLICT', () => {
   assertSql(
     compileCreateMany(ctx(), model('tag'), {
       data: [{ label: 'a' }, { label: 'b' }],
       skipDuplicates: true,
     }).statement,
-    'with "w0" as (insert into "public"."tags" ("label") select $1::text on conflict do nothing returning *), ' +
-      '"w1" as (insert into "public"."tags" ("label") select $2::text on conflict do nothing returning *) ' +
-      'select (select count(*) from "w0") + (select count(*) from "w1") as n',
-    ['a', 'b'],
+    'with "w0" as (insert into "public"."tags" ("label") select u."c0"::text ' +
+      'from unnest($1::text[]) as u("c0") on conflict do nothing returning *) ' +
+      'select (select count(*) from "w0") as n',
+    ['{"a","b"}'],
     'createMany',
+  );
+});
+
+test('mutate: createMany gives each column set its own insert, in order of first appearance', () => {
+  const at = new Date('2026-01-02T03:04:05.000Z');
+  assertSql(
+    compileCreateMany(ctx(), model('user'), {
+      data: [
+        { name: 'Ada', email: 'a@x.com' },
+        {
+          email: 'b@x.com',
+          name: 'Bo "B"',
+          age: 3,
+          active: true,
+          role: 'admin',
+          tags: ['x', null],
+          profile: { k: [1, 'two'] },
+          createdAt: at,
+        },
+        { email: 'c@x.com', name: null, age: undefined },
+        {
+          email: 'd@x.com',
+          name: 'Di\\',
+          age: null,
+          active: false,
+          role: 'member',
+          tags: [],
+          profile: null,
+          createdAt: at,
+        },
+      ],
+    }).statement,
+    'with "w0" as (insert into "public"."users" ("email", "name") select u."c0"::text, u."c1"::text ' +
+      'from unnest($1::text[], $2::text[]) as u("c0", "c1") returning *), ' +
+      '"w1" as (insert into "public"."users" ("active", "age", "created_at", "email", "name", "profile", "role", "tags") ' +
+      'select u."c0"::boolean, u."c1"::integer, u."c2"::timestamp with time zone, u."c3"::text, u."c4"::text, ' +
+      'u."c5"::jsonb, u."c6"::role, u."c7"::text[] ' +
+      'from unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[]) ' +
+      'as u("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7") returning *) ' +
+      'select (select sum(c)::int8 from (values ((select count(*) from "w0")), ((select count(*) from "w1"))) as v(c)) as n',
+    [
+      '{"a@x.com","c@x.com"}',
+      '{"Ada",NULL}',
+      '{"true","false"}',
+      '{"3",NULL}',
+      '{"2026-01-02T03:04:05.000Z","2026-01-02T03:04:05.000Z"}',
+      '{"b@x.com","d@x.com"}',
+      '{"Bo \\"B\\"","Di\\\\"}',
+      '{"{\\"k\\":[1,\\"two\\"]}",NULL}',
+      '{"admin","member"}',
+      '{"{\\"x\\",NULL}","{}"}',
+    ],
+    'two column sets',
+  );
+});
+
+test('mutate: createMany keeps a chain per element with nested writes beside the batch', () => {
+  assertSql(
+    compileCreateMany(ctx(), model('user'), {
+      data: [
+        { email: 'a@x.com', name: 'A' },
+        {
+          email: 'b@x.com',
+          name: 'B',
+          posts: {
+            create: { data: [{ title: 'p', views: 1n, published: true }] },
+          },
+        },
+        { email: 'c@x.com', name: 'C' },
+        {},
+      ],
+    }).statement,
+    'with "w0" as (insert into "public"."users" ("email", "name") select u."c0"::text, u."c1"::text ' +
+      'from unnest($1::text[], $2::text[]) as u("c0", "c1") returning *), ' +
+      '"w1" as (insert into "public"."users" ("email", "name") select $3::text, $4::text returning *), ' +
+      '"w2" as (insert into "public"."posts" ("title", "views", "published", "author_id") ' +
+      'select $5::text, $6::bigint, $7::boolean, p0."id" from "w1" as p0 returning *), ' +
+      '"w3" as (insert into "public"."users" default values returning *) ' +
+      'select (select sum(c)::int8 from (values ((select count(*) from "w0")), ((select count(*) from "w1")), ' +
+      '((select count(*) from "w3"))) as v(c)) as n',
+    ['{"a@x.com","c@x.com"}', '{"A","C"}', 'b@x.com', 'B', 'p', 1n, true],
+    'mixed',
+  );
+});
+
+test('mutate: a batch value is checked as a single create checks it', () => {
+  const many = (data: Record<string, unknown>) => () =>
+    compileCreateMany(ctx(), model('user'), {
+      data: [{ email: 'a@x.com', name: 'A' }, data],
+    });
+  assertThrowsMessage(
+    many({ email: 'b@x.com', age: { increment: 1 } }),
+    '`data[1].age`: increment/decrement/multiply/divide are update ops',
+    'op object',
+  );
+  assertThrowsMessage(
+    many({ email: 'b@x.com', name: { first: 'B' } }),
+    '`data[1].name`: a `text` column takes a single value',
+    'object into a scalar',
+  );
+  assertThrowsMessage(
+    many({ email: 'b@x.com', tags: 'x' }),
+    '`data[1].tags`: a `text[]` column takes an array',
+    'bare list element',
+  );
+  assertThrowsMessage(
+    many({ email: 'b@x.com', tags: [{ $ref: 'name' }] }),
+    '`data[1].tags[0]`',
+    'reference as a list element',
+  );
+  assertThrowsMessage(
+    many({ email: 'b@x.com', name: { $ref: 'email' } }),
+    '`data[1].name`',
+    'reference in a create',
+  );
+  assertThrowsMessage(
+    many({ email: 'b@x.com', nope: 1 }),
+    'nope',
+    'unknown column (per-row path)',
+  );
+});
+
+test('mutate: createManyChunks splits per-row elements, never batch ones', () => {
+  const sizes = (data: Record<string, unknown>[]) =>
+    createManyChunks(model('user'), data).map((chunk) => chunk.length);
+  const nested = {
+    email: 'n@x.com',
+    posts: { create: { data: [{ title: 'p' }] } },
+  };
+  const flat = { email: 'f@x.com', name: 'F' };
+  assertEq(sizes([]), [0], 'empty');
+  assertEq(sizes(Array(50_000).fill(flat)), [50_000], 'batch never splits');
+  assertEq(
+    sizes(Array(PER_ROW_CHUNK * 2 + 1).fill(nested)),
+    [PER_ROW_CHUNK, PER_ROW_CHUNK, 1],
+    'per-row chunks at PER_ROW_CHUNK',
+  );
+  assertEq(
+    sizes([...Array(PER_ROW_CHUNK).fill(nested), flat, flat, nested]),
+    [PER_ROW_CHUNK + 2, 1],
+    'batch elements ride the slice they fall in',
+  );
+  // A list binds one parameter, but the weight counts each element: an
+  // upper bound, so a slice never passes the ceiling.
+  const heavy = {
+    email: 'h@x.com',
+    posts: { create: { data: [{ title: 'p' }] } },
+    tags: Array(Math.ceil(PARAM_CEILING / 2)).fill('t'),
+  };
+  assertEq(sizes([heavy, heavy, heavy]), [1, 1, 1], 'parameter ceiling');
+  assertEq(sizes([flat, heavy]), [2], 'a heavy element alone still runs');
+  // A translated model writes its shadow row per element: never batched.
+  assertEq(
+    createManyChunks(model('article'), Array(PER_ROW_CHUNK + 1).fill({}))
+      .map((chunk) => chunk.length),
+    [PER_ROW_CHUNK, 1],
+    'i18n is per-row',
   );
 });
 

@@ -595,23 +595,60 @@ export function relationJoin(
   };
 }
 
+/** Widest fragment `joinFragments` builds in one tag call. */
+const JOIN_WIDTH = 32;
+
+/** Synthetic template strings (`['', sep, …, sep, '']`, with `raw`) per
+ * separator and width. Memoized, never built per call: the driver keys an
+ * origin-stack cache on a tagged call's strings array in a module-level
+ * `Map`, so a fresh array per call would be held forever. Bounded at five
+ * separators × JOIN_WIDTH widths. */
+const joinStrings = new Map<string, TemplateStringsArray>();
+
+function stringsFor(separator: string, width: number): TemplateStringsArray {
+  const key = `${width}|${separator}`;
+  let strings = joinStrings.get(key);
+  if (strings === undefined) {
+    const parts = ['', ...Array(width - 1).fill(separator), ''];
+    strings = Object.assign(parts, {
+      raw: parts,
+    }) as unknown as TemplateStringsArray;
+    joinStrings.set(key, strings);
+  }
+  return strings;
+}
+
 export function joinFragments(
   ctx: Ctx,
-  fragments: Fragment[],
+  fragments: readonly Fragment[],
   separator: ', ' | ' and ' | ' or ' | ' ' | ' union all ',
 ): Fragment {
-  const { sql } = ctx;
-  return fragments.reduce((left, right) =>
-    separator === ', '
-      ? sql`${left}, ${right}`
-      : separator === ' and '
-      ? sql`${left} and ${right}`
-      : separator === ' or '
-      ? sql`${left} or ${right}`
-      : separator === ' union all '
-      ? sql`${left} union all ${right}`
-      : sql`${left} ${right}`
-  );
+  // A caller with nothing to join has a condition it forgot to fold: the
+  // logical blocks fold to TRUE/FALSE first (foldLogic), every other list is
+  // non-empty by construction.
+  if (fragments.length === 0) {
+    throw new CosmoError('cosmo: internal: joinFragments over an empty list');
+  }
+  // Flat, not a left-deep fold (specs/query-compilation.md "Writes"): N
+  // nested pairs made N levels of nesting, which the driver's stringify and
+  // the statement cache's render both recurse through, so a few thousand
+  // parts overflowed the stack. Up to JOIN_WIDTH parts are one tag call; a
+  // longer list joins JOIN_WIDTH-wide groups, log32(N) deep. The rendered
+  // text is the same.
+  let level = fragments;
+  while (level.length > 1) {
+    const next: Fragment[] = [];
+    for (let start = 0; start < level.length; start += JOIN_WIDTH) {
+      const group = level.slice(start, start + JOIN_WIDTH);
+      next.push(
+        group.length === 1
+          ? group[0]
+          : ctx.sql(stringsFor(separator, group.length), ...group),
+      );
+    }
+    level = next;
+  }
+  return level[0];
 }
 
 export function allOf(ctx: Ctx, preds: Fragment[]): Fragment | undefined {

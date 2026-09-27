@@ -78,10 +78,10 @@ test('versions: create writes now() and 1 into the owned columns', () => {
       data: [{ body: 'a' }, { body: 'b' }],
     })
       .statement,
-    'with "w0" as (insert into "public"."memos" ("body", "updated_at", "version") select $1::text, now(), 1 returning *), ' +
-      '"w1" as (insert into "public"."memos" ("body", "updated_at", "version") select $2::text, now(), 1 returning *) ' +
-      'select (select count(*) from "w0") + (select count(*) from "w1") as n',
-    ['a', 'b'],
+    'with "w0" as (insert into "public"."memos" ("body", "updated_at", "version") ' +
+      'select u."c0"::text, now(), 1 from unnest($1::text[]) as u("c0") returning *) ' +
+      'select (select count(*) from "w0") as n',
+    ['{"a","b"}'],
     'createMany',
   );
 });

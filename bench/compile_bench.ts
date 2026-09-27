@@ -9,6 +9,9 @@
 //     include depth. The compile cost of depth is the number here.
 //   - `specs/subscriptions.md` — the footprint walk rides along with a live
 //     compile; the "footprint" group is what it adds.
+//   - `specs/mutations.md` "`createMany` at scale" (B108) — the batch path
+//     compiles and renders in time linear in the rows, one SQL text for any
+//     count; the "createMany" group is that, beside the per-row slices.
 import type { Fragment } from 'postgres';
 import { ctx, model, QUERIES, queryNamed, sql } from './util.ts';
 import type { Ctx } from '../src/client/context.ts';
@@ -19,6 +22,7 @@ import {
   compileLiveList,
 } from '../src/client/compile.ts';
 import { compileAggregate, compileGroupBy } from '../src/client/agg.ts';
+import { compileCreateMany, createManyChunks } from '../src/client/mutate.ts';
 import type { Footprint } from '../src/client/footprint.ts';
 import {
   type Compiled,
@@ -133,3 +137,45 @@ const statement: Fragment =
 Deno.bench({ name: 'render', group: 'render' }, () => {
   render(sql, statement);
 });
+
+// ---------------------- createMany at scale (B108) ----------------------
+
+const flatRows = (count: number) =>
+  Array.from({ length: count }, (_, index) => ({
+    email: `u${index}@x.com`,
+    name: `User ${index}`,
+    age: index,
+    tags: ['a', 'b'],
+    profile: { index },
+  }));
+
+for (const count of [1_000, 10_000, 50_000]) {
+  const data = flatRows(count);
+  Deno.bench({
+    name: `batch, ${count} rows`,
+    group: 'createMany',
+    baseline: count === 1_000,
+  }, () => {
+    render(sql, compileCreateMany(ctx(), model('user'), { data }).statement);
+  });
+}
+
+{
+  // Nested writes keep a chain per element; the model client splits them
+  // into PER_ROW_CHUNK-element statements.
+  const data = flatRows(1_000).map((row) => ({
+    ...row,
+    posts: { create: { data: [{ title: 'p', views: 1n, published: true }] } },
+  }));
+  Deno.bench(
+    { name: 'per-row, 1000 rows in slices', group: 'createMany' },
+    () => {
+      for (const slice of createManyChunks(model('user'), data)) {
+        render(
+          sql,
+          compileCreateMany(ctx(), model('user'), { data: slice }).statement,
+        );
+      }
+    },
+  );
+}

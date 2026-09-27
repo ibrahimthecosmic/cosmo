@@ -31,6 +31,7 @@ import {
   runCursor,
   runStatement,
   type SelfWriteContext,
+  type SelfWriteImages,
 } from './execute.ts';
 import {
   type Compiled,
@@ -54,9 +55,10 @@ import {
   compileUpdate,
   compileUpdateMany,
   compileUpsert,
+  createManyChunks,
 } from './mutate.ts';
 import { runMutationStream, type StreamKind } from './stream.ts';
-import { CosmoError, NotFoundError } from './errors.ts';
+import { CosmoError, mapError, NotFoundError } from './errors.ts';
 import {
   createSubscription,
   isSubscribeQuery,
@@ -473,6 +475,21 @@ function pageMode(model: RuntimeModel, query: Rec): void {
   }
 }
 
+/** A transaction of cosmo's own around several statements (a chunked
+ * `createMany`). The statements mapped their own failures and pass through
+ * `mapError` unchanged; a failure of BEGIN or COMMIT itself — a deferred
+ * constraint checked at commit — maps here. */
+async function ownTransaction<R>(
+  core: ClientCore,
+  body: (tx: Sql) => Promise<R>,
+): Promise<R> {
+  try {
+    return await core.sql.begin((tx) => body(tx as unknown as Sql)) as R;
+  } catch (error) {
+    throw mapError(core.schema, error);
+  }
+}
+
 /** The bulk verbs after intake: a count cannot be projected, so `select` /
  * `omit` / `include` (and `continueOnError`) exist only under `stream`
  * (specs/mutations.md: "Projections on bulk — `never`-blocked unless
@@ -695,6 +712,57 @@ export function buildModelClient(
         return count;
       },
       () => sqlOf(mutation(verb, query, undefined, compile, core.selfWrite)),
+      signalOf(query),
+    );
+  };
+
+  /** A `createMany` too large for one statement (specs/mutations.md
+   * "`createMany` at scale"): its slices run in order on one connection,
+   * inside the caller's transaction or else one of its own, so the call
+   * stays all-or-nothing. The count is the slices' sum, and the self-write
+   * images reach the sink once the whole call has committed. `toSQL()`
+   * describes the first slice's statement. */
+  const chunkedCreateMany = (query: Rec, chunks: Rec[][]) => {
+    const verb = 'createMany';
+    const statementOf = (
+      data: Rec[],
+      sql: Sql | undefined,
+      selfWrite: SelfWriteContext | undefined,
+    ) => {
+      const slice = { ...query, data };
+      return mutation(
+        verb,
+        slice,
+        sql,
+        (ctx) => compileCreateMany(ctx, model, slice),
+        selfWrite,
+      );
+    };
+    return queryPromise(
+      async (sql?: Sql, adopted?: SelfWriteContext, signal?: AbortSignal) => {
+        const selfWrite = sql === undefined ? core.selfWrite : adopted;
+        const all = async (on: Sql | undefined) => {
+          let count = 0;
+          const images: SelfWriteImages[] = [];
+          for (const data of chunks) {
+            const result = await executeCount(
+              core,
+              op(verb),
+              statementOf(data, on, selfWrite),
+              signal,
+            );
+            count += result.count;
+            images.push(...result.images);
+          }
+          return { count, images };
+        };
+        const { count, images } = sql !== undefined || core.transaction === true
+          ? await all(sql)
+          : await ownTransaction(core, all);
+        selfWrite?.push(images);
+        return count;
+      },
+      () => sqlOf(statementOf(chunks[0], undefined, core.selfWrite)),
       signalOf(query),
     );
   };
@@ -1088,6 +1156,10 @@ export function buildModelClient(
 
     createMany: (raw: Rec) => {
       const query = bulkIntake(model, 'createMany', raw);
+      if (query.stream !== true) {
+        const chunks = createManyChunks(model, query.data as Rec[]);
+        if (chunks.length > 1) return chunkedCreateMany(query, chunks);
+      }
       return bulk(
         'create',
         (ctx) => compileCreateMany(ctx, model, query),

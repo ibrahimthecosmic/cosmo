@@ -201,7 +201,7 @@ first, or ship them in it; that is the user's call when the builds land.
   and would make the relay refuse matching. Breaking; changelog. A CI step runs
   the round-trip file under `TZ=America/New_York`.
 
-### B108 — `createMany` stops working at a few thousand rows
+### B108 — `createMany` stops working at a few thousand rows (landed 2026-09-27)
 
 - **Seen:** 5 columns × N rows. 1,000 rows take 561 ms, 2,000 take 1,259 ms. At
   4,000 and 8,000 Postgres fails with `stack depth limit exceeded`, and at 6,000
@@ -233,6 +233,30 @@ first, or ship them in it; that is the user's call when the builds land.
   `unnest` insert. So the fix is flat `joinFragments`, a batch `unnest` path per
   column set, and the per-row path chunked (≤ 65,535 parameters, ≤ 500 elements)
   inside one transaction (user decision: split atomically).
+- **Landed:** `joinFragments` is flat: one tag call over up to 32 parts
+  (memoized synthetic strings, because the driver holds every tagged call's
+  strings array in a module-level `Map`), 32-wide groups past that, an empty
+  list an internal error. `overrideFor`'s union goes through it too.
+  `compileCreateMany` sorts elements by `perRow`: a batch insert per column set
+  (`unnest` over one `text[]` per column; `payload.ts#batchColumn` shares
+  `writeValue`'s checks and gives each family's text form), a create chain for
+  the rest, and a count as a VALUES sum. The model client splits a call with
+  `createManyChunks` (at most `PER_ROW_CHUNK` = 100 per-row elements and
+  `PARAM_CEILING` = 65,533 estimated parameters per slice). A split call runs
+  its slices on the caller's transaction or in `ownTransaction`, and pushes the
+  images after commit. Measured: compile + render of the batch path at 1k / 10k
+  / 50k rows is 3.8 / 34 / 209 ms (`bench/compile_bench.ts` "createMany").
+  Per-row planning per element: 2.0 ms for statements of 50, 1.5 for 100, 1.6
+  for 200 and 2.0 for 500, which set the chunk. Pins: `mutate_test.ts` (one
+  column set, two with every text form, mixed batch + per-row, the value checks,
+  `createManyChunks`), `where_test.ts` (`joinFragments` at 100,000 and 33
+  parts), e2e `mutation_test.ts` (batch vs `create` across every scalar family
+  on payment / booking / user / document; a slice boundary with its statement
+  count, a rollback across slices, in a callback and a batch `$transaction`,
+  `toSQL()`, a 10,000-entry `OR`, and 70,000 meeting `MAX_PARAMETERS_EXCEEDED`),
+  and `selfwrite_test.ts` (a batch under the image cap marks with two
+  statements, 50,000 rows refresh a live count, a chunked call marks after
+  commit, a rolled-back one hands over nothing).
 
 ### B109 — empty logical branches match everything, and an operator-level `OR: []` crashes (landed 2026-09-27)
 

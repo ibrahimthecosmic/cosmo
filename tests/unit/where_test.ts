@@ -4,11 +4,13 @@
 // statement the wire would carry.
 import { test } from '../runtime.ts';
 import {
+  assert,
   assertEq,
   assertSql,
   assertThrowsMessage,
   ctx,
   model,
+  render,
   sql,
 } from './util.ts';
 import {
@@ -18,7 +20,7 @@ import {
   rangeLiteral,
   tsQuery,
 } from '../../src/client/where.ts';
-import { newScope } from '../../src/client/context.ts';
+import { joinFragments, newScope } from '../../src/client/context.ts';
 import type { ColumnMeta } from '../../src/types/metadata.ts';
 import type { Fragment } from 'postgres';
 
@@ -694,5 +696,29 @@ test('where: an operator takes the shape its own compilation needs — B69', () 
       '"t0"."name" is not null and "t0"."tags" = $3::text[]',
     ['{"1","2"}', '%a%', '{"x"}'],
     'the accepted shapes are unchanged',
+  );
+});
+
+// specs/query-compilation.md "Writes": lists are flat (B108).
+test('joinFragments: long lists render flat, byte for byte as a fold would', () => {
+  const c = ctx();
+  const parts = (count: number) =>
+    Array.from({ length: count }, (_, index) => c.sql`${index}`);
+  const huge = render(joinFragments(c, parts(100_000), ' or '));
+  assertEq(huge.params.length, 100_000, '100,000 parameters');
+  assert(huge.text.startsWith('$1 or $2 or $3 or '), 'head');
+  assert(huge.text.endsWith(' or $99999 or $100000'), 'tail');
+  // 33 parts: a full group of 32 and a group of one, joined again.
+  assertSql(
+    joinFragments(c, parts(33), ', '),
+    Array.from({ length: 33 }, (_, index) => `$${index + 1}`).join(', '),
+    Array.from({ length: 33 }, (_, index) => index),
+    '33 parts',
+  );
+  assertSql(joinFragments(c, parts(1), ' and '), '$1', [0], 'one part');
+  assertThrowsMessage(
+    () => joinFragments(c, [], ' and '),
+    'joinFragments over an empty list',
+    'empty',
   );
 });

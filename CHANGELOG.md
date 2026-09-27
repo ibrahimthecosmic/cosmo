@@ -62,6 +62,16 @@ only `undefined` members) meaning "no constraint" (B109,
 
 ### Fixed
 
+- **`createMany` at scale** (B108). It compiled a chain per row summed by an
+  N-deep `+`, so 4,000 rows hit Postgres's `stack depth limit exceeded`, 6,000
+  the client's `Maximum call stack size exceeded`, and 2,000 took a second. Rows
+  with no nested writes now go in one `insert … select … from unnest(…)` per
+  column set: one SQL text and one prepared statement for any row count, 50,000
+  rows in one statement. Rows with nested writes keep their chains, split into
+  statements of 100 inside one transaction (the caller's, or one `createMany`
+  opens), so the call stays all-or-nothing. Every joined list is flat, so a long
+  `OR` / `AND` list no longer overflows the stack: a 70,000-entry `OR` gets the
+  driver's parameter-limit error instead.
 - A relation `_count` filter with two operators (`{ gt: 2, lt: 9 }`) ran its
   count subquery once per operator; the condition now sits inside one subquery.
 - A live `groupBy` page's `_min` / `_max` of a bigint or decimal column took the

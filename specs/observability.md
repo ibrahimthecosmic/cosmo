@@ -98,7 +98,9 @@ not dispatch the query, and awaiting afterwards still dispatches once. It is
 available on every lazy query: reads, aggregates, singular and count-returning
 mutations, `restore`, `$translations`, `$deleteTranslation`.
 
-`params` are the bound values in `$n` order, unwrapped like the hook's.
+`params` are the bound values in `$n` order, unwrapped like the hook's. A
+`createMany` too large for one statement (`mutations.md` "`createMany` at
+scale") describes its first slice's statement.
 
 ### `$metrics()`
 
