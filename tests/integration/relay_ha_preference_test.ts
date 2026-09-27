@@ -237,13 +237,23 @@ test('relay HA preference', async (t) => {
         // the test does not wait on it.
         failbackAfterMs: 1500,
       };
-      // This file's ports; other suites use other ranges.
-      let nextPort = 7600;
-      const listen = () => `127.0.0.1:${nextPort++}`;
+      // A port nothing holds, named before anything listens on it: an app is
+      // configured with a relay's address ahead of that relay. Asked of the
+      // OS rather than counted from a fixed base, so two suites on one host
+      // (parallel CI jobs on the self-hosted runner) cannot collide.
+      const listen = () =>
+        new Promise<string>((resolve, reject) => {
+          const probe = net.createServer();
+          probe.once('error', reject);
+          probe.listen(0, '127.0.0.1', () => {
+            const { port } = probe.address() as net.AddressInfo;
+            probe.close(() => resolve(`127.0.0.1:${port}`));
+          });
+        });
       // Reserved for the preferred process, which joins a running set: an
       // app is configured with every relay's address, including the one
       // that is not up yet.
-      const preferredListen = listen();
+      const preferredListen = await listen();
       const wsUrl = (handle: { hostname: string; port: number }) =>
         `ws://${handle.hostname}:${handle.port}/v1/stream`;
       const http = (handle: { hostname: string; port: number }, path: string) =>
@@ -315,9 +325,21 @@ test('relay HA preference', async (t) => {
       // ---- a triple: exactly one leads, and each sees the other two ----
 
       const clients: Loose[] = [];
-      const a = await startRelay({ ...base, listen: listen(), priority: 0 });
-      const b = await startRelay({ ...base, listen: listen(), priority: 0 });
-      const c = await startRelay({ ...base, listen: listen(), priority: 0 });
+      const a = await startRelay({
+        ...base,
+        listen: await listen(),
+        priority: 0,
+      });
+      const b = await startRelay({
+        ...base,
+        listen: await listen(),
+        priority: 0,
+      });
+      const c = await startRelay({
+        ...base,
+        listen: await listen(),
+        priority: 0,
+      });
       try {
         await t.step('three relays, one slot, one leader', async () => {
           assert(!a.relay.standby, 'the first to start took the slot');
@@ -531,7 +553,7 @@ test('relay HA preference', async (t) => {
             tunnelled.port = String(tunnelPort);
             const ghost = await startRelay({
               ...base,
-              listen: listen(),
+              listen: await listen(),
               url: tunnelled.href,
               priority: 9,
             });
@@ -601,7 +623,7 @@ test('relay HA preference', async (t) => {
             // so nothing it does depends on the role beyond reading.
             const outsider = await startRelay({
               ...base,
-              listen: listen(),
+              listen: await listen(),
               url: asStranger.href,
               priority: 0,
             });
@@ -746,7 +768,7 @@ test('relay HA preference', async (t) => {
             let back: ReturnType<typeof phantom> | undefined;
             const lone = await startRelay({
               ...base,
-              listen: listen(),
+              listen: await listen(),
               slot,
               priority: 0,
             });
@@ -836,7 +858,7 @@ test('relay HA preference', async (t) => {
             tunnelled.port = String(tunnelPort);
             const blind = await startRelay({
               ...base,
-              listen: listen(),
+              listen: await listen(),
               slot: `${SLOT}_blind`,
               url: tunnelled.href,
             });
@@ -870,14 +892,14 @@ test('relay HA preference', async (t) => {
           // standby that outranks it.
           const held = await startRelay({
             ...base,
-            listen: listen(),
+            listen: await listen(),
             slot: `${SLOT}_off`,
             priority: 0,
             failbackAfterMs: 0,
           });
           const wants = await startRelay({
             ...base,
-            listen: listen(),
+            listen: await listen(),
             slot: `${SLOT}_off`,
             priority: 5,
             failbackAfterMs: 0,

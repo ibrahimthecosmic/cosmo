@@ -4,6 +4,16 @@
 # the same suite on Node, the unit suite on Bun and the client under workerd,
 # and the consumer example installed from GitHub and run on Node, Deno and Bun.
 # The older supported majors (13-17) run in pg-matrix.yml.
+#
+# Where the jobs run: `khidmat` is a persistent 4-core machine with three
+# runner instances (see .github/start-postgres.sh for what persistence
+# changes). The live-query tests pin throttle windows of tens of milliseconds,
+# which two e2e suites sharing those cores miss, so only the runner labelled
+# `postgres` takes one — the Node e2e job; the light jobs share the other two.
+# The e2e + coverage job, the longest and ~1.7x slower on khidmat's cores, runs
+# on GitHub's runners beside them. Setting the repository variable RUNS_ON
+# (e.g. to `ubuntu-latest`) sends every job there without a commit, for when
+# the machine is down.
 name: CI
 
 on:
@@ -19,14 +29,16 @@ concurrency:
 jobs:
   static:
     name: fmt · lint · check · build
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6 # version from package.json#packageManager
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -52,16 +64,16 @@ jobs:
 
   e2e:
     name: e2e + coverage gate
-    runs-on: ubuntu-latest
-    env:
-      COSMO_TEST_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -84,22 +96,25 @@ jobs:
           TZ: America/New_York
 
       - name: Postgres logs on failure
-        if: failure()
-        run: docker logs cosmo-postgis
+        if: failure() && env.PG_NAME != ''
+        run: docker logs "$PG_NAME"
+      - name: Remove Postgres
+        if: always() && env.PG_NAME != ''
+        run: docker rm -f "$PG_NAME"
 
   e2e-node:
     name: e2e on Node
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNS_ON || fromJSON('["self-hosted", "postgres"]') }}
     timeout-minutes: 30
-    env:
-      COSMO_TEST_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       # Deno stays installed: the suite shells out to `deno check` / `deno fmt`
       # to assert emitted code is check- and fmt-clean on either runtime.
       - uses: denoland/setup-deno@v2
@@ -124,19 +139,24 @@ jobs:
           TZ: America/New_York
 
       - name: Postgres logs on failure
-        if: failure()
-        run: docker logs cosmo-postgis
+        if: failure() && env.PG_NAME != ''
+        run: docker logs "$PG_NAME"
+      - name: Remove Postgres
+        if: always() && env.PG_NAME != ''
+        run: docker rm -f "$PG_NAME"
 
   bun:
     name: unit suite on Bun
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -152,14 +172,16 @@ jobs:
 
   workers:
     name: client under workerd
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - run: pnpm install --frozen-lockfile
       # wrangler (and the workerd binary it ships) lives in its own package
       # so a git install of cosmo never downloads it: `prepare` installs the
@@ -178,15 +200,13 @@ jobs:
 
   example:
     name: example · install from GitHub · Node + Deno + Bun
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
     defaults:
       run:
         working-directory: examples/blog
-    env:
-      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/cosmo_example_blog
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -199,28 +219,24 @@ jobs:
 
       # The repo is private, and because cosmo builds on install (`prepare`)
       # pnpm clones it with git — over SSH, which the runner cannot do. Route
-      # every spelling of a GitHub URL over HTTPS with the workflow token.
+      # every spelling of a GitHub URL over HTTPS with the workflow token. The
+      # rewrite goes to a global config file of the job's own: the runner's
+      # ~/.gitconfig outlives the job, and the token does not.
       - name: Let git reach GitHub with the workflow token
         run: |
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL" >>"$GITHUB_ENV"
           auth="https://x-access-token:${{ github.token }}@github.com/"
           git config --global url."$auth".insteadOf "https://github.com/"
           git config --global --add url."$auth".insteadOf "ssh://git@github.com/"
           git config --global --add url."$auth".insteadOf "git@github.com:"
 
       - name: Start Postgres 18
+        run: ../../.github/start-postgres.sh 18-3.6
+      - name: Create the example's database
         run: |
-          docker run -d --name cosmo-postgis \
-            -e POSTGRES_PASSWORD=postgres \
-            -p 5432:5432 \
-            postgis/postgis:18-3.6 \
-            -c wal_level=logical
-          for i in $(seq 1 60); do
-            if docker exec cosmo-postgis pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
-              echo "postgres ready after ${i}s"; break
-            fi
-            sleep 1
-          done
-          docker exec cosmo-postgis psql -U postgres -c "CREATE DATABASE cosmo_example_blog"
+          docker exec "$PG_NAME" psql -U postgres -c "CREATE DATABASE cosmo_example_blog"
+          echo "DATABASE_URL=${COSMO_TEST_ADMIN_URL%/postgres}/cosmo_example_blog" >>"$GITHUB_ENV"
 
       # The committed example pins a release tag; CI re-points it at the commit
       # under test through the same git-install path a consumer uses (clone,
@@ -268,5 +284,8 @@ jobs:
         run: bun src/main.ts
 
       - name: Postgres logs on failure
-        if: failure()
-        run: docker logs cosmo-postgis
+        if: failure() && env.PG_NAME != ''
+        run: docker logs "$PG_NAME"
+      - name: Remove Postgres
+        if: always() && env.PG_NAME != ''
+        run: docker rm -f "$PG_NAME"

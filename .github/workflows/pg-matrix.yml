@@ -41,7 +41,10 @@ concurrency:
 jobs:
   e2e:
     name: e2e on Postgres ${{ matrix.major }}
-    runs-on: ubuntu-latest
+    # GitHub's runners: five suites at once would swamp the self-hosted
+    # machine, and one at a time there (~75 min) would queue in front of CI's
+    # Node e2e job (see ci.yml).
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -52,15 +55,15 @@ jobs:
           - { major: 15, image: 15-3.5 }
           - { major: 16, image: 16-3.5 }
           - { major: 17, image: 17-3.5 }
-    env:
-      COSMO_TEST_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # The store persists on the self-hosted runner; only a hosted one
+          # round-trips it through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -75,5 +78,8 @@ jobs:
         run: deno task test
 
       - name: Postgres logs on failure
-        if: failure()
-        run: docker logs cosmo-postgis
+        if: failure() && env.PG_NAME != ''
+        run: docker logs "$PG_NAME"
+      - name: Remove Postgres
+        if: always() && env.PG_NAME != ''
+        run: docker rm -f "$PG_NAME"
