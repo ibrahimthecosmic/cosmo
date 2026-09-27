@@ -10,6 +10,287 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Four lenses on writes and operations (assessment 2026-09-28)
+
+B110–B119 emptied the list, so this round ran four lenses aimed at what every
+earlier round held constant. Reads had a reference; writes never had one.
+Nothing had ever written to a row cosmo was writing to at the same moment.
+`migrate` had only ever run the files its own tests wrote. The guides were
+type-checked but never run. The probes live in the git-excluded `probe/`
+directory (scratch databases `cosmo_probe_mut`, `cosmo_probe_mig`,
+`cosmo_probe_docs_*`) until these items land. Each item carries its own repro.
+
+1. **Random mutations against a reference.** A six-table schema (soft delete on
+   two tables, a nullable hasOne, a nullable FK with `on delete set null`, a
+   through table with a join column, a cascading child). There is a Decimal, a
+   bigint, a nullable text list and a shaped jsonb column. About 2,100 random
+   operations over seven seeds: `create`/`update`/`upsert` with nested
+   `create`/`connect`/connect-or-create/`set`/`disconnect`/`update`/`delete` at
+   two levels, every scalar op family, `createMany` with `skipDuplicates`,
+   `updateMany`/`deleteMany`/`restoreMany` under the soft-delete flags, and
+   singular `delete`/`restore`. A JS reference applied the documented semantics
+   to a snapshot, and after each operation the whole database was compared with
+   it. Pool names were kept small, so about 40% of the operations hit a unique
+   violation or a miss on purpose, to test atomicity. Filed **B121**, **B122**,
+   **B123**, **B127**, **B128** and **B129**.
+2. **Concurrency.** Twenty racing upserts on one new key, connect-or-create on
+   one new key, 50 concurrent increments of one row, 40 concurrent `updateMany`
+   increments, `deleteMany` behind a row lock, a deadlock and serializable write
+   skew with and without `retry`, a query awaited after its transaction, and a
+   pool of one. Filed **B120** (the most severe item this round), **B122** and
+   **B126**.
+3. **`migrate` in use.** Postgres constructs the splitter's quoting rules do not
+   name, session state set by a file, a BOM, and three runners at once on a
+   fresh database and on an existing ledger. Filed **B124** and **B125**, and
+   the message half of **B131**.
+4. **The guides, run.** Each guide's `check:docs` probe was executed (lines
+   marked `@ts-expect-error` commented out) against a fresh copy of
+   `examples/blog`, migrated, published and seeded. 17 of 30 run to the end. Of
+   the 13 that don't, most use a `declare`d stand-in client (`geo`, `shops`,
+   `wiki`, `metadata`) or need an extension, a directory or rows the seed does
+   not create. Three are real: filed **B130** and the rest of **B131**.
+
+What holds: outside the filed items, all ~2,100 operations agreed with the
+reference row for row. That covers the numeric op order
+(`(x + inc − dec) × mul
+÷ div`, integer division truncating), Decimal rounding
+at the column's scale, `remove` before `push`, `push` on a NULL list, jsonb
+patch chains (including array-index append), every soft-delete scope on the bulk
+verbs, `skipDuplicates`, and cascades. With no concurrency the returned rows and
+counts matched the database. `MutationStream` follows its contract under both
+`continueOnError` settings. A deadlock surfaces as `ConcurrencyError(40P01)` and
+a serialization failure as `ConcurrencyError(40001)`, and `retry` resolves the
+write skew. With the ledger present, a racing data migration applies once and
+the losers get the race-guard message. A BOM does not break a directive.
+
+Seen and not filed: a query built inside a `$transaction` callback and never
+awaited is never sent. That is the lazy `QueryPromise` contract, and Prisma
+behaves the same way. Using the outer client inside a callback on a
+one-connection pool hangs; that is pool starvation, the driver's to report.
+
+### B120 — rows addressed by `ctid` lose concurrent writes: bulk verbs skip rows and still count them, singular verbs report not-found
+
+- **Seen:** every write addresses its rows in two steps. A CTE reads them
+  (`select tableoid, ctid, * … where <where>`), then the write targets
+  `where (tableoid, ctid) in (select … from w1)`. In READ COMMITTED, a row
+  another transaction updated while this statement waited for its lock is
+  re-checked by Postgres against the row's _new_ version, and that version has a
+  new `ctid`. The re-check fails and the row is silently skipped. Measured on
+  Postgres 18:
+  - 50 concurrent `update({ data: { score: { increment: 1 } } })` on one row:
+    about 40 reject with `NotFoundError` for a row that exists, and their
+    increments are lost.
+  - 40 concurrent
+    `updateMany({ where: {}, data: { views: { increment: 1n } } })` over 5 rows:
+    every call returned 5 (200 in all), yet each row went up by 17, not 40. A
+    plain `UPDATE … SET views = views + 1` run the same way reaches 40.
+  - `deleteMany` (soft, and `force: true`) while a raw transaction holds the
+    rows' locks and then commits an unrelated update: 20 rounds of 20 left every
+    row live, and every call reported `5`.
+  - a singular `update` beside raw updates of a _different column_ of the same
+    row: 14 of 15 rejected with `NotFoundError`.
+  - `$transaction(…, { retry: true })` around a deadlock: the retried victim
+    fails with `NotFoundError`, which is not retryable.
+  - concurrent `upsert`s on an existing key: 7 to 13 of 20 reject with
+    `NotFoundError`.
+- **Why the count lies:** the bulk verbs return `count(*) from w1`, the rows the
+  read CTE matched, not the rows the write changed.
+- **Who hits it:** anything with two writers on one row: counters, a worker
+  claiming jobs next to a sweeper, a soft delete while a user edits. The failure
+  is either a false `NotFoundError` or a silent no-op that reports success,
+  which is the worst shape.
+- **Candidate fix:** address rows by primary key
+  (`where (pk…) in (select pk…
+  from w1)`, or a join on the key), so the
+  re-check follows the row's identity and not its physical position. Carry the
+  original `where` into the write itself as well, so a row that no longer
+  matches after the concurrent update is skipped the way a plain
+  `UPDATE … WHERE` skips it. Return the count from the write CTE. `ctid` stays
+  only for a model with no key, where a concurrent update then means a skipped
+  row, documented. The cardinality guard, the self-write images and the
+  soft-delete scopes all read `w1` and need a pass. Pins: the four scenarios
+  above as e2e tests with a lock-holding raw transaction, deterministic (no
+  timing races needed).
+
+### B121 — a failed nested write commits the rest of the statement outside `$transaction`
+
+- **Seen:** `specs/query-compilation.md` promises nested writes are one
+  statement, "atomic even outside an explicit transaction". Two paths break it:
+  - a `connect` that matches no row is checked in JS after the statement returns
+    (`execute.ts#validateChecks`). The statement has already autocommitted, so
+    the error arrives with every other write kept.
+    `author.create({ data: { …, Posts: { create: { data: [{ …, TagsViaPostTags:
+    { connect: { where: [{ name: 'nope' }] } } }] } } } })`
+    throws `NotFoundError` and leaves the author and the post.
+    `post.update({ where,
+    data: { views: { increment: 5n }, TagsViaPostTags: { connect: … } } })`
+    throws and keeps the increment.
+  - a singular `update`/`upsert` whose root row is missing still runs the nested
+    writes that do not read the root: a through relation's `create` of the
+    target, a belongsTo connect-or-create.
+    `post.update({ where: { slug:
+    'missing' }, data: { TagsViaPostTags: { create: { data: [{ relation: {
+    name: 'orphan' } }] } } } })`
+    throws `NotFoundError` and leaves tag `orphan`. When the created row
+    collides with a unique, the caller sees a `UniqueViolationError` in place of
+    the not-found. Inside `$transaction` both roll back correctly. 81 of the
+    probe's 2,100 operations left writes behind.
+- **Candidate fix:** fail inside the statement. The final select raises when a
+  check fails (a cast of a marker string, `('cosmo:check:<n>')::int`, gives an
+  error the executor maps back to `NotFoundError` with its label), so Postgres
+  aborts the whole statement. Gate every nested write on the root's presence the
+  way the cardinality guard gates the root. Pins: the three repros above outside
+  a transaction, asserting the database is unchanged.
+
+### B122 — `upsert`: the create branch fails on the update branch's `connect`, and the selector races
+
+- **Seen:**
+  - `author.upsert({ where: { email: 'new@x' }, create: {…}, update: { Posts: {
+    connect: { where: [{ slug: 'nope' }] } } } })`
+    takes the create branch, inserts the author (kept, B121), then throws
+    `NotFoundError` from the _update_ branch's connect check. That check should
+    not exist on the branch that did not run. `set` naming a missing row does
+    the same. Six of the probe's operations hit this.
+  - `specs/errors.md` "Upsert racing an insert" says `upsert` compiles to
+    `INSERT … ON CONFLICT`, "so a duplicate on the upsert's own selector never
+    raises". It compiles to a select plus `insert … where not exists`. Twenty
+    concurrent upserts on one new key: 4 to 8 reject with `UniqueViolationError`
+    on the selector's own constraint, and the rest hit B120. Connect-or-create
+    races the same way (3 to 9 of 20). Prisma has this race too, but the spec
+    says cosmo does not.
+- **Candidate fix:** gate the update branch's checks on its CTE having run. For
+  the race, either compile the root to
+  `insert … on conflict (<selector
+  columns>) do update` where the selector is
+  a plain unique (a partial index needs its predicate, and soft-delete
+  visibility needs thought), or correct the spec and document the race with
+  `retry` as the answer. Needs a decision.
+
+### B123 — two nested ops that hit one row in one statement: one of them is silently lost
+
+- **Seen:**
+  `author.update({ data: { Posts: { delete: { slug: 'q1' }, update: {
+  where: { slug: 'q1' }, data: { views: { increment: 1n } } } } } })`
+  soft-deletes q1 and drops the increment.
+  `{ update: …, disconnect: { slug: 'q1' } }` keeps the increment and drops the
+  disconnect. Postgres applies only one modification per row per statement, and
+  which one wins depends on the plan. Nothing reports it.
+- **Also:** filter ops (`disconnect`, `update`, `delete`, `set`'s detach) see
+  the pre-statement rows, so a row created in the same payload is untouched by a
+  sibling `disconnect: {}`. That is coherent, but no guide says so.
+- **Candidate fix:** needs a decision. Either chain the ops so each later write
+  reads the earlier one's `RETURNING` (a defined order, as Prisma documents), or
+  refuse at runtime when two write CTEs touched one key (the close can compare
+  their key sets). Either way, document the snapshot rule.
+
+### B124 — `migrate`: a file that sets `search_path` or a role can never be recorded
+
+- **Seen:** the ledger `INSERT` is unqualified and runs as the file's last
+  statement in the same session. A file that runs `set search_path to app` fails
+  with
+  `recording the ledger row failed: relation "cosmo_migrations" does
+  not exist`,
+  and rolls back every time. `pg_dump` output begins with
+  `SELECT pg_catalog.set_config('search_path', '', false);`, so a dumped schema
+  used as the first migration (the usual adoption path, beside `baseline`)
+  cannot apply. `set role <less privileged>` fails the same way with
+  `permission denied for table cosmo_migrations`. In a no-transaction file the
+  setting also leaks into the next file.
+- **Candidate fix:** resolve the ledger's schema once at connect
+  (`current_schema()`) and qualify every ledger statement. Run
+  `reset role;
+  reset search_path` (or `RESET ALL`) before the ledger insert
+  and between files, so the author's session state never reaches cosmo's
+  statements or the next file. Pins: a pg_dump-shaped file and a `SET ROLE`
+  file.
+
+### B125 — the migration splitter breaks `BEGIN ATOMIC` bodies and multi-action rules
+
+- **Seen:**
+  `create function one() returns int language sql begin atomic
+  select 1; end;`
+  (the SQL-standard function body, Postgres 14+) splits at the inner `;`. The
+  trailing `end` then reports "cosmo owns the transaction of a migration file",
+  which is wrong advice: `no-transaction` would run the broken halves.
+  `create rule r as on insert to a do also (insert into b …; insert
+  into c …);`
+  splits inside the parentheses and fails with `syntax error at end
+  of input`.
+- **Candidate fix:** do what psql's lexer does. Track parenthesis depth (split
+  only at depth 0), and after `BEGIN ATOMIC` hold `;` until the matching `END`
+  (nested `CASE … END` counts). Pins in the splitter's unit suite.
+
+### B126 — a query awaited after its `$transaction` ended runs outside it
+
+- **Seen:**
+  `let p; await client.$transaction(async (tx) => { p =
+  tx.author.update({…}); }); await p;`
+  performs the update, autocommitted, after the transaction has committed. The
+  same holds for a read. The lazy `QueryPromise` dispatches on first `await`,
+  and by then the transaction's connection is back in the pool.
+- **Candidate fix:** a transaction client marks itself finished on
+  commit/rollback, and a dispatch after that rejects with a `CosmoError`
+  ("created inside a transaction that has already committed"). This matches what
+  `specs/transactions.md` already does for dead savepoint handles.
+
+### B127 — a JSON patch under a missing optional parent does nothing
+
+- **Seen:** with `meta: Json<{ a?: number; b?: { c?: string } }>`,
+  `update({ data: { meta: { patch: [{ path: '.b.c', value: 'x' }] } } })` on
+  `{}` type-checks, succeeds, and leaves `{}`: `jsonb_set` creates only the last
+  key and returns the target unchanged when a parent is missing.
+  `specs/mutation-payloads.md` says "a patch can never address a path whose
+  parents are absent-by-type", but an optional parent is absent at runtime.
+- **Candidate fix:** the path is shape-derived, so each intermediate segment is
+  known to be an object or an array. Compile each patch to create its missing
+  parents (`jsonb_set(doc, '{b}', coalesce(doc->'b', '{}'))` before the leaf),
+  then correct the spec's sentence.
+
+### B128 — a to-one nested `update` with nothing to update is a silent no-op
+
+- **Seen:** `author.update({ data: { Profile: { update: { bio } } } })` for an
+  author with no profile succeeds and changes nothing. So does
+  `post.update({
+  data: { Author: { score: { increment: 1 } } } })` for a post
+  with no author, or with a soft-deleted one. A `connect` that matches nothing
+  throws `NotFoundError`. Prisma throws for the nested update too.
+- **Candidate fix:** needs a decision: a must-match check like `connect`'s
+  (raised in-statement once B121 lands), or documenting the no-op in
+  `docs/querying.md` "Nested writes".
+
+### B129 — re-deleting a soft-deleted row moves its `deletedAt`
+
+- **Seen:** `post.delete({ where, withDeleted: true })` on an already-deleted
+  row stamps `now()` again. `specs/soft-delete.md` calls it "a timestamp no-op",
+  and a purge by age (`deletedAt < …`) then keeps a row it should have removed.
+- **Candidate fix:** `set deleted_at = coalesce(deleted_at, now())`, for the
+  singular and the bulk verbs.
+
+### B130 — `patch()` on a paginated live query drops `pageSize`, and the next page move throws
+
+- **Seen:** the `docs/live-queries.md` "Controlling a subscription" example runs
+  `recent.patch({ where, orderBy })` and then `recent.jump(3)`. The patch
+  replaces the query, `pageSize` goes with it, and `jump` throws "`page`
+  requires `pageSize`". The guide type-checks but fails when run.
+- **Candidate fix:** carry the surface's `page`/`pageSize` across a patch that
+  omits them (patch is for filter and order, and the guide reads it that way),
+  or reject the patch up front. Needs a decision; then fix the guide either way.
+
+### B131 — messages and a guide nit found running things
+
+- `connection.replicas: [process.env.A!, process.env.B!]` with the variables
+  unset (the guide's own shape) fails with "must be an array of connection URLs
+  or postgres() instances, got an array". It should name `replicas[0]` and say
+  it is `undefined`.
+- Three `migrate` runners on a fresh database: the losers of the ledger's
+  `create table if not exists` race get a raw
+  `duplicate key value violates unique constraint "pg_type_typname_nsp_index"`
+  with no file named. Retry the create once on `23505`, or say "another runner
+  is creating the ledger; re-run".
+- `docs/errors.md` shows `updateMany({ where: {}, data: { slug: 'x' } })` as the
+  every-row spelling. Run against any table with two rows it is a unique
+  violation. Use a non-unique column.
+
 ## CI on the self-hosted runner (requested 2026-09-27)
 
 ### B119 — CI runs on `khidmat`, a persistent machine, beside GitHub's runners (landed 2026-09-27)
