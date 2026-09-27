@@ -46,6 +46,10 @@ export type ColumnMeta = {
   /** Declared dimensions of a `vector(n)` column
    * (specs/extensible-scalars.md); absent on a bare `vector`. */
   dims?: number;
+  /** The column is under a nondeterministic collation: `=` compares by the
+   * collation, not by text, so no equality key is sound for it
+   * (specs/subscription-index.md "Canonical keys"). */
+  nondeterministic?: true;
   /** Custom columns (specs/custom-columns.md): `app` never reaches SQL and
    * resolves via `CustomConfig`; `sql` interpolates the configured fragment. */
   custom?: 'app' | 'sql';

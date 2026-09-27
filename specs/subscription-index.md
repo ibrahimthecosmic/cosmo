@@ -87,7 +87,7 @@ Bypasses (return all regs, letting `matchChange` handle warning/degrading):
 
 The consumer path stays awaitless and SQL-free: routing is pure map walks.
 
-### Canonical keys (B106, specified 2026-09-27)
+### Canonical keys (B106, built 2026-09-27)
 
 A level-3 key has one job: two values Postgres `=` calls equal must get the same
 key. Unequal values may share a key, which only over-invalidates. The first
@@ -114,11 +114,16 @@ over a wire value is unchanged. Only the query-value side is rendered. That is
 what keeps an old relay compatible: the relay canonicalizes wire values with its
 own `normalizeEq`, whose output does not move, and an app's registration keys
 now simply agree with it more often. No wire field and no negotiation is needed.
-The rendering lives in `footprint.ts#normalizeEq`, keyed on `ColumnMeta.pgType`
-(which the relay's `WireColumnMeta` already ships), and it takes effect only on
-the query-value side, through a `side: 'query' | 'wire'` argument. The trie,
-`matchChange` and membership extraction pass `'wire'`, and `extractEquality` /
-`propagate` pass `'query'`.
+The rendering lives in `footprint.ts#queryEqKey`, keyed on `ColumnMeta.pgType`
+(which the relay's `WireColumnMeta` already ships) with a domain resolved to its
+base type through the artifact's `enums` record. Only `extractEquality`,
+`extractLiveEquality` and `propagate` call it; the trie, `matchChange` and
+membership extraction keep calling `normalizeEq`, which is unchanged. A pin
+`propagate` carries onto a far column renders that column's own keys, and a far
+column with none (`real`, or a different `character(n)` width that no longer
+agrees) is simply not pinned. Membership keys are doubt for a nondeterministic
+or naive join column: the join pairs rows whose texts differ, or keys depend on
+the parsing host.
 
 | `pgType`                                      | Query-value rendering                                                                                                                                                                                                                                                    | Doubt (no pin)                                                                                                                                                                                                                                                                  |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -140,16 +145,17 @@ and `timestamptz` agreeing, and citext never pins (it maps to `opaque`).
 the database default collation is always deterministic) and records
 `nondeterministic: true` in the pull cache. `generate` carries it into the
 artifact's `ColumnMeta`, so a new cosmo reports the old artifact as stale on
-`generate --check`. `cosmo verify` (B62) gains a drift row: a column
-nondeterministic in the database but not in the artifact. An old artifact keeps
-pinning such a column until it is regenerated, and verify is where that
-surfaces.
+`generate --check`. `$verify()` (B78) gains a drift row, `SchemaDifference` kind
+`'collation'`: a column nondeterministic in the database but not in the
+artifact. An old artifact keeps pinning such a column until it is regenerated,
+and verify is where that surfaces.
 
 Pins: a unit table in `footprint_test.ts` (every row above, both sides), and an
 e2e `canonical_test.ts` that replays the differential. It runs one live query
 and one cached read per row, inserts a value Postgres calls equal, and asserts
 both refreshed or evicted. Include a FULL-identity table, so update moves are
-covered, not just inserts.
+covered, not just inserts. (Built: the e2e also asserts each pinned subscription
+saw only its own write, so a pin that silently fell back to doubt fails too.)
 
 ## Shared refreshes
 

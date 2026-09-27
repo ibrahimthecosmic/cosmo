@@ -204,13 +204,151 @@ export function normalizeEq(
   }
 }
 
+// ---------------------- canonical query keys (B106) ----------------------
+
+/** `time [(p)]`: `H[H]:MM[:SS[.fraction]]`. */
+const TIME_TEXT = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?$/;
+/** A time zone offset as Postgres accepts it on `timetz`. */
+const OFFSET_TEXT = /^(?:(Z)|([+-])(\d{2})(?::?(\d{2})(?::?(\d{2}))?)?)$/;
+
+/** A time of day as Postgres prints it (`HH:MM:SS`, a fraction with its
+ * trailing zeros trimmed), in every `DateStyle`. Undefined for anything
+ * else Postgres also accepts (`'1200'`, `'12:00 PM'`, `allballs`, seven or
+ * more fraction digits, which it rounds). */
+function timeText(raw: string): string | undefined {
+  const match = TIME_TEXT.exec(raw);
+  if (match === null) return undefined;
+  const [, h, m, sec = '00', fraction = ''] = match;
+  const hour = Number(h);
+  const trimmed = fraction.replace(/0+$/, '');
+  if (Number(m) > 59 || Number(sec) > 59) return undefined;
+  if (hour > 24 || (hour === 24 && (m !== '00' || sec !== '00' || trimmed))) {
+    return undefined;
+  }
+  return `${h.padStart(2, '0')}:${m}:${sec}${trimmed ? `.${trimmed}` : ''}`;
+}
+
+/** A `timetz` value as Postgres prints it: the time, then the offset as
+ * `+HH`, `+HH:MM` or `+HH:MM:SS` (probed). Equality needs the same zone, so
+ * the offset is part of the key. */
+function timeTzText(raw: string): string | undefined {
+  const split = /^(.*?)(Z|[+-][\d:]+)$/.exec(raw);
+  if (split === null) return undefined;
+  const time = timeText(split[1]);
+  const offset = OFFSET_TEXT.exec(split[2]);
+  if (time === undefined || offset === null) return undefined;
+  const [, zulu, sign, hh = '00', mm = '00', ss = '00'] = offset;
+  if (zulu !== undefined || (hh === '00' && mm === '00' && ss === '00')) {
+    return `${time}+00`;
+  }
+  const tail = ss !== '00' ? `:${mm}:${ss}` : mm !== '00' ? `:${mm}` : '';
+  return `${time}${sign}${hh}${tail}`;
+}
+
+/** A uuid as Postgres prints it: 32 hex digits, lowercase, 8-4-4-4-12. It
+ * accepts braces and a hyphen after any group of four. */
+function uuidText(raw: string): string | undefined {
+  const bare = raw.replace(/^\{(.*)\}$/, '$1').replaceAll('-', '');
+  if (!/^[0-9a-fA-F]{32}$/.test(bare)) return undefined;
+  const hex = bare.toLowerCase();
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${
+    hex.slice(16, 20)
+  }-${hex.slice(20)}`;
+}
+
+/** A query value's equality key (specs/subscription-index.md "Canonical
+ * keys"): the key of the text Postgres prints for the stored value it
+ * equals, so it meets the wire value's `normalizeEq` key. Undefined where no
+ * rendering is sound, and the column is not pinned. `pgType` is the
+ * column's type with a domain resolved to its base. */
+export function queryEqKey(
+  column: ColumnMeta,
+  value: unknown,
+  pgType: string = column.pgType,
+): string | undefined {
+  if (value === null) return NULL_KEY;
+  // `=` under the collation is not an equality of any text form.
+  if (column.nondeterministic === true) return undefined;
+  // A float4 query value rounds on the server; a naive timestamp streams
+  // through parsers that may be host-local (specs/scalars.md "Naive
+  // timestamps"); bare bpchar compares without the trailing spaces it
+  // streams.
+  if (pgType === 'real' || pgType === 'bpchar' || isNaive(pgType)) {
+    return undefined;
+  }
+  const padded = /^character\((\d+)\)$/.exec(pgType);
+  if (padded !== null) {
+    if (typeof value !== 'string') return undefined;
+    const stripped = value.replace(/ +$/, '');
+    const width = Number(padded[1]);
+    const length = [...stripped].length;
+    // Longer than the column after stripping: no stored value equals it.
+    return `s:${
+      length >= width ? stripped : stripped + ' '.repeat(width - length)
+    }`;
+  }
+  if (/^time(?:\(\d\))? without time zone$/.test(pgType)) {
+    const text = typeof value === 'string' ? timeText(value) : undefined;
+    return text === undefined ? undefined : `s:${text}`;
+  }
+  if (/^time(?:\(\d\))? with time zone$/.test(pgType)) {
+    const text = typeof value === 'string' ? timeTzText(value) : undefined;
+    return text === undefined ? undefined : `s:${text}`;
+  }
+  if (pgType === 'uuid') {
+    const text = typeof value === 'string' ? uuidText(value) : undefined;
+    return text === undefined ? undefined : `s:${text}`;
+  }
+  return normalizeEq(column, value);
+}
+
+function isNaive(pgType: string): boolean {
+  return pgType.startsWith('timestamp') &&
+    pgType.includes('without time zone');
+}
+
+/** A column's type for key rendering: a domain resolves to its base, so a
+ * domain over `character(4)` pads like one. Resolved against the artifact's
+ * `enums` record, where `generate` carries every domain. */
+export type TypeOf = (column: ColumnMeta) => string;
+
+const plainType: TypeOf = (column) => column.pgType;
+
+const domainTypes = new WeakMap<RuntimeSchema, TypeOf>();
+
+function typesOf(schema: RuntimeSchema | undefined): TypeOf {
+  if (schema === undefined) return plainType;
+  let types = domainTypes.get(schema);
+  if (types === undefined) {
+    const bases = new Map<string, string>();
+    for (const meta of Object.values(schema.metadata.enums)) {
+      if (meta.kind !== 'domain') continue;
+      bases.set(meta.pgName, meta.baseType);
+      bases.set(`${meta.schema}.${meta.pgName}`, meta.baseType);
+    }
+    types = (column) => {
+      let type = column.pgType;
+      // A domain over a domain: follow the chain, bounded.
+      for (let hop = 0; hop < 8 && bases.has(type); hop++) {
+        type = bases.get(type)!;
+      }
+      return type;
+    };
+    domainTypes.set(schema, types);
+  }
+  return types;
+}
+
+/** Query-side keys for one pinned column. */
 function keysOf(
   column: ColumnMeta,
   values: unknown[],
+  types: TypeOf,
 ): Set<string> | undefined {
   const keys = new Set<string>();
+  const pgType = types(column);
   for (const value of values) {
-    const key = normalizeEq(column, value);
+    const key = queryEqKey(column, value, pgType);
     if (key === undefined) return undefined;
     keys.add(key);
   }
@@ -253,6 +391,7 @@ interface Pin {
 function pinnedValues(
   model: RuntimeModel,
   where: Rec | undefined,
+  types: TypeOf,
 ): Map<string, Pin> {
   const pins = new Map<string, Pin>();
   if (where === undefined) return pins;
@@ -264,16 +403,22 @@ function pinnedValues(
     if (column.custom !== undefined || column.decode === 'tsvector') continue;
     const values = equalityValues(value);
     if (values === undefined) continue;
-    if (keysOf(column, values) === undefined) continue;
+    if (keysOf(column, values, types) === undefined) continue;
     pins.set(prop, { column, values });
   }
   return pins;
 }
 
-function predicatesOf(pins: Map<string, Pin>): EqPredicate[] | null {
+function predicatesOf(
+  pins: Map<string, Pin>,
+  types: TypeOf,
+): EqPredicate[] | null {
   const predicates: EqPredicate[] = [];
   for (const { column, values } of pins.values()) {
-    predicates.push({ column: column.column, keys: keysOf(column, values)! });
+    predicates.push({
+      column: column.column,
+      keys: keysOf(column, values, types)!,
+    });
   }
   return predicates.length === 0 ? null : predicates;
 }
@@ -284,8 +429,10 @@ function predicatesOf(pins: Map<string, Pin>): EqPredicate[] | null {
 export function extractEquality(
   model: RuntimeModel,
   where: Rec | undefined,
+  schema?: RuntimeSchema,
 ): EqPredicate[] | null {
-  return predicatesOf(pinnedValues(model, where));
+  const types = typesOf(schema);
+  return predicatesOf(pinnedValues(model, where, types), types);
 }
 
 // ---------------------- include precision (M6) ----------------------
@@ -299,6 +446,7 @@ function propagate(
   pins: Map<string, Pin>,
   far: RuntimeModel,
   pairs: readonly (readonly [string, string])[],
+  types: TypeOf,
 ): EqPredicate[] | null {
   const predicates: EqPredicate[] = [];
   for (const [localProp, farProp] of pairs) {
@@ -306,11 +454,11 @@ function propagate(
     if (pin === undefined) continue;
     const column = columnOf(far, farProp);
     if (column.decode !== pin.column.decode) continue;
-    // Same family, values already proven canonicalizable ⇒ keys exist.
-    predicates.push({
-      column: column.column,
-      keys: keysOf(column, pin.values)!,
-    });
+    // Same family, but the far column's type renders its own keys (a
+    // `character(6)` pads wider than a `character(4)`), and may have none.
+    const keys = keysOf(column, pin.values, types);
+    if (keys === undefined) continue;
+    predicates.push({ column: column.column, keys });
   }
   return predicates.length === 0 ? null : predicates;
 }
@@ -414,6 +562,7 @@ export function extractLiveEquality(
   model: RuntimeModel,
   query: Rec,
 ): Map<string, EqPredicate[] | null> {
+  const types = typesOf(schema);
   const conjuncts = new Map<string, EqPredicate[]>();
   const references = new Map<string, number>();
   const keyOf = (target: RuntimeModel) =>
@@ -453,7 +602,10 @@ export function extractLiveEquality(
         if (kind === 'count') continue;
         const target = schema.models[relation.target];
         if (rootPins !== undefined) {
-          add(keyOf(target), propagate(rootPins, target, relation.pairs));
+          add(
+            keyOf(target),
+            propagate(rootPins, target, relation.pairs, types),
+          );
         }
         refer(keyOf(target));
         walk(target, sub, undefined);
@@ -470,21 +622,27 @@ export function extractLiveEquality(
         const through = schema.models[relation.through];
         refer(keyOf(through));
         if (rootPins !== undefined) {
-          add(keyOf(through), propagate(rootPins, through, relation.pairs));
+          add(
+            keyOf(through),
+            propagate(rootPins, through, relation.pairs, types),
+          );
         }
       } else if (rootPins !== undefined) {
-        add(keyOf(target), propagate(rootPins, target, relation.pairs));
+        add(keyOf(target), propagate(rootPins, target, relation.pairs, types));
       }
       refer(keyOf(target));
-      add(keyOf(target), extractEquality(target, sub.where as Rec | undefined));
+      add(
+        keyOf(target),
+        extractEquality(target, sub.where as Rec | undefined, schema),
+      );
       walk(target, sub, undefined);
     }
   };
 
   const rootKey = keyOf(model);
-  const rootPins = pinnedValues(model, query.where as Rec | undefined);
+  const rootPins = pinnedValues(model, query.where as Rec | undefined, types);
   refer(rootKey);
-  add(rootKey, predicatesOf(rootPins));
+  add(rootKey, predicatesOf(rootPins, types));
   walk(model, query, rootPins);
 
   const result = new Map<string, EqPredicate[] | null>();
@@ -512,6 +670,15 @@ function collectKeys(
   source: KeySource,
   rows: Rec[],
 ): Set<string> | null {
+  // A join under a nondeterministic collation pairs rows whose texts
+  // differ, and a naive timestamp's key depends on the parsing host (the
+  // relay's may not be this one): neither has a sound key
+  // (specs/subscription-index.md "Canonical keys").
+  if (
+    source.column.nondeterministic === true || isNaive(source.column.pgType)
+  ) {
+    return null;
+  }
   const keys = new Set<string>();
   for (const row of rows) {
     if (

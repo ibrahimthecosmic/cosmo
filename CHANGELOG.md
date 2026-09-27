@@ -76,6 +76,19 @@ only `undefined` members) meaning "no constraint" (B109,
 
 ### Fixed
 
+- **Live queries and cached reads missed equal writes on seven column kinds**
+  (B106). A `where` pinned to a value keyed it by its own spelling, so a write
+  Postgres calls equal but prints differently never refreshed the subscription
+  or evicted the cached read: `'ab'` on a `character(4)` column (stored
+  `'ab  '`), `'9:05'` on a `time`, `'09:05Z'` on a `timetz`, an uppercase or
+  braced uuid, and a text under a case-insensitive collation. The query value is
+  now keyed as the text Postgres prints for the value it equals (domains through
+  their base type). A `real`, a naive `timestamp`, a bare `bpchar` or a column
+  under a nondeterministic collation is never pinned: any write to the table
+  re-checks it. `pull` records a nondeterministic collation, so re-run
+  `cosmo pull` and `cosmo generate`; `$verify()` reports a column whose
+  collation the artifact misses (`SchemaDifference` kind `'collation'`). The
+  relay protocol is unchanged.
 - **`createMany` at scale** (B108). It compiled a chain per row summed by an
   N-deep `+`, so 4,000 rows hit Postgres's `stack depth limit exceeded`, 6,000
   the client's `Maximum call stack size exceeded`, and 2,000 took a second. Rows

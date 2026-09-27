@@ -44,11 +44,12 @@ user decided B105, B107, B108 and B109). Build order, one branch per item, gated
 and merged in turn:
 
 1. **B104**: engine only. Landed 2026-09-27.
-2. **B109**: the compiler's logic folding.
-3. **B108**: shares `joinFragments` with B109, so it goes after.
-4. **B107**: projection and decode.
+2. **B109**: the compiler's logic folding. Landed 2026-09-27.
+3. **B108**: shares `joinFragments` with B109, so it goes after. Landed
+   2026-09-27.
+4. **B107**: projection and decode. Landed 2026-09-27.
 5. **B106**: key rendering, plus `pull`'s collation fact; it relies on B107's
-   "naive never pins".
+   "naive never pins". Landed 2026-09-27.
 6. **B105**: the largest (intake, every join site, nested writes, types). Give
    it its own session.
 
@@ -141,7 +142,7 @@ first, or ship them in it; that is the user's call when the builds land.
   several make the column required and narrowed to the arm. The type-level
   `ArmValues` was verified by probe.
 
-### B106 — the equality index disagrees with Postgres `=` for seven column kinds
+### B106 — the equality index disagrees with Postgres `=` for seven column kinds (landed 2026-09-27)
 
 - **Seen:** the differential probe. For each pair, a live
   `findMany({ where: { col: param } })` and an insert Postgres calls equal. A
@@ -176,6 +177,27 @@ first, or ship them in it; that is the user's call when the builds land.
   protocol change. `real`, naive timestamps and nondeterministic collations
   never pin, and bare `bpchar` never pins. `pull` records `nondeterministic`
   from `pg_collation`.
+- **Landed:** `footprint.ts#queryEqKey` renders a query value's key, and
+  `keysOf` (so `extractEquality`, `extractLiveEquality` and `propagate`) goes
+  through it. It is its own function rather than a `side` argument on
+  `normalizeEq`: the wire side's callers don't change at all. A domain resolves
+  to its base type through the artifact's `enums` record (chains followed), so a
+  domain over `character(4)` pads. `propagate` now renders the far column's own
+  keys, and skips a far column that has none (a pin carried onto a `real`, or
+  onto a `character(6)` from a `character(4)`, renders differently). Membership
+  keys (`collectKeys`) are doubt for a nondeterministic or naive join column.
+  `pull` reads `pg_collation.collisdeterministic` over `attcollation` into the
+  cache, `generate` carries `nondeterministic: true` into `ColumnMeta`, and
+  `$verify()` reports a new `SchemaDifference` kind `'collation'` for a column
+  that is nondeterministic in the database but not in the artifact. Pins:
+  `footprint_test.ts` (every row both sides, the doubts, domains, propagation,
+  membership), `verify_test.ts`, and a new e2e `canonical_test.ts` on a
+  FULL-identity table with every kind: one live query and one cached read per
+  column, an insert of an equal value spelled as Postgres prints it (each must
+  refresh and evict, and each pinned subscription must see only its own write),
+  an update moving each pinned row out (only the old image carries the key), the
+  recorded collation, and `$verify()` flagging a column altered to one. It fails
+  on the old keys.
 
 ### B107 — `timestamp without time zone` shifts by the host's offset on a round trip (landed 2026-09-27)
 

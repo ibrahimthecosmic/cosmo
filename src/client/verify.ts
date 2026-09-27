@@ -31,6 +31,8 @@ export interface CatalogColumn {
   column: string;
   /** `format_type(atttypid, atttypmod)` — the spelling `pull` recorded. */
   type: string;
+  /** Under a nondeterministic collation (backlog B106). */
+  nondeterministic: boolean;
 }
 
 /** One column the artifact declares on a relation. Two shapes, and the
@@ -46,6 +48,7 @@ type ExpectedColumn =
     prop: string;
     /** The artifact's `pgType`. */
     pgType: string;
+    nondeterministic: boolean;
   }
   | {
     column: string;
@@ -54,6 +57,7 @@ type ExpectedColumn =
     declared: string;
     prop?: undefined;
     pgType?: undefined;
+    nondeterministic?: undefined;
   };
 
 /** One relation the artifact declares, with every column it puts on it. */
@@ -100,6 +104,7 @@ export function expectationsOf(schema: RuntimeSchema): Expectation[] {
         prop,
         declared: `${model.key}.${prop}`,
         pgType: column.pgType,
+        nondeterministic: column.nondeterministic === true,
       });
     }
   }
@@ -150,7 +155,7 @@ export function diff(
   expectations: readonly Expectation[],
   rows: readonly CatalogColumn[],
 ): SchemaDifference[] {
-  const found = new Map<string, Map<string, string>>();
+  const found = new Map<string, Map<string, CatalogColumn>>();
   for (const row of rows) {
     const key = `${row.schema}.${row.table}`;
     let columns = found.get(key);
@@ -158,7 +163,7 @@ export function diff(
       columns = new Map();
       found.set(key, columns);
     }
-    columns.set(row.column, row.type);
+    columns.set(row.column, row);
   }
   const differences: SchemaDifference[] = [];
   for (const expected of expectations) {
@@ -175,9 +180,9 @@ export function diff(
       continue;
     }
     for (const column of expected.columns) {
-      const actual = columns.get(column.column);
+      const row = columns.get(column.column);
       const at = `${expected.key}.${column.column}`;
-      if (actual === undefined) {
+      if (row === undefined) {
         differences.push({
           kind: 'column',
           model: expected.model,
@@ -189,9 +194,25 @@ export function diff(
         });
         continue;
       }
-      if (column.pgType === undefined || sameType(column.pgType, actual)) {
-        continue;
+      if (column.pgType === undefined) continue;
+      const actual = row.type;
+      // Only this direction is drift: a column the artifact calls
+      // nondeterministic and the database does not merely never pins, which
+      // over-invalidates.
+      if (row.nondeterministic && !column.nondeterministic) {
+        differences.push({
+          kind: 'collation',
+          model: expected.model,
+          relation: expected.key,
+          prop: column.prop,
+          column: column.column,
+          expected: 'deterministic',
+          actual: 'nondeterministic',
+          message:
+            `${at} has a nondeterministic collation in the database, which the artifact does not record (${column.declared}) — re-run \`cosmo pull\` and \`cosmo generate\``,
+        });
       }
+      if (sameType(column.pgType, actual)) continue;
       differences.push({
         kind: 'type',
         model: expected.model,
@@ -224,10 +245,12 @@ async function readCatalog(
     select n.nspname as "schema",
            c.relname as "table",
            a.attname as "column",
-           pg_catalog.format_type(a.atttypid, a.atttypmod) as "type"
+           pg_catalog.format_type(a.atttypid, a.atttypmod) as "type",
+           coalesce(not coll.collisdeterministic, false) as "nondeterministic"
     from pg_catalog.pg_attribute a
       join pg_catalog.pg_class c on c.oid = a.attrelid
       join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      left join pg_catalog.pg_collation coll on coll.oid = a.attcollation
     where a.attnum > 0
       and not a.attisdropped
       and (n.nspname, c.relname) in (

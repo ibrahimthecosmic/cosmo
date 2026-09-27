@@ -331,6 +331,11 @@ records. Nothing else:
   either side is compared away. The cost is that a type moved between schemas
   under one name reads as unchanged, which is rarer than the false alarm it
   prevents.
+- **A nondeterministic collation** the artifact does not record is a `collation`
+  difference (B106): live queries and the read cache would key the column as
+  plain text, where `=` compares under the collation (`subscription-index.md`
+  "Canonical keys"). The reverse is not drift: an artifact that calls a column
+  nondeterministic only stops pinning it.
 - **Nullability is not compared.** `generate` records a generated `TsVector`
   column as non-null whatever the catalog says (`extract.ts`, and the catalog
   says nullable for every generated column not declared `NOT NULL`), so the

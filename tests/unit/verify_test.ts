@@ -21,6 +21,7 @@ function catalog(): CatalogColumn[] {
       // The wiring columns carry no type to compare; the catalog still has
       // one, and it is never read.
       type: column.pgType ?? 'text',
+      nondeterministic: false,
     }))
   );
 }
@@ -39,12 +40,14 @@ test('verify: a database that matches the artifact has no differences', () => {
     table: 'audit_log',
     column: 'id',
     type: 'integer',
+    nondeterministic: false,
   });
   extra.push({
     schema: 'public',
     table: 'users',
     column: 'last_seen',
     type: 'timestamp with time zone',
+    nondeterministic: false,
   });
   assertEq(messages(extra), [], 'a wider database');
 });
@@ -156,6 +159,56 @@ test('verify: a column whose type moved', () => {
     'public.users.email is "character varying(255)" in the database, "text" in the artifact (user.email)',
     'the message',
   );
+});
+
+// specs/subscription-index.md "Canonical keys" (B106): a nondeterministic
+// collation the artifact does not record keys the column as plain text.
+test('verify: a nondeterministic collation the artifact does not record', () => {
+  const rows = catalog().map((row) =>
+    row.table === 'users' && row.column === 'email'
+      ? { ...row, nondeterministic: true }
+      : row
+  );
+  const differences = diff(expectationsOf(SCHEMA), rows);
+  assertEq(
+    differences.map(({ kind, prop, expected, actual }) => ({
+      kind,
+      prop,
+      expected,
+      actual,
+    })),
+    [{
+      kind: 'collation',
+      prop: 'email',
+      expected: 'deterministic',
+      actual: 'nondeterministic',
+    }],
+    'one collation difference',
+  );
+  assertEq(
+    differences[0].message,
+    'public.users.email has a nondeterministic collation in the database, which the artifact does not record (user.email) — re-run `cosmo pull` and `cosmo generate`',
+    'message',
+  );
+  // The reverse only stops pinning the column: not drift.
+  const recorded = schemaFor({
+    ...METADATA,
+    models: {
+      ...METADATA.models,
+      user: {
+        ...METADATA.models.user,
+        columns: {
+          ...METADATA.models.user.columns,
+          email: {
+            ...METADATA.models.user.columns.email,
+            nondeterministic: true,
+          },
+        },
+      },
+    },
+  });
+  assertEq(diff(expectationsOf(recorded), catalog()), [], 'artifact-only');
+  assertEq(diff(expectationsOf(recorded), rows), [], 'both agree');
 });
 
 test('verify: a type qualified on one side only is the same type', () => {

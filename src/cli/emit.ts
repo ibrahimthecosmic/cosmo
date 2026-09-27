@@ -505,6 +505,7 @@ function renderColumn(
       generated: column.generated === true,
       ...(mapped.srid !== undefined ? { srid: mapped.srid } : {}),
       ...(mapped.dims !== undefined ? { dims: mapped.dims } : {}),
+      ...(column.nondeterministic === true ? { nondeterministic: true } : {}),
       ...(weights !== undefined && Object.keys(weights).length > 0
         ? { sources: Object.keys(weights), weights }
         : {}),
