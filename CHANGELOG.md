@@ -12,7 +12,11 @@
   backend's `57P01` instead of its own answer. `$disconnect` could hang. Now the
   stream throws, the transaction rejects, the next query runs, and `$disconnect`
   settles. The fork also stopped printing its own line on every lost replication
-  stream, beside cosmo's one error event.
+  stream, beside cosmo's one error event. A read on a replica whose backend is
+  terminated mid-statement now gets the server's `57P01` rather than
+  `CONNECTION_CLOSED`, and still fails over to the primary: the router counts
+  class `08` and `57P01`–`57P03` as the node going, never as the statement's
+  answer.
 - **A relation aggregate condition that folds to a constant** (B111).
   `where: { Tags: { _max: { postId: { in: [] } } } }` failed with Postgres
   `21000` ("more than one row returned by a subquery") once a row had two

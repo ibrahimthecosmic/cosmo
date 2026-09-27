@@ -43,10 +43,10 @@ const socketError = (code = 'ECONNREFUSED', syscall = 'connect') =>
     errno: -111,
   });
 
-const serverError = () =>
-  Object.assign(new Error('syntax error'), {
+const serverError = (code = '42601') =>
+  Object.assign(new Error('a server answer'), {
     name: 'PostgresError',
-    code: '42601',
+    code,
   });
 
 /** A server error as `mapError` hands it on: a cosmo class, so the name is
@@ -113,6 +113,13 @@ test('replicas: only a node that never answered fails over', () => {
       `${code} without a syscall`,
     );
   }
+
+  // …and the server saying the node itself is going: a backend terminated
+  // under the statement reaches it as 57P01 from fork 3.8.4 (B110).
+  for (const code of ['57P01', '57P02', '57P03', '08006', '08P01']) {
+    assert(isConnectionError(serverError(code)), `SQLSTATE ${code}`);
+  }
+  assert(!isConnectionError(serverError('57P04')), 'another 57P is not');
 
   // Anything the server answered stays with the caller — including after
   // `mapError` has turned it into a cosmo class, where the name no longer
