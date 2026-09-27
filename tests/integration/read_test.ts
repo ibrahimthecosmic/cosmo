@@ -783,7 +783,7 @@ test('M2 read path', async (t) => {
           assertSame(p1.settlesAt, '12:30:00', 'time');
           assertSame(p1.settlesAtTz, '12:30:00+00', 'timetz');
           assertSame(p1.paidOn, new Date('2026-03-01'), 'date column');
-          assertSame(p1.localTs, new Date('2026-03-01T10:00:00'), 'naive ts');
+          assertSame(p1.localTs, new Date('2026-03-01T10:00:00Z'), 'naive ts');
           assertSame(p1.isTest, false, 'boolean');
           assertSame(p1.status, 'settled', 'enum');
           assertSame(p1.userId, 1, 'fk');
@@ -2584,11 +2584,11 @@ test('M2 read path', async (t) => {
           assertSame(
             decoded[0].localWindow,
             {
-              lower: new Date('2026-01-01T10:00:00'),
-              upper: new Date('2026-01-01T12:00:00'),
+              lower: new Date('2026-01-01T10:00:00Z'),
+              upper: new Date('2026-01-01T12:00:00Z'),
               bounds: '[)',
             },
-            'tsrange decode',
+            'tsrange decode (UTC wall clock)',
           );
 
           const j = async (where: Loose) =>

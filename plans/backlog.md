@@ -177,7 +177,7 @@ first, or ship them in it; that is the user's call when the builds land.
   never pin, and bare `bpchar` never pins. `pull` records `nondeterministic`
   from `pg_collation`.
 
-### B107 — `timestamp without time zone` shifts by the host's offset on a round trip
+### B107 — `timestamp without time zone` shifts by the host's offset on a round trip (landed 2026-09-27)
 
 - **Seen:** on a host with `TZ=America/New_York`,
   `create({ data: { ts: new
@@ -200,6 +200,24 @@ first, or ship them in it; that is the user's call when the builds land.
   This is not a driver parser override, which would miss a caller's own `Sql`
   and would make the relay refuse matching. Breaking; changelog. A CI step runs
   the round-trip file under `TZ=America/New_York`.
+
+- **Landed:** `decode.ts` gained `naiveTimestamp` (text → the `Date` of that UTC
+  wall clock) and `isNaiveTimestamp` (pgType). `valueExpr` projects a naive
+  column as `::text` on the native transport, `valueDecoder` decodes it on both
+  transports, `aggregateValue` takes `_min`/`_max` as `(agg)::text`, the `ts`
+  range flavor parses bounds as UTC, and a `groupBy` key on a naive column
+  groups by the column while projecting its text. Without that, `orderBy` and
+  `having` on the key failed with 42803. A `timestamp[]` column stays `opaque`
+  as `pull` maps it. Pins: `tests/unit/naive_ts_test.ts` (projection, decode,
+  lists, ranges, aggregates, group keys, infinity/BC). A new e2e
+  `naive_ts_test.ts` covers create, read-back on a caller's `Sql` and a
+  URL-built one, include, filter by the read value, cursor paging, aggregates,
+  `groupBy` with `having` and `orderBy`, a relation `_min`, `tsrange` and
+  infinity. It fails 5 of 7 steps on the old code under `TZ=America/New_York`.
+  `read_test.ts`'s two local-time pins flipped to UTC. CI runs both files again
+  under `TZ=America/New_York` on Deno and on Node. Docs: `typing.md` "Naive
+  timestamps", `raw-sql.md` (`$execute`); the changelog has "Breaking: naive
+  timestamps read as UTC".
 
 ### B108 — `createMany` stops working at a few thousand rows (landed 2026-09-27)
 

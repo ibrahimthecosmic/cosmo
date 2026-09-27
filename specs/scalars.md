@@ -305,8 +305,16 @@ way. Level 3 never pins a naive timestamp (`subscription-index.md` "Canonical
 keys"), because a query-side UTC key cannot be compared with a possibly-local
 stream value. A keyed refresh on a naive-timestamp primary key falls back to the
 full statement when the keys disagree, which the existing "not on this page"
-rule already does. `$raw` and `$execute` return the driver's own parse; that is
-the caller's configuration, and `docs/raw-sql.md` says so.
+rule already does. `$raw` projects through `valueExpr` like `findMany`, so it
+reads as UTC too (corrected while building). `$execute` returns the driver's own
+parse; that is the caller's configuration, and `docs/raw-sql.md` says so.
+
+Built 2026-09-27: `valueExpr` / `valueDecoder` key on
+`decode.ts#isNaiveTimestamp` (a `timestamp…without time zone` pgType), and a
+`groupBy` key on such a column groups by the column and projects its text, so
+`orderBy` and `having` on it read a grouped column. A `timestamp[]` column is
+`opaque` as `pull` maps it (Postgres text either way). The `scalarList:date`
+branch applies only to a hand-written artifact.
 
 **Breaking, in the changelog:** a non-UTC deployment reading naive timestamps
 sees every value move by its offset, to the value it wrote. Docs:

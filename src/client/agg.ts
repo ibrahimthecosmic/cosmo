@@ -44,7 +44,7 @@ import {
   valueDecoder,
   valueExpr,
 } from './compile.ts';
-import type { Decoder, Transport } from './decode.ts';
+import { type Decoder, isNaiveTimestamp, type Transport } from './decode.ts';
 import type { GroupRefs, RefSite } from './refs.ts';
 
 type Rec = Record<string, unknown>;
@@ -393,6 +393,12 @@ export function compileGroupBy(
   const byItems = by.map((prop) => ({
     prop,
     expr: valueExpr(ctx, scope, prop, undefined, 'native'),
+    // A naive timestamp projects as text (valueExpr) but groups by the
+    // column, which `orderBy` and `having` read (specs/scalars.md "Naive
+    // timestamps").
+    group: isNaiveTimestamp(columnOf(scope.model, prop).pgType)
+      ? colRef(ctx, scope, prop)
+      : undefined,
     decode: valueDecoder(
       ctx,
       columnOf(scope.model, prop),
@@ -431,7 +437,10 @@ export function compileGroupBy(
   statement = sql`${statement} group by ${
     joinFragments(
       ctx,
-      [...byItems.map((item) => item.expr), ...rawGroupKeys(ctx, scope, query)],
+      [
+        ...byItems.map((item) => item.group ?? item.expr),
+        ...rawGroupKeys(ctx, scope, query),
+      ],
       ', ',
     )
   }`;

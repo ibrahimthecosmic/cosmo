@@ -75,6 +75,14 @@ jobs:
       - name: Test with coverage gate
         run: deno task test:coverage
 
+      # A host outside UTC (backlog B107): a naive timestamp reads back as the
+      # instant written. The process zone cannot change mid-run, so the
+      # round-trip files get a run of their own.
+      - name: Naive timestamps outside UTC
+        run: deno test --allow-all tests/unit/naive_ts_test.ts tests/integration/naive_ts_test.ts
+        env:
+          TZ: America/New_York
+
       - name: Postgres logs on failure
         if: failure()
         run: docker logs cosmo-postgis
@@ -108,6 +116,12 @@ jobs:
       # (src/ is erasable-syntax-only; tsc pins that with erasableSyntaxOnly).
       - name: Test on Node
         run: pnpm test
+
+      # See the Deno job (backlog B107).
+      - name: Naive timestamps outside UTC
+        run: node --test --test-concurrency=1 --test-timeout=300000 tests/unit/naive_ts_test.ts tests/integration/naive_ts_test.ts
+        env:
+          TZ: America/New_York
 
       - name: Postgres logs on failure
         if: failure()

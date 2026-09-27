@@ -41,6 +41,20 @@
   aggregated column. See `docs/from-prisma.md` and
   `specs/relation-aggregates.md`.
 
+### Breaking: naive timestamps read as UTC
+
+A `timestamp without time zone` value is the `Date` whose **UTC** wall clock it
+is, both ways, on every host (B107, `specs/scalars.md` "Naive timestamps").
+Writes already stored the UTC wall clock; reads went through the driver's
+parser, which takes a zoneless value as host-local time. On a host outside UTC a
+create read back shifted by the offset, and a `where` built from the value just
+read found nothing. Reads now project the column as text and decode it as UTC,
+natively, through includes, in `groupBy` keys, `aggregate()` and relation `_min`
+/ `_max`, and in `tsrange` bounds. A deployment outside UTC sees every naive
+value move by its offset, to the value it wrote. `$execute` still returns the
+driver's parse. `timestamptz` is unchanged. See `docs/typing.md` "Naive
+timestamps".
+
 ### Breaking: empty logical blocks
 
 Logical blocks follow boolean algebra, with an empty condition object (`{}`, or

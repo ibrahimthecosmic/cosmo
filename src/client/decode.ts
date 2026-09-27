@@ -22,11 +22,27 @@ function timestampText(raw: string): Date {
   return new Date(raw.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00'));
 }
 
+/** A `timestamp without time zone` value's text (`2024-01-01 00:00:00`, or
+ * jsonb's `2024-01-01T00:00:00`) as the `Date` whose UTC wall clock it is —
+ * the wall clock a write stores (specs/scalars.md "Naive timestamps").
+ * ECMAScript would read a date-time without an offset as host-local time.
+ * `infinity` and BC values stay an Invalid Date, as they always were. */
+export function naiveTimestamp(raw: string): Date {
+  return new Date(`${raw.replace(' ', 'T')}Z`);
+}
+
+/** Whether a column's type is `timestamp without time zone` (with or without
+ * a precision), or an array of it. */
+export function isNaiveTimestamp(pgType: string): boolean {
+  return pgType.startsWith('timestamp') &&
+    pgType.includes('without time zone');
+}
+
 const RANGE_ELEMENTS: Record<string, RangeElement> = {
   int4: (raw) => Number(raw),
   int8: (raw) => BigInt(raw),
   num: (raw) => raw,
-  ts: timestampText,
+  ts: naiveTimestamp,
   tstz: timestampText,
   date: (raw) => new Date(raw),
 };
@@ -71,7 +87,9 @@ export function nullSafe(decode: (value: unknown) => unknown): Decoder {
   return (value) => value === null ? null : decode(value);
 }
 
-function listDecoder(inner: Decoder | undefined): Decoder | undefined {
+export function listDecoder(
+  inner: Decoder | undefined,
+): Decoder | undefined {
   if (inner === undefined) return undefined;
   return nullSafe((value) => (value as unknown[]).map(inner));
 }

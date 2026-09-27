@@ -287,4 +287,7 @@ await client.post.$raw((sql) => sql`select * from posts`, {
 
 `client.$execute` remains the driver's tag for statements that are not one
 model's rows: DDL, maintenance, multi-row inserts from a file, reports over
-several tables. It is untyped and undecoded, on purpose.
+several tables. It is untyped and undecoded, on purpose. That includes a
+`timestamp without time zone`, which the driver parses as host-local time where
+cosmo's own reads, `$raw` among them, read it as UTC
+([Naive timestamps](typing.md#naive-timestamps)).
