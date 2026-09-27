@@ -97,7 +97,7 @@ awaited is never sent. That is the lazy `QueryPromise` contract, and Prisma
 behaves the same way. Using the outer client inside a callback on a
 one-connection pool hangs; that is pool starvation, the driver's to report.
 
-### B120 — rows addressed by `ctid` lose concurrent writes: bulk verbs skip rows and still count them, singular verbs report not-found (landed 2026-09-28)
+### B120 — rows addressed by `ctid` lose concurrent writes: bulk verbs skip rows and still count them, singular verbs report not-found (landed 2026-09-28, `154e81c`)
 
 - **Seen:** every write addresses its rows in two steps. A CTE reads them
   (`select tableoid, ctid, * … where <where>`), then the write targets
@@ -178,7 +178,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   `tests/integration/write_integrity_test.ts` (four lock-holding scenarios,
   deterministic via `pg_stat_activity`), SQL pins moved in the unit suites.
 
-### B121 — a failed nested write commits the rest of the statement outside `$transaction` (landed 2026-09-28)
+### B121 — a failed nested write commits the rest of the statement outside `$transaction` (landed 2026-09-28, `154e81c`)
 
 - **Seen:** `specs/query-compilation.md` promises nested writes are one
   statement, "atomic even outside an explicit transaction". Two paths break it:
@@ -231,7 +231,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   chain); the FK update and its check now require the parent row. Pins: the
   repros in `write_integrity_test.ts`.
 
-### B122 — `upsert`: the create branch fails on the update branch's `connect`, and the selector races (landed 2026-09-28)
+### B122 — `upsert`: the create branch fails on the update branch's `connect`, and the selector races (landed 2026-09-28, `154e81c`)
 
 - **Seen:**
   - `author.upsert({ where: { email: 'new@x' }, create: {…}, update: { Posts: {
@@ -290,7 +290,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   `UniqueViolationError` inside. Probe: 20/20 racing upserts and 20/20
   connect-or-creates succeed.
 
-### B123 — two nested ops that hit one row in one statement: one of them is silently lost (landed 2026-09-28)
+### B123 — two nested ops that hit one row in one statement: one of them is silently lost (landed 2026-09-28, `154e81c`)
 
 - **Seen:**
   `author.update({ data: { Posts: { delete: { slug: 'q1' }, update: {
@@ -331,7 +331,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   it, and before the read-back overrides are installed. `docs/querying.md`
   "Nested writes" states the snapshot rule.
 
-### B124 — `migrate`: a file that sets `search_path` or a role can never be recorded (landed 2026-09-28)
+### B124 — `migrate`: a file that sets `search_path` or a role can never be recorded (landed 2026-09-28, `154e81c`)
 
 - **Seen:** the ledger `INSERT` is unqualified and runs as the file's last
   statement in the same session. A file that runs `set search_path to app` fails
@@ -368,7 +368,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   `migrate_test.ts`: a pg_dump-shaped file, a `SET ROLE` file, a no-transaction
   `SET` that must not reach the next file.
 
-### B125 — the migration splitter breaks `BEGIN ATOMIC` bodies and multi-action rules (landed 2026-09-28)
+### B125 — the migration splitter breaks `BEGIN ATOMIC` bodies and multi-action rules (landed 2026-09-28, `154e81c`)
 
 - **Seen:**
   `create function one() returns int language sql begin atomic
@@ -392,7 +392,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
 - **Landed (2026-09-28):** as decided. Unit pins in `split_test.ts`; an e2e step
   applies a multi-action rule and (on Postgres 14+) a `BEGIN ATOMIC` function.
 
-### B126 — a query awaited after its `$transaction` ended runs outside it (landed 2026-09-28)
+### B126 — a query awaited after its `$transaction` ended runs outside it (landed 2026-09-28, `154e81c`)
 
 - **Seen:**
   `let p; await client.$transaction(async (tx) => { p =
@@ -416,7 +416,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   queries, so there is nothing to mark; `$execute` is the driver's own template
   and stays uncovered.
 
-### B127 — a JSON patch under a missing optional parent does nothing (landed 2026-09-28)
+### B127 — a JSON patch under a missing optional parent does nothing (landed 2026-09-28, `154e81c`)
 
 - **Seen:** with `meta: Json<{ a?: number; b?: { c?: string } }>`,
   `update({ data: { meta: { patch: [{ path: '.b.c', value: 'x' }] } } })` on
@@ -442,7 +442,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   sub-select per deeper patch (repeating it per parent would double the text at
   every level). One-segment patches compile as before.
 
-### B128 — a to-one nested `update` with nothing to update is a silent no-op (landed 2026-09-28)
+### B128 — a to-one nested `update` with nothing to update is a silent no-op (landed 2026-09-28, `154e81c`)
 
 - **Seen:** `author.update({ data: { Profile: { update: { bio } } } })` for an
   author with no profile succeeds and changes nothing. So does
@@ -468,7 +468,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   (`mutate.ts#mustReach`), so an `updateMany` whose nested to-one update misses
   under one parent throws too.
 
-### B129 — re-deleting a soft-deleted row moves its `deletedAt` (landed 2026-09-28)
+### B129 — re-deleting a soft-deleted row moves its `deletedAt` (landed 2026-09-28, `154e81c`)
 
 - **Seen:** `post.delete({ where, withDeleted: true })` on an already-deleted
   row stamps `now()` again. `specs/soft-delete.md` calls it "a timestamp no-op",
@@ -482,7 +482,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
 
 - **Landed (2026-09-28):** as decided.
 
-### B130 — `patch()` on a paginated live query drops `pageSize`, and the next page move throws (landed 2026-09-28)
+### B130 — `patch()` on a paginated live query drops `pageSize`, and the next page move throws (landed 2026-09-28, `154e81c`)
 
 - **Seen:** the `docs/live-queries.md` "Controlling a subscription" example runs
   `recent.patch({ where, orderBy })` and then `recent.jump(3)`. The patch
@@ -505,7 +505,7 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   `cursor` restarts there with the opening `take`. The existing live step that
   pinned "cursor mode cannot lose its cursor" now pins the restart.
 
-### B131 — messages and a guide nit found running things (landed 2026-09-28)
+### B131 — messages and a guide nit found running things (landed 2026-09-28, `154e81c`)
 
 - `connection.replicas: [process.env.A!, process.env.B!]` with the variables
   unset (the guide's own shape) fails with "must be an array of connection URLs
