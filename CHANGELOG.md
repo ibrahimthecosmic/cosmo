@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased
+## v0.12.0 — 2026-09-27
+
+Two query features, and a round of agreement with Postgres. A filter can compare
+a column with another column (B99: `$ref`, `$outer`, `$root`, in `where`,
+`having`, `_count` and `update` data), and a list relation's `_avg` / `_sum` /
+`_min` / `_max` can be filtered on, ordered by (B102) and read back in `select`
+/ `include` (B103). Then cosmo was checked against Postgres as the referee:
+equality keys now agree with Postgres `=` (B106), naive timestamps round-trip on
+any host (B107), empty logical blocks follow boolean algebra (B109), the inverse
+of a polymorphic `belongsTo` reaches only its own arm (B105), `createMany` takes
+any row count in one statement (B108), and destroying a live query mid-refresh
+no longer crashes the process (B104). Live queries also stopped re-reading on
+unchanged structured columns (B100) and compare timestamps at full precision
+(B101).
+
+**Upgrading:** three changes break current behavior; each has its section below.
+Outside UTC, every `timestamp without time zone` read moves by the host's offset
+to the value that was written (B107). `OR: []` now matches no row and `NOT: {}`
+matches no row (B109). A polymorphic inverse `HasMany` no longer returns other
+types' rows with the same key, and a nested create through a single-value arm
+writes the discriminator itself, so passing it is a type error (B105). Re-run
+`cosmo pull` and `cosmo generate` to record nondeterministic collations (B106).
 
 ### Added
 
@@ -40,6 +61,13 @@
   placement and cursor paging. A live query's footprint reads only the
   aggregated column. See `docs/from-prisma.md` and
   `specs/relation-aggregates.md`.
+- **Relation aggregates in the projection** (B103). `select` / `include` take
+  the same four blocks beside `_count`:
+  `select: { Posts: { _max: { publishedAt: true } } }`, or a rows clause per
+  column in place of `true`. Values are typed as `aggregate()` types them over a
+  possibly empty set, so every one is nullable. The `true` picks of a relation
+  share one lateral subquery, and a live query's footprint reads only the
+  aggregated columns.
 
 ### Breaking: naive timestamps read as UTC
 
@@ -107,6 +135,24 @@ those rows the same way.
 
 ### Fixed
 
+- **Destroying a live query whose refresh was queued crashed the process**
+  (B104). A `destroy()` while the refresh waited for a concurrency slot left it
+  reading a removed state, an unhandled rejection that Deno and Node exit on: a
+  server tearing down a socket's live queries during a write burst hit it. The
+  refresh now checks after every wait and hands its slot on, and no refresh
+  error can escape as an unhandled rejection or count in `refreshErrors` after
+  its own destroy.
+- **A `REPLICA IDENTITY FULL` update re-read every live query over a structured
+  column** (B100). Level 2 of the matcher counted a range, geometry, vector,
+  list, json, bytes, interval or opaque column as changed on every update, so
+  `set seat = seat + 1` refreshed a query filtering only `period`. Each family
+  now compares its own way. It also closed a stale read: numerics were compared
+  through `Number`, merging `'1.00000000000000001'` and `'1'`.
+- **Level 2 compared timestamps to the millisecond** (B101). An update that
+  moved a timestamp by microseconds across a `gt` boundary was called unchanged.
+  Level 2 now compares the changed images' wire text, which an instance cosmo
+  builds keeps (the fork's `subscribe_raw`); the relay shares the same parse. A
+  caller-supplied `Sql` keeps millisecond `Date`s.
 - **An entry-authored through relation could join on its columns swapped**
   (found building B105). `HasManyThrough<…, 'taggableId' | 'topicId'>` names the
   near and far columns as a union, and TypeScript orders a union by when it
@@ -147,7 +193,6 @@ those rows the same way.
 - A plain-JS `aggregate()` / `groupBy` `_min` or `_max` of a uuid, JSON, range
   or other unorderable column reached Postgres as a bare 42883; it is refused by
   name before any SQL runs.
-
 - A `groupBy` ordered by `distanceFrom` on a geometry, geography or vector `by`
   column failed in Postgres (42803: the column "must appear in the GROUP BY
   clause"): those columns group by their projected form (GeoJSON, the vector's

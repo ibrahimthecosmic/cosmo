@@ -53,9 +53,8 @@ and merged in turn:
 6. **B105**: the largest (intake, every join site, nested writes, types). Landed
    2026-09-27.
 
-B105, B107 and B109 break current behavior and carry changelog entries. Cut
-v0.12.0 first, or ship them in it; that is the user's call now that every build
-has landed.
+B105, B107 and B109 break current behavior; they shipped in v0.12.0 (2026-09-27)
+with an upgrading note in the changelog.
 
 ### B104 — destroying a live query whose refresh is queued crashes the process (landed 2026-09-27)
 

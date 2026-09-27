@@ -27,6 +27,19 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.12.0 — 2026-09-27.** Column references and relation aggregates, then
+  three lenses with Postgres as the referee. Built: **B99** (`$ref` / `$outer` /
+  `$root`: a column compared with a column, five stages), **B102** (relation
+  `_avg` / `_sum` / `_min` / `_max` in filters and `orderBy`) and **B103** (the
+  same blocks in `select` / `include`). Fixed: **B100** (a FULL-identity update
+  marked every structured-column reader), **B101** (level 2 compared a `Date` to
+  the millisecond), **B104** (destroying a live query mid-refresh crashed the
+  process), **B106** (equality keys disagreed with Postgres `=` on seven column
+  kinds), **B107** (naive timestamps shifted by the host offset), **B108**
+  (`createMany` overflowed at a few thousand rows), **B109** (empty logical
+  branches matched everything) and **B105** (a polymorphic inverse ignored the
+  discriminator). **Breaking:** B105, B107, B109 — a minor, as 0.x allows; the
+  changelog carries an upgrading note. The backlog is empty at the cut.
 - **v0.11.0 — 2026-09-25.** The specs' "wait for demand" deferrals, settled:
   built where worth it, closed with a reason or parked on a named counter where
   not. Built: **B88** (a read-cache byte bound per model), **B91** (`Decimal`
