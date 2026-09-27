@@ -88,6 +88,12 @@ none of this needs an administrator.
 - **Noise (D5, minor):** the fork's `subscribe` `console.error`s "Unexpected
   error during logical streaming - reconnecting" on every stream loss, beside
   cosmo's own one-error-per-outage event (`client-lifecycle.md`).
+- **Filed on the fork** (2026-09-27): #6 (D1 + D4: one root, since `closed()`
+  clears neither `query` nor `errorResponse`, and a two-line fix verified
+  against both repros), #7 (D2, fix verified), #8 (D3, which shares #6's stale
+  `query`: the rollback is queued behind it and written to the null socket; two
+  naive guards in `execute` stopped the crash but left `begin` unsettled, so no
+  verified fix), #9 (D5).
 - **Fix:** in the fork. `execute` on a closed reserved connection rejects
   instead of writing. The cursor iterator keeps a late error and throws it from
   the next `next()`. `closed()` clears `errorResponse`, and hands it to the
