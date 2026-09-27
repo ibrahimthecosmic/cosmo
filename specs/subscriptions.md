@@ -622,6 +622,40 @@ alone, as a unique selector.
   self-relation include, a polymorphic self-arm): the root registration carries
   no key, because a mark there may name an include row rather than a root row.
   Full statement, as before.
+- **A subscription destroyed while its refresh waits or runs** (B104, specified
+  2026-09-27). `destroy()` can land at three points in a refresh, and none of
+  them may throw, emit, or count as a refresh error:
+  1. **Queued behind the concurrency cap.** `LiveEngine.run` calls `begin` and
+     then awaits a slot. After the slot, it re-checks `byId`; a query that is no
+     longer registered releases the slot and returns without calling
+     `refresh()`. Today the refresh runs anyway and
+     `keyedMarks`/`countNeutral`/`barrier` dereference the missing state with
+     `!`, and the `TypeError` escapes through `void this.run(state)` as an
+     unhandled rejection. Both Deno and Node exit the process on one (every
+     queued refresh past `concurrency` produced one when 40 marked queries were
+     destroyed together).
+  2. **Before its statement is issued.** `refresh()` checks `this.destroyed`
+     after every await (the replica pick, a joined flight) and returns `false`
+     without dispatching.
+  3. **After its statement returned.** `settle` checks `this.destroyed` before
+     `compiled.finish`, so no decode, no app resolver and no projection runs for
+     a subscription nobody reads. Today `projectPayload` → `keepSet` →
+     `ShareGroup.supersetQuery()` throws on the group the member just left. The
+     throw is swallowed but counted in `refreshErrors`: eight phantom errors in
+     the same repro. The engine accessors `keyedMarks`, `countNeutral` and
+     `barrier` stay non-null. The contract is that no caller reaches them for a
+     destroyed query, and a unit test pins it. As a backstop, both
+     `void this.run(…)` sites (`schedule`, `runNowUnblocked`) chain a `.catch`
+     that routes an escaped error to the subscription's `error` event (or drops
+     it for a destroyed one), so a future bug in the engine can never again
+     surface as an unhandled rejection. A refresh abandoned this way counts as
+     neither a refresh nor an error; `$metrics().live.refreshes` counts
+     statements dispatched. Pins: a unit test on `LiveEngine` with
+     `concurrency: 1` and two marked queries, destroying the queued one (no
+     rejection, one statement), and one destroying an in-flight query between
+     its dispatch and its rows (no `finish`, no `refreshErrors`). An e2e step in
+     `live_test.ts` reproduces the 40-query burst under an `unhandledrejection`
+     listener that fails the test.
 - **A `changed` row whose payload has no canonical form** (an app resolver
   returned something unserializable): reported changed on every emit, the same
   doubt-favouring stance emit suppression takes.

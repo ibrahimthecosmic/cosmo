@@ -225,18 +225,147 @@ client.revision.findMany({
 });
 ```
 
+## The inverse side (B105, specified 2026-09-27)
+
+Everything above is about the owning side, `Revision.Record`. Its inverse,
+`Article.Revisions: HasMany<Revision, 'Record'>` (and a `HasOne` the same way),
+had no contract. `extract.ts` inverts the reverse `BelongsTo`'s pairs and
+nothing else, so the relation joins on `revisions.record_id = articles.id`
+alone. Article 1 therefore "has" video 1's revision and every `legacy-note` row
+with `record_id = 1`, and every reader of the relation agrees on that wrong set:
+
+- `include`
+- `_count`, including as an order key
+- `some` / `none` / `every`
+- all four relation aggregates, in filters, ordering and projection
+- nested writes (below)
+
+The suite has worked around it since `read_test.ts` "relation _count" (it spells
+`Revisions: { where: { entity: 'Article' } }`).
+
+### Contract
+
+A has-relation whose reverse is a polymorphic `BelongsTo` reaches only its
+**arm**: the rows whose discriminator is one of the `DiscMap` keys that map to
+the owning model. For the fixture's
+`{ Article, Video, Comment, 'legacy-note': Comment }`, those are:
+
+| Owner     | Arm values                   |
+| --------- | ---------------------------- |
+| `article` | `['Article']`                |
+| `video`   | `['Video']`                  |
+| `comment` | `['Comment', 'legacy-note']` |
+
+The same holds for a through relation whose join model reaches either end
+through a polymorphic `BelongsTo` (a
+`taggings(tag_id, taggable_type,
+taggable_id)` join): the near hop filters the
+join rows to the owner's arm, and the far hop to the target's arm.
+
+### Where the arm comes from: runtime intake, not the artifact
+
+`schema.ts` derives it once, at `createClient`. For each `hasOne`/`hasMany`
+relation of model `M` onto `T`, it looks for the `belongsTo` on `T` that carries
+a `discriminator` and whose pairs are the relation's pairs inverted. For a
+through relation it does the same on the join model, once per hop. The arm is
+`{ column: <discriminator prop>, values: <map keys whose value is M> }`, kept on
+the runtime relation beside `pairs` (`RuntimeRelation.arm`,
+`throughArms.near/far`).
+
+Why not a new artifact field: every artifact already carries the owning side's
+`discriminator.map`, so the fact is derivable. Deriving it fixes existing
+artifacts without a `generate`, and it leaves the metadata shape, the
+`generate --check` output and the relay's registration shape untouched. If the
+derivation finds a polymorphic reverse whose map names no value for `M`, the
+artifact is inconsistent: intake throws a `CosmoError` naming the relation and
+the map. `generate` refuses the same shape earlier, at the entry file
+("`Article.Revisions`: `Revision.Record`'s DiscMap maps no value to `Article`").
+
+### Reads
+
+`context.ts#relationJoin`, the one join every read path shares (includes,
+relation filters, `countRelation`, `aggregateRows`, `relationLateral`, the
+membership key laterals), adds `and <target>.<disc> in (<values>)`, bound as
+parameters, one per value. The statement text depends only on the relation,
+never on data. For a through relation the near arm goes on the join table alias
+and the far arm on the join table too (it is the join row that names the
+target's type). Before the build, grep every `pairs` consumer; the list at
+specification time was `compile.ts` (5), `context.ts` (3), `footprint.ts` (3),
+`mutate.ts` (14), `relation-ops.ts` (5), `errors.ts` (2), `validate.ts` (1) and
+`schema.ts` (1). Each one either goes through `relationJoin` or gets the arm by
+hand.
+
+### Live queries
+
+- The arm column is read through `colRef`, so it joins the relation scope's
+  level-2 read set. A write that moves a row between arms (`entity` from
+  `'Video'` to `'Article'`) marks the article side.
+- The arm is also a **static equality conjunct** on the target's registration
+  (`entity ∈ {'Article'}`): `footprint.ts#relationEntries` adds it the way a
+  nested `where` pin is added. A Video revision write then never marks an
+  article's `Revisions` include. The level-3 key is the enum family's
+  `s:<value>`, so nothing new is needed on the relay.
+- The membership conjunct (`record_id ∈ {parent keys}`) is unchanged; the two
+  conjuncts are ANDed.
+
+### Writes
+
+Nested ops through the inverse act on the arm, and a nested create or connect
+stamps the discriminator:
+
+| Op                                                                  | Behavior                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create` (and `connect.create`, a hasOne `create`)                  | One arm value: cosmo writes it, and the column is omitted from the nested payload type. Several: the column is required, typed as those values only. A value outside the arm, typed or untyped, is refused (`CosmoError` naming the relation, the value and the arm). |
+| `connect`                                                           | Sets the FK and, with one arm value, the discriminator, so connecting an existing row re-arms it. With several arm values, the row's current value is kept if it is in the arm, and the connect is refused otherwise (cosmo cannot choose).                           |
+| `set`, `disconnect`, `update`, `updateMany`, `delete`, `deleteMany` | The row selection gains the arm predicate: `set: []` detaches only the owner's arm, never video 1's revisions that share `record_id = 1`.                                                                                                                             |
+
+The type layer derives the arm from the tag, as the probe at specification time
+verified: `ArmValues<DiscMap, Owner>` is the keys `K` where `DiscMap[K]` and
+`Owner` are mutually assignable. It gives `'Article'` for Article and
+`'Comment' | 'legacy-note'` for Comment. The nested create payload under a
+`HasManyTag` / `HasOneTag` whose `Ref[Rel]` is a discriminated `BelongsTo` omits
+`DiscKey` when `ArmValues` is a single key, and otherwise replaces it with
+`Extract<Ref[DiscKey], ArmValues>` (the enum-member recovery of "Recovering the
+real enum member" above). Limitation, pinned in `type-tests.ts`: two
+structurally identical arm models count as each other's arm in the type. The
+type then requires the column (the safe direction), while the runtime, which
+compares model keys, stays exact.
+
+### Out of scope, unchanged
+
+The owning side's write correlation (`Revision.create` with `entity: 'Video'`
+and a `Record.connect` to an Article) stays the open edge case below. The
+inverse fixes the direction whose owner is known from the relation itself.
+
+### Tests
+
+- **e2e (`read_test.ts`):** drop the `where: { entity: 'Article' }` workaround,
+  then pin include, `_count`, `some`/`every`, `_max` and ordering by `_count`
+  for article, video and comment (comment reaches both of its values).
+- **e2e (`mutation_test.ts`):** a stamped create, a refused foreign value, the
+  required-and-narrowed comment case, re-arming `connect`, and a `set: []` that
+  leaves video 1's revision alone.
+- **e2e (`membership_test.ts`):** a Video revision write never marks an article
+  subscription.
+- **e2e (through case):** a `taggings` join model in the fixture covering the
+  through hops.
+- **Unit:** SQL pins in `compile_test.ts` / `relation_agg_test.ts`.
+- **Types (`type-tests.ts`):** the payload types, both directions.
+
 ## Decisions
 
-| Decision                                   | Choice                                                         | Why                                                                                                                                                                      |
-| ------------------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Scope of the fix                           | Read/`Result` side only                                        | Discriminated-union narrowing is idiomatic on _values_, not on a _schema being authored_ — matching Prisma's own stance rather than inventing a bigger mechanism.        |
-| Where the pair lives                       | Two new opt-in `BelongsTo` params, default `never`             | Single choke point, zero ripple: every other `BelongsTo` site is byte-for-byte unaffected.                                                                               |
-| Tag defaults vs. tagger defaults           | `unknown` on `BelongsToTag`, `never` on `BelongsTo`            | `unknown` keeps partial-application patterns matching regardless of what a concrete tag carries; `never` is the semantically correct "off" value for an actual relation. |
-| How the pair sits in the tag               | One **method** slot, `__belongsToDisc(key, map)`               | A method's parameters are the only bivariant position left, and both override directions have to type-check (B81). Properties allowed only the narrowing one.            |
-| `DiscMap` keying                           | Plain string keys, bound to `Ref`                              | Author-ergonomic; the mismatch-typo protection comes from the bound, not from matching the enum's nominal type directly.                                                 |
-| Recovering the real enum member            | `Extract<Base[DiscKey], Variant>` per branch, not the bare key | A string enum member is assignable to its own literal but not the reverse — the bare literal wouldn't share a nominal type with what application code compares against.  |
-| `Ref` kept as an explicit param            | Yes, alongside `DiscMap` (redundant with its values)           | Avoids restructuring every other `BelongsTo`-consuming site around deriving `Ref` from a map; the redundancy is bounded by `DiscMap`'s own bound.                        |
-| Multiple discriminated relations per model | Not handled (documented assumption)                            | Nothing in this codebase needs it; `DiscriminatedRelationKey` would infer a unioned key rather than compound correctly.                                                  |
+| Decision                                   | Choice                                                          | Why                                                                                                                                                                                               |
+| ------------------------------------------ | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Scope of the fix                           | Read/`Result` side only                                         | Discriminated-union narrowing is idiomatic on _values_, not on a _schema being authored_ — matching Prisma's own stance rather than inventing a bigger mechanism.                                 |
+| Where the pair lives                       | Two new opt-in `BelongsTo` params, default `never`              | Single choke point, zero ripple: every other `BelongsTo` site is byte-for-byte unaffected.                                                                                                        |
+| Tag defaults vs. tagger defaults           | `unknown` on `BelongsToTag`, `never` on `BelongsTo`             | `unknown` keeps partial-application patterns matching regardless of what a concrete tag carries; `never` is the semantically correct "off" value for an actual relation.                          |
+| How the pair sits in the tag               | One **method** slot, `__belongsToDisc(key, map)`                | A method's parameters are the only bivariant position left, and both override directions have to type-check (B81). Properties allowed only the narrowing one.                                     |
+| `DiscMap` keying                           | Plain string keys, bound to `Ref`                               | Author-ergonomic; the mismatch-typo protection comes from the bound, not from matching the enum's nominal type directly.                                                                          |
+| Recovering the real enum member            | `Extract<Base[DiscKey], Variant>` per branch, not the bare key  | A string enum member is assignable to its own literal but not the reverse — the bare literal wouldn't share a nominal type with what application code compares against.                           |
+| `Ref` kept as an explicit param            | Yes, alongside `DiscMap` (redundant with its values)            | Avoids restructuring every other `BelongsTo`-consuming site around deriving `Ref` from a map; the redundancy is bounded by `DiscMap`'s own bound.                                                 |
+| Multiple discriminated relations per model | Not handled (documented assumption)                             | Nothing in this codebase needs it; `DiscriminatedRelationKey` would infer a unioned key rather than compound correctly.                                                                           |
+| The inverse's arm (B105)                   | Derived at runtime intake from the owning side's `DiscMap`      | The artifact already holds the map. Deriving fixes existing artifacts without a regenerate, and leaves the metadata shape and the relay registration untouched.                                   |
+| Stamping several arm values (B105)         | One value is stamped; several are required, narrowed to the arm | Picking the "first" key would make a map's key order meaningful. Requiring the column only when it is ambiguous keeps the common case free and the rare case explicit (user decision 2026-09-27). |
 
 ## Edge cases
 

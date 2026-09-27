@@ -226,6 +226,96 @@ client.user.create({ data: a, stream: true }); // stream is bulk-only
 client.user.createMany({ data: a }); // bulk data must be an array
 ```
 
+### `createMany` at scale (B108, specified 2026-09-27)
+
+`compileCreateMany` compiles each element as its own create chain, so each
+element may carry nested writes. It sums the per-element counts as
+`(select count(*) from w0) + (select count(*) from w1) + …`. Measured at 5
+columns × N rows:
+
+| Rows  | Result                                                      |
+| ----- | ----------------------------------------------------------- |
+| 250   | 102 ms                                                      |
+| 1,000 | 363 ms                                                      |
+| 2,000 | 1,020 ms                                                    |
+| 4,000 | Postgres `stack depth limit exceeded`                       |
+| 6,000 | the client's `RangeError: Maximum call stack size exceeded` |
+
+Three causes, each fixed on its own:
+
+1. **Nesting.** `context.ts#joinFragments` folds a list with `reduce` into a
+   left-deep fragment tree: N parts become N levels of nesting, which the
+   driver's `stringify` and cosmo's `cache.ts` walk/render both recurse through.
+   The count sum is N levels deep in SQL as well. **Fix:** one flat fragment.
+   `joinFragments` builds a synthetic `TemplateStringsArray`
+   (`['', sep, …, sep, '']`, with `raw`) and calls `sql(strings, ...parts)`
+   once. That was probed against the fork: a 5,000-part fragment renders and
+   runs. The rendered text is byte-identical to today's, so no SQL pin moves.
+   The same fix covers every long `and`/`or`/`,`/`union all` list. A
+   70,000-entry `OR` (an overflow today) should then reach the driver's own
+   parameter-count error once it passes 65,535 parameters; the build pins which.
+   `mutate.ts`'s own `unions.reduce` (table overrides) goes flat the same way.
+   The count becomes one flat
+   `select sum(c) from (values ((select count(*) from w0)), …) v(c)`, because
+   Postgres's own set-operation tree is left-deep too: a flat 8,000-branch
+   `union all` still hits its stack limit, while a VALUES list and a 30,000-term
+   `OR`/`AND` do not (probed).
+2. **One CTE per row is slow to plan.** Even flat, 8,000 per-row CTEs took 20.9
+   s in Postgres. The same 8,000 rows as one
+   `insert … select … from
+   unnest(…)` took 52 ms. **Fix: the batch path.**
+   Elements that carry no nested writes and no i18n shadow columns, and whose
+   every column's write is `param(transform) + cast` (every family but
+   geometry/geography, which build `geoExpr`), compile as one insert per
+   **column set**:
+
+   ```sql
+   insert into "public"."items" ("a", "b", "j")
+   select u.c0::text, u.c1::integer, u.c2::jsonb
+   from unnest($1::text[], $2::text[], $3::text[]) as u(c0, c1, c2)
+   [on conflict do nothing]
+   returning *
+   ```
+
+   Each column ships as one `text[]` of the family's text form (the transform
+   `writeValue` already applies, then the driver's text serialization: ISO for a
+   `Date`, `String` for a bigint, `\x…` for bytes, `JSON.stringify` for json,
+   the array literal for a scalar list). It is cast back per column, which was
+   probed for jsonb, enum, bytea, `int[]`, timestamp, numeric and NULLs.
+   Elements that omit a column (to take its default) form their own column set:
+   one statement for each distinct set. cosmo-maintained columns (`UpdatedAt`,
+   `Version`) are the same expressions the per-row path writes, outside the
+   arrays. The insert CTE registers in `chain.writes` like any other, so
+   self-write images and the returned count work unchanged. The SQL text depends
+   on the column set alone, never on the row count: one prepared statement for
+   any batch size, where the per-row form gave one per distinct length.
+3. **The per-row path has no ceiling.** Elements that cannot batch keep the
+   per-row chain (nested writes, i18n rows, geometry). **Fix (user decision
+   2026-09-27): split, atomically.** Elements are chunked so that no statement
+   exceeds 65,535 bind parameters or `PER_ROW_CHUNK` elements (500 at
+   specification time, which keeps planning linear; the bench sets the final
+   value). The chunks run inside the caller's `$transaction` when there is one,
+   and otherwise inside one that `createMany` opens, so the call stays
+   all-or-nothing. The result is the sum of the chunks' counts. A batch-path
+   statement past the ceiling is impossible (it binds one array per column), so
+   only the per-row path chunks.
+
+The order of statements follows the order of first appearance (a column set's
+batch statement runs where its first element sits), which only matters for
+constraint timing, and deferred constraints see the whole call at commit.
+`skipDuplicates` rides every statement. The streamed form (`stream: true`) is
+unchanged: it is already a statement per row.
+
+Pins:
+
+- `mutate_test.ts` SQL for a batch column set, two column sets, a mixed batch +
+  per-row call, and the chunk boundary.
+- An e2e `createMany` of 50,000 rows with a count and a live subscription that
+  sees it (self-write images).
+- A mixed call with nested writes across a chunk boundary rolling back as one.
+- `bench/` gains `createMany` at 1k / 10k / 50k rows.
+- A `joinFragments` unit test at 100,000 parts.
+
 ## Decisions
 
 | Decision                | Choice                                                                                  | Why                                                                                                                                                                        |

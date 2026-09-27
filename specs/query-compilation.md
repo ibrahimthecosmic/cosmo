@@ -158,6 +158,51 @@ Query-level machinery composes into the same single statement:
 - **offset `paginate`** (`PaginatedResult`) includes `count(*) OVER ()` so
   data + total arrive together.
 
+### Logical blocks (B109, specified 2026-09-27)
+
+Contract (user decision 2026-09-27): **boolean algebra, with `{}` as true.** A
+condition object with nothing in it (`{}`, or only `undefined` members) means
+"no constraint", and the logical keys combine the way their identity elements
+say:
+
+| Spelling                                   | Means                                     | Before                                      |
+| ------------------------------------------ | ----------------------------------------- | ------------------------------------------- |
+| `where: {}`, `{ col: {} }`                 | true (every row)                          | same                                        |
+| `AND: []`, `AND: [{}]`                     | true                                      | same                                        |
+| `OR: []`                                   | **false** (no row), as in Prisma          | every row                                   |
+| `OR: [{}, x]`, `OR: [{ a: undefined }, x]` | **true**: an empty entry satisfies the OR | `x` alone                                   |
+| `NOT: {}`                                  | **false**                                 | every row                                   |
+| `{ col: { OR: [] } }`                      | false                                     | a raw `TypeError` (`Reduce of empty array`) |
+| `{ col: { NOT: {} } }`                     | false                                     | every row                                   |
+
+- **Compile:** `compileWhere`, the operator-level `compileOps`, and `having`'s
+  `agg.ts` logic each fold a block's parts into one of three results: a
+  fragment, `TRUE` (no constraint, the fragment `undefined` today) or `FALSE`
+  (the literal `false`). `OR` over parts: any `TRUE` makes it `TRUE`, `FALSE`
+  parts drop, and no parts left makes it `FALSE`. `AND` is the mirror. `NOT`
+  flips `TRUE`/`FALSE`. A `FALSE` at the top of a `where` compiles to
+  `where false`: one statement, no special case in the executor. Relation
+  filters (`some`/`every`/`none`) wrap their inner result as today.
+- **`NOT` takes one object**, which is its type (`WhereIn`, `Having`). An array
+  there compiled as an empty object (true), so `NOT: [a, b]` read as `NOT {}`.
+  It is now refused at the walker with a message naming both readings
+  (`NOT: { OR: [a, b] }` / `NOT: { AND: [a, b] }`). That is `errors.md`'s one
+  new refusal.
+- **Nothing else moves.** The footprint and level-3 extraction already skip
+  logical blocks (`footprint.ts#pinnedValues`), and a `false` query can only
+  over-invalidate. `joinFragments` no longer sees an empty list (B108 makes it
+  refuse one outright with an internal error, which is a compiler bug, never
+  user input).
+- **Breaking, in the changelog:** any caller relying on `OR: []` meaning every
+  row gets none. The access-control shape
+  (`OR: allowed.map((id) => ({ projectId: id }))`) was the reason to decide this
+  way.
+- **Docs:** `docs/from-prisma.md`'s `AND`/`OR`/`NOT` row becomes accurate ("same
+  semantics, `{}` is true"), and `errors.md` lists the `NOT`-array refusal.
+- **Pins:** the table as a `where_test.ts` block (SQL) and a `read_test.ts` step
+  against the ops fixture (row sets), plus `having` and a relation `some`
+  wrapping each shape.
+
 ### Writes: CTE chains
 
 - Singular `create` with nested writes: the root `INSERT … RETURNING` is a CTE;
@@ -169,6 +214,11 @@ Query-level machinery composes into the same single statement:
 - Bulk count-returning forms: one statement, `RETURNING` only the count.
 - Ordering within a chain follows FK dependency order, computed from metadata's
   relation graph at compile time.
+- Lists are flat. A joined list of any length (`joinFragments`: `and`, `or`,
+  `,`, `union all`) is one fragment, never a nest of pairs, and a count over N
+  CTEs is a VALUES sum, never an N-deep `+`. `createMany`'s batch path
+  (`mutations.md` "`createMany` at scale", B108) is the one bulk insert that is
+  not a chain per row.
 
 ### Enumerated exceptions (the closed list)
 

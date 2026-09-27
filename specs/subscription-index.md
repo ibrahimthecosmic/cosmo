@@ -87,6 +87,70 @@ Bypasses (return all regs, letting `matchChange` handle warning/degrading):
 
 The consumer path stays awaitless and SQL-free: routing is pure map walks.
 
+### Canonical keys (B106, specified 2026-09-27)
+
+A level-3 key has one job: two values Postgres `=` calls equal must get the same
+key. Unequal values may share a key, which only over-invalidates. The first
+version keyed by decode family, so the `string` family was `s:${value}` (byte
+equality). The differential probe of 2026-09-27 (a live
+`findMany({ where: { col: param } })`, then an insert Postgres calls equal)
+found seven column kinds where that fails, and each one is permanent staleness
+for live queries and the read cache:
+
+| Column                                 | Query value                 | What Postgres stores / streams      |
+| -------------------------------------- | --------------------------- | ----------------------------------- |
+| `char(4)`                              | `'ab'`                      | `'ab  '` (bpchar pads)              |
+| text with a nondeterministic collation | `'Ab'`                      | `'aB'`                              |
+| `time`                                 | `'12:00'`, `'12:00:00.000'` | `'12:00:00'`                        |
+| `timetz`                               | `'12:00+00'`                | `'12:00:00+00'`                     |
+| `real`                                 | `0.1000000001`, `16777217`  | `0.1`, `1.6777216e+07`              |
+| `uuid`                                 | unhyphenated, `{…}`         | canonical text                      |
+| `timestamp` (no tz), host not UTC      | a `Date`                    | parsed as host-local (`scalars.md`) |
+
+**The rule: a query value's key is the key of the text Postgres would print for
+the stored value it equals.** The wire side, both the replication image and a
+result row's join key, is already Postgres's own output text, so `normalizeEq`
+over a wire value is unchanged. Only the query-value side is rendered. That is
+what keeps an old relay compatible: the relay canonicalizes wire values with its
+own `normalizeEq`, whose output does not move, and an app's registration keys
+now simply agree with it more often. No wire field and no negotiation is needed.
+The rendering lives in `footprint.ts#normalizeEq`, keyed on `ColumnMeta.pgType`
+(which the relay's `WireColumnMeta` already ships), and it takes effect only on
+the query-value side, through a `side: 'query' | 'wire'` argument. The trie,
+`matchChange` and membership extraction pass `'wire'`, and `extractEquality` /
+`propagate` pass `'query'`.
+
+| `pgType`                                      | Query-value rendering                                                                                                                                                                                                                                                    | Doubt (no pin)                                                                                                                                                                                                                                                                  |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `character(n)`                                | strip trailing spaces, then right-pad with spaces to `n`. A value longer than `n` after stripping keys as-is: no stored value can equal it.                                                                                                                              | bare `bpchar` (it streams unpadded text with trailing spaces kept but compares without them, so the wire side would need changing too)                                                                                                                                          |
+| `time [(p)] without time zone`                | parse `^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?$` (hour ≤ 24, and `24` only as `24:00:00`), render `HH:MM:SS` plus `.` and the fraction with trailing zeros trimmed when non-zero: Postgres's output in every `DateStyle` (probed on `SQL, DMY`, `German`, `ISO`) | anything else Postgres also accepts (`'1200'`, `'12:00 PM'`, `allballs`, 7+ fraction digits, which Postgres rounds)                                                                                                                                                             |
+| `time [(p)] with time zone`                   | the same, plus an offset `Z` or `±HH[[:]MM[[:]SS]]`, rendered as Postgres does: `+00`, `+05:30`, `+00:00:30` (probed). Equality needs the same zone: `'12:00+00' = '14:00+02'` is false, so the offset is part of the key.                                               | as for `time`                                                                                                                                                                                                                                                                   |
+| `uuid`                                        | drop `{`/`}` and every `-`, require 32 hex digits, lowercase, re-hyphenate 8-4-4-4-12                                                                                                                                                                                    | not 32 hex digits after stripping                                                                                                                                                                                                                                               |
+| `real`                                        | none                                                                                                                                                                                                                                                                     | always. A query `number` reaches Postgres as its shortest decimal and is rounded to float4 there. `Math.fround` agrees except on exact float4 midpoints, where the two roundings can split, and float4 equality is too rare in a live `where` to earn a rule with a hole in it. |
+| `timestamp [(p)] without time zone`           | none                                                                                                                                                                                                                                                                     | always: the stream parses it through the instance's parsers, which may be host-local (`scalars.md` "Naive timestamps"), while the query value is UTC wall clock                                                                                                                 |
+| any column with `ColumnMeta.nondeterministic` | none                                                                                                                                                                                                                                                                     | always: `=` under the collation is not an equality of any text form                                                                                                                                                                                                             |
+
+Families not in the table keep today's keys. The probe showed varchar, text,
+numeric, int, int8, float8 (-0 included), bool, enum, domains over those, `date`
+and `timestamptz` agreeing, and citext never pins (it maps to `opaque`).
+
+**Nondeterministic collations need a new column fact.** `pull` reads
+`pg_attribute.attcollation` joined to `pg_collation.collisdeterministic`
+(probed: a column's own `COLLATE` and a domain's collation both surface there;
+the database default collation is always deterministic) and records
+`nondeterministic: true` in the pull cache. `generate` carries it into the
+artifact's `ColumnMeta`, so a new cosmo reports the old artifact as stale on
+`generate --check`. `cosmo verify` (B62) gains a drift row: a column
+nondeterministic in the database but not in the artifact. An old artifact keeps
+pinning such a column until it is regenerated, and verify is where that
+surfaces.
+
+Pins: a unit table in `footprint_test.ts` (every row above, both sides), and an
+e2e `canonical_test.ts` that replays the differential. It runs one live query
+and one cached read per row, inserts a value Postgres calls equal, and asserts
+both refreshed or evicted. Include a FULL-identity table, so update moves are
+covered, not just inserts.
+
 ## Shared refreshes
 
 ### The share group

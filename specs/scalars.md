@@ -250,6 +250,78 @@ client.payment.create({ data: { /* … */ amount: 19.99 } }); // writes are stri
 The assertions live in `tests/type-tests.ts`, exercised through the `Payment`
 model in `tests/models.ts`.
 
+### Naive timestamps (B107, specified 2026-09-27)
+
+A `timestamp without time zone` column carries a `Date` (decode family `date`).
+Until now its two directions disagreed:
+
+- **Writes and filters** send the `Date` through the driver's serializer,
+  `toISOString()`, as `$n::timestamp without time zone`. Postgres drops the
+  zone, so the stored wall clock is the `Date`'s **UTC** wall clock.
+- **Reads** go through the driver's parser for oid 1114,
+  `new Date('2024-01-01 00:00:00')`, and ECMAScript parses a date-time without
+  an offset as **host-local** time. The JSON transport does the same with
+  jsonb's `"2024-01-01T00:00:00"`, and so does the `ts` range flavor
+  (`decode.ts#timestampText` on a bound without an offset).
+
+On a host with `TZ=America/New_York`,
+`create({ data: { ts: new
+Date('2024-01-01T00:00:00Z') } })` stores
+`2024-01-01 00:00:00` and reads back `2024-01-01T05:00:00.000Z`. A
+`where: { ts: row.ts }` built from the value just read finds nothing, and a
+cursor over the column skips or repeats rows. CI only ever runs in UTC, where
+the two agree. `read_test.ts` pins the local reading, and `mutation_test.ts`
+compares a create with its re-read, never with its input.
+
+**Contract (user decision 2026-09-27): UTC wall clock both ways.** A naive
+timestamp's wall clock is the `Date`'s UTC wall clock, on every host, for every
+value cosmo reads or writes. Writes already do this. Reads change:
+
+- **Native transport:** `compile.ts#valueExpr` projects a column whose `pgType`
+  starts with `timestamp` and says `without time zone` as `<ref>::text`, beside
+  the `opaque`/`vector` precedent, and `valueDecoder` parses it as
+  `new Date(text.replace(' ', 'T') + 'Z')`. The driver's 1114 parser is never
+  reached, so the fix does not depend on who built the `Sql` instance. That
+  matters because a caller's own instance is supported (`client-lifecycle.md`)
+  and keeps the driver's local parser. The same holds for installing a `types`
+  override on cosmo-built instances: the relay treats any `types` entry as a
+  parser override and refuses matching (`relay-matching.md` "The one way parity
+  could break").
+- **JSON transport:** the decoder takes the column's `pgType` and appends `Z` to
+  a naive value. `timestamptz` text already carries its offset.
+- **Ranges:** the `ts` flavor appends `Z` to a bound without an offset.
+- **Every other place a naive value leaves the database through cosmo:**
+  mutation results, `groupBy` keys, `aggregate()` and relation-aggregate
+  `_min`/`_max` all reach the value through `valueExpr` / `aggregateValue`. The
+  build greps for `decode === 'date'` and checks each site.
+- `infinity`, `-infinity` and BC values already decode to an Invalid Date on
+  both transports. That is unchanged, and the build pins it.
+
+**What stays on the host's parser, and why that is sound.** The replication
+stream (and a relay's matching) parses naive values with the instance's parsers,
+which may be local. Level 2 compares wire text (cosmo-built instances) or two
+values from the same parser (a caller's instance), so it is consistent either
+way. Level 3 never pins a naive timestamp (`subscription-index.md` "Canonical
+keys"), because a query-side UTC key cannot be compared with a possibly-local
+stream value. A keyed refresh on a naive-timestamp primary key falls back to the
+full statement when the keys disagree, which the existing "not on this page"
+rule already does. `$raw` and `$execute` return the driver's own parse; that is
+the caller's configuration, and `docs/raw-sql.md` says so.
+
+**Breaking, in the changelog:** a non-UTC deployment reading naive timestamps
+sees every value move by its offset, to the value it wrote. Docs:
+`docs/typing.md` gets a "Naive timestamps" note (the UTC-wall-clock rule, and
+`timestamptz` as the recommended type for instants).
+
+**Pins:**
+
+- flip `read_test.ts` "naive ts" to `new Date('2026-03-01T10:00:00Z')`;
+- a round-trip step (write a `Date`, read it natively, read it through an
+  include, read it as a `tsrange` bound, filter by the read value, page a cursor
+  over it);
+- a CI step that runs that file under `TZ=America/New_York` on Node and on Deno.
+  The process zone cannot be changed mid-run portably, so it gets its own step.
+
 ## Decisions
 
 | Decision              | Choice                                                   | Why                                                                                                                                                                                                               |

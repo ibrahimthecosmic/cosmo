@@ -39,6 +39,22 @@ on a child write. Every escaping and float edge matched Postgres. The probes
 lived in a throwaway `probe/` directory and are gone. Each item below carries
 its repro.
 
+**Specified 2026-09-27** (each item's contract is in its owning spec, and the
+user decided B105, B107, B108 and B109). Build order, one branch per item, gated
+and merged in turn:
+
+1. **B104**: engine only.
+2. **B109**: the compiler's logic folding.
+3. **B108**: shares `joinFragments` with B109, so it goes after.
+4. **B107**: projection and decode.
+5. **B106**: key rendering, plus `pull`'s collation fact; it relies on B107's
+   "naive never pins".
+6. **B105**: the largest (intake, every join site, nested writes, types). Give
+   it its own session.
+
+B107 and B109 break current behavior and need changelog entries. Cut v0.12.0
+first, or ship them in it; that is the user's call when the builds land.
+
 ### B104 — destroying a live query whose refresh is queued crashes the process
 
 - **Seen:** the churn soak died on its first run with
@@ -64,6 +80,12 @@ its repro.
   Decide whether a refresh cancelled by its own destroy counts.
 - **Pin:** a unit test on `LiveEngine` with `concurrency: 1`, two marked
   queries, destroying the queued one: no rejection, no refresh statement.
+- **Spec:** `specs/subscriptions.md` Edge cases, "A subscription destroyed while
+  its refresh waits or runs" (specified 2026-09-27). It also covers the second
+  symptom found while specifying: an in-flight refresh destroyed after its
+  statement returned throws inside `settle` (`keepSet` →
+  `ShareGroup.supersetQuery()` on a group the member left), and the throw is
+  swallowed but counted in `refreshErrors`.
 
 ### B105 — the inverse of a polymorphic `BelongsTo` ignores the discriminator
 
@@ -97,6 +119,11 @@ its repro.
   `generate --check` staleness and the relay registration shape. Settle in the
   spec whether a `DiscMap` entry mapping two values to one model stamps the
   first value.
+- **Spec:** `specs/polymorphic-relations.md` "The inverse side" (specified
+  2026-09-27). The arm is derived at runtime intake from the owning side's
+  `DiscMap`, with no artifact change. User decision: one arm value is stamped,
+  several make the column required and narrowed to the arm. The type-level
+  `ArmValues` was verified by probe.
 
 ### B106 — the equality index disagrees with Postgres `=` for seven column kinds
 
@@ -127,16 +154,12 @@ its repro.
   nondeterministic collations aren't. `time` is also plain text, while Postgres
   parses. `number` is `Number()`, but a float4 param rounds on the server. uuid
   only lowercases.
-- **Fix:** canonicalize both sides per Postgres type. bpchar: strip trailing
-  spaces (`ColumnMeta.pgType` already says `character`). `time`/`timetz`: parse
-  to microseconds (plus the offset for timetz). float4: `Math.fround` on both
-  sides. uuid: strip braces and hyphens, then lowercase. For a column with a
-  nondeterministic collation, and for anything without a proven canonical form,
-  refuse to pin (`normalizeEq` → `undefined`, the family's existing doubt path).
-  That needs `pull` to record a column's collation when it isn't the default
-  deterministic one. It's a metadata field, so it rides the `generate` staleness
-  check. Pin the whole differential table as an e2e test (one live query and one
-  cached read per row).
+- **Fix (specified):** `specs/subscription-index.md` "Canonical keys". The query
+  value is rendered into the text Postgres prints for the stored value it
+  equals; the wire side is unchanged, so old relays stay compatible with no
+  protocol change. `real`, naive timestamps and nondeterministic collations
+  never pin, and bare `bpchar` never pins. `pull` records `nondeterministic`
+  from `pg_collation`.
 
 ### B107 — `timestamp without time zone` shifts by the host's offset on a round trip
 
@@ -155,13 +178,12 @@ its repro.
   input, so the asymmetry has no pin. The `ts` range flavor
   (`decode.ts#timestampText`) reads bounds the same local way. It's also one row
   of B106.
-- **Fix:** pick one convention and apply it both ways. UTC wall clock is the one
-  that makes a round trip exact on every host: read naive text as `…Z`, which
-  needs a parser override for oid 1114 (and 1115 for arrays) in the client's
-  `types`. `live.ts` parsers inherit the same table. Document the choice in
-  `scalars.md` and `docs/typing.md`. This is a breaking change for any non-UTC
-  deployment that has adapted to the current skew, so it goes in the changelog
-  and needs a user decision.
+- **Fix (specified):** `specs/scalars.md` "Naive timestamps". User decision: UTC
+  wall clock both ways. Naive columns project as `::text` and cosmo's decoder
+  reads them as UTC, on native and JSON transports and in `ts` range bounds.
+  This is not a driver parser override, which would miss a caller's own `Sql`
+  and would make the relay refuse matching. Breaking; changelog. A CI step runs
+  the round-trip file under `TZ=America/New_York`.
 
 ### B108 — `createMany` stops working at a few thousand rows
 
@@ -189,6 +211,12 @@ its repro.
   path for elements with nested writes, and split around Postgres's
   65,535-parameter ceiling, or refuse past it with a message that names the
   ceiling. Add sizes (1k/10k/50k) to the benches.
+- **Spec:** `specs/mutations.md` "`createMany` at scale" and
+  `query-compilation.md` (flat lists). Measured while specifying: even with a
+  flat count, 8,000 per-row CTEs take 20.9 s in Postgres, against 52 ms for one
+  `unnest` insert. So the fix is flat `joinFragments`, a batch `unnest` path per
+  column set, and the per-row path chunked (≤ 65,535 parameters, ≤ 500 elements)
+  inside one transaction (user decision: split atomically).
 
 ### B109 — empty logical branches match everything, and an operator-level `OR: []` crashes
 
@@ -222,6 +250,11 @@ its repro.
     `OR`, so it goes in the changelog.
 
 ## Relation aggregates (requested 2026-09-26)
+
+- **Spec:** `specs/query-compilation.md` "Logical blocks". User decision:
+  boolean algebra with `{}` as true. `OR: []` and `NOT: {}` are false, and an
+  `OR` holding an empty entry is true. An array under `NOT` (never typed) is
+  refused.
 
 ### B102 — a relation filter cannot test what its rows add up to (landed 2026-09-26)
 
