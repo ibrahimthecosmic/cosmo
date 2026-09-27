@@ -38,6 +38,12 @@ function rawRow(plan: RowPlan, next: () => number, depth = 0): Rec {
       for (const entry of propPlan.entries) raw[entry.alias] = '3';
       continue;
     }
+    if (propPlan.kind === 'aggregate') {
+      for (const relation of propPlan.relations) {
+        for (const entry of relation.entries) raw[entry.alias] = '3';
+      }
+      continue;
+    }
     if (propPlan.kind === 'row') {
       const nested = depth >= 2
         ? (propPlan.many ? [] : null)
