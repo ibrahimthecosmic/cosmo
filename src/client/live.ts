@@ -583,8 +583,16 @@ export class LiveEngine {
   private schedule(state: QueryState): void {
     state.timer = setTimeout(() => {
       state.timer = undefined;
-      void this.run(state);
+      this.launch(state);
     }, state.query.throttle);
+  }
+
+  /** Start a refresh with nothing awaiting it. `refresh()` never throws by
+   * contract; should an engine bug break that, the error reaches the
+   * subscription's `error` event (a destroyed one drops it) instead of
+   * surfacing as an unhandled rejection that exits the process. */
+  private launch(state: QueryState): void {
+    this.run(state).catch((error: Error) => state.query.transportError(error));
   }
 
   /** Refresh outside the throttle window (initial run, reload(), patch(),
@@ -615,7 +623,7 @@ export class LiveEngine {
     }
     state.pending.ask();
     if (state.running) return; // answered by the window after this refresh
-    void this.run(state);
+    this.launch(state);
   }
 
   /** The query is still registered (a leader destroyed mid-flight took its
@@ -736,6 +744,13 @@ export class LiveEngine {
     this.begin(state);
     if (this.active >= this.options.concurrency) {
       await new Promise<void>((resolve) => this.waiters.push(resolve));
+      // Destroyed while it queued (specs/subscriptions.md "A subscription
+      // destroyed while its refresh waits or runs"): the slot it was handed
+      // passes to the next in line, and nothing refreshes.
+      if (this.byId.get(state.query.id) !== state) {
+        this.waiters.shift()?.();
+        return;
+      }
     }
     this.active++;
     let ok = false;

@@ -43,7 +43,7 @@ its repro.
 user decided B105, B107, B108 and B109). Build order, one branch per item, gated
 and merged in turn:
 
-1. **B104**: engine only.
+1. **B104**: engine only. Landed 2026-09-27.
 2. **B109**: the compiler's logic folding.
 3. **B108**: shares `joinFragments` with B109, so it goes after.
 4. **B107**: projection and decode.
@@ -55,7 +55,7 @@ and merged in turn:
 B107 and B109 break current behavior and need changelog entries. Cut v0.12.0
 first, or ship them in it; that is the user's call when the builds land.
 
-### B104 — destroying a live query whose refresh is queued crashes the process
+### B104 — destroying a live query whose refresh is queued crashes the process (landed 2026-09-27)
 
 - **Seen:** the churn soak died on its first run with
   `TypeError: Cannot read
@@ -86,6 +86,22 @@ first, or ship them in it; that is the user's call when the builds land.
   statement returned throws inside `settle` (`keepSet` →
   `ShareGroup.supersetQuery()` on a group the member left), and the throw is
   swallowed but counted in `refreshErrors`.
+- **Landed:** `LiveEngine.run` re-checks `byId` after the slot wait and hands
+  the slot on to the next waiter. Both fire-and-forget sites go through
+  `launch()`, whose `.catch` routes an escaped error to `transportError` (a
+  destroyed subscription drops it). `BaseLive` checks `destroyed` after every
+  await that can precede dispatch or finish: a keyed statement that fell back,
+  the replica pick (the riders it took along end their ride as failed and
+  refresh in their own windows), a joined flight, and in `settle` both before
+  and after `compiled.finish`. The engine accessors stay non-null. Pins:
+  `tests/unit/live_engine_test.ts` (a destroyed waiter never refreshes and its
+  slot passes on; a throwing refresh reaches the query), e2e `live_test.ts` "a
+  subscription destroyed mid-refresh raises nothing (B104)" (the 40-query burst
+  under an `unhandledRejection` listener, a late joiner, after the statement,
+  inside an app resolver), a `replicas_test.ts` step (leader destroyed during
+  the LSN poll) and a `keyed_test.ts` step (destroyed during a keyed statement
+  that falls back). All four e2e steps fail on the old code: 32 unhandled
+  `causes` TypeErrors in the burst, and phantom `refreshErrors`.
 
 ### B105 — the inverse of a polymorphic `BelongsTo` ignores the discriminator
 

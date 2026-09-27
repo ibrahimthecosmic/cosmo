@@ -5,8 +5,9 @@
 // against the fork's transaction stream on a real Postgres, driven through
 // the full pipeline (pull → generate → createClient).
 import { test } from '../runtime.ts';
+import process from 'node:process';
 import postgres from 'postgres';
-import { createClient } from '../../src/mod.ts';
+import { createClient, type QueryEvent } from '../../src/mod.ts';
 import { cacheOf } from '../../src/client/cache.ts';
 import { sameValue } from './asserts.ts';
 import {
@@ -3474,6 +3475,240 @@ test('M4 live queries', async (t) => {
       await sleep(50);
       await sql.end();
       await admin.end();
+    },
+  );
+});
+
+test('live: a subscription destroyed mid-refresh raises nothing (B104)', async (t) => {
+  // specs/subscriptions.md "A subscription destroyed while its refresh waits
+  // or runs": queued behind the concurrency cap, joined to a statement in
+  // flight, after its statement returned, and inside its finish. None of
+  // them may throw, emit, or count as a refresh error — and an unhandled
+  // rejection exits the process on Deno and Node alike.
+  await withDatabase(
+    'live_destroy',
+    `${readFixtureSql()}\n${readSeedSql()}`,
+    async (url) => {
+      const { metadata, metadataPath } = await generateFixtureArtifacts(url);
+      const setup = await runCli([
+        'subscription-setup',
+        '--url',
+        url,
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
+
+      // Fired when a live statement returns, before its rows reach the
+      // subscription — the moment a socket-close teardown can land on.
+      let onLive: (() => void) | undefined;
+      // Fired inside the finish, by an app resolver.
+      let onResolve: (() => void) | undefined;
+      const custom = {
+        user: {
+          resolvers: {
+            totalFBFriends: {
+              resolve: (rows: { id: number }[]) => {
+                onResolve?.();
+                return rows.map((row) => row.id * 10);
+              },
+            },
+            mutualFriends: {
+              resolve: (rows: { id: number }[], args: { withUserId: number }) =>
+                rows.map((row) => row.id + args.withUserId),
+            },
+          },
+        },
+        place: {
+          expressions: {
+            distance: {
+              sql: (sql_: Loose, args: { from: unknown }) =>
+                sql_`ST_Distance(location, ST_SetSRID(ST_GeomFromGeoJSON(${
+                  JSON.stringify(args.from)
+                }), 4326)::geography)`,
+            },
+            nameLength: { sql: (sql_: Loose) => sql_`char_length(name)` },
+          },
+        },
+      };
+      const client: Loose = createClient({
+        cache: CACHE_OPTIONS,
+        connection: url,
+        metadata,
+        custom: custom as never,
+        defaultLang: 'en',
+        subscribe: { throttle: 20, selfWrite: false },
+        onQuery: (event: QueryEvent) => {
+          if (event.live) onLive?.();
+        },
+      });
+      const writer = postgres(url, { prepare: false });
+      const rejections: unknown[] = [];
+      const onRejection = (reason: unknown) => void rejections.push(reason);
+      process.on('unhandledRejection', onRejection);
+      const metrics = () => ({ ...client.$metrics().live });
+      /** Wait for `flag()`, then let whatever was in flight land. */
+      const until = async (flag: () => boolean, what: string) => {
+        for (let i = 0; i < 400 && !flag(); i++) await sleep(25);
+        assert(flag(), `timed out waiting for ${what}`);
+        await sleep(150);
+      };
+
+      try {
+        await t.step('a burst destroyed together', async () => {
+          // Forty distinct queries, so forty statements: eight take the
+          // default concurrency slots and thirty-two queue for one.
+          const burst = Array.from(
+            { length: 40 },
+            (_, i) =>
+              watch(
+                client.label.findMany({
+                  where: { id: { gt: -1 - i } },
+                  subscribe: true,
+                }),
+                `burst-${i}`,
+              ),
+          );
+          await Promise.all(burst.map((w) => w.seen('data')));
+          for (let i = 0; i < 400; i++) {
+            const [{ n }] = await writer<{ n: number }[]>`
+              select count(*)::int as n from pg_stat_replication
+              where state = 'streaming'
+            `;
+            if (n > 0) break;
+            await sleep(25);
+          }
+          const before = metrics();
+          let returned = 0;
+          onLive = () => {
+            if (returned++ === 0) { for (const w of burst) w.sub.destroy(); }
+          };
+          await writer`insert into labels (name) values ('burst')`;
+          await until(() => returned > 0, 'the burst to refresh');
+          onLive = undefined;
+          const after = metrics();
+          assert(
+            after.refreshes - before.refreshes <= 8,
+            `only the refreshes holding a slot ran: ${
+              after.refreshes - before.refreshes
+            }`,
+          );
+          assert(
+            after.refreshErrors === before.refreshErrors,
+            'a refresh cut short by its own destroy is not an error',
+          );
+          assert(
+            burst.every((w) => w.count('error') === 0),
+            'nothing reached a subscriber',
+          );
+          assert(rejections.length === 0, `unhandled: ${rejections}`);
+        });
+
+        await t.step('a late joiner destroyed while it waits', async () => {
+          const lead = watch(
+            client.label.findMany({ orderBy: { id: 'asc' }, subscribe: true }),
+            'lead',
+          );
+          const joiner = watch(
+            client.label.findMany({ orderBy: { id: 'asc' }, subscribe: true }),
+            'joiner',
+          );
+          await Promise.all([lead.seen('data'), joiner.seen('data')]);
+          const before = metrics();
+          const leadData = lead.count('data');
+          const joinerData = joiner.count('data');
+          // The lead's statement is still the group's flight: the joiner's
+          // refresh attaches to it, then the joiner goes.
+          onLive = () => {
+            onLive = undefined;
+            joiner.sub.reload();
+            joiner.sub.destroy();
+          };
+          lead.sub.reload();
+          await lead.atLeast('data', leadData + 1);
+          await sleep(100);
+          const after = metrics();
+          assert(after.rides - before.rides === 1, 'the joiner joined');
+          assert(after.refreshes - before.refreshes === 1, 'one statement');
+          assert(
+            after.refreshErrors === before.refreshErrors,
+            'and no error',
+          );
+          assert(
+            joiner.count('data') === joinerData &&
+              joiner.count('error') === 0,
+            'the joiner emitted nothing',
+          );
+          lead.sub.destroy();
+          assert(rejections.length === 0, `unhandled: ${rejections}`);
+        });
+
+        await t.step('destroyed after its statement returned', async () => {
+          const w = watch(
+            client.label.findMany({
+              where: { name: { startsWith: 'b' } },
+              subscribe: true,
+            }),
+            'returned',
+          );
+          await w.seen('data');
+          const before = metrics();
+          let fired = false;
+          onLive = () => {
+            onLive = undefined;
+            fired = true;
+            w.sub.destroy();
+          };
+          w.sub.reload();
+          await until(() => fired, 'the statement');
+          const after = metrics();
+          assert(after.refreshes - before.refreshes === 1, 'it was issued');
+          assert(
+            after.refreshErrors === before.refreshErrors,
+            'its rows were dropped, not failed on',
+          );
+          assert(
+            w.count('data') === 1 && w.count('error') === 0,
+            'nothing emitted',
+          );
+          assert(rejections.length === 0, `unhandled: ${rejections}`);
+        });
+
+        await t.step('destroyed while its finish runs', async () => {
+          const w = watch(
+            client.user.findMany({
+              select: { id: true, totalFBFriends: true },
+              subscribe: true,
+            }),
+            'finish',
+          );
+          await w.seen('data');
+          const before = metrics();
+          let fired = false;
+          onResolve = () => {
+            onResolve = undefined;
+            fired = true;
+            w.sub.destroy();
+          };
+          w.sub.reload();
+          await until(() => fired, 'the resolver');
+          const after = metrics();
+          assert(
+            after.refreshErrors === before.refreshErrors,
+            'the projection never ran for it',
+          );
+          assert(
+            w.count('data') === 1 && w.count('error') === 0,
+            'nothing emitted',
+          );
+          assert(rejections.length === 0, `unhandled: ${rejections}`);
+        });
+      } finally {
+        process.off('unhandledRejection', onRejection);
+        for (const sub of watched) sub.destroy();
+        await client.$disconnect();
+        await writer.end();
+      }
     },
   );
 });

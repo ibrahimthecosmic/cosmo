@@ -533,6 +533,10 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     if (plan !== undefined) {
       const outcome = await this.runKeyed(plan, settled);
       if (outcome !== 'fallback') return outcome;
+      // Destroyed while the keyed statement ran: its group is left and its
+      // marks are gone (specs/subscriptions.md "A subscription destroyed
+      // while its refresh waits or runs").
+      if (this.destroyed) return false;
     }
     const group = this.group;
     const flight = group.inflight;
@@ -560,6 +564,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const node = core.readers === undefined
       ? null
       : await core.readers.pickFor(this.readBarrier(riders));
+    if (this.destroyed) {
+      // Nothing was issued: each rider refreshes in a window of its own.
+      for (const rider of riders) engine.endRide(rider.id, false);
+      return false;
+    }
     const mode: CompileMode = count ? 'run' : 'slim';
     let compiled: CompiledRefresh;
     let issued: InFlight;
@@ -823,6 +832,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const epoch = this.epoch;
     try {
       const delivered = await flight.delivered;
+      if (this.destroyed) return false;
       // A joinable flight always carries the total — covered() refuses a
       // count-less one to a paginated member, and a leader without a total
       // to reuse always counts — so its result reflects everything its
@@ -870,6 +880,10 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     copy: boolean,
     settled: () => boolean,
   ): Promise<void> {
+    // Destroyed before or during the finish: no decode, no app resolver and
+    // no projection for a subscription nobody reads — its share group, which
+    // the projection consults, no longer has it.
+    if (this.destroyed) return;
     if (
       !this.live.emitUnchanged && delivered.hash !== null &&
       delivered.hash === this.lastRaw
@@ -877,10 +891,9 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       this.live.core.counters.live.suppressed++;
       return;
     }
-    const payload = this.projectPayload(
-      await compiled.finish(delivered.raw, copy),
-    );
-    if (!this.destroyed) this.emitData(payload, settled(), delivered.hash);
+    const rows = await compiled.finish(delivered.raw, copy);
+    if (this.destroyed) return;
+    this.emitData(this.projectPayload(rows), settled(), delivered.hash);
     this.retain(delivered.raw[0]);
   }
 
