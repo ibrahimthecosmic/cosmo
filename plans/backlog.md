@@ -234,7 +234,7 @@ first, or ship them in it; that is the user's call when the builds land.
   column set, and the per-row path chunked (≤ 65,535 parameters, ≤ 500 elements)
   inside one transaction (user decision: split atomically).
 
-### B109 — empty logical branches match everything, and an operator-level `OR: []` crashes
+### B109 — empty logical branches match everything, and an operator-level `OR: []` crashes (landed 2026-09-27)
 
 - **Seen** (the ops probe, nine rows, one NULL):
   - `where: { OR: [] }` returns every row. Prisma returns none, and
@@ -264,13 +264,24 @@ first, or ship them in it; that is the user's call when the builds land.
   - Fix the `from-prisma.md` row and pin all four shapes in `where_test.ts` /
     `read_test.ts`. This changes results for any caller relying on today's empty
     `OR`, so it goes in the changelog.
-
-## Relation aggregates (requested 2026-09-26)
-
 - **Spec:** `specs/query-compilation.md` "Logical blocks". User decision:
   boolean algebra with `{}` as true. `OR: []` and `NOT: {}` are false, and an
   `OR` holding an empty entry is true. An array under `NOT` (never typed) is
   refused.
+- **Landed:** `context.ts` gained the three-valued `Term` (a fragment,
+  `undefined` for true, `FALSE`) with `foldLogic` / `conjunction` / `negateTerm`
+  / `termClause`. `compileWhere`, the operator-level `compileOps`, the JSON
+  operators and `having` (`agg.ts`) each fold through them, and a false block at
+  the top compiles to the literal `false` (`where false`, `having false`).
+  Relation filters wrap it unchanged (`exists (… and false)`). `NOT` given an
+  array is refused at all four sites (`refuseNotArray`, a new row in
+  `errors.md`). Pins: `where_test.ts` (the spec's table, the operator and JSON
+  forms, `some`/`every` wrapping, the refusal), `agg_test.ts` (`having`), and a
+  `read_test.ts` step "where: empty logical blocks" (row sets, `count`,
+  `groupBy`). `from-prisma.md` and the changelog ("Breaking: empty logical
+  blocks") updated.
+
+## Relation aggregates (requested 2026-09-26)
 
 ### B102 — a relation filter cannot test what its rows add up to (landed 2026-09-26)
 

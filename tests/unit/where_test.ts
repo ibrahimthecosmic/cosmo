@@ -3,7 +3,14 @@
 // driver's own serializer (tests/unit/util.ts#render), so a pin here is the
 // statement the wire would carry.
 import { test } from '../runtime.ts';
-import { assertSql, assertThrowsMessage, ctx, model, sql } from './util.ts';
+import {
+  assertEq,
+  assertSql,
+  assertThrowsMessage,
+  ctx,
+  model,
+  sql,
+} from './util.ts';
 import {
   arrayLiteral,
   compileValueCondition,
@@ -117,6 +124,139 @@ test('where: logical closers nest and parenthesize', () => {
     [true, 1, 2],
     'AND over OR',
   );
+});
+
+// specs/query-compilation.md "Logical blocks" (B109): boolean algebra with
+// `{}` as true. `undefined` from compileWhere is TRUE (no clause).
+test('where: logical blocks fold by boolean algebra', () => {
+  const clause = (where: Rec) => {
+    const c = ctx();
+    return compileWhere(c, newScope(c, model('user')), where, ['where']);
+  };
+  for (
+    const [where, label] of [
+      [{}, 'where {}'],
+      [{ AND: [] }, 'AND []'],
+      [{ AND: [{}] }, 'AND [{}]'],
+      [{ OR: [{}, { name: 'a' }] }, 'OR with an empty entry'],
+      [{ OR: [{ name: undefined }, { name: 'a' }] }, 'OR with an undefined'],
+      [{ NOT: { OR: [] } }, 'NOT of false'],
+      [{ OR: { AND: [] } }, 'OR over one true object'],
+    ] as [Rec, string][]
+  ) {
+    assertEq(clause(where), undefined, label);
+  }
+  for (
+    const [where, label] of [
+      [{ OR: [] }, 'OR []'],
+      [{ NOT: {} }, 'NOT {}'],
+      [{ AND: [{ OR: [] }, { name: 'a' }] }, 'AND absorbs a false'],
+      [{ name: 'a', OR: [] }, 'a false entry beside a field'],
+      [{ OR: [{ OR: [] }, { NOT: {} }] }, 'OR of falses'],
+    ] as [Rec, string][]
+  ) {
+    assertSql(clause(where)!, 'false', [], label);
+  }
+  assertSql(
+    whereSql('user', { OR: [{ OR: [] }, { name: 'a' }] }),
+    '("t0"."name" = $1)',
+    ['a'],
+    'a false part drops out of an OR',
+  );
+  assertSql(
+    whereSql('user', { AND: [{}, { name: 'a' }] }),
+    '("t0"."name" = $1)',
+    ['a'],
+    'a true part drops out of an AND',
+  );
+});
+
+test('where: operator-level logical blocks follow the same algebra', () => {
+  assertSql(
+    whereSql('user', { name: { OR: [] } }),
+    'false',
+    [],
+    'operator OR []',
+  );
+  assertSql(
+    whereSql('user', { name: { NOT: {} } }),
+    'false',
+    [],
+    'operator NOT {}',
+  );
+  assertSql(
+    whereSql('user', { name: {} }),
+    'true',
+    [],
+    'an empty operator object',
+  );
+  assertSql(
+    whereSql('user', { name: { OR: [{}, { eq: 'a' }] } }),
+    'true',
+    [],
+    'operator OR with an empty entry',
+  );
+  assertSql(
+    whereSql('user', { name: { OR: [{ OR: [] }, { eq: 'a' }] } }),
+    '("t0"."name" = $1)',
+    ['a'],
+    'operator OR drops a false part',
+  );
+  assertSql(
+    whereSql('user', { name: { eq: 'a', NOT: { OR: [] } } }),
+    '"t0"."name" = $1',
+    ['a'],
+    'operator NOT of false is true',
+  );
+  assertSql(
+    whereSql('user', { profile: { OR: [] } }),
+    'false',
+    [],
+    'JSON OR []',
+  );
+  assertSql(
+    whereSql('user', { profile: { NOT: {}, isNull: false } }),
+    'false',
+    [],
+    'JSON NOT {}',
+  );
+  assertSql(
+    whereSql('user', { profile: {} }),
+    'true',
+    [],
+    'an empty JSON operator object',
+  );
+});
+
+test('where: relation filters wrap a false or true inner block', () => {
+  assertSql(
+    whereSql('user', { posts: { some: { OR: [] } } }),
+    'exists (select 1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and "t1"."deleted_at" is null and false)',
+    [],
+    'some over OR []',
+  );
+  assertSql(
+    whereSql('user', { posts: { every: { NOT: {} } } }),
+    'not exists (select 1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and "t1"."deleted_at" is null and not (false))',
+    [],
+    'every over NOT {}',
+  );
+});
+
+test('where: NOT takes one object, never an array', () => {
+  for (
+    const [where, at] of [
+      [{ NOT: [{ name: 'a' }, { name: 'b' }] }, 'where.NOT'],
+      [{ name: { NOT: [{ eq: 'a' }] } }, 'where.name.NOT'],
+      [{ profile: { NOT: [] } }, 'where.profile.NOT'],
+    ] as [Rec, string][]
+  ) {
+    assertThrowsMessage(
+      () => whereSql('user', where),
+      `\`${at}\` takes one condition object, got an array — for "none of these" write NOT: { OR: [a, b] }`,
+      at,
+    );
+  }
 });
 
 test('where: isNull operator in both directions', () => {

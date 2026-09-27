@@ -41,6 +41,25 @@
   aggregated column. See `docs/from-prisma.md` and
   `specs/relation-aggregates.md`.
 
+### Breaking: empty logical blocks
+
+Logical blocks follow boolean algebra, with an empty condition object (`{}`, or
+only `undefined` members) meaning "no constraint" (B109,
+`specs/query-compilation.md` "Logical blocks").
+
+- **`OR: []` matches no row**, as in Prisma. It used to match every row, so the
+  access-control shape `where: { OR: allowed.map((id) => ({ projectId: id })) }`
+  returned the whole table when nothing was allowed.
+- **An `OR` with an empty entry matches every row**: `OR: [{}, x]` used to mean
+  `x` alone.
+- **`NOT: {}` matches no row**; it used to match every row.
+- The operator-level forms (`{ col: { OR: [] } }`, `{ col: { NOT: {} } }`) and
+  `having` follow the same rules. `{ col: { OR: [] } }` used to throw a raw
+  `TypeError` (`Reduce of empty array with no initial value`).
+- **`NOT` takes one object**, as its type says. An array there compiled as `{}`,
+  so `NOT: [a, b]` read as `NOT {}`; it is now refused, naming
+  `NOT: { OR: [a, b] }` and `NOT: { AND: [a, b] }`.
+
 ### Fixed
 
 - A relation `_count` filter with two operators (`{ gt: 2, lt: 9 }`) ran its

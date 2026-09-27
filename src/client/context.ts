@@ -619,6 +619,69 @@ export function allOf(ctx: Ctx, preds: Fragment[]): Fragment | undefined {
   return joinFragments(ctx, preds, ' and ');
 }
 
+// ---------------------- logical blocks ----------------------
+
+/** A condition block that holds for no row (specs/query-compilation.md
+ * "Logical blocks"). */
+export const FALSE: unique symbol = Symbol('cosmo.false');
+
+/** A condition block's compiled truth: a fragment, `undefined` for TRUE (no
+ * constraint — the caller skips the clause) or FALSE. */
+export type Term = Fragment | undefined | typeof FALSE;
+
+/** Fold an `AND`/`OR` block's parts by boolean algebra: the absorbing
+ * element (FALSE for AND, TRUE for OR) wins outright, the identity drops,
+ * and no parts left is the identity — so `OR: []` is FALSE and
+ * `OR: [{}, x]` is TRUE. */
+export function foldLogic(
+  ctx: Ctx,
+  key: 'AND' | 'OR',
+  parts: readonly Term[],
+): Term {
+  const absorbing = key === 'AND' ? FALSE : undefined;
+  const identity = key === 'AND' ? undefined : FALSE;
+  const kept: Fragment[] = [];
+  for (const part of parts) {
+    if (part === absorbing) return absorbing;
+    if (part !== identity) kept.push(part as Fragment);
+  }
+  if (kept.length === 0) return identity;
+  return ctx.sql`(${
+    joinFragments(ctx, kept, key === 'AND' ? ' and ' : ' or ')
+  })`;
+}
+
+/** A block's own entries, ANDed bare (no parentheses): TRUE entries drop,
+ * one FALSE makes the block FALSE. */
+export function conjunction(ctx: Ctx, terms: readonly Term[]): Term {
+  if (terms.includes(FALSE)) return FALSE;
+  return allOf(ctx, terms.filter((term) => term !== undefined) as Fragment[]);
+}
+
+/** `NOT` over a block: TRUE and FALSE swap, a fragment is negated. */
+export function negateTerm(ctx: Ctx, term: Term): Term {
+  if (term === undefined) return FALSE;
+  if (term === FALSE) return undefined;
+  return ctx.sql`not (${term})`;
+}
+
+/** A term as a clause: FALSE is the literal `false`, TRUE stays undefined. */
+export function termClause(ctx: Ctx, term: Term): Fragment | undefined {
+  return term === FALSE ? ctx.sql`false` : term;
+}
+
+/** `NOT` takes one condition object. An array there used to compile as an
+ * empty object, so `NOT: [a, b]` read as `NOT {}`; either reading the caller
+ * meant has its own spelling. */
+export function refuseNotArray(model: string, at: Path, value: unknown): void {
+  if (!Array.isArray(value)) return;
+  throw new CosmoError(
+    `cosmo: ${model}: \`${
+      showPath(at)
+    }\` takes one condition object, got an array — for "none of these" write NOT: { OR: [a, b] }, for "not all of these" NOT: { AND: [a, b] } (specs/query-compilation.md "Logical blocks")`,
+  );
+}
+
 // ---------------------- wrong-input messages ----------------------
 
 /** How a rejected value is named in a message: the value itself when it is
