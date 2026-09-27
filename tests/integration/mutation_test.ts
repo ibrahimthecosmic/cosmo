@@ -23,6 +23,7 @@ import {
 } from './util.ts';
 import { join } from 'node:path';
 import { assertSame, assertThrows, sameValue, show } from './asserts.ts';
+import { PER_ROW_CHUNK } from '../../src/client/mutate.ts';
 
 // The generated Models type only exists inside the scratch project dir, so
 // the runtime suite drives the client untyped — the type layer has its own
@@ -684,6 +685,325 @@ test('M3 mutations', async (t) => {
         );
         assert(skipped === 1, `skipDuplicates counted ${skipped}`);
       });
+
+      // specs/mutations.md "`createMany` at scale" (B108).
+      await t.step(
+        'createMany at scale: the batch path writes what create writes',
+        async () => {
+          // Each model's rows go through createMany (a batch insert per
+          // column set, one statement) and then one `create` at a time; the
+          // two re-reads agree column for column.
+          const differential = async (
+            model: string,
+            rows: Loose[],
+            vary: (row: Loose, index: number) => Loose,
+            key: string,
+            drop: string[],
+          ) => {
+            const read = async (values: unknown[]) =>
+              (await client[model].findMany({
+                where: { [key]: { in: values } },
+                orderBy: { [key]: 'asc' },
+              })).map((row: Loose) => {
+                const out = { ...row };
+                for (const prop of [key, ...drop]) delete out[prop];
+                return out;
+              });
+            const counted = await one(() =>
+              client[model].createMany({ data: rows })
+            );
+            assert(counted === rows.length, `${model}: counted ${counted}`);
+            const varied = rows.map(vary);
+            for (const row of varied) await client[model].create({ data: row });
+            const batched = await read(rows.map((row) => row[key]));
+            const single = await read(varied.map((row) => row[key]));
+            assert(batched.length === rows.length, `${model}: rows back`);
+            assertSame(batched, single, `${model}: batch vs create`);
+          };
+          const localTs = new Date('2026-06-01T09:15:00.123Z');
+          await differential(
+            'payment',
+            [
+              {
+                id: '00000000-0000-0000-0000-000000b1a001',
+                userId: 1,
+                amount: '12.340',
+                fee: 9007199254740995n,
+                receipt: Uint8Array.from([0, 92, 34, 255]),
+                processingTime: '1 day 02:03:04',
+                settlesAt: '12:00:00',
+                settlesAtTz: '12:00:00+02',
+                paidOn: new Date('2026-06-01T00:00:00Z'),
+                localTs,
+                isTest: true,
+                status: 'disputed',
+              },
+              {
+                id: '00000000-0000-0000-0000-000000b1a002',
+                userId: null,
+                amount: '-0.5',
+                fee: -1n,
+                receipt: null,
+                processingTime: '00:00:01',
+                settlesAt: '23:59:59.999999',
+                settlesAtTz: null,
+                paidOn: new Date('1999-12-31T00:00:00Z'),
+                localTs: new Date('1970-01-01T00:00:00Z'),
+                isTest: false,
+                status: 'disputed',
+              },
+              // Omits the optional columns: its own column set.
+              {
+                id: '00000000-0000-0000-0000-000000b1a003',
+                amount: '1',
+                fee: 0n,
+                processingTime: '00:00:00',
+                settlesAt: '00:00',
+                paidOn: new Date('2026-01-01T00:00:00Z'),
+                localTs,
+                status: 'disputed',
+              },
+            ],
+            (row) => ({ ...row, id: row.id.replace('b1a', 'b1b') }),
+            'id',
+            [],
+          );
+          const day = (iso: string) => new Date(`${iso}T00:00:00Z`);
+          // Bookings have no unique column: both passes are read back by
+          // insertion order, past the highest id before them.
+          const sinceBooking = (await client.booking.aggregate({
+            _max: { id: true },
+          }))._max.id;
+          const bookings: Loose[] = [
+            {
+              userId: 1,
+              period: { lower: day('2026-07-01'), upper: null, bounds: '[)' },
+              seats: { empty: true },
+              price: { lower: '1.5', upper: '2', bounds: '[]' },
+              stay: {
+                lower: day('2026-07-01'),
+                upper: day('2026-07-05'),
+                bounds: '[)',
+              },
+              ticketBlock: { lower: 1n, upper: 5n, bounds: '[)' },
+              localWindow: {
+                lower: new Date('2026-07-01T10:00:00Z'),
+                upper: new Date('2026-07-01T12:00:00Z'),
+                bounds: '[)',
+              },
+            },
+            {
+              userId: 2,
+              period: {
+                lower: null,
+                upper: new Date('2026-07-01T10:00:00.5Z'),
+                bounds: '(]',
+              },
+              seats: { lower: 1, upper: 3, bounds: '[]' },
+              price: null,
+              stay: { lower: day('2026-01-01'), upper: null, bounds: '[)' },
+              ticketBlock: { empty: true },
+              localWindow: { empty: true },
+            },
+          ];
+          assert(
+            (await one(() => client.booking.createMany({ data: bookings }))) ===
+              2,
+            'booking: counted',
+          );
+          for (const row of bookings) {
+            await client.booking.create({ data: row });
+          }
+          const booked = (await client.booking.findMany({
+            where: { id: { gt: sinceBooking } },
+            orderBy: { id: 'asc' },
+          })).map((row: Loose) => {
+            const out = { ...row };
+            delete out.id;
+            return out;
+          });
+          assert(booked.length === 4, `booking rows ${booked.length}`);
+          assertSame(
+            booked.slice(0, 2),
+            booked.slice(2),
+            'booking: batch vs create',
+          );
+          await differential(
+            'user',
+            [
+              {
+                name: 'B108 "q" \\',
+                email: 'b108-1@example.com',
+                tags: ['a', 'b,c', 'd"e', '{}', 'NULL'],
+                scores: [1, null, -7],
+                bigScores: [9007199254740995n],
+                flags: [true, false],
+                ratio: 0.1,
+                tiny: -3,
+                approx: 0.25,
+                settings: { s: 'x"\\y', n: 1.5, a: [null, { b: 'c' }] },
+                plainJson: [1, 'two'],
+                nickname: 'nick',
+                countryCode: 'US',
+                balance: '12.34',
+                legacyTimes: '{"2026-01-01 00:00:00+00"}',
+                createdAt: new Date('2026-02-03T04:05:06.789Z'),
+              },
+              {
+                name: '',
+                email: 'b108-2@example.com',
+                tags: [],
+                scores: null,
+                bigScores: null,
+                flags: null,
+                ratio: null,
+                tiny: null,
+                approx: null,
+                settings: 'a JSON string',
+                plainJson: null,
+                nickname: null,
+                countryCode: null,
+                balance: null,
+                legacyTimes: null,
+                createdAt: new Date('1970-01-01T00:00:00Z'),
+              },
+            ],
+            (row) => ({ ...row, email: row.email.replace('b108', 'b108v') }),
+            'email',
+            ['id', 'updatedAt'],
+          );
+          await differential(
+            'document',
+            [
+              {
+                userId: 1,
+                handle: 'B108-Doc',
+                path: 'a.b_c',
+                aliases: '{x,"y z"}',
+                embedding: [1, 2.5, -3],
+                anyVec: [0.1],
+              },
+              {
+                userId: null,
+                handle: 'b108-other',
+                path: 'top',
+                aliases: null,
+                embedding: null,
+                anyVec: [1, 2, 3, 4],
+              },
+            ],
+            (row) => ({ ...row, handle: `${row.handle}-v` }),
+            'handle',
+            ['id'],
+          );
+        },
+      );
+
+      await t.step(
+        'createMany at scale: per-row elements chunk atomically',
+        async () => {
+          const comment = (content: string, userId = 1) => ({
+            content,
+            User: { connect: { where: { id: userId } } },
+            Article: { connect: { where: { id: 1 } } },
+          });
+          const batch = (prefix: string, length: number) =>
+            Array.from({ length }, (_, index) => comment(`${prefix}${index}`));
+          const counted = (prefix: string) =>
+            client.comment.count({
+              where: { content: { startsWith: prefix } },
+            });
+
+          // PER_ROW_CHUNK + 1 elements with nested writes, plus batch rows:
+          // two statements inside one transaction of the call's own.
+          const before = statements;
+          const mixed = await client.comment.createMany({
+            data: [
+              ...batch('b108-chunk-', PER_ROW_CHUNK + 1),
+              { content: 'b108-chunk-flat', userId: 2, articleId: 1 },
+            ],
+          });
+          assert(mixed === PER_ROW_CHUNK + 2, `chunked count ${mixed}`);
+          assert(
+            statements - before === 4,
+            `begin + two slices + commit (saw ${statements - before})`,
+          );
+          assert(
+            (await counted('b108-chunk-')) === PER_ROW_CHUNK + 2,
+            'every row landed',
+          );
+
+          // A failure in the second slice rolls the first back with it.
+          await assertThrows(
+            () =>
+              client.comment.createMany({
+                data: [
+                  ...batch('b108-rb-', PER_ROW_CHUNK),
+                  comment('b108-rb-last', 999_999),
+                ],
+              }),
+            'matched no row',
+            'second slice fails',
+          );
+          assert((await counted('b108-rb-')) === 0, 'rolled back as one');
+
+          // Inside a caller's transaction the slices ride it: its rollback
+          // takes them too, and nothing opens a nested BEGIN.
+          await assertThrows(
+            () =>
+              client.$transaction(async (tx: Loose) => {
+                const n = await tx.comment.createMany({
+                  data: batch('b108-tx-', PER_ROW_CHUNK + 1),
+                });
+                assert(n === PER_ROW_CHUNK + 1, `in-transaction count ${n}`);
+                throw new Error('b108 abort');
+              }),
+            'b108 abort',
+            'caller rollback',
+          );
+          assert((await counted('b108-tx-')) === 0, 'caller rolled back');
+          const [adopted] = await client.$transaction([
+            client.comment.createMany({
+              data: batch('b108-adopt-', PER_ROW_CHUNK + 1),
+            }),
+          ]);
+          assert(
+            adopted === PER_ROW_CHUNK + 1,
+            `batch $transaction ${adopted}`,
+          );
+
+          // toSQL describes the first slice's statement.
+          const described = client.comment.createMany({
+            data: batch('b108-sql-', PER_ROW_CHUNK + 1),
+          }).toSQL();
+          assert(
+            described.params.includes('b108-sql-0') &&
+              !described.params.includes(`b108-sql-${PER_ROW_CHUNK}`),
+            'first slice only',
+          );
+          // A long logical list is flat in JS and in SQL: 10,000 `OR`
+          // entries run (the old fold overflowed at 5,000), and 70,000 (past
+          // the parameter ceiling) meet the driver's own refusal instead of a
+          // stack overflow.
+          const ors = (length: number) =>
+            Array.from(
+              { length },
+              (_, index) => ({ content: `b108-or-${index}` }),
+            );
+          assert(
+            (await client.comment.count({ where: { OR: ors(10_000) } })) === 0,
+            '10,000 OR entries',
+          );
+          await assertThrows(
+            () => client.comment.count({ where: { OR: ors(70_000) } }),
+            'Max number of parameters (65534) exceeded',
+            '70,000 OR entries',
+          );
+          await client.comment.deleteMany({
+            where: { content: { startsWith: 'b108-' } },
+          });
+        },
+      );
 
       // ---------------- singular update ----------------
 

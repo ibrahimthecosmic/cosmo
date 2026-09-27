@@ -207,7 +207,9 @@ That error arrives at whichever query happens to touch the moved column, which
 may be minutes into a release. `client.$verify()` asks the question up front:
 one `pg_catalog` statement that checks every table and column the artifact
 declares, and every column's type, against the database this client is actually
-connected to.
+connected to. A column under a nondeterministic collation that the artifact does
+not record is reported too (`kind: 'collation'`): live queries would compare it
+as plain text.
 
 ```ts
 import { SchemaMismatchError } from 'cosmo';
@@ -217,7 +219,7 @@ try {
 } catch (error) {
   if (error instanceof SchemaMismatchError) {
     for (const difference of error.differences) {
-      difference.kind; // 'relation' | 'column' | 'type'
+      difference.kind; // 'relation' | 'column' | 'type' | 'collation'
       difference.model; // 'comment'
       difference.prop; // 'content' (absent for a missing table)
       difference.message;

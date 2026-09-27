@@ -7,16 +7,22 @@ import { CosmoError } from './errors.ts';
 import {
   allOf,
   colRef,
+  conjunction,
   constant,
   type Ctx,
+  foldLogic,
   i18nLateral,
   joinFragments,
+  negateTerm,
   newScope,
   type Path,
+  refuseNotArray,
   type Scope,
   scopeFrom,
   showPath,
   softDeletePredicate,
+  type Term,
+  termClause,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import {
@@ -38,7 +44,7 @@ import {
   valueDecoder,
   valueExpr,
 } from './compile.ts';
-import type { Decoder, Transport } from './decode.ts';
+import { type Decoder, isNaiveTimestamp, type Transport } from './decode.ts';
 import type { GroupRefs, RefSite } from './refs.ts';
 
 type Rec = Record<string, unknown>;
@@ -246,40 +252,49 @@ function compileHaving(
   at: Path,
   by: ReadonlySet<string>,
 ): Fragment | undefined {
-  const { sql } = ctx;
+  return termClause(ctx, havingTerm(ctx, scope, having, at, by));
+}
+
+function havingTerm(
+  ctx: Ctx,
+  scope: Scope,
+  having: Rec,
+  at: Path,
+  by: ReadonlySet<string>,
+): Term {
   // References name a `by` column or an aggregate (specs/column-refs.md
   // "Aggregates and counts").
   const refs: RefSite = { group: groupRefs(ctx, scope, by) };
-  const preds: Fragment[] = [];
+  const terms: Term[] = [];
   for (const [key, value] of Object.entries(having)) {
     if (value === undefined) continue;
     if (key === 'AND' || key === 'OR') {
       const entries = Array.isArray(value)
         ? value.map((entry, index) => [entry, [...at, key, index]])
         : [[value, [...at, key]]];
-      const parts = (entries as [Rec, Path][])
-        .map(([entry, entryAt]) =>
-          compileHaving(ctx, scope, entry, entryAt, by)
-        )
-        .filter((part): part is Fragment => part !== undefined);
-      if (parts.length > 0) {
-        preds.push(
-          sql`(${joinFragments(ctx, parts, key === 'AND' ? ' and ' : ' or ')})`,
-        );
-      }
+      terms.push(foldLogic(
+        ctx,
+        key,
+        (entries as [Rec, Path][]).map(([entry, entryAt]) =>
+          havingTerm(ctx, scope, entry, entryAt, by)
+        ),
+      ));
     } else if (key === 'NOT') {
-      const inner = compileHaving(ctx, scope, value as Rec, [...at, 'NOT'], by);
-      if (inner !== undefined) preds.push(sql`not (${inner})`);
+      refuseNotArray(scope.model.key, [...at, key], value);
+      terms.push(negateTerm(
+        ctx,
+        havingTerm(ctx, scope, value as Rec, [...at, key], by),
+      ));
     } else if (key === '$sql') {
       // A raw group predicate (specs/raw-sql.md): the aggregate the blocks
       // cannot spell — two aggregates compared, a `filter`, a `distinct`.
       // Grouped-column discipline is Postgres's to enforce (42803).
-      preds.push(...rawFragments(ctx, scope, value));
+      terms.push(...rawFragments(ctx, scope, value));
     } else if (isAggBlock(key)) {
       for (const [name, condition] of Object.entries(value as Rec)) {
         if (condition === undefined) continue;
         const cell = aggValue(ctx, scope, key, name, 'native');
-        preds.push(
+        terms.push(
           compileValueCondition(
             ctx,
             cell.expr,
@@ -293,12 +308,12 @@ function compileHaving(
       }
     } else {
       groupedOnly(scope, by, key, [...at, key]);
-      preds.push(
+      terms.push(
         compileFieldCondition(ctx, scope, key, value, [...at, key], refs),
       );
     }
   }
-  return allOf(ctx, preds);
+  return conjunction(ctx, terms);
 }
 
 /** OrderByGroupBy: scalar keys order by the grouped column; aggregate
@@ -378,6 +393,12 @@ export function compileGroupBy(
   const byItems = by.map((prop) => ({
     prop,
     expr: valueExpr(ctx, scope, prop, undefined, 'native'),
+    // A naive timestamp projects as text (valueExpr) but groups by the
+    // column, which `orderBy` and `having` read (specs/scalars.md "Naive
+    // timestamps").
+    group: isNaiveTimestamp(columnOf(scope.model, prop).pgType)
+      ? colRef(ctx, scope, prop)
+      : undefined,
     decode: valueDecoder(
       ctx,
       columnOf(scope.model, prop),
@@ -416,7 +437,10 @@ export function compileGroupBy(
   statement = sql`${statement} group by ${
     joinFragments(
       ctx,
-      [...byItems.map((item) => item.expr), ...rawGroupKeys(ctx, scope, query)],
+      [
+        ...byItems.map((item) => item.group ?? item.expr),
+        ...rawGroupKeys(ctx, scope, query),
+      ],
       ', ',
     )
   }`;

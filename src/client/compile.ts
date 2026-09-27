@@ -63,7 +63,10 @@ import {
   type CustomExec,
   type Decoder,
   decoderFor,
+  isNaiveTimestamp,
   type KeySource,
+  listDecoder,
+  naiveTimestamp,
   nullSafe,
   type PropPlan,
   type RowPlan,
@@ -365,7 +368,15 @@ export function valueExpr(
   // transports — to_jsonb would route through a type's own json cast (hstore
   // has one) and a driver-side parser would change the native shape.
   if (family === 'opaque' || family === 'vector') return sql`${ref}::text`;
-  if (transport === 'native') return ref;
+  if (transport === 'native') {
+    // A naive timestamp reads as text and decodes as UTC
+    // (specs/scalars.md "Naive timestamps"): the driver's parser takes it
+    // as host-local time. jsonb already carries it as text.
+    if (isNaiveTimestamp(column.pgType)) {
+      return family === 'date' ? sql`${ref}::text` : sql`${ref}::text[]`;
+    }
+    return ref;
+  }
   if (family === 'bigint' || family === 'decimal') return sql`${ref}::text`;
   if (family.startsWith('range:')) return sql`${ref}::text`;
   if (family === 'bytes') return sql`encode(${ref}, 'base64')`;
@@ -387,6 +398,10 @@ export function valueDecoder(
     return codec === undefined
       ? undefined
       : nullSafe((value) => codec.parse(value as string));
+  }
+  if (isNaiveTimestamp(column.pgType)) {
+    const naive = nullSafe((value) => naiveTimestamp(value as string));
+    return family === 'date' ? naive : listDecoder(naive);
   }
   return decoderFor(
     family,
@@ -430,11 +445,13 @@ export function aggregateValue(
   return {
     // An opaque column reads in its text form on both transports, as a
     // plain read does (valueExpr).
+    // A naive timestamp's aggregate is taken, then read as text like the
+    // column (valueExpr).
     expr: column.decode === 'opaque'
       ? sql`${block === '_min' ? sql`min` : sql`max`}(${
         valueExpr(ctx, scope, name, undefined, transport)
       })`
-      : exact
+      : exact || isNaiveTimestamp(column.pgType)
       ? sql`${expr}::text`
       : expr,
     decode: valueDecoder(ctx, column, transport, `${scope.model.key}.${name}`),

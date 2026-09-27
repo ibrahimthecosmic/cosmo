@@ -44,11 +44,12 @@ user decided B105, B107, B108 and B109). Build order, one branch per item, gated
 and merged in turn:
 
 1. **B104**: engine only. Landed 2026-09-27.
-2. **B109**: the compiler's logic folding.
-3. **B108**: shares `joinFragments` with B109, so it goes after.
-4. **B107**: projection and decode.
+2. **B109**: the compiler's logic folding. Landed 2026-09-27.
+3. **B108**: shares `joinFragments` with B109, so it goes after. Landed
+   2026-09-27.
+4. **B107**: projection and decode. Landed 2026-09-27.
 5. **B106**: key rendering, plus `pull`'s collation fact; it relies on B107's
-   "naive never pins".
+   "naive never pins". Landed 2026-09-27.
 6. **B105**: the largest (intake, every join site, nested writes, types). Give
    it its own session.
 
@@ -141,7 +142,7 @@ first, or ship them in it; that is the user's call when the builds land.
   several make the column required and narrowed to the arm. The type-level
   `ArmValues` was verified by probe.
 
-### B106 — the equality index disagrees with Postgres `=` for seven column kinds
+### B106 — the equality index disagrees with Postgres `=` for seven column kinds (landed 2026-09-27)
 
 - **Seen:** the differential probe. For each pair, a live
   `findMany({ where: { col: param } })` and an insert Postgres calls equal. A
@@ -176,8 +177,29 @@ first, or ship them in it; that is the user's call when the builds land.
   protocol change. `real`, naive timestamps and nondeterministic collations
   never pin, and bare `bpchar` never pins. `pull` records `nondeterministic`
   from `pg_collation`.
+- **Landed:** `footprint.ts#queryEqKey` renders a query value's key, and
+  `keysOf` (so `extractEquality`, `extractLiveEquality` and `propagate`) goes
+  through it. It is its own function rather than a `side` argument on
+  `normalizeEq`: the wire side's callers don't change at all. A domain resolves
+  to its base type through the artifact's `enums` record (chains followed), so a
+  domain over `character(4)` pads. `propagate` now renders the far column's own
+  keys, and skips a far column that has none (a pin carried onto a `real`, or
+  onto a `character(6)` from a `character(4)`, renders differently). Membership
+  keys (`collectKeys`) are doubt for a nondeterministic or naive join column.
+  `pull` reads `pg_collation.collisdeterministic` over `attcollation` into the
+  cache, `generate` carries `nondeterministic: true` into `ColumnMeta`, and
+  `$verify()` reports a new `SchemaDifference` kind `'collation'` for a column
+  that is nondeterministic in the database but not in the artifact. Pins:
+  `footprint_test.ts` (every row both sides, the doubts, domains, propagation,
+  membership), `verify_test.ts`, and a new e2e `canonical_test.ts` on a
+  FULL-identity table with every kind: one live query and one cached read per
+  column, an insert of an equal value spelled as Postgres prints it (each must
+  refresh and evict, and each pinned subscription must see only its own write),
+  an update moving each pinned row out (only the old image carries the key), the
+  recorded collation, and `$verify()` flagging a column altered to one. It fails
+  on the old keys.
 
-### B107 — `timestamp without time zone` shifts by the host's offset on a round trip
+### B107 — `timestamp without time zone` shifts by the host's offset on a round trip (landed 2026-09-27)
 
 - **Seen:** on a host with `TZ=America/New_York`,
   `create({ data: { ts: new
@@ -201,7 +223,25 @@ first, or ship them in it; that is the user's call when the builds land.
   and would make the relay refuse matching. Breaking; changelog. A CI step runs
   the round-trip file under `TZ=America/New_York`.
 
-### B108 — `createMany` stops working at a few thousand rows
+- **Landed:** `decode.ts` gained `naiveTimestamp` (text → the `Date` of that UTC
+  wall clock) and `isNaiveTimestamp` (pgType). `valueExpr` projects a naive
+  column as `::text` on the native transport, `valueDecoder` decodes it on both
+  transports, `aggregateValue` takes `_min`/`_max` as `(agg)::text`, the `ts`
+  range flavor parses bounds as UTC, and a `groupBy` key on a naive column
+  groups by the column while projecting its text. Without that, `orderBy` and
+  `having` on the key failed with 42803. A `timestamp[]` column stays `opaque`
+  as `pull` maps it. Pins: `tests/unit/naive_ts_test.ts` (projection, decode,
+  lists, ranges, aggregates, group keys, infinity/BC). A new e2e
+  `naive_ts_test.ts` covers create, read-back on a caller's `Sql` and a
+  URL-built one, include, filter by the read value, cursor paging, aggregates,
+  `groupBy` with `having` and `orderBy`, a relation `_min`, `tsrange` and
+  infinity. It fails 5 of 7 steps on the old code under `TZ=America/New_York`.
+  `read_test.ts`'s two local-time pins flipped to UTC. CI runs both files again
+  under `TZ=America/New_York` on Deno and on Node. Docs: `typing.md` "Naive
+  timestamps", `raw-sql.md` (`$execute`); the changelog has "Breaking: naive
+  timestamps read as UTC".
+
+### B108 — `createMany` stops working at a few thousand rows (landed 2026-09-27)
 
 - **Seen:** 5 columns × N rows. 1,000 rows take 561 ms, 2,000 take 1,259 ms. At
   4,000 and 8,000 Postgres fails with `stack depth limit exceeded`, and at 6,000
@@ -233,8 +273,32 @@ first, or ship them in it; that is the user's call when the builds land.
   `unnest` insert. So the fix is flat `joinFragments`, a batch `unnest` path per
   column set, and the per-row path chunked (≤ 65,535 parameters, ≤ 500 elements)
   inside one transaction (user decision: split atomically).
+- **Landed:** `joinFragments` is flat: one tag call over up to 32 parts
+  (memoized synthetic strings, because the driver holds every tagged call's
+  strings array in a module-level `Map`), 32-wide groups past that, an empty
+  list an internal error. `overrideFor`'s union goes through it too.
+  `compileCreateMany` sorts elements by `perRow`: a batch insert per column set
+  (`unnest` over one `text[]` per column; `payload.ts#batchColumn` shares
+  `writeValue`'s checks and gives each family's text form), a create chain for
+  the rest, and a count as a VALUES sum. The model client splits a call with
+  `createManyChunks` (at most `PER_ROW_CHUNK` = 100 per-row elements and
+  `PARAM_CEILING` = 65,533 estimated parameters per slice). A split call runs
+  its slices on the caller's transaction or in `ownTransaction`, and pushes the
+  images after commit. Measured: compile + render of the batch path at 1k / 10k
+  / 50k rows is 3.8 / 34 / 209 ms (`bench/compile_bench.ts` "createMany").
+  Per-row planning per element: 2.0 ms for statements of 50, 1.5 for 100, 1.6
+  for 200 and 2.0 for 500, which set the chunk. Pins: `mutate_test.ts` (one
+  column set, two with every text form, mixed batch + per-row, the value checks,
+  `createManyChunks`), `where_test.ts` (`joinFragments` at 100,000 and 33
+  parts), e2e `mutation_test.ts` (batch vs `create` across every scalar family
+  on payment / booking / user / document; a slice boundary with its statement
+  count, a rollback across slices, in a callback and a batch `$transaction`,
+  `toSQL()`, a 10,000-entry `OR`, and 70,000 meeting `MAX_PARAMETERS_EXCEEDED`),
+  and `selfwrite_test.ts` (a batch under the image cap marks with two
+  statements, 50,000 rows refresh a live count, a chunked call marks after
+  commit, a rolled-back one hands over nothing).
 
-### B109 — empty logical branches match everything, and an operator-level `OR: []` crashes
+### B109 — empty logical branches match everything, and an operator-level `OR: []` crashes (landed 2026-09-27)
 
 - **Seen** (the ops probe, nine rows, one NULL):
   - `where: { OR: [] }` returns every row. Prisma returns none, and
@@ -264,13 +328,24 @@ first, or ship them in it; that is the user's call when the builds land.
   - Fix the `from-prisma.md` row and pin all four shapes in `where_test.ts` /
     `read_test.ts`. This changes results for any caller relying on today's empty
     `OR`, so it goes in the changelog.
-
-## Relation aggregates (requested 2026-09-26)
-
 - **Spec:** `specs/query-compilation.md` "Logical blocks". User decision:
   boolean algebra with `{}` as true. `OR: []` and `NOT: {}` are false, and an
   `OR` holding an empty entry is true. An array under `NOT` (never typed) is
   refused.
+- **Landed:** `context.ts` gained the three-valued `Term` (a fragment,
+  `undefined` for true, `FALSE`) with `foldLogic` / `conjunction` / `negateTerm`
+  / `termClause`. `compileWhere`, the operator-level `compileOps`, the JSON
+  operators and `having` (`agg.ts`) each fold through them, and a false block at
+  the top compiles to the literal `false` (`where false`, `having false`).
+  Relation filters wrap it unchanged (`exists (… and false)`). `NOT` given an
+  array is refused at all four sites (`refuseNotArray`, a new row in
+  `errors.md`). Pins: `where_test.ts` (the spec's table, the operator and JSON
+  forms, `some`/`every` wrapping, the refusal), `agg_test.ts` (`having`), and a
+  `read_test.ts` step "where: empty logical blocks" (row sets, `count`,
+  `groupBy`). `from-prisma.md` and the changelog ("Breaking: empty logical
+  blocks") updated.
+
+## Relation aggregates (requested 2026-09-26)
 
 ### B102 — a relation filter cannot test what its rows add up to (landed 2026-09-26)
 

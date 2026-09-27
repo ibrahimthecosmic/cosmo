@@ -171,27 +171,59 @@ function checkPatches(
   return patches as { path: string; value: unknown }[];
 }
 
-/** One plain (replacement) value for a column at `at`, encoded per decode
- * family: geo carriers become geometry, ranges render as literals, JSON
- * serializes via sql.json, lists render as array literals — the rest is a
- * cast param. A reference is the column it names, uncast: the assignment
- * cast raises where an explicit cast to `varchar(n)` would truncate. */
-export function writeValue(
-  ctx: Ctx,
+/** How a column's non-null plain value binds: `param` is the transform of
+ * its single parameter, `text` the text form it takes as one element of
+ * `createMany`'s batch arrays (specs/mutations.md "`createMany` at scale";
+ * a `Date`, bytes and the rest render as `arrayLiteral` renders them).
+ * Undefined for geometry and geography, which write an expression. */
+interface Encoding {
+  param?: (value: unknown) => unknown;
+  text?: (value: unknown) => unknown;
+  /** A family that binds the bare value, which must be a single value. */
+  plain: boolean;
+}
+
+function encodingOf(ctx: Ctx, column: ColumnMeta): Encoding | undefined {
+  const family = column.decode;
+  if (family === 'geometry' || family === 'geography') return undefined;
+  if (family.startsWith('range:')) {
+    return { param: rangeLiteral, text: rangeLiteral, plain: false };
+  }
+  // Extensible scalars (specs/extensible-scalars.md): the codec's text form
+  // (before the array split — an opaque `x[]` carrier IS the literal text),
+  // and the checked vector literal.
+  if (family === 'opaque') {
+    const text = opaqueText(ctx, column);
+    return { param: text, text, plain: false };
+  }
+  if (family === 'vector') {
+    const literal = vectorLiteral(column);
+    return { param: literal, text: literal, plain: false };
+  }
+  // Scalar lists render as array literals cast to the column's array type.
+  if (column.pgType.endsWith('[]')) {
+    return { param: arrayParam, text: arrayParam, plain: false };
+  }
+  if (
+    family === 'json' &&
+    (column.pgType === 'json' || column.pgType === 'jsonb')
+  ) {
+    return { param: jsonParam(ctx), text: jsonText, plain: false };
+  }
+  return { plain: true };
+}
+
+const jsonText = (value: unknown) => JSON.stringify(value);
+
+/** What writeValue refuses by shape, for a non-null value that is not a
+ * reference. */
+function checkShape(
   column: ColumnMeta,
+  encoding: Encoding | undefined,
   value: unknown,
   at: Path,
   refs: DataRefs,
-): Fragment {
-  const { sql } = ctx;
-  const family = column.decode;
-  if (value === null) {
-    return sql`${param(ctx, at, value)}${cast(ctx, column.pgType)}`;
-  }
-  if (isRef(column, value)) {
-    return dataRef(ctx, refs.scope, value, at, classOf(column)!, refs.model)
-      .expr;
-  }
+): void {
   // "Ops are update-only (nothing to increment, append to, or patch on a
   // row that doesn't exist)" — specs/mutation-payloads.md. `create` stored
   // the op object itself: `{"increment":1}` into an integer column (a 22P02
@@ -199,33 +231,11 @@ export function writeValue(
   if (isOpObject(column, value)) {
     throw new CosmoError(
       `cosmo: \`${showPath(at)}\`: ${
-        opsOf(family).join('/')
+        opsOf(column.decode).join('/')
       } are update ops — this position takes a value (specs/mutation-payloads.md)`,
     );
   }
-  if (family === 'geometry' || family === 'geography') {
-    return geoExpr(ctx, column, value, at);
-  }
-  if (family.startsWith('range:')) {
-    return sql`${param(ctx, at, value, { transform: rangeLiteral })}${
-      cast(ctx, column.pgType)
-    }`;
-  }
-  // Extensible scalars (specs/extensible-scalars.md): the codec's text form
-  // (before the array split — an opaque `x[]` carrier IS the literal text),
-  // and the checked vector literal.
-  if (family === 'opaque') {
-    return sql`${
-      param(ctx, at, value, { transform: opaqueText(ctx, column) })
-    }${cast(ctx, column.pgType)}`;
-  }
-  if (family === 'vector') {
-    return sql`${param(ctx, at, value, { transform: vectorLiteral(column) })}${
-      cast(ctx, column.pgType)
-    }`;
-  }
-  // Scalar lists render as array literals cast to the column's array type.
-  if (column.pgType.endsWith('[]')) {
+  if (encoding?.param === arrayParam) {
     // `arrayLiteral` walks the value; a bare element died in `values.map`.
     // (`push`/`remove` DO take a bare element — they never come through
     // here, they bind their own param.)
@@ -239,26 +249,14 @@ export function writeValue(
       );
     }
     refuseElementRefs(column, value, at, refs);
-    return sql`${param(ctx, at, value, { transform: arrayParam })}${
-      cast(ctx, column.pgType)
-    }`;
   }
+  // A plain family binds a bare parameter, and carries a primitive, a Date or
+  // a Uint8Array. An object or an array reaching a scalar column is not
+  // refused by the driver — it is stringified, and `[object Object]` lands in
+  // the column as a successful write.
   if (
-    family === 'json' &&
-    (column.pgType === 'json' || column.pgType === 'jsonb')
-  ) {
-    return sql`${param(ctx, at, value, { transform: jsonParam(ctx) })}${
-      cast(ctx, column.pgType)
-    }`;
-  }
-  // Everything left binds a bare parameter, and every family that reaches
-  // here carries a primitive, a Date or a Uint8Array (geo, ranges, lists and
-  // JSON all returned above). An object or an array reaching a scalar column
-  // is not refused by the driver — it is stringified, and `[object Object]`
-  // lands in the column as a successful write.
-  if (
-    typeof value === 'object' && !(value instanceof Date) &&
-    !(value instanceof Uint8Array)
+    encoding?.plain === true && typeof value === 'object' &&
+    !(value instanceof Date) && !(value instanceof Uint8Array)
   ) {
     throw new CosmoError(
       `cosmo: \`${
@@ -268,7 +266,66 @@ export function writeValue(
       } — it would be stringified into the column (specs/mutation-payloads.md)`,
     );
   }
-  return sql`${param(ctx, at, value)}${cast(ctx, column.pgType)}`;
+}
+
+/** One plain (replacement) value for a column at `at`, encoded per decode
+ * family: geo carriers become geometry, ranges render as literals, JSON
+ * serializes via sql.json, lists render as array literals — the rest is a
+ * cast param. A reference is the column it names, uncast: the assignment
+ * cast raises where an explicit cast to `varchar(n)` would truncate. */
+export function writeValue(
+  ctx: Ctx,
+  column: ColumnMeta,
+  value: unknown,
+  at: Path,
+  refs: DataRefs,
+): Fragment {
+  const { sql } = ctx;
+  if (value === null) {
+    return sql`${param(ctx, at, value)}${cast(ctx, column.pgType)}`;
+  }
+  if (isRef(column, value)) {
+    return dataRef(ctx, refs.scope, value, at, classOf(column)!, refs.model)
+      .expr;
+  }
+  const encoding = encodingOf(ctx, column);
+  checkShape(column, encoding, value, at, refs);
+  if (encoding === undefined) return geoExpr(ctx, column, value, at);
+  const transform = encoding.param;
+  return sql`${
+    param(ctx, at, value, transform === undefined ? undefined : { transform })
+  }${cast(ctx, column.pgType)}`;
+}
+
+/** A column as `createMany`'s batch path writes it (specs/mutations.md
+ * "`createMany` at scale"): `check` is writeValue's shape checks for one
+ * value, `text` the value's element in the column's `text[]`. Never called
+ * on a column that writes an expression (geometry, geography): `perRow`
+ * routes those elements to their own chains. */
+export interface BatchColumn {
+  check: (value: unknown, at: Path) => void;
+  text: (value: unknown) => unknown;
+}
+
+export function batchColumn(
+  ctx: Ctx,
+  column: ColumnMeta,
+  refs: DataRefs,
+): BatchColumn {
+  const encoding = encodingOf(ctx, column)!;
+  const text = encoding.text;
+  return {
+    check: (value, at) => {
+      if (value === null) return;
+      // A reference in a create has no row to read: writeValue's own
+      // refusal is the answer.
+      if (isRef(column, value)) writeValue(ctx, column, value, at, refs);
+      checkShape(column, encoding, value, at, refs);
+    },
+    text: text === undefined
+      ? (value) => value
+      : (value) => value === null ? null : text(value),
+  };
 }
 
 /** The numeric op object folds left-to-right in a fixed documented order:

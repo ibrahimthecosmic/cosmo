@@ -5217,7 +5217,8 @@ try {
     // the error, and it is a CosmoError — nothing failed at the server, so
     // there is no SQLSTATE to read.
     const _differences: readonly SchemaDifference[] = error.differences;
-    const _kind: 'relation' | 'column' | 'type' = error.differences[0].kind;
+    const _kind: 'relation' | 'column' | 'type' | 'collation' =
+      error.differences[0].kind;
     const _model: string = error.differences[0].model;
     const _prop: string | undefined = error.differences[0].prop;
     // @ts-expect-error SchemaMismatchError is not a DatabaseError

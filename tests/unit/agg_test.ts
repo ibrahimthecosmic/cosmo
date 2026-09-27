@@ -146,6 +146,38 @@ test('groupBy: having can also filter on grouped scalar columns', () => {
   );
 });
 
+// specs/query-compilation.md "Logical blocks" (B109).
+test('groupBy: having folds logical blocks by boolean algebra', () => {
+  const having = (having: Record<string, unknown>) =>
+    compileGroupBy(ctx(), model('post'), {
+      by: ['authorId'],
+      _count: true,
+      having,
+    }).statement;
+  const base =
+    'select "t0"."author_id" as "authorId", count(*) as "__a0" from "public"."posts" as "t0" ' +
+    'where "t0"."deleted_at" is null group by "t0"."author_id"';
+  assertSql(having({ OR: [] }), `${base} having false`, [], 'OR []');
+  assertSql(having({ NOT: {} }), `${base} having false`, [], 'NOT {}');
+  assertSql(
+    having({ OR: [{}, { authorId: { gt: 10 } }] }),
+    base,
+    [],
+    'OR with an empty entry',
+  );
+  assertSql(
+    having({ OR: [{ OR: [] }, { authorId: { gt: 10 } }] }),
+    `${base} having ("t0"."author_id" > $1)`,
+    [10],
+    'a false part drops',
+  );
+  assertThrowsMessage(
+    () => having({ NOT: [{ authorId: 1 }] }),
+    '`having.NOT` takes one condition object, got an array',
+    'NOT array',
+  );
+});
+
 test('groupBy: page requires pageSize', () => {
   assertThrowsMessage(
     () =>

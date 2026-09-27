@@ -595,28 +595,128 @@ export function relationJoin(
   };
 }
 
+/** Widest fragment `joinFragments` builds in one tag call. */
+const JOIN_WIDTH = 32;
+
+/** Synthetic template strings (`['', sep, …, sep, '']`, with `raw`) per
+ * separator and width. Memoized, never built per call: the driver keys an
+ * origin-stack cache on a tagged call's strings array in a module-level
+ * `Map`, so a fresh array per call would be held forever. Bounded at five
+ * separators × JOIN_WIDTH widths. */
+const joinStrings = new Map<string, TemplateStringsArray>();
+
+function stringsFor(separator: string, width: number): TemplateStringsArray {
+  const key = `${width}|${separator}`;
+  let strings = joinStrings.get(key);
+  if (strings === undefined) {
+    const parts = ['', ...Array(width - 1).fill(separator), ''];
+    strings = Object.assign(parts, {
+      raw: parts,
+    }) as unknown as TemplateStringsArray;
+    joinStrings.set(key, strings);
+  }
+  return strings;
+}
+
 export function joinFragments(
   ctx: Ctx,
-  fragments: Fragment[],
+  fragments: readonly Fragment[],
   separator: ', ' | ' and ' | ' or ' | ' ' | ' union all ',
 ): Fragment {
-  const { sql } = ctx;
-  return fragments.reduce((left, right) =>
-    separator === ', '
-      ? sql`${left}, ${right}`
-      : separator === ' and '
-      ? sql`${left} and ${right}`
-      : separator === ' or '
-      ? sql`${left} or ${right}`
-      : separator === ' union all '
-      ? sql`${left} union all ${right}`
-      : sql`${left} ${right}`
-  );
+  // A caller with nothing to join has a condition it forgot to fold: the
+  // logical blocks fold to TRUE/FALSE first (foldLogic), every other list is
+  // non-empty by construction.
+  if (fragments.length === 0) {
+    throw new CosmoError('cosmo: internal: joinFragments over an empty list');
+  }
+  // Flat, not a left-deep fold (specs/query-compilation.md "Writes"): N
+  // nested pairs made N levels of nesting, which the driver's stringify and
+  // the statement cache's render both recurse through, so a few thousand
+  // parts overflowed the stack. Up to JOIN_WIDTH parts are one tag call; a
+  // longer list joins JOIN_WIDTH-wide groups, log32(N) deep. The rendered
+  // text is the same.
+  let level = fragments;
+  while (level.length > 1) {
+    const next: Fragment[] = [];
+    for (let start = 0; start < level.length; start += JOIN_WIDTH) {
+      const group = level.slice(start, start + JOIN_WIDTH);
+      next.push(
+        group.length === 1
+          ? group[0]
+          : ctx.sql(stringsFor(separator, group.length), ...group),
+      );
+    }
+    level = next;
+  }
+  return level[0];
 }
 
 export function allOf(ctx: Ctx, preds: Fragment[]): Fragment | undefined {
   if (preds.length === 0) return undefined;
   return joinFragments(ctx, preds, ' and ');
+}
+
+// ---------------------- logical blocks ----------------------
+
+/** A condition block that holds for no row (specs/query-compilation.md
+ * "Logical blocks"). */
+export const FALSE: unique symbol = Symbol('cosmo.false');
+
+/** A condition block's compiled truth: a fragment, `undefined` for TRUE (no
+ * constraint — the caller skips the clause) or FALSE. */
+export type Term = Fragment | undefined | typeof FALSE;
+
+/** Fold an `AND`/`OR` block's parts by boolean algebra: the absorbing
+ * element (FALSE for AND, TRUE for OR) wins outright, the identity drops,
+ * and no parts left is the identity — so `OR: []` is FALSE and
+ * `OR: [{}, x]` is TRUE. */
+export function foldLogic(
+  ctx: Ctx,
+  key: 'AND' | 'OR',
+  parts: readonly Term[],
+): Term {
+  const absorbing = key === 'AND' ? FALSE : undefined;
+  const identity = key === 'AND' ? undefined : FALSE;
+  const kept: Fragment[] = [];
+  for (const part of parts) {
+    if (part === absorbing) return absorbing;
+    if (part !== identity) kept.push(part as Fragment);
+  }
+  if (kept.length === 0) return identity;
+  return ctx.sql`(${
+    joinFragments(ctx, kept, key === 'AND' ? ' and ' : ' or ')
+  })`;
+}
+
+/** A block's own entries, ANDed bare (no parentheses): TRUE entries drop,
+ * one FALSE makes the block FALSE. */
+export function conjunction(ctx: Ctx, terms: readonly Term[]): Term {
+  if (terms.includes(FALSE)) return FALSE;
+  return allOf(ctx, terms.filter((term) => term !== undefined) as Fragment[]);
+}
+
+/** `NOT` over a block: TRUE and FALSE swap, a fragment is negated. */
+export function negateTerm(ctx: Ctx, term: Term): Term {
+  if (term === undefined) return FALSE;
+  if (term === FALSE) return undefined;
+  return ctx.sql`not (${term})`;
+}
+
+/** A term as a clause: FALSE is the literal `false`, TRUE stays undefined. */
+export function termClause(ctx: Ctx, term: Term): Fragment | undefined {
+  return term === FALSE ? ctx.sql`false` : term;
+}
+
+/** `NOT` takes one condition object. An array there used to compile as an
+ * empty object, so `NOT: [a, b]` read as `NOT {}`; either reading the caller
+ * meant has its own spelling. */
+export function refuseNotArray(model: string, at: Path, value: unknown): void {
+  if (!Array.isArray(value)) return;
+  throw new CosmoError(
+    `cosmo: ${model}: \`${
+      showPath(at)
+    }\` takes one condition object, got an array — for "none of these" write NOT: { OR: [a, b] }, for "not all of these" NOT: { AND: [a, b] } (specs/query-compilation.md "Logical blocks")`,
+  );
 }
 
 // ---------------------- wrong-input messages ----------------------

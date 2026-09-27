@@ -41,8 +41,64 @@
   aggregated column. See `docs/from-prisma.md` and
   `specs/relation-aggregates.md`.
 
+### Breaking: naive timestamps read as UTC
+
+A `timestamp without time zone` value is the `Date` whose **UTC** wall clock it
+is, both ways, on every host (B107, `specs/scalars.md` "Naive timestamps").
+Writes already stored the UTC wall clock; reads went through the driver's
+parser, which takes a zoneless value as host-local time. On a host outside UTC a
+create read back shifted by the offset, and a `where` built from the value just
+read found nothing. Reads now project the column as text and decode it as UTC,
+natively, through includes, in `groupBy` keys, `aggregate()` and relation `_min`
+/ `_max`, and in `tsrange` bounds. A deployment outside UTC sees every naive
+value move by its offset, to the value it wrote. `$execute` still returns the
+driver's parse. `timestamptz` is unchanged. See `docs/typing.md` "Naive
+timestamps".
+
+### Breaking: empty logical blocks
+
+Logical blocks follow boolean algebra, with an empty condition object (`{}`, or
+only `undefined` members) meaning "no constraint" (B109,
+`specs/query-compilation.md` "Logical blocks").
+
+- **`OR: []` matches no row**, as in Prisma. It used to match every row, so the
+  access-control shape `where: { OR: allowed.map((id) => ({ projectId: id })) }`
+  returned the whole table when nothing was allowed.
+- **An `OR` with an empty entry matches every row**: `OR: [{}, x]` used to mean
+  `x` alone.
+- **`NOT: {}` matches no row**; it used to match every row.
+- The operator-level forms (`{ col: { OR: [] } }`, `{ col: { NOT: {} } }`) and
+  `having` follow the same rules. `{ col: { OR: [] } }` used to throw a raw
+  `TypeError` (`Reduce of empty array with no initial value`).
+- **`NOT` takes one object**, as its type says. An array there compiled as `{}`,
+  so `NOT: [a, b]` read as `NOT {}`; it is now refused, naming
+  `NOT: { OR: [a, b] }` and `NOT: { AND: [a, b] }`.
+
 ### Fixed
 
+- **Live queries and cached reads missed equal writes on seven column kinds**
+  (B106). A `where` pinned to a value keyed it by its own spelling, so a write
+  Postgres calls equal but prints differently never refreshed the subscription
+  or evicted the cached read: `'ab'` on a `character(4)` column (stored
+  `'ab  '`), `'9:05'` on a `time`, `'09:05Z'` on a `timetz`, an uppercase or
+  braced uuid, and a text under a case-insensitive collation. The query value is
+  now keyed as the text Postgres prints for the value it equals (domains through
+  their base type). A `real`, a naive `timestamp`, a bare `bpchar` or a column
+  under a nondeterministic collation is never pinned: any write to the table
+  re-checks it. `pull` records a nondeterministic collation, so re-run
+  `cosmo pull` and `cosmo generate`; `$verify()` reports a column whose
+  collation the artifact misses (`SchemaDifference` kind `'collation'`). The
+  relay protocol is unchanged.
+- **`createMany` at scale** (B108). It compiled a chain per row summed by an
+  N-deep `+`, so 4,000 rows hit Postgres's `stack depth limit exceeded`, 6,000
+  the client's `Maximum call stack size exceeded`, and 2,000 took a second. Rows
+  with no nested writes now go in one `insert … select … from unnest(…)` per
+  column set: one SQL text and one prepared statement for any row count, 50,000
+  rows in one statement. Rows with nested writes keep their chains, split into
+  statements of 100 inside one transaction (the caller's, or one `createMany`
+  opens), so the call stays all-or-nothing. Every joined list is flat, so a long
+  `OR` / `AND` list no longer overflows the stack: a 70,000-entry `OR` gets the
+  driver's parameter-limit error instead.
 - A relation `_count` filter with two operators (`{ gt: 2, lt: 9 }`) ran its
   count subquery once per operator; the condition now sits inside one subquery.
 - A live `groupBy` page's `_min` / `_max` of a bigint or decimal column took the

@@ -16,6 +16,7 @@ import {
   runCli,
   withDatabase,
 } from './util.ts';
+import { PER_ROW_CHUNK } from '../../src/client/mutate.ts';
 
 // deno-lint-ignore no-explicit-any
 type Loose = any;
@@ -724,6 +725,79 @@ test('M8 self-write fast path', async (t) => {
       );
 
       // ---------------- with replication live ----------------
+
+      // specs/mutations.md "`createMany` at scale" (B108): the batch
+      // insert registers in the chain like any other write, and a chunked
+      // call hands its images over once the whole call has committed.
+      await t.step('createMany at scale marks from its images', async () => {
+        const labels = await live(
+          client.label.count({
+            where: { name: { startsWith: 'b108-' } },
+            subscribe: true,
+          }),
+          'b108 labels',
+        );
+        const small = await refreshes(
+          labels,
+          () =>
+            client.label.createMany({
+              data: [{ name: 'b108-a' }, { name: 'b108-b' }],
+            }),
+        );
+        assert(small === 2, `batch under the cap refreshed to ${small}`);
+        const big = labels.next('data', 30_000);
+        const inserted = await client.label.createMany({
+          data: Array.from(
+            { length: 50_000 },
+            (_, index) => ({ name: `b108-big-${index}` }),
+          ),
+        });
+        assert(inserted === 50_000, `50,000 rows counted ${inserted}`);
+        const seen = (await big).args[0];
+        assert(seen === 50_002, `the live count saw ${seen}`);
+        labels.sub.destroy();
+
+        const comments = await live(
+          client.comment.count({
+            where: { content: { startsWith: 'b108-' } },
+            subscribe: true,
+          }),
+          'b108 comments',
+        );
+        const chunked = comments.next('data');
+        const rows = await client.comment.createMany({
+          data: Array.from({ length: PER_ROW_CHUNK + 1 }, (_, index) => ({
+            content: `b108-${index}`,
+            User: { connect: { where: { id: 1 } } },
+            Article: { connect: { where: { id: 1 } } },
+          })),
+        });
+        assert(rows === PER_ROW_CHUNK + 1, `chunked count ${rows}`);
+        const after = (await chunked).args[0];
+        assert(
+          after === PER_ROW_CHUNK + 1,
+          `chunked call refreshed to ${after}`,
+        );
+        await quiet(
+          comments,
+          () =>
+            client.comment.createMany({
+              data: Array.from({ length: PER_ROW_CHUNK + 1 }, (_, index) => ({
+                content: `b108-rb-${index}`,
+                User: {
+                  connect: {
+                    where: { id: index === PER_ROW_CHUNK ? 999_999 : 1 },
+                  },
+                },
+                Article: { connect: { where: { id: 1 } } },
+              })),
+            }).catch(() => undefined),
+          'a rolled-back chunked call hands over no images',
+        );
+        comments.sub.destroy();
+        await admin`delete from comments where content like 'b108-%'`;
+        await admin`delete from labels where name like 'b108-%'`;
+      });
 
       await t.step(
         'with replication live the two marks coalesce into one refresh',

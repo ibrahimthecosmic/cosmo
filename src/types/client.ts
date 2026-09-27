@@ -1265,7 +1265,10 @@ export type ReplicaMetrics = {
  * so the comparison would report a difference on every schema that has one.
  */
 export type SchemaDifference = {
-  kind: 'relation' | 'column' | 'type';
+  /** `collation`: the database compares the column under a nondeterministic
+   * collation the artifact does not record, so live queries would key it as
+   * plain text (specs/subscription-index.md "Canonical keys"). */
+  kind: 'relation' | 'column' | 'type' | 'collation';
   /** The model key whose declaration this is. */
   model: string;
   /** `schema.table` the artifact declares it on — the i18n shadow table for
@@ -1277,9 +1280,9 @@ export type SchemaDifference = {
   prop?: string;
   /** The database column name, absent on a `relation` difference. */
   column?: string;
-  /** What the artifact declares: the `pgType`, or `'not null'` /
-   * `'nullable'`. Absent on `relation` and `column`, where the database has
-   * nothing to compare. */
+  /** What the artifact declares: the `pgType`, `'deterministic'` on a
+   * `collation` difference, or `'not null'` / `'nullable'`. Absent on
+   * `relation` and `column`, where the database has nothing to compare. */
   expected?: string;
   /** What the database has, same spellings. */
   actual?: string;

@@ -19,6 +19,8 @@ export interface CacheColumn {
   generated: boolean;
   srid?: number;
   dims?: number;
+  /** Under a nondeterministic collation (backlog B106). */
+  nondeterministic?: boolean;
   /** TsVector facts parsed from the generated-column expression, when
    * recoverable. */
   sources?: string[];

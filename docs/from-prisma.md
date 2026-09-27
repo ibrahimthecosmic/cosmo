@@ -86,7 +86,7 @@ client.post.findMany({ where: { publishedAt: null } });
 | `is` / `isNot` on a to-one relation                 | nest the filter directly; `null` tests absence                                                                                                                                                                                |
 | `some` / `every` / `none`                           | same                                                                                                                                                                                                                          |
 | (no equivalent)                                     | `Comments: { _count: { gte: 3 } }` filters by how many related rows match — a number, the number operators, an inner `where`; `_avg` / `_sum` / `_min` / `_max` filter by what they add up to                                 |
-| `AND` / `OR` / `NOT`                                | same; `AND`/`OR` take one object or an array                                                                                                                                                                                  |
+| `AND` / `OR` / `NOT`                                | same semantics, `{}` is true: `OR: []` matches nothing, `NOT: {}` matches nothing; `AND`/`OR` take one object or an array, `NOT` one object                                                                                   |
 | `prisma.post.fields.publishedAt` (field references) | `{ $ref: 'publishedAt' }` — plain data, also through to-one relations (`'Post.publishedAt'`), the enclosing row with `$outer` / `$root`, with `nullsEqual` for null-safe equality ([column references](column-references.md)) |
 
 ```ts

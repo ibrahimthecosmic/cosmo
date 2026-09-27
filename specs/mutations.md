@@ -246,14 +246,19 @@ Three causes, each fixed on its own:
 1. **Nesting.** `context.ts#joinFragments` folds a list with `reduce` into a
    left-deep fragment tree: N parts become N levels of nesting, which the
    driver's `stringify` and cosmo's `cache.ts` walk/render both recurse through.
-   The count sum is N levels deep in SQL as well. **Fix:** one flat fragment.
-   `joinFragments` builds a synthetic `TemplateStringsArray`
-   (`['', sep, …, sep, '']`, with `raw`) and calls `sql(strings, ...parts)`
-   once. That was probed against the fork: a 5,000-part fragment renders and
-   runs. The rendered text is byte-identical to today's, so no SQL pin moves.
-   The same fix covers every long `and`/`or`/`,`/`union all` list. A
-   70,000-entry `OR` (an overflow today) should then reach the driver's own
-   parameter-count error once it passes 65,535 parameters; the build pins which.
+   The count sum is N levels deep in SQL as well. **Fix:** flat fragments.
+   `joinFragments` calls the tag once over up to 32 parts with a synthetic
+   `TemplateStringsArray` (`['', sep, …, sep, '']`, with `raw`), and a longer
+   list joins 32-wide groups, so 100,000 parts nest four levels deep. The
+   synthetic strings are memoized per separator and width, never built per call:
+   the driver keys an origin-stack cache on each tagged call's strings array in
+   a module-level `Map`, so a fresh array per call would be held forever (found
+   while building). The rendered text is byte-identical to the fold's, so no SQL
+   pin moved. The same fix covers every long `and`/`or`/`,`/`union all` list:
+   the old fold overflowed the render at 5,000 parts. A 10,000-entry `OR` now
+   runs, and a 70,000-entry one (past the parameter ceiling) meets the driver's
+   own `MAX_PARAMETERS_EXCEEDED` (pinned in `mutation_test.ts`). An empty list
+   is an internal error: the logical blocks fold to true/false first (B109).
    `mutate.ts`'s own `unions.reduce` (table overrides) goes flat the same way.
    The count becomes one flat
    `select sum(c) from (values ((select count(*) from w0)), …) v(c)`, because
@@ -264,8 +269,9 @@ Three causes, each fixed on its own:
    s in Postgres. The same 8,000 rows as one
    `insert … select … from
    unnest(…)` took 52 ms. **Fix: the batch path.**
-   Elements that carry no nested writes and no i18n shadow columns, and whose
-   every column's write is `param(transform) + cast` (every family but
+   Elements that carry no nested writes, belong to an untranslated model (a
+   translated create always writes its shadow row), set at least one column, and
+   whose every column's write is `param(transform) + cast` (every family but
    geometry/geography, which build `geoExpr`), compile as one insert per
    **column set**:
 
@@ -292,19 +298,23 @@ Three causes, each fixed on its own:
 3. **The per-row path has no ceiling.** Elements that cannot batch keep the
    per-row chain (nested writes, i18n rows, geometry). **Fix (user decision
    2026-09-27): split, atomically.** Elements are chunked so that no statement
-   exceeds 65,535 bind parameters or `PER_ROW_CHUNK` elements (500 at
-   specification time, which keeps planning linear; the bench sets the final
-   value). The chunks run inside the caller's `$transaction` when there is one,
-   and otherwise inside one that `createMany` opens, so the call stays
-   all-or-nothing. The result is the sum of the chunks' counts. A batch-path
-   statement past the ceiling is impossible (it binds one array per column), so
-   only the per-row path chunks.
+   exceeds `PARAM_CEILING` bind parameters (65,533: the driver refuses 65,534
+   and up) or `PER_ROW_CHUNK` elements. The parameter count is bounded from
+   above before compiling (one per leaf value plus one per object). The chunk is
+   100, measured while building: per element, a statement of 50 took 2.0 ms, 100
+   took 1.5, 200 took 1.6 and 500 took 2.0, since planning grows past about a
+   hundred chained elements. The chunks run inside the caller's `$transaction`
+   when there is one, and otherwise inside one that `createMany` opens, so the
+   call stays all-or-nothing. The result is the sum of the chunks' counts. A
+   batch-path statement past the ceiling is impossible (it binds one array per
+   column), so only the per-row path chunks.
 
 The order of statements follows the order of first appearance (a column set's
 batch statement runs where its first element sits), which only matters for
 constraint timing, and deferred constraints see the whole call at commit.
 `skipDuplicates` rides every statement. The streamed form (`stream: true`) is
-unchanged: it is already a statement per row.
+unchanged: it is already a statement per row. `toSQL()` on a call that splits
+describes the first slice's statement.
 
 Pins:
 

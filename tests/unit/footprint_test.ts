@@ -21,6 +21,7 @@ import {
   levelReadsShadow,
   membershipSignature,
   normalizeEq,
+  queryEqKey,
 } from '../../src/client/footprint.ts';
 import {
   compileFindMany,
@@ -920,4 +921,239 @@ test('footprint: a relation _count filter reads the counted table like some', ()
     // a post appearing or vanishing moves the parent in or out.
     ['public.posts', { counted: true, count: ['author_id', 'deleted_at'] }],
   ], 'count filter tables');
+});
+
+// ---------------------- canonical keys (B106) ----------------------
+//
+// specs/subscription-index.md "Canonical keys": a query value's key is the
+// key of the text Postgres prints for the stored value it equals, and the
+// wire value's `normalizeEq` key is unchanged.
+
+const typed = (pgType: string, decode: string, extra = {}): ColumnMeta =>
+  ({
+    column: 'c',
+    pgType,
+    decode,
+    nullable: true,
+    auto: false,
+    generated: false,
+    ...extra,
+  }) as ColumnMeta;
+
+test('queryEqKey: each query value meets the text Postgres streams', () => {
+  const rows: [ColumnMeta, unknown, string][] = [
+    // bpchar pads to the declared width.
+    [typed('character(4)', 'string'), 'ab', 'ab  '],
+    [typed('character(4)', 'string'), 'ab   ', 'ab  '],
+    [typed('character(2)', 'string'), 'US', 'US'],
+    [typed('character(3)', 'string'), 'é', 'é  '],
+    // Times render as Postgres prints them.
+    [typed('time without time zone', 'time'), '12:00', '12:00:00'],
+    [typed('time without time zone', 'time'), '12:00:00.000', '12:00:00'],
+    [typed('time without time zone', 'time'), '9:05:07.250', '09:05:07.25'],
+    [typed('time(3) without time zone', 'time'), '24:00', '24:00:00'],
+    [typed('time with time zone', 'time'), '12:00+00', '12:00:00+00'],
+    [typed('time with time zone', 'time'), '12:00Z', '12:00:00+00'],
+    [typed('time with time zone', 'time'), '12:00-00:00', '12:00:00+00'],
+    [typed('time with time zone', 'time'), '12:00:01+0530', '12:00:01+05:30'],
+    [typed('time with time zone', 'time'), '12:00-05:00', '12:00:00-05'],
+    [
+      typed('time with time zone', 'time'),
+      '12:00+00:00:30',
+      '12:00:00+00:00:30',
+    ],
+    // uuids render canonical.
+    [
+      typed('uuid', 'uuid'),
+      'A0EEBC999C0B4EF8BB6D6BB9BD380A11',
+      'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+    ],
+    [
+      typed('uuid', 'uuid'),
+      '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}',
+      'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+    ],
+    [
+      typed('uuid', 'uuid'),
+      'a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11',
+      'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+    ],
+  ];
+  for (const [column, query, wire] of rows) {
+    const label = `${column.pgType} ${JSON.stringify(query)}`;
+    const key = queryEqKey(column, query);
+    assert(key !== undefined, `${label}: pins`);
+    assertEq(key, normalizeEq(column, wire), `${label} meets ${wire}`);
+  }
+  // A value longer than the column after stripping keys as-is: no stored
+  // value can equal it.
+  assertEq(
+    queryEqKey(typed('character(2)', 'string'), 'abc'),
+    's:abc',
+    'too long',
+  );
+  assertEq(queryEqKey(typed('uuid', 'uuid'), null), '\0null', 'NULL');
+  // Families outside the table keep today's keys.
+  for (
+    const [column, value] of [
+      [typed('text', 'string'), 'Ab'],
+      [typed('character varying(10)', 'string'), 'ab '],
+      [typed('integer', 'number'), 5],
+      [typed('double precision', 'number'), -0],
+      [typed('timestamp with time zone', 'date'), new Date(0)],
+      [typed('date', 'date'), '2026-01-01'],
+    ] as [ColumnMeta, unknown][]
+  ) {
+    assertEq(
+      queryEqKey(column, value),
+      normalizeEq(column, value),
+      column.pgType,
+    );
+  }
+});
+
+test('queryEqKey: no pin where no rendering is sound', () => {
+  const doubts: [ColumnMeta, unknown, string][] = [
+    [typed('real', 'number'), 0.1000000001, 'float4 rounds on the server'],
+    [typed('real', 'number'), 16777217, 'past float4 precision'],
+    [
+      typed('timestamp without time zone', 'date'),
+      new Date(0),
+      'naive timestamp',
+    ],
+    [
+      typed('timestamp(3) without time zone', 'date'),
+      new Date(0),
+      'naive timestamp with a precision',
+    ],
+    [typed('bpchar', 'string'), 'ab', 'bare bpchar'],
+    [
+      typed('text', 'string', { nondeterministic: true }),
+      'Ab',
+      'nondeterministic collation',
+    ],
+    [typed('character(4)', 'string'), 4, 'not a string'],
+    [typed('time with time zone', 'time'), 4, 'timetz not a string'],
+    [typed('time without time zone', 'time'), '1200', 'compact time'],
+    [typed('time without time zone', 'time'), '12:00 PM', 'meridiem'],
+    [typed('time without time zone', 'time'), 'allballs', 'allballs'],
+    [typed('time without time zone', 'time'), '12:00:00.1234567', '7 digits'],
+    [typed('time without time zone', 'time'), '12:60', 'minute 60'],
+    [typed('time without time zone', 'time'), '12:00:60', 'second 60'],
+    [typed('time without time zone', 'time'), '25:00', 'hour 25'],
+    [typed('time without time zone', 'time'), '24:00:01', 'past 24:00'],
+    [typed('time without time zone', 'time'), 1200, 'a number'],
+    [typed('time with time zone', 'time'), '12:00', 'no offset'],
+    [typed('time with time zone', 'time'), '12:00+5', 'one-digit offset'],
+    [typed('time with time zone', 'time'), 'x+00', 'bad time'],
+    [typed('uuid', 'uuid'), 'not-a-uuid', 'not 32 hex digits'],
+    [typed('uuid', 'uuid'), 42, 'a number'],
+  ];
+  for (const [column, value, label] of doubts) {
+    assertEq(queryEqKey(column, value), undefined, label);
+  }
+});
+
+test('extractEquality: a domain renders through its base type', () => {
+  const metadata = {
+    ...METADATA,
+    models: {
+      ...METADATA.models,
+      tag: {
+        ...METADATA.models.tag,
+        columns: {
+          ...METADATA.models.tag.columns,
+          label: {
+            ...METADATA.models.tag.columns.label,
+            pgType: 'code4',
+          },
+        },
+      },
+    },
+    enums: {
+      ...METADATA.enums,
+      code4: {
+        kind: 'domain',
+        pgName: 'code4',
+        schema: 'public',
+        baseType: 'short_code',
+      },
+      short_code: {
+        kind: 'domain',
+        pgName: 'short_code',
+        schema: 'public',
+        baseType: 'character(4)',
+      },
+    },
+  } as unknown as CosmoMetadata;
+  const schema = schemaFor(metadata);
+  assertEq(
+    [...extractEquality(schema.models.tag, { label: 'ab' }, schema)![0].keys],
+    ['s:ab  '],
+    'a domain over a domain over character(4) pads',
+  );
+  assertEq(
+    [...extractEquality(schema.models.tag, { label: 'ab' })![0].keys],
+    ['s:ab'],
+    'without the schema, the recorded type',
+  );
+});
+
+test('extractLiveEquality: propagation renders against the far column', () => {
+  // A number pin propagates onto a `real` far key: no sound key there.
+  const metadata = {
+    ...METADATA,
+    models: {
+      ...METADATA.models,
+      post: {
+        ...METADATA.models.post,
+        columns: {
+          ...METADATA.models.post.columns,
+          authorId: {
+            ...METADATA.models.post.columns.authorId,
+            pgType: 'real',
+          },
+        },
+      },
+    },
+  } as unknown as CosmoMetadata;
+  const schema = schemaFor(metadata);
+  const equality = extractLiveEquality(schema, schema.models.user, {
+    where: { id: 1 },
+    include: { posts: true },
+  });
+  assertEq(equality.get('public.posts'), null, 'no propagated pin');
+  assertEq(
+    [...equality.get('public.users')![0].keys],
+    ['n:1'],
+    'the root keeps its own',
+  );
+});
+
+test('extractMembership: nondeterministic and naive join keys are doubt', () => {
+  for (
+    const column of [
+      typed('text', 'string', { nondeterministic: true, column: 'k' }),
+      typed('timestamp without time zone', 'date', { column: 'k' }),
+    ]
+  ) {
+    const plan: RowPlan = {
+      props: { __i1: { kind: 'value', alias: '__i1', decode: undefined } },
+      customs: [],
+      internals: ['__i1'],
+      membership: [{
+        table: 'public.children',
+        column,
+        alias: '__i1',
+        list: false,
+        path: 'children',
+      }],
+    };
+    assertEq(
+      extractMembership(plan, [{ __i1: 'Ab' }]).get('public.children')![0]
+        .keys,
+      null,
+      column.pgType,
+    );
+  }
 });

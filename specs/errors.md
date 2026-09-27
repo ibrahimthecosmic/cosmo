@@ -225,6 +225,7 @@ Cosmo refuses, at the edge, before any SQL exists:
 | the cursor                  | exactly the primary key, plain values, with an `orderBy`                                   | `pagination.md`            |
 | a selection                 | `true` or an argument object; `select` alone; an embed's keys its kind's own               | `query-compilation.md`     |
 | an operator's value shape   | `in` an array, the LIKE family strings, `isNull` a boolean, `$sql` a builder               | `scalars.md`, `raw-sql.md` |
+| a logical block             | `NOT` one condition object, never an array (B109)                                          | `query-compilation.md`     |
 | an update op object         | known keys for the family, at least one, `patch` a list of `{ path: '.…', value }`         | `mutation-payloads.md`     |
 | a relation op               | an object of the ops its kind takes in the verb, at least one, each in its container       | `query-compilation.md`     |
 | a written value's container | a list column takes a list; a scalar column does not take an object                        | `mutation-payloads.md`     |

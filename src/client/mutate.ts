@@ -20,6 +20,7 @@ import {
   newScope,
   nextAlias,
   param,
+  params,
   type Path,
   type Scope,
   scopeFrom,
@@ -28,14 +29,14 @@ import {
   tableRef,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
-import { compileFieldCondition, compileWhere } from './where.ts';
+import { arrayLiteral, compileFieldCondition, compileWhere } from './where.ts';
 import {
   buildLevelCore,
   buildOrder,
   lockWait,
   orderSuffix,
 } from './compile.ts';
-import { updateValue, writeValue } from './payload.ts';
+import { batchColumn, updateValue, writeValue } from './payload.ts';
 import { checkRelationOp, type Verb } from './relation-ops.ts';
 import type { RowPlan } from './decode.ts';
 
@@ -1947,10 +1948,7 @@ function overrideFor(
   const unions = writes
     .filter((write) => write.kind !== 'delete')
     .map((write) => sql`select * from ${sql(write.cte)}`);
-  return unions.reduce(
-    (left, right) => sql`${left} union all ${right}`,
-    base,
-  );
+  return joinFragments(ctx, [base, ...unions], ' union all ');
 }
 
 function buildOverrides(ctx: Ctx, chain: Chain): void {
@@ -2217,6 +2215,149 @@ export function compileRestore(
   );
 }
 
+/** Most elements one per-row `createMany` statement holds
+ * (specs/mutations.md "`createMany` at scale"): each is a chain of its own,
+ * and Postgres plans a statement's CTEs in time that grows faster than
+ * their count. */
+export const PER_ROW_CHUNK = 100;
+
+/** The most bind parameters one statement carries: the protocol counts
+ * them in an int16 (65,535), and the driver refuses 65,534 and up
+ * (`MAX_PARAMETERS_EXCEEDED`). */
+export const PARAM_CEILING = 65_533;
+
+/** Whether an element takes the per-row path: a translated model (every
+ * create writes its shadow row), a nested write, a geometry or geography
+ * column (an expression, not a parameter), no columns at all (`default
+ * values`), or a name that is not a column (refused by name there). */
+function perRow(model: RuntimeModel, element: Rec): boolean {
+  if (model.meta.i18n !== undefined) return true;
+  let columns = 0;
+  for (const [prop, value] of Object.entries(element)) {
+    if (value === undefined) continue;
+    if (!Object.hasOwn(model.meta.columns, prop)) return true;
+    const column = model.meta.columns[prop];
+    if (column.decode === 'geometry' || column.decode === 'geography') {
+      return true;
+    }
+    columns++;
+  }
+  return columns === 0;
+}
+
+/** An upper bound on the parameters a per-row element binds: one per leaf
+ * value (a list, a document or an `in` list binds one for many), plus one
+ * per object, which covers the lang a nested translated create binds. */
+function paramWeight(value: unknown): number {
+  if (
+    typeof value !== 'object' || value === null || value instanceof Date ||
+    value instanceof Uint8Array
+  ) {
+    return 1;
+  }
+  let weight = 1;
+  for (const entry of Object.values(value)) {
+    if (entry !== undefined) weight += paramWeight(entry);
+  }
+  return weight;
+}
+
+/** How `createMany`'s data splits into statements: consecutive slices,
+ * each holding at most PER_ROW_CHUNK per-row elements whose parameters stay
+ * under PARAM_CEILING. Batch elements never count toward either — their
+ * column set binds one array per column. One slice for any call the old
+ * single statement could run. */
+export function createManyChunks(
+  model: RuntimeModel,
+  data: readonly Rec[],
+): Rec[][] {
+  const chunks: Rec[][] = [];
+  let current: Rec[] = [];
+  let rows = 0;
+  let weight = 0;
+  for (const element of data) {
+    if (perRow(model, element)) {
+      const own = paramWeight(element);
+      if (
+        current.length > 0 &&
+        (rows === PER_ROW_CHUNK || weight + own > PARAM_CEILING)
+      ) {
+        chunks.push(current);
+        current = [];
+        rows = 0;
+        weight = 0;
+      }
+      rows++;
+      weight += own;
+    }
+    current.push(element);
+  }
+  chunks.push(current);
+  return chunks;
+}
+
+/** One column set's batch insert (specs/mutations.md "`createMany` at
+ * scale"): every element in `indices` sets exactly `props`, and each column
+ * ships as one `text[]` of its values' text forms, cast back per column —
+ * one SQL text for any number of rows. Returns the insert's CTE. */
+function batchInsert(
+  ctx: Ctx,
+  chain: Chain,
+  model: RuntimeModel,
+  data: readonly Rec[],
+  indices: readonly number[],
+  props: readonly string[],
+  onConflictNothing: boolean,
+): string {
+  const { sql } = ctx;
+  const refs = { scope: undefined, model: model.key };
+  const columns: Fragment[] = [];
+  const arrays: Fragment[] = [];
+  const values: Fragment[] = [];
+  props.forEach((prop, position) => {
+    const column = columnOf(model, prop);
+    // perRow sent geometry and geography to the per-row path.
+    const batch = batchColumn(ctx, column, refs);
+    const paths = indices.map((index) => ['data', index, prop]);
+    const raws = indices.map((index) => data[index][prop]);
+    raws.forEach((raw, row) => batch.check(raw, paths[row]));
+    const name = `c${position}`;
+    columns.push(sql`${sql(column.column)}`);
+    arrays.push(
+      sql`${
+        params(ctx, paths, raws, (...all) => arrayLiteral(all.map(batch.text)))
+      }::text[]`,
+    );
+    values.push(sql`u.${sql(name)}${sql.unsafe(`::${column.pgType}`)}`);
+  });
+  for (const [column, value] of ownedInserts(ctx, model)) {
+    columns.push(sql`${sql(column)}`);
+    values.push(value);
+  }
+  const names = props.map((_, position) => sql`${sql(`c${position}`)}`);
+  const conflict = onConflictNothing ? sql` on conflict do nothing` : sql``;
+  const root = addCte(
+    ctx,
+    chain,
+    sql`insert into ${tableRef(ctx, model.meta.schema, model.meta.table)} (${
+      joinFragments(ctx, columns, ', ')
+    }) select ${joinFragments(ctx, values, ', ')} from unnest(${
+      joinFragments(ctx, arrays, ', ')
+    }) as u(${joinFragments(ctx, names, ', ')})${conflict} returning *`,
+  );
+  recordWrite(chain, model.meta.schema, model.meta.table, {
+    cte: root,
+    kind: 'insert',
+    keyColumns: keyColumnsOf(model),
+  });
+  return root;
+}
+
+/** `createMany` as one statement: a batch insert per column set of the
+ * elements with no nested writes (specs/mutations.md "`createMany` at
+ * scale"), a create chain per remaining element, and the count of every
+ * root insert. The model client splits a call into statements first
+ * (`createManyChunks`); each slice compiles here. */
 export function compileCreateMany(
   ctx: Ctx,
   model: RuntimeModel,
@@ -2225,16 +2366,67 @@ export function compileCreateMany(
   const { sql } = ctx;
   const chain = newChain();
   const data = query.data as Rec[];
-  const roots = data.map((element, index) =>
-    createChain(ctx, chain, model, element, ['data', index], {
-      onConflictNothing: query.skipDuplicates === true,
-    })
+  const onConflictNothing = query.skipDuplicates === true;
+  // Column sets in order of first appearance: a set's insert sits where its
+  // first element does.
+  const sets = new Map<string, { props: string[]; indices: number[] }>();
+  const order: ({ set: string } | { index: number })[] = [];
+  data.forEach((element, index) => {
+    if (perRow(model, element)) {
+      order.push({ index });
+      return;
+    }
+    // Checked as the per-row path checks it (a relation, a custom or a
+    // generated column is refused by name).
+    partitionData(ctx, model, element, 'create', ['data', index]);
+    const props = Object.keys(element)
+      .filter((prop) => element[prop] !== undefined)
+      .sort();
+    const key = props.join('\0');
+    const set = sets.get(key);
+    if (set === undefined) {
+      sets.set(key, { props, indices: [index] });
+      order.push({ set: key });
+    } else {
+      set.indices.push(index);
+    }
+  });
+  const roots = order.map((entry) => {
+    if ('index' in entry) {
+      return createChain(
+        ctx,
+        chain,
+        model,
+        data[entry.index],
+        ['data', entry.index],
+        { onConflictNothing },
+      );
+    }
+    const set = sets.get(entry.set)!;
+    return batchInsert(
+      ctx,
+      chain,
+      model,
+      data,
+      set.indices,
+      set.props,
+      onConflictNothing,
+    );
+  });
+  // The count is the sum of the root-insert counts (children, shadow rows
+  // and skipped duplicates don't count — specs/mutations.md). A VALUES list,
+  // not an N-deep `+` chain: Postgres's expression and set-operation trees
+  // are both left-deep, and a few thousand terms hit its stack limit.
+  const counts = roots.map((root) =>
+    sql`((select count(*) from ${sql(root)}))`
   );
-  // The count is the sum of the per-element root-insert counts (children,
-  // shadow rows and skipped duplicates don't count — specs/mutations.md).
-  const summed = roots.length === 0 ? sql`0::int8` : roots
-    .map((root) => sql`(select count(*) from ${sql(root)})`)
-    .reduce((left, right) => sql`${left} + ${right}`);
+  const summed = counts.length === 0
+    ? sql`0::int8`
+    : counts.length === 1
+    ? sql`(select count(*) from ${sql(roots[0])})`
+    : sql`(select sum(c)::int8 from (values ${
+      joinFragments(ctx, counts, ', ')
+    }) as v(c))`;
   return closeCount(ctx, chain, summed);
 }
 

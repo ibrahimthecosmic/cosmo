@@ -427,6 +427,9 @@ class Extractor {
         generated: cached.generated || hasProp(nonNull, '__generated'),
         ...(srid !== undefined ? { srid } : {}),
         ...(dims !== undefined ? { dims } : {}),
+        ...(cached.nondeterministic === true
+          ? { nondeterministic: true as const }
+          : {}),
         ...(hasProp(nonNull, '__hidden') ? { hidden: true } : {}),
       },
     };

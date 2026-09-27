@@ -10,22 +10,27 @@ import type { Fragment, Sql } from 'postgres';
 import type { ColumnMeta, RelationMeta } from '../types/metadata.ts';
 import { CosmoError } from './errors.ts';
 import {
-  allOf,
   colRef,
+  conjunction,
   constant,
   type Ctx,
+  foldLogic,
   i18nLateral,
   joinFragments,
   langParam,
   markLang,
+  negateTerm,
   param,
   type Path,
   recordReads,
+  refuseNotArray,
   relationJoin,
   type Scope,
   showPath,
   showValue,
   softDeletePredicate,
+  type Term,
+  termClause,
 } from './context.ts';
 import { columnOf } from './schema.ts';
 import { recordAllColumns } from './footprint.ts';
@@ -924,57 +929,58 @@ function jsonPredicate(
 function compileJsonOperators(
   env: OpEnv,
   cond: Record<string, unknown>,
-  inheritedAs?: JsonMode,
 ): Fragment {
+  return termClause(env.ctx, jsonOpsTerm(env, cond)) ?? env.ctx.sql`true`;
+}
+
+function jsonOpsTerm(
+  env: OpEnv,
+  cond: Record<string, unknown>,
+  inheritedAs?: JsonMode,
+): Term {
   const { sql } = env.ctx;
   const jsonExpr = sql`(${env.expr})::jsonb`;
   // Logical closers restate operators for the same column, so the column's
   // `as` reaches them by inheritance (only the outermost object carries it).
   const as = (cond.as as JsonMode | undefined) ?? inheritedAs;
-  const preds: Fragment[] = [];
+  const terms: Term[] = [];
   for (const [key, value] of Object.entries(cond)) {
     if (value === undefined || key === 'as') continue;
     if (key === 'where') {
-      preds.push(jsonPredicate(env, jsonExpr, value, as, [...env.at, 'where']));
+      terms.push(jsonPredicate(env, jsonExpr, value, as, [...env.at, 'where']));
     } else if (key === 'isNull') {
-      preds.push(
+      terms.push(
         value === true
           ? sql`${env.expr} is null`
           : sql`${env.expr} is not null`,
       );
     } else if (key === 'NOT') {
-      preds.push(
-        sql`not (${
-          compileJsonOperators(
-            { ...env, at: [...env.at, 'NOT'] },
-            value as Record<string, unknown>,
-            as,
-          )
-        })`,
-      );
+      refuseNotArray(env.model, [...env.at, key], value);
+      terms.push(negateTerm(
+        env.ctx,
+        jsonOpsTerm(
+          { ...env, at: [...env.at, key] },
+          value as Record<string, unknown>,
+          as,
+        ),
+      ));
     } else if (key === 'AND' || key === 'OR') {
-      const parts = logicalParts(
-        env.at,
+      terms.push(foldLogic(
+        env.ctx,
         key,
-        value,
-        (entry, at) =>
-          compileJsonOperators(
-            { ...env, at },
-            entry as Record<string, unknown>,
-            as,
-          ),
-      );
-      preds.push(
-        sql`(${
-          joinFragments(env.ctx, parts, key === 'AND' ? ' and ' : ' or ')
-        })`,
-      );
+        logicalParts(
+          env.at,
+          key,
+          value,
+          (entry, at) =>
+            jsonOpsTerm({ ...env, at }, entry as Record<string, unknown>, as),
+        ),
+      ));
     } else {
       throw new CosmoError(`cosmo: unknown JSON operator '${key}'`);
     }
   }
-  if (preds.length === 0) return sql`true`;
-  return joinFragments(env.ctx, preds, ' and ');
+  return conjunction(env.ctx, terms);
 }
 
 // ---------------------- dispatch ----------------------
@@ -1102,8 +1108,16 @@ function compileOps(
   roster: Roster,
   cond: Record<string, unknown>,
 ): Fragment {
+  return termClause(env.ctx, opsTerm(env, roster, cond)) ?? env.ctx.sql`true`;
+}
+
+function opsTerm(
+  env: OpEnv,
+  roster: Roster,
+  cond: Record<string, unknown>,
+): Term {
   const { sql } = env.ctx;
-  const preds: Fragment[] = [];
+  const terms: Term[] = [];
   for (const [key, value] of Object.entries(cond)) {
     if (value === undefined || key === 'args') continue;
     if (key === 'isNull') {
@@ -1118,44 +1132,42 @@ function compileOps(
         }
         refuse(env, [...env.at, key], 'true or false', value);
       }
-      preds.push(
+      terms.push(
         value === true
           ? sql`${env.expr} is null`
           : sql`${env.expr} is not null`,
       );
     } else if (key === 'NOT') {
-      preds.push(
-        sql`not (${
-          compileOps(
-            { ...env, at: [...env.at, 'NOT'] },
-            roster,
-            value as Record<string, unknown>,
-          )
-        })`,
-      );
+      refuseNotArray(env.model, [...env.at, key], value);
+      terms.push(negateTerm(
+        env.ctx,
+        opsTerm(
+          { ...env, at: [...env.at, key] },
+          roster,
+          value as Record<string, unknown>,
+        ),
+      ));
     } else if (key === 'AND' || key === 'OR') {
-      const parts = logicalParts(
-        env.at,
+      terms.push(foldLogic(
+        env.ctx,
         key,
-        value,
-        (entry, at) =>
-          compileOps({ ...env, at }, roster, entry as Record<string, unknown>),
-      );
-      preds.push(
-        sql`(${
-          joinFragments(env.ctx, parts, key === 'AND' ? ' and ' : ' or ')
-        })`,
-      );
+        logicalParts(
+          env.at,
+          key,
+          value,
+          (entry, at) =>
+            opsTerm({ ...env, at }, roster, entry as Record<string, unknown>),
+        ),
+      ));
     } else {
       const builder = roster[key];
       if (builder === undefined) {
         throw new CosmoError(`cosmo: unknown operator '${key}'`);
       }
-      preds.push(builder(env, value, [...env.at, key]));
+      terms.push(builder(env, value, [...env.at, key]));
     }
   }
-  if (preds.length === 0) return sql`true`;
-  return joinFragments(env.ctx, preds, ' and ');
+  return conjunction(env.ctx, terms);
 }
 
 /** One condition against an arbitrary expression: shorthand values mean
@@ -1674,44 +1686,49 @@ function relationPredicate(
 }
 
 /** Compile a Where object for `scope`. Returns undefined for an empty
- * filter so callers can skip the clause entirely. `at` is the where
- * object's path in the query (`['where']`, `['include', 'posts', 'where']`,
- * …). */
+ * filter so callers can skip the clause entirely, and the literal `false`
+ * for one no row satisfies (`OR: []`, `NOT: {}` — specs/query-compilation.md
+ * "Logical blocks"). `at` is the where object's path in the query
+ * (`['where']`, `['include', 'posts', 'where']`, …). */
 export function compileWhere(
   ctx: Ctx,
   scope: Scope,
   where: Record<string, unknown> | undefined,
   at: Path,
 ): Fragment | undefined {
+  return termClause(ctx, whereTerm(ctx, scope, where, at));
+}
+
+function whereTerm(
+  ctx: Ctx,
+  scope: Scope,
+  where: Record<string, unknown> | undefined,
+  at: Path,
+): Term {
   if (where === undefined) return undefined;
-  const { sql } = ctx;
-  const preds: Fragment[] = [];
+  const terms: Term[] = [];
   for (const [key, value] of Object.entries(where)) {
     if (value === undefined) continue;
     if (key === 'AND' || key === 'OR') {
-      const parts = logicalParts(
-        at,
-        key,
-        value,
-        (entry, entryAt) =>
-          compileWhere(ctx, scope, entry as Record<string, unknown>, entryAt),
-      )
-        .filter((part): part is Fragment => part !== undefined);
-      if (parts.length > 0) {
-        preds.push(
-          sql`(${joinFragments(ctx, parts, key === 'AND' ? ' and ' : ' or ')})`,
-        );
-      }
-    } else if (key === 'NOT') {
-      const inner = compileWhere(
+      terms.push(foldLogic(
         ctx,
-        scope,
-        value as Record<string, unknown>,
-        [...at, 'NOT'],
-      );
-      if (inner !== undefined) preds.push(sql`not (${inner})`);
+        key,
+        logicalParts(
+          at,
+          key,
+          value,
+          (entry, entryAt) =>
+            whereTerm(ctx, scope, entry as Record<string, unknown>, entryAt),
+        ),
+      ));
+    } else if (key === 'NOT') {
+      refuseNotArray(scope.model.key, [...at, key], value);
+      terms.push(negateTerm(
+        ctx,
+        whereTerm(ctx, scope, value as Record<string, unknown>, [...at, key]),
+      ));
     } else if (key === '$sql') {
-      preds.push(...rawFragments(ctx, scope, value));
+      terms.push(...rawFragments(ctx, scope, value));
     } else if (key === '$ref' || key === '$outer' || key === '$root') {
       throw new CosmoError(
         `cosmo: ${scope.model.key}: \`${
@@ -1719,7 +1736,7 @@ export function compileWhere(
         }\`: a column reference goes in an operator's value — { col: { gt: { $ref: 'other' } } } (specs/column-refs.md)`,
       );
     } else if (scope.model.meta.relations[key] !== undefined) {
-      preds.push(
+      terms.push(
         relationPredicate(
           ctx,
           scope,
@@ -1729,10 +1746,10 @@ export function compileWhere(
         ),
       );
     } else {
-      preds.push(
+      terms.push(
         compileFieldCondition(ctx, scope, key, value, [...at, key], { scope }),
       );
     }
   }
-  return allOf(ctx, preds);
+  return conjunction(ctx, terms);
 }

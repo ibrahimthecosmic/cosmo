@@ -142,6 +142,19 @@ const missing: AuthorRow['avatarUrl'] = 'https://…';
 const alsoMissing: AuthorRow['passwordHash'] = null;
 ```
 
+### Naive timestamps
+
+A `timestamp with time zone` column is an instant, and a `Date` is one too: the
+two map exactly. A `timestamp without time zone` column stores a wall clock with
+no zone, so cosmo fixes which one: **the `Date`'s UTC wall clock, both ways, on
+every host.** Writing `new Date('2026-03-01T10:00:00Z')` stores
+`2026-03-01 10:00:00`, and reading that value gives the same `Date` back,
+whether the process runs in UTC or not. Filters, cursors, `groupBy` keys,
+aggregates, `tsrange` bounds and `$raw` read it the same way. `$execute` returns
+the driver's own parse, which takes the value as host-local time.
+
+If the column holds instants, `timestamptz` is the type that says so.
+
 ## Payloads
 
 `CreatePayload` and `UpdatePayload` are what `create` and `update` take as

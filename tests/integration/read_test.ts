@@ -330,6 +330,78 @@ test('M2 read path', async (t) => {
           );
         });
 
+        // specs/query-compilation.md "Logical blocks" (B109): boolean
+        // algebra, `{}` as true.
+        await t.step('where: empty logical blocks', async () => {
+          const ids = async (where: Loose) =>
+            (await one(() =>
+              client.user.findMany({
+                where,
+                select: { id: true },
+                orderBy: { id: 'asc' },
+              })
+            )).map((u: Loose) => u.id);
+          const every = await ids({});
+          assertSame(every, [1, 2], 'no constraint');
+          assertSame(await ids({ OR: [] }), [], 'OR [] is false');
+          assertSame(await ids({ NOT: {} }), [], 'NOT {} is false');
+          assertSame(
+            await ids({ OR: [{}, { name: 'Alice' }] }),
+            every,
+            'an empty entry satisfies the OR',
+          );
+          assertSame(
+            await ids({ OR: [{ name: undefined }, { name: 'Alice' }] }),
+            every,
+            'an undefined-only entry is empty',
+          );
+          assertSame(
+            await ids({ OR: [{ OR: [] }, { name: 'Alice' }] }),
+            [1],
+            'a false part drops',
+          );
+          assertSame(
+            await ids({ name: { OR: [] } }),
+            [],
+            'operator OR [] is false, not a TypeError',
+          );
+          assertSame(await ids({ name: { NOT: {} } }), [], 'operator NOT {}');
+          assertSame(
+            await ids({ Articles: { some: { OR: [] } } }),
+            [],
+            'some over OR []',
+          );
+          assertSame(
+            await ids({ Articles: { every: { NOT: {} } } }),
+            [2],
+            'every over NOT {}: only the user with no articles',
+          );
+          assertSame(
+            await one(() => client.user.count({ where: { OR: [] } })),
+            0,
+            'count',
+          );
+          assertSame(
+            await one(() =>
+              client.comment.groupBy({
+                by: ['articleId'],
+                _count: true,
+                having: { OR: [] },
+              })
+            ),
+            [],
+            'having OR []',
+          );
+          await assertThrows(
+            () =>
+              client.user.findMany({
+                where: { NOT: [{ name: 'Alice' }] } as never,
+              }),
+            '`where.NOT` takes one condition object',
+            'NOT array',
+          );
+        });
+
         await t.step('orderBy: dirs, nulls, pagination', async () => {
           const desc = await one(() =>
             client.user.findMany({ orderBy: { id: 'desc' } })
@@ -711,7 +783,7 @@ test('M2 read path', async (t) => {
           assertSame(p1.settlesAt, '12:30:00', 'time');
           assertSame(p1.settlesAtTz, '12:30:00+00', 'timetz');
           assertSame(p1.paidOn, new Date('2026-03-01'), 'date column');
-          assertSame(p1.localTs, new Date('2026-03-01T10:00:00'), 'naive ts');
+          assertSame(p1.localTs, new Date('2026-03-01T10:00:00Z'), 'naive ts');
           assertSame(p1.isTest, false, 'boolean');
           assertSame(p1.status, 'settled', 'enum');
           assertSame(p1.userId, 1, 'fk');
@@ -2512,11 +2584,11 @@ test('M2 read path', async (t) => {
           assertSame(
             decoded[0].localWindow,
             {
-              lower: new Date('2026-01-01T10:00:00'),
-              upper: new Date('2026-01-01T12:00:00'),
+              lower: new Date('2026-01-01T10:00:00Z'),
+              upper: new Date('2026-01-01T12:00:00Z'),
               bounds: '[)',
             },
-            'tsrange decode',
+            'tsrange decode (UTC wall clock)',
           );
 
           const j = async (where: Loose) =>

@@ -12,6 +12,11 @@ export interface IntrospectedColumn {
   identity?: boolean;
   /** Stored generated column (pg_attribute.attgenerated). */
   generated?: boolean;
+  /** Under a nondeterministic collation (pg_collation.collisdeterministic,
+   * through attcollation — a domain's collation surfaces there too): `=`
+   * is not an equality of any text form (specs/subscription-index.md
+   * "Canonical keys", backlog B106). */
+  nondeterministic?: boolean;
 }
 
 export interface IntrospectedUnique {
@@ -99,7 +104,9 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                      'default', pg_get_expr(ad.adbin, ad.adrelid),
                      'nullable', NOT a.attnotnull,
                      'identity', CASE WHEN a.attidentity <> '' THEN true END,
-                     'generated', CASE WHEN a.attgenerated <> '' THEN true END
+                     'generated', CASE WHEN a.attgenerated <> '' THEN true END,
+                     'nondeterministic',
+                       CASE WHEN coll.collisdeterministic = false THEN true END
                    )::jsonb
                  )::json
                  ORDER BY a.attnum
@@ -107,6 +114,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
         FROM pg_attribute a
           LEFT JOIN pg_attrdef ad
             ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+          LEFT JOIN pg_collation coll ON coll.oid = a.attcollation
         WHERE a.attrelid = c.oid
           AND a.attnum > 0
           AND NOT a.attisdropped
