@@ -23,6 +23,7 @@ export {
   UniqueViolationError,
   ValidationError,
   VersionConflictError,
+  ViewNotPopulatedError,
 } from './client/mod.ts';
 export type {
   ClientOptions,

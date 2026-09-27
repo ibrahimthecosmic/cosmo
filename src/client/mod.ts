@@ -70,6 +70,7 @@ export {
   UniqueViolationError,
   ValidationError,
   VersionConflictError,
+  ViewNotPopulatedError,
 } from './errors.ts';
 export { customFrom, defineCustom } from './custom.ts';
 export { defineSeed } from './seed.ts';

@@ -39,6 +39,7 @@ CosmoError
     ├── ExclusionViolationError 23P01
     ├── ConcurrencyError       40001 serialization failure, 40P01 deadlock
     ├── SchemaDriftError       42703 / 42P01: the artifact names what the DB lacks
+    ├── ViewNotPopulatedError  55000: a materialized view never refreshed
     └── DataError              class 22: a value Postgres rejected
 ```
 

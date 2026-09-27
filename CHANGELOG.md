@@ -27,6 +27,13 @@
   the top of a live query. It is now `{}` everywhere, as it already was at the
   top of a plain read.
 
+### Added
+
+- **`ViewNotPopulatedError`** (B118). Reading a materialized view created
+  `WITH NO DATA` and never refreshed passed the driver's `55000` through. It is
+  now a `DatabaseError` naming the model and the fix,
+  `await client.<model>.$refresh()`, with the driver's error as `cause`.
+
 ## v0.12.0 — 2026-09-27
 
 Two query features, and a round of agreement with Postgres. A filter can compare
