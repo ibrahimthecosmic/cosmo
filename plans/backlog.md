@@ -10,6 +10,235 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Four more lenses (assessment 2026-09-27, second round)
+
+B104–B109 emptied the list again, so this round ran four lenses no earlier one
+had used. The probes live in a git-excluded `probe/` directory, with the scratch
+databases `cosmo_probe_diff` and `cosmo_probe_pagila`, until these items land;
+each item carries its own repro.
+
+1. **Random reads against a reference.** A six-table schema (soft-delete on two,
+   a nullable hasOne, two FKs to one table, a self relation, a through table)
+   with NULLs, ties and LIKE metacharacters in the data, in a C-collation
+   database. Random queries went through cosmo and through an in-JS evaluator
+   with Postgres semantics (three-valued logic, NULLS LAST/FIRST, `= any('{}')`
+   false for NULL). About 6,000 queries: `findMany` with nested
+   `where`/`orderBy`/`page`/`distinct`, `include`/`select`/`omit`, `_count` and
+   relation aggregates at every depth, cursors, `count`, `aggregate`, `groupBy`
+   with `having`. Filed **B111**, **B112**, **B113**, **B114** and **B116**.
+2. **Live queries under random writes.** 40–50 random live queries (`findMany`
+   with includes, `findOne`, `count`, `aggregate`, `groupBy`) and 40 batches of
+   raw-SQL writes each, some in one transaction: soft deletes, FK moves, a PK
+   change on the join table, deletes. After each batch settled, every
+   subscription was compared with a fresh read. About 9,500 checks over six
+   seeds, under DEFAULT and FULL replica identity, found **no mismatch**, and
+   the subscriptions did re-emit. The only failure was B114 at subscribe time.
+3. **Connection faults.** `pg_terminate_backend` on the client's backend
+   mid-read, mid-transaction, mid-stream, mid-nested-write and mid-refresh, and
+   on the walsender, with a one-connection pool so a leaked connection shows up
+   as a hang. Filed **B110**. Everything cosmo owns held.
+4. **A real schema, cold.** Pagila (the Postgres port of Sakila: 24
+   tables/views, enums, a domain, `text[]`, a trigger-maintained tsvector, a
+   vector column, `payment` partitioned 55 ways, views, an unpopulated matview).
+   Taken through `pull` (113 ms) → the scaffolded entry → `generate` → a typed
+   script → `subscription-setup` → live queries on the partitioned table. Filed
+   **B115** and **B118**.
+
+What holds: findMany/count/aggregate/groupBy agree with the reference across
+every combination above, except the items below. A cursor whose row is visible
+agrees too. Live results converge under writes that move rows between filters,
+pages, relations and groups. A killed walsender yields one cosmo error and the
+subscription converges, including a write made during the outage. A killed
+refresh surfaces the driver's error, then converges. A killed nested create
+leaves nothing behind. `$disconnect` completes with a stream half-read and with
+a `$transaction` open. Pagila needed no entry-file edit to type-check and run a
+realistic script. Live queries on its partitioned table work, including through
+an entry-authored relation.
+
+### B110 — a connection that dies mid-operation: a crash, a silently truncated stream, a stale error, a hung `end()`
+
+All four reproduce on the bare driver fork (`github:ibrahimthecosmic/postgres`
+at `52ef1bd`) with `max: 1`, `pg_terminate_backend` on the query's backend. A
+Postgres restart or failover sends the same `57P01` FATAL to every backend, so
+none of this needs an administrator.
+
+- **Crash (D3):** a `sql.begin` whose backend dies. The callback rejects with
+  `CONNECTION_CLOSED` as it should. Then `begin`'s `rollback` runs on the
+  reserved connection after `closed()` nulled `socket`. `write()` schedules
+  `nextWrite` on a `setImmediate`, and that throws
+  `TypeError: Cannot read
+  properties of null (reading 'write')` outside any
+  promise. The process exits, with code 1 on Node 26, the same on Deno. Every
+  cosmo `$transaction` goes through `begin`.
+- **Silent truncation (D2):**
+  `sql\`…\`.cursor(n)`whose connection dies between
+  two`next()`calls ends normally.`queryError`calls`query.reject`on the
+  promise the previous`next()`already resolved, which is a no-op, and sets`active
+  = false`. The next`next()`sees`executed && !active`and returns`{ done: true
+  }`. A cosmo`findMany({ stream })` over 220 rows, killed at row 7, returned 10
+  rows and no error. An export or batch job believes it finished.
+- **Stale error on the next query (D1):** the in-flight query gets
+  `CONNECTION_CLOSED` rather than the `57P01` the server sent. That error sits
+  in `errorResponse`, which `closed()` never clears. After the reconnect, the
+  first ReadyForQuery delivers it to the next query, which never ran on that
+  backend. Cosmo's plain reads, refreshes and transactions all inherit this.
+- **`end()` hangs (D4):** after an in-flight query's backend dies and nothing
+  else runs on the pool, `sql.end()` never settles. A URL client's `$disconnect`
+  is that `end()`, so a graceful shutdown after a database blip hangs.
+- **Noise (D5, minor):** the fork's `subscribe` `console.error`s "Unexpected
+  error during logical streaming - reconnecting" on every stream loss, beside
+  cosmo's own one-error-per-outage event (`client-lifecycle.md`).
+- **Fix:** in the fork. `execute` on a closed reserved connection rejects
+  instead of writing. The cursor iterator keeps a late error and throws it from
+  the next `next()`. `closed()` clears `errorResponse`, and hands it to the
+  in-flight query in place of the generic `CONNECTION_CLOSED` when one arrived.
+  The `end()` path settles when the socket closes with nothing left to do.
+  `subscribe` logs nothing and reports through its callback. On the cosmo side:
+  pin the release, and add e2e pins for a stream killed mid-walk (it must
+  throw), a `$transaction` killed mid-callback (the process survives, and the
+  next query succeeds) and `$disconnect` after a kill (it settles).
+- **Also looked at:** a stream iterator driven by hand and abandoned without
+  `return()` keeps its pool connection checked out. With `max: 1` the next read
+  waits forever. `docs/streaming-reads.md` covers `break`/`return` in
+  `for await` only; a line for the hand-driven case would do.
+
+### B111 — a relation `_count` / aggregate condition that folds to a constant loses its aggregate
+
+- **Seen:**
+  `tag.findMany({ where: { PostTags: { _max: { postId: { in: [] } } } } })`
+  fails with Postgres `21000`, "more than one row returned by a subquery used as
+  an expression". The same happens with `notIn: []`, operator-level `OR: []`,
+  and `_count: { in: [] }`. It reached `findMany`, `count`, `aggregate` and
+  `groupBy` in the probe. With exactly one related row it runs, and with none it
+  yields NULL instead of the constant, so the row silently drops out.
+- **Why:** B109's folding turns the condition into a constant term, and the
+  scalar subquery is built as `select <condition> from <related rows> …`.
+  Without an aggregate left in the select list, the subquery returns one row per
+  related row (`(select false from "public"."post_tags" as "t1" where …)`).
+- **Fix:** fold before building the subquery. `in: []` against an aggregate or a
+  count is `false` whatever the value (even NULL: `= any('{}')` is false),
+  `notIn: []` is `true`, and a false or true logic block likewise. Emit the
+  constant, with no subquery. Pin each shape against `_count` and all four
+  aggregates in `relation_agg_test.ts` / `count_filter_test.ts`.
+
+### B112 — a cursor whose row is filtered out pages from its position, and `skip: 1` then drops a row
+
+- **Seen:** post 10 is soft-deleted, and 11, 12, … are live.
+  `findMany({ cursor: { id: 10 }, take: 3, skip: 1, orderBy: { id: 'asc' } })`
+  returns `[12, 13, 14]`: row 11 is lost. With `skip: 0` it returns
+  `[11, 12, 13]`. The same happens for a cursor row that exists but fails
+  `where`. The probe found 21 such windows in 400 random cursor queries. A
+  cursor on a row that doesn't exist returns `[]`.
+- **Contract:** `specs/pagination.md` "Edge cases" says a cursor row that is
+  "deleted, or filtered out by `where`" returns no rows, "following Prisma". The
+  runtime does something else. Prisma's engine is believed (not probed) to read
+  the anchor's order values without applying `where`, as the runtime does, so
+  the spec's "following Prisma" needs checking too. Both the spec and the code
+  need a look.
+- **Who hits it:** stateless paging, which is the usual API shape (`?after=`
+  hands `endCursor` back on the next request with the documented `skip: 1`
+  idiom). The end row is deleted or edited out of the filter between requests,
+  and the next page silently skips one row. A live window re-derives its
+  `endCursor` when the rows change, so it is mostly spared.
+- **Candidate fix:** keep anchoring at the position, since an empty page reads
+  as "no more rows" and dead-ends the walk. But make the anchor row count only
+  when it is visible: `skip: n` against an invisible anchor offsets `n - 1`.
+  Equivalently, compile the anchor as strict when the row is invisible. Then
+  correct the spec's sentence. Needs a decision: position plus a
+  visibility-aware skip (recommended), the spec's empty page, or Prisma's
+  behaviour unchanged.
+
+### B113 — ordering through a to-one relation reads a soft-deleted target
+
+- **Seen:** `post.findMany({ orderBy: { Author: { name: 'asc' } } })` sorts a
+  post whose author is soft-deleted by that author's name. For the same row,
+  `where: { Author: null }` is true (the author counts as absent) and
+  `include: { Author: true }` returns `Author: null`. The probe's differences on
+  to-one orderBy all disappeared once the reference used the deleted row for
+  ordering, and for nothing else.
+- **Why:** `compile.ts#buildOrder`'s to-one branch builds
+  `(select <leaf> from <target> where <join> limit 1)` with no
+  `softDeletePredicate`. `existsRelation` (filters) and the include join both
+  add it.
+- **Fix:** add the predicate, so an absent target orders as NULL (NULLS
+  LAST/FIRST per the key), consistent with the filter and the include. This
+  changes results for anyone sorting by a deleted parent's column; it goes in
+  the changelog. The cursor keyset reads the same expression, so B112's tests
+  should cover the pair.
+
+### B114 — a `_count` that counts nothing: an internal error in an embed and on every live query
+
+- **Seen:** `_count: { select: {} }` inside an embed, or `_count: true` on a
+  model with no list relations (a join table, `postTag`), throws
+  `cosmo: internal: joinFragments over an empty list`. So does either shape at
+  the top level of a live query:
+  `postTag.findMany({ include: { _count: true }, subscribe: true })`. The same
+  query without `subscribe` returns `_count: {}`.
+- **Fix:** an empty `_count` projects `{}` everywhere, as the plain top level
+  already does. A code generator (or a `_count: true` spread over every model)
+  reaches this shape naturally, so it should not throw. Pin the embed, the live
+  top level and the live embed.
+
+### B115 — `pull` does not see foreign keys declared on a table's partitions
+
+- **Seen:** Pagila's `payment` is partitioned, and its FKs
+  (`customer_id → customer`, `rental_id → rental`, `staff_id → staff`) are
+  declared on each of the 55 partitions, identically, rather than on the parent.
+  That was the only way to get them before Postgres 11, and schemas carried
+  forward by dump and restore keep the shape. `pull` reads the parent, so
+  `Payment` has no relations and `Customer` has no `Payments`, with no hint why.
+  Authoring `Customer: BelongsTo<…, 'customerId'>` /
+  `Payments: HasMany<Payment,
+  'Customer'>` in the entry file works fully:
+  include, a relation aggregate, a filter through it, and a live `_count` on the
+  partitioned table.
+- **Candidate fix:** lift an FK that every partition declares with the same
+  columns and target onto the parent as a derived relation, marked as such in
+  the base file. Or at least print a `pull` note naming the table and the entry
+  file lines to write. Needs a decision: lift (recommended; partitions are
+  pull's already, `specs/partitions.md`) or note.
+
+### B116 — no `lt`/`lte`/`gt`/`gte` on text columns
+
+- **Seen:** `StringOperators` has identity, pattern and `length` operators only,
+  so `where: { title: { gte: 'm' } }` is a type error and a runtime
+  `unknown operator`. That rules out alphabetical ranges, hand-written keysets
+  on a text column, and `_min: { title: { lt: … } }` in a relation-aggregate
+  filter or `having`. Prisma has all four, and `docs/from-prisma.md`'s operator
+  table doesn't mention the difference. Text ordering already exists (`orderBy`,
+  `_min`/`_max`), so the comparison is the missing half.
+- **Candidate fix:** add the four to `StringOperators` (value and column
+  reference operands, as the other ordering operators take). The comparison is
+  the column's collation, which the docs should say, as they do for `orderBy`.
+  The alternative is a row in the Prisma guide saying why not.
+
+### B117 — a hasOne inverse is named after the table, so it reads plural
+
+- **Seen:** a unique FK `profiles.user_id → users` gives
+  `User.Profiles:
+  HasOne<…>`: one row under a plural name. `relations.ts`
+  names a hasOne (and a hasOneThrough) after the owner's model name as is, the
+  table's name, while the belongsTo fallback was singularized in B56. The e2e
+  fixture pins the plural (`read_test.ts`, `user.Profiles.age`). Pagila's
+  `film_embedding` shows the singular only because that table's name is
+  singular.
+- **Candidate fix:** `singularize` the hasOne and hasOneThrough base, as B56 did
+  for belongsTo. A re-pull renames the relation, so it is breaking for existing
+  entry files and call sites. It goes in the changelog, with `pull` naming the
+  rename. Needs a decision: rename (a breaking change in the next minor) or
+  leave it.
+
+### B118 — reading an unpopulated materialized view passes the raw `55000` through
+
+- **Seen:** Pagila creates `rental_by_category` `WITH NO DATA`.
+  `rentalByCategory.findMany()` throws the driver's `PostgresError`
+  `materialized view "rental_by_category" has not been populated`. Cosmo knows
+  the model is a `MaterializedView` and has `$refresh()` for exactly this.
+- **Fix:** map `55000` with that message shape (on a matview model's read) to a
+  `CosmoError` naming the model and `client.<model>.$refresh()`, with the
+  driver's error as `cause` (`specs/errors.md`'s schema-drift exception is the
+  precedent). Small.
+
 ## Three more lenses (assessment 2026-09-27)
 
 B99–B103 emptied the list, so this pass looked at three axes no earlier round
