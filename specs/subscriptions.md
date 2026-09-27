@@ -635,8 +635,9 @@ alone, as a unique selector.
      queued refresh past `concurrency` produced one when 40 marked queries were
      destroyed together).
   2. **Before its statement is issued.** `refresh()` checks `this.destroyed`
-     after every await (the replica pick, a joined flight) and returns `false`
-     without dispatching.
+     after every await (a keyed statement that fell back, the replica pick, a
+     joined flight) and returns `false` without dispatching. Riders the leader
+     took along end their ride as failed and refresh in their own windows.
   3. **After its statement returned.** `settle` checks `this.destroyed` before
      `compiled.finish`, so no decode, no app resolver and no projection runs for
      a subscription nobody reads. Today `projectPayload` → `keepSet` →

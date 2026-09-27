@@ -756,6 +756,8 @@ test('keyed refresh: fallback and failure', async (t) => {
       };
 
       const sql = postgres(url, { max: 2, publications: 'cosmo' });
+      // Fired when a live statement returns, before its rows are used.
+      let onLive: ((model: string) => void) | undefined;
       const client = createClient({
         cache: CACHE_OPTIONS,
         connection: sql,
@@ -765,6 +767,9 @@ test('keyed refresh: fallback and failure', async (t) => {
         // One refresh at a time: a slow hog then holds the slot, and a
         // refresh granted afterwards carries marks frozen before the wait.
         subscribe: { throttle: 40, emitUnchanged: true, concurrency: 1 },
+        onQuery: (event) => {
+          if (event.live) onLive?.(event.model);
+        },
       }) as Loose;
       await client.user.count();
 
@@ -860,6 +865,75 @@ test('keyed refresh: fallback and failure', async (t) => {
           hog.sub.destroy();
           w.sub.destroy();
         });
+
+        await t.step(
+          'a fallback after its destroy goes no further',
+          async () => {
+            // The same abandoned splice, with the subscription destroyed while
+            // the keyed statement runs (specs/subscriptions.md "A subscription
+            // destroyed while its refresh waits or runs"): the whole statement
+            // it would fall back to is never issued.
+            const hog = watch(
+              client.place.findMany({
+                select: { id: true, nameLength: true },
+                orderBy: { id: 'asc' },
+                subscribe: true,
+              }),
+              'hog',
+            );
+            await hog.next('data');
+            const w = watch(
+              client.friendShip.findMany({
+                where: { userId: 1 },
+                orderBy: { friendId: 'asc' },
+                select: { friendId: true, note: true },
+                pageSize: 10,
+                subscribe: true,
+              }),
+              'destroyed-keyed',
+            );
+            await w.next('data');
+            const before = { ...client.$metrics().live };
+
+            await admin`update places set name = name || '' where id = 1`;
+            await sleep(120); // the hog holds the only slot
+            await admin`update friend_ships set note = 'about-to-go'
+                      where user_id = 1 and friend_id = 2`;
+            await sleep(60);
+            let statements = 0;
+            onLive = (model) => {
+              if (model !== 'friendShip') return;
+              statements++;
+              w.sub.destroy();
+            };
+            await admin`delete from friend_ships where user_id = 1 and friend_id = 2`;
+            for (let i = 0; i < 480 && statements === 0; i++) await sleep(25);
+            assert(statements > 0, 'the keyed statement ran');
+            await sleep(200);
+            onLive = undefined;
+            const after = client.$metrics().live;
+            assert(
+              statements === 1,
+              `no full statement followed: ${statements}`,
+            );
+            assert(after.keyed === before.keyed, 'the splice was abandoned');
+            assert(
+              after.refreshErrors === before.refreshErrors,
+              'and nothing counted as an error',
+            );
+            assert(
+              w.events.filter((e) => e.type === 'data').length === 1 &&
+                !w.events.some((e) => e.type === 'error'),
+              `nothing reached the subscriber: ${
+                w.events.map((e) => e.type).join(',')
+              }`,
+            );
+            await admin`insert into friend_ships (user_id, friend_id, note)
+                      values (1, 2, 'back')`;
+            await sync();
+            hog.sub.destroy();
+          },
+        );
 
         await t.step('a failing finish is the refresh failing', async () => {
           const w = watch(

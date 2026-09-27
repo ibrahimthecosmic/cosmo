@@ -400,7 +400,7 @@ type NodeMode = 'ok' | 'dead' | 'broken';
 function standby(
   live: Loose,
   ended: Loose,
-  control: { mode: NodeMode },
+  control: { mode: NodeMode; onPoll?: () => void },
 ): Loose {
   const REPLAYED = 'FFFFFFFF/FFFFFFFF';
   return new Proxy(live, {
@@ -410,6 +410,7 @@ function standby(
         Array.isArray(strings) &&
         strings.join('').includes('pg_last_wal_replay_lsn')
       ) {
+        control.onPoll?.();
         return Promise.resolve([{ lsn: REPLAYED }]);
       }
       return Reflect.apply(target as Loose, thisArg, args);
@@ -572,6 +573,81 @@ test('read replicas: a live refresh runs on a node proven caught up', async (t) 
       first.destroy();
       second.destroy();
       await client.$disconnect();
+
+      await t.step(
+        'a leader destroyed while it waits for the node sends nothing',
+        async () => {
+          // A fresh node, so the barrier is polled again: the leader is
+          // destroyed during that wait (specs/subscriptions.md "A
+          // subscription destroyed while its refresh waits or runs"). Its
+          // statement is never issued, and the rider it took along goes back
+          // to its own window rather than losing the change.
+          const probe: { mode: NodeMode; onPoll?: () => void } = {
+            mode: 'ok',
+          };
+          const fresh: Loose = createClient({
+            cache: CACHE_OPTIONS,
+            connection: {
+              primary: url,
+              replicas: [standby(nodeSql, deadSql, probe)],
+              lsnTimeout: 500,
+              lsnInterval: 5,
+            },
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM as Loose,
+            subscribe: { throttle: 20, selfWrite: false },
+          });
+          const leader = fresh.label.findMany({
+            orderBy: { id: 'asc' },
+            subscribe: true,
+          });
+          const rider = fresh.label.findMany({
+            orderBy: { id: 'asc' },
+            subscribe: true,
+          });
+          const failures: Error[] = [];
+          for (const sub of [leader, rider]) {
+            sub.on('error', (error: Error) => failures.push(error));
+          }
+          const riderSeen: Loose[] = [];
+          rider.on('data', (payload: Loose) => riderSeen.push(payload));
+          await Promise.all([ready(leader), ready(rider)]);
+          await untilStreaming(admin);
+          const before = { ...fresh.$metrics().live };
+          probe.onPoll = () => {
+            probe.onPoll = undefined;
+            leader.destroy();
+          };
+          riderSeen.length = 0;
+          await writer`insert into labels (name) values ('leader-gone')`;
+          for (let i = 0; i < 200; i++) {
+            const rows = riderSeen.at(-1)?.data as Loose[] | undefined;
+            if (rows?.some((row: Loose) => row.name === 'leader-gone')) break;
+            await sleep(25);
+          }
+          const rows = riderSeen.at(-1)?.data as Loose[] | undefined;
+          assert(
+            rows?.some((row: Loose) => row.name === 'leader-gone') === true,
+            'the rider refreshed on its own',
+          );
+          const after = fresh.$metrics().live;
+          assert(
+            probe.onPoll === undefined,
+            'the leader was destroyed mid-wait',
+          );
+          assertSame(
+            after.refreshes - before.refreshes,
+            1,
+            'the rider’s own statement only',
+          );
+          assertSame(after.refreshErrors, before.refreshErrors, 'no error');
+          assertSame(failures, [], 'nothing reached a subscriber');
+          rider.destroy();
+          await fresh.$disconnect();
+        },
+      );
+
       await writer.end();
       await admin.end();
       await nodeSql.end();
