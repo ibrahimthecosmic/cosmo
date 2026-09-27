@@ -238,7 +238,7 @@ test('column references', async (t) => {
           await same(
             'length against a HasOne hop',
             client.user.findMany({
-              where: { name: { length: { lt: { $ref: 'Profiles.age' } } } },
+              where: { name: { length: { lt: { $ref: 'Profile.age' } } } },
               select: { id: true },
             }),
             `select u.id from users u where u.deleted_at is null and
@@ -295,7 +295,7 @@ test('column references', async (t) => {
           await same(
             'HasOneThrough',
             client.article.findMany({
-              where: { userId: { eq: { $ref: 'UsersViaAssignments.id' } } },
+              where: { userId: { eq: { $ref: 'UserViaAssignments.id' } } },
               select: { id: true },
             }),
             `select a.id from articles a where a.deleted_at is null and a.user_id =

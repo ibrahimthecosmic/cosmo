@@ -222,6 +222,44 @@ export type Models = { profiles: ModelEntry<Profiles> };
         files.join() === 'models.base.meta.json,models.base.ts',
         `unexpected files: ${files.join()}`,
       );
+
+      // A re-pull names a relation the previous pull called something else
+      // (B117). Stand in for a pre-B117 cache: the hasOne under its old,
+      // plural name.
+      const cachePath = join(dir, 'models.base.meta.json');
+      const cache = JSON.parse(readFileSync(cachePath, 'utf8'));
+      const users = cache.models.UsersBase.relations;
+      assert(users.Profile?.kind === 'hasOne', 'the hasOne is singular');
+      users.Profiles = users.Profile;
+      delete users.Profile;
+      writeFileSync(cachePath, JSON.stringify(cache));
+      const again = await runCli([
+        'pull',
+        '--url',
+        url,
+        '--base',
+        base,
+        '--import',
+        importSourceFor(dir),
+      ]);
+      assert(again.code === 0, `re-pull failed: ${again.err}`);
+      assertContains(
+        again.err,
+        'cosmo pull: relation Users.Profiles is now Users.Profile — rename it in the entry file and wherever a query names it',
+      );
+      // An unreadable previous cache is no reason to stop.
+      writeFileSync(cachePath, '{ not json');
+      const third = await runCli([
+        'pull',
+        '--url',
+        url,
+        '--base',
+        base,
+        '--import',
+        importSourceFor(dir),
+      ]);
+      assert(third.code === 0, `pull over a broken cache: ${third.err}`);
+      assert(!third.err.includes('is now'), third.err);
       rmSync(dir, { recursive: true });
     });
   });

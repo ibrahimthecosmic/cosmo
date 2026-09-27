@@ -460,7 +460,7 @@ test('M2 read path', async (t) => {
                   where: { parentId: { isNull: true } },
                   select: { id: true, content: true },
                 },
-                UsersViaAssignments: { select: { id: true, name: true } },
+                UserViaAssignments: { select: { id: true, name: true } },
               },
             })
           );
@@ -471,7 +471,7 @@ test('M2 read path', async (t) => {
             'hasMany filtered embed',
           );
           assertSame(
-            article.UsersViaAssignments,
+            article.UserViaAssignments,
             { id: 2, name: 'Bob' },
             'hasOneThrough',
           );
@@ -479,7 +479,7 @@ test('M2 read path', async (t) => {
             client.user.findOne({
               where: { id: 1 },
               include: {
-                Profiles: true,
+                Profile: true,
                 UsersViaFriendShipsUser: {
                   select: { id: true, name: true },
                   orderBy: { id: 'asc' },
@@ -487,7 +487,7 @@ test('M2 read path', async (t) => {
               },
             })
           );
-          assertSame(user.Profiles.age, 30, 'hasOne');
+          assertSame(user.Profile.age, 30, 'hasOne');
           // User 1 befriended 2 and 3 (soft-deleted Carol still a row in the
           // through table; target visibility applies).
           assertSame(
@@ -498,10 +498,10 @@ test('M2 read path', async (t) => {
           const bob = await one(() =>
             client.user.findOne({
               where: { id: 2 },
-              include: { Profiles: true },
+              include: { Profile: true },
             })
           );
-          assertSame(bob.Profiles, null, 'missing to-one is null');
+          assertSame(bob.Profile, null, 'missing to-one is null');
         });
 
         await t.step('nested embeds: order, page, empty pageSize', async () => {
@@ -562,7 +562,7 @@ test('M2 read path', async (t) => {
               'to-one condition',
             );
             const noProfile = await one(() =>
-              client.user.findMany({ where: { Profiles: null } })
+              client.user.findMany({ where: { Profile: null } })
             );
             assertSame(noProfile.map((u: Loose) => u.id), [2], 'to-one null');
           },
@@ -2528,10 +2528,10 @@ test('M2 read path', async (t) => {
           const skipInclude = await one(() =>
             client.user.findOne({
               where: { id: 1 },
-              include: { Profiles: undefined },
+              include: { Profile: undefined },
             })
           );
-          assert(!('Profiles' in skipInclude), 'undefined include skipped');
+          assert(!('Profile' in skipInclude), 'undefined include skipped');
           assertSame(
             (await one(() =>
               client.user.findMany({ where: { id: { notIn: [] } } })

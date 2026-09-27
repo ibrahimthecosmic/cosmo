@@ -90,6 +90,48 @@ export function renderCache(cache: PullCache): string {
   return renderJson({ ...cache, cacheVersion: 2, models });
 }
 
+/** Relations the previous pull named differently: the same kind, target
+ * and key pairs under a new property (B117's hasOne singular, a `Via`
+ * suffix a new foreign key made necessary). An entry file or a call site
+ * that names the old property stops compiling, so `pull` says which. Only a
+ * one-to-one match counts: anything else is a relation that came or went. */
+export function relationRenames(
+  previous: PullCache,
+  next: PullCache,
+): { model: string; from: string; to: string }[] {
+  const shape = (relation: CacheRelation) =>
+    JSON.stringify([
+      relation.kind,
+      relation.target,
+      relation.pairs,
+      relation.through ?? null,
+      relation.targetPairs ?? null,
+    ]);
+  const renames: { model: string; from: string; to: string }[] = [];
+  for (const [key, model] of Object.entries(next.models)) {
+    const before = previous.models[key];
+    if (before === undefined) continue;
+    const gone = Object.entries(before.relations).filter(([prop]) =>
+      model.relations[prop] === undefined
+    );
+    const added = Object.entries(model.relations).filter(([prop]) =>
+      before.relations[prop] === undefined
+    );
+    for (const [from, relation] of gone) {
+      const matches = added.filter(([, candidate]) =>
+        shape(candidate) === shape(relation)
+      );
+      const reverse = gone.filter(([, other]) =>
+        shape(other) === shape(relation)
+      );
+      if (matches.length === 1 && reverse.length === 1) {
+        renames.push({ model: model.name, from, to: matches[0][0] });
+      }
+    }
+  }
+  return renames;
+}
+
 /** Parse a cache file `path` holds. Every object is prototype-less, because
  * every lookup into the cache is keyed by a name the database chose:
  * `columns['toString']` on a plain object answers with `Object.prototype`'s

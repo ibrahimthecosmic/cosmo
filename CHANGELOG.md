@@ -53,6 +53,16 @@
   `_min` / `_max` filter, in `having`, and on a JSON string leaf. Prisma has the
   same four.
 
+### Breaking
+
+- **A hasOne relation is named in the singular** (B117). `pull` named the
+  inverse of a unique foreign key after the owner's table as it is, so one row
+  sat under a plural name: `User.Profiles: HasOne<…>`. It is now `User.Profile`,
+  and a `HasOneThrough` likewise (`Article.UserViaAssignments`, was
+  `UsersViaAssignments`). **Upgrading:** re-run `cosmo pull`. It names every
+  relation it renamed (`relation User.Profiles is now User.Profile`); rename
+  those in the entry file and at call sites, then `cosmo generate`.
+
 ## v0.12.0 — 2026-09-27
 
 Two query features, and a round of agreement with Postgres. A filter can compare

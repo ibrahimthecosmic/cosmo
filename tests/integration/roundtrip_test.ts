@@ -110,11 +110,11 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       // The hasOne inverse keeps its own null (it never depended on the FK).
       assertContains(
         flatBase,
-        "Profiles: HasOne<Nullable<ProfilesBase>, 'User'>;",
+        "Profile: HasOne<Nullable<ProfilesBase>, 'User'>;",
       );
       assertContains(baseText, 'UsersViaFriendShipsFriend: HasManyThrough<');
       assertContains(baseText, 'UsersViaFriendShipsUser: HasManyThrough<');
-      assertContains(baseText, 'UsersViaAssignments: HasOneThrough<');
+      assertContains(baseText, 'UserViaAssignments: HasOneThrough<');
       assertContains(baseText, 'ArticlesViaAssignments: HasManyThrough<');
       // Partition children never surface.
       assert(
@@ -397,7 +397,7 @@ test('M1 acceptance: fixture round-trip', async (t) => {
           friends.targetPairs?.map((p) => p.join()).join(';') === 'friendId,id',
         'through pairs',
       );
-      const editor = metadata.models.article.relations.UsersViaAssignments;
+      const editor = metadata.models.article.relations.UserViaAssignments;
       assert(editor.kind === 'hasOneThrough', 'hasOneThrough kind');
       const authored = metadata.models.article.relations.Revisions;
       assert(

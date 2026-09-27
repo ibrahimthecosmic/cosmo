@@ -358,7 +358,7 @@ test('M3 mutations', async (t) => {
               email: 'grace@example.com',
               tags: [],
               settings: {},
-              Profiles: { create: { age: 21 } },
+              Profile: { create: { age: 21 } },
               Payments: {
                 connect: {
                   where: [{ id: '00000000-0000-0000-0000-000000000002' }],
@@ -366,12 +366,12 @@ test('M3 mutations', async (t) => {
               },
             },
             include: {
-              Profiles: { select: { age: true } },
+              Profile: { select: { age: true } },
               Payments: { select: { id: true } },
             },
           })
         );
-        assertSame(grace.Profiles, { age: 21 }, 'hasOne created');
+        assertSame(grace.Profile, { age: 21 }, 'hasOne created');
         assertSame(
           grace.Payments,
           [{ id: '00000000-0000-0000-0000-000000000002' }],
@@ -419,7 +419,7 @@ test('M3 mutations', async (t) => {
               meta: { description: '', keywords: [] },
               content: 'edited content',
               userId: 1,
-              UsersViaAssignments: {
+              UserViaAssignments: {
                 create: {
                   relation: {
                     name: 'Heidi',
@@ -431,11 +431,11 @@ test('M3 mutations', async (t) => {
                 },
               },
             },
-            include: { UsersViaAssignments: { select: { name: true } } },
+            include: { UserViaAssignments: { select: { name: true } } },
           })
         );
         assertSame(
-          edited.UsersViaAssignments,
+          edited.UserViaAssignments,
           { name: 'Heidi' },
           'hasOneThrough created',
         );
@@ -456,15 +456,15 @@ test('M3 mutations', async (t) => {
               meta: { description: '', keywords: [] },
               content: 'x',
               userId: 1,
-              UsersViaAssignments: {
+              UserViaAssignments: {
                 connect: { where: { email: 'heidi@example.com' } },
               },
             },
-            include: { UsersViaAssignments: { select: { name: true } } },
+            include: { UserViaAssignments: { select: { name: true } } },
           })
         );
         assertSame(
-          edited2.UsersViaAssignments,
+          edited2.UserViaAssignments,
           { name: 'Heidi' },
           'hasOneThrough connected',
         );
@@ -1269,11 +1269,11 @@ test('M3 mutations', async (t) => {
         const aged = await one(() =>
           client.user.update({
             where: { id: 2 },
-            data: { Profiles: { update: { age: { increment: 1 } } } },
-            include: { Profiles: { select: { age: true } } },
+            data: { Profile: { update: { age: { increment: 1 } } } },
+            include: { Profile: { select: { age: true } } },
           })
         );
-        assertSame(aged.Profiles, { age: 25 }, 'hasOne nested update');
+        assertSame(aged.Profile, { age: 25 }, 'hasOne nested update');
 
         // soft-deletable nested delete: articles soft-delete, comments stay.
         const softKids = await one(() =>
@@ -1480,13 +1480,13 @@ test('M3 mutations', async (t) => {
           client.article.update({
             where: { slug: 'edited-1' },
             data: {
-              UsersViaAssignments: { update: { name: 'Heidi Prime' } },
+              UserViaAssignments: { update: { name: 'Heidi Prime' } },
             },
-            include: { UsersViaAssignments: { select: { name: true } } },
+            include: { UserViaAssignments: { select: { name: true } } },
           })
         );
         assertSame(
-          throughOne.UsersViaAssignments,
+          throughOne.UserViaAssignments,
           { name: 'Heidi Prime' },
           'hasOneThrough nested update',
         );
@@ -1494,16 +1494,16 @@ test('M3 mutations', async (t) => {
           client.article.update({
             where: { slug: 'hello' },
             data: {
-              UsersViaAssignments: {
+              UserViaAssignments: {
                 disconnect: {},
                 connect: { where: { email: 'heidi@example.com' } },
               },
             },
-            include: { UsersViaAssignments: { select: { name: true } } },
+            include: { UserViaAssignments: { select: { name: true } } },
           })
         );
         assertSame(
-          swapped.UsersViaAssignments,
+          swapped.UserViaAssignments,
           { name: 'Heidi Prime' },
           'hasOneThrough disconnect + connect',
         );
@@ -1511,7 +1511,7 @@ test('M3 mutations', async (t) => {
           client.article.update({
             where: { slug: 'third' },
             data: {
-              UsersViaAssignments: {
+              UserViaAssignments: {
                 create: {
                   relation: {
                     name: 'Kim',
@@ -1523,11 +1523,11 @@ test('M3 mutations', async (t) => {
                 },
               },
             },
-            include: { UsersViaAssignments: { select: { name: true } } },
+            include: { UserViaAssignments: { select: { name: true } } },
           })
         );
         assertSame(
-          throughCreate.UsersViaAssignments,
+          throughCreate.UserViaAssignments,
           { name: 'Kim' },
           'hasOneThrough nested create',
         );
@@ -1915,7 +1915,7 @@ test('M3 mutations', async (t) => {
         // referential integrity.
         await client.article.update({
           where: { slug: 'edited-2' },
-          data: { UsersViaAssignments: { disconnect: {} } },
+          data: { UserViaAssignments: { disconnect: {} } },
         });
         const archived = await one(() =>
           client.article.delete({
@@ -2412,17 +2412,17 @@ test('M3 mutations', async (t) => {
               email: 'luke@example.com',
               tags: [],
               settings: {},
-              Profiles: { connect: { where: { id: 2 } } },
+              Profile: { connect: { where: { id: 2 } } },
               Articles: { connect: { where: [{ slug: 'third' }] } },
             },
             include: {
-              Profiles: { select: { id: true } },
+              Profile: { select: { id: true } },
               Articles: { select: { slug: true } },
             },
           })
         );
         assert(
-          luke.Profiles.id === luke.id &&
+          luke.Profile.id === luke.id &&
             luke.Articles.some((a: Loose) => a.slug === 'third'),
           `hasOne/hasMany connect at create: ${show(luke)}`,
         );
@@ -2440,14 +2440,14 @@ test('M3 mutations', async (t) => {
         await one(() =>
           client.user.update({
             where: { id: mia.id },
-            data: { Profiles: { connect: { where: { id: luke.id } } } },
+            data: { Profile: { connect: { where: { id: luke.id } } } },
             select: { id: true },
           })
         );
         await one(() =>
           client.user.update({
             where: { id: luke.id },
-            data: { Profiles: { create: { age: 33 } } },
+            data: { Profile: { create: { age: 33 } } },
             select: { id: true },
           })
         );
@@ -2477,7 +2477,7 @@ test('M3 mutations', async (t) => {
             where: { slug: 'bye' },
             lang: 'en',
             data: {
-              UsersViaAssignments: {
+              UserViaAssignments: {
                 connect: {
                   where: { email: 'nova@example.com' },
                   create: {
@@ -2499,13 +2499,13 @@ test('M3 mutations', async (t) => {
               },
             },
             include: {
-              UsersViaAssignments: { select: { name: true } },
+              UserViaAssignments: { select: { name: true } },
               LabelsViaArticleLabels: { select: { name: true } },
             },
           })
         );
         assertSame(
-          bye.UsersViaAssignments,
+          bye.UserViaAssignments,
           { name: 'Nova' },
           'hasOneThrough connect-or-create',
         );
@@ -2608,15 +2608,15 @@ test('M3 mutations', async (t) => {
           client.user.update({
             where: { id: nova.id },
             data: {
-              Profiles: {
+              Profile: {
                 connect: { where: { id: 999999 }, create: { age: 44 } },
               },
             },
-            include: { Profiles: { select: { age: true } } },
+            include: { Profile: { select: { age: true } } },
           })
         );
         assertSame(
-          grown.Profiles,
+          grown.Profile,
           { age: 44 },
           'hasOne connect-or-create fell back to create',
         );

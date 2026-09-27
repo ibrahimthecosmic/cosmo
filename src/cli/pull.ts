@@ -5,7 +5,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import postgres from 'postgres';
 import { nearestName } from '../client/context.ts';
-import { renderCache } from './cache.ts';
+import {
+  parseCache,
+  type PullCache,
+  relationRenames,
+  renderCache,
+} from './cache.ts';
 import { CliError } from './config.ts';
 import {
   introspectInherited,
@@ -110,6 +115,7 @@ export async function pull(options: PullOptions): Promise<void> {
       entryImportPath = options.basePath;
       cachePath = options.basePath.replace(/\.ts$/, '.meta.json');
     }
+    reportRenames(cachePath, emitted.cache, options.warn);
     writeFileSync(cachePath, renderCache(emitted.cache));
     options.log(
       `cosmo pull: ${emitted.models.length} models, ` +
@@ -208,6 +214,28 @@ function checkSchemas(
           ? `it has ${user.join(', ')}`
           : `did you mean ${near}?`
       }`,
+    );
+  }
+}
+
+/** Name each relation the previous pull emitted under another property. A
+ * previous cache that cannot be read (absent, from a newer cosmo, edited by
+ * hand) has nothing to compare, and pull goes on without the note. */
+function reportRenames(
+  cachePath: string,
+  next: PullCache,
+  warn: (line: string) => void,
+): void {
+  let previous: PullCache;
+  try {
+    previous = parseCache(readFileSync(cachePath, 'utf8'), cachePath);
+  } catch {
+    return;
+  }
+  for (const { model, from, to } of relationRenames(previous, next)) {
+    warn(
+      `cosmo pull: relation ${model}.${from} is now ${model}.${to} — ` +
+        `rename it in the entry file and wherever a query names it`,
     );
   }
 }

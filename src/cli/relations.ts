@@ -103,19 +103,21 @@ export function deriveRelations(
     const key = fk.target.modelName;
     byTarget.set(key, [...byTarget.get(key) ?? [], fk]);
   }
+  // A hasOne holds one row, so it is named in the singular, as a belongsTo
+  // is (B56): `User.Profile`, not `User.Profiles` (B117).
+  const inverseBase = (fk: FkRecord) =>
+    fk.inverseKind === 'hasOne'
+      ? singularize(fk.owner.modelName)
+      : pluralize(fk.owner.modelName);
   for (const targetFks of byTarget.values()) {
     const nameCount = new Map<string, number>();
     for (const fk of targetFks) {
       fk.inverseKind = fk.unique ? 'hasOne' : 'hasMany';
-      const base = fk.inverseKind === 'hasOne'
-        ? fk.owner.modelName
-        : pluralize(fk.owner.modelName);
+      const base = inverseBase(fk);
       nameCount.set(base, (nameCount.get(base) ?? 0) + 1);
     }
     for (const fk of targetFks) {
-      const base = fk.inverseKind === 'hasOne'
-        ? fk.owner.modelName
-        : pluralize(fk.owner.modelName);
+      const base = inverseBase(fk);
       // The `Via` form when the plain name would be ambiguous or wrong:
       // several FKs share it, a belongsTo on the target already claims it
       // (B54), or the relation points at its own model, where the plain
@@ -194,9 +196,7 @@ export function deriveRelations(
       // Relation on near.target, through `info`, to far.target.
       const kind = near.unique ? 'hasOneThrough' : 'hasManyThrough';
       const selfJoin = near.target.modelName === far.target.modelName;
-      const targetPart = kind === 'hasOneThrough'
-        ? far.target.modelName
-        : pluralize(far.target.modelName);
+      const targetPart = throughPart(near.unique, far.target.modelName);
       const prop = `${targetPart}Via${info.modelName}` +
         (selfJoin ? far.belongsToProp : '');
       const nearPairs: [string, string][] = near.columnPairs.map((
@@ -213,17 +213,14 @@ export function deriveRelations(
           target: far.target.modelName,
           nullable: kind === 'hasOneThrough',
           // The reverse direction's through prop on the far target.
-          reverseProp: `${
-            far.unique
-              ? near.target.modelName
-              : pluralize(near.target.modelName)
-          }Via${info.modelName}` + (selfJoin ? near.belongsToProp : ''),
+          reverseProp:
+            `${
+              throughPart(far.unique, near.target.modelName)
+            }Via${info.modelName}` + (selfJoin ? near.belongsToProp : ''),
           pairs: nearPairs,
           refCals: far.columnPairs.map((
             [, foreign],
-          ) =>
-            far.target.propOf(foreign)
-          ),
+          ) => far.target.propOf(foreign)),
           through: info.modelName,
           targetPairs: farPairs,
           throughCals: [
@@ -249,6 +246,12 @@ export function deriveRelations(
     out.set(model, [...belongs, ...direct, ...through]);
   }
   return out;
+}
+
+/** A through relation's target part: singular when the near side is unique
+ * (a `HasOneThrough` holds one row, B117), plural otherwise. */
+function throughPart(unique: boolean, targetModel: string): string {
+  return unique ? singularize(targetModel) : pluralize(targetModel);
 }
 
 /** `user_id` → `User`, and `warehouse_code` → `warehouses(code)` → also

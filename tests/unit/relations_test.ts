@@ -162,3 +162,37 @@ test('relations: a join table is keyed by its FKs, or unique over them', () => {
   }]);
   assertEq(loose.Posts, ['PostTags'], 'no key over the FK pair');
 });
+
+test('relations: a hasOne is named in the singular, through or not (B117)', () => {
+  const props = propsOf([
+    { name: 'users', columns: ['id'] },
+    { name: 'badges', columns: ['id'] },
+    {
+      name: 'profiles',
+      columns: ['id', 'user_id'],
+      uniques: [{ name: 'profiles_user_id_key', columns: ['user_id'] }],
+      foreignKeys: [{ table: 'users', columns: { user_id: 'id' } }],
+    },
+    // One badge per user: the user side of the join is unique.
+    {
+      name: 'user_badges',
+      columns: ['user_id', 'badge_id'],
+      primaryKey: ['user_id', 'badge_id'],
+      uniques: [{ name: 'user_badges_user_id_key', columns: ['user_id'] }],
+      foreignKeys: [
+        { table: 'users', columns: { user_id: 'id' } },
+        { table: 'badges', columns: { badge_id: 'id' } },
+      ],
+    },
+  ]);
+  assertEq(
+    props.Users,
+    ['Profile', 'UserBadge', 'BadgeViaUserBadges'],
+    'hasOne and hasOneThrough',
+  );
+  assertEq(
+    props.Badges,
+    ['UserBadges', 'UsersViaUserBadges'],
+    'the many side stays plural',
+  );
+});
