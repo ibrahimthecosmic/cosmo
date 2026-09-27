@@ -41,8 +41,10 @@ concurrency:
 jobs:
   e2e:
     name: e2e on Postgres ${{ matrix.major }}
-    # See ci.yml: the self-hosted runner, or RUNS_ON when it is down.
-    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    # GitHub's runners: five suites at once would swamp the self-hosted
+    # machine, and one at a time there (~75 min) would queue in front of CI's
+    # Node e2e job (see ci.yml).
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false

@@ -5,12 +5,15 @@
 # and the consumer example installed from GitHub and run on Node, Deno and Bun.
 # The older supported majors (13-17) run in pg-matrix.yml.
 #
-# The jobs run on the self-hosted runners (`khidmat`, a persistent Ubuntu
-# machine with several runner instances; see .github/start-postgres.sh for what
-# that changes), except the e2e + coverage job: the longest one, and ~1.7x
-# slower on khidmat's cores, so it runs on GitHub's while the rest run beside
-# it. Setting the repository variable RUNS_ON (e.g. to `ubuntu-latest`) sends
-# every job there without a commit, for when the machine is down.
+# Where the jobs run: `khidmat` is a persistent 4-core machine with three
+# runner instances (see .github/start-postgres.sh for what persistence
+# changes). The live-query tests pin throttle windows of tens of milliseconds,
+# which two e2e suites sharing those cores miss, so only the runner labelled
+# `postgres` takes one — the Node e2e job; the light jobs share the other two.
+# The e2e + coverage job, the longest and ~1.7x slower on khidmat's cores, runs
+# on GitHub's runners beside them. Setting the repository variable RUNS_ON
+# (e.g. to `ubuntu-latest`) sends every job there without a commit, for when
+# the machine is down.
 name: CI
 
 on:
@@ -101,7 +104,7 @@ jobs:
 
   e2e-node:
     name: e2e on Node
-    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    runs-on: ${{ vars.RUNS_ON || fromJSON('["self-hosted", "postgres"]') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7

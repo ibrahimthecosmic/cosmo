@@ -12,34 +12,50 @@ comes after the milestones.
 
 ## CI on the self-hosted runner (requested 2026-09-27)
 
-### B119 — every CI job runs on `khidmat`, a persistent machine (landed 2026-09-27)
+### B119 — CI runs on `khidmat`, a persistent machine, beside GitHub's runners (landed 2026-09-27)
 
-`khidmat` (Ubuntu 24.04, 4 cores / 7 GB, a repo-level runner labelled
-`self-hosted`) takes every job of `ci.yml` and `pg-matrix.yml`:
-`runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}`, so setting the repository
-variable `RUNS_ON` to `ubuntu-latest` moves them back without a commit. What a
-persistent host changed, all in `.github/start-postgres.sh` and the jobs' last
-steps:
+`khidmat` (Ubuntu 24.04, 4 cores / 7 GB) carries three repo-level runners:
+`khidmat` (labelled `postgres`), `khidmat-2`, `khidmat-3`, each a systemd
+service. The split, with a job's `runs-on` defaulting per job and the repository
+variable `RUNS_ON` overriding every job (e.g. `ubuntu-latest` while the machine
+is down):
+
+- **GitHub's runners:** the e2e + coverage job (the longest, ~1.7x slower on
+  khidmat's cores) and the Postgres 13-17 matrix (five suites at once).
+- **`postgres` runner:** the Node e2e job — one e2e suite at a time on the
+  machine. Three at once drove the load to ~6.7 on 4 cores and the live-query
+  pins, which count refreshes inside 40-400 ms throttle windows, failed
+  (`emits: 2/true 7/true 8/true` — every burst write consumed alone).
+- **any self-hosted runner:** static checks, the example, Bun, workerd.
+
+What a persistent host changed, in `.github/start-postgres.sh` and the jobs:
 
 - **Its own Postgres holds 5432**, so under Actions the container takes a port
   Docker picks and the script hands `PG_NAME`, `PG_PORT` and
-  `COSMO_TEST_ADMIN_URL` to later steps through `$GITHUB_ENV` (the port is read
-  after the pgvector restart, which can re-pick it). The jobs no longer set the
-  URL themselves.
+  `COSMO_TEST_ADMIN_URL` to later steps through `$GITHUB_ENV`.
 - **The port is published on loopback only.** `-p 5432:5432` binds 0.0.0.0, and
   Docker's rules sit ahead of the host firewall: on a public machine that is a
   `postgres/postgres` superuser on the internet.
 - **Containers outlive jobs.** Each job's container is named for its run,
   attempt, job and major, is removed in an `if: always()` step, and the script
-  first removes any CI-labelled container older than three hours (a job killed
-  before its cleanup). Unique names also let a second runner on the machine run
-  jobs side by side.
+  first removes any CI-labelled container older than three hours.
 - **`~/.gitconfig` outlives jobs.** The example job's token rewrite goes to a
   job-local `GIT_CONFIG_GLOBAL` under `$RUNNER_TEMP`.
-- The example job starts its Postgres through the same script.
+- **What persists is kept:** pnpm is the release binary in the runner's tool
+  cache (`.github/actions/pnpm`; `pnpm/action-setup` npm-installed it every job,
+  ~30 s); the pnpm store stays on disk (the Actions-cache round trip only on a
+  hosted runner); postgis + pgvector is a local image built once and rebuilt
+  when its recipe changes or it is a week old (container start 31 s → ~6 s).
 
-One runner serializes the jobs: a CI run is the sum of its jobs (~23 min on
-hosted timings) rather than its longest (~12), and the matrix is ~35 min.
+Found on the way: `relay_ha_preference_test.ts` counted relay ports up from
+7600, so two suites on one host collided (`EADDRINUSE`); it now asks the OS for
+free ones. `keyed_test.ts`'s "a failing finish" step took the first emit after
+recovery, which can be the failed refresh's own retry still reading the old row
+(failed once on a hosted runner); it now waits for the emit that reflects the
+recovery write. The live-test pins name the statements or emits behind a
+failure. Unexplained: one `deno lint` on `khidmat-2` reported `no-node-globals`
+for `Buffer` in two files; the same Deno (2.9.7) on the same checkout passes,
+fresh cache or not.
 
 ## Four more lenses (assessment 2026-09-27, second round)
 

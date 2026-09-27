@@ -954,15 +954,20 @@ test('keyed refresh: fallback and failure', async (t) => {
             error.message.includes('keyed resolver failure'),
             `the resolver's error reaches the subscription: ${error.message}`,
           );
-          // Retry by construction: the next window succeeds once it can.
+          // Retry by construction: the next window succeeds once it can. The
+          // failed refresh's own retry may land first, still reading the
+          // 'resolver-boom' row; recovery is the emit that reflects the next
+          // write (a timeout here is the subscription not recovering).
           failResolver = false;
-          const recovered = w.next('data', 12000);
+          let recovered = w.next('data', 12000);
           await admin`update users set name = 'resolver-ok' where id = 1`;
-          const after = (await recovered).args[0];
-          assert(
-            after.data.find((r: Loose) => r.id === 1).name === 'resolver-ok',
-            'and the subscription recovers',
-          );
+          const deadline = Date.now() + 12000;
+          while (
+            (await recovered).args[0].data.find((r: Loose) => r.id === 1)
+              .name !== 'resolver-ok'
+          ) {
+            recovered = w.next('data', Math.max(deadline - Date.now(), 0));
+          }
           w.sub.destroy();
         });
       } finally {
