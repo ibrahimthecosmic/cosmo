@@ -148,8 +148,16 @@ one-connection pool hangs; that is pool starvation, the driver's to report.
   `update`/`updateMany`/`delete`/`deleteMany`/`restore`/`restoreMany`, the
   upsert update branch, and every nested write that addresses existing rows
   (`disconnect`, `set`'s detach, nested `update`/`delete`, `connect`'s FK
-  update). **Upgrading note:** bulk counts can now come back lower than the
-  matched rows, because they are true.
+  update). **Tried and rejected (2026-09-28):** locking the pick
+  (`for no key update of <alias>` on `sel`) does not fix it. Measured with the
+  lock in place: 9 of 50 increments still failed with `NotFoundError`,
+  `updateMany` still overcounted, and `deleteMany` still left rows in 20 of 20
+  rounds. The pick re-checks and returns the newest version, but the `UPDATE`
+  scans with the statement's snapshot, where that version is not visible, so a
+  `ctid` from the pick never matches. Addressing by key lets the `UPDATE` find
+  the old version and follow the update chain to the new one. **Upgrading
+  note:** bulk counts can now come back lower than the matched rows, because
+  they are true.
 
 ### B121 — a failed nested write commits the rest of the statement outside `$transaction`
 
