@@ -226,6 +226,14 @@ test('M4 live queries', async (t) => {
 
       let statements = 0;
       let lastStatement = '';
+      const statementLog: string[] = [];
+      /** What ran since `mark`, for a failed statement-count pin: an extra
+       * statement is only diagnosable by its text. */
+      const ranSince = (mark: number) =>
+        statementLog.slice(mark).map((q) =>
+          q.replace(/\s+/g, ' ').slice(0, 160)
+        )
+          .join('\n  ');
       const sql = postgres(url, {
         max: 1,
         debug: (_connection: unknown, query: string) => {
@@ -243,6 +251,7 @@ test('M4 live queries', async (t) => {
           if (query.includes('pg_publication_rel')) return;
           statements++;
           lastStatement = query;
+          statementLog.push(query);
         },
         publications: 'cosmo',
       });
@@ -918,7 +927,11 @@ test('M4 live queries', async (t) => {
           );
           assert(
             emits === 1 || nonSettled.length > 0,
-            'mid-burst emits carry last=false',
+            `mid-burst emits carry last=false (emits: ${
+              slow.events.filter((e) => e.type === 'data').map((e) =>
+                `${e.args[0]}/${e.args[1]}`
+              ).join(' ')
+            })`,
           );
           slow.sub.destroy();
           await admin`delete from comments where content like 'burst %'`;
@@ -2556,7 +2569,9 @@ test('M4 live queries', async (t) => {
           ]);
           assert(
             statements - mark === 1,
-            `bare + narrow coalesce (got ${statements - mark})`,
+            `bare + narrow coalesce (got ${statements - mark}):\n  ${
+              ranSince(mark)
+            }`,
           );
           assert(
             bareData.args[0].data.every((row: Loose) => row.name !== undefined),
