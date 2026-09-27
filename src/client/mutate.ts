@@ -2317,7 +2317,7 @@ function batchInsert(
   props.forEach((prop, position) => {
     const column = columnOf(model, prop);
     // perRow sent geometry and geography to the per-row path.
-    const batch = batchColumn(ctx, column, refs)!;
+    const batch = batchColumn(ctx, column, refs);
     const paths = indices.map((index) => ['data', index, prop]);
     const raws = indices.map((index) => data[index][prop]);
     raws.forEach((raw, row) => batch.check(raw, paths[row]));

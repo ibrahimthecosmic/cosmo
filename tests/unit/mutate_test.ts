@@ -409,6 +409,47 @@ test('mutate: createManyChunks splits per-row elements, never batch ones', () =>
     [PER_ROW_CHUNK, 1],
     'i18n is per-row',
   );
+  // A geometry or geography column writes an expression, not a parameter.
+  const user = model('user');
+  const mapped = {
+    ...user,
+    meta: {
+      ...user.meta,
+      columns: {
+        ...user.meta.columns,
+        home: {
+          column: 'home',
+          pgType: 'geography(Point,4326)',
+          decode: 'geography',
+          nullable: true,
+          auto: false,
+          generated: false,
+          srid: 4326,
+        },
+      },
+    },
+  } as typeof user;
+  const point = { type: 'Point', coordinates: [1, 2] };
+  assertEq(
+    createManyChunks(mapped, [
+      ...Array(PER_ROW_CHUNK).fill({ email: 'g@x.com', home: point }),
+      flat,
+      { email: 'g@x.com', home: point },
+    ]).map((chunk) => chunk.length),
+    [PER_ROW_CHUNK + 1, 1],
+    'geography is per-row',
+  );
+  assertEq(
+    createManyChunks(
+      mapped,
+      Array(PER_ROW_CHUNK + 1).fill({
+        ...flat,
+        home: null,
+      }),
+    ).map((chunk) => chunk.length),
+    [PER_ROW_CHUNK, 1],
+    'even a null one',
+  );
 });
 
 test('mutate: createMany with no rows compiles to a constant zero', () => {

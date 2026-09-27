@@ -1033,6 +1033,7 @@ test('queryEqKey: no pin where no rendering is sound', () => {
       'nondeterministic collation',
     ],
     [typed('character(4)', 'string'), 4, 'not a string'],
+    [typed('time with time zone', 'time'), 4, 'timetz not a string'],
     [typed('time without time zone', 'time'), '1200', 'compact time'],
     [typed('time without time zone', 'time'), '12:00 PM', 'meridiem'],
     [typed('time without time zone', 'time'), 'allballs', 'allballs'],

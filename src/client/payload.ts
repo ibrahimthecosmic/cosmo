@@ -299,9 +299,9 @@ export function writeValue(
 
 /** A column as `createMany`'s batch path writes it (specs/mutations.md
  * "`createMany` at scale"): `check` is writeValue's shape checks for one
- * value, `text` the value's element in the column's `text[]`. Undefined when
- * the column writes an expression (geometry, geography), which never
- * batches. */
+ * value, `text` the value's element in the column's `text[]`. Never called
+ * on a column that writes an expression (geometry, geography): `perRow`
+ * routes those elements to their own chains. */
 export interface BatchColumn {
   check: (value: unknown, at: Path) => void;
   text: (value: unknown) => unknown;
@@ -311,9 +311,8 @@ export function batchColumn(
   ctx: Ctx,
   column: ColumnMeta,
   refs: DataRefs,
-): BatchColumn | undefined {
-  const encoding = encodingOf(ctx, column);
-  if (encoding === undefined) return undefined;
+): BatchColumn {
+  const encoding = encodingOf(ctx, column)!;
   const text = encoding.text;
   return {
     check: (value, at) => {
