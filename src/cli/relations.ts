@@ -22,6 +22,10 @@ export interface DerivedRelation {
   through?: string;
   targetPairs?: [string, string][];
   throughCals?: string[];
+  /** Lifted from a foreign key this table's partitions declare (backlog
+   * B115): the partitioned table and how many partitions carry it,
+   * `public.payment (6 of 55)`. The base file says so on the relation. */
+  liftedFrom?: string;
 }
 
 interface FkRecord {
@@ -33,6 +37,7 @@ interface FkRecord {
   belongsToProp: string;
   inverseProp: string;
   inverseKind: 'hasOne' | 'hasMany';
+  liftedFrom?: string;
 }
 
 interface TableInfo {
@@ -91,6 +96,10 @@ export function deriveRelations(
         belongsToProp: prop,
         inverseProp: '', // filled in pass 2
         inverseKind: 'hasMany',
+        ...(fk.lifted === undefined ? {} : {
+          liftedFrom:
+            `${info.table.schema}.${info.table.name} (${fk.lifted.declaring} of ${fk.lifted.partitions})`,
+        }),
       });
     }
   }
@@ -153,6 +162,7 @@ export function deriveRelations(
         [local, foreign],
       ) => [fk.owner.propOf(local), fk.target.propOf(foreign)]),
       refCals: fk.columnPairs.map(([, foreign]) => fk.target.propOf(foreign)),
+      ...lifted(fk),
     });
     push(fk.target.modelName, {
       prop: fk.inverseProp,
@@ -164,6 +174,7 @@ export function deriveRelations(
         [local, foreign],
       ) => [fk.target.propOf(foreign), fk.owner.propOf(local)]),
       refCals: [],
+      ...lifted(fk),
     });
   }
 
@@ -247,6 +258,9 @@ export function deriveRelations(
   }
   return out;
 }
+
+const lifted = (fk: FkRecord) =>
+  fk.liftedFrom === undefined ? {} : { liftedFrom: fk.liftedFrom };
 
 /** A through relation's target part: singular when the near side is unique
  * (a `HasOneThrough` holds one row, B117), plural otherwise. */

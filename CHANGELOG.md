@@ -52,6 +52,13 @@
   order `orderBy` already gives it). They also work in a relation aggregate's
   `_min` / `_max` filter, in `having`, and on a JSON string leaf. Prisma has the
   same four.
+- **`pull` lifts foreign keys declared on partitions** (B115). A partitioned
+  table whose foreign keys sit on its partitions rather than on itself (the
+  pre-Postgres-11 shape, which dump and restore keep, as in Pagila's `payment`)
+  had no relations, with no hint why. `pull` now lifts each such key onto the
+  parent, with its inverse, and marks it in the base file with how many
+  partitions declare it. A key the parent declares itself, or columns the
+  partitions point at different targets, are left alone.
 
 ### Breaking
 

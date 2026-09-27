@@ -148,6 +148,22 @@ client.pageView.update({
   `OffsetFindManyQuery`, which gets the fragment for its own model).
 - **`Auto` + `PartitionKey`** compose like any tags; `Unwrap` order is
   irrelevant.
+- **Foreign keys declared on partitions, not on the parent** (backlog B115; user
+  decision 2026-09-27: lift). Before Postgres 11 a partitioned table could not
+  carry a foreign key, so schemas from then declare it on each partition, and
+  dump and restore keep that shape. Pagila's `payment` has its three on 6 of 55
+  partitions. `pull` reads the direct partitions' own foreign keys
+  (`conparentid = 0`, not copies of the parent's) and lifts each onto the parent
+  as a relation with its inverse. The key is one fact about the column,
+  whichever partitions enforce it. It is not lifted when the parent's own
+  foreign key covers those columns (that one is the relation), or when the
+  partitions point the same columns at more than one target. A lifted relation
+  carries a JSDoc line in the base file,
+  `From a foreign key declared on partitions of public.payment (6 of 55), not on the table itself.`,
+  and is otherwise an ordinary relation: include, filters, aggregates and live
+  queries all work, because cosmo joins on the columns and never needs the
+  constraint. A sub-partitioned partition counts through its own declared keys,
+  not through its leaves'.
 
 ## Runtime
 
