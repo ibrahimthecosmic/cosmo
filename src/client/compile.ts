@@ -3,14 +3,12 @@
 // subqueries projected as jsonb; soft-delete, i18n, polymorphic arms,
 // full-text and CustomSql compose into the same statement.
 import type { Fragment } from 'postgres';
-import type {
-  ColumnMeta,
-  DecodeFamily,
-  RelationMeta,
-} from '../types/metadata.ts';
+import type { ColumnMeta, DecodeFamily } from '../types/metadata.ts';
+import type { RuntimeRelation } from './arms.ts';
 import { CosmoError } from './errors.ts';
 import {
   allOf,
+  armPredicate,
   asConstant,
   colRef,
   constant,
@@ -720,7 +718,7 @@ function hopSources(
   projection: Projection,
   transport: Transport,
   internalFor: (prop: string) => string,
-  hop: { path: string; relation: RelationMeta; arg: unknown },
+  hop: { path: string; relation: RuntimeRelation; arg: unknown },
 ): KeySource[] {
   const { sql } = ctx;
   const { relation, path } = hop;
@@ -786,6 +784,11 @@ function hopSources(
         colRef(ctx, joinScope, nearProp)
       }`
     );
+    // The owner's join rows only, and of those only the ones naming the
+    // target's type (B105): another arm's far value keys another table.
+    for (const arm of [relation.throughArms?.near, relation.throughArms?.far]) {
+      if (arm !== undefined) near.push(armPredicate(ctx, joinScope, arm));
+    }
     const value = valueExpr(ctx, joinScope, throughProp, undefined, 'json');
     const lateral = nextAlias(ctx, 'm');
     const alias = `__i${nextAlias(ctx, '')}`;
@@ -834,7 +837,7 @@ interface CountEntry {
 function relationLateral(
   ctx: Ctx,
   scope: Scope,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   rows: Rec,
   at: Path,
   shared: boolean,
@@ -874,7 +877,7 @@ function listRelation(
   scope: Scope,
   block: string,
   prop: string,
-): RelationMeta {
+): RuntimeRelation {
   const relation = scope.model.meta.relations[prop];
   if (
     relation === undefined ||
@@ -1182,7 +1185,7 @@ function relationTargetQuery(arg: unknown): LevelQuery {
 function buildRelationValue(
   ctx: Ctx,
   parent: Scope,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   arg: unknown,
   at: Path,
 ): RelationValue {
@@ -1320,7 +1323,7 @@ function buildRelationValue(
 function buildToOneLateral(
   ctx: Ctx,
   parent: Scope,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   targetKey: string,
   query: LevelQuery,
   at: Path,

@@ -4,7 +4,7 @@
 // relation join geometry. SQL is built exclusively from the driver's
 // tagged-template fragments (specs/query-compilation.md runtime notes).
 import type { Fragment, Sql } from 'postgres';
-import type { RelationMeta } from '../types/metadata.ts';
+import type { Arm, RuntimeRelation } from './arms.ts';
 import {
   type Footprint,
   recordAllColumns,
@@ -551,13 +551,41 @@ export function softDeletePredicate(
     : ctx.sql`${column} is null`;
 }
 
+/** `<scope>.<disc> in (…)`: the rows of one arm of a polymorphic relation
+ * (arms.ts). The values are client constants, one parameter each, so the
+ * text depends on the relation alone. The column is read through `colRef`,
+ * which puts it in a live query's read set: a write moving a row between
+ * arms marks the side it moved to. */
+export function armPredicate(ctx: Ctx, scope: Scope, arm: Arm): Fragment {
+  const { sql } = ctx;
+  const values = arm.values.map((value) => sql`${constant(value)}`);
+  return sql`${colRef(ctx, scope, arm.column)} in (${
+    joinFragments(ctx, values, ', ')
+  })`;
+}
+
+/** `joined`, and the arm's predicate on `scope` when there is one. */
+export function withArm(
+  ctx: Ctx,
+  joined: Fragment,
+  scope: Scope,
+  arm: Arm | undefined,
+): Fragment {
+  return arm === undefined
+    ? joined
+    : ctx.sql`${joined} and ${armPredicate(ctx, scope, arm)}`;
+}
+
 /** Join predicate + FROM pieces for reaching `relation` from `parent`.
  * Direct relations join on `pairs`; through relations add the join table
- * (near pairs against the parent, far pairs against the target). */
+ * (near pairs against the parent, far pairs against the target). The
+ * inverse of a polymorphic belongsTo adds its arm: on the target, or on the
+ * join rows for a through hop (it is the join row that names each end's
+ * type). */
 export function relationJoin(
   ctx: Ctx,
   parent: Scope,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   targetKey: string,
   countScope = true,
 ): { target: Scope; from: Fragment; joined: Fragment } {
@@ -572,7 +600,12 @@ export function relationJoin(
     return {
       target,
       from: scopeFrom(ctx, target),
-      joined: joinFragments(ctx, preds, ' and '),
+      joined: withArm(
+        ctx,
+        joinFragments(ctx, preds, ' and '),
+        target,
+        relation.arm,
+      ),
     };
   }
   const through = newScope(ctx, modelOf(ctx, relation.through));
@@ -589,9 +622,19 @@ export function relationJoin(
   return {
     target,
     from: sql`${scopeFrom(ctx, through)} join ${scopeFrom(ctx, target)} on ${
-      joinFragments(ctx, far, ' and ')
+      withArm(
+        ctx,
+        joinFragments(ctx, far, ' and '),
+        through,
+        relation.throughArms?.far,
+      )
     }`,
-    joined: joinFragments(ctx, near, ' and '),
+    joined: withArm(
+      ctx,
+      joinFragments(ctx, near, ' and '),
+      through,
+      relation.throughArms?.near,
+    ),
   };
 }
 

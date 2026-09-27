@@ -1,6 +1,7 @@
 // Query INPUT types: selection (select / include / omit), filtering (where),
 // sorting (orderBy), and create / update payloads.
 import type { Fragment, Sql } from 'postgres';
+import type { UnionToIntersection } from 'utility-types';
 import type {
   AutoPart,
   BelongsToTag,
@@ -1021,6 +1022,48 @@ export type OrderByGroupBy<
 
 // ---------------------- Payload -------------------------
 
+/** The `DiscMap` keys whose model is `Owner` (specs/polymorphic-relations.md
+ * "Writes", B105): the arm a has-relation onto a polymorphic `BelongsTo`
+ * reaches. Mutual assignability, so two structurally identical arm models
+ * count as each other's — the type then requires the column, the safe
+ * direction; the runtime compares model keys and stays exact. */
+export type ArmValues<DiscMap, Owner> = {
+  [K in keyof DiscMap]: [DiscMap[K]] extends [Owner]
+    ? [Owner] extends [DiscMap[K]] ? K : never
+    : never;
+}[keyof DiscMap];
+
+/** The discriminator's type, narrowed to the arm: an enum keeps its own
+ * members (a TS string enum's are not assignable from the bare literal), a
+ * plain string column takes the map keys themselves. */
+type ArmColumn<Column, Arm> = string extends Column ? Arm & string
+  : Extract<Column, Arm>;
+
+/** A child row created through a has-relation whose reverse is `R`, minus
+ * `Drop` (the FK back to the parent and the reverse relation). When `R` is
+ * a polymorphic `BelongsTo`, the discriminator follows the owner's arm: one
+ * value is cosmo's to write, so the key is gone; several are the caller's to
+ * choose among, narrowed to the arm. An arm the type cannot pin (a nested
+ * owner is an `Omit` of its model, which no map value equals) leaves the
+ * column as it was. */
+type ChildCreate<Ref, Drop extends PropertyKey, R, Owner> = R extends {
+  __belongsToDisc(
+    key: infer DiscKey extends PropertyKey,
+    map: infer DiscMap,
+  ): void;
+} ? [DiscKey] extends [never] ? CreatePayload<Omit<Ref, Drop>>
+  : ArmValues<DiscMap, Owner> extends infer Arm
+    ? [Arm] extends [never] ? CreatePayload<Omit<Ref, Drop>>
+    : [Arm] extends [UnionToIntersection<Arm>]
+      ? CreatePayload<Omit<Ref, Drop | DiscKey>>
+    :
+      & CreatePayload<Omit<Ref, Drop | DiscKey>>
+      & {
+        [P in DiscKey & keyof Ref]: ArmColumn<Unwrap<Ref[P]>, Arm>;
+      }
+  : never
+  : CreatePayload<Omit<Ref, Drop>>;
+
 export type CreatePayload<
   Model,
   _RelPart = RelationPart<Model>,
@@ -1125,13 +1168,19 @@ export type CreatePayload<
             // instantiation per relation at every depth (analysis §6).
             infer RefSelfCal extends PropertyKey
           > ? {
-              create?: CreatePayload<
-                Omit<NonNullable<Ref>, RefSelfCal | Rel>
+              create?: ChildCreate<
+                NonNullable<Ref>,
+                RefSelfCal | Rel,
+                R,
+                Model
               >;
               connect?: {
                 where: UniqueWhere<NonNullable<Ref>>;
-                create?: CreatePayload<
-                  Omit<NonNullable<Ref>, RefSelfCal | Rel>
+                create?: ChildCreate<
+                  NonNullable<Ref>,
+                  RefSelfCal | Rel,
+                  R,
+                  Model
                 >;
               };
             }
@@ -1146,12 +1195,12 @@ export type CreatePayload<
             infer RefSelfCal extends PropertyKey
           > ? {
               create?: {
-                data: CreatePayload<Omit<Ref, RefSelfCal | Rel>>[];
+                data: ChildCreate<Ref, RefSelfCal | Rel, R, Model>[];
                 skipDuplicates?: boolean;
               };
               connect?: {
                 where: UniqueWhere<Ref>[];
-                create?: CreatePayload<Omit<Ref, RefSelfCal | Rel>>[];
+                create?: ChildCreate<Ref, RefSelfCal | Rel, R, Model>[];
               };
             }
           : never
@@ -1383,16 +1432,22 @@ export type UpdatePayload<
             // instantiation per relation at every depth (analysis §6).
             infer RefSelfCal extends PropertyKey
           > ? {
-              create?: CreatePayload<
-                Omit<NonNullable<Ref>, RefSelfCal | Rel>
+              create?: ChildCreate<
+                NonNullable<Ref>,
+                RefSelfCal | Rel,
+                R,
+                Model
               >;
               update?: UpdatePayload<
                 Omit<NonNullable<Ref>, RefSelfCal | Rel>
               >;
               connect?: {
                 where: UniqueWhere<NonNullable<Ref>>;
-                create?: CreatePayload<
-                  Omit<NonNullable<Ref>, RefSelfCal | Rel>
+                create?: ChildCreate<
+                  NonNullable<Ref>,
+                  RefSelfCal | Rel,
+                  R,
+                  Model
                 >;
               };
             }
@@ -1410,10 +1465,10 @@ export type UpdatePayload<
               set?: UniqueWhere<Ref>[];
               connect?: {
                 where: UniqueWhere<Ref>[];
-                create?: CreatePayload<Omit<Ref, RefSelfCal | Rel>>[];
+                create?: ChildCreate<Ref, RefSelfCal | Rel, R, Model>[];
               };
               create?: {
-                data: CreatePayload<Omit<Ref, RefSelfCal | Rel>>[];
+                data: ChildCreate<Ref, RefSelfCal | Rel, R, Model>[];
                 skipDuplicates?: boolean;
               };
               update?: {

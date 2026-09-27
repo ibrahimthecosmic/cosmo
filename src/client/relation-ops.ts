@@ -5,7 +5,7 @@
 // which walk a payload that arrived and collect every issue, and the mutation
 // compiler, which refuses the first op it cannot read before either walker
 // in mutate.ts reads it (specs/errors.md "Input the database never sees").
-import type { RelationMeta } from '../types/metadata.ts';
+import type { Arm, RuntimeRelation } from './arms.ts';
 import { CosmoError } from './errors.ts';
 import { nearestName, type Path, showPath, showValue } from './context.ts';
 
@@ -14,8 +14,14 @@ export type Verb = 'create' | 'update';
 
 /** What one key of a nested relation object holds. */
 export type Shape =
-  | { of: 'create'; model: string; supplied?: readonly string[] }
-  | { of: 'update'; model: string; supplied?: readonly string[] }
+  | {
+    of: Verb;
+    model: string;
+    supplied?: readonly string[];
+    /** The polymorphic arms a created row joins (arms.ts): its
+     * discriminator is cosmo's to write, or the caller's within the arm. */
+    arms?: readonly Arm[];
+  }
   | { of: 'unique'; model: string }
   | { of: 'where' }
   | { of: 'boolean' }
@@ -32,12 +38,30 @@ const fields = (
 
 /** A direct has* child's FK back to its parent: the chain fills those in, so
  * a nested create does not have to. */
-function childKeys(relation: RelationMeta): readonly string[] {
+function childKeys(relation: RuntimeRelation): readonly string[] {
   return relation.pairs.map(([, targetProp]) => targetProp);
 }
 
+/** A child created through `relation`: its FK back to the parent is
+ * supplied, and its discriminator stamped when the relation is the inverse
+ * of a polymorphic belongsTo. */
+function childShape(relation: RuntimeRelation): Shape {
+  return {
+    of: 'create',
+    model: relation.target,
+    supplied: childKeys(relation),
+    ...(relation.arm === undefined ? {} : { arms: [relation.arm] }),
+  };
+}
+
+/** The arms a join row created through `relation` is stamped with. */
+export function joinArms(relation: RuntimeRelation): Arm[] {
+  const arms = relation.throughArms;
+  return [arms?.near, arms?.far].filter((arm) => arm !== undefined);
+}
+
 /** A through relation's join row holds both FKs, near and far. */
-function joinKeys(relation: RelationMeta): readonly string[] {
+function joinKeys(relation: RuntimeRelation): readonly string[] {
   const near = relation.pairs.map(([, throughProp]) => throughProp);
   // deno-coverage-ignore-start -- a through relation always carries its far
   // join pairs (the artifact's own invariant); the guard keeps types honest
@@ -52,19 +76,17 @@ function joinKeys(relation: RelationMeta): readonly string[] {
 /** `{ where, create? }`, singular or plural per relation arity. Through
  * relations wrap their payloads with the join row. */
 export function connectShape(
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   arity: 'one' | 'many',
 ): Shape {
   const target = relation.target;
-  const created: Shape = relation.through === undefined
-    ? {
-      of: 'create',
-      model: target,
-      // A belongsTo target holds no FK to us; every other direct relation's
-      // child does.
-      supplied: relation.kind === 'belongsTo' ? undefined : childKeys(relation),
-    }
-    : joinWrap(relation, 'create');
+  // A belongsTo target holds no FK to us; every other direct relation's
+  // child does.
+  const created: Shape = relation.through !== undefined
+    ? joinWrap(relation, 'create')
+    : relation.kind === 'belongsTo'
+    ? { of: 'create', model: target }
+    : childShape(relation);
   return arity === 'one'
     ? fields({ where: { of: 'unique', model: target }, create: created }, [
       'where',
@@ -77,7 +99,7 @@ export function connectShape(
 
 /** A through relation's payload: the target row, plus the join row's own
  * columns. */
-function joinWrap(relation: RelationMeta, verb: Verb): Shape {
+function joinWrap(relation: RuntimeRelation, verb: Verb): Shape {
   const through = relation.through;
   // deno-coverage-ignore-start -- a through relation always names its join
   // model (the artifact's own invariant); the guard keeps the types honest
@@ -87,13 +109,16 @@ function joinWrap(relation: RelationMeta, verb: Verb): Shape {
     );
   }
   // deno-coverage-ignore-stop
+  const arms = joinArms(relation);
   return fields({
     relation: { of: verb, model: relation.target },
-    join: { of: verb, model: through, supplied: joinKeys(relation) },
+    join: verb === 'create' && arms.length > 0
+      ? { of: verb, model: through, supplied: joinKeys(relation), arms }
+      : { of: verb, model: through, supplied: joinKeys(relation) },
   }, ['relation']);
 }
 
-export function createShape(relation: RelationMeta): Record<string, Shape> {
+export function createShape(relation: RuntimeRelation): Record<string, Shape> {
   const target = relation.target;
   switch (relation.kind) {
     case 'belongsTo':
@@ -103,17 +128,13 @@ export function createShape(relation: RelationMeta): Record<string, Shape> {
       };
     case 'hasOne':
       return {
-        create: { of: 'create', model: target, supplied: childKeys(relation) },
+        create: childShape(relation),
         connect: connectShape(relation, 'one'),
       };
     case 'hasMany':
       return {
         create: fields({
-          data: list({
-            of: 'create',
-            model: target,
-            supplied: childKeys(relation),
-          }),
+          data: list(childShape(relation)),
           skipDuplicates: BOOLEAN,
         }, ['data']),
         connect: connectShape(relation, 'many'),
@@ -134,7 +155,7 @@ export function createShape(relation: RelationMeta): Record<string, Shape> {
   }
 }
 
-export function updateShape(relation: RelationMeta): Record<string, Shape> {
+export function updateShape(relation: RuntimeRelation): Record<string, Shape> {
   const target = relation.target;
   switch (relation.kind) {
     // belongsTo is handled before this (payload-or-connect).
@@ -144,7 +165,7 @@ export function updateShape(relation: RelationMeta): Record<string, Shape> {
       // deno-coverage-ignore-stop
     case 'hasOne':
       return {
-        create: { of: 'create', model: target, supplied: childKeys(relation) },
+        create: childShape(relation),
         update: { of: 'update', model: target },
         connect: connectShape(relation, 'one'),
       };
@@ -154,11 +175,7 @@ export function updateShape(relation: RelationMeta): Record<string, Shape> {
         set: list({ of: 'unique', model: target }),
         connect: connectShape(relation, 'many'),
         create: fields({
-          data: list({
-            of: 'create',
-            model: target,
-            supplied: childKeys(relation),
-          }),
+          data: list(childShape(relation)),
           skipDuplicates: BOOLEAN,
         }, ['data']),
         update: fields({
@@ -214,7 +231,7 @@ function spell(shape: Fields): string {
 }
 
 /** `authorId: null` for each foreign-key column of a belongsTo. */
-function unlink(relation: RelationMeta): string {
+function unlink(relation: RuntimeRelation): string {
   return relation.pairs.map(([local]) => `\`${local}: null\``).join(', ');
 }
 
@@ -248,7 +265,7 @@ function prismaOp(key: string, ops: Record<string, Shape>): string {
 function belongsToUpdateOp(
   key: string,
   prop: string,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
 ): string | undefined {
   switch (key) {
     case 'disconnect':
@@ -277,7 +294,7 @@ function belongsToUpdateOp(
 export function checkRelationOp(
   model: string,
   prop: string,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   value: unknown,
   at: Path,
   verb: Verb,

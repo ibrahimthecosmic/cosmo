@@ -323,7 +323,11 @@ function validateChecks(compiled: CompiledMutation, row: Rec): void {
     if (Number(row[check.alias]) !== check.expected) {
       // The label is `model.relation` (mutate.ts): the connect's owner.
       throw new NotFoundError(
-        `cosmo: \`connect\` on ${check.label} matched no row (missing, or soft-deleted)`,
+        `cosmo: \`connect\` on ${check.label} matched no row (${
+          check.hint === undefined
+            ? 'missing, or soft-deleted'
+            : `missing, soft-deleted, or ${check.hint}`
+        })`,
         check.label.slice(0, check.label.indexOf('.')),
         'connect',
       );

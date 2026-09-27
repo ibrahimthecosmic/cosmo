@@ -99,7 +99,7 @@ test('M7 dynamic membership', async (t) => {
       // writable only because subscription-setup publishes generated columns
       // (backlog B82), and they then carry `search` in both images.
       await admin.unsafe(
-        'ALTER TABLE users REPLICA IDENTITY FULL; ALTER TABLE articles REPLICA IDENTITY FULL; ALTER TABLE comments REPLICA IDENTITY FULL; ALTER TABLE videos REPLICA IDENTITY FULL; ALTER TABLE labels REPLICA IDENTITY FULL; ALTER TABLE places REPLICA IDENTITY FULL',
+        'ALTER TABLE users REPLICA IDENTITY FULL; ALTER TABLE articles REPLICA IDENTITY FULL; ALTER TABLE comments REPLICA IDENTITY FULL; ALTER TABLE videos REPLICA IDENTITY FULL; ALTER TABLE labels REPLICA IDENTITY FULL; ALTER TABLE places REPLICA IDENTITY FULL; ALTER TABLE revisions REPLICA IDENTITY FULL; ALTER TABLE taggings REPLICA IDENTITY FULL',
       );
       const { metadata, metadataPath } = await generateFixtureArtifacts(url);
       const setup = await runCli([
@@ -533,6 +533,76 @@ test('M7 dynamic membership', async (t) => {
           await admin`update comments set content = 'a reply' where id = 2`;
           await admin`update articles set tags = '{t1}' where id = 1`;
           await admin`update articles set tags = '{t1,t2}' where id = 3`;
+        },
+      );
+
+      await t.step(
+        'polymorphic inverse: another arm never marks (B105)',
+        async () => {
+          await sync();
+          // Article 1's revisions are the `entity = 'Article'` rows with
+          // record_id 1; video 1's share the record id and nothing else.
+          const w = watch(
+            client.article.findMany({
+              where: { id: 1 },
+              include: { Revisions: true },
+              subscribe: true,
+            }),
+            'inverse',
+          );
+          await w.next('data');
+          const [video] = await admin<{ id: number }[]>`
+            insert into revisions (entity, record_id, data)
+            values ('Video', 1, '{"comment":"b105"}') returning id`;
+          await unaffected(
+            w,
+            () =>
+              admin`update revisions set data = '{"comment":"b105 v"}'
+                        where id = ${video.id}`,
+            "a video revision sharing the article's id",
+          );
+          const moved = await affected(
+            w,
+            () =>
+              admin`update revisions set entity = 'Article'
+                        where id = ${video.id}`,
+          );
+          assert(
+            moved.data[0].Revisions.some((r: Loose) => r.id === video.id),
+            'a row moved into the arm shows',
+          );
+          w.sub.destroy();
+          // Through: topic 1 tags article 1 and video 1.
+          const topic = watch(
+            client.topic.findMany({
+              where: { id: 1 },
+              include: { Articles: true },
+              subscribe: true,
+            }),
+            'inverse-through',
+          );
+          await topic.next('data');
+          await unaffected(
+            topic,
+            () =>
+              admin`insert into taggings (topic_id, taggable_type, taggable_id)
+                        values (1, 'Video', 2)`,
+            'a video tagging on the same topic',
+          );
+          const tagged = await affected(
+            topic,
+            () =>
+              admin`insert into taggings (topic_id, taggable_type, taggable_id)
+                        values (1, 'Article', 3)`,
+          );
+          assert(
+            tagged.data[0].Articles.some((a: Loose) => a.id === 3),
+            'an article tagging shows',
+          );
+          topic.sub.destroy();
+          await admin`delete from revisions where id = ${video.id}`;
+          await admin`delete from taggings
+                      where (topic_id, taggable_id) in ((1, 2), (1, 3))`;
         },
       );
 

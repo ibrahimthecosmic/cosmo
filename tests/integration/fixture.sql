@@ -178,6 +178,21 @@ CREATE TABLE revisions (
   data jsonb NOT NULL
 );
 
+-- Polymorphic join rows (B105): a topic tags articles and videos through
+-- one (taggable_type, taggable_id) pair, with no foreign key on the pair —
+-- the through hops of the inverse side, both directions entry-authored.
+CREATE TABLE topics (
+  id serial PRIMARY KEY,
+  name text NOT NULL UNIQUE
+);
+CREATE TABLE taggings (
+  id serial PRIMARY KEY,
+  topic_id integer NOT NULL REFERENCES topics (id),
+  taggable_type text NOT NULL,
+  taggable_id integer NOT NULL,
+  UNIQUE (topic_id, taggable_type, taggable_id)
+);
+
 -- The scalar families (specs/scalars.md).
 CREATE TABLE payments (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

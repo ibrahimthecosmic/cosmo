@@ -552,7 +552,8 @@ test('M2 read path', async (t) => {
                 _count: {
                   select: {
                     Comments: true,
-                    Revisions: { where: { entity: 'Article' } },
+                    // The inverse reaches article revisions only (B105).
+                    Revisions: true,
                   },
                 },
               },
@@ -1587,6 +1588,129 @@ test('M2 read path', async (t) => {
           );
           assertSame(none.length, 0, 'polymorphic null filter');
         });
+
+        await t.step(
+          'polymorphic inverse: each owner reaches its arm (B105)',
+          async () => {
+            // Revisions (entity, record_id): 1 (Article, 1), 2 (Video, 1),
+            // 3 (Comment, 2), 4 (legacy-note, 1) — record_id 1 names article
+            // 1, video 1 and comment 1 alike.
+            const reach = async (model: 'article' | 'video' | 'comment') =>
+              (await one(() =>
+                (client[model] as Loose).findMany({
+                  select: {
+                    id: true,
+                    Revisions: { select: { id: true }, orderBy: { id: 'asc' } },
+                    _count: { select: { Revisions: true } },
+                    _max: { select: { Revisions: { id: true } } },
+                  },
+                  orderBy: { id: 'asc' },
+                })
+              )).map((row: Loose) => [
+                row.id,
+                row.Revisions.map((r: Loose) => r.id),
+                row._count.Revisions,
+                row._max.Revisions.id,
+              ]);
+            assertSame(
+              await reach('article'),
+              [[1, [1], 1, 1], [3, [], 0, null]],
+              "article: its own revision, not video 1's or the legacy note",
+            );
+            assertSame(
+              await reach('video'),
+              [[1, [2], 1, 2], [2, [], 0, null]],
+              'video',
+            );
+            assertSame(
+              await reach('comment'),
+              [[1, [4], 1, 4], [2, [3], 1, 3], [3, [], 0, null]],
+              'comment: both of its values',
+            );
+            const filtered = async (where: Loose) =>
+              (await one(() =>
+                client.article.findMany({
+                  where,
+                  select: { id: true },
+                  orderBy: { id: 'asc' },
+                })
+              )).map((row: Loose) => row.id);
+            assertSame(
+              await filtered({ Revisions: { some: {} } }),
+              [1],
+              'some',
+            );
+            assertSame(
+              await filtered({ Revisions: { every: { id: 1 } } }),
+              [1, 3],
+              "every: video 1's revision is not article 1's",
+            );
+            assertSame(
+              await filtered({ Revisions: { none: { id: 2 } } }),
+              [1, 3],
+              'none',
+            );
+            assertSame(
+              await filtered({ Revisions: { _count: { gte: 2 } } }),
+              [],
+              '_count in where',
+            );
+            const ordered = await one(() =>
+              client.video.findMany({
+                select: { id: true },
+                orderBy: { Revisions: { _count: 'desc' }, id: 'desc' },
+              })
+            );
+            assertSame(
+              ordered.map((row: Loose) => row.id),
+              [1, 2],
+              'ordering by _count',
+            );
+            // Through: taggings (topic, type, id) = (1, Article, 1),
+            // (1, Video, 1), (2, Video, 1), (2, Article, 3).
+            const through = async (
+              model: 'topic' | 'article' | 'video',
+              relation: string,
+            ) =>
+              (await one(() =>
+                (client[model] as Loose).findMany({
+                  select: {
+                    id: true,
+                    [relation]: {
+                      select: { id: true },
+                      orderBy: { id: 'asc' },
+                    },
+                    _count: { select: { [relation]: true } },
+                  },
+                  orderBy: { id: 'asc' },
+                })
+              )).map((row: Loose) => [
+                row.id,
+                row[relation].map((r: Loose) => r.id),
+                row._count[relation],
+              ]);
+            assertSame(
+              await through('topic', 'Articles'),
+              [[1, [1], 1], [2, [3], 1]],
+              'the far arm: a topic reaches the articles it tags',
+            );
+            assertSame(
+              await through('topic', 'Videos'),
+              [[1, [1], 1], [2, [1], 1]],
+              'the far arm: and the videos',
+            );
+            assertSame(
+              await through('article', 'Topics'),
+              [[1, [1], 1], [3, [2], 1]],
+              'the near arm: an article reaches its own taggings',
+            );
+            assertSame(
+              await through('video', 'Topics'),
+              [[1, [1, 2], 2], [2, [], 0]],
+              'the near arm: a video too',
+            );
+          },
+        );
 
         await t.step(
           'Custom app resolvers: batching, deps, nesting',

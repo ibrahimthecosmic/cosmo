@@ -74,8 +74,46 @@ only `undefined` members) meaning "no constraint" (B109,
   so `NOT: [a, b]` read as `NOT {}`; it is now refused, naming
   `NOT: { OR: [a, b] }` and `NOT: { AND: [a, b] }`.
 
+### Breaking: the inverse of a polymorphic belongsTo reaches its arm
+
+`Article.Revisions: HasMany<Revision, 'Record'>`, the inverse of a polymorphic
+`Revision.Record`, reaches only the revisions whose discriminator maps to
+`Article` (B105, `specs/polymorphic-relations.md` "The inverse side"). It joined
+on the foreign key alone, so article 1 also "had" video 1's revisions and every
+other type's row with `record_id = 1` — in includes, `_count`, `some` / `none` /
+`every`, relation aggregates, ordering, and nested writes. The arm is derived
+when the client starts from the owning side's `DiscMap`, which every artifact
+already carries: no `generate` is needed, and the metadata shape is unchanged. A
+through relation whose join rows point at either end polymorphically filters
+those rows the same way.
+
+- **Reads** add `<discriminator> in (<arm values>)` to the join. A query that
+  worked around the bug with `where: { entity: 'Article' }` still works.
+- **A nested create** through the inverse writes the discriminator when the arm
+  has one value, and the key leaves the payload type (passing it is now a type
+  error). With several values (`'Comment'` and `'legacy-note'` both mapping to
+  `Comment`), the caller chooses, typed to the arm. A value outside the arm is
+  refused, typed or not, and the validators agree.
+- **`connect`** re-arms the row it attaches when the arm has one value. With
+  several, a row outside the arm does not match, and the not-found error says
+  why.
+- **`set`, `disconnect`, `update`, `delete`** select only the owner's arm, and a
+  through relation's only its own join rows: `topic.Articles.set([...])` no
+  longer deletes the topic's video taggings.
+- **Live queries** pin the arm as an equality conjunct, so a write to another
+  arm's rows never marks the subscription.
+- `generate` refuses an inverse whose polymorphic map names no value for its
+  owner; the client refuses such an artifact at start.
+
 ### Fixed
 
+- **An entry-authored through relation could join on its columns swapped**
+  (found building B105). `HasManyThrough<…, 'taggableId' | 'topicId'>` names the
+  near and far columns as a union, and TypeScript orders a union by when it
+  first met each literal, not by how it was written, so `generate` could read
+  the far column as the near one. It now takes as near the column whose
+  `BelongsTo` on the join model points back at the owner, and the written order
+  only when both do.
 - **Live queries and cached reads missed equal writes on seven column kinds**
   (B106). A `where` pinned to a value keyed it by its own spelling, so a write
   Postgres calls equal but prints differently never refreshed the subscription

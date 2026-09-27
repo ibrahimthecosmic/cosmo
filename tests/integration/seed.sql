@@ -54,6 +54,15 @@ INSERT INTO revisions (entity, record_id, data) VALUES
   ('Comment', 2, '{"comment":"comment rev"}'),
   ('legacy-note', 1, '{"comment":"legacy rev"}');
 
+-- Article 1 and video 1 share an id: only the taggable_type tells their
+-- taggings apart (B105).
+INSERT INTO topics (name) VALUES ('sea'), ('food');
+INSERT INTO taggings (topic_id, taggable_type, taggable_id) VALUES
+  (1, 'Article', 1),
+  (1, 'Video', 1),
+  (2, 'Video', 1),
+  (2, 'Article', 3);
+
 INSERT INTO payments
   (id, user_id, amount, fee, receipt, processing_time, settles_at,
    settles_at_tz, paid_on, local_ts, is_test, status)

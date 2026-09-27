@@ -7,11 +7,8 @@
 // here (the key, the path, `nullsEqual`) stays literal in the statement
 // cache's shape key.
 import type { Fragment } from 'postgres';
-import type {
-  ColumnMeta,
-  DecodeFamily,
-  RelationMeta,
-} from '../types/metadata.ts';
+import type { ColumnMeta, DecodeFamily } from '../types/metadata.ts';
+import type { RuntimeRelation } from './arms.ts';
 import { CosmoError } from './errors.ts';
 import {
   colRef,
@@ -215,7 +212,7 @@ function hopOf(
   ref: ColumnRefValue,
   current: RuntimeModel,
   segment: string,
-): RelationMeta {
+): RuntimeRelation {
   const relation = current.meta.relations[segment];
   if (relation === undefined) {
     if (current.meta.columns[segment] !== undefined) {
@@ -306,7 +303,7 @@ export function resolveRef(
 ): Resolved {
   const base = baseOf(scope, ref, at, model);
   const segments = ref.path.split('.');
-  const hops: RelationMeta[] = [];
+  const hops: RuntimeRelation[] = [];
   let current = base.model;
   for (const segment of segments.slice(0, -1)) {
     const relation = hopOf(model, at, ref, current, segment);
@@ -410,7 +407,7 @@ function baseOf(
 function hop(
   ctx: Ctx,
   scope: Scope,
-  hops: RelationMeta[],
+  hops: RuntimeRelation[],
   prop: string,
 ): Fragment {
   const { sql } = ctx;

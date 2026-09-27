@@ -53,6 +53,7 @@ import type { SeedModule } from '../src/mod.ts';
 import type {
   AggregateQuery,
   AggregateResult,
+  ArmValues,
   Auto,
   AutoKey,
   AutoTag,
@@ -4020,6 +4021,189 @@ if (_cvPolyInclude.select) {
   // @ts-expect-error still no row to narrow against at query-authoring time
   _cvPolyInclude.select.slug;
 }
+
+// ---------------- B105: the inverse side of a polymorphic BelongsTo --------
+// `Article.Revisions` reaches only its arm, the revisions whose `entity` maps
+// to Article (specs/polymorphic-relations.md "The inverse side"). A revision
+// created through it takes the arm's discriminator: one value is cosmo's to
+// write, so the key is gone; Comment's two ('Comment', 'legacy-note') are
+// the caller's to choose, narrowed to the arm.
+
+type RevisionMap = {
+  Article: Article;
+  Video: Video;
+  Comment: CommentM;
+  'legacy-note': CommentM;
+};
+type _arm1 = Expect<Eq<ArmValues<RevisionMap, Article>, 'Article'>>;
+type _arm2 = Expect<
+  Eq<ArmValues<RevisionMap, CommentM>, 'Comment' | 'legacy-note'>
+>;
+// The pinned limitation: two structurally identical arm models count as
+// each other's arm — the type then requires the column, the safe direction.
+type _arm3 = Expect<
+  Eq<ArmValues<{ a: { x: 1 }; b: { x: 1 } }, { x: 1 }>, 'a' | 'b'>
+>;
+
+type ArticleRevisionCreate = NonNullable<
+  NonNullable<CreatePayload<ClientModel<Models, 'article'>>['Revisions']>[
+    'create'
+  ]
+>['data'][number];
+type _arm4 = Expect<
+  Eq<'entity' extends keyof ArticleRevisionCreate ? 1 : 0, 0>
+>;
+type CommentRevisionCreate = NonNullable<
+  NonNullable<CreatePayload<ClientModel<Models, 'comment'>>['Revisions']>[
+    'create'
+  ]
+>['data'][number];
+type _arm5 = Expect<
+  Eq<
+    CommentRevisionCreate['entity'],
+    Extract<RevisionEntity, 'Comment' | 'legacy-note'>
+  >
+>;
+// The update payload's nested create and connect-or-create read the same.
+type CommentRevisionConnect = NonNullable<
+  NonNullable<
+    NonNullable<UpdatePayload<ClientModel<Models, 'comment'>>['Revisions']>[
+      'connect'
+    ]
+  >['create']
+>[number];
+type _arm6 = Expect<
+  Eq<
+    CommentRevisionConnect['entity'],
+    Extract<RevisionEntity, 'Comment' | 'legacy-note'>
+  >
+>;
+
+declare const legacyNote: Extract<RevisionEntity, 'legacy-note'>;
+declare const videoEntity: Extract<RevisionEntity, 'Video'>;
+void client.article.update({
+  where: { id: 1 },
+  data: { Revisions: { create: { data: [{ data: { comment: 'c' } }] } } },
+});
+void client.comment.update({
+  where: { id: 1 },
+  data: {
+    Revisions: {
+      create: { data: [{ entity: legacyNote, data: { comment: 'c' } }] },
+    },
+  },
+});
+void client.comment.update({
+  where: { id: 1 },
+  data: {
+    Revisions: {
+      create: {
+        data: [{
+          // @ts-expect-error outside Comment's arm
+          entity: videoEntity,
+          data: { comment: 'c' },
+        }],
+      },
+    },
+  },
+});
+void client.comment.update({
+  where: { id: 1 },
+  data: {
+    Revisions: {
+      // @ts-expect-error several arm values: the caller must choose one
+      create: { data: [{ data: { comment: 'c' } }] },
+    },
+  },
+});
+
+// A nested owner is an `Omit` of its model, which no map value equals: the
+// arm is not pinned there, and the column stays as the model declares it
+// (the runtime still stamps and checks it).
+type StiNote = {
+  (table: never): 'public.sti_notes';
+  id: PKey<Auto<Numeric<number>>>;
+  kind: Enum<'author' | 'legacy' | 'reader'>;
+  subjectId: Numeric<number>;
+  Subject: BelongsTo<
+    ArmAuthor | ArmReader,
+    'id',
+    'Notes',
+    StiNote,
+    'subjectId',
+    'kind',
+    { author: ArmAuthor; legacy: ArmAuthor; reader: ArmReader }
+  >;
+};
+type ArmAuthor = {
+  (table: never): 'public.arm_authors';
+  id: PKey<Auto<Numeric<number>>>;
+  pen: string;
+  nick: string;
+  Notes: HasMany<StiNote, 'Subject'>;
+};
+type ArmReader = {
+  (table: never): 'public.arm_readers';
+  id: PKey<Auto<Numeric<number>>>;
+  Notes: HasMany<StiNote, 'Subject'>;
+};
+type ArmModels = {
+  note: ModelEntry<StiNote>;
+  author: ModelEntry<ArmAuthor>;
+  reader: ModelEntry<ArmReader>;
+};
+type AuthorNote = NonNullable<
+  NonNullable<CreatePayload<ClientModel<ArmModels, 'author'>>['Notes']>[
+    'create'
+  ]
+>['data'][number];
+type _arm7 = Expect<Eq<AuthorNote['kind'], 'author' | 'legacy'>>;
+type NestedAuthorNote = NonNullable<
+  NonNullable<
+    CreatePayload<Omit<ClientModel<ArmModels, 'author'>, 'nick'>>['Notes']
+  >['create']
+>['data'][number];
+type _arm8 = Expect<
+  Eq<NestedAuthorNote['kind'], 'author' | 'legacy' | 'reader'>
+>;
+// A text discriminator takes the map's keys themselves.
+type TextNote = {
+  (table: never): 'public.text_notes';
+  id: PKey<Auto<Numeric<number>>>;
+  kind: string;
+  subjectId: Numeric<number>;
+  Subject: BelongsTo<
+    TextAuthor,
+    'id',
+    'Notes',
+    TextNote,
+    'subjectId',
+    'kind',
+    { author: TextAuthor; poet: TextAuthor }
+  >;
+};
+type TextAuthor = {
+  (table: never): 'public.text_authors';
+  id: PKey<Auto<Numeric<number>>>;
+  Notes: HasMany<TextNote, 'Subject'>;
+};
+type TextNoteCreate = NonNullable<
+  NonNullable<
+    CreatePayload<
+      ClientModel<
+        { note: ModelEntry<TextNote>; author: ModelEntry<TextAuthor> },
+        'author'
+      >
+    >['Notes']
+  >['create']
+>['data'][number];
+type _arm10 = Expect<Eq<TextNoteCreate['kind'], 'author' | 'poet'>>;
+type ReaderNote = NonNullable<
+  NonNullable<CreatePayload<ClientModel<ArmModels, 'reader'>>['Notes']>[
+    'create'
+  ]
+>['data'][number];
+type _arm9 = Expect<Eq<'kind' extends keyof ReaderNote ? 1 : 0, 0>>;
 
 // ---------------- Audit 2026-07 — §4 point 4: JsonUpdate's `patch` key ----
 // A Json Shape that declares its own top-level `patch` key would collide

@@ -13,8 +13,14 @@ import type {
   CosmoMetadata,
   DecodeFamily,
   ModelMeta,
-  RelationMeta,
 } from '../types/metadata.ts';
+import {
+  type Arm,
+  armedRelations,
+  inArm,
+  type RuntimeRelation,
+  showArm,
+} from './arms.ts';
 import type { ModelsCombined } from '../types/client.ts';
 import type {
   ParseResult,
@@ -51,7 +57,7 @@ interface Plan {
   /** Create-required properties: not nullable, not DB-supplied, not a
    * belongs-to FK (a relation can wire those up instead). */
   required: string[];
-  relations: Map<string, RelationMeta>;
+  relations: Map<string, RuntimeRelation>;
   /** Unique groups a `connect.where` may name, primary key included. */
   uniques: (readonly string[])[];
 }
@@ -193,7 +199,9 @@ function planFor(ctx: Ctx, key: string): Plan {
     columns,
     owned,
     required,
-    relations: new Map(Object.entries(model.relations)),
+    relations: new Map(
+      Object.entries(armedRelations(ctx.models, key, model.relations)),
+    ),
     uniques,
   };
   ctx.plans.set(key, plan);
@@ -221,6 +229,7 @@ function validatePayload(
   path: Path,
   issues: ValidationIssue[],
   supplied?: readonly string[],
+  arms?: readonly Arm[],
 ): unknown {
   const plan = planFor(ctx, modelKey);
   if (!isPlainObject(value)) {
@@ -264,8 +273,36 @@ function validatePayload(
     );
   }
   if (verb === 'create') {
+    // A row created through the inverse of a polymorphic belongsTo
+    // (specs/polymorphic-relations.md "Writes"): one arm value is cosmo's to
+    // write, several are the caller's to choose among, and nothing outside
+    // the arm is taken.
+    for (const arm of arms ?? []) {
+      const given = value[arm.column];
+      if (given === undefined) {
+        if (arm.values.length === 1) continue;
+        push(
+          issues,
+          [...path, arm.column],
+          'required',
+          `${where(plan, verb, path)}: '${arm.column}' is required — one of ${
+            showArm(arm)
+          }`,
+        );
+      } else if (!inArm(arm, given)) {
+        push(
+          issues,
+          [...path, arm.column],
+          'enum',
+          `${where(plan, verb, path)}: '${arm.column}' must be ${
+            showArm(arm)
+          } here, got ${JSON.stringify(given)}`,
+        );
+      }
+    }
     for (const key of plan.required) {
       if (supplied?.includes(key) === true) continue;
+      if (arms?.some((arm) => arm.column === key) === true) continue;
       if (value[key] === undefined) {
         push(
           issues,
@@ -1245,7 +1282,7 @@ function checkRelation(
   plan: Plan,
   verb: Verb,
   prop: string,
-  relation: RelationMeta,
+  relation: RuntimeRelation,
   value: unknown,
   path: Path,
   issues: ValidationIssue[],
@@ -1378,6 +1415,7 @@ function checkShape(
         path,
         issues,
         shape.supplied,
+        shape.arms,
       );
     case 'unique':
       return checkUniqueWhere(ctx, shape.model, value, path, issues);

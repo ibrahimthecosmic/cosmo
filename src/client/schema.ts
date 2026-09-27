@@ -8,6 +8,7 @@ import type {
   ModelMeta,
   RelationMeta,
 } from '../types/metadata.ts';
+import { armedRelations, type RuntimeRelation } from './arms.ts';
 import { isDecodeFamily } from './decode.ts';
 import { CosmoError } from './errors.ts';
 
@@ -49,9 +50,15 @@ export interface RuntimeScalarCodec {
 }
 export type RuntimeScalarsConfig = Readonly<Record<string, RuntimeScalarCodec>>;
 
+/** A model's artifact facts, its relations carrying the arms intake derived
+ * (arms.ts, B105). */
+export type RuntimeModelMeta = Omit<ModelMeta, 'relations'> & {
+  relations: Readonly<Record<string, RuntimeRelation>>;
+};
+
 export interface RuntimeModel {
   key: string;
-  meta: ModelMeta;
+  meta: RuntimeModelMeta;
   /** Props physically stored on the i18n shadow table: the translated value
    * columns plus tsvector columns whose sources are all translated
    * (specs/full-text-search.md "rides the shadow table"). */
@@ -522,6 +529,18 @@ export function buildSchema(
     if (meta.i18n !== undefined) {
       claim(`${meta.i18n.schema}.${meta.i18n.table}`, model);
     }
+  }
+  // The inverse of a polymorphic belongsTo reaches its arm only: derived
+  // from the owning side's map once every model's shape is known.
+  for (const model of Object.values(models)) {
+    model.meta = {
+      ...model.meta,
+      relations: armedRelations(
+        metadata.models,
+        model.key,
+        model.meta.relations,
+      ),
+    };
   }
   return {
     metadata,

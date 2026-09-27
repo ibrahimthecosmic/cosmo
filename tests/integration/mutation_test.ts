@@ -1533,6 +1533,202 @@ test('M3 mutations', async (t) => {
         );
       });
 
+      await t.step(
+        'update: the inverse of a polymorphic belongsTo (B105)',
+        async () => {
+          const revision = async (id: number) =>
+            (await sql<{ entity: string; record: number }[]>`
+            select entity::text as entity, record_id as record
+            from revisions where id = ${id}
+          `).map((row) => [row.entity, row.record])[0];
+          const inserted = async (entity: string, record: number) =>
+            (await sql<{ id: number }[]>`
+            insert into revisions (entity, record_id, data)
+            values (${entity}, ${record}, '{"comment":"b105"}') returning id
+          `)[0].id;
+
+          // A create stamps the one value of the owner's arm.
+          const stamped = await one(() =>
+            client.article.update({
+              where: { id: 1 },
+              data: {
+                Revisions: {
+                  create: { data: [{ data: { comment: 'stamp' } }] },
+                },
+              },
+              select: {
+                Revisions: {
+                  select: { id: true, entity: true },
+                  orderBy: { id: 'desc' },
+                  pageSize: 1,
+                },
+              },
+            })
+          );
+          assertSame(
+            stamped.Revisions.map((r: Loose) => r.entity),
+            ['Article'],
+            'the discriminator is written for the caller',
+          );
+          assertSame(
+            await revision(stamped.Revisions[0].id),
+            ['Article', 1],
+            'stored in the arm',
+          );
+          // Several values: the caller chooses, within the arm.
+          const legacy = await one(() =>
+            client.comment.update({
+              where: { id: 3 },
+              data: {
+                Revisions: {
+                  create: {
+                    data: [{
+                      entity: 'legacy-note',
+                      data: { comment: 'pick' },
+                    }],
+                  },
+                },
+              },
+              select: {
+                Revisions: {
+                  select: { id: true, entity: true },
+                  orderBy: { id: 'desc' },
+                  pageSize: 1,
+                },
+              },
+            })
+          );
+          assertSame(
+            legacy.Revisions.map((r: Loose) => r.entity),
+            ['legacy-note'],
+            'a chosen value inside the arm',
+          );
+          await assertThrows(
+            () =>
+              client.comment.update({
+                where: { id: 3 },
+                data: {
+                  Revisions: {
+                    create: {
+                      data: [{ entity: 'Video', data: { comment: 'x' } }],
+                    },
+                  },
+                },
+              }),
+            "comment.Revisions reaches the revision rows whose entity is 'Comment', 'legacy-note' — got \"Video\"",
+            'a value outside the arm',
+          );
+          await assertThrows(
+            () =>
+              client.comment.update({
+                where: { id: 3 },
+                data: {
+                  Revisions: { create: { data: [{ data: { comment: 'x' } }] } },
+                },
+              }),
+            'needs `entity`',
+            'several values, none chosen',
+          );
+
+          // connect with one arm value re-arms the row it attaches.
+          const stray = await inserted('Video', 1);
+          await one(() =>
+            client.article.update({
+              where: { id: 3 },
+              data: { Revisions: { connect: { where: [{ id: stray }] } } },
+            })
+          );
+          assertSame(await revision(stray), ['Article', 3], 're-armed');
+          // With several, a row outside the arm is refused, and one inside
+          // keeps its value.
+          await assertThrows(
+            () =>
+              client.comment.update({
+                where: { id: 3 },
+                data: { Revisions: { connect: { where: [{ id: stray }] } } },
+              }),
+            "matched no row (missing, soft-deleted, or its entity is not 'Comment', 'legacy-note')",
+            'cosmo cannot choose between two values',
+          );
+          assertSame(await revision(stray), ['Article', 3], 'left as it was');
+          const note = await inserted('legacy-note', 2);
+          await one(() =>
+            client.comment.update({
+              where: { id: 3 },
+              data: { Revisions: { connect: { where: [{ id: note }] } } },
+            })
+          );
+          assertSame(await revision(note), ['legacy-note', 3], 'value kept');
+
+          // Revision 3 is (Comment, 2): video 2 shares its record id, and
+          // owns none of it. A NOT NULL record_id made the old `set: []`
+          // fail outright; the old `delete` removed comment 2's revision.
+          await one(() =>
+            client.video.update({
+              where: { id: 2 },
+              data: { Revisions: { set: [] } },
+            })
+          );
+          await one(() =>
+            client.video.update({
+              where: { id: 2 },
+              data: { Revisions: { delete: {} } },
+            })
+          );
+          assertSame(
+            await revision(3),
+            ['Comment', 2],
+            'another arm untouched',
+          );
+
+          // Through: taggings (topic, type, id) start at (1, Article, 1),
+          // (1, Video, 1), (2, Video, 1), (2, Article, 3).
+          const taggings = async () =>
+            (await sql<{ topic: number; type: string; id: number }[]>`
+            select topic_id as topic, taggable_type as type, taggable_id as id
+            from taggings order by topic_id, taggable_type, taggable_id
+          `).map((row) => `${row.topic}:${row.type}:${row.id}`);
+          await one(() =>
+            client.topic.update({
+              where: { id: 1 },
+              data: { Articles: { set: [{ id: 3 }] } },
+            })
+          );
+          assertSame(
+            await taggings(),
+            ['1:Article:3', '1:Video:1', '2:Article:3', '2:Video:1'],
+            "set replaces the topic's articles; its video tagging stays",
+          );
+          await one(() =>
+            client.article.update({
+              where: { id: 3 },
+              data: { Topics: { disconnect: { name: 'food' } } },
+            })
+          );
+          const created = await one(() =>
+            client.article.update({
+              where: { id: 1 },
+              data: {
+                Topics: {
+                  create: { data: [{ relation: { name: 'rivers' } }] },
+                },
+              },
+              select: { Topics: { select: { name: true } } },
+            })
+          );
+          assertSame(
+            created.Topics.map((topic: Loose) => topic.name),
+            ['rivers'],
+            'a created join row carries the owner type',
+          );
+          assertSame(
+            await taggings(),
+            ['1:Article:3', '1:Video:1', '2:Video:1', '3:Article:1'],
+            "disconnect took article 3's own tagging, not video 1's",
+          );
+        },
+      );
+
       await t.step('update: i18n upserts', async () => {
         // Existing lang: in-place update; ops see the resolved value.
         const en = await one(() =>
