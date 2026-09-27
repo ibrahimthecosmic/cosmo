@@ -37,6 +37,11 @@ export interface StringOperators<
   neq?: string | R['eq'];
   in?: string[] | R['list'];
   notIn?: string[] | R['list'];
+  /** Ordered by the column's collation, as `orderBy` sorts it. */
+  lt?: string | R['value'];
+  lte?: string | R['value'];
+  gt?: string | R['value'];
+  gte?: string | R['value'];
   contains?: string | R['value'];
   startsWith?: string | R['value'];
   endsWith?: string | R['value'];

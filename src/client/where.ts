@@ -298,8 +298,20 @@ function textOp(
 // column as literal text — there is no escaping a value the statement never
 // sees, so they are the string functions, not LIKE; `like` / `iLike` /
 // `similarTo` take it as the pattern it is (specs/column-refs.md).
+/** Text ordering (B116): the column's collation decides, as it does for
+ * `orderBy` and `_min` / `_max` over the same column. */
+function textCompare(operator: string): OpBuilder {
+  const op = (env: OpEnv, operand: Fragment) =>
+    env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${operand}`;
+  return textOp(op, (env, value, at) => op(env, param(env.ctx, at, value)));
+}
+
 const stringOps: Roster = {
   ...identityOps,
+  lt: textCompare('<'),
+  lte: textCompare('<='),
+  gt: textCompare('>'),
+  gte: textCompare('>='),
   contains: textOp(
     (env, operand) => env.ctx.sql`strpos(${env.expr}, ${operand}) > 0`,
     (env, value, at) =>

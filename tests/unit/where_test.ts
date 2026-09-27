@@ -43,6 +43,20 @@ function assertNoClause(modelKey: string, where: Rec, label: string): void {
   if (compiled !== undefined) throw new Error(`${label}: expected no clause`);
 }
 
+test('where: text orders by the column collation (B116)', () => {
+  assertSql(
+    whereSql('user', { name: { gte: 'm', lt: { $ref: 'email' } } }),
+    '"t0"."name" >= $1 and "t0"."name" < "t0"."email"',
+    ['m'],
+    'a value and a column',
+  );
+  assertThrowsMessage(
+    () => whereSql('user', { name: { gt: 5 } }),
+    '`where.name.gt` expects a string, got 5',
+    'a number is refused',
+  );
+});
+
 test('where: shorthand value means equality', () => {
   assertSql(
     whereSql('user', { name: 'ada' }),

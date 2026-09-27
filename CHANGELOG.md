@@ -47,6 +47,11 @@
   `WITH NO DATA` and never refreshed passed the driver's `55000` through. It is
   now a `DatabaseError` naming the model and the fix,
   `await client.<model>.$refresh()`, with the driver's error as `cause`.
+- **Text comparisons** (B116). String columns take `lt`, `lte`, `gt` and `gte`,
+  with a value or a column reference, compared under the column's collation (the
+  order `orderBy` already gives it). They also work in a relation aggregate's
+  `_min` / `_max` filter, in `having`, and on a JSON string leaf. Prisma has the
+  same four.
 
 ## v0.12.0 — 2026-09-27
 

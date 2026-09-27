@@ -6226,6 +6226,26 @@ void client.user.findMany({
   where: { tags: { length: { gt: { $ref: 'id' } } } },
 });
 
+// Text ordering (B116): a string, or a string column's reference.
+void client.user.findMany({
+  where: { name: { gte: 'm', lt: { $ref: 'email' } } },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error a string column compares with a string
+    name: { gt: 5 },
+  },
+});
+void client.user.findMany({
+  where: {
+    // @ts-expect-error …or a string column, not a number column
+    name: { lte: { $ref: 'id' } },
+  },
+});
+void client.user.findMany({
+  where: { Articles: { _min: { slug: { lt: 'b' } } } },
+});
+
 // The other scalar families: enum, decimal, time, interval, bytes, Opaque
 // (the same Postgres type), a CustomSql subject.
 void client.payment.findMany({ where: { status: { eq: { $ref: 'status' } } } });

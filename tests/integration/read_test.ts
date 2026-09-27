@@ -303,6 +303,29 @@ test('M2 read path', async (t) => {
             })
           );
           assertSame(ops.map((u: Loose) => u.name), ['Alice', 'Bob'], 'logic');
+          // Text ordering (B116), by value, by column, and on a relation
+          // aggregate: Alice's articles are 'hello' and 'third'.
+          const named = async (where: Loose) =>
+            (await client.user.findMany({ where, orderBy: { id: 'asc' } }))
+              .map((u: Loose) => u.name);
+          assertSame(await named({ name: { gte: 'B' } }), ['Bob'], 'gte');
+          assertSame(
+            await named({ name: { gt: 'Alice', lte: 'Bob' } }),
+            ['Bob'],
+            'gt + lte',
+          );
+          assertSame(
+            await named({ name: { lt: { $ref: 'email' } } }),
+            ['Alice', 'Bob'],
+            // Each name is its email's prefix, capitalized: first under C
+            // and under a linguistic collation alike.
+            'against a column',
+          );
+          assertSame(
+            await named({ Articles: { _min: { slug: { lt: 'i' } } } }),
+            ['Alice'],
+            'a relation aggregate’s text condition',
+          );
           const inList = await one(() =>
             client.user.findMany({ where: { id: { in: [1, 3] } } })
           );
