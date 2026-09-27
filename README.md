@@ -44,6 +44,8 @@ first‑class:
 
 A model is an `interface`; column semantics are branded type tags:
 
+<!-- docs-check: skip -->
+
 ```ts
 interface User {
   id: PKey<Auto<Numeric<number>>>;
@@ -62,28 +64,47 @@ interface User {
 ## Querying
 
 ```ts
+import process from 'node:process';
 import { createClient } from 'cosmo';
+import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
 
-const client = createClient<Models>({ connection: DATABASE_URL });
+const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+  },
+);
 
 // Nested relational filter + typed include — inferred end to end
-const video = await client.video.findOne({
-  where: { Author: { Profile: { bio: { contains: 'hello' } } } },
+const post = await client.post.findOne({
+  where: { Author: { Comments: { some: { body: { contains: 'hello' } } } } },
   include: { Author: { select: { email: true } } },
 });
-video?.Author?.email; // string
+post?.Author?.email; // string
 
-// findMany returns a live, paginated result object
-const page = client.article.findMany({
+// findMany without `subscribe` is a plain awaitable array.
+const recent = await client.post.findMany({
   where: { tags: { overlap: ['postgres'] } },
   orderBy: { createdAt: 'desc' },
   pageSize: 20,
+});
+recent.length;
+
+// Add `subscribe: true` and it becomes a live, paginated result object.
+const page = client.post.findMany({
+  where: { tags: { overlap: ['postgres'] } },
+  orderBy: { createdAt: 'desc' },
+  pageSize: 20,
+  subscribe: true,
 });
 page.next();
 
 // Live query
 const sub = client.comment.findMany({
-  where: { articleId: 1 },
+  where: { postId: 1 },
   subscribe: true,
 });
 sub.on('data', ({ data, count }) => {/* … */});
@@ -94,25 +115,34 @@ await client.$disconnect();
 
 Aggregates, `groupBy`, cursor pagination, nested writes, atomic updates,
 transactions with savepoints, and raw `$execute` round out the surface — see
+[Querying and writing](docs/querying.md) for the full read/write surface and
 [`specs/`](specs/README.md) for every feature's contract.
 
 ## Guides
 
 [`docs/`](docs/README.md) holds task-oriented guides whose snippets are
 type-checked against the example schema:
-[coming from Prisma](docs/from-prisma.md), [live queries](docs/live-queries.md),
+[coming from Prisma](docs/from-prisma.md),
+[querying and writing](docs/querying.md), [live queries](docs/live-queries.md),
 [translated columns](docs/i18n.md), [soft delete](docs/soft-delete.md),
-[durable slots](docs/durable-slots.md),
-[custom columns](docs/custom-columns.md), [migrations](docs/migrations.md),
+[durable slots](docs/durable-slots.md), [the relay](docs/relay.md),
+[custom columns](docs/custom-columns.md),
+[schema workflow](docs/schema-workflow.md), [migrations](docs/migrations.md),
 [errors](docs/errors.md), [observability](docs/observability.md),
-[raw SQL](docs/raw-sql.md),
+[column references](docs/column-references.md), [raw SQL](docs/raw-sql.md),
 [opaque columns and vectors](docs/extensible-scalars.md),
 [timestamps and versions](docs/timestamps-versions.md),
-[streaming reads](docs/streaming-reads.md),
-[hidden columns](docs/hidden-columns.md),
 [generated columns](docs/generated-columns.md),
-[transactions](docs/transactions.md), [cancelling queries](docs/cancellation.md)
-and [validating untrusted payloads](docs/validators.md).
+[hidden columns](docs/hidden-columns.md),
+[streaming reads](docs/streaming-reads.md),
+[transactions](docs/transactions.md),
+[cancelling queries](docs/cancellation.md),
+[validating payloads](docs/validators.md),
+[seeding a database](docs/seeding.md), [read replicas](docs/read-replicas.md),
+[caching reads](docs/read-cache.md), [typing application code](docs/typing.md),
+[testing](docs/testing.md), [views and partitions](docs/views-and-partitions.md)
+and [Postgres types](docs/postgres-types.md) (PostGIS, full-text search, ranges,
+enums, JSON, arrays).
 
 ## Install (from GitHub — not published to npm)
 

@@ -1,12 +1,12 @@
-// Type-checks the guides. Every ```ts block in docs/*.md is a real snippet
-// against the examples/blog schema: the blocks of one guide are concatenated
-// (imports hoisted, `./x.ts` imports pointed at examples/blog/src, `cosmo`
-// and `cosmo/migrate` mapped to src/) into one probe module and `deno
-// check`ed, so a
-// snippet that stops compiling fails `deno task check:docs`. Rejections a
-// guide demonstrates carry `// @ts-expect-error`, which fails the check when
-// the line unexpectedly compiles. A block preceded by
-// `<!-- docs-check: skip -->` is documentation only.
+// Type-checks the guides, plus ../README.md. Every ```ts block in docs/*.md
+// and README.md is a real snippet against the examples/blog schema: the
+// blocks of one guide are concatenated (imports hoisted, `./x.ts` imports
+// pointed at examples/blog/src, `cosmo` and `cosmo/migrate` mapped to src/)
+// into one probe module and `deno check`ed, so a snippet that stops compiling
+// fails `deno task check:docs`. Rejections a guide demonstrates carry
+// `// @ts-expect-error`, which fails the check when the line unexpectedly
+// compiles. A block preceded by `<!-- docs-check: skip -->` is documentation
+// only.
 //
 // Runs on either runtime's tooling (node: builtins only); the check itself is
 // `deno check`, the same compiler the type suite runs under.
@@ -27,6 +27,9 @@ const root = resolve(docs, '..');
 const schema = join(root, 'examples', 'blog', 'src');
 
 const SKIP = '<!-- docs-check: skip -->';
+// The one guide-shaped file outside docs/: checked the same way, but its
+// diagnostics and `only`-filter name stay unprefixed (see displayPath).
+const README = 'README.md';
 
 interface Probe {
   name: string;
@@ -99,10 +102,31 @@ function extract(guide: string, markdown: string): Probe | undefined {
   return { name: guide.replace(/\.md$/, '.ts'), source, origin };
 }
 
+/** A checked origin's path relative to the repo root, for diagnostics and
+ * file listing: docs/ guides are prefixed, README.md (outside docs/) isn't. */
+function displayPath(origin: string): string {
+  return origin === README || origin.startsWith(`${README}:`)
+    ? origin
+    : `docs/${origin}`;
+}
+
 function main(): number {
-  const guides = readdirSync(docs).filter((f) => f.endsWith('.md')).sort();
+  // Guide names on the command line narrow the run (`check:docs querying.md`,
+  // `check:docs README.md`).
+  const only = process.argv.slice(2).map((arg) => arg.replace(/^docs\//, ''));
+  const candidates = [
+    // docs/README.md (the guide index) is a different file from the root
+    // README this checks under the same bare name — excluded here so the
+    // two never collide as candidates.
+    ...readdirSync(docs).filter((f) => f.endsWith('.md') && f !== README)
+      .map((name) => ({ name, path: join(docs, name) })),
+    { name: README, path: join(root, README) },
+  ];
+  const guides = candidates
+    .filter(({ name }) => only.length === 0 || only.includes(name))
+    .sort((a, b) => a.name.localeCompare(b.name));
   const probes = guides
-    .map((guide) => extract(guide, readFileSync(join(docs, guide), 'utf8')))
+    .map(({ name, path }) => extract(name, readFileSync(path, 'utf8')))
     .filter((probe): probe is Probe => probe !== undefined);
   if (probes.length === 0) {
     console.error('docs/check.ts: no checked snippets found');
@@ -110,9 +134,11 @@ function main(): number {
   }
   // Under the repo root (gitignored) so the probes resolve `node:` types and
   // the driver's package through the repo's node_modules like src/ does.
-  const dir = join(root, '.docs-check');
+  // One directory per run, so two runs at once do not clobber each other.
+  const run = String(process.pid);
+  const dir = join(root, '.docs-check', run);
   rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir);
+  mkdirSync(dir, { recursive: true });
   try {
     // The repo's own deno.json (node_modules resolution, strictness) plus an
     // import map that spells `cosmo` and `cosmo/migrate` as the source entry
@@ -146,7 +172,7 @@ function main(): number {
       output = output.replaceAll(
         new RegExp(`${url.replaceAll('.', '\\.')}:(\\d+):(\\d+)`, 'g'),
         (_, line: string, col: string) =>
-          `docs/${probe.origin[Number(line) - 1] ?? probe.name}:${col}`,
+          `${displayPath(probe.origin[Number(line) - 1] ?? probe.name)}:${col}`,
       );
     }
     process.stdout.write(output);
@@ -155,7 +181,7 @@ function main(): number {
     // never checked must not read as green.
     const unchecked = probes.filter((probe) =>
       !output.includes(`Check ${pathToFileURL(join(dir, probe.name)).href}`) &&
-      !output.includes(`Check .docs-check/${probe.name}`)
+      !output.includes(`Check .docs-check/${run}/${probe.name}`)
     );
     if (unchecked.length > 0) {
       console.error(
