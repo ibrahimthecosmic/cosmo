@@ -438,9 +438,9 @@ function listUpdate(
 }
 
 /** JSON `patch` (specs/mutation-payloads.md): ordered chained jsonb_set with
- * create_missing on; paths are dotted Shape paths (`.a.b` → '{a,b}') — shape
- * bits, spliced as constant text-array parameters. A `json`-typed column
- * round-trips through jsonb. */
+ * create_missing on, missing parents created first; paths are dotted Shape
+ * paths (`.a.b` → '{a,b}') — shape bits, spliced as constant text-array
+ * parameters. A `json`-typed column round-trips through jsonb. */
 function jsonPatch(
   ctx: Ctx,
   column: ColumnMeta,
@@ -453,11 +453,32 @@ function jsonPatch(
   let expr = column.pgType === 'json' ? sql`${current}::jsonb` : current;
   patches.forEach((patch, index) => {
     const segments = patch.path.split('.').slice(1);
-    expr = sql`jsonb_set(${expr}, ${sql.array(segments)}::text[], ${
-      param(ctx, [...at, 'patch', index, 'value'], patch.value, {
-        transform: json,
-      })
-    }::jsonb, true)`;
+    const value = param(ctx, [...at, 'patch', index, 'value'], patch.value, {
+      transform: json,
+    });
+    if (segments.length === 1) {
+      expr = sql`jsonb_set(${expr}, ${
+        sql.array(segments)
+      }::text[], ${value}::jsonb, true)`;
+      return;
+    }
+    // `jsonb_set` creates only the last key: under a missing parent it
+    // returns the document unchanged (B127). The path is shape-derived, so
+    // every parent is an object or an array — create each missing one
+    // first, an array when the next segment is an index. The document is
+    // named once, in a sub-select, so the chain never repeats it.
+    let set = sql`d`;
+    for (let depth = 1; depth < segments.length; depth++) {
+      const prefix = sql`${sql.array(segments.slice(0, depth))}::text[]`;
+      const empty = /^-?\d+$/.test(segments[depth])
+        ? sql`'[]'::jsonb`
+        : sql`'{}'::jsonb`;
+      set =
+        sql`jsonb_set(${set}, ${prefix}, coalesce(d #> ${prefix}, ${empty}), true)`;
+    }
+    expr = sql`(select jsonb_set(${set}, ${
+      sql.array(segments)
+    }::text[], ${value}::jsonb, true) from (select ${expr} as d) as __doc)`;
   });
   return column.pgType === 'json' ? sql`(${expr})::json` : expr;
 }

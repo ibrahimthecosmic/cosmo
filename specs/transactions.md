@@ -438,6 +438,17 @@ client.$transaction({ retry: true }); // …on the manual form too
   can't encode the stack discipline — using a dead handle (`release` after an
   outer `rollback`) is a runtime error, documented not typed.
 - **Savepoint handles after `$commit`/`$rollback`**: dead for the same reason.
+- **A query built on a transaction client and first awaited after the
+  transaction ended** (B126): a `QueryPromise` dispatches on its first `await`,
+  and by then the transaction's connection is back in the pool — the statement
+  used to run there, autocommitted, outside the transaction. The transaction
+  client marks itself ended when the callback form commits or rolls back, and on
+  `$commit`/`$rollback` in the manual form; a dispatch after that rejects with a
+  `CosmoError` ("this query was created inside a $transaction that has
+  already committed"). A query created inside and first awaited inside behaves
+  as before, and so does one already dispatched when the transaction ended.
+  The batch form adopts queries built on the outer client, so it has nothing
+  to mark. `$execute` is the driver's own tagged template and is not covered.
 - **Options on the manual form** apply at `BEGIN`/`SET TRANSACTION` — before any
   statement runs, the only window Postgres allows. `$transaction({ … })`
   resolves the manual overload, not batch or callback.

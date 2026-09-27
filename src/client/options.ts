@@ -267,10 +267,21 @@ function checkGroup(prefix: string, record: Rec, spec: Group): void {
     const connection = member.kind === 'node' || member.kind === 'nodes' ||
       member.kind === 'connection';
     if (miss !== undefined) {
+      // An array of nodes names the element that is not one: `replicas:
+      // [process.env.A!]` with the variable unset is an `undefined` there,
+      // and "got an array" said nothing (B131).
+      const nodes = member.kind === 'nodes' && Array.isArray(value)
+        ? value as unknown[]
+        : [];
+      const index = nodes.findIndex((node) => !isNode(node));
       throw new CosmoError(
-        `cosmo: createClient: \`${prefix}${key}\` ${miss}, got ${
-          arrived(value, connection)
-        }`,
+        index === -1
+          ? `cosmo: createClient: \`${prefix}${key}\` ${miss}, got ${
+            arrived(value, connection)
+          }`
+          : `cosmo: createClient: \`${prefix}${key}[${index}]\` ${NODE}, got ${
+            arrived(nodes[index], true)
+          }`,
       );
     }
     if (connection) {

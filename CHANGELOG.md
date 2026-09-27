@@ -4,6 +4,46 @@
 
 ### Fixed
 
+- **A failed nested write kept the rest of the call** (B121). A nested `connect`
+  that matched nothing was checked after the statement had committed, so
+  `author.create({ …, Posts: { create: … connect … } })` threw `NotFoundError`
+  and left the author and the post, and a `post.update` with an increment and a
+  failed connect kept the increment. An update of a missing row still ran its
+  nested writes that do not read the row, such as a through relation's `create`.
+  A statement with more than one write now checks itself and raises, so it rolls
+  back whole; the error is the same class and message.
+- **A `connect` under a missing root set the FK to NULL.**
+  `author.update({ where: { id: missing }, data: { Profile: { connect: … } } })`
+  detached the profile from its real author and committed, then threw not-found.
+  The attach now needs the root row.
+- **A JSON patch under a missing optional parent did nothing** (B127).
+  `patch: [{ path: '.b.c', value: 'x' }]` on `{}` succeeded and left `{}`. The
+  missing parents are now created first (an array where the next segment is an
+  index), so a typed patch always lands.
+- **A query awaited after its `$transaction` ended ran outside it** (B126). A
+  query built on the transaction's client and first awaited after the callback
+  returned (or after `$commit`/`$rollback`) ran autocommitted on the pool. It
+  now rejects with a `CosmoError`.
+- **The migration splitter broke `BEGIN ATOMIC` bodies and multi-action rules**
+  (B125). It split inside a SQL-standard function body and inside a rule's
+  `(…; …)`, and blamed the function's trailing `END` on transaction control. It
+  now splits only outside parentheses and outside `BEGIN ATOMIC …
+  END`,
+  counting nested `CASE … END`.
+- **`migrate` could not record a file that set `search_path` or a role** (B124).
+  The ledger insert was unqualified and ran in the file's session, so a
+  `pg_dump` output (it empties `search_path`) failed every time with "relation
+  cosmo_migrations does not exist", and a `SET ROLE` file with "permission
+  denied". The ledger is now schema-qualified, resolved at connect; `RESET ROLE`
+  runs before the insert, and `RESET ALL` / `RESET ROLE` between files, so a
+  no-transaction file's `SET` no longer reaches the next file.
+- **Messages** (B131). `connection.replicas` with an unset variable
+  (`[process.env.A!]`) names the element: "`connection.replicas[0]` must be a
+  connection URL or a postgres() instance, got undefined", not "got an array".
+  Runners racing to create the migrations ledger on a fresh database no longer
+  fail with a raw `pg_type_typname_nsp_index` violation; the losers carry on.
+  `docs/errors.md` spelled "every row" with a unique column, a unique violation
+  on any table with two rows.
 - **A connection that dies mid-operation** (B110; driver fork v3.8.4). When a
   backend was terminated (a restart, a failover, `pg_terminate_backend`), four
   things went wrong in the driver. A `$transaction` crashed the process with an
@@ -66,6 +106,49 @@
 
 ### Breaking
 
+- **Writes address rows by key, and bulk counts are true** (B120). Every write
+  read its rows, then addressed them by physical position (`ctid`). A row
+  another transaction updated while the write waited for its lock has a new
+  position, so it was silently skipped: 50 concurrent increments of one row lost
+  about 40 of them to a false `NotFoundError`, concurrent `updateMany`
+  increments counted every row and wrote a third of them, and a `deleteMany`
+  behind a lock deleted nothing and reported 5. Writes now address rows by
+  primary key with their filter re-applied, so Postgres re-checks the row's new
+  version, exactly as a plain `UPDATE … WHERE`: still matching, it is written;
+  no longer matching, it is skipped. **Upgrading:** a bulk count is the rows the
+  write changed, so it can now come back lower than the rows the filter matched
+  when a concurrent transaction moved some out.
+- **A lost upsert race re-runs** (B122). Two upserts on one new key both took
+  the create branch, and the loser failed with a `UniqueViolationError` on the
+  upsert's own selector (the spec said that could not happen). Outside a
+  transaction the statement now re-runs and takes the update branch; so does a
+  connect-or-create that loses on its `where`. An upsert's create branch also no
+  longer fails on the update branch's `connect` or `set`, which did not run.
+  **Upgrading:** inside a transaction a lost race is a retryable
+  `ConcurrencyError`, not a `UniqueViolationError`; `$transaction({ retry })`
+  re-runs it.
+- **Two nested ops on one row throw** (B123).
+  `Posts: { delete: { slug: 'q1' },
+  update: { where: { slug: 'q1' }, … } }`
+  applied one of the two, whichever the plan picked, and reported success. It
+  now throws a `CosmoError` naming both ops and the row, and writes nothing.
+  **Upgrading:** a payload that silently lost a write now throws; split it, in a
+  `$transaction` if both must commit.
+- **A to-one nested update with nothing to update throws** (B128).
+  `author.update({ data: { Profile: { update: { bio } } } })` for an author with
+  no profile, or a `post.update` whose `Author` payload found a null FK or a
+  soft-deleted author, succeeded and changed nothing. It now throws
+  `NotFoundError`, as `connect` does, and nothing else in the call commits.
+  **Upgrading:** a nested to-one update that silently did nothing now throws.
+- **A re-delete keeps the first deletion time** (B129).
+  `delete({ where, withDeleted: true })` on an already-deleted row stamped
+  `now()` again, so a purge by age kept a row it should have removed.
+  **Upgrading:** `deletedAt` no longer moves on a re-delete.
+- **`patch()` keeps paging** (B130). A patch on a paginated live query dropped
+  `pageSize`, and the next `jump()` threw "`page` requires `pageSize`" — the
+  live-queries guide's own example. A patch that leaves them out now keeps
+  `pageSize` (a cursor surface its `take`, restarting from the cursor it was
+  opened on). **Upgrading:** `patch()` returns to the first page.
 - **A hasOne relation is named in the singular** (B117). `pull` named the
   inverse of a unique foreign key after the owner's table as it is, so one row
   sat under a plural name: `User.Profiles: HasOne<…>`. It is now `User.Profile`,

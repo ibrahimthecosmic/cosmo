@@ -5,10 +5,12 @@
 // cached statement. No Postgres; the e2e half is tests/integration.
 import { test } from '../runtime.ts';
 import {
+  assert,
   assertEq,
   assertSql,
   assertThrowsMessage,
   ctx as unitCtx,
+  render,
   schemaFor,
   sql,
 } from './util.ts';
@@ -235,7 +237,7 @@ test('arms: a nested create stamps one arm value, takes one of several, refuses 
 
 test('arms: nested update ops select the arm; connect re-arms or keeps', () => {
   const root = (table: string) =>
-    `with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* from "public"."${table}" as "t0" where "t0"."id" = $1), `;
+    `with "w1" as (select "t0".* from "public"."${table}" as "t0" where "t0"."id" = $1), `;
   const readBack = (checked: string) =>
     'select exists (select 1 from (select "id", "title" from "w1") as f) as __found, ' +
     `(select count(*) from "w1") as __matched, ${checked}q.* from (select 1) as __one ` +
@@ -259,8 +261,10 @@ test('arms: nested update ops select the arm; connect re-arms or keeps', () => {
     }).statement,
     root('articles') +
       '"w4" as (update "public"."revisions" as "t3" set "record_id" = (select "id" from "w1"), ' +
-      '"entity" = $2::revision_table where "t3"."id" = $3 returning "t3".*) ' +
-      readBack('(select count(*) from "w4") as "__chk0", '),
+      '"entity" = $2::revision_table where "t3"."id" = $3 and exists (select 1 from "w1") returning "t3".*) ' +
+      readBack(
+        '((exists (select 1 from "w1") and (select count(*) from "w4") <> 1)) as "__chk0", ',
+      ),
     [1, 'Article', 4],
     'one value: connecting re-arms the row',
   );
@@ -272,8 +276,10 @@ test('arms: nested update ops select the arm; connect re-arms or keeps', () => {
     several.statement,
     root('comments') +
       '"w4" as (update "public"."revisions" as "t3" set "record_id" = (select "id" from "w1") ' +
-      'where "t3"."id" = $2 and "t3"."entity" in ($3, $4) returning "t3".*) ' +
-      readBack('(select count(*) from "w4") as "__chk0", '),
+      'where "t3"."id" = $2 and "t3"."entity" in ($3, $4) and exists (select 1 from "w1") returning "t3".*) ' +
+      readBack(
+        '((exists (select 1 from "w1") and (select count(*) from "w4") <> 1)) as "__chk0", ',
+      ),
     [1, 4, 'Comment', 'legacy-note'],
     'several: the row keeps its value, and must already be in the arm',
   );
@@ -284,6 +290,25 @@ test('arms: nested update ops select the arm; connect re-arms or keeps', () => {
   );
 });
 
+test('arms: an overlap re-reads a connect inside the arm (B123)', () => {
+  const text = render(
+    compileUpdate(ctx(), model('comment'), {
+      where: { id: 1 },
+      data: {
+        revisions: {
+          connect: { where: [{ id: 4 }] },
+          update: { where: { id: 4 }, data: { body: 'x' } },
+        },
+      },
+    }).statement,
+  ).text;
+  assert(
+    /select "t\d+"\.\* from "public"\."revisions" as "t\d+" where "t\d+"\."id" = \$\d+ and "t\d+"\."entity" in \(\$\d+, \$\d+\)\) select/
+      .test(text) && text.includes('as __a join'),
+    text,
+  );
+});
+
 test('arms: a through relation stamps its join rows and deletes only its own', () => {
   const statement = compileUpdate(ctx(), model('label'), {
     where: { id: 1 },
@@ -291,19 +316,23 @@ test('arms: a through relation stamps its join rows and deletes only its own', (
   }).statement;
   assertSql(
     statement,
-    'with "w1" as (select "t0".tableoid as __toid, "t0".ctid as __tid, "t0".* from "public"."labels" as "t0" where "t0"."id" = $1), ' +
-      '"w5" as (select "t3".tableoid as __toid, "t3".ctid as __tid, "t3".* from "public"."taggings" as "t3" ' +
+    'with "w1" as (select "t0".* from "public"."labels" as "t0" where "t0"."id" = $1), ' +
+      '"w5" as (select "t3".* from "public"."taggings" as "t3" ' +
       'where ("t3"."label_id") in (select p."id" from "w1" as p) and "t3"."taggable_type" in ($2) ' +
       'and not exists (select 1 from "public"."articles" as "t4" where "t3"."taggable_id" = "t4"."id" and ("t4"."id" = $3))), ' +
-      '"w7" as (delete from "public"."taggings" as "u6" where ("u6".tableoid, "u6".ctid) in (select __toid, __tid from "w5") returning "u6".*), ' +
-      '"w9" as (select "t8".* from "public"."articles" as "t8" where "t8"."id" = $4), ' +
-      '"w10" as (insert into "public"."taggings" ("taggable_type", "label_id", "taggable_id") ' +
-      'select $5::text, p0."id", p1."id" from "w1" as p0, "w9" as p1 on conflict do nothing returning *) ' +
+      '"w8" as (delete from "public"."taggings" as "u6" where ("u6"."id") in (select "id" from "w5") ' +
+      'and ("u6"."label_id") in (select p."id" from "w1" as p) and "u6"."taggable_type" in ($4) ' +
+      'and not exists (select 1 from "public"."articles" as "t7" where "u6"."taggable_id" = "t7"."id" and ("t7"."id" = $5)) returning "u6".*), ' +
+      '"w10" as (select "t9".* from "public"."articles" as "t9" where "t9"."id" = $6), ' +
+      '"w11" as (insert into "public"."taggings" ("taggable_type", "label_id", "taggable_id") ' +
+      'select $7::text, p0."id", p1."id" from "w1" as p0, "w10" as p1 on conflict do nothing returning *) ' +
       'select exists (select 1 from (select "id", "title" from "w1") as f) as __found, ' +
-      '(select count(*) from "w1") as __matched, (select count(*) from "w9") as "__chk0", ' +
-      'q.* from (select 1) as __one left join (select "t11"."id" as "id", "t11"."title" as "title" ' +
-      'from (select "id", "title" from "w1") as "t11") as q on true',
-    [1, 'Article', 2, 2, 'Article'],
+      '(select count(*) from "w1") as __matched, ' +
+      `case when (select count(*) from "w10") <> 1 then (select 'cosmo:check:0'::text)::int end as "__chk0", ` +
+      `case when not exists (select 1 from (select "id", "title" from "w1") as f) then (select 'cosmo:check:root:'::text || (select count(*) from "w1") || ':' || '')::int end as __root, ` +
+      'q.* from (select 1) as __one left join (select "t12"."id" as "id", "t12"."title" as "title" ' +
+      'from (select "id", "title" from "w1") as "t12") as q on true',
+    [1, 'Article', 2, 'Article', 2, 2, 'Article'],
     "set: a label's video taggings survive",
   );
 });

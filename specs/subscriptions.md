@@ -367,7 +367,14 @@ For plain `Subscription` (findOne and non-paginated shapes):
   rendering non-settled emissions).
 - `patch(query)`: re-validates the patched query at runtime (the type-level
   `Omit` can collapse mutually-exclusive never-blocks — `README.md` note),
-  re-compiles, re-registers, `loading` + fresh `data`.
+  re-compiles, re-registers, `loading` + fresh `data`. A patch is for filter and
+  order, so paging it leaves out carries over (B130): an offset surface keeps
+  its `pageSize` and returns to page 1; a cursor surface keeps its `take` and,
+  when the patch has no `cursor`, restarts from the cursor it was opened on. A
+  new filter or order makes the old position meaningless, so the position never
+  carries. Passing `page`/`pageSize` or `cursor`/`take` sets them. Before this,
+  a patch on a paginated list dropped `pageSize` and the next `jump()` threw
+  "`page` requires `pageSize`".
 - A refresh whose result is unchanged since the last emit is **suppressed**
   unless that emit was non-settled (`subscription-index.md` "Emit suppression");
   the initial run, `reload()`, `patch()` and navigation always emit.

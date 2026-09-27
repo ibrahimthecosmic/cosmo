@@ -8,13 +8,15 @@ import type { Fragment, Sql } from 'postgres';
 import type { QueryEvent } from '../types/client.ts';
 import type { Ctx } from './context.ts';
 import {
+  ConcurrencyError,
   CosmoError,
   mapError,
   NotFoundError,
+  UniqueViolationError,
   VersionConflictError,
 } from './errors.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
-import type { CompiledMutation, ImageColumn } from './mutate.ts';
+import type { Check, CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
 import { describe, type EnvOf, type StatementCache } from './cache.ts';
 import type { ReadCache } from './read-cache.ts';
@@ -71,6 +73,11 @@ export interface ClientCore {
    * one. Shared by every scope of the client; the model clients skip it
    * inside a transaction, which has its own snapshot. */
   readCache?: ReadCache;
+  /** Set on a transaction's scope: `reason` is filled when the transaction
+   * commits or rolls back, and a statement dispatched after that rejects —
+   * the connection is back in the pool, so it would run outside the
+   * transaction, autocommitted (B126). */
+  ended?: { reason?: 'committed' | 'rolled back' };
   /** The schema check `verifySchema: true` started at `createClient`
    * (specs/metadata.md "Schema verification"), shared by every scope. Unset
    * — the default — is no check and no gate. */
@@ -98,10 +105,12 @@ export async function runStatement<T extends unknown[]>(
   op: Op,
   statement: Fragment,
   signal?: AbortSignal,
+  remap?: (raised: unknown) => Error | undefined,
 ): Promise<T> {
   // Before dispatch, and before the counters: an aborted query never
   // becomes a statement (specs/cancellation.md).
   signal?.throwIfAborted();
+  refuseEnded(core);
   // And before that, for a `verifySchema: true` client: the one schema check
   // the client made at `createClient` (specs/metadata.md "Schema
   // verification"). Here rather than around `createClient`, which is
@@ -117,7 +126,7 @@ export async function runStatement<T extends unknown[]>(
     rows = await awaitStatement<T>(statement, signal);
   } catch (raised) {
     failed = true;
-    error = mapError(core.schema, raised, op.model);
+    error = remap?.(raised) ?? mapError(core.schema, raised, op.model);
   }
   const durationMs = performance.now() - started;
   const { statements } = core.counters;
@@ -140,6 +149,17 @@ export async function runStatement<T extends unknown[]>(
   }
   if (failed) throw error;
   return rows!;
+}
+
+/** A query built on a transaction's client and first awaited after that
+ * transaction ended (B126): its connection went back to the pool, and the
+ * statement would run outside the transaction. */
+function refuseEnded(core: ClientCore): void {
+  const reason = core.ended?.reason;
+  if (reason === undefined) return;
+  throw new CosmoError(
+    `cosmo: this query was created inside a $transaction that has already ${reason} — await it inside the transaction, or build it on the client to run it on its own (specs/transactions.md)`,
+  );
 }
 
 /** The driver's pending query, as far as streaming needs it. */
@@ -218,6 +238,7 @@ export async function* runCursor(
   chunk: number,
   signal?: AbortSignal,
 ): AsyncGenerator<Rec, void, undefined> {
+  refuseEnded(core);
   if (core.verify?.open === false) await core.verify.ready;
   const started = performance.now();
   let delivered = 0;
@@ -318,21 +339,113 @@ function imagesOf(compiled: CompiledMutation, row: Rec): SelfWriteImages[] {
   });
 }
 
+/** The error one failed check stands for — the same class and message
+ * whether the runtime found it on the result row or the statement raised it
+ * (B121). `detail` is what an overlap's marker carries: the row's key. */
+function checkError(check: Check, detail: string): Error {
+  const owner = check.label.slice(0, check.label.indexOf('.'));
+  if (check.kind === 'overlap') {
+    const [a, b] = check.ops!;
+    return new CosmoError(
+      `cosmo: \`${a}\` and \`${b}\` both reach ${check.model} ${
+        check.key!.join(', ')
+      } ${detail}; one statement can apply only one of them — split the call, in a \`$transaction\` if they must commit together`,
+    );
+  }
+  // The label is `model.relation` (mutate.ts): the op's owner.
+  const verb = check.kind === 'update' ? 'update' : 'connect';
+  return new NotFoundError(
+    `cosmo: \`${verb}\` on ${check.label} matched no row (${
+      check.hint === undefined
+        ? 'missing, or soft-deleted'
+        : `missing, soft-deleted, or ${check.hint}`
+    })`,
+    owner,
+    verb,
+  );
+}
+
 function validateChecks(compiled: CompiledMutation, row: Rec): void {
+  // A raising statement checked everything itself: reaching here, it held.
+  if (compiled.raising === true) return;
   for (const check of compiled.checks) {
-    if (Number(row[check.alias]) !== check.expected) {
-      // The label is `model.relation` (mutate.ts): the connect's owner.
-      throw new NotFoundError(
-        `cosmo: \`connect\` on ${check.label} matched no row (${
-          check.hint === undefined
-            ? 'missing, or soft-deleted'
-            : `missing, soft-deleted, or ${check.hint}`
-        })`,
-        check.label.slice(0, check.label.indexOf('.')),
-        'connect',
+    const value = row[check.alias];
+    const failed = check.flag === true
+      ? value === true
+      : Number(value) !== check.expected;
+    if (failed) throw checkError(check, '');
+  }
+}
+
+/** Why a singular mutation found no row, off the counts the close reports:
+ * a stale unique, a version conflict, or null for a plain miss. */
+function notFoundReason(
+  compiled: CompiledMutation,
+  op: Op,
+  matched: number,
+  present: boolean,
+  ifVersion: number | undefined,
+): Error | null {
+  // The cardinality guard held the write back: the `UniqueWhere` addressed
+  // more than one row, so the database no longer holds those columns
+  // unique and the artifact says it does (specs/mutations.md "Singular
+  // cardinality"). Reported before the version conflict — a selector that
+  // no longer identifies a row is the more fundamental failure, and
+  // nothing was written either way.
+  if (matched > 1) {
+    // `__matched` rides the row only for a compiled singular mutation,
+    // which is exactly what carries `unique` (mutate.ts) — an absent
+    // count reads as NaN here and never enters this branch.
+    const named = compiled.unique!.join(', ');
+    return new CosmoError(
+      `cosmo: ${op.model}.${op.verb} addressed ${matched} rows through \`${named}\`, which the metadata artifact records as unique — the database does not (a dropped constraint or index); nothing was written. Re-run \`cosmo pull\` + \`cosmo generate\``,
+    );
+  }
+  // `__present` rides along only when `ifVersion` was given: the row is
+  // there, its version is not the expected one
+  // (specs/timestamps-versions.md).
+  if (present) return new VersionConflictError(op.model, op.verb, ifVersion!);
+  return null;
+}
+
+/** The marker a raising statement's failed check cast to int (B121):
+ * `cosmo:check:<index>[:<key>]`, or `cosmo:check:root:<matched>:<present>`
+ * for the singular verbs' not-found. */
+const MARKER = /invalid input syntax for type integer: "cosmo:check:([^"]*)"/;
+
+/** Map a raised check marker back to its error; undefined for anything
+ * else, which takes the ordinary mapping. */
+function markerError(
+  compiled: CompiledMutation,
+  op: Op,
+  ifVersion: number | undefined,
+): (raised: unknown) => Error | undefined {
+  return (raised) => {
+    if (compiled.raising !== true) return undefined;
+    const wire = raised as { code?: unknown; message?: unknown };
+    if (wire?.code !== '22P02' || typeof wire.message !== 'string') {
+      return undefined;
+    }
+    const match = MARKER.exec(wire.message);
+    if (match === null) return undefined;
+    const [head, ...rest] = match[1].split(':');
+    if (head === 'root') {
+      const reason = notFoundReason(
+        compiled,
+        op,
+        Number(rest[0]),
+        rest[1] === 'true',
+        ifVersion,
+      );
+      if (reason !== null) return reason;
+      return new NotFoundError(
+        `cosmo: ${op.model}.${op.verb} matched no row (missing, or hidden by soft-delete visibility)`,
+        op.model,
+        op.verb,
       );
     }
-  }
+    return checkError(compiled.checks[Number(head)], rest.join(':'));
+  };
 }
 
 /** Run a singular mutation. Returns the decoded, projected row — or null
@@ -347,33 +460,25 @@ export async function executeSingular(
   ifVersion?: number,
   signal?: AbortSignal,
 ): Promise<{ row: Rec | null; images: SelfWriteImages[] }> {
-  const rows = await runStatement<Rec[]>(core, op, compiled.statement, signal);
+  const rows = await runStatement<Rec[]>(
+    core,
+    op,
+    compiled.statement,
+    signal,
+    markerError(compiled, op, ifVersion),
+  );
   const row = rows[0];
   validateChecks(compiled, row);
   const images = imagesOf(compiled, row);
   if (row.__found !== true) {
-    // The cardinality guard held the write back: the `UniqueWhere` addressed
-    // more than one row, so the database no longer holds those columns
-    // unique and the artifact says it does (specs/mutations.md "Singular
-    // cardinality"). Reported before the version conflict — a selector that
-    // no longer identifies a row is the more fundamental failure, and
-    // nothing was written either way.
-    const matched = Number(row.__matched);
-    if (matched > 1) {
-      // `__matched` rides the row only for a compiled singular mutation,
-      // which is exactly what carries `unique` (mutate.ts) — an absent
-      // count reads as NaN here and never enters this branch.
-      const named = compiled.unique!.join(', ');
-      throw new CosmoError(
-        `cosmo: ${op.model}.${op.verb} addressed ${matched} rows through \`${named}\`, which the metadata artifact records as unique — the database does not (a dropped constraint or index); nothing was written. Re-run \`cosmo pull\` + \`cosmo generate\``,
-      );
-    }
-    // `__present` rides along only when `ifVersion` was given: the row is
-    // there, its version is not the expected one
-    // (specs/timestamps-versions.md).
-    if (row.__present === true) {
-      throw new VersionConflictError(op.model, op.verb, ifVersion!);
-    }
+    const reason = notFoundReason(
+      compiled,
+      op,
+      Number(row.__matched),
+      row.__present === true,
+      ifVersion,
+    );
+    if (reason !== null) throw reason;
     return { row: null, images };
   }
   const plan = compiled.plan!;
@@ -389,11 +494,67 @@ export async function executeCount(
   compiled: CompiledMutation,
   signal?: AbortSignal,
 ): Promise<{ count: number; images: SelfWriteImages[] }> {
-  const rows = await runStatement<Rec[]>(core, op, compiled.statement, signal);
+  const rows = await runStatement<Rec[]>(
+    core,
+    op,
+    compiled.statement,
+    signal,
+    markerError(compiled, op, undefined),
+  );
   const row = rows[0];
   validateChecks(compiled, row);
   return { count: Number(row.n), images: imagesOf(compiled, row) };
 }
+
+/** Whether `error` is a race the mutation lost (B122): 'certain' when the
+ * statement can only have failed on a concurrent writer, 'maybe' when a row
+ * soft-delete hid may be the cause instead, false when it is no race.
+ * Races are a unique violation on exactly the upsert's selector or a
+ * connect-or-create's `where`, and an upsert whose update branch found its
+ * row changed or gone by the time it wrote (the root's not-found). */
+export function lostRace(
+  compiled: CompiledMutation,
+  error: unknown,
+): 'certain' | 'maybe' | false {
+  if (error instanceof NotFoundError) {
+    return error.verb === 'upsert' ? 'certain' : false;
+  }
+  if (!(error instanceof UniqueViolationError)) return false;
+  const race = compiled.races.find((race) =>
+    race.model === error.model &&
+    race.props.length === error.props.length &&
+    race.props.every((prop) => error.props.includes(prop))
+  );
+  if (race === undefined) return false;
+  return race.certain ? 'certain' : 'maybe';
+}
+
+/** A lost race inside a transaction (B122): the unique violation aborted
+ * it, so the statement cannot re-run there — the whole transaction can. */
+export function raceError(op: Op, error: Error): Error {
+  const unique = error instanceof UniqueViolationError ? error : undefined;
+  return new ConcurrencyError(
+    `cosmo: ${op.model}.${op.verb} lost a race to a concurrent transaction (${
+      unique === undefined
+        ? 'its row changed while the statement waited for it'
+        : `an insert on ${
+          unique.props.map((prop) => `${unique.model}.${prop}`).join(', ')
+        }`
+    }) — retry the transaction`,
+    {
+      code: unique?.code ?? '40001',
+      model: unique?.model ?? op.model,
+      schema: unique?.schema,
+      table: unique?.table,
+      constraint: unique?.constraint,
+      cause: error,
+    },
+  );
+}
+
+/** Race retries outside a transaction (B122): the failed attempt rolled
+ * back whole, and a fresh READ COMMITTED statement sees the winner's row. */
+export const RACE_ATTEMPTS = 3;
 
 export function notFound(model: RuntimeModel, verb: string): never {
   throw new NotFoundError(

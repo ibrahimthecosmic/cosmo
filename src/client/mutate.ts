@@ -61,6 +61,51 @@ interface Write {
   /** The `sel` CTE holding this update's pre-image rows, when the chain
    * addressed them through one (specs/subscription-selfwrite.md). */
   old?: string;
+  /** The op that wrote, for the overlap refusal (B123): `post.update` for
+   * the root, `Posts.delete` for a nested op. Unset on inserts. */
+  label?: string;
+  /** The rows the write meant to reach, for the overlap refusal: its `sel`
+   * CTE, or — for a write that addresses its rows directly — the select
+   * that re-reads them, compiled only when a pair needs it. Not the
+   * RETURNING rows: of two writes that reach one row, Postgres applies one
+   * and the other's RETURNING silently lacks it. */
+  pick?: string | (() => Fragment);
+}
+
+/** A must-match condition the statement checks (specs/query-compilation.md
+ * "Checks raise inside the statement"). `connect`: a connect (or `set`) target that must exist —
+ * `cte` holds the resolution rows and must count `expected`. `update`: a
+ * to-one nested update that must reach its row (B128). `overlap`: two
+ * write CTEs that must not reach one row (B123). A chain holding one write
+ * projects each check and the runtime throws; a longer chain raises inside
+ * the statement, so nothing it wrote survives (B121). */
+export interface Check {
+  kind: 'connect' | 'update' | 'overlap';
+  cte: string;
+  expected: number;
+  label: string;
+  alias: string;
+  /** A third reason the row may not have matched, beside missing and
+   * soft-deleted: a polymorphic arm it is not in (B105). */
+  hint?: string;
+  /** Projected as its boolean failure, not a count: a gated or non-connect
+   * check on the runtime-checked path. */
+  flag?: boolean;
+  /** overlap: the two ops and the model whose row they both reach. */
+  ops?: readonly [string, string];
+  model?: string;
+  key?: readonly string[];
+}
+
+/** A unique a lost insert race can hit (B122): the upsert's selector, or a
+ * connect-or-create's `where`. A `23505` on exactly these props of this
+ * model means another statement inserted the row first — or, when
+ * soft-delete hid a row from the lookup (`certain: false`), that the hidden
+ * row holds the key, which no re-run changes. */
+export interface Race {
+  model: string;
+  props: readonly string[];
+  certain: boolean;
 }
 
 /** One self-write image column on a mutation's result row
@@ -77,24 +122,15 @@ export interface ImageColumn {
   key: readonly string[];
 }
 
-/** A connect that must have matched: `cte` holds the resolution rows, the
- * final statement projects its count, and the runtime throws not-found when
- * it differs from `expected` (specs/soft-delete.md: connect targets live
- * rows only — a missing/deleted target is a runtime not-found). */
-export interface Check {
-  cte: string;
-  expected: number;
-  label: string;
-  alias: string;
-  /** A third reason the row may not have matched, beside missing and
-   * soft-deleted: a polymorphic arm it is not in (B105). */
-  hint?: string;
-}
-
 interface Chain {
   ctes: { name: string; body: Fragment }[];
   writes: Map<string, Write[]>;
   checks: Check[];
+  /** Each check's failure as a boolean, parallel to `checks`, and what its
+   * raised marker carries after the index (an overlap's key). */
+  failures: Fragment[];
+  details: (Fragment | undefined)[];
+  races: Race[];
 }
 
 export interface CompiledMutation {
@@ -116,10 +152,28 @@ export interface CompiledMutation {
    * queries sharing a compiled statement share these
    * (specs/mutations.md "Singular cardinality"). */
   unique?: readonly string[];
+  /** Whether the checks (and the root's not-found) raise inside the
+   * statement (B121): set when the chain holds more than one write. */
+  raising?: boolean;
+  /** The uniques a lost insert race hits (B122). */
+  races: Race[];
 }
 
 function newChain(): Chain {
-  return { ctes: [], writes: new Map(), checks: [] };
+  return {
+    ctes: [],
+    writes: new Map(),
+    checks: [],
+    failures: [],
+    details: [],
+    races: [],
+  };
+}
+
+/** The key a write addresses its rows by (B120): the primary key's
+ * columns, or none for a model without one (addressed by `ctid`). */
+function primaryColumns(model: RuntimeModel): string[] {
+  return model.meta.primaryKey.map((prop) => columnOf(model, prop).column);
 }
 
 function addCte(ctx: Ctx, chain: Chain, body: Fragment): string {
@@ -159,21 +213,49 @@ function recordWrite(
   chain.writes.set(key, writes);
 }
 
+/** A connect's must-match check: `cte` must count `expected` rows. */
 function addCheck(
+  ctx: Ctx,
   chain: Chain,
   cte: string,
   expected: number,
   label: string,
   hint?: string,
 ): void {
-  const alias = `__chk${chain.checks.length}`;
-  chain.checks.push({
-    cte,
-    expected,
-    label,
-    alias,
-    ...(hint === undefined ? {} : { hint }),
-  });
+  pushCheck(
+    chain,
+    {
+      kind: 'connect',
+      cte,
+      expected,
+      label,
+      alias: `__chk${chain.checks.length}`,
+      ...(hint === undefined ? {} : { hint }),
+    },
+    ctx.sql`(select count(*) from ${ctx.sql(cte)}) <> ${
+      ctx.sql.unsafe(String(expected))
+    }`,
+  );
+}
+
+function pushCheck(
+  chain: Chain,
+  check: Check,
+  failed: Fragment,
+  detail?: Fragment,
+): void {
+  chain.checks.push(check);
+  chain.failures.push(failed);
+  chain.details.push(detail);
+}
+
+/** Apply the checks added since `from` only when `gate` holds — the
+ * checks of an upsert branch that did not run (B122). */
+function gateChecks(ctx: Ctx, chain: Chain, from: number, gate: Fragment) {
+  for (let index = from; index < chain.checks.length; index++) {
+    chain.checks[index] = { ...chain.checks[index], flag: true };
+    chain.failures[index] = ctx.sql`(${gate} and ${chain.failures[index]})`;
+  }
 }
 
 /** `with a as (…), b as (…) <final>` — or the bare final when the chain is
@@ -316,6 +398,23 @@ function uniquePredicate(
 
 // ---------------------- connect resolution ----------------------
 
+/** Register the unique `where` names as one a lost insert race can hit
+ * (B122). Soft-delete can hide a row from the lookup, and a `23505` may
+ * then be that hidden row: such a race is not `certain`. */
+function addRace(
+  chain: Chain,
+  model: RuntimeModel,
+  where: Rec,
+  withDeleted = false,
+): void {
+  const props = Object.keys(where).filter((prop) => where[prop] !== undefined);
+  chain.races.push({
+    model: model.key,
+    props,
+    certain: model.meta.deletedAt === undefined || withDeleted,
+  });
+}
+
 /** Resolve a to-one `connect: { where, create? }` into a CTE holding the
  * target row. Plain connect registers a must-match check and contributes a
  * root guard (so the dependent write never lands on a missing target);
@@ -345,10 +444,11 @@ function resolveConnect(
     }`,
   );
   if (connect.create === undefined) {
-    addCheck(chain, sel, 1, label);
+    addCheck(ctx, chain, sel, 1, label);
     guards.push(sql`exists (select 1 from ${sql(sel)})`);
     return sel;
   }
+  addRace(chain, target, connect.where);
   const created = createChain(
     ctx,
     chain,
@@ -682,6 +782,12 @@ function connectPaths(
     : { where: [...at, 'where', index], create: [...at, 'create', index] };
 }
 
+/** A nested op's name for the overlap refusal (B123): `Posts.delete` from
+ * the check label `author.Posts`. */
+function opLabel(label: string, verb: string): string {
+  return `${label.slice(label.indexOf('.') + 1)}.${verb}`;
+}
+
 /** The child-side link for a direct has* relation: child FK props ← parent
  * props. */
 function childLink(
@@ -758,6 +864,7 @@ function connectByFk(
   where: Rec,
   whereAt: Path,
   label: string,
+  verb: 'connect' | 'set' = 'connect',
 ): string {
   const { sql } = ctx;
   const scope = newScope(ctx, target);
@@ -770,6 +877,9 @@ function connectByFk(
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   connectArm(ctx, target, scope, relation, sets, preds);
+  // No parent row, no attach: the FK would be set to NULL.
+  const parent = sql`exists (select 1 from ${sql(parentCte)})`;
+  preds.push(parent);
   const cte = addCte(
     ctx,
     chain,
@@ -783,9 +893,36 @@ function connectByFk(
     cte,
     kind: 'upsert',
     keyColumns: keyColumnsOf(target),
+    label: opLabel(label, verb),
+    pick: () =>
+      pickOf(
+        ctx,
+        target,
+        (scope) => connectPreds(ctx, scope, relation, where, whereAt),
+      ),
   });
-  addCheck(chain, cte, 1, label, armHint(relation));
+  addCheck(ctx, chain, cte, 1, label, armHint(relation));
+  // With no parent row the root reports the miss, not the connect.
+  gateChecks(ctx, chain, chain.checks.length - 1, parent);
   return cte;
+}
+
+/** What a connect by FK addresses, beside the arm's SET: its unique row,
+ * live, and in the arm when the arm has several values (connectArm). */
+function connectPreds(
+  ctx: Ctx,
+  scope: Scope,
+  relation: RuntimeRelation,
+  where: Rec,
+  whereAt: Path,
+): Fragment[] {
+  const preds: Fragment[] = [uniquePredicate(ctx, scope, where, whereAt)];
+  const soft = softDeletePredicate(ctx, scope, {});
+  if (soft !== undefined) preds.push(soft);
+  if (relation.arm !== undefined && relation.arm.values.length > 1) {
+    preds.push(armPredicate(ctx, scope, relation.arm));
+  }
+  return preds;
 }
 
 /** Insert one through-join row: near columns from the parent CTE, far
@@ -1039,6 +1176,7 @@ function connectOrCreateByFk(
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   connectArm(ctx, target, scope, relation, sets, preds);
+  preds.push(sql`exists (select 1 from ${sql(root)})`);
   const updated = addCte(
     ctx,
     chain,
@@ -1052,7 +1190,15 @@ function connectOrCreateByFk(
     cte: updated,
     kind: 'upsert',
     keyColumns: keyColumnsOf(target),
+    label: opLabel(label, 'connect'),
+    pick: () =>
+      pickOf(
+        ctx,
+        target,
+        (scope) => connectPreds(ctx, scope, relation, connect.where, at.where),
+      ),
   });
+  addRace(chain, target, connect.where);
   createChain(ctx, chain, target, connect.create, at.create, {
     parents: [childLink(root, model, relation)],
     guards: [sql`not exists (select 1 from ${sql(updated)})`],
@@ -1107,7 +1253,8 @@ type RowAction =
   | { kind: 'restore' };
 
 interface RowMutation {
-  /** Matched rows: `__toid`/`__tid` addressing, the full pre-image, and
+  /** Matched rows: the full pre-image (plus `__toid`/`__tid` on a model
+   * with no primary key), and
    * `__tr_*` fallback-resolved translated values when the action needs them. */
   sel: string;
   /** Post-action rows (RETURNING), or `sel` when the action wrote nothing to
@@ -1171,7 +1318,8 @@ function claimClause(ctx: Ctx, scope: Scope, query: Rec): Fragment {
 
 /** The universal row-mutation primitive: a `sel` CTE matches rows through
  * the full read machinery (soft-delete visibility, i18n laterals, relation
- * predicates), the action addresses them by (tableoid, ctid), and update
+ * predicates), the action addresses them by primary key with the addressing
+ * re-applied (B120; `(tableoid, ctid)` for a model with no key), and update
  * payloads fan out into shadow upserts and nested relation ops. */
 function mutateRows(
   ctx: Ctx,
@@ -1195,6 +1343,8 @@ function mutateRows(
     /** The bulk verbs' claim form (specs/row-locking.md): the query's
      * `limit` / `orderBy` / `lock`, applied to the sel CTE. */
     claim?: Rec;
+    /** The op, for the overlap refusal (B123). */
+    label: string;
   },
 ): RowMutation {
   const { sql } = ctx;
@@ -1239,34 +1389,54 @@ function mutateRows(
   // The sel CTE: matched rows + resolved translated values for the shadow
   // upsert's gap-fill (specs/i18n.md: unspecified columns copy from the
   // fallback-resolved row the caller was looking at).
-  const scope = newScope(ctx, model);
-  const preds: Fragment[] = [...(options.extra?.(scope) ?? [])];
-  if (action.kind === 'restore') {
-    // Restore addresses only soft-deleted rows (specs/soft-delete.md: the
-    // verbs partition the row space).
-    preds.push(sql`${colRef(ctx, scope, model.meta.deletedAt!)} is not null`);
-  } else {
-    const soft = softDeletePredicate(ctx, scope, options.flags);
-    if (soft !== undefined) preds.push(soft);
-  }
-  const where = compileWhere(ctx, scope, options.where, options.whereAt ?? []);
-  if (where !== undefined) preds.push(where);
-  // The addressing without the version guard (unique where + visibility),
-  // kept for `__present`; the guard itself joins the sel predicates.
-  const presentPreds = [...preds];
-  if (options.ifVersion !== undefined) {
-    if (model.meta.version === undefined) {
-      throw new CosmoError(
-        `cosmo: ${model.key} has no Version column — \`ifVersion\` needs one (specs/timestamps-versions.md)`,
+  //
+  // The addressing — unique where, parent joins, visibility, the caller's
+  // `where`, the version guard — compiles twice: against `sel`'s scope, and
+  // against the write's own row (B120). The write targets `sel`'s rows by
+  // key and re-applies the addressing, so a row another transaction updated
+  // meanwhile is found by identity and re-checked on its new version,
+  // exactly as a plain `UPDATE … WHERE` is: still matching, it is written;
+  // no longer matching, it is skipped.
+  const addressing = (scope: Scope, version: boolean): Fragment[] => {
+    const preds: Fragment[] = [...(options.extra?.(scope) ?? [])];
+    if (action.kind === 'restore') {
+      // Restore addresses only soft-deleted rows (specs/soft-delete.md: the
+      // verbs partition the row space).
+      preds.push(
+        sql`${colRef(ctx, scope, model.meta.deletedAt!)} is not null`,
+      );
+    } else {
+      const soft = softDeletePredicate(ctx, scope, options.flags);
+      if (soft !== undefined) preds.push(soft);
+    }
+    const where = compileWhere(
+      ctx,
+      scope,
+      options.where,
+      options.whereAt ?? [],
+    );
+    if (where !== undefined) preds.push(where);
+    if (version && options.ifVersion !== undefined) {
+      preds.push(
+        sql`${colRef(ctx, scope, model.meta.version!)} = ${
+          param(ctx, ['ifVersion'], options.ifVersion)
+        }`,
       );
     }
-    preds.push(
-      sql`${colRef(ctx, scope, model.meta.version)} = ${
-        param(ctx, ['ifVersion'], options.ifVersion)
-      }`,
+    return preds;
+  };
+  if (options.ifVersion !== undefined && model.meta.version === undefined) {
+    throw new CosmoError(
+      `cosmo: ${model.key} has no Version column — \`ifVersion\` needs one (specs/timestamps-versions.md)`,
     );
   }
-  preds.push(...guards.splice(0));
+  const scope = newScope(ctx, model);
+  // The addressing without the version guard (unique where + visibility),
+  // kept for `__present`.
+  const presentPreds = options.ifVersion === undefined
+    ? []
+    : addressing(scope, false);
+  const preds = addressing(scope, true);
 
   const transNeeded = model.meta.i18n === undefined
     ? []
@@ -1283,9 +1453,16 @@ function mutateRows(
   const from = i18n === undefined
     ? scopeFrom(ctx, scope)
     : sql`${scopeFrom(ctx, scope)} ${i18n}`;
-  let selBody = sql`select ${sql(scope.alias)}.tableoid as __toid, ${
-    sql(scope.alias)
-  }.ctid as __tid, ${sql(scope.alias)}.*${
+  // A model with no primary key has nothing to address a row by but its
+  // physical position (B120: a concurrent update then skips the row, and the
+  // count says so).
+  const key = primaryColumns(model);
+  const physical = key.length === 0
+    ? sql`${sql(scope.alias)}.tableoid as __toid, ${
+      sql(scope.alias)
+    }.ctid as __tid, `
+    : sql``;
+  let selBody = sql`select ${physical}${sql(scope.alias)}.*${
     transItems.length === 0
       ? sql``
       : sql`, ${joinFragments(ctx, transItems, ', ')}`
@@ -1309,6 +1486,15 @@ function mutateRows(
   // The parent-table action.
   const alias = nextAlias(ctx, 'u');
   const table = tableRef(ctx, model.meta.schema, model.meta.table);
+  // References read the row through the UPDATE's own alias — the version
+  // the statement writes, as Postgres's `set a = b` does; a translated
+  // prop, which no FROM item can join to it, through a correlated pick
+  // (specs/column-refs.md "Writes").
+  const row: Scope = {
+    model,
+    alias,
+    shadow: (prop) => shadowRead(ctx, row, prop),
+  };
   // `UniqueWhere` is a type-level promise about the database, and a dropped
   // constraint breaks it without breaking the query: the addressing would
   // then match several rows and the write would hit all of them. One
@@ -1317,11 +1503,29 @@ function mutateRows(
   // cardinality"); the close reports the count so the executor can tell a
   // stale unique from a plain miss.
   const only = options.singular === true
-    ? sql` and (select count(*) from ${sql(sel)}) = 1`
-    : sql``;
-  const addressed = sql`(${sql(alias)}.tableoid, ${
-    sql(alias)
-  }.ctid) in (select __toid, __tid from ${sql(sel)})${only}`;
+    ? [sql`(select count(*) from ${sql(sel)}) = 1`]
+    : [];
+  const byKey = key.length === 0
+    ? sql`(${sql(alias)}.tableoid, ${
+      sql(alias)
+    }.ctid) in (select __toid, __tid from ${sql(sel)})`
+    : sql`(${
+      joinFragments(
+        ctx,
+        key.map((column) => sql`${sql(alias)}.${sql(column)}`),
+        ', ',
+      )
+    }) in (select ${
+      joinFragments(ctx, key.map((column) => sql`${sql(column)}`), ', ')
+    } from ${sql(sel)})`;
+  // A connect the write depends on gates the write itself, not the
+  // addressing: an upsert whose update-branch connect missed still took the
+  // update branch, and reports the miss (B122).
+  const addressed = joinFragments(
+    ctx,
+    [byKey, ...only, ...addressing(row, true), ...guards.splice(0)],
+    ' and ',
+  );
   let out = sel;
   if (action.kind === 'hardDelete') {
     out = addCte(
@@ -1335,26 +1539,21 @@ function mutateRows(
       cte: out,
       kind: 'delete',
       keyColumns: keyColumnsOf(model),
+      label: options.label,
+      pick: sel,
     });
   } else {
     const sets: Fragment[] = ownedSets(ctx, model, alias);
     if (action.kind === 'softDelete' || action.kind === 'restore') {
-      const column = columnOf(model, model.meta.deletedAt!);
+      const column = sql(columnOf(model, model.meta.deletedAt!).column);
+      // A re-delete keeps the first deletion time (B129): a purge by age
+      // must not see a row it already outlived come back young.
       sets.push(
         action.kind === 'softDelete'
-          ? sql`${sql(column.column)} = now()`
-          : sql`${sql(column.column)} = null`,
+          ? sql`${column} = coalesce(${sql(alias)}.${column}, now())`
+          : sql`${column} = null`,
       );
     }
-    // References read the row through the UPDATE's own alias — the version
-    // the statement writes, as Postgres's `set a = b` does; a translated
-    // prop, which no FROM item can join to it, through a correlated pick
-    // (specs/column-refs.md "Writes").
-    const row: Scope = {
-      model,
-      alias,
-      shadow: (prop) => shadowRead(ctx, row, prop),
-    };
     for (const [prop, value] of partition.scalars) {
       const column = columnOf(model, prop);
       sets.push(
@@ -1386,6 +1585,8 @@ function mutateRows(
         kind: 'upsert',
         keyColumns: keyColumnsOf(model),
         old: sel,
+        label: options.label,
+        pick: sel,
       });
     }
   }
@@ -1437,10 +1638,15 @@ function mutateRows(
       sql`insert into ${tableRef(ctx, i18nMeta.schema, i18nMeta.table)} (${
         joinFragments(ctx, cols, ', ')
       }) select ${joinFragments(ctx, vals, ', ')} from ${sql(sel)} as s${
-        options.singular === true
+        // Only the rows the parent write reached, when there was one (a row
+        // it skipped on a concurrent change keeps its translation too).
+        out !== sel
+          ? sql` where s.${sql(parentPk)} in (select ${sql(parentPk)} from ${
+            sql(out)
+          })`
+          : options.singular === true
           ? sql` where (select count(*) from ${sql(sel)}) = 1`
-          : sql``
-      } on conflict (${sql(i18nMeta.parentColumn)}, ${
+          : sql``} on conflict (${sql(i18nMeta.parentColumn)}, ${
         sql(i18nMeta.langColumn)
       }) do update set ${joinFragments(ctx, conflictSets, ', ')} returning *`,
     );
@@ -1455,24 +1661,27 @@ function mutateRows(
   // post-action rows.
   for (const [prop, relation, entry] of bareBelongsTo) {
     const target = modelOf(ctx, relation.target);
-    applyUpdateData(
+    const pairs = relation.pairs.map((
+      [localProp, targetProp],
+    ) => [targetProp, localProp] as [string, string]);
+    const nested = applyUpdateData(
       ctx,
       chain,
       target,
       entry,
       [...dataAt, prop],
-      (targetScope) => [
-        rowIn(
-          ctx,
-          targetScope,
-          target,
-          relation.pairs.map((
-            [localProp, targetProp],
-          ) => [targetProp, localProp] as [string, string]),
-          out,
-          model,
-        ),
-      ],
+      (targetScope) => [rowIn(ctx, targetScope, target, pairs, out, model)],
+      `${prop}.update`,
+    );
+    mustReach(
+      ctx,
+      chain,
+      `${model.key}.${prop}`,
+      out,
+      (parent) =>
+        ctx.sql`exists (select 1 from ${sql(nested.sel)} as __s where ${
+          pairsEqual(ctx, target, '__s', model, parent, pairs)
+        })`,
     );
   }
   for (const [prop, relation, op] of partition.relations) {
@@ -1492,6 +1701,54 @@ function mutateRows(
   return present === undefined
     ? { sel, out, ...matched }
     : { sel, out, present, ...matched };
+}
+
+/** `(a.x, …) = (b.y, …)` over `[aProp, bProp]` pairs. */
+function pairsEqual(
+  ctx: Ctx,
+  aModel: RuntimeModel,
+  a: string,
+  bModel: RuntimeModel,
+  b: string,
+  pairs: readonly [string, string][],
+): Fragment {
+  const { sql } = ctx;
+  const left = pairs.map(([aProp]) =>
+    sql`${sql(a)}.${sql(columnOf(aModel, aProp).column)}`
+  );
+  const right = pairs.map(([, bProp]) =>
+    sql`${sql(b)}.${sql(columnOf(bModel, bProp).column)}`
+  );
+  return sql`(${joinFragments(ctx, left, ', ')}) = (${
+    joinFragments(ctx, right, ', ')
+  })`;
+}
+
+/** A to-one nested `update` must reach a row under every parent row it ran
+ * for (B128) — as `connect` must, and as Prisma's does. `reach` says, for
+ * the parent row aliased by its argument, that the update matched one. */
+function mustReach(
+  ctx: Ctx,
+  chain: Chain,
+  label: string,
+  parentCte: string,
+  reach: (parent: string) => Fragment,
+): void {
+  const { sql } = ctx;
+  pushCheck(
+    chain,
+    {
+      kind: 'update',
+      cte: parentCte,
+      expected: 0,
+      label,
+      alias: `__chk${chain.checks.length}`,
+      flag: true,
+    },
+    sql`exists (select 1 from ${sql(parentCte)} as __p where not ${
+      reach('__p')
+    })`,
+  );
 }
 
 /** `(child cols…) in (select parent cols… from cte)` — the multi-row-safe
@@ -1525,6 +1782,7 @@ function applyUpdateData(
   data: Rec,
   dataAt: Path,
   extra: (scope: Scope) => Fragment[],
+  label: string,
   where?: Rec,
   whereAt?: Path,
 ): RowMutation {
@@ -1534,6 +1792,7 @@ function applyUpdateData(
     whereAt,
     flags: {},
     action: { kind: 'update', data, at: dataAt },
+    label,
   });
 }
 
@@ -1586,7 +1845,7 @@ function applyUpdateRelationOp(
           preds.push(joinFragments(ctx, spared, ' and '));
         }
         return preds;
-      });
+      }, opLabel(label, 'set'));
       entry.set.forEach((where, index) => {
         connectByFk(
           ctx,
@@ -1598,6 +1857,7 @@ function applyUpdateRelationOp(
           where,
           [...at, 'set', index],
           label,
+          'set',
         );
       });
     }
@@ -1612,7 +1872,7 @@ function applyUpdateRelationOp(
         ]);
         if (where !== undefined) preds.push(where);
         return preds;
-      });
+      }, opLabel(label, 'disconnect'));
     }
     if (entry.connect !== undefined) {
       const listed = Array.isArray(entry.connect.where);
@@ -1676,7 +1936,7 @@ function applyUpdateRelationOp(
     if (entry.update !== undefined) {
       const isScoped = relation.kind === 'hasMany';
       const scoped = entry.update as { where?: Rec; data?: Rec };
-      applyUpdateData(
+      const nested = applyUpdateData(
         ctx,
         chain,
         target,
@@ -1688,9 +1948,23 @@ function applyUpdateRelationOp(
           if (soft !== undefined) preds.push(soft);
           return preds;
         },
+        opLabel(label, 'update'),
         isScoped ? scoped.where : undefined,
         [...at, 'update', 'where'],
       );
+      // A hasMany `update: { where, data }` is a filter: zero rows is fine.
+      if (!isScoped) {
+        mustReach(
+          ctx,
+          chain,
+          label,
+          parentCte,
+          (parent) =>
+            sql`exists (select 1 from ${sql(nested.sel)} as __s where ${
+              pairsEqual(ctx, target, '__s', model, parent, link.pairs)
+            })`,
+        );
+      }
     }
     if (entry.delete !== undefined) {
       mutateRows(ctx, chain, target, {
@@ -1701,6 +1975,7 @@ function applyUpdateRelationOp(
         action: target.meta.deletedAt === undefined
           ? { kind: 'hardDelete' }
           : { kind: 'softDelete' },
+        label: opLabel(label, 'delete'),
       });
     }
     return;
@@ -1712,22 +1987,26 @@ function applyUpdateRelationOp(
   // polymorphic — only the ones naming the owner's and the target's types.
   // Every join-row selection below starts here, so a `set` or a delete
   // never reaches another arm's rows that share the key.
-  const throughParentJoin = (scope: Scope) => {
-    let joined = rowIn(
-      ctx,
-      scope,
-      through,
-      relation.pairs.map((
-        [localProp, throughProp],
-      ) => [throughProp, localProp] as [string, string]),
-      parentCte,
-      model,
-    );
+  const withJoinArms = (joined: Fragment, scope: Scope) => {
     for (const arm of joinArms(relation)) {
       joined = withArm(ctx, joined, scope, arm);
     }
     return joined;
   };
+  const throughParentJoin = (scope: Scope) =>
+    withJoinArms(
+      rowIn(
+        ctx,
+        scope,
+        through,
+        relation.pairs.map((
+          [localProp, throughProp],
+        ) => [throughProp, localProp] as [string, string]),
+        parentCte,
+        model,
+      ),
+      scope,
+    );
   const farJoin = (joinScope: Scope, targetScope: Scope) =>
     joinFragments(
       ctx,
@@ -1807,6 +2086,7 @@ function applyUpdateRelationOp(
       },
       flags: {},
       action: { kind: 'hardDelete' },
+      label: opLabel(label, 'set'),
     });
     entry.set.forEach((where, index) => {
       const guards: Fragment[] = [];
@@ -1839,6 +2119,7 @@ function applyUpdateRelationOp(
       extra: joinRowPreds(entry.disconnect, [...at, 'disconnect']),
       flags: {},
       action: { kind: 'hardDelete' },
+      label: opLabel(label, 'disconnect'),
     });
   }
   if (entry.connect !== undefined) {
@@ -1927,7 +2208,35 @@ function applyUpdateRelationOp(
           ? [...at, 'update', 'data', 'relation']
           : [...at, 'update'],
       },
+      label: opLabel(label, 'update'),
     });
+    if (!isScoped) {
+      // A hasOneThrough `update` must reach its row (B128): one of the
+      // matched targets is joined to the parent row.
+      mustReach(ctx, chain, label, parentCte, (parent) => {
+        const joinScope = newScope(ctx, through, false);
+        const joined = withJoinArms(
+          pairsEqual(
+            ctx,
+            through,
+            joinScope.alias,
+            model,
+            parent,
+            relation.pairs.map((
+              [localProp, throughProp],
+            ) => [throughProp, localProp] as [string, string]),
+          ),
+          joinScope,
+        );
+        return sql`exists (select 1 from ${
+          sql(targetMutation.sel)
+        } as __s where exists (select 1 from ${
+          scopeFrom(ctx, joinScope)
+        } where ${
+          farJoin(joinScope, { model: target, alias: '__s' })
+        } and ${joined}))`;
+      });
+    }
     if (isScoped && scoped.data!.join !== undefined) {
       mutateRows(ctx, chain, through, {
         extra: joinRowPreds(scoped.where, [...at, 'update', 'where']),
@@ -1937,6 +2246,7 @@ function applyUpdateRelationOp(
           data: scoped.data!.join,
           at: [...at, 'update', 'data', 'join'],
         },
+        label: opLabel(label, 'update'),
       });
     }
     if (isScoped && scoped.create !== undefined) {
@@ -1977,6 +2287,7 @@ function applyUpdateRelationOp(
         whereAt: [...at, 'delete'],
         flags: {},
         action: { kind: 'softDelete' },
+        label: opLabel(label, 'delete'),
       });
     } else {
       // Hard-delete the targets and their join rows in one chain; FK checks
@@ -1987,6 +2298,7 @@ function applyUpdateRelationOp(
         whereAt: [...at, 'delete'],
         flags: {},
         action: { kind: 'hardDelete' },
+        label: opLabel(label, 'delete'),
       });
       mutateRows(ctx, chain, through, {
         extra: (joinScope) => [
@@ -2004,6 +2316,7 @@ function applyUpdateRelationOp(
         ],
         flags: {},
         action: { kind: 'hardDelete' },
+        label: opLabel(label, 'delete'),
       });
     }
   }
@@ -2018,6 +2331,7 @@ function detachChildren(
   relation: RuntimeRelation,
   target: RuntimeModel,
   preds: (scope: Scope) => Fragment[],
+  label: string,
 ): void {
   const { sql } = ctx;
   const scope = newScope(ctx, target);
@@ -2037,7 +2351,22 @@ function detachChildren(
     cte,
     kind: 'upsert',
     keyColumns: keyColumnsOf(target),
+    label,
+    pick: () => pickOf(ctx, target, preds),
   });
+}
+
+/** The rows a direct write addresses, re-read for the overlap refusal. */
+function pickOf(
+  ctx: Ctx,
+  model: RuntimeModel,
+  preds: (scope: Scope) => Fragment[],
+): Fragment {
+  const { sql } = ctx;
+  const scope = newScope(ctx, model);
+  return sql`select ${sql(scope.alias)}.* from ${scopeFrom(ctx, scope)} where ${
+    joinFragments(ctx, preds(scope), ' and ')
+  }`;
 }
 
 // ---------------------- self-write images ----------------------
@@ -2136,6 +2465,120 @@ function buildOverrides(ctx: Ctx, chain: Chain): void {
   ctx.tableOverrides = overrides;
 }
 
+/** One overlap check per pair of writes that can reach one row of one
+ * table (B123): Postgres applies only one modification per row per
+ * statement, and which one wins is the plan's choice — so a pair that met
+ * refuses the call instead. Inserts cannot meet an update (the statement
+ * cannot see its own inserts) and two inserts meet as a unique violation;
+ * a model with no primary key has no identity to compare. */
+function addOverlaps(ctx: Ctx, chain: Chain): void {
+  const { sql } = ctx;
+  for (const [key, writes] of chain.writes) {
+    const model = ctx.schema.tables.get(key);
+    if (model === undefined || model.meta.primaryKey.length === 0) continue;
+    if (`${model.meta.schema}.${model.meta.table}` !== key) continue;
+    const labeled = writes.filter((write) => write.label !== undefined);
+    const columns = primaryColumns(model);
+    const using = joinFragments(
+      ctx,
+      columns.map((column) => sql`${sql(column)}`),
+      ', ',
+    );
+    const picks = new Map<Write, string>();
+    const pickOf = (write: Write): string => {
+      let name = picks.get(write);
+      if (name === undefined) {
+        // Every labeled write records its pick (recordWrite's callers).
+        const pick = write.pick!;
+        name = typeof pick === 'string' ? pick : addCte(ctx, chain, pick());
+        picks.set(write, name);
+      }
+      return name;
+    };
+    for (let a = 0; a < labeled.length; a++) {
+      for (let b = a + 1; b < labeled.length; b++) {
+        const pair = sql`${sql(pickOf(labeled[a]))} as __a join ${
+          sql(pickOf(labeled[b]))
+        } as __b using (${using})`;
+        const text = joinFragments(
+          ctx,
+          columns.map((column) => sql`${sql(column)}::text`),
+          ', ',
+        );
+        pushCheck(
+          chain,
+          {
+            kind: 'overlap',
+            cte: labeled[a].cte,
+            expected: 0,
+            label: labeled[a].label!,
+            alias: `__chk${chain.checks.length}`,
+            flag: true,
+            ops: [labeled[a].label!, labeled[b].label!],
+            model: model.key,
+            key: model.meta.primaryKey,
+          },
+          sql`exists (select 1 from ${pair})`,
+          sql` || concat_ws(', ', ${text}) from ${pair} limit 1`,
+        );
+      }
+    }
+  }
+}
+
+/** The check columns of a close. A chain holding one write projects each
+ * check for the runtime to test — nothing was written either way. A longer
+ * chain raises inside the statement (B121): each failed check casts its
+ * marker to int, and the `22P02` aborts the statement, rolling back every
+ * write it made; the executor maps the marker back to the check's error.
+ * The marker sits in a sub-select, so the planner cannot fold the cast
+ * into a plan-time failure. `root` adds the singular verbs' not-found.
+ * The overlap checks are added first (addOverlaps). */
+function checkColumns(
+  ctx: Ctx,
+  chain: Chain,
+  root?: { found: Fragment; matched?: string; present?: string },
+): { items: Fragment[]; raising: boolean } {
+  const { sql } = ctx;
+  let writes = 0;
+  for (const list of chain.writes.values()) writes += list.length;
+  const raising = writes > 1;
+  // Overlaps first: of two writes that met, the losing one can also look
+  // like a connect that matched nothing — the overlap is the cause.
+  const order = chain.checks.map((_, index) => index);
+  order.sort((a, b) =>
+    Number(chain.checks[b].kind === 'overlap') -
+    Number(chain.checks[a].kind === 'overlap')
+  );
+  const items = order.map((index) => {
+    const check = chain.checks[index];
+    const failed = chain.failures[index];
+    if (!raising) {
+      return check.flag === true
+        ? sql`(${failed}) as ${sql(check.alias)}`
+        : sql`(select count(*) from ${sql(check.cte)}) as ${sql(check.alias)}`;
+    }
+    const detail = chain.details[index];
+    const marker = detail === undefined
+      ? sql`(select ${sql.unsafe(`'cosmo:check:${index}'`)}::text)`
+      : sql`(select ${sql.unsafe(`'cosmo:check:${index}:'`)}::text${detail})`;
+    return sql`case when ${failed} then ${marker}::int end as ${
+      sql(check.alias)
+    }`;
+  });
+  if (raising && root?.matched !== undefined) {
+    const present = root.present === undefined
+      ? sql`''`
+      : sql`(exists (select 1 from ${sql(root.present)}))::text`;
+    items.push(
+      sql`case when not ${root.found} then (select 'cosmo:check:root:'::text || (select count(*) from ${
+        sql(root.matched)
+      }) || ':' || ${present})::int end as __root`,
+    );
+  }
+  return { items, raising };
+}
+
 /** Close a singular mutation with its read-back: the mutated row projected
  * through the read compiler over the chain's post-state, plus the check
  * counts and a found flag on a constant spine row (readable even when the
@@ -2150,6 +2593,9 @@ function closeSingular(
   matched?: string,
 ): CompiledMutation {
   const { sql } = ctx;
+  // Before the overrides: an overlap's pick reads the table as the
+  // statement found it, not the chain's post-state.
+  addOverlaps(ctx, chain);
   buildOverrides(ctx, chain);
   const scope = newScope(ctx, model);
   const level: Rec = {
@@ -2168,9 +2614,8 @@ function closeSingular(
     [],
     sql`(${rootFrom}) as ${sql(scope.alias)}`,
   );
-  const spine: Fragment[] = [
-    sql`exists (select 1 from (${rootFrom}) as f) as __found`,
-  ];
+  const found = sql`exists (select 1 from (${rootFrom}) as f)`;
+  const spine: Fragment[] = [sql`${found} as __found`];
   if (present !== undefined) {
     spine.push(sql`exists (select 1 from ${sql(present)}) as __present`);
   }
@@ -2181,11 +2626,8 @@ function closeSingular(
   if (matched !== undefined) {
     spine.push(sql`(select count(*) from ${sql(matched)}) as __matched`);
   }
-  for (const check of chain.checks) {
-    spine.push(
-      sql`(select count(*) from ${sql(check.cte)}) as ${sql(check.alias)}`,
-    );
-  }
+  const checks = checkColumns(ctx, chain, { found, matched, present });
+  spine.push(...checks.items);
   const { items, images } = imageColumns(ctx, chain);
   spine.push(...items);
   const statement = assemble(
@@ -2208,10 +2650,14 @@ function closeSingular(
       : { unique: Object.keys(query.where as Rec) }),
     cap: ctx.selfWrite?.cap ?? 0,
     tables: [...chain.writes.keys()],
+    ...(checks.raising ? { raising: true } : {}),
+    races: chain.races,
   };
 }
 
-/** Close a bulk mutation with its count (+ checks). */
+/** Close a bulk mutation with its count (+ checks). The count is the rows
+ * the write changed, not the rows its addressing matched (B120): a row a
+ * concurrent transaction moved out of the filter is not counted. */
 function closeCount(
   ctx: Ctx,
   chain: Chain,
@@ -2219,11 +2665,9 @@ function closeCount(
 ): CompiledMutation {
   const { sql } = ctx;
   const items: Fragment[] = [sql`${count} as n`];
-  for (const check of chain.checks) {
-    items.push(
-      sql`(select count(*) from ${sql(check.cte)}) as ${sql(check.alias)}`,
-    );
-  }
+  addOverlaps(ctx, chain);
+  const checks = checkColumns(ctx, chain);
+  items.push(...checks.items);
   const imaged = imageColumns(ctx, chain);
   items.push(...imaged.items);
   return {
@@ -2236,6 +2680,8 @@ function closeCount(
     images: imaged.images,
     cap: ctx.selfWrite?.cap ?? 0,
     tables: [...chain.writes.keys()],
+    ...(checks.raising ? { raising: true } : {}),
+    races: chain.races,
   };
 }
 
@@ -2275,6 +2721,7 @@ export function compileUpdate(
     action: { kind: 'update', data: query.data as Rec, at: ['data'] },
     ifVersion: query.ifVersion as number | undefined,
     singular: true,
+    label: `${model.key}.update`,
   });
   return closeSingular(
     ctx,
@@ -2304,19 +2751,27 @@ export function compileUpsert(
     action: { kind: 'update', data: query.update as Rec, at: ['update'] },
     ifVersion: query.ifVersion as number | undefined,
     singular: true,
+    label: `${model.key}.upsert`,
   });
   // The create branch runs exactly when the (visibility-scoped) update
   // matched nothing — a soft-deleted row without withDeleted looks missing,
   // so create runs (specs/soft-delete.md edge cases). With `ifVersion` it
   // keys on the row's presence instead: a present row with another version
   // creates nothing and the close reports the conflict.
-  const created = createChain(ctx, chain, model, query.create as Rec, [
+  const taken = sql`exists (select 1 from ${
+    sql(mutation.present ?? mutation.sel)
+  })`;
+  // Each branch's checks hold only on the branch that ran (B122): the
+  // create branch must not report the update branch's missing connect.
+  gateChecks(ctx, chain, 0, taken);
+  const created = chain.checks.length;
+  const createRoot = createChain(ctx, chain, model, query.create as Rec, [
     'create',
-  ], {
-    guards: [
-      sql`not exists (select 1 from ${sql(mutation.present ?? mutation.sel)})`,
-    ],
-  });
+  ], { guards: [sql`not ${taken}`] });
+  gateChecks(ctx, chain, created, sql`not ${taken}`);
+  // Two upserts racing on one new key both take the create branch; the
+  // loser's insert hits the selector's own unique (B122).
+  addRace(chain, model, query.where as Rec, query.withDeleted === true);
   const cols = physicalColumns(ctx, model);
   return closeSingular(
     ctx,
@@ -2325,7 +2780,7 @@ export function compileUpsert(
     query,
     sql`select ${cols} from ${
       sql(mutation.out)
-    } union all select ${cols} from ${sql(created)}`,
+    } union all select ${cols} from ${sql(createRoot)}`,
     mutation.present,
     mutation.matched,
   );
@@ -2346,6 +2801,7 @@ export function compileDelete(
     action: { kind: hard ? 'hardDelete' : 'softDelete' },
     ifVersion: query.ifVersion as number | undefined,
     singular: true,
+    label: `${model.key}.delete`,
   });
   return closeSingular(
     ctx,
@@ -2374,6 +2830,7 @@ export function compileRestore(
     action: { kind: 'restore' },
     ifVersion: query.ifVersion as number | undefined,
     singular: true,
+    label: `${model.key}.restore`,
   });
   return closeSingular(
     ctx,
@@ -2615,11 +3072,12 @@ export function compileUpdateMany(
     flags: query,
     claim: query,
     action: { kind: 'update', data: query.data as Rec, at: ['data'] },
+    label: `${model.key}.updateMany`,
   });
   return closeCount(
     ctx,
     chain,
-    ctx.sql`(select count(*) from ${ctx.sql(mutation.sel)})`,
+    ctx.sql`(select count(*) from ${ctx.sql(mutation.out)})`,
   );
 }
 
@@ -2636,11 +3094,12 @@ export function compileDeleteMany(
     flags: query,
     claim: query,
     action: { kind: hard ? 'hardDelete' : 'softDelete' },
+    label: `${model.key}.deleteMany`,
   });
   return closeCount(
     ctx,
     chain,
-    ctx.sql`(select count(*) from ${ctx.sql(mutation.sel)})`,
+    ctx.sql`(select count(*) from ${ctx.sql(mutation.out)})`,
   );
 }
 
@@ -2655,11 +3114,12 @@ export function compileRestoreMany(
     whereAt: ['where'],
     flags: {},
     action: { kind: 'restore' },
+    label: `${model.key}.restoreMany`,
   });
   return closeCount(
     ctx,
     chain,
-    ctx.sql`(select count(*) from ${ctx.sql(mutation.sel)})`,
+    ctx.sql`(select count(*) from ${ctx.sql(mutation.out)})`,
   );
 }
 

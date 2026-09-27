@@ -446,6 +446,7 @@ export function createClient<
     signal?: AbortSignal,
     route?: ReplicaRouter,
     transaction?: boolean,
+    ended?: { reason?: 'committed' | 'rolled back' },
   ) =>
     buildBaseClient(
       {
@@ -461,6 +462,7 @@ export function createClient<
         transaction,
         readCache,
         verify,
+        ...(ended === undefined ? {} : { ended }),
       },
       live,
     );
@@ -474,8 +476,8 @@ export function createClient<
   client.$transaction = makeTransaction(
     sql,
     schema,
-    (connection, scope, signal) =>
-      base(connection, scope, signal, undefined, true),
+    (connection, scope, signal, ended) =>
+      base(connection, scope, signal, undefined, true, ended),
     selfWrite,
     counters,
   );

@@ -372,6 +372,19 @@ Pins:
   identifies a row is the more fundamental failure and nothing was written
   either way. Bulk verbs are unguarded by construction, and nested relation ops
   keep their existing must-match checks.
+- **A to-one nested `update` must reach its row** (B128): a hasOne or
+  hasOneThrough `update`, or a belongsTo's bare update payload, that finds no
+  related row under a parent row it ran for — none there, a null FK, or a parent
+  soft-delete hides — throws `NotFoundError` ("`update` on author.Profile
+  matched no row (missing, or soft-deleted)"), as `connect` does and Prisma's
+  nested update does. It is checked per parent row, inside the statement
+  (`query-compilation.md` "Checks raise inside the statement"), so nothing else
+  in the payload commits. A hasMany `update: { where, data }` is a filter, and
+  matching zero rows is fine.
+- **A `connect` under a missing root** (found fixing B121): a to-many or hasOne
+  `connect` re-points the child's FK at the root's key. With no root row, the FK
+  used to be set to NULL and the write committed; the attach now requires the
+  root row, and the root reports its own not-found.
 - **`skipDuplicates` under `stream: true`**: skipped conflict rows emit no
   `data` event and don't count toward `finish`'s `count`; their indices are
   simply absent from the emitted sequence (not errors).

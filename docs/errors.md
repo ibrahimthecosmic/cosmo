@@ -324,7 +324,7 @@ than loud, because nothing in your logs would have shown them:
 await client.post.updateMany({ data: { slug: 'x' } });
 
 // Spell it out to mean every row.
-await client.post.updateMany({ where: {}, data: { slug: 'x' } });
+await client.post.updateMany({ where: {}, data: { tags: [] } });
 
 // An update op object with no op compiled to `set col = col` and reported
 // success — a write that wrote nothing.

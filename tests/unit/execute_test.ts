@@ -1,0 +1,242 @@
+// Mutation execution unit suite (src/client/execute.ts): how a raised check
+// marker maps back to its error (B121), and which failures count as a lost
+// race (B122). No Postgres — a statement is a thenable that rejects with the
+// wire error the server would send.
+import { test } from '../runtime.ts';
+import type { Fragment } from 'postgres';
+import { assert, assertEq, SCHEMA, sql } from './util.ts';
+import {
+  type ClientCore,
+  executeCount,
+  executeSingular,
+  lostRace,
+  raceError,
+} from '../../src/client/execute.ts';
+import type { CompiledMutation } from '../../src/client/mutate.ts';
+import {
+  ConcurrencyError,
+  CosmoError,
+  NotFoundError,
+  UniqueViolationError,
+  VersionConflictError,
+} from '../../src/client/errors.ts';
+import { newCounters } from '../../src/client/metrics.ts';
+
+const core: ClientCore = {
+  sql,
+  schema: SCHEMA,
+  defaultLang: undefined,
+  counters: newCounters(),
+};
+
+/** A statement the server answers with `wire`. */
+function failing(wire: Record<string, unknown>): Fragment {
+  const error = Object.assign(new Error(wire.message as string), {
+    name: 'PostgresError',
+    ...wire,
+  });
+  return {
+    then: (_ok: unknown, fail: (reason: unknown) => unknown) => fail(error),
+  } as unknown as Fragment;
+}
+
+const marker = (text: string) => ({
+  code: '22P02',
+  message: `invalid input syntax for type integer: "${text}"`,
+});
+
+function compiled(
+  statement: Fragment,
+  extra: Partial<CompiledMutation> = {},
+): CompiledMutation {
+  return {
+    statement,
+    checks: [],
+    images: [],
+    cap: 0,
+    tables: [],
+    races: [],
+    raising: true,
+    ...extra,
+  };
+}
+
+async function rejection(run: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await run();
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected a rejection');
+}
+
+const op = { model: 'post', verb: 'update' };
+
+test('execute: a root marker maps to the stale unique, the conflict, or the miss', async () => {
+  const stale = await rejection(() =>
+    executeSingular(
+      core,
+      op,
+      compiled(failing(marker('cosmo:check:root:2:')), { unique: ['slug'] }),
+    )
+  );
+  assert(stale instanceof CosmoError, 'stale unique');
+  assert(
+    (stale as Error).message.includes('addressed 2 rows through `slug`'),
+    (stale as Error).message,
+  );
+  const conflict = await rejection(() =>
+    executeSingular(
+      core,
+      op,
+      compiled(failing(marker('cosmo:check:root:1:true'))),
+      4,
+    )
+  );
+  assert(conflict instanceof VersionConflictError, 'version conflict');
+  const miss = await rejection(() =>
+    executeSingular(core, op, compiled(failing(marker('cosmo:check:root:0:'))))
+  );
+  assert(miss instanceof NotFoundError, 'plain miss');
+  assertEq(
+    (miss as Error).message,
+    'cosmo: post.update matched no row (missing, or hidden by soft-delete visibility)',
+    'the message the runtime path gives',
+  );
+});
+
+test('execute: a check marker maps to its check, an overlap with its key', async () => {
+  const checks: CompiledMutation['checks'] = [
+    {
+      kind: 'connect',
+      cte: 'w1',
+      expected: 1,
+      label: 'post.author',
+      alias: '__chk0',
+    },
+    {
+      kind: 'overlap',
+      cte: 'w2',
+      expected: 0,
+      label: 'Posts.update',
+      alias: '__chk1',
+      flag: true,
+      ops: ['Posts.update', 'Posts.delete'],
+      model: 'post',
+      key: ['id'],
+    },
+  ];
+  const connect = await rejection(() =>
+    executeCount(
+      core,
+      op,
+      compiled(failing(marker('cosmo:check:0')), { checks }),
+    )
+  );
+  assert(connect instanceof NotFoundError, 'connect');
+  assertEq((connect as NotFoundError).verb, 'connect', 'verb');
+  const overlap = await rejection(() =>
+    executeCount(
+      core,
+      op,
+      compiled(failing(marker('cosmo:check:1:7')), { checks }),
+    )
+  );
+  assertEq(
+    (overlap as Error).message,
+    'cosmo: `Posts.update` and `Posts.delete` both reach post id 7; one statement can apply only one of them — split the call, in a `$transaction` if they must commit together',
+    'overlap message',
+  );
+});
+
+test('execute: a 22P02 that is no marker takes the ordinary mapping', async () => {
+  const other = await rejection(() =>
+    executeCount(
+      core,
+      op,
+      compiled(failing({
+        code: '22P02',
+        message: 'invalid input syntax for type uuid: "x"',
+      })),
+    )
+  );
+  assertEq((other as Error).name, 'DataError', 'mapped as data');
+  // A statement that is not raising never reads a marker as one.
+  const quiet = await rejection(() =>
+    executeCount(
+      core,
+      op,
+      compiled(failing(marker('cosmo:check:0')), { raising: undefined }),
+    )
+  );
+  assertEq((quiet as Error).name, 'DataError', 'not raising');
+  const drift = await rejection(() =>
+    executeCount(
+      core,
+      op,
+      compiled(
+        failing({ code: '42P01', message: 'relation "x" does not exist' }),
+      ),
+    )
+  );
+  assert(!(drift instanceof NotFoundError), 'another code passes on');
+});
+
+test('execute: which failures are a lost race (B122)', () => {
+  const unique = (model: string, props: string[]) =>
+    new UniqueViolationError('dup', {
+      code: '23505',
+      model,
+      schema: 'public',
+      table: 't',
+      constraint: 'c',
+      cause: new Error('dup'),
+    }, { columns: props, props, group: undefined, primaryKey: false });
+  const races = compiled(failing({}), {
+    races: [
+      { model: 'tag', props: ['label'], certain: true },
+      { model: 'post', props: ['slug'], certain: false },
+    ],
+  });
+  assertEq(lostRace(races, unique('tag', ['label'])), 'certain', 'selector');
+  assertEq(lostRace(races, unique('post', ['slug'])), 'maybe', 'soft-delete');
+  assertEq(lostRace(races, unique('tag', ['id'])), false, 'another unique');
+  assertEq(lostRace(races, unique('tag', ['label', 'id'])), false, 'wider');
+  assertEq(
+    lostRace(races, new NotFoundError('x', 'tag', 'upsert')),
+    'certain',
+    "an upsert's changed row",
+  );
+  assertEq(
+    lostRace(races, new NotFoundError('x', 'tag', 'connect')),
+    false,
+    'a connect miss',
+  );
+  assertEq(lostRace(races, new Error('x')), false, 'anything else');
+
+  const fromUnique = raceError(
+    { model: 'tag', verb: 'upsert' },
+    unique('tag', ['label']),
+  );
+  assert(fromUnique instanceof ConcurrencyError, 'class');
+  assertEq(
+    [fromUnique.message, (fromUnique as ConcurrencyError).code],
+    [
+      'cosmo: tag.upsert lost a race to a concurrent transaction (an insert on tag.label) — retry the transaction',
+      '23505',
+    ],
+    'from a unique violation',
+  );
+  const fromMiss = raceError(
+    { model: 'tag', verb: 'upsert' },
+    new NotFoundError('x', 'tag', 'upsert'),
+  );
+  assertEq(
+    [fromMiss.message, (fromMiss as ConcurrencyError).code],
+    [
+      'cosmo: tag.upsert lost a race to a concurrent transaction (its row changed while the statement waited for it) — retry the transaction',
+      '40001',
+    ],
+    'from a changed row',
+  );
+});

@@ -254,3 +254,62 @@ test('checksum: sha256 hex, CRLF-normalized', () => {
   assertEq(checksum('select 1;\r\nselect 2;\r\n'), lf, 'CRLF hashes like LF');
   assert(checksum('select 1;\nselect 3;\n') !== lf, 'content changes the hash');
 });
+
+test('splitStatements: parentheses and BEGIN ATOMIC bodies hold their `;` (B125)', () => {
+  assertEq(
+    texts(
+      'create rule r as on insert to a do also (insert into b values (1); insert into c values (2));\nselect 5;',
+    ),
+    [
+      'create rule r as on insert to a do also (insert into b values (1); insert into c values (2))',
+      'select 5',
+    ],
+    'a multi-action rule splits only after its closing parenthesis',
+  );
+  assertEq(
+    texts(
+      'create function one() returns int language sql\nbegin atomic\n  select 1;\nend;\nselect 2;',
+    ),
+    [
+      'create function one() returns int language sql\nbegin atomic\n  select 1;\nend',
+      'select 2',
+    ],
+    'a SQL-standard function body is one statement',
+  );
+  assertEq(
+    texts(
+      'create function f(x int) returns int language sql BEGIN /* c */ ATOMIC ' +
+        'select case when x > 0 then 1 else case x when 0 then 2 end end; select 3; END; select 4',
+    ),
+    [
+      'create function f(x int) returns int language sql BEGIN /* c */ ATOMIC ' +
+      'select case when x > 0 then 1 else case x when 0 then 2 end end; select 3; END',
+      'select 4',
+    ],
+    'nested CASE … END blocks count; the keywords match in any case, across comments',
+  );
+  assertEq(
+    texts(
+      `select 'begin atomic; (' ; select "end" from t; select $$ ( $$; begin; select 1; commit`,
+    ),
+    [
+      "select 'begin atomic; ('",
+      'select "end" from t',
+      'select $$ ( $$',
+      'begin',
+      'select 1',
+      'commit',
+    ],
+    'keywords and parentheses inside quotes do not count; a bare BEGIN is not ATOMIC',
+  );
+  assertEq(
+    texts('select 1 as xbegin; select atomic from t;'),
+    ['select 1 as xbegin', 'select atomic from t'],
+    'a word containing BEGIN is not BEGIN, and ATOMIC alone opens nothing',
+  );
+  assertEq(
+    texts('select (1; select 2'),
+    ['select (1; select 2'],
+    'an unbalanced parenthesis runs to the end; Postgres reports it',
+  );
+});

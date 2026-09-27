@@ -322,6 +322,9 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
+/** A transaction scope's end, shared with the clients built on it (B126). */
+type Ended = { reason?: 'committed' | 'rolled back' };
+
 function quoteIdent(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
@@ -340,6 +343,7 @@ export function makeTransaction(
     sql: Sql,
     selfWrite: SelfWriteContext | undefined,
     signal: AbortSignal | undefined,
+    ended: Ended,
   ) => Rec,
   selfWrite: SelfWriteContext | undefined,
   counters: Counters,
@@ -389,10 +393,18 @@ export function makeTransaction(
     options: TransactionOptions | undefined,
   ): Promise<unknown> => {
     const scope = transactionScope(selfWrite);
-    const result = await begin(
-      options,
-      (tx) => fn(buildBase(tx, scope.context, options?.signal)),
-    );
+    const ended: Ended = {};
+    let result;
+    try {
+      result = await begin(
+        options,
+        (tx) => fn(buildBase(tx, scope.context, options?.signal, ended)),
+      );
+    } catch (error) {
+      ended.reason = 'rolled back';
+      throw error;
+    }
+    ended.reason = 'committed';
     scope.flush();
     return result;
   };
@@ -472,6 +484,7 @@ async function manualTransaction(
     sql: Sql,
     selfWrite: SelfWriteContext | undefined,
     signal: AbortSignal | undefined,
+    ended: Ended,
   ) => Rec,
   options: TransactionOptions | undefined,
   selfWrite: SelfWriteContext | undefined,
@@ -510,12 +523,24 @@ async function manualTransaction(
     }
   };
   const scope = transactionScope(selfWrite);
-  const client = buildBase(reserved, scope.context, options?.signal);
+  const ended: Ended = {};
+  const client = buildBase(reserved, scope.context, options?.signal, ended);
+  // Ended whatever the command answers: either way the connection is
+  // released. A failed COMMIT rolled back.
   client.$commit = async () => {
-    await finish('commit');
+    try {
+      await finish('commit');
+    } catch (error) {
+      ended.reason = 'rolled back';
+      throw error;
+    }
+    ended.reason = 'committed';
     scope.flush();
   };
-  client.$rollback = () => finish('rollback');
+  client.$rollback = () => {
+    ended.reason = 'rolled back';
+    return finish('rollback');
+  };
   // A supplied name lands in the SQL verbatim (quoted); omitted names are
   // generated (specs/transactions.md). Quoting keeps any string safe, so the
   // check is for what quoting cannot mend: `5` died in `replaceAll`, and ''
