@@ -10,6 +10,37 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## CI on the self-hosted runner (requested 2026-09-27)
+
+### B119 — every CI job runs on `khidmat`, a persistent machine (landed 2026-09-27)
+
+`khidmat` (Ubuntu 24.04, 4 cores / 7 GB, a repo-level runner labelled
+`self-hosted`) takes every job of `ci.yml` and `pg-matrix.yml`:
+`runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}`, so setting the repository
+variable `RUNS_ON` to `ubuntu-latest` moves them back without a commit. What a
+persistent host changed, all in `.github/start-postgres.sh` and the jobs' last
+steps:
+
+- **Its own Postgres holds 5432**, so under Actions the container takes a port
+  Docker picks and the script hands `PG_NAME`, `PG_PORT` and
+  `COSMO_TEST_ADMIN_URL` to later steps through `$GITHUB_ENV` (the port is read
+  after the pgvector restart, which can re-pick it). The jobs no longer set the
+  URL themselves.
+- **The port is published on loopback only.** `-p 5432:5432` binds 0.0.0.0, and
+  Docker's rules sit ahead of the host firewall: on a public machine that is a
+  `postgres/postgres` superuser on the internet.
+- **Containers outlive jobs.** Each job's container is named for its run,
+  attempt, job and major, is removed in an `if: always()` step, and the script
+  first removes any CI-labelled container older than three hours (a job killed
+  before its cleanup). Unique names also let a second runner on the machine run
+  jobs side by side.
+- **`~/.gitconfig` outlives jobs.** The example job's token rewrite goes to a
+  job-local `GIT_CONFIG_GLOBAL` under `$RUNNER_TEMP`.
+- The example job starts its Postgres through the same script.
+
+One runner serializes the jobs: a CI run is the sum of its jobs (~23 min on
+hosted timings) rather than its longest (~12), and the matrix is ~35 min.
+
 ## Four more lenses (assessment 2026-09-27, second round)
 
 B104–B109 emptied the list again, so this round ran four lenses no earlier one

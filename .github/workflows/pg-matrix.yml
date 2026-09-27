@@ -41,7 +41,8 @@ concurrency:
 jobs:
   e2e:
     name: e2e on Postgres ${{ matrix.major }}
-    runs-on: ubuntu-latest
+    # See ci.yml: the self-hosted runner, or RUNS_ON when it is down.
+    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -52,8 +53,6 @@ jobs:
           - { major: 15, image: 15-3.5 }
           - { major: 16, image: 16-3.5 }
           - { major: 17, image: 17-3.5 }
-    env:
-      COSMO_TEST_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -75,5 +74,8 @@ jobs:
         run: deno task test
 
       - name: Postgres logs on failure
-        if: failure()
-        run: docker logs cosmo-postgis
+        if: failure() && env.PG_NAME != ''
+        run: docker logs "$PG_NAME"
+      - name: Remove Postgres
+        if: always() && env.PG_NAME != ''
+        run: docker rm -f "$PG_NAME"
