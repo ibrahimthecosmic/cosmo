@@ -4,6 +4,7 @@
 // relation join geometry. SQL is built exclusively from the driver's
 // tagged-template fragments (specs/query-compilation.md runtime notes).
 import type { Fragment, Sql } from 'postgres';
+import type { ColumnMeta } from '../types/metadata.ts';
 import type { Arm, RuntimeRelation } from './arms.ts';
 import {
   type Footprint,
@@ -15,6 +16,10 @@ import {
 import type { Region } from './footprint.ts';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel, type RuntimeSchema } from './schema.ts';
+
+// Re-exported: every closed key set on the query surface imports it from
+// here; it lives in a leaf module so `schema.ts#columnOf` can use it too.
+export { nearestName } from './names.ts';
 
 export interface Ctx {
   sql: Sql;
@@ -410,11 +415,25 @@ export function colRef(
     // `col` is `$sql`'s helper over the same scope: a qualified reference
     // is what lets the fragment name its own row inside a subquery. The
     // read set is already every column (above).
-    return expression.sql(
-      ctx.sql,
-      expressionArgs(ctx, expression.pure === true, args, argsAt),
-      (column: string) => colRef(ctx, scope, column),
-    ) as Fragment;
+    const bound = expressionArgs(ctx, expression.pure === true, args, argsAt);
+    try {
+      return expression.sql(
+        ctx.sql,
+        bound,
+        (column: string) => colRef(ctx, scope, column),
+      ) as Fragment;
+    } catch (error) {
+      if (args !== undefined || error instanceof CosmoError) throw error;
+      // A column declared with arguments, read where none can be passed
+      // (a groupBy's `by`): the builder dereferenced `undefined` and the
+      // caller saw a bare TypeError from their own code (B136).
+      throw new CosmoError(
+        `cosmo: CustomSql column ${scope.model.key}.${prop} failed to build without arguments (${
+          (error as Error).message
+        }) — a column that takes arguments needs them at its key, \`{ args, … }\`, and a groupBy's \`by\` has nowhere to pass them`,
+        { cause: error },
+      );
+    }
   }
   if (column.custom === 'app') {
     throw new CosmoError(
@@ -799,52 +818,52 @@ export function showPath(at: Path): string {
   return text;
 }
 
-/** The nearest known name to `given`, or undefined when nothing is close —
- * the did-you-mean of every closed key set on the query surface. Damerau-less
- * Levenshtein with an edit budget that grows with the name's length: a
- * one-character typo on a short key, two on a long one. Runs only on the
- * failure path, so its cost never reaches a good query. */
-export function nearestName(
-  given: string,
-  known: Iterable<string>,
-): string | undefined {
-  const budget = given.length <= 4 ? 1 : 2;
-  let best: string | undefined;
-  let bestDistance = budget + 1;
-  const lower = given.toLowerCase();
-  for (const name of known) {
-    const distance = name.toLowerCase() === lower
-      ? 0
-      : editDistance(lower, name.toLowerCase(), bestDistance);
-    if (distance < bestDistance) {
-      best = name;
-      bestDistance = distance;
-      if (distance === 0) break;
-    }
-  }
-  return best;
+/** The built-in types with no btree operator class (probed on 18), the
+ * runtime twin of the type layer's `UnorderablePgType` plus plain `json`,
+ * which the types cannot tell from `jsonb`. Postgres can neither order nor
+ * group by them, and said so as a raw `42883` (B135). An element type
+ * carries over to its array. */
+const UNORDERABLE_PG: ReadonlySet<string> = new Set([
+  'json',
+  'xml',
+  'point',
+  'line',
+  'lseg',
+  'box',
+  'path',
+  'polygon',
+  'circle',
+]);
+export function unorderable(column: ColumnMeta): boolean {
+  return UNORDERABLE_PG.has(column.pgType.replace(/\[\]$/, ''));
 }
 
-/** Levenshtein distance, abandoned as soon as every cell of a row exceeds
- * `limit` — the caller only cares about near misses. */
-function editDistance(a: string, b: string, limit: number): number {
-  if (Math.abs(a.length - b.length) > limit) return limit + 1;
-  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
-  for (let i = 1; i <= a.length; i++) {
-    const row = [i];
-    let best = i;
-    for (let j = 1; j <= b.length; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      const cell = Math.min(
-        previous[j] + 1,
-        row[j - 1] + 1,
-        previous[j - 1] + cost,
-      );
-      row.push(cell);
-      if (cell < best) best = cell;
-    }
-    if (best > limit) return limit + 1;
-    previous = row;
-  }
-  return previous[b.length];
+/** An `undefined` value where a filter is read (B132). It used to drop the
+ * condition, so an unset variable (`where: { userId }` with no `userId`)
+ * widened a bulk write or a `findOne` to every row. A filter now says so;
+ * "no condition" is spelled by leaving the key out, or `{}`. The query's own
+ * options stay optional: `where: undefined` is no `where`. */
+export function undefinedFilter(model: string, at: Path): never {
+  throw new CosmoError(
+    `cosmo: ${model}: \`${
+      showPath(at)
+    }\` is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)`,
+  );
+}
+
+/** How deep a filter may nest, in path segments (`where.AND.0.NOT` is 4).
+ * A filter 10,000 levels deep ended in a raw `RangeError` (stack overflow
+ * near 2,000 segments, measured on Deno), and a relation filter 1,000 hops
+ * deep exhausts the Postgres parser's memory. Real filters nest a few
+ * levels; one built from request JSON gets a named refusal well before
+ * either (B136). */
+export const MAX_FILTER_DEPTH = 256;
+
+export function filterDepth(model: string, at: Path): void {
+  if (at.length <= MAX_FILTER_DEPTH) return;
+  throw new CosmoError(
+    `cosmo: ${model}: \`${
+      showPath(at.slice(0, 6))
+    }…\` nests deeper than ${MAX_FILTER_DEPTH} keys — flatten it: \`AND\` and \`OR\` take a list of any length, and \`in\` any number of values`,
+  );
 }

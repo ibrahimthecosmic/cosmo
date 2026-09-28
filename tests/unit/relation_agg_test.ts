@@ -318,12 +318,11 @@ test('relation aggregates: a condition that compares nothing compiles to nothing
     {
       items: {
         _avg: {},
-        _sum: { qty: undefined },
         _max: { qty: { where: { qty: 1 } } },
         _count: {},
       },
     },
-    'an empty block, an undefined column, a rows clause alone, an empty _count',
+    'an empty block, a rows clause alone, an empty _count',
   );
   assertSql(
     whereSql({ items: { _count: { where: { qty: 1 } }, _min: { qty: 1 } } }),
@@ -501,7 +500,16 @@ test('relation aggregates: refusals, before any SQL', () => {
   );
   refusedWhere(
     { items: { _avg: { qty: { almost: 1 } } } },
-    "cosmo: unknown operator 'almost'",
+    "cosmo: shop: `where.items._avg.qty.almost`: unknown operator 'almost'",
+  );
+  // An undefined column or operator is refused, not dropped (B132).
+  refusedWhere(
+    { items: { _sum: { qty: undefined } } },
+    'cosmo: shop: `where.items._sum.qty` is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)',
+  );
+  refusedWhere(
+    { items: { _sum: { qty: { gt: undefined } } } },
+    'cosmo: shop: `where.items._sum.qty.gt` is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)',
   );
   refusedWhere(
     { items: { _avg: { qty: { gt: { $outer: 'rating' } } } } },

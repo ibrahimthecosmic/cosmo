@@ -11,6 +11,7 @@ import type {
 import { armedRelations, type RuntimeRelation } from './arms.ts';
 import { isDecodeFamily } from './decode.ts';
 import { CosmoError } from './errors.ts';
+import { nearestName } from './names.ts';
 
 /** The value-level slice of CustomConfig the runtime consumes: per model,
  * an app resolver per Custom column and a SQL expression per CustomSql
@@ -590,7 +591,18 @@ export function defaultProjected(column: ColumnMeta): boolean {
 export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {
   const column = model.meta.columns[prop];
   if (column === undefined) {
-    throw new CosmoError(`cosmo: unknown column ${model.key}.${prop}`);
+    // Every surface but `include` tries a relation first and falls through
+    // here, so the key may be a misspelt or renamed relation (`Profiles`
+    // after B117's singular hasOne): the suggestion searches both.
+    const near = nearestName(prop, [
+      ...Object.keys(model.meta.columns),
+      ...Object.keys(model.meta.relations),
+    ]);
+    throw new CosmoError(
+      `cosmo: unknown column ${model.key}.${prop}${
+        near === undefined ? '' : ` (did you mean '${near}'?)`
+      }`,
+    );
   }
   return column;
 }
@@ -602,7 +614,12 @@ export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {
 export function relationOf(model: RuntimeModel, prop: string): RelationMeta {
   const relation = model.meta.relations[prop];
   if (relation === undefined) {
-    throw new CosmoError(`cosmo: unknown relation ${model.key}.${prop}`);
+    const near = nearestName(prop, Object.keys(model.meta.relations));
+    throw new CosmoError(
+      `cosmo: unknown relation ${model.key}.${prop}${
+        near === undefined ? '' : ` (did you mean '${near}'?)`
+      }`,
+    );
   }
   return relation;
 }

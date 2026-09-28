@@ -69,7 +69,7 @@ with no translation reads its translated columns as `null` while they are typed
 `string`. `specs/i18n.md` states that assumption (every `create` writes one
 translation), and a backfill is the fix.
 
-### B132 — an `undefined` filter value drops the condition: a bulk write hits every row, `findOne` returns an arbitrary row
+### B132 — an `undefined` filter value drops the condition: a bulk write hits every row, `findOne` returns an arbitrary row (landed 2026-09-28)
 
 - **What a user hits:** the ordinary request-handler shape
   `const userId: number | undefined = req.query.userId`, then
@@ -108,8 +108,26 @@ translation), and a backfill is the fix.
 - **Recommendation:** option 1. It is one rule, it matches the guide's promise,
   and every `undefined` is a bug at the call site that the error names. It goes
   in the changelog as breaking.
+- **Decided 2026-09-28** (user): option 1. `undefined` as a value anywhere a
+  filter is read (a `where` at any depth, its operator objects, logical blocks,
+  relation filters, `having`, `cursor`, and the `where` of nested reads and
+  writes) is a `CosmoError` naming the path. The query options themselves stay
+  optional: `findMany({ where: undefined })` is no `where`. `data` is not a
+  filter: an `undefined` member there still means "leave it".
 
-### B133 — a translation table's relation type-checks everywhere and works nowhere
+- **Landed (2026-09-28):** as decided. `context.ts#undefinedFilter` names the
+  path from every filter reader: `whereTerm` (members and logical entries),
+  `opsTerm`, `jsonOpsTerm`, relation filters and relation aggregates, `having`,
+  `mutate.ts#uniquePredicate` and the cursor. The statement cache
+  (`cache.ts#walk`) and the live share key (`share.ts#canonical`,
+  `keepUndefined`) keep a nested `undefined` as shape — both used to drop it, so
+  a warm `{ where: {} }` entry or group would have answered
+  `{ where: { id: undefined } }` without compiling. Top-level options stay
+  skipped. `specs/query-compilation.md` "Logical blocks", `docs/querying.md`,
+  `docs/from-prisma.md`, CHANGELOG Breaking. Pins: `where_test.ts`,
+  `relation_agg_test.ts`, `cache_test.ts`, the e2e repros.
+
+### B133 — a translation table's relation type-checks everywhere and works nowhere (landed 2026-09-28)
 
 - **What a user hits:** `pull` emits the parent's relation to its i18n shadow
   table (`Article.ArticlesI18ns`, `Post.PostsI18ns` in `examples/blog`), and the
@@ -128,8 +146,20 @@ translation), and a backfill is the fix.
   `include: { PostsI18ns: true }` reading every translation row is a plausible
   feature beside `$translations` (which lists only the langs). Dropping is the
   smaller change and is enough unless the feature is wanted.
+- **Decided 2026-09-28** (user): drop it from the client model.
 
-### B134 — a polymorphic relation on a text discriminator reads its discriminator as `never`
+- **Landed (2026-09-28):** as decided, narrowed to the relation the decision
+  names: a translated model's `HasMany` whose target's table brand is its own
+  table plus `_i18n`, the way `generate` finds the shadow table
+  (`client.ts#ResolveModel`). The first cut dropped every relation to an
+  unregistered branded table from inside the mapped type, and any key remapping
+  (`as`, even `as K`) costs the homomorphic shortcut: +58K instantiations on
+  `bench:types`' first query. The drop now branches before the mapped type
+  (`TranslatedTables`, once per registry), so a registry with no translated
+  model resolves as before: first query 50.3K → 52.1K, translated 132.9K →
+  136.5K. Pins: `_b1Dropped*` in `type-tests.ts`.
+
+### B134 — a polymorphic relation on a text discriminator reads its discriminator as `never` (landed 2026-09-28)
 
 - **What a user hits:** the common Rails-style shape, `taggable_type text`, as
   `pull` emits it (`string`, here `Unique<string, …>` from a compound unique),
@@ -148,7 +178,12 @@ translation), and a backfill is the fix.
   literal union in the entry file is today's workaround, but it drops the
   `Unique` tag, and with it the compound `UniqueWhere`.
 
-### B135 — `orderBy`, `groupBy` and the aggregate pickers accept columns Postgres or the runtime refuse
+- **Landed (2026-09-28):** as proposed (`results.ts#DiscValue`, the map key
+  intersected with the column's type). Pinned on a local `B134Tagging` in
+  `type-tests.ts` rather than the shared fixture; the pin also checks the
+  `Unique` tag survives into `UniqueWhere`.
+
+### B135 — `orderBy`, `groupBy` and the aggregate pickers accept columns Postgres or the runtime refuse (landed 2026-09-28)
 
 - **What a user hits** (each type-checks):
   - `orderBy: { legacyBlob: 'asc' }` on an `xml` column gives raw Postgres
@@ -172,7 +207,17 @@ translation), and a backfill is the fix.
   runtime refuses the `42883` shapes with a `CosmoError` before Postgres, like
   the json `_min` one does.
 
-### B136 — wrong input that compiles to broken SQL or throws a raw error
+- **Landed (2026-09-28):** types: `core.ts#UnorderablePgType` (xml and the
+  geometric built-ins, probed: no btree or hash opclass on 18) leaves
+  `OrderByScalar` and `query.ts#GroupByKey`, which also drops Custom and
+  `ArgsCustomSqlKey`; `MinMaxFields` / `MinMaxKey` drop Json (the leak was
+  `KeyOfType`'s rescue distributing over `Json<JsonPure>`'s union and matching
+  its `string` member). Runtime: `compile.ts#refuseUnorderable` for order and
+  group keys (plain `json` included, by `pgType`), `minMaxOnly` judges an
+  Opaque's type against the same list, and a CustomSql builder that throws
+  without args becomes a `CosmoError` (`context.ts#colRef`).
+
+### B136 — wrong input that compiles to broken SQL or throws a raw error (landed 2026-09-28)
 
 For JS callers and request-shaped input (every shape here is a type error).
 Earlier rounds' wrong-input sweep (B64–B72) did not reach these:
@@ -207,7 +252,20 @@ Earlier rounds' wrong-input sweep (B64–B72) did not reach these:
   `nearestName`: "did you mean 'Profile'?" belongs there as it does in the type
   error.
 
-### B137 — CLI messages found following the upgrade
+- **Landed (2026-09-28):** all seven. `dir` is required on the distance, rank
+  and args shapes (`plainDirOf`); an order object's keys are closed
+  (`orderDirOf`); ranges, GeoJSON operands and `dWithin` check their shape;
+  `where.ts#scalarValue` refuses a boolean or Date against another family (the
+  driver binds both typed) and an unparseable date (its serializer throws); an
+  array condition names `in`; `mapError` maps the driver's
+  `MAX_PARAMETERS_EXCEEDED`; `context.ts#filterDepth` caps a filter at 256 path
+  segments (the stack gave out near 2,000, a 1,000-hop relation filter exhausts
+  the Postgres parser), and the cache/share walks give up past it so the
+  compiler's refusal is what surfaces; `omit` keys are checked;
+  `schema.ts#columnOf` / `relationOf` suggest the nearest column or relation
+  (`nearestName` moved to the leaf `names.ts`).
+
+### B137 — CLI messages found following the upgrade (landed 2026-09-28)
 
 - `cosmo migrate` on a fresh project (no artifact yet) prints
   "`subscription-setup did not run: … cannot load the metadata artifact …:
@@ -309,6 +367,12 @@ Seen and not filed: a query built inside a `$transaction` callback and never
 awaited is never sent. That is the lazy `QueryPromise` contract, and Prisma
 behaves the same way. Using the outer client inside a callback on a
 one-connection pool hangs; that is pool starvation, the driver's to report.
+
+- **Landed (2026-09-28):** `afterMigrate` checks for the artifact once and skips
+  the reconcile and the check with one note; `generate --check` says "does not
+  exist yet" for a missing output. The rename note names the base interface and
+  its table (`UsersBase.Profiles`, `public.users`), and the CHANGELOG example
+  matches it.
 
 ### B120 — rows addressed by `ctid` lose concurrent writes: bulk verbs skip rows and still count them, singular verbs report not-found (landed 2026-09-28, `154e81c`)
 

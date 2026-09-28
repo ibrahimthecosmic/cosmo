@@ -5,6 +5,7 @@
 // (a module run against a client, specs/seeding.md), `relay` (one slot per
 // database fanned out to app instances, specs/relay.md). One config
 // (`cosmo.json`), flags override.
+import { existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { exit, getArgs, getCwd, isMain } from '../runtime/env.ts';
 import {
@@ -624,6 +625,16 @@ async function afterMigrate(
     (config.metadata !== undefined
       ? resolvePath(dir, config.metadata)
       : undefined);
+  // A fresh project has no artifact yet: the publication reconcile has
+  // nothing to load and the check nothing to compare. Both used to run and
+  // fail — "cannot load the metadata artifact", then "is stale" — for what
+  // is one missing step (B137).
+  if (metadataPath !== undefined && !existsSync(metadataPath)) {
+    console.log(
+      `cosmo migrate: no metadata artifact yet (${metadataPath}) — run \`cosmo generate\`, then \`cosmo subscription-setup\``,
+    );
+    return;
+  }
   // A table the migration dropped and recreated has left a table-list
   // publication, and a running client cannot see that from the stream
   // (specs/migrations.md step 8): reconcile it here, with the artifact the

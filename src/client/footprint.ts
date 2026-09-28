@@ -396,8 +396,9 @@ function pinnedValues(
 ): Map<string, Pin> {
   const pins = new Map<string, Pin>();
   if (where === undefined) return pins;
+  // No `undefined` member reaches here: the compiler, which runs first,
+  // refuses one anywhere in a filter (B132).
   for (const [prop, value] of Object.entries(where)) {
-    if (value === undefined) continue;
     if (model.meta.columns[prop] === undefined) continue; // relation / logical
     if (model.shadowProps.has(prop)) continue; // lives on the i18n shadow table
     const column = columnOf(model, prop);

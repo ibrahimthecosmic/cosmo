@@ -34,6 +34,7 @@ import type {
   DeleteQuery,
   FindManyQuery,
   FindOneQuery,
+  GroupByKey,
   GroupByQuery,
   Lockable,
   OffsetFindManyQuery,
@@ -262,9 +263,40 @@ type RetargetRelation<M extends ModelsCombined, T> = T extends BelongsToTag<
       >
   : T;
 
-export type ResolveModel<M extends ModelsCombined, T> = {
+type ResolveMembers<M extends ModelsCombined, T> = {
   [K in keyof T]: T[K] extends RelationTag ? RetargetRelation<M, T[K]> : T[K];
 };
+
+// A translated model's relation to its own shadow table (`Post.PostsI18ns`,
+// which `pull` emits like any other) is not a relation at runtime: the shadow
+// table is unregistered by design (specs/i18n.md), so `generate` drops the
+// relation from the artifact and every read of it failed (B133). The client
+// model drops it, so no position accepts it and `_count: true` stops claiming
+// it. The shadow table is found the way `generate` finds it — the parent's
+// table plus `_i18n` — through the brand, so a hand-written (unbranded) model
+// keeps whatever it declares.
+//
+// The drop is outside the mapped type on purpose: any key remapping (`as`,
+// even `as K`) costs the homomorphic shortcut, +13K instantiations on
+// `bench:types`' first query. A registry with no translated model answers
+// the first test and resolves exactly as before; one with some sends only its
+// translated models through `Omit`.
+type TranslatedTables<M extends ModelsCombined> = {
+  [K in keyof M]: M[K] extends { i18n: object } ? TableOf<M[K]['withRelations']>
+    : never;
+}[keyof M];
+
+type ShadowRelationKey<T, Shadow extends string> = {
+  [K in keyof T]-?: T[K] extends { __hasManyRef: { (table: never): Shadow } }
+    ? K
+    : never;
+}[keyof T];
+
+export type ResolveModel<M extends ModelsCombined, T> =
+  [TranslatedTables<M>] extends [never] ? ResolveMembers<M, T>
+    : TableOf<T> extends infer Id extends TranslatedTables<M>
+      ? ResolveMembers<M, Omit<T, ShadowRelationKey<T, `${Id}_i18n`>>>
+    : ResolveMembers<M, T>;
 
 /** The model `client[K]` is typed against: the registered `withRelations`
  * model with every relation target resolved to its registered entry model.
@@ -408,16 +440,16 @@ export type ModelClient<
     // (specs/aggregates.md). `subscribe` discriminates the return type
     // (audit 2026-07 §4 point 2), same as findMany.
     groupBy: <
-      Q extends GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n> =
-        GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n>,
+      Q extends GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n> =
+        GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>,
     >(
       query:
         & Q
         & HavingByCheck<Model, Q>
         & { orderBy?: OrderByGroupBy<Model, Q['by'][number]> }
-        & Strict<Q, GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n>>,
+        & Strict<Q, GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>>,
     ) => Q['subscribe'] extends SubscribeKnob ? PaginatedResult<
-        GroupByQuery<Model, ScalarKey<Model>, Lang, HasI18n>,
+        GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>,
         GroupByResult<Model, Q>
       >
       : QueryPromise<GroupByResult<Model, Q>[]>;

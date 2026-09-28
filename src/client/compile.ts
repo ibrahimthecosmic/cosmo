@@ -29,6 +29,8 @@ import {
   showPath,
   showValue,
   softDeletePredicate,
+  undefinedFilter,
+  unorderable,
 } from './context.ts';
 import {
   columnOf,
@@ -44,6 +46,7 @@ import {
   compileFieldCondition,
   compileWhere,
   geoExpr,
+  isGeoJson,
   type RawBuilder,
   rawColumnRef,
   tsQuery,
@@ -294,10 +297,13 @@ export function selectionOf(
   }
   const omit = query.omit as Rec | undefined;
   for (const [prop, value] of Object.entries(omit ?? {})) {
-    if (value === undefined || typeof value === 'boolean') continue;
+    if (value === undefined) continue;
+    // An unknown key (`omit: { nope: true }`) passed in silence, while
+    // every other selection refuses one (B136).
+    columnOf(model, prop);
+    if (typeof value === 'boolean') continue;
     // `omit` is the one selection member whose value is a flag, not a pick:
     // anything but a boolean used to read as "keep it".
-    columnOf(model, prop);
     throw new CosmoError(
       `cosmo: ${model.key}: \`${
         showPath([...at, 'omit', prop])
@@ -1406,6 +1412,19 @@ export function orderDirOf(value: unknown, at: Path): {
     dir?: unknown;
     nulls?: unknown;
   };
+  // A key the shape does not have (`collate`) was dropped in silence, while
+  // every other closed key set refuses one (B136).
+  for (const key of Object.keys(input)) {
+    if (key === 'dir' || key === 'nulls' || input[key as 'dir'] === undefined) {
+      continue;
+    }
+    const near = nearestName(key, ['dir', 'nulls']);
+    throw new CosmoError(
+      `cosmo: \`${showPath(at)}\`: unknown order key '${key}'${
+        near === undefined ? '' : ` (did you mean '${near}'?)`
+      } — an order object takes dir and nulls`,
+    );
+  }
   if (input.dir !== 'asc' && input.dir !== 'desc') {
     throw new CosmoError(
       `cosmo: \`${
@@ -1426,6 +1445,44 @@ export function orderDirOf(value: unknown, at: Path): {
     );
   }
   return { dir: input.dir, nulls: input.nulls as 'first' | 'last' | undefined };
+}
+
+/** The direction of an order shape that takes no `nulls` (a distance, a
+ * rank, a CustomSql with arguments). It reached the statement unchecked, so
+ * a missing one was the text `undefined` in the SQL (B136). */
+function plainDirOf(value: unknown, at: Path): 'asc' | 'desc' {
+  if (value === 'asc' || value === 'desc') return value;
+  throw new CosmoError(
+    `cosmo: \`${showPath(at)}\` must be 'asc' or 'desc', got ${
+      showValue(value)
+    }`,
+  );
+}
+
+/** Refuse ordering or grouping (`what`) by a column Postgres cannot
+ * compare. */
+export function refuseUnorderable(
+  scope: Scope,
+  prop: string,
+  column: ColumnMeta,
+  at: Path,
+  what: 'order' | 'group',
+): void {
+  if (!unorderable(column)) return;
+  const pgType = column.pgType.replace(/\[\]$/, '');
+  throw new CosmoError(
+    `cosmo: \`${
+      showPath(at)
+    }\`: cannot ${what} by ${scope.model.key}.${prop} — Postgres has no ${
+      what === 'order' ? 'ordering' : 'equality'
+    } operator for ${column.pgType}${
+      pgType === 'json'
+        ? what === 'order'
+          ? ' (order by a path into it, `{ path, dir }`, or make the column jsonb)'
+          : ' (make the column jsonb)'
+        : ''
+    }`,
+  );
 }
 
 /** What a to-many relation's order object takes. */
@@ -1622,22 +1679,31 @@ export function buildOrder(
     if (family === 'geometry' || family === 'geography') {
       const { distanceFrom, dir } = value as {
         distanceFrom: Rec;
-        dir: 'asc' | 'desc';
+        dir: unknown;
       };
       const fromAt = [...at, prop, 'distanceFrom'];
+      const ref = operandRef(distanceFrom, fromAt, classOf(column)!);
+      if (ref === undefined && !isGeoJson(distanceFrom)) {
+        throw new CosmoError(
+          `cosmo: ${scope.model.key}: \`${
+            showPath(fromAt)
+          }\` expects a GeoJSON geometry, { type, coordinates }, got ${
+            showValue(distanceFrom)
+          }`,
+        );
+      }
       items.push({
         expr: sql`${colRef(ctx, scope, prop)} <-> ${
-          operandRef(distanceFrom, fromAt, classOf(column)!) ??
-            geoExpr(ctx, column, distanceFrom, fromAt)
+          ref ?? geoExpr(ctx, column, distanceFrom, fromAt)
         }`,
-        dir,
+        dir: plainDirOf(dir, [...at, prop, 'dir']),
       });
     } else if (family === 'vector') {
       // Distance ordering under the chosen metric
       // (specs/extensible-scalars.md); no nulls placement on this shape.
       const { distanceFrom, dir, metric } = value as {
         distanceFrom: unknown;
-        dir: 'asc' | 'desc';
+        dir: unknown;
         metric?: unknown;
       };
       const fromAt = [...at, prop, 'distanceFrom'];
@@ -1651,16 +1717,16 @@ export function buildOrder(
           fromAt,
           operandRef(distanceFrom, fromAt, classOf(column)!),
         ),
-        dir,
+        dir: plainDirOf(dir, [...at, prop, 'dir']),
       });
     } else if (family === 'tsvector') {
-      const { rank, dir } = value as { rank: string; dir: 'asc' | 'desc' };
+      const { rank, dir } = value as { rank: string; dir: unknown };
       const rankAt = [...at, prop, 'rank'];
       items.push({
         expr: sql`ts_rank(${colRef(ctx, scope, prop)}, ${
           tsQuery(ctx, column, rank, rankAt, operandRef(rank, rankAt, 'string'))
         })`,
-        dir,
+        dir: plainDirOf(dir, [...at, prop, 'dir']),
       });
     } else if (
       family === 'json' && typeof value === 'object' && value !== null &&
@@ -1680,12 +1746,13 @@ export function buildOrder(
       column.custom === 'sql' && typeof value === 'object' && value !== null &&
       'args' in (value as Rec)
     ) {
-      const { args, dir } = value as { args: unknown; dir: 'asc' | 'desc' };
+      const { args, dir } = value as { args: unknown; dir: unknown };
       items.push({
         expr: colRef(ctx, scope, prop, args, [...at, prop, 'args']),
-        dir,
+        dir: plainDirOf(dir, [...at, prop, 'dir']),
       });
     } else {
+      refuseUnorderable(scope, prop, column, [...at, prop], 'order');
       const { dir, nulls } = orderDirOf(value, [...at, prop]);
       items.push({ expr: colRef(ctx, scope, prop), dir, nulls });
     }
@@ -2185,9 +2252,12 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
       `${at}\`cursor\` must be an object, got ${showValue(cursor)}`,
     );
   }
-  const keys = Object.keys(cursor).filter((key) =>
-    (cursor as Rec)[key] !== undefined
-  );
+  const keys = Object.keys(cursor);
+  for (const key of keys) {
+    if ((cursor as Rec)[key] === undefined) {
+      undefinedFilter(model.key, ['cursor', key]);
+    }
+  }
   const pk = model.meta.primaryKey;
   if (
     keys.length !== pk.length || !pk.every((prop) => keys.includes(prop))

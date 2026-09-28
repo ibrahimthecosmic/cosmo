@@ -233,9 +233,14 @@ function reportRenames(
     return;
   }
   for (const { model, from, to } of relationRenames(previous, next)) {
+    // Named as pull knows it — the base interface and its table. The entry
+    // model that extends it may be called anything (`User` over
+    // `UsersBase`), so the note cannot name it (B137).
+    const { schema, table } = next.models[`${model}Base`];
     warn(
-      `cosmo pull: relation ${model}.${from} is now ${model}.${to} — ` +
-        `rename it in the entry file and wherever a query names it`,
+      `cosmo pull: relation ${model}Base.${from} is now ${model}Base.${to} ` +
+        `(table ${schema}.${table}) — rename it on the entry model and ` +
+        `wherever a query names it`,
     );
   }
 }

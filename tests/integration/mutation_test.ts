@@ -996,7 +996,7 @@ test('M3 mutations', async (t) => {
           );
           await assertThrows(
             () => client.comment.count({ where: { OR: ors(70_000) } }),
-            'Max number of parameters (65534) exceeded',
+            'cosmo: the statement binds more than 65,534 values',
             '70,000 OR entries',
           );
           await client.comment.deleteMany({
@@ -2333,13 +2333,23 @@ test('M3 mutations', async (t) => {
       });
 
       await t.step('edge sweeps: remaining payload/op shapes', async () => {
-        // undefined entries are skipped in payloads and unique wheres.
+        // undefined entries are skipped in payloads; a unique where refuses
+        // one (B132).
         await one(() =>
           client.profile.update({
-            where: { id: 1, nope: undefined },
+            where: { id: 1 },
             data: { bio: 'swept', image: undefined },
             select: { bio: true },
           })
+        );
+        await assertThrows(
+          () =>
+            client.profile.update({
+              where: { id: 1, nope: undefined },
+              data: { bio: 'unswept' },
+            }),
+          'cosmo: profile: `where.nope` is undefined',
+          'an undefined unique-where member',
         );
         // Date / bytes / range objects are replacements, never op objects.
         const stamped = await one(() =>

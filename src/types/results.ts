@@ -181,6 +181,14 @@ type RelationArg<Model, Key extends keyof Model, _Select, _Include> =
     : Key extends keyof _Include ? _Include[Key]
     : true;
 
+// The discriminator's value on one arm. An enum column extracts its own
+// member (see below); a plain `text` column (`taggable_type`, B134) has no
+// member to extract — `Extract<string, 'Article'>` is `never` — so the arm
+// takes the map key itself.
+type DiscValue<Column, Variant> = [Extract<Column, Variant>] extends [never]
+  ? Variant & Column
+  : Extract<Column, Variant>;
+
 type ApplyDiscriminatedRelation<Model, Key extends keyof Model, Base, Arg> =
   NonNullable<Model[Key]> extends BelongsToTag<
     unknown,
@@ -199,7 +207,7 @@ type ApplyDiscriminatedRelation<Model, Key extends keyof Model, Base, Arg> =
           // so extracting recovers the real, narrowable enum member.
           [Variant in keyof DiscMap]:
             & Omit<Base, DiscKey | Key>
-            & Record<DiscKey, Extract<Base[DiscKey], Variant>>
+            & Record<DiscKey, DiscValue<Base[DiscKey], Variant>>
             & Record<Key, ResolveRelation<DiscMap[Variant], Arg>>;
         }[keyof DiscMap]
       : Base

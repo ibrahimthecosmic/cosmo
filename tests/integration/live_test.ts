@@ -9,7 +9,7 @@ import process from 'node:process';
 import postgres from 'postgres';
 import { createClient, type QueryEvent } from '../../src/mod.ts';
 import { cacheOf } from '../../src/client/cache.ts';
-import { sameValue } from './asserts.ts';
+import { assertThrows, sameValue } from './asserts.ts';
 import {
   assert,
   assertContains,
@@ -1995,13 +1995,13 @@ test('M4 live queries', async (t) => {
         byDate.sub.destroy();
 
         // Extraction skips that still compile: relation blocks, OR blocks,
-        // undefined entries, shadow props, CustomSql, tsvector, json
+        // shadow props, CustomSql, tsvector, json
         // equality, object'd in-lists — all register broad, answer, die.
         for (
           const make of [
             () =>
               client.comment.count({
-                where: { User: { id: 1 }, content: undefined },
+                where: { User: { id: 1 } },
                 subscribe: true,
               }),
             () =>
@@ -2091,18 +2091,24 @@ test('M4 live queries', async (t) => {
                 where: { status: { in: [{ bad: 1 } as never] } },
                 subscribe: true,
               }),
-            () =>
-              client.user.count({
-                where: { createdAt: { eq: 'not a date' } },
-                withDeleted: true,
-                subscribe: true,
-              }),
           ]
         ) {
           const w = watch(make());
           await w.seen('error');
           w.sub.destroy();
         }
+        // A date the driver cannot bind is refused before any subscription
+        // exists (B136), where it used to register and then error.
+        await assertThrows(
+          () =>
+            client.user.count({
+              where: { createdAt: { eq: 'not a date' } },
+              withDeleted: true,
+              subscribe: true,
+            }),
+          '`where.createdAt.eq` expects a Date or a date string',
+          'an unbindable date',
+        );
 
         // Non-identity predicates stay candidates through updates AND
         // deletes (the delivered images cannot disprove them).

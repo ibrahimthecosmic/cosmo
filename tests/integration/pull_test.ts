@@ -245,7 +245,7 @@ export type Models = { profiles: ModelEntry<Profiles> };
       assert(again.code === 0, `re-pull failed: ${again.err}`);
       assertContains(
         again.err,
-        'cosmo pull: relation Users.Profiles is now Users.Profile — rename it in the entry file and wherever a query names it',
+        'cosmo pull: relation UsersBase.Profiles is now UsersBase.Profile (table public.users) — rename it on the entry model and wherever a query names it',
       );
       // An unreadable previous cache is no reason to stop.
       writeFileSync(cachePath, '{ not json');

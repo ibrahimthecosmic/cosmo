@@ -16,11 +16,13 @@ import {
   constant,
   type Ctx,
   FALSE,
+  filterDepth,
   foldLogic,
   i18nLateral,
   joinFragments,
   langParam,
   markLang,
+  nearestName,
   negateTerm,
   param,
   type Path,
@@ -33,6 +35,8 @@ import {
   softDeletePredicate,
   type Term,
   termClause,
+  undefinedFilter,
+  unorderable,
 } from './context.ts';
 import { columnOf } from './schema.ts';
 import { recordAllColumns } from './footprint.ts';
@@ -249,16 +253,55 @@ function inList(
   };
 }
 
+/** A plain value against a scalar column, checked for what the driver does
+ * with it. A JS boolean or Date binds typed (bool, timestamptz), so against
+ * any other family it was a raw `42883` "operator does not exist: integer =
+ * boolean"; a date value the driver cannot parse was a `RangeError` from
+ * inside its serializer (B136). Both break in binding, before Postgres
+ * judges anything, so they are shapes, not values (specs/errors.md). */
+function scalarValue(env: OpEnv, value: unknown, at: Path): unknown {
+  const family = env.column.decode;
+  // A JSON leaf compares through its mode's cast (`#>> '{}'`, `::boolean`),
+  // not the column's family: the mode's roster already typed its value.
+  if (family === 'json') return value;
+  if (family === 'date') {
+    const date = value instanceof Date
+      ? value
+      : typeof value === 'string' || typeof value === 'number'
+      ? new Date(value)
+      : undefined;
+    if (date === undefined || Number.isNaN(date.getTime())) {
+      refuse(env, at, 'a Date or a date string', value);
+    }
+  } else if (
+    (typeof value === 'boolean' && family !== 'boolean') ||
+    value instanceof Date
+  ) {
+    const name = family.replace(/:.*/, '');
+    refuse(
+      env,
+      at,
+      `${/^[aeio]/.test(name) ? 'an' : 'a'} ${name} value`,
+      value,
+    );
+  }
+  return value;
+}
+
 const identityOps: Roster = {
   eq: (env, value, at) => {
     const ref = refAt(env, value, at, 'equality');
     if (ref !== undefined) return equalRef(env, ref, false);
-    return env.ctx.sql`${env.expr} = ${param(env.ctx, at, value)}`;
+    return env.ctx.sql`${env.expr} = ${
+      param(env.ctx, at, scalarValue(env, value, at))
+    }`;
   },
   neq: (env, value, at) => {
     const ref = refAt(env, value, at, 'equality');
     if (ref !== undefined) return equalRef(env, ref, true);
-    return env.ctx.sql`${env.expr} <> ${param(env.ctx, at, value)}`;
+    return env.ctx.sql`${env.expr} <> ${
+      param(env.ctx, at, scalarValue(env, value, at))
+    }`;
   },
   in: inList(false),
   notIn: inList(true),
@@ -269,7 +312,11 @@ function compareOp(
   build: (env: OpEnv, operand: Fragment) => Fragment,
 ): OpBuilder {
   return (env, value, at) =>
-    build(env, refAt(env, value, at)?.expr ?? param(env.ctx, at, value));
+    build(
+      env,
+      refAt(env, value, at)?.expr ??
+        param(env.ctx, at, scalarValue(env, value, at)),
+    );
 }
 
 const compareOps: Roster = {
@@ -470,7 +517,7 @@ function distanceOf(env: OpEnv, distance: unknown, at: Path): Fragment {
 
 const vectorOps: Roster = {
   dWithin: (env, value, at) => {
-    operandsObject(env, value, at);
+    withinOperands(env, value, at);
     const { from, distance, metric } = value as {
       from: unknown;
       distance: unknown;
@@ -525,8 +572,31 @@ export function geoExpr(
 /** A geo operand: a GeoJSON value, or a column of the subject's class
  * (the same family and SRID), uncast. */
 function geoOperand(env: OpEnv, value: unknown, at: Path): Fragment {
-  return refAt(env, value, at)?.expr ??
-    geoExpr(env.ctx, env.column, value, at);
+  const ref = refAt(env, value, at)?.expr;
+  if (ref !== undefined) return ref;
+  if (!isGeoJson(value)) {
+    refuse(env, at, 'a GeoJSON geometry, { type, coordinates }', value);
+  }
+  return geoExpr(env.ctx, env.column, value, at);
+}
+
+/** The shape `geoExpr` compiles: an object naming its GeoJSON `type`. */
+export function isGeoJson(value: unknown): boolean {
+  return typeof value === 'object' && value !== null &&
+    typeof (value as { type?: unknown }).type === 'string';
+}
+
+/** `dWithin`'s value: both operands present. A misspelt one (`geometry`
+ * for `from`) died destructuring inside the GeoJSON helper (B136). */
+function withinOperands(env: OpEnv, value: unknown, at: Path): void {
+  operandsObject(env, value, at);
+  if (
+    typeof value !== 'object' || value === null ||
+    (value as { from?: unknown }).from === undefined ||
+    (value as { distance?: unknown }).distance === undefined
+  ) {
+    refuse(env, at, '{ from, distance }', value);
+  }
 }
 
 function geoFn(name: string): OpBuilder {
@@ -538,7 +608,7 @@ function geoFn(name: string): OpBuilder {
 
 const geographyOps: Roster = {
   dWithin: (env, value, at) => {
-    operandsObject(env, value, at);
+    withinOperands(env, value, at);
     const { from, distance } = value as { from: unknown; distance: unknown };
     return env.ctx.sql`ST_DWithin(${env.expr}, ${
       geoOperand(env, from, [...at, 'from'])
@@ -583,7 +653,27 @@ export function rangeLiteral(value: unknown): string {
   return `${bounds[0]}${lower},${upper}${bounds[1]}`;
 }
 
+/** A range value is `{ lower, upper, bounds? }` or `{ empty: true }`. A
+ * string (`'[1,2)'`, the Postgres text form) read as bounds object and bound
+ * the text `undefined` for each bound (B136). */
+function isRangeValue(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const range = value as { empty?: unknown; lower?: unknown; upper?: unknown };
+  return range.empty === true ||
+    (range.lower !== undefined && range.upper !== undefined);
+}
+
 function rangeValue(env: OpEnv, value: unknown, at: Path): Fragment {
+  if (!isRangeValue(value)) {
+    refuse(
+      env,
+      at,
+      'a range, { lower, upper, bounds? } (null for an unbounded side) or { empty: true }',
+      value,
+    );
+  }
   return env.ctx.sql`${param(env.ctx, at, value, { transform: rangeLiteral })}${
     env.ctx.sql.unsafe(`::${env.column.pgType}`)
   }`;
@@ -808,6 +898,9 @@ function jsonPredicate(
   at: Path,
 ): Fragment {
   const { sql } = env.ctx;
+  // A document filter nests through here, not through `jsonOpsTerm`.
+  filterDepth(env.model, at);
+  if (condition === undefined) undefinedFilter(env.model, at);
   if (typeof condition === 'boolean') {
     // A boolean leaf's condition IS the expected value (JsonFilter<'boolean'>).
     return sql`(${jsonExpr} #>> '{}')::boolean = ${
@@ -854,6 +947,12 @@ function jsonPredicate(
       booleanOps,
       cond,
     );
+  }
+  // The scalar modes above refuse an undefined operator in `opsTerm`; the
+  // document modes read theirs by name, so an undefined one would be
+  // skipped (B132).
+  for (const [key, value] of Object.entries(cond)) {
+    if (value === undefined) undefinedFilter(env.model, [...at, key]);
   }
   const json = jsonParam(env.ctx);
   const preds: Fragment[] = [];
@@ -948,13 +1047,16 @@ function jsonOpsTerm(
   inheritedAs?: JsonMode,
 ): Term {
   const { sql } = env.ctx;
+  filterDepth(env.model, env.at);
   const jsonExpr = sql`(${env.expr})::jsonb`;
   // Logical closers restate operators for the same column, so the column's
   // `as` reaches them by inheritance (only the outermost object carries it).
   const as = (cond.as as JsonMode | undefined) ?? inheritedAs;
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(cond)) {
-    if (value === undefined || key === 'as') continue;
+    if (key === 'as' && value === undefined) continue;
+    if (value === undefined) undefinedFilter(env.model, [...env.at, key]);
+    if (key === 'as') continue;
     if (key === 'where') {
       terms.push(jsonPredicate(env, jsonExpr, value, as, [...env.at, 'where']));
     } else if (key === 'isNull') {
@@ -1126,9 +1228,12 @@ function opsTerm(
   cond: Record<string, unknown>,
 ): Term {
   const { sql } = env.ctx;
+  filterDepth(env.model, env.at);
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(cond)) {
-    if (value === undefined || key === 'args') continue;
+    // `args` is a CustomSql column's arguments, read by the caller.
+    if (key === 'args') continue;
+    if (value === undefined) undefinedFilter(env.model, [...env.at, key]);
     if (key === 'isNull') {
       // Anything but `true` used to mean "not null", so `isNull: 'yes'`
       // filtered the opposite way (specs/scalars.md: the operator is a
@@ -1165,13 +1270,30 @@ function opsTerm(
           key,
           value,
           (entry, at) =>
-            opsTerm({ ...env, at }, roster, entry as Record<string, unknown>),
+            entry === undefined ? undefinedFilter(env.model, at) : opsTerm(
+              { ...env, at },
+              roster,
+              entry as Record<string, unknown>,
+            ),
         ),
       ));
     } else {
       const builder = roster[key];
       if (builder === undefined) {
-        throw new CosmoError(`cosmo: unknown operator '${key}'`);
+        const near = nearestName(key, [
+          ...Object.keys(roster),
+          'isNull',
+          'NOT',
+          'AND',
+          'OR',
+        ]);
+        throw new CosmoError(
+          `cosmo: ${env.model}: \`${
+            showPath([...env.at, key])
+          }\`: unknown operator '${key}'${
+            near === undefined ? '' : ` (did you mean '${near}'?)`
+          }`,
+        );
       }
       terms.push(builder(env, value, [...env.at, key]));
     }
@@ -1214,6 +1336,14 @@ function valueConditionTerm(
 ): Term {
   const env: OpEnv = { ctx, expr, column, at, model, refs };
   if (condition === null) return ctx.sql`${expr} is null`;
+  if (Array.isArray(condition) && column.decode !== 'json') {
+    // Read as an operator object, `[1, 2]` was "unknown operator '0'" (B136).
+    throw new CosmoError(
+      `cosmo: ${model}: \`${
+        showPath(at)
+      }\` is an array — a condition is a value or an operator object; \`{ in: [...] }\` matches any of several values`,
+    );
+  }
   if (
     typeof condition !== 'object' || condition instanceof Date ||
     condition instanceof Uint8Array
@@ -1348,11 +1478,18 @@ function minMaxOnly(
   block: ColumnAggregate,
   column: ColumnMeta,
 ): void {
-  if (MIN_MAX_AGG.has(column.decode) || column.decode.startsWith('enum:')) {
+  // An opaque column is the database's judgement, except the built-in
+  // types known to have no ordering (min(xml) is a raw 42883, B135).
+  if (
+    (MIN_MAX_AGG.has(column.decode) && !unorderable(column)) ||
+    column.decode.startsWith('enum:')
+  ) {
     return;
   }
   throw new CosmoError(
-    `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a column Postgres can order — it is ${column.decode} (specs/relation-aggregates.md)`,
+    `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a column Postgres can order — it is ${
+      column.decode === 'opaque' ? column.pgType : column.decode
+    } (specs/relation-aggregates.md)`,
   );
 }
 
@@ -1454,14 +1591,14 @@ function splitRows(
   return { rows: { where, withDeleted, onlyDeleted }, condition };
 }
 
-/** A condition that compares nothing: an operator object with no defined
- * operator (`{}`, or only a rows clause). It compiles to no predicate, as an
- * empty `where` does. */
+/** A condition that compares nothing: an operator object with no operator
+ * (`{}`, or only a rows clause). It compiles to no predicate, as an empty
+ * `where` does. An `undefined` operator is not "nothing": it reaches the
+ * operator compiler, which refuses it (B132). */
 function comparesNothing(condition: unknown): boolean {
   return typeof condition === 'object' && condition !== null &&
     !(condition instanceof Date) && !(condition instanceof Uint8Array) &&
-    refKeyOf(condition) === undefined &&
-    Object.values(condition).every((entry) => entry === undefined);
+    refKeyOf(condition) === undefined && Object.keys(condition).length === 0;
 }
 
 /** One scalar subquery over a list relation's rows, `select` in its select
@@ -1576,8 +1713,8 @@ function aggregateRelation(
   }
   const preds: Term[] = [];
   for (const [name, entry] of Object.entries(value)) {
-    if (entry === undefined) continue;
     const entryAt = [...at, name];
+    if (entry === undefined) undefinedFilter(scope.model.key, entryAt);
     const { rows, condition } = splitRows(entry);
     if (comparesNothing(condition)) continue;
     preds.push(aggregateTerm(ctx, scope, relation, rows, entryAt, (target) => {
@@ -1676,8 +1813,8 @@ function relationPredicate(
         value as Record<string, Record<string, unknown>>,
       )
     ) {
-      if (inner === undefined) continue;
       const innerAt = [...at, key];
+      if (inner === undefined) undefinedFilter(scope.model.key, innerAt);
       if (key === 'some') {
         preds.push(
           existsRelation(ctx, scope, relation, relation.target, inner, innerAt),
@@ -1763,9 +1900,10 @@ function whereTerm(
   at: Path,
 ): Term {
   if (where === undefined) return undefined;
+  filterDepth(scope.model.key, at);
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(where)) {
-    if (value === undefined) continue;
+    if (value === undefined) undefinedFilter(scope.model.key, [...at, key]);
     if (key === 'AND' || key === 'OR') {
       terms.push(foldLogic(
         ctx,
@@ -1775,7 +1913,14 @@ function whereTerm(
           key,
           value,
           (entry, entryAt) =>
-            whereTerm(ctx, scope, entry as Record<string, unknown>, entryAt),
+            entry === undefined
+              ? undefinedFilter(scope.model.key, entryAt)
+              : whereTerm(
+                ctx,
+                scope,
+                entry as Record<string, unknown>,
+                entryAt,
+              ),
         ),
       ));
     } else if (key === 'NOT') {

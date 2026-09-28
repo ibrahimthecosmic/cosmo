@@ -7,6 +7,7 @@
 // no member ever holds references into another member's emitted objects
 // (participants decode without mutating the rows and copy the object
 // carriers they would otherwise share).
+import { MAX_FILTER_DEPTH } from './context.ts';
 import { defaultProjected, type RuntimeModel } from './schema.ts';
 import type { Snapshot } from './snapshot.ts';
 
@@ -31,15 +32,31 @@ const EXACT_KINDS: ReadonlySet<string> = new Set([
 // ---------------------- canonical serialization ----------------------
 
 /** Total, deterministic serialization of a query value: sorted object keys,
- * arrays in order, tagged Date/BigInt/Uint8Array, undefined object entries
- * skipped. Returns undefined for values with no reliable canonical form —
- * the subscription is then unshareable: a group of one, never a wrong
- * group. */
-export function canonical(value: unknown): string | undefined {
-  return canon(value, new Set());
+ * arrays in order, tagged Date/BigInt/Uint8Array. Returns undefined for
+ * values with no reliable canonical form — the subscription is then
+ * unshareable: a group of one, never a wrong group. An `undefined` object
+ * entry is skipped (a payload's absent member), or with `keepUndefined`
+ * kept as `u`: a query's filter refuses one (B132), and a key that dropped
+ * it would put `{ where: { id: undefined } }` in the `{ where: {} }` group —
+ * every row — without compiling it. */
+export function canonical(
+  value: unknown,
+  keepUndefined = false,
+): string | undefined {
+  return canon(value, new Set(), keepUndefined, 0);
 }
 
-function canon(value: unknown, seen: Set<object>): string | undefined {
+/** Past any filter's depth cap a query has no canonical form: a group of
+ * one, whose compile refuses it by name (context.ts#filterDepth) instead
+ * of this walk overflowing the stack first (B136). */
+const CANON_DEPTH = MAX_FILTER_DEPTH + 16;
+
+function canon(
+  value: unknown,
+  seen: Set<object>,
+  keepUndefined: boolean,
+  depth: number,
+): string | undefined {
   if (value === null) return 'null';
   switch (typeof value) {
     case 'string':
@@ -51,7 +68,7 @@ function canon(value: unknown, seen: Set<object>): string | undefined {
     case 'bigint':
       return `big:${value}`;
     case 'undefined':
-      // Only reachable inside arrays — object entries skip undefined.
+      // An array element, or a kept object entry.
       return 'u';
     case 'object':
       break;
@@ -64,6 +81,7 @@ function canon(value: unknown, seen: Set<object>): string | undefined {
   }
   const object = value as object;
   if (object instanceof Date) return `date:${object.getTime()}`;
+  if (depth > CANON_DEPTH) return undefined;
   if (object instanceof Uint8Array) {
     let hex = 'bytes:';
     for (const byte of object) hex += byte.toString(16).padStart(2, '0');
@@ -80,7 +98,7 @@ function canon(value: unknown, seen: Set<object>): string | undefined {
     const parts: string[] = [];
     out = '[]';
     for (const element of object) {
-      const part = canon(element, seen);
+      const part = canon(element, seen, keepUndefined, depth + 1);
       if (part === undefined) {
         out = undefined;
         break;
@@ -93,8 +111,8 @@ function canon(value: unknown, seen: Set<object>): string | undefined {
     out = '';
     for (const key of Object.keys(object as Rec).sort()) {
       const entry = (object as Rec)[key];
-      if (entry === undefined) continue;
-      const part = canon(entry, seen);
+      if (entry === undefined && !keepUndefined) continue;
+      const part = canon(entry, seen, keepUndefined, depth + 1);
       if (part === undefined) {
         out = undefined;
         break;
@@ -329,7 +347,9 @@ export function shareKey(
 ): string | undefined {
   const rest: Rec = {};
   for (const [key, value] of Object.entries(query)) {
-    if (key === 'subscribe') continue;
+    // A top-level option left `undefined` is absent, as in the statement
+    // cache's key; below it, `undefined` is part of the query (canonical).
+    if (value === undefined || key === 'subscribe') continue;
     // `signal` is the subscription's own lifetime, not part of the query
     // two members would share (specs/cancellation.md): an AbortSignal has
     // no own enumerable members, so leaving it in would key every
@@ -339,7 +359,7 @@ export function shareKey(
     if (scope.mode === 'union' && PROJECTION_KEYS.has(key)) continue;
     rest[key] = value;
   }
-  const body = canonical(rest);
+  const body = canonical(rest, true);
   if (body === undefined) return undefined;
   return `${model.key}|${kind}|${scope.mode}|${body}`;
 }

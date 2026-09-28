@@ -205,7 +205,10 @@ what lets a drift error resolve the alias the server names. Transactions map the
 rejection of `BEGIN`/`COMMIT` too (a serialization failure is raised at `COMMIT`
 under `serializable`), so a `ConcurrencyError` reaches the caller of
 `$transaction` whichever statement raised it. `mapError` returns anything that
-is not a `PostgresError` of a listed class unchanged.
+is not a `PostgresError` of a listed class unchanged. One driver error maps too:
+`MAX_PARAMETERS_EXCEEDED`, raised binding a statement of more than 65,534 values
+(the protocol's limit), becomes a `CosmoError` pointing a long `OR` of
+equalities at `in`, which binds any number of values as one array (B136).
 
 ### Input the database never sees
 
@@ -216,25 +219,28 @@ its values.
 
 Cosmo refuses, at the edge, before any SQL exists:
 
-| What                        | Rule                                                                                       | Spec                       |
-| --------------------------- | ------------------------------------------------------------------------------------------ | -------------------------- |
-| the client's own options    | a plain object; every key set closed at every depth; `connection` one of its three forms   | `metadata.md`              |
-| a connection URL            | `postgres://` or `postgresql://` — described in the refusal, never repeated                | `metadata.md`              |
-| the publication name        | lowercase letters, digits and underscores, 1–63 characters, from the option or artifact    | `subscriptions.md`         |
-| the metadata artifact       | the members the client reads are there, are their kind, and name declared columns          | `metadata.md`              |
-| `$transaction`'s arguments  | a callback, an array or an options object; the options closed; the level one of three      | `transactions.md`          |
-| the query object itself     | a plain object; its top-level keys are the verb's own, closed, with a did-you-mean         | `query-compilation.md`     |
-| each member's container     | `where` an object, `by`/`distinct` arrays, `withDeleted` a boolean, `lang` a non-empty tag | `query-compilation.md`     |
-| a verb's required members   | `data`, `where`, `create`/`update`, `by`, `lang` — and `where` on the bulk verbs           | `mutations.md`             |
-| the pagination window       | `page`/`pageSize`/`skip` whole numbers in range; the two modes stay alternatives           | `pagination.md`            |
-| the cursor                  | exactly the primary key, plain values, with an `orderBy`                                   | `pagination.md`            |
-| a selection                 | `true` or an argument object; `select` alone; an embed's keys its kind's own               | `query-compilation.md`     |
-| an operator's value shape   | `in` an array, the LIKE family strings, `isNull` a boolean, `$sql` a builder               | `scalars.md`, `raw-sql.md` |
-| a logical block             | `NOT` one condition object, never an array (B109)                                          | `query-compilation.md`     |
-| an update op object         | known keys for the family, at least one, `patch` a list of `{ path: '.…', value }`         | `mutation-payloads.md`     |
-| a relation op               | an object of the ops its kind takes in the verb, at least one, each in its container       | `query-compilation.md`     |
-| a written value's container | a list column takes a list; a scalar column does not take an object                        | `mutation-payloads.md`     |
-| an aggregate's column       | `_sum`/`_avg` numeric; `having`/`orderBy` inside `by`                                      | `aggregates.md`            |
+| What                        | Rule                                                                                                                                                         | Spec                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| the client's own options    | a plain object; every key set closed at every depth; `connection` one of its three forms                                                                     | `metadata.md`                                         |
+| a connection URL            | `postgres://` or `postgresql://` — described in the refusal, never repeated                                                                                  | `metadata.md`                                         |
+| the publication name        | lowercase letters, digits and underscores, 1–63 characters, from the option or artifact                                                                      | `subscriptions.md`                                    |
+| the metadata artifact       | the members the client reads are there, are their kind, and name declared columns                                                                            | `metadata.md`                                         |
+| `$transaction`'s arguments  | a callback, an array or an options object; the options closed; the level one of three                                                                        | `transactions.md`                                     |
+| the query object itself     | a plain object; its top-level keys are the verb's own, closed, with a did-you-mean                                                                           | `query-compilation.md`                                |
+| each member's container     | `where` an object, `by`/`distinct` arrays, `withDeleted` a boolean, `lang` a non-empty tag                                                                   | `query-compilation.md`                                |
+| a verb's required members   | `data`, `where`, `create`/`update`, `by`, `lang` — and `where` on the bulk verbs                                                                             | `mutations.md`                                        |
+| the pagination window       | `page`/`pageSize`/`skip` whole numbers in range; the two modes stay alternatives                                                                             | `pagination.md`                                       |
+| the cursor                  | exactly the primary key, plain values, with an `orderBy`                                                                                                     | `pagination.md`                                       |
+| a selection                 | `true` or an argument object; `select` alone; an embed's keys its kind's own; `omit` keys columns                                                            | `query-compilation.md`                                |
+| an operator's value shape   | `in` an array, the LIKE family strings, `isNull` a boolean, `$sql` a builder, a range `{ lower, upper }`, a GeoJSON geometry, `dWithin` `{ from, distance }` | `scalars.md`, `raw-sql.md`, `ranges.md`, `postgis.md` |
+| a logical block             | `NOT` one condition object, never an array (B109); at most 256 path segments deep (B136)                                                                     | `query-compilation.md`                                |
+| an undefined filter value   | refused at any depth of a filter, never read as "no condition" (B132)                                                                                        | `query-compilation.md`                                |
+| a filter value's JS type    | a boolean only against a boolean column, a Date only against a date one, a date string the driver can parse, never an array in place of a condition (B136)   | `scalars.md`                                          |
+| an order key                | `dir` on every shape; an order object's keys closed; no order or group by a type Postgres cannot compare (json, xml, geometric; B135)                        | `query-compilation.md`                                |
+| an update op object         | known keys for the family, at least one, `patch` a list of `{ path: '.…', value }`                                                                           | `mutation-payloads.md`                                |
+| a relation op               | an object of the ops its kind takes in the verb, at least one, each in its container                                                                         | `query-compilation.md`                                |
+| a written value's container | a list column takes a list; a scalar column does not take an object                                                                                          | `mutation-payloads.md`                                |
+| an aggregate's column       | `_sum`/`_avg` numeric; `having`/`orderBy` inside `by`                                                                                                        | `aggregates.md`                                       |
 
 Cosmo does not judge, and passes to Postgres:
 

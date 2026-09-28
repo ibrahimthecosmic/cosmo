@@ -103,11 +103,14 @@ export function generate(options: GenerateOptions): number {
     ]);
   }
   if (options.check) {
-    const stale = outputs.find(([path, text]) => readCurrent(path) !== text);
-    if (stale !== undefined) {
-      const [, , shown] = stale;
+    for (const [path, text, shown] of outputs) {
+      const current = readCurrent(path);
+      if (current === text) continue;
+      // A file that is not there is missing, not stale (B137).
       options.log(
-        `cosmo generate --check: ${shown} is stale — re-run \`cosmo generate\``,
+        current === undefined
+          ? `cosmo generate --check: ${shown} does not exist yet — run \`cosmo generate\``
+          : `cosmo generate --check: ${shown} is stale — re-run \`cosmo generate\``,
       );
       return 1;
     }

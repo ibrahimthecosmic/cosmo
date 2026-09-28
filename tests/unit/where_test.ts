@@ -192,7 +192,6 @@ test('where: logical blocks fold by boolean algebra', () => {
       [{ AND: [] }, 'AND []'],
       [{ AND: [{}] }, 'AND [{}]'],
       [{ OR: [{}, { name: 'a' }] }, 'OR with an empty entry'],
-      [{ OR: [{ name: undefined }, { name: 'a' }] }, 'OR with an undefined'],
       [{ NOT: { OR: [] } }, 'NOT of false'],
       [{ OR: { AND: [] } }, 'OR over one true object'],
     ] as [Rec, string][]
@@ -222,6 +221,66 @@ test('where: logical blocks fold by boolean algebra', () => {
     ['a'],
     'a true part drops out of an AND',
   );
+});
+
+// B132: an `undefined` value anywhere a filter is read is refused by path.
+// It used to drop the condition, so an unset variable widened the filter to
+// every row; `{}` stays the spelling of "no condition".
+test('where: an undefined filter value is refused, at any depth', () => {
+  const refused = (where: Rec, path: string, owner = 'user') =>
+    assertThrowsMessage(
+      () => whereSql('user', where),
+      `cosmo: ${owner}: \`${path}\` is undefined — a filter refuses an undefined value`,
+      path,
+    );
+  refused({ name: undefined }, 'where.name');
+  refused({ name: 'a', age: undefined }, 'where.age');
+  refused({ OR: [{ name: undefined }, { name: 'a' }] }, 'where.OR[0].name');
+  refused({ OR: [undefined, { name: 'a' }] }, 'where.OR[0]');
+  refused({ AND: undefined }, 'where.AND');
+  refused({ NOT: undefined }, 'where.NOT');
+  refused({ NOT: { name: undefined } }, 'where.NOT.name');
+  refused({ name: { equals: undefined } }, 'where.name.equals');
+  refused(
+    { name: { contains: 'a', startsWith: undefined } },
+    'where.name.startsWith',
+  );
+  refused({ name: { NOT: { eq: undefined } } }, 'where.name.NOT.eq');
+  refused({ name: { OR: [undefined] } }, 'where.name.OR[0]');
+  refused({ posts: undefined }, 'where.posts');
+  refused({ posts: { some: undefined } }, 'where.posts.some');
+  refused(
+    { posts: { some: { title: undefined } } },
+    'where.posts.some.title',
+    'post',
+  );
+  refused({ posts: { _count: { gt: undefined } } }, 'where.posts._count.gt');
+  // The query's own `where` is an option, and stays optional.
+  assertEq(
+    compileWhere(ctx(), newScope(ctx(), model('user')), undefined, ['where']),
+    undefined,
+    'no where',
+  );
+});
+
+test('where: a filter nested past the depth cap is refused by name (B136)', () => {
+  let where: Rec = { name: 'a' };
+  for (let level = 0; level < 200; level++) where = { AND: [where] };
+  assertThrowsMessage(
+    () => whereSql('user', where),
+    'cosmo: user: `where.AND[0].AND[0].AND…` nests deeper than 256 keys',
+    'AND nesting',
+  );
+  let ops: Rec = { eq: 'a' };
+  for (let level = 0; level < 300; level++) ops = { NOT: ops };
+  assertThrowsMessage(
+    () => whereSql('user', { name: ops }),
+    'nests deeper than 256 keys',
+    'operator NOT nesting',
+  );
+  let shallow: Rec = { name: 'a' };
+  for (let level = 0; level < 100; level++) shallow = { AND: [shallow] };
+  whereSql('user', shallow); // 201 segments: under the cap
 });
 
 test('where: operator-level logical blocks follow the same algebra', () => {
