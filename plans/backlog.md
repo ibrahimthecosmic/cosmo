@@ -108,12 +108,9 @@ B145, B146 (a timestamp filter built from a read value now matches), B148
 behaviour. Ship them in v0.13.0 beside B117 and B120–B144, with one upgrading
 note each. v0.13.0 has not been cut.
 
-**Status 2026-09-28: all six BUILT** on branch `backlog-b145-b150` (each item's
-"Built" bullet has the departures). The driver fork's v3.8.5 is committed and
-tagged in `../postgres` but **not pushed**: `package.json` still pins `#v3.8.4`
-until the tag is on GitHub, and the gate ran against the v3.8.5 sources overlaid
-into `node_modules`. After the push: pin `#v3.8.5`, `pnpm install`, and re-run
-the gate.
+**Status 2026-09-29: all six BUILT** and merged (`e039d69`; each item's "Built"
+bullet has the departures). The driver fork's v3.8.5 is pushed and tagged, and
+`package.json` pins `#v3.8.5`.
 
 ### B145 — a typmod in a parameter cast rounds or truncates the value: `in` / `notIn` match rows the value does not equal, and writes silently shorten strings
 
@@ -325,12 +322,12 @@ the gate.
     step with the `multi` and `lowerbound` rows (read, include, copy).
 - **Repro:** `probe/values/batch2.ts` (the `lists` rows `multi` and
   `lowerbound`).
-- **Built 2026-09-28**. Fork v3.8.5 (`b2f8e17`, tag `v3.8.5`, NOT pushed — see
-  the section status) strips the `[l:u]=` prefix in `types.js#arrayParser` (an
-  ordinary array's text can never match: its elements quote `{`).
-  `decode.ts#listDecoder` recurses; `where.ts#arrayLiteral` renders nested
-  lists; `intake.ts#raggedAt` names the first element out of the rectangle,
-  refused in writes (`payload.ts#checkElements`) and list operators
+- **Built 2026-09-28**. Fork v3.8.5 (`b2f8e17`, tag `v3.8.5`) strips the
+  `[l:u]=` prefix in `types.js#arrayParser` (an ordinary array's text can never
+  match: its elements quote `{`). `decode.ts#listDecoder` recurses;
+  `where.ts#arrayLiteral` renders nested lists; `intake.ts#raggedAt` names the
+  first element out of the rectangle, refused in writes
+  (`payload.ts#checkElements`) and list operators
   (`checkedElements(…, nested)`); an `in` list still takes scalars only.
   `timestamptz[]` is pulled as Opaque today, so it is outside this item.
 
