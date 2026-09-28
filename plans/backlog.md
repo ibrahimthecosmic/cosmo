@@ -10,6 +10,372 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## The server's settings, poolers and roles, resource bounds (assessment 2026-09-28, third round)
+
+B132–B137 emptied the list, so this round aimed at what every earlier round took
+from its environment. Every suite ran against one Postgres with default settings
+(`TimeZone=UTC`, `DateStyle=ISO`, hex bytea, `public` first on the path),
+connected directly, as a superuser. The probes live in the git-excluded `probe/`
+directory (scratch databases `cosmo_probe_set_*`, role `cosmo_probe_app`) until
+these items land. Each item carries its own repro.
+
+1. **Non-default server settings.** The e2e fixture and seed in a fresh database
+   per variant, each with one `ALTER DATABASE … SET`: `TimeZone` (+05:45 and
+   −03:30), `DateStyle` (`SQL, DMY`, `German`, `Postgres, MDY`, `ISO, DMY`),
+   `IntervalStyle` (three), `bytea_output=escape`, `extra_float_digits` (0 and
+   −3), `search_path` (`auth, public` and empty),
+   `default_transaction_isolation=serializable` and
+   `standard_conforming_strings=off`. Each variant ran the same battery: every
+   model's default read, aggregates, `groupBy`, a filter built from every value
+   just read, a copy of a row written back, and nine live queries under raw-SQL
+   writes, compared with a fresh read. About 184 checks per variant, diffed
+   against the default-settings run. Filed **B138**, **B140**, **B142**.
+2. **Poolers and a least-privileged role.** PgBouncer 1.25 in transaction mode,
+   once with `max_prepared_statements = 0` and once with 200. A concurrent
+   workload ran through each (reads, both `$transaction` forms, `$raw`,
+   streams): 20 at a time, 30 rounds. Then live queries through the pooler. An
+   app role with only DML grants, one table revoked and one column-level grant
+   ran `pull`, `subscription-setup`, `migrate`, reads, writes and a subscribe.
+   Filed **B143**.
+3. **Resource bounds.** A 300,000-row table: memory retained while streaming
+   (with a slow consumer), cursor release after a `break`, a throw and an abort,
+   and inside a `$transaction`. Then the live engine under one transaction that
+   inserts, updates and deletes 300,000–600,000 rows. Last, a 60 MB jsonb row
+   through create, read and a live query.
+4. **Wrong-type values, by family** (a by-product of 1). A boolean filter given
+   `'true'`, `NaN` and `±Infinity` in a float column, and a sweep of object,
+   array, boolean, bigint, `NaN`, function and junk-string values over 18
+   columns in filters and writes. Filed **B139**, **B141**, **B144**.
+
+What holds: `serializable` as the default isolation, `DateStyle=ISO, DMY`,
+`standard_conforming_strings=off` and `search_path=auth, public` for everything
+outside B142 all matched the default run. The artifact `pull` emits does not
+depend on the session's `search_path`. Live results agreed with fresh reads in
+every variant outside B140's formats, including both TimeZones. Through
+PgBouncer with prepared-statement support, or with `prepare: false` (an
+instance, or `?prepare=false` on the URL), 600 of 600 operations succeeded, and
+live queries work through PgBouncer's replication passthrough. Streaming 300,000
+rows retains 2 MB, against 90 MB for the array form, with or without a slow
+consumer and at any chunk size. `break`, a throw and an abort each release the
+cursor, so the next query on a one-connection pool runs at once, and so does one
+inside a `$transaction`. The live engine stayed within ~25 MB through 300,000-
+and 600,000-row transactions, and `count` converged to the exact total. A 60 MB
+jsonb row creates, reads and arrives on a live query.
+
+**Decided 2026-09-28** (the user delegated every open choice; each item's
+"Decided" bullet is its contract, and the owning spec is updated as the item
+lands). Build order, one branch per item or pair, gated and merged in turn:
+
+1. **B139 + B144**: the intake family checks (`where.ts#scalarValue`,
+   `payload.ts#writeValue`). B139 is the severe one, and the two share the
+   function.
+2. **B138**: date/naive binding. It goes after 1 because it changes the same
+   date branch.
+3. **B141**: decode only.
+4. **B140**: startup parameters, the foreign-instance check, `$verify()`.
+5. **B142**: an artifact field plus the compiler's casts and extension calls.
+   The largest; mind `bench:types`.
+6. **B143**: the guide (it also documents B138 and B140), the decoder message,
+   and the `$disconnect` hang (possibly a fork release).
+
+B138, B139 and B144 change behaviour. Ship them in v0.13.0 beside B117 and
+B120–B137, with one upgrading note each. v0.13.0 has not been cut.
+
+Seen and not filed: a permission failure (`42501`) surfaces as the raw
+`PostgresError`. That is the errors spec's non-goal, and `docs/live-queries.md`
+names the `REPLICATION` requirement behind "permission denied to start WAL
+sender". An iterator abandoned without `return()` keeps its connection, as
+`docs/streaming-reads.md` says. Creating a 60 MB jsonb row peaks at about six
+times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
+`42883`, because the type has no `=`.
+
+### B138 — a server `TimeZone` other than UTC shifts every `date` and naive `timestamp` a `Date` writes or filters
+
+- **What a user hits:** a database whose `TimeZone` is not UTC. `initdb` takes
+  it from the host, and `ALTER DATABASE … SET TimeZone` is routine. At −03:30
+  (`America/St_Johns`),
+  `payment.create({ data: { paidOn: new Date('2026-07-01T00:00:00Z'), localTs: new Date('2026-07-01T12:00:00Z'), … } })`
+  stores `2026-06-30` and `09:30`. A copy of a read row stores the previous day
+  and a shifted wall clock. `updateMany({ data: { paidOn: … } })` stores the day
+  before. `where: { paidOn: row.paidOn }` built from the value just read finds
+  nothing. So do `localTs: row.localTs`,
+  `Payments: { some: { paidOn: row.paidOn } }`, and a `gte` from the read value.
+  At +05:45 the dates survive (the offset is under a day), but the naive column
+  shifts by +05:45 and every equality built from a read `date` misses.
+  `in: [row.paidOn]` matches where `eq` does not, and a `daterange`
+  `containsElement` counts differently from UTC. Reads and live results agree
+  with the stored values, so nothing looks wrong until two hosts or two
+  databases disagree.
+- **Why:** the driver types every JS `Date` parameter as `timestamptz` (oid
+  1184, `types.js` `date.to`). cosmo's `$n::date` /
+  `$n::timestamp without time zone` and a bare `"paid_on" = $n` then convert
+  timestamptz → date/timestamp in the session's `TimeZone`. `specs/scalars.md`
+  "Naive timestamps" says "Postgres drops the zone". That holds for text input,
+  not for a timestamptz value. `in` lists go through `where.ts#arrayLiteral` as
+  text, so they take the text path and disagree with `eq`. The suite only ever
+  runs on a UTC server.
+- **The string half (B107's residue):** an offset-less string is read in the
+  **host's** zone. On a `TZ=Asia/Dhaka` host, `localTs: '2026-07-01T12:00:00'`
+  stores `06:00`, and `paidOn: '2026-07-01T00:00:00'` stores `2026-06-30`. On a
+  UTC host both are stored as written. The filters shift the same way, so each
+  host is self-consistent. B107's contract (UTC wall clock both ways) covered
+  `Date`s and left the `new Date(string)` in the write path alone.
+- **Candidate fix:** bind `date`-family values on a `date` or naive column as
+  text computed from the UTC fields: `YYYY-MM-DD`, and
+  `YYYY-MM-DD HH:MM:SS.sss`. That covers filters, writes, `in`, range bounds,
+  cursors, relation filters and nested writes. The server then parses a
+  zone-free literal, and `TimeZone` drops out. For strings, **a decision**: (1)
+  pass an offset-less string through verbatim, which is Postgres's own reading
+  and means "the wall clock written"; or (2) parse it as UTC wall clock. Either
+  way it is host-independent. Recommend (1), with a `Date` still meaning its UTC
+  wall clock. Pins: the round-trip step B107 added, run against a database set
+  to −03:30 and +05:45, plus a CI step (`ALTER DATABASE … SET TimeZone` on the
+  e2e scratch database) so the suite stops assuming UTC.
+- **Decided 2026-09-28** (the user delegated): bind every `date`-family value on
+  a `date` or naive column as zone-free text built from the `Date`'s UTC fields
+  (`YYYY-MM-DD`; `YYYY-MM-DD HH:MM:SS.sss`), at every site: filters, writes,
+  `in` lists, range bounds, cursors, relation filters, nested writes,
+  `createMany`'s unnest arrays. Strings: option (1), an offset-less string
+  passes through verbatim, so it means the wall clock written, as in Postgres.
+  The write path's `new Date(string)` goes, but the parse check that refuses
+  junk stays. `timestamptz` is unchanged: a `Date` is an instant there. Pins:
+  B107's round-trip step against a −03:30 and a +05:45 database, plus the
+  offset-less string step under `TZ=Asia/Dhaka`. A CI step sets `TimeZone` on
+  one e2e scratch database. CHANGELOG: a behaviour change (rows written on a
+  non-UTC server, and strings written on a non-UTC host, now store what was
+  written) with an upgrading note on checking existing data.
+- **Repro:** `probe/settings.ts tz tzneg` (the `rt.payment.*`, `write.payment`
+  and `lit.*` rows), `probe/tzscope.ts tzneg`, and `TZ=Asia/Dhaka` on
+  `probe/iso.ts`.
+
+### B139 — a boolean filter or write given anything but `true` means `false`
+
+- **What a user hits:** `payment.count({ where: { isTest: 'true' } })` (a
+  query-string value passed through) counted the 26 rows where `is_test` is
+  **false**. `isTest: 'yes'`, `isTest: 1` and `isTest: 0` did too.
+  `update({ data: { isTest: 'true' } })` and `{ isTest: 1 }` stored `false`. No
+  error anywhere. This is B132's shape: untyped input silently changes which
+  rows a statement reads or writes.
+- **Why:** the driver's boolean serializer is `x => x === true ? 't' : 'f'`, and
+  cosmo's per-family check (B69, B136) refuses a boolean given to another family
+  but not a non-boolean given to the boolean family. A boolean list element is
+  not checked either: `flags: ['true', 'x']` reached Postgres.
+- **Candidate fix:** in `where.ts#scalarValue` and `payload.ts#writeValue`, the
+  boolean family takes only `true`/`false`: a `CosmoError` naming the path, like
+  every other shape refusal. The same goes for each `scalarList:boolean` element
+  and for `in` lists. Refusing is safer than coercing (`'false'`→false), and the
+  type layer already says `boolean`.
+- **Decided 2026-09-28** (the user delegated): refuse, never coerce. The boolean
+  family takes `true`/`false` only, in filters (`eq`/`neq`/`in`), writes,
+  `scalarList:boolean` elements and list operators: a `CosmoError` naming the
+  path. Built together with B144, which touches the same
+  `scalarValue`/`writeValue`. CHANGELOG: behaviour change.
+- **Repro:** `probe/intake3.ts`.
+
+### B140 — the session's output formats are assumed, never set: `bytea_output=escape` corrupts bytea, a non-ISO `DateStyle` breaks every timestamp
+
+- **What a user hits:**
+  - `bytea_output = 'escape'` (a legacy setting some databases still carry):
+    `0xdeadbeef` reads as one byte (`0x36`). A read row written back stores an
+    **empty** bytea, silently destroying the value. Live results stop matching
+    fresh reads on every table with a bytea.
+  - `DateStyle = 'SQL, DMY'`, `'German'` or `'Postgres, MDY'`: every
+    `timestamptz`, naive timestamp and range bound reads as an Invalid Date.
+    Aggregates and `groupBy` over them do the same. Writing a read row back
+    throws a raw `RangeError: Invalid time value`, a filter built from a read
+    value is refused, and live results diverge from fresh reads (48 of 184
+    checks changed). `ISO, DMY` is harmless.
+  - `IntervalStyle`: interval strings change shape (`@ 1 hour`, `1:00:00`,
+    `PT1H`). Interval is string-carried, so a value round-trips, but the carrier
+    documented as "the interval's text" depends on a server setting.
+  - `extra_float_digits` ≤ 0: float results arriving as text lose digits. `_avg`
+    of the bigint `fee` read `4503599627370500` instead of `4503599627370497`,
+    and a `real` sum lost its last digits.
+- **Why:** the driver pins only `client_encoding` at startup. Its parsers (and
+  cosmo's decoders: `decode.ts#timestampText`, `naiveTimestamp`, the range
+  parser) assume ISO dates, hex bytea and shortest-exact floats. Every one of
+  those comes from the server's settings for the database or role. The walsender
+  formats pgoutput's text the same way, so the live path inherits it.
+- **Candidate fix:** pools cosmo opens from a URL pass startup parameters
+  (postgres.js
+  `connection: { DateStyle: 'ISO', IntervalStyle: 'postgres', bytea_output: 'hex', extra_float_digits: '3' }`),
+  and so does the replication connection. For a caller's `postgres()` instance,
+  cosmo cannot set them. `DateStyle` and `IntervalStyle` arrive in
+  `ParameterStatus` (`sql.parameters`), so the first connect can refuse a
+  non-ISO `DateStyle` or a non-`postgres` `IntervalStyle` with a message naming
+  the setting and the `connection` option. `bytea_output` and
+  `extra_float_digits` are not reported, so `$verify()` reads them with
+  `current_setting` and `docs/typing.md` names all four. **A decision:** pin
+  silently on owned pools and refuse on foreign ones (recommended), or pin on
+  owned pools and only document for foreign ones.
+- **Decided 2026-09-28** (the user delegated): pools cosmo opens (and their
+  replication connections) pin `DateStyle=ISO, MDY` and `IntervalStyle=postgres`
+  as startup parameters. PgBouncer tracks both, so B143's pooler keeps working;
+  verify that through the probe pooler before merging. `bytea_output` and
+  `extra_float_digits` are **not** pinned at startup: a pooler rejects a startup
+  parameter it does not track, so pinning them would break every PgBouncer user.
+  Instead `$verify()` reads both with `current_setting` and reports a non-`hex`
+  bytea output or `extra_float_digits < 1` as a `SchemaMismatchError` line
+  naming the setting and the `ALTER DATABASE`/role fix. On a caller's
+  `postgres()` instance, cosmo reads `sql.parameters` after the first statement
+  and refuses from then on (a `CosmoError` naming the setting and the
+  `connection: { DateStyle: 'ISO' }` option) when `DateStyle` is not ISO or
+  `IntervalStyle` is not `postgres`. `docs/typing.md` gets a "Server settings"
+  note covering all four. Pins: `probe/settings.ts`'s variants as an e2e file
+  (each setting on its own scratch database).
+- **Repro:**
+  `probe/settings.ts ds_sql ds_german ds_pg iv_verbose iv_sql iv_iso bytea_escape float0 float_neg`.
+
+### B141 — a `NaN` or `±Infinity` in a float column fails every include and every live query on its model with a false "schema changed" error
+
+- **What a user hits:** one row with `ratio = 'NaN'` (or `approx = '-Infinity'`)
+  is legal Postgres. A plain read, an aggregate, `groupBy`, a mutation's
+  returned row and a `NaN` filter all handle it. Anything on the JSON transport
+  throws: `article.findOne({ include: { User: true } })`, a live `findOne`, and
+  a live `findMany` including users. The error is "user.ratio (double precision
+  in the metadata artifact) decodes as a number, but the database sent the
+  string "NaN" — the column's type changed under this client; re-run
+  `cosmo pull` + `cosmo generate`". That advice sends the user to regenerate a
+  schema that never changed.
+- **Why:** `to_jsonb` renders non-finite floats as the JSON strings `"NaN"`,
+  `"Infinity"` and `"-Infinity"`, and `decode.ts#numberDecoder` takes a string
+  only when it is a safe integer (the int4→int8 drift guard).
+- **Candidate fix:** `numberDecoder` accepts exactly those three strings, on
+  float columns only (`pgType` float4/float8). An integer column never produces
+  them, so the drift guard keeps its meaning. Check the matcher's key rendering
+  for the same strings off the WAL (B106 pinned NaN equality from filters, not
+  from decoded rows).
+- **Decided 2026-09-28** (the user delegated): as the candidate fix.
+  `numberDecoder` takes `"NaN"`, `"Infinity"` and `"-Infinity"` when the
+  column's `pgType` is `real`/`double precision` (or an aggregate over one), and
+  nothing else changes for integer columns. Also check the WAL path: the
+  matcher's key for a decoded non-finite row value against B106's filter keys.
+  Pins: the four `probe/nan.ts` surfaces (include, live `findOne`, live include,
+  and the matcher).
+- **Repro:** `probe/nan.ts`.
+
+### B142 — casts resolve through the session's `search_path`: a same-named type on an earlier schema, or a path without `public`, breaks reads and writes
+
+- **What a user hits:** the fixture has an enum `revision_table` in `public` and
+  another in `auth`. Under a role whose `search_path` is `auth, public`,
+  `revision.create`/`updateMany` fail with "column "entity" is of type
+  public.revision_table but expression is of type revision_table", and an `in`
+  filter with "operator does not exist". A plain `eq` and `groupBy` still work,
+  so the failure is partial. Under an empty `search_path` (hardened roles,
+  `pg_dump`-style sessions), every `place` read fails
+  (`function st_asgeojson(public.geography) does not exist`). So do every write
+  to `payment` (`type "payment_status" does not exist`) and to `user` (the
+  `money_amount` domain), and every filter on a `citext` or `ltree` column.
+  Tables are always schema-qualified. Types and extension functions are not.
+- **Why:** `pull` records `pgType` from `format_type()`, which leaves `public`
+  types unqualified (the artifact is identical under either `search_path`, so
+  pull is deterministic). The compiler casts to that text and calls PostGIS by
+  bare name. Both resolve through the runtime session's path.
+- **Candidate fix:** `pull` records every type outside `pg_catalog`
+  schema-qualified (`public.payment_status`, `public.citext`), and the extension
+  functions cosmo emits (`ST_AsGeoJSON`, `ST_SRID`, the vector operators) are
+  qualified by the extension's schema, recorded at pull from
+  `pg_extension.extnamespace`. Operators need the `OPERATOR(schema.<->)`
+  spelling. The artifact changes, so an old artifact keeps today's behaviour
+  until the next `generate`. **A smaller alternative:** document that the app
+  role's path must reach `public` and the extension schemas first, and have
+  `$verify()` check that `current_schemas(true)` resolves each artifact type to
+  the OID pull saw.
+- **Decided 2026-09-28** (the user delegated): qualify, without changing the
+  names users see. `pgType` stays as it is: it is the key for `Opaque<'…'>` tags
+  and `custom` scalar codecs, so qualifying it would break user code. The
+  artifact gains a separate cast name per non-`pg_catalog` column type
+  (`public.payment_status`, `public.citext`), resolved at pull from the type's
+  OID, and the schema of each extension cosmo emits calls for (PostGIS,
+  pgvector), from `pg_extension.extnamespace`. The compiler casts through the
+  cast name and qualifies `ST_*` calls and vector operators
+  (`OPERATOR(<schema>.<->)`). An artifact without the new fields compiles as
+  today, so an old artifact keeps working until the next `generate`. `$verify()`
+  also checks that every artifact type resolves. Mind `bench:types`: the
+  artifact's type surface should not grow. Pins: `probe/enumschema.ts` and the
+  `sp_empty` variant as e2e steps.
+- **Repro:** `probe/settings.ts sp_empty`, `probe/enumschema.ts`.
+
+### B143 — behind a transaction-mode pooler without prepared-statement support, the default client fails with misleading errors and `$disconnect` hangs
+
+- **What a user hits:** PgBouncer in transaction mode with
+  `max_prepared_statements = 0`, and `connection: 'postgres://…:6432/db'`. In
+  the probe's first three rounds, 8 of 60 operations failed: "current
+  transaction is aborted", a `TypeError` reading `length`, two 8-second hangs,
+  and "label.id (integer in the metadata artifact) decodes as a number, but the
+  database sent a undefined — the column's type changed under this client". The
+  last is B141's false drift advice again, for a value that is simply missing.
+  Then `$disconnect()` never settled. Nothing in `docs/` mentions poolers beyond
+  "put a pooler in front" (`read-replicas.md`).
+- **Why:** named prepared statements do not survive a transaction-mode pooler
+  that does not track them, and the driver's `prepare` defaults to true. It
+  works with `prepare: false` (an instance, or `?prepare=false` on the URL), or
+  a pooler with prepared-statement support (600/600 either way).
+- **Candidate fix:** (1) a "Behind a pooler" section in `docs/` (a new
+  `docs/deployment.md`, or beside the pooler note in `docs/read-replicas.md`):
+  the two working configurations, the live path through PgBouncer (it works with
+  replication passthrough), and `statementTimeout`/`SET LOCAL` being safe in
+  transaction mode. (2) The drift decoder says "the database sent no value for
+  this column" when the value is `undefined`, instead of "the type changed". (3)
+  Find why `$disconnect` hangs: it should settle, or reject, within the driver's
+  end timeout even when a connection is mid-protocol.
+- **Decided 2026-09-28** (the user delegated): all three parts. (1) A new
+  `docs/deployment.md` (pooler, TimeZone and server-settings guidance from B138
+  and B140, and the replication role), `check:docs`-clean and linked from
+  `docs/README.md`. (2) The number/type drift decoders say "the database sent no
+  value for this column (a connection shared by a pooler that does not keep
+  prepared statements?)" for `undefined`, and keep the drift advice for a real
+  type mismatch. (3) Reproduce the `$disconnect` hang in the fork against the
+  probe pooler; fix it there (a fork release, as with B110) if it is the
+  driver's `end()`, otherwise in `mod.ts`. The pooler itself does not enter CI:
+  the doc carries the two working configurations, and a unit pin covers the
+  message.
+- **Repro:** `probe/pooler.ts url 6432 3`; `probe/pgb*.ts` hold the working
+  variants. The poolers are two throwaway containers (configs in `probe/pgb/`),
+  `docker run -d --name cosmo-probe-pgb0 --network host -v <dir>/pgb0.ini:/etc/pgbouncer/pgbouncer.ini:ro -v <dir>/userlist.txt:/etc/pgbouncer/userlist.txt:ro --entrypoint pgbouncer edoburu/pgbouncer:latest /etc/pgbouncer/pgbouncer.ini`.
+  The `.ini` has `* = host=127.0.0.1 port=5433`, `listen_port = 6432`,
+  `pool_mode = transaction`, `max_prepared_statements = 0`,
+  `default_pool_size = 5` and `auth_type = plain`; the second container is the
+  same on 6433 with `max_prepared_statements = 200`.
+
+### B144 — B69's family checks miss bigint, boolean, function, `NaN` and unparseable-date values
+
+- **What a user hits** (untyped callers only; the type layer rejects each):
+  - A text column stores `true` → `'true'`, `5n` → `'5'`, and a function → its
+    source text (`'()=>1'`).
+  - An Opaque column (`citext`) stores an object as `'[object Object]'`. B69
+    fixed that for text and varchar.
+  - `bytea` takes a string (`'zz'` → two bytes) and a bigint (`5n` → eight
+    bytes).
+  - `{ gt: [1] }` on a numeric column is read as `1`.
+  - A bigint against interval/time/uuid/boolean/enum/vector, and a boolean
+    written to numeric/date/uuid/bytea/enum columns, reach Postgres as raw
+    class-42 errors (`42883`, `42846`), which B69's own fix line says should
+    never be emitted.
+  - An unparseable string written to a `date`/`timestamptz` column is a raw
+    `RangeError: Invalid time value`. Filters refuse it; writes do not.
+  - `NaN` or a function against bytea is a raw Node `TypeError`.
+  - A bigint inside a jsonb value is a raw
+    `TypeError: Do not know how to
+    serialize a BigInt`.
+- **Candidate fix:** complete `expect(family, value, at)` for every family in
+  both `scalarValue` and `writeValue`. Scalars take a primitive of the family's
+  carrier (number | bigint | numeric string for the numeric families; string for
+  text/Opaque/interval/time/uuid/enum; `Uint8Array` for bytea; `Date` or string
+  for dates, parsed in writes as filters already do). Operator values that are
+  arrays are refused outside `in`/`notIn`/list operators. A bigint inside a
+  jsonb value is refused with its path.
+- **Decided 2026-09-28** (the user delegated): as the candidate fix, one
+  `expect(family, value, at)` shared by `scalarValue` and `writeValue`. Bytea
+  takes a `Uint8Array` only (strings and bigints are refused, not encoded). A
+  date write parses as filters already do, and B138 then binds the text. A jsonb
+  value is walked once for bigints and functions, which are refused with their
+  path. Arrays outside the list operators are refused. Pins: the
+  `probe/intake.ts` sweep becomes a unit table (every family × every wrong shape
+  → `CosmoError`), so no row may reach Postgres. CHANGELOG: behaviour change for
+  untyped callers.
+- **Repro:** `probe/intake.ts`, `probe/intake2.ts`.
+
 ## Types against runtime, untrusted input, the upgrade (assessment 2026-09-28, second round)
 
 B120–B131 emptied the list, so this round ran three lenses at what every earlier
