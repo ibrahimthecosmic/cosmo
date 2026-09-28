@@ -10,6 +10,219 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Types against runtime, untrusted input, the upgrade (assessment 2026-09-28, second round)
+
+B120–B131 emptied the list, so this round ran three lenses at what every earlier
+round held constant. The e2e suite drives the client untyped ("the type layer
+has its own regression suite"), and the type suite never runs a query, so
+nothing had checked that a query's value has the shape its type claims. Every
+string cosmo takes is assumed to come from the program, never from a request.
+The CHANGELOG's upgrading notes had never been followed. The probes live in the
+git-excluded `probe/` directory (scratch databases `cosmo_probe_types`,
+`cosmo_probe_up`, `cosmo_probe_up2`) until these items land. Each item carries
+its own repro.
+
+1. **Types against runtime.** The e2e fixture, pulled and generated, with its
+   typed `Models`. About 90 typed queries (every column kind, `select`/`omit`/
+   `include` at depth, `_count` and relation aggregates, polymorphic and through
+   relations, i18n, CustomSql, cursors, `count`/`aggregate`/`groupBy`, `$raw`,
+   every mutation's return, streams, mutation streams, `$transaction` in both
+   forms, and the first `data` and `delta` of every live surface). Each value is
+   printed as a TS literal and assigned to the query's declared result type, so
+   `deno check` compares them key by key, excess properties included. Then the
+   key sets each surface's type accepts (via the compiler API) against what the
+   runtime accepts, key by key, on all 24 models. Filed **B133**, **B134** and
+   **B135**.
+2. **Untrusted input.** A canary string in 90 string-accepting positions
+   (directions, `nulls`, operator and column keys, JSON paths, patch paths,
+   `lang`, lock modes, every `$transaction` option, pagination, geo, vector,
+   range, enum, ltree, refs), with every statement's text captured, to see
+   whether caller input ever reaches SQL text rather than a parameter. Then
+   `undefined` values, `__proto__` keys from `JSON.parse`, nesting to 100,000
+   levels, 70,000-wide lists, and wrong value types. Filed **B132** (the most
+   severe item this round) and **B136**.
+3. **The upgrade.** A small app (a hasOne, a hasOneThrough, soft delete, a
+   durable slot) set up on v0.12.0 (`git archive`), migrated, generated,
+   published and run. Then pointed at `main`, run unchanged, migrated once more,
+   and taken through the CHANGELOG's upgrading notes. Plus `migrate` on a fresh
+   project. Filed **B137**.
+
+What holds: no canary reached SQL text. Every direction, `nulls`, lock mode,
+isolation level, timeout, `readOnly`/`deferrable` and pagination value is
+validated before compile, and values go in as parameters. `__proto__` from
+`JSON.parse` is refused as a key everywhere, and inside a jsonb value it is
+stored as data without polluting a prototype. An `in` list of 70,000 binds as
+one array. `page × pageSize` past 2^53 is refused. Outside the filed items,
+every runtime value matched its type: bigint/numeric/Decimal carriers, naive and
+zoned timestamps, bytea, ranges, geo, vectors, ltree through its codec, nullable
+relations, empty aggregates, `delta` payloads on a composite key, stream rows
+and `$transaction` tuples. The upgrade holds: v0.12.0's artifacts and code run
+unchanged on `main`, its durable slot resumes, its ledger takes a new migration,
+the rename note fires from `migrate`'s hand-off, and after `generate` each
+renamed relation is a type error with "Did you mean".
+
+Seen and not filed: a relation filter nested 800 levels deep takes Postgres 9 s
+to plan (cosmo's compile is 165 ms, the SQL linear in depth). That is the
+planner's cost for absurd input, and B132's decision is the place to say what a
+guide should tell apps that pass request JSON through. A row inserted by raw SQL
+with no translation reads its translated columns as `null` while they are typed
+`string`. `specs/i18n.md` states that assumption (every `create` writes one
+translation), and a backfill is the fix.
+
+### B132 — an `undefined` filter value drops the condition: a bulk write hits every row, `findOne` returns an arbitrary row
+
+- **What a user hits:** the ordinary request-handler shape
+  `const userId: number | undefined = req.query.userId`, then
+  `comment.updateMany({ where: { userId }, data: … })` or
+  `friendShip.deleteMany({ where: { userId } })`. It type-checks, and at runtime
+  it rewrote all 3 comments and deleted all 3 friendships in the probe.
+  `apiKey.findOne({ where: { token } })` with `token` undefined returned the
+  first API key, which is an authentication bypass for a lookup-by-secret. The
+  same holds for `count`, `findMany`, `restoreMany`, a relation filter
+  (`Articles: { some: { slug: undefined } }`) and an operator
+  (`{ token: { equals: undefined } }`). The unique verbs are safe:
+  `update`/`delete`/`upsert` refuse "a unique `where` cannot be empty".
+- **Why:** `where.ts#compileWhere` skips a member whose value is `undefined`,
+  and B109 made that the contract: "a condition object with nothing in it (`{}`,
+  or only `undefined` members) means no constraint"
+  (`specs/query-compilation.md` "Logical blocks"). That decision was about
+  boolean algebra. It never weighed that the same rule turns an absent value
+  into "every row" on a bulk write. `docs/querying.md` says touching every row
+  "is the explicit `where: {}`, never an omission", and this is an omission.
+  Prisma has the same footgun, and later added an opt-in strict mode that throws
+  on `undefined`.
+- **Candidate fixes (a decision):**
+  1. Refuse `undefined` as a value anywhere in a `where` (and `having`, `cursor`
+     and relation filters): a `CosmoError` naming the path. "No constraint" is
+     spelled by leaving the key out, or `{}`. This breaks B109's
+     `OR: [{ a: undefined }, x]` row and any caller building filters with
+     optional members.
+  2. Refuse only where it is dangerous: a bulk write or a `findOne` whose
+     `where` folds to true while not being literally `{}`. Reads keep today's
+     rule. This is narrower, but an `undefined` still silently widens a
+     `findMany` or a `count`.
+  3. Option 2 plus an explicit skip marker (Prisma's `skip`) for callers that
+     want the dropping behaviour. Types cannot close this alone:
+     `userId?: number` accepts `number | undefined` unless the app sets
+     `exactOptionalPropertyTypes`.
+- **Recommendation:** option 1. It is one rule, it matches the guide's promise,
+  and every `undefined` is a bug at the call site that the error names. It goes
+  in the changelog as breaking.
+
+### B133 — a translation table's relation type-checks everywhere and works nowhere
+
+- **What a user hits:** `pull` emits the parent's relation to its i18n shadow
+  table (`Article.ArticlesI18ns`, `Post.PostsI18ns` in `examples/blog`), and the
+  client model keeps it (the B1 fallback: an unregistered target keeps its base;
+  `tests/type-tests.ts` `_b1Fallback*` pin that it exists). So `include`,
+  `select`, `where`, `orderBy`, `_count.select` and nested writes all accept it,
+  and all five reads throw at runtime ("unknown relation article.ArticlesI18ns",
+  "unknown column …", "`_count` needs a list relation"). Worse, `_count: true`,
+  which the runtime answers without it, is typed with an `ArticlesI18ns: number`
+  member that is never there. Found by the literal check on
+  `article.update({ include: { _count: true } })`, a live `findMany` and a
+  nested `select: { _count: true }`.
+- **Candidate fixes (a decision):** drop a model's own translation relation from
+  the client model (`ResolveModel` knows the `i18n` entry), so every position
+  rejects it and `_count: true` stops claiming it. Or give it a meaning:
+  `include: { PostsI18ns: true }` reading every translation row is a plausible
+  feature beside `$translations` (which lists only the langs). Dropping is the
+  smaller change and is enough unless the feature is wanted.
+
+### B134 — a polymorphic relation on a text discriminator reads its discriminator as `never`
+
+- **What a user hits:** the common Rails-style shape, `taggable_type text`, as
+  `pull` emits it (`string`, here `Unique<string, …>` from a compound unique),
+  with a `BelongsTo` discriminator map `{ Article: Article; Video: Video }`.
+  Every fetched row types `taggableType` as `never`, so
+  `row.taggableType === 'Article'` narrows nothing. The runtime returns
+  `'Article'`/`'Video'`. The enum discriminator in the fixture
+  (`Revision.entity`) works, and so does the guide's literal-union example,
+  which is why no pin caught it.
+- **Where:** `src/types/results.ts:202`,
+  `Record<DiscKey, Extract<Base[DiscKey], Variant>>`. The `Extract` exists to
+  recover a string-enum member, and on a plain `string` it is `never`.
+- **Fix:** fall back to the map key when the `Extract` is empty
+  (`[Extract<…>] extends [never] ? Variant : Extract<…>`). Pin it on the
+  fixture's `Tagging` beside the `Revision` pins. Redeclaring the column as a
+  literal union in the entry file is today's workaround, but it drops the
+  `Unique` tag, and with it the compound `UniqueWhere`.
+
+### B135 — `orderBy`, `groupBy` and the aggregate pickers accept columns Postgres or the runtime refuse
+
+- **What a user hits** (each type-checks):
+  - `orderBy: { legacyBlob: 'asc' }` on an `xml` column gives raw Postgres
+    `42883` "could not identify an ordering operator".
+  - `groupBy({ by: ['plainJson'] })` on a `json` column gives raw `42883` "could
+    not identify an equality operator". `jsonb` groups fine.
+  - `aggregate({ _min: { settings: true } })` on json/jsonb gets the runtime's
+    own clear refusal ("needs a column Postgres can order"), but only at
+    runtime, and the relation aggregate `_min`/`_max` pickers are the same.
+  - `groupBy({ by: ['totalFBFriends'] })` on a `Custom` column gets a clear
+    refusal ("resolves in the application"), only at runtime.
+  - `groupBy({ by: ['distance'] })` on a `CustomSql` column with arguments
+    throws a raw `TypeError` ("reading 'from'"): `by` has nowhere to pass the
+    args.
+- **Where:** `MinMaxKey` (`src/types/inputs.ts:560`) and the scalar `orderBy`
+  keys take json/xml; `GroupByQuery['by']` is `ScalarKey<Model>`, which includes
+  Custom and args-bearing CustomSql keys.
+- **Fix:** exclude json and xml from ordering and `_min`/`_max`, plain `json`
+  and xml from `by`, and Custom and args-bearing CustomSql from `by`. Argless
+  CustomSql (`nameLength`) groups fine at runtime and stays. For JS callers, the
+  runtime refuses the `42883` shapes with a `CosmoError` before Postgres, like
+  the json `_min` one does.
+
+### B136 — wrong input that compiles to broken SQL or throws a raw error
+
+For JS callers and request-shaped input (every shape here is a type error).
+Earlier rounds' wrong-input sweep (B64–B72) did not reach these:
+
+- `orderBy: { search: { rank: 'x' } }` and
+  `orderBy: { location: { distanceFrom: point } }` without `dir` put the text
+  `undefined` into the statement: Postgres "syntax error at or near
+  "undefined"". The order suffix should require `dir`, or default it.
+- `where: { seats: { contains: '[1,2)' } }` (a range as a string) binds the
+  string `"undefined"`, giving `22P02`. `location: { dWithin: { geometry, … } }`
+  (the wrong key for `from`) throws
+  `TypeError: Cannot destructure property
+  'srid'`.
+- Wrong value types: `where: { id: true }` passes Postgres's `42883` through
+  unmapped as a raw `PostgresError`. `createdAt: { gt: 'yesterday' }` throws
+  `RangeError: Invalid time value`. `where: { id: [1, 2] }` reads the array as
+  an operator object: "unknown operator '0'".
+- An `OR` over more than 65,534 bound values (`OR: ids.map((id) => ({ id }))`, a
+  sync job's shape) fails with the driver's raw `MAX_PARAMETERS_EXCEEDED`. The
+  error should name the limit and point at `in`, which binds any length as one
+  array.
+- A `where` nested 10,000 deep ends in
+  `RangeError: Maximum call stack size
+  exceeded`. It is a rejection, not a
+  crash, but a raw one. A depth cap with a `CosmoError` would also bound B132's
+  untrusted-input story.
+- Unknown keys pass silently in two places where they are refused everywhere
+  else: `omit: { nope: true }`, and an extra key in an order object
+  (`{ dir: 'asc', collate: 'x' }`).
+- After a rename (B117), an untyped call site's `Profiles: { create }` fails
+  with "unknown column user.Profiles". It is a relation, and the runtime has
+  `nearestName`: "did you mean 'Profile'?" belongs there as it does in the type
+  error.
+
+### B137 — CLI messages found following the upgrade
+
+- `cosmo migrate` on a fresh project (no artifact yet) prints
+  "`subscription-setup did not run: … cannot load the metadata artifact …:
+  Module not found "file:///…/cosmo.metadata.ts"`",
+  then "`generate --check: …/cosmo.metadata.ts is stale`". The artifact is
+  missing, not stale. The hand-off should say "no metadata artifact yet — run
+  `cosmo generate`, then `cosmo subscription-setup`", once, and skip both steps
+  (`src/cli/main.ts:643`, `:691`, `src/cli/generate.ts:110`).
+- `pull`'s rename note names the base (table-derived) name: "relation
+  Users.Profiles is now Users.Profile". The CHANGELOG's upgrading note shows
+  `User.Profiles`, and the entry file and every call site say `User`/`user`.
+  `pull` knows only the base, so either the note names the base interface as
+  such (`UsersBase.Profiles`), or the CHANGELOG example matches what is printed
+  (`src/cli/pull.ts#reportRenames`).
+
 ## Four lenses on writes and operations (assessment 2026-09-28)
 
 B110–B119 emptied the list, so this round ran four lenses aimed at what every
