@@ -36,6 +36,7 @@ import { CosmoError } from './errors.ts';
 import { validateClientOptions } from './options.ts';
 import { newCounters, snapshot } from './metrics.ts';
 import { type ReplicaOptions, ReplicaRouter } from './replicas.ts';
+import { settingsCheck, STARTUP_PARAMETERS } from './settings.ts';
 import {
   DirectTransport,
   isPublicationName,
@@ -312,10 +313,13 @@ export function createClient<
     if (typeof target !== 'string') return target;
     // Only the primary ever subscribes — and in relay mode not even it: the
     // relay holds the slot, so the instance carries no publication.
+    // `connection`: the output formats cosmo's readers need (B140), which
+    // the replication connection the driver derives inherits.
     const built = postgres(
       target,
       primary && relay === undefined
         ? {
+          connection: { ...STARTUP_PARAMETERS },
           publications: publication,
           // The transport decodes only what the trie watches
           // (specs/subscriptions.md "Transport filtering"): exactly the
@@ -330,7 +334,7 @@ export function createClient<
           // parsers: level 2 compares the wire text (backlog B101).
           subscribe_raw: true,
         }
-        : {},
+        : { connection: { ...STARTUP_PARAMETERS } },
     );
     owned.push(built);
     return built;
@@ -363,6 +367,8 @@ export function createClient<
   const verify: Verification | undefined = options.verifySchema === true
     ? startVerification(sql, schema)
     : undefined;
+  // Every node the client reads through, owned or not (settings.ts).
+  const settings = settingsCheck([sql, ...nodes.map((node) => node.sql)]);
   const counters = newCounters();
   const onQuery = options.onQuery;
   const engine = new LiveEngine(sql, schema, {
@@ -418,6 +424,7 @@ export function createClient<
     onQuery,
     readers,
     verify,
+    settings,
   };
   const live: LiveContext = {
     engine,
@@ -462,6 +469,7 @@ export function createClient<
         transaction,
         readCache,
         verify,
+        settings,
         ...(ended === undefined ? {} : { ended }),
       },
       live,

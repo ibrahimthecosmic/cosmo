@@ -17,6 +17,12 @@ export interface IntrospectedColumn {
    * is not an equality of any text form (specs/subscription-index.md
    * "Canonical keys", backlog B106). */
   nondeterministic?: boolean;
+  /** The type spelled schema-qualified, when it lives outside `pg_catalog`
+   * and `type` is not (`introspectCasts`, backlog B142). */
+  cast?: string;
+  /** The schema of the type's own `=` operator, when that is not
+   * `pg_catalog` (an extension type's: citext, ltree). */
+  eqSchema?: string;
 }
 
 export interface IntrospectedUnique {
@@ -391,4 +397,85 @@ export async function introspectTypes(sql: Sql): Promise<IntrospectedType[]> {
       )
   `;
   return rows.map((r) => r._ as IntrospectedType);
+}
+
+/** One column's search-path-independent spellings (`introspectCasts`). */
+export interface ColumnCast {
+  cast: string;
+  eqSchema?: string;
+}
+
+/** Every user column's type as `format_type()` spells it with only
+ * `pg_catalog` on the path — schema-qualified whenever the type lives
+ * anywhere else — keyed `schema.table.column` (backlog B142). `type` above
+ * is spelled under the session's path, where a `public` type is bare: the
+ * compiler cast through that spelling, so a runtime role whose path lacked
+ * `public`, or reached a same-named type first, resolved another type or
+ * none. The bare spelling stays the column's `pgType` (it keys `scalars`
+ * codecs and `Opaque<'…'>` tags); this one is what the compiler casts to.
+ * Read in its own transaction, the path set locally. */
+export async function introspectCasts(
+  sql: Sql,
+): Promise<Map<string, ColumnCast>> {
+  const rows = await sql.begin(async (tx) => {
+    await tx`SELECT pg_catalog.set_config('search_path', 'pg_catalog', true)`;
+    return await tx<
+      {
+        schema: string;
+        table: string;
+        column: string;
+        cast: string;
+        eq: string | null;
+      }[]
+    >`
+      SELECT n.nspname AS "schema",
+             c.relname AS "table",
+             a.attname AS "column",
+             pg_catalog.format_type(a.atttypid, a.atttypmod) AS "cast",
+             (SELECT opn.nspname
+                FROM pg_catalog.pg_operator o
+                  JOIN pg_catalog.pg_namespace opn ON opn.oid = o.oprnamespace
+               WHERE o.oprname = '='
+                 AND o.oprleft = a.atttypid
+                 AND o.oprright = a.atttypid
+                 AND opn.nspname <> 'pg_catalog'
+               LIMIT 1) AS "eq"
+      FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+        LEFT JOIN pg_catalog.pg_type e
+          ON e.oid = t.typelem AND t.typcategory = 'A'
+      WHERE a.attnum > 0
+        AND NOT a.attisdropped
+        AND c.relkind IN ('r', 'p', 'v', 'm')
+        AND left(n.nspname, 3) <> 'pg_'
+        AND n.nspname <> 'information_schema'
+        AND COALESCE(e.typnamespace, t.typnamespace) <> 'pg_catalog'::regnamespace
+    `;
+  });
+  const casts = new Map<string, ColumnCast>();
+  for (const row of rows) {
+    casts.set(`${row.schema}.${row.table}.${row.column}`, {
+      cast: row.cast,
+      ...(row.eq === null ? {} : { eqSchema: row.eq }),
+    });
+  }
+  return casts;
+}
+
+/** The schema each extension cosmo emits calls for is installed in —
+ * PostGIS (`ST_*`, `geography`) and pgvector (the distance operators) —
+ * so the compiler can qualify them (backlog B142). */
+export async function introspectExtensions(
+  sql: Sql,
+): Promise<Record<string, string>> {
+  const rows = await sql<{ name: string; schema: string }[]>`
+    SELECT e.extname AS "name", n.nspname AS "schema"
+    FROM pg_catalog.pg_extension e
+      JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+    WHERE e.extname IN ('postgis', 'vector')
+    ORDER BY e.extname
+  `;
+  return Object.fromEntries(rows.map((row) => [row.name, row.schema]));
 }

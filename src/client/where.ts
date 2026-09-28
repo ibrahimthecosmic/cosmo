@@ -7,7 +7,7 @@
 // column instead (specs/column-refs.md) reaches it through `refAt`, never a
 // parameter.
 import type { Fragment, Sql } from 'postgres';
-import type { ColumnMeta } from '../types/metadata.ts';
+import type { ColumnMeta, DecodeFamily } from '../types/metadata.ts';
 import type { RuntimeRelation } from './arms.ts';
 import { CosmoError } from './errors.ts';
 import {
@@ -41,6 +41,18 @@ import {
 import { columnOf } from './schema.ts';
 import { recordAllColumns } from './footprint.ts';
 import { refKeyOf } from './ref-shape.ts';
+import {
+  castOf,
+  equalityOperator,
+  extensionOperator,
+  postgis,
+} from './qualify.ts';
+import {
+  expectedOf,
+  isWallClock,
+  jsonUnserializable,
+  wallClockParam,
+} from './intake.ts';
 import {
   baseType,
   classOf,
@@ -183,8 +195,6 @@ export function arrayLiteral(values: readonly unknown[]): string {
   return `{${parts.join(',')}}`;
 }
 
-const arrayParam = (value: unknown) => arrayLiteral(value as unknown[]);
-
 /** `<expr> = any($1::<type>[])` — the array rides as literal text and the
  * explicit cast resolves it, so the server never has to infer an anyarray
  * type. `pgType` comes from format_type() via the metadata, so the text is
@@ -199,14 +209,38 @@ function anyList(
 ): Term {
   const { sql } = env.ctx;
   if (values.length === 0) return negate ? undefined : FALSE;
-  const cast = sql.unsafe(`::${env.column.pgType}[]`);
+  const cast = sql.unsafe(`::${castOf(env.column)}[]`);
+  const checked = checkedElements(env, env.column.decode, at);
   const transform = element === undefined
-    ? arrayParam
-    : (value: unknown) => arrayLiteral((value as unknown[]).map(element));
+    ? (value: unknown) => arrayLiteral(checked(value))
+    : (value: unknown) => arrayLiteral(checked(value).map(element));
   const list = sql`${param(env.ctx, at, values, { transform })}${cast}`;
+  const eq = sql.unsafe(equalityOperator(env.column, '='));
   return negate
-    ? sql`not (${env.expr} = any(${list}))`
-    : sql`${env.expr} = any(${list})`;
+    ? sql`not (${env.expr} ${eq} any(${list}))`
+    : sql`${env.expr} ${eq} any(${list})`;
+}
+
+/** A list's elements, each checked against `family` (B139, B144). Runs
+ * inside the parameter transform: the statement cache keys a list as one
+ * value, so a hit binds elements no compile has seen. A number on a date
+ * column is epoch milliseconds, the `Date` it makes. */
+function checkedElements(
+  env: OpEnv,
+  family: string,
+  at: Path,
+): (value: unknown) => unknown[] {
+  return (value) =>
+    (value as unknown[]).map((element, index) => {
+      if (element === null) return element;
+      const expected = expectedOf(env.ctx, env.column, family, element);
+      if (expected !== undefined) {
+        refuse(env, [...at, index], expected, element);
+      }
+      return family === 'date' && typeof element === 'number'
+        ? new Date(element)
+        : element;
+    });
 }
 
 function likeEscape(value: string): string {
@@ -224,13 +258,20 @@ const likeEndsWith = (value: unknown) => `%${likeEscape(value as string)}`;
 function equalRef(env: OpEnv, ref: RefOperand, negate: boolean): Fragment {
   const { sql } = env.ctx;
   if (ref.nullsEqual) {
+    // `is [not] distinct from` resolves `=` through the path; an extension
+    // type's own operator is spelled out, null-safe by hand (B142).
+    if (env.column.eqSchema !== undefined) {
+      const eq = sql.unsafe(equalityOperator(env.column, '='));
+      const same =
+        sql`((${env.expr} is null and ${ref.expr} is null) or coalesce(${env.expr} ${eq} ${ref.expr}, false))`;
+      return negate ? sql`not ${same}` : same;
+    }
     return negate
       ? sql`${env.expr} is distinct from ${ref.expr}`
       : sql`${env.expr} is not distinct from ${ref.expr}`;
   }
-  return negate
-    ? sql`${env.expr} <> ${ref.expr}`
-    : sql`${env.expr} = ${ref.expr}`;
+  const op = sql.unsafe(equalityOperator(env.column, negate ? '<>' : '='));
+  return sql`${env.expr} ${op} ${ref.expr}`;
 }
 
 /** `in` / `notIn`: a list of values, or a list column — `a = any(b)`, no
@@ -257,51 +298,56 @@ function inList(
  * with it. A JS boolean or Date binds typed (bool, timestamptz), so against
  * any other family it was a raw `42883` "operator does not exist: integer =
  * boolean"; a date value the driver cannot parse was a `RangeError` from
- * inside its serializer (B136). Both break in binding, before Postgres
- * judges anything, so they are shapes, not values (specs/errors.md). */
+ * inside its serializer (B136). The driver's own serializers take anything
+ * for the rest: `'true'` against a boolean bound `false` (B139), and an
+ * object against a text column its `[object Object]` (B144). These break in
+ * binding, before Postgres judges anything, so they are shapes, not values
+ * (specs/errors.md). */
 function scalarValue(env: OpEnv, value: unknown, at: Path): unknown {
   const family = env.column.decode;
   // A JSON leaf compares through its mode's cast (`#>> '{}'`, `::boolean`),
   // not the column's family: the mode's roster already typed its value.
   if (family === 'json') return value;
-  if (family === 'date') {
-    const date = value instanceof Date
-      ? value
-      : typeof value === 'string' || typeof value === 'number'
-      ? new Date(value)
-      : undefined;
-    if (date === undefined || Number.isNaN(date.getTime())) {
-      refuse(env, at, 'a Date or a date string', value);
-    }
-  } else if (
-    (typeof value === 'boolean' && family !== 'boolean') ||
-    value instanceof Date
-  ) {
-    const name = family.replace(/:.*/, '');
-    refuse(
-      env,
-      at,
-      `${/^[aeio]/.test(name) ? 'an' : 'a'} ${name} value`,
-      value,
-    );
-  }
+  if (value === null) return value;
+  const expected = expectedOf(env.ctx, env.column, family, value);
+  if (expected !== undefined) refuse(env, at, expected, value);
   return value;
+}
+
+/** A plain value's parameter: on a `date` or naive column, zone-free text
+ * cast to the column's type (B138) — a `Date` binds as `timestamptz`
+ * otherwise, which Postgres converts in the session's `TimeZone`. */
+function valueParam(env: OpEnv, value: unknown, at: Path): Fragment {
+  const checked = scalarValue(env, value, at);
+  const { ctx, column } = env;
+  if (checked === null || column.decode !== 'date') {
+    return param(ctx, at, checked);
+  }
+  // A date string's parse is re-checked on every execution: the statement
+  // cache keys every string alike, so a hit binds one no compile has seen.
+  const wallClock = isWallClock(ctx, column)
+    ? wallClockParam(ctx, column)
+    : undefined;
+  const transform = (value: unknown) => {
+    scalarValue(env, value, at);
+    return wallClock === undefined ? value : wallClock(value);
+  };
+  const bound = param(ctx, at, checked, { transform });
+  return wallClock === undefined
+    ? bound
+    : ctx.sql`${bound}${ctx.sql.unsafe(`::${castOf(column)}`)}`;
 }
 
 const identityOps: Roster = {
   eq: (env, value, at) => {
     const ref = refAt(env, value, at, 'equality');
     if (ref !== undefined) return equalRef(env, ref, false);
-    return env.ctx.sql`${env.expr} = ${
-      param(env.ctx, at, scalarValue(env, value, at))
-    }`;
+    return env.ctx.sql`${env.expr} = ${valueParam(env, value, at)}`;
   },
   neq: (env, value, at) => {
     const ref = refAt(env, value, at, 'equality');
     if (ref !== undefined) return equalRef(env, ref, true);
-    return env.ctx.sql`${env.expr} <> ${
-      param(env.ctx, at, scalarValue(env, value, at))
-    }`;
+    return env.ctx.sql`${env.expr} <> ${valueParam(env, value, at)}`;
   },
   in: inList(false),
   notIn: inList(true),
@@ -314,8 +360,7 @@ function compareOp(
   return (env, value, at) =>
     build(
       env,
-      refAt(env, value, at)?.expr ??
-        param(env.ctx, at, scalarValue(env, value, at)),
+      refAt(env, value, at)?.expr ?? valueParam(env, value, at),
     );
 }
 
@@ -477,10 +522,12 @@ export function vectorDistance(
     throw new CosmoError(`cosmo: unknown vector metric '${metric}'`);
   }
   const { sql } = ctx;
-  return sql`${expr} ${sql.unsafe(operator)} ${
+  return sql`${expr} ${
+    sql.unsafe(extensionOperator(ctx, 'vector', operator))
+  } ${
     operand ??
       sql`${param(ctx, at, from, { transform: vectorLiteral(column) })}${
-        sql.unsafe(`::${column.pgType}`)
+        sql.unsafe(`::${castOf(column)}`)
       }`
   }`;
 }
@@ -490,20 +537,28 @@ export function vectorDistance(
  * CTE-fed position. */
 // Against a column the operand is the column itself, of the same type — no
 // codec and no cast.
+function opaqueValue(env: OpEnv, value: unknown, at: Path): Fragment {
+  return env.ctx.sql`${
+    param(env.ctx, at, scalarValue(env, value, at), {
+      transform: opaqueText(env.ctx, env.column),
+    })
+  }${env.ctx.sql.unsafe(`::${castOf(env.column)}`)}`;
+}
+
 const opaqueOps: Roster = {
   eq: (env, value, at) => {
     const ref = refAt(env, value, at, 'equality');
     if (ref !== undefined) return equalRef(env, ref, false);
-    return env.ctx.sql`${env.expr} = ${
-      param(env.ctx, at, value, { transform: opaqueText(env.ctx, env.column) })
-    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`;
+    return env.ctx.sql`${env.expr} ${
+      env.ctx.sql.unsafe(equalityOperator(env.column, '='))
+    } ${opaqueValue(env, value, at)}`;
   },
   neq: (env, value, at) => {
     const ref = refAt(env, value, at, 'equality');
     if (ref !== undefined) return equalRef(env, ref, true);
-    return env.ctx.sql`${env.expr} <> ${
-      param(env.ctx, at, value, { transform: opaqueText(env.ctx, env.column) })
-    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`;
+    return env.ctx.sql`${env.expr} ${
+      env.ctx.sql.unsafe(equalityOperator(env.column, '<>'))
+    } ${opaqueValue(env, value, at)}`;
   },
   in: inList(false, (env) => opaqueText(env.ctx, env.column)),
   notIn: inList(true, (env) => opaqueText(env.ctx, env.column)),
@@ -563,10 +618,14 @@ export function geoExpr(
   at: Path,
 ): Fragment {
   const { sql } = ctx;
-  const geometry = sql`ST_SetSRID(ST_GeomFromGeoJSON(${
-    param(ctx, at, value, { transform: geoJsonOf })
-  }), ${param(ctx, at, value, { transform: sridOf(column) })})`;
-  return column.decode === 'geography' ? sql`${geometry}::geography` : geometry;
+  const geometry = sql`${sql.unsafe(postgis(ctx, 'ST_SetSRID'))}(${
+    sql.unsafe(postgis(ctx, 'ST_GeomFromGeoJSON'))
+  }(${param(ctx, at, value, { transform: geoJsonOf })}), ${
+    param(ctx, at, value, { transform: sridOf(column) })
+  })`;
+  return column.decode === 'geography'
+    ? sql`${geometry}::${sql.unsafe(postgis(ctx, 'geography'))}`
+    : geometry;
 }
 
 /** A geo operand: a GeoJSON value, or a column of the subject's class
@@ -601,7 +660,7 @@ function withinOperands(env: OpEnv, value: unknown, at: Path): void {
 
 function geoFn(name: string): OpBuilder {
   return (env, value, at) =>
-    env.ctx.sql`${env.ctx.sql.unsafe(name)}(${env.expr}, ${
+    env.ctx.sql`${env.ctx.sql.unsafe(postgis(env.ctx, name))}(${env.expr}, ${
       geoOperand(env, value, at)
     })`;
 }
@@ -610,15 +669,19 @@ const geographyOps: Roster = {
   dWithin: (env, value, at) => {
     withinOperands(env, value, at);
     const { from, distance } = value as { from: unknown; distance: unknown };
-    return env.ctx.sql`ST_DWithin(${env.expr}, ${
-      geoOperand(env, from, [...at, 'from'])
-    }, ${distanceOf(env, distance, [...at, 'distance'])})`;
+    return env.ctx.sql`${
+      env.ctx.sql.unsafe(postgis(env.ctx, 'ST_DWithin'))
+    }(${env.expr}, ${geoOperand(env, from, [...at, 'from'])}, ${
+      distanceOf(env, distance, [...at, 'distance'])
+    })`;
   },
   intersects: geoFn('ST_Intersects'),
   covers: geoFn('ST_Covers'),
   coveredBy: geoFn('ST_CoveredBy'),
   bboxIntersects: (env, value, at) =>
-    env.ctx.sql`${env.expr} && ${geoOperand(env, value, at)}`,
+    env.ctx.sql`${env.expr} ${
+      env.ctx.sql.unsafe(extensionOperator(env.ctx, 'postgis', '&&'))
+    } ${geoOperand(env, value, at)}`,
 };
 
 const geometryOps: Roster = {
@@ -675,7 +738,7 @@ function rangeValue(env: OpEnv, value: unknown, at: Path): Fragment {
     );
   }
   return env.ctx.sql`${param(env.ctx, at, value, { transform: rangeLiteral })}${
-    env.ctx.sql.unsafe(`::${env.column.pgType}`)
+    env.ctx.sql.unsafe(`::${castOf(env.column)}`)
   }`;
 }
 
@@ -707,6 +770,17 @@ const RANGE_ELEMENT_TYPES: Record<string, string> = {
   date: 'date',
 };
 
+/** The decode family of a range's elements, which its value is checked
+ * and bound as. */
+const RANGE_ELEMENT_FAMILIES: Record<string, DecodeFamily> = {
+  int4: 'number',
+  int8: 'bigint',
+  num: 'decimal',
+  ts: 'date',
+  tstz: 'date',
+  date: 'date',
+};
+
 /** The class of a range's elements: what `containsElement` takes. */
 const RANGE_ELEMENT_CLASSES: Record<string, string> = {
   int4: 'numeric',
@@ -735,9 +809,15 @@ const rangeOps: Roster = {
   containsElement: (env, value, at) => {
     const flavor = env.column.decode.slice('range:'.length);
     const ref = refAt(env, value, at, 'value', RANGE_ELEMENT_CLASSES[flavor]);
+    const type = RANGE_ELEMENT_TYPES[flavor];
+    const element: ColumnMeta = {
+      ...NUMBER_COLUMN,
+      pgType: type,
+      decode: RANGE_ELEMENT_FAMILIES[flavor],
+    };
     return env.ctx.sql`${env.expr} @> ${
-      ref?.expr ?? param(env.ctx, at, value)
-    }${env.ctx.sql.unsafe(`::${RANGE_ELEMENT_TYPES[flavor]}`)}`;
+      ref?.expr ?? valueParam({ ...env, column: element }, value, at)
+    }${env.ctx.sql.unsafe(`::${type}`)}`;
   },
 };
 
@@ -749,11 +829,17 @@ const rangeOps: Roster = {
  * need identical types, and `integer[] @> bigint[]` has no operator.
  * `eq` / `neq` take `nullsEqual` against a column. */
 function listCompare(operator: string, equality?: 'eq' | 'neq'): OpBuilder {
-  const byValue = listOf((env, value, at) =>
-    env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
-      param(env.ctx, at, value, { transform: arrayParam })
-    }${env.ctx.sql.unsafe(`::${env.column.pgType}`)}`
-  );
+  const byValue = listOf((env, value, at) => {
+    const family = env.column.decode;
+    const elements = family.startsWith('scalarList:')
+      ? checkedElements(env, family.slice('scalarList:'.length), at)
+      : (value: unknown) => value as unknown[];
+    return env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
+      param(env.ctx, at, value, {
+        transform: (value) => arrayLiteral(elements(value)),
+      })
+    }${env.ctx.sql.unsafe(`::${castOf(env.column)}`)}`;
+  });
   return (env, value, at) => {
     const ref = refAt(
       env,
@@ -764,7 +850,7 @@ function listCompare(operator: string, equality?: 'eq' | 'neq'): OpBuilder {
     if (ref === undefined) return byValue(env, value, at);
     const { sql } = env.ctx;
     const operand = sql`${ref.expr}::${
-      sql.unsafe(baseType(env.column.pgType))
+      sql.unsafe(baseType(castOf(env.column)))
     }`;
     if (equality !== undefined) {
       return equalRef(env, { ...ref, expr: operand }, equality === 'neq');
@@ -885,9 +971,27 @@ function inferJsonMode(cond: Record<string, unknown>): JsonMode {
 }
 
 /** `sql.json(value)` as a param transform — the driver serializes it under
- * the json type. */
-export function jsonParam(ctx: Ctx): (value: unknown) => unknown {
-  return (value) => ctx.sql.json(value as never);
+ * the json type. A bigint or a function inside the value is refused by its
+ * path below `at` (B144): `JSON.stringify` throws a raw `TypeError` on the
+ * one and silently drops the other. It runs on every execution, since the
+ * statement cache keys the document as one value. */
+export function jsonParam(
+  ctx: Ctx,
+  at: Path = [],
+): (value: unknown) => unknown {
+  return (value) => {
+    const found = jsonUnserializable(value);
+    if (found !== undefined) {
+      throw new CosmoError(
+        `cosmo: \`${
+          showPath([...at, ...found.at])
+        }\`: a JSON value cannot hold ${
+          showValue(found.value)
+        } — JSON has no bigint or function (convert it first, e.g. a bigint to a string)`,
+      );
+    }
+    return ctx.sql.json(value as never);
+  };
 }
 
 function jsonPredicate(
@@ -954,26 +1058,32 @@ function jsonPredicate(
   for (const [key, value] of Object.entries(cond)) {
     if (value === undefined) undefinedFilter(env.model, [...at, key]);
   }
-  const json = jsonParam(env.ctx);
+  const json = (op: string) => jsonParam(env.ctx, [...at, op]);
   const preds: Fragment[] = [];
   if (cond.eq !== undefined) {
     preds.push(
       sql`${jsonExpr} = ${
-        param(env.ctx, [...at, 'eq'], cond.eq, { transform: json })
+        param(env.ctx, [...at, 'eq'], cond.eq, {
+          transform: json('eq'),
+        })
       }::jsonb`,
     );
   }
   if (cond.neq !== undefined) {
     preds.push(
       sql`${jsonExpr} <> ${
-        param(env.ctx, [...at, 'neq'], cond.neq, { transform: json })
+        param(env.ctx, [...at, 'neq'], cond.neq, {
+          transform: json('neq'),
+        })
       }::jsonb`,
     );
   }
   if (cond.contains !== undefined) {
     preds.push(
       sql`${jsonExpr} @> ${
-        param(env.ctx, [...at, 'contains'], cond.contains, { transform: json })
+        param(env.ctx, [...at, 'contains'], cond.contains, {
+          transform: json('contains'),
+        })
       }::jsonb`,
     );
   }

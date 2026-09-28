@@ -13,6 +13,8 @@ import {
 } from './cache.ts';
 import { CliError } from './config.ts';
 import {
+  introspectCasts,
+  introspectExtensions,
   introspectInherited,
   introspectSchemas,
   introspectTables,
@@ -49,12 +51,26 @@ export async function pull(options: PullOptions): Promise<void> {
   checkPaths(options);
   const sql = postgres(options.url, { prepare: false });
   try {
-    const [allTables, allTypes, inherited, schemas] = await Promise.all([
-      introspectTables(sql),
-      introspectTypes(sql),
-      introspectInherited(sql),
-      introspectSchemas(sql),
-    ]);
+    const [allTables, allTypes, inherited, schemas, casts, extensions] =
+      await Promise.all([
+        introspectTables(sql),
+        introspectTypes(sql),
+        introspectInherited(sql),
+        introspectSchemas(sql),
+        introspectCasts(sql),
+        introspectExtensions(sql),
+      ]);
+    // The search-path-independent spellings ride each column into the
+    // cache (backlog B142); a column whose type spells the same either way
+    // has none.
+    for (const table of allTables) {
+      for (const column of table.columns) {
+        const found = casts.get(`${table.schema}.${table.name}.${column.name}`);
+        if (found === undefined) continue;
+        if (found.cast !== column.type) column.cast = found.cast;
+        if (found.eqSchema !== undefined) column.eqSchema = found.eqSchema;
+      }
+    }
     checkSchemas(options.schemas, schemas);
     const wanted = (schema: string, name: string) =>
       (options.schemas.length === 0 || options.schemas.includes(schema)) &&
@@ -91,6 +107,9 @@ export async function pull(options: PullOptions): Promise<void> {
       : allTypes.filter((type) => options.schemas.includes(type.schema));
 
     const emitted = emitPull(tables, types, options.importSource);
+    if (Object.keys(extensions).length > 0) {
+      emitted.cache.extensions = extensions;
+    }
 
     if (options.basePath === undefined) {
       options.log(emitted.base);

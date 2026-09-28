@@ -33,8 +33,19 @@ export type DecodeFamily =
 export type ColumnMeta = {
   /** attname — the DB spelling of the column. */
   column: string;
-  /** `format_type()` output for the column's type. */
+  /** `format_type()` output for the column's type, under `pull`'s search
+   * path: the key of `scalars` codecs and `Opaque<'…'>` tags. */
   pgType: string;
+  /** The same type schema-qualified, when it lives outside `pg_catalog`
+   * (`public.payment_status`): what the compiler casts to, so no runtime
+   * `search_path` can resolve another type or none (backlog B142). Absent
+   * on a `pg_catalog` type, and on an artifact from before it — the
+   * compiler then casts through `pgType`. */
+  cast?: string;
+  /** The schema of the type's own `=` operator, when that is not
+   * `pg_catalog` (an extension type: citext, ltree) — the compiler spells
+   * `OPERATOR(<schema>.=)` (backlog B142). */
+  eqSchema?: string;
   decode: DecodeFamily;
   nullable: boolean;
   /** DB-supplied (serial/identity/default) — excluded from create requirements. */
@@ -170,4 +181,9 @@ export type CosmoMetadata = {
   models: Readonly<Record<string, ModelMeta>>;
   /** Native enums + domains, keyed by the name `decode: 'enum:<name>'` uses. */
   enums: Readonly<Record<string, EnumMeta>>;
+  /** Extension name → the schema it is installed in, for the extensions
+   * cosmo emits calls for (`postgis`, `vector`): the compiler qualifies
+   * their functions and operators (backlog B142). Absent when none is
+   * installed, and on an artifact from before it. */
+  extensions?: Readonly<Record<string, string>>;
 };

@@ -171,8 +171,9 @@ test('naive ts: an aggregate and a group key read as text too', () => {
   assertSql(
     grouped.statement,
     'select "t0"."at"::text as "at", count(*) as "__a0" from "public"."events" as "t0" ' +
-      'group by "t0"."at" having "t0"."at" > $1 order by "t0"."at" desc',
-    [new Date('2026-01-01T00:00:00Z')],
+      'group by "t0"."at" having "t0"."at" > $1::timestamp without time zone order by "t0"."at" desc',
+    // Zone-free text of the Date's UTC wall clock (B138).
+    ['2026-01-01 00:00:00.000'],
     'group key',
   );
   assertEq(

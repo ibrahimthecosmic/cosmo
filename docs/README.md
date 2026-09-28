@@ -37,6 +37,7 @@ you need the exact rule.
 | [Caching reads](read-cache.md)                      | `cache.reads`: results held per client and evicted by the writes that touch them — what a hit promises, what never caches, what to watch.                                            |
 | [Typing application code](typing.md)                | `ClientModel`, `Result`, `CreatePayload`, `Where`, the client types: naming rows, payloads and query pieces outside a query.                                                         |
 | [Testing](testing.md)                               | A scratch database per suite, a rolled-back transaction per test, seeds as fixtures, expected errors, `toSQL()` without a DB.                                                        |
+| [Deploying against a real server](deployment.md)    | Poolers (PgBouncer's two working configurations), the server settings cosmo pins or checks, `TimeZone`, search paths, a least-privileged role.                                       |
 
 ## The snippets are checked
 

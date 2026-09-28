@@ -210,7 +210,10 @@ one `pg_catalog` statement that checks every table and column the artifact
 declares, and every column's type, against the database this client is actually
 connected to. A column under a nondeterministic collation that the artifact does
 not record is reported too (`kind: 'collation'`): live queries would compare it
-as plain text.
+as plain text. So is a server setting cosmo cannot read under
+(`kind: 'setting'`, `bytea_output` other than `hex` or `extra_float_digits`
+below 1; see [Deploying](deployment.md#server-settings)), and a schema-qualified
+type the artifact casts to that the database does not have.
 
 ```ts
 import { SchemaMismatchError } from 'cosmo';

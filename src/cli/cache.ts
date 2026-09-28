@@ -21,6 +21,10 @@ export interface CacheColumn {
   dims?: number;
   /** Under a nondeterministic collation (backlog B106). */
   nondeterministic?: boolean;
+  /** The type spelled schema-qualified, and its `=` operator's schema
+   * (backlog B142; `introspect.ts#introspectCasts`). */
+  cast?: string;
+  eqSchema?: string;
   /** TsVector facts parsed from the generated-column expression, when
    * recoverable. */
   sources?: string[];
@@ -67,6 +71,9 @@ export interface PullCache {
   enums: Record<string, EnumMeta>;
   /** Keyed by base interface name (`XBase`). */
   models: Record<string, CacheModel>;
+  /** Extension name → the schema it is installed in, for the extensions
+   * cosmo emits calls for (backlog B142). Absent when none is installed. */
+  extensions?: Record<string, string>;
 }
 
 /** The cache as `pull` writes it: `renderJson`'s layout, and no column flag

@@ -62,6 +62,9 @@ inside a `$transaction`. The live engine stayed within ~25 MB through 300,000-
 and 600,000-row transactions, and `count` converged to the exact total. A 60 MB
 jsonb row creates, reads and arrives on a live query.
 
+**All seven landed 2026-09-28 in one pass** (branch `backlog-b138-b144`); each
+item's "Built" bullet records what it did and where it departed.
+
 **Decided 2026-09-28** (the user delegated every open choice; each item's
 "Decided" bullet is its contract, and the owning spec is updated as the item
 lands). Build order, one branch per item or pair, gated and merged in turn:
@@ -89,7 +92,7 @@ sender". An iterator abandoned without `return()` keeps its connection, as
 times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
 `42883`, because the type has no `=`.
 
-### B138 — a server `TimeZone` other than UTC shifts every `date` and naive `timestamp` a `Date` writes or filters
+### B138 — a server `TimeZone` other than UTC shifts every `date` and naive `timestamp` a `Date` writes or filters (landed 2026-09-28)
 
 - **What a user hits:** a database whose `TimeZone` is not UTC. `initdb` takes
   it from the host, and `ALTER DATABASE … SET TimeZone` is routine. At −03:30
@@ -147,8 +150,21 @@ times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
 - **Repro:** `probe/settings.ts tz tzneg` (the `rt.payment.*`, `write.payment`
   and `lit.*` rows), `probe/tzscope.ts tzneg`, and `TZ=Asia/Dhaka` on
   `probe/iso.ts`.
+- **Built 2026-09-28** (one pass with B139–B144): `intake.ts#wallClockParam`
+  binds a `date`/naive value (a domain over one too) as text typed `text`, cast
+  to the column's type, at every site the decision lists; the date-string parse
+  check moved into the transform, so a statement-cache hit re-checks it;
+  `footprint.ts#normalizeEq` keys a string on a `date` column by its leading
+  `YYYY-MM-DD`. Departures: **every** string passes verbatim, an offset in it
+  ignored as Postgres ignores it (the decision named offset-less ones; parsing
+  only the offset ones would make `…Z` and `…+05:00` disagree with Postgres);
+  epoch milliseconds stay accepted, as filters already took them. The CI step is
+  the new `tests/integration/server_settings_test.ts` (−03:30 and +05:45 on its
+  own scratch database), added to the non-UTC-host CI step beside
+  `naive_ts_test.ts`, so the string half runs under `TZ=America/New_York`
+  (verified locally under `Asia/Dhaka` too).
 
-### B139 — a boolean filter or write given anything but `true` means `false`
+### B139 — a boolean filter or write given anything but `true` means `false` (landed 2026-09-28)
 
 - **What a user hits:** `payment.count({ where: { isTest: 'true' } })` (a
   query-string value passed through) counted the 26 rows where `is_test` is
@@ -171,8 +187,13 @@ times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
   path. Built together with B144, which touches the same
   `scalarValue`/`writeValue`. CHANGELOG: behaviour change.
 - **Repro:** `probe/intake3.ts`.
+- **Built 2026-09-28** with B144: `intake.ts#expectedOf` (boolean: `true` /
+  `false` only) in `where.ts#scalarValue`, `payload.ts#checkShape`, `in` lists
+  and every `scalarList` element (write, `contains`/…, `push`, `remove`),
+  element checks inside the parameter transform (the cache keys a list as one
+  value). Pins: `tests/unit/family_intake_test.ts`.
 
-### B140 — the session's output formats are assumed, never set: `bytea_output=escape` corrupts bytea, a non-ISO `DateStyle` breaks every timestamp
+### B140 — the session's output formats are assumed, never set: `bytea_output=escape` corrupts bytea, a non-ISO `DateStyle` breaks every timestamp (landed 2026-09-28)
 
 - **What a user hits:**
   - `bytea_output = 'escape'` (a legacy setting some databases still carry):
@@ -225,8 +246,19 @@ times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
   (each setting on its own scratch database).
 - **Repro:**
   `probe/settings.ts ds_sql ds_german ds_pg iv_verbose iv_sql iv_iso bytea_escape float0 float_neg`.
+- **Built 2026-09-28**: `settings.ts` — `STARTUP_PARAMETERS` on every pool
+  `mod.ts` opens (the driver's replication connection inherits them) and on the
+  relay CLI's two connections (the walsender prints the stream in them);
+  `settingsCheck` runs before and after every statement and each cursor fetch
+  (`execute.ts`), over the primary and every replica, so a foreign instance is
+  refused from its first statement's result on; `$verify()` reports
+  `bytea_output`/`extra_float_digits` as `kind: 'setting'` (a new
+  `SchemaDifference` kind; `model`/`relation` empty). Verified: the probe
+  battery's `ds_*` and `iv_*` variants went from 48/17/4 diffs to 0 on a
+  cosmo-owned pool, and PgBouncer (both configs) ran 600/600 with the pins.
+  Pins: `server_settings_test.ts` (B140 steps) and the unit settings test.
 
-### B141 — a `NaN` or `±Infinity` in a float column fails every include and every live query on its model with a false "schema changed" error
+### B141 — a `NaN` or `±Infinity` in a float column fails every include and every live query on its model with a false "schema changed" error (landed 2026-09-28)
 
 - **What a user hits:** one row with `ratio = 'NaN'` (or `approx = '-Infinity'`)
   is legal Postgres. A plain read, an aggregate, `groupBy`, a mutation's
@@ -253,8 +285,13 @@ times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
   Pins: the four `probe/nan.ts` surfaces (include, live `findOne`, live include,
   and the matcher).
 - **Repro:** `probe/nan.ts`.
+- **Built 2026-09-28**: `decode.ts#numberDecoder(label, float)` takes the three
+  strings when `isFloat(pgType)`; `compile.ts#aggregateValue` gives a plain
+  numeric `_avg`/`_sum` (float8) the same decoder on the JSON transport. The WAL
+  keys already agreed (`'Infinity'` ↔ `Infinity`, NaN unpinned); a unit pin
+  holds that. Pins: the include and live steps in `server_settings_test.ts`.
 
-### B142 — casts resolve through the session's `search_path`: a same-named type on an earlier schema, or a path without `public`, breaks reads and writes
+### B142 — casts resolve through the session's `search_path`: a same-named type on an earlier schema, or a path without `public`, breaks reads and writes (landed 2026-09-28)
 
 - **What a user hits:** the fixture has an enum `revision_table` in `public` and
   another in `auth`. Under a role whose `search_path` is `auth, public`,
@@ -295,8 +332,22 @@ times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
   artifact's type surface should not grow. Pins: `probe/enumschema.ts` and the
   `sp_empty` variant as e2e steps.
 - **Repro:** `probe/settings.ts sp_empty`, `probe/enumschema.ts`.
+- **Built 2026-09-28**: `pull` reads `format_type()` again under
+  `search_path = pg_catalog` in its own transaction
+  (`introspect.ts#introspectCasts`) and records `ColumnMeta.cast` where it
+  differs, plus `CosmoMetadata.extensions` (postgis, vector); `qualify.ts`
+  spells casts, `ST_*`, `geometry`/`geography` and the extension operators from
+  them. Departure: `ColumnMeta.eqSchema` too — under an empty path an
+  unqualified `citext = citext` silently fell back to case-sensitive
+  `text = text`, so opaque equality (value, list and reference, null-safe
+  included) spells `OPERATOR(schema.=)`. Per-column fields, not a type map: the
+  cast sites read the column and nothing else. Not qualified: `_min`/`_max` over
+  an extension type (documented in `docs/deployment.md`). `$verify()` checks
+  each cast with `to_regtype`. The `sp_empty` variant went from 24 diffs to 0
+  and `sp_auth` stayed at 0. Pins: the B142 steps in `server_settings_test.ts`,
+  the qualify unit test.
 
-### B143 — behind a transaction-mode pooler without prepared-statement support, the default client fails with misleading errors and `$disconnect` hangs
+### B143 — behind a transaction-mode pooler without prepared-statement support, the default client fails with misleading errors and `$disconnect` hangs (landed 2026-09-28)
 
 - **What a user hits:** PgBouncer in transaction mode with
   `max_prepared_statements = 0`, and `connection: 'postgres://…:6432/db'`. In
@@ -337,8 +388,18 @@ times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
   `pool_mode = transaction`, `max_prepared_statements = 0`,
   `default_pool_size = 5` and `auth_type = plain`; the second container is the
   same on 6433 with `max_prepared_statements = 200`.
+- **Built 2026-09-28**: (1) `docs/deployment.md` (poolers, server settings,
+  `TimeZone`, search paths, a least-privileged role), linked from the index and
+  from `typing.md`/`errors.md`. (2) `decode.ts#driftError` says "the database
+  sent no value for this column — a connection shared by a pooler that does not
+  keep prepared statements?" for `undefined`. (3) **Not a driver bug**:
+  reproduced against the probe pooler, `$disconnect({ timeout: 1000 })` settled
+  in 1004 ms; without a timeout the driver's `end()` waits for in-flight
+  statements by contract (`client-lifecycle.md`), and those statements never
+  complete because their responses went to another client. No fork release; the
+  guide says to pass `timeout`.
 
-### B144 — B69's family checks miss bigint, boolean, function, `NaN` and unparseable-date values
+### B144 — B69's family checks miss bigint, boolean, function, `NaN` and unparseable-date values (landed 2026-09-28)
 
 - **What a user hits** (untyped callers only; the type layer rejects each):
   - A text column stores `true` → `'true'`, `5n` → `'5'`, and a function → its
@@ -375,6 +436,16 @@ times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
   → `CosmoError`), so no row may reach Postgres. CHANGELOG: behaviour change for
   untyped callers.
 - **Repro:** `probe/intake.ts`, `probe/intake2.ts`.
+- **Built 2026-09-28** with B139 (`intake.ts#expectedOf`). Departures: the
+  numeric families take **any** string, not only a numeric one (Postgres judges
+  its text, a class-22 value error, as `specs/errors.md` leaves values); a date
+  also takes epoch milliseconds (filters always did); the equality shorthand on
+  a tsvector/vector/geo column takes a string (its text form) and refuses the
+  rest. The JSON walk (`intake.ts#jsonUnserializable`) runs inside
+  `where.ts#jsonParam`, so writes, patches and JSON filters all get it on every
+  execution. Pins: the 300+-row table in `tests/unit/family_intake_test.ts`;
+  `probe/intake.ts` ended at 0 raw errors and only class-22 value errors
+  reaching Postgres.
 
 ## Types against runtime, untrusted input, the upgrade (assessment 2026-09-28, second round)
 

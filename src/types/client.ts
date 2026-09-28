@@ -1299,12 +1299,15 @@ export type ReplicaMetrics = {
 export type SchemaDifference = {
   /** `collation`: the database compares the column under a nondeterministic
    * collation the artifact does not record, so live queries would key it as
-   * plain text (specs/subscription-index.md "Canonical keys"). */
-  kind: 'relation' | 'column' | 'type' | 'collation';
-  /** The model key whose declaration this is. */
+   * plain text (specs/subscription-index.md "Canonical keys"). `setting`: a
+   * server setting cosmo's readers depend on has a value they cannot read
+   * (`bytea_output`, `extra_float_digits`; docs/deployment.md) — `column`
+   * names the setting. */
+  kind: 'relation' | 'column' | 'type' | 'collation' | 'setting';
+  /** The model key whose declaration this is; empty on a `setting`. */
   model: string;
   /** `schema.table` the artifact declares it on — the i18n shadow table for
-   * a translated column. */
+   * a translated column; empty on a `setting`. */
   relation: string;
   /** The model property, when the column has one; absent for a missing
    * relation and for the i18n lang / parent-key columns, which no property

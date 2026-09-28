@@ -82,6 +82,10 @@ export interface ClientCore {
    * (specs/metadata.md "Schema verification"), shared by every scope. Unset
    * — the default — is no check and no gate. */
   verify?: Verification;
+  /** The server-settings check (settings.ts#settingsCheck), run before and
+   * after every statement. Unset in unit harnesses that build a core by
+   * hand. */
+  settings?: () => void;
 }
 
 /** What a statement is, for the hook: the model, the model-client verb,
@@ -118,12 +122,16 @@ export async function runStatement<T extends unknown[]>(
   // cosmo statement is awaited, so it is the one place the check can hold
   // one back. Not timed as part of the statement.
   if (core.verify?.open === false) await core.verify.ready;
+  core.settings?.();
   const started = performance.now();
   let rows: T | undefined;
   let failed = false;
   let error: unknown;
   try {
     rows = await awaitStatement<T>(statement, signal);
+    // The first statement on a fresh pool is the first that knows the
+    // server's settings: its rows were read under them.
+    core.settings?.();
   } catch (raised) {
     failed = true;
     error = remap?.(raised) ?? mapError(core.schema, raised, op.model);
@@ -240,6 +248,7 @@ export async function* runCursor(
 ): AsyncGenerator<Rec, void, undefined> {
   refuseEnded(core);
   if (core.verify?.open === false) await core.verify.ready;
+  core.settings?.();
   const started = performance.now();
   let delivered = 0;
   let error: unknown;
@@ -253,6 +262,7 @@ export async function* runCursor(
       // An abort between fetches ends the walk even if the CancelRequest
       // has not landed yet; breaking out closes the cursor.
       signal?.throwIfAborted();
+      core.settings?.();
       const rows = raw.map((row) => decodeRow(plan, row));
       await runCustoms(plan, rows);
       for (const row of rows) {

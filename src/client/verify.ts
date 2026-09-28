@@ -1,6 +1,7 @@
 // Schema verification (specs/metadata.md "Schema verification"): compare the
 // metadata artifact against the database's own catalog, in one statement, and
-// report every way they disagree at once.
+// report every way they disagree at once — plus the two server settings the
+// readers depend on and the server does not report (settings.ts, B140).
 //
 // This is the boot-time half of schema drift. The statement-level half is
 // `errors.ts#schemaDrift`: a 42703 / 42P01 raised by a statement cosmo
@@ -22,6 +23,7 @@ import type { Sql } from 'postgres';
 import type { SchemaDifference } from '../types/client.ts';
 import { SchemaMismatchError } from './errors.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
+import { type OutputSettings, settingsDifferences } from './settings.ts';
 
 /** One column the database actually has, as the catalog statement reports
  * it. */
@@ -48,6 +50,9 @@ type ExpectedColumn =
     prop: string;
     /** The artifact's `pgType`. */
     pgType: string;
+    /** The artifact's schema-qualified `cast` (backlog B142), when it has
+     * one. */
+    cast?: string;
     nondeterministic: boolean;
   }
   | {
@@ -57,6 +62,7 @@ type ExpectedColumn =
     declared: string;
     prop?: undefined;
     pgType?: undefined;
+    cast?: undefined;
     nondeterministic?: undefined;
   };
 
@@ -104,6 +110,7 @@ export function expectationsOf(schema: RuntimeSchema): Expectation[] {
         prop,
         declared: `${model.key}.${prop}`,
         pgType: column.pgType,
+        ...(column.cast === undefined ? {} : { cast: column.cast }),
         nondeterministic: column.nondeterministic === true,
       });
     }
@@ -268,8 +275,78 @@ export async function verifySchema(
   schema: RuntimeSchema,
 ): Promise<void> {
   const expectations = expectationsOf(schema);
-  const differences = diff(expectations, await readCatalog(sql, expectations));
+  const casts = castsOf(expectations);
+  const [rows, settings, unresolved] = await Promise.all([
+    readCatalog(sql, expectations),
+    readSettings(sql),
+    readUnresolved(sql, [...casts.keys()]),
+  ]);
+  const differences = [
+    ...diff(expectations, rows),
+    ...unresolved.map((cast) => unresolvedDifference(cast, casts.get(cast)!)),
+    ...settingsDifferences(settings),
+  ];
   if (differences.length > 0) throw new SchemaMismatchError(differences);
+}
+
+/** Where a qualified cast is first used: the column and the relation it
+ * sits on (the i18n shadow table for a translated column). */
+interface CastUse {
+  model: string;
+  relation: string;
+  prop: string;
+  column: string;
+}
+
+/** Every schema-qualified type the compiler casts to (backlog B142), with
+ * the first column that uses it. */
+function castsOf(expectations: readonly Expectation[]): Map<string, CastUse> {
+  const casts = new Map<string, CastUse>();
+  for (const expected of expectations) {
+    for (const column of expected.columns) {
+      if (column.cast === undefined || casts.has(column.cast)) continue;
+      casts.set(column.cast, {
+        model: expected.model,
+        relation: expected.key,
+        prop: column.prop!,
+        column: column.column,
+      });
+    }
+  }
+  return casts;
+}
+
+/** The casts that name no type in the database. */
+async function readUnresolved(sql: Sql, casts: string[]): Promise<string[]> {
+  const rows = await sql<{ cast: string }[]>`
+    select c as "cast" from unnest(${casts}::text[]) as c
+    where pg_catalog.to_regtype(c) is null
+  `;
+  return rows.map((row) => row.cast);
+}
+
+function unresolvedDifference(cast: string, at: CastUse): SchemaDifference {
+  return {
+    kind: 'type',
+    model: at.model,
+    relation: at.relation,
+    prop: at.prop,
+    column: at.column,
+    expected: cast,
+    actual: 'missing',
+    message:
+      `the database has no type ${cast}, which the artifact casts ${at.model}.${at.prop} to — re-run \`cosmo pull\` and \`cosmo generate\``,
+  };
+}
+
+/** The two output settings the server does not report on connect (B140,
+ * settings.ts). */
+async function readSettings(sql: Sql): Promise<OutputSettings> {
+  const [row] = await sql<OutputSettings[]>`
+    select current_setting('bytea_output') as "bytea",
+           current_setting('extra_float_digits')::int as "digits"
+  `;
+  return row;
 }
 
 /** The `verifySchema: true` check as every statement of the client sees it

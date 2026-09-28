@@ -2045,30 +2045,46 @@ test('M4 live queries', async (t) => {
                 where: { userId: { isNull: true } },
                 subscribe: true,
               }),
-            // The driver coerces the bogus value truthy — it answers, but
-            // the extraction refuses to index a non-boolean key.
-            () =>
-              client.payment.count({
-                where: { isTest: 'notbool' as never },
-                subscribe: true,
-              }),
-            () =>
-              client.user.count({
-                where: { name: { in: ['Alice', undefined as never] } },
-                withDeleted: true,
-                subscribe: true,
-              }),
-            () =>
-              client.user.count({
-                where: { name: { in: [{ bogus: true } as never] } },
-                withDeleted: true,
-                subscribe: true,
-              }),
           ]
         ) {
           const w = watch(make());
           await w.seen('data');
           w.sub.destroy();
+        }
+        // Values of the wrong carrier used to register broad (the driver
+        // coerced a non-boolean to false, and stringified the rest); they
+        // are refused before any subscription exists (B139, B144).
+        for (
+          const [make, fragment] of [
+            [
+              () =>
+                client.payment.count({
+                  where: { isTest: 'notbool' as never },
+                  subscribe: true,
+                }),
+              '`where.isTest` expects true or false, got "notbool"',
+            ],
+            [
+              () =>
+                client.user.count({
+                  where: { name: { in: ['Alice', undefined as never] } },
+                  withDeleted: true,
+                  subscribe: true,
+                }),
+              '`where.name.in[1]` expects a string value, got undefined',
+            ],
+            [
+              () =>
+                client.user.count({
+                  where: { name: { in: [{ bogus: true } as never] } },
+                  withDeleted: true,
+                  subscribe: true,
+                }),
+              '`where.name.in[0]` expects a string value, got an object',
+            ],
+          ] as const
+        ) {
+          await assertThrows(make, fragment, fragment);
         }
 
         // Non-canonicalizable equality values register broad; where the
@@ -2086,17 +2102,23 @@ test('M4 live queries', async (t) => {
                 withDeleted: true,
                 subscribe: true,
               }),
-            () =>
-              client.payment.count({
-                where: { status: { in: [{ bad: 1 } as never] } },
-                subscribe: true,
-              }),
           ]
         ) {
           const w = watch(make());
           await w.seen('error');
           w.sub.destroy();
         }
+        // An element of the wrong carrier is refused before any
+        // subscription exists (B144), where it used to register and error.
+        await assertThrows(
+          () =>
+            client.payment.count({
+              where: { status: { in: [{ bad: 1 } as never] } },
+              subscribe: true,
+            }),
+          '`where.status.in[0]` expects an enum value, got an object',
+          'an object in an enum list',
+        );
         // A date the driver cannot bind is refused before any subscription
         // exists (B136), where it used to register and then error.
         await assertThrows(

@@ -149,11 +149,23 @@ two map exactly. A `timestamp without time zone` column stores a wall clock with
 no zone, so cosmo fixes which one: **the `Date`'s UTC wall clock, both ways, on
 every host.** Writing `new Date('2026-03-01T10:00:00Z')` stores
 `2026-03-01 10:00:00`, and reading that value gives the same `Date` back,
-whether the process runs in UTC or not. Filters, cursors, `groupBy` keys,
-aggregates, `tsrange` bounds and `$raw` read it the same way. `$execute` returns
-the driver's own parse, which takes the value as host-local time.
+whether the process runs in UTC or not, and whatever the server's `TimeZone`.
+Filters, cursors, `groupBy` keys, aggregates, `tsrange` bounds and `$raw` read
+it the same way. A `date` column takes the `Date`'s UTC day. A string without an
+offset (`'2026-03-01T10:00:00'`, `'2026-03-01'`) is the wall clock it spells, as
+Postgres reads it. `$execute` returns the driver's own parse, which takes the
+value as host-local time.
 
 If the column holds instants, `timestamptz` is the type that says so.
+
+### Server settings
+
+What a read decodes depends on four server settings: `DateStyle`,
+`IntervalStyle`, `bytea_output` and `extra_float_digits`. cosmo pins the first
+two on the pools it opens, refuses an instance of yours whose server reports
+other values, and `$verify()` reports the last two.
+[Deploying against a real server](deployment.md#server-settings) has the table
+and the fixes.
 
 ## Payloads
 

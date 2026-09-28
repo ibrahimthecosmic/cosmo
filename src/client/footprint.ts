@@ -190,6 +190,13 @@ export function normalizeEq(
     case 'boolean':
       return typeof value === 'boolean' ? `b:${value}` : undefined;
     case 'date': {
+      // A string on a `date` column binds verbatim, and Postgres reads its
+      // leading date, time and offset ignored (B138) — a JS parse would
+      // read an offset-less one in the host's zone.
+      if (column.pgType === 'date' && typeof value === 'string') {
+        const day = /^(\d{4}-\d{2}-\d{2})(?![\d-])/.exec(value);
+        return day === null ? undefined : `d:${day[1]}`;
+      }
       const date = value instanceof Date ? value : new Date(value as string);
       if (Number.isNaN(date.getTime())) return undefined;
       // A `date` column truncates: two values Postgres deems equal must get
@@ -317,7 +324,7 @@ const plainType: TypeOf = (column) => column.pgType;
 
 const domainTypes = new WeakMap<RuntimeSchema, TypeOf>();
 
-function typesOf(schema: RuntimeSchema | undefined): TypeOf {
+export function typesOf(schema: RuntimeSchema | undefined): TypeOf {
   if (schema === undefined) return plainType;
   let types = domainTypes.get(schema);
   if (types === undefined) {
