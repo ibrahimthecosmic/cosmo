@@ -10,6 +10,266 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Values at their limits, the server's own lifecycle, sustained live load (assessment 2026-09-28, fourth round)
+
+B138–B144 emptied the list, so this round went after three things every earlier
+round held constant. The fixtures carry ordinary values: nothing at a type's
+edge, nothing past JavaScript's range, nothing with more precision than a JS
+carrier keeps. The server never went away or pushed back, except by a killed
+backend (B110). And no live test ran long enough under enough writes to show a
+trend. The probes live in the git-excluded `probe/` directory until these items
+land: `probe/values/` (scratch database `cosmo_probe_vals` on the usual 5433)
+and `probe/life/` (database `life` on a throwaway `postgres:18` container,
+recreated with
+`docker run -d --name cosmo-probe-life -p 127.0.0.1:5450:5432 -e POSTGRES_PASSWORD=postgres postgres:18 -c wal_level=logical -c max_slot_wal_keep_size=64MB -c max_wal_size=64MB`
+and then `probe/life/setup.ts`, so a restart never touches `cosmo-postgis`).
+Each item carries its own repro.
+
+1. **Values at their limits.** A 31-column table (every integer width, `numeric`
+   plain and `numeric(7,2)`, both floats, `varchar(10)`, `char(5)`, all four
+   date/time types, `interval`, `uuid`, `json` and `jsonb`, `bytea`, text/int/
+   bigint arrays, `money`, `inet`, an enum and an enum array, three range
+   flavors). Seven rows cover each type's maximum and minimum, `NaN` and
+   `±Infinity`, `infinity` and BC dates, µs-precision timestamps and range
+   bounds, `-0`, empty strings, arrays and ranges, NULL array elements, jsonb
+   `null`, and numbers past a double. Every value went through the native read,
+   a belongsTo include and a hasMany include (the JSON transport), a stream,
+   `$raw`, `_min`/`_max`, a `groupBy` key, `=` and `in` filters built from the
+   value just read, a cursor ordered by the column, a create and an update
+   copying the value (return value, re-read, and a Postgres-side comparison with
+   the original), and a live query's first `data` and a refresh. Then eleven
+   array element types holding multi-dimensional values and non-default lower
+   bounds, NUL bytes and lone surrogates, sums and averages at each type's
+   limit, arithmetic ops that overflow, and typmod-bearing columns
+   (`varchar(3)`, `char(3)`, `numeric(4,2)`, `timestamp(0)`, `timestamptz(0)`,
+   `time(0)`, `interval second(0)`, `bit(3)`, `varbit(3)`) filtered and written
+   with values past their typmod, each compared with Postgres's own answer.
+   Filed **B145**, **B146**, **B147**, **B148** and part of **B150**.
+2. **The server's own lifecycle.** A restart (with a warm pool, a live query on
+   a temporary and then a durable slot, an open `$transaction` and a stream
+   mid-read), a 20-second outage, `pg_cancel_backend`, a server
+   `statement_timeout` under a live query,
+   `idle_in_transaction_session_timeout`, `idle_session_timeout`, a role
+   connection limit below the pool size, `default_transaction_read_only`, and a
+   durable slot invalidated (`wal_status = lost`) while its client was away.
+   Filed **B149** and the rest of **B150**.
+3. **Sustained live load.** 500 live queries (300 keyed `findMany`, 100 range
+   `count`s, 100 paginated `findMany`s over a 5,000-row table) under 200 tx/s
+   for 30 s, then as many 5-row transactions as the server would take (~775/s)
+   for 20 s. Heap, slot lag, the engine's `lagMs` and metrics every 5 s, then
+   every subscription compared with a fresh read.
+
+What holds: every value that survives decoding reads the same on the native and
+JSON transports, in streams, `$raw`, aggregates, `groupBy` keys and live results
+(outside `-0`, B150). `in` filters and copies agree with Postgres for every type
+without a typmod, except where B146 and B148 lose the value first. Integer sums
+past their type (`_sum` of two `bigint` maxima) come back exact. Overflowing
+ops, NUL bytes and bad JSON escapes surface as `DataError` with the SQLSTATE.
+Through a restart and a 20-second outage, every subscription got one `error` and
+then converged, on both slot kinds. The open transaction was rolled back, a
+stream mid-read threw, and the pool recovered without a failed read. A lost
+durable slot is recreated and converges, as `docs/durable-slots.md` says.
+`idle_session_timeout` cost neither a read nor the stream. Under load, all 500
+subscriptions matched a fresh read about 2 s after the writers stopped, at both
+rates. The engine consumed every transaction (`transactions` equals the commits
+sent), `lagMs` stayed under 10, the heap returned to 25 MB after a GC, and the
+slot's confirmed position caught up within about 10 s.
+
+Seen and not filed: jsonb numbers past a double (`12345678901234567890`,
+`1e400`) read with JavaScript's precision (`…567000`, `Infinity`), so a copy
+writes the rounded value, and `null` for `1e400`. That is `JSON.parse`, the same
+in every JS driver. A lone UTF-16 surrogate in a string is stored as U+FFFD (the
+driver's UTF-8 encoding). A pool whose `max` is above the role's connection
+limit gets raw `53300` for the excess, which is configuration. Connection loss
+passes through raw by contract (`specs/errors.md`). `char(n)` with `endsWith`
+agrees with Postgres's own `LIKE` on `bpchar`. The live cursor's `next()`
+repeats the anchor row unless the query had `skip: 1`, which is what the spec
+says.
+
+### B145 — a typmod in a parameter cast rounds or truncates the value: `in` / `notIn` match rows the value does not equal, and writes silently shorten strings
+
+- **What a user hits:** on `code varchar(3)`,
+  `deleteMany({ where: { code: { in: ['abcX'] } } })` deletes the row whose code
+  is `abc`, and `notIn: ['abcX']` leaves it out. On `price numeric(4,2)`,
+  `in: ['1.009']` matches `1.01`. On `at timestamp(0)`, `at: someDate` with
+  `.600` ms matches the row at the next whole second, both as `=` and in `in`.
+  The same holds for `char(n)`, `timestamptz(p)`, `time(p)`, `interval(p)`,
+  `bit(n)` and `varbit(n)` (`=` included for the bit types). Postgres answers
+  each of these with no rows. A write of `'abcX'` to `varchar(3)` stores `abc`,
+  and `'1011'` to `bit(3)` stores `101`, where a plain `INSERT` raises `22001` /
+  `22026`. The live matcher keys the value as given (`'abcX'`), so a live query
+  over such a filter should disagree with its own SQL as well (not probed).
+- **Why:** the casts carry the column's full `format_type()`: `anyList` casts
+  the list to `::${castOf(column)}[]` (`where.ts:212`), B138's zone-free binding
+  casts a date to the column's type, B142 qualifies Opaque equality to it, and
+  `payload.ts#cast` does the same for every write. An explicit cast to a typmod
+  truncates or rounds, while the assignment cast an `INSERT` does raises for
+  strings and bit strings. `where.ts#listCompare` already strips the typmod for
+  list operators ("so a `varchar(n)[]` never truncates the other side"), and
+  `specs/validators.md` "Where this catches what Postgres would not" documents
+  the write truncation as a known gap only a validator closes.
+- **Candidate fix:** cast to the typmod-free type everywhere a parameter meets a
+  column: `character varying`, `character`, `numeric`, `timestamp`, `time`,
+  `interval`, `bit`, `bit varying`. One helper beside `castOf` (the
+  `listCompare` stripping, generalized), used by `anyList`, the scalar
+  comparison and date binding, Opaque equality and `payload.ts#cast`. Writes
+  then get Postgres's assignment behaviour: rounding for `numeric(p,s)` and
+  `timestamp(p)` as before, and `22001` / `22026` for over-long strings. That
+  error maps to `DataError` today. The validators paragraph goes, and a
+  validator's `length` check stays the earlier, friendlier refusal. Check the
+  statement cache key (the cast text is part of the SQL) and `bench:types`
+  (untouched: this is runtime-only).
+- **Repro:** `probe/values/typmod.ts` (the `mods` table in
+  `probe/values/schema.sql`).
+
+### B146 — a timestamp's microseconds are lost on every read: a filter built from the value misses, a `gt: last.at` keyset loops forever, and a µs range written back turns empty
+
+- **What a user hits:** every `default now()` column holds microseconds, and the
+  `Date` carrier keeps milliseconds.
+  - `findMany({ where: { createdAt: row.createdAt } })` finds nothing.
+  - The keyset idiom `where: { at: { gt: last.at } }, orderBy: { at: 'asc' }`
+    never ends when two rows share a millisecond. Over five rows at `.0001`,
+    `.0002`, `.0003`, `.0010` and `.0015` s it walked `1,2,1,2,1,2,…`. Cursor
+    pagination by primary key walks them correctly.
+  - A row copied with `update({ data: { at: row.at } })` stores the truncated
+    value.
+  - A `tstzrange` `["…00.000001","…00.000002")` reads as two equal `Date` bounds
+    under `[)`. Written back, Postgres normalizes it to `empty`: a non-empty
+    range silently becomes an empty one.
+
+  Nothing in `docs/` says the carrier truncates. B101 made live level 2 compare
+  wire text for the same reason, so the engine already treats sub-millisecond
+  changes as real.
+- **Candidate fixes (a product decision):**
+  1. **Carry the wire text.** The decoder attaches the server's text to each
+     `Date` it makes, under a module-private symbol. The parameter transform
+     binds that text instead of `toISOString()` when the `Date` still holds the
+     same instant (`getTime()` equal to the parse of the text). A value read and
+     passed back is then exact, and a `Date` the app built or changed keeps
+     today's behaviour. Ranges carry it per bound. The cost is one property per
+     decoded `Date`, and the statement cache is unaffected because it binds
+     values.
+  2. **Document it and point at cursors.** A `docs/typing.md` note, the keyset
+     warning in `docs/querying.md`, and `timestamp(3)` as the schema-side fix.
+  3. **A string carrier opt-in** per column (`Timestamp<'text'>`), like the
+     Decimal carrier.
+
+  (1) fixes filters, copies and ranges without an API change. (2) is needed
+  whichever way this goes.
+- **Repro:** `probe/values/batch2.ts` (the keyset and cursor walks over
+  `events`), `probe/values/paths.ts` (the `precise` row: `where=`, copies, the
+  range).
+
+### B147 — an array column holding a multi-dimensional value, or one whose lower bound is not 1, fails every read of its model
+
+- **What a user hits:** Postgres ignores declared array dimensions, so a
+  `bigint[]` column accepts `'{{1,2},{3,4}}'`, and any array accepts
+  `'[0:1]={7,8}'`. One such row, and every read of the model that projects the
+  column fails. `integer[]`, `smallint[]` and `double precision[]` fail with
+  "list.ia (integer[] in the metadata artifact) decodes as a number, but the
+  database sent a object — the column's type changed under this client; re-run
+  `cosmo pull` + `cosmo generate`", which is false advice, like B141's.
+  `bigint[]` throws a raw `SyntaxError: Cannot convert 1,2 to a BigInt` from
+  `decode.ts:233`. `text[]`, `boolean[]` and `uuid[]` read nested arrays, but a
+  copy is then refused ("a `text[]` column takes a string value, got an array").
+  A `[5:5]={9}` in `bigint[]` reads as `[9n]`, and a copy stores `{9}`.
+- **Why:** the `scalarList` decoders map each element through the element
+  family's decoder, and the driver hands back a nested array for a
+  multi-dimensional value and an object for a non-default lower bound.
+- **Candidate fix:** the list decoder recurses into nested arrays, so
+  multi-dimensional values read as nested JS arrays (the element type widens
+  only at runtime; the type layer keeps `T[]`, and a guide line says so). A
+  lower-bound value, or anything else that isn't an array, raises a
+  `SchemaMismatchError` naming the column and the value's shape, not drift.
+  Writes of nested arrays stay refused, since the type says one dimension.
+  Alternative: refuse multi-dimensional values on read too, with an accurate
+  message. That is simpler, and still leaves the whole model unreadable.
+- **Repro:** `probe/values/batch2.ts` (the `lists` rows `multi` and
+  `lowerbound`).
+
+### B148 — `infinity` and dates outside JavaScript's range read as an Invalid Date that cannot be written back or filtered; a range with an `infinity` bound throws a raw `RangeError`
+
+- **What a user hits:** `valid_until = 'infinity'` is the usual Postgres
+  spelling of "open-ended". It reads as an Invalid Date (as `specs/scalars.md`
+  pins for `infinity`, `-infinity`, BC and years past 275760), so `infinity` and
+  `-infinity` are indistinguishable. Then:
+  - a filter or a write of that value is refused with "`where.d` expects a Date
+    or a date string, got a Date", a message that contradicts itself;
+  - a `tstzrange`/`daterange` `[2026-01-01,infinity)` reads with an Invalid
+    `upper`, and writing it back or filtering by it throws the driver's raw
+    `RangeError: Invalid time value`. The B144 check does not reach range
+    bounds.
+- **Candidate fix, in two parts:**
+  1. **Now:** range bounds get B144's Invalid Date refusal (a `CosmoError`
+     naming the path), and the refusal names the case: "an Invalid Date (what
+     cosmo reads for `infinity`, `-infinity` and dates outside JavaScript's
+     range)".
+  2. **A product decision:** carry `infinity`. Candidates are
+     `new Date(±8.64e15)` (the JS extremes; comparable, and they round-trip if
+     bound back as `'infinity'`), or `Infinity`/`-Infinity` numbers (honest, but
+     they widen every date type to `Date | number`). Either way, write-side
+     binding maps it back. BC and out-of-range dates stay Invalid.
+- **Repro:** `probe/values/paths.ts` (the `max`, `min` and `special` rows).
+
+### B149 — a live query whose refresh keeps failing retries every window forever, with no backoff
+
+- **What a user hits:** with a server `statement_timeout` set (the usual guard
+  against an overloaded database), a live query whose refresh exceeds it re-runs
+  every throttle window and emits an `error` each time. At a 30 ms throttle that
+  was 11 statements and 10 errors in 2 s. At the default 1 s, N failing
+  subscriptions keep N statements per second, each running to the timeout, on
+  the database the timeout was meant to protect, and never slow down.
+  `docs/live-queries.md` says "the subscription stays stale and retries in the
+  next window", so this is the contract. The contract has no backoff.
+- **Candidate fix:** consecutive refresh failures of one subscription back off
+  exponentially (window × 2ⁿ, capped, e.g. at 60 s), resetting on the first
+  success. A new stale mark does not skip the backoff. Emit `error` on the first
+  failure of a streak and when the error changes, not on every retry.
+  `refreshErrors` keeps counting every attempt. `specs/subscriptions.md` and the
+  guide get the rule.
+- **Repro:** `probe/life/limits.ts stmt`.
+
+### B150 — small refusals and messages found at the edges
+
+- **Equality on a `json` column** (not `jsonb`): `where: { js: 'str' }` is a raw
+  `42883 operator does not exist: json = unknown`. `groupBy` and `orderBy` on
+  the same column refuse with a cosmo message ("Postgres has no equality
+  operator for json (make the column jsonb)"). `where` should say the same.
+- **`in` on an Opaque array column** (`mood[]`): `where: { moods: { in: [v] } }`
+  is a raw `42883 operator does not exist: mood[] = mood`.
+- **A fractional number against an integer column:** `where: { n: { gt: 1.5 } }`
+  (and `n: 1.5`, and a write) fails with
+  `DataError … invalid input syntax for
+  type integer: "1.5"`. Postgres itself
+  compares `int > 1.5` numerically. Either cast comparison parameters on integer
+  columns to `numeric`, or refuse non-integers at intake with a message (B144's
+  family check).
+- **Read-only server** (`default_transaction_read_only`, or a demoted primary):
+  a `create` fails with the raw
+  `25006 cannot execute SELECT in a read-only
+  transaction`. It says SELECT
+  because writes compile to a CTE chain under a SELECT. Map `25006` to a typed
+  error whose message says the server refused a write.
+- **`idle_in_transaction_session_timeout`:** the server's FATAL `25P03` arrives
+  while the connection is idle, so the next statement in the `$transaction` gets
+  `write CONNECTION_CLOSED` and the reason is lost. The rejection also arrives
+  while the callback is still running. That part is harmless: B126 refuses the
+  callback's later queries. Fork: keep a FATAL that arrived while idle, and give
+  it to the next query in place of `CONNECTION_CLOSED` (B110's fix covers only a
+  query in flight).
+- **The fork prints**
+  `Replication slot … was invalidated - recreating it,
+  retained changes are lost`
+  with `console.error` (`subscribe.js:580`), the same noise B110 removed from
+  the stream-loss path. Report it through the callback. cosmo's reset already
+  signals it.
+- **`-0` in a float column** reads as `-0` natively and as `0` through an
+  include, a mutation's returned row and a live query. Low stakes, but the
+  transports otherwise agree bit for bit.
+- **Repro:** `probe/values/paths.ts` (json, Opaque array, `-0`),
+  `probe/values/batch2.ts` (fractions), `probe/life/limits.ts idletx` and
+  `readonly`, `probe/life/lost.ts`.
+
 ## The server's settings, poolers and roles, resource bounds (assessment 2026-09-28, third round)
 
 B132–B137 emptied the list, so this round aimed at what every earlier round took
