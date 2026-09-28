@@ -86,6 +86,28 @@ agrees with Postgres's own `LIKE` on `bpchar`. The live cursor's `next()`
 repeats the anchor row unless the query had `skip: 1`, which is what the spec
 says.
 
+**Decided 2026-09-28** (the user delegated every choice; each item's "Decided"
+bullet is its contract, and the owning spec is updated as the item lands). Build
+order, gated and merged in turn (one branch for the lot is fine, as for
+B138–B144):
+
+1. **B145**: the casts. It is the severe one and the smallest.
+2. **B150's intake and error parts** (json equality, Opaque-array `in`,
+   fractions on integer columns, `ReadOnlyError`). They share `where.ts` with 1.
+3. **The fork release**: B147's lower-bound parse, B150's idle FATAL and
+   `console.error`. One release, pinned in `package.json`. The recipe is in the
+   `fork-test-recipe` memory. B147's cosmo half builds on it.
+4. **B147**: nested list decoding and intake.
+5. **B146**: timestamp text projection, the carried wire text, exact binding.
+6. **B148**: `infinity`. It reuses B146's decode and bind sites, so it goes
+   after.
+7. **B149**: refresh backoff (live engine only).
+
+B145, B146 (a timestamp filter built from a read value now matches), B148
+(`infinity` reads as a valid `Date`) and B149 (fewer `error` events) change
+behaviour. Ship them in v0.13.0 beside B117 and B120–B144, with one upgrading
+note each. v0.13.0 has not been cut.
+
 ### B145 — a typmod in a parameter cast rounds or truncates the value: `in` / `notIn` match rows the value does not equal, and writes silently shorten strings
 
 - **What a user hits:** on `code varchar(3)`,
@@ -119,6 +141,32 @@ says.
   validator's `length` check stays the earlier, friendlier refusal. Check the
   statement cache key (the cast text is part of the SQL) and `bench:types`
   (untouched: this is runtime-only).
+- **Decided 2026-09-28:** as the candidate fix. One helper,
+  `qualify.ts#paramCast(column)`, returns the type every parameter meeting that
+  column is cast to: `castOf` with the typmod dropped from the built-in types
+  that take one. `character(n)` → `bpchar` (bare `character` is `char(1)` and
+  truncates to one character), `character varying(n)` → `character varying`,
+  `numeric(p,s)` → `numeric`, `timestamp(p) with[out] time zone` →
+  `timestamp with[out] time zone`, `time(p)` / `time(p) with time zone` → `time`
+  / `timetz`, `interval <fields>(p)` → `interval` (a field qualifier truncates
+  too), `bit(n)` → `varbit` (bare `bit` is `bit(1)`; `bit = varbit` compares),
+  `bit varying(n)` → `varbit`. A trailing `[]` is kept. Every other type is
+  untouched: `vector(3)` and PostGIS typmods constrain rather than round, and
+  B142's qualified names have no typmod. Use it in `anyList`, the scalar
+  comparison operators, B138's date binding, B142's Opaque equality,
+  `listCompare` (replacing its local stripping) and `payload.ts#cast`. Checked
+  in psql 18: with these casts, `in`, `=` and comparisons give Postgres's own
+  answers on all nine types. An `INSERT … SELECT` of the typmod-free value
+  raises `22001` (strings) and `22026` (bit strings), exactly like a plain
+  INSERT, and still rounds `numeric(p,s)` and `timestamp(p)`. Both errors map to
+  `DataError` (confirm `22026` does). Rewrite `specs/validators.md` "Where this
+  catches what Postgres would not": no truncation now; a validator's `length` is
+  only the earlier refusal. Flip its e2e pin "a varchar overflow: rejected, not
+  truncated" to prove the rejection without a validator. Pins: unit SQL pins for
+  each type's cast; an e2e step with `probe/values/typmod.ts`'s table (`in`,
+  `notIn`, `=`, `lt`/`gte` and writes, each against Postgres's answer); one live
+  `in` step on `varchar(n)`. CHANGELOG: over-long strings in writes now raise
+  instead of being cut, and `in`/`notIn` answers change.
 - **Repro:** `probe/values/typmod.ts` (the `mods` table in
   `probe/values/schema.sql`).
 
@@ -156,6 +204,40 @@ says.
 
   (1) fixes filters, copies and ranges without an API change. (2) is needed
   whichever way this goes.
+- **Decided 2026-09-28:** fix (1), carry the wire text, plus (2), the docs.
+  - **Read.** Native reads project every timestamp column as text, as B107 does
+    for naive ones: generalize `valueExpr`'s `isNaiveTimestamp` branch to zoned
+    timestamps (and their lists), decoding with `decode.ts#timestampText`. The
+    JSON transport already sends text. The decoder attaches the server's text to
+    the `Date` under a module-private symbol (`WIRE_TEXT`), **only when the
+    fraction has more than three digits**, so every value without microseconds
+    is exactly today's plain `Date`. The same goes for `ts`/`tstz` range bounds,
+    mutation returns, `groupBy` keys, `_min`/`_max` and relation aggregates.
+    Grep for `decode === 'date'` as B107's build did. A `date` column never has
+    sub-millisecond digits and is untouched.
+  - **Bind.** Wherever a date-family value is bound (B138's zone-free binding,
+    `in` lists through `arrayLiteral`, range literals, writes, `set` in updates,
+    `having`, cursors), a `Date` that carries `WIRE_TEXT`, and whose `getTime()`
+    still equals the text's parse, binds the text. A `Date` the app built or
+    moved binds as today. It must run inside the parameter transform, because a
+    statement-cache hit binds values no compile saw.
+  - **Copies.** The read cache's `Date` clone (`decode.ts:351`) copies the
+    symbol. `structuredClone` and `new Date(d)` drop it, falling back to
+    milliseconds, which is documented.
+  - **Live.** Level 2 already compares text (B101). A level-3 pin keys a `Date`
+    at milliseconds on both sides, so two µs values in one millisecond
+    over-mark, which is the safe direction. No change.
+  - **Docs.** `docs/typing.md`: `Date` keeps milliseconds; a value read through
+    cosmo round-trips exactly; a `Date` you construct is milliseconds; keyset
+    pagination over a µs column works with read values; `timestamp(3)` is the
+    schema-side choice. `docs/querying.md`'s pagination section points at it.
+  - **Cost.** `deno task bench` (decode group) before and after the `::text`
+    projection. B107 already paid it for naive columns.
+  - **Pins:** the five-row keyset walk from `probe/values/batch2.ts` (terminates
+    and visits each row once); a filter by a read µs value finds its row; a copy
+    stores the µs; a µs `tstzrange` copy stays non-empty; a read-cache hit's
+    `Date` still binds exactly; a `Date` changed with `setTime` binds its new
+    value.
 - **Repro:** `probe/values/batch2.ts` (the keyset and cursor walks over
   `events`), `probe/values/paths.ts` (the `precise` row: `where=`, copies, the
   range).
@@ -184,6 +266,23 @@ says.
   Writes of nested arrays stay refused, since the type says one dimension.
   Alternative: refuse multi-dimensional values on read too, with an accurate
   message. That is simpler, and still leaves the whole model unreadable.
+- **Decided 2026-09-28:** read and write nested values; never fail the model.
+  - **Fork:** the array parser strips the `[l:u]=` dimension prefix and returns
+    the elements by dimension, dropping the bounds, as `to_jsonb` does. Today
+    `'[0:1]={7,8}'` parses as `[[7,8]]` and `'[5:5]={9}'::int8[]` as `[['9']]`,
+    checked against the driver directly (`probe/values/lb.ts`).
+  - **cosmo:** `decode.ts#listDecoder` recurses into nested arrays and applies
+    the element decoder at the leaves, on both transports. A multi-dimensional
+    value reads as nested JS arrays. A leaf that is neither the element's
+    carrier nor an array still raises the drift error. Intake mirrors it: a
+    `scalarList` write or list-operator value may be a rectangular nested array,
+    with leaves checked by B144's family check. A ragged one is refused with a
+    `CosmoError` naming the path; Postgres would refuse it anyway.
+  - **Types:** the type layer keeps `T[]`, since Postgres does not record
+    dimensions (`attndims` is not enforced). `docs/postgres-types.md` says a
+    multi-dimensional value reads nested and a lower bound is dropped.
+  - **Pins:** unit decode pins (nested, lower bound, `bigint[]` leaves); an e2e
+    step with the `multi` and `lowerbound` rows (read, include, copy).
 - **Repro:** `probe/values/batch2.ts` (the `lists` rows `multi` and
   `lowerbound`).
 
@@ -209,6 +308,34 @@ says.
      bound back as `'infinity'`), or `Infinity`/`-Infinity` numbers (honest, but
      they widen every date type to `Date | number`). Either way, write-side
      binding maps it back. BC and out-of-range dates stay Invalid.
+- **Decided 2026-09-28:** both parts, carrying `infinity` as the JS extreme
+  `Date`s.
+  - **Decode.** `infinity` and `-infinity` read as `new Date(8.64e15)` and
+    `new Date(-8.64e15)` on every date family (date, timestamp, timestamptz),
+    both transports, lists and range bounds. They are valid, ordered `Date`s
+    that compare after and before every other date, and the type layer is
+    unchanged. `±Infinity` numbers were rejected because they would widen every
+    date type to `Date | number`.
+  - **Bind.** A `Date` whose `getTime()` is exactly ±8.64e15 binds as the text
+    `'infinity'` / `'-infinity'`, inside the parameter transform, at the same
+    sites as B146. The strings `'infinity'` and `'-infinity'` are also accepted
+    wherever a date string is. The one collision, a stored
+    `+275760-09-13T00:00:00Z`, is documented.
+  - **Everything else outside JS's range** (BC, and years past 275760) still
+    reads as an Invalid Date. The refusal says so: "an Invalid Date — what cosmo
+    reads for a date before 1 AD or past JavaScript's range". It reaches range
+    bounds too, so there is no more raw `RangeError`.
+  - **Live.** Check the WAL side. The driver's parser turns `'infinity'` into an
+    Invalid Date, so a level-3 pin keyed at 8.64e15 would never match the
+    change. Either render the WAL value to the same key, or never pin a ±∞ value
+    (fall back to level 2). The build picks whichever the matcher's key code
+    makes smaller, and pins it.
+  - **Spec and docs.** `specs/scalars.md` (the Invalid Date line) changes;
+    `docs/postgres-types.md` documents the mapping. CHANGELOG: breaking, since
+    `infinity` no longer reads as an Invalid Date.
+  - **Pins:** decode on both transports, and a list and a range with an
+    `infinity` bound; filter and copy round-trips; a live query filtering on an
+    `infinity` value sees a change.
 - **Repro:** `probe/values/paths.ts` (the `max`, `min` and `special` rows).
 
 ### B149 — a live query whose refresh keeps failing retries every window forever, with no backoff
@@ -227,6 +354,23 @@ says.
   failure of a streak and when the error changes, not on every retry.
   `refreshErrors` keeps counting every attempt. `specs/subscriptions.md` and the
   guide get the rule.
+- **Decided 2026-09-28:** exponential backoff per subscription.
+  - **Retry schedule.** After the nth consecutive failed refresh, the next
+    attempt waits `min(window × 2^(n−1), 30 s)`, where `window` is the
+    subscription's effective throttle (floor 100 ms). New stale marks during the
+    wait do not bring it forward. The first success resets the streak, and so
+    does `patch()`, since the query changed. A stream-loss reset marks the
+    subscription as usual, but still waits out its backoff.
+  - **Errors.** `error` fires on the first failure of a streak, and again only
+    when the error's class or message changes. The recovering `data` event
+    signals the end of the streak, like stream-loss recovery.
+    `$metrics().live.refreshErrors` still counts every attempt.
+  - **Spec and docs.** `specs/subscriptions.md` ("retry by construction") and
+    `docs/live-queries.md` "Errors and reconnects" get the rule. CHANGELOG:
+    fewer `error` events.
+  - **Pins:** e2e with a database `statement_timeout` and a refresh that exceeds
+    it (as `probe/life/limits.ts stmt`), asserting growing gaps, one `error` for
+    the streak, and recovery after the timeout is lifted.
 - **Repro:** `probe/life/limits.ts stmt`.
 
 ### B150 — small refusals and messages found at the edges
@@ -266,6 +410,35 @@ says.
 - **`-0` in a float column** reads as `-0` natively and as `0` through an
   include, a mutation's returned row and a live query. Low stakes, but the
   transports otherwise agree bit for bit.
+- **Decided 2026-09-28**, point by point:
+  - **json equality:** refuse `=`/`in`/`notIn` on a `json` column with
+    `groupBy`'s wording ("Postgres has no equality operator for json (make the
+    column jsonb)").
+  - **Opaque-array `in`:** refuse `in`/`notIn` on an Opaque column whose type is
+    an array. `= any()` over an array of arrays iterates the scalars, so it
+    cannot express this. The message points at `OR` of equalities.
+  - **Fractions on integer columns** (`int2`/`int4`/`int8` and their `number`
+    carrier): `gt`/`lte` bind `Math.floor(v)` and `gte`/`lt` bind
+    `Math.ceil(v)`. For integers that is exactly Postgres's numeric comparison,
+    and it keeps the column's index (a `::numeric` cast would not). It is done
+    in the parameter transform (the cache). `=`, `in`, `notIn`, `not` and writes
+    refuse a non-integer number with B144's family refusal ("an integer column
+    takes a whole number"). Non-finite values stay refused.
+  - **Read-only:** `ReadOnlyError extends DatabaseError` for SQLSTATE `25006`:
+    "cosmo: the server refused a write — it is read-only (a standby, or
+    `default_transaction_read_only`)". Exported beside the other classes, with a
+    row in `specs/errors.md`.
+  - **Idle FATAL:** fork. A FATAL `ErrorResponse` that arrives while the
+    connection is idle is kept, and the next query on that connection is
+    rejected with it instead of `CONNECTION_CLOSED`. That extends B110's
+    in-flight handoff. It goes in the one fork release (build step 3).
+  - **`console.error` on a lost slot:** fork. Report it through the subscribe
+    callback's error path like other stream events; cosmo already resets.
+  - **`-0`:** closed. Postgres's own `to_jsonb(-0::float8)` is `0` (checked),
+    and a text projection of every float for this is not worth it. One line in
+    `docs/postgres-types.md`.
+  - **Pins:** unit refusals, the floor/ceil binds against Postgres's answers,
+    e2e `ReadOnlyError`, and the fork's own tests for the two fork points.
 - **Repro:** `probe/values/paths.ts` (json, Opaque array, `-0`),
   `probe/values/batch2.ts` (fractions), `probe/life/limits.ts idletx` and
   `readonly`, `probe/life/lost.ts`.
