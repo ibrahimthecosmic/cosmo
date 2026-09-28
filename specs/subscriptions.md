@@ -289,11 +289,33 @@ regardless of refresh load.
   pinned tests (probe → fix → pin loop).
 - Refresh = re-run the compiled statement (app resolvers re-run too —
   `custom-columns.md` documents the per-emit cost; the throttle window is the
-  cost lever). A refresh that fails emits `error` and leaves the subscription
-  stale for the next window (retry by construction).
+  cost lever). A refresh that fails leaves the subscription stale and retries
+  it, backed off (retry by construction; "Retry backoff" below).
 - Concurrency cap (default: small, e.g. 8 concurrent refreshes per client) so a
   hot table can't stampede the pool; excess stale queries wait for the next
   slot, still ordered by window expiry.
+
+### Retry backoff
+
+A refresh that fails is retried, and consecutive failures back off (B149). After
+the nth consecutive failed refresh of one subscription, the next attempt waits
+`min(window × 2^(n−1), 30 s)`, where `window` is the subscription's effective
+throttle, floored at 100 ms (`live.ts#retryDelay`). The first failure waits one
+window, as before; a refresh that keeps exceeding a server `statement_timeout`
+drops to one statement every 30 s instead of one per window, on the database the
+timeout was protecting.
+
+- New stale marks during the wait coalesce into it and do not bring it forward.
+  A stream-loss reset marks the subscription as usual, and still waits.
+- The first success resets the streak, and so does a new query (`patch()`, page
+  navigation). An explicit ask (`reload()`) runs at once, as ever; a failure
+  there extends the streak.
+- `error` fires on the first failure of a streak, and again only when the
+  error's class or message changes. The recovering `data` event ends the streak,
+  as it ends an outage. `$metrics().live.refreshErrors` still counts every
+  attempt.
+- A shared execution's failure is a failure for every participant: each backs
+  off on its own streak.
 
 ### Redundant marks
 

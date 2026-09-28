@@ -200,7 +200,6 @@ test('refusals: a value the driver cannot bind for the column (B136)', () => {
   for (
     const [value, label] of [
       ['yesterday', 'an unparseable string'],
-      [new Date('nope'), 'an invalid Date'],
       [{}, 'an object'],
     ] as [unknown, string][]
   ) {
@@ -210,7 +209,16 @@ test('refusals: a value the driver cannot bind for the column (B136)', () => {
       label,
     );
   }
-  for (const value of ['2026-01-02', 0, new Date(0)]) {
+  // An Invalid Date says what it is, and what reads as one (B148): the
+  // message was "expects a Date or a date string, got a Date".
+  assertThrowsMessage(
+    () => where('user', { createdAt: { gt: new Date('nope') } }),
+    "`where.createdAt.gt` expects a valid Date (an Invalid Date is what cosmo reads for a date before 1 AD or past JavaScript's range), got an Invalid Date",
+    'an invalid Date',
+  );
+  for (
+    const value of ['2026-01-02', 0, new Date(0), 'infinity', '-infinity']
+  ) {
     assert(
       where('user', { createdAt: { gte: value } }) !== undefined,
       `a date: ${String(value)}`,

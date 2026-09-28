@@ -22,6 +22,7 @@
 // `page` one, `pageSize`/`skip` zero) and the lang decisions.
 import type { Fragment, Sql } from 'postgres';
 import type { CompiledSql } from '../types/results.ts';
+import { dateKey } from './decode.ts';
 import { CosmoError } from './errors.ts';
 import {
   type Ctx,
@@ -85,7 +86,7 @@ function literal(value: unknown): string | undefined {
       // An array element, or an object entry below the top level.
       return 'u';
     case 'object': {
-      if (value instanceof Date) return `date:${value.getTime()}`;
+      if (value instanceof Date) return dateKey(value);
       let hex = 'bytes:';
       for (const byte of value as Uint8Array) {
         hex += byte.toString(16).padStart(2, '0');

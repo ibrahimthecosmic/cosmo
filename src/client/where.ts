@@ -42,19 +42,21 @@ import { columnOf } from './schema.ts';
 import { recordAllColumns } from './footprint.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
-  castOf,
   equalityOperator,
   extensionOperator,
+  paramCast,
   postgis,
 } from './qualify.ts';
 import {
+  dateParam,
+  exactIso,
   expectedOf,
-  isWallClock,
+  isFraction,
+  isIntegerColumn,
   jsonUnserializable,
-  wallClockParam,
+  raggedAt,
 } from './intake.ts';
 import {
-  baseType,
   classOf,
   type RefOperand,
   refOperand,
@@ -183,8 +185,10 @@ export const FLOAT_COLUMN: ColumnMeta = { ...NUMBER_COLUMN, pgType: 'float8' };
 export function arrayLiteral(values: readonly unknown[]): string {
   const parts = values.map((value) => {
     if (value === null) return 'NULL';
+    // A multi-dimensional list value (B147), rectangular by intake.
+    if (Array.isArray(value)) return arrayLiteral(value);
     const text = value instanceof Date
-      ? value.toISOString()
+      ? exactIso(value)
       : value instanceof Uint8Array
       ? `\\x${
         Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -205,15 +209,18 @@ function anyList(
   values: unknown[],
   at: Path,
   negate: boolean,
-  element?: (value: unknown) => unknown,
+  element?: (value: unknown, at: Path) => unknown,
 ): Term {
   const { sql } = env.ctx;
   if (values.length === 0) return negate ? undefined : FALSE;
-  const cast = sql.unsafe(`::${castOf(env.column)}[]`);
+  const cast = sql.unsafe(`::${paramCast(env.column)}[]`);
   const checked = checkedElements(env, env.column.decode, at);
   const transform = element === undefined
     ? (value: unknown) => arrayLiteral(checked(value))
-    : (value: unknown) => arrayLiteral(checked(value).map(element));
+    : (value: unknown) =>
+      arrayLiteral(
+        checked(value).map((item, index) => element(item, [...at, index])),
+      );
   const list = sql`${param(env.ctx, at, values, { transform })}${cast}`;
   const eq = sql.unsafe(equalityOperator(env.column, '='));
   return negate
@@ -224,23 +231,47 @@ function anyList(
 /** A list's elements, each checked against `family` (B139, B144). Runs
  * inside the parameter transform: the statement cache keys a list as one
  * value, so a hit binds elements no compile has seen. A number on a date
- * column is epoch milliseconds, the `Date` it makes. */
+ * column is epoch milliseconds, the `Date` it makes. A list column's value
+ * (`nested`) may be multi-dimensional, rectangular, with the leaves checked
+ * (B147); an `in` list's elements are the column's own scalars. */
 function checkedElements(
   env: OpEnv,
   family: string,
   at: Path,
+  nested = false,
 ): (value: unknown) => unknown[] {
-  return (value) =>
-    (value as unknown[]).map((element, index) => {
-      if (element === null) return element;
-      const expected = expectedOf(env.ctx, env.column, family, element);
-      if (expected !== undefined) {
-        refuse(env, [...at, index], expected, element);
-      }
-      return family === 'date' && typeof element === 'number'
-        ? new Date(element)
-        : element;
-    });
+  const leaf = (element: unknown, path: Path): unknown => {
+    if (element === null) return element;
+    if (nested && Array.isArray(element)) {
+      return element.map((inner, index) => leaf(inner, [...path, index]));
+    }
+    const expected = expectedOf(env.ctx, env.column, family, element);
+    if (expected !== undefined) refuse(env, path, expected, element);
+    return family === 'date' && typeof element === 'number'
+      ? new Date(element)
+      : element;
+  };
+  return (value) => {
+    const list = value as unknown[];
+    const ragged = nested ? raggedAt(list) : undefined;
+    if (ragged !== undefined) {
+      refuse(
+        env,
+        [...at, ...ragged],
+        'an element shaped like its siblings (a multi-dimensional list is rectangular)',
+        path(list, ragged),
+      );
+    }
+    return list.map((element, index) => leaf(element, [...at, index]));
+  };
+}
+
+/** The value at `path` below `list`. */
+function path(list: unknown[], at: number[]): unknown {
+  return at.reduce<unknown>(
+    (value, index) => (value as unknown[])[index],
+    list,
+  );
 }
 
 function likeEscape(value: string): string {
@@ -279,7 +310,7 @@ function equalRef(env: OpEnv, ref: RefOperand, negate: boolean): Fragment {
  * `element` maps each value before its literal renders (Opaque's codec). */
 function inList(
   negate: boolean,
-  element?: (env: OpEnv) => (value: unknown) => unknown,
+  element?: (env: OpEnv) => (value: unknown, at: Path) => unknown,
 ): OpBuilder {
   return (env, value, at) => {
     const ref = refAt(env, value, at, 'list');
@@ -314,28 +345,50 @@ function scalarValue(env: OpEnv, value: unknown, at: Path): unknown {
   return value;
 }
 
-/** A plain value's parameter: on a `date` or naive column, zone-free text
- * cast to the column's type (B138) — a `Date` binds as `timestamptz`
- * otherwise, which Postgres converts in the session's `TimeZone`. */
-function valueParam(env: OpEnv, value: unknown, at: Path): Fragment {
-  const checked = scalarValue(env, value, at);
+/** How an ordering operator binds a fraction against an integer column
+ * (B150): `gt` / `lte` the floor, `gte` / `lt` the ceiling — for integers
+ * exactly Postgres's numeric comparison, and the column's index still
+ * serves it (a `::numeric` cast would not). */
+type Rounding = (value: number) => number;
+
+/** A plain value's parameter: on a date-family column, text cast to the
+ * column's type — zone-free on a `date` or naive column (B138), where a
+ * `Date` bound as `timestamptz` was converted in the session's `TimeZone`,
+ * and exact to the microsecond on every one (B146). On an
+ * integer column, a fraction is rounded by `round` (an ordering operator)
+ * or refused (equality). */
+function valueParam(
+  env: OpEnv,
+  value: unknown,
+  at: Path,
+  round?: Rounding,
+): Fragment {
   const { ctx, column } = env;
-  if (checked === null || column.decode !== 'date') {
-    return param(ctx, at, checked);
+  const whole = column.decode !== 'date' && isIntegerColumn(ctx, column);
+  const shape = (value: unknown) =>
+    round !== undefined && isFraction(value) ? round(value) : value;
+  const checked = scalarValue(env, whole ? shape(value) : value, at);
+  if (checked === null) return param(ctx, at, checked);
+  if (column.decode !== 'date') {
+    // The fraction check runs on every execution: the statement cache keys
+    // every number alike, so a hit binds one no compile has seen.
+    return whole
+      ? param(ctx, at, value, {
+        transform: (value) => scalarValue(env, shape(value), at),
+      })
+      : param(ctx, at, checked);
   }
-  // A date string's parse is re-checked on every execution: the statement
-  // cache keys every string alike, so a hit binds one no compile has seen.
-  const wallClock = isWallClock(ctx, column)
-    ? wallClockParam(ctx, column)
-    : undefined;
+  // A date string's parse is re-checked on every execution, for the same
+  // reason. Every date binds as text cast to the column's type
+  // (intake.ts#dateParam).
+  const date = dateParam(ctx, column);
   const transform = (value: unknown) => {
     scalarValue(env, value, at);
-    return wallClock === undefined ? value : wallClock(value);
+    return date(value);
   };
-  const bound = param(ctx, at, checked, { transform });
-  return wallClock === undefined
-    ? bound
-    : ctx.sql`${bound}${ctx.sql.unsafe(`::${castOf(column)}`)}`;
+  return ctx.sql`${param(ctx, at, checked, { transform })}${
+    ctx.sql.unsafe(`::${paramCast(column)}`)
+  }`;
 }
 
 const identityOps: Roster = {
@@ -355,21 +408,34 @@ const identityOps: Roster = {
 
 /** One ordering operator: its SQL spelling against a value or a column. */
 function compareOp(
+  round: Rounding,
   build: (env: OpEnv, operand: Fragment) => Fragment,
 ): OpBuilder {
   return (env, value, at) =>
     build(
       env,
-      refAt(env, value, at)?.expr ?? valueParam(env, value, at),
+      refAt(env, value, at)?.expr ?? valueParam(env, value, at, round),
     );
 }
 
 const compareOps: Roster = {
   ...identityOps,
-  lt: compareOp((env, operand) => env.ctx.sql`${env.expr} < ${operand}`),
-  lte: compareOp((env, operand) => env.ctx.sql`${env.expr} <= ${operand}`),
-  gt: compareOp((env, operand) => env.ctx.sql`${env.expr} > ${operand}`),
-  gte: compareOp((env, operand) => env.ctx.sql`${env.expr} >= ${operand}`),
+  lt: compareOp(
+    Math.ceil,
+    (env, operand) => env.ctx.sql`${env.expr} < ${operand}`,
+  ),
+  lte: compareOp(
+    Math.floor,
+    (env, operand) => env.ctx.sql`${env.expr} <= ${operand}`,
+  ),
+  gt: compareOp(
+    Math.floor,
+    (env, operand) => env.ctx.sql`${env.expr} > ${operand}`,
+  ),
+  gte: compareOp(
+    Math.ceil,
+    (env, operand) => env.ctx.sql`${env.expr} >= ${operand}`,
+  ),
 };
 
 /** A string operator whose value is text: against a column (`byRef`) or a
@@ -527,7 +593,7 @@ export function vectorDistance(
   } ${
     operand ??
       sql`${param(ctx, at, from, { transform: vectorLiteral(column) })}${
-        sql.unsafe(`::${castOf(column)}`)
+        sql.unsafe(`::${paramCast(column)}`)
       }`
   }`;
 }
@@ -542,7 +608,7 @@ function opaqueValue(env: OpEnv, value: unknown, at: Path): Fragment {
     param(env.ctx, at, scalarValue(env, value, at), {
       transform: opaqueText(env.ctx, env.column),
     })
-  }${env.ctx.sql.unsafe(`::${castOf(env.column)}`)}`;
+  }${env.ctx.sql.unsafe(`::${paramCast(env.column)}`)}`;
 }
 
 const opaqueOps: Roster = {
@@ -560,9 +626,27 @@ const opaqueOps: Roster = {
       env.ctx.sql.unsafe(equalityOperator(env.column, '<>'))
     } ${opaqueValue(env, value, at)}`;
   },
-  in: inList(false, (env) => opaqueText(env.ctx, env.column)),
-  notIn: inList(true, (env) => opaqueText(env.ctx, env.column)),
+  in: opaqueList(false),
+  notIn: opaqueList(true),
 };
+
+/** `in` / `notIn` on an Opaque column. One whose type is an array
+ * (`mood[]`, which `pull` carries as Opaque) has no list form: `= any()`
+ * over an array of arrays iterates the scalars, and was a raw `42883`
+ * `mood[] = mood` (B150). */
+function opaqueList(negate: boolean): OpBuilder {
+  const build = inList(negate, (env) => opaqueText(env.ctx, env.column));
+  return (env, value, at) => {
+    if (env.column.pgType.endsWith('[]')) {
+      throw new CosmoError(
+        `cosmo: ${env.model}: \`${
+          showPath(at)
+        }\`: an array column (${env.column.pgType}) takes no \`in\` / \`notIn\` list — write an \`OR\` of equalities, one per array`,
+      );
+    }
+    return build(env, value, at);
+  };
+}
 
 /** A distance operand: a number, or a numeric column. */
 function distanceOf(env: OpEnv, distance: unknown, at: Path): Fragment {
@@ -698,11 +782,14 @@ const geometryOps: Roster = {
 // ---------------------- ranges (specs/ranges.md) ----------------------
 
 function rangeElementText(value: unknown): string {
-  const text = value instanceof Date ? value.toISOString() : String(value);
+  const text = value instanceof Date ? exactIso(value) : String(value);
   return `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 }
 
-export function rangeLiteral(value: unknown): string {
+/** A range value's literal. `at` is where it sits in the query: a bound
+ * holding an Invalid Date is refused there (B148), where it was the
+ * driver's raw `RangeError: Invalid time value`. */
+export function rangeLiteral(value: unknown, at: Path = []): string {
   const range = value as {
     empty?: boolean;
     lower?: unknown;
@@ -710,6 +797,16 @@ export function rangeLiteral(value: unknown): string {
     bounds?: string;
   };
   if (range.empty === true) return 'empty';
+  for (const side of ['lower', 'upper'] as const) {
+    const bound = range[side];
+    if (bound instanceof Date && Number.isNaN(bound.getTime())) {
+      throw new CosmoError(
+        `cosmo: \`${
+          showPath([...at, side])
+        }\` is an Invalid Date — what cosmo reads for a date before 1 AD or past JavaScript's range; a range bound takes a valid Date, or null for an unbounded side`,
+      );
+    }
+  }
   const bounds = range.bounds ?? '[)';
   const lower = range.lower === null ? '' : rangeElementText(range.lower);
   const upper = range.upper === null ? '' : rangeElementText(range.upper);
@@ -737,9 +834,11 @@ function rangeValue(env: OpEnv, value: unknown, at: Path): Fragment {
       value,
     );
   }
-  return env.ctx.sql`${param(env.ctx, at, value, { transform: rangeLiteral })}${
-    env.ctx.sql.unsafe(`::${castOf(env.column)}`)
-  }`;
+  return env.ctx.sql`${
+    param(env.ctx, at, value, {
+      transform: (value) => rangeLiteral(value, at),
+    })
+  }${env.ctx.sql.unsafe(`::${paramCast(env.column)}`)}`;
 }
 
 /** A range operand: a bounds object, or a range column of the same
@@ -824,21 +923,22 @@ const rangeOps: Roster = {
 // ---------------------- scalar lists ----------------------
 
 /** A list operator against an array value — or a list column of the same
- * element class, cast to the subject's array type (typmod stripped, so a
- * `varchar(n)[]` never truncates the other side): the `anyarray` operators
+ * element class, both cast to the subject's array type without its typmod
+ * (qualify.ts#paramCast, so a `varchar(n)[]` never truncates the other
+ * side): the `anyarray` operators
  * need identical types, and `integer[] @> bigint[]` has no operator.
  * `eq` / `neq` take `nullsEqual` against a column. */
 function listCompare(operator: string, equality?: 'eq' | 'neq'): OpBuilder {
   const byValue = listOf((env, value, at) => {
     const family = env.column.decode;
     const elements = family.startsWith('scalarList:')
-      ? checkedElements(env, family.slice('scalarList:'.length), at)
+      ? checkedElements(env, family.slice('scalarList:'.length), at, true)
       : (value: unknown) => value as unknown[];
     return env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
       param(env.ctx, at, value, {
         transform: (value) => arrayLiteral(elements(value)),
       })
-    }${env.ctx.sql.unsafe(`::${castOf(env.column)}`)}`;
+    }${env.ctx.sql.unsafe(`::${paramCast(env.column)}`)}`;
   });
   return (env, value, at) => {
     const ref = refAt(
@@ -849,9 +949,7 @@ function listCompare(operator: string, equality?: 'eq' | 'neq'): OpBuilder {
     );
     if (ref === undefined) return byValue(env, value, at);
     const { sql } = env.ctx;
-    const operand = sql`${ref.expr}::${
-      sql.unsafe(baseType(castOf(env.column)))
-    }`;
+    const operand = sql`${ref.expr}::${sql.unsafe(paramCast(env.column))}`;
     if (equality !== undefined) {
       return equalRef(env, { ...ref, expr: operand }, equality === 'neq');
     }
@@ -1151,6 +1249,19 @@ function jsonPredicate(
   return joinFragments(env.ctx, preds, ' and ');
 }
 
+/** Equality against a whole `json` document (B150): a `jsonb` column's
+ * value compares, but Postgres has no `=` for `json`, and the shorthand was
+ * a raw `42883`. `groupBy`'s wording; a `where: { eq }` compares through
+ * `::jsonb` and is fine. */
+function jsonEquality(env: OpEnv, at: Path): void {
+  if (env.column.pgType.replace(/\[\]$/, '') !== 'json') return;
+  throw new CosmoError(
+    `cosmo: ${env.model}: \`${
+      showPath(at)
+    }\`: Postgres has no equality operator for json (make the column jsonb, or compare inside it with \`{ where: { eq } }\`)`,
+  );
+}
+
 function jsonOpsTerm(
   env: OpEnv,
   cond: Record<string, unknown>,
@@ -1198,6 +1309,7 @@ function jsonOpsTerm(
         ),
       ));
     } else {
+      if (key === 'in' || key === 'notIn') jsonEquality(env, [...env.at, key]);
       throw new CosmoError(`cosmo: unknown JSON operator '${key}'`);
     }
   }
@@ -1459,6 +1571,7 @@ function valueConditionTerm(
     condition instanceof Uint8Array
   ) {
     // The plain-value shorthand: equality, through the codec for Opaque.
+    if (column.decode === 'json') jsonEquality(env, at);
     return (column.decode === 'opaque' ? opaqueOps : identityOps).eq(
       env,
       condition,

@@ -294,8 +294,11 @@ value cosmo reads or writes. Writes already do this. Reads change:
   mutation results, `groupBy` keys, `aggregate()` and relation-aggregate
   `_min`/`_max` all reach the value through `valueExpr` / `aggregateValue`. The
   build greps for `decode === 'date'` and checks each site.
-- `infinity`, `-infinity` and BC values already decode to an Invalid Date on
-  both transports. That is unchanged, and the build pins it.
+- `infinity` and `-infinity` decode to `new Date(±8.64e15)`, JavaScript's
+  extremes, on every date family and both transports, and bind back as
+  `infinity` (B148, `docs/typing.md` "infinity"). BC values and years past
+  275760 still decode to an Invalid Date, which intake refuses by name, on a
+  range bound too.
 
 **What stays on the host's parser, and why that is sound.** The replication
 stream (and a relay's matching) parses naive values with the instance's parsers,

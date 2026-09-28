@@ -47,7 +47,7 @@ import {
   valueDecoder,
   valueExpr,
 } from './compile.ts';
-import { type Decoder, isNaiveTimestamp, type Transport } from './decode.ts';
+import type { Decoder, Transport } from './decode.ts';
 import type { GroupRefs, RefSite } from './refs.ts';
 
 type Rec = Record<string, unknown>;
@@ -61,6 +61,8 @@ function isAggBlock(key: string): key is AggBlock {
 
 interface AggValue {
   expr: Fragment;
+  /** What a comparison or an order reads (compile.ts#aggregateValue). */
+  compare: Fragment;
   decode: Decoder | undefined;
   /** Column meta the HAVING operator roster dispatches on. */
   column: typeof NUMBER_COLUMN;
@@ -83,7 +85,7 @@ function aggValue(
     const expr = name === '_all'
       ? sql`count(*)`
       : sql`count(${colRef(ctx, scope, name)})`;
-    return { expr, decode: countNumber, column: NUMBER_COLUMN };
+    return { expr, compare: expr, decode: countNumber, column: NUMBER_COLUMN };
   }
   return aggregateValue(ctx, scope, block, name, transport);
 }
@@ -243,7 +245,7 @@ function groupRefs(
     by,
     aggregate: (block, name) => {
       const cell = aggValue(ctx, scope, block as AggBlock, name, 'native');
-      return { expr: cell.expr, column: cell.column };
+      return { expr: cell.compare, column: cell.column };
     },
   };
 }
@@ -305,7 +307,7 @@ function havingTerm(
         terms.push(
           compileValueCondition(
             ctx,
-            cell.expr,
+            cell.compare,
             cell.column,
             condition,
             [...at, key, name],
@@ -344,7 +346,7 @@ function groupOrder(
       for (const [name, dir] of Object.entries(value as Rec)) {
         if (dir === undefined) continue;
         orderItems.push({
-          expr: aggValue(ctx, scope, key, name, 'native').expr,
+          expr: aggValue(ctx, scope, key, name, 'native').compare,
           suffix: orderSuffix(orderDirOf(dir, ['orderBy', key, name])),
         });
       }
@@ -418,10 +420,10 @@ export function compileGroupBy(
   const byItems = by.map((prop) => ({
     prop,
     expr: valueExpr(ctx, scope, prop, undefined, 'native'),
-    // A naive timestamp projects as text (valueExpr) but groups by the
+    // A date-family value projects as text (valueExpr) but groups by the
     // column, which `orderBy` and `having` read (specs/scalars.md "Naive
     // timestamps").
-    group: isNaiveTimestamp(columnOf(scope.model, prop).pgType)
+    group: columnOf(scope.model, prop).decode === 'date'
       ? colRef(ctx, scope, prop)
       : undefined,
     decode: valueDecoder(

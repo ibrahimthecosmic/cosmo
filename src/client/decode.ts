@@ -16,10 +16,183 @@ export type Decoder = (value: unknown) => unknown;
 
 type RangeElement = (raw: string) => unknown;
 
+// ---------------------- microseconds (B146) ----------------------
+
+/** The sub-millisecond digits of a timestamp read through cosmo, and the
+ * instant they belong to. A `Date` keeps milliseconds, and every
+ * `default now()` column holds microseconds: a filter built from a read
+ * value missed its row, a `gt: last.at` keyset looped over rows sharing a
+ * millisecond, and a copy stored the truncated value. The decoder keeps the
+ * three digits the carrier drops; a bind site renders them back while the
+ * `Date` still holds that instant (`exactIso`, intake.ts). Only the digits
+ * ride, not the server's text: the text carries the session's offset, and
+ * a value read from a `timestamptz` must bind exactly into a `timestamp`
+ * too. */
+const MICROS = Symbol('cosmo.micros');
+
+interface Micros {
+  digits: string;
+  time: number;
+}
+
+/** Attach `digits` (the fraction past its third digit) to a `Date` just
+ * made. A plain property: `Object.defineProperty` cost half a microsecond a
+ * value (`bench/decode_bench.ts`), more than the parse. Symbol-keyed, it is
+ * outside `Object.keys`, JSON and `toISOString()`; Node's `deepStrictEqual`
+ * compares it, as it would any own property. */
+function carry(date: Date, digits: string): Date {
+  (date as { [MICROS]?: Micros })[MICROS] = { digits, time: date.getTime() };
+  return date;
+}
+
+/** Two ASCII digits at `at`, or NaN. */
+function two(raw: string, at: number): number {
+  const a = raw.charCodeAt(at) - 48;
+  const b = raw.charCodeAt(at + 1) - 48;
+  return a >= 0 && a <= 9 && b >= 0 && b <= 9 ? a * 10 + b : NaN;
+}
+
+/** Four hundred Gregorian years, which repeat the calendar exactly. */
+const CYCLE = 146_097 * 86_400_000;
+
+/** `Date.UTC`, for every year from 0: it reads a year below 100 as 19xx, so
+ * such a year is taken four hundred years on and brought back. */
+function utc(
+  year: number,
+  month: number,
+  day: number,
+  hour = 0,
+  minute = 0,
+  second = 0,
+  ms = 0,
+): number {
+  return year < 100
+    ? Date.UTC(year + 400, month, day, hour, minute, second, ms) - CYCLE
+    : Date.UTC(year, month, day, hour, minute, second, ms);
+}
+
+/** The common timestamp texts, parsed by hand: `YYYY-MM-DD HH:MM:SS`, `T`
+ * or a space, an optional fraction, and — when `zoned` — an offset `±HH`,
+ * `±HH:MM` or `±HH:MM:SS` (none means UTC for a naive one). V8's string
+ * parse, after the rewriting it needed, cost over a microsecond a value.
+ * Undefined for anything else — a year past 9999, `BC`, a missing offset —
+ * which takes the slow path. */
+function stamp(raw: string, zoned: boolean): Date | undefined {
+  const year = two(raw, 0) * 100 + two(raw, 2);
+  if (!(year >= 0) || raw.charCodeAt(4) !== 45) return undefined;
+  const month = two(raw, 5);
+  const day = two(raw, 8);
+  const separator = raw.charCodeAt(10);
+  if (separator !== 32 && separator !== 84) return undefined;
+  const hour = two(raw, 11);
+  const minute = two(raw, 14);
+  const second = two(raw, 17);
+  let at = 19;
+  let ms = 0;
+  let digits = '';
+  if (raw.charCodeAt(at) === 46) {
+    const from = ++at;
+    while (at < raw.length) {
+      const code = raw.charCodeAt(at);
+      if (code < 48 || code > 57) break;
+      at++;
+    }
+    const fraction = raw.slice(from, at);
+    ms = Number(fraction.slice(0, 3).padEnd(3, '0'));
+    const micros = fraction.slice(3, 6);
+    if (
+      micros !== '' && micros !== '0' && micros !== '00' && micros !== '000'
+    ) {
+      digits = micros.padEnd(3, '0');
+    }
+  }
+  let offset = 0;
+  if (at < raw.length) {
+    const sign = raw.charCodeAt(at);
+    if (!zoned || (sign !== 43 && sign !== 45)) return undefined;
+    const rest = raw.length - at;
+    if (rest !== 3 && rest !== 6 && rest !== 9) return undefined;
+    offset = two(raw, at + 1) * 3600 +
+      (rest > 3 ? two(raw, at + 4) * 60 : 0) +
+      (rest > 6 ? two(raw, at + 7) : 0);
+    if (sign === 45) offset = -offset;
+  } else if (zoned) return undefined;
+  const time = utc(year, month - 1, day, hour, minute, second, ms) -
+    offset * 1000;
+  if (Number.isNaN(time)) return undefined;
+  const date = new Date(time);
+  return digits === '' ? date : carry(date, digits);
+}
+
+/** The sub-millisecond digits `date` was read with, while it still holds
+ * the instant it was read as (`setTime`, or a `Date` the app built, has
+ * none). */
+export function microsOf(date: Date): string | undefined {
+  const micros = (date as { [MICROS]?: Micros })[MICROS];
+  return micros !== undefined && micros.time === date.getTime()
+    ? micros.digits
+    : undefined;
+}
+
+/** A `Date` as a key: its instant, and the microseconds it was read with
+ * (B146). Two reads µs apart are two queries — the read cache answered the
+ * second with the first's rows — and a payload whose timestamp moved by µs
+ * is a new payload, or the app keeps a value that no longer binds exactly. */
+export function dateKey(date: Date): string {
+  const micros = microsOf(date);
+  return micros === undefined
+    ? `date:${date.getTime()}`
+    : `date:${date.getTime()}.${micros}`;
+}
+
+/** A copy of a read `Date`, its microseconds included (the read cache's
+ * clone, copy-on-share). `new Date(d)` and `structuredClone` drop them. */
+export function copyDate(date: Date): Date {
+  const copy = new Date(date.getTime());
+  const micros = (date as { [MICROS]?: Micros })[MICROS];
+  if (micros !== undefined) {
+    (copy as { [MICROS]?: Micros })[MICROS] = micros;
+  }
+  return copy;
+}
+
+// ---------------------- infinity (B148) ----------------------
+
+/** The `Date`s `infinity` and `-infinity` read as: JavaScript's extremes,
+ * valid and ordered after and before every other date, so the usual
+ * spelling of "open-ended" is a value a filter or a copy can use. A stored
+ * `+275760-09-13T00:00:00Z` reads the same, and binds back as `infinity`
+ * (docs/postgres-types.md). */
+export const INFINITY_TIME = 8.64e15;
+
+/** `infinity` / `-infinity` as their `Date`, or undefined for any other
+ * text. BC dates and years past 275760 still parse to an Invalid Date. */
+function infinite(raw: string): Date | undefined {
+  if (raw === 'infinity') return new Date(INFINITY_TIME);
+  if (raw === '-infinity') return new Date(-INFINITY_TIME);
+  return undefined;
+}
+
 /** `2026-01-01 00:00:00+00` → `2026-01-01T00:00:00+00:00`: JS Date.parse
- * needs the T separator and a full ±HH:MM offset, Postgres emits neither. */
-function timestampText(raw: string): Date {
-  return new Date(raw.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00'));
+ * needs the T separator and a full ±HH:MM offset, Postgres emits neither.
+ * jsonb's ISO form (`…T…+02:00`) passes through unchanged. */
+export function timestampText(raw: string): Date {
+  return stamp(raw, true) ?? infinite(raw) ??
+    new Date(raw.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00'));
+}
+
+/** A `date` value's text (`2026-01-01`, on both transports): UTC midnight,
+ * what the driver's own parser made of it. */
+export function dayText(raw: string): Date {
+  if (raw.length === 10) {
+    const time = utc(
+      two(raw, 0) * 100 + two(raw, 2),
+      two(raw, 5) - 1,
+      two(raw, 8),
+    );
+    if (!Number.isNaN(time)) return new Date(time);
+  }
+  return infinite(raw) ?? new Date(raw);
 }
 
 /** A `timestamp without time zone` value's text (`2024-01-01 00:00:00`, or
@@ -28,7 +201,8 @@ function timestampText(raw: string): Date {
  * ECMAScript would read a date-time without an offset as host-local time.
  * `infinity` and BC values stay an Invalid Date, as they always were. */
 export function naiveTimestamp(raw: string): Date {
-  return new Date(`${raw.replace(' ', 'T')}Z`);
+  return stamp(raw, false) ?? infinite(raw) ??
+    new Date(`${raw.replace(' ', 'T')}Z`);
 }
 
 /** Whether a column's type is `timestamp without time zone` (with or without
@@ -38,13 +212,24 @@ export function isNaiveTimestamp(pgType: string): boolean {
     pgType.includes('without time zone');
 }
 
+/** The text parser for a date-family column of `type` (its domain
+ * resolved, `[]` allowed): every one reads as text, so a timestamp keeps its
+ * microseconds (B146), a naive one decodes as UTC (B107), and `infinity`
+ * reads on every kind (B148). */
+export function dateParser(type: string): (raw: string) => Date {
+  const base = type.replace(/(\[\])+$/, '');
+  if (isNaiveTimestamp(base)) return naiveTimestamp;
+  if (base.startsWith('timestamp')) return timestampText;
+  return dayText;
+}
+
 const RANGE_ELEMENTS: Record<string, RangeElement> = {
   int4: (raw) => Number(raw),
   int8: (raw) => BigInt(raw),
   num: (raw) => raw,
   ts: naiveTimestamp,
   tstz: timestampText,
-  date: (raw) => new Date(raw),
+  date: dayText,
 };
 
 function rangeBound(
@@ -87,11 +272,20 @@ export function nullSafe(decode: (value: unknown) => unknown): Decoder {
   return (value) => value === null ? null : decode(value);
 }
 
+/** A list column's decoder: the element's, applied at the leaves. Postgres
+ * does not enforce an array column's declared dimensions, so a `bigint[]`
+ * holds `{{1,2},{3,4}}` too: it reads as nested arrays (B147), where each
+ * element used to meet the element decoder — a raw `SyntaxError` from
+ * `BigInt([1,2])`, false drift advice from the number guard. A leaf that is
+ * neither an array nor the element's carrier is still the element's to
+ * refuse. */
 export function listDecoder(
   inner: Decoder | undefined,
 ): Decoder | undefined {
   if (inner === undefined) return undefined;
-  return nullSafe((value) => (value as unknown[]).map(inner));
+  const leaves = (value: unknown): unknown =>
+    Array.isArray(value) ? value.map(leaves) : inner(value);
+  return nullSafe((value) => (value as unknown[]).map(leaves));
 }
 
 /** The `number` family's guard. The artifact says int2/int4/float4/float8,
@@ -232,11 +426,14 @@ export function decoderFor(
     case 'bigint':
       return nullSafe((value) => BigInt(value as string));
     case 'date':
-      // The driver already parses native dates; only JSON-transported ISO
-      // strings need rehydration.
-      return transport === 'json'
-        ? nullSafe((value) => new Date(value as string))
-        : undefined;
+      // Every date-family value reads as text on both transports
+      // (compile.ts#valueExpr; valueDecoder picks the parser by the
+      // column's type). Bare, the family is a `date` or an instant.
+      return nullSafe((value) =>
+        (value as string).length === 10
+          ? dayText(value as string)
+          : timestampText(value as string)
+      );
     case 'bytes':
       // bytea rides JSON as base64 (the projection encodes it); natively the
       // driver hands back a Uint8Array already.
@@ -348,7 +545,7 @@ export interface KeySource {
  * hands back undecoded is a string, a number or a boolean — immutable, and
  * shared as it is. */
 export function copyShared(value: unknown): unknown {
-  if (value instanceof Date) return new Date(value.getTime());
+  if (value instanceof Date) return copyDate(value);
   // bytea arrives as a Uint8Array, and on Node that is a `Buffer` — whose own
   // `slice` returns a *view*, not a copy. The base constructor copies either.
   if (value instanceof Uint8Array) return new Uint8Array(value);

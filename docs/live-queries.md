@@ -424,8 +424,12 @@ table costs nothing extra.
 
 Two kinds of failure reach the `error` event, and neither is terminal:
 
-- **A refresh failed** (a bad expression, a lost connection mid-statement). The
-  subscription stays stale and retries in the next window.
+- **A refresh failed** (a bad expression, a lost connection mid-statement, a
+  server `statement_timeout`). The subscription stays stale and retries: after
+  one window at first, then waiting twice as long after each consecutive
+  failure, up to 30 seconds. `error` fires once for the streak (again only if
+  the error changes), and the `data` that follows a successful retry ends it.
+  `patch()` starts over; `$metrics().live.refreshErrors` counts every attempt.
 - **The replication stream was lost.** Every registered subscription gets
   exactly one `error` per outage, worded
   `cosmo: replication stream lost (…) — reconnecting; live results lag until the stream is back`

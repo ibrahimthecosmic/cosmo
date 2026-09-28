@@ -5,8 +5,12 @@
 // `error` path instead of escaping as an unhandled rejection.
 import { test } from '../runtime.ts';
 import type { Sql } from 'postgres';
-import { assertEq, SCHEMA } from './util.ts';
-import { LiveEngine, type LiveQuery } from '../../src/client/live.ts';
+import { assert, assertEq, SCHEMA } from './util.ts';
+import {
+  LiveEngine,
+  type LiveQuery,
+  retryDelay,
+} from '../../src/client/live.ts';
 import type { TableReg } from '../../src/client/matcher.ts';
 import type { Transport } from '../../src/client/transport.ts';
 import { newCounters } from '../../src/client/metrics.ts';
@@ -101,6 +105,66 @@ test('live engine: a refresh that throws reaches the query, not the process', as
   assertEq(query.errors, [failure], 'routed to the query');
   // The failed refresh leaves an ask behind, so its window reopens; the
   // query is torn down before it fires.
+  live.unregister(query);
+  live.stop();
+});
+
+test('live engine: consecutive failed refreshes back off (B149)', async () => {
+  assertEq(
+    [0, 1, 2, 3, 4, 10].map((failures) => retryDelay(1000, failures)),
+    [1000, 1000, 2000, 4000, 8000, 30_000],
+    'the window, doubling, capped at 30 s',
+  );
+  assertEq(
+    [0, 1, 2, 3].map((failures) => retryDelay(20, failures)),
+    [20, 100, 200, 400],
+    'a failing window is floored at 100 ms',
+  );
+  const live = engine(8);
+  let failing = true;
+  const at: number[] = [];
+  const start = Date.now();
+  const query: LiveQuery = {
+    id: nextId++,
+    tables: new Map([['public.labels', REG]]),
+    throttle: 20,
+    refresh() {
+      at.push(Date.now() - start);
+      return Promise.resolve(!failing);
+    },
+    transportError() {},
+  };
+  live.register(query);
+  live.runNow(query);
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  // Marks every 10 ms coalesce into the wait instead of bringing it forward.
+  for (let i = 0; i < 40; i++) {
+    live.markStale(query.id, null, false);
+    await sleep(10);
+  }
+  // Attempts at ~0, ~100 and ~300 ms: one window per 20 ms would be ~20.
+  assert(at.length >= 3 && at.length <= 4, `backed off: ${at.join(', ')}`);
+  assert(at[2] - at[1] >= at[1] - at[0], `growing gaps: ${at.join(', ')}`);
+  // The next success resets the streak: from there a mark waits one window.
+  failing = false;
+  const before = at.length;
+  while (at.length === before) await sleep(20);
+  const settled = at.length;
+  live.markStale(query.id, null, false);
+  await sleep(80);
+  assertEq(at.length, settled + 1, 'one window after a success');
+  // A new query (patch) resets it too.
+  failing = true;
+  live.markStale(query.id, null, false);
+  await sleep(60);
+  live.markStale(query.id, null, false);
+  live.swap(query);
+  live.runNow(query);
+  const swapped = at.length;
+  failing = false;
+  live.markStale(query.id, null, false);
+  await sleep(150);
+  assert(at.length > swapped, 'a swapped query runs at once');
   live.unregister(query);
   live.stop();
 });

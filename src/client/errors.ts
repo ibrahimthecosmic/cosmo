@@ -277,6 +277,14 @@ export class LockTimeoutError extends DatabaseError {
   override name = 'LockTimeoutError';
 }
 
+/** SQLSTATE 25006: the server refused a write because it is read-only — a
+ * standby (a demoted primary, a replica reached by a write), or
+ * `default_transaction_read_only`. The server's own message says `SELECT`,
+ * since a write compiles to a CTE chain under one (B150). */
+export class ReadOnlyError extends DatabaseError {
+  override name = 'ReadOnlyError';
+}
+
 /** SQLSTATE 55000 on a materialized view created `WITH NO DATA` and never
  * refreshed: the model's own `$refresh()` is the fix, so the message names
  * it (B118). Any other 55000 (object not in prerequisite state) passes
@@ -624,6 +632,11 @@ export function mapError(
     case '57014':
       return new QueryCancelledError(
         `cosmo: the server cancelled the statement — ${wire.message} (SQLSTATE 57014)`,
+        info,
+      );
+    case '25006':
+      return new ReadOnlyError(
+        'cosmo: the server refused a write — it is read-only (a standby, or `default_transaction_read_only`) (SQLSTATE 25006)',
         info,
       );
     case '55P03':

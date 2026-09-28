@@ -1518,15 +1518,21 @@ test('M4 live queries', async (t) => {
           assert(refused.includes('destroyed'), 'destroyed surface refuses');
         }
 
-        // A refresh that fails emits `error` and stays stale — retried every
-        // window (an execution-time CustomSql failure keeps compile valid).
+        // A refresh that fails emits `error` and stays stale — retried,
+        // backed off, with one `error` for the streak (B149; an
+        // execution-time CustomSql failure keeps compile valid).
         const failing = watch(client.place.findOne({
           where: { id: 1 },
           select: { id: true, distance: { args: { from: 'junk' } } },
           subscribe: { throttle: 60 },
         }));
         await failing.seen('error');
-        await failing.next('error'); // the retry window re-fails
+        const errors = client.$metrics().live.refreshErrors;
+        for (let n = 0; client.$metrics().live.refreshErrors === errors; n++) {
+          assert(n < 200, 'the failing refresh never retried');
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert(failing.count('error') === 1, 'one error for the streak');
         assert(failing.count('data') === 0, 'no data from failing refreshes');
         failing.sub.destroy();
       });
@@ -2087,15 +2093,21 @@ test('M4 live queries', async (t) => {
           await assertThrows(make, fragment, fragment);
         }
 
+        // A fraction against an integer column is refused before any
+        // subscription exists (B150).
+        await assertThrows(
+          () =>
+            client.payment.count({
+              where: { fee: { in: [1.5 as never] } },
+              subscribe: true,
+            }),
+          '`where.fee.in[0]` expects a whole number, got 1.5',
+          'a fraction in a bigint list',
+        );
         // Non-canonicalizable equality values register broad; where the
         // value also breaks SQL, the refresh error surfaces per contract.
         for (
           const make of [
-            () =>
-              client.payment.count({
-                where: { fee: { in: [1.5 as never] } },
-                subscribe: true,
-              }),
             () =>
               client.user.count({
                 where: { ratio: { in: ['abc' as never] } },
@@ -2839,10 +2851,21 @@ test('M4 live queries', async (t) => {
               'badB',
             );
             await Promise.all([badA.seen('error'), badB.seen('error')]);
-            // The leader's 40ms retry rides the twin (still stale, 400ms
-            // window open): the shared failure fans out to both.
-            await badB.next('error');
-            assert(badA.count('error') >= 2, 'leader keeps retrying');
+            // Both keep retrying, backed off, and each says so once per
+            // failure streak (B149): the retries show in the counter only.
+            const errors = flaky.$metrics().live.refreshErrors;
+            for (
+              let n = 0;
+              flaky.$metrics().live.refreshErrors < errors + 2;
+              n++
+            ) {
+              assert(n < 200, 'the failing refreshes never retried');
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            assert(
+              badA.count('error') === 1 && badB.count('error') === 1,
+              'one error per streak',
+            );
           } finally {
             for (const w of [fA, fB, fC, badA, badB]) w?.sub.destroy();
             await flaky.$execute.end();

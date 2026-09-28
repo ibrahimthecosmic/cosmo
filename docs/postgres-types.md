@@ -480,6 +480,13 @@ await client.post.findMany({
 await client.post.findMany({ where: { tags: { length: { gt: 3 } } } });
 ```
 
+Postgres does not enforce an array column's declared dimensions: a `bigint[]`
+also holds `{{1,2},{3,4}}`, and any array may carry a lower bound other than 1
+(`[0:1]={7,8}`). A multi-dimensional value reads as nested JS arrays, though the
+type still says `T[]`, and a write or a list filter takes one back as long as it
+is rectangular. A lower bound is dropped on read, as `to_jsonb` drops it, so
+`[0:1]={7,8}` reads as `[7, 8]` and a copy stores `{7,8}`.
+
 Updates take a whole-array replacement, or an ops object: `push` (append —
 `array_cat`, one element or many), `remove` (drop all occurrences —
 `array_remove`), `set` (the explicit replacement spelling, for symmetry).
@@ -519,7 +526,20 @@ operands.
 fixes a contract for it: see
 [Typing application code](typing.md#naive-timestamps) for the UTC-wall-clock
 rule, and [Timestamps and versions](timestamps-versions.md) for the
-`UpdatedAt`/`Version` tags cosmo writes on every create and update.
+`UpdatedAt`/`Version` tags cosmo writes on every create and update. A timestamp
+read through cosmo keeps its microseconds, and `infinity` reads as the latest
+`Date`: see [Microseconds](typing.md#microseconds) and
+[`infinity`](typing.md#infinity).
+
+A parameter meets a column with a typmod (`varchar(3)`, `numeric(4,2)`,
+`timestamp(0)`, `bit(3)`, …) cast to the type without it, so a filter compares
+the value you gave, and a write gets Postgres's own assignment rules: an
+over-long string or bit string raises a `DataError` (`22001`, `22026`), and
+`numeric` and `timestamp` round.
+
+`-0` in a float column reads as `-0` on the native transport and as `0` through
+an include, a mutation's returned row or a live query: Postgres's own
+`to_jsonb(-0::float8)` is `0`.
 
 ## What this doesn't cover
 

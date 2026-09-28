@@ -49,8 +49,8 @@ export interface LiveQuery extends Registration {
    * default). */
   readonly throttle: number;
   /** Run the compiled statement once and emit. Resolves false on failure
-   * (the engine leaves the query stale and retries next window). Never
-   * throws. */
+   * (the engine leaves the query stale and retries after a backed-off
+   * window, `retryDelay`). Never throws. */
   refresh(settled: () => boolean): Promise<boolean>;
   /** Transport-level failure (replication stream error, publication
    * missing) — emitted as an `error` event; never terminal by itself. */
@@ -84,6 +84,26 @@ interface QueryState {
    * one is what it matches with, so the window stays open. Always 0 on a
    * transport that does not register. */
   unacked: number;
+  /** Consecutive failed refreshes (B149): each doubles the wait before the
+   * next attempt (`retryDelay`). A success resets it, and so does a new
+   * query (swap). */
+  failures: number;
+}
+
+/** The ceiling of a failing subscription's retry wait (B149). */
+export const RETRY_CEILING = 30_000;
+
+/** The wait before a refresh: the query's window, or — after `failures`
+ * consecutive failed refreshes — `window × 2^(failures−1)`, the window
+ * floored at 100 ms, capped at 30 s (specs/subscriptions.md "Retry
+ * backoff"). A refresh that exceeds a server `statement_timeout` failed
+ * every window, forever, at the load the timeout was meant to shed. */
+export function retryDelay(throttle: number, failures: number): number {
+  if (failures === 0) return throttle;
+  return Math.min(
+    Math.max(throttle, 100) * 2 ** (failures - 1),
+    RETRY_CEILING,
+  );
 }
 
 /** One (sub)transaction's pending verdict for one query: whether every change
@@ -270,6 +290,7 @@ export class LiveEngine {
       snapshot: null,
       exposed: false,
       unacked: 0,
+      failures: 0,
     });
     this.watch(this.index(query), []);
     this.publish(query, true);
@@ -280,6 +301,8 @@ export class LiveEngine {
    * The transport learns the net change only — a table kept across the swap
    * is neither dropped nor re-acknowledged. */
   swap(query: LiveQuery): void {
+    // A new query starts a new retry streak (B149).
+    this.byId.get(query.id)!.failures = 0;
     const removed = this.deindex(query.id);
     const added = this.index(query);
     // A new shape: its registration is new too, and its first read waits
@@ -580,11 +603,14 @@ export class LiveEngine {
     this.schedule(state);
   }
 
+  /** Open the query's window — a backed-off one while its refreshes keep
+   * failing (B149). New marks coalesce into it rather than bring it
+   * forward: `markStale` returns while a timer is set. */
   private schedule(state: QueryState): void {
     state.timer = setTimeout(() => {
       state.timer = undefined;
       this.launch(state);
-    }, state.query.throttle);
+    }, retryDelay(state.query.throttle, state.failures));
   }
 
   /** Start a refresh with nothing awaiting it. `refresh()` never throws by
@@ -735,6 +761,7 @@ export class LiveEngine {
   private end(state: QueryState, ok: boolean): void {
     state.running = false;
     state.exposed = false;
+    state.failures = ok ? 0 : state.failures + 1;
     this.touchExposure(state);
     if (!ok) state.pending.ask();
     if (!state.pending.empty) this.schedule(state);

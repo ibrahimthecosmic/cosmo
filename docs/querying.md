@@ -414,6 +414,11 @@ feed.destroy();
 `subscribe: true`) — groups have no row identity, so there is no cursor form for
 it.
 
+**Keyset by hand** (`where: { createdAt: { gt: last.createdAt } }` ordered by
+the same column) works over microsecond timestamps as long as `last` came from a
+read: the value binds back with the microseconds the `Date` cannot hold. See
+[Microseconds](typing.md#microseconds).
+
 ## Aggregates and `groupBy`
 
 `aggregate()` takes `_count`/`_avg`/`_sum`/`_min`/`_max` field pickers and

@@ -231,38 +231,29 @@ test('validators: a parsed payload is a payload', async (t) => {
           );
         });
 
-        // The one case where the validator is stricter than the runtime, and
-        // the reason it is worth having: every payload parameter is cast to
-        // the column's declared type (payload.ts), and a cast to
-        // `character varying(n)` TRUNCATES where an uncast insert would have
-        // raised 22001. Without validation an over-long string is accepted
-        // and silently shortened.
-        await t.step(
-          'a varchar overflow: rejected, not truncated',
-          async () => {
-            const body = {
-              name: 'Long',
-              email: 'long@example.com',
-              tags: [],
-              settings: {},
-              nickname: 'x'.repeat(121),
-            };
-            assertSame(
-              codes(v.user.create.safeParse(body)),
-              ['length nickname'],
-              'the validator says no',
-            );
-            const created = await client.user.create({
-              data: body,
-              select: { nickname: true },
-            });
-            assertSame(
-              created.nickname.length,
-              120,
-              'the cast would have truncated it instead',
-            );
-          },
-        );
+        // A varchar overflow, both ways (backlog B145): payload parameters
+        // are cast to the column's type without its typmod, so the server's
+        // assignment cast raises 22001 where an explicit `::varchar(120)`
+        // used to cut the string. The validator is only the earlier refusal.
+        await t.step('a varchar overflow, both ways', async () => {
+          const body = {
+            name: 'Long',
+            email: 'long@example.com',
+            tags: [],
+            settings: {},
+            nickname: 'x'.repeat(121),
+          };
+          assertSame(
+            codes(v.user.create.safeParse(body)),
+            ['length nickname'],
+            'the validator says no',
+          );
+          await assertThrows(
+            () => client.user.create({ data: body, select: { id: true } }),
+            'value too long',
+            'and so does the server, instead of truncating',
+          );
+        });
 
         await t.step('a label outside the enum, both ways', async () => {
           const user = await client.user.findOne({

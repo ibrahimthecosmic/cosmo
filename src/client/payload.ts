@@ -20,13 +20,13 @@ import { CosmoError } from './errors.ts';
 import { classOf, dataRef, refusedRef } from './refs.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
+  dateBatchText,
+  dateParam,
   expectedOf,
-  isWallClock,
-  wallClockParam,
-  wallClockText,
+  isIntegerColumn,
+  raggedAt,
 } from './intake.ts';
-import { typesOf } from './footprint.ts';
-import { castOf } from './qualify.ts';
+import { paramCast } from './qualify.ts';
 import {
   arrayLiteral,
   geoExpr,
@@ -220,13 +220,13 @@ function encodingOf(ctx: Ctx, column: ColumnMeta): Encoding | undefined {
   ) {
     return { param: jsonParam(ctx), text: jsonText(ctx), plain: false };
   }
-  // A `date` or naive column binds zone-free text (B138); `createMany`'s
-  // batch element is the same text.
-  if (isWallClock(ctx, column)) {
-    const pgType = typesOf(ctx.schema)(column);
+  // A date-family column binds text: zone-free for a `date` or naive one
+  // (B138), exact to the microsecond (B146), `infinity` for its `Date`
+  // (B148); `createMany`'s batch element is the same text.
+  if (family === 'date') {
     return {
-      param: wallClockParam(ctx, column),
-      text: (value) => wallClockText(pgType, value),
+      param: dateParam(ctx, column),
+      text: dateBatchText(ctx, column),
       plain: true,
     };
   }
@@ -330,11 +330,22 @@ function checkElements(
   // A list's family is `scalarList:<element>`; a list column of another
   // family (an artifact written by hand) checks its elements as its own.
   const element = column.decode.replace(/^scalarList:/, '');
-  values.forEach((value, index) => {
-    if (value !== null && refKeyOf(value) === undefined) {
-      refuseFamily(ctx, column, element, value, bare ? at : [...at, index]);
-    }
-  });
+  // A multi-dimensional value (B147) is rectangular, its leaves checked.
+  const ragged = bare ? undefined : raggedAt(values);
+  if (ragged !== undefined) {
+    throw new CosmoError(
+      `cosmo: \`${
+        showPath([...at, ...ragged])
+      }\`: a multi-dimensional \`${column.pgType}\` value is rectangular — every element at one depth is an array of the same length, or none is (specs/mutation-payloads.md)`,
+    );
+  }
+  const leaf = (value: unknown, path: Path): void => {
+    if (value === null || refKeyOf(value) !== undefined) return;
+    if (!bare && Array.isArray(value)) {
+      value.forEach((inner, index) => leaf(inner, [...path, index]));
+    } else refuseFamily(ctx, column, element, value, path);
+  };
+  values.forEach((value, index) => leaf(value, bare ? at : [...at, index]));
 }
 
 /** One plain (replacement) value for a column at `at`, encoded per decode
@@ -351,7 +362,7 @@ export function writeValue(
 ): Fragment {
   const { sql } = ctx;
   if (value === null) {
-    return sql`${param(ctx, at, value)}${cast(ctx, castOf(column))}`;
+    return sql`${param(ctx, at, value)}${cast(ctx, paramCast(column))}`;
   }
   if (isRef(column, value)) {
     return dataRef(ctx, refs.scope, value, at, classOf(column)!, refs.model)
@@ -363,7 +374,7 @@ export function writeValue(
   const transform = checkedParam(ctx, column, encoding, at);
   return sql`${
     param(ctx, at, value, transform === undefined ? undefined : { transform })
-  }${cast(ctx, castOf(column))}`;
+  }${cast(ctx, paramCast(column))}`;
 }
 
 /** The encoding's transform, re-checking what the statement cache does not
@@ -385,10 +396,21 @@ function checkedParam(
   if (column.decode === 'json' && transform !== undefined) {
     return jsonParam(ctx, at);
   }
-  if (column.decode !== 'date') return transform;
+  if (transform === rangeLiteral) return (value) => rangeLiteral(value, at);
+  if (column.decode !== 'date') {
+    if (!isIntegerColumn(ctx, column)) return transform;
+    // A fraction on an integer column (B150): a number is a number to the
+    // cache key, so the check runs on every execution.
+    // An integer column's encoding is a bare parameter.
+    return (value) => {
+      refuseFamily(ctx, column, column.decode, value, at);
+      return value;
+    };
+  }
+  // A date-family encoding always renders text (encodingOf).
   return (value) => {
     refuseFamily(ctx, column, 'date', value, at);
-    return transform === undefined ? value : transform(value);
+    return transform!(value);
   };
 }
 
@@ -409,6 +431,7 @@ export function batchColumn(
 ): BatchColumn {
   const encoding = encodingOf(ctx, column)!;
   const text = encoding.text;
+  const whole = encoding.list !== true && isIntegerColumn(ctx, column);
   return {
     check: (value, at) => {
       if (value === null) return;
@@ -424,9 +447,10 @@ export function batchColumn(
       if (encoding.list === true) {
         checkElements(ctx, column, value as unknown[], at);
       }
-      if (column.decode === 'date') {
-        refuseFamily(ctx, column, 'date', value, at);
+      if (column.decode === 'date' || whole) {
+        refuseFamily(ctx, column, column.decode, value, at);
       }
+      if (text === rangeLiteral) return rangeLiteral(value, at);
       return text === undefined ? value : text(value);
     },
   };
@@ -445,11 +469,23 @@ function numericUpdate(
 ): Fragment {
   const { sql } = ctx;
   let expr = current;
+  // A fraction against an integer column is refused, as a replacement's is
+  // (B150): `n + '1.5'::integer` was a raw `22P02`.
+  const whole = isIntegerColumn(ctx, column)
+    ? (key: string) => ({
+      transform: (value: unknown) => {
+        refuseFamily(ctx, column, column.decode, value, [...at, key]);
+        return value;
+      },
+    })
+    : () => undefined;
   const operand = (key: string) =>
     refKeyOf(ops[key]) !== undefined
       ? dataRef(ctx, refs.scope, ops[key], [...at, key], 'numeric', refs.model)
         .expr
-      : sql`${param(ctx, [...at, key], ops[key])}${cast(ctx, castOf(column))}`;
+      : sql`${param(ctx, [...at, key], ops[key], whole(key))}${
+        cast(ctx, paramCast(column))
+      }`;
   if (ops.increment !== undefined) {
     expr = sql`(${expr} + ${operand('increment')})`;
   }
@@ -480,7 +516,7 @@ function listUpdate(
   refs: DataRefs,
 ): Fragment {
   const { sql } = ctx;
-  const elementType = castOf(column).replace(/\[\]$/, '');
+  const elementType = paramCast(column).replace(/\[\]$/, '');
   // A reference reaches the ops below only on a column with a class.
   const own = () => classOf(column)!;
   const element = () => own().slice('list:'.length);
@@ -507,16 +543,14 @@ function listUpdate(
       ? ops.remove.map((element, index) => [element, [...at, 'remove', index]])
       : [[ops.remove, [...at, 'remove']]];
     const family = column.decode.slice('scalarList:'.length);
-    const wallClock = isWallClock(ctx, column)
-      ? wallClockParam(ctx, column)
-      : undefined;
+    const date = family === 'date' ? dateParam(ctx, column) : undefined;
     for (const [element, elementAt] of removes as [unknown, Path][]) {
       if (element !== null) {
         refuseFamily(ctx, column, family, element, elementAt);
       }
-      const bound = wallClock === undefined || element === null
+      const bound = date === undefined || element === null
         ? param(ctx, elementAt, element)
-        : param(ctx, elementAt, element, { transform: wallClock });
+        : param(ctx, elementAt, element, { transform: date });
       expr = sql`array_remove(${expr}, ${bound}${cast(ctx, elementType)})`;
     }
   }
@@ -533,7 +567,7 @@ function listUpdate(
       ? pushed.expr
       : sql`array[${pushed.expr}]`;
     expr = sql`array_cat(coalesce(${expr}, '{}'), ${list}${
-      cast(ctx, castOf(column))
+      cast(ctx, paramCast(column))
     })`;
   } else if (ops.push !== undefined) {
     if (Array.isArray(ops.push)) {
@@ -551,7 +585,7 @@ function listUpdate(
           return arrayLiteral([value]);
         },
       })
-    }${cast(ctx, castOf(column))})`;
+    }${cast(ctx, paramCast(column))})`;
   }
   return expr;
 }

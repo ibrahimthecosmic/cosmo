@@ -16,6 +16,7 @@
 // without consulting any zone.
 import type { ColumnMeta } from '../types/metadata.ts';
 import type { Ctx } from './context.ts';
+import { INFINITY_TIME, microsOf } from './decode.ts';
 import { typesOf } from './footprint.ts';
 
 /** `a number value`, `an enum value`: the family as a message names it. */
@@ -48,6 +49,9 @@ export function expectedOf(
       case 'number':
       case 'bigint':
       case 'decimal':
+        if (isFraction(value) && isIntegerColumn(ctx, column)) {
+          return 'a whole number';
+        }
         ok = typeof value === 'number' || typeof value === 'bigint' ||
           typeof value === 'string';
         break;
@@ -77,6 +81,10 @@ export function expectedOf(
         if (value instanceof Uint8Array) return undefined;
         return 'bytes (a Uint8Array)';
       case 'date':
+        if (value instanceof Date && Number.isNaN(value.getTime())) {
+          // B148: "expects a Date or a date string, got a Date".
+          return "a valid Date (an Invalid Date is what cosmo reads for a date before 1 AD or past JavaScript's range)";
+        }
         return parsesAsDate(value) ? undefined : 'a Date or a date string';
       default:
         return undefined;
@@ -85,14 +93,65 @@ export function expectedOf(
   return ok ? undefined : named(family);
 }
 
-/** A `Date`, a date string, or epoch milliseconds that make a valid one. */
+// ---------------------- integer columns (B150) ----------------------
+
+const INTEGER_TYPES: ReadonlySet<string> = new Set([
+  'smallint',
+  'integer',
+  'bigint',
+  'int2',
+  'int4',
+  'int8',
+]);
+
+/** A finite number with a fraction. Non-finite ones stay Postgres's to
+ * refuse (`NaN` is a `DataError` on an integer column, as it always was). */
+export function isFraction(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) &&
+    !Number.isInteger(value);
+}
+
+/** Whether `column` (or a list column's element) is an integer type, a
+ * domain over one included. Bound as text, `1.5` against one was a
+ * `22P02` `invalid input syntax for type integer`, where Postgres itself
+ * compares `int > 1.5` numerically. */
+export function isIntegerColumn(ctx: Ctx, column: ColumnMeta): boolean {
+  return INTEGER_TYPES.has(
+    typesOf(ctx.schema)(column).replace(/(\[\])+$/, ''),
+  );
+}
+
+/** A `Date`, a date string, or epoch milliseconds that make a valid one —
+ * or `infinity` / `-infinity`, Postgres's own spellings (B148). */
 function parsesAsDate(value: unknown): boolean {
+  if (value === 'infinity' || value === '-infinity') return true;
   const date = value instanceof Date
     ? value
     : typeof value === 'string' || typeof value === 'number'
     ? new Date(value)
     : undefined;
   return date !== undefined && !Number.isNaN(date.getTime());
+}
+
+/** Where a multi-dimensional list value stops being rectangular (B147): the
+ * index path of the first element shaped unlike its first sibling — an
+ * array beside a scalar, or arrays of different lengths or depths — or
+ * undefined for a rectangular (or flat) list. Postgres refuses a ragged
+ * one too; this names the element. */
+export function raggedAt(list: readonly unknown[]): number[] | undefined {
+  const walk = (items: readonly unknown[], at: number[]): string | number[] => {
+    let first: string | undefined;
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index];
+      const shape = Array.isArray(item) ? walk(item, [...at, index]) : '.';
+      if (typeof shape !== 'string') return shape;
+      if (first === undefined) first = shape;
+      else if (shape !== first) return [...at, index];
+    }
+    return `[${items.length}${first ?? ''}]`;
+  };
+  const found = walk(list, []);
+  return typeof found === 'string' ? undefined : found;
 }
 
 /** A JSON value's first bigint or function (their paths below `at`), which
@@ -128,12 +187,10 @@ export function jsonUnserializable(
 
 const TEXT_OID = 25;
 
-/** Whether a `date`-family column stores a wall clock (`date`, naive
- * `timestamp`, a domain over either) rather than an instant. */
+/** Whether a `date`-family column (or a list of one) stores a wall clock
+ * (`date`, naive `timestamp`, a domain over either) rather than an
+ * instant. */
 export function isWallClock(ctx: Ctx, column: ColumnMeta): boolean {
-  if (column.decode !== 'date' && column.decode !== 'scalarList:date') {
-    return false;
-  }
   const type = typesOf(ctx.schema)(column);
   return !type.includes('with time zone') && !type.startsWith('timestamptz');
 }
@@ -146,30 +203,81 @@ function dateText(date: Date): string {
   }-${two(date.getUTCDate())}`;
 }
 
+/** `infinity` / `-infinity` for the `Date`s they read as (B148), else
+ * undefined. */
+function infinityText(date: Date): string | undefined {
+  const time = date.getTime();
+  return time === INFINITY_TIME
+    ? 'infinity'
+    : time === -INFINITY_TIME
+    ? '-infinity'
+    : undefined;
+}
+
 /** A `Date` as the text of its UTC wall clock: `YYYY-MM-DD` for a `date`
- * column, `YYYY-MM-DD HH:MM:SS.sss` for a naive one. A string is the wall
- * clock its writer wrote and passes verbatim (Postgres's own reading of
- * zone-free text); a number is epoch milliseconds. */
+ * column, `YYYY-MM-DD HH:MM:SS.ssssss` for a naive one — the microseconds
+ * a read value carries (B146), and `infinity` for its `Date` (B148). A
+ * string is the wall clock its writer wrote and passes verbatim (Postgres's
+ * own reading of zone-free text); a number is epoch milliseconds. */
 export function wallClockText(pgType: string, value: unknown): unknown {
   if (typeof value === 'string') return value;
   // A value reaching here passed the family check: a valid date.
   const date = value instanceof Date ? value : new Date(value as number);
+  const infinite = infinityText(date);
+  if (infinite !== undefined) return infinite;
   if (pgType === 'date' || pgType.startsWith('date[')) return dateText(date);
   return `${dateText(date)} ${two(date.getUTCHours())}:${
     two(date.getUTCMinutes())
   }:${two(date.getUTCSeconds())}.${
     String(date.getUTCMilliseconds()).padStart(3, '0')
-  }`;
+  }${microsOf(date) ?? ''}`;
 }
 
-/** The parameter transform for a value on a wall-clock column: its text,
- * typed `text` — left untyped, the driver would serialize it through its
- * own date serializer, which reads an offset-less string in the host's
- * zone. The site casts it to the column's type. */
-export function wallClockParam(
+/** A `Date`'s ISO text with the microseconds it was read with (B146), or
+ * `infinity` (B148): what an array or range literal renders, and what a
+ * zoned column binds. `toISOString()` for any other `Date`. */
+export function exactIso(date: Date): string {
+  const infinite = infinityText(date);
+  if (infinite !== undefined) return infinite;
+  const iso = date.toISOString();
+  const micros = microsOf(date);
+  return micros === undefined ? iso : `${iso.slice(0, -1)}${micros}Z`;
+}
+
+/** A value's text on a zoned (`timestamptz`) column. A string that is not
+ * `infinity` goes through `new Date()`, as the driver's own serializer took
+ * it: an offset-less date-time is the host's local time, as it always was. */
+function zonedText(value: unknown): string {
+  if (value === 'infinity' || value === '-infinity') return value;
+  return exactIso(
+    value instanceof Date ? value : new Date(value as string | number),
+  );
+}
+
+/** The parameter transform for a value on any date-family column: its text
+ * (above), typed `text`. Left untyped, the driver would serialize a string
+ * through its own date serializer — a `Date` again, host-local for an
+ * offset-less one (B138), milliseconds only (B146), and an Invalid Date for
+ * `infinity` (B148). The site casts it to the column's type, whatever the
+ * value: the statement cache keys a `Date` and a string alike. */
+export function dateParam(
   ctx: Ctx,
   column: ColumnMeta,
 ): (value: unknown) => unknown {
+  if (!isWallClock(ctx, column)) {
+    return (value) => ctx.sql.typed(zonedText(value), TEXT_OID);
+  }
   const pgType = typesOf(ctx.schema)(column);
   return (value) => ctx.sql.typed(wallClockText(pgType, value), TEXT_OID);
+}
+
+/** A date-family value's text in a `createMany` batch (a `text[]`
+ * element), as `dateParam` renders it. */
+export function dateBatchText(
+  ctx: Ctx,
+  column: ColumnMeta,
+): (value: unknown) => unknown {
+  if (!isWallClock(ctx, column)) return zonedText;
+  const pgType = typesOf(ctx.schema)(column);
+  return (value) => wallClockText(pgType, value);
 }

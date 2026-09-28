@@ -8,6 +8,7 @@
 // (participants decode without mutating the rows and copy the object
 // carriers they would otherwise share).
 import { MAX_FILTER_DEPTH } from './context.ts';
+import { dateKey } from './decode.ts';
 import { defaultProjected, type RuntimeModel } from './schema.ts';
 import type { Snapshot } from './snapshot.ts';
 
@@ -39,6 +40,7 @@ const EXACT_KINDS: ReadonlySet<string> = new Set([
  * kept as `u`: a query's filter refuses one (B132), and a key that dropped
  * it would put `{ where: { id: undefined } }` in the `{ where: {} }` group —
  * every row — without compiling it. */
+
 export function canonical(
   value: unknown,
   keepUndefined = false,
@@ -80,7 +82,7 @@ function canon(
       return undefined;
   }
   const object = value as object;
-  if (object instanceof Date) return `date:${object.getTime()}`;
+  if (object instanceof Date) return dateKey(object);
   if (depth > CANON_DEPTH) return undefined;
   if (object instanceof Uint8Array) {
     let hex = 'bytes:';
@@ -193,7 +195,7 @@ function fold(state: Fnv, value: unknown, seen: Set<object>): boolean {
   }
   const object = value as object;
   if (object instanceof Date) {
-    feed(state, `date:${object.getTime()}`);
+    feed(state, dateKey(object));
     return true;
   }
   if (object instanceof Uint8Array) {

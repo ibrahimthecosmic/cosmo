@@ -21,6 +21,7 @@ import {
 import { compileWhere } from '../../src/client/where.ts';
 import { type Ctx, newScope, type Path } from '../../src/client/context.ts';
 import { classOf } from '../../src/client/refs.ts';
+import { paramCast } from '../../src/client/qualify.ts';
 import { refColumnOf, refKeyOf } from '../../src/client/ref-shape.ts';
 import {
   type ColumnSet,
@@ -495,7 +496,7 @@ test('refs: equality — SQL nulls by default, null-safe under nullsEqual', () =
       qty: { neq: 3 },
       mask: { neq: '0101' },
     }),
-    '"t0"."flags" = "t0"."mask" and "t0"."qty" <> $1 and "t0"."mask" <> $2::bit(4)',
+    '"t0"."flags" = "t0"."mask" and "t0"."qty" <> $1 and "t0"."mask" <> $2::varbit',
     [3, '0101'],
     'no cast against a column; values keep theirs',
   );
@@ -510,9 +511,64 @@ test('refs: in / notIn take one list column — no cast', () => {
     }),
     '"t0"."note" = any("t0"."labels") and ' +
       'not ("t0"."token" = any("t0"."tokens")) and ' +
-      '"t0"."flags" = any($1::bit(8)[])',
+      '"t0"."flags" = any($1::varbit[])',
     ['{"00000001"}'],
     'list references beside a value list',
+  );
+});
+
+test('casts: a parameter meets its column without the typmod (B145)', () => {
+  // An explicit cast to a typmod rounds or truncates the value first, so
+  // `in: ['abcX']` matched `abc`; the assignment cast raises instead.
+  const cases: [string, string][] = [
+    ['character varying(3)', 'character varying'],
+    ['character varying', 'character varying'],
+    ['character(3)', 'bpchar'],
+    ['character', 'bpchar'],
+    ['numeric(4,2)', 'numeric'],
+    ['numeric(4)', 'numeric'],
+    ['numeric', 'numeric'],
+    ['timestamp(0) without time zone', 'timestamp without time zone'],
+    ['timestamp(3) with time zone', 'timestamp with time zone'],
+    ['timestamp without time zone', 'timestamp without time zone'],
+    ['time(0) without time zone', 'time without time zone'],
+    ['time(2) with time zone', 'time with time zone'],
+    ['interval second(0)', 'interval'],
+    ['interval day to second(3)', 'interval'],
+    ['interval year', 'interval'],
+    ['interval', 'interval'],
+    ['bit(3)', 'varbit'],
+    ['bit', 'varbit'],
+    ['bit varying(3)', 'varbit'],
+    ['character varying(20)[]', 'character varying[]'],
+    ['numeric(4,2)[][]', 'numeric[][]'],
+    // Typmods that constrain rather than round, and everything else.
+    ['vector(3)', 'vector(3)'],
+    ['geometry(Point,4326)', 'geometry(Point,4326)'],
+    ['"char"', '"char"'],
+    ['integer', 'integer'],
+  ];
+  for (const [pgType, want] of cases) {
+    assertEq(paramCast(col('c', pgType, 'string')), want, pgType);
+  }
+  // The qualified spelling (B142) carries no typmod to drop.
+  assertEq(
+    paramCast(col('c', 'mood', 'enum:mood', { cast: 'public.mood' })),
+    'public.mood',
+    'a qualified enum',
+  );
+  assertSql(
+    whereSql('order', {
+      code: { in: ['abcX'] },
+      total: { notIn: ['1.009'] },
+      codes: { contains: ['a'], eq: { $ref: 'codes' } },
+    }),
+    '"t0"."code" = any($1::character varying[]) and ' +
+      'not ("t0"."total" = any($2::numeric[])) and ' +
+      '"t0"."codes" @> $3::character varying[] and ' +
+      '"t0"."codes" = "t0"."codes"::character varying[]',
+    ['{"abcX"}', '{"1.009"}', '{"a"}'],
+    'lists and list references',
   );
 });
 

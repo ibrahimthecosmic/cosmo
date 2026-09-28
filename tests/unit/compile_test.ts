@@ -305,7 +305,7 @@ test('read: cursor pagination builds the inclusive keyset anchor', () => {
     compiled.statement,
     'select "t0"."id" as "id", "t0"."email" as "email", "t0"."name" as "name", "t0"."age" as "age", ' +
       '"t0"."active" as "active", "t0"."role" as "role", "t0"."tags" as "tags", ' +
-      '"t0"."profile" as "profile", "t0"."created_at" as "createdAt" from "public"."users" as "t0" ' +
+      '"t0"."profile" as "profile", "t0"."created_at"::text as "createdAt" from "public"."users" as "t0" ' +
       `where ((("t0"."id" > ${anchor}1 limit 1) or ` +
       `("t0"."id" is null and ${anchor}2 limit 1) is not null))) or ` +
       `("t0"."id" is not distinct from ${anchor}3 limit 1))) ` +
@@ -346,7 +346,7 @@ test('read: negative take flips the walk and reports reversed', () => {
     compiled.statement,
     'select "t0"."id" as "id", "t0"."email" as "email", "t0"."name" as "name", "t0"."age" as "age", ' +
       '"t0"."active" as "active", "t0"."role" as "role", "t0"."tags" as "tags", ' +
-      '"t0"."profile" as "profile", "t0"."created_at" as "createdAt" from "public"."users" as "t0" ' +
+      '"t0"."profile" as "profile", "t0"."created_at"::text as "createdAt" from "public"."users" as "t0" ' +
       `where ((("t0"."id" < ${anchor}1 limit 1) or ` +
       `(${anchor}2 limit 1) is null and "t0"."id" is not null))) or ` +
       `("t0"."id" is not distinct from ${anchor}3 limit 1))) ` +

@@ -44,7 +44,7 @@ import {
   orderSuffix,
 } from './compile.ts';
 import { batchColumn, updateValue, writeValue } from './payload.ts';
-import { castOf } from './qualify.ts';
+import { paramCast } from './qualify.ts';
 import { checkRelationOp, joinArms, type Verb } from './relation-ops.ts';
 import type { RowPlan } from './decode.ts';
 
@@ -2966,7 +2966,7 @@ function batchInsert(
         )
       }::text[]`,
     );
-    values.push(sql`u.${sql(name)}${sql.unsafe(`::${castOf(column)}`)}`);
+    values.push(sql`u.${sql(name)}${sql.unsafe(`::${paramCast(column)}`)}`);
   });
   for (const [column, value] of ownedInserts(ctx, model)) {
     columns.push(sql`${sql(column)}`);

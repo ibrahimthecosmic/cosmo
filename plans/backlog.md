@@ -108,6 +108,13 @@ B145, B146 (a timestamp filter built from a read value now matches), B148
 behaviour. Ship them in v0.13.0 beside B117 and B120–B144, with one upgrading
 note each. v0.13.0 has not been cut.
 
+**Status 2026-09-28: all six BUILT** on branch `backlog-b145-b150` (each item's
+"Built" bullet has the departures). The driver fork's v3.8.5 is committed and
+tagged in `../postgres` but **not pushed**: `package.json` still pins `#v3.8.4`
+until the tag is on GitHub, and the gate ran against the v3.8.5 sources overlaid
+into `node_modules`. After the push: pin `#v3.8.5`, `pnpm install`, and re-run
+the gate.
+
 ### B145 — a typmod in a parameter cast rounds or truncates the value: `in` / `notIn` match rows the value does not equal, and writes silently shorten strings
 
 - **What a user hits:** on `code varchar(3)`,
@@ -169,6 +176,15 @@ note each. v0.13.0 has not been cut.
   instead of being cut, and `in`/`notIn` answers change.
 - **Repro:** `probe/values/typmod.ts` (the `mods` table in
   `probe/values/schema.sql`).
+- **Built 2026-09-28** (one pass with B146–B150): `qualify.ts#paramCast`
+  replaces `castOf` at every parameter cast (`anyList`, `valueParam`'s date
+  cast, Opaque equality, ranges, `listCompare` both sides, `payload.ts#cast`,
+  `createMany`'s `u.cN::…`); `castOf` is module-private now, so nothing casts to
+  a typmod by accident. Every type × operator in `probe/values/typmod.ts` now
+  matches Postgres, and `22026` maps to `DataError` (class 22). Pins:
+  `refs_test.ts` "casts: a parameter meets its column without the typmod" (the
+  spelling table + SQL), the flipped e2e "a varchar overflow, both ways", and
+  `limits_test.ts` (operators, writes, a live `in` on `varchar(3)`).
 
 ### B146 — a timestamp's microseconds are lost on every read: a filter built from the value misses, a `gt: last.at` keyset loops forever, and a µs range written back turns empty
 
@@ -241,6 +257,30 @@ note each. v0.13.0 has not been cut.
 - **Repro:** `probe/values/batch2.ts` (the keyset and cursor walks over
   `events`), `probe/values/paths.ts` (the `precise` row: `where=`, copies, the
   range).
+- **Built 2026-09-28**. Departures: the `Date` carries only its sub-millisecond
+  digits and the instant they belong to (`decode.ts#carry`/`microsOf`), not the
+  server's text: the session `TimeZone` is not pinned, so the text's offset
+  varies, and a value read from a `timestamptz` must bind exactly into a
+  `timestamp` column too. The property is a plain symbol assignment, not
+  `defineProperty` (`defineProperty` cost ~500 ns a value; documented that
+  Node's `deepStrictEqual` sees it). `date` columns read as text as well (B148
+  needs it: the driver parses `infinity` to an Invalid Date). Every date-family
+  value binds as typed text cast to the column (`intake.ts#dateParam`, which
+  replaced `wallClockParam`; `exactIso` renders list and range literals). Found
+  by the e2e and fixed: the statement/read cache key (`cache.ts#literal`) and
+  the payload hash (`share.ts`) keyed a `Date` at milliseconds — the read cache
+  answered a µs-different filter with the first one's rows, and emit suppression
+  would have hidden a µs change; both use `decode.ts#dateKey` now. Also fixed:
+  `having` / group `orderBy` / group references compared an aggregate's
+  projection text (`max(x)::text`), which B107 had already done for naive
+  timestamps; `aggregateValue` returns a `compare` expression beside `expr`.
+  Cost (`deno task bench`, group `decode`, rows with a µs `createdAt`): `where`
+  1.1 → 1.6 µs, `include-1` 6.8 → 9.5 µs, `include-3` 25.0 → 26.8 µs, after
+  replacing V8's string date parse (1.2 µs a value with the rewriting) with a
+  hand parser (`decode.ts#stamp`, strict, falling back to the old parse). The
+  "before" never counted the driver's own `Date` parse, which native reads no
+  longer pay. The bench generator was broken on main (B141's number guard
+  refused its string `authorId`) and is fixed.
 
 ### B147 — an array column holding a multi-dimensional value, or one whose lower bound is not 1, fails every read of its model
 
@@ -285,6 +325,14 @@ note each. v0.13.0 has not been cut.
     step with the `multi` and `lowerbound` rows (read, include, copy).
 - **Repro:** `probe/values/batch2.ts` (the `lists` rows `multi` and
   `lowerbound`).
+- **Built 2026-09-28**. Fork v3.8.5 (`b2f8e17`, tag `v3.8.5`, NOT pushed — see
+  the section status) strips the `[l:u]=` prefix in `types.js#arrayParser` (an
+  ordinary array's text can never match: its elements quote `{`).
+  `decode.ts#listDecoder` recurses; `where.ts#arrayLiteral` renders nested
+  lists; `intake.ts#raggedAt` names the first element out of the rectangle,
+  refused in writes (`payload.ts#checkElements`) and list operators
+  (`checkedElements(…, nested)`); an `in` list still takes scalars only.
+  `timestamptz[]` is pulled as Opaque today, so it is outside this item.
 
 ### B148 — `infinity` and dates outside JavaScript's range read as an Invalid Date that cannot be written back or filtered; a range with an `infinity` bound throws a raw `RangeError`
 
@@ -337,6 +385,12 @@ note each. v0.13.0 has not been cut.
     `infinity` bound; filter and copy round-trips; a live query filtering on an
     `infinity` value sees a change.
 - **Repro:** `probe/values/paths.ts` (the `max`, `min` and `special` rows).
+- **Built 2026-09-28** with B146, at the same decode and bind sites
+  (`decode.ts#infinite`, `intake.ts#infinityText`). Live: nothing to change —
+  the WAL side's `infinity` is an Invalid Date to the driver, which
+  `normalizeEq` cannot key, so the matcher doubts and marks; a pin keyed at
+  8.64e15 is therefore sound. Pinned e2e ("a live filter on infinity sees a
+  change"). `showValue` names an Invalid Date as such.
 
 ### B149 — a live query whose refresh keeps failing retries every window forever, with no backoff
 
@@ -372,6 +426,13 @@ note each. v0.13.0 has not been cut.
     it (as `probe/life/limits.ts stmt`), asserting growing gaps, one `error` for
     the streak, and recovery after the timeout is lifted.
 - **Repro:** `probe/life/limits.ts stmt`.
+- **Built 2026-09-28**: `live.ts#retryDelay` + `QueryState.failures` (reset on
+  success and in `swap`); `subscription.ts#refreshError` dedupes by
+  `name + message` per streak, and a settled refresh ends the streak. Rides
+  count as failures for every participant. Pins: `live_engine_test.ts`
+  (schedule, coalescing marks, reset) and `limits_test.ts` (a URL
+  `statement_timeout=150` client over a `pg_sleep` knob: ~5 attempts in 2 s, one
+  `error`, recovery).
 
 ### B150 — small refusals and messages found at the edges
 
@@ -442,6 +503,17 @@ note each. v0.13.0 has not been cut.
 - **Repro:** `probe/values/paths.ts` (json, Opaque array, `-0`),
   `probe/values/batch2.ts` (fractions), `probe/life/limits.ts idletx` and
   `readonly`, `probe/life/lost.ts`.
+- **Built 2026-09-28**: `where.ts#jsonEquality` (the shorthand, `in`, `notIn` on
+  `json`), `opaqueList`, `intake.ts#isIntegerColumn`/`isFraction` (floor/ceil
+  inside the parameter transform, refusals in filters, writes, `createMany` and
+  numeric ops, all re-checked on a cache hit), `ReadOnlyError` (exported,
+  `specs/errors.md`, `docs/errors.md`, which also gained the missing
+  `QueryCancelledError` / `LockTimeoutError` rows). Fork v3.8.5: an idle FATAL
+  is kept (`connection.js#idleFatal`) and is what the close reports and the next
+  query gets — the fork's own reserved-connection test now expects `57P01` for a
+  backend killed while idle — and an invalidated slot goes to `onerror` as
+  `SLOT_INVALIDATED`. Fork suite 291/0 (9 local-only skips); each new fork test
+  fails without its fix.
 
 ## The server's settings, poolers and roles, resource bounds (assessment 2026-09-28, third round)
 

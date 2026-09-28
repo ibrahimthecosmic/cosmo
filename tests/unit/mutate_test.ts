@@ -60,7 +60,7 @@ const POST_READBACK = (source: string, alias: string, matched?: string) =>
   }q.* from (select 1) as __one ` +
   `left join (select "${alias}"."id" as "id", "${alias}"."author_id" as "authorId", ` +
   `"${alias}"."title" as "title", "${alias}"."views" as "views", ` +
-  `"${alias}"."published" as "published", "${alias}"."deleted_at" as "deletedAt" ` +
+  `"${alias}"."published" as "published", "${alias}"."deleted_at"::text as "deletedAt" ` +
   `from (${source}) as "${alias}") as q on true`;
 
 // Writes snapshot the target rows first, then address them by primary key
@@ -102,7 +102,7 @@ test('mutate: nested hasMany create chains the child insert onto the root CTE', 
       'select exists (select 1 from (select * from "w0") as f) as __found, q.* from (select 1) as __one ' +
       'left join (select "t2"."id" as "id", "t2"."email" as "email", "t2"."name" as "name", ' +
       '"t2"."age" as "age", "t2"."active" as "active", "t2"."role" as "role", "t2"."tags" as "tags", ' +
-      '"t2"."profile" as "profile", "t2"."created_at" as "createdAt" from (select * from "w0") as "t2") as q on true',
+      '"t2"."profile" as "profile", "t2"."created_at"::text as "createdAt" from (select * from "w0") as "t2") as q on true',
     ['a@x.com', 'Ada', 'p1', 1n, true],
     'nested create',
   );
@@ -126,7 +126,7 @@ test('mutate: belongsTo connect resolves the target and registers a count check'
       'select exists (select 1 from (select * from "w2") as f) as __found, ' +
       '(select count(*) from "w1") as "__chk0", q.* from (select 1) as __one ' +
       'left join (select "t3"."id" as "id", "t3"."author_id" as "authorId", "t3"."title" as "title", ' +
-      '"t3"."views" as "views", "t3"."published" as "published", "t3"."deleted_at" as "deletedAt" ' +
+      '"t3"."views" as "views", "t3"."published" as "published", "t3"."deleted_at"::text as "deletedAt" ' +
       'from (select * from "w2") as "t3") as q on true',
     [7, 'p', 1n, false],
     'connect',
@@ -160,7 +160,7 @@ test('mutate: update snapshots, updates by key with the addressing re-applied, r
       '(select count(*) from "w1") as __matched, q.* from (select 1) as __one ' +
       'left join (select "t4"."id" as "id", "t4"."email" as "email", "t4"."name" as "name", ' +
       '"t4"."age" as "age", "t4"."active" as "active", "t4"."role" as "role", "t4"."tags" as "tags", ' +
-      '"t4"."profile" as "profile", "t4"."created_at" as "createdAt" ' +
+      '"t4"."profile" as "profile", "t4"."created_at"::text as "createdAt" ' +
       'from (select "id", "email", "name", "age", "active", "role", "tags", "profile", "secret", "created_at" ' +
       'from "w3") as "t4") as q on true',
     [1, 'Bob', 1],
