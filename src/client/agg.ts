@@ -10,6 +10,7 @@ import {
   conjunction,
   constant,
   type Ctx,
+  filterDepth,
   foldLogic,
   i18nLateral,
   joinFragments,
@@ -23,6 +24,7 @@ import {
   softDeletePredicate,
   type Term,
   termClause,
+  undefinedFilter,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import {
@@ -40,6 +42,7 @@ import {
   orderSuffix,
   pageLimit,
   pageLimits,
+  refuseUnorderable,
   snapshotColumn,
   valueDecoder,
   valueExpr,
@@ -262,12 +265,13 @@ function havingTerm(
   at: Path,
   by: ReadonlySet<string>,
 ): Term {
+  filterDepth(scope.model.key, at);
   // References name a `by` column or an aggregate (specs/column-refs.md
   // "Aggregates and counts").
   const refs: RefSite = { group: groupRefs(ctx, scope, by) };
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(having)) {
-    if (value === undefined) continue;
+    if (value === undefined) undefinedFilter(scope.model.key, [...at, key]);
     if (key === 'AND' || key === 'OR') {
       const entries = Array.isArray(value)
         ? value.map((entry, index) => [entry, [...at, key, index]])
@@ -276,7 +280,9 @@ function havingTerm(
         ctx,
         key,
         (entries as [Rec, Path][]).map(([entry, entryAt]) =>
-          havingTerm(ctx, scope, entry, entryAt, by)
+          entry === undefined
+            ? undefinedFilter(scope.model.key, entryAt)
+            : havingTerm(ctx, scope, entry, entryAt, by)
         ),
       ));
     } else if (key === 'NOT') {
@@ -292,7 +298,9 @@ function havingTerm(
       terms.push(...rawFragments(ctx, scope, value));
     } else if (isAggBlock(key)) {
       for (const [name, condition] of Object.entries(value as Rec)) {
-        if (condition === undefined) continue;
+        if (condition === undefined) {
+          undefinedFilter(scope.model.key, [...at, key, name]);
+        }
         const cell = aggValue(ctx, scope, key, name, 'native');
         terms.push(
           compileValueCondition(
@@ -376,6 +384,23 @@ function rawGroupKeys(ctx: Ctx, scope: Scope, query: Rec): Fragment[] {
     .map((prop) => colRef(ctx, scope, prop));
 }
 
+/** `by`, with each column checked for grouping: Postgres cannot group a
+ * type with no equality operator (plain json, xml, the geometric types) and
+ * said so as a raw `42883` (B135). */
+function groupedColumns(scope: Scope, query: Rec): string[] {
+  const by = query.by as string[];
+  by.forEach((prop, index) =>
+    refuseUnorderable(
+      scope,
+      prop,
+      columnOf(scope.model, prop),
+      ['by', index],
+      'group',
+    )
+  );
+  return by;
+}
+
 export interface CompiledGroupBy {
   statement: Fragment;
   assemble(row: Rec): Rec;
@@ -388,7 +413,7 @@ export function compileGroupBy(
 ): CompiledGroupBy {
   const { sql } = ctx;
   const scope = newScope(ctx, model);
-  const by = query.by as string[];
+  const by = groupedColumns(scope, query);
   const byKeys = new Set(by);
   const byItems = by.map((prop) => ({
     prop,
@@ -495,7 +520,7 @@ export function compileGroupByLive(
 ): CompiledLiveGroupBy {
   const { sql } = ctx;
   const scope = newScope(ctx, model);
-  const by = query.by as string[];
+  const by = groupedColumns(scope, query);
   const byKeys = new Set(by);
   const byItems = by.map((prop) => ({
     prop,

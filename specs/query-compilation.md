@@ -161,19 +161,49 @@ Query-level machinery composes into the same single statement:
 ### Logical blocks (B109, specified 2026-09-27)
 
 Contract (user decision 2026-09-27): **boolean algebra, with `{}` as true.** A
-condition object with nothing in it (`{}`, or only `undefined` members) means
-"no constraint", and the logical keys combine the way their identity elements
-say:
+condition object with nothing in it (`{}`) means "no constraint", and the
+logical keys combine the way their identity elements say:
 
-| Spelling                                   | Means                                     | Before                                      |
-| ------------------------------------------ | ----------------------------------------- | ------------------------------------------- |
-| `where: {}`, `{ col: {} }`                 | true (every row)                          | same                                        |
-| `AND: []`, `AND: [{}]`                     | true                                      | same                                        |
-| `OR: []`                                   | **false** (no row), as in Prisma          | every row                                   |
-| `OR: [{}, x]`, `OR: [{ a: undefined }, x]` | **true**: an empty entry satisfies the OR | `x` alone                                   |
-| `NOT: {}`                                  | **false**                                 | every row                                   |
-| `{ col: { OR: [] } }`                      | false                                     | a raw `TypeError` (`Reduce of empty array`) |
-| `{ col: { NOT: {} } }`                     | false                                     | every row                                   |
+| Spelling                   | Means                                     | Before                                      |
+| -------------------------- | ----------------------------------------- | ------------------------------------------- |
+| `where: {}`, `{ col: {} }` | true (every row)                          | same                                        |
+| `AND: []`, `AND: [{}]`     | true                                      | same                                        |
+| `OR: []`                   | **false** (no row), as in Prisma          | every row                                   |
+| `OR: [{}, x]`              | **true**: an empty entry satisfies the OR | `x` alone                                   |
+| `NOT: {}`                  | **false**                                 | every row                                   |
+| `{ col: { OR: [] } }`      | false                                     | a raw `TypeError` (`Reduce of empty array`) |
+| `{ col: { NOT: {} } }`     | false                                     | every row                                   |
+
+**`undefined` is not "no constraint"** (B132, user decision 2026-09-28). B109
+first let an object of only `undefined` members read as `{}`, which made an
+unset variable a widening: `updateMany({ where: { userId } })` with no `userId`
+rewrote every row, and `findOne({ where: { token } })` returned an arbitrary
+one. An `undefined` value anywhere a filter is read — a `where` at any depth,
+its operator objects, logical blocks and their entries, relation filters and
+relation aggregates, `having`, `cursor`, a unique `where`, and the `where` of
+nested reads and writes — is a `CosmoError` naming its path
+(`context.ts#undefinedFilter`). "No constraint" is spelled by leaving the key
+out, or `{}`. The query's own options stay optional
+(`findMany({ where:
+undefined })` is no `where`, as is an include's
+`where: undefined`), and `data` is not a filter: an `undefined` member there
+still means "leave it".
+
+The statement cache and the live share key both keep an `undefined` member below
+the top level as part of the shape (`cache.ts#walk`, `share.ts#canonical` with
+`keepUndefined`). A key that dropped it would let a warm `{ where: {} }` entry —
+or a running `{ where: {} }` subscription group — answer
+`{ where: { id: undefined } }` without compiling it, and the refusal would never
+run.
+
+A filter nests at most `MAX_FILTER_DEPTH` (256) path segments
+(`context.ts#filterDepth`, B136). Past it the query has no cache or share key
+and the compiler refuses it by name: 10,000 nested `AND`s were a raw stack
+overflow, and a relation filter 1,000 hops deep exhausts the Postgres parser. An
+app that passes request JSON through as a filter gets the refusal, the
+`undefined` rule above, and the value checks of `errors.md` for free. It still
+owns what the filter may reach: a filter from a request can read any column the
+model has.
 
 - **Compile:** `compileWhere`, the operator-level `compileOps`, and `having`'s
   `agg.ts` logic each fold a block's parts into one of three results: a

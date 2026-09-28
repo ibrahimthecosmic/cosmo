@@ -79,6 +79,25 @@ const touched: number = await client.comment.updateMany({
 client.comment.deleteMany({});
 ```
 
+The same goes for a value you meant to set and didn't. An `undefined` anywhere
+in a filter is refused, naming its path, instead of being dropped: dropping it
+would turn the ordinary request-handler shape below into "every comment". Leave
+the key out, or write `{}`, when no condition is what you mean. `where` itself
+stays optional (`findMany({ where: undefined })` reads everything), and an
+`undefined` member of `data` still means "leave this column alone".
+
+```ts
+declare const authorId: number | undefined; // from a query string
+// cosmo: comment: `where.authorId` is undefined — a filter refuses an
+// undefined value instead of dropping the condition, which would match
+// every row
+await client.comment.deleteMany({ where: { authorId } }).catch(() => {});
+// Say which you mean:
+if (authorId !== undefined) {
+  await client.comment.deleteMany({ where: { authorId } });
+}
+```
+
 `update`, `delete` and `upsert` address exactly one row: `where` is a
 `UniqueWhere` — the full primary key, a `Unique` column, or every column of one
 compound unique group, spelled flat and plain (no operators). A `where` that

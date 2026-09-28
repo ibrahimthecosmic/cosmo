@@ -1,0 +1,390 @@
+// Wrong input refused by name (backlog B132, B135, B136): the 2026-09-28
+// assessment's repros against the seeded fixture. An `undefined` filter value
+// no longer widens a bulk write or a point read to every row, and nothing is
+// written when it is refused (B132); orders and groups Postgres cannot
+// compute are refused before it (B135); the shapes that compiled to broken
+// SQL or threw a raw error name their path (B136). The compile-level half is
+// tests/unit/input_refusals_test.ts.
+import { test } from '../runtime.ts';
+import { rmSync } from 'node:fs';
+import postgres from 'postgres';
+import { CosmoError, createClient } from '../../src/mod.ts';
+import {
+  assert,
+  CACHE_OPTIONS,
+  generateFixtureArtifacts,
+  readFixtureSql,
+  readSeedSql,
+  withDatabase,
+} from './util.ts';
+import { assertSame, assertThrows } from './asserts.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+// `distance` reads its args, as a real one does: without them the builder
+// dereferences `undefined` (B135).
+const CUSTOM: Loose = {
+  user: {
+    resolvers: {
+      totalFBFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+      mutualFriends: { resolve: (rows: Loose[]) => rows.map(() => 0) },
+    },
+  },
+  place: {
+    expressions: {
+      distance: {
+        sql: (s: Loose, args: Loose) =>
+          s`ST_Distance(location, ST_GeomFromGeoJSON(${
+            JSON.stringify(args.from)
+          })::geography)`,
+      },
+      nameLength: { sql: (s: Loose) => s`length(name)` },
+    },
+  },
+};
+
+const UNDEFINED =
+  'is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row';
+const POINT = { type: 'Point', coordinates: [90.4, 23.8] };
+
+test('wrong input is refused by name', async (t) => {
+  await withDatabase(
+    'input_refusals',
+    `${readFixtureSql()}\n${readSeedSql()}`,
+    async (url) => {
+      const { dir, metadata } = await generateFixtureArtifacts(url);
+      const sql = postgres(url, { max: 2 });
+      const client: Loose = createClient({
+        cache: CACHE_OPTIONS,
+        connection: sql,
+        metadata,
+        custom: CUSTOM,
+        defaultLang: 'en',
+      } as never);
+      try {
+        await t.step(
+          'an undefined filter value writes nothing (B132)',
+          async () => {
+            const userId: number | undefined = undefined;
+            await assertThrows(
+              () =>
+                client.comment.updateMany({
+                  where: { userId },
+                  data: { content: 'rewritten' },
+                }),
+              `cosmo: comment: \`where.userId\` ${UNDEFINED}`,
+              'updateMany',
+            );
+            assertSame(
+              await client.comment.count({ where: { content: 'rewritten' } }),
+              0,
+              'no comment rewritten',
+            );
+            await assertThrows(
+              () => client.friendShip.deleteMany({ where: { userId } }),
+              `\`where.userId\` ${UNDEFINED}`,
+              'deleteMany',
+            );
+            assertSame(
+              await client.friendShip.count(),
+              3,
+              'no friendship gone',
+            );
+            await assertThrows(
+              () => client.apiKey.findOne({ where: { token: undefined } }),
+              `cosmo: apiKey: \`where.token\` ${UNDEFINED}`,
+              'a lookup by secret returns no arbitrary row',
+            );
+            await assertThrows(
+              () =>
+                client.user.count({
+                  where: { Articles: { some: { slug: undefined } } },
+                }),
+              `\`where.Articles.some.slug\` ${UNDEFINED}`,
+              'a relation filter',
+            );
+            await assertThrows(
+              () =>
+                client.user.update({
+                  where: { id: 1 },
+                  data: {
+                    Comments: {
+                      update: {
+                        where: { content: undefined },
+                        data: { content: 'nested' },
+                      },
+                    },
+                  },
+                }),
+              UNDEFINED,
+              'a nested write',
+            );
+            assertSame(
+              await client.comment.count({ where: { content: 'nested' } }),
+              0,
+              'nothing written by the nested write',
+            );
+            await assertThrows(
+              () =>
+                client.user.findMany({
+                  include: { Comments: { where: { content: undefined } } },
+                }),
+              `\`include.Comments.where.content\` ${UNDEFINED}`,
+              'a nested read',
+            );
+          },
+        );
+
+        await t.step(
+          'a warm `{}` entry does not answer it (B132)',
+          async () => {
+            await client.comment.count({ where: {} });
+            const all = await client.comment.count({ where: {} });
+            assertSame(all, 3, 'the empty filter reads every comment');
+            await assertThrows(
+              () => client.comment.count({ where: { userId: undefined } }),
+              UNDEFINED,
+              'refused, not served from the cache',
+            );
+          },
+        );
+
+        await t.step('options and data stay optional (B132)', async () => {
+          const users = await client.user.findMany({
+            where: undefined,
+            select: { id: true },
+          });
+          assertSame(
+            users,
+            await client.user.findMany({ select: { id: true } }),
+            'no where: every user',
+          );
+          const [before] = await client.user.findMany({
+            where: { id: 1 },
+            select: { nickname: true, name: true },
+          });
+          const after = await client.user.update({
+            where: { id: 1 },
+            data: { nickname: undefined, name: before.name },
+            select: { nickname: true, name: true },
+          });
+          assertSame(after, before, 'an undefined data member is left alone');
+        });
+
+        await t.step(
+          'orders and groups Postgres cannot compute (B135)',
+          async () => {
+            await assertThrows(
+              () => client.user.findMany({ orderBy: { legacyBlob: 'asc' } }),
+              'cosmo: `orderBy.legacyBlob`: cannot order by user.legacyBlob — Postgres has no ordering operator for xml',
+              'xml order',
+            );
+            await assertThrows(
+              () => client.user.groupBy({ by: ['plainJson'] }),
+              'cosmo: `by[0]`: cannot group by user.plainJson — Postgres has no equality operator for json (make the column jsonb)',
+              'json group',
+            );
+            const groups = await client.user.groupBy({ by: ['settings'] });
+            assert(groups.length >= 1, 'jsonb groups');
+            await assertThrows(
+              () => client.place.groupBy({ by: ['distance'] }),
+              'cosmo: CustomSql column place.distance failed to build without arguments',
+              'a CustomSql column with arguments',
+            );
+            const lengths = await client.place.groupBy({ by: ['nameLength'] });
+            assert(lengths.length >= 1, 'an argless CustomSql column groups');
+            await assertThrows(
+              () => client.user.aggregate({ _min: { legacyBlob: true } }),
+              'needs a column Postgres can order — it is xml',
+              'min over xml',
+            );
+          },
+        );
+
+        await t.step('shapes that reached SQL broken (B136)', async () => {
+          for (
+            const [run, fragment] of [
+              [
+                () =>
+                  client.article.findMany({
+                    orderBy: { search: { rank: 'x' } },
+                  }),
+                "cosmo: `orderBy.search.dir` must be 'asc' or 'desc', got undefined",
+              ],
+              [
+                () =>
+                  client.place.findMany({
+                    orderBy: { location: { distanceFrom: POINT } },
+                  }),
+                "cosmo: `orderBy.location.dir` must be 'asc' or 'desc', got undefined",
+              ],
+              [
+                () =>
+                  client.place.findMany({
+                    orderBy: { distance: { args: { from: POINT } } },
+                  }),
+                "cosmo: `orderBy.distance.dir` must be 'asc' or 'desc'",
+              ],
+              [
+                () =>
+                  client.place.findMany({
+                    orderBy: { location: { distanceFrom: 'here', dir: 'asc' } },
+                  }),
+                'cosmo: place: `orderBy.location.distanceFrom` expects a GeoJSON geometry, { type, coordinates }, got "here"',
+              ],
+              [
+                () =>
+                  client.user.findMany({
+                    orderBy: { id: { dir: 'asc', collate: 'C' } },
+                  }),
+                "cosmo: `orderBy.id`: unknown order key 'collate'",
+              ],
+              [
+                () =>
+                  client.booking.findMany({
+                    where: { seats: { contains: '[1,2)' } },
+                  }),
+                'cosmo: booking: `where.seats.contains` expects a range, { lower, upper, bounds? } (null for an unbounded side) or { empty: true }, got "[1,2)"',
+              ],
+              [
+                () =>
+                  client.booking.findMany({
+                    where: { seats: { overlaps: { lower: 1 } } },
+                  }),
+                '`where.seats.overlaps` expects a range',
+              ],
+              [
+                () =>
+                  client.booking.findMany({ where: { seats: { eq: [1, 2] } } }),
+                '`where.seats.eq` expects a range',
+              ],
+              [
+                () =>
+                  client.place.findMany({
+                    where: {
+                      location: { dWithin: { geometry: POINT, distance: 5 } },
+                    },
+                  }),
+                'cosmo: place: `where.location.dWithin` expects { from, distance }',
+              ],
+              [
+                () =>
+                  client.place.findMany({
+                    where: { location: { dWithin: 'near' } },
+                  }),
+                '`where.location.dWithin` expects { from, distance }, got "near"',
+              ],
+              [
+                () =>
+                  client.place.findMany({
+                    where: { location: { intersects: 'here' } },
+                  }),
+                '`where.location.intersects` expects a GeoJSON geometry',
+              ],
+              [
+                () => client.user.findMany({ where: { id: true } }),
+                'cosmo: user: `where.id` expects a number value, got true',
+              ],
+              [
+                () =>
+                  client.user.findMany({
+                    where: { createdAt: { gt: 'yesterday' } },
+                  }),
+                'cosmo: user: `where.createdAt.gt` expects a Date or a date string, got "yesterday"',
+              ],
+              [
+                () => client.user.findMany({ where: { id: [1, 2] } }),
+                'cosmo: user: `where.id` is an array',
+              ],
+              [
+                () => client.user.findMany({ omit: { nope: true } }),
+                'cosmo: unknown column user.nope',
+              ],
+              [
+                () =>
+                  client.user.create({
+                    data: {
+                      name: 'x',
+                      email: 'renamed@example.com',
+                      Profiles: { create: {} },
+                    },
+                  }),
+                "cosmo: unknown column user.Profiles (did you mean 'Profile'?)",
+              ],
+            ] as [() => Promise<unknown>, string][]
+          ) await assertThrows(run, fragment, fragment);
+          // Each is a CosmoError, not a driver or engine error.
+          try {
+            await client.user.findMany({ where: { id: true } });
+          } catch (error) {
+            assert(error instanceof CosmoError, 'a CosmoError');
+          }
+          // The shapes still work when they are right.
+          await client.booking.findMany({
+            where: { seats: { overlaps: { lower: 1, upper: null } } },
+          });
+          await client.booking.findMany({
+            where: { seats: { overlaps: { empty: true } } },
+          });
+        });
+
+        await t.step(
+          'the protocol parameter limit names `in` (B136)',
+          async () => {
+            const ids = Array.from({ length: 70_000 }, (_, i) => i);
+            let caught: unknown;
+            try {
+              await client.user.findMany({
+                where: { OR: ids.map((id) => ({ id })) },
+                select: { id: true },
+              });
+            } catch (error) {
+              caught = error;
+            }
+            assert(caught instanceof CosmoError, `a CosmoError: ${caught}`);
+            assert(
+              (caught as Error).message.startsWith(
+                'cosmo: the statement binds more than 65,534 values',
+              ) && (caught as Error).message.includes('`{ in: [...] }`'),
+              (caught as Error).message,
+            );
+            assertSame(
+              ((caught as Error).cause as { code?: string }).code,
+              'MAX_PARAMETERS_EXCEEDED',
+              'the driver error is the cause',
+            );
+            const found = await client.user.findMany({
+              where: { id: { in: ids } },
+              select: { id: true },
+              orderBy: { id: 'asc' },
+            });
+            assertSame(
+              found,
+              await client.user.findMany({
+                where: { id: { lt: 70_000 } },
+                select: { id: true },
+                orderBy: { id: 'asc' },
+              }),
+              '`in` binds all 70,000 as one array',
+            );
+          },
+        );
+
+        await t.step('a filter nested 10,000 deep (B136)', async () => {
+          let where: Loose = { id: 1 };
+          for (let level = 0; level < 10_000; level++) where = { AND: [where] };
+          await assertThrows(
+            () => client.user.findMany({ where, select: { id: true } }),
+            'cosmo: user: `where.AND[0].AND[0].AND…` nests deeper than 256 keys',
+            'refused by name, not a stack overflow',
+          );
+        });
+      } finally {
+        await client.$disconnect();
+        await sql.end();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+});

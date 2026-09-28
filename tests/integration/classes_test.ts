@@ -336,7 +336,10 @@ test('classes: full-fixture emission, health, and --check', async (t) => {
             '--check',
           ]);
           assert(missing.code === 1, `expected red: ${missing.out}`);
-          assertContains(missing.out, 'never-written.classes.ts is stale');
+          assertContains(
+            missing.out,
+            'never-written.classes.ts does not exist yet — run `cosmo generate`',
+          );
         },
       );
 

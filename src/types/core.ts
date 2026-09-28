@@ -576,6 +576,34 @@ export type CustomKey<Model> = KeyOfType<Model, CustomTag>;
 
 export type CustomSqlKey<Model> = KeyOfType<Model, CustomSqlTag>;
 
+/** A CustomSql column declared with arguments: it has no expression until a
+ * query passes them, so a position with nowhere to pass them (a groupBy's
+ * `by`) cannot take it. */
+export type ArgsCustomSqlKey<Model> = Exclude<
+  CustomSqlKey<Model>,
+  KeyOfType<Model, CustomSqlTag<never>>
+>;
+
+/** The built-in Postgres types with no btree operator class (probed on 18):
+ * Postgres can neither order nor group by them — `42883` "could not identify
+ * an ordering operator" (B135). Only an `Opaque` column can carry one here;
+ * plain `json` is a `Json` column, which the types cannot tell from `jsonb`
+ * (the runtime can, and refuses it). */
+export type UnorderablePgType =
+  | 'xml'
+  | 'point'
+  | 'line'
+  | 'lseg'
+  | 'box'
+  | 'path'
+  | 'polygon'
+  | 'circle';
+
+export type UnorderableKey<Model> = KeyOfType<
+  Model,
+  OpaqueTag<UnorderablePgType | `${UnorderablePgType}[]`>
+>;
+
 // Search columns (specs/full-text-search.md): filter/order-only — excluded
 // from selection, results, and payloads alike.
 export type TsVectorKey<Model> = KeyOfType<Model, TsVectorTag>;

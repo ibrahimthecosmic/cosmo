@@ -62,7 +62,7 @@ test('scalars: opaque identity filters bind the codec text, cast to the type', (
   );
   assertThrowsMessage(
     () => whereSql({ path: ['docs', 'api'] }),
-    "unknown operator '0'",
+    '`where.path` is an array — a condition is a value or an operator object; `{ in: [...] }` matches any of several values',
     'no shorthand for an array carrier',
   );
   assertSql(

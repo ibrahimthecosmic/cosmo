@@ -373,10 +373,10 @@ test('M2 read path', async (t) => {
             every,
             'an empty entry satisfies the OR',
           );
-          assertSame(
-            await ids({ OR: [{ name: undefined }, { name: 'Alice' }] }),
-            every,
-            'an undefined-only entry is empty',
+          await assertThrows(
+            () => ids({ OR: [{ name: undefined }, { name: 'Alice' }] }),
+            'cosmo: user: `where.OR[0].name` is undefined',
+            'an undefined entry is refused, not empty (B132)',
           );
           assertSame(
             await ids({ OR: [{ OR: [] }, { name: 'Alice' }] }),
@@ -2519,7 +2519,7 @@ test('M2 read path', async (t) => {
         await t.step('edge coverage: skips, empties, inference', async () => {
           const skip = await one(() =>
             client.user.findMany({
-              where: { name: undefined, id: { lte: 2, in: undefined } },
+              where: { id: { lte: 2 } },
               orderBy: { name: undefined, id: 'asc' },
               select: { id: true, name: undefined },
             })
@@ -2653,7 +2653,7 @@ test('M2 read path', async (t) => {
             );
             const everyEmpty = await one(() =>
               client.article.findMany({
-                where: { Comments: { every: {}, some: undefined } },
+                where: { Comments: { every: {} } },
                 select: { id: true },
                 orderBy: { id: 'asc' },
               })
@@ -2661,7 +2661,7 @@ test('M2 read path', async (t) => {
             assertSame(
               everyEmpty,
               [{ id: 1 }, { id: 3 }],
-              'every {} + skipped entry',
+              'every {}',
             );
             assertSame(
               (await one(() =>
@@ -2891,9 +2891,7 @@ test('M2 read path', async (t) => {
                 _count: true,
                 where: { slug: { neq: 'nope' } },
                 having: {
-                  userId: undefined,
-                  _min: undefined,
-                  AND: { _count: { _all: { gte: 1 }, id: undefined } },
+                  AND: { _count: { _all: { gte: 1 } } },
                 },
                 orderBy: {
                   userId: 'asc',

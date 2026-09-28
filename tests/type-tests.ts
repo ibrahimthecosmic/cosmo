@@ -33,7 +33,6 @@ import type {
   LinkFixed,
   LinksBase,
   PostsBase,
-  PostsI18nBase,
   ProfilesBase,
   Right,
   SplitModels,
@@ -2162,6 +2161,48 @@ const _xsOrder4: OrderBy<Document> = {
   embedding: { dir: 'asc' },
 };
 
+// B135: an Opaque type Postgres cannot order or compare (xml here) has no
+// sort and cannot group; one it can (citext, ltree) keeps both.
+const _xsOrder5: OrderBy<Document> = {
+  // @ts-expect-error no ordering operator for xml (42883)
+  blob: 'asc',
+};
+void client.document.groupBy({ by: ['handle', 'path'] });
+void client.document.groupBy({
+  // @ts-expect-error no equality operator for xml (42883)
+  by: ['blob'],
+});
+// Json has no min/max. A union-valued Json (pull's `Json<JsonPure>`) used
+// to get in through `KeyOfType`'s rescue, which distributes over the union
+// and matched its `string` member.
+interface B135Raw {
+  id: PKey<Auto<Numeric<number>>>;
+  raw: Json<string | number | { a: number }>;
+  maybe: Nullable<Json<string | number>>;
+  at: Date;
+}
+const _b135Min1: AggregateQuery<B135Raw> = {
+  // @ts-expect-error no min(jsonb)
+  _min: { raw: true },
+};
+const _b135Min2: AggregateQuery<B135Raw> = {
+  // @ts-expect-error nor over a nullable one
+  _max: { maybe: true },
+};
+const _b135Min3: AggregateQuery<B135Raw> = { _min: { at: true, id: true } };
+// `by` takes neither a Custom column (it resolves in the application) nor
+// a CustomSql column with arguments (nowhere to pass them); an argless
+// CustomSql column groups like any column.
+void client.user.groupBy({
+  // @ts-expect-error a Custom column resolves in the application
+  by: ['totalFBFriends'],
+});
+void client.place.groupBy({
+  // @ts-expect-error `distance` needs args `by` cannot pass
+  by: ['distance'],
+});
+void client.place.groupBy({ by: ['nameLength'] });
+
 // The scalars registry: ltree is required (a non-string carrier), citext
 // optional; codecs are typed on the declared carrier; unknown keys are
 // rejected.
@@ -3989,6 +4030,57 @@ if (revIdRow.entity === 'Article') {
 revIdRow.data;
 revIdRow.createdAt;
 
+// B134: a plain `text` discriminator (Rails' `taggable_type`, as `pull` emits
+// it: `Unique<string, …>` from the compound unique) has no enum member to
+// extract, so each arm reads the map key itself — not `never`.
+interface B134Article {
+  id: PKey<Auto<Numeric<number>>>;
+  slug: string;
+  Taggings: HasMany<B134Tagging, 'Taggable'>;
+}
+interface B134Video {
+  id: PKey<Auto<Numeric<number>>>;
+  url: string;
+  Taggings: HasMany<B134Tagging, 'Taggable'>;
+}
+interface B134Tagging {
+  id: PKey<Auto<Numeric<number>>>;
+  taggableId: Unique<Numeric<number>, 'taggable'>;
+  taggableType: Unique<string, 'taggable'>;
+  Taggable: BelongsTo<
+    B134Article | B134Video,
+    'id',
+    'Taggings',
+    B134Tagging,
+    'taggableId',
+    'taggableType',
+    { Article: B134Article; Video: B134Video }
+  >;
+}
+declare const b134Row: Result<
+  B134Tagging,
+  undefined,
+  undefined,
+  { Taggable: true }
+>;
+type _b134a = Expect<Eq<typeof b134Row.taggableType, 'Article' | 'Video'>>;
+if (b134Row.taggableType === 'Article') {
+  b134Row.Taggable.slug;
+  // @ts-expect-error narrowed to Article — Video's field isn't visible
+  b134Row.Taggable.url;
+}
+if (b134Row.taggableType === 'Video') {
+  b134Row.Taggable.url;
+}
+// The column keeps its `Unique` tag, so the compound unique still keys a
+// `UniqueWhere` (the workaround of redeclaring a literal union dropped it).
+type _b134b = Expect<
+  Eq<
+    Has<'taggableId', UniqueWhere<B134Tagging>>,
+    true
+  >
+>;
+
 // No `include` at all: `Record` is still opt-in exactly as before — the
 // discriminator correlation is a no-op when the relation wasn't fetched.
 type RevisionDefaultRow = Result<Revision>;
@@ -5005,26 +5097,35 @@ type _b1Handle2 = Expect<
     { readingMinutes?: number; cover?: string }
   >
 >;
-// An unregistered table (the derived i18n table) keeps its declared base…
-type _b1Fallback1 = Expect<
-  Eq<Has<'lang', SplitPost['PostsI18ns'][number]>, true>
+// A relation `pull` emitted toward an unregistered table — the derived i18n
+// table, `Post.PostsI18ns` — is dropped from the client model (B133): the
+// runtime drops it from the artifact, so every read of it failed. The entry
+// model still declares it; the client never sees it.
+type _b1Dropped1 = Expect<Eq<Has<'PostsI18ns', SplitPost>, false>>;
+type _b1Dropped2 = Expect<
+  Eq<Has<'PostsI18ns', ClientModel<SplitModels, 'post'>>, false>
 >;
-// The member is the declared base, key for key — assignability cannot say so
-// any more, because the base carries a table brand and a resolved model never
-// does (every step between them is a mapped type), and because the base's own
-// relation is itself retargeted. Its scalars come through unchanged.
-type _b1Fallback2 = Expect<
-  Eq<keyof SplitPost['PostsI18ns'][number], keyof PostsI18nBase>
+// Retargeted members drop it too, at any depth.
+type _b1Dropped3 = Expect<
+  Eq<Has<'PostsI18ns', SplitPost['Comments'][number]['Post']>, false>
 >;
-type _b1Fallback2b = Expect<
-  Eq<
-    Unwrap<SplitPost['PostsI18ns'][number]['lang']>,
-    Unwrap<PostsI18nBase['lang']>
-  >
->;
-// …while its own relations still resolve.
-type _b1Fallback3 = Expect<
-  Eq<Unwrap<SplitPost['PostsI18ns'][number]['Post']['title']>, string>
+// No query position accepts it…
+void split.post.findMany({
+  // @ts-expect-error the i18n shadow table is not a relation (B133)
+  include: { PostsI18ns: true },
+});
+void split.post.findMany({
+  // @ts-expect-error nor a filter
+  where: { PostsI18ns: { some: { lang: 'en' } } },
+});
+void split.post.findMany({
+  // @ts-expect-error nor a count
+  include: { _count: { select: { PostsI18ns: true } } },
+});
+// …and `_count: true` counts only the relations the runtime answers.
+const _b1Counts = await split.post.findMany({ include: { _count: true } });
+type _b1Dropped4 = Expect<
+  Eq<Has<'PostsI18ns', typeof _b1Counts[number]['_count']>, false>
 >;
 
 // include / nested select see the entry model's members.

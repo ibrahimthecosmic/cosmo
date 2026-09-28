@@ -2,12 +2,14 @@
 // groupBy / create / update / delete).
 import type { Sql } from 'postgres';
 import type {
+  ArgsCustomSqlKey,
   CustomKey,
   CustomSqlKey,
   Decimal,
   Numeric,
   ScalarKey,
   TsVectorKey,
+  UnorderableKey,
   VersionKey,
 } from './core.ts';
 import type {
@@ -260,9 +262,19 @@ export type AggregateQuery<
 // `subscribe` (audit 2026-07 §4 point 2) discriminates the return type at the
 // client method, same as findMany: `true` yields the reactive PaginatedResult,
 // omitted yields a plain awaitable array.
+/** What a groupBy's `by` takes: a column SQL can group. Not a Custom column
+ * (it resolves in the application), not a CustomSql column with arguments
+ * (`by` has nowhere to pass them), and not an Opaque type Postgres cannot
+ * compare (xml, the geometric types — B135). Plain `json` cannot group
+ * either, but the types cannot tell it from `jsonb`: the runtime refuses it. */
+export type GroupByKey<Model> = Exclude<
+  ScalarKey<Model>,
+  CustomKey<Model> | ArgsCustomSqlKey<Model> | UnorderableKey<Model>
+>;
+
 export type GroupByQuery<
   Model,
-  By extends ScalarKey<Model> = ScalarKey<Model>,
+  By extends GroupByKey<Model> = GroupByKey<Model>,
   Lang extends string = string,
   HasI18n extends boolean = false,
 > =

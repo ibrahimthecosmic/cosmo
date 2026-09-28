@@ -75,6 +75,19 @@ await client.post.findMany({ where: { publishedAt: { isNull: false } } });
 client.post.findMany({ where: { publishedAt: null } });
 ```
 
+### `undefined` in a filter is an error, not "skip this"
+
+Prisma drops a filter key whose value is `undefined`, so an unset variable
+quietly widens the query. cosmo refuses it with a `CosmoError` naming the path
+(`where.authorId`). Build an optional condition by leaving the key out:
+
+```ts
+declare const authorId: number | undefined;
+await client.post.findMany({
+  where: authorId === undefined ? {} : { authorId },
+});
+```
+
 ### Operator names
 
 | Prisma                                              | cosmo                                                                                                                                                                                                                         |

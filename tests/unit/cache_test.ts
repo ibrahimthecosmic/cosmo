@@ -127,10 +127,11 @@ function missThenHit(
 
 // ---------------------- keys ----------------------
 
-test('cache: structure key masks leaves, skips undefined, collapses leaf lists', () => {
+test('cache: structure key masks leaves, skips undefined options, collapses leaf lists', () => {
   const a = structureKey('user.findMany', {
-    where: { name: 'a', age: { in: [1, 2] }, x: undefined },
+    where: { name: 'a', age: { in: [1, 2] } },
     take: 5,
+    orderBy: undefined,
   });
   const b = structureKey('user.findMany', {
     where: { name: 'zzz', age: { in: [7, 8, 9] } },
@@ -146,6 +147,24 @@ test('cache: structure key masks leaves, skips undefined, collapses leaf lists',
     structureKey('op', { where: { x: null, y: [] } }),
     'op|{"where":{"x":∅,"y":[]}}',
     'null and the empty list are their own structural leaves',
+  );
+  // Below the top level an `undefined` member is shape (B132): the compiler
+  // refuses one in a filter, and a key that dropped it would let a warm
+  // `{ where: {} }` entry answer `{ where: { x: undefined } }` — every row.
+  assertEq(
+    structureKey('op', { where: { x: undefined } }),
+    'op|{"where":{"x":u}}',
+    'an undefined member is its own leaf',
+  );
+  assert(
+    structureKey('op', { where: { x: undefined } }) !==
+      structureKey('op', { where: {} }),
+    'and never the empty filter',
+  );
+  assert(
+    shapeKey({ where: { x: undefined } }, { children: new Map() }) !==
+      shapeKey({ where: {} }, { children: new Map() }),
+    '…in the entry key too',
   );
   assertEq(
     structureKey('op', { where: { x: 1 }, args: { fn: () => 1 } }),
@@ -785,8 +804,10 @@ test('cache: a pure CustomSql expression caches, its args re-bound per call (B96
     second.text.includes('char_length("t0"."name") * $1'),
     `the arg is a placeholder: ${second.text}`,
   );
-  // An arg spelled `undefined` is an absent one: the builder sees no value
-  // and the call shares the entry that leaves the key out.
+  // An arg spelled `undefined` is an absent one to the builder, which sees
+  // no value: the same statement as the call that leaves the key out. It is
+  // an entry of its own, though — below the top level an `undefined` member
+  // is shape, so a filter's cannot hide behind a warm entry (B132).
   const spelled = run({
     select: { id: true, nameScore: { args: { weight: 5, bias: undefined } } },
   });
@@ -795,15 +816,16 @@ test('cache: a pure CustomSql expression caches, its args re-bound per call (B96
   });
   assertEq(spelled.text, plain.text, 'no bias branch, one statement');
   assertEq(plain.params, [6], 'and the weight re-bound');
-  assertEq(cache.stats.hits, 2, 'the plain call hit the spelled one');
+  assertEq(cache.stats.hits, 1, 'two entries, neither a hit');
+  assertEq(cache.stats.size, 3, 'one for each spelling');
   // Which args are present is shape: a new key is a new entry.
   const biased = run(query(2, 5));
   assert(biased.text.includes('+ $2'), 'the bias branch');
-  assertEq(cache.stats.size, 3, 'an entry of its own for the second arg set');
+  assertEq(cache.stats.size, 4, 'an entry of its own for the second arg set');
   // (Values keep their default markers — sign, zero, one — like every
   // recorded value: `bias: 1` would be an entry of its own.)
   run(query(7, 4));
-  assertEq(cache.stats.hits, 3, 'which hits in turn');
+  assertEq(cache.stats.hits, 2, 'which hits in turn');
   const hits = cache.stats.hits;
 
   // A plain-object arg is bound as its JSON text — the driver would send

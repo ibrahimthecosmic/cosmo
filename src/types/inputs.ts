@@ -55,6 +55,7 @@ import type {
   TsVectorTag,
   UniqueGroup,
   UniqueGroupKeys,
+  UnorderablePgType,
   Unwrap,
   UnwrapModel,
   UpdatedAtKey,
@@ -348,10 +349,12 @@ export type SelectScalarFields<Model, Type = Scalar, Value = true> = Partial<
 
 // The `_min`/`_max` key set (the scalars.md deferral, closed with audit B-7):
 // every comparable scalar except UUID — Postgres defines min/max for interval
-// and time but has no min(uuid)/max(uuid).
+// and time but has no min(uuid)/max(uuid) — and Json, which `KeyOfType`'s
+// `| undefined` rescue let in through the `string` member of its value union
+// (no min(json)/min(jsonb) either; B135).
 export type MinMaxFields<Model, Value = true> = Omit<
   SelectScalarFields<Model, Numeric | string | Date, Value>,
-  KeyOfType<Model, UuidTag>
+  KeyOfType<Model, UuidTag | JsonTag>
 >;
 
 // `select` is mutually exclusive with `include`/`omit` (as in Prisma):
@@ -555,11 +558,11 @@ export type GroupScope<Model, By> = {
   group: { model: Model; by: By };
 };
 
-/** The `_min` / `_max` columns: every comparable scalar except UUID
- * (Postgres has no min(uuid)). */
+/** The `_min` / `_max` columns: every comparable scalar except UUID and
+ * Json (MinMaxFields). */
 type MinMaxKey<Model> = Exclude<
   KeyOfType<Model, Numeric | string | Date>,
-  KeyOfType<Model, UuidTag>
+  KeyOfType<Model, UuidTag | JsonTag>
 >;
 
 /** The aggregate paths of class `C`: counts, sums and averages are
@@ -950,6 +953,11 @@ export type OrderByScalar<
     : [Unwrap<NonNullable<_ScalarPart[Key]>, CustomSqlTag>] extends
       [CustomSqlTag<infer A>]
       ? ([A] extends [never] ? SortDir | SortInput : { args: A; dir: SortDir })
+    // An Opaque type Postgres cannot order (xml, the geometric types) has no
+    // sort at all: `42883` "could not identify an ordering operator" (B135).
+    : [Unwrap<NonNullable<_ScalarPart[Key]>, OpaqueTag>] extends [
+      OpaqueTag<UnorderablePgType | `${UnorderablePgType}[]`>,
+    ] ? never
     : SortDir | SortInput;
 };
 

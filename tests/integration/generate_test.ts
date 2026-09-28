@@ -790,7 +790,7 @@ export type Models = { box: ModelEntry<Box, BoxI18n> };
     });
 
     await t.step(
-      '--check against a missing metadata file is stale',
+      '--check against a missing metadata file says it is missing (B137)',
       async () => {
         writeFileSync(
           entry,
@@ -811,7 +811,10 @@ export type Models = { user: ModelEntry<User> };
           '--check',
         ]);
         assert(result.code === 1, 'missing metadata --check exit code');
-        assertContains(result.out, 'is stale');
+        assertContains(
+          result.out,
+          'never_written.metadata.ts does not exist yet — run `cosmo generate`',
+        );
       },
     );
 

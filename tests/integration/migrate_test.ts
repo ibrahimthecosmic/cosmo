@@ -889,9 +889,17 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
           'the ledger is not a model',
         );
         assert(existsSync(join(dir, 'src/models.ts')), 'scaffolded entry');
-        // No artifact yet ⇒ the verdict is "stale", and migrate still exits 0.
-        assertContains(result.out, 'cosmo generate --check: ');
-        assertContains(result.out, 'cosmo.metadata.ts is stale');
+        // No artifact yet ⇒ one note naming the two steps, neither run
+        // (B137); migrate still exits 0.
+        assertContains(
+          result.out,
+          'cosmo.metadata.ts) — run `cosmo generate`, then `cosmo subscription-setup`',
+        );
+        assert(
+          !result.out.includes('generate --check') &&
+            !result.out.includes('subscription-setup did not run'),
+          `no check and no reconcile without an artifact: ${result.out}`,
+        );
 
         // A plain pull also excludes the ledger.
         const pull = await runCli(['pull'], { cwd: dir, env });

@@ -85,6 +85,44 @@
   toward `skip` only when the query can see it. An invisible anchor still pages
   from its position (a hard-deleted one still yields no rows).
 
+- **A text discriminator read as `never`** (B134). A polymorphic `BelongsTo` on
+  a plain `text` column (Rails' `taggable_type`, as `pull` emits it) typed every
+  fetched row's discriminator as `never`, so `row.taggableType === 'Article'`
+  narrowed nothing. Each arm now reads its map key; an enum discriminator is
+  unchanged.
+- **A translated model's shadow-table relation** (B133). `pull` emits the
+  relation to a model's own i18n table (`Post.PostsI18ns`), and the client model
+  kept it, so `include`, `select`, `where`, `orderBy`, `_count.select` and
+  nested writes accepted it and every one failed at runtime; `_count: true` was
+  typed with a count that never came back. The client model now drops it (the
+  translations stay reachable through `$translations`).
+- **Orders, groups and aggregates Postgres cannot compute type-check no more**
+  (B135). `orderBy` on an xml (or geometric) column, `groupBy({ by })` over one,
+  over a `Custom` column or a `CustomSql` column with arguments, and `_min` /
+  `_max` over a Json column all type-checked and then failed: raw `42883`, a raw
+  `TypeError` from the expression builder, or a runtime refusal. They are type
+  errors now, and a plain `json` column (which the types cannot tell from
+  `jsonb`) is refused by the runtime with a `CosmoError` before Postgres. An
+  argless `CustomSql` column still groups.
+- **Wrong input that compiled to broken SQL or threw a raw error** (B136). Each
+  is a `CosmoError` naming the path now: an order shape without `dir` (the text
+  `undefined` in the statement), a range given as a string, a `dWithin` without
+  `from` or `distance`, a boolean against a non-boolean column (raw `42883`), a
+  date string the driver cannot parse (`RangeError`), an array where a condition
+  goes (was "unknown operator '0'"), an `OR` binding more than 65,534 values
+  (the driver's `MAX_PARAMETERS_EXCEEDED`; the message points at `in`), and a
+  filter nested past 256 path segments (a stack overflow at depth). An unknown
+  operator names its path and the nearest operator, and an unknown column
+  suggests the relation it may be (`user.Profiles` → `Profile`). **Upgrading:**
+  an unknown key in `omit` or in an order object (`{ dir, collate }`) was
+  ignored and now throws.
+- **CLI messages** (B137). `cosmo migrate` in a project with no metadata
+  artifact yet printed a failed `subscription-setup` ("cannot load the metadata
+  artifact … Module not found") and then called the artifact stale. It now says
+  once that there is no artifact yet and to run `cosmo generate`, then
+  `cosmo subscription-setup`. `generate --check` calls a file that does not
+  exist missing, not stale.
+
 ### Added
 
 - **`ViewNotPopulatedError`** (B118). Reading a materialized view created
@@ -106,6 +144,18 @@
 
 ### Breaking
 
+- **An `undefined` filter value is refused** (B132). A filter used to drop a
+  member whose value was `undefined`, so the ordinary request-handler shape
+  `comment.updateMany({ where: { userId }, data })` with no `userId` rewrote
+  every comment, `deleteMany` deleted every row, and
+  `apiKey.findOne({ where: { token } })` returned an arbitrary key. An
+  `undefined` value anywhere a filter is read (a `where` at any depth, operator
+  objects, logical blocks, relation filters, `having`, `cursor`, the `where` of
+  nested reads and writes) is now a `CosmoError` naming its path. The query's
+  own options stay optional (`findMany({ where: undefined })` reads everything),
+  and an `undefined` member of `data` still leaves the column alone.
+  **Upgrading:** leave a key out, or write `{}`, where no condition is meant;
+  `OR: [{ a: undefined }, x]` (B109's "an empty entry") throws.
 - **Writes address rows by key, and bulk counts are true** (B120). Every write
   read its rows, then addressed them by physical position (`ctid`). A row
   another transaction updated while the write waited for its lock has a new
@@ -154,8 +204,9 @@
   sat under a plural name: `User.Profiles: HasOne<…>`. It is now `User.Profile`,
   and a `HasOneThrough` likewise (`Article.UserViaAssignments`, was
   `UsersViaAssignments`). **Upgrading:** re-run `cosmo pull`. It names every
-  relation it renamed (`relation User.Profiles is now User.Profile`); rename
-  those in the entry file and at call sites, then `cosmo generate`.
+  relation it renamed, under the base interface it emits and with its table
+  (`relation UsersBase.Profiles is now UsersBase.Profile`); rename those on the
+  entry model and at call sites, then `cosmo generate`.
 
 ## v0.12.0 — 2026-09-27
 

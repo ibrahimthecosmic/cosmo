@@ -25,6 +25,7 @@ import type { CompiledSql } from '../types/results.ts';
 import { CosmoError } from './errors.ts';
 import {
   type Ctx,
+  MAX_FILTER_DEPTH,
   newRecording,
   type Path,
   Placeholder,
@@ -81,7 +82,7 @@ function literal(value: unknown): string | undefined {
     case 'bigint':
       return `big:${value}`;
     case 'undefined':
-      // Only reachable inside arrays — object entries skip undefined.
+      // An array element, or an object entry below the top level.
       return 'u';
     case 'object': {
       if (value instanceof Date) return `date:${value.getTime()}`;
@@ -96,6 +97,10 @@ function literal(value: unknown): string | undefined {
       return undefined;
   }
 }
+
+/** Deeper than every filter the compiler accepts (`MAX_FILTER_DEPTH` path
+ * segments, each one level here), with room for the query's own levels. */
+const WALK_DEPTH = MAX_FILTER_DEPTH + 16;
 
 /** Quoted object keys, memoized: the keys of a query are overwhelmingly
  * the schema's prop names and operators, so a small cache beats quoting on
@@ -113,7 +118,7 @@ function quoteKey(key: string): string {
 
 /** Walk a query in the order the compiler does (object keys in insertion
  * order — the compiler emits conjuncts in that order, so key order IS
- * shape; `undefined` entries skipped). Leaves render literally (shape
+ * shape; `undefined` top-level options skipped). Leaves render literally (shape
  * mode) or masked (structure mode); `values` (shape mode) masks the
  * recorded value subtrees; the structure mode collapses leaf-only arrays so
  * list length never splits a bucket. */
@@ -123,6 +128,7 @@ function walk(
   structure: boolean,
   seen: Set<object>,
   top = false,
+  depth = 0,
 ): string | undefined {
   if (values?.markers !== undefined) {
     let marker = markerOf(value);
@@ -134,9 +140,13 @@ function walk(
     if (typeof value === 'function' || typeof value === 'symbol') {
       return undefined;
     }
-    return value === null ? '∅' : '·';
+    return value === null ? '∅' : value === undefined ? 'u' : '·';
   }
   const object = value as object;
+  // A query nested past any filter's depth cap has no key: it compiles
+  // fresh, and the compiler's refusal names it (context.ts#filterDepth)
+  // instead of this walk overflowing the stack first (B136).
+  if (depth > WALK_DEPTH) return undefined;
   // deno-coverage-ignore-start -- a reference cycle cannot come from the
   // typed surface (share.ts takes the same stance).
   if (seen.has(object)) return undefined;
@@ -154,6 +164,8 @@ function walk(
           values?.children.get(index),
           structure,
           seen,
+          false,
+          depth + 1,
         );
         if (part === undefined) {
           out = undefined;
@@ -168,7 +180,12 @@ function walk(
     let first = true;
     for (const key in object) {
       const entry = (object as Rec)[key];
-      if (entry === undefined) continue;
+      // A top-level option left `undefined` is absent (`findMany({ where:
+      // undefined })` is no `where`). Anywhere deeper it is part of the
+      // shape: the compiler refuses one in a filter (B132), and a key that
+      // dropped it would let a warm `{ where: {} }` entry answer
+      // `{ where: { id: undefined } }` — every row — without compiling.
+      if (entry === undefined && top) continue;
       // `signal` is a per-call value, never part of a statement's shape
       // (specs/cancellation.md): skipped so signalled and unsignalled
       // queries of one shape share an entry — and because an AbortSignal's
@@ -176,7 +193,14 @@ function walk(
       // would find functions there and leave the query with no canonical
       // form at all.
       if (top && key === 'signal') continue;
-      const part = walk(entry, values?.children.get(key), structure, seen);
+      const part = walk(
+        entry,
+        values?.children.get(key),
+        structure,
+        seen,
+        false,
+        depth + 1,
+      );
       if (part === undefined) {
         out = undefined;
         break;
