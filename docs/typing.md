@@ -158,6 +158,40 @@ value as host-local time.
 
 If the column holds instants, `timestamptz` is the type that says so.
 
+### Microseconds
+
+A Postgres timestamp holds microseconds, and every `default now()` column uses
+them. A `Date` holds milliseconds. A value **read through cosmo** keeps the
+three digits the `Date` cannot hold, under a symbol-keyed property that
+`Object.keys`, JSON and `toISOString()` never show (Node's
+`assert.deepStrictEqual` does compare it), and binds them back wherever it goes,
+so it round-trips exactly:
+
+- a filter built from a read value finds its row (`where: { at: row.at }`);
+- the keyset idiom `where: { at: { gt: last.at } }, orderBy: { at: 'asc' }`
+  walks rows that share a millisecond once each, instead of looping;
+- a copy (`create({ data: { at: row.at } })`) stores the microseconds, and a
+  `tstzrange` a microsecond wide stays non-empty.
+
+The digits belong to the instant they were read with. A `Date` you construct, or
+one you move with `setTime`, binds its own milliseconds, and `new Date(d)` or
+`structuredClone(d)` makes a copy without them. A value read from a
+`timestamptz` column binds exactly into a `timestamp` one too (its UTC wall
+clock). If milliseconds are all a column needs, `timestamp(3)` says so in the
+schema.
+
+### `infinity`
+
+`infinity` and `-infinity`, the usual spelling of "open-ended" in a `date`,
+`timestamp` or `timestamptz` column, read as JavaScript's latest and earliest
+`Date`s, `new Date(8.64e15)` and `new Date(-8.64e15)`, on every read path, in
+lists and as range bounds. They sort after and before every other date, and bind
+back as `infinity`, so they filter and copy like any value; the strings
+`'infinity'` and `'-infinity'` are accepted wherever a date string is. A stored
+`+275760-09-13T00:00:00Z`, the one real date at that instant, reads the same.
+Anything else outside JavaScript's range (a BC date, a year past 275760) reads
+as an Invalid Date, which a filter or a write refuses by name.
+
 ### Server settings
 
 What a read decodes depends on four server settings: `DateStyle`,

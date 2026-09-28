@@ -268,13 +268,13 @@ test('naive timestamps read back as the instant written (B107)', async (t) => {
         );
       });
 
-      await t.step('infinity still reads as an Invalid Date', async () => {
+      await t.step('infinity reads as the latest Date (B148)', async () => {
         await admin`update payments set local_ts = 'infinity' where id = ${id}`;
         const read = await client.payment.findOne({
           where: { id },
           select: { localTs: true },
         });
-        assert(Number.isNaN(read.localTs.getTime()), 'Invalid Date');
+        assert(read.localTs.getTime() === 8.64e15, 'the latest Date');
       });
 
       for (const [, each] of clients) await each.$disconnect();

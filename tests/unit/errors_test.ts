@@ -16,6 +16,7 @@ import {
   mapError,
   NotFoundError,
   NotNullViolationError,
+  ReadOnlyError,
   SchemaDriftError,
   UniqueViolationError,
   ViewNotPopulatedError,
@@ -364,6 +365,20 @@ test('errors: not-null, check, exclusion, concurrency, data', () => {
     data.message,
     'cosmo: invalid data for Postgres — value too long for type character varying(120) (SQLSTATE 22001)',
     'data message',
+  );
+
+  // B150: a create on a read-only server said `cannot execute SELECT`.
+  const readOnly = map({
+    code: '25006',
+    message: 'cannot execute SELECT in a read-only transaction',
+  }) as ReadOnlyError;
+  assert(readOnly instanceof ReadOnlyError, 'read-only class');
+  assert(readOnly instanceof DatabaseError, 'a DatabaseError');
+  assertEq(readOnly.name, 'ReadOnlyError', 'name');
+  assertEq(
+    readOnly.message,
+    'cosmo: the server refused a write — it is read-only (a standby, or `default_transaction_read_only`) (SQLSTATE 25006)',
+    'read-only message',
   );
 });
 

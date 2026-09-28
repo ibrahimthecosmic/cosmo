@@ -163,6 +163,9 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * the same rows again mean the same payload — no finish needed. Reset
    * with `lastHash`. */
   private lastRaw: string | null = null;
+  /** The last refresh error of a failing streak, as class and message
+   * (B149); undefined once a refresh succeeds. */
+  private streak: string | undefined;
   /** The identity and content hash of every row of the last *delta-reported*
    * emission (specs/subscriptions.md "Delta emissions") — keys and hashes,
    * never rows. Null while nobody listens for deltas, so a subscription
@@ -614,8 +617,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       this.resync(epoch, compiled, delivered.raw);
     } catch (error) {
       core.counters.live.refreshErrors++;
-      this.forget();
-      if (!this.destroyed) this.emit('error', error as Error);
+      this.refreshError(error as Error);
       for (const rider of riders) {
         rider.rideError(error as Error);
         engine.endRide(rider.id, false);
@@ -630,8 +632,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       await this.settle(compiled, delivered, copy, settled);
     } catch (error) {
       core.counters.live.refreshErrors++;
-      this.forget();
-      if (!this.destroyed) this.emit('error', error as Error);
+      this.refreshError(error as Error);
       ok = false;
     }
     for (let i = 0; i < riders.length; i++) {
@@ -741,8 +742,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       await this.settle(compiled, delivered, false, settled);
     } catch (error) {
       core.counters.live.refreshErrors++;
-      this.forget();
-      if (!this.destroyed) this.emit('error', error as Error);
+      this.refreshError(error as Error);
       return false;
     }
     return true;
@@ -893,12 +893,25 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     }
     const rows = await compiled.finish(delivered.raw, copy);
     if (this.destroyed) return;
+    this.streak = undefined; // the recovering `data` ends a failure streak
     this.emitData(this.projectPayload(rows), settled(), delivered.hash);
     this.retain(delivered.raw[0]);
   }
 
   rideError(error: Error): void {
+    this.refreshError(error);
+  }
+
+  /** A failed refresh (B149): the engine retries it, backed off, until one
+   * succeeds. `error` fires on the first failure of a streak, and again only
+   * when the error changes class or message — a refresh past a server
+   * `statement_timeout` emitted the same error every window. The recovering
+   * `data` ends the streak. */
+  private refreshError(error: Error): void {
     this.forget();
+    const signature = `${error.name}\0${error.message}`;
+    if (signature === this.streak) return;
+    this.streak = signature;
     if (!this.destroyed) this.emit('error', error);
   }
 
@@ -994,6 +1007,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * key), then answer immediately outside the window. */
   protected move(query: Rec): void {
     this.forget(); // patch/navigation always answers
+    this.streak = undefined; // and starts a new retry streak (B149)
     this.live.shares.leave(this.group, this.id);
     this.query = query;
     this.group = this.live.shares.join(this.model, this.kind, this);

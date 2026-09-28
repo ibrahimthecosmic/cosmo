@@ -12,8 +12,38 @@ import type { Ctx } from './context.ts';
 /** The type a value for `column` is cast to. `pgType` comes from
  * `format_type()` via the artifact — generated text, not user input (the
  * where.ts#anyList stance), and so is `cast`. */
-export function castOf(column: ColumnMeta): string {
+function castOf(column: ColumnMeta): string {
   return column.cast ?? column.pgType;
+}
+
+/** The built-in types whose typmod rounds or truncates under an explicit
+ * cast, each with its typmod-free spelling. Bare `character` is `char(1)`
+ * and bare `bit` is `bit(1)`, so those two go to `bpchar` / `varbit`,
+ * which compare with the column's own type. */
+const TYPMOD_FREE: [RegExp, string][] = [
+  [/^character varying(\(\d+\))?$/, 'character varying'],
+  [/^character(\(\d+\))?$/, 'bpchar'],
+  [/^numeric\([^()]*\)$/, 'numeric'],
+  [/^timestamp\(\d+\) (with|without) time zone$/, 'timestamp $1 time zone'],
+  [/^time\(\d+\) (with|without) time zone$/, 'time $1 time zone'],
+  [/^interval .+$/, 'interval'],
+  [/^bit(\(\d+\))?$/, 'varbit'],
+  [/^bit varying(\(\d+\))?$/, 'varbit'],
+];
+
+/** The type every parameter meeting `column` is cast to (backlog B145):
+ * `castOf` with the typmod dropped from the built-in types that take one.
+ * An explicit cast to `varchar(3)` truncates `'abcX'` to `'abc'`, so an
+ * `in` list matched a row the value does not equal, and a write stored the
+ * cut value where the assignment cast raises `22001`. Every other typmod
+ * (`vector(3)`, PostGIS's) constrains rather than rounds, and is kept. */
+export function paramCast(column: ColumnMeta): string {
+  const type = castOf(column);
+  const [, base, lists] = /^(.*?)((?:\[\])*)$/.exec(type)!;
+  for (const [pattern, free] of TYPMOD_FREE) {
+    if (pattern.test(base)) return base.replace(pattern, free) + lists;
+  }
+  return type;
 }
 
 function quoteIdent(name: string): string {

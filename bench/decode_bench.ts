@@ -59,15 +59,19 @@ function rawRow(plan: RowPlan, next: () => number, depth = 0): Rec {
 }
 
 /** Plausible wire values by alias: the fixture's columns are ints, text,
- * bools, a bigint carried as text, a timestamp and a jsonb object. */
+ * bools, a bigint carried as text, a timestamp's text and a jsonb object. */
 function value(alias: string, next: () => number): unknown {
-  if (alias.endsWith('id') || alias === 'id' || alias === 'age') {
+  if (/id$/i.test(alias) || alias === 'age') {
     return Math.floor(next() * 100000);
   }
   if (alias === 'views') return String(Math.floor(next() * 1000000));
   if (alias === 'active' || alias === 'published') return next() < 0.5;
   if (alias === 'createdAt' || alias === 'deletedAt') {
-    return new Date(1757203200000 + Math.floor(next() * 1e9));
+    // Timestamps read as text (B146): the server's form, microseconds and all.
+    const at = new Date(1757203200000 + Math.floor(next() * 1e9));
+    return `${at.toISOString().slice(0, 23).replace('T', ' ')}${
+      String(Math.floor(next() * 1000)).padStart(3, '0')
+    }+00`;
   }
   if (alias === 'profile') return { theme: 'dark', locale: 'en', seen: 12 };
   if (alias === 'tags') return ['a', 'b', 'c'];

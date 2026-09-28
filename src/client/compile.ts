@@ -57,19 +57,19 @@ import {
   recordTable,
   sharesEmbedScope,
   tableKey,
+  typesOf,
 } from './footprint.ts';
 import { classOf, type GroupRefs, orderRef } from './refs.ts';
 import { extensionOperator, postgis } from './qualify.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
   type CustomExec,
+  dateParser,
   type Decoder,
   decoderFor,
   isFloat,
-  isNaiveTimestamp,
   type KeySource,
   listDecoder,
-  naiveTimestamp,
   nullSafe,
   numberDecoder,
   type PropPlan,
@@ -380,12 +380,14 @@ export function valueExpr(
   // has one) and a driver-side parser would change the native shape.
   if (family === 'opaque' || family === 'vector') return sql`${ref}::text`;
   if (transport === 'native') {
-    // A naive timestamp reads as text and decodes as UTC
-    // (specs/scalars.md "Naive timestamps"): the driver's parser takes it
-    // as host-local time. jsonb already carries it as text.
-    if (isNaiveTimestamp(column.pgType)) {
-      return family === 'date' ? sql`${ref}::text` : sql`${ref}::text[]`;
-    }
+    // A date-family value reads as text (decode.ts#dateParser): a naive
+    // timestamp decodes as UTC (specs/scalars.md "Naive timestamps"), where
+    // the driver's parser takes it as host-local time; a timestamp keeps its
+    // microseconds, which the driver's `Date` drops (B146); and `infinity`
+    // reads as a date, where the driver's parse is an Invalid Date (B148).
+    // jsonb already carries it as text.
+    if (family === 'date') return sql`${ref}::text`;
+    if (family === 'scalarList:date') return sql`${ref}::text[]`;
     return ref;
   }
   if (family === 'bigint' || family === 'decimal') return sql`${ref}::text`;
@@ -410,9 +412,10 @@ export function valueDecoder(
       ? undefined
       : nullSafe((value) => codec.parse(value as string));
   }
-  if (isNaiveTimestamp(column.pgType)) {
-    const naive = nullSafe((value) => naiveTimestamp(value as string));
-    return family === 'date' ? naive : listDecoder(naive);
+  if (family === 'date' || family === 'scalarList:date') {
+    const parse = dateParser(typesOf(ctx.schema)(column));
+    const decode = nullSafe((value) => parse(value as string));
+    return family === 'date' ? decode : listDecoder(decode);
   }
   return decoderFor(
     family,
@@ -438,7 +441,15 @@ export function aggregateValue(
   name: string,
   transport: Transport,
   at?: Path,
-): { expr: Fragment; decode: Decoder | undefined; column: ColumnMeta } {
+): {
+  expr: Fragment;
+  /** The aggregate itself, before any text form a projection reads it in:
+   * what `having`, an order and a reference compare. A date's text orders
+   * as text, and does not compare with a date at all. */
+  compare: Fragment;
+  decode: Decoder | undefined;
+  column: ColumnMeta;
+} {
   const { sql } = ctx;
   const { expr, column } = at === undefined
     ? aggregateExpr(ctx, scope, block, name)
@@ -448,6 +459,7 @@ export function aggregateValue(
   if (block === '_avg' || block === '_sum') {
     return {
       expr: exact ? sql`${expr}::text` : expr,
+      compare: expr,
       // A plain numeric's is `float8`: on the JSON transport a `NaN` or an
       // infinity in the column arrives as its string (B141).
       decode: column.decode === 'bigint'
@@ -458,18 +470,19 @@ export function aggregateValue(
       column,
     };
   }
+  // An opaque column reads in its text form on both transports, as a
+  // plain read does (valueExpr), and orders by it.
+  const opaque = column.decode === 'opaque'
+    ? sql`${block === '_min' ? sql`min` : sql`max`}(${
+      valueExpr(ctx, scope, name, undefined, transport)
+    })`
+    : undefined;
   return {
-    // An opaque column reads in its text form on both transports, as a
-    // plain read does (valueExpr).
-    // A naive timestamp's aggregate is taken, then read as text like the
-    // column (valueExpr).
-    expr: column.decode === 'opaque'
-      ? sql`${block === '_min' ? sql`min` : sql`max`}(${
-        valueExpr(ctx, scope, name, undefined, transport)
-      })`
-      : exact || isNaiveTimestamp(column.pgType)
-      ? sql`${expr}::text`
-      : expr,
+    // A date's aggregate is taken, then read as text like the column
+    // (valueExpr).
+    expr: opaque ??
+      (exact || column.decode === 'date' ? sql`${expr}::text` : expr),
+    compare: opaque ?? expr,
     decode: valueDecoder(ctx, column, transport, `${scope.model.key}.${name}`),
     column,
   };

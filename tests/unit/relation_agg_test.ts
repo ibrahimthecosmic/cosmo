@@ -252,7 +252,7 @@ test('relation aggregates: each block compiles to one subquery per operator obje
   );
   assertSql(
     whereSql({ items: { _max: { addedAt: new Date(0) } } }),
-    items('max("t1"."added_at") = $1'),
+    items('max("t1"."added_at") = $1::timestamp with time zone'),
     ['1970-01-01T00:00:00.000Z'],
     'a Date shorthand is equality, never spread into an operator object',
   );
@@ -264,7 +264,7 @@ test('relation aggregates: each block compiles to one subquery per operator obje
         },
       },
     }),
-    '(select max("t1"."added_at") > $1 from "public"."items" as "t1" where "t0"."id" = "t1"."shop_id" and "t1"."qty" = $2)',
+    '(select max("t1"."added_at") > $1::timestamp with time zone from "public"."items" as "t1" where "t0"."id" = "t1"."shop_id" and "t1"."qty" = $2)',
     ['1970-01-01T00:00:00.000Z', 1],
     'the rows clause: an inner where, withDeleted',
   );
@@ -662,7 +662,7 @@ test('aggregate projection: the true picks of a relation share one lateral; a ro
       '"c7"."v0" as "__agg5", "c2"."v4" as "__agg6" from "public"."shops" as "t0" ' +
       lateral(
         'c2',
-        'avg("t1"."qty")::float8 as "v0", avg("t1"."price") as "v1", sum("t1"."views") as "v2", max("t1"."added_at") as "v3", min("t1"."status") as "v4"',
+        'avg("t1"."qty")::float8 as "v0", avg("t1"."price") as "v1", sum("t1"."views") as "v2", max("t1"."added_at")::text as "v3", min("t1"."status") as "v4"',
         't1',
         ' and "t1"."deleted_at" is null',
       ) + ' ' +
@@ -686,7 +686,7 @@ test('aggregate projection: the true picks of a relation share one lateral; a ro
       __agg1: '10.25',
       __agg2: '9007199254740993',
       __agg3: null,
-      __agg4: new Date(0),
+      __agg4: '1970-01-01 00:00:00+00',
       __agg5: 4,
       __agg6: 'new',
     }),
@@ -720,7 +720,7 @@ test('aggregate projection: a nested level rides the JSON transport with exact t
       '$5::text, jsonb_build_object($6::text, jsonb_build_object($7::text, "c5"."v0"))) as v from "public"."shops" as "t1" ' +
       'left join lateral (select sum("t2"."views")::text as "v0", sum("t2"."price")::text as "v1" from "public"."items" as "t2" ' +
       'where "t1"."id" = "t2"."shop_id" and "t2"."deleted_at" is null) as "c3" on true ' +
-      'left join lateral (select min("t4"."added_at") as "v0" from "public"."items" as "t4" where "t1"."id" = "t4"."shop_id") as "c5" on true ' +
+      'left join lateral (select min("t4"."added_at")::text as "v0" from "public"."items" as "t4" where "t1"."id" = "t4"."shop_id") as "c5" on true ' +
       'where "t0"."owner_id" = "t1"."id" limit 1) as "r6" on true',
     ['_sum', 'items', 'views', 'price', '_min', 'items', 'addedAt'],
     'json: the block is an object of relation objects',

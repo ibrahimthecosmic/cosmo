@@ -236,16 +236,17 @@ When the walker grants a member a refresh (window expiry, initial run,
    carrier per row, which made copy-on-share slower than the whole-row clone it
    had replaced (backlog B42, `bench/decode_bench.ts` group `carrier`: 5–45× per
    carrier).
-4. Failure of the shared execution emits `error` on the leader and every rider;
-   all of them reschedule their own windows (retry by construction, per member).
-   A member invalidated mid-ride by a transaction the shared statement's
-   snapshot did not see reschedules its own window afterwards (the pending-mark
-   semantics of `live.ts`, applied to riders too — `subscriptions.md` "Redundant
-   marks"); the shared snapshot is observed for every participant. A member
-   destroyed mid-ride is skipped at emit, like a destroyed leader. For paginated
-   groups the leader runs the count-less statement only when its own marks and
-   every rider's are count-neutral (`subscriptions.md` "Count reuse"); riders
-   finish against the same variant.
+4. Failure of the shared execution is a failure for the leader and every rider:
+   each emits `error` (once per failure streak) and reschedules its own
+   backed-off window (retry by construction, per member; `subscriptions.md`
+   "Retry backoff"). A member invalidated mid-ride by a transaction the shared
+   statement's snapshot did not see reschedules its own window afterwards (the
+   pending-mark semantics of `live.ts`, applied to riders too —
+   `subscriptions.md` "Redundant marks"); the shared snapshot is observed for
+   every participant. A member destroyed mid-ride is skipped at emit, like a
+   destroyed leader. For paginated groups the leader runs the count-less
+   statement only when its own marks and every rider's are count-neutral
+   (`subscriptions.md` "Count reuse"); riders finish against the same variant.
 
 Per-subscription throttles are honored, not merged: sharing is opportunistic
 coalescing at the moment a refresh was going to run anyway. Two members with

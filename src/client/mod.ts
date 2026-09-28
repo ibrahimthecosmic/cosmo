@@ -66,6 +66,7 @@ export {
   NotFoundError,
   NotNullViolationError,
   QueryCancelledError,
+  ReadOnlyError,
   SchemaDriftError,
   SchemaMismatchError,
   UniqueViolationError,

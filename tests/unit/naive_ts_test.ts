@@ -75,22 +75,22 @@ test('naive ts: the native projection reads text and decodes it as UTC', () => {
   assertSql(
     compiled.statement,
     'select "t0"."at"::text as "at", "t0"."at_ms"::text as "atMs", ' +
-      '"t0"."at_tz" as "atTz", "t0"."times"::text[] as "times", ' +
+      '"t0"."at_tz"::text as "atTz", "t0"."times"::text[] as "times", ' +
       '"t0"."window" as "window" from "public"."events" as "t0"',
     [],
     'native projection',
   );
-  const instant = new Date('2026-03-01T10:00:00Z');
   const row = decodeRow(compiled.plan, {
     at: '2026-03-01 10:00:00',
     atMs: '2026-03-01 10:00:00.123',
-    atTz: instant,
+    atTz: '2026-03-01 12:00:00+02',
     times: ['2026-03-01 10:00:00', null, '2026-03-02 00:00:00.5'],
     window: '["2026-03-01 10:00:00","2026-03-01 12:00:00")',
   });
   assertEq(row.at, utc('2026-03-01T10:00:00'), 'naive');
   assertEq(row.atMs, utc('2026-03-01T10:00:00.123'), 'with a precision');
-  assert(row.atTz === instant, 'timestamptz keeps the driver Date');
+  // A timestamptz reads as text too, for its microseconds (B146).
+  assertEq(row.atTz, new Date('2026-03-01T10:00:00Z'), 'timestamptz');
   assertEq(
     row.times,
     [utc('2026-03-01T10:00:00'), null, utc('2026-03-02T00:00:00.5')],
@@ -108,13 +108,24 @@ test('naive ts: the native projection reads text and decodes it as UTC', () => {
   const edges = decodeRow(compiled.plan, {
     at: 'infinity',
     atMs: '2026-03-01 10:00:00 BC',
+    atTz: '-infinity',
+    times: ['infinity'],
+    window: null,
+  });
+  // `infinity` is JavaScript's latest Date, `-infinity` its earliest (B148);
+  // a BC date is still an Invalid Date.
+  assertEq((edges.at as Date).getTime(), 8.64e15, 'infinity');
+  assertEq((edges.atTz as Date).getTime(), -8.64e15, '-infinity');
+  assertEq((edges.times as Date[])[0].getTime(), 8.64e15, 'in a list');
+  assert(Number.isNaN((edges.atMs as Date).getTime()), 'BC: Invalid Date');
+  const none = decodeRow(compiled.plan, {
+    at: null,
+    atMs: null,
     atTz: null,
     times: null,
     window: null,
   });
-  assert(Number.isNaN((edges.at as Date).getTime()), 'infinity: Invalid Date');
-  assert(Number.isNaN((edges.atMs as Date).getTime()), 'BC: Invalid Date');
-  assertEq(edges.times, null, 'null list');
+  assertEq(none.times, null, 'null list');
 });
 
 test('naive ts: the JSON transport appends the zone jsonb leaves off', () => {
@@ -150,7 +161,7 @@ test('naive ts: an aggregate and a group key read as text too', () => {
   });
   assertSql(
     aggregate.statement,
-    'select min("t0"."at")::text as "__a0", max("t0"."at_tz") as "__a1" ' +
+    'select min("t0"."at")::text as "__a0", max("t0"."at_tz")::text as "__a1" ' +
       'from "public"."events" as "t0"',
     [],
     'min of a naive column, as text',
@@ -186,7 +197,12 @@ test('naive ts: an aggregate and a group key read as text too', () => {
 test('naive ts: a ts range bound is UTC, a tstz bound keeps its offset', () => {
   assertEq(
     parseRange('ts', '["2026-03-01 10:00:00",infinity)'),
-    { lower: utc('2026-03-01T10:00:00'), upper: null, bounds: '[)' },
+    // An `infinity` bound is the latest Date (B148).
+    {
+      lower: utc('2026-03-01T10:00:00'),
+      upper: new Date(8.64e15),
+      bounds: '[)',
+    },
     'ts',
   );
   assertEq(

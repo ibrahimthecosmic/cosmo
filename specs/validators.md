@@ -230,24 +230,23 @@ Nothing else is coerced. In particular a JSON object is never turned into a
 type itself allows the bare element: `push` / `remove`), and an empty string is
 never read as `null` — a form that means null must send null.
 
-## Where this catches what Postgres would not
+## Earlier than Postgres, never instead of it
 
-Every payload parameter is cast to the column's declared type
-(`payload.ts#cast`), which is what makes the single-statement compiler type-safe
-in positions Postgres cannot infer. For `character varying(n)` and
-`character(n)` that cast **truncates**: `'x'.repeat(121)::varchar(120)` is a
-120-character string, where an uncast INSERT would have raised
-`22001
-string_data_right_truncation`. So an over-long string reaching `create`
-is silently shortened, and the validator's `length` check is the only thing
-between a 121-character name and a row that quietly holds 120 of it. Pinned e2e:
-"a varchar overflow: rejected, not truncated".
+Every payload parameter is cast to the column's type (`payload.ts#cast`), which
+is what makes the single-statement compiler type-safe in positions Postgres
+cannot infer. The cast drops the typmod of the built-in types that take one
+(`qualify.ts#paramCast`, backlog B145): an explicit `::varchar(120)` would cut a
+121-character string to 120, where the assignment cast into the column raises
+`22001 string_data_right_truncation`. So an over-long string reaching `create`
+is refused by the server as it would be by a plain `INSERT` (a `DataError`), and
+the validator's `length` check is the earlier, friendlier refusal of the same
+thing. Pinned e2e: "a varchar overflow, both ways".
 
-The other checks agree with the server rather than replacing it — a smallint
-overflow, a label outside an enum, a missing NOT NULL column all raise from
-Postgres too (pinned both ways in the same suite). Being early is the point: one
-round trip saved, one typed issue list instead of one `DatabaseError`, and every
-issue at once instead of the first one the server happened to hit.
+The other checks agree with the server too — a smallint overflow, a label
+outside an enum, a missing NOT NULL column all raise from Postgres too (pinned
+both ways in the same suite). Being early is the point: one round trip saved,
+one typed issue list instead of one `DatabaseError`, and every issue at once
+instead of the first one the server happened to hit.
 
 ## Non-goals
 

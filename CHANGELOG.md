@@ -4,6 +4,22 @@
 
 ### Fixed
 
+- **Values at their limits** (B147, B150; driver fork v3.8.5). An array column
+  holding a multi-dimensional value (`{{1,2},{3,4}}` in a `bigint[]`) or one
+  whose lower bound is not 1 (`[0:1]={7,8}`) failed every read of its model,
+  with a raw `SyntaxError` or false "schema changed" advice. Such values now
+  read as nested arrays, and a lower bound is dropped as `to_jsonb` drops it; a
+  rectangular nested array writes back, and a ragged one is refused by path.
+  `where` on a `json` column's whole document, and `in` on an Opaque array
+  column (`mood[]`), refuse with a cosmo message instead of a raw `42883`. A
+  fraction against an integer column compares as Postgres compares it (`n > 1.5`
+  binds the floor, `n >= 1.5` the ceiling, so the index still serves it) where
+  it was a `22P02`; equality, `in` and writes refuse a fraction by name. A
+  `FATAL` the server sends an idle connection
+  (`idle_in_transaction_session_timeout`, `idle_session_timeout`) is now the
+  error the transaction fails with, not a bare `CONNECTION_CLOSED`, and an
+  invalidated durable slot no longer prints to `console.error`.
+
 - **A server that is not set up like the test one** (B140, B141, B142, B143).
   cosmo decodes the text Postgres prints, and assumed the defaults. Pools cosmo
   opens now send `DateStyle=ISO, MDY` and `IntervalStyle=postgres` as startup
@@ -145,6 +161,12 @@
 
 ### Added
 
+- **`ReadOnlyError`** (B150). A write against a read-only server (a standby, or
+  `default_transaction_read_only`) raised the raw `25006`
+  `cannot execute SELECT in a read-only transaction` (a write compiles to a CTE
+  chain under a `SELECT`). It is now a `DatabaseError` saying the server refused
+  a write because it is read-only.
+
 - **`ViewNotPopulatedError`** (B118). Reading a materialized view created
   `WITH NO DATA` and never refreshed passed the driver's `55000` through. It is
   now a `DatabaseError` naming the model and the fix,
@@ -163,6 +185,43 @@
   partitions point at different targets, are left alone.
 
 ### Breaking
+
+- **A typmod no longer rounds a parameter** (B145). Every parameter was cast to
+  its column's full type, and an explicit cast to `varchar(3)` truncates:
+  `deleteMany({ where: { code: { in: ['abcX'] } } })` deleted the row holding
+  `abc`, `in: ['1.009']` on a `numeric(4,2)` matched `1.01`, and a
+  `timestamp(0)` filter matched the next whole second. The same held for
+  `char(n)`, `timestamptz(p)`, `time(p)`, `interval(p)` and the bit types, and a
+  write of `'abcX'` to a `varchar(3)` stored `abc`. Parameters are now cast to
+  the type without its typmod, so `in`/`notIn` give Postgres's answers.
+  **Upgrading:** an over-long string or bit string in a write now raises a
+  `DataError` (`22001`, `22026`), as a plain `INSERT` does, instead of being cut
+  short; `numeric` and `timestamp` still round.
+- **Timestamps keep their microseconds** (B146). The `Date` carrier keeps
+  milliseconds, and every `default now()` column holds microseconds: a filter
+  built from a read value (`where: { at: row.at }`) found nothing, the keyset
+  idiom `where: { at: { gt: last.at } }` looped forever over rows sharing a
+  millisecond, a copy stored the truncated value, and a microsecond-wide range
+  written back turned `empty`. Timestamps now read as text, and a value read
+  through cosmo carries its sub-millisecond digits out of sight and binds them
+  back while it holds the same instant (docs/typing.md "Microseconds").
+  **Upgrading:** a timestamp filter built from a read value now matches the row
+  it came from; every date-family value binds as text cast to its column's type.
+- **`infinity` reads as a date** (B148). `infinity` and `-infinity` read as an
+  Invalid Date, indistinguishable from each other, which a filter or a write
+  then refused with "expects a Date or a date string, got a Date"; a range with
+  an `infinity` bound threw the driver's raw `RangeError`. They now read as
+  `new Date(8.64e15)` and `new Date(-8.64e15)` on every date family, in lists
+  and range bounds, and bind back as `infinity`; the strings are accepted too.
+  Anything else outside JavaScript's range still reads as an Invalid Date, now
+  refused by name, on a range bound too. **Upgrading:** code that tested
+  `isNaN(d.getTime())` to detect `infinity` compares against `8.64e15` instead.
+- **A live refresh that keeps failing backs off** (B149). A subscription whose
+  refresh failed (a server `statement_timeout`, say) re-ran every window and
+  emitted `error` each time. Consecutive failures now wait
+  `min(window × 2^(n−1), 30 s)`, and `error` fires once per streak (again only
+  if the error changes); the recovering `data` ends it. **Upgrading:** fewer
+  `error` events; `$metrics().live.refreshErrors` still counts every attempt.
 
 - **Dates on a non-UTC server store what was written** (B138). The driver sends
   a `Date` as `timestamptz`, and Postgres converted it to a `date` or naive

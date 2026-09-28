@@ -38,6 +38,9 @@ CosmoError
     ├── CheckViolationError    23514
     ├── ExclusionViolationError 23P01
     ├── ConcurrencyError       40001 serialization failure, 40P01 deadlock
+    ├── QueryCancelledError    57014: the server stopped the statement
+    ├── LockTimeoutError       55P03: a lock wait gave up
+    ├── ReadOnlyError          25006: a write reached a read-only server
     ├── SchemaDriftError       42703 / 42P01: the artifact names what the DB lacks
     ├── ViewNotPopulatedError  55000: a materialized view never refreshed
     └── DataError              class 22: a value Postgres rejected

@@ -797,7 +797,9 @@ export function showValue(value: unknown): string {
   if (type === 'number' && !Number.isFinite(value)) return String(value);
   if (type === 'bigint') return `${value as bigint}n`;
   if (type === 'object') {
-    if (value instanceof Date) return 'a Date';
+    if (value instanceof Date) {
+      return Number.isNaN(value.getTime()) ? 'an Invalid Date' : 'a Date';
+    }
     if (value instanceof Uint8Array) return 'bytes';
     return 'an object';
   }

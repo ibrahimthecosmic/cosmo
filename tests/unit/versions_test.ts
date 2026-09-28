@@ -54,8 +54,8 @@ const MEMO_READBACK = (
     })::int end as __root, `
     : '') +
   `q.* from (select 1) as __one left join (select "${alias}"."id" as "id", ` +
-  `"${alias}"."body" as "body", "${alias}"."updated_at" as "updatedAt", ` +
-  `"${alias}"."version" as "version", "${alias}"."deleted_at" as "deletedAt" ` +
+  `"${alias}"."body" as "body", "${alias}"."updated_at"::text as "updatedAt", ` +
+  `"${alias}"."version" as "version", "${alias}"."deleted_at"::text as "deletedAt" ` +
   `from (${source}) as "${alias}") as q on true`;
 const MEMO_SNAPSHOT = (where: string) =>
   `with "w1" as (select "t0".* ` +

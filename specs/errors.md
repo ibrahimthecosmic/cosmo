@@ -81,6 +81,7 @@ CosmoError                       every deliberate cosmo failure (unchanged)
       ├── ConcurrencyError       40001 | 40P01   retryable: true
       ├── QueryCancelledError    57014   the server stopped the statement
       ├── LockTimeoutError       55P03   a lock wait gave up
+      ├── ReadOnlyError          25006   the server refused a write (B150)
       ├── SchemaDriftError       42703 | 42P01   prop?, column?, relation?
       ├── ViewNotPopulatedError  55000   a materialized view never refreshed (B118)
       └── DataError              22xxx (data exception class)
@@ -128,6 +129,12 @@ Field rules:
   expiring, or a session `lock_timeout`. Not marked `retryable` — the lock may
   or may not still be held — but it is the obvious second member of a retry
   predicate, and `transactions.md` shows that.
+- `ReadOnlyError` (`25006`) is the server refusing a write because it is
+  read-only: a standby (a demoted primary, or a replica a write reached), or
+  `default_transaction_read_only`. The server's own message said
+  `cannot execute SELECT in a read-only transaction` for a `create`, because
+  writes compile to a CTE chain under a `SELECT`; the cosmo message says what
+  was refused, and the server's rides in `cause` (B150).
 - `SchemaDriftError` (`42703`, `42P01`) is the artifact naming something the
   database does not have. The server names an alias
   (`column t0.body does not
@@ -186,6 +193,7 @@ Cosmo-worded, model vocabulary first, the raw handle in parentheses:
 | `DataError`                  | `cosmo: invalid data for Postgres — smallint out of range (SQLSTATE 22003)`                                                                                                                                                                                          |
 | `QueryCancelledError`        | `cosmo: the server cancelled the statement — canceling statement due to statement timeout (SQLSTATE 57014)`                                                                                                                                                          |
 | `LockTimeoutError`           | `cosmo: could not acquire a lock — canceling statement due to lock timeout (SQLSTATE 55P03)`                                                                                                                                                                         |
+| `ReadOnlyError`              | `cosmo: the server refused a write — it is read-only (a standby, or \`default_transaction_read_only\`) (SQLSTATE 25006)`                                                                                                                                             |
 | `NotFoundError`              | unchanged text: `cosmo: user.update matched no row (missing, or hidden by soft-delete visibility)`                                                                                                                                                                   |
 | `SchemaDriftError` 42703     | `cosmo: the database has no column "body" (the metadata artifact declares comment.body) — the schema changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``                                                                                          |
 | `SchemaDriftError` 42P01     | `cosmo: the database has no relation "public.page_views" (the metadata artifact declares model pageView on it) — …` (same hint)                                                                                                                                      |

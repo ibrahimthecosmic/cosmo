@@ -9,7 +9,16 @@ import { test } from '../runtime.ts';
 import { assert, assertEq, schemaFor } from './util.ts';
 import { createClient } from '../../src/client/mod.ts';
 import { CosmoError } from '../../src/client/errors.ts';
-import { decoderFor, numberDecoder } from '../../src/client/decode.ts';
+import {
+  copyShared,
+  dayText,
+  decoderFor,
+  microsOf,
+  naiveTimestamp,
+  numberDecoder,
+  parseRange,
+  timestampText,
+} from '../../src/client/decode.ts';
 import { normalizeEq, queryEqKey } from '../../src/client/footprint.ts';
 import {
   settingsCheck,
@@ -64,9 +73,13 @@ const COLUMNS: Record<string, ColumnMeta> = {
     eqSchema: 'public',
   }),
   doc: column('doc', 'jsonb', 'json'),
+  plain: column('plain', 'json', 'json'),
+  moods: column('moods', 'mood[]', 'opaque'),
+  nums: column('nums', 'integer[]', 'scalarList:number'),
   flags: column('flags', 'boolean[]', 'scalarList:boolean'),
   days: column('days', 'date[]', 'scalarList:date'),
   stay: column('stay', 'daterange', 'range:date'),
+  period: column('period', 'tstzrange', 'range:tstz'),
   spot: column('spot', 'geography(Point,4326)', 'geography', {
     cast: 'public.geography(Point,4326)',
     srid: 4326,
@@ -350,6 +363,487 @@ test('family intake: a statement-cache hit re-checks what the key masks', () => 
   );
 });
 
+// ---------------------- B150: refusals at the edges ----------------------
+
+test('edges: equality on a json document refuses, as groupBy does (B150)', () => {
+  const message = refused(
+    () => client.row.findMany({ where: { plain: 'str' } }).toSQL(),
+    'json shorthand',
+  );
+  assertEq(
+    message,
+    'cosmo: row: `where.plain`: Postgres has no equality operator for json (make the column jsonb, or compare inside it with `{ where: { eq } }`)',
+    'the shorthand',
+  );
+  for (const op of ['in', 'notIn']) {
+    assert(
+      refused(
+        () =>
+          client.row.findMany({ where: { plain: { [op]: ['a'] } } }).toSQL(),
+        op,
+      ).includes('Postgres has no equality operator for json'),
+      op,
+    );
+  }
+  // Inside the document compares through jsonb, and jsonb has `=`.
+  client.row.findMany({ where: { plain: { where: { eq: 'str' } } } }).toSQL();
+  client.row.findMany({ where: { doc: 5 } }).toSQL();
+  assert(
+    refused(
+      () => client.row.findMany({ where: { doc: { in: [1] } } }).toSQL(),
+      'jsonb in',
+    ).includes("unknown JSON operator 'in'"),
+    'jsonb in stays an unknown operator',
+  );
+});
+
+test('edges: an Opaque array column takes no in list (B150)', () => {
+  for (const op of ['in', 'notIn']) {
+    assertEq(
+      refused(
+        () =>
+          client.row.findMany({ where: { moods: { [op]: ['{calm}'] } } })
+            .toSQL(),
+        op,
+      ),
+      `cosmo: row: \`where.moods.${op}\`: an array column (mood[]) takes no \`in\` / \`notIn\` list — write an \`OR\` of equalities, one per array`,
+      op,
+    );
+  }
+  const { text } = client.row.findMany({
+    where: { moods: '{calm}', mood: { in: ['calm'] } },
+    select: { id: true },
+  }).toSQL();
+  assert(
+    text.includes('"t0"."moods" = $1::mood[]') &&
+      text.includes('"t0"."mood" = any($2::public.mood[])'),
+    `equality and a scalar Opaque list still compile: ${text}`,
+  );
+});
+
+test('edges: a fraction against an integer column (B150)', () => {
+  const params = (where: Rec, on = client) =>
+    on.row.findMany({ where, select: { id: true } }).toSQL().params;
+  // `int > 1.5` is `int > 1`; `int >= 1.5` is `int >= 2` — Postgres's own
+  // numeric answer, on the column's own type (its index serves it).
+  assertEq(
+    params({ num: { gt: 1.5, gte: 1.5, lt: 1.5, lte: 1.5 } }),
+    [1, 2, 2, 1],
+    'positive',
+  );
+  assertEq(
+    params({ num: { gt: -1.5, gte: -1.5, lt: -1.5, lte: -1.5 } }),
+    [-2, -1, -1, -2],
+    'negative',
+  );
+  assertEq(params({ big: { gt: 2.5 } }), [2], 'a bigint column');
+  assertEq(params({ ratio: { gt: 1.5 } }), [1.5], 'a float is untouched');
+  assertEq(params({ dec: { gt: 1.5 } }), [1.5], 'numeric is untouched');
+  assertEq(params({ num: { gt: 2 } }), [2], 'a whole number as is');
+  assertEq(params({ num: { gt: '1.5' } }), ['1.5'], "a string is Postgres's");
+  assertEq(
+    params({ nums: { length: { gt: 1.5 } } }),
+    [1],
+    'a derived count rounds too',
+  );
+  const refusals: [string, () => { toSQL(): unknown }][] = [
+    ['eq', () => client.row.findMany({ where: { num: 1.5 } })],
+    ['neq', () => client.row.findMany({ where: { num: { neq: 1.5 } } })],
+    ['in', () => client.row.findMany({ where: { num: { in: [1, 1.5] } } })],
+    ['notIn', () => client.row.findMany({ where: { num: { notIn: [1.5] } } })],
+    [
+      'list',
+      () => client.row.findMany({ where: { nums: { contains: [1.5] } } }),
+    ],
+    [
+      'list eq',
+      () => client.row.findMany({ where: { nums: { eq: [1, 1.5] } } }),
+    ],
+    ['create', () => client.row.create({ data: { num: 1.5 } })],
+    ['createMany', () => client.row.createMany({ data: [{ num: 1.5 }] })],
+    [
+      'update',
+      () => client.row.updateMany({ where: { id: 1 }, data: { big: 2.5 } }),
+    ],
+    [
+      'increment',
+      () =>
+        client.row.updateMany({
+          where: { id: 1 },
+          data: { num: { increment: 0.5 } },
+        }),
+    ],
+    ['list write', () => client.row.create({ data: { nums: [1.5] } })],
+  ];
+  for (const [label, run] of refusals) {
+    assert(
+      refused(() => run().toSQL(), label).includes('a whole number'),
+      label,
+    );
+  }
+  assertEq(
+    refused(
+      () => client.row.create({ data: { num: 1.5 } }).toSQL(),
+      'message',
+    ),
+    'cosmo: `data.num`: a `integer` column takes a whole number, got 1.5 (specs/mutation-payloads.md)',
+    'the write message',
+  );
+  // NaN and the infinities stay Postgres's to refuse, as before.
+  assertEq(params({ num: { gt: Infinity } }), [Infinity], 'Infinity');
+  client.row.updateMany({ where: { id: 1 }, data: { num: { increment: 1 } } })
+    .toSQL();
+  client.row.updateMany({ where: { id: 1 }, data: { dec: { increment: 0.5 } } })
+    .toSQL();
+});
+
+test('edges: a statement-cache hit rounds and refuses fractions (B150)', () => {
+  const cached = build(64);
+  const params = (where: Rec) =>
+    cached.row.findMany({ where, select: { id: true } }).toSQL().params;
+  assertEq(params({ num: { gt: 1, lt: 5 } }), [1, 5], 'miss');
+  assertEq(params({ num: { gt: 1.5, lt: 4.5 } }), [1, 5], 'hit');
+  params({ num: 1 });
+  refused(() => params({ num: 1.5 }), 'eq on a hit');
+  cached.row.create({ data: { num: 1 } }).toSQL();
+  refused(() => cached.row.create({ data: { num: 1.5 } }).toSQL(), 'write');
+  cached.row.createMany({ data: [{ num: 1 }] }).toSQL();
+  refused(
+    () => cached.row.createMany({ data: [{ num: 1.5 }] }).toSQL(),
+    'createMany on a hit',
+  );
+  cached.row.updateMany({ where: { id: 1 }, data: { num: { increment: 1 } } })
+    .toSQL();
+  refused(
+    () =>
+      cached.row.updateMany({
+        where: { id: 1 },
+        data: { num: { increment: 0.5 } },
+      }).toSQL(),
+    'increment on a hit',
+  );
+});
+
+// ---------------------- B147: multi-dimensional lists ----------------------
+
+test('lists: a multi-dimensional value decodes at its leaves (B147)', () => {
+  const big = decoderFor('scalarList:bigint', 'native', 'row.bigs')!;
+  assertEq(big([['1', '2'], ['3', null]]), [[1n, 2n], [3n, null]], 'bigint');
+  assertEq(big(['9']), [9n], 'flat as before');
+  const num = decoderFor('scalarList:number', 'json', 'row.nums')!;
+  assertEq(num([[1, 2], [3, 4]]), [[1, 2], [3, 4]], 'number');
+  const days = decoderFor('scalarList:date', 'json', 'row.days')!;
+  assertEq(
+    days([['2026-01-01T00:00:00']]),
+    [[new Date('2026-01-01T00:00:00')]],
+    'a date leaf on JSON',
+  );
+  // A leaf that is not the carrier is still the element decoder's refusal.
+  let message = '';
+  try {
+    num([[{}]]);
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  assert(message.includes('decodes as a number'), message);
+});
+
+test('lists: a multi-dimensional write or filter is rectangular (B147)', () => {
+  const { text, params } = client.row.create({
+    data: { nums: [[1, 2], [3, null]] },
+  }).toSQL();
+  assert(text.includes('::integer[]'), text);
+  assertEq(params.includes('{{"1","2"},{"3",NULL}}'), true, 'the literal');
+  assertEq(
+    client.row.findMany({
+      where: { nums: { eq: [[1], [2]] } },
+      select: { id: true },
+    }).toSQL().params,
+    ['{{"1"},{"2"}}'],
+    'a list operator',
+  );
+  assertEq(
+    refused(
+      () => client.row.create({ data: { nums: [[1, 2], [3]] } }).toSQL(),
+      'ragged write',
+    ),
+    'cosmo: `data.nums[1]`: a multi-dimensional `integer[]` value is rectangular — every element at one depth is an array of the same length, or none is (specs/mutation-payloads.md)',
+    'a ragged write',
+  );
+  refused(
+    () => client.row.create({ data: { nums: [[1], 2] } }).toSQL(),
+    'an array beside a scalar',
+  );
+  refused(
+    () => client.row.create({ data: { nums: [[[1]], [2]] } }).toSQL(),
+    'different depths',
+  );
+  assert(
+    refused(
+      () => client.row.create({ data: { nums: [[[1], [2, 3]]] } }).toSQL(),
+      'ragged below the top',
+    ).includes('`data.nums[0][1]`'),
+    'the path reaches the element',
+  );
+  assertEq(
+    refused(
+      () => client.row.create({ data: { nums: [[1, true]] } }).toSQL(),
+      'a leaf',
+    ),
+    'cosmo: `data.nums[0][1]`: a `integer[]` column takes a number value, got true (specs/mutation-payloads.md)',
+    'a leaf is checked',
+  );
+  assert(
+    refused(
+      () =>
+        client.row.findMany({ where: { nums: { eq: [[1, 2], [3]] } } })
+          .toSQL(),
+      'ragged filter',
+    ).includes(
+      '`where.nums.eq[1]` expects an element shaped like its siblings',
+    ),
+    'a ragged filter',
+  );
+  // An `in` list takes the column's scalars, never a nested list.
+  refused(
+    () => client.row.findMany({ where: { num: { in: [[1]] } } }).toSQL(),
+    'a nested in list',
+  );
+});
+
+// ---------------------- B146: microseconds ----------------------
+
+test('microseconds: a read value keeps them, and binds them back (B146)', () => {
+  const read = timestampText('2026-01-01 00:00:00.000123+00');
+  assertEq(read.getTime(), Date.UTC(2026, 0, 1), 'the Date is milliseconds');
+  assertEq(microsOf(read), '123', 'the digits past them ride along');
+  assertEq(Object.keys(read), [], 'not among its keys');
+  assertEq(JSON.stringify(read), '"2026-01-01T00:00:00.000Z"', 'JSON as ever');
+  assertEq(
+    microsOf(timestampText('2026-01-01 00:00:00.5+00')),
+    undefined,
+    'three digits or fewer carry nothing',
+  );
+  assertEq(
+    microsOf(timestampText('2026-01-01T00:00:00.000100+02:00')),
+    '100',
+    "jsonb's ISO form",
+  );
+  const naive = naiveTimestamp('2026-01-01 00:00:00.0015');
+  assertEq(microsOf(naive), '500', 'a naive value, padded');
+  const params = (query: Rec) =>
+    client.row.findMany({ ...query, select: { id: true } }).toSQL().params;
+  assertEq(
+    params({ where: { at: read } }),
+    ['2026-01-01T00:00:00.000123Z'],
+    'equality on a timestamptz',
+  );
+  assertEq(
+    params({ where: { local: naive } }),
+    ['2026-01-01 00:00:00.001500'],
+    'equality on a naive column',
+  );
+  assertEq(
+    params({ where: { local: read } }),
+    ['2026-01-01 00:00:00.000123'],
+    'a timestamptz value on a naive column: the UTC wall clock, exactly',
+  );
+  assertEq(
+    params({ where: { at: { gt: read, in: [read, null] } } }),
+    ['2026-01-01T00:00:00.000123Z', '{"2026-01-01T00:00:00.000123Z",NULL}'],
+    'a keyset bound and an in list',
+  );
+  const range = parseRange(
+    'tstz',
+    '["2026-01-01 00:00:00.000001+00","2026-01-01 00:00:00.000002+00")',
+  ) as { lower: Date; upper: Date };
+  assertEq(range.lower.getTime(), range.upper.getTime(), 'one millisecond');
+  assertEq(
+    client.row.create({ data: { period: range } }).toSQL().params,
+    [
+      '["2026-01-01T00:00:00.000001Z","2026-01-01T00:00:00.000002Z")',
+    ],
+    'a µs range stays non-empty',
+  );
+  assertEq(
+    client.row.create({ data: { at: read, local: naive } }).toSQL().params,
+    ['2026-01-01T00:00:00.000123Z', '2026-01-01 00:00:00.001500'],
+    'a copy',
+  );
+  assertEq(
+    client.row.createMany({ data: [{ at: read }] }).toSQL().params,
+    ['{"2026-01-01T00:00:00.000123Z"}'],
+    'a createMany batch',
+  );
+  // A Date the app moved, or built, binds its own milliseconds.
+  const moved = timestampText('2026-01-01 00:00:00.000123+00');
+  moved.setTime(moved.getTime() + 1);
+  assertEq(
+    params({ where: { at: moved } }),
+    ['2026-01-01T00:00:00.001Z'],
+    'setTime drops them',
+  );
+  assertEq(
+    params({ where: { at: new Date(read) } }),
+    ['2026-01-01T00:00:00.000Z'],
+    'new Date(d) drops them',
+  );
+  const copy = copyShared(read) as Date;
+  assertEq(microsOf(copy), '123', 'the read cache copy keeps them');
+});
+
+test('microseconds: the hand parser reads what the string parse read (B146)', () => {
+  const iso = (date: Date) =>
+    Number.isNaN(date.getTime()) ? 'invalid' : date.toISOString();
+  const zoned: [string, string][] = [
+    ['2026-01-01 00:00:00+00', '2026-01-01T00:00:00.000Z'],
+    ['2026-01-01T12:00:00.5+02:00', '2026-01-01T10:00:00.500Z'],
+    ['2026-01-01 00:00:00.123456-05:30', '2026-01-01T05:30:00.123Z'],
+    // A local-mean-time offset, which the string parse could not read.
+    ['1800-01-01 00:00:00-04:56:02', '1800-01-01T04:56:02.000Z'],
+    // The slow path: no offset, a year before 100, BC, five-digit years,
+    // a malformed separator or offset.
+    ['2026-01-01 00:00:00', iso(new Date('2026-01-01T00:00:00'))],
+    ['0050-01-01 00:00:00+00', '0050-01-01T00:00:00.000Z'],
+    ['0044-03-15 00:00:00+00 BC', 'invalid'],
+    ['12026-01-01 00:00:00+00', 'invalid'],
+    ['2026-01-01X00:00:00+00', 'invalid'],
+    ['2026-01-01 00:00:00+1', 'invalid'],
+    ['2026-xx-01 00:00:00+00', 'invalid'],
+    ['2026/01/01 00:00:00+00', iso(new Date('2026/01/01T00:00:00+00:00'))],
+  ];
+  for (const [raw, want] of zoned) {
+    assertEq(iso(timestampText(raw)), want, raw);
+  }
+  assertEq(
+    iso(naiveTimestamp('2026-01-01 00:00:00+00')),
+    'invalid',
+    'a naive text never has an offset',
+  );
+  const early = naiveTimestamp('0050-06-01 00:00:00.000123');
+  assertEq(
+    [iso(early), microsOf(early)],
+    ['0050-06-01T00:00:00.000Z', '123'],
+    'a year before 100 is not 1950',
+  );
+  assertEq(iso(dayText('0050-06-01')), '0050-06-01T00:00:00.000Z', 'a day');
+  assertEq(iso(dayText('2026-xx-01')), 'invalid', 'a malformed day');
+  assertEq(iso(dayText('-infinity')), '-271821-04-20T00:00:00.000Z', '-inf');
+  assertEq(
+    microsOf(naiveTimestamp('2026-01-01T00:00:00.000')),
+    undefined,
+    'zeros carry nothing',
+  );
+  assertEq(
+    microsOf(timestampText('2026-01-01 00:00:00.0001234+00')),
+    '123',
+    'past six digits, only three are kept',
+  );
+});
+
+test('microseconds: a statement-cache hit binds them exactly (B146)', () => {
+  const cached = build(64);
+  const params = (at: Date) =>
+    cached.row.findMany({ where: { at }, select: { id: true } }).toSQL()
+      .params;
+  assertEq(params(new Date(0)), ['1970-01-01T00:00:00.000Z'], 'miss');
+  assertEq(
+    params(timestampText('1970-01-01 00:00:00.000999+00')),
+    ['1970-01-01T00:00:00.000999Z'],
+    'hit',
+  );
+});
+
+// ---------------------- B148: infinity ----------------------
+
+test('infinity: reads as the extreme Dates and binds back (B148)', () => {
+  const later = decoderFor('date', 'json', 'row.at')!('infinity') as Date;
+  assertEq(later.getTime(), 8.64e15, 'JSON infinity');
+  assertEq(
+    decoderFor('date', 'native', 'row.day')!('2026-01-01'),
+    new Date('2026-01-01T00:00:00Z'),
+    'a bare day',
+  );
+  const params = (query: Rec) =>
+    client.row.findMany({ ...query, select: { id: true } }).toSQL().params;
+  assertEq(
+    params({ where: { at: later, local: { lt: later }, day: later } }),
+    ['infinity', 'infinity', 'infinity'],
+    'every date family',
+  );
+  assertEq(
+    params({ where: { at: new Date(-8.64e15), day: '-infinity' } }),
+    ['-infinity', '-infinity'],
+    'a Date and a string',
+  );
+  assertEq(
+    params({ where: { at: { in: [later] } } }),
+    ['{"infinity"}'],
+    'an in list',
+  );
+  const range = parseRange('tstz', '["2026-01-01 00:00:00+00",infinity)');
+  assertEq(
+    client.row.create({ data: { period: range } }).toSQL().params,
+    ['["2026-01-01T00:00:00.000Z","infinity")'],
+    'a range bound',
+  );
+  // Anything else past JavaScript's range is still an Invalid Date, refused
+  // by name — a range bound too, where it was a raw RangeError.
+  assertEq(
+    refused(
+      () =>
+        client.row.create({
+          data: {
+            period: { lower: new Date(0), upper: new Date(NaN), bounds: '[)' },
+          },
+        }).toSQL(),
+      'a range bound',
+    ),
+    "cosmo: `data.period.upper` is an Invalid Date — what cosmo reads for a date before 1 AD or past JavaScript's range; a range bound takes a valid Date, or null for an unbounded side",
+    'the write',
+  );
+  assert(
+    refused(
+      () =>
+        client.row.findMany({
+          where: {
+            period: {
+              overlaps: { lower: new Date(NaN), upper: null, bounds: '[)' },
+            },
+          },
+        }).toSQL(),
+      'a filter bound',
+    ).includes('`where.period.overlaps.lower` is an Invalid Date'),
+    'the filter',
+  );
+  assert(
+    refused(
+      () =>
+        client.row.findMany({
+          where: {
+            period: {
+              in: [{ lower: new Date(NaN), upper: null, bounds: '[)' }],
+            },
+          },
+        }).toSQL(),
+      'an in list bound',
+    ).includes('`where.period.in[0].lower` is an Invalid Date'),
+    'an in list',
+  );
+  assert(
+    refused(
+      () =>
+        client.row.createMany({
+          data: [{
+            period: { lower: new Date(NaN), upper: null, bounds: '[)' },
+          }],
+        }).toSQL(),
+      'a batch bound',
+    ).includes('`data[0].period.lower` is an Invalid Date'),
+    'a batch',
+  );
+});
+
 // ---------------------- B138: zone-free dates ----------------------
 
 test('dates: a date or naive column binds zone-free text (B138)', () => {
@@ -364,7 +858,7 @@ test('dates: a date or naive column binds zone-free text (B138)', () => {
   compiled = sql({ where: { local: { gte: jul } }, select: { id: true } });
   assert(
     compiled.text.includes(
-      '"t0"."local" >= $1::timestamp(3) without time zone',
+      '"t0"."local" >= $1::timestamp without time zone',
     ),
     `naive gte: ${compiled.text}`,
   );
@@ -379,10 +873,13 @@ test('dates: a date or naive column binds zone-free text (B138)', () => {
     select: { id: true },
   });
   assertEq(compiled.params, ['2026-07-01'], 'epoch milliseconds');
-  // timestamptz: an instant, bound as the driver binds it.
+  // timestamptz: an instant, bound as its exact ISO text (B146).
   compiled = sql({ where: { at: jul }, select: { id: true } });
-  assert(compiled.text.endsWith('"t0"."at" = $1'), `tstz: ${compiled.text}`);
-  assertEq(compiled.params, [jul], 'a Date');
+  assert(
+    compiled.text.endsWith('"t0"."at" = $1::timestamp with time zone'),
+    `tstz: ${compiled.text}`,
+  );
+  assertEq(compiled.params, ['2026-07-01T12:34:56.789Z'], 'a Date');
   compiled = sql({
     where: { stay: { containsElement: jul } },
     select: { id: true },
@@ -403,7 +900,7 @@ test('dates: a date or naive column binds zone-free text (B138)', () => {
   }).toSQL();
   assert(
     write.text.includes(
-      'set "day" = $2::date, "local" = $3::timestamp(3) without time zone, "at" = $4::timestamp with time zone, "days" = array_remove("u2"."days", $5::date)',
+      'set "day" = $2::date, "local" = $3::timestamp without time zone, "at" = $4::timestamp with time zone, "days" = array_remove("u2"."days", $5::date)',
     ),
     `write: ${write.text}`,
   );
