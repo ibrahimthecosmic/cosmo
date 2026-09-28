@@ -20,6 +20,14 @@ import { CosmoError } from './errors.ts';
 import { classOf, dataRef, refusedRef } from './refs.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
+  expectedOf,
+  isWallClock,
+  wallClockParam,
+  wallClockText,
+} from './intake.ts';
+import { typesOf } from './footprint.ts';
+import { castOf } from './qualify.ts';
+import {
   arrayLiteral,
   geoExpr,
   jsonParam,
@@ -181,6 +189,8 @@ interface Encoding {
   text?: (value: unknown) => unknown;
   /** A family that binds the bare value, which must be a single value. */
   plain: boolean;
+  /** A scalar list: the value is an array of the element family. */
+  list?: boolean;
 }
 
 function encodingOf(ctx: Ctx, column: ColumnMeta): Encoding | undefined {
@@ -202,22 +212,40 @@ function encodingOf(ctx: Ctx, column: ColumnMeta): Encoding | undefined {
   }
   // Scalar lists render as array literals cast to the column's array type.
   if (column.pgType.endsWith('[]')) {
-    return { param: arrayParam, text: arrayParam, plain: false };
+    return { param: arrayParam, text: arrayParam, plain: false, list: true };
   }
   if (
     family === 'json' &&
     (column.pgType === 'json' || column.pgType === 'jsonb')
   ) {
-    return { param: jsonParam(ctx), text: jsonText, plain: false };
+    return { param: jsonParam(ctx), text: jsonText(ctx), plain: false };
+  }
+  // A `date` or naive column binds zone-free text (B138); `createMany`'s
+  // batch element is the same text.
+  if (isWallClock(ctx, column)) {
+    const pgType = typesOf(ctx.schema)(column);
+    return {
+      param: wallClockParam(ctx, column),
+      text: (value) => wallClockText(pgType, value),
+      plain: true,
+    };
   }
   return { plain: true };
 }
 
-const jsonText = (value: unknown) => JSON.stringify(value);
+/** A JSON value's batch text, checked as `jsonParam` checks it. */
+function jsonText(ctx: Ctx): (value: unknown) => unknown {
+  const check = jsonParam(ctx);
+  return (value) => {
+    check(value);
+    return JSON.stringify(value);
+  };
+}
 
 /** What writeValue refuses by shape, for a non-null value that is not a
  * reference. */
 function checkShape(
+  ctx: Ctx,
   column: ColumnMeta,
   encoding: Encoding | undefined,
   value: unknown,
@@ -249,6 +277,7 @@ function checkShape(
       );
     }
     refuseElementRefs(column, value, at, refs);
+    checkElements(ctx, column, value, at);
   }
   // A plain family binds a bare parameter, and carries a primitive, a Date or
   // a Uint8Array. An object or an array reaching a scalar column is not
@@ -266,6 +295,46 @@ function checkShape(
       } — it would be stringified into the column (specs/mutation-payloads.md)`,
     );
   }
+  // The single value's carrier (B139, B144): the driver's serializers take
+  // anything, so `'true'` wrote `false` and `5n` the text `5`.
+  if (encoding?.plain === true || column.decode === 'opaque') {
+    refuseFamily(ctx, column, column.decode, value, at);
+  }
+}
+
+function refuseFamily(
+  ctx: Ctx,
+  column: ColumnMeta,
+  family: string,
+  value: unknown,
+  at: Path,
+): void {
+  const expected = expectedOf(ctx, column, family, value);
+  if (expected === undefined) return;
+  throw new CosmoError(
+    `cosmo: \`${showPath(at)}\`: a \`${column.pgType}\` column takes ${
+      family === 'boolean' ? 'true or false' : expected
+    }, got ${showValue(value)} (specs/mutation-payloads.md)`,
+  );
+}
+
+/** A list value's elements against the element family (B139: a boolean
+ * list took `'true'` and `'x'`). */
+function checkElements(
+  ctx: Ctx,
+  column: ColumnMeta,
+  values: readonly unknown[],
+  at: Path,
+  bare = false,
+): void {
+  // A list's family is `scalarList:<element>`; a list column of another
+  // family (an artifact written by hand) checks its elements as its own.
+  const element = column.decode.replace(/^scalarList:/, '');
+  values.forEach((value, index) => {
+    if (value !== null && refKeyOf(value) === undefined) {
+      refuseFamily(ctx, column, element, value, bare ? at : [...at, index]);
+    }
+  });
 }
 
 /** One plain (replacement) value for a column at `at`, encoded per decode
@@ -282,19 +351,45 @@ export function writeValue(
 ): Fragment {
   const { sql } = ctx;
   if (value === null) {
-    return sql`${param(ctx, at, value)}${cast(ctx, column.pgType)}`;
+    return sql`${param(ctx, at, value)}${cast(ctx, castOf(column))}`;
   }
   if (isRef(column, value)) {
     return dataRef(ctx, refs.scope, value, at, classOf(column)!, refs.model)
       .expr;
   }
   const encoding = encodingOf(ctx, column);
-  checkShape(column, encoding, value, at, refs);
+  checkShape(ctx, column, encoding, value, at, refs);
   if (encoding === undefined) return geoExpr(ctx, column, value, at);
-  const transform = encoding.param;
+  const transform = checkedParam(ctx, column, encoding, at);
   return sql`${
     param(ctx, at, value, transform === undefined ? undefined : { transform })
-  }${cast(ctx, column.pgType)}`;
+  }${cast(ctx, castOf(column))}`;
+}
+
+/** The encoding's transform, re-checking what the statement cache does not
+ * key: a list's elements (the list is one value) and a date string's
+ * parse (a string is a string). A hit binds values no compile has seen. */
+function checkedParam(
+  ctx: Ctx,
+  column: ColumnMeta,
+  encoding: Encoding,
+  at: Path,
+): ((value: unknown) => unknown) | undefined {
+  const transform = encoding.param;
+  if (encoding.list === true) {
+    return (value) => {
+      checkElements(ctx, column, value as unknown[], at);
+      return transform!(value);
+    };
+  }
+  if (column.decode === 'json' && transform !== undefined) {
+    return jsonParam(ctx, at);
+  }
+  if (column.decode !== 'date') return transform;
+  return (value) => {
+    refuseFamily(ctx, column, 'date', value, at);
+    return transform === undefined ? value : transform(value);
+  };
 }
 
 /** A column as `createMany`'s batch path writes it (specs/mutations.md
@@ -304,7 +399,7 @@ export function writeValue(
  * routes those elements to their own chains. */
 export interface BatchColumn {
   check: (value: unknown, at: Path) => void;
-  text: (value: unknown) => unknown;
+  text: (value: unknown, at: Path) => unknown;
 }
 
 export function batchColumn(
@@ -320,11 +415,20 @@ export function batchColumn(
       // A reference in a create has no row to read: writeValue's own
       // refusal is the answer.
       if (isRef(column, value)) writeValue(ctx, column, value, at, refs);
-      checkShape(column, encoding, value, at, refs);
+      checkShape(ctx, column, encoding, value, at, refs);
     },
-    text: text === undefined
-      ? (value) => value
-      : (value) => value === null ? null : text(value),
+    // The text runs on every execution: a list's elements and a date
+    // string are re-checked there (checkedParam's reasons).
+    text: (value, at) => {
+      if (value === null) return null;
+      if (encoding.list === true) {
+        checkElements(ctx, column, value as unknown[], at);
+      }
+      if (column.decode === 'date') {
+        refuseFamily(ctx, column, 'date', value, at);
+      }
+      return text === undefined ? value : text(value);
+    },
   };
 }
 
@@ -345,7 +449,7 @@ function numericUpdate(
     refKeyOf(ops[key]) !== undefined
       ? dataRef(ctx, refs.scope, ops[key], [...at, key], 'numeric', refs.model)
         .expr
-      : sql`${param(ctx, [...at, key], ops[key])}${cast(ctx, column.pgType)}`;
+      : sql`${param(ctx, [...at, key], ops[key])}${cast(ctx, castOf(column))}`;
   if (ops.increment !== undefined) {
     expr = sql`(${expr} + ${operand('increment')})`;
   }
@@ -360,9 +464,6 @@ function numericUpdate(
   }
   return expr;
 }
-
-const pushLiteral = (value: unknown) =>
-  arrayLiteral(Array.isArray(value) ? value : [value]);
 
 /** ScalarList ops (specs/mutation-payloads.md): base is `set` (or the current
  * value), `remove` drops all occurrences element-by-element, `push` appends —
@@ -379,7 +480,7 @@ function listUpdate(
   refs: DataRefs,
 ): Fragment {
   const { sql } = ctx;
-  const elementType = column.pgType.replace('[]', '');
+  const elementType = castOf(column).replace(/\[\]$/, '');
   // A reference reaches the ops below only on a column with a class.
   const own = () => classOf(column)!;
   const element = () => own().slice('list:'.length);
@@ -405,10 +506,18 @@ function listUpdate(
     const removes = Array.isArray(ops.remove)
       ? ops.remove.map((element, index) => [element, [...at, 'remove', index]])
       : [[ops.remove, [...at, 'remove']]];
+    const family = column.decode.slice('scalarList:'.length);
+    const wallClock = isWallClock(ctx, column)
+      ? wallClockParam(ctx, column)
+      : undefined;
     for (const [element, elementAt] of removes as [unknown, Path][]) {
-      expr = sql`array_remove(${expr}, ${param(ctx, elementAt, element)}${
-        cast(ctx, elementType)
-      })`;
+      if (element !== null) {
+        refuseFamily(ctx, column, family, element, elementAt);
+      }
+      const bound = wallClock === undefined || element === null
+        ? param(ctx, elementAt, element)
+        : param(ctx, elementAt, element, { transform: wallClock });
+      expr = sql`array_remove(${expr}, ${bound}${cast(ctx, elementType)})`;
     }
   }
   if (ops.push !== undefined && isRef(column, ops.push)) {
@@ -424,15 +533,25 @@ function listUpdate(
       ? pushed.expr
       : sql`array[${pushed.expr}]`;
     expr = sql`array_cat(coalesce(${expr}, '{}'), ${list}${
-      cast(ctx, column.pgType)
+      cast(ctx, castOf(column))
     })`;
   } else if (ops.push !== undefined) {
     if (Array.isArray(ops.push)) {
       refuseElementRefs(column, ops.push, [...at, 'push'], refs);
     }
+    const pushAt = [...at, 'push'];
     expr = sql`array_cat(coalesce(${expr}, '{}'), ${
-      param(ctx, [...at, 'push'], ops.push, { transform: pushLiteral })
-    }${cast(ctx, column.pgType)})`;
+      param(ctx, pushAt, ops.push, {
+        transform: (value) => {
+          if (Array.isArray(value)) {
+            checkElements(ctx, column, value, pushAt);
+            return arrayLiteral(value);
+          }
+          checkElements(ctx, column, [value], pushAt, true);
+          return arrayLiteral([value]);
+        },
+      })
+    }${cast(ctx, castOf(column))})`;
   }
   return expr;
 }
@@ -449,12 +568,12 @@ function jsonPatch(
   at: Path,
 ): Fragment {
   const { sql } = ctx;
-  const json = jsonParam(ctx);
   let expr = column.pgType === 'json' ? sql`${current}::jsonb` : current;
   patches.forEach((patch, index) => {
     const segments = patch.path.split('.').slice(1);
-    const value = param(ctx, [...at, 'patch', index, 'value'], patch.value, {
-      transform: json,
+    const valueAt = [...at, 'patch', index, 'value'];
+    const value = param(ctx, valueAt, patch.value, {
+      transform: jsonParam(ctx, valueAt),
     });
     if (segments.length === 1) {
       expr = sql`jsonb_set(${expr}, ${

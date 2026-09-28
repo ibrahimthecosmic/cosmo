@@ -61,6 +61,7 @@ export function generate(options: GenerateOptions): number {
       : {}),
     models,
     enums,
+    ...(cache.extensions !== undefined ? { extensions: cache.extensions } : {}),
   };
   const classesText = options.classesPath === undefined
     ? undefined

@@ -88,10 +88,12 @@ jobs:
         run: deno task test:coverage
 
       # A host outside UTC (backlog B107): a naive timestamp reads back as the
-      # instant written. The process zone cannot change mid-run, so the
-      # round-trip files get a run of their own.
+      # instant written, and an offset-less date string stores the wall clock
+      # it spells (B138; that file also sets the server's TimeZone). The
+      # process zone cannot change mid-run, so the round-trip files get a run
+      # of their own.
       - name: Naive timestamps outside UTC
-        run: deno test --allow-all tests/unit/naive_ts_test.ts tests/integration/naive_ts_test.ts
+        run: deno test --allow-all tests/unit/naive_ts_test.ts tests/integration/naive_ts_test.ts tests/integration/server_settings_test.ts
         env:
           TZ: America/New_York
 
@@ -134,7 +136,7 @@ jobs:
 
       # See the Deno job (backlog B107).
       - name: Naive timestamps outside UTC
-        run: node --test --test-concurrency=1 --test-timeout=300000 tests/unit/naive_ts_test.ts tests/integration/naive_ts_test.ts
+        run: node --test --test-concurrency=1 --test-timeout=300000 tests/unit/naive_ts_test.ts tests/integration/naive_ts_test.ts tests/integration/server_settings_test.ts
         env:
           TZ: America/New_York
 

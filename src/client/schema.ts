@@ -125,6 +125,7 @@ const NO_PROPS: ReadonlySet<string> = new Set();
 const ENVELOPE_MEMBERS: Members = [
   ['models', 'record'],
   ['enums', 'record'],
+  ['extensions', 'record', true],
 ];
 
 /** `columns` is checked on its own first: every `prop`-shaped member of the
@@ -156,6 +157,8 @@ const COLUMN_MEMBERS: Members = [
   ['nullable', 'flag'],
   ['auto', 'flag'],
   ['generated', 'flag'],
+  ['cast', 'name', true],
+  ['eqSchema', 'name', true],
 ];
 
 const RELATION_MEMBERS: Members = [

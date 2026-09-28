@@ -103,19 +103,55 @@ export function listDecoder(
  * migration's values still fit); anything else — a value past 2^53, a
  * fractional string, a type that is neither — names the drift instead of
  * guessing. */
-function numberDecoder(label: string): Decoder {
+//
+// A float column (`float`) also takes the three strings `to_jsonb` renders
+// its non-finite values as (B141): `'NaN'` is a legal `double precision`,
+// and an include or a live query over one row holding it failed with this
+// drift advice. An integer column never produces them, so the guard keeps
+// its meaning there.
+export function numberDecoder(label: string, float = false): Decoder {
   return nullSafe((value) => {
     if (typeof value === 'number') return value;
     if (typeof value === 'string') {
       const parsed = Number(value);
       if (Number.isSafeInteger(parsed)) return parsed;
+      if (float && NON_FINITE.has(value)) return parsed;
     }
-    throw new CosmoError(
-      `cosmo: ${label} decodes as a number, but the database sent ${
-        describeValue(value)
-      } — the column's type changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``,
-    );
+    throw driftError(label, 'a number', value);
   });
+}
+
+const NON_FINITE: ReadonlySet<string> = new Set([
+  'NaN',
+  'Infinity',
+  '-Infinity',
+]);
+
+/** Whether a column's type is a float (or a list of one), whose non-finite
+ * values ride JSON as strings. */
+export function isFloat(pgType: string): boolean {
+  return /^(?:real|double precision)(?:\[\])?$/.test(pgType);
+}
+
+/** A decoder's refusal of what arrived. `undefined` is no value at all,
+ * which no type change produces: the row lacks the column, as when a
+ * transaction-mode pooler without prepared-statement support hands a
+ * statement's result to another statement's description (B143). */
+export function driftError(
+  label: string,
+  carrier: string,
+  value: unknown,
+): CosmoError {
+  if (value === undefined) {
+    return new CosmoError(
+      `cosmo: ${label} decodes as ${carrier}, but the database sent no value for this column — a connection shared by a pooler that does not keep prepared statements? (docs/deployment.md)`,
+    );
+  }
+  return new CosmoError(
+    `cosmo: ${label} decodes as ${carrier}, but the database sent ${
+      describeValue(value)
+    } — the column's type changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``,
+  );
 }
 
 /** What arrived, for a decode error: the type, and a short form of the value
@@ -174,6 +210,7 @@ export function decoderFor(
   family: DecodeFamily,
   transport: Transport,
   label: string,
+  float = false,
 ): Decoder | undefined {
   if (family.startsWith('scalarList:')) {
     return listDecoder(
@@ -181,6 +218,7 @@ export function decoderFor(
         family.slice('scalarList:'.length) as DecodeFamily,
         transport,
         label,
+        float,
       ),
     );
   }
@@ -190,7 +228,7 @@ export function decoderFor(
   }
   switch (family) {
     case 'number':
-      return numberDecoder(label);
+      return numberDecoder(label, float);
     case 'bigint':
       return nullSafe((value) => BigInt(value as string));
     case 'date':

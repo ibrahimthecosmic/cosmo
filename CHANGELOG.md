@@ -4,6 +4,26 @@
 
 ### Fixed
 
+- **A server that is not set up like the test one** (B140, B141, B142, B143).
+  cosmo decodes the text Postgres prints, and assumed the defaults. Pools cosmo
+  opens now send `DateStyle=ISO, MDY` and `IntervalStyle=postgres` as startup
+  parameters (a `DateStyle` of `SQL, DMY` read every timestamp as an Invalid
+  Date); on an instance you pass in, a server reporting other values refuses
+  every statement with the `connection` option that fixes it. `$verify()`
+  reports a `bytea_output` other than `hex` (it read `0xdeadbeef` as one byte
+  and wrote a read row back empty) or an `extra_float_digits` below 1 as
+  `kind: 'setting'` differences. Casts, PostGIS calls and the extension
+  operators are schema-qualified from the names `pull` now records, so a role
+  whose `search_path` lacks `public`, or reaches a same-named enum first, reads
+  and writes like any other; a `citext` comparison uses citext's own `=` there,
+  where it had fallen back to a case-sensitive text compare. A `NaN` or an
+  infinity in a float column no longer fails every include and live query on its
+  model with false "schema changed" advice. A row missing a column (a
+  transaction-mode pooler that does not keep prepared statements) now says so
+  and names the pooler. New guide: `docs/deployment.md`. **Upgrading:** re-run
+  `cosmo pull` and `cosmo generate` to record the qualified names; an older
+  artifact keeps working as before.
+
 - **A failed nested write kept the rest of the call** (B121). A nested `connect`
   that matched nothing was checked after the statement had committed, so
   `author.create({ …, Posts: { create: … connect … } })` threw `NotFoundError`
@@ -143,6 +163,34 @@
   partitions point at different targets, are left alone.
 
 ### Breaking
+
+- **Dates on a non-UTC server store what was written** (B138). The driver sends
+  a `Date` as `timestamptz`, and Postgres converted it to a `date` or naive
+  `timestamp` in the server's `TimeZone`: at −03:30 a `Date` for
+  `2026-07-01T00:00:00Z` stored `2026-06-30`, and a filter built from a value
+  just read found nothing. Such values now bind as zone-free text: a `Date` is
+  its UTC day or UTC wall clock, and a string without an offset is the wall
+  clock it spells, on any host (it was read in the host's zone). `timestamptz`
+  is unchanged. **Upgrading:** on a server whose `TimeZone` is not UTC, rows
+  written through cosmo before this may hold shifted dates (a day early west of
+  UTC) and wall clocks; so may rows written with offset-less strings from a host
+  outside UTC. Check them against their source before trusting old values.
+- **A boolean takes `true` or `false` only** (B139). `where: { isTest: 'true' }`
+  (a query-string value passed through) matched the rows where it is **false**,
+  and `data: { isTest: 1 }` stored `false`: the driver's serializer is
+  `x === true`. Anything but a boolean, in a filter, an `in` list, a write or a
+  `boolean[]` element, is now a `CosmoError` naming its path. **Upgrading:**
+  convert the value before passing it.
+- **Every family checks its carrier** (B144). An untyped caller could store
+  `true`, `5n` or a function's source in a text column, `[object Object]` in an
+  Opaque one, a string's bytes in a `bytea`, and reach Postgres with a bigint
+  against a uuid. Now: the numeric families take a number, a bigint or a string;
+  text, interval, time, uuid, enum and a codec-less Opaque take a string;
+  `bytea` takes a `Uint8Array` only; a date takes a `Date`, a date string or
+  epoch milliseconds, in writes as in filters. A bigint or function inside a
+  JSON value is refused with its path. **Upgrading:** callers the type layer
+  already checks see no change; an untyped caller passing a number to a text
+  column, or a string to a `bytea`, now gets a `CosmoError`.
 
 - **An `undefined` filter value is refused** (B132). A filter used to drop a
   member whose value was `undefined`, so the ordinary request-handler shape

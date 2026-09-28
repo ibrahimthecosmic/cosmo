@@ -59,16 +59,19 @@ import {
   tableKey,
 } from './footprint.ts';
 import { classOf, type GroupRefs, orderRef } from './refs.ts';
+import { extensionOperator, postgis } from './qualify.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
   type CustomExec,
   type Decoder,
   decoderFor,
+  isFloat,
   isNaiveTimestamp,
   type KeySource,
   listDecoder,
   naiveTimestamp,
   nullSafe,
+  numberDecoder,
   type PropPlan,
   type RowPlan,
   type Transport,
@@ -366,7 +369,11 @@ export function valueExpr(
   if (family === 'geometry' || family === 'geography') {
     // `- 'crs'`: PostGIS appends a crs member for non-4326 SRIDs; the typed
     // carrier speaks `srid` instead.
-    return sql`case when ${ref} is null then null else (ST_AsGeoJSON(${ref})::jsonb - 'crs') || jsonb_build_object('srid', ST_SRID(${ref}::geometry)) end`;
+    return sql`case when ${ref} is null then null else (${
+      sql.unsafe(postgis(ctx, 'ST_AsGeoJSON'))
+    }(${ref})::jsonb - 'crs') || jsonb_build_object('srid', ${
+      sql.unsafe(postgis(ctx, 'ST_SRID'))
+    }(${ref}::${sql.unsafe(postgis(ctx, 'geometry'))})) end`;
   }
   // Extensible scalars (specs/extensible-scalars.md): the text form on both
   // transports — to_jsonb would route through a type's own json cast (hstore
@@ -411,6 +418,7 @@ export function valueDecoder(
     family,
     transport,
     `${label} (${column.pgType} in the metadata artifact)`,
+    isFloat(column.pgType),
   );
 }
 
@@ -440,8 +448,12 @@ export function aggregateValue(
   if (block === '_avg' || block === '_sum') {
     return {
       expr: exact ? sql`${expr}::text` : expr,
+      // A plain numeric's is `float8`: on the JSON transport a `NaN` or an
+      // infinity in the column arrives as its string (B141).
       decode: column.decode === 'bigint'
         ? decoderFor('bigint', transport, block)
+        : column.decode === 'number' && transport === 'json'
+        ? numberDecoder(`${scope.model.key}.${block}.${name}`, true)
         : undefined,
       column,
     };
@@ -1693,9 +1705,9 @@ export function buildOrder(
         );
       }
       items.push({
-        expr: sql`${colRef(ctx, scope, prop)} <-> ${
-          ref ?? geoExpr(ctx, column, distanceFrom, fromAt)
-        }`,
+        expr: sql`${colRef(ctx, scope, prop)} ${
+          sql.unsafe(extensionOperator(ctx, 'postgis', '<->'))
+        } ${ref ?? geoExpr(ctx, column, distanceFrom, fromAt)}`,
         dir: plainDirOf(dir, [...at, prop, 'dir']),
       });
     } else if (family === 'vector') {
@@ -2497,7 +2509,7 @@ export function snapshotColumn(ctx: Ctx): Fragment {
   return ctx.sql`pg_current_snapshot()::text as __snap`;
 }
 
-const numberDecoder: Decoder = (value) => Number(value);
+const countDecoder: Decoder = (value) => Number(value);
 
 /** The live-list page slice bounds for a top-level page/pageSize pair (the
  * live wrapper's counterpart of `pageLimits`). */
@@ -2568,7 +2580,7 @@ export function compileLiveList(
   const props: RowPlan['props'] = {
     data: { kind: 'row', alias: 'data', row: core.plan, many: true },
   };
-  if (count) props.count = { kind: 'value', alias: 'n', decode: numberDecoder };
+  if (count) props.count = { kind: 'value', alias: 'n', decode: countDecoder };
   return {
     statement,
     plan: { props, customs: [], internals: [] },

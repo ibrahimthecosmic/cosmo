@@ -279,6 +279,32 @@ empty for one. The pass costs **0.8 ms at 200 tables and 2,400 columns, 74 µs a
 ten tables**, once, against the 0.77 ms the rest of `buildSchema` already cost
 at that size.
 
+### Search-path-independent spellings (B142, built 2026-09-28)
+
+`pgType` is `format_type()` under `pull`'s session path, so a `public` type is
+bare. The compiler cast to it and called PostGIS by bare name, and both resolved
+through the **runtime** session's `search_path`: a role whose path reached a
+same-named enum first (`auth, public`) cast to the wrong type, and an empty path
+found no `payment_status`, `citext` or `ST_AsGeoJSON`.
+
+`pgType` keeps its spelling — it keys `scalars` codecs and `Opaque<'…'>` tags.
+Beside it, `pull` records (read in its own transaction with
+`search_path = pg_catalog`, `introspect.ts#introspectCasts`):
+
+- `ColumnMeta.cast` — the type schema-qualified (`public.payment_status`,
+  `public.vector(3)`, `public.citext[]`), only when it differs from `pgType`;
+- `ColumnMeta.eqSchema` — the schema of the type's own `=` when that is not
+  `pg_catalog` (citext, ltree): equality spells `OPERATOR("public".=)`, since an
+  unqualified `=` under a path without `public` fell back to `text = text`
+  through citext's implicit cast, case-sensitive and silent;
+- `CosmoMetadata.extensions` — `postgis` / `vector` → their schema: `ST_*`
+  calls, `geometry`/`geography` casts and the extension operators (`&&`, `<->`,
+  the pgvector metrics) are qualified by it.
+
+An artifact without them compiles as before (`qualify.ts`). `$verify()` also
+checks that every `cast` resolves (`to_regtype`). Not qualified: `_min` / `_max`
+over an extension type call the aggregate by bare name.
+
 ### Schema verification
 
 ```ts
@@ -362,9 +388,23 @@ statement is neither reported to `onQuery` nor counted in `$metrics()`: both are
 about the statements cosmo compiles for a model (`observability.md`), and the
 live engine's publication checks sit outside them for the same reason.
 
+**Server settings (B140, 2026-09-28).** Two settings the readers depend on are
+not reported by the server on connect: `bytea_output` (cosmo reads `hex`) and
+`extra_float_digits` (cosmo needs 1 or more). The check reads both with
+`current_setting` and reports a wrong value as a `kind: 'setting'` difference
+(`column` names the setting, `model`/`relation` are empty), with the
+`ALTER DATABASE`/`ALTER ROLE` fix. They are never pinned as startup parameters:
+a pooler refuses a parameter it does not track. The two it does track,
+`DateStyle` and `IntervalStyle`, are pinned on every pool cosmo opens (and its
+replication connection); on a caller's instance the server's reported values are
+checked around every statement (`settings.ts`), and a non-ISO `DateStyle` or a
+non-`postgres` `IntervalStyle` refuses it (`docs/deployment.md`).
+
 **Cost.** One statement per check, on the primary (a standby is a copy, and DDL
 reaches one through the same WAL): against the 23-relation e2e fixture it
-returns 124 rows, and the comparison is a walk of the artifact.
+returns 124 rows, and the comparison is a walk of the artifact. The settings
+read, and the `to_regtype` read of the qualified casts (B142), ride beside it in
+parallel.
 
 ## Decisions
 

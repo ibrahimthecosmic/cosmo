@@ -330,6 +330,50 @@ sees every value move by its offset, to the value it wrote. Docs:
 - a CI step that runs that file under `TZ=America/New_York` on Node and on Deno.
   The process zone cannot be changed mid-run portably, so it gets its own step.
 
+### Zone-free date binding (B138, built 2026-09-28)
+
+B107 held on a UTC server only. The driver types every JS `Date` parameter as
+`timestamptz` (oid 1184), so `$n::date`, `$n::timestamp without time zone` and a
+bare `"paid_on" = $n` converted timestamptz → date/timestamp **in the session's
+`TimeZone`**: at −03:30 a `Date` for `2026-07-01T00:00:00Z` stored `2026-06-30`,
+and a filter built from a read value found nothing. An offset-less string took
+the driver's date serializer (`new Date(x)`, the host's zone) — the "string
+half". `in` lists (text literals) never shifted, so `in: [d]` and `eq: d`
+disagreed.
+
+**Contract:** a value for a `date` or naive `timestamp` column (a domain over
+one included) binds as zone-free text typed `text` and cast to the column's type
+(`intake.ts#wallClockParam`): a `Date` (or epoch milliseconds) as its UTC
+fields, `YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS.sss`; a string verbatim — the wall
+clock it spells, Postgres's own reading, host-independent (an offset in it is
+ignored, as Postgres ignores it). Every site: filters (`eq`/`neq`/ordering, the
+cursor anchor and relation filters through them), `in` lists and list literals
+(already text), range bounds and `containsElement`, writes, list
+`push`/`remove`, and `createMany`'s batch arrays. `timestamptz` is unchanged: a
+`Date` there is an instant. A date string's parse check (junk refused) runs in
+the parameter transform, so a statement-cache hit re-checks it. The live index
+keys a string on a `date` column by its leading `YYYY-MM-DD`
+(`footprint.ts#normalizeEq`), which is what Postgres stores.
+
+Pinned by `tests/integration/server_settings_test.ts` (a −03:30 and a +05:45
+server; CI also runs it on a `TZ=America/New_York` host) and
+`tests/unit/family_intake_test.ts`.
+
+### Carriers by family (B139, B144, built 2026-09-28)
+
+The driver's serializers accept anything: the boolean one is
+`x === true ? 't' : 'f'`, so `'true'` bound `false`, and the text one is
+`'' + x`, so `true`, `5n` and a function stored their source text. One check
+(`intake.ts#expectedOf`) serves filters and writes: the numeric families take a
+number, a bigint or a string (Postgres judges the string); the text-carried ones
+(text, interval, time, uuid, enum, an Opaque without a codec) a string; boolean
+`true`/`false`; bytes a `Uint8Array` only; the date family a `Date`, a parseable
+date string or epoch milliseconds. Anything else is a `CosmoError` naming the
+path, never coerced. List elements (`in`, a `scalarList` value, `push`/`remove`)
+are checked per element inside the parameter transform, because the statement
+cache keys a list as one value; a JSON value is walked for bigints and functions
+the same way.
+
 ## Decisions
 
 | Decision              | Choice                                                   | Why                                                                                                                                                                                                               |

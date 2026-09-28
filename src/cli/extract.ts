@@ -430,6 +430,7 @@ class Extractor {
         ...(cached.nondeterministic === true
           ? { nondeterministic: true as const }
           : {}),
+        ...qualifiedOf(cached),
         ...(hasProp(nonNull, '__hidden') ? { hidden: true } : {}),
       },
     };
@@ -834,6 +835,7 @@ class Extractor {
         nullable: cached.nullable,
         auto: cached.auto,
         generated: cached.generated,
+        ...qualifiedOf(cached),
       };
     }
     return {
@@ -979,4 +981,15 @@ function interfaceSymbolOf(type: ts.Type): ts.Symbol | undefined {
     return symbol;
   }
   return undefined;
+}
+
+/** A column's search-path-independent spellings, as `pull` recorded them
+ * (backlog B142): present only where they differ from `pgType`. */
+function qualifiedOf(
+  cached: CacheColumn,
+): Pick<ColumnMeta, 'cast' | 'eqSchema'> {
+  return {
+    ...(cached.cast !== undefined ? { cast: cached.cast } : {}),
+    ...(cached.eqSchema !== undefined ? { eqSchema: cached.eqSchema } : {}),
+  };
 }

@@ -38,6 +38,7 @@ import {
   type Timing,
 } from '../relay/preference.ts';
 import type { Parser } from '../client/wire.ts';
+import { STARTUP_PARAMETERS } from '../client/settings.ts';
 import { type Listener, serve } from '../runtime/serve.ts';
 import { onTerminate } from '../runtime/env.ts';
 
@@ -704,6 +705,9 @@ class Supervisor {
       prepare: false,
       connect_timeout: CONNECT_TIMEOUT,
       connection: {
+        // The walsender prints the stream's values in these formats, and
+        // every connection's parsers read them (B140).
+        ...STARTUP_PARAMETERS,
         application_name: advertise({
           role: 'leader',
           priority: this.priority,
@@ -797,6 +801,7 @@ export async function startRelay(
     max: 1,
     connect_timeout: CONNECT_TIMEOUT,
     connection: {
+      ...STARTUP_PARAMETERS,
       application_name: advertise({
         role: options.ha === true ? 'standby' : 'leader',
         priority,

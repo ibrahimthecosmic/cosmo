@@ -506,6 +506,8 @@ function renderColumn(
       ...(mapped.srid !== undefined ? { srid: mapped.srid } : {}),
       ...(mapped.dims !== undefined ? { dims: mapped.dims } : {}),
       ...(column.nondeterministic === true ? { nondeterministic: true } : {}),
+      ...(column.cast !== undefined ? { cast: column.cast } : {}),
+      ...(column.eqSchema !== undefined ? { eqSchema: column.eqSchema } : {}),
       ...(weights !== undefined && Object.keys(weights).length > 0
         ? { sources: Object.keys(weights), weights }
         : {}),
