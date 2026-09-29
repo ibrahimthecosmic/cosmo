@@ -10,6 +10,592 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## The first hour, hostile names and request-shaped cost, schema scale (assessment 2026-09-29, fifth round)
+
+B151 emptied the list, so this round ran three lenses at what every earlier
+round held constant. Nobody had followed the docs from zero, as a newcomer
+would, and run what they say. The fourth round's canary covered the query API's
+strings, but not the text cosmo _generates_ from a database or builds from
+metadata. And the large-schema lens (2026-09-18) stopped at 200 tables, before
+column refs and relation aggregates grew the type layer. The probes live in the
+git-excluded `probe/round5/` (`onboarding/`, `hostile/`, `scale/`) until these
+items land. The scratch databases on 5433 are `cosmo_probe_onb_{app,deno,blog}`
+and `cosmo_probe_scale_*` (h50, h200, h500, h1000, wide, web, enums, i18n,
+schemas, el6, el24, el96, be20, be50, be100). The hostile lens dropped its own.
+No replication slots are left. Each item carries its own repro.
+
+1. **The first hour, from the docs alone.** An 8-table app (hasMany, belongsTo,
+   hasOne, many-to-many through a join table, two enums, jsonb, timestamptz)
+   installed from GitHub `#v0.13.0` on Node 26 with pnpm 11 and TypeScript 7. A
+   2-table app on upstream Deno 2.9.7. Each step was done as the guides say and
+   timed: migrate, pull, generate, reads, writes, `$transaction`, seed,
+   subscription-setup, live, errors and the deployment checklist. Then the
+   common mistakes: bad URL, `wal_level=replica` (a throwaway `postgres:18`), no
+   publication, a role without REPLICATION, a stale artifact, a model left out
+   of `Models`, a wrong import path, npm without pnpm, CommonJS, Node 24. Last,
+   the checked `ts` blocks of eleven guides extracted and _run_ against a copy
+   of examples/blog. Filed **B153**, **B160**, **B162**, **B163**, **B164**,
+   **B165** and part of **B168**.
+2. **Hostile input, where the canary never went.** Database names, enum labels
+   and constraint names carrying `\`, `'`, `.`, newlines, `*/`, `${`, keywords
+   and 63-byte truncations, taken through pull → `deno check` → generate →
+   client. Identifiers built from config and metadata: publications, slots, the
+   ledger, migration file names, tenant-key indexes. The `$sql` / `$raw` /
+   `CustomSql` surface, including forged templates. LIKE wildcards. Parameter
+   values and the DSN password in errors, hooks and CLI output. The cost of
+   request-shaped input: distinct shapes against the statement cache, include
+   depth, `in` lists of large strings, 2,000 subscriptions from one caller.
+   Filed **B152**, **B156**, **B157**, **B158**, **B159**, **B161**, **B166**,
+   **B167** and part of **B168**. The code-injection path in B152 is argued from
+   the verified escaping defect; no working payload was built.
+3. **Schema scale.** `bench/types.ts` and pulled hub-shaped schemas at 50, 200,
+   500 and 1,000 tables (h1000 has 14,502 columns and 1,999 FKs). Also a
+   1,600-column table, a 301-model chain-and-join web, 200 enums, 50 translated
+   models, and five schemas with homonym tables. Measured tsc instantiations and
+   check time for a 21-query consumer, both through the source and through the
+   Node build. Timed every CLI command and measured the runtime at 50 tables.
+   Filed **B154** and **B155**.
+
+What holds: the install over SSH with the documented workspace settings (40 s
+cold), and every step of the schema pipeline as documented. pnpm's errors name
+the fix when a setting is missing. Missing- and wrong-URL messages are clear,
+and so are the typed errors' fields, `$verify` and `?prepare=false`. A
+least-privileged role reads, writes and seeds. The Deno app runs end to end on
+upstream Deno, and a package.json without `"type"` works. The README's,
+querying's, migrations', typing's, testing's and seeding's snippets run. In
+generated code, property positions quote correctly (`'col\'q'`, `'c*/d'`,
+`'tpl${x}'`, U+2028). Type positions sanitize, `*/` in comments becomes `*\/`,
+keywords and `Object.prototype` names work as tables and columns, and the JSON
+outputs are always right. Publication, slot, ledger and migration names are
+validated or bound. Every raw-SQL interpolation binds, including `String.raw`,
+nested fragments and `apply`. A strings object forged from pure JSON is refused,
+and so is `$sql` from JSON. `contains`/`startsWith`/`endsWith` escape `%`, `_`
+and `\`. `$metrics()` holds no values. 2,000 distinct 10 KB strings in `in` bind
+as one array (205 ms). 2,000 subscriptions from one caller cost 21 MB and drop
+their slot on disconnect. At scale, `pull` is linear (2.1 s at 1,000),
+`subscription-setup` and a no-op `migrate` are flat (0.3–0.5 s), and output
+sizes are linear (the artifact is 3.8 MB at 1,000). `createClient` stays at ~710
+instantiations per table (B75 holds). The hub include is 6.7K at 1,000 (B74
+holds). The 5M cap was never hit: the largest statement was 2.06M, B155's.
+
+Seen and not filed: errors carrying values in `cause`/`detail`/
+`DataError.message` is decided (`specs/errors.md:54`). B167 is only the docs
+gap. `like`/`iLike`/`similarTo` taking patterns is decided
+(`docs/column-references.md:282`). A template forged with `Object.assign` in app
+code runs as SQL, which is postgres.js semantics, and JSON alone can't build
+one. `Numeric<bigint>` for int8 is by design (B164 is only its docs). `migrate`
+exiting 0 on a stale artifact is documented. npm's `cosmo@1.0.0` name is a
+naming decision; B160 is the doc hazard. `pnpm init` (pnpm 11) writing a
+`devEngines` range it then rejects is a pnpm bug. The local `deno` (flow)
+hanging on the Deno app, where upstream runs it in 1.4 s, is flow's problem.
+
+Not covered, for a later round:
+
+- Onboarding: the i18n, custom-column, soft-delete and Hidden guides on a fresh
+  schema, and running the remaining ~20 guides' snippets
+  (`probe/round5/onboarding/extract.mjs`). Also the `--watch` recipes, Bun, and
+  a real PgBouncer.
+- Hostile: hostile names in translation tables, soft-delete columns, views and
+  partitions (likely B157). Values in relay logs, `seed`/`migrate` failure
+  output and live `error` events. Many distinct live shapes, the read cache
+  under distinct shapes, and `select` depth alone.
+- Scale: the runtime, artifact import, the live engine and the relay past 50
+  tables (`probe/round5/scale/rt.ts`, `live.ts`). tsserver past 50 (`tss.ts`),
+  cold `deno check`, and anything past 1,000 tables.
+
+### B152 — generated TS puts database text inside string literals unescaped: an enum label with `\` gets the wrong type, and a quote in a table or constraint name breaks the base file
+
+- **What a user hits:** with
+  `CREATE TYPE mood AS ENUM ('plain','back\slash','tab\there','trail\')`, `pull`
+  writes `| 'back\slash'`, which TS reads as `'backslash'`, and `| 'tab\there'`,
+  which it reads with a TAB. The type accepts `'backslash'`, which Postgres
+  refuses with `invalid input value for enum mood: "backslash"
+  (22P02)`, and
+  rejects the real label. `'trail\'` gives
+  `TS1002: Unterminated
+  string literal`, and so does a newline in a label.
+  Positions that don't escape at all:
+  - A table named `"q't"` gives `(table: never): 'public.q't';`.
+  - `CONSTRAINT "uq'label" UNIQUE (a,b)` gives `Unique<…, 'uq'label'>`.
+  - An FK column `"own'er_id"` gives `HasMany<PetsBase, 'Own'er'>`.
+  - A schema `"sch'ema"` gives `'sch'ema.things'`.
+
+  Each fails `deno check` with `SyntaxError: Expected ';'`, and `pull` reports
+  success.
+- **Why it matters beyond cosmetics:** a `\` in a label undoes the `'` → `\'`
+  escape and closes the literal early. The rest of the label is then read as
+  module source. The base file is only ever `import type`d, and `generate`
+  refuses a base file that doesn't check. But `src/cli/classes.ts:105` renders
+  the `--classes` module (which the app _imports at runtime_) with the same
+  `renderEnumType`, in the same top-level `export type` position. So a label
+  that parses in one parses in the other. That matters when the database owner
+  isn't the app developer (a shared or third-party database). Labels are capped
+  at 63 bytes.
+- **Where:** `src/cli/emit.ts:640` (`renderEnumType` escapes `'` only). The
+  unescaped sites are `emit.ts:294` (table brand), `:483` (unique label) and
+  `:531` (`quote()` and `'${rel.reverseProp}'`). `naming.ts:33` (`propertyName`)
+  escapes `\` and `'` but not newlines. B51 fixed property and type positions
+  only.
+- **Candidate fix:** one `stringLiteral()` helper in `src/cli/naming.ts` that
+  escapes `\`, `'`, CR/LF, U+2028/2029 and other control characters (or
+  `JSON.stringify` re-quoted). Use it at every emit site that puts database text
+  in quotes, `propertyName` included. Pins: `tests/unit/naming_test.ts`, and a
+  `shapes_test.ts` enum carrying `\`, `\'`, a trailing `\` and a newline, plus a
+  quoted table, constraint and FK column. Take them through
+  `generate
+  --classes` and import the module.
+- **Repro:** `probe/round5/hostile/gen*.sql` and the matching `gen*/` projects.
+
+### B153 — a live query whose setup fails is silent without an `error` listener, `subscription-setup` succeeds on `wal_level=replica`, and a role without REPLICATION says "reconnecting"
+
+- **What a user hits:**
+  - After `DROP PUBLICATION cosmo`, or on a `wal_level=replica` server, a live
+    query with only `on('data')` (exactly the README's snippet,
+    `README.md:106-110`, and `docs/querying.md:389`) gets one `data` and then
+    nothing. The process exits 0, and `$metrics().live` shows
+    `transactions: 0 … outages: 0`. Writes through the _same_ client still
+    refresh (`marks: 1`), so a one-process dev test looks fine while a deploy
+    gets no cross-instance updates. `docs/live-queries.md:44-45` says the client
+    "fails with the exact command to run", which is only true with an `error`
+    listener.
+  - On `wal_level=replica`, `subscription-setup` prints
+    `created publication
+    "cosmo" for 7 model tables` and exits 0. psql
+    running the same statement warns
+    `"wal_level" is insufficient to publish logical changes`; cosmo drops the
+    warning. The runtime error is the raw
+    `logical decoding requires
+    "wal_level" >= "logical"`, once, with no
+    hint. `docs/deployment.md` never mentions `wal_level`,
+    `max_replication_slots` or `max_wal_senders`.
+  - A role with DML grants only gets `permission denied to start WAL sender`,
+    then
+    `cosmo: replication stream lost (…) — reconnecting; live results lag
+    until the stream is back`.
+    That is a permanent condition, and `docs/live-queries.md:460-462` promises
+    setup failures are "actionable … not retried".
+- **Where:** `src/client/subscription.ts:915,964` emit `error` on a tseep
+  emitter, which drops an unlistened event. `src/cli/subscription.ts` has no
+  `onnotice` and no `SHOW wal_level`. The walsender's 42501 takes the
+  stream-lost path.
+- **Candidate fix:**
+  - An unlistened `error` on a live surface is printed once per subscription
+    (the `console.error` path the engine already uses for other diagnostics), or
+    thrown as Node's EventEmitter does. Decide which. Also count setup failures
+    in `$metrics().live`.
+  - `subscription-setup` and the migrate hand-off check `SHOW wal_level` and
+    relay server NOTICE/WARNING lines. The runtime's message names the setting
+    (a restart setting; `rds.logical_replication` on RDS).
+  - 42501 from the walsender is a setup failure: name `ALTER ROLE … REPLICATION`
+    and the relay, and don't retry.
+  - Docs: add `on('error')` to the README and querying snippets, and a
+    live-queries section in `deployment.md`.
+- **Repro:** `probe/round5/onboarding/walcopy/src/live2.ts`, `live3.ts`. The
+  replica server is
+  `docker run -d --name cosmo-probe-onb -p
+  127.0.0.1:5461:5432 -e POSTGRES_PASSWORD=postgres postgres:18`.
+
+### B154 — type-checking grows quadratically with the table count: a 1,000-table project takes 31–56 s, and `generate` / `migrate` take 33 s, invisible to the instantiation gate
+
+- **What a user feels:** check time on the Node build (tsc 5.9) for the base
+  file alone, plus `createClient`, plus a 21-query consumer on small models:
+
+  | tables | base file | + createClient | + 21 queries | instantiations |
+  | ------ | --------- | -------------- | ------------ | -------------- |
+  | 50     | 0.79 s    | 1.43 s         | 2.68 s       | 345K           |
+  | 200    | 2.33 s    | 2.79 s         | 7.30 s       | 609K           |
+  | 500    | 7.90 s    | 12.30 s        | 13.46 s      | 1.14M          |
+  | 1000   | 31.2 s    | 31.6 s         | 35.1 s       | 2.01M          |
+
+  Through the source import (the Deno path) the 1,000-table consumer takes 56 s.
+  Instantiations stay linear while time goes quadratic, so `bench:types` never
+  notices; its ungated `registry` step shows the same curve (4.9 / 7.2 / 15.9 /
+  33.2 s). `cosmo generate` is 2.2 / 4.2 / 12.7 / 33.1 s, and every `migrate`
+  that applies a file costs the same (33 s at 1,000), because 9.7 of 13 s at 500
+  tables is `getSemanticDiagnostics(base)` (`extract.ts:82`, B71's gate), which
+  is this cost again. The editor's first completion inside `where:` took 4.3 s
+  at 50 tables and wasn't measured larger. At 1,000 it very likely stalls for
+  tens of seconds.
+- **Where:** a CPU profile of `generate --check` at 500 tables:
+  `checkTypeArgumentConstraints → getTypeOfMappedSymbol → isTypeAssignableTo`,
+  with self time in `getUnionOrIntersectionProperty`. The mapped types are
+  `KeyOfType` / `KeyNotOfType` (`src/types/core.ts:536/543`), behind `ScalarKey`
+  and `RelationKey`. Each `BelongsTo` into the hub is a distinct
+  `Hub & BelongsToTag<…>`. Testing it `extends Scalar` resolves all N of the
+  hub's members, so N tables pay N each. The relation wrappers' constraints
+  (`core.ts:458–495`) ask first, and `createClient` asks again through
+  `ModelsCombined` / `ScalarsOption`.
+- **Candidate fix (tried on a scratch copy; the type suite passes):** in both
+  selectors, test `[Obj[Key]] extends [never]`, then
+  `[Obj[Key]] extends [RelationBrand]`, before the structural test.
+  `RelationBrand` is a _non-generic_ union of the five tag discriminants
+  (`__hasOne`, `__hasMany`, `__oneThrough`, `__manyThrough`, `__belongsTo`).
+  Using `RelationTag` makes the tags' defaults circular (TS2315, 509 errors).
+  Every `KeyOfType` call site selects a column kind, so no answer changes.
+  Measured: the base file goes 31.2 → 6.0 s and v2 35.1 → 13.4 s at 1,000 (2–5×
+  faster at every size), while instantiations go _up_ 7–40 % (2.01M → 2.22M). So
+  `bench/types.ts` needs a time- or relation-count-based gate for the registry
+  step, and its ceilings re-baselined. Pins: a `type-tests.ts` case, and a
+  `bench:types` step that would have caught this. Also consider caching
+  `generate --check`'s base-file verdict by hash in `migrate`.
+- **Repro:** `probe/round5/scale/tscn.sh h1000 models.base.ts` (schemas in
+  `scale/sql/`, generator `scale/gen.ts`). The candidate is
+  `scale/candidate-keyoftype.diff`.
+
+### B155 — `createClient` costs ~210 instantiations per label of each distinct enum: 100 enums of 96 labels is one 2.06M-instantiation statement, 34 s and 1.8 GB
+
+- **What a user feels:**
+
+  | schema (Node build)             | createClient adds | check  | tsc memory |
+  | ------------------------------- | ----------------- | ------ | ---------- |
+  | h50                             | 53K               | 1.4 s  | 152 MB     |
+  | 100 enums × 6 labels            | 163K              | 3.0 s  | 272 MB     |
+  | 100 enums × 24                  | 543K              | 8.4 s  | 714 MB     |
+  | 200 enums × 12                  | 567K              | 12.3 s | 686 MB     |
+  | 100 enums × 96                  | 2.06M             | 33.9 s | 1.83 GB    |
+  | one 250-label enum, 100 columns | 149K              | 2.6 s  | 246 MB     |
+
+  The cost is linear in labels summed over _distinct_ enum types. One shared
+  enum costs nothing extra. By extrapolation (not run), ~24,000 distinct labels
+  would put one statement past the 5M cap (TS2589). With queries, el96 reached
+  3.21M and 39 s.
+- **Where:** all of it is `ScalarsOption` (`src/types/client.ts:985`). Inside
+  it, `OpaqueKey` (`client.ts:933`) computes
+  `Unwrap<NonNullable<col>, OpaqueTag>`, which on `Enum<E>` distributes over
+  every label through the ~20-branch `Unwrap` chain (`core.ts:722`). In el24 the
+  `ModelsCombined` constraint adds 10K and `ScalarsOption` 543K.
+- **Candidate fix (not yet verified):** a non-distributive guard
+  `[NonNullable<Model[Key]>] extends [EnumTag] ? never : …` before the `Unwrap`.
+  B75's objection to asking the tag directly (every wrapper would need to be an
+  intersection) doesn't apply to a guard that only skips enums. Pin a
+  `bench/types.ts` step with many distinct enums.
+- **Repro:** `probe/round5/scale/tscn.sh el96 v1.ts`. `tscn.sh el24 pb.ts`
+  isolates the cost.
+
+### B156 — a connection URL with a malformed port is printed in full, password included, by the CLI and by `createClient`
+
+- **What a user hits:**
+  `cosmo pull --url 'postgres://postgres:PWSECRET@127.0.0.1:notaport/x'` prints
+  `cosmo: TypeError: Invalid URL: 'postgres://postgres:PWSECRET@127.0.0.1:notaport/x'`.
+  The same happens when the URL comes from `$DATABASE_URL`, and
+  `createClient({ connection: '…:bad/x' })` throws a `TypeError` whose
+  `.message` holds the password. That lands in CI logs and crash reports.
+  `specs/cli.md:102–109` and `docs/errors.md:405–410` (B72) promise the URL is
+  never repeated. Refused connections, DNS failures, a wrong password,
+  `mysql://` and a `%zz` escape all hold.
+- **Where:** `src/client/options.ts:177` (`connectionUrlMiss`) and
+  `src/cli/config.ts` (`connectionUrl`) check only the scheme. The driver's
+  `new URL()` then throws with the whole string, and `src/cli/main.ts:394–397`
+  (`report`) prints any codeless error as `cosmo: ${String(error)}`.
+- **Candidate fix:** in both checks, parse the URL the way the driver does (or
+  wrap the `postgres()` construction), and refuse by source name ("the `--url`
+  flag" / "`DATABASE_URL`") without the text. As a backstop, `report` never
+  echoes a codeless message containing `://`. Pins:
+  `tests/integration/config_test.ts` and the options unit test.
+- **Repro:** `probe/round5/hostile/q/conn.ts`.
+
+### B157 — a `.` in a table, column or schema name is quoted as two identifiers: the model can't be read or written, and one such table stops `subscription-setup` for every table
+
+- **What a user hits:** with
+  `CREATE TABLE "v1.2" (id int PRIMARY KEY, "a.b"
+  text)` and
+  `plain("x.y" int REFERENCES "v1.2")`, pull and generate succeed and the entry
+  type-checks. Then:
+  - `v12.findMany` fails with
+    `cross-database references are not implemented:
+    "public.v1.2"`; the SQL
+    is `from "public"."v1"."2"`.
+  - `plain.findMany` fails with `syntax error at or near "."`; the SQL is
+    `"t0"."x"."y" as "x"."y"`.
+  - `subscription-setup` fails with the same `0A000`, and no publication is
+    created at all.
+- **Where:** cosmo quotes single names with the driver's `sql(name)`, and
+  postgres.js's `escapeIdentifier` (`node_modules/postgres/src/types.js:216`)
+  turns `.` into `"."`. The call sites are across `compile.ts`, `mutate.ts`,
+  `where.ts`, `agg.ts` and `cli/subscription.ts:155/182/190`.
+  `specs/column-refs.md:189` assumes property names have no dot, but pull's
+  camelCase keeps one.
+- **Candidate fix:** a cosmo identifier helper for single names
+  (`sql.unsafe(quoteIdent(name))`, reusing `client/qualify.ts:49`), and
+  `ident(schema).ident(table)` for qualified ones. Every `sql(<metadata name>)`
+  moves to it. Pins: a dotted table, column and FK in `shapes_test.ts`, and
+  `subscription_test.ts`.
+- **Repro:** `probe/round5/hostile/d*.sql`, `d/`.
+
+### B158 — request-shaped queries mint unbounded prepared statements: ~45 KB of client heap and ~33 KB of server memory per distinct shape, per connection
+
+- **What a user hits:** an app that passes request JSON through as a query (a
+  filter UI, a GraphQL layer) makes a new statement for every distinct `OR`
+  width, nesting, and `select`/`include`/`orderBy` key set. On one connection:
+
+  | shapes | heap after GC (cache on) | heap after GC (cache off) | `prepare: false` |
+  | ------ | ------------------------ | ------------------------- | ---------------- |
+  | 2,000  | 402 MB                   | 105 MB                    | 11 MB            |
+  | 4,000  | 493 MB                   | 196 MB                    | 11 MB            |
+
+  At 4,000 shapes:
+  `cosmoCacheSize: 512, serverPrepared: 4003, backendMemMB:
+  132, rssMB: 1446`.
+  It stays until the driver's `max_lifetime` (30–60 min) retires the connection,
+  and it multiplies by the pool size. The 512-entry statement cache is bounded
+  by count, not bytes, and held ~350 MB here (~600 KB per heavy entry).
+- **Where:** the driver's per-connection `statements` map
+  (`../postgres/src/connection.js:86,690`) never evicts. Every cosmo dispatch is
+  prepared (`src/client/cache.ts:514–621`), and the LRU caps entries
+  (`cache.ts:500–535,680`).
+- **Candidate fix, to decide between:**
+  - a byte bound on the statement cache;
+  - unprepared dispatch until a shape is seen N times (postgres.js takes
+    `prepare` per query);
+  - an evict / `DEALLOCATE` hook in the fork, tied to cosmo's LRU eviction.
+
+  Also document it in `docs/deployment.md` and `specs/statement-cache.md`,
+  together with B159's caps.
+- **Repro:** `probe/round5/hostile/q/shapes*.ts`.
+
+### B159 — `include` / `select` depth has no cap: a 2.2 MB request costs 8 s of synchronous compile and 3.3 GB before it is refused
+
+- **What a user hits:** on 50 owners, 2k posts, 20k comments and 4k tags, with
+  every relation included at each level and `_count` everywhere:
+
+  | depth | compile  | SQL     | params  | outcome                                        |
+  | ----- | -------- | ------- | ------- | ---------------------------------------------- |
+  | 3     | 3 ms     | 7 KB    | 86      | Postgres 5.1 s                                 |
+  | 4     | 3 ms     | 15 KB   | 202     | Postgres 29.4 s                                |
+  | 12    | 1,461 ms | 8.8 MB  | 105,080 | refused after 2.1 s (`binds more than 65,534`) |
+  | 14    | 8,105 ms | 42.6 MB | 494,818 | RSS 3,306 MB (a 2,270 KB request)              |
+
+  The compile blocks the event loop. A to-many include has no row cap either: 50
+  owners returned all 20,000 comments. `AbortSignal.timeout` does stop the
+  Postgres side.
+- **Where:** `MAX_FILTER_DEPTH` (`src/client/context.ts:862`, B136) covers
+  filters only. The parameter limit is checked only after the whole statement is
+  built.
+- **Candidate fix:** an include/select depth cap beside `MAX_FILTER_DEPTH`,
+  refused with a named `CosmoError`. A running parameter count that refuses at
+  65,534 during compile. And a guide section, "taking request JSON", listing
+  what an app must cap (include depth and width, `pageSize`, a `signal` timeout,
+  subscriptions per caller, B158's shapes).
+- **Repro:** `probe/round5/hostile/q/cost*.ts`.
+
+### B160 — `npx cosmo` / `deno run -A npm:cosmo` fetch an unrelated public npm package when the local install is missing
+
+- **What a user hits:** after a failed or skipped install, `npx cosmo --help`
+  says `npm error could not determine executable to run`. On Deno,
+  `deno
+  install` warns `Not implemented scheme 'github'` and exits 0, and then
+  `deno run -A npm:cosmo` downloads `registry.npmjs.org/cosmo/-/cosmo-1.0.0.tgz`
+  (a 2022 package by another maintainer). It fails today only because that
+  package has no bin. If it ever gains one, the README's `-A` line runs
+  third-party code with every permission.
+- **Where:** `README.md:198-229`, `docs/live-queries.md:30`.
+- **Candidate fix:** docs use `pnpm exec cosmo` (as examples/blog's README
+  already does) and, on Deno, a `deno.json` task running
+  `./node_modules/cosmo/dist/cli/main.js`. Say that `deno install` can't fetch
+  `github:` dependencies, so pnpm does the install. Longer term, publish under
+  an owned scope or reserve the name; that's the user's call.
+
+### B161 — a `$sql` / `orderBy.$sql` / `CustomSql` builder that returns a plain string type-checks and is bound as a value: `false` in a `where`, every row under `NOT`
+
+- **What a user hits:** a forgotten `sql` tag, `$sql: (col) => \`${col('name')}
+  = ${term}\``, passes `deno check`. It
+  compiles to `where ($1)`with`["[object Promise] =
+  alpha"]`and returns 0
+  rows (the driver serializes a boolean parameter as`x
+  === true ? 't' :
+  'f'`).
+  Under`NOT`it matches 6 of 6 rows, so a`deleteMany`written that way
+  removes every row. An`orderBy`builder returning a string sorts by`($1)`without error.`orderBy:
+  { $sql: { expr: 'x' } }`throws the raw`TypeError: entry.expr is not a
+  function`(in`groupBy`too). A`CustomSql` resolver returning a string fails with
+  a misleading "the column's type changed" message with an empty type slot.
+- **Where:** `src/types/inputs.ts:110–113`, where `RawFragment` returns
+  `unknown` (as `specs/raw-sql.md:80,107` specifies). `src/client/where.ts:1383`
+  wraps whatever comes back, and `compile.ts:1585` calls `entry.expr` unchecked.
+- **Candidate fix:** refuse a non-fragment result with a `CosmoError` at
+  `where.ts:1383`, `compile.ts:1585`, the agg path, `custom.ts` and `$raw`, and
+  check that `expr` is a function. Type the builder's return as the driver's
+  fragment type, with a `@ts-expect-error` pin in `type-tests.ts` and an update
+  to `specs/raw-sql.md`.
+- **Repro:** `probe/round5/hostile/q/raw*.ts`.
+
+### B162 — a table missing from `Models`, or a stale artifact, reads as `undefined` and `unknown relation`, and nothing says "register it" or "run `cosmo generate`"
+
+- **What a user hits:**
+  - After a migration adds `attachments`, `pull` appends an `Attachment` stub
+    ("register each in `Models`"), but the migrate hand-off prints
+    `generate
+    --check … is current`. `generate` prints `7 models` for 8
+    tables, and `task.findMany({ include: { Attachments: true } })` passes tsc
+    and throws `cosmo: unknown relation task.Attachments`. A partial
+    registration fails the same way.
+  - After a column is added and `generate` skipped (migrate did say "stale"),
+    `findOne` returns `priority === undefined` for a field typed `number`. A
+    write or filter says `cosmo: unknown column task.priority`, and a model the
+    artifact lacks gives the raw
+    `TypeError: Cannot read properties of undefined
+    (reading 'findMany')`.
+- **Where:** `src/cli/generate.ts` (no check of relation targets against
+  `Models`), `src/client/mod.ts` (plain-object model accessors), and
+  `src/client/schema.ts:385` (the `unknown column` message). B1's fallback and
+  B133 are the by-design type-level cases; B62 covers the opposite drift.
+- **Candidate fix:** `generate` warns about each relation whose target model
+  isn't registered, and names the `Models` line to add. The migrate hand-off
+  counts unregistered pulled tables. The client's model accessor is a proxy that
+  throws "no model 'task' in the metadata artifact — re-run cosmo generate".
+  `unknown column` / `unknown relation` add the same hint when the base cache
+  knows the name.
+- **Repro:** `probe/round5/onboarding/app` (the attachments migration).
+
+### B163 — `docs/deployment.md`'s own-driver snippet can't be followed as written
+
+- **What a user hits:** `import postgres from 'postgres'`
+  (`deployment.md:39-67`) fails with TS2307 and `ERR_MODULE_NOT_FOUND`, because
+  pnpm doesn't hoist the fork, a transitive dependency. The obvious fix,
+  `pnpm add postgres`, installs upstream 3.4.9. tsc then gives 40 lines of
+  `Sql<{}> not assignable to Sql<{}>`, and with the types forced a live query
+  emits `Cannot read properties of undefined (reading 'resumed')`. With the fork
+  added directly and the snippet's exact options, the live query errors
+  `…configured with publications: "alltables" — construct it with
+  publications: 'cosmo'`,
+  and the snippet has no `publications`.
+- **Candidate fix:** docs show
+  `pnpm add
+  postgres@github:ibrahimthecosmic/postgres#v3.8.5` and add
+  `publications: 'cosmo'`. `createClient` detects a driver instance that isn't
+  the fork (no `subscribe('transaction')`) and throws, naming the fork.
+- **Repro:** `probe/round5/onboarding/own`.
+
+### B164 — no from-zero guide, and the install and toolchain facts a newcomer needs are unwritten
+
+- **What a user hits:**
+  - `docs/README.md:5-6` points to "the schema round trip" in the README, which
+    has no walkthrough.
+  - Nothing says to hand-write `cosmo.json` (`cosmo init` gives unknown
+    command), to create the schema through `migrate`, or that `generate` and
+    `subscription-setup` follow the first migrate.
+  - Nothing says which devDependencies and tsconfig to use. TypeScript 7
+    (today's `latest`) needs `"types": ["node"]`, or it gives
+    `TS2591 Cannot find name
+    'node:process'`. `deno check` with
+    `nodeModulesDir: manual` needs `@types/node` in package.json.
+  - Install paths: npm without pnpm on PATH fails with
+    `git dep preparation
+    failed … pnpm: not found`, because `prepare` is
+    `pnpm run build`. `require('cosmo')` gives `ERR_PACKAGE_PATH_NOT_EXPORTED`,
+    and ESM-only is never stated. Node 24 works unannounced, though the floor
+    is 26.
+  - `bigserial` ids become `bigint`: `JSON.stringify(rows)` throws, and
+    `where: {
+    id: Number(param) }` is a long TS2322. Every guide's schema
+    uses `serial`, and only `postgres-types.md:512` says so.
+- **Candidate fix:** a `docs/getting-started.md` (~60 lines, following this
+  run), listed first in `docs/README.md`. A README table of devDependencies and
+  a known-good tsconfig. State ESM-only, the npm-needs-pnpm fact (or `prepare`
+  as plain `tsc`), and "tested on 26; 24 works" (not a proposal to drop
+  anything). A "bigint ids" note in querying.md. Consider a `default` export
+  condition for `require(esm)` (unverified).
+- **Repro:** `probe/round5/onboarding/{app,npmapp,nopnpm-bin,cjs,n24,tsinit}`.
+
+### B165 — nested-write shapes differ by relation kind, only HasMany's is shown, and many-to-many arrives as `<Target>Via<Join>`, which the docs say is hand-declared
+
+- **What a user hits:**
+  - `docs/querying.md:469-525` shows only HasMany's `create: { data: [...] }`.
+    To-one takes the bare payload: `Profile: { create: { data: { bio } } }`
+    fails tsc with the opaque
+    `… & UnknownQueryKey. Property ''unknown query
+    key'' is missing`, and on
+    Node throws `unknown column profile.data`.
+  - The through create, `create: { data: [{ relation: {…}, join? }] }`, is
+    written nowhere in docs/ or specs/. Its runtime message is good.
+  - `docs/schema-workflow.md:217-223` implies pull emits only
+    BelongsTo/HasOne/HasMany. But `src/cli/relations.ts:209-212` always emits
+    `LabelsViaTaskLabels` for a join table.
+  - Renaming it with `extends Omit<TasksBase,'LabelsViaTaskLabels'>` gives the
+    misleading `Models entry 'task' does not extend a pulled base interface`.
+    What works (undocumented) is a second `Labels: HasManyThrough<…>` beside the
+    pulled one.
+- **Candidate fix:** a table in querying.md with each relation kind's create,
+  connect and update shapes. The unknown-key diagnostic names the key. Document
+  the Via rule and the alias recipe in schema-workflow.md, and consider emitting
+  the plain name when it's uncontested. `generate` says Omit on a relation isn't
+  supported.
+- **Repro:** `probe/round5/onboarding/app/src`.
+
+### B166 — no escaped case-insensitive substring match, and the Prisma guide maps `mode: 'insensitive'` to raw `iLike`
+
+- **What a user hits:** `contains: '%'` correctly matches only `100%`. But
+  `docs/from-prisma.md:97,110` maps Prisma's `contains` + `mode: 'insensitive'`
+  to `iLike: '%x%'`, where a `%` or `_` from a request matches every row. Prisma
+  escapes this case, so a migrating app keeps its call shape and silently loses
+  the escaping.
+- **Where:** `src/client/where.ts:469–513` (only `contains`/`startsWith`/
+  `endsWith` get `likeEscape`, line 277). `mode` is refused.
+- **Candidate fix:** add `iContains`/`iStartsWith`/`iEndsWith` (or accept
+  `mode: 'insensitive'`), compiled to `ilike` with `likeEscape`, in both the
+  type layer and the live matcher. Or export `escapeLike`. Correct the Prisma
+  guide and `querying.md`, and say plainly that `like`/`iLike`/`similarTo` take
+  patterns.
+- **Repro:** `probe/round5/hostile/q/ops.ts`.
+
+### B167 — the guides never say that errors and hook events carry row values, and the observability example logs the whole error object
+
+- **What a user hits:** a check violation printed with `console.error(err)`
+  shows `Failing row contains (56, c@x, SECRETVAL-pw…)`: every column, not only
+  the constrained one. A unique violation's `JSON.stringify(err)` includes
+  `cause.detail: "Key (email)=(SECRETVAL) already exists."`, and a `DataError`
+  has the value in `.message` and `.stack`. 6 of 7 failing hook events carry it
+  in `params` (documented). `docs/observability.md` shows
+  `console.error(…, event.error)`.
+- **Decided already:** values are user data kept in `cause`
+  (`specs/errors.md:54,291`). This item is only the docs and the example.
+- **Candidate fix:** a "what errors and events contain" section in
+  `docs/errors.md` and `docs/observability.md`, and the example logs
+  `message`/`code`. Optionally, `DatabaseError#toJSON` drops `cause.detail`.
+- **Repro:** `probe/round5/hostile/q/leak*.ts`.
+
+### B168 — small things found at the edges
+
+- **`--tenant-key` on a 63-byte table name** fails with
+  `relation "zzz…"
+  already exists (42P07)`: the index name `${table}_cosmo_ri`
+  (`src/cli/subscription.ts:506`) truncates to the table's own name. Postgres's
+  truncation NOTICE is dumped as a raw object (the CLI pool has no `onnotice`),
+  and the "skipped" hint is unquoted SQL (`ALTER TABLE public.Mixed Case …`).
+  Fix: shorten the index name to 63 bytes with a short hash, set `onnotice`, and
+  quote the hint.
+- **The entry scaffold writes duplicate `Models` keys:** tables `"foo bar"`,
+  `foo_bar`, `"fooBar"` and `"FooBar"` give four `fooBar:` keys (`TS2300` ×4),
+  because `renderEntryScaffold` camelCases after `entryNames` deduped. `--split`
+  writes `Foobar.ts` and `FooBar.ts` for `foobar` + `foo_bar`, which collide on
+  macOS and Windows. Fix: dedupe after camelCasing, and on lowercased file
+  names.
+- **`generate` hides an unresolved import:**
+  `import type {…} from
+  'cosmo/types'` (a wrong subpath) gives
+  `Models entry 'user' has no
+  withRelations slot (use ModelEntry<Model>)`,
+  because the extractor runs before semantic diagnostics
+  (`src/cli/extract.ts:56-83`). Fix: report TS2307/TS2792 first.
+- **A 1,600-column table** costs ~117K instantiations per query (against ~12K on
+  a small model). It's linear, and every CLI command handles it. A note in
+  `docs/typing.md`, not a fix.
+- **Doc nits:**
+  - Every guide preamble imports `./custom.ts`, so a copied preamble gives
+    TS2307 on a schema without custom columns. Show the minimal
+    `createClient<Models>({ connection, metadata })`.
+  - `querying.md:518`: the "BelongsTo/HasOne bare payload" comment sits over a
+    HasMany update.
+  - `querying.md:456`: indexes `perAuthor[0]` under "a group always has rows",
+    and it threw on the blog seed.
+  - `seeding.md:132`: the bare seed function fails strict mode (TS7006).
+  - `$verify()`'s headline says "re-run pull + generate" for a setting-only
+    difference.
+  - `docs/relay.md:114,472` link `#running-a-pair-failover`, but the heading is
+    `#running-a-set-failover`.
+  - `transactions.md:47` uses slug `'hello'`, but the blog seed has
+    `'hello-cosmo'`.
+
 ## The suite on a loaded runner (found cutting v0.13.0, 2026-09-29)
 
 ### B151 — e2e and unit tests that assume a fast machine redden CI now and then (landed 2026-09-29)
