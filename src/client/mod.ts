@@ -26,7 +26,12 @@ import { ShareRegistry } from './share.ts';
 import type { LiveContext } from './subscription.ts';
 import type { ClientCore, SelfWriteContext } from './execute.ts';
 import { tableKey } from './footprint.ts';
-import { attachCache, StatementCache } from './cache.ts';
+import {
+  attachCache,
+  DEFAULT_MAX_BYTES,
+  DEFAULT_PREPARED_SHAPES,
+  StatementCache,
+} from './cache.ts';
 import {
   ReadCache,
   type ReadCacheClientOptions,
@@ -85,6 +90,16 @@ export interface CacheClientOptions {
    * disables the cache — every query compiles and executes as a tagged
    * fragment. */
   statements?: number | false;
+  /** Ceiling on what the kept shapes are estimated to hold, in bytes
+   * (LRU), default 64 MiB: a count alone let 512 heavy shapes hold ~350 MB
+   * (B158). */
+  maxBytes?: number;
+  /** Most distinct shapes the client dispatches as prepared statements,
+   * default 512 (B158). A shape prepares from its second use; past the
+   * budget, new shapes run unprepared — the driver and the server keep a
+   * prepared statement for the connection's life, so request-shaped
+   * queries (a new shape per call) grew both without bound. */
+  preparedShapes?: number;
   /** Differential mode: every cache hit also compiles fresh and throws
    * `CosmoError` on any difference in text, parameters or plan. For
    * staging and the test corpus; default off. */
@@ -276,14 +291,32 @@ function buildCache(
 ): StatementCache | undefined {
   const statements = options?.statements ?? 512;
   if (statements === false) return undefined;
-  if (!Number.isInteger(statements) || statements < 1) {
-    throw new CosmoError(
-      `cosmo: cache.statements must be a positive integer or false, got ${
-        String(statements)
-      }`,
-    );
-  }
-  return new StatementCache({ statements, shadow: options?.shadow ?? false });
+  const count = (name: string, value: unknown, floor: number): number => {
+    if (!Number.isInteger(value) || (value as number) < floor) {
+      throw new CosmoError(
+        `cosmo: cache.${name} must be ${
+          floor === 1 ? 'a positive' : 'a non-negative'
+        } integer${name === 'statements' ? ' or false' : ''}, got ${
+          String(value)
+        }`,
+      );
+    }
+    return value as number;
+  };
+  return new StatementCache({
+    statements: count('statements', statements, 1),
+    maxBytes: count(
+      'maxBytes',
+      options?.maxBytes ?? DEFAULT_MAX_BYTES,
+      1,
+    ),
+    preparedShapes: count(
+      'preparedShapes',
+      options?.preparedShapes ?? DEFAULT_PREPARED_SHAPES,
+      0,
+    ),
+    shadow: options?.shadow ?? false,
+  });
 }
 
 export function createClient<

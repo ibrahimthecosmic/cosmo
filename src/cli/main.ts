@@ -206,6 +206,7 @@ export async function main(args: string[]): Promise<number> {
           // project chose, or nothing at all (backlog B48).
           publication: values.publication ?? config.publication,
           log: console.log,
+          warn: console.error,
         });
       }
       case 'migrate': {
@@ -394,7 +395,11 @@ function report(command: string, error: unknown): string {
   if (error instanceof CliError) return error.message;
   const code = (error as { code?: unknown } | null)?.code;
   if (!(error instanceof Error) || typeof code !== 'string') {
-    return `cosmo: ${String(error)}`;
+    // A backstop behind the URL checks (B156): whatever else echoes a
+    // connection string, its password does not reach the terminal.
+    return `cosmo: ${
+      String(error).replaceAll(/(\/\/[^\s/@:]*):[^\s/@]*@/g, '$1:***@')
+    }`;
   }
   const connecting = CONNECT_CODES.has(code) || /^(08|28|3D)/.test(code);
   return `cosmo ${command}: ${
@@ -696,6 +701,7 @@ async function afterMigrate(
       // artifact stale (backlog B84).
       publication,
       log: console.log,
+      warn: console.error,
     });
   } catch (error) {
     console.log(

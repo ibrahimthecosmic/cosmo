@@ -8,6 +8,7 @@ import type {
   CustomSqlTag,
   CustomTag,
   DeletedAtKey,
+  EnumTag,
   HasManyTag,
   HasManyThroughTag,
   HasOneTag,
@@ -820,7 +821,7 @@ export type CustomSqlResolver<
     /** `col(prop)` references one of the row's own columns, qualified to
      * the alias cosmo gives its table — the spelling that stays correct
      * inside a subquery whose table shares the column's name. */
-    sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): unknown;
+    sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): Fragment;
     /** The models whose tables the fragment reads beyond its own — a
      * subquery, a join. A live query or cached read over the column is then
      * invalidated by their writes too; a fragment that reads another table
@@ -833,7 +834,7 @@ export type CustomSqlResolver<
       sql: Sql,
       args: BoundArgs<Args>,
       col: (prop: Props) => Fragment,
-    ): unknown;
+    ): Fragment;
     reads?: readonly Keys[];
     /** The text depends on which args are present, never on their values:
      * the args arrive as bound parameters and the compile is cached. */
@@ -929,11 +930,17 @@ export interface ScalarCodec<T> {
   serialize(value: T): string;
 }
 
-// The Opaque columns of one model: property → PgType key.
+// The Opaque columns of one model: property → PgType key. An enum column is
+// skipped before the `Unwrap`, which distributes over every label through
+// its whole branch chain — ~210 instantiations per label of every distinct
+// enum, so 100 enums of 96 labels made `createClient` one 2.06M-
+// instantiation statement (B155). The guard asks the tag without unwrapping
+// and without distributing; B75's objection to asking tags directly (every
+// wrapper an intersection) does not apply to a guard that only skips.
 type OpaqueKey<Model> = {
-  [Key in ScalarKey<Model>]:
-    [Unwrap<NonNullable<Model[Key]>, OpaqueTag>] extends [OpaqueTag] ? Key
-      : never;
+  [Key in ScalarKey<Model>]: [NonNullable<Model[Key]>] extends [EnumTag] ? never
+    : [Unwrap<NonNullable<Model[Key]>, OpaqueTag>] extends [OpaqueTag] ? Key
+    : never;
 }[ScalarKey<Model>];
 type OpaquePgType<Model, Key extends keyof Model> = Unwrap<
   NonNullable<Model[Key]>,
@@ -1340,6 +1347,12 @@ export type Metrics = {
     compiles: number;
     bypasses: number;
     size: number;
+    /** What the kept shapes are estimated to hold — the gauge
+     * `cache.maxBytes` bounds. */
+    bytes: number;
+    /** Distinct shapes dispatched prepared — the gauge
+     * `cache.preparedShapes` bounds. */
+    prepared: number;
   } | null;
   /** The read cache (specs/read-cache.md); `null` when `cache.reads` was
    * not configured. A hit costs no statement, so it appears here and
@@ -1397,6 +1410,13 @@ export type Metrics = {
     keyed: number;
     /** Replication stream losses. */
     outages: number;
+    /** Stream setups that failed for a reason retrying cannot fix — no
+     * publication, `wal_level` below `logical`, a role without REPLICATION
+     * (B153). */
+    setupFailures: number;
+    /** `error` events a live query emitted with no listener (B153). The
+     * first per live query is printed; all are counted. */
+    unheardErrors: number;
     /** now − commit time of the last consumed transaction; `null` before
      * the first. */
     lagMs: number | null;

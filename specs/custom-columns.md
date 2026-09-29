@@ -164,7 +164,7 @@ export type CustomSqlResolver<
 > =
   | {
     // a postgres.js fragment; `col` qualifies the row's own columns (B93)
-    sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): unknown;
+    sql(sql: Sql, args: Args, col: (prop: Props) => Fragment): Fragment;
     reads?: readonly Keys[];
     pure?: false;
   }
@@ -174,7 +174,7 @@ export type CustomSqlResolver<
       sql: Sql,
       args: BoundArgs<Args>,
       col: (prop: Props) => Fragment,
-    ): unknown;
+    ): Fragment;
     reads?: readonly Keys[];
     pure: true;
   };

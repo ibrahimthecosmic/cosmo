@@ -27,7 +27,7 @@ Three things have to be true before the first `subscribe`:
    same name without being told twice:
 
    ```sh
-   npx cosmo subscription-setup --url "$DATABASE_URL"
+   pnpm exec cosmo subscription-setup --url "$DATABASE_URL"
    ```
 
    Tables no model covers are never decoded for cosmo, and partitioned models
@@ -43,13 +43,15 @@ Three things have to be true before the first `subscribe`:
 
 The client verifies the publication lazily, on the first live query, and fails
 with the exact command to run if it is missing or does not cover the model's
-table. It never creates or alters one: that needs privileges a runtime should
-not hold. Membership follows the table, not its name: a migration that drops and
-recreates a table takes it out of the publication, and live queries already open
-on it receive nothing until it is back (reads keep working). A new `subscribe`
-on such a table fails with the same command; `cosmo migrate` runs the reconcile
-for you after applying ([migrations](migrations.md)), and the open queries
-resume with the next change.
+table. That failure is an `error` event, so attach a listener
+(`sub.on('error', …)`); a live query nobody listens to prints its first error
+and counts the rest in `$metrics().live.unheardErrors`. It never creates or
+alters one: that needs privileges a runtime should not hold. Membership follows
+the table, not its name: a migration that drops and recreates a table takes it
+out of the publication, and live queries already open on it receive nothing
+until it is back (reads keep working). A new `subscribe` on such a table fails
+with the same command; `cosmo migrate` runs the reconcile for you after applying
+([migrations](migrations.md)), and the open queries resume with the next change.
 
 You do not normally pass the publication name to `createClient`: it comes from
 the artifact `cosmo generate` emitted, which took it from `cosmo.json`. Set
@@ -277,9 +279,9 @@ options widen the identity where precision matters:
 
 ```sh
 # Expose one column on every table that carries it (multi-tenant filters):
-npx cosmo subscription-setup --tenant-key org_id
+pnpm exec cosmo subscription-setup --tenant-key org_id
 # Or the whole old row for specific tables:
-npx cosmo subscription-setup --replica-identity-full comments \
+pnpm exec cosmo subscription-setup --replica-identity-full comments \
   --replica-identity-full posts
 ```
 
@@ -380,7 +382,7 @@ select … from "posts" as "t0" … where ("t0"."author_id" = $1) and "t0"."id" 
   carries only under `REPLICA IDENTITY FULL`:
 
   ```sh
-  npx cosmo subscription-setup --replica-identity-full posts \
+  pnpm exec cosmo subscription-setup --replica-identity-full posts \
     --replica-identity-full comments
   ```
 
@@ -446,7 +448,25 @@ buffer, or a reset when history is gone — with the error worded
 
 Setup failures are different: a missing publication, a slot another client
 holds, or a subscribe on a disconnected client throw or emit with an actionable
-message and are not retried automatically.
+message and are not retried automatically. So do the two a server refuses for a
+setting or a grant, each said once and counted in
+`$metrics().live.setupFailures`:
+
+- `wal_level` below `logical` — the message names the setting and its managed
+  spellings (`rds.logical_replication` on RDS and Aurora,
+  `cloudsql.logical_decoding` on Cloud SQL); it takes a server restart.
+- a role without `REPLICATION` — the message names `ALTER ROLE … REPLICATION`,
+  or a [relay](relay.md), which streams for apps that hold no such grant.
+
+The driver keeps trying the stream quietly in the background; once the setting
+or grant is fixed, the next attempt gets through and every live query refreshes,
+with no restart of the app. `cosmo subscription-setup` refuses a server whose
+`wal_level` is not `logical`, so the first of these shows up at setup time.
+
+If nothing listens for `error`, the first one per live query is printed with
+`console.error`, and every one is counted in `$metrics().live.unheardErrors`. A
+one-process test sees its own writes refresh even when the stream never started,
+so listen for `error` in anything you deploy.
 
 ## Shutting down
 

@@ -33,7 +33,8 @@
 //   - **B103** (their projection): "an include with relation aggregates" —
 //     an `_avg` and a `_max` with a rows clause, one value read back.
 //
-// Run it with `deno task bench:types`. `--tables=N --translated=T` measures
+// Run it with `deno task bench:types`. `--tables=N --translated=T
+// [--enums=E]` measures
 // one ad-hoc schema instead, every step with tsc's check time, gating
 // nothing; add `--emit=DIR [--step=S]` to write that fixture out for a
 // `tsc --generateTrace` run.
@@ -70,6 +71,9 @@ interface Schema {
   tables: number;
   /** How many of them are translated — an `i18n` entry and its table. */
   translated: number;
+  /** How many of them carry an enum column, each its own 24-label enum
+   * (B155: `createClient` paid per label of every distinct enum). */
+  enums?: number;
 }
 
 /** What the consumer does with the registry, each step one more thing than
@@ -95,10 +99,15 @@ const name = (i: number) => `T${String(i).padStart(3, '0')}`;
 const key = (i: number) => `t${String(i).padStart(3, '0')}`;
 const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 
-function baseFile({ tables, translated }: Schema): string {
+function baseFile({ tables, translated, enums = 0 }: Schema): string {
   const out = [
-    `import type { Auto, BelongsTo, FKey, HasMany, Json, JsonPure, Nullable, Numeric, Opaque, PKey, ScalarList, Unique } from '${COSMO}';`,
+    `import type { Auto, BelongsTo, Enum, FKey, HasMany, Json, JsonPure, Nullable, Numeric, Opaque, PKey, ScalarList, Unique } from '${COSMO}';`,
     '',
+    ...range(enums).map((i) =>
+      `export type ${name(i)}Kind = ${
+        Array.from({ length: 24 }, (_, l) => `'k${i}_${l}'`).join(' | ')
+      };`
+    ),
     'export interface AccountsBase {',
     "  (table: never): 'public.accounts';",
     '',
@@ -130,6 +139,7 @@ function baseFile({ tables, translated }: Schema): string {
         ? '  tags: Auto<ScalarList<string>>;'
         : "  handle: Opaque<'citext'>;",
       ...(i % 4 === 0 ? ['  meta: Auto<Json<JsonPure>>;'] : []),
+      ...(i <= enums ? [`  kind: Enum<${T}Kind>;`] : []),
       '',
       `  Account: BelongsTo<AccountsBase, 'id', '${T}s', ${T}Base, 'accountId'>;`,
       ...(i > 1
@@ -337,6 +347,10 @@ async function emit(dir: string, schema: Schema, step: Step): Promise<void> {
 
 interface Count {
   instantiations: number;
+  /** tsc's "Assignability cache size": the relations the checker answered.
+   * Deterministic, and it sees what instantiations miss — B154's quadratic
+   * type-check grew it ~260 per table where the fix grows it ~60. */
+  assignability: number;
   /** tsc's own "Check time" — read it, never gate on it. */
   seconds: number;
 }
@@ -363,6 +377,7 @@ async function measure(schema: Schema, step: Step): Promise<Count> {
       Number(text.match(new RegExp(`^${label}:\\s+([\\d.]+)`, 'm'))?.[1]);
     return {
       instantiations: stat('Instantiations'),
+      assignability: stat('Assignability cache size'),
       seconds: stat('Check time'),
     };
   } finally {
@@ -371,10 +386,10 @@ async function measure(schema: Schema, step: Step): Promise<Count> {
 }
 
 const k = (n: number) => `${(n / 1000).toFixed(1)}K`;
-const describe = ({ tables, translated }: Schema) =>
+const describe = ({ tables, translated, enums = 0 }: Schema) =>
   `${tables} tables + hub, ${
     translated === 0 ? 'none' : translated
-  } translated`;
+  } translated${enums === 0 ? '' : `, ${enums} enums`}`;
 
 // ---------------------- the gate ----------------------
 
@@ -383,12 +398,24 @@ const describe = ({ tables, translated }: Schema) =>
  * re-measure with `--tables` and reset the ceilings in the same commit. Set
  * ~10 % over what was measured (2026-09-20, TypeScript 5.9.3), so a real
  * regression trips them and a new query option does not. */
-const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
+const GATES: {
+  schema: Schema;
+  ceilings: Partial<Record<Step, number>>;
+  /** Assignability-cache ceilings (B154), where instantiations are blind. */
+  assignability?: Partial<Record<Step, number>>;
+}[] = [
   {
     schema: { tables: 200, translated: 0 },
+    // B154 — the registry's own check: 74.5K before `KeyOfType` asked the
+    // relation brand first, when every `BelongsTo` into the hub resolved
+    // all of the hub's members (1,000 tables took 33.7 s to check where they
+    // now take 10.0 s, while instantiations rose 17 %). 37.7K measured
+    // (2026-09-29).
+    assignability: { registry: 41_500 },
     ceilings: {
-      // B75 — linear, paid once per program.
-      'createClient': 166_000,
+      // B75 — linear, paid once per program. 151K until 2026-09-29, then
+      // 166.2K with B154's brand test and 174.4K with B155's enum guard.
+      'createClient': 192_000,
       // B73 — 346K before the closure learned to skip an empty start;
       // B74 — 34K before the table index replaced the structural scan.
       // B99 — 10.6K before column references (2026-09-25): a where's
@@ -401,7 +428,8 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
       // cap; the table index made it linear, 30K at 200 and 118K at 800.
       // B99 — 1.9K since "first query" retargets the hub (29.9K before).
       'include the hub': 2_200,
-      'three more queries': 93_000,
+      // 60.5K measured 2026-09-29.
+      'three more queries': 67_000,
       // B99 — a two-hop `$ref` on a model no step touched before.
       'a where with references': 5_700,
       // B99 stage 2 — `$outer` / `$root` in a `some` and a to-one filter,
@@ -450,57 +478,83 @@ const GATES: { schema: Schema; ceilings: Partial<Record<Step, number>> }[] = [
     schema: { tables: 200, translated: 1 },
     ceilings: { 'first query': 146_000 },
   },
+  {
+    // B155 — a distinct 24-label enum on each of 100 tables: `ScalarsOption`
+    // unwrapped every label through the whole `Unwrap` chain, 599K here
+    // before `OpaqueKey` skipped enum columns; 96.9K after (2026-09-29).
+    schema: { tables: 100, translated: 0, enums: 100 },
+    ceilings: { 'createClient': 107_000 },
+  },
 ];
 
-/** Every gated step needs its predecessor for the difference; run them
- * four at a time — the counts do not care, only the (ungated) times would. */
+/** Every gated step needs its predecessor for the difference (the first
+ * step is measured from nothing); run them four at a time — the counts do
+ * not care, only the (ungated) times would. */
 async function gate(): Promise<boolean> {
-  const jobs = GATES.flatMap(({ schema, ceilings }) =>
-    Object.keys(ceilings).flatMap((step) => {
-      const at = STEPS.indexOf(step as Step);
-      return [STEPS[at - 1], STEPS[at]].map((s) => ({ schema, step: s }));
-    })
+  const before = (step: Step): Step | undefined =>
+    STEPS[STEPS.indexOf(step) - 1];
+  const jobs = GATES.flatMap(({ schema, ceilings, assignability }) =>
+    [...Object.keys(ceilings), ...Object.keys(assignability ?? {})].flatMap(
+      (step) =>
+        [before(step as Step), step as Step]
+          .filter((s): s is Step => s !== undefined)
+          .map((s) => ({ schema, step: s })),
+    )
   ).filter((job, i, all) =>
     all.findIndex((j) => j.schema === job.schema && j.step === job.step) === i
   );
-  const counts = new Map<string, number>();
+  const counts = new Map<string, Count>();
   const id = (schema: Schema, step: Step) => `${describe(schema)}/${step}`;
   const queue = [...jobs];
   await Promise.all(
     Array.from({ length: 4 }, async () => {
       for (let job = queue.shift(); job; job = queue.shift()) {
-        const count = await measure(job.schema, job.step);
-        counts.set(id(job.schema, job.step), count.instantiations);
+        counts.set(
+          id(job.schema, job.step),
+          await measure(job.schema, job.step),
+        );
       }
     }),
   );
+  const added = (schema: Schema, step: Step, of: keyof Count): number => {
+    const previous = before(step);
+    return counts.get(id(schema, step))![of] -
+      (previous === undefined ? 0 : counts.get(id(schema, previous))![of]);
+  };
 
   console.log('# cosmo type-cost report');
   console.log(
     `\nGenerated ${
       new Date().toISOString().slice(0, 10)
-    }. Instantiations each step adds to a consumer's type-check. Regenerate with \`deno task bench:types\`.\n`,
+    }. What each step adds to a consumer's type-check: instantiations, and for the registry the assignability relations the checker answered. Regenerate with \`deno task bench:types\`.\n`,
   );
-  console.log('| schema | step | adds | ceiling | |');
-  console.log('| --- | --- | ---: | ---: | --- |');
+  console.log('| schema | step | measure | adds | ceiling | |');
+  console.log('| --- | --- | --- | ---: | ---: | --- |');
   let ok = true;
-  for (const { schema, ceilings } of GATES) {
-    for (const [step, ceiling] of Object.entries(ceilings)) {
-      const at = STEPS.indexOf(step as Step);
-      const adds = counts.get(id(schema, STEPS[at]))! -
-        counts.get(id(schema, STEPS[at - 1]))!;
-      const over = adds > ceiling!;
-      if (over) ok = false;
-      console.log(
-        `| ${describe(schema)} | ${step} | ${k(adds)} | ${k(ceiling!)} | ${
-          over
-            ? '**over**'
-            // A ceiling far above the count no longer guards anything.
-            : adds < ceiling! * 0.7
-            ? 'under — lower the ceiling'
-            : 'ok'
-        } |`,
-      );
+  for (const { schema, ceilings, assignability } of GATES) {
+    for (
+      const [of, gated] of [
+        ['instantiations', ceilings],
+        ['assignability', assignability ?? {}],
+      ] as const
+    ) {
+      for (const [step, ceiling] of Object.entries(gated)) {
+        const adds = added(schema, step as Step, of);
+        const over = adds > ceiling!;
+        if (over) ok = false;
+        console.log(
+          `| ${describe(schema)} | ${step} | ${of} | ${k(adds)} | ${
+            k(ceiling!)
+          } | ${
+            over
+              ? '**over**'
+              // A ceiling far above the count no longer guards anything.
+              : adds < ceiling! * 0.7
+              ? 'under — lower the ceiling'
+              : 'ok'
+          } |`,
+        );
+      }
     }
   }
   return ok;
@@ -535,6 +589,7 @@ if (arg('tables') === undefined) {
   const schema = {
     tables: Number(arg('tables')),
     translated: Number(arg('translated') ?? 0),
+    enums: Number(arg('enums') ?? 0),
   };
   const dir = arg('emit');
   if (dir === undefined) await report(schema);

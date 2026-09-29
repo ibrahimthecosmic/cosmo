@@ -349,8 +349,31 @@ test('wrong input is refused by name', async (t) => {
               ) && (caught as Error).message.includes('`{ in: [...] }`'),
               (caught as Error).message,
             );
+            // Refused while compiling (B159), before the driver built it.
+            assert(
+              (caught as Error).message.includes('(refused while compiling)'),
+              (caught as Error).message,
+            );
+            // Values the compiler never counts — a `$raw` source's own —
+            // still meet the driver's limit, mapped the same way.
+            let raw: unknown;
+            try {
+              await client.user.$raw(
+                (sql: Loose) =>
+                  sql`select * from users where id in ${sql(ids)}`,
+              );
+            } catch (error) {
+              raw = error;
+            }
+            assert(raw instanceof CosmoError, `a CosmoError: ${raw}`);
+            assert(
+              (raw as Error).message.startsWith(
+                'cosmo: the statement binds more than 65,534 values',
+              ),
+              (raw as Error).message,
+            );
             assertSame(
-              ((caught as Error).cause as { code?: string }).code,
+              ((raw as Error).cause as { code?: string }).code,
               'MAX_PARAMETERS_EXCEEDED',
               'the driver error is the cause',
             );

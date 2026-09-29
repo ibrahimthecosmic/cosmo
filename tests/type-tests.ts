@@ -2261,6 +2261,25 @@ const _xsScalars8: ScalarsConfig<XsNoneModels> = {
   citext: { parse: (text: string) => text, serialize: (v: string) => v },
 };
 
+// Enum columns are skipped before the Opaque unwrap (B155) — beside an
+// Opaque column, in every wrapper, the registry reads the same.
+interface XsEnums {
+  id: PKey<Auto<Numeric<number>>>;
+  mood: Enum<'calm' | 'loud'>;
+  maybe: Nullable<Enum<'a' | 'b'>>;
+  keyed: PKey<Enum<'k1' | 'k2'>>;
+  path: Opaque<'ltree', string[]>;
+}
+type XsEnumModels = { enums: ModelEntry<XsEnums> };
+type _xsEnums1 = Expect<
+  Eq<keyof ScalarsConfig<XsEnumModels>, 'ltree'>
+>;
+// @ts-expect-error ltree is still required
+const _xsEnums2: ClientOptions<XsEnumModels> = {
+  connection: '',
+  metadata: xsMetadata,
+};
+
 // End to end through the client: nearest-first with a radius.
 declare const xsClient: Client<Models>;
 const _xsQuery = xsClient.document.findMany({
@@ -2692,6 +2711,20 @@ void client.user.updateMany({
   where: { $sql: (col, sql) => sql`${col('email')} ~* ${'^a'}` },
   data: { name: 'x' },
 });
+// A builder returns a fragment (B161): without the tag, the template was a
+// plain string bound as one value — `false` in a where, every row under NOT.
+void client.user.deleteMany({
+  where: {
+    // @ts-expect-error a plain template string is not a fragment
+    NOT: { $sql: (col) => `${col('name')} = ${'alpha'}` },
+  },
+});
+void client.user.findMany({
+  // @ts-expect-error an order expression is a fragment too
+  orderBy: { $sql: { expr: () => 'name', dir: 'asc' } },
+});
+// @ts-expect-error a raw source is a fragment
+void client.user.$raw(() => 'select * from users');
 // Custom props are not columns; CustomSql needs args — both are off col().
 void client.user.findMany({
   // @ts-expect-error an app resolver has no SQL to reference
@@ -3103,6 +3136,10 @@ const ccDistance: CustomSqlResolver<{ from: GeoShape }> = {
 // CustomResolver above.
 const ccNameLength: CustomSqlResolver = {
   sql: (sql) => sql`char_length(name)`,
+};
+const _ccPlainString: CustomSqlResolver = {
+  // @ts-expect-error the expression is a fragment, not a string (B161)
+  sql: () => 'char_length(name)',
 };
 
 // The registry: only models with custom columns appear, every declared

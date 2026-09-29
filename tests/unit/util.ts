@@ -595,3 +595,12 @@ export function assertThrowsMessage(
   }
   throw new Error(`${label}: expected an error, got none`);
 }
+
+/** The statement cache's counters, without its byte and prepared gauges
+ * (B158), which the suites that pin counters do not. */
+export function counters(
+  stats: { hits: number; compiles: number; bypasses: number; size: number },
+): { hits: number; compiles: number; bypasses: number; size: number } {
+  const { hits, compiles, bypasses, size } = stats;
+  return { hits, compiles, bypasses, size };
+}

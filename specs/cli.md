@@ -55,12 +55,12 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
 - **No watch mode / daemon.** _Closed 2026-09-25_: both runtimes already re-run
   a one-shot command on a file change —
   `node --watch-path=src node_modules/cosmo/dist/cli/main.js generate` and
-  `deno run -A --watch=src npm:cosmo generate` (probed on Node 26.5 and upstream
-  Deno 2.9.7: one run per save). What stood in the way was `generate` itself: it
-  rewrote its outputs on every run, so a watcher over the directory they live in
-  restarted on its own writes (8 runs in 15 s). A current output is now left
-  untouched (B97). `pull` reads the database, which no file watcher sees, so it
-  stays a command.
+  `deno run -A --watch=src ./node_modules/cosmo/dist/cli/main.js generate`
+  (probed on Node 26.5 and upstream Deno 2.9.7: one run per save). What stood in
+  the way was `generate` itself: it rewrote its outputs on every run, so a
+  watcher over the directory they live in restarted on its own writes (8 runs in
+  15 s). A current output is now left untouched (B97). `pull` reads the
+  database, which no file watcher sees, so it stays a command.
 
 ## Approach
 
@@ -104,9 +104,14 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
   empty and its scheme is `postgres://` or `postgresql://`. The driver reads any
   string and ignores the scheme, so `mysql://…` failed as a DNS lookup, and an
   empty string connected as the operating-system user to the default database
-  and failed as that login. The refusal names the source
+  and failed as that login. Past the scheme, the URL is read the way the driver
+  reads it (the first host of a multi-host list, `%`-decoded, through WHATWG
+  `URL`, `client/options.ts#driverReads`): a malformed port or a bad escape made
+  the driver throw a `TypeError` quoting the whole URL, password included
+  (B156). The refusal names the source
   (`from env:DATABASE_URL (cosmo.json url)`) and never the URL, which carries
-  credentials.
+  credentials; as a backstop, any other error the CLI prints has a URL's
+  password masked.
 
 ### The command line
 
@@ -341,6 +346,23 @@ one (`"2023_archive"` → `_2023ArchiveBase`). Emitted names also dodge the name
 their own file imports: an enum alias dodges the type layer's (`Json` →
 `JsonEnum`), an entry name dodges the scaffold's (`ModelEntry` → `ModelEntry_`).
 
+Database text inside a string literal — an enum label, the table brand
+`'schema.table'`, a unique-constraint label, a relation name built from an FK
+column, an `Opaque` type name, a class's `cosmoModel` — goes through one escape
+(`naming.ts#stringLiteral`, B152): `\` and the quote are escaped, CR/LF,
+U+2028/2029 and every other control character become `\u` escapes, and the quote
+is `deno fmt`'s preferSingle choice, so the file is already formatted. A label
+with a trailing `\` used to close nothing (TS1002), `\s` read as `s`, and a
+quote in a table name broke the base file while `pull` reported success; the
+same union renders in the `--classes` module the app imports at runtime.
+
+`Models` keys are unique after camelCasing (B168): tables `"foo bar"`, `foo_bar`
+and `"FooBar"` get entry names `FooBar`, `FooBar_`, `FooBar__`, and camelCase
+dropped the `_` that kept them apart — a key already taken gains it back
+(`fooBar`, `fooBar_`, `fooBar__`). `--split` file names are unique ignoring
+case, and apart from `enums.ts` and `mod.ts` (`Foobar.ts` and `FooBar.ts` are
+one file on macOS and Windows).
+
 ### `cosmo generate`
 
 1. Check the output paths, before anything is read: `--metadata` and `--classes`
@@ -351,7 +373,12 @@ their own file imports: an enum alias dodges the type layer's (`Json` →
    since both are named by swapping `.ts` for a JSON extension.
 2. Load the entry file through the TS compiler API (program + checker over the
    project's own tsconfig/deno config). **Parse errors stop it here** — every
-   message below reads off a syntax tree.
+   message below reads off a syntax tree. When extraction then fails, an import
+   that resolves nowhere (TS2307 / TS2792, B168) is reported in its place: the
+   extractor reads every type through the imports, and a wrong subpath
+   (`cosmo/types`) surfaced as "has no withRelations slot". Only on failure —
+   asking the checker for diagnostics before extracting changes the order it
+   resolves members in, and with it an artifact's i18n column order.
 3. For each model in the `Models` registration: resolve every property's type,
    classify against the tag markers (membership checks against the brand keys —
    the same discipline the type layer uses), unwrap to carrier types, and record
@@ -367,15 +394,24 @@ their own file imports: an enum alias dodges the type layer's (`Json` →
    wherever it has something to say, and _before_ anything is written, because
    the failure being fixed is a wrong artifact, not a crash. The two files are
    the ones this command reads; `deno task check` stays the gate over the rest
-   of the project.
-5. Fingerprint what was extracted into `sourceHash`: sha256 over the canonical
+   of the project. An entry that extends `Omit<XBase, …>` or `Pick<XBase, …>` of
+   a pulled base is named as such (B165): an entry extends its base whole, and
+   the message names the recipe for another relation name (a second relation
+   beside the pulled one) instead of "does not extend a pulled base interface".
+5. Report on stderr every pulled base no `Models` entry registers (i18n shadow
+   tables aside), with the registered relations that point at it — the artifact
+   leaves them out, and a relation into an unregistered table compiled and read
+   as `unknown relation` (B162) — and the two lines that register it, named as
+   `pull`'s scaffold would name them. Advisory: leaving a table out is
+   legitimate. stderr, so ad-hoc mode's JSON on stdout stays clean.
+6. Fingerprint what was extracted into `sourceHash`: sha256 over the canonical
    JSON (keys sorted at every level, `undefined` members dropped) of the models
    and enums. It hashes what the runtime will see, not the source bytes: a
    formatter pass, a comment, or a compile-time-only edit (a narrowed `Json`
    shape) leaves the artifact current; a new column, kind, relation or enum
    member changes it. Nothing path- or machine-dependent enters the digest, so
    an artifact generated on one machine verifies from any checkout.
-6. Emit the artifact: its data as JSON (`cosmo.metadata.json` beside
+7. Emit the artifact: its data as JSON (`cosmo.metadata.json` beside
    `cosmo.metadata.ts`, the `.ts` swapped for `.json`) and the module that
    imports it and re-exports `Models` — `metadata.md` "Artifact form" has the
    shape and the measurements behind the split (backlog B76). With no metadata
@@ -386,7 +422,7 @@ their own file imports: an enum alias dodges the type layer's (`Json` →
    leaves the field out, and the runtime's own default (`cosmo`) stands. It is
    outside `sourceHash` — but `--check` diffs the rendered data, so changing it
    is still drift.
-7. `--check`: re-derive and diff every rendered file instead of writing — the
+8. `--check`: re-derive and diff every rendered file instead of writing — the
    module, its data, and the classes when configured — and name the first that
    differs; nonzero exit on drift (CI's guard against stale metadata). A module
    that is current does not vouch for the data beside it: a schema change moves
@@ -398,6 +434,15 @@ their own file imports: an enum alias dodges the type layer's (`Json` →
 
 ### `cosmo subscription-setup`
 
+Refuses a server whose `wal_level` is not `logical` before touching anything,
+naming the setting and its managed spellings (B153): a publication can be
+created without it — psql only warns — and the command used to report success on
+a server no live query could stream from. The server's own `NOTICE` and
+`WARNING` lines are printed as `server <severity>: <message>`, not dumped as the
+driver's raw objects. Every table name is quoted one identifier per part
+(`client/names.ts#ident`, B157): the driver's `sql(name)` splits a name on `.`,
+so a table called `v1.2` stopped the publication for every table.
+
 Reconciles the publication with the tables the models cover (`relay.md` "Step
 1"): reads the metadata artifact (`cosmo.json#metadata`), takes every model of
 kind table / partitioned table plus every i18n shadow table, and creates
@@ -406,33 +451,37 @@ kind table / partitioned table plus every i18n shadow table, and creates
 (truncate covered by default) when the publication is missing, or
 `ALTER PUBLICATION … ADD TABLE` / `DROP TABLE` it into agreement when it exists
 as a table list — re-run it after adding a model. Every change is logged; a
-table the database lacks is reported and skipped. An existing `FOR ALL TABLES`
-publication is reported and left alone; `--narrow` drops and recreates it as a
-table list (every consumer reconnects once), `--all-tables` creates the
-`FOR ALL TABLES` form without an artifact and skips reconciliation. It also
-applies replica identity changes the user requests
+table the database lacks is reported and skipped, and when it lacks every one
+the command stops with that (run `migrate` first) instead of sending an empty
+table list. An existing `FOR ALL TABLES` publication is reported and left alone;
+`--narrow` drops and recreates it as a table list (every consumer reconnects
+once), `--all-tables` creates the `FOR ALL TABLES` form without an artifact and
+skips reconciliation. It also applies replica identity changes the user requests
 (`--replica-identity-full <table>`, once per table, and `--tenant-key <column>`
 / `cosmo.json#subscription.tenantKey`: for every table carrying that column and
 a primary key, create a unique index over `(pk…, <column>)` named
-`<table>_cosmo_ri` if absent and set `REPLICA IDENTITY USING INDEX` on it —
-idempotent; tables already `FULL` are left alone; a nullable tenant column or a
-PK-less table is reported and skipped, never silently. A primary key that
-already contains the column needs no index: under the default identity it is
-reported as already exposed; under NOTHING or a different USING INDEX it is
-reported and left alone — a deliberately set identity is never overridden.
-Partitioned parents are excluded (leaves are handled individually); index names
-follow Postgres's 63-byte identifier truncation. This is what makes the trie's
-update/delete routing precise without FULL — `subscription-index.md`). On
-Postgres 18 the publication also publishes stored generated columns
-(`publish_generated_columns = stored`, set on create and reconciled on an
-existing publication of either form, logged): 18 refuses `UPDATE` and `DELETE`
-on a table whose replica identity holds a generated column a covering
-publication does not publish, and FULL holds every column. Older servers have
-neither the option nor the rule — the catalog column is absent, so nothing is
-set. For the same reason `--replica-identity-full` skips, with the reason, a
-table that FULL would lock: one with a virtual generated column (18's new kind,
-and what a bare `GENERATED ALWAYS AS` makes there — no publication can carry
-it), or one with a stored generated column covered, directly or through a
+`<table>_cosmo_ri` — kept within 63 bytes: a longer name keeps a prefix and
+gains an 8-character hash of the table name (B168; a 63-byte table name
+truncated back to the table's own name) — if absent and set
+`REPLICA IDENTITY USING INDEX` on it — idempotent; tables already `FULL` are
+left alone; a nullable tenant column or a PK-less table is reported and skipped,
+never silently. A primary key that already contains the column needs no index:
+under the default identity it is reported as already exposed; under NOTHING or a
+different USING INDEX it is reported and left alone — a deliberately set
+identity is never overridden. Partitioned parents are excluded (leaves are
+handled individually). The hints it prints (`ALTER TABLE … SET NOT NULL`,
+`REPLICA IDENTITY DEFAULT`) quote their identifiers, so they run as printed.
+This is what makes the trie's update/delete routing precise without FULL —
+`subscription-index.md`). On Postgres 18 the publication also publishes stored
+generated columns (`publish_generated_columns = stored`, set on create and
+reconciled on an existing publication of either form, logged): 18 refuses
+`UPDATE` and `DELETE` on a table whose replica identity holds a generated column
+a covering publication does not publish, and FULL holds every column. Older
+servers have neither the option nor the rule — the catalog column is absent, so
+nothing is set. For the same reason `--replica-identity-full` skips, with the
+reason, a table that FULL would lock: one with a virtual generated column (18's
+new kind, and what a bare `GENERATED ALWAYS AS` makes there — no publication can
+carry it), or one with a stored generated column covered, directly or through a
 partition ancestor, by another publication that publishes updates or deletes but
 not generated columns (backlog B82). Requires elevated privileges by nature;
 that's why it's a CLI step and not a runtime auto-create. The runtime only

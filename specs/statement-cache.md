@@ -130,6 +130,38 @@ Entries are keyed under the client's artifact and custom config identity; a
 client never sees another's entries. `patch()`/navigation on a live query
 re-keys like any other compile.
 
+### Bounded by bytes, prepared on second use (B158)
+
+A request-shaped workload — a filter UI, a GraphQL layer — makes a new shape per
+distinct `OR` width, nesting or key set. Measured on one connection at 4,000
+distinct shapes: the 512-entry LRU held ~350 MB of client heap (~600 KB per
+heavy entry — a count bounds entries, not what they hold), and every dispatch
+prepared a named statement, which the driver's per-connection map and the server
+both keep for the connection's life: 4,003 prepared statements, 132 MB of
+backend memory, multiplied by the pool size.
+
+- **Bytes.** Each entry carries an estimate (`cache.ts#entryBytes`, calibrated
+  on V8 against a full cache of heavy entries): its value-tree nodes (an object
+  and a Map each, the dominant term), keys, text, and extraction paths. The LRU
+  evicts until both the count and `cache.maxBytes` (default 64 MiB) hold; an
+  entry past the bound alone is compiled, run and not kept (a bypass). The same
+  4,000 shapes now hold 86 MB of heap, flat.
+- **Prepared on second use, within a budget.** A shape's first dispatch runs
+  unprepared — an unnamed statement on the extended protocol, which the server
+  forgets at the next one. From its second use it prepares, as before, while the
+  client has prepared fewer than `cache.preparedShapes` (default 512) distinct
+  shapes; past the budget, new shapes stay unprepared. The same workload: 42
+  prepared statements, 4 MB of backend memory. An application with a steady set
+  of shapes sees one extra parse per shape.
+- **What stays unbounded.** A compile the cache bypasses (`$sql`, a non-`pure`
+  `CustomSql`) and a client with the cache off dispatch as a tagged fragment
+  does — prepared by the driver's default. Request-shaped traffic through them
+  takes `?prepare=false` (`deployment.md` "Taking request JSON").
+
+Evicting the server's statements when an entry leaves the LRU (a `DEALLOCATE`
+hook in the fork) would bound the rest; it was not needed once one-off shapes
+stopped preparing.
+
 ### Correctness proof obligations
 
 1. **Shape-completeness**: every compiler decision that changes SQL text is a
@@ -159,8 +191,8 @@ on in staging.
 
 ### Knobs
 
-`createClient({ cache: { statements?: number | false, shadow?: boolean } })` —
-defaults `512` and `false`.
+`createClient({ cache: { statements?: number | false, maxBytes?: number, preparedShapes?: number, shadow?: boolean } })`
+— defaults `512`, 64 MiB, `512` and `false`.
 
 ## Decisions
 
@@ -175,7 +207,8 @@ defaults `512` and `false`.
 | Key canonicalization     | `share.ts#canonical` leaf rules, insertion order  | Total and deterministic; key order is the compiler's traversal order, so it is shape.   |
 | Arrays                   | Values (one text parameter)                       | `arrayLiteral` already renders them as a single `$n::type[]`; length is not shape.      |
 | Proof                    | Shadow mode over the whole e2e suite              | Turns the existing corpus into thousands of equivalence checks at zero authoring cost.  |
-| Eviction                 | LRU, 512 default                                  | Shapes are few per application; the cap only guards pathological key generation.        |
+| Eviction                 | LRU, 512 entries and 64 MiB by estimate           | Shapes are few per application; the caps guard request-shaped key generation (B158).    |
+| Prepare                  | From a shape's second use, 512 shapes a client    | The driver and the server keep a prepared statement for the connection's life (B158).   |
 | Plans                    | Shared, frozen                                    | Plans are read-only after compile today; freezing makes the assumption checkable.       |
 
 ## Edge cases

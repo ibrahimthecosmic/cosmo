@@ -3,6 +3,7 @@
 // possibly schema-qualified, possibly parameterized, possibly an array.
 import type { DecodeFamily } from '../types/metadata.ts';
 import type { IntrospectedType } from './introspect.ts';
+import { stringLiteral } from './naming.ts';
 
 /** A mapped column type: the TS source spelling, the cosmo type-layer names
  * it needs imported, and the runtime decode family. Every type maps: one
@@ -22,9 +23,8 @@ export interface MappedType {
 /** The pass-through spelling for a type with no family: text-carried,
  * keyed by the exact format_type spelling (the `scalars` registry key). */
 function opaque(pgType: string): MappedType {
-  const literal = pgType.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
   return {
-    source: `Opaque<'${literal}'>`,
+    source: `Opaque<${stringLiteral(pgType)}>`,
     imports: ['Opaque'],
     decode: 'opaque',
   };

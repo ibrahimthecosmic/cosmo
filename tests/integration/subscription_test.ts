@@ -7,6 +7,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import postgres from 'postgres';
 import { join } from 'node:path';
 import { createClient } from '../../src/mod.ts';
+import { refuseWalLevel, tenantIndexName } from '../../src/cli/subscription.ts';
 import {
   assert,
   assertContains,
@@ -19,6 +20,8 @@ import {
 
 // deno-lint-ignore no-explicit-any
 type Loose = any;
+
+const LONG_TABLE = `Long_${'x'.repeat(58)}`;
 
 const FIXTURE = `
   CREATE TABLE users (id serial PRIMARY KEY, email text NOT NULL);
@@ -74,6 +77,12 @@ const FIXTURE = `
   ALTER TABLE seats REPLICA IDENTITY USING INDEX seats_code_key;
   -- another schema carrying the column (ordering + qualification)
   CREATE TABLE auth.sessions (id serial PRIMARY KEY, org_id integer NOT NULL);
+  -- a 63-byte name: <table>_cosmo_ri would truncate back to the table's own
+  -- name (B168)
+  CREATE TABLE "${LONG_TABLE}" (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    org_id integer NOT NULL
+  );
 `;
 
 test('subscription-setup', async (t) => {
@@ -417,8 +426,20 @@ test('subscription-setup', async (t) => {
           'export const other = 1;\n',
         );
         const missing = join(artifactDir, 'absent.metadata.ts');
+        // Every model table absent: an empty table list is no publication
+        // (it used to reach Postgres as a syntax error).
+        const ghosts = artifact(
+          'ghosts.metadata.ts',
+          `export const metadata = { version: 1, models: { ghost: ${
+            model('public', 'ghost')
+          } } };\n`,
+        );
         const cases: [string, string][] = [
           [viewsOnly, 'declares no table-backed model — nothing to publish'],
+          [
+            ghosts,
+            'none of the model tables is in the database — run `cosmo migrate` first',
+          ],
           [noExport, 'does not export a cosmo metadata artifact'],
           [missing, 'cannot load the metadata artifact'],
         ];
@@ -637,7 +658,7 @@ test('subscription-setup', async (t) => {
         assertContains(out, 'public.tokens: skipped — no primary key');
         assertContains(
           out,
-          'public.drafts: skipped — org_id is nullable (ALTER TABLE public.drafts ALTER COLUMN org_id SET NOT NULL first)',
+          'public.drafts: skipped — org_id is nullable (ALTER TABLE "public"."drafts" ALTER COLUMN "org_id" SET NOT NULL first)',
         );
         assertContains(
           out,
@@ -645,11 +666,26 @@ test('subscription-setup', async (t) => {
         );
         assertContains(
           out,
-          'public.quotas: skipped — primary key contains org_id but the identity is NOTHING; ALTER TABLE public.quotas REPLICA IDENTITY DEFAULT restores it',
+          'public.quotas: skipped — primary key contains org_id but the identity is NOTHING; ALTER TABLE "public"."quotas" REPLICA IDENTITY DEFAULT restores it',
         );
         assertContains(
           out,
           'public.seats: skipped — primary key contains org_id but the identity is USING INDEX seats_code_key;',
+        );
+        // A long name keeps a prefix and gains a hash, within 63 bytes.
+        const longIndex = tenantIndexName(LONG_TABLE);
+        assert(
+          longIndex.length === 63 && longIndex.startsWith('Long_xxx') &&
+            longIndex.endsWith('_cosmo_ri'),
+          `long index name: ${longIndex}`,
+        );
+        assertContains(
+          out,
+          `public.${LONG_TABLE} → REPLICA IDENTITY USING INDEX ${longIndex} (created on (id, org_id))`,
+        );
+        assert(
+          (await identityOf('public', LONG_TABLE)).index === longIndex,
+          'the long table’s identity',
         );
         // Tables without the column are never mentioned.
         assert(!out.includes('public.users'), 'users has no org_id');
@@ -729,7 +765,55 @@ test('subscription-setup', async (t) => {
         const [{ n }] = await sql`
           SELECT count(*)::int AS n FROM pg_indexes WHERE indexname LIKE '%_cosmo_ri'
         `;
-        assert(n === 3, `exactly the three indexes exist, got ${n}`);
+        assert(n === 4, `exactly the four indexes exist, got ${n}`);
+      });
+
+      await t.step('the server’s notices are relayed as lines', async () => {
+        // An event trigger stands in for the notices a real server sends
+        // (a truncated name, a publication wal_level cannot feed): the CLI
+        // prints them, where the driver's default dumped raw objects.
+        await sql.unsafe(`
+          CREATE FUNCTION say_ddl() RETURNS event_trigger LANGUAGE plpgsql AS
+            $$ BEGIN RAISE NOTICE 'ddl: %', tg_tag; END $$;
+          CREATE EVENT TRIGGER say_ddl ON ddl_command_end
+            EXECUTE FUNCTION say_ddl();
+        `);
+        try {
+          const result = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--metadata',
+            artifactPath,
+            '--replica-identity-full',
+            'public.orgs',
+          ]);
+          assert(result.code === 0, `setup failed: ${result.err}`);
+          assertContains(
+            result.out,
+            'cosmo subscription-setup: server NOTICE: ddl: ALTER TABLE',
+          );
+        } finally {
+          await sql.unsafe(`
+            DROP EVENT TRIGGER say_ddl;
+            DROP FUNCTION say_ddl();
+            ALTER TABLE orgs REPLICA IDENTITY DEFAULT;
+          `);
+        }
+      });
+
+      await t.step('a server without logical decoding is refused', () => {
+        refuseWalLevel('logical');
+        let message = '';
+        try {
+          refuseWalLevel('replica');
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        assertContains(
+          message,
+          'the server runs with wal_level = replica, and live queries need wal_level = logical',
+        );
       });
 
       await t.step('--tenant-key: a column no table carries', async () => {

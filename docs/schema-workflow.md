@@ -215,12 +215,13 @@ relation.
 ## Declaring relations
 
 `BelongsTo`, `HasOne` and `HasMany` are what `pull` already emits from foreign
-keys (`Post.Author`/`Author.Posts` above); `HasOneThrough` and `HasManyThrough`
-reach a target through a join row, and a `BelongsTo` can carry an **opt-in
-discriminator pair** for a polymorphic column — one FK, several possible target
-tables. None of these exist in the blog's schema, so here's a schema of
-comparable shape declaring one of each (`specs/polymorphic-relations.md` is the
-contract for the last one):
+keys (`Post.Author`/`Author.Posts` above), and `HasManyThrough` from a join
+table (below); `HasOneThrough` and a hand-written `HasManyThrough` reach a
+target through a join row, and a `BelongsTo` can carry an **opt-in discriminator
+pair** for a polymorphic column — one FK, several possible target tables. None
+of these exist in the blog's schema, so here's a schema of comparable shape
+declaring one of each (`specs/polymorphic-relations.md` is the contract for the
+last one):
 
 ```ts
 import type {
@@ -354,6 +355,37 @@ schema; see `specs/polymorphic-relations.md` for the write-side rules (a nested
 its edge cases (query-authoring narrowing stays out of scope; write-side
 `entity`/`Record` agreement is unenforced).
 
+### Join tables `pull` finds
+
+A table whose key is two foreign keys (or that carries the pair as a unique key,
+with a surrogate id) is a join table, and `pull` emits a `HasManyThrough` across
+it on both sides, named `<Target>Via<JoinTable>`: `task_labels` between `tasks`
+and `labels` gives `Task.LabelsViaTaskLabels` and `Label.TasksViaTaskLabels`.
+The long name is on purpose — two join tables between the same pair would
+otherwise collide — and it is stable across pulls.
+
+For a shorter name, keep the pulled relation and declare yours beside it in the
+entry file, with the same parameters as the pulled one (copy them from the base
+file):
+
+<!-- docs-check: skip -->
+
+```ts
+export interface Task extends TasksBase {
+  Labels: HasManyThrough<
+    LabelsBase,
+    'id',
+    'TasksViaTaskLabels',
+    TaskLabelsBase,
+    'taskId' | 'labelId'
+  >;
+}
+```
+
+Both names then read and write the same rows. `Omit`-ting the pulled relation
+instead (`extends Omit<TasksBase, 'LabelsViaTaskLabels'>`) is not supported: an
+entry extends its base whole, and `generate` says so.
+
 ## `cosmo generate`: models into the metadata artifact
 
 `generate` loads the entry file through the TypeScript compiler API, classifies
@@ -402,7 +434,7 @@ restart on its own writes):
 
 ```sh
 node --watch-path=src node_modules/cosmo/dist/cli/main.js generate
-deno run -A --watch=src npm:cosmo generate
+deno run -A --watch=src ./node_modules/cosmo/dist/cli/main.js generate
 ```
 
 ### `--classes` and class statics (optional)
@@ -461,7 +493,7 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
   {
     connection: process.env.DATABASE_URL!,
     metadata,
-    custom,
+    custom, // only a schema with custom columns needs it
     defaultLang: 'en',
     cache: { statements: 512 },
     subscribe: { throttle: 500 },

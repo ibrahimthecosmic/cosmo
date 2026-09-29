@@ -114,7 +114,11 @@ const m = client.$metrics();
 {
   statements: { count: number; errors: number; totalMs: number };
   transactions: { count: number; retries: number };
-  cache: { hits: number; compiles: number; bypasses: number; size: number } | null;
+  cache: {
+    hits: number; compiles: number; bypasses: number; size: number;
+    bytes: number;           // the kept shapes' estimated bytes (cache.maxBytes)
+    prepared: number;        // distinct shapes dispatched prepared (cache.preparedShapes)
+  } | null;
   live: {
     subscriptions: number;   // currently registered
     transactions: number;    // committed transactions consumed from the stream
@@ -128,6 +132,8 @@ const m = client.$metrics();
     countsReused: number;    // paginated refreshes that skipped count(*)
     keyed: number;           // refreshes that re-read only the rows a change touched
     outages: number;         // replication stream losses
+    setupFailures: number;   // stream setups refused for a setting or grant (B153)
+    unheardErrors: number;   // `error` emits no listener heard; the first per query is printed
     lagMs: number | null;    // now − commit time of the last consumed transaction
     relay: {                 // relay mode only (relay.md); null on a direct stream
       reconnects: number;    // relay connections re-established after the first

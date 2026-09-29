@@ -94,10 +94,20 @@ export class SchemaMismatchError extends CosmoError {
       `\n  - ${difference.message}`
     ).join('');
     const rest = differences.length - LISTED;
+    // A server setting is fixed on the server, not by regenerating (B168):
+    // each such line names its fix, and the headline only sends the reader
+    // to pull + generate when something in the schema moved.
+    const settingsOnly = differences.every((difference) =>
+      difference.kind === 'setting'
+    );
     super(
       `cosmo: the database does not match the metadata artifact (${differences.length} difference${
         differences.length === 1 ? '' : 's'
-      }) — re-run \`cosmo pull\` + \`cosmo generate\`, or start this build against the schema it was generated from:${listed}${
+      }) — ${
+        settingsOnly
+          ? 'a server setting differs from what cosmo needs; each line names the change'
+          : 're-run `cosmo pull` + `cosmo generate`, or start this build against the schema it was generated from'
+      }:${listed}${
         rest > 0
           ? `\n  … and ${rest} more (every one is on \`differences\`)`
           : ''

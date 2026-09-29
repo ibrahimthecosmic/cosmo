@@ -73,7 +73,7 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
   {
     connection: process.env.DATABASE_URL!,
     metadata,
-    custom,
+    custom, // the example schema has custom columns; without them, leave it out
     defaultLang: 'en',
   },
 );
@@ -108,6 +108,10 @@ const sub = client.comment.findMany({
   subscribe: true,
 });
 sub.on('data', ({ data, count }) => {/* … */});
+// A live query that cannot stream — no publication, `wal_level` below
+// `logical`, a role without REPLICATION — says so here; unlistened, cosmo
+// prints the first such error and counts the rest (docs/live-queries.md).
+sub.on('error', (error) => console.error(error.message));
 
 // Shutdown: destroys subscriptions, ends the stream and the pool it created
 await client.$disconnect();
@@ -146,8 +150,48 @@ enums, JSON, arrays).
 
 ## Install (from GitHub — not published to npm)
 
+New to cosmo? [Getting started](docs/getting-started.md) goes from an empty
+directory to a live query in about sixty lines.
+
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.13.0'   # or npm/yarn
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.13.0'
+pnpm add -D typescript @types/node
+```
+
+Install with **pnpm**. npm and yarn can fetch the git dependency, but its
+`prepare` script runs `pnpm run build`, so without pnpm on `PATH` the install
+fails with `git dep preparation failed … pnpm: not found`. Deno's own
+`deno install` cannot fetch `github:` dependencies at all (it warns
+`Not implemented scheme 'github'` and carries on), so a Deno project installs
+with pnpm too.
+
+cosmo is **ESM only**: `require('cosmo')` fails with
+`ERR_PACKAGE_PATH_NOT_EXPORTED`; use `import` (a `package.json` without `"type"`
+works when the files are `.ts`/`.mts`). It is tested on Node 26; Node 24 runs it
+as well.
+
+| devDependency | Why                                                                                                                                                        |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `typescript`  | `tsc` for your own checks; `cosmo generate` brings its own copy.                                                                                           |
+| `@types/node` | cosmo's types name `node:` modules. TypeScript 7 needs `"types": ["node"]` below, and `deno check` with `nodeModulesDir: manual` needs it in package.json. |
+
+A `tsconfig.json` known to work with the generated files:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["src"]
+}
 ```
 
 cosmo supports **Postgres 13 or newer**: the whole suite has run on every major
@@ -191,42 +235,46 @@ on Node and Deno — lives in [`examples/blog/`](examples/blog/README.md).
 ## CLI
 
 Five commands, driven by flags or a `cosmo.json` (`specs/cli.md`,
-`specs/migrations.md`, `specs/seeding.md`):
+`specs/migrations.md`, `specs/seeding.md`). Run them through the local install —
+`pnpm exec cosmo`, or a package.json script. Not `npx cosmo` or
+`deno run npm:cosmo`: when the local install is missing, both reach for the npm
+registry, where the name `cosmo` is an unrelated package.
 
 ```sh
 # 1. Introspect the database → generated base interfaces + introspection cache
-npx cosmo pull --url postgres://… --base models.base.ts --entry models.ts
+pnpm exec cosmo pull --url postgres://… --base models.base.ts --entry models.ts
 
 # 2. Your entry file extends the base interfaces with tags (relations, i18n,
 #    custom columns…); extract the runtime metadata artifact from it — the
 #    module you import, and its data beside it as cosmo.metadata.json
-npx cosmo generate --entry models.ts --metadata cosmo.metadata.ts
-npx cosmo generate --check          # CI: fail if the artifact is stale
+pnpm exec cosmo generate --entry models.ts --metadata cosmo.metadata.ts
+pnpm exec cosmo generate --check          # CI: fail if the artifact is stale
 # …or re-run it on every save, with the runtime's own watcher
 node --watch-path=src node_modules/cosmo/dist/cli/main.js generate
 
 # 3. Live queries need a publication over the model tables (and, optionally,
 #    replica identities); re-run after adding a model
-npx cosmo subscription-setup --url postgres://… [--tenant-key org_id]
-npx cosmo subscription-setup --url postgres://… --drop-slot my_consumer
+pnpm exec cosmo subscription-setup --url postgres://… [--tenant-key org_id]
+pnpm exec cosmo subscription-setup --url postgres://… --drop-slot my_consumer
 
 # 4. Schema changes: SQL files in migrations/, applied in order with a ledger,
 #    then `pull` follows the database
-npx cosmo migrate new add_tags      # scaffold migrations/<timestamp>_add_tags.sql
-npx cosmo migrate                   # apply pending files, then pull + generate --check
-npx cosmo migrate status            # CI: exit 1 if anything is pending or modified
+pnpm exec cosmo migrate new add_tags      # scaffold migrations/<timestamp>_add_tags.sql
+pnpm exec cosmo migrate                   # apply pending files, then pull + generate --check
+pnpm exec cosmo migrate status            # CI: exit 1 if anything is pending or modified
 
 # 5. Rows: run a module against a client cosmo builds from the config
-npx cosmo seed                      # the module cosmo.json#seed names
-npx cosmo seed dev/demo.ts          # or any module
+pnpm exec cosmo seed                      # the module cosmo.json#seed names
+pnpm exec cosmo seed dev/demo.ts          # or any module
 
 # 6. Many instances: one replication slot per database, fanned out over
 #    WebSocket to clients configured with subscribe.relay (docs/relay.md)
-COSMO_RELAY_TOKEN=… npx cosmo relay --listen 0.0.0.0:7433 --token env:COSMO_RELAY_TOKEN
+COSMO_RELAY_TOKEN=… pnpm exec cosmo relay --listen 0.0.0.0:7433 --token env:COSMO_RELAY_TOKEN
 
-# Deno: the same commands through the package's bin
-deno run -A npm:cosmo pull --url postgres://…
-deno run -A --watch=src npm:cosmo generate
+# Deno: the same commands through the installed build, as a deno.json task
+#   "tasks": { "cosmo": "deno run -A ./node_modules/cosmo/dist/cli/main.js" }
+deno task cosmo pull --url postgres://…
+deno run -A --watch=src ./node_modules/cosmo/dist/cli/main.js generate
 ```
 
 `pull` reads tables, views, materialized views, partitions, primary/foreign

@@ -534,14 +534,18 @@ export type Scalar =
 // ---------------------- Utils ----------------------
 
 export type KeyOfType<Obj, Type> = {
-  [Key in keyof Obj]: Obj[Key] extends Type ? Key
+  [Key in keyof Obj]: [Obj[Key]] extends [never] ? Key
+    : [Obj[Key]] extends [RelationBrand] ? never
+    : Obj[Key] extends Type ? Key
     : Obj[Key] extends infer T | undefined ? T extends Type ? Key
       : never
     : never;
 }[keyof Obj];
 
 export type KeyNotOfType<Obj, Type> = {
-  [Key in keyof Obj]: Obj[Key] extends Type ? never
+  [Key in keyof Obj]: [Obj[Key]] extends [never] ? never
+    : [Obj[Key]] extends [RelationBrand] ? Key
+    : Obj[Key] extends Type ? never
     : Obj[Key] extends infer T | undefined ? T extends Type ? never
       : Key
     : never;
@@ -815,3 +819,13 @@ export type StripModelTags<Model> = Omit<
   Model,
   keyof ViewTag | keyof MaterializedTag
 >;
+
+/** The relation tags' discriminants alone — what KeyOfType asks before a
+ * structural `extends Scalar`, without referring to the tags' own generic
+ * defaults (which are defined through the key selectors). */
+type RelationBrand =
+  | { __hasOne: true }
+  | { __hasMany: true }
+  | { __oneThrough: true }
+  | { __manyThrough: true }
+  | { __belongsTo: true };

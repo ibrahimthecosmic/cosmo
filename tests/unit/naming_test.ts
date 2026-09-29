@@ -9,6 +9,7 @@ import {
   entryNames,
   propertyName,
   singularize,
+  stringLiteral,
   typeName,
 } from '../../src/cli/naming.ts';
 
@@ -99,12 +100,45 @@ test('propertyName: bare when TypeScript would take it, quoted when not', () => 
     ['we"ird', "'we\"ird'"],
     // a column named `"_"` camelCases to nothing; `''` is a legal key.
     ['', "''"],
-    // the quote style is fmt's, so the escapes are the single-quote ones
-    ["it's", "'it\\'s'"],
+    // the quote style is fmt's preferSingle: a `'` alone takes doubles
+    ["it's", '"it\'s"'],
     ['back\\slash', "'back\\\\slash'"],
+    ['line\nbreak', "'line\\u000abreak'"],
   ];
   for (const [name, expected] of cases) {
     assertEq(propertyName(name), expected, `propertyName(${name})`);
+  }
+});
+
+test('stringLiteral: database text reads back exactly (B152)', () => {
+  const cases: [string, string][] = [
+    ['plain', "'plain'"],
+    // a trailing `\` used to escape the closing quote
+    ['trail\\', "'trail\\\\'"],
+    // `\s` used to read as `s`, `\t` as a TAB
+    ['back\\slash', "'back\\\\slash'"],
+    ['tab\\there', "'tab\\\\there'"],
+    // line terminators and control characters
+    ['multi\nline', "'multi\\u000aline'"],
+    ['cr\rlf', "'cr\\u000dlf'"],
+    ['ls\u2028ps\u2029', "'ls\\u2028ps\\u2029'"],
+    ['nul\u0000del\u007f', "'nul\\u0000del\\u007f'"],
+    // fmt's quote choice: the one needing fewer escapes, single on a tie
+    ["q't", '"q\'t"'],
+    ['q"t', "'q\"t'"],
+    [`a'b"c`, "'a\\'b\"c'"],
+    [`a''b"c`, '"a\'\'b\\"c"'],
+    ["\\'", '"\\\\\'"'],
+    ['${x}`t', "'${x}`t'"],
+  ];
+  for (const [text, expected] of cases) {
+    const literal = stringLiteral(text);
+    assertEq(literal, expected, `stringLiteral(${JSON.stringify(text)})`);
+    assertEq(
+      new Function(`return ${literal}`)(),
+      text,
+      `${literal} evaluates back`,
+    );
   }
 });
 

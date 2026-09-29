@@ -11,6 +11,7 @@ import {
   assertEq,
   assertSql,
   assertThrowsMessage,
+  counters,
   ctx as unitCtx,
   METADATA,
   model,
@@ -355,7 +356,7 @@ test('cache: a hit reproduces a fresh compile — nested where, extraction in te
     'extracted values',
   );
   assertEq(
-    cache.stats,
+    counters(cache.stats),
     { hits: 1, compiles: 1, bypasses: 0, size: 1 },
     'stats',
   );
@@ -394,7 +395,7 @@ test('cache: a relation aggregate is shape; its operand a value (B102)', () => {
     }),
   );
   assertEq(
-    cache.stats,
+    counters(cache.stats),
     { hits: 1, compiles: 2, bypasses: 0, size: 2 },
     'another block is another statement',
   );
@@ -667,7 +668,7 @@ test('cache: JSON filter mode follows the sample type, so the type is shape', ()
   assert(num.text.includes('::numeric'), 'number mode');
   assert(!str.text.includes('::numeric'), 'string mode');
   assertEq(
-    cache.stats,
+    counters(cache.stats),
     { hits: 1, compiles: 2, bypasses: 0, size: 2 },
     'two shapes, one hit',
   );
@@ -735,7 +736,7 @@ test('cache: queries reaching a CustomSql column compile but are never stored', 
     through(cache, 'user.findMany', query, compile, { schema }).statement,
   );
   assertEq(
-    cache.stats,
+    counters(cache.stats),
     { hits: 0, compiles: 2, bypasses: 2, size: 0 },
     'bypassed twice',
   );
@@ -848,7 +849,7 @@ test('cache: a pure CustomSql expression caches, its args re-bound per call (B96
   run(query(2), schemaOf(false), impure);
   run(query(2), schemaOf(false), impure);
   assertEq(
-    impure.stats,
+    counters(impure.stats),
     { hits: 0, compiles: 2, bypasses: 2, size: 0 },
     'an impure expression bypasses',
   );
@@ -878,9 +879,63 @@ test('cache: an uncanonical query (function inside) bypasses', () => {
   through(cache, 'user.findMany', query, findMany(query));
   through(cache, 'user.findMany', query, findMany(query));
   assertEq(
-    cache.stats,
+    counters(cache.stats),
     { hits: 0, compiles: 2, bypasses: 2, size: 0 },
     'bypassed',
+  );
+});
+
+test('cache: a shape prepares from its second use, within the budget (B158)', () => {
+  const prepared = (compiled: Compiled) =>
+    (compiled.statement as unknown as { options: { prepare: boolean } })
+      .options.prepare;
+  const cache = new StatementCache({
+    statements: 512,
+    preparedShapes: 1,
+    shadow: false,
+  });
+  const byId = { select: { id: true }, where: { id: 5 } };
+  const byEmail = { select: { id: true }, where: { email: 'a' } };
+  const run = (query: Rec) =>
+    prepared(through(cache, 'user.findMany', query, findMany(query)));
+  assertEq(run(byId), false, 'a first use runs unprepared');
+  assertEq(run({ ...byId, where: { id: 6 } }), true, 'the second prepares');
+  assertEq(run(byId), true, 'and stays prepared');
+  assertEq(run(byEmail), false, 'another shape, first use');
+  assertEq(run(byEmail), false, 'past the budget, never prepared');
+  assertEq(cache.stats.prepared, 1, 'one shape counted');
+  // A bypassed compile is never seen again as itself: it runs as a tagged
+  // fragment would.
+  const uncanonical = { ...byId, note: () => 1 };
+  assertEq(run(uncanonical), true, 'a bypass prepares as the driver does');
+});
+
+test('cache: the kept shapes are bounded by their estimated bytes (B158)', () => {
+  const probe = new StatementCache({ statements: 512, shadow: false });
+  const byId = { select: { id: true }, where: { id: 1 } };
+  through(probe, 'user.findMany', byId, findMany(byId));
+  const one = probe.stats.bytes;
+  assert(one > 0, `an entry is estimated: ${one}`);
+  const cache = new StatementCache({
+    statements: 512,
+    maxBytes: one * 1.5,
+    shadow: false,
+  });
+  const byEmail = { select: { id: true }, where: { email: 'a' } };
+  through(cache, 'user.findMany', byId, findMany(byId));
+  through(cache, 'user.findMany', byEmail, findMany(byEmail));
+  assertEq(cache.stats.size, 1, 'the older entry went');
+  assert(cache.stats.bytes <= one * 1.5, `held ${cache.stats.bytes}`);
+  const tiny = new StatementCache({
+    statements: 512,
+    maxBytes: 1,
+    shadow: false,
+  });
+  through(tiny, 'user.findMany', byId, findMany(byId));
+  assertEq(
+    counters(tiny.stats),
+    { hits: 0, compiles: 1, bypasses: 1, size: 0 },
+    'an entry past the bound alone is not kept',
   );
 });
 
@@ -1080,6 +1135,30 @@ test('cache: createClient validates the cache knob and attaches the cache', () =
     'cache.statements must be a positive integer or false, got 0',
     'zero',
   );
+  for (
+    const [cache, message] of [
+      [{ maxBytes: 0 }, 'cache.maxBytes must be a positive integer, got 0'],
+      [
+        { preparedShapes: -1 },
+        'cache.preparedShapes must be a non-negative integer, got -1',
+      ],
+      [
+        { preparedShapes: 1.5 },
+        'cache.preparedShapes must be a non-negative integer, got 1.5',
+      ],
+    ] as const
+  ) {
+    assertThrowsMessage(
+      () => createClient({ connection: url, metadata: METADATA, cache }),
+      message,
+      JSON.stringify(cache),
+    );
+  }
+  createClient({
+    connection: url,
+    metadata: METADATA,
+    cache: { preparedShapes: 0, maxBytes: 1024 },
+  });
   const off = createClient({
     connection: url,
     metadata: METADATA,

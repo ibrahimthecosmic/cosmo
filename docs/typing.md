@@ -341,3 +341,19 @@ function narrow(db: BaseClient<Models, Lang>) {
 The `Lang` parameter is the same object you pass to `createClient`'s generics;
 declaring it once as a type alias, as this guide does, keeps the three client
 types and the query types in step.
+
+## What a schema costs the type-check
+
+The type layer's cost grows with what a query touches, not with the schema: a
+query over a small model costs about 12K instantiations however many tables the
+project has, and `createClient` about 700 per table. Two shapes are worth
+knowing about:
+
+- **A very wide table** costs in proportion to its columns: a query on a
+  1,600-column table (Postgres's limit) takes about 117K instantiations. It
+  checks fine, and every CLI command handles it; if a few such queries sit in
+  one file, the editor feels it.
+- **Hundreds of tables**: a 1,000-table registry checks in about 10 s (it took
+  34 s before the next release after v0.13.0, B154); the relation types are the
+  bulk of it. `deno task bench:types` in the repository measures a generated
+  schema of any size (`--tables=N`).

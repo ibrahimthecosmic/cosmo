@@ -49,9 +49,9 @@ The relay reads the same `cosmo.json` as every other command: `url` (or
 ```
 
 ```sh
-COSMO_RELAY_TOKEN=… npx cosmo relay
-npx cosmo relay --listen 0.0.0.0:7433 --token env:COSMO_RELAY_TOKEN
-npx cosmo relay --temporary --insecure-no-auth     # development, loopback only
+COSMO_RELAY_TOKEN=… pnpm exec cosmo relay
+pnpm exec cosmo relay --listen 0.0.0.0:7433 --token env:COSMO_RELAY_TOKEN
+pnpm exec cosmo relay --temporary --insecure-no-auth     # development, loopback only
 ```
 
 Flags override the file: `--listen host:port`, `--slot name`,
@@ -111,7 +111,7 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 `subscribe.relay` and `subscribe.slot` are exclusive — a relay-mode client holds
 no slot, so naming one is a `CosmoError` at `createClient`. `url` also takes a
 **list**, which is how an app follows a relay pair — see
-[Running a pair](#running-a-pair-failover).
+[Running a set](#running-a-set-failover).
 
 Everything else about live queries is unchanged: `subscribe: true` on any read,
 the same events, the same throttle, self-writes, keyed refreshes, count reuse.
@@ -469,7 +469,7 @@ let it hold the slot for everyone. On the client, `$metrics().live.relay` has
   results lag and each subscription reports one `error`; when it is back they
   resume. There is no failover to a direct slot — that would quietly bring back
   the per-instance cost the relay removes. For failover without waiting for a
-  restart, run two with `--ha` ([Running a pair](#running-a-pair-failover)).
+  restart, run two with `--ha` ([Running a set](#running-a-set-failover)).
 - **The slot's WAL retention**, as for any durable slot: while the relay is down
   the server keeps WAL for it. Drop it with `subscription-setup
   --drop-slot`

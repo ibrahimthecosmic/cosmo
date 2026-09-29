@@ -128,8 +128,10 @@ When a schema needs none of that, skip `defineSeed` and the import entirely:
 <!-- docs-check: skip -->
 
 ```ts
-// src/seed.ts — a schema with nothing to configure
-export default async (client) => {
+// src/seed.ts — a schema with nothing to configure. The parameter needs a
+// type under `strict`; `any` keeps the form bare (TS7006 otherwise).
+// deno-lint-ignore no-explicit-any
+export default async (client: any) => {
   await client.gadget.createMany({
     data: [{ name: 'sprocket' }, { name: 'widget' }],
   });

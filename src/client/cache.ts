@@ -494,11 +494,23 @@ interface Entry {
   text: string;
   extraction: Extraction[];
   byproducts: Rec;
+  /** What holding the entry is estimated to cost (`entryBytes`). */
+  bytes: number;
+  /** Nodes in `values`, counted as they were recorded. */
+  nodes: number;
+  /** Dispatches so far; the second one may prepare. */
+  uses: number;
+  /** Dispatched prepared, so counted against the prepared budget. */
+  prepared: boolean;
 }
 
 export interface CacheOptions {
   /** Entry cap (LRU). */
   statements: number;
+  /** Ceiling on the entries' estimated bytes (LRU), default 64 MiB. */
+  maxBytes?: number;
+  /** Most distinct shapes dispatched as prepared statements, default 512. */
+  preparedShapes?: number;
   /** Compile fresh on every hit too and throw on any difference. */
   shadow: boolean;
 }
@@ -506,20 +518,51 @@ export interface CacheOptions {
 export interface CacheStats {
   hits: number;
   compiles: number;
-  /** Compiles whose result was not stored (CustomSql, uncanonical query). */
+  /** Compiles whose result was not stored (CustomSql, uncanonical query, or
+   * one estimated past `maxBytes` on its own). */
   bypasses: number;
   size: number;
+  /** The held entries' estimated bytes — the gauge `maxBytes` bounds. */
+  bytes: number;
+  /** Distinct shapes dispatched prepared — the gauge `preparedShapes`
+   * bounds. */
+  prepared: number;
 }
 
-/** Hits and misses alike dispatch prepared, extended-protocol statements —
- * exactly what a tagged fragment does (`unsafe` alone would default to
- * unprepared, and to the simple protocol when there are no parameters). */
-const UNSAFE = { prepare: true, simple: false };
+export const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_PREPARED_SHAPES = 512;
+
+/** A shape's first dispatch and every dispatch past the prepared budget:
+ * an unnamed statement on the extended protocol, which the server forgets
+ * when the next one arrives (B158). */
+const UNPREPARED = { prepare: false, simple: false };
+/** A shape seen before, within the budget: prepared, as a tagged fragment
+ * is (`unsafe` alone would default to unprepared, and to the simple
+ * protocol when there are no parameters). */
+const PREPARED = { prepare: true, simple: false };
+
+/** An entry's estimated footprint in bytes, calibrated on V8 against the
+ * heap a full cache of heavy request-shaped entries held (B158): the value
+ * tree's nodes (an object and a Map each) dominate, then the keys and the
+ * text, the decode plan growing with the text, and the extraction paths.
+ * An estimate, like the read cache's: a bound that holds within a small
+ * factor, cheap to take once per compile. */
+function entryBytes(entry: Omit<Entry, 'bytes'>): number {
+  let steps = 0;
+  for (const item of entry.extraction) {
+    if (item.kind === 'value') {
+      for (const path of item.paths) steps += path.length;
+    }
+  }
+  return 320 * entry.nodes + entry.structure.length + entry.shape.length +
+    4 * entry.text.length + 16 * steps + 64 * entry.extraction.length;
+}
 
 interface Fresh<B> {
   rendered: Rendered;
   byproducts: Omit<B, 'statement'>;
   values: ValueNode;
+  nodes: number;
   bypass: boolean;
 }
 
@@ -528,11 +571,22 @@ export class StatementCache {
   /** LRU order: least recently used first (Map insertion order). */
   private readonly order = new Map<Entry, true>();
   private readonly capacity: number;
+  private readonly maxBytes: number;
+  private readonly preparedShapes: number;
   readonly shadow: boolean;
-  readonly stats: CacheStats = { hits: 0, compiles: 0, bypasses: 0, size: 0 };
+  readonly stats: CacheStats = {
+    hits: 0,
+    compiles: 0,
+    bypasses: 0,
+    size: 0,
+    bytes: 0,
+    prepared: 0,
+  };
 
   constructor(options: CacheOptions) {
     this.capacity = options.statements;
+    this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+    this.preparedShapes = options.preparedShapes ?? DEFAULT_PREPARED_SHAPES;
     this.shadow = options.shadow;
   }
 
@@ -570,7 +624,7 @@ export class StatementCache {
     }
     // Miss: record, render, extract (the same way a hit will), store.
     const fresh = this.compileFresh(ctx, compile);
-    const entry: Entry = {
+    const held: Omit<Entry, 'bytes'> = {
       structure: structure ?? '',
       shape: shapeKey(query, fresh.values),
       env: envOf?.(ctx, fresh.byproducts) ?? '',
@@ -578,7 +632,11 @@ export class StatementCache {
       text: fresh.rendered.text,
       extraction: extractionOf(fresh.rendered.params),
       byproducts: fresh.byproducts as Rec,
+      uses: 0,
+      prepared: false,
+      nodes: fresh.nodes,
     };
+    const entry: Entry = { ...held, bytes: 0 };
     deepFreeze(entry.byproducts);
     const values = extract(entry.extraction, query);
     // The extraction must reproduce what the compile bound: a disagreement
@@ -595,8 +653,16 @@ export class StatementCache {
       }
     });
     this.stats.compiles++;
-    if (fresh.bypass || structure === undefined) this.stats.bypasses++;
-    else this.store(entry);
+    if (
+      fresh.bypass || structure === undefined ||
+      (entry.bytes = entryBytes(held)) > this.maxBytes
+    ) {
+      this.stats.bypasses++;
+      // Never stored, so never seen again as itself: as a tagged fragment
+      // would run (the driver prepares by default).
+      return this.dispatch(connection, entry, values, true) as B;
+    }
+    this.store(entry);
     return this.dispatch(connection, entry, values) as B;
   }
 
@@ -611,14 +677,42 @@ export class StatementCache {
       rendered: render(ctx.sql, statement),
       byproducts,
       values: rec.values,
+      nodes: rec.nodes,
       bypass: rec.bypass,
     };
   }
 
-  private dispatch(connection: Sql, entry: Entry, values: unknown[]): Compiled {
+  /** Prepared from a shape's second dispatch, while the budget lasts
+   * (B158). The driver keeps every statement it prepares for the life of
+   * the connection — its per-connection map never evicts, and the server
+   * holds the plan too (~45 KB of client heap and ~33 KB of backend memory
+   * each, measured) — so a request-shaped workload whose every call is a
+   * new shape grew both without bound. A shape seen once never prepares;
+   * past `preparedShapes` distinct shapes nothing new does. A shape's uses
+   * are counted per client, not per connection: the pool's other
+   * connections prepare it on their own first dispatch, as the driver
+   * always did. */
+  private dispatch(
+    connection: Sql,
+    entry: Entry,
+    values: unknown[],
+    bypassed = false,
+  ): Compiled {
+    let prepare = bypassed || entry.prepared;
+    if (
+      !prepare && entry.uses > 0 && this.stats.prepared < this.preparedShapes
+    ) {
+      entry.prepared = prepare = true;
+      this.stats.prepared++;
+    }
+    entry.uses++;
     return {
       ...entry.byproducts,
-      statement: connection.unsafe(entry.text, values as never[], UNSAFE),
+      statement: connection.unsafe(
+        entry.text,
+        values as never[],
+        prepare ? PREPARED : UNPREPARED,
+      ),
     };
   }
 
@@ -677,7 +771,10 @@ export class StatementCache {
     bucket.push(entry);
     this.order.set(entry, true);
     this.stats.size = this.order.size;
-    if (this.order.size > this.capacity) {
+    this.stats.bytes += entry.bytes;
+    while (
+      this.order.size > this.capacity || this.stats.bytes > this.maxBytes
+    ) {
       const oldest = this.order.keys().next().value!;
       this.evict(oldest);
     }
@@ -695,6 +792,7 @@ export class StatementCache {
     bucket.splice(index, 1);
     if (bucket.length === 0) this.buckets.delete(entry.structure);
     this.stats.size = this.order.size;
+    this.stats.bytes -= entry.bytes;
   }
 }
 

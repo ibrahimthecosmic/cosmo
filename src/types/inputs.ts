@@ -100,8 +100,8 @@ import type { OffsetFindManyQuery } from './query.ts';
 // on a lateral, so only the compiler can hand out a correct column reference.
 // `col` offers the model's real columns — Custom has no SQL, CustomSql needs
 // its args (spell it as a typed key instead). `col` returns the driver's
-// Fragment so it interpolates into the tag; the builder's own result stays
-// `unknown` for the CustomSqlResolver reason (the compiler consumes it).
+// Fragment so it interpolates into the tag, and the builder returns one too:
+// a forgotten tag returned a string, bound as a single value (B161).
 export type RawColumnProp<Model> = Exclude<
   ScalarKey<Model>,
   CustomKey<Model> | CustomSqlKey<Model>
@@ -110,7 +110,7 @@ export type RawColumnRef<Model> = (prop: RawColumnProp<Model>) => Fragment;
 export type RawFragment<Model> = (
   col: RawColumnRef<Model>,
   sql: Sql,
-) => unknown;
+) => Fragment;
 export type RawOrder<Model> = {
   expr: RawFragment<Model>;
   dir: SortDir;

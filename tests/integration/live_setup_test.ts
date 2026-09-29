@@ -1,0 +1,268 @@
+// A live query whose stream cannot start (backlog B153): with nobody
+// listening for `error` the failure is printed once and counted, and a
+// setup the server refuses for a grant names the fix instead of
+// "reconnecting" forever.
+import { test } from '../runtime.ts';
+import { join } from 'node:path';
+import postgres from 'postgres';
+import { createClient } from '../../src/mod.ts';
+import { setupError } from '../../src/client/live.ts';
+import {
+  ADMIN_URL,
+  assert,
+  assertContains,
+  CACHE_OPTIONS,
+  importSourceFor,
+  makeProjectDir,
+  runCli,
+  untilStreaming,
+  withDatabase,
+} from './util.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const SCHEMA = `
+  CREATE TABLE notes (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    body text NOT NULL
+  );
+`;
+
+const ROLE = 'cosmo_e2e_norepl';
+
+async function artifact(url: string): Promise<Loose> {
+  const dir = makeProjectDir();
+  const flags = [
+    '--url',
+    url,
+    '--base',
+    join(dir, 'models.base.ts'),
+    '--entry',
+    join(dir, 'models.ts'),
+    '--import',
+    importSourceFor(dir),
+  ];
+  const pull = await runCli(['pull', ...flags]);
+  assert(pull.code === 0, `pull: ${pull.err}`);
+  const metadataPath = join(dir, 'cosmo.metadata.ts');
+  const generate = await runCli([
+    'generate',
+    ...flags,
+    '--metadata',
+    metadataPath,
+  ]);
+  assert(generate.code === 0, `generate: ${generate.err}`);
+  return (await import(`file://${metadataPath}`)).metadata;
+}
+
+/** Everything `console.error` printed while `body` ran. */
+async function printed(body: () => Promise<void>): Promise<string[]> {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(' '));
+  };
+  try {
+    await body();
+  } finally {
+    console.error = original;
+  }
+  return lines;
+}
+
+const until = async (condition: () => boolean, what: string) => {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+};
+
+test('live setup: failures that retrying cannot fix (B153)', async (t) => {
+  await withDatabase('live_setup', SCHEMA, async (url) => {
+    const metadata = await artifact(url);
+
+    await t.step('an unheard error is printed once and counted', async () => {
+      const client: Loose = createClient({
+        cache: CACHE_OPTIONS,
+        connection: url,
+        metadata,
+        subscribe: { publication: 'nowhere' },
+      } as never);
+      try {
+        const lines = await printed(async () => {
+          const first = client.note.findMany({ subscribe: true });
+          const second = client.note.findMany({ subscribe: true });
+          let rows: unknown;
+          first.on('data', (data: unknown) => {
+            rows = data;
+          });
+          await until(
+            () =>
+              client.$metrics().live.unheardErrors >= 2 &&
+              rows !== undefined,
+            'both live queries to fail, after the first read',
+          );
+          assert(
+            Array.isArray((rows as { data?: unknown }).data),
+            `the first read still delivers: ${JSON.stringify(rows)}`,
+          );
+          // Asked again (a patch re-checks the stream), the same live query
+          // fails again: counted, not printed a second time.
+          first.patch({ where: { body: 'x' } });
+          await until(
+            () => client.$metrics().live.unheardErrors >= 3,
+            'the patched live query to fail again',
+          );
+          first.destroy();
+          second.destroy();
+        });
+        const said = lines.filter((line) =>
+          line.includes('failed with no `error` listener')
+        );
+        assert(said.length === 2, `once per live query: ${lines.join('\n')}`);
+        assertContains(said[0], 'cosmo: a live query on note failed');
+        assertContains(said[0], 'publication "nowhere" does not exist');
+        assert(
+          client.$metrics().live.setupFailures >= 1,
+          `setup failures: ${JSON.stringify(client.$metrics().live)}`,
+        );
+      } finally {
+        await client.$disconnect();
+      }
+    });
+
+    await t.step(
+      'a role without REPLICATION is told once, and recovers when granted',
+      async () => {
+        const admin = postgres(ADMIN_URL, {
+          prepare: false,
+          onnotice: () => {},
+        });
+        const db = postgres(url, { prepare: false, onnotice: () => {} });
+        await admin.unsafe(`DROP ROLE IF EXISTS ${ROLE}`);
+        await admin.unsafe(`CREATE ROLE ${ROLE} LOGIN PASSWORD 'norepl'`);
+        await db.unsafe(`
+        GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO ${ROLE};
+        CREATE PUBLICATION cosmo FOR TABLE notes;
+      `);
+        const roleUrl = url.replace(/\/\/[^@]*@/, `//${ROLE}:norepl@`);
+        const client: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: roleUrl,
+          metadata,
+        } as never);
+        try {
+          const errors: Error[] = [];
+          const lines = await printed(async () => {
+            const live = client.note.findMany({ subscribe: true });
+            live.on('error', (error: Error) => errors.push(error));
+            await until(() => errors.length > 0, 'the setup error');
+            // Long enough for a retry loop to have spoken again.
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            live.destroy();
+          });
+          assert(errors.length === 1, `one error: ${errors.join('\n')}`);
+          assertContains(
+            errors[0].message,
+            'may not open a replication connection',
+          );
+          assertContains(errors[0].message, 'ALTER ROLE <role> REPLICATION');
+          assert(
+            !lines.some((line) => line.includes('reconnecting')),
+            `no reconnect loop: ${lines.join('\n')}`,
+          );
+          assert(
+            client.$metrics().live.setupFailures === 1 &&
+              client.$metrics().live.outages === 0,
+            `counted as setup: ${JSON.stringify(client.$metrics().live)}`,
+          );
+          // Writes still work for the role; only the stream was refused.
+          await client.note.create({ data: { body: 'written' } });
+          // Granted, the fork's background retry gets through, and the live
+          // queries catch up without being asked.
+          const later = client.note.findMany({ subscribe: true });
+          const seen: { data: unknown[] }[] = [];
+          later.on('data', (rows: { data: unknown[] }) => seen.push(rows));
+          later.on('error', (error: Error) => errors.push(error));
+          await until(
+            () => seen.length > 0,
+            'the late subscriber’s first read',
+          );
+          assert(
+            (errors.length as number) === 2,
+            `told at once: ${errors.join('\n')}`,
+          );
+          await admin.unsafe(`ALTER ROLE ${ROLE} REPLICATION`);
+          await untilStreaming(db);
+          await db`INSERT INTO notes (body) VALUES ('from elsewhere')`;
+          await until(
+            () => seen.some((rows) => rows.data.length === 2),
+            'the live query to see a write from another connection',
+          );
+          // Revoked while streaming: the loss is an outage, and the retries
+          // that meet the refusal say so once, by name.
+          await admin.unsafe(`ALTER ROLE ${ROLE} NOREPLICATION`);
+          const before = errors.length;
+          await db`
+            SELECT pg_terminate_backend(r.pid) FROM pg_stat_replication r
+            JOIN pg_replication_slots s ON s.active_pid = r.pid
+            WHERE s.database = current_database()
+          `;
+          await until(
+            () =>
+              errors.slice(before).some((error) =>
+                error.message.includes('may not open a replication connection')
+              ),
+            'the refusal after a revoke',
+          );
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          assert(
+            errors.slice(before).filter((error) =>
+              error.message.includes('may not open')
+            ).length === 1,
+            `said once: ${errors.slice(before).join('\n')}`,
+          );
+          assert(
+            client.$metrics().live.setupFailures === 2,
+            `counted: ${JSON.stringify(client.$metrics().live)}`,
+          );
+          later.destroy();
+        } finally {
+          await client.$disconnect();
+          await db.unsafe(`DROP OWNED BY ${ROLE}`);
+          await db.end();
+          await admin.unsafe(`DROP ROLE ${ROLE}`);
+          await admin.end();
+        }
+      },
+    );
+  });
+});
+
+test('live setup: the server errors that are settings or grants', () => {
+  const coded = (code: string, message: string) =>
+    Object.assign(new Error(message), { code });
+  assertContains(
+    setupError(
+      coded('55000', 'logical decoding requires "wal_level" >= "logical"'),
+    )!.message,
+    'set wal_level = logical and restart the server',
+  );
+  assertContains(
+    setupError(coded('42501', 'permission denied to start WAL sender'))!
+      .message,
+    'ALTER ROLE <role> REPLICATION',
+  );
+  for (
+    const error of [
+      coded('55000', 'materialized view "x" has not been populated'),
+      coded('42501', 'permission denied for table notes'),
+      coded('57P01', 'terminating connection due to administrator command'),
+      new Error('socket closed'),
+    ]
+  ) {
+    assert(setupError(error) === undefined, `retryable: ${error.message}`);
+  }
+});

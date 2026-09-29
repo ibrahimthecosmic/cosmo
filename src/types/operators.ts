@@ -42,9 +42,15 @@ export interface StringOperators<
   lte?: string | R['value'];
   gt?: string | R['value'];
   gte?: string | R['value'];
+  /** A substring match: `%`, `_` and `\` in the value are characters. */
   contains?: string | R['value'];
   startsWith?: string | R['value'];
   endsWith?: string | R['value'];
+  /** The same three, case-insensitive (`ilike` over the escaped value). */
+  iContains?: string | R['value'];
+  iStartsWith?: string | R['value'];
+  iEndsWith?: string | R['value'];
+  /** Patterns: `%` and `_` are wildcards — never pass request text. */
   like?: string | R['value'];
   iLike?: string | R['value'];
   similarTo?: string | R['value'];

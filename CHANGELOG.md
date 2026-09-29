@@ -1,5 +1,95 @@
 # Changelog
 
+## Unreleased
+
+The fifth assessment's findings (B152–B168): following the docs from zero,
+database text that cosmo turns into code, request-shaped input, and schemas of
+hundreds of tables.
+
+**Upgrading:** re-run `cosmo pull` and `cosmo generate`. Base files quote
+differently where a name or label holds a quote, backslash or line break. A few
+things that used to fail silently or late now fail early (see Breaking).
+
+### Fixed
+
+- **Generated code from hostile names** (B152, B157). Database text inside a
+  generated string literal is escaped properly: an enum label with `\`, a
+  trailing `\` or a line break, and a quote in a table, schema, constraint or FK
+  column name, all emitted TypeScript that read differently or did not parse.
+  The same text reaches the `--classes` module the app imports. A `.` in a
+  table, column or schema name was quoted as two identifiers, so the model could
+  not be read or written and `subscription-setup` failed for every table.
+- **A password in an error** (B156). A connection URL with a malformed port or a
+  bad `%` escape was printed whole, password included, by the CLI and in
+  `createClient`'s `TypeError`. It is now refused by source name, like a wrong
+  scheme.
+- **Live queries that never streamed** (B153). With no `error` listener, a live
+  query whose stream could not start delivered one `data` and then nothing. The
+  first such error is now printed, and all are counted in
+  `$metrics().live.unheardErrors`. A server with `wal_level` below `logical` and
+  a role without `REPLICATION` are reported once, naming the fix
+  (`$metrics().live.setupFailures`), instead of a raw message or "reconnecting"
+  forever. Once the setting or grant is fixed, the stream comes up and every
+  live query refreshes, without a restart. `subscription-setup` refuses a server
+  without logical decoding and prints the server's notices.
+- **Request-shaped cost** (B158, B159). A shape now runs as a prepared statement
+  only from its second use, and at most 512 distinct shapes per client prepare
+  (`cache.preparedShapes`). The statement cache is also bounded by estimated
+  bytes (`cache.maxBytes`, 64 MiB). Measured on 4,000 one-off shapes: 42
+  prepared statements where there were 4,003, 2 MB of backend memory where there
+  were 132 MB, and 86 MB of client heap, flat, where there were 493 MB.
+  `include`/`select` nest at most 16 relation levels and build at most 1,000
+  relation values per statement. A statement past the protocol's 65,534
+  parameters is refused while compiling, where a 300,000-entry `OR` took 2 s to
+  build first.
+- **Type-check time at scale** (B154, B155). A 1,000-table registry type-checks
+  in 10 s instead of 34 s: the key selectors test the relation brand before a
+  structural check that resolved every member of a hub table. `createClient` no
+  longer charges ~210 instantiations per label of every distinct enum (100 enums
+  × 24 labels: 599K → 97K). `bench:types` gates both.
+- **Stale artifacts and unregistered tables** (B162). `generate` names every
+  pulled table the entry does not register, the relations that cost, and the two
+  lines that register it. A model the artifact lacks answers with a message
+  instead of `undefined`, and an unknown column or relation with no near name
+  points at `cosmo generate`.
+- **Smaller things** (B165, B168). The type error for an unknown query key names
+  the key. `generate` says an `Omit` of a pulled base is unsupported, and
+  reports an import that resolves nowhere before anything else. `--tenant-key`
+  on a 63-byte table name creates a hashed index name instead of failing. Its
+  hints quote their identifiers, and the CLI prints server notices. The entry
+  scaffold no longer writes one `Models` key twice, and `--split` file names are
+  unique ignoring case. `$verify()` stops sending you to `pull` + `generate`
+  when only a server setting differs.
+
+### Added
+
+- `iContains`, `iStartsWith`, `iEndsWith` (B166): case-insensitive substring
+  matches that escape `%`, `_` and `\`, the equivalent of Prisma's
+  `mode: 'insensitive'`.
+- `cache.maxBytes`, `cache.preparedShapes`, and `$metrics()` fields
+  `cache.bytes`, `cache.prepared`, `live.setupFailures`, `live.unheardErrors`.
+- Guides: `docs/getting-started.md` (from an empty directory to a live query);
+  `deployment.md` sections on what live queries need from the server and on
+  taking request JSON; nested-write shapes per relation kind; join tables and
+  the `Via` naming; what errors and hook events contain (B160, B163–B165, B167).
+  The CLI is run as `pnpm exec cosmo`: `npx cosmo` and `deno run npm:cosmo`
+  fetch an unrelated npm package when the local install is missing.
+
+### Breaking
+
+- A `$sql` / `orderBy.$sql` builder, a `CustomSql` expression and a `$raw`
+  source must return a fragment. They were typed `unknown`, and a plain template
+  string was bound as one value, which reads as `false` in a `where`, so every
+  row matched under `NOT` (B161). Now it is a type error, and a `CosmoError` in
+  plain JS.
+- `createClient` refuses a `postgres()` instance built from upstream `postgres`
+  (B163); build it from the fork.
+- `subscription-setup` exits 1 on a server whose `wal_level` is not `logical`
+  (B153).
+- The new request caps (B159) refuse queries that were accepted before: an
+  include deeper than 16 levels, more than 1,000 relation values, or more than
+  65,534 bound values.
+
 ## v0.13.0 — 2026-09-29
 
 Five rounds of assessment, with a real server as the referee, and what they

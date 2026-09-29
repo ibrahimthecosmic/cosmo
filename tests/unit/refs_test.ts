@@ -13,6 +13,7 @@ import {
   assert,
   assertEq,
   assertSql,
+  counters,
   ctx,
   render,
   schemaFor,
@@ -2114,7 +2115,7 @@ test('refs: a reference is shape — one path shares an entry, another does not'
   run(byPath('account.balance', 2));
   run(byPath('account.balance', 3));
   assertEq(
-    cache.stats,
+    counters(cache.stats),
     { hits: 1, compiles: 1, bypasses: 0, size: 1 },
     'one path, other values: a hit',
   );
@@ -2168,7 +2169,7 @@ test('refs: an order operand is shape and reads in the order region', () => {
   run(by({ type: 'Point', coordinates: [2, 3] }));
   run(by({ $ref: 'route' }));
   assertEq(
-    cache.stats,
+    counters(cache.stats),
     { hits: 2, compiles: 2, bypasses: 0, size: 2 },
     'one path shares an entry; a value is another',
   );
@@ -2434,7 +2435,7 @@ test('refs: a data reference is shape', () => {
   run({ note: { $ref: 'code' }, qty: 2 });
   run({ note: { $ref: 'code' }, qty: 3 });
   assertEq(
-    cache.stats,
+    counters(cache.stats),
     { hits: 1, compiles: 1, bypasses: 0, size: 1 },
     'one path, other values: a hit',
   );

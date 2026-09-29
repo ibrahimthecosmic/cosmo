@@ -23,6 +23,7 @@ import {
   newScope,
   nextAlias,
   param,
+  PARAM_CEILING,
   params,
   type Path,
   type Scope,
@@ -47,6 +48,7 @@ import { batchColumn, updateValue, writeValue } from './payload.ts';
 import { paramCast } from './qualify.ts';
 import { checkRelationOp, joinArms, type Verb } from './relation-ops.ts';
 import type { RowPlan } from './decode.ts';
+import { ident } from './names.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -234,7 +236,7 @@ function addCheck(
       alias: `__chk${chain.checks.length}`,
       ...(hint === undefined ? {} : { hint }),
     },
-    ctx.sql`(select count(*) from ${ctx.sql(cte)}) <> ${
+    ctx.sql`(select count(*) from ${ident(ctx.sql, cte)}) <> ${
       ctx.sql.unsafe(String(expected))
     }`,
   );
@@ -266,7 +268,9 @@ function gateChecks(ctx: Ctx, chain: Chain, from: number, gate: Fragment) {
 function assemble(ctx: Ctx, chain: Chain, final: Fragment): Fragment {
   const { sql } = ctx;
   if (chain.ctes.length === 0) return final;
-  const items = chain.ctes.map((cte) => sql`${sql(cte.name)} as (${cte.body})`);
+  const items = chain.ctes.map((cte) =>
+    sql`${ident(sql, cte.name)} as (${cte.body})`
+  );
   return sql`with ${joinFragments(ctx, items, ', ')} ${final}`;
 }
 
@@ -364,11 +368,15 @@ function ownedSets(ctx: Ctx, model: RuntimeModel, alias: string): Fragment[] {
   const out: Fragment[] = [];
   if (model.meta.updatedAt !== undefined) {
     const column = columnOf(model, model.meta.updatedAt).column;
-    out.push(sql`${sql(column)} = now()`);
+    out.push(sql`${ident(sql, column)} = now()`);
   }
   if (model.meta.version !== undefined) {
     const column = columnOf(model, model.meta.version).column;
-    out.push(sql`${sql(column)} = ${sql(alias)}.${sql(column)} + 1`);
+    out.push(
+      sql`${ident(sql, column)} = ${ident(sql, alias)}.${
+        ident(sql, column)
+      } + 1`,
+    );
   }
   return out;
 }
@@ -441,13 +449,13 @@ function resolveConnect(
   const sel = addCte(
     ctx,
     chain,
-    sql`select ${sql(scope.alias)}.* from ${scopeFrom(ctx, scope)} where ${
-      joinFragments(ctx, preds, ' and ')
-    }`,
+    sql`select ${ident(sql, scope.alias)}.* from ${
+      scopeFrom(ctx, scope)
+    } where ${joinFragments(ctx, preds, ' and ')}`,
   );
   if (connect.create === undefined) {
     addCheck(ctx, chain, sel, 1, label);
-    guards.push(sql`exists (select 1 from ${sql(sel)})`);
+    guards.push(sql`exists (select 1 from ${ident(sql, sel)})`);
     return sel;
   }
   addRace(chain, target, connect.where);
@@ -457,14 +465,16 @@ function resolveConnect(
     target,
     connect.create as Rec,
     at.create,
-    { guards: [sql`not exists (select 1 from ${sql(sel)})`] },
+    { guards: [sql`not exists (select 1 from ${ident(sql, sel)})`] },
   );
   // Both branches are physical-order row sets (alias.* and RETURNING * both
   // expand in attnum order), so the positional union is safe.
   return addCte(
     ctx,
     chain,
-    sql`select * from ${sql(sel)} union all select * from ${sql(created)}`,
+    sql`select * from ${ident(sql, sel)} union all select * from ${
+      ident(sql, created)
+    }`,
   );
 }
 
@@ -475,7 +485,7 @@ function physicalColumns(ctx: Ctx, model: RuntimeModel): Fragment {
   for (const [prop, column] of Object.entries(model.meta.columns)) {
     if (column.custom !== undefined) continue;
     if (model.shadowProps.has(prop)) continue;
-    cols.push(ctx.sql`${ctx.sql(column.column)}`);
+    cols.push(ctx.sql`${ident(ctx.sql, column.column)}`);
   }
   return joinFragments(ctx, cols, ', ');
 }
@@ -612,8 +622,8 @@ function createChain(
     for (const [localProp, targetProp] of relation.pairs) {
       fkValues.push([
         columnOf(model, localProp).column,
-        sql`(select ${sql(columnOf(target, targetProp).column)} from ${
-          sql(source)
+        sql`(select ${ident(sql, columnOf(target, targetProp).column)} from ${
+          ident(sql, source)
         })`,
       ]);
     }
@@ -665,7 +675,7 @@ function createChain(
       columns.push(column);
       values.push(
         sql`p${sql.unsafe(String(index))}.${
-          sql(columnOf(parent.model, parentProp).column)
+          ident(sql, columnOf(parent.model, parentProp).column)
         }`,
       );
     }
@@ -695,12 +705,14 @@ function createChain(
   } else {
     const colList = joinFragments(
       ctx,
-      columns.map((column) => sql`${sql(column)}`),
+      columns.map((column) => sql`${ident(sql, column)}`),
       ', ',
     );
     let select = sql`select ${joinFragments(ctx, values, ', ')}`;
     parents.forEach((parent, index) => {
-      const from = sql`${sql(parent.cte)} as p${sql.unsafe(String(index))}`;
+      const from = sql`${ident(sql, parent.cte)} as p${
+        sql.unsafe(String(index))
+      }`;
       select = index === 0
         ? sql`${select} from ${from}`
         : sql`${select}, ${from}`;
@@ -724,13 +736,16 @@ function createChain(
     const i18n = model.meta.i18n;
     const parentPk = columnOf(model, model.meta.primaryKey[0]).column;
     const cols: Fragment[] = [
-      sql`${sql(i18n.parentColumn)}`,
-      sql`${sql(i18n.langColumn)}`,
+      sql`${ident(sql, i18n.parentColumn)}`,
+      sql`${ident(sql, i18n.langColumn)}`,
     ];
-    const vals: Fragment[] = [sql`p.${sql(parentPk)}`, sql`${lang}::text`];
+    const vals: Fragment[] = [
+      sql`p.${ident(sql, parentPk)}`,
+      sql`${lang}::text`,
+    ];
     for (const [prop, value] of partition.shadow) {
       const column = columnOf(model, prop);
-      cols.push(sql`${sql(column.column)}`);
+      cols.push(sql`${ident(sql, column.column)}`);
       vals.push(
         writeValue(ctx, column, value, [...at, prop], {
           scope: undefined,
@@ -744,7 +759,7 @@ function createChain(
       sql`insert into ${tableRef(ctx, i18n.schema, i18n.table)} (${
         joinFragments(ctx, cols, ', ')
       }) select ${joinFragments(ctx, vals, ', ')} from ${
-        sql(root)
+        ident(sql, root)
       } as p returning *`,
     );
     recordWrite(chain, i18n.schema, i18n.table, {
@@ -827,7 +842,7 @@ function connectArm(
   }
   const column = columnOf(target, arm.column);
   sets.push(
-    ctx.sql`${ctx.sql(column.column)} = ${
+    ctx.sql`${ident(ctx.sql, column.column)} = ${
       asConstant(ctx, () =>
         writeValue(ctx, column, arm.values[0], [], {
           scope: undefined,
@@ -871,25 +886,25 @@ function connectByFk(
   const { sql } = ctx;
   const scope = newScope(ctx, target);
   const sets = relation.pairs.map(([localProp, targetProp]) =>
-    sql`${sql(columnOf(target, targetProp).column)} = (select ${
-      sql(columnOf(parentModel, localProp).column)
-    } from ${sql(parentCte)})`
+    sql`${ident(sql, columnOf(target, targetProp).column)} = (select ${
+      ident(sql, columnOf(parentModel, localProp).column)
+    } from ${ident(sql, parentCte)})`
   );
   const preds: Fragment[] = [uniquePredicate(ctx, scope, where, whereAt)];
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   connectArm(ctx, target, scope, relation, sets, preds);
   // No parent row, no attach: the FK would be set to NULL.
-  const parent = sql`exists (select 1 from ${sql(parentCte)})`;
+  const parent = sql`exists (select 1 from ${ident(sql, parentCte)})`;
   preds.push(parent);
   const cte = addCte(
     ctx,
     chain,
     sql`update ${tableRef(ctx, target.meta.schema, target.meta.table)} as ${
-      sql(scope.alias)
+      ident(sql, scope.alias)
     } set ${joinFragments(ctx, sets, ', ')} where ${
       joinFragments(ctx, preds, ' and ')
-    } returning ${sql(scope.alias)}.*`,
+    } returning ${ident(sql, scope.alias)}.*`,
   );
   recordWrite(chain, target.meta.schema, target.meta.table, {
     cte,
@@ -1168,9 +1183,9 @@ function connectOrCreateByFk(
   // child attached to the root.
   const scope = newScope(ctx, target);
   const sets = relation.pairs.map(([localProp, targetProp]) =>
-    sql`${sql(columnOf(target, targetProp).column)} = (select ${
-      sql(columnOf(model, localProp).column)
-    } from ${sql(root)})`
+    sql`${ident(sql, columnOf(target, targetProp).column)} = (select ${
+      ident(sql, columnOf(model, localProp).column)
+    } from ${ident(sql, root)})`
   );
   const preds: Fragment[] = [
     uniquePredicate(ctx, scope, connect.where, at.where),
@@ -1178,15 +1193,15 @@ function connectOrCreateByFk(
   const soft = softDeletePredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   connectArm(ctx, target, scope, relation, sets, preds);
-  preds.push(sql`exists (select 1 from ${sql(root)})`);
+  preds.push(sql`exists (select 1 from ${ident(sql, root)})`);
   const updated = addCte(
     ctx,
     chain,
     sql`update ${tableRef(ctx, target.meta.schema, target.meta.table)} as ${
-      sql(scope.alias)
+      ident(sql, scope.alias)
     } set ${joinFragments(ctx, sets, ', ')} where ${
       joinFragments(ctx, preds, ' and ')
-    } returning ${sql(scope.alias)}.*`,
+    } returning ${ident(sql, scope.alias)}.*`,
   );
   recordWrite(chain, target.meta.schema, target.meta.table, {
     cte: updated,
@@ -1203,7 +1218,7 @@ function connectOrCreateByFk(
   addRace(chain, target, connect.where);
   createChain(ctx, chain, target, connect.create, at.create, {
     parents: [childLink(root, model, relation)],
-    guards: [sql`not exists (select 1 from ${sql(updated)})`],
+    guards: [sql`not exists (select 1 from ${ident(sql, updated)})`],
     stamp: childStamp(label, relation),
   });
 }
@@ -1313,7 +1328,7 @@ function claimClause(ctx: Ctx, scope: Scope, query: Rec): Fragment {
     }
     clause = sql`${clause} limit ${param(ctx, ['limit'], limit)}`;
   }
-  return sql`${clause} for update of ${sql(scope.alias)}${
+  return sql`${clause} for update of ${ident(sql, scope.alias)}${
     lockWait(ctx, lock ?? {})
   }`;
 }
@@ -1378,8 +1393,8 @@ function mutateRows(
       for (const [localProp, targetProp] of relation.pairs) {
         fkSets.push([
           columnOf(model, localProp).column,
-          sql`(select ${sql(columnOf(target, targetProp).column)} from ${
-            sql(resolved)
+          sql`(select ${ident(sql, columnOf(target, targetProp).column)} from ${
+            ident(sql, resolved)
           })`,
         ]);
       }
@@ -1460,11 +1475,11 @@ function mutateRows(
   // count says so).
   const key = primaryColumns(model);
   const physical = key.length === 0
-    ? sql`${sql(scope.alias)}.tableoid as __toid, ${
-      sql(scope.alias)
+    ? sql`${ident(sql, scope.alias)}.tableoid as __toid, ${
+      ident(sql, scope.alias)
     }.ctid as __tid, `
     : sql``;
-  let selBody = sql`select ${physical}${sql(scope.alias)}.*${
+  let selBody = sql`select ${physical}${ident(sql, scope.alias)}.*${
     transItems.length === 0
       ? sql``
       : sql`, ${joinFragments(ctx, transItems, ', ')}`
@@ -1505,21 +1520,21 @@ function mutateRows(
   // cardinality"); the close reports the count so the executor can tell a
   // stale unique from a plain miss.
   const only = options.singular === true
-    ? [sql`(select count(*) from ${sql(sel)}) = 1`]
+    ? [sql`(select count(*) from ${ident(sql, sel)}) = 1`]
     : [];
   const byKey = key.length === 0
-    ? sql`(${sql(alias)}.tableoid, ${
-      sql(alias)
-    }.ctid) in (select __toid, __tid from ${sql(sel)})`
+    ? sql`(${ident(sql, alias)}.tableoid, ${
+      ident(sql, alias)
+    }.ctid) in (select __toid, __tid from ${ident(sql, sel)})`
     : sql`(${
       joinFragments(
         ctx,
-        key.map((column) => sql`${sql(alias)}.${sql(column)}`),
+        key.map((column) => sql`${ident(sql, alias)}.${ident(sql, column)}`),
         ', ',
       )
     }) in (select ${
-      joinFragments(ctx, key.map((column) => sql`${sql(column)}`), ', ')
-    } from ${sql(sel)})`;
+      joinFragments(ctx, key.map((column) => sql`${ident(sql, column)}`), ', ')
+    } from ${ident(sql, sel)})`;
   // A connect the write depends on gates the write itself, not the
   // addressing: an upsert whose update-branch connect missed still took the
   // update branch, and reports the miss (B122).
@@ -1533,9 +1548,9 @@ function mutateRows(
     out = addCte(
       ctx,
       chain,
-      sql`delete from ${table} as ${sql(alias)} where ${addressed} returning ${
-        sql(alias)
-      }.*`,
+      sql`delete from ${table} as ${
+        ident(sql, alias)
+      } where ${addressed} returning ${ident(sql, alias)}.*`,
     );
     recordWrite(chain, model.meta.schema, model.meta.table, {
       cte: out,
@@ -1547,23 +1562,23 @@ function mutateRows(
   } else {
     const sets: Fragment[] = ownedSets(ctx, model, alias);
     if (action.kind === 'softDelete' || action.kind === 'restore') {
-      const column = sql(columnOf(model, model.meta.deletedAt!).column);
+      const column = ident(sql, columnOf(model, model.meta.deletedAt!).column);
       // A re-delete keeps the first deletion time (B129): a purge by age
       // must not see a row it already outlived come back young.
       sets.push(
         action.kind === 'softDelete'
-          ? sql`${column} = coalesce(${sql(alias)}.${column}, now())`
+          ? sql`${column} = coalesce(${ident(sql, alias)}.${column}, now())`
           : sql`${column} = null`,
       );
     }
     for (const [prop, value] of partition.scalars) {
       const column = columnOf(model, prop);
       sets.push(
-        sql`${sql(column.column)} = ${
+        sql`${ident(sql, column.column)} = ${
           updateValue(
             ctx,
             column,
-            sql`${sql(alias)}.${sql(column.column)}`,
+            sql`${ident(sql, alias)}.${ident(sql, column.column)}`,
             value,
             [...dataAt, prop],
             { scope: row, model: model.key },
@@ -1572,15 +1587,15 @@ function mutateRows(
       );
     }
     for (const [column, value] of fkSets) {
-      sets.push(sql`${sql(column)} = ${value}`);
+      sets.push(sql`${ident(sql, column)} = ${value}`);
     }
     if (sets.length > 0) {
       out = addCte(
         ctx,
         chain,
-        sql`update ${table} as ${sql(alias)} set ${
+        sql`update ${table} as ${ident(sql, alias)} set ${
           joinFragments(ctx, sets, ', ')
-        } where ${addressed} returning ${sql(alias)}.*`,
+        } where ${addressed} returning ${ident(sql, alias)}.*`,
       );
       recordWrite(chain, model.meta.schema, model.meta.table, {
         cte: out,
@@ -1602,10 +1617,13 @@ function mutateRows(
     const parentPk = columnOf(model, model.meta.primaryKey[0]).column;
     const specified = new Map(partition.shadow);
     const cols: Fragment[] = [
-      sql`${sql(i18nMeta.parentColumn)}`,
-      sql`${sql(i18nMeta.langColumn)}`,
+      sql`${ident(sql, i18nMeta.parentColumn)}`,
+      sql`${ident(sql, i18nMeta.langColumn)}`,
     ];
-    const vals: Fragment[] = [sql`s.${sql(parentPk)}`, sql`${lang}::text`];
+    const vals: Fragment[] = [
+      sql`s.${ident(sql, parentPk)}`,
+      sql`${lang}::text`,
+    ];
     const conflictSets: Fragment[] = [];
     const translated = (prop: string) =>
       sql`s.${sql(`__tr_${columnOf(model, prop).column}`)}`;
@@ -1615,7 +1633,7 @@ function mutateRows(
     for (const prop of i18nMeta.columns) {
       const column = columnOf(model, prop);
       const current = translated(prop);
-      cols.push(sql`${sql(column.column)}`);
+      cols.push(sql`${ident(sql, column.column)}`);
       if (specified.has(prop)) {
         vals.push(
           updateValue(
@@ -1628,7 +1646,9 @@ function mutateRows(
           ),
         );
         conflictSets.push(
-          sql`${sql(column.column)} = excluded.${sql(column.column)}`,
+          sql`${ident(sql, column.column)} = excluded.${
+            ident(sql, column.column)
+          }`,
         );
       } else {
         vals.push(current);
@@ -1639,17 +1659,17 @@ function mutateRows(
       chain,
       sql`insert into ${tableRef(ctx, i18nMeta.schema, i18nMeta.table)} (${
         joinFragments(ctx, cols, ', ')
-      }) select ${joinFragments(ctx, vals, ', ')} from ${sql(sel)} as s${
+      }) select ${joinFragments(ctx, vals, ', ')} from ${ident(sql, sel)} as s${
         // Only the rows the parent write reached, when there was one (a row
         // it skipped on a concurrent change keeps its translation too).
         out !== sel
-          ? sql` where s.${sql(parentPk)} in (select ${sql(parentPk)} from ${
-            sql(out)
-          })`
+          ? sql` where s.${ident(sql, parentPk)} in (select ${
+            ident(sql, parentPk)
+          } from ${ident(sql, out)})`
           : options.singular === true
-          ? sql` where (select count(*) from ${sql(sel)}) = 1`
-          : sql``} on conflict (${sql(i18nMeta.parentColumn)}, ${
-        sql(i18nMeta.langColumn)
+          ? sql` where (select count(*) from ${ident(sql, sel)}) = 1`
+          : sql``} on conflict (${ident(sql, i18nMeta.parentColumn)}, ${
+        ident(sql, i18nMeta.langColumn)
       }) do update set ${joinFragments(ctx, conflictSets, ', ')} returning *`,
     );
     recordWrite(chain, i18nMeta.schema, i18nMeta.table, {
@@ -1681,7 +1701,7 @@ function mutateRows(
       `${model.key}.${prop}`,
       out,
       (parent) =>
-        ctx.sql`exists (select 1 from ${sql(nested.sel)} as __s where ${
+        ctx.sql`exists (select 1 from ${ident(sql, nested.sel)} as __s where ${
           pairsEqual(ctx, target, '__s', model, parent, pairs)
         })`,
     );
@@ -1716,10 +1736,10 @@ function pairsEqual(
 ): Fragment {
   const { sql } = ctx;
   const left = pairs.map(([aProp]) =>
-    sql`${sql(a)}.${sql(columnOf(aModel, aProp).column)}`
+    sql`${ident(sql, a)}.${ident(sql, columnOf(aModel, aProp).column)}`
   );
   const right = pairs.map(([, bProp]) =>
-    sql`${sql(b)}.${sql(columnOf(bModel, bProp).column)}`
+    sql`${ident(sql, b)}.${ident(sql, columnOf(bModel, bProp).column)}`
   );
   return sql`(${joinFragments(ctx, left, ', ')}) = (${
     joinFragments(ctx, right, ', ')
@@ -1747,7 +1767,7 @@ function mustReach(
       alias: `__chk${chain.checks.length}`,
       flag: true,
     },
-    sql`exists (select 1 from ${sql(parentCte)} as __p where not ${
+    sql`exists (select 1 from ${ident(sql, parentCte)} as __p where not ${
       reach('__p')
     })`,
   );
@@ -1765,14 +1785,16 @@ function rowIn(
 ): Fragment {
   const { sql } = ctx;
   const childCols = pairs.map(([childProp]) =>
-    sql`${sql(scope.alias)}.${sql(columnOf(model, childProp).column)}`
+    sql`${ident(sql, scope.alias)}.${
+      ident(sql, columnOf(model, childProp).column)
+    }`
   );
   const parentCols = pairs.map(([, parentProp]) =>
-    sql`p.${sql(columnOf(parentModel, parentProp).column)}`
+    sql`p.${ident(sql, columnOf(parentModel, parentProp).column)}`
   );
   return sql`(${joinFragments(ctx, childCols, ', ')}) in (select ${
     joinFragments(ctx, parentCols, ', ')
-  } from ${sql(parentCte)} as p)`;
+  } from ${ident(sql, parentCte)} as p)`;
 }
 
 /** Recurse an UpdatePayload against rows matched by `extra` — the nested
@@ -1962,7 +1984,7 @@ function applyUpdateRelationOp(
           label,
           parentCte,
           (parent) =>
-            sql`exists (select 1 from ${sql(nested.sel)} as __s where ${
+            sql`exists (select 1 from ${ident(sql, nested.sel)} as __s where ${
               pairsEqual(ctx, target, '__s', model, parent, link.pairs)
             })`,
         );
@@ -2231,7 +2253,7 @@ function applyUpdateRelationOp(
           joinScope,
         );
         return sql`exists (select 1 from ${
-          sql(targetMutation.sel)
+          ident(sql, targetMutation.sel)
         } as __s where exists (select 1 from ${
           scopeFrom(ctx, joinScope)
         } where ${
@@ -2254,7 +2276,9 @@ function applyUpdateRelationOp(
     if (isScoped && scoped.create !== undefined) {
       // The upsert-flavored nested update (src/types/inputs.ts): when the
       // scoped update matched nothing, create these rows instead.
-      const guard = sql`not exists (select 1 from ${sql(targetMutation.sel)})`;
+      const guard = sql`not exists (select 1 from ${
+        ident(sql, targetMutation.sel)
+      })`;
       scoped.create.forEach((element, index) => {
         const elementAt = [...at, 'update', 'create', index];
         const created = createChain(ctx, chain, target, element, elementAt, {
@@ -2338,16 +2362,16 @@ function detachChildren(
   const { sql } = ctx;
   const scope = newScope(ctx, target);
   const sets = relation.pairs.map(([, targetProp]) =>
-    sql`${sql(columnOf(target, targetProp).column)} = null`
+    sql`${ident(sql, columnOf(target, targetProp).column)} = null`
   );
   const cte = addCte(
     ctx,
     chain,
     sql`update ${tableRef(ctx, target.meta.schema, target.meta.table)} as ${
-      sql(scope.alias)
+      ident(sql, scope.alias)
     } set ${joinFragments(ctx, sets, ', ')} where ${
       joinFragments(ctx, preds(scope), ' and ')
-    } returning ${sql(scope.alias)}.*`,
+    } returning ${ident(sql, scope.alias)}.*`,
   );
   recordWrite(chain, target.meta.schema, target.meta.table, {
     cte,
@@ -2366,9 +2390,9 @@ function pickOf(
 ): Fragment {
   const { sql } = ctx;
   const scope = newScope(ctx, model);
-  return sql`select ${sql(scope.alias)}.* from ${scopeFrom(ctx, scope)} where ${
-    joinFragments(ctx, preds(scope), ' and ')
-  }`;
+  return sql`select ${ident(sql, scope.alias)}.* from ${
+    scopeFrom(ctx, scope)
+  } where ${joinFragments(ctx, preds(scope), ' and ')}`;
 }
 
 // ---------------------- self-write images ----------------------
@@ -2409,13 +2433,15 @@ function imageColumns(
       const alias = `${base}_${kind}`;
       const rows = joinFragments(
         ctx,
-        ctes.map((cte) => sql`select to_jsonb(s) as j from ${sql(cte)} as s`),
+        ctes.map((cte) =>
+          sql`select to_jsonb(s) as j from ${ident(sql, cte)} as s`
+        ),
         ' union all ',
       );
       items.push(
         sql`(select coalesce(jsonb_agg(x.j), '[]'::jsonb) from (${rows} limit ${
           constant(watch.cap + 1)
-        }) as x) as ${sql(alias)}`,
+        }) as x) as ${ident(sql, alias)}`,
       );
       images.push({ schema, table, alias, kind, key: writes[0].keyColumns });
     }
@@ -2433,15 +2459,17 @@ function overrideFor(
   writes: Write[],
 ): Fragment {
   const { sql } = ctx;
-  let base = sql`select b.* from ${sql(schema)}.${sql(table)} as b`;
+  let base = sql`select b.* from ${ident(sql, schema)}.${
+    ident(sql, table)
+  } as b`;
   const exclusions: Fragment[] = [];
   for (const write of writes) {
     if (write.kind === 'insert') continue;
     const match = write.keyColumns.map((column) =>
-      sql`x.${sql(column)} = b.${sql(column)}`
+      sql`x.${ident(sql, column)} = b.${ident(sql, column)}`
     );
     exclusions.push(
-      sql`not exists (select 1 from ${sql(write.cte)} as x where ${
+      sql`not exists (select 1 from ${ident(sql, write.cte)} as x where ${
         joinFragments(ctx, match, ' and ')
       })`,
     );
@@ -2451,7 +2479,7 @@ function overrideFor(
   }
   const unions = writes
     .filter((write) => write.kind !== 'delete')
-    .map((write) => sql`select * from ${sql(write.cte)}`);
+    .map((write) => sql`select * from ${ident(sql, write.cte)}`);
   return joinFragments(ctx, [base, ...unions], ' union all ');
 }
 
@@ -2483,7 +2511,7 @@ function addOverlaps(ctx: Ctx, chain: Chain): void {
     const columns = primaryColumns(model);
     const using = joinFragments(
       ctx,
-      columns.map((column) => sql`${sql(column)}`),
+      columns.map((column) => sql`${ident(sql, column)}`),
       ', ',
     );
     const picks = new Map<Write, string>();
@@ -2499,12 +2527,12 @@ function addOverlaps(ctx: Ctx, chain: Chain): void {
     };
     for (let a = 0; a < labeled.length; a++) {
       for (let b = a + 1; b < labeled.length; b++) {
-        const pair = sql`${sql(pickOf(labeled[a]))} as __a join ${
-          sql(pickOf(labeled[b]))
+        const pair = sql`${ident(sql, pickOf(labeled[a]))} as __a join ${
+          ident(sql, pickOf(labeled[b]))
         } as __b using (${using})`;
         const text = joinFragments(
           ctx,
-          columns.map((column) => sql`${sql(column)}::text`),
+          columns.map((column) => sql`${ident(sql, column)}::text`),
           ', ',
         );
         pushCheck(
@@ -2557,24 +2585,26 @@ function checkColumns(
     const failed = chain.failures[index];
     if (!raising) {
       return check.flag === true
-        ? sql`(${failed}) as ${sql(check.alias)}`
-        : sql`(select count(*) from ${sql(check.cte)}) as ${sql(check.alias)}`;
+        ? sql`(${failed}) as ${ident(sql, check.alias)}`
+        : sql`(select count(*) from ${ident(sql, check.cte)}) as ${
+          ident(sql, check.alias)
+        }`;
     }
     const detail = chain.details[index];
     const marker = detail === undefined
       ? sql`(select ${sql.unsafe(`'cosmo:check:${index}'`)}::text)`
       : sql`(select ${sql.unsafe(`'cosmo:check:${index}:'`)}::text${detail})`;
     return sql`case when ${failed} then ${marker}::int end as ${
-      sql(check.alias)
+      ident(sql, check.alias)
     }`;
   });
   if (raising && root?.matched !== undefined) {
     const present = root.present === undefined
       ? sql`''`
-      : sql`(exists (select 1 from ${sql(root.present)}))::text`;
+      : sql`(exists (select 1 from ${ident(sql, root.present)}))::text`;
     items.push(
       sql`case when not ${root.found} then (select 'cosmo:check:root:'::text || (select count(*) from ${
-        sql(root.matched)
+        ident(sql, root.matched)
       }) || ':' || ${present})::int end as __root`,
     );
   }
@@ -2614,19 +2644,19 @@ function closeSingular(
     level,
     'native',
     [],
-    sql`(${rootFrom}) as ${sql(scope.alias)}`,
+    sql`(${rootFrom}) as ${ident(sql, scope.alias)}`,
   );
   const found = sql`exists (select 1 from (${rootFrom}) as f)`;
   const spine: Fragment[] = [sql`${found} as __found`];
   if (present !== undefined) {
-    spine.push(sql`exists (select 1 from ${sql(present)}) as __present`);
+    spine.push(sql`exists (select 1 from ${ident(sql, present)}) as __present`);
   }
   // How many rows the `UniqueWhere` addressed: `1` on every healthy schema,
   // and the one number that tells a stale unique from a plain miss when the
   // cardinality guard held the write back (specs/mutations.md "Singular
   // cardinality").
   if (matched !== undefined) {
-    spine.push(sql`(select count(*) from ${sql(matched)}) as __matched`);
+    spine.push(sql`(select count(*) from ${ident(sql, matched)}) as __matched`);
   }
   const checks = checkColumns(ctx, chain, { found, matched, present });
   spine.push(...checks.items);
@@ -2705,7 +2735,7 @@ export function compileCreate(
     chain,
     model,
     query,
-    ctx.sql`select * from ${ctx.sql(root)}`,
+    ctx.sql`select * from ${ident(ctx.sql, root)}`,
   );
 }
 
@@ -2731,7 +2761,7 @@ export function compileUpdate(
     model,
     query,
     ctx.sql`select ${physicalColumns(ctx, model)} from ${
-      ctx.sql(mutation.out)
+      ident(ctx.sql, mutation.out)
     }`,
     mutation.present,
     mutation.matched,
@@ -2761,7 +2791,7 @@ export function compileUpsert(
   // keys on the row's presence instead: a present row with another version
   // creates nothing and the close reports the conflict.
   const taken = sql`exists (select 1 from ${
-    sql(mutation.present ?? mutation.sel)
+    ident(sql, mutation.present ?? mutation.sel)
   })`;
   // Each branch's checks hold only on the branch that ran (B122): the
   // create branch must not report the update branch's missing connect.
@@ -2781,8 +2811,8 @@ export function compileUpsert(
     model,
     query,
     sql`select ${cols} from ${
-      sql(mutation.out)
-    } union all select ${cols} from ${sql(createRoot)}`,
+      ident(sql, mutation.out)
+    } union all select ${cols} from ${ident(sql, createRoot)}`,
     mutation.present,
     mutation.matched,
   );
@@ -2811,7 +2841,7 @@ export function compileDelete(
     model,
     query,
     ctx.sql`select ${physicalColumns(ctx, model)} from ${
-      ctx.sql(mutation.out)
+      ident(ctx.sql, mutation.out)
     }`,
     mutation.present,
     mutation.matched,
@@ -2840,7 +2870,7 @@ export function compileRestore(
     model,
     query,
     ctx.sql`select ${physicalColumns(ctx, model)} from ${
-      ctx.sql(mutation.out)
+      ident(ctx.sql, mutation.out)
     }`,
     mutation.present,
     mutation.matched,
@@ -2853,10 +2883,7 @@ export function compileRestore(
  * their count. */
 export const PER_ROW_CHUNK = 100;
 
-/** The most bind parameters one statement carries: the protocol counts
- * them in an int16 (65,535), and the driver refuses 65,534 and up
- * (`MAX_PARAMETERS_EXCEEDED`). */
-export const PARAM_CEILING = 65_533;
+export { PARAM_CEILING };
 
 /** Whether an element takes the per-row path: a translated model (every
  * create writes its shadow row), a nested write, a geometry or geography
@@ -2954,7 +2981,7 @@ function batchInsert(
     const raws = indices.map((index) => data[index][prop]);
     raws.forEach((raw, row) => batch.check(raw, paths[row]));
     const name = `c${position}`;
-    columns.push(sql`${sql(column.column)}`);
+    columns.push(sql`${ident(sql, column.column)}`);
     arrays.push(
       sql`${
         params(
@@ -2966,10 +2993,12 @@ function batchInsert(
         )
       }::text[]`,
     );
-    values.push(sql`u.${sql(name)}${sql.unsafe(`::${paramCast(column)}`)}`);
+    values.push(
+      sql`u.${ident(sql, name)}${sql.unsafe(`::${paramCast(column)}`)}`,
+    );
   });
   for (const [column, value] of ownedInserts(ctx, model)) {
-    columns.push(sql`${sql(column)}`);
+    columns.push(sql`${ident(sql, column)}`);
     values.push(value);
   }
   const names = props.map((_, position) => sql`${sql(`c${position}`)}`);
@@ -3056,12 +3085,12 @@ export function compileCreateMany(
   // not an N-deep `+` chain: Postgres's expression and set-operation trees
   // are both left-deep, and a few thousand terms hit its stack limit.
   const counts = roots.map((root) =>
-    sql`((select count(*) from ${sql(root)}))`
+    sql`((select count(*) from ${ident(sql, root)}))`
   );
   const summed = counts.length === 0
     ? sql`0::int8`
     : counts.length === 1
-    ? sql`(select count(*) from ${sql(roots[0])})`
+    ? sql`(select count(*) from ${ident(sql, roots[0])})`
     : sql`(select sum(c)::int8 from (values ${
       joinFragments(ctx, counts, ', ')
     }) as v(c))`;
@@ -3085,7 +3114,7 @@ export function compileUpdateMany(
   return closeCount(
     ctx,
     chain,
-    ctx.sql`(select count(*) from ${ctx.sql(mutation.out)})`,
+    ctx.sql`(select count(*) from ${ident(ctx.sql, mutation.out)})`,
   );
 }
 
@@ -3107,7 +3136,7 @@ export function compileDeleteMany(
   return closeCount(
     ctx,
     chain,
-    ctx.sql`(select count(*) from ${ctx.sql(mutation.out)})`,
+    ctx.sql`(select count(*) from ${ident(ctx.sql, mutation.out)})`,
   );
 }
 
@@ -3127,7 +3156,7 @@ export function compileRestoreMany(
   return closeCount(
     ctx,
     chain,
-    ctx.sql`(select count(*) from ${ctx.sql(mutation.out)})`,
+    ctx.sql`(select count(*) from ${ident(ctx.sql, mutation.out)})`,
   );
 }
 
@@ -3144,8 +3173,8 @@ function parentPkSelect(
   if (soft !== undefined) preds.push(soft);
   const pkColumn = columnOf(model, model.meta.primaryKey[0]).column;
   return {
-    cte: ctx.sql`select ${ctx.sql(scope.alias)}.${
-      ctx.sql(pkColumn)
+    cte: ctx.sql`select ${ident(ctx.sql, scope.alias)}.${
+      ident(ctx.sql, pkColumn)
     } as k from ${scopeFrom(ctx, scope)} where ${
       joinFragments(ctx, preds, ' and ')
     }`,
@@ -3165,11 +3194,11 @@ export function compileTranslations(
   const i18n = model.meta.i18n!;
   const parent = parentPkSelect(ctx, model, where);
   return sql`with p as (${parent.cte}) select coalesce((select array_agg(s.${
-    sql(i18n.langColumn)
-  } order by s.${sql(i18n.langColumn)}) from ${
+    ident(sql, i18n.langColumn)
+  } order by s.${ident(sql, i18n.langColumn)}) from ${
     tableRef(ctx, i18n.schema, i18n.table)
   } as s where s.${
-    sql(i18n.parentColumn)
+    ident(sql, i18n.parentColumn)
   } = (select k from p)), '{}') as langs`;
 }
 
@@ -3186,8 +3215,8 @@ export function compileDeleteTranslation(
   const i18n = model.meta.i18n!;
   const parent = parentPkSelect(ctx, model, where);
   const shadow = tableRef(ctx, i18n.schema, i18n.table);
-  const langCol = sql(i18n.langColumn);
-  const parentCol = sql(i18n.parentColumn);
+  const langCol = ident(sql, i18n.langColumn);
+  const parentCol = ident(sql, i18n.parentColumn);
   const langValue = () => param(ctx, ['lang'], lang);
   return sql`with p as (${parent.cte}), del as (delete from ${shadow} as s where s.${parentCol} = (select k from p) and s.${langCol} = ${langValue()} and (select count(*) from ${shadow} as c where c.${parentCol} = (select k from p)) > 1 returning s.${langCol} as lang) select exists (select 1 from p) as parent_found, exists (select 1 from ${shadow} as e where e.${parentCol} = (select k from p) and e.${langCol} = ${langValue()}) as existed, (select count(*) from del) as deleted, coalesce((select array_agg(r.${langCol} order by r.${langCol}) from ${shadow} as r where r.${parentCol} = (select k from p) and r.${langCol} not in (select lang from del)), '{}') as remaining`;
 }

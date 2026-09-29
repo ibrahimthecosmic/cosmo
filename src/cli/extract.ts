@@ -22,6 +22,10 @@ export interface ExtractResult {
    * base interfaces, and anything the entry file adds — for the `--classes`
    * emitter. Never part of the artifact or its `sourceHash`. */
   docs: Record<string, ModelDocs>;
+  /** Pulled base interfaces no `Models` entry registers (i18n shadow
+   * tables aside, which stay out by design), each with the registered
+   * relations that point at it and were left out of the artifact (B162). */
+  unregistered: { base: string; dropped: string[] }[];
 }
 
 export interface ModelDocs {
@@ -69,7 +73,24 @@ export function extractModels(
   const modelsType = checker.getTypeAtLocation(modelsDecl.name);
 
   const extractor = new Extractor(checker, cache, modelsDecl, entryPath);
-  const result = extractor.run(modelsType);
+  let result: ExtractResult;
+  try {
+    result = extractor.run(modelsType);
+  } catch (error) {
+    // An import that resolves nowhere is the likelier cause (B168): the
+    // extractor reads every type through the imports, and a wrong subpath
+    // (`cosmo/types`) surfaced as "Models entry 'user' has no withRelations
+    // slot". Asked only on failure: asking the checker for diagnostics
+    // before extracting changes the order it resolves members in, and with
+    // it the order of an artifact's i18n columns.
+    refuse(
+      program.getSemanticDiagnostics(entry).filter((diagnostic) =>
+        diagnostic.code === 2307 || diagnostic.code === 2792
+      ),
+      entry,
+    );
+    throw error;
+  }
   // Type errors last, so the extractor's own account of a bad entry — which
   // names the model, the property and the rule — is the one a user sees
   // wherever it has something to say. What is left is what only the checker
@@ -206,7 +227,42 @@ class Extractor {
     for (const [key, meta] of Object.entries(this.cache.enums)) {
       if (meta.kind === 'domain' || this.usedEnums.has(key)) enums[key] = meta;
     }
-    return { models, enums, docs };
+    return { models, enums, docs, unregistered: this.unregistered(models) };
+  }
+
+  /** The pulled bases no entry registers, with what leaving each out cost:
+   * the relations of registered models that point at it, which the
+   * artifact silently lacked (B162). */
+  private unregistered(
+    models: Record<string, ModelMeta>,
+  ): ExtractResult['unregistered'] {
+    const registered = new Set(this.handles.map((handle) => handle.cacheModel));
+    const shadows = new Set(
+      Object.values(models).flatMap((model) =>
+        model.i18n === undefined
+          ? []
+          : [`${model.i18n.schema}.${model.i18n.table}`]
+      ),
+    );
+    const out: ExtractResult['unregistered'] = [];
+    for (const [base, cached] of Object.entries(this.cache.models)) {
+      if (registered.has(cached)) continue;
+      if (shadows.has(`${cached.schema}.${cached.table}`)) continue;
+      const dropped: string[] = [];
+      for (const handle of this.handles) {
+        for (
+          const [name, relation] of Object.entries(
+            handle.cacheModel.relations,
+          )
+        ) {
+          if (relation.target === base || relation.through === base) {
+            dropped.push(`${handle.key}.${name}`);
+          }
+        }
+      }
+      out.push({ base, dropped });
+    }
+    return out;
   }
 
   /** The JSDoc the checker sees on the model and each of its properties —
@@ -885,10 +941,46 @@ class Extractor {
         }
       }
     }
+    const narrowed = this.narrowedBase(symbol);
+    if (narrowed !== undefined) {
+      // B165: renaming a pulled relation by `Omit`-ting it read as "does not
+      // extend a pulled base interface", which names neither the cause nor
+      // the recipe that works.
+      throw new CliError(
+        `cosmo: Models entry '${key}' extends ${narrowed.helper}<${narrowed.base}, …> — an entry extends its pulled base whole; ${narrowed.helper} of a pulled column or relation is not supported. To name a relation differently, keep the pulled one and declare yours beside it (\`Labels: HasManyThrough<…>\`, docs/schema-workflow.md)`,
+      );
+    }
     throw new CliError(
       `cosmo: Models entry '${key}' does not extend a pulled base ` +
         `interface — re-run \`cosmo pull\` or fix the entry file`,
     );
+  }
+
+  /** An `Omit<XBase, …>` / `Pick<XBase, …>` in the interface's own
+   * `extends`, over a pulled base. */
+  private narrowedBase(
+    symbol: ts.Symbol,
+  ): { helper: string; base: string } | undefined {
+    // interfaceSymbolOf guarantees an interface declaration.
+    for (
+      const declaration of symbol.declarations!.filter(
+        ts.isInterfaceDeclaration,
+      )
+    ) {
+      for (const clause of declaration.heritageClauses ?? []) {
+        for (const type of clause.types) {
+          const helper = type.expression.getText();
+          const base = type.typeArguments?.[0]?.getText();
+          if (
+            (helper === 'Omit' || helper === 'Pick') && base !== undefined &&
+            this.cache.models[base.replace(/^.*\./, '')] !== undefined
+          ) {
+            return { helper, base };
+          }
+        }
+      }
+    }
+    return undefined;
   }
 
   /** The `XBase` symbol an entry interface directly extends, when it does. */

@@ -85,7 +85,7 @@ A durable slot is an operator commitment, which is why there is no default name.
   creating it, and the next start creates it fresh.) When a consumer is retired:
 
   ```sh
-  npx cosmo subscription-setup --url "$DATABASE_URL" --drop-slot cosmo_blog_api
+  pnpm exec cosmo subscription-setup --url "$DATABASE_URL" --drop-slot cosmo_blog_api
   ```
 
   A missing slot is reported and is not an error. An active slot is an error

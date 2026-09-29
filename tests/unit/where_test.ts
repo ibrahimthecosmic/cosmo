@@ -137,6 +137,29 @@ test('where: LIKE metacharacters are escaped in contains/startsWith/endsWith onl
     ['50%'],
     'raw like does not escape',
   );
+  // The case-insensitive three escape too (B166).
+  assertSql(
+    whereSql('user', {
+      name: { iContains: 'a_b', iStartsWith: '50%', iEndsWith: 'x\\' },
+    }),
+    '"t0"."name" ilike $1 and "t0"."name" ilike $2 and "t0"."name" ilike $3',
+    ['%a\\_b%', '50\\%%', '%x\\\\'],
+    'iContains / iStartsWith / iEndsWith escape',
+  );
+  assertSql(
+    whereSql('user', {
+      name: {
+        iContains: { $ref: 'email' },
+        iStartsWith: { $ref: 'email' },
+        iEndsWith: { $ref: 'email' },
+      },
+    }),
+    'strpos(lower("t0"."name"), lower("t0"."email")) > 0 and ' +
+      'starts_with(lower("t0"."name"), lower("t0"."email")) and ' +
+      'right(lower("t0"."name"), char_length("t0"."email")) = lower("t0"."email")',
+    [],
+    'against a column',
+  );
 });
 
 test('where: string length delegates to the numeric roster', () => {

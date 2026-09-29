@@ -205,6 +205,17 @@ app that passes request JSON through as a filter gets the refusal, the
 owns what the filter may reach: a filter from a request can read any column the
 model has.
 
+Projections are capped the same way (B159, `compile.ts#relationBudget`): an
+`include`/`select` nests at most `MAX_INCLUDE_DEPTH` (16) relation levels, and
+one statement builds at most `MAX_RELATION_VALUES` (1,000) relation values.
+Every relation included at every level grew ~2.2× per level, and 14 levels (a
+2.2 MB request) took 8 s of synchronous compile and 3.3 GB before the statement
+was refused. And the compile counts the query values it binds as it goes
+(`context.ts#countParam`, in `param` and `params`): past `PARAM_CEILING`
+(65,533, the most the driver sends) it refuses at once, where the driver's own
+refusal came only after the whole statement was built — 2 s for a 300,000-entry
+`OR`. The count is per statement: `createMany`'s chunks compile apart.
+
 - **Compile:** `compileWhere`, the operator-level `compileOps`, and `having`'s
   `agg.ts` logic each fold a block's parts into one of three results: a
   fragment, `TRUE` (no constraint, the fragment `undefined` today) or `FALSE`

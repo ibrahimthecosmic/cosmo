@@ -44,7 +44,7 @@ the connection the transaction is holding).
 ```ts
 const moved = await client.$transaction(async (tx) => {
   const post = await tx.post.findOne({
-    where: { slug: 'hello' },
+    where: { slug: 'hello-cosmo' },
     select: { id: true, authorId: true },
   });
   if (post === null) throw new Error('no such post');

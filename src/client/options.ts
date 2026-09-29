@@ -125,6 +125,8 @@ const READS = group({
 /** `cache` (specs/statement-cache.md); `statements` is `buildCache`'s. */
 const CACHE = group({
   statements: 'free',
+  maxBytes: 'free',
+  preparedShapes: 'free',
   shadow: 'boolean',
   reads: { kind: 'object', group: READS },
 });
@@ -176,11 +178,35 @@ const NODE = 'must be a connection URL or a postgres() instance';
  * scheme is the server's to refuse. The answer never repeats the URL — a
  * connection string carries credentials. */
 export function connectionUrlMiss(url: string): string | undefined {
-  if (/^postgres(?:ql)?:\/\//i.test(url)) return undefined;
+  if (/^postgres(?:ql)?:\/\//i.test(url)) {
+    return driverReads(url)
+      ? undefined
+      : 'is not a URL the driver can read — check the host, the port and any %-escapes';
+  }
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url)?.[1];
   return scheme === undefined
     ? 'is not a postgres:// or postgresql:// URL'
     : `has the scheme ${scheme}:// — cosmo connects to Postgres, with postgres:// or postgresql://`;
+}
+
+/** Whether the driver's own URL parse (postgres.js `parseUrl`: the first
+ * host of a multi-host list, `%`-decoded, through WHATWG `URL`) takes
+ * `url`. When it doesn't, its `TypeError` carries the whole string — the
+ * password with it — into CI logs and crash reports (B156), so the check
+ * runs first and the refusal names the setting, never the text. */
+function driverReads(url: string): boolean {
+  try {
+    const authority = url.slice(url.indexOf('://') + 3).split(/[?/]/)[0];
+    const host = decodeURIComponent(
+      authority.slice(authority.indexOf('@') + 1),
+    );
+    const parsed = new URL(url.replace(host, host.split(',')[0]));
+    decodeURIComponent(parsed.username);
+    decodeURIComponent(parsed.password);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The first URL in a connection member the driver would misread, as the
@@ -188,13 +214,27 @@ export function connectionUrlMiss(url: string): string | undefined {
  * URL and passes. */
 function urlMiss(kind: Kind, value: unknown, at: string): string | undefined {
   const nodes = kind === 'nodes' ? value as unknown[] : [value];
-  const index = nodes.findIndex((node) =>
-    typeof node === 'string' && connectionUrlMiss(node) !== undefined
-  );
+  const index = nodes.findIndex((node) => nodeMiss(node) !== undefined);
   if (index === -1) return undefined;
   return `\`${kind === 'nodes' ? `${at}[${index}]` : at}\` ${
-    connectionUrlMiss(nodes[index] as string)
+    nodeMiss(nodes[index])
   }`;
+}
+
+/** What is wrong with one connection node: a URL the driver would misread,
+ * or an instance of a driver that is not cosmo's fork (B163). Upstream
+ * `postgres` type-checked against a hand-built client only after a cast,
+ * then failed a live query with `Cannot read properties of undefined
+ * (reading 'resumed')`; `pnpm add postgres` installs it, since pnpm does not
+ * hoist the fork cosmo depends on. The fork's own options carry
+ * `subscribe_raw`. */
+function nodeMiss(node: unknown): string | undefined {
+  if (typeof node === 'string') return connectionUrlMiss(node);
+  if (!isSql(node)) return undefined;
+  const options = (node as { options: Record<string, unknown> }).options;
+  return 'subscribe_raw' in options
+    ? undefined
+    : "is a postgres() instance from upstream postgres, not cosmo's driver fork — install the fork (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.5) and build the instance from it, or hand createClient the connection URL";
 }
 
 /** Returns the expectation the value failed, or undefined. */

@@ -16,6 +16,7 @@ import {
 import type { Region } from './footprint.ts';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel, type RuntimeSchema } from './schema.ts';
+import { ident } from './names.ts';
 
 // Re-exported: every closed key set on the query surface imports it from
 // here; it lives in a leaf module so `schema.ts#columnOf` can use it too.
@@ -39,8 +40,10 @@ export interface Ctx {
    * directly (cache off, or unit compiles). */
   rec?: Recording;
   /** Monotonic alias source; deterministic per query shape, so SQL text is
-   * stable and prepared statements cache. */
-  aliases: { count: number };
+   * stable and prepared statements cache. The same per-statement object
+   * carries the compile's running budgets (B159): query values bound so
+   * far, and relation values built. */
+  aliases: { count: number; params?: number; relations?: number };
   /** Live-query footprint (specs/subscriptions.md): when set, tableRef and
    * colRef record every table and column the compile touches. Ordinary
    * (non-subscription) compiles leave it unset. */
@@ -140,6 +143,8 @@ export interface Recording {
   /** > 0 while compiling client-constant input (a Custom dep's relation
    * query): values embed as constants, nothing is recorded. */
   constantDepth: number;
+  /** Nodes in `values` — most of what a cache entry holds (B158). */
+  nodes: number;
 }
 
 export function newRecording(): Recording {
@@ -147,6 +152,7 @@ export function newRecording(): Recording {
     values: { children: new Map() },
     bypass: false,
     constantDepth: 0,
+    nodes: 0,
   };
 }
 
@@ -157,6 +163,7 @@ function valueNode(rec: Recording, path: Path): ValueNode {
     if (child === undefined) {
       child = { children: new Map() };
       node.children.set(step, child);
+      rec.nodes++;
     }
     node = child;
   }
@@ -191,6 +198,7 @@ export function param(
 ): never {
   const transform = options?.transform;
   const rec = ctx.rec;
+  countParam(ctx);
   if (rec === undefined || rec.constantDepth > 0) {
     return (transform === undefined ? value : transform(value)) as never;
   }
@@ -202,6 +210,25 @@ export function param(
   ) as never;
 }
 
+/** The most bind parameters one statement carries: the protocol counts
+ * them in an int16 (65,535), and the driver refuses 65,534 and up
+ * (`MAX_PARAMETERS_EXCEEDED`). */
+export const PARAM_CEILING = 65_533;
+
+/** Count one query value toward the statement's parameters, refusing past
+ * the protocol's limit while compiling (B159). The driver refused the same
+ * statement only once it was built: a 300,000-entry `OR` took 2 s of
+ * synchronous compile, and a deep include 8 s and 3.3 GB, before the
+ * refusal. */
+function countParam(ctx: Ctx): void {
+  const count = (ctx.aliases.params ?? 0) + 1;
+  ctx.aliases.params = count;
+  if (count <= PARAM_CEILING) return;
+  throw new CosmoError(
+    `cosmo: the statement binds more than 65,534 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array (refused while compiling)`,
+  );
+}
+
 /** A parameter computed from several query values (each recorded as a
  * value of the shape). */
 export function params(
@@ -211,6 +238,7 @@ export function params(
   transform: (...values: unknown[]) => unknown,
 ): never {
   const rec = ctx.rec;
+  countParam(ctx);
   if (rec === undefined || rec.constantDepth > 0) {
     return transform(...values) as never;
   }
@@ -294,7 +322,7 @@ export function tableRef(ctx: Ctx, schema: string, table: string): Fragment {
   }
   const override = ctx.tableOverrides?.get(`${schema}.${table}`);
   if (override !== undefined) return ctx.sql`(${override})`;
-  return ctx.sql`${ctx.sql(schema)}.${ctx.sql(table)}`;
+  return ctx.sql`${ident(ctx.sql, schema)}.${ident(ctx.sql, table)}`;
 }
 
 /** `"schema"."table" as "alias"` for a scope's own model. */
@@ -302,7 +330,7 @@ export function scopeFrom(ctx: Ctx, scope: Scope): Fragment {
   const { sql } = ctx;
   return sql`${
     tableRef(ctx, scope.model.meta.schema, scope.model.meta.table)
-  } as ${sql(scope.alias)}`;
+  } as ${ident(sql, scope.alias)}`;
 }
 
 /** The tables a user-built fragment reads beyond its scope's own, named by
@@ -417,11 +445,15 @@ export function colRef(
     // read set is already every column (above).
     const bound = expressionArgs(ctx, expression.pure === true, args, argsAt);
     try {
-      return expression.sql(
+      return userFragment(
         ctx.sql,
-        bound,
-        (column: string) => colRef(ctx, scope, column),
-      ) as Fragment;
+        expression.sql(
+          ctx.sql,
+          bound,
+          (column: string) => colRef(ctx, scope, column),
+        ),
+        `CustomSql column ${scope.model.key}.${prop}`,
+      );
     } catch (error) {
       if (args !== undefined || error instanceof CosmoError) throw error;
       // A column declared with arguments, read where none can be passed
@@ -459,7 +491,9 @@ export function colRef(
         ctx.neutral,
       );
     }
-    return ctx.sql`${ctx.sql(scope.i18n!.alias)}.${ctx.sql(column.column)}`;
+    return ctx.sql`${ident(ctx.sql, scope.i18n!.alias)}.${
+      ident(ctx.sql, column.column)
+    }`;
   }
   if (ctx.footprint !== undefined) {
     recordColumn(
@@ -470,7 +504,9 @@ export function colRef(
       ctx.neutral,
     );
   }
-  return ctx.sql`${ctx.sql(scope.alias)}.${ctx.sql(column.column)}`;
+  return ctx.sql`${ident(ctx.sql, scope.alias)}.${
+    ident(ctx.sql, column.column)
+  }`;
 }
 
 /** The i18n fallback-chain lateral (specs/i18n.md read semantics): one row
@@ -482,7 +518,7 @@ export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
   if (scope.i18n === undefined || !scope.i18n.used) return undefined;
   const { sql } = ctx;
   return sql`left join lateral (${shadowPick(ctx, scope, sql`s.*`)}) as ${
-    sql(scope.i18n.alias)
+    ident(sql, scope.i18n.alias)
   } on true`;
 }
 
@@ -492,7 +528,7 @@ export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
 export function shadowRead(ctx: Ctx, scope: Scope, prop: string): Fragment {
   const { sql } = ctx;
   const column = columnOf(scope.model, prop).column;
-  return sql`(${shadowPick(ctx, scope, sql`s.${sql(column)}`)})`;
+  return sql`(${shadowPick(ctx, scope, sql`s.${ident(sql, column)}`)})`;
 }
 
 /** `select <item> from <shadow> as s where <joined to scope's row> order by
@@ -517,11 +553,11 @@ function shadowPick(ctx: Ctx, scope: Scope, item: Fragment): Fragment {
       ctx.neutral,
     );
   }
-  const lang = sql`s.${sql(i18n.langColumn)}`;
+  const lang = sql`s.${ident(sql, i18n.langColumn)}`;
   const parentPk = columnOf(scope.model, scope.model.meta.primaryKey[0]);
-  const join = sql`s.${sql(i18n.parentColumn)} = ${sql(scope.alias)}.${
-    sql(parentPk.column)
-  }`;
+  const join = sql`s.${ident(sql, i18n.parentColumn)} = ${
+    ident(sql, scope.alias)
+  }.${ident(sql, parentPk.column)}`;
   // Rank literals are spliced (not parameters): every CASE branch would be
   // an untyped parameter otherwise, which Postgres refuses to infer.
   const chain: Fragment[] = [];
@@ -787,6 +823,32 @@ export function refuseNotArray(model: string, at: Path, value: unknown): void {
  * small and unambiguous, its kind when printing it would be noise. Every
  * refusal on the read path says what arrived, so a caller can see which of
  * their values the compiler is talking about. */
+let queryPrototype: object | undefined;
+
+/** A builder's result, checked to be a fragment (B161). A builder that
+ * forgot the `sql` tag returns a plain string, which type-checked and was
+ * bound as one parameter: `where ($1)` read the string as a boolean —
+ * `false`, so every row under a `NOT`, and a `deleteMany` written that way
+ * removed them all — and an `orderBy` sorted by a constant. */
+export function userFragment(
+  sql: Sql,
+  value: unknown,
+  what: string,
+): Fragment {
+  queryPrototype ??= Object.getPrototypeOf(sql``) as object;
+  if (
+    typeof value === 'object' && value !== null &&
+    Object.getPrototypeOf(value) === queryPrototype
+  ) {
+    return value as Fragment;
+  }
+  throw new CosmoError(
+    `cosmo: ${what} returned ${
+      showValue(value)
+    }, not a fragment — build it with the \`sql\` tag it is handed, (col, sql) => sql\`…\`; a plain template string would be bound as one value (specs/raw-sql.md)`,
+  );
+}
+
 export function showValue(value: unknown): string {
   if (value === null) return 'null';
   if (Array.isArray(value)) return 'an array';
