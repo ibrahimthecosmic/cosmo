@@ -100,6 +100,23 @@ test('read cache', async (t) => {
         throw new Error('no mark ever evicted the entry');
       }
 
+      /** Read until the entry is held: the second read runs no statement.
+       * A read is refused when any mark reaches its footprint while it
+       * runs, and the replicated copy of an earlier step's write (which the
+       * self-write path already marked at commit) can land in that window
+       * on a slow runner — so a step that goes on to evict an entry first
+       * makes sure there is one. */
+      async function cached(read: () => Promise<unknown>): Promise<void> {
+        for (let attempt = 0; attempt < 400; attempt++) {
+          await read();
+          const spent = statements();
+          await read();
+          if (statements() === spent) return;
+          await sleep(25);
+        }
+        throw new Error('the read was never admitted');
+      }
+
       try {
         await untilAdmitting();
 
@@ -187,7 +204,7 @@ test('read cache', async (t) => {
           "somebody else's write evicts over the stream",
           async () => {
             const query = { where: { userId: 1 }, pageSize: 5 };
-            await client.article.findMany(query);
+            await cached(() => client.article.findMany(query));
             const evicted = stats().evicted;
             await admin`update articles set slug = slug || '-x' where id = 3`;
             await untilEvicted(evicted);
@@ -201,7 +218,7 @@ test('read cache', async (t) => {
           'a change the read never touches leaves it alone',
           async () => {
             const query = { where: { id: 1 }, select: { slug: true } };
-            await client.article.findOne(query);
+            await cached(() => client.article.findOne(query));
             // `users` is not in this read's footprint at all. (The count of
             // evictions is the whole store's, and this client caches `user`
             // too, so the claim is about this entry: it is still served.)
@@ -223,7 +240,7 @@ test('read cache', async (t) => {
               where: { id: 1 },
               include: { Comments: true },
             };
-            await client.article.findOne(query);
+            await cached(() => client.article.findOne(query));
             const evicted = stats().evicted;
             await admin`update comments set content = content || '?' where article_id = 1`;
             await untilEvicted(evicted);
