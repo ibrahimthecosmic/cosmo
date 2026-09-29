@@ -503,9 +503,11 @@ test('M3 transactions', async (t) => {
         const admin = postgres(url, { prepare: false });
         try {
           // Warm the statement inside a transaction, so the plan cached on
-          // this connection is the one the ALTER invalidates.
+          // this connection is the one the ALTER invalidates. Twice: a shape
+          // prepares from its second use (B158).
           const read = (tx: Loose) =>
             tx.label.findMany({ where: { id: 3 }, select: { id: true } });
+          await client.$transaction((tx: Loose) => read(tx));
           await client.$transaction((tx: Loose) => read(tx));
           await admin`alter table labels alter column id type bigint`;
 

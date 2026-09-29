@@ -125,6 +125,27 @@ Transport _setup_ failures (publication missing, misconfigured `publications`, a
 held durable slot) are not outages: they surface as today, once per attempt,
 with their actionable messages, and the next subscribe or reload retries.
 
+Two setup failures come from the stream itself (B153, `live.ts#setupError`):
+`wal_level` below `logical` (`55000`) and a role without `REPLICATION` (`42501`
+on the walsender). Neither is an outage — the old wording promised a reconnect
+that could never succeed. Each is reported once, naming the fix, and counted in
+`live.setupFailures`, whether it arrives as the first start's rejection or as a
+loss after a revoke. The fork keeps re-establishing the stream in the background
+(its retry loop outlives any subscriber), so the engine does not call
+`subscribe` again — that would stack consumers on the same retry — and drops the
+retries' repeats of the same refusal. When a retry gets through (the grant or
+setting was fixed), `onsubscribe` ends the refusal: the transport counts as
+started, and every registration is marked stale.
+
+An `error` with no listener is not dropped (B153, `subscription.ts#emitError`):
+tseep discards an unlistened event, so a live query whose stream never started
+emitted one `data` and then nothing, and a one-process test — which sees its own
+writes through the self-write path — could not tell. The first unheard error of
+each live query goes to `console.error` with a hint to listen; every one counts
+in `live.unheardErrors`. Throwing, as Node's `EventEmitter` does, was rejected:
+the emit runs on the engine's async paths, where a throw is an unhandled
+rejection that ends a server process for a condition it can recover from.
+
 ## Decisions
 
 | Decision          | Choice                                             | Why                                                                                                       |

@@ -31,6 +31,7 @@ import {
   softDeletePredicate,
   undefinedFilter,
   unorderable,
+  userFragment,
 } from './context.ts';
 import {
   columnOf,
@@ -76,6 +77,7 @@ import {
   type RowPlan,
   type Transport,
 } from './decode.ts';
+import { ident } from './names.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -545,7 +547,7 @@ function buildProjection(
     const expr = valueExpr(ctx, scope, prop, args, transport, argsAt);
     projection.items.push(
       transport === 'native'
-        ? sql`${expr} as ${sql(alias)}`
+        ? sql`${expr} as ${ident(sql, alias)}`
         : sql`${constant(alias)}::text, ${expr}`,
     );
     const decode = valueDecoder(
@@ -584,7 +586,7 @@ function buildProjection(
     projection.laterals.push(...value.laterals);
     projection.items.push(
       transport === 'native'
-        ? sql`${value.expr} as ${sql(prop)}`
+        ? sql`${value.expr} as ${ident(sql, prop)}`
         : sql`${constant(prop)}::text, ${value.expr}`,
     );
     projection.plan.props[prop] = { ...value.plan, alias: prop };
@@ -613,7 +615,7 @@ function buildProjection(
     projection.laterals.push(...count.laterals);
     if (transport === 'native') {
       for (const entry of count.entries) {
-        projection.items.push(sql`${entry.expr} as ${sql(entry.alias)}`);
+        projection.items.push(sql`${entry.expr} as ${ident(sql, entry.alias)}`);
       }
       projection.plan.props['_count'] = {
         kind: 'count',
@@ -689,7 +691,7 @@ function buildProjection(
         projection.laterals.push(...value.laterals);
         projection.items.push(
           transport === 'native'
-            ? sql`${value.expr} as ${sql(alias)}`
+            ? sql`${value.expr} as ${ident(sql, alias)}`
             : sql`${constant(alias)}::text, ${value.expr}`,
         );
         projection.plan.props[alias] = { ...value.plan, alias };
@@ -832,12 +834,14 @@ function hopSources(
     projection.laterals.push(
       sql`left join lateral (select jsonb_agg(${value}) as v from ${
         scopeFrom(ctx, joinScope)
-      } where ${joinFragments(ctx, near, ' and ')}) as ${sql(lateral)} on true`,
+      } where ${joinFragments(ctx, near, ' and ')}) as ${
+        ident(sql, lateral)
+      } on true`,
     );
     projection.items.push(
       transport === 'native'
-        ? sql`${sql(lateral)}.v as ${sql(alias)}`
-        : sql`${constant(alias)}::text, ${sql(lateral)}.v`,
+        ? sql`${ident(sql, lateral)}.v as ${ident(sql, alias)}`
+        : sql`${constant(alias)}::text, ${ident(sql, lateral)}.v`,
     );
     projection.plan.props[alias] = { kind: 'value', alias, decode: undefined };
     projection.plan.internals.push(alias);
@@ -904,7 +908,7 @@ function relationLateral(
   return {
     lateral: sql`left join lateral (select ${selected} from ${source} where ${
       joinFragments(ctx, preds, ' and ')
-    }) as ${sql(alias)} on true`,
+    }) as ${ident(sql, alias)} on true`,
     alias,
   };
 }
@@ -946,7 +950,7 @@ function countLateral(
     embedded.has(prop) && sharesEmbedScope(relation),
     () => sql`count(*) as n`,
   );
-  return { lateral, expr: sql`${sql(alias)}.n` };
+  return { lateral, expr: sql`${ident(sql, alias)}.n` };
 }
 
 function buildCount(
@@ -1139,7 +1143,7 @@ function buildAggregates(
         block: pick.block,
         relation: pick.relation,
         name: pick.name,
-        expr: sql`${sql(alias)}.${sql(`v${index}`)}`,
+        expr: sql`${ident(sql, alias)}.${sql(`v${index}`)}`,
         decode,
       })
     );
@@ -1185,7 +1189,9 @@ function projectAggregates(
       plan.relations.push({ name: relation, entries });
       if (transport === 'native') {
         group.forEach((cell, i) =>
-          projection.items.push(sql`${cell.expr} as ${sql(entries[i].alias)}`)
+          projection.items.push(
+            sql`${cell.expr} as ${ident(sql, entries[i].alias)}`,
+          )
         );
       } else {
         const columns = group.map((cell) =>
@@ -1219,6 +1225,34 @@ function relationTargetQuery(arg: unknown): LevelQuery {
 
 /** One relation property: a lateral join whose single output column carries
  * the related row(s) as jsonb, plus the decode plan for it. */
+/** How deep `include` / `select` may nest relations, and how many relation
+ * values one statement may build (B159). Neither was capped: a request that
+ * included every relation at every level grew ~2.2× per level, and 14
+ * levels (a 2.2 MB request) took 8 s of synchronous compile and 3.3 GB
+ * before the statement was refused. Real reads nest a handful of levels and
+ * build tens of relation values; request JSON gets a named refusal. */
+export const MAX_INCLUDE_DEPTH = 16;
+export const MAX_RELATION_VALUES = 1_000;
+
+function relationBudget(ctx: Ctx, parent: Scope, at: Path): void {
+  const depth = at.filter((key) => key === 'include' || key === 'select')
+    .length;
+  if (depth > MAX_INCLUDE_DEPTH) {
+    throw new CosmoError(
+      `cosmo: ${parent.model.key}: \`${
+        showPath(at)
+      }\` nests relations ${depth} levels deep — ${MAX_INCLUDE_DEPTH} is the most one query includes; read deeper rows with a second query (specs/query-compilation.md)`,
+    );
+  }
+  const count = (ctx.aliases.relations ?? 0) + 1;
+  ctx.aliases.relations = count;
+  if (count > MAX_RELATION_VALUES) {
+    throw new CosmoError(
+      `cosmo: ${parent.model.key}: the query includes more than ${MAX_RELATION_VALUES} relation values — narrow its include / select; a request that includes every relation at every level grows several-fold per level (specs/query-compilation.md)`,
+    );
+  }
+}
+
 function buildRelationValue(
   ctx: Ctx,
   parent: Scope,
@@ -1227,6 +1261,7 @@ function buildRelationValue(
   at: Path,
 ): RelationValue {
   const { sql } = ctx;
+  relationBudget(ctx, parent, at);
   const query = relationTargetQuery(arg);
   const many = relation.kind === 'hasMany' ||
     relation.kind === 'hasManyThrough';
@@ -1341,7 +1376,7 @@ function buildRelationValue(
       joinFragments(
         ctx,
         core.orderAliases.map((entry) =>
-          sql`sub.${sql(entry.alias)} ${sql.unsafe(entry.suffix)}`
+          sql`sub.${ident(sql, entry.alias)} ${sql.unsafe(entry.suffix)}`
         ),
         ', ',
       )
@@ -1349,10 +1384,10 @@ function buildRelationValue(
   return {
     laterals: [
       sql`left join lateral (select coalesce(jsonb_agg(${order}), '[]'::jsonb) as v from (${core.query}) as sub) as ${
-        sql(alias)
+        ident(sql, alias)
       } on true`,
     ],
-    expr: sql`${sql(alias)}.v`,
+    expr: sql`${ident(sql, alias)}.v`,
     plan: { kind: 'row', alias: '', row: core.plan, many: true },
   };
 }
@@ -1396,9 +1431,9 @@ function buildToOneLateral(
         jsonObject(ctx, pairs)
       } as v from ${source} where ${
         joinFragments(ctx, preds, ' and ')
-      } limit 1) as ${sql(alias)} on true`,
+      } limit 1) as ${ident(sql, alias)} on true`,
     ],
-    expr: sql`${sql(alias)}.v`,
+    expr: sql`${ident(sql, alias)}.v`,
     plan: projection.plan,
   };
 }
@@ -1569,6 +1604,14 @@ export function buildOrder(
       if (entries.length === 0) continue;
       const col = rawColumnRef(ctx, scope);
       for (const entry of entries) {
+        const what = `${scope.model.key}.orderBy.$sql`;
+        if (typeof entry?.expr !== 'function') {
+          throw new CosmoError(
+            `cosmo: ${what} takes { expr: (col, sql) => sql\`…\`, dir }, got ${
+              showValue(entry)
+            } (specs/raw-sql.md)`,
+          );
+        }
         // The tables the expression reads beyond this scope's own
         // (specs/raw-sql.md "Reading other tables").
         if (entry.reads !== undefined) {
@@ -1582,7 +1625,11 @@ export function buildOrder(
           dir: entry.dir,
           nulls: entry.nulls,
         }, [...at, '$sql']);
-        items.push({ expr: sql`(${entry.expr(col, sql)})`, dir, nulls });
+        items.push({
+          expr: sql`(${userFragment(sql, entry.expr(col, sql), what)})`,
+          dir,
+          nulls,
+        });
       }
       continue;
     }
@@ -1964,7 +2011,7 @@ export function buildLevelCore(
         joinFragments(
           ctx,
           orderAliases.map((entry) =>
-            sql`d.${sql(entry.alias)} ${sql.unsafe(entry.suffix)}`
+            sql`d.${ident(sql, entry.alias)} ${sql.unsafe(entry.suffix)}`
           ),
           ', ',
         )
@@ -2035,7 +2082,7 @@ export function lockClause(
       'cosmo: `lock` cannot be combined with `distinct` — Postgres does not allow FOR UPDATE with DISTINCT',
     );
   }
-  const clause = sql`for ${sql.unsafe(mode)} of ${sql(scope.alias)}`;
+  const clause = sql`for ${sql.unsafe(mode)} of ${ident(sql, scope.alias)}`;
   return sql`${clause}${lockWait(ctx, knob)}`;
 }
 
@@ -2098,7 +2145,7 @@ export function compileRaw(
     );
   }
   const scope = newScope(ctx, model);
-  const from = ctx.sql`(${source}) as ${ctx.sql(scope.alias)}`;
+  const from = ctx.sql`(${source}) as ${ident(ctx.sql, scope.alias)}`;
   const core = buildLevelCore(
     ctx,
     scope,
@@ -2481,14 +2528,14 @@ export function liveListStatement(
     slice: joinFragments(
       ctx,
       core.orderAliases.map((entry) =>
-        sql`${sql(entry.alias)} ${sql.unsafe(entry.suffix)}`
+        sql`${ident(sql, entry.alias)} ${sql.unsafe(entry.suffix)}`
       ),
       ', ',
     ),
     agg: joinFragments(
       ctx,
       core.orderAliases.map((entry) =>
-        sql`p.${sql(entry.alias)} ${sql.unsafe(entry.suffix)}`
+        sql`p.${ident(sql, entry.alias)} ${sql.unsafe(entry.suffix)}`
       ),
       ', ',
     ),

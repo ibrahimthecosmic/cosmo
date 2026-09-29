@@ -186,9 +186,10 @@ reasons, the last one measured:
   depth. Deeper reach is spelled by nesting relation filters and naming the far
   row with `$root` / `$outer`, which costs the type layer nothing extra.
 
-A path segment never contains a dot: property names come from `pull`'s naming or
-an interface's identifiers. A hand-written property with a dot in its name is
-unreachable by reference.
+A path segment never contains a dot. `pull` keeps a dot a column's name holds
+(`"a.b"` becomes the property `a.b`, B157), and such a property, like a
+hand-written one, is unreachable by reference; it filters, selects and writes
+like any other.
 
 ### Which row: `$ref`, `$outer`, `$root`
 

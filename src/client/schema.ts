@@ -589,6 +589,11 @@ export function defaultProjected(column: ColumnMeta): boolean {
     column.hidden !== true;
 }
 
+/** What an unknown name with no near miss most often is (B162): a column
+ * or relation the database and the types have and the artifact lacks. */
+const STALE =
+  ' — if the table has it, the metadata artifact is behind: re-run `cosmo generate` (and register any new model in `Models`)';
+
 /** Column lookup that names the model when a property does not exist —
  * reachable from untyped (plain JS) callers the Strict types never saw. */
 export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {
@@ -603,7 +608,7 @@ export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {
     ]);
     throw new CosmoError(
       `cosmo: unknown column ${model.key}.${prop}${
-        near === undefined ? '' : ` (did you mean '${near}'?)`
+        near === undefined ? STALE : ` (did you mean '${near}'?)`
       }`,
     );
   }
@@ -620,7 +625,7 @@ export function relationOf(model: RuntimeModel, prop: string): RelationMeta {
     const near = nearestName(prop, Object.keys(model.meta.relations));
     throw new CosmoError(
       `cosmo: unknown relation ${model.key}.${prop}${
-        near === undefined ? '' : ` (did you mean '${near}'?)`
+        near === undefined ? STALE : ` (did you mean '${near}'?)`
       }`,
     );
   }

@@ -9,7 +9,7 @@ import type {
   IntrospectedType,
 } from './introspect.ts';
 import type { CacheColumn, CacheModel, PullCache } from './cache.ts';
-import { camelCase, modelName, propertyName } from './naming.ts';
+import { camelCase, modelName, propertyName, stringLiteral } from './naming.ts';
 import {
   buildTypeRegistry,
   mapPgType,
@@ -210,8 +210,11 @@ export function emitPull(
   }
   const base = singleParts.join('\n');
 
-  // Split mode: one file per model + enums.ts + mod.ts barrel.
+  // Split mode: one file per model + enums.ts + mod.ts barrel. File names
+  // are unique ignoring case (B168): `Foobar.ts` and `FooBar.ts` are one
+  // file on macOS and Windows.
   const split = new Map<string, string>();
+  const fileOf = splitFileNames([...modelBlocks.keys()].sort());
   const enumFileNeeded = enumBlocks.size > 0;
   for (const [name, block] of modelBlocks) {
     const parts = [HEADER];
@@ -227,9 +230,14 @@ export function emitPull(
     )
       .sort();
     for (const ref of modelRefs) {
-      parts.push(renderImport([ref], `./${ref.slice(0, -'Base'.length)}.ts`));
+      parts.push(
+        renderImport([ref], `./${fileOf.get(ref.slice(0, -'Base'.length))}`),
+      );
     }
-    split.set(`${name}.ts`, parts.join('\n') + '\n' + block.text.trimStart());
+    split.set(
+      fileOf.get(name) as string,
+      parts.join('\n') + '\n' + block.text.trimStart(),
+    );
   }
   if (enumFileNeeded) {
     split.set(
@@ -245,7 +253,7 @@ export function emitPull(
   const barrelLines = [HEADER];
   if (enumFileNeeded) barrelLines.push("export type * from './enums.ts';");
   for (const name of [...modelBlocks.keys()].sort()) {
-    barrelLines.push(`export type * from './${name}.ts';`);
+    barrelLines.push(`export type * from './${fileOf.get(name)}';`);
   }
   split.set('mod.ts', barrelLines.join('\n') + '\n');
 
@@ -291,7 +299,7 @@ function renderModel(
     ...renderDoc(table.description),
     `export interface ${name}Base {`,
     '  /** The table this interface mirrors; relation targets resolve by it. */',
-    `  (table: never): '${table.schema}.${table.name}';`,
+    `  (table: never): ${stringLiteral(`${table.schema}.${table.name}`)};`,
     '',
   ];
 
@@ -376,6 +384,21 @@ function renderModel(
  * constraints at once — `subscription-setup`'s replica-identity index puts
  * the key columns in one beside whatever they already had — so the labels
  * travel as a set and the tag spells them as a union (B49). */
+/** Each split-mode model's file name, unique ignoring case — and apart
+ * from the `enums.ts` and `mod.ts` the split writes beside them. A clash
+ * gains `_` before the extension. */
+function splitFileNames(models: string[]): Map<string, string> {
+  const taken = new Set(['enums.ts', 'mod.ts']);
+  const files = new Map<string, string>();
+  for (const name of models) {
+    let stem = name;
+    while (taken.has(`${stem}.ts`.toLowerCase())) stem = `${stem}_`;
+    taken.add(`${stem}.ts`.toLowerCase());
+    files.set(name, `${stem}.ts`);
+  }
+  return files;
+}
+
 function uniqueLabelsByColumn(table: IntrospectedTable): Map<string, string[]> {
   const labels = new Map<string, string[]>();
   for (const unique of table.uniques) {
@@ -433,7 +456,7 @@ function renderColumn(
         .filter(([col]) => columnNames.has(col)),
     );
     const entries = Object.entries(weights)
-      .map(([col, weight]) => `${propertyName(col)}: '${weight}'`)
+      .map(([col, weight]) => `${propertyName(col)}: ${stringLiteral(weight)}`)
       .join('; ');
     // `{}` is lint-banned (ban-types); the empty-weights spelling must pass
     // the user's own lint untouched.
@@ -479,9 +502,7 @@ function renderColumn(
     // A lone '' is the tagger's own default — spell it by leaving it out.
     type = uniqueLabels.length === 1 && uniqueLabels[0] === ''
       ? `Unique<${type}>`
-      : `Unique<${type}, ${
-        uniqueLabels.map((label) => `'${label}'`).join(' | ')
-      }>`;
+      : `Unique<${type}, ${uniqueLabels.map(stringLiteral).join(' | ')}>`;
   }
   if (keys.pk.has(column.name)) wrap('PKey');
 
@@ -527,8 +548,7 @@ function renderRelation(
   rel: DerivedRelation,
   _model: string,
 ): { lines: string[]; imports: string[]; modelRefs: string[] } {
-  const quote = (props: string[]) =>
-    props.map((prop) => `'${prop}'`).join(' | ');
+  const quote = (props: string[]) => props.map(stringLiteral).join(' | ');
   const targetBase = `${rel.target}Base`;
   const modelRefs = [targetBase];
   const imports: string[] = [];
@@ -546,18 +566,18 @@ function renderRelation(
       args = [
         ref,
         quote(rel.refCals),
-        `'${rel.reverseProp}'`,
+        stringLiteral(rel.reverseProp),
         `${_model}Base`,
         quote(rel.pairs.map(([local]) => local)),
       ];
       break;
     case 'hasOne':
       tag = 'HasOne';
-      args = [ref, `'${rel.reverseProp}'`];
+      args = [ref, stringLiteral(rel.reverseProp)];
       break;
     case 'hasMany':
       tag = 'HasMany';
-      args = [ref, `'${rel.reverseProp}'`];
+      args = [ref, stringLiteral(rel.reverseProp)];
       break;
     case 'hasOneThrough':
     case 'hasManyThrough': {
@@ -567,7 +587,7 @@ function renderRelation(
       args = [
         ref,
         quote(rel.refCals),
-        `'${rel.reverseProp}'`,
+        stringLiteral(rel.reverseProp),
         throughBase,
         // Derived through relations always carry their through columns.
         quote(rel.throughCals as string[]),
@@ -637,7 +657,7 @@ export function renderEnumType(
   const doc = renderDoc(description).map((line) => `${line}\n`).join('');
   // A zero-member enum (legal in Postgres) has no inhabitants.
   if (members.length === 0) return `${doc}export type ${name} = never;\n`;
-  const union = members.map((member) => `'${member.replaceAll("'", "\\'")}'`);
+  const union = members.map(stringLiteral);
   const oneLine = `export type ${name} = ${union.join(' | ')};`;
   if (oneLine.length <= 80) return `${doc}${oneLine}\n`;
   return doc + [
@@ -725,10 +745,11 @@ export function renderEntryScaffold(
     parts.push(`export interface ${entry(name)} extends ${name}Base {}\n`);
   }
   parts.push('');
+  const keys = modelKeys(names);
   const lines = ['export type Models = {'];
   for (const name of models) {
     lines.push(
-      `  ${propertyName(camelCase(entry(name)))}: ${
+      `  ${propertyName(keys.get(name) as string)}: ${
         registrationType(name, kinds, entry)
       };`,
     );
@@ -736,6 +757,23 @@ export function renderEntryScaffold(
   lines.push('};');
   parts.push(lines.join('\n') + '\n');
   return parts.join('');
+}
+
+/** Each model's `Models` key: its entry name, camelCased. camelCase drops
+ * the `_` that `entryNames` added to keep `FooBar` and `FooBar_` apart, so
+ * tables `"foo bar"`, `foo_bar` and `"FooBar"` wrote one key three times
+ * (B168); a key already taken gains the `_` back. Over every model, in
+ * pull's order, so the scaffold and a later appendix agree. */
+function modelKeys(names: Map<string, string>): Map<string, string> {
+  const taken = new Set<string>();
+  const keys = new Map<string, string>();
+  for (const [name, entry] of names) {
+    let key = camelCase(entry);
+    while (taken.has(key)) key = `${key}_`;
+    taken.add(key);
+    keys.set(name, key);
+  }
+  return keys;
 }
 
 function registrationType(
@@ -759,13 +797,14 @@ export function renderEntryAppendix(
   names: Map<string, string>,
 ): string {
   const entry = (name: string) => names.get(name) as string;
+  const keys = modelKeys(names);
   const parts = [
     '\n// cosmo pull: scaffold for new tables — register each in `Models`.\n',
   ];
   parts.push(renderImport(missing.map((name) => `${name}Base`), basePath));
   for (const name of missing) {
     parts.push(
-      `// Models entry: ${propertyName(camelCase(entry(name)))}: ${
+      `// Models entry: ${propertyName(keys.get(name) as string)}: ${
         registrationType(name, kinds, entry)
       }\n` +
         `export interface ${entry(name)} extends ${name}Base {}\n`,

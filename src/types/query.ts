@@ -1,6 +1,6 @@
 // Per-operation query shapes (findOne / findMany / count / aggregate /
 // groupBy / create / update / delete).
-import type { Sql } from 'postgres';
+import type { Fragment, Sql } from 'postgres';
 import type {
   ArgsCustomSqlKey,
   CustomKey,
@@ -192,7 +192,7 @@ export type FindManyQuery<
 // cosmo did not compile has no footprint), no soft-delete filter (the source
 // is the row set), no cursor mode (a filtering source is findMany's
 // `where.$sql`, which has one). `stream` walks it like findMany's (B95).
-export type RawSource = (sql: Sql) => unknown;
+export type RawSource = (sql: Sql) => Fragment;
 export type RawQuery<
   Model,
   Lang extends string = string,
@@ -490,15 +490,24 @@ export type RestoreManyQuery<
 // makes the checker reduce the whole intersected object type to `never` while
 // elaborating a fresh literal, and every sibling key then errors alongside
 // the offender. This unsatisfiable marker keeps the failure pinned to the
-// unknown key itself, and its name is the diagnosis in the error message.
-type UnknownQueryKey = { 'unknown query key': never };
+// unknown key itself, and its name is the diagnosis in the error message —
+// with the key in it where one is known (B165): "Property ''unknown query
+// key'' is missing" left the reader to find which of a nested payload's
+// keys it meant.
+type UnknownQueryKey<K = never> = [K] extends [never]
+  ? { 'unknown query key': never }
+  : { [P in `unknown query key: ${K & string}`]: never };
+
+// Every key any constituent of a shape union knows.
+type AnyKey<C> = C extends object ? keyof C : never;
 
 // The object-shaped constituents of the shape side, arrays excluded (they are
 // handled element-wise in StrictValue). Distributes over C: a union of Strict
 // alternatives in a parameter type reads as "exact against at least one
 // constituent"; a value matching none is rejected as a whole.
 type StrictSome<V, C> = [C] extends [never] ? unknown
-  : StrictEach<V, C> extends infer S ? [S] extends [never] ? UnknownQueryKey : S
+  : StrictEach<V, C> extends infer S
+    ? [S] extends [never] ? UnknownQueryKey<Exclude<keyof V, AnyKey<C>>> : S
   : never;
 
 type StrictEach<V, C> = C extends object ? V extends C ? Strict<V, C> : never
@@ -529,6 +538,6 @@ export type Strict<Sub, Shape> = NoInfer<
   {
     [K in keyof Sub]?: K extends keyof Shape
       ? StrictValue<NonNullable<Sub[K]>, NonNullable<Shape[K]>>
-      : UnknownQueryKey;
+      : UnknownQueryKey<K>;
   }
 >;

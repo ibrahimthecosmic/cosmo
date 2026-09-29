@@ -11,9 +11,10 @@ import { parseCache, type PullCache } from './cache.ts';
 import { CliError } from './config.ts';
 import { extractModels } from './extract.ts';
 import { renderClassesModule } from './classes.ts';
-import { renderImport } from './emit.ts';
+import { ENTRY_IMPORTS, renderImport } from './emit.ts';
 import { renderJson } from './json.ts';
 import { cachePathFor } from './pull.ts';
+import { camelCase, entryNames } from './naming.ts';
 
 export interface GenerateOptions {
   entryPath: string;
@@ -31,6 +32,9 @@ export interface GenerateOptions {
    * own default stands. */
   publication?: string;
   log: (line: string) => void;
+  /** Advisories (B162) — stderr, so ad-hoc mode's JSON on stdout stays
+   * clean. */
+  warn: (line: string) => void;
 }
 
 export function generate(options: GenerateOptions): number {
@@ -48,7 +52,12 @@ export function generate(options: GenerateOptions): number {
   if (!existsSync(entryPath)) {
     throw new CliError(`cosmo: entry file not found: ${entryPath}`);
   }
-  const { models, enums, docs } = extractModels(entryPath, cache, basePath);
+  const { models, enums, docs, unregistered } = extractModels(
+    entryPath,
+    cache,
+    basePath,
+  );
+  reportUnregistered(unregistered, cache, options.warn);
   const sourceHash = hashMetadata(models, enums);
   const metadata: CosmoMetadata = {
     version: 1,
@@ -127,6 +136,45 @@ export function generate(options: GenerateOptions): number {
     options.log(`cosmo generate: classes → ${options.classesPath}`);
   }
   return 0;
+}
+
+/** Pulled tables `Models` leaves out, said on every run (B162): the client
+ * reads the artifact, so a table the types know and the entry never
+ * registered read as `undefined` — and a relation into it, typed and
+ * compiled fine, as `unknown relation`. Leaving a table out is legitimate;
+ * this names what it costs and the line that registers it. */
+function reportUnregistered(
+  unregistered: { base: string; dropped: string[] }[],
+  cache: PullCache,
+  log: (line: string) => void,
+): void {
+  // The names pull's scaffold gives, so the line matches what it appends.
+  const names = entryNames(
+    Object.values(cache.models).map((model) => model.name),
+    ENTRY_IMPORTS,
+  );
+  const taken = new Set<string>();
+  for (const { base, dropped } of unregistered) {
+    const model = cache.models[base];
+    const entry = names.get(model.name) as string;
+    let key = camelCase(entry);
+    while (taken.has(key)) key = `${key}_`;
+    taken.add(key);
+    const registration = model.kind === 'view'
+      ? `View<${entry}>`
+      : model.kind === 'materializedView'
+      ? `MaterializedView<${entry}>`
+      : entry;
+    log(
+      `cosmo generate: ${model.schema}.${model.table} is pulled but not registered in Models${
+        dropped.length === 0
+          ? ''
+          : ` — so ${dropped.join(', ')} ${
+            dropped.length === 1 ? 'is' : 'are'
+          } left out of the artifact`
+      }; to use it, add \`interface ${entry} extends ${base} {}\` and \`${key}: ModelEntry<${registration}>\` to the entry file`,
+    );
+  }
 }
 
 /** Where the artifact's data goes: beside its module, `.ts` (or `.mts`,

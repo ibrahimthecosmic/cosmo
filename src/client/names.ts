@@ -1,5 +1,27 @@
 // A leaf module: `schema.ts#columnOf` and `context.ts` both use it, and
 // context imports schema.
+import type { Helper, Sql } from 'postgres';
+
+/** `name` as one SQL identifier: double-quoted, inner quotes doubled. */
+export function quoteIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** A single identifier for a tagged template, quoted whole (B157). The
+ * driver's `sql(name)` also splits on `.` — its spelling of
+ * `schema.table` — so a table, column or alias with a dot in its name
+ * (legal in Postgres, kept by pull's camelCase) became two identifiers.
+ * Every name cosmo quotes is one identifier; a qualified name is two
+ * `ident`s joined by a literal `.`. The driver's own `Identifier` is kept,
+ * with its text replaced only when there is a dot to protect, so the
+ * statement cache and the serializer see the shape they always have. */
+export function ident(sql: Sql, name: string): Helper<string, []> {
+  const helper = sql(name);
+  if (name.includes('.')) {
+    (helper as unknown as { value: string }).value = quoteIdent(name);
+  }
+  return helper;
+}
 
 /** The nearest known name to `given`, or undefined when nothing is close —
  * the did-you-mean of every closed key set on the query surface. Damerau-less

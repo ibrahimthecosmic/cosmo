@@ -8,6 +8,7 @@
 // none, and every helper here then spells what the compiler always spelled.
 import type { ColumnMeta } from '../types/metadata.ts';
 import type { Ctx } from './context.ts';
+import { quoteIdent } from './names.ts';
 
 /** The type a value for `column` is cast to. `pgType` comes from
  * `format_type()` via the artifact — generated text, not user input (the
@@ -44,10 +45,6 @@ export function paramCast(column: ColumnMeta): string {
     if (pattern.test(base)) return base.replace(pattern, free) + lists;
   }
   return type;
-}
-
-function quoteIdent(name: string): string {
-  return `"${name.replaceAll('"', '""')}"`;
 }
 
 /** The schema an extension cosmo calls into is installed in, if recorded. */

@@ -94,7 +94,7 @@ await client.post.findMany({
 | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `equals`, `not`                                     | `eq`, `neq` (`NOT: { … }` negates a whole operator object)                                                                                                                                                                    |
 | `lt` / `lte` / `gt` / `gte` on a string             | same, compared under the column's collation (the order `orderBy` gives it)                                                                                                                                                    |
-| `contains` + `mode: 'insensitive'`                  | `iLike: '%x%'` (`contains` stays case-sensitive)                                                                                                                                                                              |
+| `contains` + `mode: 'insensitive'`                  | `iContains: x` (and `iStartsWith`, `iEndsWith`) — escaped like Prisma's, so a `%` in `x` is a character; `iLike` takes a pattern and must never get request text                                                              |
 | `has`, `hasEvery`, `hasSome`, `isEmpty` (lists)     | `contains: [x]`, `contains: [...]`, `overlap: [...]`, `length: { eq: 0 }`                                                                                                                                                     |
 | `path: ['a', 'b'], equals: 1` (JSON)                | `{ as: 'object', where: { filter: { key: 'a', condition: … } } }`, typed from the column's declared shape                                                                                                                     |
 | `is` / `isNot` on a to-one relation                 | nest the filter directly; `null` tests absence                                                                                                                                                                                |
@@ -107,7 +107,7 @@ await client.post.findMany({
 await client.post.findMany({
   where: {
     tags: { contains: ['postgres'] }, // Prisma: has
-    title: { iLike: '%cosmo%' }, // Prisma: contains + insensitive
+    title: { iContains: 'cosmo' }, // Prisma: contains + mode: 'insensitive'
     meta: {
       as: 'object',
       where: { filter: { key: 'readingMinutes', condition: { gte: 3 } } },

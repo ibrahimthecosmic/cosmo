@@ -7,7 +7,7 @@
 // until a query is awaited) and nothing here awaits one.
 import postgres from 'postgres';
 import { test } from '../runtime.ts';
-import { assert, assertThrowsMessage, METADATA } from './util.ts';
+import { assert, assertEq, assertThrowsMessage, METADATA } from './util.ts';
 import { createClient } from '../../src/client/mod.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
 
@@ -756,15 +756,80 @@ test('client options: a connection URL is a Postgres URL, described and never re
     message.includes('mysql://') && !message.includes('secret'),
     `the password stays out of the message: ${message}`,
   );
-  // Only the scheme is judged: the driver's multi-host form is no WHATWG
-  // URL, and the scheme is case-insensitive.
+  // Past the scheme, the URL is read the way the driver reads it: its
+  // multi-host form is no WHATWG URL but passes, and the scheme is
+  // case-insensitive.
   for (
     const connection of [
       'postgresql://u@h/d',
       'POSTGRES://u@h/d',
       'postgres://u@h1:5432,h2:5433/d',
+      'postgres://u:p%40ss@h/d',
+      'postgres://h',
     ]
   ) {
     build({ connection, metadata: METADATA });
   }
+  // What the driver's own parse throws on, with the URL in its message
+  // (B156): a malformed port, a bad escape in the host or the password.
+  for (
+    const connection of [
+      'postgres://postgres:PWSECRET@127.0.0.1:notaport/x',
+      'postgres://postgres:PWSECRET@h%zz/x',
+      'postgres://postgres:PW%zzSECRET@h/x',
+      'postgres://postgres:PWSECRET@[::1/x',
+    ]
+  ) {
+    let refusal = '';
+    try {
+      build({ connection, metadata: METADATA });
+    } catch (error) {
+      refusal = (error as Error).message;
+    }
+    assertEq(
+      refusal,
+      'cosmo: createClient: `connection` is not a URL the driver can read — check the host, the port and any %-escapes',
+      connection,
+    );
+  }
+});
+
+test('client options: an instance of upstream postgres is refused by name (B163)', () => {
+  // Upstream's instance: a function with options, none of the fork's.
+  const upstream = Object.assign(() => {}, { options: { host: ['h'] } });
+  const message =
+    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install the fork (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.5)";
+  assertThrowsMessage(
+    () => createClient({ connection: upstream, metadata: METADATA } as never),
+    `cosmo: createClient: \`connection\` ${message}`,
+    'the connection',
+  );
+  assertThrowsMessage(
+    () =>
+      createClient({
+        connection: { primary: URL, replicas: [URL, upstream] },
+        metadata: METADATA,
+      } as never),
+    `cosmo: createClient: \`connection.replicas[1]\` ${message}`,
+    'a replica',
+  );
+});
+
+test('client: a model the artifact lacks says what to do (B162)', async () => {
+  const client = createClient({
+    connection: 'postgres://unit:unit@127.0.0.1:1/unit',
+    metadata: METADATA,
+  }) as unknown as Record<string, Record<string, () => unknown>>;
+  assertThrowsMessage(
+    () => client.task.findMany(),
+    "cosmo: no model 'task' in the metadata artifact — if its table is in the database, register it in the entry file's `Models` and re-run `cosmo generate`",
+    'an unregistered model',
+  );
+  // What probes ask any object stays undefined: the client is no thenable,
+  // and a stand-in is not either.
+  assert(client.then === undefined, 'no then');
+  assert(client.task.then === undefined, 'a stand-in is no thenable');
+  assert(client.$nothing === undefined, '$-names are the client’s own');
+  assert(typeof client.user.findMany === 'function', 'a real model');
+  assert((await Promise.resolve(client)) === client, 'awaitable as a value');
 });

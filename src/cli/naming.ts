@@ -28,9 +28,32 @@ const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
  * quote style) otherwise; `''` is a legal property name, which is what a
  * column named `"_"` camelCases to. */
 export function propertyName(name: string): string {
-  return IDENTIFIER.test(name)
-    ? name
-    : `'${name.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`;
+  return IDENTIFIER.test(name) ? name : stringLiteral(name);
+}
+
+/** Database text as a TS string literal (B152). A backslash is escaped
+ * along with the quote, so a label ending in one can't undo the quote's
+ * escape and close the literal early; line terminators (CR, LF,
+ * U+2028/2029) and every other control character become `\u` escapes, so
+ * the literal reads back as exactly the text Postgres holds. Single quotes
+ * unless the text holds more of them than double quotes — `deno fmt`'s
+ * preferSingle rule, so the emitted file is already formatted. */
+export function stringLiteral(text: string): string {
+  const singles = text.split("'").length;
+  const quote = singles > text.split('"').length ? '"' : "'";
+  const escaped = text.replaceAll(
+    // deno-lint-ignore no-control-regex
+    /[\\'"\u0000-\u001f\u007f\u2028\u2029]/g,
+    (char) => {
+      if (char === "'" || char === '"') {
+        return char === quote ? `\\${char}` : char;
+      }
+      return char === '\\'
+        ? '\\\\'
+        : `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`;
+    },
+  );
+  return `${quote}${escaped}${quote}`;
 }
 
 /** A name in a class-field position. The `propertyName` rule, with one

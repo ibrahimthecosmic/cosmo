@@ -36,6 +36,16 @@ both `$transaction` forms, `$raw` and streams:
    or on an instance you build. Every statement is then parsed each time it
    runs; the statement cache still saves the compile.
 
+An instance of your own has to come from cosmo's driver fork, not from the
+`postgres` package on npm, and pnpm does not hoist the fork cosmo depends on, so
+`import postgres from 'postgres'` fails until you add it yourself — by its git
+spelling. `pnpm add postgres` installs upstream instead, which `createClient`
+refuses by name:
+
+```sh
+pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.5'
+```
+
 ```ts
 import process from 'node:process';
 import postgres from 'postgres';
@@ -54,10 +64,12 @@ const pooled = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 );
 
 // Or an instance of your own. Pass the two settings cosmo pins on the pools
-// it opens (see "Server settings" below).
+// it opens (see "Server settings" below), and, for live queries, the
+// publication their stream reads.
 const sql = postgres(process.env.POOLER_URL!, {
   prepare: false,
   connection: { DateStyle: 'ISO, MDY', IntervalStyle: 'postgres' },
+  publications: 'cosmo',
 });
 const own = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>({
   connection: sql,
@@ -81,6 +93,53 @@ What else holds in transaction mode:
   a live query works through it. Other poolers may not. Point the replication
   side at the server itself, or run [the relay](relay.md) and give the app the
   relay's URL.
+
+## Live queries on the server
+
+A live query streams the write-ahead log through a replication connection, so
+the server needs three settings the defaults may not give, and the role one
+grant:
+
+| Setting / grant         | Live queries need                                                                                                                 |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `wal_level`             | `logical` — a restart setting; `rds.logical_replication = 1` on RDS and Aurora, the `cloudsql.logical_decoding` flag on Cloud SQL |
+| `max_replication_slots` | one per client (each holds a slot), or one per [relay](relay.md) instance                                                         |
+| `max_wal_senders`       | as many again: every slot streams over its own connection                                                                         |
+| the role                | `REPLICATION` (or superuser), unless the app goes through a relay                                                                 |
+
+`cosmo subscription-setup` refuses a server whose `wal_level` is not `logical`
+and prints the server's own notices. At runtime, a stream the server refuses for
+one of these reasons reaches every live query's `error` event once, naming the
+fix, and counts in `$metrics().live.setupFailures`; once the setting or grant is
+fixed, the stream comes up and the live queries catch up without a restart. A
+live query with no `error` listener prints its first error, so a missing
+listener does not hide a broken stream ([Live queries](live-queries.md)).
+
+## Taking request JSON
+
+A query built from a request — a filter UI, a GraphQL layer, a search API —
+hands its shape to whoever sends the request. cosmo refuses what would break it,
+and leaves the rest to you:
+
+- **Refused by cosmo:** filters nested past 256 levels, `include`/`select`
+  nested past 16 relation levels or building more than 1,000 relation values in
+  one statement, and a statement binding more than 65,534 values — each a
+  `CosmoError` at compile time, before any SQL runs. `contains`, `startsWith`,
+  `endsWith` and their `i` forms escape `%` and `_`.
+- **Bounded by cosmo:** the statement cache holds at most 512 shapes and 64 MiB
+  by estimate (`cache: { statements, maxBytes }`), and a shape runs as a
+  prepared statement only from its second use and only for the first 512
+  distinct shapes (`cache.preparedShapes`) — the driver and the server keep a
+  prepared statement for the connection's life, so a workload of one-off shapes
+  used to grow both without bound. `$metrics().cache.bytes` and `.prepared` are
+  the gauges. Queries through a `$sql` builder or a non-`pure` `CustomSql`
+  column bypass the cache and prepare as the driver does; with the cache off
+  (`statements: false`) every shape prepares, so take `?prepare=false` there.
+- **Yours to cap:** include depth and width below cosmo's limits, `pageSize`, a
+  deadline on every request-driven read (`signal: AbortSignal.timeout(…)`, see
+  [Cancelling queries](cancellation.md)), and live subscriptions per caller.
+  Never pass request text to `like`, `iLike`, `similarTo` or a `$sql` builder's
+  template: those take patterns and SQL.
 
 ## Server settings
 

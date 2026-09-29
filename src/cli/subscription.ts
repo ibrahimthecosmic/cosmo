@@ -2,8 +2,10 @@
 // reconcile the publication with the tables the models cover and apply
 // requested replica-identity changes. An explicit operator action — the
 // runtime only verifies, lazily, at first `subscribe()`.
+import { createHash } from 'node:crypto';
 import postgres from 'postgres';
-import type { Sql } from 'postgres';
+import type { Fragment, Sql } from 'postgres';
+import { ident, quoteIdent } from '../client/names.ts';
 import { CliError } from './config.ts';
 import { loadMetadata } from './metadata.ts';
 
@@ -34,12 +36,23 @@ export interface SubscriptionSetupOptions {
 export async function subscriptionSetup(
   options: SubscriptionSetupOptions,
 ): Promise<void> {
-  const sql = postgres(options.url, { prepare: false });
+  // The server's own NOTICE / WARNING lines are part of the report — a
+  // truncated identifier, a publication that cannot publish yet — and the
+  // driver's default dumps them as raw objects (B153, B168).
+  const sql = postgres(options.url, {
+    prepare: false,
+    onnotice: (notice) =>
+      options.log(
+        `cosmo subscription-setup: server ${notice.severity}: ${notice.message}`,
+      ),
+  });
   try {
     if (options.dropSlot !== undefined) {
       await dropSlot(sql, options.dropSlot, options.log);
       return;
     }
+    const [{ wal_level }] = await sql<{ wal_level: string }[]>`SHOW wal_level`;
+    refuseWalLevel(wal_level);
     await reconcilePublication(sql, options);
     for (const table of options.replicaIdentityFull) {
       const blocked = await fullBlocker(sql, table);
@@ -99,12 +112,23 @@ async function publishGenerated(
   const [row] = await publicationRow(sql, publication);
   if (row.generated !== 'n') return 0;
   await sql`ALTER PUBLICATION ${
-    sql(publication)
+    ident(sql, publication)
   } SET (publish_generated_columns = stored)`;
   log(
     `cosmo subscription-setup: publication "${publication}" → publish_generated_columns = stored`,
   );
   return 1;
+}
+
+/** Live queries decode the write-ahead log, which needs
+ * `wal_level = logical`. A publication can be created without it — psql
+ * only warns — so `subscription-setup` used to report success on a server
+ * no live query could ever stream from (B153). */
+export function refuseWalLevel(level: string): void {
+  if (level === 'logical') return;
+  throw new CliError(
+    `cosmo subscription-setup: the server runs with wal_level = ${level}, and live queries need wal_level = logical — set it (ALTER SYSTEM SET wal_level = logical; on Amazon RDS / Aurora the parameter group's rds.logical_replication = 1; on Cloud SQL the cloudsql.logical_decoding flag) and restart the server, then run subscription-setup again`,
+  );
 }
 
 /** Create or reconcile the publication (specs/relay.md "Step 1"): a table
@@ -122,7 +146,7 @@ async function reconcilePublication(
   if (options.allTables === true) {
     if (existing.length === 0) {
       // Covers truncate by default (specs/cli.md).
-      await sql`CREATE PUBLICATION ${sql(publication)} FOR ALL TABLES`;
+      await sql`CREATE PUBLICATION ${ident(sql, publication)} FOR ALL TABLES`;
       log(
         `cosmo subscription-setup: created publication "${publication}" (FOR ALL TABLES)`,
       );
@@ -144,15 +168,15 @@ async function reconcilePublication(
     }
     // Postgres cannot alter between the two forms; every consumer of the
     // publication reconnects once (a durable slot resumes).
-    await sql`DROP PUBLICATION ${sql(publication)}`;
+    await sql`DROP PUBLICATION ${ident(sql, publication)}`;
     log(
       `cosmo subscription-setup: dropped publication "${publication}" (FOR ALL TABLES) to recreate it as a table list`,
     );
   }
   const wanted = await modelTables(sql, options);
   if (existing.length === 0 || existing[0].allTables) {
-    await sql`CREATE PUBLICATION ${sql(publication)} FOR TABLE ${
-      sql(wanted.map(qualified))
+    await sql`CREATE PUBLICATION ${ident(sql, publication)} FOR TABLE ${
+      tableList(sql, wanted)
     } WITH (publish_via_partition_root = true)`;
     log(
       `cosmo subscription-setup: created publication "${publication}" for ${wanted.length} model table${
@@ -173,21 +197,21 @@ async function reconcilePublication(
     WHERE p.pubname = ${publication}
     ORDER BY n.nspname, c.relname
   `;
-  const have = new Set(published.map(qualified));
-  const want = new Set(wanted.map(qualified));
+  const have = new Set(published.map(refKey));
+  const want = new Set(wanted.map(refKey));
   let changes = 0;
   for (const table of wanted) {
-    if (have.has(qualified(table))) continue;
-    await sql`ALTER PUBLICATION ${sql(publication)} ADD TABLE ${
-      sql(qualified(table))
+    if (have.has(refKey(table))) continue;
+    await sql`ALTER PUBLICATION ${ident(sql, publication)} ADD TABLE ${
+      tableName(sql, table)
     }`;
     log(`cosmo subscription-setup: ${qualified(table)} → added`);
     changes++;
   }
   for (const table of published) {
-    if (want.has(qualified(table))) continue;
-    await sql`ALTER PUBLICATION ${sql(publication)} DROP TABLE ${
-      sql(qualified(table))
+    if (want.has(refKey(table))) continue;
+    await sql`ALTER PUBLICATION ${ident(sql, publication)} DROP TABLE ${
+      tableName(sql, table)
     }`;
     log(
       `cosmo subscription-setup: ${
@@ -198,7 +222,7 @@ async function reconcilePublication(
   }
   if (!existing[0].viaRoot) {
     await sql`ALTER PUBLICATION ${
-      sql(publication)
+      ident(sql, publication)
     } SET (publish_via_partition_root = true)`;
     log(
       `cosmo subscription-setup: publication "${publication}" → publish_via_partition_root`,
@@ -224,6 +248,24 @@ function qualified(ref: TableRef): string {
   return `${ref.schema}.${ref.table}`;
 }
 
+/** A set key for a table: `qualified` is ambiguous once a name holds a dot
+ * (`"a.b".c` and `a."b.c"`), and a key must not be. */
+function refKey(ref: TableRef): string {
+  return JSON.stringify([ref.schema, ref.table]);
+}
+
+/** `schema.table`, each part quoted whole (B157): the driver's `sql(name)`
+ * splits a name on `.`, so a table called `v1.2` was addressed as the
+ * three-part `"public"."v1"."2"` and failed the whole publication. */
+function tableName(sql: Sql, ref: TableRef): Fragment {
+  return sql`${ident(sql, ref.schema)}.${ident(sql, ref.table)}`;
+}
+
+function tableList(sql: Sql, refs: TableRef[]): Fragment {
+  return refs.map((ref) => tableName(sql, ref))
+    .reduce((list, next) => sql`${list}, ${next}`);
+}
+
 /** The tables the models cover, from the metadata artifact: models of kind
  * table / partitionedTable plus every i18n shadow table (views cannot be
  * published). A table the database does not have yet (metadata ahead of
@@ -244,8 +286,8 @@ async function modelTables(
   const seen = new Set<string>();
   const wanted: TableRef[] = [];
   const add = (ref: TableRef) => {
-    if (seen.has(qualified(ref))) return;
-    seen.add(qualified(ref));
+    if (seen.has(refKey(ref))) return;
+    seen.add(refKey(ref));
     wanted.push(ref);
   };
   for (const meta of Object.values(metadata.models)) {
@@ -261,15 +303,15 @@ async function modelTables(
       `cosmo subscription-setup: ${options.metadataPath} declares no table-backed model — nothing to publish (pass --all-tables for a FOR ALL TABLES publication)`,
     );
   }
-  const present = await sql<{ name: string }[]>`
-    SELECT n.nspname || '.' || c.relname AS name
+  const present = await sql<TableRef[]>`
+    SELECT n.nspname AS schema, c.relname AS table
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.relkind IN ('r', 'p')
       AND n.nspname || '.' || c.relname = ANY(${wanted.map(qualified)})
   `;
-  const exists = new Set(present.map((row) => row.name));
-  return wanted.filter((ref) => {
-    if (exists.has(qualified(ref))) return true;
+  const exists = new Set(present.map(refKey));
+  const found = wanted.filter((ref) => {
+    if (exists.has(refKey(ref))) return true;
     options.log(
       `cosmo subscription-setup: ${
         qualified(ref)
@@ -277,6 +319,12 @@ async function modelTables(
     );
     return false;
   });
+  if (found.length === 0) {
+    throw new CliError(
+      `cosmo subscription-setup: none of the model tables is in the database — run \`cosmo migrate\` first, or check the connection URL`,
+    );
+  }
+  return found;
 }
 
 // ---------------------- --replica-identity-full ----------------------
@@ -392,14 +440,47 @@ interface TenantTable {
   pk: string[];
   /** The current replica-identity index, if `ident` is 'i'. */
   riIndex: string | null;
-  /** `<table>_cosmo_ri` already exists on this table. */
+  /** The table's index names. */
+  indexes: string[];
+  /** `tenantIndexName(table)` already exists on this table. */
   hasIndex: boolean;
+}
+
+/** `<table>_cosmo_ri`, kept within Postgres's 63-byte identifier limit
+ * (B168): past it Postgres truncates, and a 63-byte table name truncated
+ * back to the table's own name — `relation already exists`. A long name
+ * keeps a prefix and gains a short hash of the whole table name, so two
+ * long tables sharing a prefix still get distinct indexes. */
+export function tenantIndexName(table: string): string {
+  const name = `${table}_cosmo_ri`;
+  if (utf8Length(name) <= 63) return name;
+  const suffix = `_${
+    createHash('sha256').update(table).digest('hex').slice(0, 8)
+  }_cosmo_ri`;
+  let prefix = '';
+  for (const char of table) {
+    if (utf8Length(prefix + char) + suffix.length > 63) break;
+    prefix += char;
+  }
+  return prefix + suffix;
+}
+
+function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/** An identifier as SQL text, for the hints the log prints. */
+function quoted(...parts: string[]): string {
+  return parts.map(quoteIdent).join('.');
 }
 
 /** Every user table carrying `column`, with what the provisioning decision
  * needs — one catalog query, deterministic order. */
-function tenantTables(sql: Sql, column: string): Promise<TenantTable[]> {
-  return sql<TenantTable[]>`
+async function tenantTables(
+  sql: Sql,
+  column: string,
+): Promise<TenantTable[]> {
+  const tables = await sql<Omit<TenantTable, 'hasIndex'>[]>`
     SELECT n.nspname AS schema,
            c.relname AS table,
            c.relreplident::text AS ident,
@@ -418,11 +499,11 @@ function tenantTables(sql: Sql, column: string): Promise<TenantTable[]> {
              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
              WHERE i.indrelid = c.oid AND i.indisreplident
            ) AS "riIndex",
-           EXISTS (
-             SELECT 1
+           COALESCE((
+             SELECT json_agg(ic.relname)
              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
-             WHERE i.indrelid = c.oid AND ic.relname = c.relname || '_cosmo_ri'
-           ) AS "hasIndex"
+             WHERE i.indrelid = c.oid
+           ), '[]'::json) AS indexes
     FROM pg_attribute a
       JOIN pg_class c ON c.oid = a.attrelid
       JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -434,6 +515,10 @@ function tenantTables(sql: Sql, column: string): Promise<TenantTable[]> {
       AND n.nspname NOT LIKE 'pg_toast%'
     ORDER BY n.nspname, c.relname
   `;
+  return tables.map((t) => ({
+    ...t,
+    hasIndex: t.indexes.includes(tenantIndexName(t.table)),
+  }));
 }
 
 /** Why `subscription-setup` leaves `t` as it is — the log line — or
@@ -443,7 +528,7 @@ function tenantTables(sql: Sql, column: string): Promise<TenantTable[]> {
  * tenant column's nullability. */
 function tenantKeySkip(t: TenantTable, column: string): string | undefined {
   const name = `${t.schema}.${t.table}`;
-  const indexName = `${t.table}_cosmo_ri`;
+  const indexName = tenantIndexName(t.table);
   if (t.ident === 'f') {
     return `cosmo subscription-setup: ${name}: left alone (REPLICA IDENTITY FULL already exposes ${column})`;
   }
@@ -451,14 +536,18 @@ function tenantKeySkip(t: TenantTable, column: string): string | undefined {
     return `cosmo subscription-setup: ${name}: skipped — no primary key (REPLICA IDENTITY USING INDEX needs a unique NOT NULL key)`;
   }
   if (!t.notNull) {
-    return `cosmo subscription-setup: ${name}: skipped — ${column} is nullable (ALTER TABLE ${name} ALTER COLUMN ${column} SET NOT NULL first)`;
+    return `cosmo subscription-setup: ${name}: skipped — ${column} is nullable (ALTER TABLE ${
+      quoted(t.schema, t.table)
+    } ALTER COLUMN ${quoted(column)} SET NOT NULL first)`;
   }
   if (t.pk.includes(column)) {
     return t.ident === 'd'
       ? `cosmo subscription-setup: ${name}: primary key already contains ${column} — the default identity exposes it`
       : `cosmo subscription-setup: ${name}: skipped — primary key contains ${column} but the identity is ${
         t.ident === 'n' ? 'NOTHING' : `USING INDEX ${t.riIndex}`
-      }; ALTER TABLE ${name} REPLICA IDENTITY DEFAULT restores it`;
+      }; ALTER TABLE ${
+        quoted(t.schema, t.table)
+      } REPLICA IDENTITY DEFAULT restores it`;
   }
   if (t.hasIndex && t.riIndex === indexName) {
     return `cosmo subscription-setup: ${name}: already provisioned (REPLICA IDENTITY USING INDEX ${indexName})`;
@@ -504,16 +593,19 @@ async function provisionTenantKey(
       continue;
     }
     const name = `${t.schema}.${t.table}`;
-    const indexName = `${t.table}_cosmo_ri`;
+    const indexName = tenantIndexName(t.table);
     const columns = [...t.pk, column];
     if (!t.hasIndex) {
-      await sql`CREATE UNIQUE INDEX ${sql(indexName)} ON ${sql(t.schema)}.${
-        sql(t.table)
-      } (${sql(columns)})`;
+      await sql`CREATE UNIQUE INDEX ${ident(sql, indexName)} ON ${
+        ident(sql, t.schema)
+      }.${ident(sql, t.table)} (${
+        columns.map((name): Fragment => sql`${ident(sql, name)}`)
+          .reduce((list, next) => sql`${list}, ${next}`)
+      })`;
     }
-    await sql`ALTER TABLE ${sql(t.schema)}.${
-      sql(t.table)
-    } REPLICA IDENTITY USING INDEX ${sql(indexName)}`;
+    await sql`ALTER TABLE ${ident(sql, t.schema)}.${
+      ident(sql, t.table)
+    } REPLICA IDENTITY USING INDEX ${ident(sql, indexName)}`;
     log(
       `cosmo subscription-setup: ${name} → REPLICA IDENTITY USING INDEX ${indexName} (${
         t.hasIndex ? 'existing index' : `created on (${columns.join(', ')})`

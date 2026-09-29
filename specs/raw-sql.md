@@ -77,7 +77,7 @@ export type RawColumnRef<Model> = (
   prop: Exclude<ScalarKey<Model>, CustomKey<Model> | CustomSqlKey<Model>>,
 ) => Fragment; // the driver's, so it interpolates into the tag
 /** A fragment builder: `(col, sql) => sql\`${col('title')} % ${term}\``. */
-export type RawFragment<Model> = (col: RawColumnRef<Model>, sql: Sql) => unknown;
+export type RawFragment<Model> = (col: RawColumnRef<Model>, sql: Sql) => Fragment;
 export type RawOrder<Model> = {
   expr: RawFragment<Model>;
   dir: SortDir;
@@ -104,7 +104,7 @@ export type OrderBy<Model> = OrderByScalar<Model> & { …relations } & {
 //   OrderByGroupBy<Model, By>.$sql?: RawOrder<Model> | RawOrder<Model>[]
 
 // $raw
-export type RawSource = (sql: Sql) => unknown;
+export type RawSource = (sql: Sql) => Fragment;
 export type RawQuery<Model, Lang, HasI18n> =
   & QueryCommon<Model, Lang, HasI18n> // select | include/omit, lang
   & StreamMode // B95: `stream` never-blocks page / pageSize
@@ -120,9 +120,15 @@ $raw: {
 };
 ```
 
-The builder's own result is `unknown` for the same reason
-`CustomSqlResolver.sql` returns it: the compiler consumes it, and nothing
-downstream needs the type.
+The builder's own result is the driver's `Fragment`, as
+`CustomSqlResolver.sql`'s is (B161). It was `unknown`, on the argument that only
+the compiler consumes it, and a builder that forgot the tag —
+`` (col) => `${col('name')} = x` `` — type-checked and returned a string the
+compiler bound as one parameter: `where ($1)` reads a non-empty string as
+`false`, so the predicate matched nothing, and under `NOT` everything (a
+`deleteMany` written that way removes every row). The compiler refuses a
+non-fragment result with a `CosmoError` as well — for plain JS, and for an
+`orderBy` entry whose `expr` is not a function — naming the key.
 
 ### Client surface
 

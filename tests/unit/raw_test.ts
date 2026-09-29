@@ -11,6 +11,7 @@ import {
   assertEq,
   assertSql,
   assertThrowsMessage,
+  counters,
   ctx,
   METADATA,
   model,
@@ -307,7 +308,7 @@ test('raw: a $sql query is uncanonical for the statement cache — bypassed', ()
   run();
   run();
   assertEq(
-    cache.stats,
+    counters(cache.stats),
     { hits: 0, compiles: 2, bypasses: 2, size: 0 },
     'never stored, never hit',
   );
@@ -598,4 +599,48 @@ test('raw: a CustomSql `reads` naming no model is refused at createClient', () =
     'a non-boolean pure',
   );
   withPostCount({ sql: sqlOf, pure: false });
+});
+
+test('raw: a builder that returns anything but a fragment is refused (B161)', () => {
+  // A forgotten tag returned a string, bound as one parameter: `where ($1)`
+  // read it as `false`, and every row under NOT.
+  const plain = (col: Col) => `${col('name')} = alpha`;
+  assertThrowsMessage(
+    () => whereSql('user', { NOT: { $sql: plain } }),
+    'cosmo: user.$sql returned "[object Promise] = alpha", not a fragment — build it with the `sql` tag it is handed',
+    'a where builder',
+  );
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), {
+        orderBy: { $sql: { expr: () => 'name', dir: 'asc' } },
+      }),
+    'cosmo: user.orderBy.$sql returned "name", not a fragment',
+    'an order builder',
+  );
+  for (const entry of [{ expr: 'name', dir: 'asc' }, null]) {
+    assertThrowsMessage(
+      () => compileFindMany(ctx(), model('user'), { orderBy: { $sql: entry } }),
+      'cosmo: user.orderBy.$sql takes { expr: (col, sql) => sql`…`, dir }, got',
+      `an order entry without a builder: ${JSON.stringify(entry)}`,
+    );
+  }
+  assertThrowsMessage(
+    () =>
+      compileGroupBy(ctx(), model('user'), {
+        by: ['name'],
+        orderBy: { $sql: { expr: 'count(*)', dir: 'asc' } },
+      }),
+    'cosmo: user.orderBy.$sql takes { expr',
+    'a groupBy order entry',
+  );
+  const schema = withPostCount({ sql: () => '(select 1)' });
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx({ schema }), schema.models.user, {
+        select: { id: true, postCount: true },
+      }),
+    'cosmo: CustomSql column user.postCount returned "(select 1)", not a fragment',
+    'a CustomSql expression',
+  );
 });

@@ -12,7 +12,12 @@ import type {
   ModelMeta,
   RelationMeta,
 } from '../types/metadata.ts';
-import { classFieldName, pascalCase, typeName } from './naming.ts';
+import {
+  classFieldName,
+  pascalCase,
+  stringLiteral,
+  typeName,
+} from './naming.ts';
 import { renderDoc, renderEnumType, renderImport } from './emit.ts';
 import type { ModelDocs } from './extract.ts';
 
@@ -124,7 +129,7 @@ function renderClass(
   const lines = [
     ...renderDoc(docs.model),
     `export class ${name} {`,
-    `  static readonly cosmoModel = '${key}' as const;`,
+    `  static readonly cosmoModel = ${stringLiteral(key)} as const;`,
     '',
   ];
   for (const [prop, column] of Object.entries(model.columns)) {

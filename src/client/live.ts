@@ -214,6 +214,27 @@ function keyOf(key: readonly string[], row: Rec): string {
   return JSON.stringify(key.map((column) => row[column]));
 }
 
+/** The stream failures that are settings or grants, in words that name the
+ * fix (B153); undefined for anything retrying may cure. The server said
+ * `logical decoding requires "wal_level" >= "logical"` once, raw, and a
+ * role without REPLICATION heard "reconnecting" forever. */
+export function setupError(error: Error): CosmoError | undefined {
+  const { code } = error as { code?: unknown };
+  if (code === '55000' && /wal_level/.test(error.message)) {
+    return new CosmoError(
+      `cosmo: live queries cannot stream: the server runs without logical decoding (${error.message}) — set wal_level = logical and restart the server (ALTER SYSTEM SET wal_level = logical; on Amazon RDS / Aurora the parameter group's rds.logical_replication = 1; on Cloud SQL the cloudsql.logical_decoding flag), see docs/deployment.md`,
+      { cause: error },
+    );
+  }
+  if (code === '42501' && /WAL sender|replication/i.test(error.message)) {
+    return new CosmoError(
+      `cosmo: live queries cannot stream: the database role may not open a replication connection (${error.message}) — grant it (ALTER ROLE <role> REPLICATION), or run a relay that streams for the app (docs/relay.md)`,
+      { cause: error },
+    );
+  }
+  return undefined;
+}
+
 export class LiveEngine {
   private readonly sql: Sql;
   private readonly options: LiveOptions;
@@ -269,6 +290,8 @@ export class LiveEngine {
   /** Between a stream loss and the next successful onsubscribe
    * (specs/client-lifecycle.md "One error per outage"). */
   private outage = false;
+  /** The setup failure last reported (B153), until a stream comes up. */
+  private refused: string | undefined;
   private active = 0;
   private readonly waiters: (() => void)[] = [];
 
@@ -867,10 +890,21 @@ export class LiveEngine {
     recheck = false,
   ): void {
     this.transport ??= this.start().catch((error: Error) => {
-      // Loud, actionable, and retriable: the next subscribe (or reload)
-      // attempts the setup again.
-      this.transport = undefined;
-      throw error;
+      this.options.counters.live.setupFailures++;
+      const setup = setupError(error);
+      if (setup === undefined) {
+        // Loud, actionable, and retriable: the next subscribe (or reload)
+        // attempts the setup again.
+        this.transport = undefined;
+        throw error;
+      }
+      // The server refused the stream for a setting or a grant (B153). The
+      // fork keeps re-establishing it in the background; asking again per
+      // subscribe would only stack consumers on that retry. Every later
+      // registration hears this refusal, and a stream that comes up once
+      // the setting is fixed recovers them all (onSubscribed).
+      this.refused = setup.message;
+      throw setup;
     });
     // The check runs alongside the first read, not before it: ordering the
     // read behind a catalog round trip would put every first subscription on
@@ -1021,6 +1055,16 @@ export class LiveEngine {
 
   private onSubscribed(resumed: boolean): void {
     this.outage = false;
+    if (this.refused !== undefined) {
+      // A refused stream came up — the setting or grant was fixed and the
+      // fork's retry got through. Nothing streamed meanwhile: every live
+      // query is stale.
+      this.refused = undefined;
+      this.transport = Promise.resolve();
+      this.connected = true;
+      this.markAllStale();
+      return;
+    }
     if (!this.connected) {
       this.connected = true;
       return;
@@ -1043,6 +1087,20 @@ export class LiveEngine {
   }
 
   private onStreamError(error: Error, message?: string): void {
+    // A stream the server refuses for a setting or a grant is not an
+    // outage: retrying cannot fix it (B153). Say what to change, stop the
+    // retries, and let the next subscribe attempt the setup again.
+    const setup = this.options.transport.kind === 'replication stream'
+      ? setupError(error)
+      : undefined;
+    if (setup !== undefined) {
+      // The fork's retries meet the same refusal: said once.
+      if (this.refused === setup.message) return;
+      this.refused = setup.message;
+      this.options.counters.live.setupFailures++;
+      for (const state of this.byId.values()) state.query.transportError(setup);
+      return;
+    }
     // The fork reports one loss several times — the stream's own error, then
     // every failed reestablish attempt. A subscription hears the outage once,
     // in cosmo's words, with the driver's error attached; the recovery is the

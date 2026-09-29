@@ -166,6 +166,8 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   /** The last refresh error of a failing streak, as class and message
    * (B149); undefined once a refresh succeeds. */
   private streak: string | undefined;
+  /** An `error` went out with nobody listening, and was printed. */
+  private unheard = false;
   /** The identity and content hash of every row of the last *delta-reported*
    * emission (specs/subscriptions.md "Delta emissions") — keys and hashes,
    * never rows. Null while nobody listens for deltas, so a subscription
@@ -912,7 +914,26 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const signature = `${error.name}\0${error.message}`;
     if (signature === this.streak) return;
     this.streak = signature;
-    if (!this.destroyed) this.emit('error', error);
+    this.emitError(error);
+  }
+
+  /** An `error` with nobody listening is printed, once per live query, and
+   * counted (B153). tseep drops an unlistened event, so a live query whose
+   * setup failed — no publication, `wal_level = replica` — delivered one
+   * `data` and then nothing, silently: a one-process dev test still saw
+   * its own writes refresh, while a deploy got no cross-instance updates. */
+  private emitError(error: Error): void {
+    if (this.destroyed) return;
+    if (this.hasListeners('error') === true) {
+      this.emit('error', error);
+      return;
+    }
+    this.live.core.counters.live.unheardErrors++;
+    if (this.unheard) return;
+    this.unheard = true;
+    console.error(
+      `cosmo: a live query on ${this.model.key} failed with no \`error\` listener — ${error.message} (add .on('error', …) to handle it; later errors on this live query are counted in $metrics().live.unheardErrors, not printed)`,
+    );
   }
 
   /** The `data` emit behind every refresh: suppressed when the payload is
@@ -961,7 +982,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
 
   transportError(error: Error): void {
     this.forget();
-    if (!this.destroyed) this.emit('error', error);
+    this.emitError(error);
   }
 
   // ---------------------- public surface ----------------------

@@ -215,6 +215,56 @@ import type {
     }
 
     await expectError(
+      'an import that resolves nowhere is said first (B168)',
+      `import type { ModelEntry as Entry } from '${importSource}/types';
+export interface User extends UsersBase {}
+export type Models = { user: Entry<User> };
+`,
+      'error TS2307: Cannot find module',
+    );
+
+    await t.step(
+      'a pulled table Models leaves out is named (B162)',
+      async () => {
+        writeFileSync(
+          entry,
+          header + `export interface User extends UsersBase {}
+export type Models = { user: ModelEntry<User> };
+`,
+        );
+        const result = await runCli([
+          'generate',
+          '--entry',
+          entry,
+          '--base',
+          base,
+          '--import',
+          importSource,
+        ]);
+        assert(result.code === 0, `generate failed: ${result.err}`);
+        // Ad-hoc mode's stdout is the artifact alone: the advisories are
+        // stderr's.
+        JSON.parse(result.out);
+        assertContains(
+          result.err,
+          'cosmo generate: public.posts is pulled but not registered in Models — so user.Posts, user.PostsViaMemberships are left out of the artifact; to use it, add `interface Post extends PostsBase {}` and `post: ModelEntry<Post>` to the entry file',
+        );
+        assertContains(
+          result.err,
+          'cosmo generate: public.memberships is pulled but not registered in Models — so user.Memberships, user.PostsViaMemberships are left out of the artifact',
+        );
+        assertContains(
+          result.err,
+          'cosmo generate: public.foo_box is pulled but not registered in Models; to use it',
+        );
+        assertContains(
+          result.err,
+          '`vPost: ModelEntry<View<VPost>>` to the entry file',
+        );
+      },
+    );
+
+    await expectError(
       'entry without a Models export',
       `export interface User extends UsersBase {}
 `,
@@ -244,6 +294,30 @@ export type Models = { user: { foo: number } };
 export type Models = { standalone: ModelEntry<Standalone> };
 `,
       "Models entry 'standalone' does not extend a pulled base interface",
+    );
+
+    await expectError(
+      'a relation renamed by Omit says what works (B165)',
+      `export interface User extends Omit<UsersBase, 'Posts'> {}
+export type Models = { user: ModelEntry<User> };
+`,
+      "cosmo: Models entry 'user' extends Omit<UsersBase, …> — an entry extends its pulled base whole; Omit of a pulled column or relation is not supported. To name a relation differently, keep the pulled one and declare yours beside it",
+    );
+
+    await expectError(
+      'a Pick of the base, the same',
+      `export interface User extends Pick<UsersBase, 'id'> {}
+export type Models = { user: ModelEntry<User> };
+`,
+      "cosmo: Models entry 'user' extends Pick<UsersBase, …>",
+    );
+
+    await expectError(
+      'an Omit of something else is no pulled base at all',
+      `export interface Loose extends Omit<{ id: number; x: string }, 'x'> {}
+export type Models = { loose: ModelEntry<Loose> };
+`,
+      "Models entry 'loose' does not extend a pulled base interface",
     );
 
     await expectError(

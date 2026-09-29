@@ -346,6 +346,36 @@ test('verify: SchemaMismatchError lists the differences it carries', () => {
   );
 });
 
+test('verify: a settings-only mismatch names no regeneration (B168)', () => {
+  const setting = {
+    kind: 'setting' as const,
+    model: '',
+    relation: '',
+    column: 'bytea_output',
+    expected: 'hex',
+    actual: 'escape',
+    message: "the server's bytea_output is escape, and cosmo reads hex",
+  };
+  const error = new SchemaMismatchError([setting]);
+  assertEq(
+    error.message,
+    "cosmo: the database does not match the metadata artifact (1 difference) — a server setting differs from what cosmo needs; each line names the change:\n  - the server's bytea_output is escape, and cosmo reads hex",
+    'settings only',
+  );
+  const column = diff(
+    expectationsOf(SCHEMA),
+    catalog().filter((row) =>
+      !(row.table === 'users' && row.column === 'email')
+    ),
+  );
+  assert(
+    new SchemaMismatchError([setting, ...column]).message.includes(
+      're-run `cosmo pull` + `cosmo generate`',
+    ),
+    'a schema difference beside it still sends to pull + generate',
+  );
+});
+
 test('verify: a message lists ten differences and counts the rest', () => {
   // Everything gone: one difference per relation the artifact declares.
   const differences = diff(expectationsOf(SCHEMA), []);

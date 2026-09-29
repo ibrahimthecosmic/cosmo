@@ -29,7 +29,12 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
     defaultLang: 'en',
     onQuery(event) {
       if (event.error !== undefined) {
-        console.error(`${event.model}.${event.verb} failed:`, event.error);
+        // The message and code, not the error object: see "What the events
+        // carry" below.
+        const { name, message } = event.error;
+        const code = (event.error as { code?: string }).code;
+        console.error(`${event.model}.${event.verb} failed: ${name} ${code}`);
+        void message; // row values can appear here too — log it with care
       } else if (event.durationMs > 200) {
         slow.push(event);
       }
@@ -48,6 +53,17 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 | `durationMs` | Wall time from dispatch to settle.                                                                      |
 | `rows`       | Rows the statement returned; `undefined` when it failed.                                                |
 | `error`      | The error the caller receives, already mapped to its class; `undefined` on success.                     |
+
+### What the events carry
+
+`params` are the statement's values — the rows a write sends, the value a filter
+compares against — so an event is user data, and 6 of 7 failing events carry the
+failing value in `params`. Errors carry values too (see
+[errors](errors.md#what-errors-contain)): logging `event` or `event.error`
+whole, or `JSON.stringify`-ing it, writes a customer's email or a password hash
+into your logs. Log `model`, `verb`, `durationMs`, `error.name` and
+`error.code`; add `sql` (it holds `$n` placeholders, never values) when you need
+the statement.
 
 What is **not** reported: `$execute` (it is the driver's tagged template),
 `BEGIN`/`COMMIT`/`SAVEPOINT`, the replication commands, and connection setup.
@@ -97,7 +113,7 @@ except where noted:
 const m = client.$metrics();
 
 m.statements; // { count, errors, totalMs }
-m.cache; // { hits, compiles, bypasses, size } — null when the cache is off
+m.cache; // { hits, compiles, bypasses, size, bytes, prepared } — null when the cache is off
 m.live.subscriptions; // registered live queries right now
 m.live.transactions; // committed transactions consumed from the stream
 m.live.changes; // row changes on watched tables matched against the index
@@ -110,6 +126,8 @@ m.live.deduped; // stale marks dropped as already visible to a refresh
 m.live.countsReused; // paginated refreshes that skipped count(*)
 m.live.keyed; // refreshes that re-read only the rows a change touched
 m.live.outages; // replication stream losses
+m.live.setupFailures; // streams refused for a setting or grant (wal_level, REPLICATION, no publication)
+m.live.unheardErrors; // `error` events no listener heard (the first per live query is printed)
 m.live.lagMs; // now − commit time of the last consumed transaction; null before the first
 m.live.relay; // relay mode only, else null: { reconnects, resumed, resets, url, failovers, stalls, framesIn, positionLsn }
 ```

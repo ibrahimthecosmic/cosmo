@@ -276,6 +276,40 @@ schema, not an inventory of it. And a check that could not be made at all (the
 database was unreachable, the catalog read was refused) is not drift: the gate
 opens, and the query behind it reports whatever it meets on its own.
 
+## What errors contain
+
+An error describes the row that failed, and that row is your users' data.
+Postgres puts values into its messages, and cosmo keeps them where Postgres put
+them, because a value is often what a caller needs to react:
+
+- a unique violation's `cause.detail` is
+  `Key (email)=(ada@example.com) already
+  exists.`;
+- a check or not-null violation's `cause.detail` is
+  `Failing row contains (56, ada@example.com, $2b$12$…)` — every column of the
+  row, not only the constrained one;
+- a `DataError` (a value Postgres could not take) carries the value in its
+  `message`, and so in its `stack`;
+- the [query hook](observability.md#the-query-hook)'s `params` are the
+  statement's values.
+
+So `console.error(error)`, `JSON.stringify(error)` and an error tracker that
+serializes the whole object all copy those values into logs. Log what identifies
+the failure — `error.name`, `error.code`, `error.model`, `error.constraint` —
+and keep `message`, `cause` and `stack` for where user data may go:
+
+```ts
+try {
+  await client.author.create({
+    data: { email: 'ada@example.blog', name: 'Ada' },
+  });
+} catch (error) {
+  if (error instanceof UniqueViolationError) {
+    console.error('duplicate', error.model, error.code, error.constraint);
+  } else throw error;
+}
+```
+
 ## What passes through
 
 - Anything raised by `$execute`: it is the driver's tagged template, cosmo never
@@ -406,8 +440,12 @@ its refresh window on a negative timer.
 Two names the driver writes into its own commands are held to what those
 commands can read. A connection URL is `postgres://` or `postgresql://` — the
 driver ignores the scheme, so a `mysql://` URL used to be dialled as Postgres
-and fail as a DNS lookup — and the refusal says where the string sits without
-repeating it, because it carries the password. The publication name
+and fail as a DNS lookup — and one the driver can parse: a malformed port or a
+bad `%` escape made it throw with the whole URL in the message. The refusal says
+where the string sits without repeating it, because it carries the password. A
+`postgres()` instance must come from cosmo's driver fork; one built from the
+upstream package is refused by name
+([deployment](deployment.md#behind-a-pooler)). The publication name
 (`subscribe.publication`, or the one `cosmo generate` recorded) is lowercase
 letters, digits and underscores: the replication stream reads it unquoted, so a
 `MyPub` that every other statement quoted streamed nothing at all

@@ -37,6 +37,7 @@ import {
   termClause,
   undefinedFilter,
   unorderable,
+  userFragment,
 } from './context.ts';
 import { columnOf } from './schema.ts';
 import { recordAllColumns } from './footprint.ts';
@@ -489,6 +490,34 @@ const stringOps: Roster = {
       env.ctx.sql`right(${env.expr}, char_length(${operand})) = ${operand}`,
     (env, value, at) =>
       env.ctx.sql`${env.expr} like ${
+        param(env.ctx, at, value, { transform: likeEndsWith })
+      }`,
+  ),
+  // The same three, case-insensitive (B166): `ilike` over the escaped
+  // value, so a `%` or `_` from a request is a character, not a wildcard —
+  // the escaping Prisma's `mode: 'insensitive'` has and raw `iLike` lacks.
+  iContains: textOp(
+    (env, operand) =>
+      env.ctx.sql`strpos(lower(${env.expr}), lower(${operand})) > 0`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} ilike ${
+        param(env.ctx, at, value, { transform: likeContains })
+      }`,
+  ),
+  iStartsWith: textOp(
+    (env, operand) =>
+      env.ctx.sql`starts_with(lower(${env.expr}), lower(${operand}))`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} ilike ${
+        param(env.ctx, at, value, { transform: likeStartsWith })
+      }`,
+  ),
+  iEndsWith: textOp(
+    (env, operand) =>
+      env.ctx
+        .sql`right(lower(${env.expr}), char_length(${operand})) = lower(${operand})`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} ilike ${
         param(env.ctx, at, value, { transform: likeEndsWith })
       }`,
   ),
@@ -1050,6 +1079,9 @@ function inferJsonMode(cond: Record<string, unknown>): JsonMode {
       'contains',
       'startsWith',
       'endsWith',
+      'iContains',
+      'iStartsWith',
+      'iEndsWith',
       'like',
       'iLike',
       'similarTo',
@@ -1383,7 +1415,11 @@ export function rawFragments(
   }
   recordReads(ctx, reads, `${scope.model.key}.$sql`);
   const col = rawColumnRef(ctx, scope);
-  return builders.map((build) => ctx.sql`(${build(col, ctx.sql)})`);
+  return builders.map((build) =>
+    ctx.sql`(${
+      userFragment(ctx.sql, build(col, ctx.sql), `${scope.model.key}.$sql`)
+    })`
+  );
 }
 
 /** Compile the entries of an `AND`/`OR` value (one object or an array of

@@ -44,7 +44,7 @@ import {
 } from './cache.ts';
 import { extractLiveEquality, type Footprint } from './footprint.ts';
 import type { TableReg } from './matcher.ts';
-import { type Ctx, nearestName, showValue } from './context.ts';
+import { type Ctx, nearestName, showValue, userFragment } from './context.ts';
 import {
   compileCreate,
   compileCreateMany,
@@ -1019,7 +1019,12 @@ export function buildModelClient(
       }
       const compileWith = (rest: Rec, sql?: Sql) => {
         const ctx = ctxFor(core, rest, sql);
-        return compileRaw(ctx, model, source(ctx.sql), rest);
+        return compileRaw(
+          ctx,
+          model,
+          userFragment(ctx.sql, source(ctx.sql), `${model.key}.$raw`),
+          rest,
+        );
       };
       if (query.stream !== undefined) {
         return rowStream('$raw', query, ['page', 'pageSize'], compileWith);
@@ -1338,5 +1343,40 @@ export function buildBaseClient(core: ClientCore, live: LiveContext): Rec {
   for (const model of Object.values(core.schema.models)) {
     client[model.key] = buildModelClient(core, model, live);
   }
-  return client;
+  return new Proxy(client, { get: missingModel });
+}
+
+/** Names a probe asks any object for — a thenable check, JSON, inspectors
+ * and test matchers — which must stay `undefined`, not become a model. */
+const PROBES: ReadonlySet<string> = new Set([
+  'then',
+  'catch',
+  'finally',
+  'toJSON',
+  'inspect',
+  'nodeType',
+  'asymmetricMatch',
+]);
+
+/** A model the artifact lacks (B162): the type said it existed — a table
+ * pulled but not registered in `Models`, or registered after the last
+ * `cosmo generate` — and `client.task.findMany` died as
+ * `Cannot read properties of undefined (reading 'findMany')`. The name
+ * now answers with a stand-in whose every member says what to do. */
+function missingModel(target: Rec, prop: string | symbol, receiver: unknown) {
+  if (
+    typeof prop !== 'string' || prop in target || PROBES.has(prop) ||
+    !/^[a-z][A-Za-z0-9_]*$/.test(prop)
+  ) {
+    return Reflect.get(target, prop, receiver);
+  }
+  const refusal = () => {
+    throw new CosmoError(
+      `cosmo: no model '${prop}' in the metadata artifact — if its table is in the database, register it in the entry file's \`Models\` and re-run \`cosmo generate\` (the client reads the artifact, not the types)`,
+    );
+  };
+  return new Proxy({}, {
+    get: (_stand, member) =>
+      typeof member === 'string' && !PROBES.has(member) ? refusal() : undefined,
+  });
 }

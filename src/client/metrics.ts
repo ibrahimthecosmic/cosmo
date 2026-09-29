@@ -25,6 +25,8 @@ export interface Counters {
     countsReused: number;
     keyed: number;
     outages: number;
+    setupFailures: number;
+    unheardErrors: number;
     lagMs: number | null;
     /** Relay-mode counters (specs/relay.md); null on a direct stream. */
     relay: RelayCounters | null;
@@ -47,6 +49,8 @@ export function newCounters(): Counters {
       countsReused: 0,
       keyed: 0,
       outages: 0,
+      setupFailures: 0,
+      unheardErrors: 0,
       lagMs: null,
       relay: null,
     },

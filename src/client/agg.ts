@@ -49,6 +49,7 @@ import {
 } from './compile.ts';
 import type { Decoder, Transport } from './decode.ts';
 import type { GroupRefs, RefSite } from './refs.ts';
+import { ident } from './names.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -177,7 +178,7 @@ export function compileAggregate(
   ]);
   if (where !== undefined) preds.push(where);
   const items = entries.map((entry) =>
-    sql`${entry.value.expr} as ${sql(entry.alias)}`
+    sql`${entry.value.expr} as ${ident(sql, entry.alias)}`
   );
   const i18n = i18nLateral(ctx, scope);
   const from = i18n === undefined
@@ -450,8 +451,10 @@ export function compileGroupBy(
   const orderItems = groupOrder(ctx, scope, query, byKeys);
 
   const items = [
-    ...byItems.map((item) => sql`${item.expr} as ${sql(item.prop)}`),
-    ...entries.map((entry) => sql`${entry.value.expr} as ${sql(entry.alias)}`),
+    ...byItems.map((item) => sql`${item.expr} as ${ident(sql, item.prop)}`),
+    ...entries.map((entry) =>
+      sql`${entry.value.expr} as ${ident(sql, entry.alias)}`
+    ),
   ];
   const i18n = i18nLateral(ctx, scope);
   const from = i18n === undefined

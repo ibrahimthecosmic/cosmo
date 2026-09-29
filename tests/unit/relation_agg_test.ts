@@ -30,6 +30,9 @@ import type {
 
 type Rec = Record<string, unknown>;
 
+const STALE =
+  ' — if the table has it, the metadata artifact is behind: re-run `cosmo generate` (and register any new model in `Models`)';
+
 function col(
   column: string,
   pgType: string,
@@ -469,7 +472,7 @@ test('relation aggregates: refusals, before any SQL', () => {
   );
   refusedWhere(
     { items: { _avg: { nope: 1 } } },
-    'cosmo: unknown column item.nope',
+    `cosmo: unknown column item.nope${STALE}`,
   );
   refusedWhere(
     { items: { _avg: { sku: 1 } } },
@@ -820,7 +823,7 @@ test('aggregate projection: refusals, before any SQL', () => {
   );
   refusal(
     find({ _max: { select: { items: { nope: true } } } }),
-    'cosmo: unknown column item.nope',
+    `cosmo: unknown column item.nope${STALE}`,
     'an unknown column',
   );
 });

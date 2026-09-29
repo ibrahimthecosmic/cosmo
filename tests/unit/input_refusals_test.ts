@@ -13,11 +13,16 @@ import {
   model,
   schemaFor,
 } from './util.ts';
-import { compileFindMany, orderDirOf } from '../../src/client/compile.ts';
+import {
+  compileFindMany,
+  MAX_INCLUDE_DEPTH,
+  MAX_RELATION_VALUES,
+  orderDirOf,
+} from '../../src/client/compile.ts';
 import { compileAggregate, compileGroupBy } from '../../src/client/agg.ts';
 import { compileUpdate } from '../../src/client/mutate.ts';
 import { compileWhere } from '../../src/client/where.ts';
-import { newScope } from '../../src/client/context.ts';
+import { newScope, PARAM_CEILING } from '../../src/client/context.ts';
 import { CosmoError } from '../../src/client/errors.ts';
 import { structureKey } from '../../src/client/cache.ts';
 import { canonical, shareKey } from '../../src/client/share.ts';
@@ -450,5 +455,75 @@ test('refusals: omit keys and a misspelt column or relation (B136)', () => {
     () => compileFindMany(ctx(), model('user'), { include: { zzzzzz: true } }),
     'cosmo: unknown relation user.zzzzzz',
     'include, far',
+  );
+});
+
+// ---------------------- B159: request-shaped cost ----------------------
+
+test('include nests at most MAX_INCLUDE_DEPTH relations deep (B159)', () => {
+  // user.posts → post.author → user.posts …, one relation value per level.
+  const chain = (depth: number): Rec => {
+    let include: Rec = { posts: true };
+    for (let level = 1; level < depth; level++) {
+      include = level % 2 === 1
+        ? { author: { include } }
+        : { posts: { include } };
+    }
+    return include;
+  };
+  const read = (depth: number) =>
+    compileFindMany(
+      ctx(),
+      model(depth % 2 === 1 ? 'user' : 'post'),
+      { include: chain(depth) },
+    );
+  read(MAX_INCLUDE_DEPTH);
+  assertThrowsMessage(
+    () => read(MAX_INCLUDE_DEPTH + 1),
+    `levels deep — ${MAX_INCLUDE_DEPTH} is the most one query includes`,
+    'one level past the cap',
+  );
+});
+
+test('a statement builds at most MAX_RELATION_VALUES relation values (B159)', () => {
+  // Twelve self-relations: 12 + 144 + 1,728 relation values at depth 3.
+  const metadata: CosmoMetadata = structuredClone(METADATA);
+  const relations = metadata.models.user.relations as Rec;
+  for (let i = 0; i < 12; i++) {
+    relations[`r${i}`] = {
+      kind: 'hasMany',
+      target: 'user',
+      pairs: [['id', 'id']],
+    };
+  }
+  const schema = schemaFor(metadata);
+  const fan = (depth: number): Rec =>
+    Object.fromEntries(
+      Array.from({ length: 12 }, (_, i) => [
+        `r${i}`,
+        depth <= 1 ? true : { include: fan(depth - 1) },
+      ]),
+    );
+  compileFindMany(ctx({ schema }), schema.models.user, { include: fan(2) });
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx({ schema }), schema.models.user, {
+        include: fan(3),
+      }),
+    `cosmo: user: the query includes more than ${MAX_RELATION_VALUES} relation values`,
+    '1,884 relation values',
+  );
+});
+
+test('a statement past the protocol’s parameter limit is refused while compiling (B159)', () => {
+  const wide = (n: number) =>
+    compileFindMany(ctx(), model('user'), {
+      where: { OR: Array.from({ length: n }, (_, id) => ({ id })) },
+    });
+  wide(PARAM_CEILING);
+  assertThrowsMessage(
+    () => wide(PARAM_CEILING + 1),
+    "binds more than 65,534 values, the Postgres protocol's limit",
+    'one value past the ceiling',
   );
 });

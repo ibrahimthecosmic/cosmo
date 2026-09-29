@@ -290,6 +290,25 @@ test('M2 read path', async (t) => {
             })
           );
           assertSame(like.length, 1, 'contains');
+          // Case-insensitive, and still escaped (B166).
+          for (
+            const [where, count] of [
+              [{ iContains: 'ALICE' }, 1],
+              [{ iStartsWith: 'ALICE@' }, 1],
+              [{ iEndsWith: 'EXAMPLE.COM' }, undefined],
+              [{ iContains: '%' }, 0],
+              [{ iContains: '_' }, 0],
+            ] as const
+          ) {
+            const rows = await one(() =>
+              client.user.findMany({ where: { email: where } })
+            );
+            if (count !== undefined) {
+              assertSame(rows.length, count, JSON.stringify(where));
+            } else {
+              assert(rows.length > 1, `every example.com: ${rows.length}`);
+            }
+          }
           const ops = await one(() =>
             client.user.findMany({
               where: {
@@ -2990,7 +3009,7 @@ test('M2 read path', async (t) => {
               .findMany({ where: { bogus: 1 } })
               .catch((error: Error) => error.message);
             assertSame(
-              caught,
+              caught.split(' — ')[0],
               'cosmo: unknown column user.bogus',
               'catch dispatches',
             );

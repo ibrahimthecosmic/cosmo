@@ -122,12 +122,23 @@ when their `where` matches nothing ([errors](errors.md)).
 
 Every scalar column takes an operator object. The families that matter here:
 
-| Family          | Operators                                                                                                                                                   |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| String          | `eq`, `neq`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte` (collation order), `contains`, `startsWith`, `endsWith`, `like`, `iLike`, `similarTo`, `length`, `isNull` |
-| Number / Date   | `eq`, `neq`, `in`, `notIn`, `lt`, `lte`, `gt`, `gte`, `isNull`                                                                                              |
-| `ScalarList<T>` | `eq`, `neq`, `lt`/`lte`/`gt`/`gte` (array order), `contains`, `containedBy`, `overlap`, `length`, `isNull`                                                  |
-| `Json<Shape>`   | `as` (which shape to read the value as) plus a `where` typed from that shape; see below                                                                     |
+| Family          | Operators                                                                                                                                                                                            |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| String          | `eq`, `neq`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte` (collation order), `contains`, `startsWith`, `endsWith`, `iContains`, `iStartsWith`, `iEndsWith`, `like`, `iLike`, `similarTo`, `length`, `isNull` |
+| Number / Date   | `eq`, `neq`, `in`, `notIn`, `lt`, `lte`, `gt`, `gte`, `isNull`                                                                                                                                       |
+| `ScalarList<T>` | `eq`, `neq`, `lt`/`lte`/`gt`/`gte` (array order), `contains`, `containedBy`, `overlap`, `length`, `isNull`                                                                                           |
+| `Json<Shape>`   | `as` (which shape to read the value as) plus a `where` typed from that shape; see below                                                                                                              |
+
+`contains`, `startsWith` and `endsWith` — and their case-insensitive forms
+`iContains`, `iStartsWith` and `iEndsWith` — match the text you give them: a
+`%`, `_` or `\` in it is a character, so request text can go straight in.
+`like`, `iLike` and `similarTo` take _patterns_, where `%` and `_` are
+wildcards; never hand them request text, or a search for `%` matches every row:
+
+```ts
+const term = '100%'; // from a search box
+await client.post.findMany({ where: { title: { iContains: term } } });
+```
 
 A plain value is always equality shorthand: `{ title: 'x' }` is
 `{ title: { eq: 'x' } }`. A null test is the `isNull` operator, not
@@ -159,6 +170,16 @@ await client.post.findMany({
   },
 });
 ```
+
+### `bigint` ids
+
+A `bigserial` or `bigint` column reads as a JavaScript `bigint` (`pull` emits
+`Numeric<bigint>`), because a `number` cannot hold every int8. Two things
+follow: `JSON.stringify` throws on a row holding one, so serialize with a
+replacer (`(_, v) => typeof v === 'bigint' ? String(v) : v`), and an id parsed
+from a URL is a `BigInt(…)`, not a `Number(…)`. Every guide's schema uses
+`serial`, which reads as `number`; [Postgres types](postgres-types.md) has the
+full mapping.
 
 ### `ScalarList` and `Json`
 
@@ -387,6 +408,8 @@ const page = client.post.findMany({
   subscribe: true,
 });
 page.on('data', ({ data, count }) => {/* … */});
+// A stream the server refuses (no publication, `wal_level`) arrives here.
+page.on('error', (error) => console.error(error.message));
 page.pages; // total pages, from `count`
 page.hasNext;
 page.next(); // also: prev(), first(), last(), jump(n)
@@ -453,7 +476,9 @@ const perAuthor = await client.post.groupBy({
   page: 1,
   pageSize: 10,
 });
-perAuthor[0]._max.publishedAt; // Date — a group always has rows
+for (const group of perAuthor) {
+  group._max.publishedAt; // Date — a group always has rows
+}
 ```
 
 `having` only accepts aggregate blocks and plain conditions on the columns
@@ -469,15 +494,15 @@ client.post.groupBy({ by: ['authorId'], having: { title: { contains: 'x' } } });
 A relation's payload nests inside `data` (`create`) or `update`/`upsert`'s
 `update`/`create` halves. The verbs available depend on the relation kind:
 
-| Verb                 | On                                                    | Does                                              |
-| -------------------- | ----------------------------------------------------- | ------------------------------------------------- |
-| `create`             | any relation                                          | insert a new related row                          |
-| `connect`            | any relation                                          | `{ where: UniqueWhere }` — attach an existing row |
-| `connect` + `create` | any relation                                          | connect-or-create: `{ where, create }`            |
-| `set`                | `HasMany`                                             | replace the whole membership list                 |
-| `disconnect`         | `HasMany` (a `where` filter, not a selector)          | detach matching rows                              |
-| `update`             | `HasMany` (`{ where, data }`) / to-one (bare payload) | update matching related row(s)                    |
-| `delete`             | `HasMany`                                             | delete matching related rows                      |
+| Verb                 | On                                                                                            | Does                                              |
+| -------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| `create`             | any relation                                                                                  | insert a new related row                          |
+| `connect`            | any relation                                                                                  | `{ where: UniqueWhere }` — attach an existing row |
+| `connect` + `create` | any relation                                                                                  | connect-or-create: `{ where, create }`            |
+| `set`                | `HasMany`                                                                                     | replace the whole membership list                 |
+| `disconnect`         | `HasMany` (a `where` filter, not a selector)                                                  | detach matching rows                              |
+| `update`             | `HasMany` (`{ where, data }`) / `HasOne` (`{ update }`); a `BelongsTo` takes the bare payload | update matching related row(s)                    |
+| `delete`             | `HasMany`                                                                                     | delete matching related rows                      |
 
 ```ts
 const author = await client.author.create({
@@ -515,10 +540,65 @@ await client.comment.create({
 await client.author.update({
   where: { id: author.id },
   data: {
-    // A `BelongsTo`/`HasOne` update takes the bare payload directly.
+    // A `HasMany` update filters the related rows: `{ where, data }`.
     Posts: {
       update: { where: { slug: 'from-scratch' }, data: { tags: ['intro'] } },
       delete: { slug: { eq: 'orphaned-draft' } },
+    },
+  },
+});
+
+await client.post.update({
+  where: { slug: 'from-scratch' },
+  // A `BelongsTo`/`HasOne` update takes the bare payload in the relation's
+  // place: no `update` key.
+  data: { Author: { name: 'Grace H.' } },
+});
+```
+
+### The payload per relation kind
+
+`create` and `connect` take a different shape on each kind of relation — a
+to-one relation takes one row, a to-many a list, and a through relation wraps
+each row with the join row beside it:
+
+| Relation         | `create`                                                         | `connect`                                                | updating the related row               |
+| ---------------- | ---------------------------------------------------------------- | -------------------------------------------------------- | -------------------------------------- |
+| `BelongsTo`      | the row: `{ create: { email, name } }`                           | `{ where, create? }` — one selector, one row             | `Author: { name }`, bare               |
+| `HasOne`         | the row, as `BelongsTo`                                          | `{ where, create? }`                                     | `{ update: { … } }`                    |
+| `HasMany`        | `{ data: [rows], skipDuplicates? }`                              | `{ where: [selectors], create?: [rows] }`                | `{ where, data }`, a filter            |
+| `HasManyThrough` | `{ data: [{ relation: row, join?: joinRow }], skipDuplicates? }` | `{ where: [selectors], create?: [{ relation, join? }] }` | `{ where, data: { relation, join? } }` |
+| `HasOneThrough`  | `{ relation: row, join? }`                                       | `{ where, create?: { relation, join? } }`                | `{ update: { … } }`                    |
+
+A to-one `create` wrapped like a to-many one —
+`Author: { create: { data: {…} } }` — names the stray key in its error
+(`unknown query key: data`). A through relation writes the far row and the join
+row in one go; `join` carries the join table's own columns (a role, a position)
+and may be left out when it has none:
+
+```ts
+await client.comment.create({
+  data: {
+    body: 'First!',
+    Post: { connect: { where: { slug: 'from-scratch' } } },
+    // A to-one create is the row itself.
+    Author: { create: { email: 'new@example.blog', name: 'New' } },
+  },
+});
+```
+
+<!-- docs-check: skip -->
+
+```ts
+// A many-to-many through `task_labels` (not in the example schema).
+await client.task.create({
+  data: {
+    title: 'Ship it',
+    Labels: {
+      create: {
+        data: [{ relation: { name: 'urgent' }, join: { pinned: true } }],
+      },
+      connect: { where: [{ name: 'backend' }] },
     },
   },
 });

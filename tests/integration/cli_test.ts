@@ -401,6 +401,25 @@ test('cli: the connection URL is a Postgres URL, named by where it came from', a
     result.err,
     'cosmo: the connection URL from $DATABASE_URL is not a postgres:// or postgresql:// URL',
   );
+  // A URL the driver's own parse throws on was printed whole, password
+  // included (B156).
+  for (
+    const [args, env, source] of [
+      [
+        ['--url', 'postgres://postgres:PWSECRET@127.0.0.1:notaport/x'],
+        {},
+        '--url',
+      ],
+      [[], { DATABASE_URL: 'postgres://u:PWSECRET@h:bad/x' }, '$DATABASE_URL'],
+    ] as const
+  ) {
+    result = await run([...args], env);
+    assertContains(
+      result.err,
+      `cosmo: the connection URL from ${source} is not a URL the driver can read — check the host, the port and any %-escapes`,
+    );
+    assert(!result.err.includes('PWSECRET'), `repeated: ${result.err}`);
+  }
   writeFileSync(
     join(dir, 'cosmo.json'),
     JSON.stringify({ url: 'redis://cache/0' }),

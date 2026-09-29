@@ -117,6 +117,41 @@ CREATE TABLE odd_props (
   "toString" text
 );
 
+-- Database text inside generated string literals (B152): a label with a
+-- backslash, a trailing one, a quote and a newline; quotes in a table, a
+-- schema, a unique constraint and a foreign-key column.
+CREATE TYPE mood AS ENUM ('plain', 'it''s', 'back\\slash', 'trail\\', 'multi
+line');
+CREATE TABLE "q't" (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  m mood
+);
+CREATE SCHEMA "sch'ema";
+CREATE TABLE "sch'ema".things (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+CREATE TABLE owners (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+CREATE TABLE pets (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  "own'er_id" integer REFERENCES owners (id),
+  a integer,
+  b integer,
+  CONSTRAINT "uq'label" UNIQUE (a, b)
+);
+
+-- Names with a dot (B157): one identifier each, never two.
+CREATE TABLE "v1.2" (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  "a.b" text
+);
+CREATE TABLE dotted_refs (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  "x.y" integer REFERENCES "v1.2" (id)
+);
+
+-- Tables whose entry names differ only by what camelCase drops (B168).
+CREATE TABLE "foo bar" (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+CREATE TABLE foo_bar (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+CREATE TABLE "FooBar" (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+
 -- A second schema, for the --schema filter below.
 CREATE SCHEMA archive;
 CREATE TABLE archive.snapshots (
@@ -227,6 +262,31 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
       // still maps to the user's enum, not the built-in (B57).
       assertContains(baseText, "export type JsonEnum = 'a' | 'b';");
       assertContains(baseText, '  kind: Enum<JsonEnum>;');
+    });
+
+    await t.step('database text reads back exactly (B152)', () => {
+      // `\s` used to read as `s` and a trailing `\` closed nothing.
+      assertContains(
+        baseText,
+        [
+          'export type Mood =',
+          "  | 'plain'",
+          '  | "it\'s"',
+          "  | 'back\\\\slash'",
+          "  | 'trail\\\\'",
+          "  | 'multi\\u000aline';",
+        ].join('\n'),
+      );
+      assertContains(baseText, '  (table: never): "public.q\'t";');
+      assertContains(baseText, '  (table: never): "sch\'ema.things";');
+      assertContains(baseText, '"uq\'label">');
+      assertContains(baseText, '"Own\'er"');
+    });
+
+    await t.step('Models keys never repeat (B168)', () => {
+      for (const key of ['fooBar', 'fooBar_', 'fooBar__']) {
+        assertContains(entryText, `\n  ${key}: ModelEntry<`);
+      }
     });
 
     await t.step('…and only when the pull covers its schema', async () => {
@@ -385,6 +445,14 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
       assertContains(classes, "  declare ['constructor']: string | null;");
       const check = await denoTool(['check', classesPath]);
       assert(check.ok, `deno check failed:\n${check.output}`);
+      // The class module is imported at runtime, so it must parse with a
+      // hostile enum in it (B152).
+      assertContains(classes, "  | 'trail\\\\'");
+      const module = await import(`file://${classesPath}`);
+      const keyed = Object.values(module).map((cls) =>
+        (cls as { cosmoModel?: string }).cosmoModel
+      );
+      assert(keyed.includes('device'), `classes: ${keyed.join(', ')}`);
     });
 
     const sql = postgres(url, { prepare: false });
@@ -479,6 +547,90 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
           assert(
             rows[0].TagsViaPostTags[0].label === 'news',
             `through: ${JSON.stringify(rows[0])}`,
+          );
+        },
+      );
+
+      const keyOf = (table: string) =>
+        Object.keys(metadata.models).find((key) =>
+          metadata.models[key].table === table
+        ) as string;
+
+      await t.step(
+        'an enum label with a backslash round-trips (B152)',
+        async () => {
+          const model = client[keyOf("q't")];
+          await model.createMany({
+            data: [{ m: 'back\\slash' }, { m: 'trail\\' }, {
+              m: 'multi\nline',
+            }],
+          });
+          const found = await model.findMany({
+            where: { m: { in: ['back\\slash', 'trail\\'] } },
+            orderBy: { id: 'asc' },
+          });
+          assert(
+            found.length === 2 && found[1].m === 'trail\\',
+            `enum values: ${JSON.stringify(found)}`,
+          );
+        },
+      );
+
+      await t.step(
+        'a dot in a table or column name is one identifier (B157)',
+        async () => {
+          const versions = client[keyOf('v1.2')];
+          const refs = client[keyOf('dotted_refs')];
+          const row = await versions.create({ data: { 'a.b': 'first' } });
+          assert(row['a.b'] === 'first', `created: ${JSON.stringify(row)}`);
+          await versions.update({
+            where: { id: row.id },
+            data: { 'a.b': 'second' },
+          });
+          await refs.create({ data: { 'x.y': row.id } });
+          const relation = Object.keys(
+            metadata.models[keyOf('dotted_refs')].relations,
+          )[0];
+          const found = await refs.findMany({
+            where: { 'x.y': row.id },
+            select: { 'x.y': true, [relation]: { select: { 'a.b': true } } },
+          });
+          assert(
+            found.length === 1 && found[0][relation]['a.b'] === 'second',
+            `through the dotted FK: ${JSON.stringify(found)}`,
+          );
+          const inverse = await versions.findMany({
+            where: { 'a.b': { startsWith: 'sec' } },
+            select: { _count: true },
+          });
+          assert(inverse.length === 1, `filtered: ${JSON.stringify(inverse)}`);
+          await refs.deleteMany({ where: {} });
+          const gone = await versions.deleteMany({
+            where: { 'a.b': 'second' },
+          });
+          assert(gone === 1, `deleted: ${JSON.stringify(gone)}`);
+        },
+      );
+
+      await t.step(
+        'subscription-setup publishes a dotted table (B157)',
+        async () => {
+          const setup = await runCli([
+            'subscription-setup',
+            '--url',
+            url,
+            '--metadata',
+            metadataPath,
+          ]);
+          assert(setup.code === 0, `setup failed: ${setup.err}\n${setup.out}`);
+          const published = await sql<{ tablename: string }[]>`
+          SELECT tablename FROM pg_publication_tables
+          WHERE pubname = 'cosmo' AND tablename IN ('v1.2', 'q''t')
+          ORDER BY tablename
+        `;
+          assert(
+            published.map((row) => row.tablename).join() === "q't,v1.2",
+            `published: ${JSON.stringify(published)}`,
           );
         },
       );
