@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "sourceHash": "34a5bc0238cdc9d055b368a357ee39a0d39ed777fc43506b601cfb984a926a8f",
+  "sourceHash": "4806d5711cf7b1a65e5e8389f4d4cb3daf096570d642066f5954c50704b0285c",
   "publication": "cosmo_tasks",
   "models": {
     "comment": {
@@ -314,7 +314,8 @@
           "decode": "enum:taskStatus",
           "nullable": false,
           "auto": true,
-          "generated": false
+          "generated": false,
+          "cast": "public.task_status"
         },
         "priority": {
           "column": "priority",

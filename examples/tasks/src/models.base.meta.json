@@ -236,7 +236,8 @@
           "column": "status",
           "pgType": "task_status",
           "decode": "enum:taskStatus",
-          "auto": true
+          "auto": true,
+          "cast": "public.task_status"
         },
         "priority": {
           "column": "priority",
