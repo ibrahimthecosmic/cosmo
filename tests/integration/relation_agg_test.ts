@@ -16,6 +16,7 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 import { assertSame } from './asserts.ts';
@@ -518,14 +519,7 @@ test('relation aggregates in where and orderBy', async (t) => {
             }
             assertSame(ids(events[0].data), [1], 'initial membership');
             // A write before the walsender streams is never delivered.
-            for (let n = 0;; n++) {
-              const [{ n: streaming }] = await admin`
-              select count(*)::int as n from pg_stat_replication
-              where state = 'streaming'`;
-              if (streaming > 0) break;
-              assert(n < 200, 'the stream never went live');
-              await sleep(50);
-            }
+            await untilStreaming(admin);
             // User 2's latest comment moves past the bar.
             await admin`update comments set created_at = '2026-02-01T00:00:00Z'
             where id = 1`;
@@ -575,14 +569,7 @@ test('relation aggregates in where and orderBy', async (t) => {
               [{ id: 1, _max: { Comments: { createdAt: at } } }],
               'initial value',
             );
-            for (let n = 0;; n++) {
-              const [{ n: streaming }] = await admin`
-              select count(*)::int as n from pg_stat_replication
-              where state = 'streaming'`;
-              if (streaming > 0) break;
-              assert(n < 200, 'the stream never went live');
-              await sleep(50);
-            }
+            await untilStreaming(admin);
             await admin`update comments set created_at = '2026-03-01T00:00:00Z'
             where id = (select min(id) from comments where user_id = 1)`;
             for (let n = 0; events.length === 1; n++) {

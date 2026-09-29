@@ -19,6 +19,7 @@ import {
   importSourceFor,
   makeProjectDir,
   runCli,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 import { assertSame } from './asserts.ts';
@@ -177,14 +178,7 @@ test('canonical equality keys: equal values keyed alike (B106)', async (t) => {
         }
         // A write before the walsender streams is never delivered, and the
         // cache admits nothing until it does.
-        for (let n = 0;; n++) {
-          const [{ n: streaming }] = await admin`
-            select count(*)::int as n from pg_stat_replication
-            where state = 'streaming'`;
-          if (streaming > 0) break;
-          assert(n < 400, 'the stream never went live');
-          await sleep(25);
-        }
+        await untilStreaming(admin);
         const read = (each: (typeof CASES)[number]) =>
           client.probe.findMany({
             where: { [each.prop]: each.query },

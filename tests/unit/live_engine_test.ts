@@ -137,14 +137,21 @@ test('live engine: consecutive failed refreshes back off (B149)', async () => {
   live.register(query);
   live.runNow(query);
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  // Marks every 10 ms coalesce into the wait instead of bringing it forward.
-  for (let i = 0; i < 40; i++) {
+  // Marks every 10 ms coalesce into the wait instead of bringing it forward:
+  // each retry waits out its backed-off delay (100, 200, 400 ms), where one
+  // window per 20 ms would follow the next mark 20 ms later. The gaps, not a
+  // count inside a fixed loop — a loaded machine stretches the loop (B151).
+  for (let i = 0; at.length < 4; i++) {
+    assert(i < 1000, `four attempts: ${at.join(', ')}`);
     live.markStale(query.id, null, false);
     await sleep(10);
   }
-  // Attempts at ~0, ~100 and ~300 ms: one window per 20 ms would be ~20.
-  assert(at.length >= 3 && at.length <= 4, `backed off: ${at.join(', ')}`);
-  assert(at[2] - at[1] >= at[1] - at[0], `growing gaps: ${at.join(', ')}`);
+  // A timer never fires early; the 1 ms is Date.now()'s rounding.
+  const gaps = at.slice(1).map((t, k) => t - at[k]);
+  assert(
+    gaps.every((gap, k) => gap >= 100 * 2 ** k - 1),
+    `backed off: ${at.join(', ')}`,
+  );
   // The next success resets the streak: from there a mark waits one window.
   failing = false;
   const before = at.length;

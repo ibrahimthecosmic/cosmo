@@ -469,6 +469,22 @@ COMMIT;`,
         // Another "runner" holds an uncommitted ledger row for the same file;
         // our insert waits on it and fails with 23505 once it commits.
         const holder = postgres(url, { prepare: false, max: 1 });
+        // Commit only once the runner waits on the held row: a fixed pause
+        // lets a slow runner read the ledger after the commit, find the
+        // file applied, and exit 0 (B151). Asked on a connection of its
+        // own — inside the holder's transaction the view is a snapshot.
+        const watcher = postgres(url, { prepare: false, max: 1 });
+        const untilWaiting = async () => {
+          for (let tries = 0;; tries++) {
+            const [{ waiting }] = await watcher.unsafe(
+              `SELECT count(*)::int AS waiting FROM pg_stat_activity
+               WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+            );
+            if (waiting > 0) return;
+            assert(tries < 1000, 'the runner never waited on the ledger row');
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+        };
         try {
           await holder.unsafe('BEGIN');
           await holder.unsafe(
@@ -476,7 +492,7 @@ COMMIT;`,
             [RACE, checksum(raceSql)],
           );
           const running = runCli([...base, '--no-pull']);
-          await new Promise((resolve) => setTimeout(resolve, 400));
+          await untilWaiting();
           await holder.unsafe('COMMIT');
           const result = await running;
           assert(result.code === 1, 'loser exits 1');
@@ -503,7 +519,7 @@ COMMIT;`,
             [RACE_NT, checksum(raceNt)],
           );
           const runningNt = runCli([...base, '--no-pull']);
-          await new Promise((resolve) => setTimeout(resolve, 400));
+          await untilWaiting();
           await holder.unsafe('COMMIT');
           const lost = await runningNt;
           assert(lost.code === 1, 'no-tx loser exits 1');
@@ -513,6 +529,7 @@ COMMIT;`,
           );
         } finally {
           await holder.end();
+          await watcher.end();
         }
       },
     );
