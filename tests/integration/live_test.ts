@@ -922,17 +922,11 @@ test('M4 live queries', async (t) => {
             'final emit is settled (last=true)',
           );
           assert(finalEmit.args[0] >= 8, 'final emit reflects all writes');
-          const nonSettled = slow.events.filter((e) =>
-            e.type === 'data' && e.args[1] === false
-          );
-          assert(
-            emits === 1 || nonSettled.length > 0,
-            `mid-burst emits carry last=false (emits: ${
-              slow.events.filter((e) => e.type === 'data').map((e) =>
-                `${e.args[0]}/${e.args[1]}`
-              ).join(' ')
-            })`,
-          );
+          // Not pinned here: that a mid-burst emit carries last=false. It
+          // does only when the next write reached the stream before the emit
+          // went out, and a loaded runner's replication lag can deliver it
+          // after (seen as `2/true 7/true 8/true`, each emit truthfully
+          // settled). live_engine_test.ts pins the flag deterministically.
           slow.sub.destroy();
           await admin`delete from comments where content like 'burst %'`;
         },

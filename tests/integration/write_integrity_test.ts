@@ -129,21 +129,26 @@ test('write integrity (B120–B129)', async (t) => {
       }
       throw new Error('no statement ever blocked on the held lock');
     };
-    /** Run `hold` in a raw transaction, start `query`, wait until it blocks
-     * on the held rows, commit, and return the query's outcome. */
+    /** Run `hold` in a raw transaction, then start `query`, wait until it
+     * blocks on the held rows, commit, and return the query's outcome.
+     * `query` is a thunk: `$transaction` starts when called, and would race
+     * the hold if it were built before it. */
     const behind = async (
       hold: (tx: Loose) => Promise<unknown>,
-      query: unknown,
+      query: () => unknown,
     ) => {
       const reserved = await admin.reserve();
       try {
         await reserved`begin`;
         await hold(reserved);
-        const outcome = settle(query);
+        const outcome = settle(query());
         await untilBlocked();
         await reserved`commit`;
         return await outcome;
       } finally {
+        // A no-op after the commit; after a failure, the connection goes
+        // back to the pool out of its aborted transaction.
+        await reserved`rollback`.catch(() => {});
         reserved.release();
       }
     };
@@ -158,7 +163,11 @@ test('write integrity (B120–B129)', async (t) => {
           await posts(1);
           const { value, error } = await behind(
             (tx) => tx`update posts set views = views + 1 where slug = 'm0'`,
-            client.post.update({ where: { slug: 'm0' }, data: { title: 'x' } }),
+            () =>
+              client.post.update({
+                where: { slug: 'm0' },
+                data: { title: 'x' },
+              }),
           );
           assert(error === undefined, `no false NotFoundError: ${error}`);
           assertSame(value.title, 'x', 'the update landed');
@@ -174,10 +183,11 @@ test('write integrity (B120–B129)', async (t) => {
           await posts(5);
           const { value } = await behind(
             (tx) => tx`update posts set views = views + 1`,
-            client.post.updateMany({
-              where: {},
-              data: { views: { increment: 1n } },
-            }),
+            () =>
+              client.post.updateMany({
+                where: {},
+                data: { views: { increment: 1n } },
+              }),
           );
           assertSame(value, 5, 'count');
           const views = await admin`select views from posts order by id`;
@@ -197,9 +207,10 @@ test('write integrity (B120–B129)', async (t) => {
             await posts(5);
             const { value } = await behind(
               (tx) => tx`update posts set views = views + 1`,
-              client.post.deleteMany(
-                force ? { where: {}, force } : { where: {} },
-              ),
+              () =>
+                client.post.deleteMany(
+                  force ? { where: {}, force } : { where: {} },
+                ),
             );
             assertSame(value, 5, `count (force: ${force})`);
             const [{ live }] = await admin`
@@ -216,7 +227,7 @@ test('write integrity (B120–B129)', async (t) => {
           await posts(5);
           const { value } = await behind(
             (tx) => tx`update posts set title = 'moved' where slug = 'm0'`,
-            client.post.deleteMany({ where: { title: 't' } }),
+            () => client.post.deleteMany({ where: { title: 't' } }),
           );
           assertSame(value, 4, 'the count is the rows deleted');
           const live = await admin`
@@ -321,11 +332,12 @@ test('write integrity (B120–B129)', async (t) => {
           await reset();
           const { value, error } = await behind(
             (tx) => tx`insert into tags (name) values ('race')`,
-            client.tag.upsert({
-              where: { name: 'race' },
-              create: { name: 'race' },
-              update: { hits: { increment: 1 } },
-            }),
+            () =>
+              client.tag.upsert({
+                where: { name: 'race' },
+                create: { name: 'race' },
+                update: { hits: { increment: 1 } },
+              }),
           );
           assert(error === undefined, `the race re-ran: ${error}`);
           assertSame(value.hits, 1, 'the re-run took the update branch');
@@ -338,28 +350,30 @@ test('write integrity (B120–B129)', async (t) => {
           await reset();
           const { error } = await behind(
             (tx) => tx`insert into tags (name) values ('race')`,
-            client.$transaction((tx: Loose) =>
-              tx.tag.upsert({
-                where: { name: 'race' },
-                create: { name: 'race' },
-                update: { hits: { increment: 1 } },
-              })
-            ),
+            () =>
+              client.$transaction((tx: Loose) =>
+                tx.tag.upsert({
+                  where: { name: 'race' },
+                  create: { name: 'race' },
+                  update: { hits: { increment: 1 } },
+                })
+              ),
           );
           assertSame(error?.name, 'ConcurrencyError', 'class');
           assertSame(error?.retryable, true, 'retryable');
           await reset();
           const retried = await behind(
             (tx) => tx`insert into tags (name) values ('race')`,
-            client.$transaction(
-              (tx: Loose) =>
-                tx.tag.upsert({
-                  where: { name: 'race' },
-                  create: { name: 'race' },
-                  update: { hits: { increment: 1 } },
-                }),
-              { retry: true },
-            ),
+            () =>
+              client.$transaction(
+                (tx: Loose) =>
+                  tx.tag.upsert({
+                    where: { name: 'race' },
+                    create: { name: 'race' },
+                    update: { hits: { increment: 1 } },
+                  }),
+                { retry: true },
+              ),
           );
           assertSame(retried.value?.hits, 1, 'retry: true resolves it');
         },

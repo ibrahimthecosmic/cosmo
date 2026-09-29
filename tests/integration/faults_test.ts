@@ -154,6 +154,10 @@ test('connection faults: a backend terminated mid-operation', async (t) => {
                   },
                 });
               });
+              // Handled from the start: the kill can reject it before
+              // killSleeper returns, and Deno fails the file on an
+              // unhandled rejection. Awaiting it below still throws.
+              running.catch(() => {});
               await killSleeper();
               let raised: Loose;
               try {
@@ -197,6 +201,7 @@ test('connection faults: a backend terminated mid-operation', async (t) => {
                     s`(select pg_sleep(5)) is null`,
                 },
               }));
+              slow.catch(() => {}); // handled before the kill (see above)
               await killSleeper();
               let raised: Loose;
               try {
@@ -234,8 +239,9 @@ test('connection faults: a backend terminated mid-operation', async (t) => {
                   s`(select pg_sleep(5)) is null`,
               },
             }));
+            const settled = slow.catch(() => {}); // before the kill, as above
             await killSleeper();
-            await slow.catch(() => {});
+            await settled;
             await within(5000, client.$disconnect(), '$disconnect');
           },
         );

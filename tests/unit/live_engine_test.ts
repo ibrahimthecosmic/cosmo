@@ -168,3 +168,46 @@ test('live engine: consecutive failed refreshes back off (B149)', async () => {
   live.unregister(query);
   live.stop();
 });
+
+test('live engine: a mark during a refresh makes its emit unsettled', async () => {
+  // The `last` flag (specs/subscriptions.md "On refresh"): an emit is settled
+  // unless another refresh is already pending when it goes out. The e2e
+  // burst cannot pin the false side — whether a write reaches the stream
+  // before the emit is the runner's timing — so it is pinned here.
+  const live = engine(8);
+  const seen: boolean[] = [];
+  let release = () => {};
+  const query: LiveQuery = {
+    id: nextId++,
+    tables: new Map([['public.labels', REG]]),
+    throttle: 0,
+    refresh(settled) {
+      return new Promise<boolean>((resolve) => {
+        release = () => {
+          seen.push(settled());
+          resolve(true);
+        };
+      });
+    },
+    transportError() {},
+  };
+  live.register(query);
+  live.runNow(query);
+  await tick();
+  release();
+  await tick();
+  assertEq(seen, [true], 'nothing pending: settled');
+  live.markStale(query.id, null, false);
+  await tick();
+  // The mark's refresh is in flight; a second mark arrives before it emits.
+  live.markStale(query.id, null, false);
+  release();
+  await tick();
+  assertEq(seen, [true, false], 'a mark pending at emit time: not settled');
+  await tick();
+  release();
+  await tick();
+  assertEq(seen, [true, false, true], 'the refresh answering it: settled');
+  live.unregister(query);
+  live.stop();
+});
