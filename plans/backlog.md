@@ -10,6 +10,49 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## The suite on a loaded runner (found cutting v0.13.0, 2026-09-29)
+
+### B151 — e2e and unit tests that assume a fast machine redden CI now and then
+
+Cutting v0.13.0 sent the whole suite through the PG 13–17 matrix on GitHub's
+runners and through khidmat's Node job at a load average near 3 on 4 cores. Six
+tests failed across three runs, each in a different place and none a product
+bug. Each assumed an ordering or a deadline that a fast machine always meets:
+
+| Test                                     | Assumption                                                        | Fixed in  |
+| ---------------------------------------- | ----------------------------------------------------------------- | --------- |
+| `write_integrity` B122 in-transaction    | `$transaction` passed as a value starts after the lock is held    | `904810f` |
+| `faults` steps 2–4                       | the kill's rejection waits for `killSleeper()` to return          | `904810f` |
+| `live_test` throttle `last=false`        | the burst's last write reaches the stream before a mid-burst emit | `904810f` |
+| `read_cache` "somebody else's write"     | the step's read is admitted (no stray mark lands mid-flight)      | `24e310f` |
+| `relay_test` durable-slot restart        | the client reconnects inside a 500 ms start-up grace              | this item |
+| `replicas_test` "never catches up" (Bun) | two 5 ms polls fit into a 30 ms timeout                           | this item |
+
+Each fix was proven by forcing the slow interleaving (a `sleep` at the racy
+point, or a 1 ms grace) and watching the old test fail the way CI did, except
+`read_cache`, which is diagnosed from `read-cache.ts`'s flight/dirty path.
+
+The rest of the suite likely holds more of these. The candidate fix is an audit
+plus a way to find them before CI does:
+
+1. **Grep for the shapes above.** Short deadlines (`lsnTimeout`, `graceMs`,
+   `throttle`, `sleep(n)` followed by an assertion instead of a wait on the
+   cause), a promise meant to reject that gets its handler after an `await`, an
+   eager API (`$transaction`, `$raw` adopted into one) passed where a lazy query
+   is expected, and a step that assumes an entry or registration exists without
+   checking.
+2. **A loaded local run.** Run `deno task test` and `pnpm test` with every core
+   busy (the 2026-09-29 runs used one `while :; do :; done` per core), or the
+   Postgres container limited with `docker update --cpus 1 cosmo-postgis`. Did
+   not reproduce `read_cache` in 15 loaded runs, so this finds some, not all.
+3. **Keep deadlines out of the product claims.** A pin that depends on
+   replication delivery timing belongs in a unit test against the engine (as
+   `live_engine_test.ts` now pins `last=false`). The e2e step keeps only what
+   timing cannot break.
+
+Not a release blocker: every failure was a test's, and v0.13.0 shipped with the
+matrix green once the first three were fixed.
+
 ## Values at their limits, the server's own lifecycle, sustained live load (assessment 2026-09-28, fourth round)
 
 B138–B144 emptied the list, so this round went after three things every earlier

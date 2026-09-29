@@ -233,9 +233,11 @@ test('replicas: the cached replay position only moves forward', async () => {
 
 test('replicas: a node that never catches up falls back to the primary', async () => {
   const stub = node('0/10');
-  const r = router([stub], { cooldown: 50, lsnTimeout: 30, lsnInterval: 5 });
+  // 300 ms of 5 ms polls: a loaded runner's late timers once fit only one
+  // poll into 30 ms (Bun, khidmat).
+  const r = router([stub], { cooldown: 50, lsnTimeout: 300, lsnInterval: 5 });
   assertEq(await r.pickFor(parseLsn('9/0')), null, 'the primary answers');
-  assert(stub.polls > 1, 'it polled while it waited');
+  assert(stub.polls > 1, `it polled while it waited (${stub.polls})`);
   assertEq(r.counters.lsnFallbacks, 1, 'counted');
   assertEq(r.counters.reads, 0, 'no replica read happened');
   assert(!r.metrics().nodes[0].parked, 'lagging is not unhealthy');

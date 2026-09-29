@@ -538,6 +538,11 @@ test('B22 relay', async (t) => {
         const again = await startRelay({
           ...base,
           listen: `127.0.0.1:${port}`,
+          // A reconnects on its backoff schedule; if that lands after the
+          // start-up grace, `users` joins the union past the retained insert
+          // and the relay soundly answers "not resumed". The suite's 500 ms
+          // is too short a promise on a loaded runner.
+          graceMs: 10_000,
         });
         try {
           await subA.until((rows) =>
