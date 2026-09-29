@@ -105,8 +105,8 @@ B138–B144):
 
 B145, B146 (a timestamp filter built from a read value now matches), B148
 (`infinity` reads as a valid `Date`) and B149 (fewer `error` events) change
-behaviour. Ship them in v0.13.0 beside B117 and B120–B144, with one upgrading
-note each. v0.13.0 has not been cut.
+behaviour; they shipped in v0.13.0 (2026-09-29) beside B117 and B120–B144, with
+an upgrading note in the changelog.
 
 **Status 2026-09-29: all six BUILT** and merged (`e039d69`; each item's "Built"
 bullet has the departures). The driver fork's v3.8.5 is pushed and tagged, and
@@ -583,8 +583,8 @@ lands). Build order, one branch per item or pair, gated and merged in turn:
 6. **B143**: the guide (it also documents B138 and B140), the decoder message,
    and the `$disconnect` hang (possibly a fork release).
 
-B138, B139 and B144 change behaviour. Ship them in v0.13.0 beside B117 and
-B120–B137, with one upgrading note each. v0.13.0 has not been cut.
+B138, B139 and B144 change behaviour; they shipped in v0.13.0 (2026-09-29) with
+an upgrading note in the changelog.
 
 Seen and not filed: a permission failure (`42501`) surfaces as the raw
 `PostgresError`. That is the errors spec's non-goal, and `docs/live-queries.md`
@@ -1289,9 +1289,8 @@ lands). Build order, one branch per item, gated and merged in turn:
 7. **B126**, **B130**: transaction client and live surface.
 8. **B124**, **B125**, **B131**: migrate and messages.
 
-B120, B122, B123, B128, B129 and B130 change behaviour. Ship them in v0.13.0
-beside B117, with one upgrading note each. v0.13.0 has not been cut, so the
-release waits for this list.
+B120, B122, B123, B128, B129 and B130 change behaviour; they shipped in v0.13.0
+(2026-09-29) with an upgrading note in the changelog.
 
 **All twelve landed 2026-09-28, in one pass** (the user asked for one pass
 rather than a branch each): one branch, `backlog-b120-b131`, gated once at the

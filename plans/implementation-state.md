@@ -27,6 +27,20 @@ milestone close** (and mid-milestone if you stop with work in flight — add a
 
 ## Releases
 
+- **v0.13.0 — 2026-09-29.** Five assessment rounds (2026-09-27, four on
+  2026-09-28), a real server as the referee. Fixed: **B110** (a connection dying
+  mid-operation; fork v3.8.4), **B111**–**B118** (constant-folded aggregate
+  conditions, cursor anchors, soft-deleted order targets, empty `_count`,
+  partition FKs, text comparisons, singular hasOne names, unpopulated views),
+  **B120**–**B131** (writes by key, whole-call rollback, upsert races, colliding
+  nested ops, migrate session state, the splitter), **B132**–**B137** (untrusted
+  input and types against runtime), **B138**–**B144** (server settings, poolers,
+  `search_path`, carrier checks) and **B145**–**B150** (typmods, microseconds,
+  nested arrays, `infinity`, refresh backoff, edge refusals; fork v3.8.5). CI
+  moved onto the self-hosted runner (**B119**). **Breaking:** B113, B117, B120,
+  B122, B123, B128–B130, B132, B136, B138, B139, B144–B146, B148, B149 — a
+  minor, as 0.x allows; the changelog carries an upgrading note. The backlog is
+  empty at the cut.
 - **v0.12.0 — 2026-09-27.** Column references and relation aggregates, then
   three lenses with Postgres as the referee. Built: **B99** (`$ref` / `$outer` /
   `$root`: a column compared with a column, five stages), **B102** (relation

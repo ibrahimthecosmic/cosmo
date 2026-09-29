@@ -1,6 +1,51 @@
 # Changelog
 
-## Unreleased
+## v0.13.0 — 2026-09-29
+
+Five rounds of assessment, with a real server as the referee, and what they
+found. Writes hold under concurrency and failure: rows are addressed by key, so
+an update a concurrent transaction moved is no longer skipped and bulk counts
+are true (B120), a failed nested write rolls back the whole call (B121), and a
+lost upsert race re-runs (B122). Untrusted input is refused, not widened: an
+`undefined` filter value no longer drops its condition (B132), a boolean takes
+only `true` or `false` (B139), and every column family checks its carrier
+(B144). cosmo now works against a server that is not set up like the test one: a
+`TimeZone` other than UTC (B138), non-ISO output formats (B140), a `search_path`
+without `public` (B142), a transaction-mode pooler (B143). It also handles
+values at their limits: microsecond timestamps (B146), `infinity` (B148),
+multi-dimensional arrays (B147) and typmod'd columns (B145). A connection that
+dies mid-operation no longer crashes a transaction or truncates a stream (B110;
+the driver fork is pinned at v3.8.5). New guides: `docs/deployment.md`,
+`docs/querying.md`, `docs/postgres-types.md`, `docs/views-and-partitions.md` and
+`docs/schema-workflow.md`.
+
+**Upgrading:** a minor with breaking changes, as 0.x allows; each has its
+section under Breaking. Re-run `cosmo pull`: a hasOne relation is now named in
+the singular (B117), and `pull` lists every rename. Then run `cosmo generate`,
+which also records the schema-qualified names B142 uses. Code that relied on the
+old behavior now fails loudly instead:
+
+- an `undefined` filter value (B132), a non-boolean given to a boolean (B139) or
+  a value of the wrong carrier (B144) throws;
+- an unknown key in `omit` or in an order object throws (B136);
+- an over-long string written to a `varchar(n)` raises `22001` instead of being
+  cut short (B145);
+- two nested ops on one row throw (B123), and so does a to-one nested update
+  with nothing to update (B128).
+
+Some results change:
+
+- bulk counts can come back lower under concurrency (B120);
+- a lost upsert race inside a transaction is a `ConcurrencyError` (B122);
+- a re-delete keeps `deletedAt` (B129);
+- `patch()` returns to the first page (B130);
+- ordering through a soft-deleted parent sorts as NULL (B113);
+- timestamp filters built from a read value now match (B146);
+- `infinity` reads as `±8.64e15` (B148);
+- a failing live refresh backs off and emits `error` once per streak (B149).
+
+On a server whose `TimeZone` is not UTC, check dates cosmo wrote before this
+release against their source (B138).
 
 ### Fixed
 
