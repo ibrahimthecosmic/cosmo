@@ -17,6 +17,7 @@ import {
   CACHE_OPTIONS,
   generateFixtureArtifacts,
   runCli,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 import { assertSame, assertThrows } from './asserts.ts';
@@ -254,14 +255,7 @@ test('values at their limits (B145–B150)', async (t) => {
         try {
           await until(() => events.length > 0, 'initial data');
           assertSame(events[0].data, [{ vc: 'abd' }], 'initial');
-          for (let n = 0;; n++) {
-            const [{ streaming }] = await admin`
-              select count(*)::int as streaming from pg_stat_replication
-              where state = 'streaming'`;
-            if (streaming > 0) break;
-            assert(n < 200, 'the stream never went live');
-            await sleep(25);
-          }
+          await untilStreaming(admin);
           await admin`insert into mods (vc) values ('abc'), ('abd')`;
           await until(
             () => events.at(-1).data.length === 2,
@@ -467,14 +461,7 @@ test('values at their limits (B145–B150)', async (t) => {
           try {
             await until(() => events.length > 0, 'initial data');
             assertSame(events[0].data, [{ label: 'far' }], 'initial');
-            for (let n = 0;; n++) {
-              const [{ streaming }] = await admin`
-              select count(*)::int as streaming from pg_stat_replication
-              where state = 'streaming'`;
-              if (streaming > 0) break;
-              assert(n < 200, 'the stream never went live');
-              await sleep(25);
-            }
+            await untilStreaming(admin);
             await admin`update dates set tz = 'infinity' where label = 'near'`;
             await until(
               () => events.at(-1).data.length === 2,
@@ -571,13 +558,23 @@ test('values at their limits (B145–B150)', async (t) => {
             });
             sub.on('error', (error: Error) => errors.push(error));
             sub.on('data', (value: Loose) => data.push(value));
-            await sleep(2000);
-            const attempts = timed.$metrics().live.refreshErrors;
-            // One window per 30 ms would be ~40 attempts in 2 s; backed off
-            // (100, 200, 400, 800 ms…) it is about five.
+            // When each failed attempt landed. A count inside a fixed wall
+            // time is a race with the machine's speed (B151); the gaps are
+            // not: backed off, the k-th retry waits at least 100 · 2^(k-1)
+            // ms on top of its 150 ms timeout, where an unbacked retry
+            // would follow one 30 ms window later.
+            const landed: number[] = [];
+            for (let i = 0; landed.length < 5; i++) {
+              assert(i < 3000, `five attempts, saw ${landed.length}`);
+              if (timed.$metrics().live.refreshErrors > landed.length) {
+                landed.push(performance.now());
+              }
+              await sleep(5);
+            }
+            const gaps = landed.slice(1).map((at, k) => at - landed[k]);
             assert(
-              attempts >= 3 && attempts <= 7,
-              `backed off: ${attempts} attempts`,
+              gaps.every((gap, k) => gap >= 100 * 2 ** k),
+              `backed off: gaps ${gaps.map(Math.round).join(', ')} ms`,
             );
             assertSame(errors.length, 1, 'one error for the streak');
             assert(

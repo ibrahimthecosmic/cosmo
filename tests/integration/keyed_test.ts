@@ -16,6 +16,7 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  statementGate,
   withDatabase,
 } from './util.ts';
 
@@ -745,16 +746,18 @@ test('keyed refresh: fallback and failure', async (t) => {
                   JSON.stringify(args.from)
                 }), 4326)::geography)`,
             },
-            // Slow enough to hold the single refresh slot while the test
-            // changes the world underneath a queued keyed refresh.
+            // Waits at the gate while a step holds it shut: the hog then
+            // keeps the single refresh slot while the test changes the
+            // world underneath a queued keyed refresh.
             nameLength: {
               sql: (sql_: Loose) =>
-                sql_`case when pg_sleep(0.4) is null then char_length(name) end`,
+                sql_`case when pg_advisory_xact_lock_shared(151) is null then char_length(name) end`,
             },
           },
         },
       };
 
+      const gate = statementGate(url, 151);
       const sql = postgres(url, { max: 2, publications: 'cosmo' });
       // Fired when a live statement returns, before its rows are used.
       let onLive: ((model: string) => void) | undefined;
@@ -803,8 +806,25 @@ test('keyed refresh: fallback and failure', async (t) => {
         await first;
         await sync();
 
+        /** Run a write and wait until its mark reached the client. */
+        const marked = async (write: () => Promise<unknown>) => {
+          const before = client.$metrics().live.marks;
+          await write();
+          for (let i = 0; client.$metrics().live.marks === before; i++) {
+            assert(i < 400, 'the write never marked a subscription');
+            await sleep(25);
+          }
+        };
+        /** …and then until its window (40 ms) has fired: the refresh is
+         * queued behind the hog with the mark frozen as its cause. Only the
+         * client's own timers are in play here, not the database's. */
+        const markedBehindHog = async (write: () => Promise<unknown>) => {
+          await marked(write);
+          await sleep(300);
+        };
+
         await t.step('a row that left runs the whole statement', async () => {
-          // The hog: a live query whose every refresh sleeps 0.4s, holding
+          // The hog: a live query whose refresh waits at the gate, holding
           // the client's only refresh slot.
           const hog = watch(
             client.place.findMany({
@@ -829,18 +849,23 @@ test('keyed refresh: fallback and failure', async (t) => {
           const initial = await w.next('data');
           const before = client.$metrics().live.keyed as number;
 
-          // Start the hog's refresh: it takes the slot for ~0.4s.
+          // Start the hog's refresh: it takes the slot until the gate opens.
+          await gate.shut();
           await admin`update places set name = name || '' where id = 1`;
-          await sleep(120); // the hog's window fired and it is now running
+          await gate.untilHeld();
 
           // A keyable mark: this refresh queues behind the hog with its
           // cause — the row's key — already frozen.
-          await admin`update friend_ships set note = 'about-to-go'
-                      where user_id = 1 and friend_id = 2`;
-          await sleep(60);
+          await markedBehindHog(() =>
+            admin`update friend_ships set note = 'about-to-go'
+                  where user_id = 1 and friend_id = 2`
+          );
           // …and now the row leaves. The queued keyed statement will find
           // nothing to splice.
-          await admin`delete from friend_ships where user_id = 1 and friend_id = 2`;
+          await marked(() =>
+            admin`delete from friend_ships where user_id = 1 and friend_id = 2`
+          );
+          await gate.open();
 
           const settled = await w.next('data', 12000);
           assert(
@@ -895,18 +920,23 @@ test('keyed refresh: fallback and failure', async (t) => {
             await w.next('data');
             const before = { ...client.$metrics().live };
 
+            await gate.shut();
             await admin`update places set name = name || '' where id = 1`;
-            await sleep(120); // the hog holds the only slot
-            await admin`update friend_ships set note = 'about-to-go'
-                      where user_id = 1 and friend_id = 2`;
-            await sleep(60);
+            await gate.untilHeld(); // the hog holds the only slot
+            await markedBehindHog(() =>
+              admin`update friend_ships set note = 'about-to-go'
+                    where user_id = 1 and friend_id = 2`
+            );
             let statements = 0;
             onLive = (model) => {
               if (model !== 'friendShip') return;
               statements++;
               w.sub.destroy();
             };
-            await admin`delete from friend_ships where user_id = 1 and friend_id = 2`;
+            await marked(() =>
+              admin`delete from friend_ships where user_id = 1 and friend_id = 2`
+            );
+            await gate.open();
             for (let i = 0; i < 480 && statements === 0; i++) await sleep(25);
             assert(statements > 0, 'the keyed statement ran');
             await sleep(200);
@@ -972,6 +1002,7 @@ test('keyed refresh: fallback and failure', async (t) => {
         });
       } finally {
         sentinel?.destroy();
+        await gate.end(); // a failed step may have left it shut
         await client.$disconnect();
         await sleep(100);
         await sql.end();

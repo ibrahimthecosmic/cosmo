@@ -19,6 +19,7 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 import { assertSame } from './asserts.ts';
@@ -45,24 +46,6 @@ const CUSTOM = {
 
 /** A port nothing listens on — a replica whose host is down. */
 const DEAD_URL = 'postgres://postgres:postgres@127.0.0.1:1/postgres';
-
-/** Wait until this database has a streaming walsender.
- *
- * Initial `data` from a subscription does not mean the replication transport
- * is up: the fork's temporary slot is created and starts streaming
- * asynchronously, and a write that commits before it does is never delivered
- * at all (the at-most-once contract of a temporary slot). Gating on the
- * walsender is the cause, not a wall-clock guess. */
-async function untilStreaming(admin: Loose): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    const rows = await admin<{ n: number }[]>`
-      select count(*)::int as n from pg_stat_replication where state = 'streaming'
-    `;
-    if (rows[0].n > 0) return;
-    await sleep(25);
-  }
-  throw new Error('timed out waiting for the replication stream to start');
-}
 
 /** The driver's own error code for a query on an ended pool. */
 const failureCode = (promise: Promise<unknown>): Promise<string | undefined> =>

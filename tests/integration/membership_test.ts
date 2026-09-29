@@ -17,6 +17,7 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  statementGate,
   withDatabase,
 } from './util.ts';
 
@@ -113,10 +114,11 @@ test('M7 dynamic membership', async (t) => {
       ]);
       assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
 
-      // The race step arms a slow statement: the places CustomSql sleeps per
-      // row, so a write can land after the snapshot and before the rows
+      // The race steps arm a held statement: the places CustomSql waits at
+      // the gate, so a write can land after the snapshot and before the rows
       // return.
       let slowStatement = false;
+      const gate = statementGate(url, 151);
       const custom = {
         user: {
           resolvers: {
@@ -140,7 +142,7 @@ test('M7 dynamic membership', async (t) => {
             nameLength: {
               sql: (sql_: Loose) =>
                 slowStatement
-                  ? sql_`case when pg_sleep(0.4) is null then char_length(name) end`
+                  ? sql_`case when pg_advisory_xact_lock_shared(151) is null then char_length(name) end`
                   : sql_`char_length(name)`,
             },
           },
@@ -921,18 +923,28 @@ test('M7 dynamic membership', async (t) => {
           const w = watch(racer(), 'race');
           const initial = await w.next('data');
           assert(initial.args[0].data.length === 0, 'empty at first');
-          // Root change: Bob becomes Racer ⇒ a refresh whose statement sleeps.
-          // Its snapshot sees the old place name; the rename below commits
-          // mid-statement, while places.user_id ∈ {} is still registered — only
-          // the exposure floor can route it.
+          // Root change: Bob becomes Racer ⇒ a refresh whose statement waits
+          // at the gate. Its snapshot sees the old place name; the rename
+          // below commits mid-statement, while places.user_id ∈ {} is still
+          // registered — only the exposure floor can route it.
           slowStatement = true;
+          await gate.shut();
           try {
-            const mark = counter.statements;
             const first = w.next('data', 12000);
             await admin`update users set name = 'Racer' where id = 2`;
-            while (counter.statements === mark) await sleep(10); // issued
-            await sleep(150); // executing: the snapshot is taken
+            await gate.untilHeld(); // executing: the snapshot is taken
+            const consumed = client.$metrics().live.transactions;
             await admin`update places set name = 'Bob raced' where id = ${bobPlace}`;
+            // The rename reaches the client while the statement still runs.
+            for (
+              let i = 0;
+              client.$metrics().live.transactions === consumed;
+              i++
+            ) {
+              assert(i < 400, 'the rename never reached the stream');
+              await sleep(25);
+            }
+            await gate.open();
             const stale = (await first).args[0];
             assert(
               stale.data[0].Places[0].name === 'Bob home',
@@ -948,6 +960,7 @@ test('M7 dynamic membership', async (t) => {
             );
           } finally {
             slowStatement = false;
+            await gate.open();
           }
           // Settled: places of other users are out of the set again.
           await unaffected(
@@ -972,17 +985,19 @@ test('M7 dynamic membership', async (t) => {
           const initial = await w.next('data');
           assert(initial.args[0].data.length === 1, 'Bob is Racer');
           slowStatement = true;
+          await gate.shut();
           try {
-            const mark = counter.statements;
             await admin`update places set name = 'Bob again' where id = ${bobPlace}`;
-            while (counter.statements === mark) await sleep(10); // issued
+            await gate.untilHeld(); // in flight
             slowStatement = false;
             // Re-register to an empty result while the old statement is in
             // flight: its rows (Bob's place ⇒ users {2}) must not land on the
             // new registration (places.user_id ∈ {}); the patch's own refresh
             // resyncs.
+            const pending = w.next('data', 12000);
             w.sub.patch({ where: { name: 'Nobody' } });
-            const slow = await w.next('data', 12000);
+            await gate.open();
+            const slow = await pending;
             assert(slow.args[0].data.length === 1, 'the in-flight rows emit');
             const patched = await w.next('data', 12000);
             assert(
@@ -997,6 +1012,7 @@ test('M7 dynamic membership', async (t) => {
             );
           } finally {
             slowStatement = false;
+            await gate.open();
           }
           w.sub.destroy();
           await admin`update users set name = 'Bob' where id = 2`;
@@ -1058,6 +1074,7 @@ test('M7 dynamic membership', async (t) => {
         },
       );
 
+      await gate.end();
       await precise.end();
       await admin.end();
     },

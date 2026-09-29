@@ -19,6 +19,8 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  statementGate,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 
@@ -1142,15 +1144,28 @@ test('M4 live queries', async (t) => {
         'redundant marks: a transaction the refresh already saw is dropped',
         async () => {
           await syncStream();
-          // concurrency: 1 with a slow hog keeps the target's refresh
-          // waiting for the slot while a second write commits; the target's
-          // eventual statement sees both writes, so the mark the second one
-          // placed mid-flight is redundant — no follow-up window.
+          // concurrency: 1 with a hog held at a gate keeps the target's
+          // refresh waiting for the slot while a second write commits; the
+          // target's eventual statement sees both writes, so the mark the
+          // second one placed mid-flight is redundant — no follow-up window.
+          const gate = statementGate(url, 151);
+          const gatedCustom = {
+            ...custom,
+            place: {
+              expressions: {
+                distance: custom.place.expressions.distance,
+                nameLength: {
+                  sql: (sql_: Loose) =>
+                    sql_`case when pg_advisory_xact_lock_shared(151) is null then char_length(name) end`,
+                },
+              },
+            },
+          };
           const gated = createClient({
             cache: CACHE_OPTIONS,
             connection: url,
             metadata,
-            custom: slowCustom as never,
+            custom: gatedCustom as never,
             subscribe: { throttle: 30, concurrency: 1, emitUnchanged: true },
           }) as Loose;
           const hog = watch(
@@ -1185,17 +1200,39 @@ test('M4 live queries', async (t) => {
           }
           const dedupedBefore = gated.$metrics().live.deduped;
           const before = target.count('data');
-          // Occupy the only slot for ~0.4s.
-          await admin`insert into places (name, location)
-                      values ('dedup-hog', ST_GeogFromText('POINT(0 0)'))`;
-          await sleep(60);
-          // Opens the target's window; its refresh then waits for the slot…
-          await admin`insert into labels (name) values ('dedup-a')`;
-          await sleep(80);
-          // …and this commits while it waits: visible to the statement's
-          // snapshot, so its mark must not schedule another refresh.
-          await admin`insert into labels (name) values ('dedup-b')`;
-          const emitted = await target.next('data', 10000);
+          /** Run a write and wait until its mark reached the client. */
+          const marked = async (write: () => Promise<unknown>) => {
+            const before = gated.$metrics().live.marks;
+            await write();
+            for (let i = 0; gated.$metrics().live.marks === before; i++) {
+              assert(i < 400, 'the write never marked a subscription');
+              await sleep(25);
+            }
+          };
+          // Occupy the only slot until the gate opens.
+          await gate.shut();
+          let emitted: Loose;
+          try {
+            await admin`insert into places (name, location)
+                        values ('dedup-hog', ST_GeogFromText('POINT(0 0)'))`;
+            await gate.untilHeld();
+            // Opens the target's window; once it fires (30 ms, the client's
+            // own timer), the refresh waits for the slot…
+            await marked(() =>
+              admin`insert into labels (name) values ('dedup-a')`
+            );
+            await sleep(300);
+            // …and this commits while it waits: visible to the statement's
+            // snapshot, so its mark must not schedule another refresh.
+            await marked(() =>
+              admin`insert into labels (name) values ('dedup-b')`
+            );
+            const next = target.next('data', 10000);
+            await gate.open();
+            emitted = await next;
+          } finally {
+            await gate.end();
+          }
           const names = emitted.args[0].data.map((row: Loose) => row.name);
           assert(
             names.includes('dedup-a') && names.includes('dedup-b'),
@@ -3667,14 +3704,7 @@ test('live: a subscription destroyed mid-refresh raises nothing (B104)', async (
               ),
           );
           await Promise.all(burst.map((w) => w.seen('data')));
-          for (let i = 0; i < 400; i++) {
-            const [{ n }] = await writer<{ n: number }[]>`
-              select count(*)::int as n from pg_stat_replication
-              where state = 'streaming'
-            `;
-            if (n > 0) break;
-            await sleep(25);
-          }
+          await untilStreaming(writer);
           const before = metrics();
           let returned = 0;
           onLive = () => {

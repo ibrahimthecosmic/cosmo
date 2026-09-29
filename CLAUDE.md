@@ -44,7 +44,7 @@ deno task test    # runtime + e2e tests (deno test; needs Postgres, see below)
 deno task test:coverage  # same + enforce 100% line/branch on src/cli, src/runtime
 deno task test:workers   # the client under workerd (tests/workers; no Postgres)
 pnpm test         # the same suite on Node (node --test over the .ts sources)
-bun test tests/unit/  # the unit suite on Bun — a third engine, no Postgres
+bun test --timeout 30000 tests/unit/  # the unit suite on Bun (CI's timeout)
 deno task bench   # benchmarks (timing); deno task bench:sizes for the byte report
 deno task bench:types  # type-layer cost in instantiations; gates on ceilings
 deno fmt          # format

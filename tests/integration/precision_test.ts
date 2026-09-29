@@ -15,6 +15,7 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 import { assertSame } from './asserts.ts';
@@ -93,14 +94,7 @@ test('level 2 compares timestamps to the microsecond (B101)', async () => {
           rows.map((row) => `${row.userId}-${row.friendId}`).sort();
         assertSame(pairs(events[0].data), ['1-2'], 'initial');
         // A write before the walsender streams is never delivered.
-        for (let n = 0;; n++) {
-          const [{ n: streaming }] = await admin`
-            select count(*)::int as n from pg_stat_replication
-            where state = 'streaming'`;
-          if (streaming > 0) break;
-          assert(n < 200, 'the stream never went live');
-          await sleep(50);
-        }
+        await untilStreaming(admin);
         // 100 µs back, onto the boundary: the row leaves the result, though
         // both images parse to the same Date.
         await admin`update friend_ships

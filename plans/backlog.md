@@ -12,7 +12,7 @@ comes after the milestones.
 
 ## The suite on a loaded runner (found cutting v0.13.0, 2026-09-29)
 
-### B151 — e2e and unit tests that assume a fast machine redden CI now and then
+### B151 — e2e and unit tests that assume a fast machine redden CI now and then (landed 2026-09-29)
 
 Cutting v0.13.0 sent the whole suite through the PG 13–17 matrix on GitHub's
 runners and through khidmat's Node job at a load average near 3 on 4 cores. Six
@@ -52,6 +52,63 @@ plus a way to find them before CI does:
 
 Not a release blocker: every failure was a test's, and v0.13.0 shipped with the
 matrix green once the first three were fixed.
+
+- **Built 2026-09-29** (the audit). Two new harness helpers in
+  `tests/integration/util.ts`:
+  - `statementGate(url, key)`: a statement whose SQL takes
+    `pg_advisory_xact_lock_shared(key)` waits there while the test holds the
+    key. `untilHeld()` polls `pg_locks` for the waiter, which is proof that the
+    snapshot was taken and the slot is held. It replaces a `pg_sleep(0.4)` hog
+    in five steps that assumed their writes and the replication of those writes
+    would land inside the 0.4 s: `keyed_test` "a row that left" and "a fallback
+    after its destroy", `live_test` "redundant marks", and `membership_test`
+    "race" and "patch during a refresh". Each write in those steps now also
+    waits until its mark reaches the client (`$metrics().live.marks`, or
+    `transactions` for the rename that must arrive mid-statement). The one timer
+    left is the client's own 30–40 ms window, now with a 300 ms margin, which
+    the database's speed cannot move. The steps that use `slowCustom` for
+    ambient slowness only (late joiners, "slow-a/slow-b") keep `pg_sleep`:
+    nothing they pin depends on where a write lands.
+  - `untilStreaming(admin)`, scoped to the database. Ten hand-rolled gates
+    (canonical, precision, limits ×2, relation_agg ×2, refs_structured,
+    subscription, live B104, replicas' own helper) asked `pg_stat_replication`,
+    which lists the whole cluster, so a stream another file's client had left
+    running passed the gate before this client's stream was up. Proven with a
+    `pg_recvlogical` stream held in a second database: the old query answered 1
+    and the scoped one 0. It surfaced as `live_test` B104 "a burst destroyed
+    together" failing after an earlier step in the same file had leaked its
+    client.
+
+  Also fixed:
+  - `migrate_test` race guard: it committed the held ledger row after a fixed
+    400 ms. A runner slower than that read the ledger after the commit, found
+    the file applied and exited 0. It now commits once the runner waits on the
+    lock. Forced: the old test with a 0 ms pause fails "loser exits 1".
+  - `limits_test` B149 and `live_engine_test` backoff: both counted attempts
+    inside a fixed wall time, where a slow machine gives fewer (e2e) or a
+    stretched loop gives more (unit). Both now assert each gap is at least its
+    backed-off delay (100 · 2^k ms), which load can only lengthen.
+
+  Forcing, per the method above: a 700 ms `sleep` before the delete (keyed) and
+  before `dedup-b` (live) failed the old steps ("the splice was abandoned",
+  "exactly one refresh for the two writes") and passes the gated ones.
+
+  A loaded Deno run (8 busy-loop burners, `cosmo-postgis` at `--cpus 1`) went
+  763/0 on the old tests, so load alone reproduced none of these. The forced
+  interleavings are the evidence. Note that `docker update --cpus 0` does not
+  lift a CPU cap; `--cpus 8` (every core) restores it here. Under the same load,
+  `bun test tests/unit/` timed out `param_gate_test` (13.6 s against Bun's
+  default 5 s). CI already passes `--timeout 30000`, and `CLAUDE.md`'s command
+  now does too.
+
+  Audited and left alone:
+  - A `sleep` followed by a "nothing happened" check: load makes those pass more
+    easily, not fail.
+  - The unit suites' timers, where the product's timer is always armed before
+    the test's `sleep` and so fires first however slow the machine.
+  - `live_test` "bare + narrow coalesce (got 2)" (CI 2026-09-27): it has printed
+    `ranSince(mark)` since `0598f98` and has not failed since. The next failure
+    names the extra statement.
 
 ## Values at their limits, the server's own lifecycle, sustained live load (assessment 2026-09-28, fourth round)
 

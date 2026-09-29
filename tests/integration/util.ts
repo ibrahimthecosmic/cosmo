@@ -131,6 +131,69 @@ export async function untilSlotStreaming(
   throw new Error(`timed out waiting for slot "${name}" to stream`);
 }
 
+/** A point a statement can be held at, in place of a fixed `pg_sleep`
+ * (backlog B151). A statement whose SQL evaluates
+ * `pg_advisory_xact_lock_shared(<key>)` blocks there while the gate is shut, its snapshot already taken, so a test can commit
+ * writes "while the refresh runs" and know that they did, however slow the
+ * machine. A `pg_sleep(0.4)` hog promised the same only when the writes and
+ * their replication fit inside the 0.4 s. */
+export interface StatementGate {
+  shut(): Promise<void>;
+  open(): Promise<void>;
+  /** Resolves once `n` statements are waiting at the gate. */
+  untilHeld(n?: number): Promise<void>;
+  end(): Promise<void>;
+}
+
+export function statementGate(url: string, key: number): StatementGate {
+  // A session lock on a connection of its own: the waiters take the key
+  // shared, per transaction, so each is released as its statement ends.
+  const holder = postgres(url, { max: 1, onnotice: () => {} });
+  return {
+    async shut() {
+      await holder`select pg_advisory_lock(${key})`;
+    },
+    async open() {
+      await holder`select pg_advisory_unlock(${key})`;
+    },
+    async untilHeld(n = 1) {
+      for (let attempt = 0; attempt < 800; attempt++) {
+        const [{ waiting }] = await holder<{ waiting: number }[]>`
+          select count(*)::int as waiting from pg_locks
+          where locktype = 'advisory' and objid = ${key} and objsubid = 1
+            and database = (select oid from pg_database
+                            where datname = current_database())
+            and not granted
+        `;
+        if (waiting >= n) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`timed out waiting for ${n} statement(s) at the gate`);
+    },
+    end: () => holder.end(),
+  };
+}
+
+/** Wait until a walsender streams from this database: the "transport is up"
+ * gate for a live query on a temporary slot, where a write committed before
+ * the stream starts is never delivered. Scoped to the database, because
+ * `pg_stat_replication` lists the whole cluster: a stream some other file's
+ * client left running passed an unscoped gate before this one's was up
+ * (backlog B151). */
+export async function untilStreaming(admin: Sql): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    const [{ n }] = await admin<{ n: number }[]>`
+      select count(*)::int as n
+      from pg_replication_slots s
+      join pg_stat_replication r on r.pid = s.active_pid
+      where s.database = current_database() and r.state = 'streaming'
+    `;
+    if (n > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('timed out waiting for the replication stream to start');
+}
+
 export async function withDatabase(
   name: string,
   fixtureSql: string | undefined,

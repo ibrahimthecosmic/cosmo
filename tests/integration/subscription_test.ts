@@ -13,6 +13,7 @@ import {
   importSourceFor,
   makeProjectDir,
   runCli,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 
@@ -964,14 +965,7 @@ test('subscription-setup: a recreated table under a running client', async (t) =
         const first = await before.since(0, 8000);
         assert(first.type === 'data', `initial data, got ${first.type}`);
         // The streaming walsender is the "transport is up" gate.
-        for (let attempt = 0; attempt < 400; attempt++) {
-          const [{ n }] = await admin<{ n: number }[]>`
-            select count(*)::int as n from pg_stat_replication
-            where state = 'streaming'
-          `;
-          if (n > 0) break;
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        }
+        await untilStreaming(admin);
 
         await t.step(
           'a new subscription on the recreated table fails loudly',

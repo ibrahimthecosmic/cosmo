@@ -19,6 +19,7 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 import { assertSame } from './asserts.ts';
@@ -400,14 +401,7 @@ test('column references in the structured families', async (t) => {
             }
             assertSame(ids(events[0].data), ['1'], 'initial');
             // A write before the walsender streams is never delivered.
-            for (let n = 0;; n++) {
-              const [{ n: streaming }] = await admin`
-                select count(*)::int as n from pg_stat_replication
-                where state = 'streaming'`;
-              if (streaming > 0) break;
-              assert(n < 200, 'the stream never went live');
-              await sleep(50);
-            }
+            await untilStreaming(admin);
             // Booking 2's blackout moves into its period.
             await admin`update bookings set blackout =
                 '["2026-04-01T00:00:00Z","2026-05-01T00:00:00Z")'
