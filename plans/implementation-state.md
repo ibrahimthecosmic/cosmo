@@ -18,9 +18,9 @@ The history lives in `plans/history/`:
 
 Every milestone is closed (M1–M13, 2026-08-21 → 2026-09-04; the type layer is
 complete and pinned by `tests/type-tests.ts`). Since then the work has been the
-backlog: feature items through B103, then six assessment rounds (B104–B175),
-each filing its findings as one backlog section and building them in one pass.
-`plans/backlog.md` is empty.
+backlog: feature items through B103, then assessment rounds (B104–B184), each
+filing its findings as one backlog section and building them in one pass. The
+seventh round (B176–B184) is filed and waits on decisions.
 
 - **Latest release:** v0.13.0 (2026-09-29). `CHANGELOG.md` is the record.
 - **Unreleased on `main`:** B151 (load-sensitive tests), B152–B168 (the fifth
@@ -38,7 +38,7 @@ and `package.json` pins `#v3.8.6` (2026-09-30). `main` is not pushed yet.
 ## Next
 
 1. Push `main` and cut **v0.14.0** (the ritual below).
-2. A seventh assessment round to refill the backlog.
+2. Decide and build the seventh round, B176–B184 (`plans/backlog.md`).
 
 ## Cutting a release
 
