@@ -314,6 +314,15 @@ migrate({ url, dir, table, dryRun, allowOutOfOrder, log });
 // → { applied: { name, statements, ms }[], pending: string[], missing: string[] }
 migrationStatus({ url, dir, table });
 // → { applied, pending, modified, outOfOrder, missing, current }
+subscriptionSetup({
+  url,
+  metadata,
+  publication,
+  replicaIdentityFull,
+  tenantKey,
+  log,
+});
+// → void; `cosmo subscription-setup` (B190)
 ```
 
 - **The same core as the CLI**, not a second runner: `applyMigrations` and
@@ -339,7 +348,17 @@ migrationStatus({ url, dir, table });
   project files, and the publication reconcile. `applyMigrations` stays
   migrations-only (it takes the runner lock, B178): a caller that wants the
   artifact checked runs `generate --check`, and one whose app uses live queries
-  runs `cosmo subscription-setup` after it (B177).
+  runs `subscriptionSetup` after it (B177).
+- **`subscriptionSetup`** (_built 2026-09-30, B190_): the `subscription-setup`
+  command's body as a function, for the same caller — a test suite's scratch
+  database, which a live-query test needs published. It takes the artifact value
+  (`metadata`, what `createClient` takes) instead of a path; the publication
+  defaults to `metadata.publication ?? 'cosmo'`, as the client resolves it.
+  Options are checked before anything connects; every refusal is a
+  `MigrationError` (a driver error rides as `cause`). `--drop-slot`, `--narrow`
+  and `--all-tables` stay on the command line (operator actions). Like
+  `migrate`, it installs no signal handlers (the CLI passes `signals: true` to
+  the shared body).
 
 ## Decisions
 

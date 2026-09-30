@@ -162,10 +162,10 @@ If the column holds instants, `timestamptz` is the type that says so.
 
 A Postgres timestamp holds microseconds, and every `default now()` column uses
 them. A `Date` holds milliseconds. A value **read through cosmo** keeps the
-three digits the `Date` cannot hold, under a symbol-keyed property that
-`Object.keys`, JSON and `toISOString()` never show (Node's
-`assert.deepStrictEqual` does compare it), and binds them back wherever it goes,
-so it round-trips exactly:
+three digits the `Date` cannot hold, in a private field that no property
+enumeration, JSON, `console.log` or deep-equality check sees (`deepStrictEqual`
+against a `Date` you built passes), and binds them back wherever it goes, so it
+round-trips exactly:
 
 - a filter built from a read value finds its row (`where: { at: row.at }`);
 - the keyset idiom `where: { at: { gt: last.at } }, orderBy: { at: 'asc' }`
@@ -189,8 +189,16 @@ lists and as range bounds. They sort after and before every other date, and bind
 back as `infinity`, so they filter and copy like any value; the strings
 `'infinity'` and `'-infinity'` are accepted wherever a date string is. A stored
 `+275760-09-13T00:00:00Z`, the one real date at that instant, reads the same.
-Anything else outside JavaScript's range (a BC date, a year past 275760) reads
-as an Invalid Date, which a filter or a write refuses by name.
+
+### Every year JavaScript holds
+
+A `Date` spans about 271,821 BC to 275,760 AD, and cosmo reads and writes all of
+it, on every date family, in lists and as range bounds. A BC value reads as its
+astronomical year (`0044-03-15 BC` is the year -43, and 1 BC is year 0), and a
+`Date` before year 1 writes as `… BC`. Years past 9999 read and write in UTC
+like any other. Only an instant outside JavaScript's range (a year past 275760)
+reads as an Invalid Date, which a filter or a write refuses by name. A `Date`
+Postgres cannot store (before 4713 BC) is the server's refusal.
 
 ### Server settings
 

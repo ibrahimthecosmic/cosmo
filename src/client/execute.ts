@@ -77,7 +77,7 @@ export interface ClientCore {
    * commits or rolls back, and a statement dispatched after that rejects —
    * the connection is back in the pool, so it would run outside the
    * transaction, autocommitted (B126). */
-  ended?: { reason?: 'committed' | 'rolled back' };
+  ended?: Ended;
   /** The schema check `verifySchema: true` started at `createClient`
    * (specs/metadata.md "Schema verification"), shared by every scope. Unset
    * — the default — is no check and no gate. */
@@ -176,11 +176,25 @@ function timing(
   return { durationMs: settled - startedAt, queuedMs: startedAt - dispatched };
 }
 
+/** A transaction scope's end (B126, B186): `closing` from the moment a
+ * manual `$commit` / `$rollback` is called, `reason` once it is known. */
+export interface Ended {
+  reason?: 'committed' | 'rolled back';
+  closing?: boolean;
+}
+
+/** Why a transaction scope refuses a statement, or undefined while it is
+ * open. */
+export function endedAs(ended: Ended | undefined): string | undefined {
+  if (ended === undefined) return undefined;
+  return ended.reason ?? (ended.closing === true ? 'ended' : undefined);
+}
+
 /** A query built on a transaction's client and first awaited after that
  * transaction ended (B126): its connection went back to the pool, and the
  * statement would run outside the transaction. */
 function refuseEnded(core: ClientCore): void {
-  const reason = core.ended?.reason;
+  const reason = endedAs(core.ended);
   if (reason === undefined) return;
   throw new CosmoError(
     `cosmo: this query was created inside a $transaction that has already ${reason} — await it inside the transaction, or build it on the client to run it on its own (specs/transactions.md)`,

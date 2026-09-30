@@ -6,6 +6,7 @@
 // files. No config file is read: every input is an option.
 import { resolve } from 'node:path';
 import {
+  CliError,
   DEFAULT_MIGRATIONS_DIR,
   DEFAULT_MIGRATIONS_TABLE,
   IDENTIFIER,
@@ -16,6 +17,8 @@ import {
   type Plan,
   readStatus,
 } from './mod.ts';
+import { subscriptionSetup as reconcile } from '../subscription.ts';
+import type { CosmoMetadata } from '../../types/metadata.ts';
 
 export { MigrationError };
 
@@ -146,4 +149,84 @@ export async function migrationStatus(
     current: plan.pending.length + plan.modified.length +
         plan.outOfOrder.length === 0,
   };
+}
+
+export interface SubscriptionSetupOptions {
+  /** The database whose publication to reconcile. */
+  url: string;
+  /** The artifact `cosmo generate` emitted — the one `createClient` takes.
+   * Its table-backed models (and their translation tables) are what the
+   * publication covers. */
+  metadata: CosmoMetadata;
+  /** The publication's name. Default: the artifact's
+   * (`cosmo.json#publication`), else `cosmo` — what `createClient` resolves
+   * with no `subscribe.publication`. */
+  publication?: string;
+  /** Tables to set `REPLICA IDENTITY FULL` on (`--replica-identity-full`). */
+  replicaIdentityFull?: string[];
+  /** The tenant column (`--tenant-key`, specs/subscription-index.md). */
+  tenantKey?: string;
+  /** The lines `cosmo subscription-setup` prints, one per call. Silent by
+   * default. */
+  log?: (line: string) => void;
+}
+
+/** `cosmo subscription-setup` as a function (B190): create or reconcile the
+ * publication live queries stream from, as the CLI does after `migrate`. A
+ * test suite's scratch database needs it before its first `subscribe` —
+ * `migrate()` applies migrations only (B177). Resolves once the publication
+ * covers the models' tables; rejects with a `MigrationError` (the driver's
+ * error, if any, as `cause`). Leaves the process's signals alone. */
+export async function subscriptionSetup(
+  options: SubscriptionSetupOptions,
+): Promise<void> {
+  const verb = 'subscription-setup';
+  if (options === null || typeof options !== 'object') {
+    throw new MigrationError(`cosmo ${verb}: options must be an object`);
+  }
+  if (typeof options.url !== 'string' || options.url === '') {
+    throw new MigrationError(`cosmo ${verb}: \`url\` is required`);
+  }
+  const metadata = options.metadata as unknown;
+  if (
+    metadata === null || typeof metadata !== 'object' ||
+    typeof (metadata as { models?: unknown }).models !== 'object'
+  ) {
+    throw new MigrationError(
+      `cosmo ${verb}: \`metadata\` must be the artifact \`cosmo generate\` emitted`,
+    );
+  }
+  for (const key of ['publication', 'tenantKey'] as const) {
+    const value = options[key];
+    if (value !== undefined && (typeof value !== 'string' || value === '')) {
+      throw new MigrationError(
+        `cosmo ${verb}: \`${key}\` must be a non-empty string`,
+      );
+    }
+  }
+  const full = options.replicaIdentityFull ?? [];
+  if (!Array.isArray(full) || full.some((t) => typeof t !== 'string')) {
+    throw new MigrationError(
+      `cosmo ${verb}: \`replicaIdentityFull\` must be an array of table names`,
+    );
+  }
+  try {
+    await reconcile({
+      url: options.url,
+      publication: options.publication ?? options.metadata.publication ??
+        'cosmo',
+      metadata: options.metadata,
+      replicaIdentityFull: full,
+      tenantKey: options.tenantKey,
+      log: options.log ?? (() => {}),
+    });
+  } catch (error) {
+    // A refusal of the command's own (a CliError) keeps its message; anything
+    // else is the driver's, and rides as `cause`.
+    throw error instanceof CliError
+      ? new MigrationError(error.message)
+      : new MigrationError(`cosmo ${verb}: ${(error as Error).message}`, {
+        cause: error,
+      });
+  }
 }

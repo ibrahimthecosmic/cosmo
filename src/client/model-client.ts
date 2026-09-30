@@ -23,6 +23,8 @@ import {
   anySignal,
   type ClientCore,
   ctxFor,
+  type Ended,
+  endedAs,
   executeCount,
   executeSingular,
   lostRace,
@@ -1365,11 +1367,53 @@ export function buildModelClient(
  * shared by the top-level client and both transaction clients
  * (specs/transactions.md: `$execute` lives on BaseClient itself). */
 export function buildBaseClient(core: ClientCore, live: LiveContext): Rec {
-  const client: Rec = { $execute: core.sql };
+  const client: Rec = {
+    $execute: core.ended === undefined
+      ? core.sql
+      : scopedExecute(core.sql, core.ended),
+  };
   for (const model of Object.values(core.schema.models)) {
     client[model.key] = buildModelClient(core, model, live);
   }
   return new Proxy(client, { get: missingModel });
+}
+
+/** A transaction client's `$execute` (B186): the driver's tagged template
+ * over the transaction's connection, refusing once the transaction ended.
+ * Unguarded, a statement sent through it after `$rollback` — or through a
+ * callback's client that escaped the callback — ran in whichever session
+ * held the pooled connection by then: `` $execute`rollback` `` ended another
+ * request's transaction. The driver refuses the same (fork v3.8.8); this
+ * says it in cosmo's words, before anything is built. */
+/** The members of the driver's `sql` that run a statement themselves. */
+const RUNS: ReadonlySet<string | symbol> = new Set(['unsafe', 'file']);
+
+function scopedExecute(sql: ClientCore['sql'], ended: Ended): unknown {
+  const refuse = () => {
+    const reason = endedAs(ended);
+    if (reason === undefined) return;
+    throw new CosmoError(
+      `cosmo: $execute on a $transaction client that has already ${reason} — the transaction is over and its connection back in the pool; run the statement on the client, or inside another $transaction (specs/transactions.md)`,
+    );
+  };
+  return new Proxy(sql, {
+    apply(target, self, args) {
+      refuse();
+      return Reflect.apply(target, self, args);
+    },
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (!RUNS.has(prop)) return value;
+      return (...args: unknown[]) => {
+        refuse();
+        return Reflect.apply(
+          value as (...a: unknown[]) => unknown,
+          target,
+          args,
+        );
+      };
+    },
+  });
 }
 
 /** Names a probe asks any object for — a thenable check, JSON, inspectors

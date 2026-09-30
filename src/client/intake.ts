@@ -83,7 +83,7 @@ export function expectedOf(
       case 'date':
         if (value instanceof Date && Number.isNaN(value.getTime())) {
           // B148: "expects a Date or a date string, got a Date".
-          return "a valid Date (an Invalid Date is what cosmo reads for a date before 1 AD or past JavaScript's range)";
+          return "a valid Date (an Invalid Date is what cosmo reads for a date past JavaScript's range)";
         }
         return parsesAsDate(value) ? undefined : 'a Date or a date string';
       default:
@@ -197,10 +197,25 @@ export function isWallClock(ctx: Ctx, column: ColumnMeta): boolean {
 
 const two = (n: number) => String(n).padStart(2, '0');
 
+/** `YYYY-MM-DD` of a `Date`'s UTC day, with Postgres's spelling of the
+ * years ISO text gets wrong for it (B191): a year past 9999 unpadded and
+ * without ISO's `+`, and a year before 1 as the era — astronomical year 0
+ * is `0001 … BC`, -43 is `0044 … BC`. `era` is the suffix the whole value
+ * then ends with. */
+function dayOf(date: Date): { day: string; era: string } {
+  const year = date.getUTCFullYear();
+  const shown = year < 1 ? 1 - year : year;
+  return {
+    day: `${String(shown).padStart(4, '0')}-${two(date.getUTCMonth() + 1)}-${
+      two(date.getUTCDate())
+    }`,
+    era: year < 1 ? ' BC' : '',
+  };
+}
+
 function dateText(date: Date): string {
-  return `${String(date.getUTCFullYear()).padStart(4, '0')}-${
-    two(date.getUTCMonth() + 1)
-  }-${two(date.getUTCDate())}`;
+  const { day, era } = dayOf(date);
+  return day + era;
 }
 
 /** `infinity` / `-infinity` for the `Date`s they read as (B148), else
@@ -226,11 +241,18 @@ export function wallClockText(pgType: string, value: unknown): unknown {
   const infinite = infinityText(date);
   if (infinite !== undefined) return infinite;
   if (pgType === 'date' || pgType.startsWith('date[')) return dateText(date);
-  return `${dateText(date)} ${two(date.getUTCHours())}:${
-    two(date.getUTCMinutes())
-  }:${two(date.getUTCSeconds())}.${
-    String(date.getUTCMilliseconds()).padStart(3, '0')
-  }${microsOf(date) ?? ''}`;
+  const { day, era } = dayOf(date);
+  return `${day} ${clockOf(date)}${era}`;
+}
+
+/** `HH:MM:SS.mmm` of a `Date`'s UTC time, and the microseconds it was
+ * read with (B146). */
+function clockOf(date: Date): string {
+  return `${two(date.getUTCHours())}:${two(date.getUTCMinutes())}:${
+    two(date.getUTCSeconds())
+  }.${String(date.getUTCMilliseconds()).padStart(3, '0')}${
+    microsOf(date) ?? ''
+  }`;
 }
 
 /** A `Date`'s ISO text with the microseconds it was read with (B146), or
@@ -239,6 +261,12 @@ export function wallClockText(pgType: string, value: unknown): unknown {
 export function exactIso(date: Date): string {
   const infinite = infinityText(date);
   if (infinite !== undefined) return infinite;
+  const year = date.getUTCFullYear();
+  // ISO's `+012345` and `-000043` are text Postgres refuses (B191).
+  if (year < 1 || year > 9999) {
+    const { day, era } = dayOf(date);
+    return `${day}T${clockOf(date)}Z${era}`;
+  }
   const iso = date.toISOString();
   const micros = microsOf(date);
   return micros === undefined ? iso : `${iso.slice(0, -1)}${micros}Z`;

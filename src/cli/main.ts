@@ -362,6 +362,7 @@ export async function main(args: string[]): Promise<number> {
           tenantKey: values['tenant-key'] ?? config.subscription?.tenantKey,
           dropSlot: values['drop-slot'],
           log: console.log,
+          signals: true,
         });
         return 0;
       }
@@ -677,6 +678,7 @@ class HandOff {
         metadataPath: this.metadataPath,
         replicaIdentityFull: [],
         log: console.log,
+        signals: true,
       });
     } catch (error) {
       console.log(

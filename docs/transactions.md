@@ -265,9 +265,25 @@ try {
 }
 ```
 
+The `catch` is safe even when `$commit()` itself fails — a deferred constraint,
+a serialization failure. A failed COMMIT has already rolled the transaction
+back, so the `$rollback()` after it resolves and sends nothing; so does a second
+`$rollback()`.
+
+Once `$commit` or `$rollback` has been called, the transaction is over and its
+connection is back in the pool, serving other requests. Everything on the ended
+transaction refuses with a `CosmoError` naming how it ended, and sends nothing:
+`$commit` again, `$rollback` after a COMMIT that succeeded, `$savepoint`, a
+savepoint handle's `release()` / `rollback()`, `$execute`, and every query built
+on `tx` (awaited for the first time after the end). The same goes for a
+callback-form client that escaped its callback. Before this, such a statement
+ran on the pooled connection, inside whichever transaction held it then: a late
+`$rollback()` rolled back another request's work.
+
 Savepoints nest by creation order, and rolling back to an earlier one discards
 the later ones — Postgres's semantics, which a handle cannot encode. A handle
-used after an outer rollback, or after `$commit`, is dead.
+used after an outer rollback is a Postgres error; one used after `$commit` /
+`$rollback` is refused, as above.
 
 ## Locking rows
 

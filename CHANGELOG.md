@@ -7,7 +7,9 @@ database text that cosmo turns into code, request-shaped input, and schemas of
 hundreds of tables. Then the sixth's (B169–B175): cancellation under load, the
 type errors a user reads, and the runtime at 1,000 tables. Then the seventh's
 (B176–B184): cosmo's own commands run twice or stopped halfway, and the numbers
-`$metrics()` and `onQuery` report. These need the driver fork's v3.8.7.
+`$metrics()` and `onQuery` report. Then the eighth's (B186–B192): the test suite
+a user writes, cross-runtime parity, and results leaving the process. These need
+the driver fork's v3.8.8.
 
 **Upgrading:** re-run `cosmo pull` and `cosmo generate`. Base files quote
 differently where a name or label holds a quote, backslash or line break. A few
@@ -21,6 +23,48 @@ a transaction-mode pooler.
 
 ### Fixed
 
+- **A finished transaction's handles reached another request's transaction**
+  (B186). After a manual transaction ended, its connection went back to the
+  pool, but `$commit`, `$rollback`, `$savepoint`, a savepoint handle and
+  `$execute` still sent through it, into whichever transaction held the
+  connection next. The documented
+  `try { …; await tx.$commit() } catch {
+  await tx.$rollback() }` did exactly
+  that when COMMIT failed: the `$rollback` silently rolled back a concurrent
+  request's transaction. A callback-form client that escaped its callback did
+  the same through `$execute`. Now nothing reaches the connection. `$rollback`
+  on a transaction that already rolled back (including one whose COMMIT failed)
+  resolves as a no-op, and every other call on an ended transaction rejects with
+  a `CosmoError` naming how it ended. The fork refuses the same at its layer (a
+  released `reserve()` rejects with `RESERVATION_RELEASED`, an ended `begin`
+  scope with `TRANSACTION_ENDED`).
+- **A script that never called `$disconnect` never exited** (B189). The pool's
+  idle connections held the event loop on Node, Deno and Bun alike. The fork now
+  unrefs a connection's socket while it sits idle in the pool, so a finished
+  script exits at once; servers and live queries are unaffected. The fork also
+  fixes `end()` hanging when a `reserve()`d connection was released after it
+  began.
+- **`$disconnect` hung silently on a leaked manual transaction** (B188). It
+  still waits, as the lifecycle spec says, but after 3 s it prints one stderr
+  line naming each manual transaction still open and where it was opened.
+- **Server notices on stdout** (B187). A `NOTICE` or `WARNING`
+  (`drop … if
+  exists`, a trigger's `RAISE NOTICE`) was printed by the driver
+  as a nine-line object on stdout. It is now one line on stderr,
+  `cosmo: server NOTICE: <message>`, and `createClient({ onNotice })` routes or
+  drops them.
+- **BC dates and years past 9999** (B191). A BC `Date` failed to write and a
+  stored BC value read as an Invalid Date. A five-digit year in a `date` column
+  read in the host's time zone (a wrong day east of UTC), as an Invalid Date in
+  a `timestamp`, and refused to write to a `timestamptz`. Every year JavaScript
+  holds now reads and writes exactly, on every date family, in lists and as
+  range bounds.
+- **Read timestamps printed cosmo's internals and failed `deepStrictEqual`**
+  (B192). The microsecond digits (B146) rode on an enumerable symbol property:
+  `console.log(row)` showed `Symbol(cosmo.micros)` after every timestamp, and
+  `node:assert`'s `deepStrictEqual` failed a read value against a `Date` the
+  test built. They now live in a private field that nothing enumerates, at the
+  same cost.
 - **A failed concurrent index build recorded as applied** (B176). A
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS` that failed (a duplicate under
   `UNIQUE`) or was killed left an INVALID index behind, and the re-run skipped
@@ -134,6 +178,12 @@ a transaction-mode pooler.
 
 ### Added
 
+- `subscriptionSetup({ url, metadata })` from `cosmo/migrate` (B190): the
+  `subscription-setup` command as a function, so a test suite's scratch database
+  can serve live queries. `docs/testing.md` gains a live-query section that
+  runs: the publication, a reader with `throttle: 0`, a write from a second
+  client, an awaited emission.
+- `createClient({ onNotice })` and the `ServerNotice` type (B187).
 - `QueryEvent.queuedMs`, `$metrics()` fields `statements.queuedMs`,
   `transactions.failed`, `transactions.commitErrors`, `pool`
   (`{ max, open, busy, idle, waiting }`) and `replicas.nodes[i].pool` (B181,
@@ -170,6 +220,12 @@ a transaction-mode pooler.
 - The new request caps (B159) refuse queries that were accepted before: an
   include deeper than 16 levels, more than 1,000 relation values, or more than
   65,534 bound values.
+- Calls on an ended manual transaction reject (B186): `$commit` after either
+  end, `$rollback` after a COMMIT that succeeded, `$savepoint`, a savepoint
+  handle, and `$execute` (also on a callback-form client used after its
+  callback). Each used to run on a connection the transaction no longer owned.
+- Server notices go to stderr, not stdout (B187); pass `onNotice` to keep them
+  elsewhere.
 
 ## v0.13.0 — 2026-09-29
 

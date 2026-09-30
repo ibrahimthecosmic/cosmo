@@ -30,4 +30,5 @@ export type {
   ClientOptions,
   SeedClientOptions,
   SeedModule,
+  ServerNotice,
 } from './client/mod.ts';

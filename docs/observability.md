@@ -79,6 +79,35 @@ An exception thrown by the hook propagates to the caller of the query. A broken
 hook is a bug; hiding it in the one place meant to make things visible would be
 worse.
 
+## Server notices
+
+Postgres sends `NOTICE` and `WARNING` messages alongside results:
+`drop … if
+exists` on something missing, a trigger's `RAISE NOTICE`, a
+`ROLLBACK` with no transaction open. By default each is one line on stderr:
+
+```
+cosmo: server NOTICE: table "tmp_import" does not exist, skipping
+```
+
+`onNotice` routes them instead: into your logger, or nowhere at all.
+
+```ts
+const quiet = createClient({
+  connection: process.env.DATABASE_URL!,
+  metadata,
+  onNotice(notice) {
+    // severity, code (the SQLSTATE), message, and detail / hint / where when sent
+    if (notice.severity === 'WARNING') console.warn(notice.message);
+  },
+});
+await quiet.$disconnect();
+```
+
+`onNotice: () => {}` drops them. The option applies to every pool cosmo builds
+from a URL (the primary's and the replicas'). A `postgres()` instance you pass
+in keeps its own `onnotice`.
+
 ## `toSQL()`
 
 Every lazy query — reads, aggregates, singular and count-returning mutations,

@@ -277,6 +277,102 @@ test('naive timestamps read back as the instant written (B107)', async (t) => {
         assert(read.localTs.getTime() === 8.64e15, 'the latest Date');
       });
 
+      await t.step('BC and five-digit years round-trip (B191)', async () => {
+        const cases: [string, Date, string, string][] = [
+          [
+            '00000000-0000-0000-0000-00000000b191',
+            new Date('-000043-03-15T12:00:00.123Z'),
+            '0044-03-15 12:00:00.123 BC',
+            '0044-03-15 BC',
+          ],
+          [
+            '00000000-0000-0000-0000-00000000b192',
+            new Date('+012345-06-01T01:02:03.456Z'),
+            '12345-06-01 01:02:03.456',
+            '12345-06-01',
+          ],
+        ];
+        for (const [paymentId, at, wall, dayText] of cases) {
+          const day = new Date(at);
+          day.setUTCHours(0, 0, 0, 0);
+          const label = at.toISOString();
+          const created = await client.payment.create({
+            data: { ...payment(paymentId, at), paidOn: day },
+            select: { localTs: true, paidOn: true },
+          });
+          assertSame(created, { localTs: at, paidOn: day }, `${label} create`);
+          const [stored] = await admin`
+            select local_ts::text as ts, paid_on::text as day
+            from payments where id = ${paymentId}`;
+          assertSame(stored, { ts: wall, day: dayText }, `${label} stored`);
+          for (const [name, each] of clients) {
+            assertSame(
+              await each.payment.findOne({
+                where: { id: paymentId },
+                select: { localTs: true, paidOn: true },
+              }),
+              { localTs: at, paidOn: day },
+              `${label} native read, ${name}`,
+            );
+          }
+          const user = await client.user.findOne({
+            where: { id: 1 },
+            select: {
+              Payments: {
+                where: { id: paymentId },
+                select: { localTs: true, paidOn: true },
+              },
+            },
+          });
+          assertSame(
+            user.Payments,
+            [{ localTs: at, paidOn: day }],
+            `${label} JSON read`,
+          );
+          assertSame(
+            (await client.payment.findMany({
+              where: { localTs: at, paidOn: day },
+              select: { id: true },
+            })).map((row: Loose) => row.id),
+            [paymentId],
+            `${label} filter`,
+          );
+        }
+        // A timestamptz, both transports, and a filter with the value read.
+        for (const [, at] of cases) {
+          await admin`update comments set created_at = ${
+            at.toISOString().startsWith('-')
+              ? '0044-03-15 12:00:00.123456+00 BC'
+              : '12345-06-01 01:02:03.456789+00'
+          }::text::timestamptz where id = 1`;
+          const label = at.toISOString();
+          const read = await client.comment.findOne({
+            where: { id: 1 },
+            select: { createdAt: true, userId: true },
+          });
+          assertSame(read.createdAt, at, `${label} timestamptz, native`);
+          const nested = await client.user.findOne({
+            where: { id: read.userId },
+            select: {
+              Comments: { where: { id: 1 }, select: { createdAt: true } },
+            },
+          });
+          assertSame(
+            nested.Comments,
+            [{ createdAt: at }],
+            `${label} timestamptz, JSON`,
+          );
+          assertSame(
+            (await client.comment.findMany({
+              where: { createdAt: read.createdAt },
+              select: { id: true },
+            })).map((row: Loose) => row.id),
+            [1],
+            `${label} its microseconds bind back`,
+          );
+        }
+      });
+
       for (const [, each] of clients) await each.$disconnect();
       await own.end();
       await admin.end();

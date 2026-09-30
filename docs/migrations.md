@@ -223,10 +223,28 @@ Some things stay on the command line. The operator actions (`--repair`,
 `baseline`, `new`) are not exported. Neither is the hand-off after an apply: the
 pull and `generate --check` rewrite project files, and the publication reconcile
 belongs to `subscription-setup`. If your app uses live queries, run
-`cosmo subscription-setup` after `migrate()`, so that a table the migration
-recreated is published again. Several migrators, one per instance at boot, take
-turns on the same lock the CLI takes. It is still not a boot hook, since every
-instance but the first only waits.
+`subscriptionSetup()` after `migrate()`, so that a table the migration recreated
+is published again (and a fresh scratch database gets its publication at all):
+
+```ts
+import { subscriptionSetup } from 'cosmo/migrate';
+import { metadata } from './cosmo.metadata.ts';
+
+await migrate({ url });
+await subscriptionSetup({ url, metadata });
+```
+
+It is `cosmo subscription-setup` as a function, taking the artifact itself
+rather than a path. The publication defaults to the artifact's (`cosmo.json`'s
+`publication`, else `cosmo`), `replicaIdentityFull` and `tenantKey` are the
+command's flags, and `log` receives its lines. A refusal rejects with a
+`MigrationError`, with the database's error as `cause` where there is one.
+Neither function touches the process's signal handlers; the CLI's SIGINT
+handling is the CLI's.
+
+Several migrators, one per instance at boot, take turns on the same lock the CLI
+takes. It is still not a boot hook, since every instance but the first only
+waits.
 
 ## CI
 
