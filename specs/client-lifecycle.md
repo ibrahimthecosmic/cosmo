@@ -167,7 +167,22 @@ rejection that ends a server process for a condition it can recover from.
 - **`$disconnect` inside `$transaction`**: not offered — `TransactionClient` has
   no `$disconnect`. Calling the top-level client's while a transaction is open:
   URL — `end()` waits for the transaction's connection (or the timeout);
-  instance — nothing to wait for.
+  instance — nothing to wait for. A manual transaction never committed or rolled
+  back (a test that failed before its `$rollback`) used to hang it silently,
+  with no default timeout. The wait is unchanged, but after
+  `DISCONNECT_REPORT_MS` (3 s) with one still open, `$disconnect` prints one
+  stderr line naming how many and where each was opened: the caller's frames,
+  captured when `$transaction()` was called (B188). The client tracks its open
+  manual transactions for this; nothing else reads the set.
+- **A client never `$disconnect`ed**: an idle pool does not keep the process
+  alive (fork v3.8.8, B189). A connection's socket is unref'd while it sits idle
+  in the pool and ref'd again the moment work is queued on it, so a script that
+  returns from its top level exits at once, while a server (which has its own
+  listener) and a live query's replication stream, which is always streaming,
+  are unaffected. A leaked manual transaction still holds its connection, and
+  with it the process. So does a pool whose `end()` has begun: every socket is
+  ref'd again so that `end()` settles. Idle and lifetime timers never hold the
+  process either. A LISTEN connection stays ref'd (cosmo does not use one).
 - **Two clients on one instance**: each `$disconnect` unsubscribes its own
   consumer; the stream stays for the other; the caller's `sql.end()` closes it.
 - **`$disconnect` before any live query**: no transport was ever started — steps

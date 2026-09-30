@@ -141,6 +141,7 @@ const OPTIONS = group({
   cache: { kind: 'object', group: CACHE },
   verifySchema: 'boolean',
   onQuery: 'function',
+  onNotice: 'function',
 }, [
   [
     'connection',
@@ -236,7 +237,7 @@ function nodeMiss(node: unknown): string | undefined {
   if (!isSql(node)) return undefined;
   const options = (node as { options: Record<string, unknown> }).options;
   const install =
-    'install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.7) and build the instance from it, or hand createClient the connection URL';
+    'install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.8) and build the instance from it, or hand createClient the connection URL';
   if (!('subscribe_raw' in options)) {
     return `is a postgres() instance from upstream postgres, not cosmo's driver fork — ${install}`;
   }

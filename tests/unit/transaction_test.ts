@@ -232,6 +232,7 @@ function fakeSql(fail?: (text: string) => Error | undefined) {
     () => ({}),
     undefined,
     counters,
+    new Set(),
   );
   return { $transaction, calls, counters, released: () => released };
 }

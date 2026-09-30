@@ -437,7 +437,30 @@ client.$transaction({ retry: true }); // …on the manual form too
   earlier savepoint implicitly discards later ones (Postgres semantics). Handles
   can't encode the stack discipline — using a dead handle (`release` after an
   outer `rollback`) is a runtime error, documented not typed.
-- **Savepoint handles after `$commit`/`$rollback`**: dead for the same reason.
+- **Savepoint handles after `$commit`/`$rollback`**: dead for the same reason,
+  and refused (B186): `release()` / `rollback()` reject with a `CosmoError` ("a
+  savepoint's rollback() on a $transaction that has already committed") and send
+  nothing.
+- **A manual transaction's handles after it ended** (B186): its connection is
+  back in the pool, so a statement sent through them ran inside whichever
+  transaction held that connection next — a second `ROLLBACK` rolled back
+  another request's transaction, a late `COMMIT` committed its half-done work.
+  Now nothing reaches the connection. `$rollback` on a transaction already
+  rolled back — a second call, or the documented `catch` after a `COMMIT` that
+  failed (which rolled back) — resolves as a no-op; after a `COMMIT` that
+  succeeded it rejects, as Prisma's interactive transactions do. `$commit` after
+  either end, and `$savepoint`, reject with a `CosmoError` naming the end. A
+  second `$commit` / `$rollback` called while the first is in flight waits for
+  it, then applies the same rule. A no-op `$rollback` is not counted as a failed
+  transaction a second time.
+- **`$execute` on a transaction client after the end** (B186): refused with a
+  `CosmoError`, on the manual form and on a callback-form client that escaped
+  its callback — `$execute` there is a thin wrapper over the driver's tagged
+  template (and its `unsafe` / `file`) that checks first. A statement built
+  through it before the end and first awaited after is refused by the driver
+  (fork v3.8.8: a released reservation rejects with `RESERVATION_RELEASED`, an
+  ended `begin` scope with `TRANSACTION_ENDED`), so it never reaches the pooled
+  connection either.
 - **A query built on a transaction client and first awaited after the
   transaction ended** (B126): a `QueryPromise` dispatches on its first `await`,
   and by then the transaction's connection is back in the pool — the statement
@@ -448,7 +471,10 @@ client.$transaction({ retry: true }); // …on the manual form too
   already committed"). A query created inside and first awaited inside behaves
   as before, and so does one already dispatched when the transaction ended.
   The batch form adopts queries built on the outer client, so it has nothing
-  to mark. `$execute` is the driver's own tagged template and is not covered.
+  to mark. `$execute`is covered since B186 (below). The manual form marks the
+  scope from the moment`$commit`
+  is called, so a query awaited while the COMMIT is in flight is refused rather
+  than pipelined after it.
 - **Options on the manual form** apply at `BEGIN`/`SET TRANSACTION` — before any
   statement runs, the only window Postgres allows. `$transaction({ … })`
   resolves the manual overload, not batch or callback.

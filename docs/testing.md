@@ -21,9 +21,10 @@ import {
   type ClientModel,
   createClient,
   type CreatePayload,
+  type Subscription,
   UniqueViolationError,
 } from 'cosmo';
-import { migrate } from 'cosmo/migrate';
+import { migrate, subscriptionSetup } from 'cosmo/migrate';
 import { metadata, type Models } from './cosmo.metadata.ts';
 import { custom } from './custom.ts';
 import seed from './seed.ts';
@@ -128,8 +129,9 @@ test('publishing a post puts it in the feed', async () => {
 Two rules keep this honest. **Every read in the test goes through `tx`**: a
 query on `client` runs on another connection and cannot see uncommitted rows.
 **`$rollback` sits in `finally`**: a failed assertion that leaves the
-transaction open holds its connection, and a runner that waits for the pool to
-drain hangs instead of reporting the failure.
+transaction open holds its connection, and `$disconnect()` waits for it. After a
+few seconds of that wait, `$disconnect` prints which manual transactions are
+still open and where each was opened, but it keeps waiting.
 
 ### Expected errors
 
@@ -163,9 +165,8 @@ unnecessary — `$rollback` in `finally` ends the aborted transaction as well.
   transaction boundaries to the edge of the application — the layer a test
   replaces with `tx`. Code that must own a transaction is tested against the
   suite's database directly, and cleans up after itself.
-- **Live queries.** `subscribe: true` refreshes on commits; a test of one runs
-  against the suite's database, commits its writes, and awaits the emission
-  ([Live queries](live-queries.md)).
+- **Live queries.** `subscribe: true` refreshes on commits, so a test of one
+  commits its writes (see [below](#live-queries)).
 
 ## Fixtures
 
@@ -201,6 +202,83 @@ test('drafts are not in the feed', async () => {
     assert.equal(drafts, 2); // the seed has one
   } finally {
     await tx.$rollback();
+  }
+});
+```
+
+## Live queries
+
+A live query refreshes on the commits the replication stream delivers, so its
+test runs against the suite's database, commits, and awaits the emission. The
+database needs the publication `cosmo subscription-setup` creates, because
+`migrate()` applies migrations only. `subscriptionSetup` is that command as a
+function, and a re-run is a no-op. Two more things make the test sound. The
+write comes from a second client: a client's own writes refresh its live queries
+without the stream, which would hide a missing publication. And the reader has
+`throttle: 0`, so an emission follows its commit in milliseconds, not after the
+default one-second window.
+
+```ts
+const SUITE_URL = ADMIN_URL.replace(/\/[^/]*$/, `/${SUITE_DB}`);
+
+/** The next `data` a live query emits. */
+function nextData<T>(live: Subscription<unknown, T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onData = (value: T) => {
+      live.off('data', onData);
+      live.off('error', onError);
+      resolve(value);
+    };
+    const onError = (error: Error) => {
+      live.off('data', onData);
+      live.off('error', onError);
+      reject(error);
+    };
+    live.on('data', onData);
+    live.on('error', onError);
+  });
+}
+
+/** Until this database's replication stream is up: the first read of a live
+ * query does not wait for it, and a commit before it is never delivered. */
+async function streaming(db: Client<Models, Lang>): Promise<void> {
+  for (let tries = 0; tries < 200; tries++) {
+    const [{ n }] = await db.$execute<{ n: number }[]>`
+      select count(*)::int as n
+      from pg_replication_slots s
+      join pg_stat_replication r on r.pid = s.active_pid
+      where s.database = current_database() and r.state = 'streaming'`;
+    if (n > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('the replication stream never started');
+}
+
+test('a published post reaches the live count', async () => {
+  await subscriptionSetup({ url: SUITE_URL, metadata });
+  const reader = createClient<Models, Lang>({
+    connection: SUITE_URL,
+    metadata,
+    custom,
+    defaultLang: 'en',
+    subscribe: { throttle: 0 },
+  });
+  const published = reader.post.count({
+    where: { publishedAt: { isNull: false } },
+    subscribe: true,
+  });
+  try {
+    const before = await nextData<number>(published);
+    await streaming(reader);
+    const after = nextData<number>(published);
+    await client.post.create({
+      data: draft({ slug: 'live-count', publishedAt: new Date() }),
+    });
+    assert.equal(await after, before + 1);
+  } finally {
+    published.destroy();
+    await client.post.deleteMany({ where: { slug: 'live-count' } });
+    await reader.$disconnect();
   }
 });
 ```

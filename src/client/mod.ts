@@ -20,11 +20,11 @@ import {
   type RuntimeScalarsConfig,
 } from './schema.ts';
 import { buildBaseClient } from './model-client.ts';
-import { makeTransaction } from './transaction.ts';
+import { makeTransaction, type OpenTransactions } from './transaction.ts';
 import { LIVE_DEFAULTS, LiveEngine } from './live.ts';
 import { ShareRegistry } from './share.ts';
 import type { LiveContext } from './subscription.ts';
-import type { ClientCore, SelfWriteContext } from './execute.ts';
+import type { ClientCore, Ended, SelfWriteContext } from './execute.ts';
 import { tableKey } from './footprint.ts';
 import {
   attachCache,
@@ -210,7 +210,39 @@ export interface ClientOptionsBase<
    * parameters, duration, row count and the (mapped) error. Read-only — it
    * cannot alter a query. */
   onQuery?: (event: QueryEvent) => void;
+  /** Where the server's `NOTICE` / `WARNING` messages go
+   * (specs/observability.md "Server notices") — a `drop … if exists`, a
+   * trigger's `RAISE NOTICE`, a `ROLLBACK` outside a transaction. By default
+   * each is one line on stderr, `cosmo: server NOTICE: <message>`; pass a
+   * function to route them (a logger) or `() => {}` to drop them. Applies to
+   * every pool cosmo builds from a URL; an instance you construct carries
+   * its own `onnotice`. */
+  onNotice?: (notice: ServerNotice) => void;
 }
+
+/** A server `NOTICE` / `WARNING` as the driver parses it: the message's
+ * fields by name, as Postgres sends them (`severity`, `code` — the
+ * SQLSTATE —, `message`, and `detail`, `hint`, `where`, … when present). */
+export interface ServerNotice {
+  severity: string;
+  code: string;
+  message: string;
+  detail?: string;
+  hint?: string;
+  [field: string]: string | undefined;
+}
+
+/** The default `onNotice`: one line on stderr, as `cosmo subscription-setup`
+ * prints them (B187). The driver's own default printed the parsed object —
+ * nine lines, on stdout, into an app's log stream. */
+function printNotice(notice: ServerNotice): void {
+  console.error(`cosmo: server ${notice.severity}: ${notice.message}`);
+}
+
+/** How long `$disconnect` waits on an open manual transaction before it says
+ * so (B188). The wait itself is unchanged: the pool ends once each is
+ * committed or rolled back (specs/client-lifecycle.md). */
+export const DISCONNECT_REPORT_MS = 3000;
 
 /** `connection: { primary, replicas }` (specs/read-replicas.md). */
 export interface ReplicaConnection extends ReplicaOptions {
@@ -319,6 +351,23 @@ function buildCache(
   });
 }
 
+/** `$disconnect`'s report of the manual transactions holding the pool's end
+ * (B188): how many, and where each was opened — the caller's frames. */
+function reportOpen(open: OpenTransactions): void {
+  // A statement still running holds the end too; that is not this report.
+  if (open.size === 0) return;
+  const sites = [...open].map((opened) =>
+    String(opened.stack).split('\n')
+      .filter((line) => /^\s+at /.test(line)).slice(0, 3)
+      .map((line) => `  ${line.trim()}`).join('\n')
+  );
+  console.error(
+    `cosmo: $disconnect is waiting for ${open.size} manual $transaction(s) not committed or rolled back — each needs $commit() or $rollback() (in a finally), and the pool ends once they are. Opened at:\n${
+      sites.join('\n  --\n')
+    }`,
+  );
+}
+
 export function createClient<
   M extends ModelsCombined,
   L extends LangConfig = LangConfig,
@@ -343,6 +392,11 @@ export function createClient<
   // The engine fills this in below — before anything can subscribe, which is
   // the only thing that ever asks the predicate.
   const transport: { engine?: LiveEngine } = {};
+  // The driver types a notice as a bag of strings; Postgres always sends
+  // these three.
+  const onnotice = (options.onNotice ?? printNotice) as (
+    notice: postgres.Notice,
+  ) => void;
   const open = (target: string | Sql, primary: boolean): Sql => {
     if (typeof target !== 'string') return target;
     // Only the primary ever subscribes — and in relay mode not even it: the
@@ -367,8 +421,9 @@ export function createClient<
           // Text in, parsed by the transport through this instance's own
           // parsers: level 2 compares the wire text (backlog B101).
           subscribe_raw: true,
+          onnotice,
         }
-        : { connection: { ...STARTUP_PARAMETERS } },
+        : { connection: { ...STARTUP_PARAMETERS }, onnotice },
     );
     owned.push(built);
     return built;
@@ -487,7 +542,7 @@ export function createClient<
     signal?: AbortSignal,
     route?: ReplicaRouter,
     transaction?: boolean,
-    ended?: { reason?: 'committed' | 'rolled back' },
+    ended?: Ended,
   ) =>
     buildBaseClient(
       {
@@ -515,6 +570,7 @@ export function createClient<
   client.$primary = readers === undefined ? client : base(sql, selfWrite);
   // A transaction's scopes are marked (specs/row-locking.md): `lock` on a
   // read is accepted there and nowhere else.
+  const openTransactions: OpenTransactions = new Set();
   client.$transaction = makeTransaction(
     sql,
     schema,
@@ -522,6 +578,7 @@ export function createClient<
       base(connection, scope, signal, undefined, true, ended),
     selfWrite,
     counters,
+    openTransactions,
   );
   // $verify (specs/metadata.md "Schema verification"): the same check
   // `verifySchema` makes, run on demand and reported to the caller. Always
@@ -560,7 +617,19 @@ export function createClient<
       const ending = opts?.timeout === undefined
         ? undefined
         : { timeout: opts.timeout / 1000 };
-      await Promise.all(owned.map((pool) => pool.end(ending)));
+      // The primary's end waits for every manual transaction still open — a
+      // test that failed before its `$rollback` hung here, silently (B188).
+      const report = owned.includes(sql)
+        ? setTimeout(
+          () => reportOpen(openTransactions),
+          DISCONNECT_REPORT_MS,
+        )
+        : undefined;
+      try {
+        await Promise.all(owned.map((pool) => pool.end(ending)));
+      } finally {
+        clearTimeout(report);
+      }
     })();
     return disconnected;
   };

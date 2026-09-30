@@ -6,6 +6,8 @@
 // a CosmoError before the statement exists, so no row reaches Postgres; the
 // right shapes bind as the compiled text shows.
 import { test } from '../runtime.ts';
+import { deepStrictEqual } from 'node:assert/strict';
+import { inspect, isDeepStrictEqual } from 'node:util';
 import { assert, assertEq, schemaFor } from './util.ts';
 import { createClient } from '../../src/client/mod.ts';
 import { CosmoError } from '../../src/client/errors.ts';
@@ -705,8 +707,8 @@ test('microseconds: the hand parser reads what the string parse read (B146)', ()
     // a malformed separator or offset.
     ['2026-01-01 00:00:00', iso(new Date('2026-01-01T00:00:00'))],
     ['0050-01-01 00:00:00+00', '0050-01-01T00:00:00.000Z'],
-    ['0044-03-15 00:00:00+00 BC', 'invalid'],
-    ['12026-01-01 00:00:00+00', 'invalid'],
+    ['0044-03-15 00:00:00+00 BC', '-000043-03-15T00:00:00.000Z'],
+    ['12026-01-01 00:00:00+00', '+012026-01-01T00:00:00.000Z'],
     ['2026-01-01X00:00:00+00', 'invalid'],
     ['2026-01-01 00:00:00+1', 'invalid'],
     ['2026-xx-01 00:00:00+00', 'invalid'],
@@ -754,6 +756,150 @@ test('microseconds: a statement-cache hit binds them exactly (B146)', () => {
   );
 });
 
+// ---------------------- B191: every year JavaScript holds ----------------------
+
+test('years: BC and five digits read on every date family (B191)', () => {
+  const iso = (date: Date) =>
+    Number.isNaN(date.getTime()) ? 'invalid' : date.toISOString();
+  const ides = timestampText('0044-03-15 18:01:40.123456+06:01:40 BC');
+  assertEq(
+    [iso(ides), microsOf(ides)],
+    ['-000043-03-15T12:00:00.123Z', '456'],
+    'a BC instant in a local-mean-time offset, microseconds kept',
+  );
+  const cases: [string, (raw: string) => Date, string][] = [
+    // jsonb's forms: a T, the era after the offset.
+    [
+      '0044-03-15T18:01:40.123+06:01:40 BC',
+      timestampText,
+      '-000043-03-15T12:00:00.123Z',
+    ],
+    ['0044-03-15T12:00:00.5 BC', naiveTimestamp, '-000043-03-15T12:00:00.500Z'],
+    ['0044-03-15 12:00:00.5 BC', naiveTimestamp, '-000043-03-15T12:00:00.500Z'],
+    ['0044-03-15 BC', dayText, '-000043-03-15T00:00:00.000Z'],
+    // 1 BC is year 0.
+    ['0001-01-01 BC', dayText, '0000-01-01T00:00:00.000Z'],
+    ['0001-01-01 00:00:00+00 BC', timestampText, '0000-01-01T00:00:00.000Z'],
+    ['4713-01-01 BC', dayText, '-004712-01-01T00:00:00.000Z'],
+    // Past 9999: never the host's zone.
+    ['12345-06-01', dayText, '+012345-06-01T00:00:00.000Z'],
+    ['12345-06-01 01:00:00', naiveTimestamp, '+012345-06-01T01:00:00.000Z'],
+    [
+      '12345-06-01T06:00:00+06:00',
+      timestampText,
+      '+012345-06-01T00:00:00.000Z',
+    ],
+    [
+      '12345-06-01T00:00:00-05:30',
+      timestampText,
+      '+012345-06-01T05:30:00.000Z',
+    ],
+    [
+      '0044-03-15T12:00:00.123Z BC',
+      timestampText,
+      '-000043-03-15T12:00:00.123Z',
+    ],
+    ['294276-12-31 00:00:00.000001', naiveTimestamp, 'invalid'],
+    // Past JavaScript's range: Invalid, as before.
+    ['294276-12-31 00:00:00', naiveTimestamp, 'invalid'],
+    ['5874897-12-31', dayText, 'invalid'],
+    // The wrong kind of text for the family.
+    ['12345-06-01 00:00:00', timestampText, 'invalid'],
+    ['12345-06-01 00:00:00+00', naiveTimestamp, 'invalid'],
+    ['12345-06-01 00:00:00', dayText, 'invalid'],
+    ['12345-06-01 BC AD', dayText, 'invalid'],
+  ];
+  for (const [raw, parse, want] of cases) {
+    assertEq(iso(parse(raw)), want, `${parse.name}(${raw})`);
+  }
+  const bare = decoderFor('date', 'native', 'row.x')!;
+  assertEq(
+    [bare('0044-03-15 BC'), bare('12345-06-01')].map((d) => iso(d as Date)),
+    ['-000043-03-15T00:00:00.000Z', '+012345-06-01T00:00:00.000Z'],
+    'the bare family tells a day by its missing colon',
+  );
+  const range = parseRange(
+    'tstz',
+    '["0044-03-15 18:01:40+06:01:40 BC","12345-06-01 06:00:00+06")',
+  ) as { lower: Date; upper: Date };
+  assertEq(
+    [iso(range.lower), iso(range.upper)],
+    ['-000043-03-15T12:00:00.000Z', '+012345-06-01T00:00:00.000Z'],
+    'range bounds',
+  );
+});
+
+test('years: BC and five digits bind as Postgres spells them (B191)', () => {
+  const params = (query: Rec) =>
+    client.row.findMany({ ...query, select: { id: true } }).toSQL().params;
+  const ides = new Date('-000043-03-15T12:00:00.123Z');
+  assertEq(
+    params({ where: { at: ides, local: ides, day: ides } }),
+    [
+      '0044-03-15T12:00:00.123Z BC',
+      '0044-03-15 12:00:00.123 BC',
+      '0044-03-15 BC',
+    ],
+    'BC on every family',
+  );
+  const zero = new Date('0000-01-01T00:00:00Z');
+  assertEq(
+    params({ where: { at: zero, day: zero } }),
+    ['0001-01-01T00:00:00.000Z BC', '0001-01-01 BC'],
+    'year 0 is 1 BC',
+  );
+  const far = new Date('+012345-06-01T00:00:00Z');
+  assertEq(
+    params({ where: { at: far, local: far, day: far } }),
+    ['12345-06-01T00:00:00.000Z', '12345-06-01 00:00:00.000', '12345-06-01'],
+    'past 9999: unpadded, no +',
+  );
+  assertEq(
+    params({ where: { at: { in: [ides, far] } } }),
+    ['{"0044-03-15T12:00:00.123Z BC","12345-06-01T00:00:00.000Z"}'],
+    'in a list',
+  );
+  const read = timestampText('0044-03-15 12:00:00.123456+00 BC');
+  assertEq(
+    params({ where: { at: read, local: read } }),
+    ['0044-03-15T12:00:00.123456Z BC', '0044-03-15 12:00:00.123456 BC'],
+    'a BC value read with microseconds binds them back',
+  );
+  assertEq(
+    client.row.create({ data: { period: { lower: ides, upper: far } } })
+      .toSQL().params,
+    ['["0044-03-15T12:00:00.123Z BC","12345-06-01T00:00:00.000Z")'],
+    'a range',
+  );
+  assertEq(
+    params({ where: { at: new Date('9999-12-31T23:59:59Z') } }),
+    ['9999-12-31T23:59:59.000Z'],
+    'four-digit years are ISO, as ever',
+  );
+});
+
+// ---------------------- B192: the carrier is no property ----------------------
+
+test('microseconds: the carrier is invisible to inspect and deep equality (B192)', () => {
+  const read = timestampText('2026-01-02 01:04:05.123456+00');
+  assertEq(microsOf(read), '456', 'carried');
+  assertEq(Object.getOwnPropertySymbols(read).length, 0, 'no symbol key');
+  assertEq(Object.getOwnPropertyNames(read).length, 0, 'no own property');
+  const shown = inspect(read);
+  assert(!/cosmo|Symbol|digits/.test(shown), `inspect: ${shown}`);
+  assert(
+    isDeepStrictEqual(read, new Date(read.getTime())),
+    "deepStrictEqual against the app's own Date",
+  );
+  deepStrictEqual({ at: read }, { at: new Date('2026-01-02T01:04:05.123Z') });
+  assertEq(
+    microsOf(structuredClone(read)),
+    undefined,
+    'structuredClone drops them, as it always did',
+  );
+  assertEq(microsOf(copyShared(read) as Date), '456', 'copyShared keeps them');
+});
+
 // ---------------------- B148: infinity ----------------------
 
 test('infinity: reads as the extreme Dates and binds back (B148)', () => {
@@ -799,7 +945,7 @@ test('infinity: reads as the extreme Dates and binds back (B148)', () => {
         }).toSQL(),
       'a range bound',
     ),
-    "cosmo: `data.period.upper` is an Invalid Date — what cosmo reads for a date before 1 AD or past JavaScript's range; a range bound takes a valid Date, or null for an unbounded side",
+    "cosmo: `data.period.upper` is an Invalid Date — what cosmo reads for a date past JavaScript's range; a range bound takes a valid Date, or null for an unbounded side",
     'the write',
   );
   assert(

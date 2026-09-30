@@ -11,4 +11,6 @@ export {
   type MigrationOptions,
   type MigrationStatus,
   migrationStatus,
+  subscriptionSetup,
+  type SubscriptionSetupOptions,
 } from './cli/migrate/api.ts';

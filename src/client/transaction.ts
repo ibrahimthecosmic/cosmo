@@ -6,7 +6,7 @@
 // member query individually honors the single-statement contract.
 import type { Sql } from 'postgres';
 import { adoptQueryPromise } from './query-promise.ts';
-import type { SelfWriteContext, SelfWriteImages } from './execute.ts';
+import type { Ended, SelfWriteContext, SelfWriteImages } from './execute.ts';
 import { nearestName, showValue } from './context.ts';
 import { ConcurrencyError, CosmoError, mapError } from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
@@ -351,7 +351,11 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
 }
 
 /** A transaction scope's end, shared with the clients built on it (B126). */
-type Ended = { reason?: 'committed' | 'rolled back' };
+
+/** The manual transactions a client holds open (B188), each as the `Error`
+ * whose stack says where it was opened: `$disconnect` waits for every one,
+ * and names them when the wait runs long. */
+export type OpenTransactions = Set<Error>;
 
 function quoteIdent(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
@@ -375,6 +379,7 @@ export function makeTransaction(
   ) => Rec,
   selfWrite: SelfWriteContext | undefined,
   counters: Counters,
+  open: OpenTransactions,
 ): (first?: unknown, second?: unknown) => Promise<unknown> {
   /** `sql.begin` with its own failures mapped (specs/errors.md "Where
    * mapping happens"): a serialization failure raised at COMMIT reaches the
@@ -453,7 +458,10 @@ export function makeTransaction(
     scope.flush();
     return result;
   };
-  return async (first?: unknown, second?: unknown) => {
+  const transaction = async (
+    first?: unknown,
+    second?: unknown,
+  ): Promise<unknown> => {
     if (typeof first === 'function') {
       const options = checkOptions(second, 'callback');
       const fn = first as (client: Rec) => Promise<unknown>;
@@ -511,6 +519,11 @@ export function makeTransaction(
         }) — the callback form is $transaction(fn, options), callback first`,
       );
     }
+    // Where the caller opened it, for `$disconnect`'s report of one never
+    // committed or rolled back (B188). Taken here, before any await, so the
+    // trace starts at the caller; V8 renders it only when it is read.
+    const opened = new Error('opened');
+    Error.captureStackTrace(opened, transaction);
     return await manualTransaction(
       sql,
       schema,
@@ -518,8 +531,11 @@ export function makeTransaction(
       checkOptions(first, 'manual'),
       selfWrite,
       counters,
+      open,
+      opened,
     );
   };
+  return transaction;
 }
 
 async function manualTransaction(
@@ -534,6 +550,8 @@ async function manualTransaction(
   options: TransactionOptions | undefined,
   selfWrite: SelfWriteContext | undefined,
   counters: Counters,
+  open: OpenTransactions,
+  opened: Error,
 ): Promise<Rec> {
   const suffix = beginOptions(options);
   const timeouts = timeoutStatements(options);
@@ -569,6 +587,7 @@ async function manualTransaction(
     throw mapError(schema, error);
   }
   let savepoints = 0;
+  open.add(opened);
   const finish = async (command: string): Promise<void> => {
     try {
       await reserved.unsafe(command);
@@ -576,29 +595,59 @@ async function manualTransaction(
       throw mapError(schema, error);
     } finally {
       reserved.release();
+      open.delete(opened);
     }
   };
   const scope = transactionScope(selfWrite);
   const ended: Ended = {};
   const client = buildBase(reserved, scope.context, options?.signal, ended);
+  /** The first `$commit` / `$rollback`, settled or not: whatever arrives
+   * after it acts on a transaction that is over (B186). */
+  let ending: Promise<void> | undefined;
+  /** Refuse `what` on the ended transaction: its connection is back in the
+   * pool, and a statement sent through it would run in whichever session
+   * holds it now — a second ROLLBACK once rolled back another request's
+   * transaction. */
+  const dead = async (what: string): Promise<never> => {
+    await (ending as Promise<void>).catch(() => {});
+    throw new CosmoError(
+      `cosmo: ${what} on a $transaction that has already ${ended.reason} — the transaction is over and its connection back in the pool; open another $transaction (specs/transactions.md)`,
+    );
+  };
   // Ended whatever the command answers: either way the connection is
   // released. A failed COMMIT rolled back.
-  client.$commit = async () => {
-    try {
-      await finish('commit');
-    } catch (error) {
-      ended.reason = 'rolled back';
-      counters.transactions.failed++;
-      counters.transactions.commitErrors++;
-      throw error;
-    }
-    ended.reason = 'committed';
-    scope.flush();
+  client.$commit = (): Promise<void> => {
+    if (ending !== undefined) return dead('$commit');
+    ended.closing = true;
+    ending = (async () => {
+      try {
+        await finish('commit');
+      } catch (error) {
+        ended.reason = 'rolled back';
+        counters.transactions.failed++;
+        counters.transactions.commitErrors++;
+        throw error;
+      }
+      ended.reason = 'committed';
+      scope.flush();
+    })();
+    return ending;
   };
-  client.$rollback = () => {
+  // A transaction already rolled back — a second `$rollback`, or the
+  // documented `catch` after a COMMIT that failed — has nothing left to
+  // undo: it resolves, sending nothing. After a COMMIT that succeeded it is
+  // a caller's mistake, and says so.
+  client.$rollback = async (): Promise<void> => {
+    if (ending !== undefined) {
+      await ending.catch(() => {});
+      if (ended.reason === 'rolled back') return;
+      return dead('$rollback');
+    }
     ended.reason = 'rolled back';
+    ended.closing = true;
     counters.transactions.failed++;
-    return finish('rollback');
+    ending = finish('rollback');
+    return await ending;
   };
   // A supplied name lands in the SQL verbatim (quoted); omitted names are
   // generated (specs/transactions.md). Quoting keeps any string safe, so the
@@ -612,17 +661,24 @@ async function manualTransaction(
         }`,
       );
     }
+    if (ending !== undefined) return dead('$savepoint');
     const ident = quoteIdent(
       (name as string | undefined) ?? `cosmo_sp_${savepoints++}`,
     );
     await reserved.unsafe(`savepoint ${ident}`);
+    // A handle outlives nothing: after `$commit` / `$rollback` it is dead
+    // (specs/transactions.md), and now refuses instead of reaching the
+    // pooled connection.
+    const on = (command: string, what: string) => async () => {
+      if (ending !== undefined) return dead(what);
+      await reserved.unsafe(command);
+    };
     return {
-      release: async () => {
-        await reserved.unsafe(`release savepoint ${ident}`);
-      },
-      rollback: async () => {
-        await reserved.unsafe(`rollback to savepoint ${ident}`);
-      },
+      release: on(`release savepoint ${ident}`, "a savepoint's release()"),
+      rollback: on(
+        `rollback to savepoint ${ident}`,
+        "a savepoint's rollback()",
+      ),
     };
   };
   return client;

@@ -187,6 +187,23 @@ the first transaction is consumed and stays at its last value between
 transactions (an idle stream has no lag to report). The snapshot is a fresh
 object; mutating it changes nothing.
 
+### Server notices
+
+_Built 2026-09-30 (B187)._
+`createClient({ onNotice?: (notice: ServerNotice) =>
+void })` receives every
+`NOTICE` / `WARNING` the server sends on a pool cosmo builds from a URL (primary
+and replicas); `ServerNotice` is the driver's parsed message (`severity`,
+`code`, `message`, and the optional fields by name). The default prints one line
+on stderr, `cosmo: server <SEVERITY>: <message>`, the form
+`cosmo subscription-setup` prints. The driver's own default was `console.log` of
+the parsed object: nine lines on stdout, which broke a server's JSON log stream
+and was printed by the testing guide's own `drop database if
+exists`. A caller's
+`postgres()` instance is left alone (its `onnotice` is its own). Notices are not
+counted in `$metrics()` and do not reach `onQuery`: they are not statements, and
+a hook that wants them takes the option.
+
 ### Implementation shape
 
 One runner, `execute.ts#runStatement(core, op, statement)`, is the single place

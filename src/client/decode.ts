@@ -28,20 +28,46 @@ type RangeElement = (raw: string) => unknown;
  * ride, not the server's text: the text carries the session's offset, and
  * a value read from a `timestamptz` must bind exactly into a `timestamp`
  * too. */
-const MICROS = Symbol('cosmo.micros');
-
 interface Micros {
   digits: string;
   time: number;
 }
 
+/** A constructor that returns the object it is given: a subclass's
+ * private field is then installed on that object. */
+class Stamped {
+  constructor(date: Date) {
+    return date;
+  }
+}
+
+/** The carrier (B192): a private field stamped onto the `Date`. It was a
+ * symbol-keyed own property, which `console.log` / `util.inspect` printed
+ * after every timestamp and `node:assert`'s `deepStrictEqual` compared, so a
+ * read row never equalled a fixture `Date`. A private field is no property
+ * at all — outside `Object.keys`, JSON, `inspect`, every deep-equality and
+ * `structuredClone` — and costs what the property did
+ * (`bench/decode_bench.ts`), where a `WeakMap` entry or
+ * `Object.defineProperty` cost 0.3–0.5 µs a value. */
+class MicrosCarrier extends Stamped {
+  #micros: Micros;
+
+  constructor(date: Date, micros: Micros) {
+    super(date);
+    this.#micros = micros;
+  }
+
+  static of(date: Date): Micros | undefined {
+    return #micros in date
+      ? (date as unknown as MicrosCarrier).#micros
+      : undefined;
+  }
+}
+
 /** Attach `digits` (the fraction past its third digit) to a `Date` just
- * made. A plain property: `Object.defineProperty` cost half a microsecond a
- * value (`bench/decode_bench.ts`), more than the parse. Symbol-keyed, it is
- * outside `Object.keys`, JSON and `toISOString()`; Node's `deepStrictEqual`
- * compares it, as it would any own property. */
+ * made — never one that already carries some. */
 function carry(date: Date, digits: string): Date {
-  (date as { [MICROS]?: Micros })[MICROS] = { digits, time: date.getTime() };
+  new MicrosCarrier(date, { digits, time: date.getTime() });
   return date;
 }
 
@@ -55,8 +81,9 @@ function two(raw: string, at: number): number {
 /** Four hundred Gregorian years, which repeat the calendar exactly. */
 const CYCLE = 146_097 * 86_400_000;
 
-/** `Date.UTC`, for every year from 0: it reads a year below 100 as 19xx, so
- * such a year is taken four hundred years on and brought back. */
+/** `Date.UTC`, for every year JavaScript holds: it reads a year from 0 to
+ * 99 as 19xx, so such a year is taken four hundred years on and brought
+ * back; a year before 0 (1 BC is year 0, B191) is set as given. */
 function utc(
   year: number,
   month: number,
@@ -66,9 +93,12 @@ function utc(
   second = 0,
   ms = 0,
 ): number {
-  return year < 100
-    ? Date.UTC(year + 400, month, day, hour, minute, second, ms) - CYCLE
-    : Date.UTC(year, month, day, hour, minute, second, ms);
+  if (year >= 100) return Date.UTC(year, month, day, hour, minute, second, ms);
+  if (year >= 0) {
+    return Date.UTC(year + 400, month, day, hour, minute, second, ms) - CYCLE;
+  }
+  return new Date(Date.UTC(2000, 0, 1, hour, minute, second, ms))
+    .setUTCFullYear(year, month, day);
 }
 
 /** The common timestamp texts, parsed by hand: `YYYY-MM-DD HH:MM:SS`, `T`
@@ -124,11 +154,54 @@ function stamp(raw: string, zoned: boolean): Date | undefined {
   return digits === '' ? date : carry(date, digits);
 }
 
+/** A date or timestamp text outside the four-digit years `stamp` and
+ * `dayText` read (B191): a year past 9999 (`12345-06-01`), or an era
+ * suffix (`0044-03-15 12:00:00+00 BC`, jsonb's `0044-03-15T12:00:00 BC`).
+ * Year `y` BC is astronomical year `1 - y`. `kind` says what the text may
+ * carry: a day has no time, a naive timestamp no offset, a zoned one needs
+ * one. Undefined for any other text; an instant past JavaScript's range is
+ * an Invalid Date. */
+const WIDE =
+  /^(\d{4,})-(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d):(\d\d)(?:\.(\d+))?)?(?:([+-])(\d\d)(?::(\d\d))?(?::(\d\d))?|(Z))?( BC)?$/;
+
+function wide(
+  raw: string,
+  kind: 'day' | 'naive' | 'zoned',
+): Date | undefined {
+  const m = WIDE.exec(raw);
+  if (m === null) return undefined;
+  const timed = m[4] !== undefined;
+  const zoned = m[8] !== undefined || m[12] !== undefined;
+  if (
+    kind === 'day' ? timed || zoned : !timed || zoned !== (kind === 'zoned')
+  ) {
+    return undefined;
+  }
+  const named = Number(m[1]);
+  const year = m[13] === undefined ? named : 1 - named;
+  const fraction = m[7] ?? '';
+  const ms = Number(fraction.slice(0, 3).padEnd(3, '0'));
+  const offset = m[8] === undefined ? 0 : (m[8] === '-' ? -1 : 1) *
+    (Number(m[9]) * 3600 + Number(m[10] ?? 0) * 60 + Number(m[11] ?? 0));
+  const time = utc(
+    year,
+    Number(m[2]) - 1,
+    Number(m[3]),
+    Number(m[4] ?? 0),
+    Number(m[5] ?? 0),
+    Number(m[6] ?? 0),
+    ms,
+  ) - offset * 1000;
+  const date = new Date(Math.abs(time) <= INFINITY_TIME ? time : NaN);
+  const micros = fraction.slice(3, 6).padEnd(3, '0');
+  return micros === '000' || Number.isNaN(time) ? date : carry(date, micros);
+}
+
 /** The sub-millisecond digits `date` was read with, while it still holds
  * the instant it was read as (`setTime`, or a `Date` the app built, has
  * none). */
 export function microsOf(date: Date): string | undefined {
-  const micros = (date as { [MICROS]?: Micros })[MICROS];
+  const micros = MicrosCarrier.of(date);
   return micros !== undefined && micros.time === date.getTime()
     ? micros.digits
     : undefined;
@@ -149,10 +222,8 @@ export function dateKey(date: Date): string {
  * clone, copy-on-share). `new Date(d)` and `structuredClone` drop them. */
 export function copyDate(date: Date): Date {
   const copy = new Date(date.getTime());
-  const micros = (date as { [MICROS]?: Micros })[MICROS];
-  if (micros !== undefined) {
-    (copy as { [MICROS]?: Micros })[MICROS] = micros;
-  }
+  const micros = MicrosCarrier.of(date);
+  if (micros !== undefined) new MicrosCarrier(copy, micros);
   return copy;
 }
 
@@ -166,7 +237,8 @@ export function copyDate(date: Date): Date {
 export const INFINITY_TIME = 8.64e15;
 
 /** `infinity` / `-infinity` as their `Date`, or undefined for any other
- * text. BC dates and years past 275760 still parse to an Invalid Date. */
+ * text. A year past 275760 or before 271822 BC still parses to an Invalid
+ * Date: JavaScript holds no such instant. */
 function infinite(raw: string): Date | undefined {
   if (raw === 'infinity') return new Date(INFINITY_TIME);
   if (raw === '-infinity') return new Date(-INFINITY_TIME);
@@ -177,7 +249,7 @@ function infinite(raw: string): Date | undefined {
  * needs the T separator and a full ±HH:MM offset, Postgres emits neither.
  * jsonb's ISO form (`…T…+02:00`) passes through unchanged. */
 export function timestampText(raw: string): Date {
-  return stamp(raw, true) ?? infinite(raw) ??
+  return stamp(raw, true) ?? infinite(raw) ?? wide(raw, 'zoned') ??
     new Date(raw.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00'));
 }
 
@@ -192,16 +264,17 @@ export function dayText(raw: string): Date {
     );
     if (!Number.isNaN(time)) return new Date(time);
   }
-  return infinite(raw) ?? new Date(raw);
+  return infinite(raw) ?? wide(raw, 'day') ?? new Date(NaN);
 }
 
 /** A `timestamp without time zone` value's text (`2024-01-01 00:00:00`, or
  * jsonb's `2024-01-01T00:00:00`) as the `Date` whose UTC wall clock it is —
  * the wall clock a write stores (specs/scalars.md "Naive timestamps").
  * ECMAScript would read a date-time without an offset as host-local time.
- * `infinity` and BC values stay an Invalid Date, as they always were. */
+ * `infinity` reads as its `Date` (B148), a BC or five-digit year through
+ * `wide` (B191). */
 export function naiveTimestamp(raw: string): Date {
-  return stamp(raw, false) ?? infinite(raw) ??
+  return stamp(raw, false) ?? infinite(raw) ?? wide(raw, 'naive') ??
     new Date(`${raw.replace(' ', 'T')}Z`);
 }
 
@@ -428,9 +501,10 @@ export function decoderFor(
     case 'date':
       // Every date-family value reads as text on both transports
       // (compile.ts#valueExpr; valueDecoder picks the parser by the
-      // column's type). Bare, the family is a `date` or an instant.
+      // column's type). Bare, the family is a `date` or an instant — a
+      // day has no time, so no colon (`0044-03-15 BC`, `12345-06-01`).
       return nullSafe((value) =>
-        (value as string).length === 10
+        (value as string).length === 10 || !(value as string).includes(':')
           ? dayText(value as string)
           : timestampText(value as string)
       );

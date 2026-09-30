@@ -113,11 +113,15 @@ test('naive ts: the native projection reads text and decodes it as UTC', () => {
     window: null,
   });
   // `infinity` is JavaScript's latest Date, `-infinity` its earliest (B148);
-  // a BC date is still an Invalid Date.
+  // a BC date is its astronomical year (B191).
   assertEq((edges.at as Date).getTime(), 8.64e15, 'infinity');
   assertEq((edges.atTz as Date).getTime(), -8.64e15, '-infinity');
   assertEq((edges.times as Date[])[0].getTime(), 8.64e15, 'in a list');
-  assert(Number.isNaN((edges.atMs as Date).getTime()), 'BC: Invalid Date');
+  assertEq(
+    (edges.atMs as Date).toISOString(),
+    '-002025-03-01T10:00:00.000Z',
+    'BC: 2026 BC is year -2025',
+  );
   const none = decodeRow(compiled.plan, {
     at: null,
     atMs: null,

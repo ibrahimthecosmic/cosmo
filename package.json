@@ -32,7 +32,7 @@
   },
   "packageManager": "pnpm@11.5.2",
   "dependencies": {
-    "postgres": "github:ibrahimthecosmic/postgres#v3.8.7",
+    "postgres": "github:ibrahimthecosmic/postgres#v3.8.8",
     "tseep": "^1.3.1",
     "typescript": "^5.9.0",
     "utility-types": "^3.11.0",

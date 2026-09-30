@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import postgres from 'postgres';
 import type { Fragment, ReservedSql, Sql } from 'postgres';
 import { ident, quoteIdent } from '../client/names.ts';
+import type { CosmoMetadata } from '../types/metadata.ts';
 import { CliError } from './config.ts';
 import { loadMetadata } from './metadata.ts';
 import {
@@ -15,6 +16,7 @@ import {
   interruption,
   type Interrupts,
   sessionLock,
+  unguarded,
 } from './session.ts';
 
 export interface SubscriptionSetupOptions {
@@ -39,6 +41,12 @@ export interface SubscriptionSetupOptions {
    * (specs/subscription-index.md "Tenant-key replica identity"). */
   tenantKey?: string;
   log: (line: string) => void;
+  /** The artifact itself, in place of `metadataPath` — the programmatic
+   * API's input (`cosmo/migrate`, B190). */
+  metadata?: CosmoMetadata;
+  /** SIGINT / SIGTERM cancel the statement in flight (B179): the CLI's
+   * behaviour. The programmatic API leaves its host's signals alone. */
+  signals?: boolean;
 }
 
 /** One reserved connection holds the publication's advisory lock for the
@@ -60,7 +68,9 @@ export async function subscriptionSetup(
   });
   // A CLI command, whether run on its own or as `migrate`'s hand-off:
   // SIGINT / SIGTERM cancel the statement in flight (B179).
-  const guard = guardSignals('subscription-setup', options.log, pool);
+  const guard = options.signals === true
+    ? guardSignals('subscription-setup', options.log, pool)
+    : unguarded;
   let sql: ReservedSql | undefined;
   try {
     if (options.dropSlot !== undefined) {
@@ -328,15 +338,13 @@ async function modelTables(
   sql: Sql,
   options: SubscriptionSetupOptions,
 ): Promise<TableRef[]> {
-  if (options.metadataPath === undefined) {
+  if (options.metadata === undefined && options.metadataPath === undefined) {
     throw new CliError(
       'cosmo subscription-setup: no metadata artifact configured — the publication covers the tables the models declare; run `cosmo generate` (set metadata in cosmo.json or pass --metadata), or pass --all-tables',
     );
   }
-  const metadata = await loadMetadata(
-    options.metadataPath,
-    'subscription-setup',
-  );
+  const metadata = options.metadata ??
+    await loadMetadata(options.metadataPath!, 'subscription-setup');
   const seen = new Set<string>();
   const wanted: TableRef[] = [];
   const add = (ref: TableRef) => {
@@ -354,7 +362,9 @@ async function modelTables(
   wanted.sort((a, b) => qualified(a).localeCompare(qualified(b)));
   if (wanted.length === 0) {
     throw new CliError(
-      `cosmo subscription-setup: ${options.metadataPath} declares no table-backed model — nothing to publish (pass --all-tables for a FOR ALL TABLES publication)`,
+      `cosmo subscription-setup: ${
+        options.metadataPath ?? 'the metadata artifact'
+      } declares no table-backed model — nothing to publish (pass --all-tables for a FOR ALL TABLES publication)`,
     );
   }
   const present = await sql<TableRef[]>`

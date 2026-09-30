@@ -832,7 +832,7 @@ export function rangeLiteral(value: unknown, at: Path = []): string {
       throw new CosmoError(
         `cosmo: \`${
           showPath([...at, side])
-        }\` is an Invalid Date — what cosmo reads for a date before 1 AD or past JavaScript's range; a range bound takes a valid Date, or null for an unbounded side`,
+        }\` is an Invalid Date — what cosmo reads for a date past JavaScript's range; a range bound takes a valid Date, or null for an unbounded side`,
       );
     }
   }

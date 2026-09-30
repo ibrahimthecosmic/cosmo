@@ -296,9 +296,16 @@ value cosmo reads or writes. Writes already do this. Reads change:
   build greps for `decode === 'date'` and checks each site.
 - `infinity` and `-infinity` decode to `new Date(±8.64e15)`, JavaScript's
   extremes, on every date family and both transports, and bind back as
-  `infinity` (B148, `docs/typing.md` "infinity"). BC values and years past
-  275760 still decode to an Invalid Date, which intake refuses by name, on a
-  range bound too.
+  `infinity` (B148, `docs/typing.md` "infinity").
+- **Every year JavaScript holds** (B191), on every date family, both transports
+  and in ranges and lists: a BC value decodes to astronomical year `1 - y`
+  (`0044-03-15 BC` is year -43), a year past 9999 through the same UTC
+  arithmetic as a four-digit one, never the host's zone. A bound `Date` before
+  year 1 renders with Postgres's era suffix (`0044-03-15 12:00:00 BC`), one past
+  9999 unpadded and without ISO's `+`. Only an instant outside JavaScript's
+  range (before 271822 BC, after 275760) decodes to an Invalid Date, which
+  intake refuses by name, on a range bound too; a `Date` Postgres cannot store
+  (before 4713 BC) is the server's refusal.
 
 **What stays on the host's parser, and why that is sound.** The replication
 stream (and a relay's matching) parses naive values with the instance's parsers,

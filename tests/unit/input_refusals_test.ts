@@ -218,7 +218,7 @@ test('refusals: a value the driver cannot bind for the column (B136)', () => {
   // message was "expects a Date or a date string, got a Date".
   assertThrowsMessage(
     () => where('user', { createdAt: { gt: new Date('nope') } }),
-    "`where.createdAt.gt` expects a valid Date (an Invalid Date is what cosmo reads for a date before 1 AD or past JavaScript's range), got an Invalid Date",
+    "`where.createdAt.gt` expects a valid Date (an Invalid Date is what cosmo reads for a date past JavaScript's range), got an Invalid Date",
     'an invalid Date',
   );
   for (
