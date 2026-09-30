@@ -186,6 +186,12 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   private retained:
     | { raw: Rec; keys: Rec[]; index: Map<string, number> }
     | undefined;
+  /** The lifetime signal and its abort listener, removed by `destroy()`:
+   * left on a long-lived signal, it kept every subscription ever made on it
+   * alive (B172). */
+  private lifetime:
+    | { signal: AbortSignal; onAbort: () => void }
+    | undefined;
 
   constructor(live: LiveContext, model: RuntimeModel, query: Rec) {
     super();
@@ -263,7 +269,9 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     if (signal !== undefined) {
       if (signal.aborted) this.destroy();
       else {
-        signal.addEventListener('abort', () => this.destroy(), { once: true });
+        const onAbort = () => this.destroy();
+        this.lifetime = { signal, onAbort };
+        signal.addEventListener('abort', onAbort, { once: true });
       }
     }
     return this;
@@ -1011,6 +1019,8 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    // A no-op when the abort itself is what destroys.
+    this.lifetime?.signal.removeEventListener('abort', this.lifetime.onAbort);
     this.live.subscriptions.delete(this);
     this.live.engine.unregister(this);
     this.live.shares.leave(this.group, this.id);

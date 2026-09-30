@@ -406,6 +406,113 @@ test('read cache', async (t) => {
           }
         });
 
+        // Readers of one flight each answer to their own signal (B170): the
+        // statement used to run under the first reader's, so its abort
+        // rejected everyone, and a joiner's own abort was never heard.
+        await t.step(
+          'each reader of a shared flight answers to its own signal',
+          async () => {
+            /** Hold every read of `articles` behind a lock for `ms`; the
+             * promise it hands back settles at the release. (Wrapped: an
+             * async function returning a promise would wait for it.) */
+            const locked = async (ms: number) => {
+              const holder = await admin.reserve();
+              await holder`begin`;
+              await holder`lock table articles in access exclusive mode`;
+              return [(async () => {
+                await sleep(ms);
+                await holder`commit`;
+                holder.release();
+              })()];
+            };
+            /** When a read settled, and how. */
+            const timed = (read: Promise<unknown>) => {
+              const started = performance.now();
+              return read.then(
+                (rows) => ({ rows, ms: performance.now() - started }),
+                (error) => ({ error, ms: performance.now() - started }),
+              ) as Promise<Loose>;
+            };
+            const read = (signal?: AbortSignal) =>
+              Promise.resolve(
+                client.article.findMany({ where: { id: 1 }, signal }),
+              );
+
+            client.$cache.clear();
+            let [released] = await locked(600);
+            const left = new Error('the leader left');
+            const leader = new AbortController();
+            const a = timed(read(leader.signal));
+            await sleep(20);
+            const b = timed(read());
+            setTimeout(() => leader.abort(left), 100);
+            const [gone, stayed] = await Promise.all([a, b]);
+            await released;
+            assert(
+              gone.error === left,
+              `the leader: its reason (${gone.error})`,
+            );
+            assert(
+              stayed.rows?.length === 1,
+              `the joiner still gets its rows (${stayed.error})`,
+            );
+
+            client.$cache.clear();
+            [released] = await locked(600);
+            const joiner = new AbortController();
+            const c = timed(read());
+            await sleep(20);
+            const d = timed(read(joiner.signal));
+            const e = timed(read(AbortSignal.abort(new Error('pre'))));
+            setTimeout(() => joiner.abort(new Error('the joiner left')), 100);
+            const [kept, withdrew, never] = await Promise.all([c, d, e]);
+            await released;
+            assert(kept.rows?.length === 1, 'the leader gets its rows');
+            assert(
+              withdrew.error?.message === 'the joiner left' &&
+                withdrew.ms < 500,
+              `the joiner left at its own abort (${
+                Math.round(withdrew.ms)
+              } ms)`,
+            );
+            assert(
+              never.error?.message === 'pre' && never.ms < 100,
+              'a pre-aborted joiner rejects at once',
+            );
+
+            // Every reader gone: the statement is cancelled, and the key is
+            // free for the next read, which gets a flight of its own.
+            client.$cache.clear();
+            [released] = await locked(600);
+            const first = new AbortController();
+            const second = new AbortController();
+            const f = timed(read(first.signal));
+            await sleep(20);
+            const g = timed(read(second.signal));
+            setTimeout(() => {
+              first.abort(new Error('first'));
+              second.abort(new Error('second'));
+            }, 100);
+            await Promise.all([f, g]);
+            const waiting = async () =>
+              Number(
+                (await admin`
+                  select count(*)::int as n from pg_stat_activity
+                  where wait_event_type = 'Lock' and query like '%articles%'
+                `)[0].n,
+              );
+            let n = await waiting();
+            for (let i = 0; i < 40 && n > 0; i++) {
+              await sleep(10);
+              n = await waiting();
+            }
+            assert(n === 0, 'the abandoned statement was cancelled');
+            const next = await timed(read());
+            await released;
+            assert(next.rows?.length === 1, `a fresh flight (${next.error})`);
+          },
+        );
+
         await t.step(
           "a model's own maxBytes refuses its entries, and only its",
           async () => {

@@ -54,6 +54,13 @@ export interface RowStream<R> extends AsyncIterable<R> {
   toSQL(): CompiledSql;
 }
 
+/** A result row as its own keys (B175): what an editor's hover and an
+ * error message print. Without it the row read as the alias chain that built
+ * it — `UnwrapModel<Omit<ScalarPart<ResolveMembers<Models, Author>>, …>>` —
+ * and never showed a column. Distributes, so a discriminated row stays a
+ * union of its arms. */
+type Flat<T> = T extends unknown ? { [K in keyof T]: T[K] } : never;
+
 // The default (no `select`) row shape: every scalar column except `Custom<T>`
 // ones — computed / externally-sourced columns are opt-in via explicit
 // `select`, so a plain read never implies the external round-trip — TsVector
@@ -61,13 +68,15 @@ export interface RowStream<R> extends AsyncIterable<R> {
 // (specs/full-text-search.md), and `Hidden<T>` ones, which a read reaches
 // only by naming them (specs/hidden-columns.md). Every surface built on the
 // default row inherits all three exclusions.
-type DefaultResult<Model> = UnwrapModel<
-  Omit<
-    ScalarPart<Model>,
-    | CustomKey<Model>
-    | CustomSqlKey<Model>
-    | TsVectorKey<Model>
-    | HiddenKey<Model>
+type DefaultResult<Model> = Flat<
+  UnwrapModel<
+    Omit<
+      ScalarPart<Model>,
+      | CustomKey<Model>
+      | CustomSqlKey<Model>
+      | TsVectorKey<Model>
+      | HiddenKey<Model>
+    >
   >
 >;
 
@@ -237,7 +246,7 @@ export type Result<
   _Combined = _Include extends Include<Model>
     ? _Omitted & IncludeResult<Model, NonUndefined<_Include>>
     : _Omitted,
-> = CorrelateDiscriminator<Model, _Combined, _Select, _Include>;
+> = Flat<CorrelateDiscriminator<Model, _Combined, _Select, _Include>>;
 
 // Live-query emissions (specs/subscriptions.md emit contract): every `data`
 // carries the FULL result of a fresh run of the compiled statement — never a
@@ -423,9 +432,10 @@ export type AggregateResult<
 export type GroupByResult<
   Model,
   Query extends { by: readonly (keyof Model)[] },
-> =
+> = Flat<
   & AggregateResult<Model, Query, true>
   & {
     [Key in Query['by'][number]]: Key extends keyof Model ? Unwrap<Model[Key]>
       : never;
-  };
+  }
+>;

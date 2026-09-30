@@ -798,7 +798,7 @@ test('client options: an instance of upstream postgres is refused by name (B163)
   // Upstream's instance: a function with options, none of the fork's.
   const upstream = Object.assign(() => {}, { options: { host: ['h'] } });
   const message =
-    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install the fork (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.5)";
+    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.6) and build the instance from it, or hand createClient the connection URL";
   assertThrowsMessage(
     () => createClient({ connection: upstream, metadata: METADATA } as never),
     `cosmo: createClient: \`connection\` ${message}`,
@@ -813,6 +813,22 @@ test('client options: an instance of upstream postgres is refused by name (B163)
     `cosmo: createClient: \`connection.replicas[1]\` ${message}`,
     'a replica',
   );
+});
+
+test('client options: an instance of the fork before v3.8.6 is refused (B169)', () => {
+  // The fork's options, but queries without `cancellable()`.
+  const older = Object.assign(() => {}, {
+    options: { subscribe_raw: false },
+    unsafe: () => ({}),
+  });
+  assertThrowsMessage(
+    () => createClient({ connection: older, metadata: METADATA } as never),
+    "cosmo: createClient: `connection` is a postgres() instance from a release of cosmo's driver fork before v3.8.6 — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.6) and build the instance from it, or hand createClient the connection URL",
+    'the connection',
+  );
+  // The installed fork passes, and building its probe query sent nothing.
+  const current = postgres('postgres://unit:unit@127.0.0.1:1/unit');
+  createClient({ connection: current, metadata: METADATA });
 });
 
 test('client: a model the artifact lacks says what to do (B162)', async () => {

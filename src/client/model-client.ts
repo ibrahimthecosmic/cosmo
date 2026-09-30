@@ -614,8 +614,11 @@ export function buildModelClient(
         key,
         ttl,
         () => registrations(query, read.footprint),
-        () => runStatement<Rec[]>(core, op(verb), read.statement, signal),
+        // The shared statement runs under the flight's signal, never this
+        // caller's: another reader's abort must not reject this one (B170).
+        (flight) => runStatement<Rec[]>(core, op(verb), read.statement, flight),
         model.key,
+        signal,
       );
       return await shape(raw, read as unknown as B);
     })();

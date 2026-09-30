@@ -206,6 +206,15 @@ every reader that joined it and admits nothing; the shared promise carries its
 own handler, so a failing read nobody joined is the caller's error alone, never
 an unhandled rejection.
 
+The statement runs under the flight's own signal, never a reader's (B170). Each
+reader waits with its own `signal` (`cancellation.md`): its abort rejects that
+reader, with its reason, and nobody else. A reader whose signal is already
+aborted rejects at once, a hit included. When the last reader leaves, the flight
+is abandoned: its statement is cancelled, its key is free at once for the next
+read, which starts a flight of its own, and whatever the abandoned statement
+returns late is not admitted. A reader without a signal never leaves, so its
+flight always runs to the end.
+
 ### Self-writes
 
 A mutation through this client marks at commit through the M8 path

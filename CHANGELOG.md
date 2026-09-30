@@ -4,7 +4,9 @@
 
 The fifth assessment's findings (B152–B168): following the docs from zero,
 database text that cosmo turns into code, request-shaped input, and schemas of
-hundreds of tables.
+hundreds of tables. Then the sixth's (B169–B175): cancellation under load, the
+type errors a user reads, and the runtime at 1,000 tables. These need the driver
+fork's v3.8.6.
 
 **Upgrading:** re-run `cosmo pull` and `cosmo generate`. Base files quote
 differently where a name or label holds a quote, backslash or line break. A few
@@ -12,6 +14,33 @@ things that used to fail silently or late now fail early (see Breaking).
 
 ### Fixed
 
+- **Deadlines on a busy pool** (B169). With every connection busy, a query given
+  `AbortSignal.timeout(300)` was pipelined behind a running statement, and the
+  abort could not reach it: a fast read resolved seconds past its deadline, and
+  a queued write could commit. A signalled statement now waits in the pool
+  queue, where an abort removes it (fork v3.8.6). `$transaction` in all three
+  forms also rejects at the deadline while it waits for a connection.
+- **One reader's abort rejected another** (B170). With `cache.reads` on, two
+  identical reads in flight shared the first one's signal: its abort rejected
+  both, and the second one's own abort was ignored. Each reader now answers to
+  its own signal, and the shared statement is cancelled only when all have left.
+- **A shutdown that never exits** (B171). `$disconnect()` with more reads in
+  flight than the pool has connections resolved with one connection still open
+  (fork v3.8.6).
+- **A long-lived signal kept every subscription** (B172). A subscription
+  destroyed by hand left its abort listener on the signal it was given.
+- **Subscribing at 1,000 tables** (B173). The publication check each new
+  subscription runs scanned the whole publication: 3 ms per subscription at
+  1,000 tables. It is keyed by table now, and shared while in flight; 500
+  subscriptions reach their first `data` in 185 ms instead of 1,155 ms.
+- **Type errors that give no reason** (B174). A non-unique `update` `where`,
+  `ifVersion` or `withDeleted` on a model without the column, and a generated or
+  Custom column in `data` said "not assignable to type 'undefined'" or "unknown
+  query key". Each now says why. A wrong value on a number column no longer
+  spells out the column-reference types.
+- **Hover shows the columns** (B175). A `findMany`, `findOne`, `create`,
+  `include`, `omit` or `groupBy` result hovered as the types that built it
+  (`UnwrapModel<Omit<ScalarPart<…>>>`); it now shows the row's own fields.
 - **Generated code from hostile names** (B152, B157). Database text inside a
   generated string literal is escaped properly: an enum label with `\`, a
   trailing `\` or a line break, and a quote in a table, schema, constraint or FK
@@ -83,7 +112,8 @@ things that used to fail silently or late now fail early (see Breaking).
   row matched under `NOT` (B161). Now it is a type error, and a `CosmoError` in
   plain JS.
 - `createClient` refuses a `postgres()` instance built from upstream `postgres`
-  (B163); build it from the fork.
+  (B163); build it from the fork. It also refuses one from a fork release before
+  v3.8.6 (B169), whose queries cannot be kept off a busy pipeline.
 - `subscription-setup` exits 1 on a server whose `wal_level` is not `logical`
   (B153).
 - The new request caps (B159) refuse queries that were accepted before: an

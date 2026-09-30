@@ -306,6 +306,34 @@ export function retryPlan(knob: true | RetryOptions | undefined): Retry {
   };
 }
 
+/** Settle with `pending`, or reject with the signal's reason if it aborts
+ * before `entered()` holds (B169). That is the wait for a connection: on a
+ * saturated pool `sql.begin` and `sql.reserve` queue with no signal of their
+ * own, and "control statements are never cancelled" is about BEGIN on the
+ * wire, not the wait before it. Once the body runs, its statements' own
+ * cancellation takes over, and a late success resolves. What `pending` does
+ * after an early rejection is the caller's to clean up. */
+function untilEntered<R>(
+  pending: Promise<R>,
+  signal: AbortSignal | undefined,
+  entered: () => boolean,
+): Promise<R> {
+  if (signal === undefined) return pending;
+  return new Promise<R>((resolve, reject) => {
+    const onAbort = () => {
+      if (!entered()) reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    pending.then((value) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }, (error) => {
+      signal.removeEventListener('abort', onAbort);
+      reject(error);
+    });
+  });
+}
+
 /** Wait `ms`, or reject with the signal's reason if it aborts first
  * (specs/transactions.md edge cases: the timer is cleared). */
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -364,23 +392,34 @@ export function makeTransaction(
     const timeouts = timeoutStatements(options);
     // Checked before BEGIN: a doomed transaction stays off the wire, and
     // control statements are never cancelled (specs/cancellation.md).
-    options?.signal?.throwIfAborted();
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     let fromBody: unknown;
     let threw = false;
+    let entered = false;
     counters.transactions.count++;
     try {
-      return await sql.begin(suffix, async (tx) => {
-        try {
-          for (const statement of timeouts) {
-            await (tx as unknown as Sql).unsafe(statement);
+      return await untilEntered(
+        sql.begin(suffix, async (tx) => {
+          entered = true;
+          try {
+            // The caller gave up while BEGIN waited for a connection, and has
+            // its rejection already: none of the body runs, and the throw
+            // rolls the empty transaction back.
+            signal?.throwIfAborted();
+            for (const statement of timeouts) {
+              await (tx as unknown as Sql).unsafe(statement);
+            }
+            return await body(tx as unknown as Sql);
+          } catch (error) {
+            fromBody = error;
+            threw = true;
+            throw error;
           }
-          return await body(tx as unknown as Sql);
-        } catch (error) {
-          fromBody = error;
-          threw = true;
-          throw error;
-        }
-      }) as R;
+        }) as Promise<R>,
+        signal,
+        () => entered,
+      );
     } catch (error) {
       throw threw && error === fromBody ? error : mapError(schema, error);
     }
@@ -492,8 +531,18 @@ async function manualTransaction(
 ): Promise<Rec> {
   const suffix = beginOptions(options);
   const timeouts = timeoutStatements(options);
-  options?.signal?.throwIfAborted();
-  const reserved = await sql.reserve();
+  const signal = options?.signal;
+  signal?.throwIfAborted();
+  const reserving = sql.reserve();
+  let reserved: Awaited<typeof reserving>;
+  try {
+    reserved = await untilEntered(reserving, signal, () => false);
+  } catch (error) {
+    // Aborted while the pool had no connection to spare (B169): the one it
+    // hands over later goes straight back.
+    reserving.then((late) => late.release(), () => {});
+    throw error;
+  }
   counters.transactions.count++;
   let begun = false;
   try {

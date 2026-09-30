@@ -41,6 +41,7 @@ import type {
   PGScalar,
   PKeyKey,
   RangeTag,
+  Refused,
   RelationKey,
   RelationPart,
   Scalar,
@@ -360,6 +361,10 @@ export type MinMaxFields<Model, Value = true> = Omit<
 // `select` is mutually exclusive with `include`/`omit` (as in Prisma):
 // either pick fields explicitly with `select`, or take the default selection and
 // adjust it with `include` (relations) and/or `omit` (scalars) — never both.
+// These three stay `never`-blocked, unlike the reasoned refusals elsewhere
+// (B174): the checker picks the member to report against by the `undefined`
+// they leave, and a reason in their place made five other messages worse —
+// a misspelled include key was reported against the select branch too.
 export type SelectOmitInclude<Model> =
   | { select?: Select<Model>; include?: never; omit?: never }
   | {
@@ -536,18 +541,31 @@ type EmbedScope<Target, Parent> = {
 /** One key's arm of a reference: `never` without a row to start from or a
  * path reaching the class. The other two keys are blocked, so a reference
  * carries exactly one. */
-type RefArm<Key extends RefKeyName, Model, C> = [Model] extends [never] ? never
-  : RefPath<Model, C> extends infer Path ? [Path] extends [never] ? never
-    : { [K in Key]: Path } & { [K in Exclude<RefKeyName, Key>]?: never }
-  : never;
+type RefArm<Key extends RefKeyName, Model, C, Eq extends boolean> =
+  [Model] extends [never] ? never
+    : RefPath<Model, C> extends infer Path ? [Path] extends [never] ? never
+      : Eq extends true ? RefEqOperand<Key, Path>
+      : RefOperand<Key, Path>
+    : never;
+/** Named so that an error prints `RefOperand<"$ref", "id">`, not the
+ * intersection spelled out at every column the message lists (B174). The
+ * equality shorthand's operand is its own name for the same reason: an
+ * intersection with `{ nullsEqual }` outside the alias spelled it out again. */
+type RefOperand<Key extends RefKeyName, Path> =
+  & { [K in Key]: Path }
+  & { [K in Exclude<RefKeyName, Key>]?: never };
+type RefEqOperand<Key extends RefKeyName, Path> =
+  & { [K in Key]: Path }
+  & { [K in Exclude<RefKeyName, Key>]?: never }
+  & { nullsEqual?: boolean };
 type RefKeyName = '$ref' | '$outer' | '$root';
 
 /** A reference operand of class `C` in scope `S`; `never` when no path
  * reaches that class from any row, so the operand does not appear at all. */
-export type ColumnRef<S extends RefScope, C> =
-  | RefArm<'$ref', S['self'], C>
-  | RefArm<'$outer', S['outer'], C>
-  | RefArm<'$root', S['root'], C>;
+export type ColumnRef<S extends RefScope, C, Eq extends boolean = false> =
+  | RefArm<'$ref', S['self'], C, Eq>
+  | RefArm<'$outer', S['outer'], C, Eq>
+  | RefArm<'$root', S['root'], C, Eq>;
 
 /** A grouped row's scope (`having`): no row of its own to hop from or
  * around it — `$ref` names a `by` column or an aggregate of its rows. */
@@ -595,11 +613,14 @@ type Kit<S extends RefScope, C> = [S] extends [never] ? NoRefs
       eq: GroupRef<M, By, C> & { nullsEqual?: boolean };
       list: GroupRef<M, By, `list:${C & string}`>;
     }
-  : {
-    value: ColumnRef<S, C>;
-    eq: ColumnRef<S, C> & { nullsEqual?: boolean };
-    list: ColumnRef<S, `list:${C & string}`>;
-  };
+  : ColumnKit<S, C>;
+
+/** Named for the error text, like `RefOperand`. */
+type ColumnKit<S extends RefScope, C> = {
+  value: ColumnRef<S, C>;
+  eq: ColumnRef<S, C, true>;
+  list: ColumnRef<S, `list:${C & string}`>;
+};
 
 // ---------------------- Filter -------------------------
 
@@ -758,7 +779,11 @@ export type WhereCondition<
 // excess-property freshness (same caveat as CreateQuery.skipDuplicates).
 type UniqueBranch<Model, Keys extends keyof Model> =
   & { [Key in Keys]-?: NonNullable<Unwrap<Model[Key]>> }
-  & { [Key in Exclude<keyof Model, Keys>]?: never };
+  & { [Key in Exclude<keyof Model, Keys>]?: NotInUniqueWhere };
+
+type NotInUniqueWhere = Refused<
+  'not in this unique where: it names one unique selector (the primary key, a unique column or a whole unique group) and nothing else'
+>;
 
 // The primary-key branch of UniqueWhere on its own: the row identity a live
 // delta names a departed row by (specs/subscriptions.md "Delta emissions").
@@ -866,7 +891,9 @@ export type PrunedWhere<Model> = {
 // the flag is `never`-blocked, so even `pruned: false` is rejected rather
 // than silently no-oping on the wrong model.
 export type PartitionPruning<Model> = [PartitionKeyKey<Model>] extends [never]
-  ? { pruned?: never }
+  ? {
+    pruned?: Refused<'pruned needs a partitioned model, and this one is not'>;
+  }
   : { pruned?: false } | { pruned: true; where: PrunedWhere<Model> };
 
 // ---------------------- Soft delete (specs/soft-delete.md) ----------------
@@ -875,15 +902,20 @@ export type PartitionPruning<Model> = [PartitionKeyKey<Model>] extends [never]
 // mutually-exclusive flags override per query. Never-blocked on untagged
 // models, following the `pruned` precedent.
 export type DeletedFilter<Model> = [DeletedAtKey<Model>] extends [never]
-  ? { withDeleted?: never; onlyDeleted?: never }
+  ? { withDeleted?: NoSoftDelete; onlyDeleted?: NoSoftDelete }
   :
-    | { withDeleted?: true; onlyDeleted?: never }
-    | { withDeleted?: never; onlyDeleted?: true };
+    | { withDeleted?: true; onlyDeleted?: DeletedExclusive }
+    | { withDeleted?: DeletedExclusive; onlyDeleted?: true };
+
+type NoSoftDelete = Refused<
+  'withDeleted, onlyDeleted and force need a DeletedAt (soft-delete) column, and this model has none'
+>;
+type DeletedExclusive = Refused<'withDeleted and onlyDeleted are exclusive'>;
 
 // `force: true` turns a (default-soft) delete into a hard DELETE on tagged
 // models; untagged models hard-delete unconditionally and reject the flag.
 export type HardDelete<Model> = [DeletedAtKey<Model>] extends [never]
-  ? { force?: never }
+  ? { force?: NoSoftDelete }
   : { force?: true };
 
 // ---------------------- Sort -------------------------
@@ -1072,6 +1104,29 @@ type ChildCreate<Ref, Drop extends PropertyKey, R, Owner> = R extends {
   : never
   : CreatePayload<Omit<Ref, Drop>>;
 
+// The columns a payload leaves out, each refused with why (B174). Left out
+// alone, `Strict` called them "unknown query key" — a real column, only not
+// a writable one.
+type Unwritable<Model> = {
+  [
+    Key in
+      | CustomKey<Model>
+      | CustomSqlKey<Model>
+      | DeletedAtKey<Model>
+      | GeneratedKey<Model>
+      | TsVectorKey<Model>
+      | UpdatedAtKey<Model>
+      | VersionKey<Model>
+  ]?: Key extends CustomKey<Model> | CustomSqlKey<Model> ? Refused<
+      'not writable: a Custom column is computed when read, never stored'
+    >
+    : Key extends DeletedAtKey<Model>
+      ? Refused<'not writable: delete and restore set the soft-delete column'>
+    : Key extends UpdatedAtKey<Model> | VersionKey<Model>
+      ? Refused<'not writable: cosmo sets this column on every write'>
+    : Refused<'not writable: Postgres computes this column'>;
+};
+
 export type CreatePayload<
   Model,
   _RelPart = RelationPart<Model>,
@@ -1110,6 +1165,7 @@ export type CreatePayload<
     >
   >
   & Partial<UnwrapModel<FKeyPart<Model>>>
+  & Unwritable<Model>
   & {
     [Key in keyof _RelPart]?: _RelPart[Key] extends infer X | undefined
       ? X extends
@@ -1306,6 +1362,7 @@ export type UpdatePayload<
     >
   >,
 > =
+  & Unwritable<Model>
   & {
     // Structured-family update ops (specs/mutation-payloads.md): lists get
     // push/remove/set, Json gets shape-derived jsonb_set patches. These

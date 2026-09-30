@@ -180,7 +180,20 @@ keeps one cache entry per shape whether the caller passes a signal or not.
   statement, and `statements.count` means statements cosmo dispatched.
 - **An abort while the pool is saturated**: the statement is dequeued, never
   sent. This is the case a client-side-only timeout cannot fix at all, and the
-  one that matters most under load.
+  one that matters most under load. It holds because a statement under a signal
+  is marked `cancellable()` (driver fork v3.8.6): the driver no longer pipelines
+  it onto a busy connection, where it would be on the wire but not running, and
+  a cancel could only mark it — the CancelRequest went out once the statement
+  ahead of it had finished, so a fast query resolved past its deadline and a
+  queued write could commit (B169). It waits in the pool queue instead, which
+  costs a signalled statement the pipelining an unsignalled one still gets. The
+  transaction forms wait for a connection before BEGIN (`sql.begin`,
+  `sql.reserve`), with no signal of their own: cosmo races that wait against the
+  transaction's signal and rejects with its reason at the abort. A connection
+  handed over after that goes straight back — the callback never runs and the
+  empty transaction rolls back, and the manual form releases what it reserved.
+  "Control statements are never cancelled" is about BEGIN on the wire, not the
+  wait before it.
 - **A cancel that arrives after the statement's own failure** is a no-op; the
   `CancelRequest` connection is opened only while the query is active.
 - **`57014` from anything but our own cancel** — a role-level
@@ -199,7 +212,11 @@ keeps one cache entry per shape whether the caller passes a signal or not.
   caller still holds.
 - **The same signal on many queries** is the normal case (one per request); each
   registers and removes its own listener, so nothing accumulates on a long-lived
-  signal.
+  signal. A subscription's listener goes when it is destroyed, by hand or by the
+  abort (B172).
+- **Reads sharing one read-cache flight** (`read-cache.md` "Single flight") each
+  answer to their own signal: one reader's abort rejects that reader only, and
+  the shared statement is cancelled when every reader has left (B170).
 - **`AbortSignal.any` with a transaction signal** produces a signal per
   statement; it is garbage as soon as the statement settles.
 

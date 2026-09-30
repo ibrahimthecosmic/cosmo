@@ -79,7 +79,7 @@ PgBouncer. Also round five's list: the i18n/custom-column/soft-delete/Hidden
 guides on a fresh schema, hostile names in translation tables, views and
 partitions, and tsserver past 50 tables.
 
-### B169 — on a busy pool a signal does not bound the wait: a 300 ms deadline settles after the statement ahead of it, and a `$transaction` waits for a free connection
+### B169 — on a busy pool a signal does not bound the wait: a 300 ms deadline settles after the statement ahead of it, and a `$transaction` waits for a free connection (landed 2026-09-30)
 
 - **What a user hits:** `docs/cancellation.md` promises "Deadlines come free"
   and `specs/cancellation.md` says "an abort while the pool is saturated: the
@@ -121,8 +121,22 @@ partitions, and tsserver past 50 tables.
   and state in the spec what a pipelined query costs when the option is off.
 - **Repro:** `probe/round6/cancel/c4.ts` (bare driver, cold vs warm), `c5.ts` /
   `c5.node.ts` (pool of 3), `c6.ts tx`.
+- **Built 2026-09-30.** Fork v3.8.6 (`0ee2a42`, tag `v3.8.6`, local until
+  pushed) adds `query.cancellable()` (option `cancellable`): the pool never
+  pipelines such a query onto a busy connection, and `onopen` never writes one
+  behind another. `execute.ts#awaitStatement` / `runCursor` mark every statement
+  under a signal. `transaction.ts#untilEntered` races `sql.begin` /
+  `sql.reserve` against the signal until the body starts; a late connection runs
+  a body that throws the reason at once (rollback), or is released.
+  `createClient` refuses a hand-built instance from an older fork (the probe
+  query is built, never sent). Pinned: `cancel_test.ts` "on a warm, saturated
+  pool a deadline holds" (pool of 1, a warmed holder — a first run describes
+  first and parks the connection as full, which hid the bug), fails without
+  either half; fork test "A cancellable query waits off a busy pipeline";
+  `client_options_test.ts` for the refusal. Cost: a signalled statement gives up
+  pipelining.
 
-### B170 — the read cache's single flight runs under the first caller's signal: another request's abort rejects a read that never asked to be cancelled
+### B170 — the read cache's single flight runs under the first caller's signal: another request's abort rejects a read that never asked to be cancelled (landed 2026-09-30)
 
 - **What a user hits:** with `cache.reads` on, two identical reads in flight
   share one statement. Its reads were held with a table lock for 1 s:
@@ -145,8 +159,17 @@ partitions, and tsserver past 50 tables.
   fails with an abort admits nothing, as today. Pin all three rows above in the
   read-cache e2e.
 - **Repro:** `probe/round6/cancel/c7.ts`.
+- **Built 2026-09-30.** `read-cache.ts`: a flight has a waiter count and its own
+  `AbortController`; `exec` gets the flight's signal. Each reader (the leader
+  too) waits through `wait()` with its own signal. The last reader out marks the
+  flight dirty (nothing it returns late is admitted), frees the key (`land()`
+  deletes it only while the flight still holds it), and aborts the statement. A
+  pre-aborted signal rejects before the lookup, a hit included. Pinned: two unit
+  tests and the e2e "each reader of a shared flight answers to its own signal"
+  (all three rows of the table, plus every reader gone → the backend's lock wait
+  is cancelled and the next read flies on its own).
 
-### B171 — `$disconnect()` / `sql.end()` resolve with a connection still open when more statements were in flight than the pool has connections: the process never exits
+### B171 — `$disconnect()` / `sql.end()` resolve with a connection still open when more statements were in flight than the pool has connections: the process never exits (landed 2026-09-30)
 
 - **What a user hits:** a graceful shutdown under load (SIGTERM →
   `await client.$disconnect()` → let the event loop drain) hangs until something
@@ -171,8 +194,16 @@ partitions, and tsserver past 50 tables.
   database.
 - **Repro:** `probe/round6/cancel/endrace.node.ts 5 await-then` (driver),
   `exit3.node.ts 11` / `exit3.deno.ts 30` (cosmo).
+- **Built 2026-09-30** in the fork (v3.8.6), draining rather than refusing: a
+  connection that finishes its own work while ending asks the pool (`onending`)
+  for what is still queued and serves it before it terminates; a `reserve()`
+  still waiting is refused with `CONNECTION_ENDED`. `onclose` reconnecting for
+  queued work while the pool ends calls `end()` on the reopened connection. Fork
+  tests: "End with more queries than connections closes every connection", "End
+  refuses a reserve still waiting". cosmo e2e: `lifecycle_test.ts` "a disconnect
+  under load leaves no connection open" (5 reads on `max=2`), fails on v3.8.5.
 
-### B172 — a subscription destroyed by hand keeps its abort listener: a long-lived signal retains every subscription ever made on it
+### B172 — a subscription destroyed by hand keeps its abort listener: a long-lived signal retains every subscription ever made on it (landed 2026-09-30)
 
 - **What a user hits:** passing one app-wide signal (a shutdown controller, or a
   per-socket signal that outlives many subscriptions) to `subscribe: true` reads
@@ -190,8 +221,12 @@ partitions, and tsserver past 50 tables.
   listener count is 0 (Node's `getEventListeners`, or a counting signal stub in
   the unit suite).
 - **Repro:** `probe/round6/cancel/leak.node.ts 200 0`.
+- **Built 2026-09-30.** `subscription.ts` keeps the signal and handler
+  (`lifetime`) and `destroy()` removes it. Pinned in `cancel_test.ts` with a
+  counting signal: 20 created and destroyed leave 0 listeners (20 before), a
+  live one keeps its listener, and the abort still destroys it.
 
-### B173 — every subscription on a table with no streamed change re-checks publication membership with a query that scans the whole publication: 0.4 ms at 50 tables, 3 ms at 1,000
+### B173 — every subscription on a table with no streamed change re-checks publication membership with a query that scans the whole publication: 0.4 ms at 50 tables, 3 ms at 1,000 (landed 2026-09-30)
 
 - **What a user hits:** 500 equality subscriptions on one table reach their
   first `data` in 341 ms at 50 tables, 515 ms at 200 and 1,262 ms at 1,000.
@@ -218,8 +253,15 @@ partitions, and tsserver past 50 tables.
   stays. Measure with `probe/round6/scale/sub.ts h1000`.
 - **Repro:** `probe/round6/scale/sub.ts <h50|h200|h1000> 500`, and `sub2.ts`
   with `alter database … set log_min_duration_statement = 0`.
+- **Built 2026-09-30.** `live.ts#unpublished` is keyed by OID
+  (`unnest(schemas, tables)` + `to_regclass(format('%I.%I', …))`), and
+  `unpublishedShared` shares one in-flight check per table. No positive-answer
+  window: the drop-and-recreate e2e subscribes again right after a recreate, and
+  any window would hide it. Measured `sub.ts h1000 500`: first `data` for all
+  500 in 185 ms (1,155 ms before; 242 ms at h50), statement time 1.56 s → 9.27 s
+  before.
 
-### B174 — the type errors that give no reason: "not assignable to type 'undefined'", a `deleteMany({})` error that never says `where`, and generated/Custom columns called "unknown"
+### B174 — the type errors that give no reason: "not assignable to type 'undefined'", a `deleteMany({})` error that never says `where`, and generated/Custom columns called "unknown" (landed 2026-09-30)
 
 - **What a user hits** (TypeScript 5.9, blog schema; full list in
   `probe/round6/types/mistakes.ts`, `node diag.mjs`):
@@ -255,8 +297,28 @@ partitions, and tsserver past 50 tables.
   Whether the `$ref` union can be kept out of the error text (for example,
   through a named alias) needs a probe.
 - **Repro:** `probe/round6/types/` (`node diag.mjs`, `FULL=1` for full text).
+- **Built 2026-09-30**, with two parts left as they were. `core.ts#Refused` is a
+  string literal, not `Strict`'s object brand: on a key whose real values are
+  objects an object type changed which union member the checker reports against,
+  and a literal prints verbatim even through a named alias. Used by
+  `UniqueBranch` (the other keys), `VersionGuard` and the bulk verbs'
+  `ifVersion`, `DeletedFilter` / `HardDelete`, `PartitionPruning`, and a new
+  `Unwritable<Model>` member of both payloads (Custom/CustomSql, DeletedAt,
+  UpdatedAt/Version, Generated/TsVector, each with its reason). `RefOperand`,
+  `RefEqOperand` and `ColumnKit` are named aliases, so `id: '1'` prints 180
+  chars (321 before). **Left as they were:** `select` with `include` / `omit`
+  stays `never`-blocked — a reason there made five other messages worse (a
+  misspelled include key was reported against the select branch too); and
+  `deleteMany({})` still names no `where`: the checker distributes the
+  parameter's intersection over `BulkMutationMode` / `BulkClaim`'s unions, so no
+  member is left to report a missing property against (a `{ where }` member in
+  the parameter was tried; no change). Pinned: `type-tests.ts` `_why1`–`_why5`
+  and the payload pins re-read as "not writable" (`Writable` / `WritableKeys`),
+  and `tests/unit/type_text_test.ts`, which checks `tests/type-text/fixture.ts`
+  through the compiler API and asserts the message text. bench:types: registry
+  assignability 37.8K → 39.8K (ceiling 41.5K), everything else flat.
 
-### B175 — hovering a query result shows the type machinery, not the columns
+### B175 — hovering a query result shows the type machinery, not the columns (landed 2026-09-30)
 
 - **What a user hits:** in an editor (the language service's quick info),
   `await client.author.findMany()` is
@@ -373,6 +435,15 @@ Not covered, for a later round:
 - Scale: the runtime, artifact import, the live engine and the relay past 50
   tables (`probe/round5/scale/rt.ts`, `live.ts`). tsserver past 50 (`tss.ts`),
   cold `deno check`, and anything past 1,000 tables.
+- **Built 2026-09-30.** `results.ts#Flat` (distributive, homomorphic) wraps
+  `Result`, `DefaultResult` and `GroupByResult`, so a result and a nested
+  include hover as columns. A subscription still prints
+  `PaginatedResult<Q,
+  Row, Key>` with its query type; its row is now columns.
+  Pinned by `type_text_test.ts` (no `UnwrapModel`/`ScalarPart`/`IncludeResult`
+  in any hover; an included relation is a row). bench:types: "an include with
+  relation aggregates" fell 62.8K → 8.9K (ceiling lowered to 10K); the rest
+  flat.
 
 ### B152 — generated TS puts database text inside string literals unescaped: an enum label with `\` gets the wrong type, and a quote in a table or constraint name breaks the base file (landed 2026-09-29)
 

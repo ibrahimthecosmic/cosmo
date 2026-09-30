@@ -123,6 +123,11 @@ interface Flight {
   /** A mark reached the registration while the read was running, so its
    * rows cannot be vouched for (specs/read-cache.md "Admission"). */
   dirty: boolean;
+  /** Readers still waiting on it. One without a signal never leaves. */
+  waiters: number;
+  /** The statement's own signal: aborted once every waiter has left, and by
+   * nothing else — no reader's abort reaches another reader (B170). */
+  abandon: AbortController;
 }
 
 export const READ_CACHE_DEFAULTS = {
@@ -354,14 +359,20 @@ export class ReadCache {
 
   /** One cached read. `tables` and `exec` are only called on a miss, so a
    * hit costs the key and nothing else. `model` names the byte ceiling the
-   * entry counts against, if its model has one. */
+   * entry counts against, if its model has one. `signal` is this reader's
+   * own: it withdraws this reader, and the shared statement runs under the
+   * flight's signal `exec` is handed (specs/read-cache.md "Single
+   * flight"). */
   async read(
     key: string,
     ttl: number,
     tables: () => ReadonlyMap<string, TableReg>,
-    exec: () => Promise<Rec[]>,
+    exec: (signal: AbortSignal) => Promise<Rec[]>,
     model?: string,
+    signal?: AbortSignal,
   ): Promise<Rec[]> {
+    // An aborted read answers nothing, a hit included.
+    signal?.throwIfAborted();
     const hit = this.take(key);
     if (hit !== undefined) {
       this.stats.hits++;
@@ -373,7 +384,7 @@ export class ReadCache {
     const joined = this.flights.get(key);
     if (joined !== undefined) {
       this.stats.inflight++;
-      return await joined.rows;
+      return await this.wait(key, joined, signal);
     }
     // Registered BEFORE the statement is dispatched, so every commit after
     // this read's snapshot either lands as a mark while it runs (dirty, and
@@ -397,21 +408,84 @@ export class ReadCache {
     // Node's default policy). Joiners await `flight.rows` themselves, so they
     // still see the error (specs/read-cache.md "Single flight").
     rows.catch(() => {});
-    const flight: Flight = { id, rows, dirty: false };
+    const flight: Flight = {
+      id,
+      rows,
+      dirty: false,
+      waiters: 0,
+      abandon: new AbortController(),
+    };
     holder.flight = flight;
     this.flights.set(key, flight);
+    // This reader waits like any joiner; the statement is the flight's.
+    const mine = this.wait(key, flight, signal);
+    // What throws past the statement (admission) fails the flight too.
+    this.fly(key, flight, ttl, model, exec, settle, fail).catch(fail);
+    return await mine;
+  }
+
+  /** Wait on a flight as one reader: its rows, or this reader's own abort
+   * reason. The last reader to leave abandons the flight — the statement
+   * is cancelled, and the key is free for the next read at once, which
+   * starts a flight of its own rather than joining one that is failing. */
+  private wait(
+    key: string,
+    flight: Flight,
+    signal: AbortSignal | undefined,
+  ): Promise<Rec[]> {
+    flight.waiters++;
+    if (signal === undefined) return flight.rows;
+    return new Promise<Rec[]>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason);
+        if (--flight.waiters > 0) return;
+        // Nobody is left to answer, and the key may already be a newer
+        // flight's: whatever this one returns late is not admitted.
+        flight.dirty = true;
+        this.land(key, flight);
+        flight.abandon.abort(signal.reason);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      flight.rows.then((rows) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(rows);
+      }, (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      });
+    });
+  }
+
+  /** Give a flight's key up. An abandoned flight gave it up already,
+   * perhaps to a newer flight, which keeps it. */
+  private land(key: string, flight: Flight): void {
+    if (this.flights.get(key) === flight) this.flights.delete(key);
+  }
+
+  /** Run a flight's statement and settle it: admit the rows or refuse
+   * them, then hand them to every reader still waiting. */
+  private async fly(
+    key: string,
+    flight: Flight,
+    ttl: number,
+    model: string | undefined,
+    exec: (signal: AbortSignal) => Promise<Rec[]>,
+    settle: (rows: Rec[]) => void,
+    fail: (error: unknown) => void,
+  ): Promise<void> {
+    const { id } = flight;
     let result: Rec[];
     try {
-      result = await exec();
+      result = await exec(flight.abandon.signal);
     } catch (error) {
       // Nothing is admitted for a statement that failed: an error is not an
       // answer.
-      this.flights.delete(key);
+      this.land(key, flight);
       this.release(id);
       fail(error);
-      throw error;
+      return;
     }
-    this.flights.delete(key);
+    this.land(key, flight);
     const bytes = estimateBytes(result);
     const bucket = model === undefined ? undefined : this.buckets.get(model);
     if (flight.dirty || !this.host.admits()) {
@@ -434,7 +508,6 @@ export class ReadCache {
       this.stats.admitted++;
     }
     settle(result);
-    return result;
   }
 
   /** Whether one entry's estimate alone is more than the byte bound

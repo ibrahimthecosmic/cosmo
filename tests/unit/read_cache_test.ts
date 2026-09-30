@@ -332,6 +332,82 @@ test('read cache: identical misses share one statement', async () => {
   assertEq(cache.stats.inflight, 1, 'the rider is counted');
 });
 
+test('read cache: each reader of a flight answers to its own signal (B170)', async () => {
+  const { cache } = store();
+  let release!: (rows: Rec[]) => void;
+  let flight: AbortSignal | undefined;
+  const exec = (signal: AbortSignal) => {
+    flight = signal;
+    return new Promise<Rec[]>((resolve) => {
+      release = resolve;
+    });
+  };
+  const leader = new AbortController();
+  const joiner = new AbortController();
+  const a = cache.read('k', 1000, tablesOf, exec, undefined, leader.signal);
+  const b = cache.read('k', 1000, tablesOf, exec, undefined, joiner.signal);
+  const c = cache.read('k', 1000, tablesOf, exec);
+  const left = new Error('left');
+  leader.abort(left);
+  let caught: unknown;
+  try {
+    await a;
+  } catch (error) {
+    caught = error;
+  }
+  assertEq(caught, left, 'the leader rejects with its own reason');
+  assertEq(flight!.aborted, false, 'the statement runs on for the others');
+  release([{ id: 1 }]);
+  assertEq(await b, [{ id: 1 }], 'a joiner with a signal still gets rows');
+  assertEq(await c, [{ id: 1 }], 'and so does one without');
+  assertEq(cache.stats.admitted, 1, 'the rows were admitted');
+  let pre: unknown;
+  try {
+    await cache.read('k', 1000, tablesOf, exec, undefined, AbortSignal.abort());
+  } catch (error) {
+    pre = error;
+  }
+  assertEq((pre as Error).name, 'AbortError', 'a pre-aborted hit rejects');
+});
+
+test('read cache: a flight every reader left is cancelled and frees its key', async () => {
+  const { cache } = store();
+  const releases: ((rows: Rec[]) => void)[] = [];
+  const signals: AbortSignal[] = [];
+  const exec = (signal: AbortSignal) => {
+    signals.push(signal);
+    return new Promise<Rec[]>((resolve) => releases.push(resolve));
+  };
+  const one = new AbortController();
+  const two = new AbortController();
+  const a = cache.read('k', 1000, tablesOf, exec, undefined, one.signal);
+  const b = cache.read('k', 1000, tablesOf, exec, undefined, two.signal);
+  a.catch(() => {});
+  b.catch(() => {});
+  one.abort(new Error('one'));
+  assertEq(signals[0].aborted, false, 'one reader is still waiting');
+  two.abort(new Error('two'));
+  assertEq(signals[0].aborted, true, 'the last one out cancels');
+  assertEq(
+    (signals[0].reason as Error).message,
+    'two',
+    'with the last reason',
+  );
+  // The key is free at once: the next read flies on its own.
+  const next = cache.read('k', 1000, tablesOf, exec);
+  assertEq(signals.length, 2, 'a new statement');
+  // The abandoned statement landing late leaves the new flight in place,
+  // and admits nothing.
+  releases[0]([{ id: 0 }]);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assertEq(cache.stats.admitted, 0, 'the late rows were refused');
+  const rider = cache.read('k', 1000, tablesOf, exec);
+  assertEq(signals.length, 2, 'the rider joins the new flight');
+  releases[1]([{ id: 1 }]);
+  assertEq(await next, [{ id: 1 }], 'the new flight answers');
+  assertEq(await rider, [{ id: 1 }], 'its rider too');
+});
+
 test('read cache: a failed statement admits nothing and rejects both', async () => {
   const { cache, host } = store();
   const boom = new Error('nope');

@@ -623,15 +623,17 @@ alone, as a unique selector.
   stream has nothing to deliver — while plain reads keep working; a new
   `subscribe()` on it re-checks membership (the table has not streamed since
   start) and fails loudly with the `subscription-setup` command. The re-check is
-  one batched catalog statement per registration and rides _alongside_ the first
-  read rather than ahead of it, so a doomed subscription may emit one `data`
-  before the error lands: ordering the read behind the round trip would put each
-  new subscription in its own tick and stop identical ones from sharing a
-  statement (`subscription-index.md` "Late joiners"). `cosmo migrate` reconciles
-  the publication in its hand-off (`migrations.md` step 8) and
-  `subscription-setup` does by hand; the existing subscriptions resume with the
-  next change once it is back. A table that streamed before it was recreated is
-  not re-checked — the hand-off is the repair for that case.
+  one batched catalog statement per registration, keyed by relation OID so it
+  costs the same at 1,000 tables as at 50, and shared: a registration joins the
+  check already in flight for a table rather than asking again (B173). It rides
+  _alongside_ the first read rather than ahead of it, so a doomed subscription
+  may emit one `data` before the error lands: ordering the read behind the round
+  trip would put each new subscription in its own tick and stop identical ones
+  from sharing a statement (`subscription-index.md` "Late joiners").
+  `cosmo migrate` reconciles the publication in its hand-off (`migrations.md`
+  step 8) and `subscription-setup` does by hand; the existing subscriptions
+  resume with the next change once it is back. A table that streamed before it
+  was recreated is not re-checked — the hand-off is the repair for that case.
 - **Resolver-bearing queries** under rapid refresh: the throttle window is the
   resolver-cost lever; a per-subscription `throttle` raise is the documented
   mitigation (`custom-columns.md` edge case honored).
