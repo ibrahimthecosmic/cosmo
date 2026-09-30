@@ -31,17 +31,13 @@ each filing its findings as one backlog section and building them in one pass.
 
 ## In flight
 
-- **Driver fork v3.8.6** (`../postgres`: `query.cancellable()`, and an ending
-  pool drains its queue — what B169 and B171 need) is committed and tagged
-  locally but not pushed. `package.json` still pins `#v3.8.5`; the local
-  `node_modules` has 3.8.6 copied over it, so a `pnpm install` silently reverts
-  to 3.8.5. To land: push the fork's `main` and tag, pin `#v3.8.6` in
-  `package.json` + `pnpm-lock.yaml`, `pnpm install`, re-run the gate.
+Nothing on a branch. The driver fork v3.8.6 (`query.cancellable()`, and an
+ending pool drains its queue — what B169 and B171 need) is pushed and tagged,
+and `package.json` pins `#v3.8.6` (2026-09-30). `main` is not pushed yet.
 
 ## Next
 
-1. Land the fork pin (above), push `main`, and cut **v0.14.0** (the ritual
-   below).
+1. Push `main` and cut **v0.14.0** (the ritual below).
 2. A seventh assessment round to refill the backlog.
 
 ## Cutting a release
