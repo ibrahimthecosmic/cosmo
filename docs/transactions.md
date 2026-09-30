@@ -144,7 +144,8 @@ inside it. Move side effects after the transaction, or make them safe to repeat.
 When the budget runs out, the last attempt's error is thrown as it was raised.
 `$metrics().transactions` reports the loop: `count` is every attempt that
 reached its `BEGIN`, `retries` every attempt after a first, so `retries / count`
-is your contention rate.
+is your contention rate. `failed` counts the attempts that did not commit, and
+`commitErrors` the ones among them that `COMMIT` itself refused.
 
 To turn retry off in a config object, leave it out or set `attempts: 1`;
 `retry: false` is refused rather than read — it used to mean the object form

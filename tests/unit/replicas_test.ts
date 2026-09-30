@@ -28,6 +28,15 @@ function node(...script: (string | null | Error)[]): Sql & { polls: number } {
       : Promise.resolve([{ lsn: answer }]);
   }) as unknown as Sql & { polls: number };
   stub.polls = 0;
+  // The pool gauges `metrics()` reports per node.
+  (stub as unknown as { stats(): unknown }).stats = () => ({
+    max: 4,
+    open: 1,
+    busy: 0,
+    idle: 1,
+    waiting: 0,
+    extra: true,
+  });
   return stub;
 }
 
@@ -147,6 +156,11 @@ test('replicas: ordinary reads round-robin and skip parked nodes', () => {
   assertEq(parked.reads, 1, 'the read it took before parking');
   assertEq(r.counters.failovers, 1, 'counted');
   assert(r.metrics().nodes[2].parked, 'reported as parked');
+  assertEq(
+    r.metrics().nodes[2].pool,
+    { max: 4, open: 1, busy: 0, idle: 1, waiting: 0 },
+    'each node reports its own pool, the five gauges only',
+  );
 });
 
 test('replicas: a server error is not a failover', () => {

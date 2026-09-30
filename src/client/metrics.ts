@@ -3,16 +3,28 @@
 // retries), the live engine (stream consumption, marks, outages) and the
 // subscriptions (refreshes, rides, suppressed emits). `$metrics()` copies it
 // into the public snapshot.
-import type { Metrics, ReplicaMetrics } from '../types/client.ts';
+import type { Sql } from 'postgres';
+import type { Metrics, PoolMetrics, ReplicaMetrics } from '../types/client.ts';
 import type { CacheStats } from './cache.ts';
 import type { ReadCacheStats } from './read-cache.ts';
 import type { RelayCounters } from './relay.ts';
 
 export interface Counters {
-  statements: { count: number; errors: number; totalMs: number };
-  /** Transactions that reached their BEGIN, and the retry attempts among
-   * them (specs/transactions.md). */
-  transactions: { count: number; retries: number };
+  statements: {
+    count: number;
+    errors: number;
+    totalMs: number;
+    queuedMs: number;
+  };
+  /** Transactions that reached their BEGIN, the retry attempts among them
+   * (specs/transactions.md), those that did not commit, and among those the
+   * ones COMMIT itself refused (B182). */
+  transactions: {
+    count: number;
+    retries: number;
+    failed: number;
+    commitErrors: number;
+  };
   live: {
     transactions: number;
     changes: number;
@@ -35,8 +47,8 @@ export interface Counters {
 
 export function newCounters(): Counters {
   return {
-    statements: { count: 0, errors: 0, totalMs: 0 },
-    transactions: { count: 0, retries: 0 },
+    statements: { count: 0, errors: 0, totalMs: 0, queuedMs: 0 },
+    transactions: { count: 0, retries: 0, failed: 0, commitErrors: 0 },
     live: {
       transactions: 0,
       changes: 0,
@@ -57,9 +69,17 @@ export function newCounters(): Counters {
   };
 }
 
+/** A pool's gauges, read from the driver's queues (fork v3.8.7's
+ * `sql.stats()`) — a caller-supplied instance reports its own pool. */
+export function poolMetrics(sql: Sql): PoolMetrics {
+  const { max, open, busy, idle, waiting } = sql.stats();
+  return { max, open, busy, idle, waiting };
+}
+
 /** The public snapshot: a fresh object every call. */
 export function snapshot(
   counters: Counters,
+  pool: PoolMetrics,
   cache: CacheStats | undefined,
   subscriptions: number,
   replicas: ReplicaMetrics | undefined,
@@ -68,6 +88,7 @@ export function snapshot(
   return {
     statements: { ...counters.statements },
     transactions: { ...counters.transactions },
+    pool,
     cache: cache === undefined ? null : { ...cache },
     readCache: readCache === undefined ? null : { ...readCache },
     live: {

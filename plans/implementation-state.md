@@ -20,28 +20,24 @@ Every milestone is closed (M1–M13, 2026-08-21 → 2026-09-04; the type layer i
 complete and pinned by `tests/type-tests.ts`). Since then the work has been the
 backlog: feature items through B103, then assessment rounds (B104–B184), each
 filing its findings as one backlog section and building them in one pass. The
-seventh round (B176–B184) is filed and decided, not yet built.
+backlog is empty: the seventh round (B176–B184) is built.
 
 - **Latest release:** v0.13.0 (2026-09-29). `CHANGELOG.md` is the record.
 - **Unreleased on `main`:** B151 (load-sensitive tests), B152–B168 (the fifth
-  round) and B169–B175 (the sixth).
+  round), B169–B175 (the sixth) and B176–B184 (the seventh).
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client.
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
 
 ## In flight
 
-Nothing on a branch. `main` is not pushed. The seventh round, B176–B184, is
-filed in `plans/backlog.md` with every contract decided ("Decisions
-(2026-09-30)"), ready to build. Its repros live in the git-excluded
-`probe/round7/`, whose `.ts` files fail `deno lint` and `deno fmt --check`: move
-`probe/` aside while gating. The scratch databases are
-`cosmo_probe_r7_{mig,sub,cic}` on 5433.
+Nothing on a branch. `main` is not pushed. It carries B176–B184 on fork v3.8.7
+(pushed and pinned 2026-09-30).
 
 ## Next
 
-1. Build B176–B184 in one pass, in the order the decisions list, starting with
-   fork v3.8.7 for B181 (confirm with the user before pushing the fork).
+1. B185 (small, test-only) before the release, since the release's matrix runs
+   put the suite under load.
 2. Push `main` and cut **v0.14.0** with everything unreleased (the ritual
    below), then drop `probe/round7/` and the `cosmo_probe_r7_*` databases.
 

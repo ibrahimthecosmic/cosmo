@@ -23,6 +23,7 @@ import { pull, type PullOptions } from './pull.ts';
 import { generate } from './generate.ts';
 import { pendingTenantKey, subscriptionSetup } from './subscription.ts';
 import { seed } from './seed.ts';
+import { Interrupted } from './session.ts';
 import { relay, RELAY_DEFAULTS } from './relay.ts';
 import {
   migrate,
@@ -40,8 +41,9 @@ Usage:
                                       final model interfaces.
   cosmo subscription-setup [options]  Reconcile the publication with the
                                       model tables / set replica identities.
-  cosmo migrate [options]             Apply pending SQL migration files, then
-                                      pull and report artifact drift.
+  cosmo migrate [options]             Apply pending SQL migration files,
+                                      reconcile the publication, then pull
+                                      and report artifact drift.
   cosmo migrate status                List applied / pending / modified files
                                       (exit 1 when anything is pending).
   cosmo migrate new <name>            Scaffold a timestamped migration file.
@@ -97,7 +99,8 @@ and generate options its hand-off uses):
   --repair               migrate: re-record checksums of modified files.
   --allow-out-of-order   migrate: apply pending files that sort before an
                          applied one.
-  --no-pull              migrate: skip the pull + generate --check hand-off.
+  --no-pull              migrate: skip the pull + generate --check hand-off
+                         (the publication reconcile still runs).
   --force                migrate baseline: allow a non-empty ledger.
   --listen <host:port>   relay: listen address (config: relay.listen;
                          default 127.0.0.1:7433).
@@ -235,16 +238,20 @@ export async function main(args: string[]): Promise<number> {
           return await migrateBaseline({
             ...connection,
             force: values.force === true,
+            signals: true,
           });
         }
+        const handOff = new HandOff(url, values, config, dir);
         return await migrate({
           ...connection,
           dryRun: values['dry-run'] === true,
           repair: values.repair === true,
           allowOutOfOrder: values['allow-out-of-order'] === true,
+          signals: true,
+          afterRun: () => handOff.reconcile(),
           afterApply: values['no-pull'] === true
             ? undefined
-            : () => afterMigrate(url, values, config, dir),
+            : () => handOff.pull(),
         });
       }
       case 'seed': {
@@ -364,7 +371,7 @@ export async function main(args: string[]): Promise<number> {
     }
   } catch (error) {
     console.error(report(command, error));
-    return 1;
+    return error instanceof Interrupted ? error.exitCode : 1;
   }
 }
 
@@ -606,51 +613,68 @@ function pullOptions(
   };
 }
 
-/** The hand-off after `migrate` applied something (specs/migrations.md step
- * 8): `pull` as configured, the publication reconcile, then the
- * `generate --check` verdict — printed, never an exit code. Without a
- * configured base file there is nothing to pull into; without an entry +
- * metadata path there is nothing to check; with tenant-key identities still
- * to provision, nothing worth checking yet. */
-async function afterMigrate(
-  url: string,
-  values: Values,
-  config: CosmoConfig,
-  dir: string,
-): Promise<void> {
-  const options = pullOptions(url, values, config, dir);
-  if (options.basePath === undefined) {
-    console.log(
-      'cosmo migrate: no base file configured (models.base) — skipping pull',
-    );
-    return;
+/** What `migrate` does after its files (specs/migrations.md step 8), in two
+ * parts. The publication reconcile is a database step: it runs after every
+ * run, whether or not a file applied, `--no-pull` or not, with or without a
+ * base file — so a re-run repairs a publication that a run which died after
+ * its files left behind (B177). The pull hand-off runs when something
+ * applied and `--no-pull` was not passed: `pull` as configured, then the
+ * `generate --check` verdict. Each prints its failures; none changes the
+ * exit code. */
+class HandOff {
+  readonly url: string;
+  readonly values: Values;
+  readonly config: CosmoConfig;
+  readonly dir: string;
+  /** The missing-artifact line was printed (by the reconcile). */
+  told = false;
+
+  constructor(url: string, values: Values, config: CosmoConfig, dir: string) {
+    this.url = url;
+    this.values = values;
+    this.config = config;
+    this.dir = dir;
   }
-  await pull(options);
-  const metadataPath = values.metadata ??
-    (config.metadata !== undefined
-      ? resolvePath(dir, config.metadata)
-      : undefined);
-  // A fresh project has no artifact yet: the publication reconcile has
-  // nothing to load and the check nothing to compare. Both used to run and
-  // fail — "cannot load the metadata artifact", then "is stale" — for what
-  // is one missing step (B137).
-  if (metadataPath !== undefined && !existsSync(metadataPath)) {
-    console.log(
-      `cosmo migrate: no metadata artifact yet (${metadataPath}) — run \`cosmo generate\`, then \`cosmo subscription-setup\``,
-    );
-    return;
+
+  get metadataPath(): string | undefined {
+    return this.values.metadata ??
+      (this.config.metadata !== undefined
+        ? resolvePath(this.dir, this.config.metadata)
+        : undefined);
   }
-  // A table the migration dropped and recreated has left a table-list
-  // publication, and a running client cannot see that from the stream
-  // (specs/migrations.md step 8): reconcile it here, with the artifact the
-  // apps still run on, whenever the project names a publication.
-  const publication = values.publication ?? config.publication;
-  if (publication !== undefined) {
+
+  get publication(): string | undefined {
+    return this.values.publication ?? this.config.publication;
+  }
+
+  /** A fresh project has no artifact yet: the reconcile has nothing to load
+   * and the check nothing to compare. Both used to run and fail — "cannot
+   * load the metadata artifact", then "is stale" — for what is one missing
+   * step (B137). True (and said once) when that is the case. */
+  noArtifact(): boolean {
+    const path = this.metadataPath;
+    if (path === undefined || existsSync(path)) return false;
+    if (!this.told) {
+      console.log(
+        `cosmo migrate: no metadata artifact yet (${path}) — run \`cosmo generate\`, then \`cosmo subscription-setup\``,
+      );
+      this.told = true;
+    }
+    return true;
+  }
+
+  /** A table the migration dropped and recreated has left a table-list
+   * publication, and a running client cannot see that from the stream:
+   * reconcile it, with the artifact the apps still run on, whenever the
+   * project names a publication. */
+  async reconcile(): Promise<void> {
+    const publication = this.publication;
+    if (publication === undefined || this.noArtifact()) return;
     try {
       await subscriptionSetup({
-        url,
+        url: this.url,
         publication,
-        metadataPath,
+        metadataPath: this.metadataPath,
         replicaIdentityFull: [],
         log: console.log,
       });
@@ -662,53 +686,72 @@ async function afterMigrate(
       );
     }
   }
-  // The tenant-key identity indexes are not in migrations/: until
-  // subscription-setup creates them, the pull above cannot see the unique
-  // each adds, and a check would send the developer to `generate` — baking
-  // the gap into the artifact (backlog B86). Name the order that closes it.
-  const tenantKey = config.subscription?.tenantKey;
-  const pending = tenantKey === undefined
-    ? []
-    : await pendingTenantKey(url, tenantKey);
-  if (pending.length > 0) {
-    console.log(
-      `cosmo migrate: ${
-        pending.join(', ')
-      }: no tenant-key replica identity yet (subscription.tenantKey = ${tenantKey}), so the pull read no (pk…, ${tenantKey}) unique — run \`cosmo subscription-setup\`, then \`cosmo pull\` and \`cosmo generate\` (generate --check skipped)`,
-    );
-    return;
-  }
-  if (options.entryPath === undefined || metadataPath === undefined) {
-    console.log(
-      'cosmo migrate: no entry file or metadata path configured — skipping ' +
-        'generate --check',
-    );
-    return;
-  }
-  try {
-    generate({
-      entryPath: options.entryPath,
-      basePath: options.basePath,
-      metadataPath,
-      classesPath: values.classes ??
-        (config.classes !== undefined
-          ? resolvePath(dir, config.classes)
-          : undefined),
-      check: true,
-      importSource: options.importSource,
-      // The artifact records the configured name (backlog B48); a check
-      // without it re-derives a different JSON and calls a current
-      // artifact stale (backlog B84).
-      publication,
-      log: console.log,
-      warn: console.error,
-    });
-  } catch (error) {
-    console.log(
-      `cosmo migrate: generate --check did not run: ${
-        (error as Error).message
-      }`,
-    );
+
+  /** `pull` as configured, then the `generate --check` verdict. Without a
+   * configured base file there is nothing to pull into; without an entry +
+   * metadata path there is nothing to check; with tenant-key identities
+   * still to provision, nothing worth checking yet. */
+  async pull(): Promise<void> {
+    const { url, values, config, dir } = this;
+    const options = pullOptions(url, values, config, dir);
+    if (options.basePath === undefined) {
+      console.log(
+        'cosmo migrate: no base file configured (models.base) — skipping pull',
+      );
+      return;
+    }
+    await pull(options);
+    if (this.noArtifact()) return;
+    const metadataPath = this.metadataPath;
+    // The tenant-key identity indexes are not in migrations/: until
+    // subscription-setup creates them, the pull above cannot see the unique
+    // each adds, and a check would send the developer to `generate` —
+    // baking the gap into the artifact (backlog B86). Name the order that
+    // closes it.
+    const tenantKey = config.subscription?.tenantKey;
+    const pending = tenantKey === undefined
+      ? []
+      : await pendingTenantKey(url, tenantKey);
+    if (pending.length > 0) {
+      console.log(
+        `cosmo migrate: ${
+          pending.join(', ')
+        }: no tenant-key replica identity yet (subscription.tenantKey = ${tenantKey}), so the pull read no (pk…, ${tenantKey}) unique — run \`cosmo subscription-setup\`, then \`cosmo pull\` and \`cosmo generate\` (generate --check skipped)`,
+      );
+      return;
+    }
+    if (options.entryPath === undefined || metadataPath === undefined) {
+      console.log(
+        'cosmo migrate: no entry file or metadata path configured — skipping ' +
+          'generate --check',
+      );
+      return;
+    }
+    try {
+      generate({
+        entryPath: options.entryPath,
+        basePath: options.basePath,
+        metadataPath,
+        classesPath: values.classes ??
+          (config.classes !== undefined
+            ? resolvePath(dir, config.classes)
+            : undefined),
+        check: true,
+        importSource: options.importSource,
+        // The artifact records the configured name (backlog B48); a check
+        // without it re-derives a different JSON and calls a current
+        // artifact stale (backlog B84).
+        publication: this.publication,
+        log: console.log,
+        warn: console.error,
+      });
+    } catch (error) {
+      console.log(
+        `cosmo migrate: generate --check did not run: ${
+          (error as Error).message
+        }`,
+      );
+    }
   }
 }
 

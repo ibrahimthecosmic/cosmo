@@ -68,7 +68,8 @@ const client = createClient<Models>({
 | `live`       | `boolean`             | The statement was a live-query refresh (initial run, window refresh, reload, navigation).                                                                                                                              |
 | `sql`        | `string`              | Statement text as dispatched (`$n` parameters).                                                                                                                                                                        |
 | `params`     | `readonly unknown[]`  | Parameter values in `$n` order, unwrapped from the driver's typed-parameter wrappers.                                                                                                                                  |
-| `durationMs` | `number`              | Wall time from dispatch to settle.                                                                                                                                                                                     |
+| `durationMs` | `number`              | Time on the connection: from the moment the statement became the one its connection's backend works on (fork v3.8.7's `query.startedAt`) to settle. 0 for a statement aborted before it started (B181).                |
+| `queuedMs`   | `number`              | Time from dispatch to that start: waiting for a pool connection, or behind another statement pipelined on the same connection. `durationMs + queuedMs` is the old dispatch-to-settle wall time.                        |
 | `rows`       | `number \| undefined` | Rows the statement returned; `undefined` on failure.                                                                                                                                                                   |
 | `error`      | `Error \| undefined`  | The error the caller receives (already mapped by `errors.md`); `undefined` on success.                                                                                                                                 |
 
@@ -112,8 +113,9 @@ const m = client.$metrics();
 
 ```ts
 {
-  statements: { count: number; errors: number; totalMs: number };
-  transactions: { count: number; retries: number };
+  statements: { count: number; errors: number; totalMs: number; queuedMs: number };
+  transactions: { count: number; retries: number; failed: number; commitErrors: number };
+  pool: { max: number; open: number; busy: number; idle: number; waiting: number };
   cache: {
     hits: number; compiles: number; bypasses: number; size: number;
     bytes: number;           // the kept shapes' estimated bytes (cache.maxBytes)
@@ -157,6 +159,25 @@ three forms, and every attempt of a retried callback; `transactions.retries`
 counts the attempts after the first, so `retries / count` is the contention rate
 of a `retry`-ing workload (`transactions.md`). A retried transaction's
 statements are counted per attempt too: the work really did happen twice.
+`transactions.failed` counts the attempts that did not commit, for any reason —
+a body that threw, a failed statement, a cancel, a manual `$rollback()`,
+COMMIT's own error — and `transactions.commitErrors` the ones among them that
+COMMIT itself refused: a deferred constraint, a serialization failure at commit
+(B182). Those reach the caller as the mapped error of its `$transaction` (or
+`$commit()`), and no statement event sees them: `QueryEvent.model` is a model
+key and a COMMIT has none, so there is no hook event for it. An `errors / count`
+dashboard adds `commitErrors` to see every failure.
+
+`statements.totalMs` sums the events' `durationMs` (time on the connection) and
+`statements.queuedMs` their `queuedMs` (B181): a saturated pool shows as queue
+time, not as slow statements. `pool` is the primary's connection pool at the
+moment of the call, read from the driver's queues (fork v3.8.7's `sql.stats()`):
+its size (`max`), the connections `open` (or opening), `busy` (serving a
+statement, a transaction or a reservation) and `idle`, and the statements (and
+transactions) `waiting` with no connection yet. A statement pipelined onto a
+busy connection is not waiting: it has its connection, and its wait shows in
+`queuedMs`. A caller-supplied `Sql` reports its own pool. Each
+`replicas.nodes[i]` carries the same `pool` for its replica.
 
 Counters are cumulative since `createClient`; `subscriptions`, `cache.size` and
 `lagMs` are instantaneous. `cache` is `null` when the statement cache is off.
@@ -207,8 +228,10 @@ subscription set's size.
 - **Hook throws**: the query's caller sees the hook's exception; the statement
   already ran (a mutation is committed if it was outside a transaction).
   Counters were updated before the hook fired.
-- **`durationMs` under the concurrency cap**: measured from dispatch, not from
-  when the walker granted the refresh — waiting for a slot is not query time.
+- **`durationMs` under the concurrency cap**: measured from when the statement
+  started on its connection — waiting for a walker slot is not query time, and
+  neither is waiting for a pool connection or behind a pipelined statement,
+  which is `queuedMs` (measured from dispatch, after the slot was granted).
 - **`lagMs` on a client that never subscribed**: `null`.
 
 ## Interactions

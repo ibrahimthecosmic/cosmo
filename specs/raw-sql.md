@@ -265,7 +265,7 @@ half. Both keys take exactly what `where` and `orderBy` take:
   `rec.bypass` is set.
 - The source must yield the model's columns under their **database** names —
   `select * from <table> …`, or any query with the same column set (a missing
-  column the projection or a join needs is a Postgres error, passed through). A
+  column the projection or a join needs is a `CosmoError` naming it, below). A
   translated model's shadow lateral joins on the source's primary-key column.
 - Dispatch: a `QueryPromise` like `findMany` (`fetchRows`: statement, plan,
   custom resolvers), op `$raw` for the query hook and metrics; adopted by
@@ -305,7 +305,15 @@ half. Both keys take exactly what `where` and `orderBy` take:
 - **`col()` of a translated prop** marks the i18n lateral used, so the join
   appears exactly as it would for a typed filter on that prop.
 - **`$raw` source that yields extra columns** — ignored (the projection picks by
-  name); **fewer** columns than the projection needs — a Postgres error.
+  name); **fewer** columns than the projection needs — a plain `CosmoError`
+  (B183), the driver's `42703` its `cause`:
+  `cosmo: post.$raw: the source yields no column "meta", which the query reads — select it (or select *), or narrow the query with select; if the table itself lost the column, that is drift ($verify() tells)`.
+  Postgres names such a column on the alias the source is wrapped under
+  (`column t0.meta does not exist`), which is how it is told apart. It used to
+  be a `SchemaDriftError` sending the user to re-run `pull` + `generate` over an
+  artifact that was right. A `42703` from inside the source (a column its own
+  text names) stays drift's, where a missing column really is ambiguous — as it
+  is for `$sql` fragments.
 - **`$raw` on a view / materialized view** — allowed (the readonly clients carry
   it).
 

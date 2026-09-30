@@ -2108,6 +2108,9 @@ export interface CompiledRead {
   /** Cursor mode with negative take fetches reversed; rows flip back after
    * decode (specs/pagination.md). */
   reversed: boolean;
+  /** `$raw`'s: the alias the source is wrapped under, which Postgres names
+   * a column the source does not yield on (B183). */
+  source?: string;
 }
 
 export function compileFindMany(
@@ -2154,7 +2157,12 @@ export function compileRaw(
     [],
     from,
   );
-  return { statement: core.query, plan: core.plan, reversed: false };
+  return {
+    statement: core.query,
+    plan: core.plan,
+    reversed: false,
+    source: scope.alias,
+  };
 }
 
 export function compileFindOne(

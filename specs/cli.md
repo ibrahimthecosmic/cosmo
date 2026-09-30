@@ -434,6 +434,18 @@ one file on macOS and Windows).
 
 ### `cosmo subscription-setup`
 
+Runs on one reserved connection holding a session advisory lock,
+`(0x636f736d, hashtext('publication:' || <name>))`, for the whole command
+(B180): two runs at once — one per replica at boot, a deploy step and
+`migrate`'s hand-off, which takes the same lock — take turns, and the second
+prints `waiting for another run on publication "<name>" (pid <n>)`, then finds
+the publication up to date and exits 0. (They used to race, and the losers
+failed on `42710` / `23505` from the catalog.) The wait polls, as `migrate`'s
+does (`migrations.md` step 3), so a waiter holds no snapshot the holder's
+concurrent index build would wait on. SIGINT / SIGTERM cancel the statement in
+flight and exit 130, and on Postgres 14+ the session sets
+`client_connection_check_interval = '1s'`, as `migrate`'s does (B179).
+
 Refuses a server whose `wal_level` is not `logical` before touching anything,
 naming the setting and its managed spellings (B153): a publication can be
 created without it — psql only warns — and the command used to report success on
@@ -463,25 +475,35 @@ a primary key, create a unique index over `(pk…, <column>)` named
 `<table>_cosmo_ri` — kept within 63 bytes: a longer name keeps a prefix and
 gains an 8-character hash of the table name (B168; a 63-byte table name
 truncated back to the table's own name) — if absent and set
-`REPLICA IDENTITY USING INDEX` on it — idempotent; tables already `FULL` are
-left alone; a nullable tenant column or a PK-less table is reported and skipped,
-never silently. A primary key that already contains the column needs no index:
-under the default identity it is reported as already exposed; under NOTHING or a
-different USING INDEX it is reported and left alone — a deliberately set
-identity is never overridden. Partitioned parents are excluded (leaves are
-handled individually). The hints it prints (`ALTER TABLE … SET NOT NULL`,
-`REPLICA IDENTITY DEFAULT`) quote their identifiers, so they run as printed.
-This is what makes the trie's update/delete routing precise without FULL —
-`subscription-index.md`). On Postgres 18 the publication also publishes stored
-generated columns (`publish_generated_columns = stored`, set on create and
-reconciled on an existing publication of either form, logged): 18 refuses
-`UPDATE` and `DELETE` on a table whose replica identity holds a generated column
-a covering publication does not publish, and FULL holds every column. Older
-servers have neither the option nor the rule — the catalog column is absent, so
-nothing is set. For the same reason `--replica-identity-full` skips, with the
-reason, a table that FULL would lock: one with a virtual generated column (18's
-new kind, and what a bare `GENERATED ALWAYS AS` makes there — no publication can
-carry it), or one with a stored generated column covered, directly or through a
+`REPLICA IDENTITY USING INDEX` on it — idempotent. The index is built
+`CONCURRENTLY`, outside any transaction, so the table's writes go on during the
+build (B184; a plain build held a SHARE lock — every write waited for it). A
+build that fails (a cancel, a deadlock, a timeout; a duplicate `(pk…, key)`
+cannot happen) leaves an INVALID index, which is dropped
+(`DROP INDEX CONCURRENTLY IF EXISTS`); that table is reported failed with
+Postgres's message, the remaining tables go on, and the command exits 1 once
+every table was tried. An existing `<table>_cosmo_ri` that is INVALID — an
+earlier run killed mid-build — is dropped and rebuilt, never reused
+(`REPLICA IDENTITY USING INDEX` rejects an invalid index); tables already `FULL`
+are left alone; a nullable tenant column or a PK-less table is reported and
+skipped, never silently. A primary key that already contains the column needs no
+index: under the default identity it is reported as already exposed; under
+NOTHING or a different USING INDEX it is reported and left alone — a
+deliberately set identity is never overridden. Partitioned parents are excluded
+(leaves are handled individually). The hints it prints
+(`ALTER TABLE … SET NOT NULL`, `REPLICA IDENTITY DEFAULT`) quote their
+identifiers, so they run as printed. This is what makes the trie's update/delete
+routing precise without FULL — `subscription-index.md`). On Postgres 18 the
+publication also publishes stored generated columns
+(`publish_generated_columns = stored`, set on create and reconciled on an
+existing publication of either form, logged): 18 refuses `UPDATE` and `DELETE`
+on a table whose replica identity holds a generated column a covering
+publication does not publish, and FULL holds every column. Older servers have
+neither the option nor the rule — the catalog column is absent, so nothing is
+set. For the same reason `--replica-identity-full` skips, with the reason, a
+table that FULL would lock: one with a virtual generated column (18's new kind,
+and what a bare `GENERATED ALWAYS AS` makes there — no publication can carry
+it), or one with a stored generated column covered, directly or through a
 partition ancestor, by another publication that publishes updates or deletes but
 not generated columns (backlog B82). Requires elevated privileges by nature;
 that's why it's a CLI step and not a runtime auto-create. The runtime only

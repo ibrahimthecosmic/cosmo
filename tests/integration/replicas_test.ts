@@ -110,6 +110,11 @@ test('read replicas: routing, failover, $primary and the LSN barrier', async (t)
           [2, 1],
           'per node',
         );
+        assertSame(
+          metrics.replicas.nodes.map((n: Loose) => [n.pool.max, n.pool.open]),
+          [[10, 1], [10, 1]],
+          'each node reports its own pool',
+        );
       });
 
       await t.step('every read verb routes', async () => {

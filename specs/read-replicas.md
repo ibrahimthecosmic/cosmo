@@ -123,7 +123,12 @@ interface ReplicaMetrics {
    * caught up in time — including every replica reporting no replay LSN. */
   lsnFallbacks: number;
   /** Per replica, in configuration order. */
-  nodes: readonly { reads: number; failovers: number; parked: boolean }[];
+  nodes: readonly {
+    reads: number;
+    failovers: number;
+    parked: boolean;
+    pool: PoolMetrics; // the replica's pool, as `$metrics().pool` (B181)
+  }[];
 }
 ```
 

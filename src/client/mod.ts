@@ -39,7 +39,7 @@ import {
 } from './read-cache.ts';
 import { CosmoError } from './errors.ts';
 import { validateClientOptions } from './options.ts';
-import { newCounters, snapshot } from './metrics.ts';
+import { newCounters, poolMetrics, snapshot } from './metrics.ts';
 import { type ReplicaOptions, ReplicaRouter } from './replicas.ts';
 import { settingsCheck, STARTUP_PARAMETERS } from './settings.ts';
 import {
@@ -535,6 +535,7 @@ export function createClient<
   client.$metrics = (): Metrics =>
     snapshot(
       counters,
+      poolMetrics(sql),
       cache?.stats,
       live.subscriptions.size,
       readers?.metrics(),

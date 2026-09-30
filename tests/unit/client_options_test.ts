@@ -798,7 +798,7 @@ test('client options: an instance of upstream postgres is refused by name (B163)
   // Upstream's instance: a function with options, none of the fork's.
   const upstream = Object.assign(() => {}, { options: { host: ['h'] } });
   const message =
-    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.6) and build the instance from it, or hand createClient the connection URL";
+    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.7) and build the instance from it, or hand createClient the connection URL";
   assertThrowsMessage(
     () => createClient({ connection: upstream, metadata: METADATA } as never),
     `cosmo: createClient: \`connection\` ${message}`,
@@ -815,18 +815,17 @@ test('client options: an instance of upstream postgres is refused by name (B163)
   );
 });
 
-test('client options: an instance of the fork before v3.8.6 is refused (B169)', () => {
-  // The fork's options, but queries without `cancellable()`.
+test('client options: an instance of the fork before v3.8.7 is refused (B169, B181)', () => {
+  // The fork's options, but no `stats()`.
   const older = Object.assign(() => {}, {
     options: { subscribe_raw: false },
-    unsafe: () => ({}),
   });
   assertThrowsMessage(
     () => createClient({ connection: older, metadata: METADATA } as never),
-    "cosmo: createClient: `connection` is a postgres() instance from a release of cosmo's driver fork before v3.8.6 — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.6) and build the instance from it, or hand createClient the connection URL",
+    "cosmo: createClient: `connection` is a postgres() instance from a release of cosmo's driver fork before v3.8.7 — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.7) and build the instance from it, or hand createClient the connection URL",
     'the connection',
   );
-  // The installed fork passes, and building its probe query sent nothing.
+  // The installed fork passes.
   const current = postgres('postgres://unit:unit@127.0.0.1:1/unit');
   createClient({ connection: current, metadata: METADATA });
 });
