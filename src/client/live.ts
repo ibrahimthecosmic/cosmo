@@ -29,7 +29,13 @@ import {
   type WireRowChange,
 } from './matcher.ts';
 import { TableTrie } from './trie.ts';
-import { Marks, type Snapshot, visibleIn } from './snapshot.ts';
+import {
+  covers,
+  Marks,
+  parseSnapshot,
+  type Snapshot,
+  visibleIn,
+} from './snapshot.ts';
 import { parseLsn } from './replicas.ts';
 
 /** What the engine needs from a live subscription. The surface object owns
@@ -624,6 +630,27 @@ export class LiveEngine {
       return;
     }
     state.pending.add(xid, neutral, lsn, keys);
+    this.pend(state);
+  }
+
+  /** The first stream start's mark (B194; `Marks#addFloor`): dropped when
+   * the query's last snapshot already covers `floor`. */
+  private markFloor(state: QueryState, floor: Snapshot, lsn: bigint): void {
+    this.options.counters.live.marks++;
+    if (
+      !state.running && state.snapshot !== null &&
+      covers(state.snapshot, floor)
+    ) {
+      this.options.counters.live.deduped++;
+      return;
+    }
+    state.pending.addFloor(floor, lsn);
+    this.pend(state);
+  }
+
+  /** A mark was placed: open the query's window unless a refresh or a
+   * window already has it. */
+  private pend(state: QueryState): void {
     if (state.running) return; // decided when the refresh's snapshot lands
     if (state.timer !== undefined) return; // window already open — coalesce
     this.schedule(state);
@@ -1104,18 +1131,47 @@ export class LiveEngine {
       this.markAllStale();
       return;
     }
-    if (!this.connected) {
-      this.connected = true;
-      return;
-    }
-    // Reconnect. A durable slot that resumed replays the gap as ordinary
-    // transactions — nothing to do. A temporary slot (at-most-once), or a
-    // durable one the fork had to recreate (dropped or invalidated while we
-    // were away), lost everything between loss and re-establish: every
-    // registered query is stale (specs/durable-slots.md "Reconnect
+    const first = !this.connected;
+    this.connected = true;
+    // A stream that resumed (a durable slot, a relay replaying from our
+    // position) delivers the gap as ordinary transactions — nothing to do.
+    // Any other starts history now (specs/durable-slots.md "Reconnect
     // semantics").
     if (resumed) return;
+    // The first start: the queries registered by now read without waiting
+    // for the stream, and a commit between such a read and now is on no
+    // stream (B194).
+    if (first) return void this.markMissed();
+    // A reconnect: a temporary slot (at-most-once), or a durable one the
+    // fork had to recreate, lost everything between loss and re-establish.
     this.markAllStale();
+  }
+
+  /** The first stream start without a resume (B194). One snapshot taken
+   * now bounds what the queries registered so far can have missed: every
+   * commit in the gap completed before it, and every such commit precedes
+   * the WAL position read beside it. A query whose snapshot covers it
+   * missed nothing; any other refreshes — on a standby only once it has
+   * replayed past that position. A query registered from here on reads
+   * after the snapshot and drops the mark with its first result. */
+  private async markMissed(): Promise<void> {
+    let floor: Snapshot;
+    let lsn: bigint;
+    try {
+      const [row] = await this.sql<{ snapshot: string; lsn: string }[]>`
+        select pg_current_snapshot()::text as snapshot,
+               pg_current_wal_lsn()::text as lsn
+      `;
+      floor = parseSnapshot(row.snapshot);
+      lsn = parseLsn(row.lsn);
+    } catch {
+      // Nothing bounds the gap: every query is stale.
+      for (const id of this.byId.keys()) this.markStale(id, null, false);
+      return;
+    }
+    for (const state of this.byId.values()) {
+      this.markFloor(state, floor, lsn);
+    }
   }
 
   /** History is gone: every registered query is stale, and the read cache

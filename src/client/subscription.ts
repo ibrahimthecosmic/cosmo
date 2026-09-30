@@ -8,7 +8,11 @@
 // differs from the one before it, by primary key, on a `delta` event that
 // costs nothing until somebody listens (specs/subscriptions.md "Delta
 // emissions"); `data` stays the full result.
-import { EventEmitter } from 'tseep';
+// tseep's safe build (B193): every listener is called with every argument.
+// The default build compiles a multi-listener dispatch with `eval`, sized by
+// the listeners' declared arity — a `(...args)` listener got none once a
+// second joined, and workerd refuses `eval` outright.
+import { EventEmitter } from 'tseep/lib/ee-safe.js';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import { type ClientCore, ctxFor, type Op, runStatement } from './execute.ts';

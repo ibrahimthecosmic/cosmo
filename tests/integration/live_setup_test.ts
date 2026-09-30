@@ -238,6 +238,64 @@ test('live setup: failures that retrying cannot fix (B153)', async (t) => {
         }
       },
     );
+
+    await t.step(
+      'a commit before the first stream start still arrives (B194)',
+      async () => {
+        const db = postgres(url, { prepare: false, onnotice: () => {} });
+        const holder = postgres(url, { prepare: false, onnotice: () => {} });
+        const client: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: url,
+          metadata,
+          subscribe: { throttle: 0 },
+        } as never);
+        try {
+          const [{ n }] = await db<{ n: number }[]>`
+            select count(*)::int as n from pg_publication where pubname = 'cosmo'
+          `;
+          if (n === 0) {
+            await db.unsafe('CREATE PUBLICATION cosmo FOR TABLE notes');
+          }
+          // A logical slot is created only once every transaction holding
+          // an xid has ended: one held open keeps the stream from starting
+          // while the first read runs and a write commits — the window,
+          // forced rather than raced.
+          const held = await holder.reserve();
+          await held`begin`;
+          await held`select pg_current_xact_id()`;
+          const live = client.note.findMany({ subscribe: true });
+          const seen: { data: { body: string }[] }[] = [];
+          live.on(
+            'data',
+            (rows: { data: { body: string }[] }) => seen.push(rows),
+          );
+          await until(() => seen.length > 0, 'the first read');
+          await db`INSERT INTO notes (body) VALUES ('before the stream')`;
+          const [{ streaming }] = await db<{ streaming: number }[]>`
+            select count(*)::int as streaming
+            from pg_replication_slots s
+            join pg_stat_replication r on r.pid = s.active_pid
+            where s.database = current_database() and r.state = 'streaming'
+          `;
+          assert(streaming === 0, 'the write committed before the stream');
+          await held`rollback`;
+          held.release();
+          await until(
+            () =>
+              seen.some((rows) =>
+                rows.data.some((row) => row.body === 'before the stream')
+              ),
+            'the write the stream never carried',
+          );
+          live.destroy();
+        } finally {
+          await client.$disconnect();
+          await holder.end();
+          await db.end();
+        }
+      },
+    );
   });
 });
 

@@ -175,8 +175,9 @@ export function statementGate(url: string, key: number): StatementGate {
 }
 
 /** Wait until a walsender streams from this database: the "transport is up"
- * gate for a live query on a temporary slot, where a write committed before
- * the stream starts is never delivered. Scoped to the database, because
+ * gate for a test that needs the write to arrive as a change. One committed
+ * before the stream starts reaches a live query only through the re-read at
+ * its start (B194). Scoped to the database, because
  * `pg_stat_replication` lists the whole cluster: a stream some other file's
  * client left running passed an unscoped gate before this one's was up
  * (backlog B151). */

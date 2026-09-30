@@ -275,7 +275,10 @@ On `resumed: true` the relay replays every retained frame after `since` whose
 tables intersect the watch set, in commit order, before any live frame; a
 connection still behind the head after the replay gets a `position` through the
 watermark. On `resumed: false` nothing is replayed and the app marks everything
-stale (a first connect never resets — the app has no state).
+stale. A first connect's live queries read before the connection was up, and a
+commit in between is in no frame they will receive: the app marks the ones that
+may have missed one, as a direct stream's first start does
+(specs/durable-slots.md "Reconnect semantics", B194).
 
 Two mechanisms keep the per-table rule from resetting more than it must:
 

@@ -12,7 +12,8 @@ import {
   retryDelay,
 } from '../../src/client/live.ts';
 import type { TableReg } from '../../src/client/matcher.ts';
-import type { Transport } from '../../src/client/transport.ts';
+import { parseSnapshot } from '../../src/client/snapshot.ts';
+import type { Transport, TransportSink } from '../../src/client/transport.ts';
 import { newCounters } from '../../src/client/metrics.ts';
 
 const REG: TableReg = { columns: 'all', eq: null, count: null, place: null };
@@ -217,4 +218,56 @@ test('live engine: a mark during a refresh makes its emit unsettled', async () =
   assertEq(seen, [true, false, true], 'the refresh answering it: settled');
   live.unregister(query);
   live.stop();
+});
+
+test('live engine: the first stream start re-reads only what may have missed a commit (B194)', async () => {
+  // The first start takes one snapshot: a query whose last read covers it
+  // stays put, one whose read predates a transaction it saw re-reads. When
+  // that statement fails, nothing bounds the gap and every query re-reads.
+  for (const floor of ['100:110:105', null]) {
+    let sink: TransportSink | undefined;
+    const sql = ((strings: TemplateStringsArray) => {
+      if (!strings.join('').includes('pg_current_snapshot')) {
+        return Promise.resolve([{ allTables: true }]);
+      }
+      return floor === null
+        ? Promise.reject(new Error('the primary went away'))
+        : Promise.resolve([{ snapshot: floor, lsn: '0/40' }]);
+    }) as unknown as Sql;
+    const live = new LiveEngine(sql, SCHEMA, {
+      concurrency: 8,
+      publication: 'cosmo',
+      transport: {
+        ...TRANSPORT,
+        start: (given) => {
+          sink = given;
+          return Promise.resolve();
+        },
+      },
+      counters: newCounters(),
+    });
+    const [covered, behind] = [fake(), fake()];
+    for (const query of [covered, behind]) {
+      live.register(query);
+      live.runNow(query);
+    }
+    await tick();
+    covered.release();
+    behind.release();
+    await tick();
+    live.observe(covered.id, parseSnapshot('100:110:105'));
+    live.observe(behind.id, parseSnapshot('100:110:102,105'));
+    sink!.subscribed({ resumed: false });
+    await tick();
+    await tick();
+    assertEq(
+      [covered.refreshes, behind.refreshes],
+      floor === null ? [2, 2] : [1, 2],
+      floor === null ? 'unbounded: both re-read' : 'only the read behind it',
+    );
+    covered.release();
+    behind.release();
+    for (const query of [covered, behind]) live.unregister(query);
+    live.stop();
+  }
 });

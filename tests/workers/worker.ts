@@ -11,7 +11,11 @@
 //      data a JSON module behind an import attribute (backlog B76) — through
 //      wrangler's bundle,
 //   4. `createClient` builds and the read compiler runs there — `toSQL()`
-//      renders a statement without opening a connection.
+//      renders a statement without opening a connection,
+//   5. an emitter with two listeners on an event dispatches there — tseep's
+//      default build compiled that dispatch with `eval`, which workerd
+//      refuses (backlog B193). A stream mutation against the unreachable
+//      connection emits `error` and `finish` to two listeners each.
 //
 // `wrangler dev` serves it; tests/workers/run.ts drives the request and
 // compares the payload. Connecting to Postgres is deliberately out of
@@ -29,7 +33,7 @@ import data from './cosmo.metadata.json' with { type: 'json' };
 const metadata = data as unknown as CosmoMetadata;
 
 export default {
-  fetch(): Response {
+  async fetch(): Promise<Response> {
     // deno-lint-ignore no-explicit-any
     const client = createClient<any>({
       connection: 'postgres://smoke:smoke@127.0.0.1:1/smoke',
@@ -38,10 +42,25 @@ export default {
     const { text, params } = client.gadget
       .findMany({ where: { name: 'sprocket' }, orderBy: { id: 'asc' } })
       .toSQL();
+    const events: string[] = [];
+    await new Promise<void>((resolve) => {
+      const stream = client.gadget.createMany({
+        data: [{ name: 'sprocket' }],
+        stream: true,
+      });
+      for (const type of ['error', 'finish']) {
+        stream.on(type, () => events.push(type));
+        stream.on(type, (...args: unknown[]) => {
+          events.push(`${type}/${args.length > 0}`);
+          if (type === 'finish') resolve();
+        });
+      }
+    });
+    await client.$disconnect();
     // That `postgres` is callable here is the resolution half of the proof:
     // the node build imports `node:net` at module scope, which workerd
     // cannot load at all, so reaching this line means the `workerd`
     // condition picked the fork's `cf/` build.
-    return Response.json({ text, params, driver: typeof postgres });
+    return Response.json({ text, params, driver: typeof postgres, events });
   },
 };

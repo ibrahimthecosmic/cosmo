@@ -303,6 +303,42 @@ test('delta emissions', async (t) => {
 
         // ---------------- the key does not depend on the projection ------
 
+        await t.step(
+          'a (...args) listener beside another gets every argument',
+          async () => {
+            // B193: watch() listens with rest parameters. tseep's default
+            // build called those with no arguments once a second listener
+            // joined the event.
+            const sub: Loose = client.label.findMany({
+              orderBy: { id: 'asc' },
+              subscribe: true,
+            });
+            for (const type of ['data', 'delta', 'error']) {
+              sub.on(type, (_first: Loose) => {});
+            }
+            const w = watch(sub, 'rest');
+            const delta = w.next('delta');
+            const data = await w.next('data');
+            assert(
+              Array.isArray(data.args[0]?.data) &&
+                typeof data.args[1] === 'boolean',
+              `data(value, settled): ${JSON.stringify(data.args)}`,
+            );
+            const { args } = await delta;
+            assert(
+              Array.isArray(args[0]?.added) && typeof args[1] === 'boolean',
+              `delta(delta, settled): ${JSON.stringify(args)}`,
+            );
+            // An error the query cannot be made to raise on demand: the
+            // emitter's dispatch is what is pinned.
+            const error = w.next('error');
+            const raised = new Error('rest');
+            sub.emit('error', raised);
+            assert((await error).args[0] === raised, 'error(error)');
+            sub.destroy();
+          },
+        );
+
         await t.step('the key survives a projection without it', async () => {
           const w = watch(
             client.label.findMany({

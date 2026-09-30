@@ -2,10 +2,11 @@
 // test a redundant wire mark is dropped by (specs/subscriptions.md
 // "Redundant marks"), including the 32-bit xid placed against a 64-bit
 // snapshot across an epoch boundary, and the Marks bookkeeping that decides
-// reruns and count reuse.
+// reruns and count reuse, and the stream-start floor (B194).
 import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
 import {
+  covers,
   Marks,
   mergeBarriers,
   parseSnapshot,
@@ -271,4 +272,68 @@ test('marks: rows travel with absorb, and the snapshot prunes them', () => {
   pruned.add(104, true, 11n, new Set(['b']));
   assertEq(pruned.prune(parseSnapshot('100:110:102,105')), 1, 'one dropped');
   assertEq(pruned.keyed, ['a'], 'the visible transaction took its row');
+});
+
+test('snapshot: covers — a read reflects everything the floor saw complete', () => {
+  const read = parseSnapshot('100:110:102,105');
+  assert(covers(read, read), 'itself');
+  assert(covers(read, parseSnapshot('100:110:102,105,107')), 'floor saw less');
+  assert(
+    !covers(read, parseSnapshot('100:110:105')),
+    '102 completed by the floor, in progress for the read',
+  );
+  assert(
+    covers(read, parseSnapshot('102:112:102,105,110,111')),
+    'started after the read, still running at the floor',
+  );
+  assert(
+    !covers(read, parseSnapshot('102:112:102,105,111')),
+    '110 started after the read and completed before the floor',
+  );
+  assert(
+    !covers(read, parseSnapshot('120:130:')),
+    'more new transactions than the floor has in progress',
+  );
+  assert(
+    !covers(read, parseSnapshot('90:108:')),
+    'an earlier floor that saw an in-progress transaction complete',
+  );
+  assert(
+    covers(parseSnapshot('110:120:'), parseSnapshot('100:110:102,105')),
+    'a later read sees everything an earlier floor saw',
+  );
+});
+
+test('marks: the stream-start floor (B194)', () => {
+  const floor = parseSnapshot('100:110:105');
+  const marks = new Marks();
+  marks.addFloor(floor, 40n);
+  assertEq(marks.empty, false, 'a floor needs a refresh');
+  assertEq(marks.neutral, false, 'count-moving');
+  assertEq(marks.keyed, null, 'unkeyable');
+  assertEq(marks.barrier, 40n, 'the position read beside it is the barrier');
+  marks.addFloor(parseSnapshot('90:100:'), 30n);
+  assertEq(marks.barrier, 40n, 'an earlier floor moves nothing');
+  assertEq(
+    marks.prune(parseSnapshot('100:110:102,105')),
+    0,
+    'a snapshot that missed 102 does not answer it',
+  );
+  assertEq(
+    marks.prune(parseSnapshot('100:110:105'), true),
+    0,
+    'nor a count reuse',
+  );
+  assertEq(marks.prune(parseSnapshot('100:110:105')), 1, 'a covering one does');
+  assertEq(marks.empty, true, 'answered');
+
+  // A later floor replaces the earlier one; the floor travels with absorb.
+  const leader = new Marks();
+  leader.addFloor(floor, 40n);
+  leader.addFloor(parseSnapshot('110:120:'), 50n);
+  const joiner = new Marks();
+  joiner.absorb(leader);
+  assertEq(joiner.barrier, 50n, 'the barrier travelled');
+  assertEq(joiner.prune(parseSnapshot('100:110:105')), 0, 'the later floor');
+  assertEq(joiner.prune(parseSnapshot('110:120:')), 1, 'answered');
 });

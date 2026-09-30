@@ -14,7 +14,6 @@ import {
   generateFixtureArtifacts,
   readFixtureSql,
   readSeedSql,
-  untilStreaming,
   withDatabase,
 } from './util.ts';
 import { assertSame } from './asserts.ts';
@@ -54,13 +53,11 @@ function next(sub: Loose, type: string, timeoutMs = 8000): Promise<Loose[]> {
       timeoutMs,
     );
     let done = false;
-    // Named parameters: the emitter calls a listener with as many arguments
-    // as it declares, so `(...args)` would get none.
-    sub.on(type, (first: Loose, second: Loose) => {
+    sub.on(type, (...args: Loose[]) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve([first, second]);
+      resolve(args);
     });
   });
 }
@@ -166,17 +163,13 @@ test('cosmo/migrate: subscriptionSetup prepares a scratch database for live quer
           const writer: Loose = createClient({ connection: url, ...options });
           const sub = reader.label.count({ subscribe: true });
           try {
+            // No wait for the stream (B194): a write that commits before
+            // it starts arrives through the re-read at its start.
             const [initial] = await next(sub, 'data');
-            await untilStreaming(admin);
             const emitted = next(sub, 'data');
-            const started = Date.now();
             await writer.label.create({ data: { name: 'b190' } });
             const [after] = await emitted;
             assertSame(after, initial + 1, "the other client's write arrived");
-            assert(
-              Date.now() - started < 1000,
-              `no throttle window (${Date.now() - started} ms)`,
-            );
           } finally {
             sub.destroy();
             await reader.$disconnect();
