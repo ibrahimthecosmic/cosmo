@@ -72,11 +72,130 @@ relay HA lens covered failover, not a torn frame), `cosmo seed` interrupted, and
 `pull --split` leaving files for dropped tables behind. Also the earlier rounds'
 lists.
 
-**Decided 2026-09-30** (the user): B178 takes the advisory lock, B181 goes
-through a fork release (send time and pool queues exposed) to `queuedMs` plus
-`$metrics().pool`, B184 builds `CONCURRENTLY` with B176's invalid-index check.
-The rest take their candidate fixes. All nine build in one pass on one branch;
-the fork change for B181 lands first (tag, push, pin), as v3.8.6 did.
+### Decisions (2026-09-30)
+
+The user chose B178, B181 and B184 and delegated the rest; every contract below
+is settled, so the build needs no further questions. One branch, one pass, in
+this order (later items reuse earlier helpers):
+
+1. **Fork v3.8.7** (for B181), in `../postgres`: each query records `startedAt`
+   (`performance.now()` when it becomes the active query on its connection,
+   which for a pipelined query is when the one ahead of it completes, not when
+   its bytes were written), and `sql.stats()` returns
+   `{ max, open, busy, idle, waiting }` from the pool queues (`waiting` = the
+   `queries` queue: dispatched, no connection yet). Tests in the fork, tag,
+   push, pin `#v3.8.7`. Pushing the fork is outward-facing: the user OK'd
+   v3.8.6's push; confirm again before pushing v3.8.7.
+2. **B178 + B180 + B179**, the CLI's process safety, sharing one helper module
+   (`src/cli/lock.ts` or similar):
+   - **B178:** `migrate`, `migrate baseline` and `migrate --repair` take
+     `pg_advisory_lock(<const>, hashtext(<ledger's qualified name>))` on their
+     one session right after connect, before reading the ledger. The two-key
+     form, with a fixed first key for cosmo, keeps it clear of an app's own
+     one-key locks. Try `pg_try_advisory_lock` first; when it fails, print
+     `cosmo migrate: waiting for another migrate run (pid <n>)` (the pid comes
+     from `pg_locks`) and then block, with no timeout (Ctrl-C works, per B179).
+     Released at `sql.end()`. `migrate status` takes no lock. The ledger PK
+     guard stays as a backstop. `specs/migrations.md`'s "Races" row and step 7
+     are rewritten: the lock serializes runners, so the loser applies nothing
+     and exits 0. A transaction-mode pooler cannot hold a session lock: the docs
+     say `migrate` needs a direct or session-mode connection (it already needs
+     one session for no-transaction files).
+   - **B180:** `subscription-setup` reserves one connection (`sql.reserve()`)
+     and holds
+     `pg_advisory_lock(<const>, hashtext('publication:' ||
+     <name>))` on it
+     for the whole command. Every reconcile statement and B184's index build run
+     on that reserved connection. Losers wait, then find the publication up to
+     date and exit 0. No `42710` retry path. `migrate`'s hand-off goes through
+     the same function, so it takes the same lock.
+   - **B179:** `migrate` and `subscription-setup` install SIGINT/SIGTERM
+     handlers while they hold a session, reusing `src/runtime/env.ts`'s signal
+     helper. On the first signal they cancel the in-flight statement through the
+     driver, wait up to 5 s for the settle, print what happened
+     (`cancelled <file> statement <n>; rolled back, the file stays pending`, or
+     for a no-transaction file which statements stayed applied), end the session
+     and exit 130. A second signal exits at once. On a server reporting
+     `server_version_num` ≥ 140000, the `migrate` and `subscription-setup`
+     sessions also `SET client_connection_check_interval
+     = '1s'`, so a
+     SIGKILLed CLI's backend aborts within a second; on 13 it is skipped. `seed`
+     is out of scope: its statements are the user's module's, through a client
+     the module can disconnect.
+3. **B176 + B184**, sharing one invalid-index helper (`src/cli/indexes.ts`):
+   - **B176:** for each **no-transaction** file, `migrate` reads the invalid
+     indexes (`pg_index` where `NOT indisvalid`, with schema and name) before
+     and after the file. (a) Before: an invalid index whose name appears as an
+     identifier in the file's statement text fails the file without running it:
+     `<file>: index <schema.name> is INVALID (left by an earlier
+     failed or interrupted build); IF NOT EXISTS would skip it — run DROP
+     INDEX CONCURRENTLY <schema.name>; then re-run`.
+     This catches the re-run case, where the leftover existed before the file.
+     (b) After, on success or failure: any invalid index not in the before-set
+     fails the file, with no ledger row and the same drop instruction appended
+     to the statement error. (c) At the start of every `migrate` run, any other
+     invalid index is one warning line and does not fail the run. Transactional
+     files skip the check (a failed build there rolls back whole).
+     `docs/migrations.md` keeps `IF NOT EXISTS` in the example and adds that
+     cosmo refuses an invalid leftover and says how to clear it.
+   - **B184:** the tenant-key index is `CREATE UNIQUE INDEX CONCURRENTLY` on
+     B180's reserved connection, outside any transaction, then
+     `REPLICA
+     IDENTITY USING INDEX`. After the build, the helper checks
+     validity: an invalid build is `DROP INDEX CONCURRENTLY`'d, that table is
+     reported failed with Postgres's message (a duplicate `(pk…, key)` cannot
+     happen, but a cancel or deadlock can), the remaining tables continue, and
+     the command exits 1 at the end. An existing `<table>_cosmo_ri` that is
+     INVALID (a killed earlier run) is dropped and rebuilt, not reused: today
+     `tenantKeySkip` would pass it to `REPLICA IDENTITY USING INDEX`, which
+     rejects it. The spec and `docs/live-queries.md` say the build no longer
+     blocks writes.
+4. **B177:** `afterMigrate` is split. The publication reconcile becomes a
+   database step that runs on **every** `migrate` run whose project names a
+   publication, whether or not a file applied, before the pull. It runs
+   regardless of `--no-pull` and of `models.base`, and needs only the metadata
+   artifact (when it is missing, the existing B137 line). A failure is printed
+   and does not change the exit code, as today. `--no-pull` keeps skipping only
+   pull + `generate --check`, and its help says so ("the publication reconcile
+   still runs"). There is no new flag: a role that cannot alter the publication
+   gets the printed failure. `applyMigrations` / `cosmo/migrate` stays
+   migrations-only; `docs/migrations.md` ("Programmatic API") says a caller
+   whose app uses live queries runs `cosmo
+   subscription-setup` after it. A
+   re-run after a dead hand-off now repairs the publication (pin it with the
+   read-only-tree repro).
+5. **B182:** `$metrics().transactions` gains `failed` (attempts that did not
+   commit, for any reason: body throw, statement error, COMMIT error, cancel)
+   and `commitErrors` (the subset raised by COMMIT itself, the ones no statement
+   event saw). No new hook: `QueryEvent.model` is a required model key, and a
+   COMMIT has none. `docs/observability.md` says COMMIT failures reach the
+   caller's `$transaction` rejection and these two counters, not `onQuery`.
+6. **B181** (client half, on fork v3.8.7): `QueryEvent.durationMs` becomes
+   settle − `startedAt` (time on the connection); a new `queuedMs` is
+   `startedAt` − dispatch. `statements.totalMs` sums `durationMs`, and a new
+   `statements.queuedMs` sums the waits. `$metrics().pool` is
+   `{ max, open, busy, idle, waiting }` for the primary, and each `replicas[i]`
+   entry gains the same `pool`. A caller-supplied `Sql` reports its own pool (it
+   is the fork's instance). A statement that never started (aborted in the
+   queue) reports `durationMs` 0 and all of its time as `queuedMs`. Spec:
+   `specs/observability.md` table and the "under the concurrency cap" note; the
+   guide's `durationMs > 200` example stays meaningful.
+7. **B183:** in the compiler's `$raw` wrap, a `42703` maps to a plain
+   `CosmoError` (the `cause` keeps the driver error):
+   `cosmo: post.$raw: the
+   source yields no column "meta", which the query reads — select it (or
+   select *), or narrow the query with select; if the table itself lost the
+   column, that is drift ($verify() tells)`.
+   `$sql` fragments elsewhere keep the drift mapping, since there a missing
+   column really is ambiguous. `specs/raw-sql.md` "Edge cases" names the error.
+
+Out of scope for this pass, noted where they belong: `seed` signal handling
+(B179 above); `$verify()` staying uncounted (the section's "Seen and not
+filed"). After the build: `CHANGELOG.md` Unreleased gets B176–B184, with an
+upgrading note for B181 (`durationMs` no longer includes the pool wait) and B178
+(a concurrent `migrate` now waits and exits 0 instead of failing). Then v0.14.0
+ships everything unreleased (release ritual in `plans/implementation-state.md`);
+drop `probe/round7/` and the `cosmo_probe_r7_*` databases.
 
 ### B176 — the documented idempotent `CREATE INDEX CONCURRENTLY IF NOT EXISTS` records an invalid index as applied, exit 0
 
