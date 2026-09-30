@@ -18,9 +18,10 @@ The history lives in `plans/history/`:
 
 Every milestone is closed (M1–M13, 2026-08-21 → 2026-09-04; the type layer is
 complete and pinned by `tests/type-tests.ts`). Since then the work has been the
-backlog: feature items through B103, then assessment rounds (B104–B184), each
+backlog: feature items through B103, then assessment rounds (B104–B192), each
 filing its findings as one backlog section and building them in one pass. The
-backlog is empty: the seventh round (B176–B184) and B185 are built.
+seventh round (B176–B184) and B185 are built; the eighth (B186–B192) is filed
+and awaits decisions.
 
 - **Latest release:** v0.13.0 (2026-09-29). `CHANGELOG.md` is the record.
 - **Unreleased on `main`:** B151 (load-sensitive tests), B152–B168 (the fifth
@@ -37,8 +38,13 @@ Nothing on a branch. `main` is not pushed. It carries B176–B185 on fork v3.8.7
 
 ## Next
 
-1. Push `main` and cut **v0.14.0** with everything unreleased (the ritual
-   below), then drop `probe/round7/` and the `cosmo_probe_r7_*` databases.
+1. Decide the eighth round's contracts (B186–B192, `plans/backlog.md`), then
+   build it in one pass. **B186 is a correctness bug** (a stale `$rollback`
+   after a failed `COMMIT` rolls back another request's transaction) and needs a
+   fork release (v3.8.8).
+2. Push `main` and cut **v0.14.0** (the ritual below) — before or after the
+   round, the user's call — then drop `probe/round7/`, `probe/round8/` and the
+   `cosmo_probe_r7_*` / `cosmo_probe_r8_*` databases.
 
 ## Cutting a release
 
