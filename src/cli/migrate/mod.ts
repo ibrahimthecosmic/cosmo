@@ -19,6 +19,21 @@ import postgres from 'postgres';
 import type { Sql } from 'postgres';
 import { CliError } from '../config.ts';
 import {
+  dropStatement,
+  type InvalidIndex,
+  invalidIndexes,
+  newIndexes,
+} from '../indexes.ts';
+import {
+  CHECK_CONNECTION,
+  guardSignals,
+  Interrupted,
+  interruption,
+  type Interrupts,
+  sessionLock,
+  unguarded,
+} from '../session.ts';
+import {
   ensureLedger,
   insertLedgerRow,
   type LedgerRow,
@@ -29,6 +44,7 @@ import {
 } from './ledger.ts';
 import {
   checksum,
+  identifiers,
   isCopyFromStdin,
   isTransactionControl,
   parseDirectives,
@@ -50,6 +66,13 @@ const FILE_NAME = /^\d{14}_[a-z0-9_]+\.sql$/;
 const byName = <T extends { name: string }>(a: T, b: T): number =>
   a.name < b.name ? -1 : 1;
 const SLUG = /^[a-z0-9_]+$/;
+/** A dry run's name for a file's transaction mode, by `noTransaction`. A
+ * lookup, not a ternary: the coverage merge drops one arm of that ternary
+ * although each run of the suite takes both. */
+const MODE: Record<string, string> = {
+  true: 'no-transaction',
+  false: 'one transaction',
+};
 
 /** Every failure `migrate` reports: invalid files, a failed integrity check,
  * a statement that failed (with `file`, `statement` — 1-based — and `line`
@@ -207,6 +230,14 @@ export interface MigrateOptions extends ConnectionOptions {
   dryRun: boolean;
   repair: boolean;
   allowOutOfOrder: boolean;
+  /** The CLI's session: SIGINT / SIGTERM cancel the statement in flight
+   * (B179). The programmatic API leaves its host's signals alone. */
+  signals?: boolean;
+  /** Runs after every run that applied its files, whether or not there were
+   * any (not a dry run, not a repair): the publication reconcile
+   * (specs/migrations.md step 8, B177) — a re-run repairs what a run that
+   * died after its files left behind. */
+  afterRun?: () => Promise<void>;
   /** Runs after ≥ 1 file applied unless the caller passed `--no-pull`: the
    * pull hand-off + `generate --check` verdict (specs/migrations.md step 8). */
   afterApply?: () => Promise<void>;
@@ -219,6 +250,63 @@ export interface MigrateOptions extends ConnectionOptions {
  * it is not for the user's terminal. */
 function connect(url: string): Sql {
   return postgres(url, { prepare: false, max: 1, onnotice: () => {} });
+}
+
+interface Session {
+  sql: Sql;
+  guard: Interrupts;
+  /** The ledger's schema-qualified name. */
+  ledger: string;
+}
+
+/** The session of a run that writes the ledger (`migrate`, `--repair`,
+ * `baseline`): connected, the orphan check set, the ledger resolved, and the
+ * ledger's advisory lock held — a second runner waits here until the first
+ * ends, then finds what it applied (B178). `status` takes no lock. */
+async function openSession(
+  options: ConnectionOptions & { signals?: boolean },
+  command: string,
+): Promise<Session> {
+  const sql = connect(options.url);
+  const guard = options.signals === true
+    ? guardSignals(command, options.warn, sql)
+    : unguarded;
+  try {
+    await guard.run(sql.unsafe(CHECK_CONNECTION));
+    const ledger = await resolveLedger(sql, options.table);
+    await sessionLock(
+      sql,
+      guard,
+      ledger,
+      (pids) =>
+        options.log(
+          `cosmo ${command}: waiting for another migrate run (pid ${pids})`,
+        ),
+    );
+    return { sql, guard, ledger };
+  } catch (error) {
+    await closeSession({ sql, guard, ledger: '' });
+    throw stopped(guard, command, error);
+  }
+}
+
+async function closeSession(session: Session): Promise<void> {
+  try {
+    await session.sql.end();
+  } finally {
+    session.guard.dispose();
+  }
+}
+
+/** A failure after a signal is the interruption. What stays is what the
+ * lines above it reported: every file they name as applied. */
+function stopped(guard: Interrupts, command: string, error: unknown): unknown {
+  return interruption(
+    guard,
+    error,
+    (signal) =>
+      `cosmo ${command}: ${signal} — stopped; no file was running, and every file reported applied above stays applied`,
+  );
 }
 
 function warnMissing(plan: Plan, options: ConnectionOptions): void {
@@ -245,14 +333,14 @@ export async function applyMigrations(
   options: Omit<MigrateOptions, 'afterApply'>,
 ): Promise<ApplyResult> {
   const files = loadMigrationFiles(options.dir);
-  const sql = connect(options.url);
+  const session = await openSession(options, 'migrate');
+  const { sql, guard, ledger } = session;
   const result: ApplyResult = {
     applied: [],
     wouldApply: [],
     missing: [],
   };
   try {
-    const ledger = await resolveLedger(sql, options.table);
     await ensureLedger(sql, ledger);
     const plan = planMigrations(files, await readLedger(sql, ledger));
     warnMissing(plan, options);
@@ -297,12 +385,13 @@ export async function applyMigrations(
       ? [...plan.pending, ...plan.outOfOrder].sort(byName)
       : plan.pending;
 
+    await warnInvalid(sql, toApply, options);
     if (options.dryRun) {
       result.wouldApply = toApply;
       for (const file of toApply) {
         options.log(
           `would apply ${file.name} (${file.statements.length} statements, ` +
-            `${file.noTransaction ? 'no-transaction' : 'one transaction'})`,
+            `${MODE[String(file.noTransaction)]})`,
         );
       }
       options.log(`cosmo migrate --dry-run: ${toApply.length} pending`);
@@ -310,7 +399,7 @@ export async function applyMigrations(
     }
 
     for (const file of toApply) {
-      const ms = await applyFile(sql, ledger, file);
+      const ms = await applyFile(session, file);
       result.applied.push({
         name: file.name,
         statements: file.statements.length,
@@ -325,16 +414,64 @@ export async function applyMigrations(
         ? 'cosmo migrate: nothing to apply'
         : `cosmo migrate: ${result.applied.length} applied`,
     );
+  } catch (error) {
+    throw stopped(guard, 'migrate', error);
   } finally {
-    await sql.end();
+    await closeSession(session);
   }
   return result;
+}
+
+/** The names of the invalid indexes a no-transaction file's statements
+ * mention, less those the file itself drops or rebuilds (a `DROP INDEX` or
+ * `REINDEX` naming it): what it would run into, and `IF NOT EXISTS` skip. */
+function leftoversIn(
+  file: MigrationFile,
+  invalid: InvalidIndex[],
+): InvalidIndex[] {
+  const named = new Set<string>();
+  const cleared = new Set<string>();
+  for (const statement of file.statements) {
+    const names = identifiers(statement.text);
+    const clears = /^(drop\s+index|reindex)\b/i.test(statement.text);
+    for (const name of names) (clears ? cleared : named).add(name);
+  }
+  return invalid.filter((index) =>
+    named.has(index.name) && !cleared.has(index.name)
+  );
+}
+
+/** One line per invalid index no pending no-transaction file mentions
+ * (those files refuse it themselves, as they reach it): a leftover of a
+ * build that died, which nothing else would ever report (B176). */
+async function warnInvalid(
+  sql: Sql,
+  toApply: MigrationFile[],
+  options: ConnectionOptions,
+): Promise<void> {
+  const invalid = await invalidIndexes(sql);
+  const mentioned = new Set(
+    toApply.filter((file) => file.noTransaction)
+      .flatMap((file) => leftoversIn(file, invalid))
+      .map((index) => index.oid),
+  );
+  for (const index of invalid) {
+    if (mentioned.has(index.oid)) continue;
+    options.warn(
+      `cosmo migrate: warning: index ${index.qualified} on ${index.table} is INVALID (left by a failed or interrupted concurrent build) — ${
+        dropStatement(index)
+      } clears it`,
+    );
+  }
 }
 
 /** `cosmo migrate`: apply, then the pull hand-off when anything applied.
  * Returns the exit code. */
 export async function migrate(options: MigrateOptions): Promise<number> {
   const result = await applyMigrations(options);
+  if (!options.dryRun && !options.repair && options.afterRun !== undefined) {
+    await options.afterRun();
+  }
   if (result.applied.length > 0 && options.afterApply !== undefined) {
     await options.afterApply();
   }
@@ -343,40 +480,85 @@ export async function migrate(options: MigrateOptions): Promise<number> {
 
 /** One file: its statements then the ledger row, inside one transaction
  * unless the file opted out. Failures name the statement; a `23505` on the
- * ledger insert is another runner having applied the file first. */
+ * ledger insert is another runner having applied the file first — the
+ * advisory lock makes that a backstop (B178). A no-transaction file is
+ * refused when it meets an invalid index, and fails when it leaves one
+ * (B176); a signal cancels the statement in flight (B179). */
 async function applyFile(
-  sql: Sql,
-  ledger: string,
+  session: Session,
   file: MigrationFile,
 ): Promise<number> {
+  const { sql, guard, ledger } = session;
   const started = Date.now();
   // Which step failed: a statement index, or -1 for the ledger insert.
   let current = -1;
+  let before: InvalidIndex[] = [];
+  if (file.noTransaction) {
+    before = await invalidIndexes(sql);
+    const [leftover] = leftoversIn(file, before);
+    if (leftover !== undefined) {
+      throw new MigrationError(
+        `cosmo migrate: ${file.name}: index ${leftover.qualified} is INVALID (left by an earlier failed or interrupted build); IF NOT EXISTS would skip it — run ${
+          dropStatement(leftover)
+        } then re-run`,
+        { file: file.name },
+      );
+    }
+  }
+  // What a no-transaction file's statements left invalid: a concurrent
+  // build that failed or was cancelled. Asked on the failure path too,
+  // where an author's own failed transaction may refuse the read.
+  const leftBehind = async (): Promise<InvalidIndex[]> =>
+    newIndexes(before, await invalidIndexes(sql));
   const run = async (tx: Queryable): Promise<void> => {
     for (let index = 0; index < file.statements.length; index++) {
       current = index;
-      await tx.unsafe(file.statements[index].text);
+      await guard.run(tx.unsafe(file.statements[index].text));
     }
     current = -1;
+    const [left] = file.noTransaction ? await leftBehind() : [];
+    if (left !== undefined) {
+      throw new MigrationError(
+        `cosmo migrate: ${file.name} left index ${left.qualified} INVALID; nothing recorded, the file stays pending — run ${
+          dropStatement(left)
+        } then re-run`,
+        { file: file.name },
+      );
+    }
     // The file's `SET ROLE` is its own, not the ledger's: a less
     // privileged role could not record the row (B124).
-    await tx.unsafe('RESET ROLE');
-    await insertLedgerRow(tx, ledger, {
+    await guard.run(tx.unsafe('RESET ROLE'));
+    await guard.run(insertLedgerRow(tx, ledger, {
       name: file.name,
       checksum: file.checksum,
       durationMs: Date.now() - started,
-    });
+    }));
   };
   try {
     if (file.noTransaction) await run(sql);
     else await sql.begin((tx) => run(tx));
     // Session state a file set (a plain `SET` outlives its transaction)
-    // never reaches the next file. `RESET ALL` leaves the role alone.
-    await sql.unsafe('RESET ALL');
-    await sql.unsafe('RESET ROLE');
+    // never reaches the next file. `RESET ALL` leaves the role alone, and
+    // takes the orphan check with it.
+    await guard.run(sql.unsafe('RESET ALL'));
+    await guard.run(sql.unsafe('RESET ROLE'));
+    await guard.run(sql.unsafe(CHECK_CONNECTION));
   } catch (error) {
+    if (error instanceof MigrationError) throw error;
+    // Past this point a failure after a signal is the signal's: the
+    // statement it cancelled, or the next one it kept off the wire.
     const message = (error as Error).message;
     if (current === -1) {
+      if (guard.signal !== undefined) {
+        throw new Interrupted(
+          `cosmo migrate: ${guard.signal} — stopped while recording ${file.name}; ${
+            file.noTransaction
+              ? 'its statements ran but the ledger row was not written, so the file stays pending'
+              : 'rolled back, the file stays pending'
+          }`,
+          { cause: error },
+        );
+      }
       const race = (error as { code?: string }).code === '23505';
       const twice = file.noTransaction
         ? ' (a no-transaction file: its statements ran twice)'
@@ -395,22 +577,36 @@ async function applyFile(
     }
     const statement = file.statements[current];
     const firstLine = statement.text.split('\n')[0];
+    const left = file.noTransaction ? await leftBehind().catch(() => []) : [];
+    const outcome = (file.noTransaction && current > 0
+      ? `no-transaction file: statements 1–${current} stayed applied and ` +
+        'the file stays pending; make them idempotent and re-run'
+      : file.noTransaction
+      ? 'no-transaction file: nothing recorded; the file stays pending'
+      : 'rolled back; the file stays pending') +
+      left.map((index) =>
+        `\n  it left index ${index.qualified} INVALID — run ${
+          dropStatement(index)
+        } before re-running`
+      ).join('');
+    const where = `${file.name} statement ${
+      current + 1
+    } (line ${statement.line})`;
+    const detail = {
+      file: file.name,
+      statement: current + 1,
+      line: statement.line,
+      cause: error,
+    };
+    if (guard.signal !== undefined) {
+      throw new Interrupted(
+        `cosmo migrate: ${guard.signal} — cancelled ${where}\n  ${firstLine}\n  ${outcome}`,
+        detail,
+      );
+    }
     throw new MigrationError(
-      `cosmo migrate: ${file.name} statement ${
-        current + 1
-      } (line ${statement.line}): ${message}\n  ${firstLine}` +
-        (file.noTransaction && current > 0
-          ? `\n  no-transaction file: statements 1–${current} stayed applied and ` +
-            'the file stays pending; make them idempotent and re-run'
-          : file.noTransaction
-          ? '\n  no-transaction file: nothing recorded; the file stays pending'
-          : '\n  rolled back; the file stays pending'),
-      {
-        file: file.name,
-        statement: current + 1,
-        line: statement.line,
-        cause: error,
-      },
+      `cosmo migrate: ${where}: ${message}\n  ${firstLine}\n  ${outcome}`,
+      detail,
     );
   }
   return Date.now() - started;
@@ -523,6 +719,8 @@ export function migrateNew(options: NewOptions): number {
 
 export interface BaselineOptions extends ConnectionOptions {
   force: boolean;
+  /** SIGINT / SIGTERM handling, as `MigrateOptions.signals`. */
+  signals?: boolean;
 }
 
 /** `cosmo migrate baseline` — record every present file as applied without
@@ -532,9 +730,9 @@ export async function migrateBaseline(
   options: BaselineOptions,
 ): Promise<number> {
   const files = loadMigrationFiles(options.dir);
-  const sql = connect(options.url);
+  const session = await openSession(options, 'migrate baseline');
+  const { sql, guard, ledger } = session;
   try {
-    const ledger = await resolveLedger(sql, options.table);
     await ensureLedger(sql, ledger);
     const rows = await readLedger(sql, ledger);
     if (rows.length > 0 && !options.force) {
@@ -552,17 +750,19 @@ export async function migrateBaseline(
     }
     await sql.begin(async (tx) => {
       for (const file of toMark) {
-        await insertLedgerRow(tx, ledger, {
+        await guard.run(insertLedgerRow(tx, ledger, {
           name: file.name,
           checksum: file.checksum,
           durationMs: 0,
-        });
+        }));
       }
     });
     for (const file of toMark) options.log(`baselined ${file.name}`);
     options.log(`cosmo migrate baseline: ${toMark.length} recorded`);
     return 0;
+  } catch (error) {
+    throw stopped(guard, 'migrate baseline', error);
   } finally {
-    await sql.end();
+    await closeSession(session);
   }
 }

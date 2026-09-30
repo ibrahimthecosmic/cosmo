@@ -16,6 +16,7 @@ import {
   mapError,
   NotFoundError,
   NotNullViolationError,
+  rawSourceError,
   ReadOnlyError,
   SchemaDriftError,
   UniqueViolationError,
@@ -56,6 +57,35 @@ test('errors: non-Postgres errors and unlisted codes pass through', () => {
   );
   const named = Object.assign(new Error('x'), { code: '23505' });
   assert(mapError(SCHEMA, named) === named, 'a non-PostgresError with a code');
+});
+
+test('errors: a $raw source missing a column the query reads (B183)', () => {
+  const missing = pg({
+    code: '42703',
+    message: 'column t0.Odd name does not exist',
+  });
+  const error = rawSourceError('post', 't0', missing);
+  assert(error instanceof CosmoError, 'a CosmoError');
+  assert(!(error instanceof SchemaDriftError), 'not drift');
+  assertEq(
+    error!.message,
+    'cosmo: post.$raw: the source yields no column "Odd name", which the query reads — select it (or select *), or narrow the query with select; if the table itself lost the column, that is drift ($verify() tells)',
+    'message',
+  );
+  assert(error!.cause === missing, 'the driver error is the cause');
+  // Inside the source, or on another alias: drift's to map.
+  const inside = pg({ code: '42703', message: 'column "meta" does not exist' });
+  assertEq(rawSourceError('post', 't0', inside), undefined, 'inside');
+  const other = pg({ code: '42703', message: 'column t1.x does not exist' });
+  assertEq(rawSourceError('post', 't0', other), undefined, 'another alias');
+  const tail = pg({ code: '42703', message: 'column t0.x is odd' });
+  assertEq(rawSourceError('post', 't0', tail), undefined, 'another message');
+  assertEq(
+    rawSourceError('post', 't0', pg({ code: '23505' })),
+    undefined,
+    'another code',
+  );
+  assertEq(rawSourceError('post', 't0', null), undefined, 'null');
 });
 
 test('errors: keyColumns parses the server detail line', () => {

@@ -360,9 +360,10 @@ per-column candidate set is `'all'` for a non-identity column under a default
 identity. `cosmo subscription-setup --tenant-key <column>` (`cli.md`) provisions
 `REPLICA IDENTITY USING INDEX` over `(pk…, <column>)` on every table carrying
 that column, making the tenant key old-side-visible — update routing collapses
-to at most two branches at that trie level. The runtime needs nothing new: the
-wire's `relation.keys` already drive `oldValue`, and `pull` records
-`index:<name>`.
+to at most two branches at that trie level. The index is built `CONCURRENTLY`,
+so provisioning a live tenant table does not block its writes (B184). The
+runtime needs nothing new: the wire's `relation.keys` already drive `oldValue`,
+and `pull` records `index:<name>`.
 
 ## Emit suppression
 

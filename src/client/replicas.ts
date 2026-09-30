@@ -7,6 +7,7 @@
 // happened.
 import type { Sql } from 'postgres';
 import type { ReplicaMetrics } from '../types/client.ts';
+import { poolMetrics } from './metrics.ts';
 
 /** Defaults for the three knobs on `connection` (specs/read-replicas.md
  * "Type surface"). */
@@ -222,6 +223,7 @@ export class ReplicaRouter {
         reads: node.reads,
         failovers: node.failovers,
         parked: node.parkedUntil > now,
+        pool: poolMetrics(node.sql),
       })),
     };
   }

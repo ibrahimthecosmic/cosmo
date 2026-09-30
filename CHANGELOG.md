@@ -5,15 +5,57 @@
 The fifth assessment's findings (B152–B168): following the docs from zero,
 database text that cosmo turns into code, request-shaped input, and schemas of
 hundreds of tables. Then the sixth's (B169–B175): cancellation under load, the
-type errors a user reads, and the runtime at 1,000 tables. These need the driver
-fork's v3.8.6.
+type errors a user reads, and the runtime at 1,000 tables. Then the seventh's
+(B176–B184): cosmo's own commands run twice or stopped halfway, and the numbers
+`$metrics()` and `onQuery` report. These need the driver fork's v3.8.7.
 
 **Upgrading:** re-run `cosmo pull` and `cosmo generate`. Base files quote
 differently where a name or label holds a quote, backslash or line break. A few
 things that used to fail silently or late now fail early (see Breaking).
+`onQuery`'s `durationMs` and `statements.totalMs` no longer include the wait for
+a pool connection, which is now `queuedMs`. A slow-query alert on `durationMs`
+fires less on a saturated pool; alert on `queuedMs` or `pool.waiting` for that.
+Two `cosmo migrate` runs at once no longer fail the second one: it waits for the
+first and exits 0. `migrate` now needs a direct or session-mode connection, not
+a transaction-mode pooler.
 
 ### Fixed
 
+- **A failed concurrent index build recorded as applied** (B176). A
+  `CREATE INDEX CONCURRENTLY IF NOT EXISTS` that failed (a duplicate under
+  `UNIQUE`) or was killed left an INVALID index behind, and the re-run skipped
+  it, recorded the file and exited 0, over an index that enforced nothing.
+  `migrate` now names the index a no-transaction file leaves invalid, refuses a
+  file that would skip one (unless it drops the index itself), and warns about
+  any other at the start of every run.
+- **A publication left broken by a failed hand-off** (B177). `migrate`
+  reconciled the publication only after a successful pull, so a pull that failed
+  (a read-only deploy image), `--no-pull`, or a config with no `models.base`
+  left a recreated table out of it, and live queries on the table heard nothing.
+  The re-run said "nothing to apply". The reconcile now runs first, on every
+  run.
+- **Two `migrate` runs at once** (B178). The second failed with a catalog error
+  and "the file stays pending" for a file the first had applied, and two runs of
+  a no-transaction file both executed it. `migrate`, `--repair` and `baseline`
+  now hold an advisory lock; the second run waits, then finds the work done.
+- **Ctrl-C left the migration running** (B179). The CLI exited, but the server
+  kept rewriting the table, holding its lock, for as long as the statement took.
+  `migrate` and `subscription-setup` now cancel the statement on SIGINT or
+  SIGTERM, report what was rolled back and exit 130. On Postgres 14+ a killed
+  CLI's statement is stopped within a second.
+- **Concurrent `subscription-setup` runs failed** (B180) with
+  `publication "cosmo" already exists`. They now take turns.
+- **Pool waits counted as query time** (B181). On a pool of one, five concurrent
+  200 ms reads reported 208 to 1,016 ms. `durationMs` now starts when the
+  statement starts on its connection (fork v3.8.7).
+- **A failed COMMIT counted as success** (B182). A transaction refused at COMMIT
+  (a deferred foreign key, a serialization failure) showed in no counter.
+- **A `$raw` source missing a column read as schema drift** (B183), and sent the
+  user to regenerate a correct artifact. It is now a `CosmoError` that names the
+  column and says to select it.
+- **`--tenant-key` blocked writes for its build** (B184). The identity index is
+  now built `CONCURRENTLY`. A failed build is dropped and reported, and one a
+  killed run left invalid is rebuilt.
 - **Deadlines on a busy pool** (B169). With every connection busy, a query given
   `AbortSignal.timeout(300)` was pipelined behind a running statement, and the
   abort could not reach it: a fast read resolved seconds past its deadline, and
@@ -92,6 +134,10 @@ things that used to fail silently or late now fail early (see Breaking).
 
 ### Added
 
+- `QueryEvent.queuedMs`, `$metrics()` fields `statements.queuedMs`,
+  `transactions.failed`, `transactions.commitErrors`, `pool`
+  (`{ max, open, busy, idle, waiting }`) and `replicas.nodes[i].pool` (B181,
+  B182).
 - `iContains`, `iStartsWith`, `iEndsWith` (B166): case-insensitive substring
   matches that escape `%`, `_` and `\`, the equivalent of Prisma's
   `mode: 'insensitive'`.
@@ -113,7 +159,12 @@ things that used to fail silently or late now fail early (see Breaking).
   plain JS.
 - `createClient` refuses a `postgres()` instance built from upstream `postgres`
   (B163); build it from the fork. It also refuses one from a fork release before
-  v3.8.6 (B169), whose queries cannot be kept off a busy pipeline.
+  v3.8.7 (B169, B181), which cannot keep a query off a busy pipeline or say when
+  it started.
+- `QueryEvent.durationMs` and `statements.totalMs` measure time on the
+  connection; the wait before it is `queuedMs` (B181).
+- `subscription-setup --tenant-key` exits 1 when a table's index build fails,
+  after trying every table (B184).
 - `subscription-setup` exits 1 on a server whose `wal_level` is not `logical`
   (B153).
 - The new request caps (B159) refuse queries that were accepted before: an

@@ -136,10 +136,11 @@ export async function runStatement<T extends unknown[]>(
     failed = true;
     error = remap?.(raised) ?? mapError(core.schema, raised, op.model);
   }
-  const durationMs = performance.now() - started;
+  const { durationMs, queuedMs } = timing(statement, started);
   const { statements } = core.counters;
   statements.count++;
   statements.totalMs += durationMs;
+  statements.queuedMs += queuedMs;
   if (failed) statements.errors++;
   if (core.onQuery !== undefined) {
     const { text, params } = describe(core.sql, statement);
@@ -150,6 +151,7 @@ export async function runStatement<T extends unknown[]>(
       sql: text,
       params,
       durationMs,
+      queuedMs,
       rows: failed ? undefined : rows!.length,
       error: failed ? error as Error : undefined,
       replica: op.replica ?? null,
@@ -157,6 +159,21 @@ export async function runStatement<T extends unknown[]>(
   }
   if (failed) throw error;
   return rows!;
+}
+
+/** One settled statement's time, split where the driver says it started
+ * on its connection (fork v3.8.7's `startedAt`, B181): before it, the wait
+ * for a pool connection or behind a pipelined statement; after it, the
+ * statement's own. A statement that never started — aborted while it
+ * waited — spent all of its time waiting. */
+function timing(
+  statement: Fragment,
+  dispatched: number,
+): { durationMs: number; queuedMs: number } {
+  const settled = performance.now();
+  const startedAt = (statement as unknown as { startedAt: number }).startedAt ||
+    settled;
+  return { durationMs: settled - startedAt, queuedMs: startedAt - dispatched };
 }
 
 /** A query built on a transaction's client and first awaited after that
@@ -252,6 +269,7 @@ export async function* runCursor(
   plan: RowPlan,
   chunk: number,
   signal?: AbortSignal,
+  remap?: (raised: unknown) => Error | undefined,
 ): AsyncGenerator<Rec, void, undefined> {
   refuseEnded(core);
   if (core.verify?.open === false) await core.verify.ready;
@@ -287,14 +305,15 @@ export async function* runCursor(
     // one the hook and the caller both see.
     error = signal?.aborted === true
       ? signal.reason
-      : mapError(core.schema, raised, op.model);
+      : remap?.(raised) ?? mapError(core.schema, raised, op.model);
     throw error;
   } finally {
     signal?.removeEventListener('abort', onAbort);
-    const durationMs = performance.now() - started;
+    const { durationMs, queuedMs } = timing(statement, started);
     const { statements } = core.counters;
     statements.count++;
     statements.totalMs += durationMs;
+    statements.queuedMs += queuedMs;
     if (error !== undefined) statements.errors++;
     if (core.onQuery !== undefined) {
       const { text, params } = describe(core.sql, statement);
@@ -305,6 +324,7 @@ export async function* runCursor(
         sql: text,
         params,
         durationMs,
+        queuedMs,
         rows: error === undefined ? delivered : undefined,
         error: error === undefined ? undefined : error as Error,
         replica: op.replica ?? null,

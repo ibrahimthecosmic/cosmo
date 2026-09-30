@@ -4,10 +4,18 @@
 // runtime only verifies, lazily, at first `subscribe()`.
 import { createHash } from 'node:crypto';
 import postgres from 'postgres';
-import type { Fragment, Sql } from 'postgres';
+import type { Fragment, ReservedSql, Sql } from 'postgres';
 import { ident, quoteIdent } from '../client/names.ts';
 import { CliError } from './config.ts';
 import { loadMetadata } from './metadata.ts';
+import {
+  CHECK_CONNECTION,
+  guardSignals,
+  Interrupted,
+  interruption,
+  type Interrupts,
+  sessionLock,
+} from './session.ts';
 
 export interface SubscriptionSetupOptions {
   url: string;
@@ -33,43 +41,75 @@ export interface SubscriptionSetupOptions {
   log: (line: string) => void;
 }
 
+/** One reserved connection holds the publication's advisory lock for the
+ * whole reconcile (B180): a second run — another replica's boot step,
+ * `migrate`'s hand-off — waits, then finds the publication up to date. The
+ * tenant-key index builds run on it too, outside any transaction. */
 export async function subscriptionSetup(
   options: SubscriptionSetupOptions,
 ): Promise<void> {
   // The server's own NOTICE / WARNING lines are part of the report — a
   // truncated identifier, a publication that cannot publish yet — and the
   // driver's default dumps them as raw objects (B153, B168).
-  const sql = postgres(options.url, {
+  const pool = postgres(options.url, {
     prepare: false,
     onnotice: (notice) =>
       options.log(
         `cosmo subscription-setup: server ${notice.severity}: ${notice.message}`,
       ),
   });
+  // A CLI command, whether run on its own or as `migrate`'s hand-off:
+  // SIGINT / SIGTERM cancel the statement in flight (B179).
+  const guard = guardSignals('subscription-setup', options.log, pool);
+  let sql: ReservedSql | undefined;
   try {
     if (options.dropSlot !== undefined) {
-      await dropSlot(sql, options.dropSlot, options.log);
+      await dropSlot(pool, options.dropSlot, options.log);
       return;
     }
+    sql = await pool.reserve();
+    await guard.run(sql.unsafe(CHECK_CONNECTION));
     const [{ wal_level }] = await sql<{ wal_level: string }[]>`SHOW wal_level`;
     refuseWalLevel(wal_level);
-    await reconcilePublication(sql, options);
+    await sessionLock(
+      sql,
+      guard,
+      `publication:${options.publication}`,
+      (pids) =>
+        options.log(
+          `cosmo subscription-setup: waiting for another run on publication "${options.publication}" (pid ${pids})`,
+        ),
+    );
+    await reconcilePublication(sql, guard, options);
     for (const table of options.replicaIdentityFull) {
       const blocked = await fullBlocker(sql, table);
       if (blocked !== undefined) {
         options.log(`cosmo subscription-setup: ${table}: skipped — ${blocked}`);
         continue;
       }
-      await sql`ALTER TABLE ${sql(table)} REPLICA IDENTITY FULL`;
+      await guard.run(sql`ALTER TABLE ${sql(table)} REPLICA IDENTITY FULL`);
       options.log(
         `cosmo subscription-setup: ${table} → REPLICA IDENTITY FULL`,
       );
     }
     if (options.tenantKey !== undefined) {
-      await provisionTenantKey(sql, options.tenantKey, options.log);
+      await provisionTenantKey(sql, guard, options.tenantKey, options.log);
     }
+  } catch (error) {
+    throw interruption(
+      guard,
+      error,
+      (signal) =>
+        `cosmo subscription-setup: ${signal} — stopped; every change logged above stays applied, and a re-run finishes the rest`,
+    );
   } finally {
-    await sql.end();
+    // The pool's end waits for a reserved connection until it is released.
+    sql?.release();
+    try {
+      await pool.end();
+    } finally {
+      guard.dispose();
+    }
   }
 }
 
@@ -106,14 +146,17 @@ function publicationRow(
  * reads null here and nothing is done. Returns the number of changes. */
 async function publishGenerated(
   sql: Sql,
+  guard: Interrupts,
   publication: string,
   log: (line: string) => void,
 ): Promise<number> {
   const [row] = await publicationRow(sql, publication);
   if (row.generated !== 'n') return 0;
-  await sql`ALTER PUBLICATION ${
-    ident(sql, publication)
-  } SET (publish_generated_columns = stored)`;
+  await guard.run(
+    sql`ALTER PUBLICATION ${
+      ident(sql, publication)
+    } SET (publish_generated_columns = stored)`,
+  );
   log(
     `cosmo subscription-setup: publication "${publication}" → publish_generated_columns = stored`,
   );
@@ -139,6 +182,7 @@ export function refuseWalLevel(level: string): void {
  * change is logged, nothing is silent. */
 async function reconcilePublication(
   sql: Sql,
+  guard: Interrupts,
   options: SubscriptionSetupOptions,
 ): Promise<void> {
   const { publication, log } = options;
@@ -146,7 +190,9 @@ async function reconcilePublication(
   if (options.allTables === true) {
     if (existing.length === 0) {
       // Covers truncate by default (specs/cli.md).
-      await sql`CREATE PUBLICATION ${ident(sql, publication)} FOR ALL TABLES`;
+      await guard.run(
+        sql`CREATE PUBLICATION ${ident(sql, publication)} FOR ALL TABLES`,
+      );
       log(
         `cosmo subscription-setup: created publication "${publication}" (FOR ALL TABLES)`,
       );
@@ -155,7 +201,7 @@ async function reconcilePublication(
         `cosmo subscription-setup: publication "${publication}" exists — --all-tables applies only when creating`,
       );
     }
-    await publishGenerated(sql, publication, log);
+    await publishGenerated(sql, guard, publication, log);
     return;
   }
   if (existing.length > 0 && existing[0].allTables) {
@@ -163,27 +209,29 @@ async function reconcilePublication(
       log(
         `cosmo subscription-setup: publication "${publication}" exists (FOR ALL TABLES; pass --narrow to publish only the model tables)`,
       );
-      await publishGenerated(sql, publication, log);
+      await publishGenerated(sql, guard, publication, log);
       return;
     }
     // Postgres cannot alter between the two forms; every consumer of the
     // publication reconnects once (a durable slot resumes).
-    await sql`DROP PUBLICATION ${ident(sql, publication)}`;
+    await guard.run(sql`DROP PUBLICATION ${ident(sql, publication)}`);
     log(
       `cosmo subscription-setup: dropped publication "${publication}" (FOR ALL TABLES) to recreate it as a table list`,
     );
   }
   const wanted = await modelTables(sql, options);
   if (existing.length === 0 || existing[0].allTables) {
-    await sql`CREATE PUBLICATION ${ident(sql, publication)} FOR TABLE ${
-      tableList(sql, wanted)
-    } WITH (publish_via_partition_root = true)`;
+    await guard.run(
+      sql`CREATE PUBLICATION ${ident(sql, publication)} FOR TABLE ${
+        tableList(sql, wanted)
+      } WITH (publish_via_partition_root = true)`,
+    );
     log(
       `cosmo subscription-setup: created publication "${publication}" for ${wanted.length} model table${
         wanted.length === 1 ? '' : 's'
       }`,
     );
-    await publishGenerated(sql, publication, log);
+    await publishGenerated(sql, guard, publication, log);
     return;
   }
   // The explicit membership list — what ADD/DROP TABLE manipulates
@@ -202,17 +250,21 @@ async function reconcilePublication(
   let changes = 0;
   for (const table of wanted) {
     if (have.has(refKey(table))) continue;
-    await sql`ALTER PUBLICATION ${ident(sql, publication)} ADD TABLE ${
-      tableName(sql, table)
-    }`;
+    await guard.run(
+      sql`ALTER PUBLICATION ${ident(sql, publication)} ADD TABLE ${
+        tableName(sql, table)
+      }`,
+    );
     log(`cosmo subscription-setup: ${qualified(table)} → added`);
     changes++;
   }
   for (const table of published) {
     if (want.has(refKey(table))) continue;
-    await sql`ALTER PUBLICATION ${ident(sql, publication)} DROP TABLE ${
-      tableName(sql, table)
-    }`;
+    await guard.run(
+      sql`ALTER PUBLICATION ${ident(sql, publication)} DROP TABLE ${
+        tableName(sql, table)
+      }`,
+    );
     log(
       `cosmo subscription-setup: ${
         qualified(table)
@@ -221,15 +273,17 @@ async function reconcilePublication(
     changes++;
   }
   if (!existing[0].viaRoot) {
-    await sql`ALTER PUBLICATION ${
-      ident(sql, publication)
-    } SET (publish_via_partition_root = true)`;
+    await guard.run(
+      sql`ALTER PUBLICATION ${
+        ident(sql, publication)
+      } SET (publish_via_partition_root = true)`,
+    );
     log(
       `cosmo subscription-setup: publication "${publication}" → publish_via_partition_root`,
     );
     changes++;
   }
-  changes += await publishGenerated(sql, publication, log);
+  changes += await publishGenerated(sql, guard, publication, log);
   if (changes === 0) {
     log(
       `cosmo subscription-setup: publication "${publication}" is up to date (${wanted.length} model table${
@@ -442,8 +496,13 @@ interface TenantTable {
   riIndex: string | null;
   /** The table's index names. */
   indexes: string[];
-  /** `tenantIndexName(table)` already exists on this table. */
+  /** The table's INVALID index names (a concurrent build that died). */
+  invalid: string[];
+  /** `tenantIndexName(table)` already exists on this table, valid. */
   hasIndex: boolean;
+  /** `tenantIndexName(table)` exists but is INVALID: an earlier run's build
+   * failed or was killed. It is dropped and rebuilt (B184). */
+  staleIndex: boolean;
 }
 
 /** `<table>_cosmo_ri`, kept within Postgres's 63-byte identifier limit
@@ -480,7 +539,9 @@ async function tenantTables(
   sql: Sql,
   column: string,
 ): Promise<TenantTable[]> {
-  const tables = await sql<Omit<TenantTable, 'hasIndex'>[]>`
+  const tables = await sql<
+    Omit<TenantTable, 'hasIndex' | 'staleIndex'>[]
+  >`
     SELECT n.nspname AS schema,
            c.relname AS table,
            c.relreplident::text AS ident,
@@ -503,7 +564,12 @@ async function tenantTables(
              SELECT json_agg(ic.relname)
              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
              WHERE i.indrelid = c.oid
-           ), '[]'::json) AS indexes
+           ), '[]'::json) AS indexes,
+           COALESCE((
+             SELECT json_agg(ic.relname)
+             FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+             WHERE i.indrelid = c.oid AND NOT i.indisvalid
+           ), '[]'::json) AS invalid
     FROM pg_attribute a
       JOIN pg_class c ON c.oid = a.attrelid
       JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -515,10 +581,15 @@ async function tenantTables(
       AND n.nspname NOT LIKE 'pg_toast%'
     ORDER BY n.nspname, c.relname
   `;
-  return tables.map((t) => ({
-    ...t,
-    hasIndex: t.indexes.includes(tenantIndexName(t.table)),
-  }));
+  return tables.map((t) => {
+    const name = tenantIndexName(t.table);
+    const stale = t.invalid.includes(name);
+    return {
+      ...t,
+      hasIndex: !stale && t.indexes.includes(name),
+      staleIndex: stale,
+    };
+  });
 }
 
 /** Why `subscription-setup` leaves `t` as it is — the log line — or
@@ -574,10 +645,15 @@ export async function pendingTenantKey(
   }
 }
 
-/** Every table is reported — provisioned, already done, or skipped with the
- * reason — never silently. */
+/** Every table is reported — provisioned, already done, skipped with the
+ * reason, or failed — never silently. The index is built CONCURRENTLY, so
+ * the table's writes go on during the build (B184); a build that fails
+ * leaves an INVALID index, which is dropped, and that table is reported
+ * failed while the rest continue. Any failure makes the command exit 1 once
+ * every table was tried. */
 async function provisionTenantKey(
   sql: Sql,
+  guard: Interrupts,
   column: string,
   log: (line: string) => void,
 ): Promise<void> {
@@ -586,6 +662,7 @@ async function provisionTenantKey(
     log(`cosmo subscription-setup: no table carries a column "${column}"`);
     return;
   }
+  const failed: string[] = [];
   for (const t of tables) {
     const skip = tenantKeySkip(t, column);
     if (skip !== undefined) {
@@ -594,22 +671,56 @@ async function provisionTenantKey(
     }
     const name = `${t.schema}.${t.table}`;
     const indexName = tenantIndexName(t.table);
+    const index = sql`${ident(sql, t.schema)}.${ident(sql, indexName)}`;
     const columns = [...t.pk, column];
-    if (!t.hasIndex) {
-      await sql`CREATE UNIQUE INDEX ${ident(sql, indexName)} ON ${
-        ident(sql, t.schema)
-      }.${ident(sql, t.table)} (${
-        columns.map((name): Fragment => sql`${ident(sql, name)}`)
-          .reduce((list, next) => sql`${list}, ${next}`)
-      })`;
+    if (t.staleIndex) {
+      await guard.run(sql`DROP INDEX CONCURRENTLY ${index}`);
+      log(
+        `cosmo subscription-setup: ${name}: dropped INVALID index ${indexName} (an earlier build failed or was killed) to rebuild it`,
+      );
     }
-    await sql`ALTER TABLE ${ident(sql, t.schema)}.${
-      ident(sql, t.table)
-    } REPLICA IDENTITY USING INDEX ${ident(sql, indexName)}`;
+    if (!t.hasIndex) {
+      const error = await guard.run(
+        sql`CREATE UNIQUE INDEX CONCURRENTLY ${ident(sql, indexName)} ON ${
+          ident(sql, t.schema)
+        }.${ident(sql, t.table)} (${
+          columns.map((name): Fragment => sql`${ident(sql, name)}`)
+            .reduce((list, next) => sql`${list}, ${next}`)
+        })`,
+      ).then(() => undefined, (error: Error) => error);
+      if (guard.signal !== undefined) {
+        throw new Interrupted(
+          `cosmo subscription-setup: ${guard.signal} — cancelled building ${indexName} on ${name}; the next run drops the INVALID index it left and rebuilds it, and every change logged above stays applied`,
+          { cause: error },
+        );
+      }
+      if (error !== undefined) {
+        // A concurrent build that fails leaves its index behind, INVALID
+        // (unless it failed before creating it); a successful one is valid.
+        await guard.run(sql`DROP INDEX CONCURRENTLY IF EXISTS ${index}`);
+        log(
+          `cosmo subscription-setup: ${name}: failed — building ${indexName}: ${error.message} (any INVALID index it left was dropped)`,
+        );
+        failed.push(name);
+        continue;
+      }
+    }
+    await guard.run(
+      sql`ALTER TABLE ${ident(sql, t.schema)}.${
+        ident(sql, t.table)
+      } REPLICA IDENTITY USING INDEX ${ident(sql, indexName)}`,
+    );
     log(
       `cosmo subscription-setup: ${name} → REPLICA IDENTITY USING INDEX ${indexName} (${
         t.hasIndex ? 'existing index' : `created on (${columns.join(', ')})`
       })`,
+    );
+  }
+  if (failed.length > 0) {
+    throw new CliError(
+      `cosmo subscription-setup: the tenant-key identity failed on ${
+        failed.join(', ')
+      } — see above; a re-run retries each`,
     );
   }
 }

@@ -289,6 +289,23 @@ function stripLeadingComments(text: string): string {
   }
 }
 
+// Comments, string literals (plain, E'…', dollar-quoted), then a quoted
+// identifier (group 2) or a bare word (group 3).
+const TOKEN =
+  /--[^\n]*|\/\*[\s\S]*?\*\/|[eE]'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|\$([A-Za-z_][A-Za-z0-9_]*)?\$[\s\S]*?\$\1\$|"((?:[^"]|"")*)"|([A-Za-z_][A-Za-z0-9_$]*)/g;
+
+/** The names a statement mentions, as Postgres folds them: a bare word
+ * lower-cased, a `"…"` identifier as written. Comments and literals are
+ * skipped; keywords come back too, since the caller only looks names up. */
+export function identifiers(text: string): Set<string> {
+  const names = new Set<string>();
+  for (const match of text.matchAll(TOKEN)) {
+    if (match[2] !== undefined) names.add(match[2].replaceAll('""', '"'));
+    else if (match[3] !== undefined) names.add(match[3].toLowerCase());
+  }
+  return names;
+}
+
 /** Cosmo owns the transaction of a transactional file: BEGIN/COMMIT and
  * friends inside one are an error pointing at the opt-out. */
 export function isTransactionControl(text: string): boolean {

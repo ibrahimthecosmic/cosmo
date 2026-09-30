@@ -1255,8 +1255,13 @@ export type QueryEvent = {
   sql: string;
   /** Parameter values in `$n` order. */
   params: readonly unknown[];
-  /** Wall time from dispatch to settle. */
+  /** Time on the connection: from the moment the statement became the one
+   * its connection's backend works on to settle. The wait before that is
+   * `queuedMs` — a statement aborted before it started reports 0 here. */
   durationMs: number;
+  /** Time from dispatch to that start: waiting for a pool connection, or
+   * behind another statement pipelined on the same connection. */
+  queuedMs: number;
   /** Rows the statement returned; `undefined` on failure. */
   rows: number | undefined;
   /** The error the caller receives (already mapped to its cosmo class);
@@ -1284,8 +1289,28 @@ export type ReplicaMetrics = {
    * caught up in time — a node reporting no replay LSN (not a standby)
    * included. */
   lsnFallbacks: number;
-  /** Per replica, in `connection.replicas` order. */
-  nodes: readonly { reads: number; failovers: number; parked: boolean }[];
+  /** Per replica, in `connection.replicas` order, each with its own pool. */
+  nodes: readonly {
+    reads: number;
+    failovers: number;
+    parked: boolean;
+    pool: PoolMetrics;
+  }[];
+};
+
+/** A connection pool's gauges at the moment `$metrics()` was called
+ * (specs/observability.md): the first numbers to read under load. */
+export type PoolMetrics = {
+  /** The pool's size (`max`). */
+  max: number;
+  /** Connections open or opening. */
+  open: number;
+  /** Open connections serving a statement, a transaction or a reservation. */
+  busy: number;
+  /** Open connections with nothing to do. */
+  idle: number;
+  /** Statements (and transactions) dispatched with no connection yet. */
+  waiting: number;
 };
 
 /** One way the database and the metadata artifact disagree, as
@@ -1335,12 +1360,30 @@ export type SchemaDifference = {
 /** `client.$metrics()`: cumulative counters since `createClient`, plus the
  * instantaneous `subscriptions`, `cache.size` and `lagMs`. */
 export type Metrics = {
-  statements: { count: number; errors: number; totalMs: number };
+  /** `totalMs` sums the statements' `durationMs` (time on the connection),
+   * `queuedMs` their waits before it. */
+  statements: {
+    count: number;
+    errors: number;
+    totalMs: number;
+    queuedMs: number;
+  };
   /** Every `$transaction` that reached its `BEGIN` — all three forms, and
    * every attempt of a retried callback — and the attempts after the first,
    * so `retries / count` is a retrying workload's contention rate
-   * (specs/transactions.md). */
-  transactions: { count: number; retries: number };
+   * (specs/transactions.md). `failed` counts those that did not commit, for
+   * any reason (a body that threw, a failed statement, a cancel, a manual
+   * `$rollback()`, COMMIT's own error); `commitErrors` the ones among them
+   * that COMMIT itself refused — a deferred constraint, a serialization
+   * failure — which no statement event reports. */
+  transactions: {
+    count: number;
+    retries: number;
+    failed: number;
+    commitErrors: number;
+  };
+  /** The primary's pool. */
+  pool: PoolMetrics;
   /** `null` when the statement cache is off. */
   cache: {
     hits: number;

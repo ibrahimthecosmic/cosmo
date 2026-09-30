@@ -188,7 +188,7 @@ if (metrics.replicas !== null) {
     lsnWaits: metrics.replicas.lsnWaits, // refreshes that waited
     lsnWaitMs: metrics.replicas.lsnWaitMs, // total ms spent waiting
     lsnFallbacks: metrics.replicas.lsnFallbacks, // refreshes sent to primary
-    nodes: metrics.replicas.nodes, // per replica: reads, failovers, parked
+    nodes: metrics.replicas.nodes, // per replica: reads, failovers, parked, pool
   });
 }
 ```

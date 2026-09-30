@@ -7,6 +7,7 @@ import { assert, assertEq } from './util.ts';
 import {
   checksum,
   firstKeyword,
+  identifiers,
   isCopyFromStdin,
   isTransactionControl,
   parseDirectives,
@@ -312,4 +313,33 @@ test('splitStatements: parentheses and BEGIN ATOMIC bodies hold their `;` (B125)
     ['select (1; select 2'],
     'an unbalanced parenthesis runs to the end; Postgres reports it',
   );
+});
+
+test('identifiers: bare words folded, quoted ones as written, literals and comments skipped', () => {
+  const names = identifiers(
+    `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS Accounts_Email_Key
+       ON "Odd ""Name""" (email) -- skipped_comment
+     /* skipped_block */ WHERE note <> 'skipped_string'
+       AND e'skipped\\'escape' IS NOT NULL
+       AND $tag$ skipped_dollar $tag$ = $$ skipped_plain $$ AND x = $1`,
+  );
+  for (
+    const name of ['accounts_email_key', 'Odd "Name"', 'email', 'note', 'x']
+  ) {
+    assert(names.has(name), `has ${name}`);
+  }
+  for (
+    const name of [
+      'skipped_comment',
+      'skipped_block',
+      'skipped_string',
+      'skipped',
+      'escape',
+      'skipped_dollar',
+      'skipped_plain',
+      'tag',
+    ]
+  ) {
+    assert(!names.has(name), `skips ${name}`);
+  }
 });

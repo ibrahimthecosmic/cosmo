@@ -12,7 +12,6 @@
 // which resolves them against model keys this pass has not seen yet, and
 // the artifact to `buildSchema`. This step closes the key sets and checks
 // the containers.
-import type { Sql } from 'postgres';
 import { nearestName, showValue } from './context.ts';
 import { CosmoError } from './errors.ts';
 
@@ -228,24 +227,22 @@ function urlMiss(kind: Kind, value: unknown, at: string): string | undefined {
  * then failed a live query with `Cannot read properties of undefined
  * (reading 'resumed')`; `pnpm add postgres` installs it, since pnpm does not
  * hoist the fork cosmo depends on. The fork's own options carry
- * `subscribe_raw`. A fork before v3.8.6 has no `cancellable()` on its
- * queries, which every statement under a signal calls (B169); building a
- * query does not send it. */
+ * `subscribe_raw`. A fork before v3.8.7 has no `sql.stats()`, which
+ * `$metrics()` reads, nor the `startedAt` every statement's timing reads
+ * (B181) — and before v3.8.6 no `cancellable()`, which every statement under
+ * a signal calls (B169). */
 function nodeMiss(node: unknown): string | undefined {
   if (typeof node === 'string') return connectionUrlMiss(node);
   if (!isSql(node)) return undefined;
   const options = (node as { options: Record<string, unknown> }).options;
   const install =
-    'install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.6) and build the instance from it, or hand createClient the connection URL';
+    'install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.7) and build the instance from it, or hand createClient the connection URL';
   if (!('subscribe_raw' in options)) {
     return `is a postgres() instance from upstream postgres, not cosmo's driver fork — ${install}`;
   }
-  const query = (node as Sql).unsafe('select 1') as unknown as {
-    cancellable?: unknown;
-  };
-  return typeof query.cancellable === 'function'
+  return typeof (node as { stats?: unknown }).stats === 'function'
     ? undefined
-    : `is a postgres() instance from a release of cosmo's driver fork before v3.8.6 — ${install}`;
+    : `is a postgres() instance from a release of cosmo's driver fork before v3.8.7 — ${install}`;
 }
 
 /** Returns the expectation the value failed, or undefined. */

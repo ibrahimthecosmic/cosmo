@@ -61,7 +61,12 @@ import {
   createManyChunks,
 } from './mutate.ts';
 import { runMutationStream, type StreamKind } from './stream.ts';
-import { CosmoError, mapError, NotFoundError } from './errors.ts';
+import {
+  CosmoError,
+  mapError,
+  NotFoundError,
+  rawSourceError,
+} from './errors.ts';
 import {
   createSubscription,
   isSubscribeQuery,
@@ -91,8 +96,9 @@ async function fetchRows(
   statement: Fragment,
   plan: RowPlan,
   signal: AbortSignal | undefined,
+  remap?: (raised: unknown) => Error | undefined,
 ): Promise<Rec[]> {
-  const raw = await runStatement<Rec[]>(core, op, statement, signal);
+  const raw = await runStatement<Rec[]>(core, op, statement, signal, remap);
   const rows = raw.map((row) => decodeRow(plan, row));
   await runCustoms(plan, rows);
   return rows;
@@ -824,6 +830,7 @@ export function buildModelClient(
     query: Rec,
     blocked: readonly string[],
     compile: (rest: Rec, sql?: Sql) => CompiledRead,
+    remap?: (read: CompiledRead) => (raised: unknown) => Error | undefined,
   ): RowStream<Rec> => {
     const { stream, ...rest } = query;
     const chunk = stream === true ? DEFAULT_CHUNK : streamChunk(stream);
@@ -848,6 +855,7 @@ export function buildModelClient(
         read.plan,
         chunk,
         signalOf(query),
+        remap?.(read),
       );
     };
     /** A routed walk (specs/read-replicas.md "Failover"): a replica that
@@ -1029,15 +1037,30 @@ export function buildModelClient(
           rest,
         );
       };
+      const remap = (read: CompiledRead) => (raised: unknown) =>
+        rawSourceError(model.key, read.source!, raised);
       if (query.stream !== undefined) {
-        return rowStream('$raw', query, ['page', 'pageSize'], compileWith);
+        return rowStream(
+          '$raw',
+          query,
+          ['page', 'pageSize'],
+          compileWith,
+          remap,
+        );
       }
       const compile = (sql?: Sql) => compileWith(query, sql);
       return queryPromise(
         (sql?: Sql, _adopted?: SelfWriteContext, signal?: AbortSignal) =>
           routed('$raw', sql, async (target, on) => {
             const read = compile(target);
-            return await fetchRows(core, on, read.statement, read.plan, signal);
+            return await fetchRows(
+              core,
+              on,
+              read.statement,
+              read.plan,
+              signal,
+              remap(read),
+            );
           }),
         () => sqlOf(compile()),
         signalOf(query),

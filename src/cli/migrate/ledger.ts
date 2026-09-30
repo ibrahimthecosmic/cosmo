@@ -4,7 +4,7 @@
 // (`migrations.table`, an identifier) so it can be interpolated quoted, and
 // every statement names it schema-qualified: a migration file may change
 // the session's `search_path` (B124).
-import type { Sql, TransactionSql } from 'postgres';
+import type { PendingQuery, Row, Sql, TransactionSql } from 'postgres';
 
 /** A plain connection or the transaction handle `sql.begin` passes. */
 export type Queryable = Sql | TransactionSql;
@@ -71,13 +71,14 @@ export async function readLedger(
 
 /** Insert one row. Inside a transactional file this is the last statement of
  * the file's transaction; the PK is the race guard (`23505` = another runner
- * applied the file first). */
-export async function insertLedgerRow(
+ * applied the file first), behind the advisory lock. Returned unawaited, so
+ * the caller can send it as a cancellable statement. */
+export function insertLedgerRow(
   sql: Queryable,
   ledger: string,
   row: { name: string; checksum: string; durationMs: number },
-): Promise<void> {
-  await sql.unsafe(
+): PendingQuery<Row[]> {
+  return sql.unsafe(
     `INSERT INTO ${ledger} (name, checksum, duration_ms) VALUES ($1, $2, $3)`,
     [row.name, row.checksum, row.durationMs],
   );

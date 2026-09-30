@@ -50,8 +50,9 @@ alters one: that needs privileges a runtime should not hold. Membership follows
 the table, not its name: a migration that drops and recreates a table takes it
 out of the publication, and live queries already open on it receive nothing
 until it is back (reads keep working). A new `subscribe` on such a table fails
-with the same command; `cosmo migrate` runs the reconcile for you after applying
-([migrations](migrations.md)), and the open queries resume with the next change.
+with the same command; `cosmo migrate` runs the reconcile for you on every run
+([migrations](migrations.md)) — a re-run repairs what a failed deploy left — and
+the open queries resume with the next change.
 
 You do not normally pass the publication name to `createClient`: it comes from
 the artifact `cosmo generate` emitted, which took it from `cosmo.json`. Set
@@ -284,6 +285,12 @@ pnpm exec cosmo subscription-setup --tenant-key org_id
 pnpm exec cosmo subscription-setup --replica-identity-full comments \
   --replica-identity-full posts
 ```
+
+`--tenant-key` builds its index with `CREATE UNIQUE INDEX CONCURRENTLY`, so the
+table keeps taking writes while it builds. A build that fails is dropped and
+reported, the other tables go on, and the command exits 1; a re-run retries it.
+Two `subscription-setup` runs at once (one per replica at boot, say) take turns
+instead of failing: the second waits for the first, then finds nothing to do.
 
 On Postgres 18 a full identity has one condition: every generated column in it
 must be published, or Postgres refuses the table's `UPDATE`s and `DELETE`s.

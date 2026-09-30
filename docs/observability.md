@@ -50,7 +50,8 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 | `live`       | `true` when the statement refreshed a live query (initial run, window refresh, `reload()`, navigation). |
 | `sql`        | Statement text as dispatched, with `$n` parameters.                                                     |
 | `params`     | Parameter values in `$n` order.                                                                         |
-| `durationMs` | Wall time from dispatch to settle.                                                                      |
+| `durationMs` | Time on the connection: from when the statement started running to when it settled.                     |
+| `queuedMs`   | Time before that: waiting for a pool connection, or behind another statement on the same connection.    |
 | `rows`       | Rows the statement returned; `undefined` when it failed.                                                |
 | `error`      | The error the caller receives, already mapped to its class; `undefined` on success.                     |
 
@@ -112,7 +113,9 @@ except where noted:
 ```ts
 const m = client.$metrics();
 
-m.statements; // { count, errors, totalMs }
+m.statements; // { count, errors, totalMs, queuedMs }
+m.transactions; // { count, retries, failed, commitErrors }
+m.pool; // { max, open, busy, idle, waiting } — the connection pool right now
 m.cache; // { hits, compiles, bypasses, size, bytes, prepared } — null when the cache is off
 m.live.subscriptions; // registered live queries right now
 m.live.transactions; // committed transactions consumed from the stream
@@ -131,6 +134,17 @@ m.live.unheardErrors; // `error` events no listener heard (the first per live qu
 m.live.lagMs; // now − commit time of the last consumed transaction; null before the first
 m.live.relay; // relay mode only, else null: { reconnects, resumed, resets, url, failovers, stalls, framesIn, positionLsn }
 ```
+
+`durationMs` counts only the time a statement ran, so the `> 200` example above
+flags slow statements, not a busy pool. A pool that is too small shows as
+`queuedMs` on the events and in `statements.queuedMs`, and as `pool.waiting`
+above zero. Look at those before the query plans.
+
+A transaction that fails at `COMMIT` (a deferred foreign key, a serialization
+failure under `serializable`) rejects the caller's `$transaction` with the
+mapped error. No statement failed, so no `onQuery` event carries it. It is
+counted in `transactions.failed`, which counts every transaction that did not
+commit, and in `transactions.commitErrors`.
 
 Two ratios are worth watching on a live-query deployment: `rides / refreshes`
 (how much the share groups save) and `suppressed / refreshes` (how often an

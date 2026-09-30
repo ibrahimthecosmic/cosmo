@@ -6,7 +6,13 @@
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
-import { createClient, UniqueViolationError } from '../../src/mod.ts';
+import {
+  CosmoError,
+  createClient,
+  ForeignKeyError,
+  SchemaDriftError,
+  UniqueViolationError,
+} from '../../src/mod.ts';
 import type { QueryEvent } from '../../src/mod.ts';
 import {
   assert,
@@ -326,6 +332,223 @@ test('observability: query hook, toSQL, $metrics', async (t) => {
       assertSame(final.live.subscriptions, 0, 'a final scrape still works');
       await sql.end();
       await admin.end();
+      rmSync(dir, { recursive: true });
+    },
+  );
+});
+
+test('observability: time on the connection, the wait, the pool, failed transactions, $raw columns', async (t) => {
+  await withDatabase(
+    'observability_pool',
+    `${readFixtureSql()}\n${readSeedSql()}`,
+    async (url) => {
+      const { dir, metadata } = await generateFixtureArtifacts(url);
+      const events: QueryEvent[] = [];
+      // A pool of one, the caller's (whose own gauges `$metrics().pool`
+      // reports): every concurrent statement waits for it.
+      const pool = postgres(url, { max: 1 });
+      const client: Loose = createClient({
+        cache: CACHE_OPTIONS,
+        connection: pool,
+        metadata,
+        defaultLang: 'en',
+        custom: CUSTOM as Loose,
+        onQuery: (event) => void events.push(event),
+      });
+      await client.label.count(); // warm the connection (catalog fetch)
+      const slow = (ms: number, signal?: AbortSignal) =>
+        client.label.$raw(
+          (s: Loose) => s`select labels.* from labels, pg_sleep(${ms / 1000})`,
+          signal === undefined ? {} : { signal },
+        );
+
+      await t.step(
+        'B181: durationMs is time on the connection, queuedMs the wait',
+        async () => {
+          events.length = 0;
+          const before = client.$metrics().statements;
+          // Pipelined onto the one connection: each starts when the one
+          // ahead of it completes.
+          await Promise.all([slow(200), slow(200), slow(200)]);
+          assertSame(events.length, 3, 'three events');
+          for (const event of events) {
+            assert(
+              event.durationMs >= 190 && event.durationMs < 400,
+              `on the connection ~200 ms: ${event.durationMs}`,
+            );
+          }
+          const waits = events.map((event) => event.queuedMs).sort((a, b) =>
+            a - b
+          );
+          assert(waits[0] < 100, `the first waited for nothing: ${waits}`);
+          assert(waits[2] >= 380, `the third waited for two: ${waits}`);
+          const after = client.$metrics().statements;
+          assert(
+            after.queuedMs - before.queuedMs >= 570,
+            `statements.queuedMs sums the waits: ${after.queuedMs}`,
+          );
+          assert(
+            after.totalMs - before.totalMs < 1100,
+            `totalMs no longer counts them: ${after.totalMs}`,
+          );
+        },
+      );
+
+      await t.step(
+        'B181: $metrics().pool, and a statement aborted before it started',
+        async () => {
+          const idle = client.$metrics().pool;
+          assertSame(
+            idle,
+            { max: 1, open: 1, busy: 0, idle: 1, waiting: 0 },
+            'idle pool',
+          );
+          events.length = 0;
+          // Dispatched by its `then`: a query promise is lazy.
+          const hold = slow(300).then(() => undefined);
+          const controller = new AbortController();
+          // A statement with a signal waits in the pool queue, off the busy
+          // connection's pipeline.
+          const queued = slow(0, controller.signal).then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+          await sleep(100);
+          assertSame(
+            client.$metrics().pool,
+            { max: 1, open: 1, busy: 1, idle: 0, waiting: 1 },
+            'busy pool, one waiting',
+          );
+          controller.abort(new Error('gave up'));
+          assertSame(
+            ((await queued) as Error).message,
+            'gave up',
+            'the abort reason',
+          );
+          await hold;
+          const aborted = events.find((event) => event.error !== undefined)!;
+          assertSame(aborted.durationMs, 0, 'never on the connection');
+          assert(
+            aborted.queuedMs >= 90,
+            `all of it waiting: ${aborted.queuedMs}`,
+          );
+        },
+      );
+
+      await t.step(
+        'B182: transactions that did not commit, and COMMIT errors',
+        async () => {
+          const admin = postgres(url, { prepare: false, max: 1 });
+          await admin.unsafe(
+            'ALTER TABLE comments ALTER CONSTRAINT comments_article_id_fkey DEFERRABLE INITIALLY DEFERRED',
+          );
+          await admin.end();
+          const dangling = () =>
+            client.comment.create({
+              data: { userId: 1, articleId: 999999, content: 'dangling' },
+            });
+          const before = client.$metrics();
+          events.length = 0;
+          const failures: unknown[] = [];
+          const settle = (promise: Promise<unknown>) =>
+            promise.then(() => undefined, (error) => failures.push(error));
+          // A deferred FK fails at COMMIT, in all three forms.
+          await settle(client.$transaction(async (tx: Loose) => {
+            await tx.comment.create({
+              data: { userId: 1, articleId: 999999, content: 'dangling' },
+            });
+          }));
+          await settle(client.$transaction([dangling()]));
+          const manual = await client.$transaction();
+          await manual.comment.create({
+            data: { userId: 1, articleId: 999999, content: 'dangling' },
+          });
+          await settle(manual.$commit());
+          assertSame(failures.length, 3, 'three failed commits');
+          for (const error of failures) {
+            assert(error instanceof ForeignKeyError, 'the mapped error');
+          }
+          // The statement events saw only the inserts, each successful.
+          assert(
+            events.every((event) => event.error === undefined),
+            'no statement failed',
+          );
+          // A body that throws, and a manual rollback: failed, no COMMIT.
+          await settle(client.$transaction(() => {
+            throw new Error('changed my mind');
+          }));
+          const other = await client.$transaction();
+          await other.$rollback();
+          await client.$transaction(async (tx: Loose) => {
+            await tx.label.count();
+          });
+          const after = client.$metrics().transactions;
+          assertSame(
+            [
+              after.count - before.transactions.count,
+              after.failed - before.transactions.failed,
+              after.commitErrors - before.transactions.commitErrors,
+            ],
+            [6, 5, 3],
+            'counted',
+          );
+        },
+      );
+
+      await t.step(
+        'B183: a $raw source missing a projected column is no drift',
+        async () => {
+          let caught: unknown;
+          try {
+            await client.label.$raw((s: Loose) => s`select id from labels`);
+          } catch (error) {
+            caught = error;
+          }
+          assert(caught instanceof CosmoError, 'a CosmoError');
+          assert(!(caught instanceof SchemaDriftError), 'not drift');
+          assertSame(
+            (caught as Error).message,
+            'cosmo: label.$raw: the source yields no column "name", which the query reads — select it (or select *), or narrow the query with select; if the table itself lost the column, that is drift ($verify() tells)',
+            'message',
+          );
+          // Streamed, the same.
+          let streamed: unknown;
+          try {
+            for await (
+              const _row of client.label.$raw(
+                (s: Loose) => s`select id from labels`,
+                { stream: true },
+              )
+            ) {
+              // unreachable
+            }
+          } catch (error) {
+            streamed = error;
+          }
+          assertSame(
+            (streamed as Error).message,
+            (caught as Error).message,
+            'streamed',
+          );
+          // Narrowed, it reads.
+          const narrowed = await client.label.$raw(
+            (s: Loose) => s`select id from labels`,
+            { select: { id: true } },
+          );
+          assert(narrowed.length > 0, 'narrowed rows');
+          // A missing column inside the source is still drift's to call.
+          let inside: unknown;
+          try {
+            await client.label.$raw((s: Loose) => s`select nosuch from labels`);
+          } catch (error) {
+            inside = error;
+          }
+          assert(inside instanceof SchemaDriftError, 'inside the source');
+        },
+      );
+
+      await client.$disconnect();
+      await pool.end();
       rmSync(dir, { recursive: true });
     },
   );

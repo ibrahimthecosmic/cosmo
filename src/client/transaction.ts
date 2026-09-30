@@ -397,6 +397,8 @@ export function makeTransaction(
     let fromBody: unknown;
     let threw = false;
     let entered = false;
+    // The body returned: a failure from here on is COMMIT's own.
+    let committing = false;
     counters.transactions.count++;
     try {
       return await untilEntered(
@@ -410,7 +412,9 @@ export function makeTransaction(
             for (const statement of timeouts) {
               await (tx as unknown as Sql).unsafe(statement);
             }
-            return await body(tx as unknown as Sql);
+            const result = await body(tx as unknown as Sql);
+            committing = true;
+            return result;
           } catch (error) {
             fromBody = error;
             threw = true;
@@ -421,6 +425,8 @@ export function makeTransaction(
         () => entered,
       );
     } catch (error) {
+      counters.transactions.failed++;
+      if (committing) counters.transactions.commitErrors++;
       throw threw && error === fromBody ? error : mapError(schema, error);
     }
   };
@@ -550,6 +556,7 @@ async function manualTransaction(
     begun = true;
     for (const statement of timeouts) await reserved.unsafe(statement);
   } catch (error) {
+    counters.transactions.failed++;
     // A `SET LOCAL` Postgres refuses (a timeout past its range) fails after
     // BEGIN, inside an aborted transaction — and handed back like that, the
     // connection answered every later query on it with `25P02` (backlog
@@ -581,6 +588,8 @@ async function manualTransaction(
       await finish('commit');
     } catch (error) {
       ended.reason = 'rolled back';
+      counters.transactions.failed++;
+      counters.transactions.commitErrors++;
       throw error;
     }
     ended.reason = 'committed';
@@ -588,6 +597,7 @@ async function manualTransaction(
   };
   client.$rollback = () => {
     ended.reason = 'rolled back';
+    counters.transactions.failed++;
     return finish('rollback');
   };
   // A supplied name lands in the SQL verbatim (quoted); omitted names are

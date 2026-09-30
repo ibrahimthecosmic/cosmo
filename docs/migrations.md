@@ -36,14 +36,17 @@ cosmo migrate: 20260904121000_add_post_tags.sql statement 2 (line 3): relation "
   rolled back; the file stays pending
 ```
 
-After a successful run with at least one file applied, `migrate` re-runs `pull`
-(so `src/models.base.ts` and the cache follow the new schema, and any new table
-gets an entry-file stub), reconciles the publication when `cosmo.json` names one
-(a table a migration drops and recreates has left it, and every live query on it
-in a running app would otherwise stay silent — see
-[live queries](live-queries.md)), and prints the `generate --check` verdict. The
-verdict is information, not an exit code: the migration succeeded, and
-regenerating the artifact is your next step. `--no-pull` skips the hand-off.
+After its files, every run reconciles the publication when `cosmo.json` names
+one, whether or not a file applied: a table a migration drops and recreates has
+left it, and every live query on it in a running app would otherwise stay silent
+(see [live queries](live-queries.md)). Because it runs every time, a re-run
+repairs a publication that a run which died after its files left behind. Then,
+when at least one file applied, `migrate` re-runs `pull` (so
+`src/models.base.ts` and the cache follow the new schema, and any new table gets
+an entry-file stub) and prints the `generate --check` verdict. The verdict is
+information, not an exit code: the migration succeeded, and regenerating the
+artifact is your next step. `--no-pull` skips the pull and the check; the
+publication reconcile still runs.
 
 With `subscription.tenantKey` set, the identity indexes `subscription-setup`
 creates are not in your migrations, so the first `migrate` of a tenant-scoped
@@ -95,6 +98,21 @@ pending. Re-running re-executes statements 1 and 2, so write them idempotently
 (`IF NOT EXISTS`). The error message says exactly which statements ran. In a
 no-transaction file you may also write your own `BEGIN`/`COMMIT`.
 
+`IF NOT EXISTS` alone is not enough for a concurrent index. A
+`CREATE INDEX CONCURRENTLY` that fails (a duplicate under `UNIQUE`) or is
+interrupted leaves its index behind as INVALID: no query uses it, and a unique
+one enforces nothing. On the re-run, `IF NOT EXISTS` would skip it. So cosmo
+checks. The failing run names the index it left. The re-run refuses the file
+until the index is gone:
+
+```
+cosmo migrate: 20260904130000_accounts_email.sql: index public.accounts_email_key is INVALID (left by an earlier failed or interrupted build); IF NOT EXISTS would skip it — run DROP INDEX CONCURRENTLY public.accounts_email_key; then re-run
+```
+
+Drop it as the message says, or have the file drop it first
+(`DROP INDEX CONCURRENTLY IF EXISTS …;` above the `CREATE`). Every run also
+warns about any other invalid index it finds.
+
 ## What the ledger enforces
 
 The ledger stores a sha256 of every applied file. `migrate` and `status` check
@@ -111,11 +129,33 @@ it and refuse to continue when history has been rewritten:
 file makes the old name `missing` and the new one `pending`, and applying it
 would run its SQL again. Keep applied file names stable.
 
-Two deploys running `migrate` against one database at the same time serialize on
-the ledger's primary key. The loser's transaction, DDL included, rolls back, and
-it exits non-zero with `another runner applied <file>; re-run to continue`. A
-no-transaction file has no such protection; its message says its statements ran
-twice.
+Two deploys running `migrate` against one database at the same time take turns.
+`migrate` holds a session advisory lock for its run, and the second one prints
+`cosmo migrate: waiting for another migrate run (pid <n>)`, waits, then applies
+only what is still pending. Usually nothing is left, and it exits 0. That lock
+needs a direct or session-mode connection: point `migrate` at the database or a
+session-mode pooler, not a transaction-mode one. The ledger's primary key stays
+as a backstop against a runner that takes no lock. That runner's transaction
+rolls back, and it exits with
+`another runner applied <file>; re-run to
+continue`.
+
+## Stopping a migration
+
+Ctrl-C (SIGINT) or SIGTERM stops the statement on the server too, not just the
+command. `migrate` cancels the statement in flight, and the file's transaction
+rolls back and releases its locks. It then prints what happened and exits 130:
+
+```
+cosmo migrate: SIGINT — cancelled 20260904140000_backfill.sql statement 2 (line 4)
+  ALTER TABLE widgets ADD COLUMN score double precision NOT NULL DEFAULT random()
+  rolled back; the file stays pending
+```
+
+For a no-transaction file, the message says which statements stayed applied. A
+second Ctrl-C exits at once. On Postgres 14 and later, a `migrate` killed
+outright (SIGKILL, a lost container) is noticed by the server within a second,
+and its statement is rolled back rather than left running.
 
 ## Adopting migrations on an existing database
 
@@ -179,11 +219,14 @@ try {
 }
 ```
 
-Two things stay on the command line. The operator actions (`--repair`,
-`baseline`, `new`) are not exported. Neither is the hand-off after an apply, the
-pull and `generate --check`, because it rewrites project files. And this is not
-a boot hook: an app that migrates on every start runs one migrator per instance,
-and the ledger turns that race into an error for all but one of them.
+Some things stay on the command line. The operator actions (`--repair`,
+`baseline`, `new`) are not exported. Neither is the hand-off after an apply: the
+pull and `generate --check` rewrite project files, and the publication reconcile
+belongs to `subscription-setup`. If your app uses live queries, run
+`cosmo subscription-setup` after `migrate()`, so that a table the migration
+recreated is published again. Several migrators, one per instance at boot, take
+turns on the same lock the CLI takes. It is still not a boot hook, since every
+instance but the first only waits.
 
 ## CI
 

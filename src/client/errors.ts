@@ -13,6 +13,32 @@ export class CosmoError extends Error {
   override name = 'CosmoError';
 }
 
+/** A `$raw` source that does not yield a column the wrapping query reads
+ * (B183). Postgres names such a column on the alias the source is wrapped
+ * under (`column t0.meta does not exist`); it is the source's shape, not the
+ * database's, so this is no schema drift. A `42703` from inside the source
+ * names no such alias and stays drift, where it is genuinely ambiguous.
+ * Undefined for every other failure: `mapError` takes it. */
+export function rawSourceError(
+  modelKey: string,
+  alias: string,
+  raised: unknown,
+): CosmoError | undefined {
+  const wire = raised as { code?: unknown; message?: unknown } | null;
+  if (wire?.code !== '42703') return undefined;
+  const prefix = `column ${alias}.`;
+  const suffix = ' does not exist';
+  const message = String(wire.message);
+  if (!message.startsWith(prefix) || !message.endsWith(suffix)) {
+    return undefined;
+  }
+  const column = message.slice(prefix.length, -suffix.length);
+  return new CosmoError(
+    `cosmo: ${modelKey}.$raw: the source yields no column "${column}", which the query reads — select it (or select *), or narrow the query with select; if the table itself lost the column, that is drift ($verify() tells)`,
+    { cause: raised },
+  );
+}
+
 /** A singular mutation, or a `connect`, matched no row
  * (specs/mutations.md: Prisma's P2025 analogue). */
 export class NotFoundError extends CosmoError {

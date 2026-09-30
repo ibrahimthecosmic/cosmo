@@ -1080,6 +1080,80 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
     );
 
     await t.step(
+      'every run reconciles the publication, before the pull (B177)',
+      async () => {
+        writeConfig({ ...config, publication: 'cosmo' });
+        const admin = postgres(url, { prepare: false });
+        const tagsPublished = async () => {
+          const [{ n }] = await admin`
+            select count(*)::int as n from pg_publication_tables
+            where pubname = 'cosmo' and tablename = 'tags'
+          `;
+          return n === 1;
+        };
+        try {
+          // A run that died after its files (a failed pull, a SIGKILL)
+          // left a rebuilt table out: the next run repairs it, with nothing
+          // to apply and --no-pull.
+          await admin`alter publication cosmo drop table tags`;
+          const repaired = await run(['--no-pull']);
+          assert(repaired.code === 0, `re-run: ${repaired.err}`);
+          assertContains(repaired.out, 'cosmo migrate: nothing to apply');
+          assertContains(
+            repaired.out,
+            'cosmo subscription-setup: public.tags → added',
+          );
+          assert(await tagsPublished(), 'tags is published again');
+          // With no base file configured too: the reconcile is not a pull
+          // step.
+          await admin`alter publication cosmo drop table tags`;
+          writeConfig({
+            ...config,
+            publication: 'cosmo',
+            models: { entry: config.models.entry },
+          });
+          const unpulled = await run([]);
+          assert(unpulled.code === 0, `no base: ${unpulled.err}`);
+          assertContains(
+            unpulled.out,
+            'cosmo subscription-setup: public.tags → added',
+          );
+          // A dry run applies nothing, the reconcile included.
+          await admin`alter publication cosmo drop table tags`;
+          const dry = await run(['--dry-run']);
+          assert(dry.code === 0, `dry run: ${dry.err}`);
+          assert(!dry.out.includes('→ added'), 'a dry run changes nothing');
+          assert(!await tagsPublished(), 'still out');
+          // A hand-off that fails (a read-only source tree) no longer
+          // takes the reconcile with it: that ran first.
+          writeConfig({
+            ...config,
+            publication: 'cosmo',
+            models: {
+              // Under a regular file, where no runtime can make a directory
+              // (under /proc, Node's recursive mkdir never returns).
+              base: 'cosmo.json/models.base.ts',
+              entry: config.models.entry,
+            },
+          });
+          const L = '20260301000392_touch.sql';
+          write(L, `INSERT INTO tags (label) VALUES ('b177');`);
+          const dead = await run([]);
+          assert(dead.code === 1, `the pull fails: ${dead.out}`);
+          assertContains(dead.out, `applied ${L}`);
+          assertContains(
+            dead.out,
+            'cosmo subscription-setup: public.tags → added',
+          );
+          assert(await tagsPublished(), 'reconciled before the pull failed');
+        } finally {
+          await admin.end();
+          writeConfig(config);
+        }
+      },
+    );
+
+    await t.step(
       'tenant-key identities still to provision name setup, not generate (B86)',
       async () => {
         // The identity index is subscription-setup's, not a migration's:
