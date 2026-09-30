@@ -9,6 +9,43 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## The suite on a loaded runner, again (found gating B176–B184, 2026-09-30; landed 2026-09-30)
+
+### B185 — two `suppress_test` steps assume the stream beats the refresh under load (landed 2026-09-30)
+
+- **What happened:** the full `pnpm test` run gating B176–B184 (Node 26, after a
+  14-minute Deno coverage run on the same machine) failed two steps of
+  `suppress_test.ts`. "a non-settled emit makes the next refresh unconditional"
+  failed on "mid-burst emit is non-settled", and "riders and leaders suppress
+  independently" on "tier-2 pair shared one statement (got 2)". The file then
+  passed 3/3 on its own on Node, and it passed in every Deno run.
+- **Why (read, not yet forced):** the first step clears `slowUntil` as soon as
+  the no-op write commits. The emit is non-settled only if that write's mark
+  reaches the engine while the refresh is still in the resolver, so a slow
+  stream lets the refresh finish first. This is B151's `live_test` throttle
+  shape. The second likely assumes the tier-2 pair's marks land in one refresh
+  window.
+- **Candidate fix:** as B151: hold the refresh until the engine has placed the
+  mark (poll `$metrics().live.marks`, or a `statementGate`) instead of releasing
+  it on a wall-clock condition. Prove it by forcing the slow interleaving (a
+  sleep before the mark is placed) and watching the old test fail the way this
+  run did.
+- **Landed:** one race, not two. The gating run's log (`node.out`) showed the
+  settled-marker step failing after 62 ms, which means the resolver never slept.
+  That step's cleanup sits at its end, so the failure left its `users`
+  subscription live. The tier-2 step's email update then refreshed that
+  subscription as well: the second statement was the leftover's, not a broken
+  share. Forcing reproduced both messages exactly: every `markStale` was
+  deferred 700 ms behind a temporary env switch in `live.ts` (never committed).
+  The step now holds the resolver on a gate instead of a `slowUntil` clock. It
+  waits until the burst refresh enters the resolver, places the no-op write,
+  waits until `$metrics().live.marks` moves, and only then releases the refresh,
+  so the emit is non-settled whatever the stream's speed. The whole step's body
+  sits in a `try`/`finally` that releases the gate, clears the resolver
+  switches, destroys the subscription and restores the name, so a failure there
+  no longer leaks into later steps. Forced: the old test fails both steps and
+  the new one passes, on Node and on Deno. Unforced: 3/3 on each.
+
 ## cosmo's own processes killed or run twice, the numbers cosmo reports (assessment 2026-09-30, seventh round; landed 2026-09-30)
 
 B169–B175 emptied the list, so this round ran two lenses at what every earlier

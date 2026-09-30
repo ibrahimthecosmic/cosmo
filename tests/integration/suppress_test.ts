@@ -109,10 +109,10 @@ test('M6 emit suppression', async (t) => {
       ]);
       assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
 
-      // A controllable user resolver: sleep while armed (lets a write land
-      // mid-refresh), fail once on demand, or hand back unserializable
+      // A controllable user resolver: hold one call at a gate (lets a write
+      // land mid-refresh), fail once on demand, or hand back unserializable
       // values (functions) to defeat the payload hash.
-      let slowUntil = 0;
+      let hold: { entered: () => void; released: Promise<void> } | undefined;
       let failNext = false;
       let returnFunctions = false;
       const custom = {
@@ -124,7 +124,12 @@ test('M6 emit suppression', async (t) => {
                   failNext = false;
                   throw new Error('m6 resolver failure');
                 }
-                if (Date.now() < slowUntil) await sleep(300);
+                const gate = hold;
+                hold = undefined;
+                if (gate !== undefined) {
+                  gate.entered();
+                  await gate.released;
+                }
                 return rows.map((row) =>
                   returnFunctions ? () => row.id : row.id * 10
                 );
@@ -163,6 +168,15 @@ test('M6 emit suppression', async (t) => {
         subscribe: { throttle: 40 },
       }) as Loose;
       await client.user.count(); // warm the connection (catalog fetch)
+
+      /** Poll until the engine placed a mark it had not at `before` — the
+       * write behind it reached the client (backlog B185). */
+      async function marked(before: number): Promise<void> {
+        for (let i = 0; client.$metrics().live.marks === before; i++) {
+          assert(i < 400, 'the write never marked a subscription');
+          await sleep(25);
+        }
+      }
 
       /** Poll until `n` more statements ran than at `mark`. */
       async function refreshed(
@@ -263,73 +277,95 @@ test('M6 emit suppression', async (t) => {
           );
           const initial = await u.next('data');
           const originalName = initial.args[0].data[0].name as string;
+          let release = () => {};
+          try {
+            // Hold the resolver, change a projected value, and place a no-op
+            // write's mark while the refresh is held inside the resolver: the
+            // emit carries last=false (a rerun is pending). Released on the
+            // engine's mark count, not a clock — a slow stream otherwise
+            // lets the refresh finish first (backlog B185).
+            const entered = new Promise<void>((resolve) => {
+              hold = {
+                entered: resolve,
+                released: new Promise<void>((open) => release = open),
+              };
+            });
+            await admin`update users set name = 'm6-burst' where id = 1`;
+            await Promise.race([
+              entered,
+              sleep(8000).then(() => {
+                throw new Error('the burst refresh never reached the resolver');
+              }),
+            ]);
+            const marks = client.$metrics().live.marks;
+            await admin`update users set name = name where id = 1`;
+            await marked(marks);
+            release();
+            const burst = await u.next('data');
+            assert(burst.args[0].data[0].name === 'm6-burst', 'burst payload');
+            assert(burst.args[1] === false, 'mid-burst emit is non-settled');
 
-          // Arm the slow resolver, change a projected value, and land a
-          // no-op write while the refresh is inside the resolver: the emit
-          // carries last=false (a rerun is pending).
-          slowUntil = Date.now() + 5000;
-          let mark = statements;
-          await admin`update users set name = 'm6-burst' where id = 1`;
-          assert(await refreshed(mark), 'burst refresh started');
-          await admin`update users set name = name where id = 1`;
-          slowUntil = 0;
-          const burst = await u.next('data');
-          assert(burst.args[0].data[0].name === 'm6-burst', 'burst payload');
-          assert(burst.args[1] === false, 'mid-burst emit is non-settled');
+            // The rerun's payload is identical — it still emits, settled.
+            const settledEmit = await u.next('data');
+            assert(
+              settledEmit.args[0].data[0].name === 'm6-burst',
+              'same payload re-emitted for the settled marker',
+            );
+            assert(settledEmit.args[1] === true, 'carries last=true');
 
-          // The rerun's payload is identical — it still emits, settled.
-          const settledEmit = await u.next('data');
-          assert(
-            settledEmit.args[0].data[0].name === 'm6-burst',
-            'same payload re-emitted for the settled marker',
-          );
-          assert(settledEmit.args[1] === true, 'carries last=true');
+            // Now settled and unchanged: a further no-op is silent.
+            let mark = statements;
+            await admin`update users set name = name where id = 1`;
+            assert(await refreshed(mark), 'no-op refresh ran');
+            await u.quiet('data', 300, 'settled + unchanged is silent');
 
-          // Now settled and unchanged: a further no-op is silent.
-          mark = statements;
-          await admin`update users set name = name where id = 1`;
-          assert(await refreshed(mark), 'no-op refresh ran');
-          await u.quiet('data', 300, 'settled + unchanged is silent');
-
-          // ---------------- error resets the hash ----------------
-          // The failing refresh emits `error` and reschedules; the retry's
-          // payload equals the pre-error one and must still emit.
-          failNext = true;
-          mark = statements;
-          await admin`update users set name = name where id = 1`;
-          const failure = await u.next('error');
-          assert(
-            (failure.args[0] as Error).message.includes('m6 resolver failure'),
-            'resolver failure surfaced',
-          );
-          const recovered = await u.next('data');
-          assert(
-            recovered.args[0].data[0].name === 'm6-burst',
-            'recovery emits the unchanged payload',
-          );
-          assert(recovered.args[1] === true, 'recovery is settled');
-
-          // ---------------- unhashable payloads always emit ----------------
-          returnFunctions = true;
-          u.sub.reload();
-          const fnPayload = await u.next('data');
-          assert(
-            typeof fnPayload.args[0].data[0].totalFBFriends === 'function',
-            'resolver handed back functions',
-          );
-          for (let round = 0; round < 2; round++) {
+            // ---------------- error resets the hash ----------------
+            // The failing refresh emits `error` and reschedules; the retry's
+            // payload equals the pre-error one and must still emit.
+            failNext = true;
             mark = statements;
             await admin`update users set name = name where id = 1`;
-            const again = await u.next('data');
+            const failure = await u.next('error');
             assert(
-              typeof again.args[0].data[0].totalFBFriends === 'function',
-              `unhashable payload emitted on refresh ${round + 1}`,
+              (failure.args[0] as Error).message.includes(
+                'm6 resolver failure',
+              ),
+              'resolver failure surfaced',
             );
-          }
-          returnFunctions = false;
+            const recovered = await u.next('data');
+            assert(
+              recovered.args[0].data[0].name === 'm6-burst',
+              'recovery emits the unchanged payload',
+            );
+            assert(recovered.args[1] === true, 'recovery is settled');
 
-          u.sub.destroy();
-          await admin`update users set name = ${originalName} where id = 1`;
+            // ---------------- unhashable payloads always emit ----------------
+            returnFunctions = true;
+            u.sub.reload();
+            const fnPayload = await u.next('data');
+            assert(
+              typeof fnPayload.args[0].data[0].totalFBFriends === 'function',
+              'resolver handed back functions',
+            );
+            for (let round = 0; round < 2; round++) {
+              mark = statements;
+              await admin`update users set name = name where id = 1`;
+              const again = await u.next('data');
+              assert(
+                typeof again.args[0].data[0].totalFBFriends === 'function',
+                `unhashable payload emitted on refresh ${round + 1}`,
+              );
+            }
+          } finally {
+            // A failed step must not leave this subscription watching
+            // `users` for the steps after it.
+            hold = undefined;
+            release();
+            failNext = false;
+            returnFunctions = false;
+            u.sub.destroy();
+            await admin`update users set name = ${originalName} where id = 1`;
+          }
         },
       );
 
