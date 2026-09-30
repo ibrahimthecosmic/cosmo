@@ -1,9 +1,14 @@
 # Implementation plan — from typed contracts to a running ORM
 
-Status: adopted 2026-07-20. Decisions were settled in a spec interview; the
-contracts live in `specs/` (see `specs/README.md` "Settled decisions"). This
-document sequences the build. Each milestone is independently shippable and
-gates the next; within a milestone, work items are ordered by dependency.
+Status: **complete** — M1–M12 closed by 2026-09-03, and each Deferred item
+became one of M9–M11. M13 (migrations) followed on 2026-09-04 from its own spec.
+Kept as the record of how the build was sequenced;
+`plans/implementation-state.md` is where things stand.
+
+Adopted 2026-07-20. Decisions were settled in a spec interview; the contracts
+live in `specs/` (see `specs/README.md` "Settled decisions"). This document
+sequences the build. Each milestone is independently shippable and gates the
+next; within a milestone, work items are ordered by dependency.
 
 ## Ground rules
 

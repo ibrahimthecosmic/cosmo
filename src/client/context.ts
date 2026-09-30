@@ -512,7 +512,7 @@ export function colRef(
 /** The i18n fallback-chain lateral (specs/i18n.md read semantics): one row
  * from the shadow table — requested lang, else defaultLang, else the oldest
  * (smallest `lang`, the deterministic tiebreak recorded in
- * plans/implementation-state.md). Returns undefined when the query never
+ * plans/history/journal.md). Returns undefined when the query never
  * touched a shadow-resident column. */
 export function i18nLateral(ctx: Ctx, scope: Scope): Fragment | undefined {
   if (scope.i18n === undefined || !scope.i18n.used) return undefined;

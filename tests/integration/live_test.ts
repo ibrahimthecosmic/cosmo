@@ -1,5 +1,5 @@
-// M4 live queries (plans/implementation-plan.md §M4): the acceptance matrix
-// from specs/subscriptions.md — invalidation correctness per command ×
+// M4 live queries (plans/history/implementation-plan.md §M4): the acceptance
+// matrix from specs/subscriptions.md — invalidation correctness per command ×
 // replica-identity mode, equality-index narrowing, streamed-transaction
 // aborts, reconnect reset, throttle bounds, and the reactive surfaces —
 // against the fork's transaction stream on a real Postgres, driven through
@@ -3299,7 +3299,7 @@ test('M4 live queries', async (t) => {
         },
       );
 
-      // ---------------- transport filtering (plans/backlog.md B36) -------
+      // ---------------- transport filtering (backlog B36) -------
 
       await t.step(
         'the transport decodes only the tables the trie watches',

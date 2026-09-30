@@ -11,7 +11,7 @@ file still describes semantics the database cannot know, and `pull` stays a sync
 tool. This spec supersedes the "No migrations" non-goal in `cli.md`; the
 narrower statement — no models → DB flow — stands.
 
-Decided by interview on 2026-09-04 (ledger: `plans/implementation-state.md`).
+Decided by interview on 2026-09-04 (ledger: `plans/history/journal.md`).
 
 ## Goals
 

@@ -1,4 +1,4 @@
-# The milestone-close checklist from plans/implementation-state.md, run on every
+# The merge gate from CLAUDE.md "How work lands here", run on every
 # push and pull request: static checks + the Node build, the e2e suite under
 # the 100 % line/branch coverage gate against Postgres 18 with PostGIS (Deno),
 # the same suite on Node, the unit suite on Bun and the client under workerd,

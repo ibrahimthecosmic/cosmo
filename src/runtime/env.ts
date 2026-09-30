@@ -4,8 +4,8 @@
 // Coverage-ignore policy: the coverage gate runs under Deno, so the Node
 // (`process`) fallbacks below can never execute under it. They are exercised
 // by the same suite on Node (`pnpm test`, no coverage) and by the tsc build,
-// and each ignored range names that reason (plans/implementation-plan.md
-// "Testing & coverage").
+// and each ignored range names that reason
+// (plans/history/implementation-plan.md "Testing & coverage").
 
 type Signal = 'SIGINT' | 'SIGTERM';
 

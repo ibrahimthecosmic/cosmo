@@ -717,7 +717,7 @@ export function geoJsonOf(value: unknown): string {
 
 /** The carrier's SRID, else the column's (the metadata always records a geo
  * column's SRID — 4326 assumed for bare columns,
- * plans/implementation-state.md). */
+ * plans/history/journal.md). */
 export function sridOf(column: ColumnMeta): (value: unknown) => unknown {
   return (value) => (value as { srid?: number }).srid ?? column.srid;
 }

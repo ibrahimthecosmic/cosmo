@@ -1,5 +1,5 @@
-// The M1 acceptance test (plans/implementation-plan.md): round-trip a fixture
-// DB → pull → hand-add entry-file semantics (Custom columns, DeletedAt,
+// The M1 acceptance test (plans/history/implementation-plan.md): round-trip a
+// fixture DB → pull → hand-add entry-file semantics (Custom columns, DeletedAt,
 // i18n, polymorphic discriminator) → generate → the emitted models and
 // metadata pass `deno check` / `deno fmt --check` untouched; `--check` goes
 // red when a model changes without regenerating; re-`pull` after a DB
