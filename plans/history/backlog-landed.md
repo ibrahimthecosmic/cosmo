@@ -1,0 +1,6162 @@
+# Backlog — landed and closed items
+
+Every backlog item that has landed or been closed, word for word as it stood at
+the close: what a user hit, the fix, and what the build found. The B-numbers in
+code comments, specs and the changelog point here — `grep -n '### B82'` finds
+one. Newest round first; `plans/backlog.md` holds the open items, and an item
+moves here when it lands.
+
+Entries are dated records. Where one disagrees with a spec, the spec is the
+current contract.
+
+## Cancellation under load, the type errors a user reads, the runtime at 1,000 tables (assessment 2026-09-30, sixth round)
+
+B152–B168 emptied the list, so this round ran three lenses at what every earlier
+round held constant. `cancel_test.ts` cancels on an idle pool, one query at a
+time, so the spec's "the case that matters most under load" had never met load.
+The type suite pins which shapes are accepted and which are rejected, but nobody
+had read the errors a user gets, or what an editor shows on hover. And the
+runtime and live engine had been measured at 50 tables only. One agent (no
+subagents) ran all three. The probes live in the git-excluded `probe/round6/`
+(`cancel/`, `types/`, `scale/`) until these items land. The scratch databases on
+5433 are `cosmo_probe_r6_cancel` (the blog schema, published as `cosmo`) and
+round five's `cosmo_probe_scale_{h50,h200,h1000}`, reused. Each item carries its
+own repro.
+
+1. **Cancellation under load.** Abort and `AbortSignal.timeout` against a pool
+   whose connections are all busy (`pg_sleep`, and a table lock held by another
+   session). Tried on a fast read, a slow read, a singular write, all three
+   `$transaction` forms, read-cache single flight (leader and joiner signalled
+   in turn, and a pre-aborted joiner), and one long-lived signal shared by
+   20,000 reads, a 20,000-statement transaction, 2,000 streams and 500
+   subscriptions. Listeners were counted with `events.getEventListeners` on Node
+   26 and the heap measured after GC. Everything ran on Deno (flow) and Node 26.
+   Filed **B169**, **B170**, **B171** and **B172**.
+2. **The type errors a user reads.** 48 common mistakes against the blog's
+   generated `Models`: misspelled columns and relations, wrong value types,
+   Prisma habits (`findUnique`, `mode: 'insensitive'`, `create: [...]`,
+   camelCase relations), required keys missing, and keys the model does not
+   allow (`restore`/`withDeleted`/`ifVersion` on the wrong model, generated and
+   Custom columns in `data`, non-unique `update`/`cursor`/`connect`). Each
+   diagnostic was read through the compiler API (TypeScript 5.9): whether it
+   fires, where it anchors, its length, and whether it names the problem. Then
+   the language service's quick info on ten common result types. Filed **B174**
+   and **B175**.
+3. **The runtime at 1,000 tables.** Round five's `rt.ts` and `live.ts` at 50,
+   200 and 1,000 tables: artifact import, `createClient`, `$verify`, first and
+   warm queries, a three-statement sweep of every model, and 500 equality plus
+   500 range subscriptions under 1,000-transaction write bursts. The one outlier
+   was traced with `log_min_duration_statement`. Then a 20-query consumer
+   type-checked at 50 and 1,000. Filed **B173**.
+
+What holds: an abort on a cold pool dequeues, and one in flight stops the
+backend. A shared long-lived signal ends with 0 listeners and a flat heap after
+20,000 reads, a 20,000-statement transaction (`AbortSignal.any` per statement)
+and 2,000 streams broken early. A pre-aborted signal on a cache hit rejects. Of
+the 48 mistakes, 44 are type errors and 43 anchor on the offending key. Five say
+"Did you mean" (`emial`→`email`, `posts`→`Posts`, `DESC`→`desc`, `authors`→
+`author`). A `select` result hovers as its plain shape. The three silent ones
+are by design: a date string in a filter (`operators.ts:313`, junk refused at
+runtime by B144), a nested write in `updateMany` (the runtime runs it), and
+`findOne({})`. At 1,000 tables, import takes 29 ms, `createClient` 52 ms,
+`$verify` 113 ms, and a warm query 0.44 ms p50 (0.50 ms at 200). The 3,012-
+statement sweep holds 3.6 MB of heap. Per-transaction client CPU is flat
+(352–409 µs at 1,000, 323–396 µs at 50), and so is heap per subscription (8.3 KB
+equality, 6 KB range). `generate` is 9.3 s, and the consumer checks in 14.5 s
+(B154 holds).
+
+Seen and not filed: the local `deno` is flow, but every Deno result here was
+also run on Node 26. A 300 ms deadline committed the queued write on Deno and
+rolled it back on Node. That is the race B169 describes, not a runtime
+difference. `$metrics().readCache.inflight` counts joins, not open flights, as
+its doc comment says.
+
+Not covered, for a later round: the type-error lens on a schema with hasOne,
+many-to-many, polymorphic and translated relations (the blog has none of the
+first three), and on TypeScript 7. Cancellation through a relay and through
+PgBouncer. Also round five's list: the i18n/custom-column/soft-delete/Hidden
+guides on a fresh schema, hostile names in translation tables, views and
+partitions, and tsserver past 50 tables.
+
+### B169 — on a busy pool a signal does not bound the wait: a 300 ms deadline settles after the statement ahead of it, and a `$transaction` waits for a free connection (landed 2026-09-30)
+
+- **What a user hits:** `docs/cancellation.md` promises "Deadlines come free"
+  and `specs/cancellation.md` says "an abort while the pool is saturated: the
+  statement is dequeued, never sent… the one that matters most under load". On a
+  warm pool of 3 with every connection running a 2 s statement, three queries
+  each given `AbortSignal.timeout(300)`:
+
+  | query              | Deno (flow)                   | Node 26                     |
+  | ------------------ | ----------------------------- | --------------------------- |
+  | `author.count()`   | **resolved** at 2,102 ms      | **resolved** at 2,112 ms    |
+  | `post.count` (1 s) | rejected at 2,109 ms          | rejected at 2,144 ms        |
+  | `comment.create`   | **resolved, committed** 2,132 | rejected, not written 2,145 |
+
+  A fast query never rejects at all: it waits out the statement ahead of it and
+  returns rows. A slow one rejects when the head of the line finishes, not at
+  the deadline. Whether a queued write commits is a race. On a pool of 1 all
+  three `$transaction` forms given a 300 ms deadline reject at ~1,450 ms, when
+  the 1.5 s holder frees the connection. On a **cold** pool (connections still
+  opening) the same abort dequeues in 1 ms, and that is the only case
+  `cancel_test.ts` exercises.
+- **Why:** postgres.js pipelines. With no idle connection it writes the query
+  onto a busy one (`node_modules/postgres/src/index.js:375`,
+  `busy.length ? go(busy.shift(), query)`, up to `max_pipeline` = 100). A
+  pipelined query has `state` but is not `active`, so `cancel()` only marks it
+  (`index.js:386–397`). The CancelRequest goes out when it becomes active
+  (`connection.js:631`), by which time a fast statement has finished.
+  Transactions never reach that path: `sql.begin` / `sql.reserve` wait in the
+  pool with no signal (`src/client/transaction.ts:367–375`, `:495–497`).
+  "Control statements are never cancelled" was written for BEGIN on the wire,
+  not for the wait before it.
+- **Candidate fix:** in the fork, never pipeline a query that can be cancelled.
+  A per-query option (cosmo sets it whenever an effective signal exists) sends
+  it to the pool queue instead of a busy connection, where `cancel()` already
+  dequeues. The late-success rule stays exact. For transactions, race the
+  connection wait against the signal. On abort, reject with the reason. If the
+  connection arrives later, the body sees the aborted signal before the caller's
+  function runs and rolls back (the manual form releases the reserved
+  connection). Pin both paths with a warm, saturated pool in `cancel_test.ts`,
+  and state in the spec what a pipelined query costs when the option is off.
+- **Repro:** `probe/round6/cancel/c4.ts` (bare driver, cold vs warm), `c5.ts` /
+  `c5.node.ts` (pool of 3), `c6.ts tx`.
+- **Built 2026-09-30.** Fork v3.8.6 (`0ee2a42`, tag `v3.8.6`, local until
+  pushed) adds `query.cancellable()` (option `cancellable`): the pool never
+  pipelines such a query onto a busy connection, and `onopen` never writes one
+  behind another. `execute.ts#awaitStatement` / `runCursor` mark every statement
+  under a signal. `transaction.ts#untilEntered` races `sql.begin` /
+  `sql.reserve` against the signal until the body starts; a late connection runs
+  a body that throws the reason at once (rollback), or is released.
+  `createClient` refuses a hand-built instance from an older fork (the probe
+  query is built, never sent). Pinned: `cancel_test.ts` "on a warm, saturated
+  pool a deadline holds" (pool of 1, a warmed holder — a first run describes
+  first and parks the connection as full, which hid the bug), fails without
+  either half; fork test "A cancellable query waits off a busy pipeline";
+  `client_options_test.ts` for the refusal. Cost: a signalled statement gives up
+  pipelining.
+
+### B170 — the read cache's single flight runs under the first caller's signal: another request's abort rejects a read that never asked to be cancelled (landed 2026-09-30)
+
+- **What a user hits:** with `cache.reads` on, two identical reads in flight
+  share one statement. Its reads were held with a table lock for 1 s:
+
+  | leader        | joiner                 | result                                                |
+  | ------------- | ---------------------- | ----------------------------------------------------- |
+  | aborts 200 ms | no signal              | **joiner rejects at 209 ms with the leader's reason** |
+  | no signal     | aborts 200 ms          | joiner's abort ignored: resolves at 1,019 ms          |
+  | no signal     | signal already aborted | joiner resolves with rows (should reject at once)     |
+
+  In a server, one client closing a tab cancels another client's page load with
+  the first client's error.
+- **Where:** `src/client/model-client.ts:612–618` runs the flight's statement
+  under the leader's `signal`. `src/client/read-cache.ts:373–376` hands a joiner
+  `joined.rows` without looking at the joiner's own signal.
+- **Candidate fix:** the flight runs with no caller's signal. Each caller races
+  the shared `rows` against its own signal (`throwIfAborted` first, then an
+  abort listener that rejects that caller only). Cancel the statement only when
+  every waiter has aborted, via a waiter count on the flight. A flight that
+  fails with an abort admits nothing, as today. Pin all three rows above in the
+  read-cache e2e.
+- **Repro:** `probe/round6/cancel/c7.ts`.
+- **Built 2026-09-30.** `read-cache.ts`: a flight has a waiter count and its own
+  `AbortController`; `exec` gets the flight's signal. Each reader (the leader
+  too) waits through `wait()` with its own signal. The last reader out marks the
+  flight dirty (nothing it returns late is admitted), frees the key (`land()`
+  deletes it only while the flight still holds it), and aborts the statement. A
+  pre-aborted signal rejects before the lookup, a hit included. Pinned: two unit
+  tests and the e2e "each reader of a shared flight answers to its own signal"
+  (all three rows of the table, plus every reader gone → the backend's lock wait
+  is cancelled and the next read flies on its own).
+
+### B171 — `$disconnect()` / `sql.end()` resolve with a connection still open when more statements were in flight than the pool has connections: the process never exits (landed 2026-09-30)
+
+- **What a user hits:** a graceful shutdown under load (SIGTERM →
+  `await client.$disconnect()` → let the event loop drain) hangs until something
+  kills it. Every statement resolves, `$disconnect` resolves, and one backend
+  stays connected and idle. On a cosmo-owned pool (default `max` 10), 10 reads
+  in flight at `$disconnect` exit cleanly and 11 or 30 do not, on both Node and
+  Deno. The bare driver does the same: 5 queries on `max: 4`, then `end()`.
+- **Where:** the fork's pool `onclose` (`../postgres/src/index.js:457–463`) runs
+  `queries.length && connect(c, queries.shift())`. When `end()` terminates a
+  connection while queries still wait in the pool queue, the connection
+  reconnects to serve them. The reconnected connection's `ending` was cleared by
+  `terminate()` (`connection.js:455`), so after the query its ReadyForQuery
+  takes the `onopen` branch and it parks in `open` with nothing left to end it.
+  The line is upstream postgres.js's, so upstream likely has the same bug.
+- **Candidate fix (fork):** while the pool is ending, a connection finishing its
+  own work drains the pool queue before it terminates, or `onclose` refuses to
+  reconnect once `ending` is set and rejects the queued queries with
+  `CONNECTION_ENDED` (that is what a query arriving after `end()` already gets).
+  The first loses nothing a caller already awaited. A fork test: `max: 4`, 5
+  queries, `end()`, assert no socket is left. Also a cosmo e2e: `$disconnect`
+  with pool-size + 1 reads in flight, then assert no backend remains for the
+  database.
+- **Repro:** `probe/round6/cancel/endrace.node.ts 5 await-then` (driver),
+  `exit3.node.ts 11` / `exit3.deno.ts 30` (cosmo).
+- **Built 2026-09-30** in the fork (v3.8.6), draining rather than refusing: a
+  connection that finishes its own work while ending asks the pool (`onending`)
+  for what is still queued and serves it before it terminates; a `reserve()`
+  still waiting is refused with `CONNECTION_ENDED`. `onclose` reconnecting for
+  queued work while the pool ends calls `end()` on the reopened connection. Fork
+  tests: "End with more queries than connections closes every connection", "End
+  refuses a reserve still waiting". cosmo e2e: `lifecycle_test.ts` "a disconnect
+  under load leaves no connection open" (5 reads on `max=2`), fails on v3.8.5.
+
+### B172 — a subscription destroyed by hand keeps its abort listener: a long-lived signal retains every subscription ever made on it (landed 2026-09-30)
+
+- **What a user hits:** passing one app-wide signal (a shutdown controller, or a
+  per-socket signal that outlives many subscriptions) to `subscribe: true` reads
+  that are later `destroy()`ed. After 500 create/destroy cycles on one signal,
+  `getEventListeners(signal, 'abort')` is 500 and the heap is 2.7 MB higher.
+  Each listener closes over its subscription (rows, plan, emitter). The spec
+  says "each registers and removes its own listener, so nothing accumulates on a
+  long-lived signal". Reads, transactions and streams keep that (0 listeners
+  after 20,000 of each); subscriptions don't.
+- **Where:** `src/client/subscription.ts:263–266` adds the listener
+  `{ once: true }` and never removes it. `destroy()` does not know it exists.
+- **Candidate fix:** keep the handler on the instance and remove it in
+  `destroy()` (idempotent, and a no-op when the abort itself caused the
+  destroy). Pin: create and destroy N with one controller, then assert the
+  listener count is 0 (Node's `getEventListeners`, or a counting signal stub in
+  the unit suite).
+- **Repro:** `probe/round6/cancel/leak.node.ts 200 0`.
+- **Built 2026-09-30.** `subscription.ts` keeps the signal and handler
+  (`lifetime`) and `destroy()` removes it. Pinned in `cancel_test.ts` with a
+  counting signal: 20 created and destroyed leave 0 listeners (20 before), a
+  live one keeps its listener, and the abort still destroys it.
+
+### B173 — every subscription on a table with no streamed change re-checks publication membership with a query that scans the whole publication: 0.4 ms at 50 tables, 3 ms at 1,000 (landed 2026-09-30)
+
+- **What a user hits:** 500 equality subscriptions on one table reach their
+  first `data` in 341 ms at 50 tables, 515 ms at 200 and 1,262 ms at 1,000.
+  Client CPU is the same at 50 and 1,000 (442 vs 474 ms), and the initial read
+  itself costs the same on the server (≈0.45 ms plan, 0.4 ms execute in both
+  databases). The difference is a statement `onQuery` never shows. On every
+  registration, `verifyPublished` asks whether the table is still published,
+  once per subscription, until a change on that table has streamed. On a rarely
+  written table that means every subscribe, forever. It runs on the caller's
+  pool.
+- **Where:** `src/client/live.ts:978–990`. The filter
+  `n.nspname || '.' || c.relname = any($2)` can't use an index, so the query
+  joins and scans every `pg_publication_rel` row of the publication.
+  `EXPLAIN ANALYZE` for one key: 0.41 ms at 50 tables, 1.07 ms at 200, 2.96 ms
+  at 1,000. Keyed by OID (`r.prrelid = any(array[to_regclass('public.t0005')])`)
+  it is 0.14 / 0.13 ms, flat. The start-time check binds all 1,004 names (~6 KB
+  of parameters) once, which is fine.
+- **Candidate fix:** key the lookup by relation OID (resolve `schema.table` →
+  OID once per table and cache it; a drop-and-recreate changes the OID, which is
+  exactly the case the re-check exists for, so a cached OID that no longer
+  resolves means "not published"). Then dedupe it: one in-flight check per
+  table, and a positive answer reused for a short window, since the window only
+  bounds how late a drop-and-recreate is noticed and B59's stream-side detection
+  stays. Measure with `probe/round6/scale/sub.ts h1000`.
+- **Repro:** `probe/round6/scale/sub.ts <h50|h200|h1000> 500`, and `sub2.ts`
+  with `alter database … set log_min_duration_statement = 0`.
+- **Built 2026-09-30.** `live.ts#unpublished` is keyed by OID
+  (`unnest(schemas, tables)` + `to_regclass(format('%I.%I', …))`), and
+  `unpublishedShared` shares one in-flight check per table. No positive-answer
+  window: the drop-and-recreate e2e subscribes again right after a recreate, and
+  any window would hide it. Measured `sub.ts h1000 500`: first `data` for all
+  500 in 185 ms (1,155 ms before; 242 ms at h50), statement time 1.56 s → 9.27 s
+  before.
+
+### B174 — the type errors that give no reason: "not assignable to type 'undefined'", a `deleteMany({})` error that never says `where`, and generated/Custom columns called "unknown" (landed 2026-09-30)
+
+- **What a user hits** (TypeScript 5.9, blog schema; full list in
+  `probe/round6/types/mistakes.ts`, `node diag.mjs`):
+  - `author.update({ where: { name: 'x' } })`: _Type 'string' is not assignable
+    to type 'undefined'._ Nothing says `update` needs a unique key. The same
+    bare message comes from a non-unique `cursor`, `ifVersion` on a model with
+    no version column, and `withDeleted` on a model without soft delete (50–52
+    chars each).
+  - `select` with `include`, or `select` with `omit`: 457–465 chars that end in
+    _Type '{ Posts: true; }' is not assignable to type 'undefined'._ They are
+    anchored on the whole argument, and nothing says the two are exclusive.
+  - `author.deleteMany({})`: 308 chars, _Argument of type '{}' is not assignable
+    to parameter of type 'DeleteManyQuery<…> & NoInfer<{ signal?: unknown; … 11
+    more … }>'_. `where` is never named, and that is the whole mistake.
+  - `bodyLength: 3` (a `Generated` column) or `avatarUrl: 'x'` (a `Custom` one)
+    in `create` data: _…'unknown query key: bodyLength'…_. The key is a real
+    column. It just isn't writable.
+  - Number columns: the message for `id: '1'` is 321 chars, most of it the
+    column-reference union (`{ $ref: "id" } & { $outer?: undefined; … }`) that
+    B99 added to every scalar's accepted type.
+- **Where:** the `?: undefined` exclusions in `src/types/query.ts` (the
+  unique-where, `withDeleted`, `ifVersion` and select/include/omit branches) and
+  `UniqueWhere` (`src/types/inputs.ts:778`). `Strict`'s single brand is at
+  `query.ts:498–499`.
+- **Candidate fix:** reuse `Strict`'s mechanism with a reason in the brand, e.g.
+  `{ 'update needs a unique key: id | email': never }`,
+  `{ 'generated column, not writable: bodyLength': never }`,
+  `{ 'select and include are exclusive': never }` in place of `undefined`, and
+  make `where` on `deleteMany` fail as a missing property rather than a failed
+  intersection. Each is a `type-tests.ts` pin on the message text
+  (`@ts-expect-error` can't pin text, so `docs/check.ts`-style diagnostics or a
+  compiler-API test). Watch `bench:types`, since these sit on every query.
+  Whether the `$ref` union can be kept out of the error text (for example,
+  through a named alias) needs a probe.
+- **Repro:** `probe/round6/types/` (`node diag.mjs`, `FULL=1` for full text).
+- **Built 2026-09-30**, with two parts left as they were. `core.ts#Refused` is a
+  string literal, not `Strict`'s object brand: on a key whose real values are
+  objects an object type changed which union member the checker reports against,
+  and a literal prints verbatim even through a named alias. Used by
+  `UniqueBranch` (the other keys), `VersionGuard` and the bulk verbs'
+  `ifVersion`, `DeletedFilter` / `HardDelete`, `PartitionPruning`, and a new
+  `Unwritable<Model>` member of both payloads (Custom/CustomSql, DeletedAt,
+  UpdatedAt/Version, Generated/TsVector, each with its reason). `RefOperand`,
+  `RefEqOperand` and `ColumnKit` are named aliases, so `id: '1'` prints 180
+  chars (321 before). **Left as they were:** `select` with `include` / `omit`
+  stays `never`-blocked — a reason there made five other messages worse (a
+  misspelled include key was reported against the select branch too); and
+  `deleteMany({})` still names no `where`: the checker distributes the
+  parameter's intersection over `BulkMutationMode` / `BulkClaim`'s unions, so no
+  member is left to report a missing property against (a `{ where }` member in
+  the parameter was tried; no change). Pinned: `type-tests.ts` `_why1`–`_why5`
+  and the payload pins re-read as "not writable" (`Writable` / `WritableKeys`),
+  and `tests/unit/type_text_test.ts`, which checks `tests/type-text/fixture.ts`
+  through the compiler API and asserts the message text. bench:types: registry
+  assignability 37.8K → 39.8K (ceiling 41.5K), everything else flat.
+
+### B175 — hovering a query result shows the type machinery, not the columns (landed 2026-09-30)
+
+- **What a user hits:** in an editor (the language service's quick info),
+  `await client.author.findMany()` is
+  `UnwrapModel<Omit<ScalarPart<ResolveMembers<Models, Author>>, "avatarUrl" | "passwordHash">, false>[]`.
+  The same happens for `findOne`, `create`, `include` (plus
+  `& IncludeResult<…>`), `omit` (`Required<Omit<UnwrapModel<…>>>`), `groupBy`
+  (`GroupByResult<…>`) and a subscription (289 chars of `PaginatedResult<…>`).
+  None of them shows a single column. Only a `select` result reads as its shape
+  (`{ id: number; title: string; Author: { name: string } }[]`). The same alias
+  chains appear in errors
+  (`Property 'Posts' does not exist on type
+  'UnwrapModel<…>'`), so a user
+  can't see what the row does have.
+- **Where:** the result types in `src/types/results.ts` and the model-client
+  signatures in `src/types/client.ts`. No earlier item or spec mentions hover
+  output.
+- **Candidate fix:** flatten at the public boundary with an identity mapped type
+  (`{ [K in keyof T]: T[K] } & {}`) on each verb's resolved row type, so quick
+  info expands to the row's own keys, and measure the cost with `bench:types`
+  (it adds one instantiation per result and may change display depth for nested
+  includes). A quick-info pin (a language-service test over a fixture file)
+  keeps it from regressing.
+- **Repro:** `probe/round6/types/hover.ts`, `node hover.mjs`.
+
+## The first hour, hostile names and request-shaped cost, schema scale (assessment 2026-09-29, fifth round)
+
+B151 emptied the list, so this round ran three lenses at what every earlier
+round held constant. Nobody had followed the docs from zero, as a newcomer
+would, and run what they say. The fourth round's canary covered the query API's
+strings, but not the text cosmo _generates_ from a database or builds from
+metadata. And the large-schema lens (2026-09-18) stopped at 200 tables, before
+column refs and relation aggregates grew the type layer. The probes live in the
+git-excluded `probe/round5/` (`onboarding/`, `hostile/`, `scale/`) until these
+items land. The scratch databases on 5433 are `cosmo_probe_onb_{app,deno,blog}`
+and `cosmo_probe_scale_*` (h50, h200, h500, h1000, wide, web, enums, i18n,
+schemas, el6, el24, el96, be20, be50, be100). The hostile lens dropped its own.
+No replication slots are left. Each item carries its own repro.
+
+1. **The first hour, from the docs alone.** An 8-table app (hasMany, belongsTo,
+   hasOne, many-to-many through a join table, two enums, jsonb, timestamptz)
+   installed from GitHub `#v0.13.0` on Node 26 with pnpm 11 and TypeScript 7. A
+   2-table app on upstream Deno 2.9.7. Each step was done as the guides say and
+   timed: migrate, pull, generate, reads, writes, `$transaction`, seed,
+   subscription-setup, live, errors and the deployment checklist. Then the
+   common mistakes: bad URL, `wal_level=replica` (a throwaway `postgres:18`), no
+   publication, a role without REPLICATION, a stale artifact, a model left out
+   of `Models`, a wrong import path, npm without pnpm, CommonJS, Node 24. Last,
+   the checked `ts` blocks of eleven guides extracted and _run_ against a copy
+   of examples/blog. Filed **B153**, **B160**, **B162**, **B163**, **B164**,
+   **B165** and part of **B168**.
+2. **Hostile input, where the canary never went.** Database names, enum labels
+   and constraint names carrying `\`, `'`, `.`, newlines, `*/`, `${`, keywords
+   and 63-byte truncations, taken through pull → `deno check` → generate →
+   client. Identifiers built from config and metadata: publications, slots, the
+   ledger, migration file names, tenant-key indexes. The `$sql` / `$raw` /
+   `CustomSql` surface, including forged templates. LIKE wildcards. Parameter
+   values and the DSN password in errors, hooks and CLI output. The cost of
+   request-shaped input: distinct shapes against the statement cache, include
+   depth, `in` lists of large strings, 2,000 subscriptions from one caller.
+   Filed **B152**, **B156**, **B157**, **B158**, **B159**, **B161**, **B166**,
+   **B167** and part of **B168**. The code-injection path in B152 is argued from
+   the verified escaping defect; no working payload was built.
+3. **Schema scale.** `bench/types.ts` and pulled hub-shaped schemas at 50, 200,
+   500 and 1,000 tables (h1000 has 14,502 columns and 1,999 FKs). Also a
+   1,600-column table, a 301-model chain-and-join web, 200 enums, 50 translated
+   models, and five schemas with homonym tables. Measured tsc instantiations and
+   check time for a 21-query consumer, both through the source and through the
+   Node build. Timed every CLI command and measured the runtime at 50 tables.
+   Filed **B154** and **B155**.
+
+What holds: the install over SSH with the documented workspace settings (40 s
+cold), and every step of the schema pipeline as documented. pnpm's errors name
+the fix when a setting is missing. Missing- and wrong-URL messages are clear,
+and so are the typed errors' fields, `$verify` and `?prepare=false`. A
+least-privileged role reads, writes and seeds. The Deno app runs end to end on
+upstream Deno, and a package.json without `"type"` works. The README's,
+querying's, migrations', typing's, testing's and seeding's snippets run. In
+generated code, property positions quote correctly (`'col\'q'`, `'c*/d'`,
+`'tpl${x}'`, U+2028). Type positions sanitize, `*/` in comments becomes `*\/`,
+keywords and `Object.prototype` names work as tables and columns, and the JSON
+outputs are always right. Publication, slot, ledger and migration names are
+validated or bound. Every raw-SQL interpolation binds, including `String.raw`,
+nested fragments and `apply`. A strings object forged from pure JSON is refused,
+and so is `$sql` from JSON. `contains`/`startsWith`/`endsWith` escape `%`, `_`
+and `\`. `$metrics()` holds no values. 2,000 distinct 10 KB strings in `in` bind
+as one array (205 ms). 2,000 subscriptions from one caller cost 21 MB and drop
+their slot on disconnect. At scale, `pull` is linear (2.1 s at 1,000),
+`subscription-setup` and a no-op `migrate` are flat (0.3–0.5 s), and output
+sizes are linear (the artifact is 3.8 MB at 1,000). `createClient` stays at ~710
+instantiations per table (B75 holds). The hub include is 6.7K at 1,000 (B74
+holds). The 5M cap was never hit: the largest statement was 2.06M, B155's.
+
+Seen and not filed: errors carrying values in `cause`/`detail`/
+`DataError.message` is decided (`specs/errors.md:54`). B167 is only the docs
+gap. `like`/`iLike`/`similarTo` taking patterns is decided
+(`docs/column-references.md:282`). A template forged with `Object.assign` in app
+code runs as SQL, which is postgres.js semantics, and JSON alone can't build
+one. `Numeric<bigint>` for int8 is by design (B164 is only its docs). `migrate`
+exiting 0 on a stale artifact is documented. npm's `cosmo@1.0.0` name is a
+naming decision; B160 is the doc hazard. `pnpm init` (pnpm 11) writing a
+`devEngines` range it then rejects is a pnpm bug. The local `deno` (flow)
+hanging on the Deno app, where upstream runs it in 1.4 s, is flow's problem.
+
+Not covered, for a later round:
+
+- Onboarding: the i18n, custom-column, soft-delete and Hidden guides on a fresh
+  schema, and running the remaining ~20 guides' snippets
+  (`probe/round5/onboarding/extract.mjs`). Also the `--watch` recipes, Bun, and
+  a real PgBouncer.
+- Hostile: hostile names in translation tables, soft-delete columns, views and
+  partitions (likely B157). Values in relay logs, `seed`/`migrate` failure
+  output and live `error` events. Many distinct live shapes, the read cache
+  under distinct shapes, and `select` depth alone.
+- Scale: the runtime, artifact import, the live engine and the relay past 50
+  tables (`probe/round5/scale/rt.ts`, `live.ts`). tsserver past 50 (`tss.ts`),
+  cold `deno check`, and anything past 1,000 tables.
+- **Built 2026-09-30.** `results.ts#Flat` (distributive, homomorphic) wraps
+  `Result`, `DefaultResult` and `GroupByResult`, so a result and a nested
+  include hover as columns. A subscription still prints
+  `PaginatedResult<Q,
+  Row, Key>` with its query type; its row is now columns.
+  Pinned by `type_text_test.ts` (no `UnwrapModel`/`ScalarPart`/`IncludeResult`
+  in any hover; an included relation is a row). bench:types: "an include with
+  relation aggregates" fell 62.8K → 8.9K (ceiling lowered to 10K); the rest
+  flat.
+
+### B152 — generated TS puts database text inside string literals unescaped: an enum label with `\` gets the wrong type, and a quote in a table or constraint name breaks the base file (landed 2026-09-29)
+
+- **What a user hits:** with
+  `CREATE TYPE mood AS ENUM ('plain','back\slash','tab\there','trail\')`, `pull`
+  writes `| 'back\slash'`, which TS reads as `'backslash'`, and `| 'tab\there'`,
+  which it reads with a TAB. The type accepts `'backslash'`, which Postgres
+  refuses with `invalid input value for enum mood: "backslash"
+  (22P02)`, and
+  rejects the real label. `'trail\'` gives
+  `TS1002: Unterminated
+  string literal`, and so does a newline in a label.
+  Positions that don't escape at all:
+  - A table named `"q't"` gives `(table: never): 'public.q't';`.
+  - `CONSTRAINT "uq'label" UNIQUE (a,b)` gives `Unique<…, 'uq'label'>`.
+  - An FK column `"own'er_id"` gives `HasMany<PetsBase, 'Own'er'>`.
+  - A schema `"sch'ema"` gives `'sch'ema.things'`.
+
+  Each fails `deno check` with `SyntaxError: Expected ';'`, and `pull` reports
+  success.
+- **Why it matters beyond cosmetics:** a `\` in a label undoes the `'` → `\'`
+  escape and closes the literal early. The rest of the label is then read as
+  module source. The base file is only ever `import type`d, and `generate`
+  refuses a base file that doesn't check. But `src/cli/classes.ts:105` renders
+  the `--classes` module (which the app _imports at runtime_) with the same
+  `renderEnumType`, in the same top-level `export type` position. So a label
+  that parses in one parses in the other. That matters when the database owner
+  isn't the app developer (a shared or third-party database). Labels are capped
+  at 63 bytes.
+- **Where:** `src/cli/emit.ts:640` (`renderEnumType` escapes `'` only). The
+  unescaped sites are `emit.ts:294` (table brand), `:483` (unique label) and
+  `:531` (`quote()` and `'${rel.reverseProp}'`). `naming.ts:33` (`propertyName`)
+  escapes `\` and `'` but not newlines. B51 fixed property and type positions
+  only.
+- **Candidate fix:** one `stringLiteral()` helper in `src/cli/naming.ts` that
+  escapes `\`, `'`, CR/LF, U+2028/2029 and other control characters (or
+  `JSON.stringify` re-quoted). Use it at every emit site that puts database text
+  in quotes, `propertyName` included. Pins: `tests/unit/naming_test.ts`, and a
+  `shapes_test.ts` enum carrying `\`, `\'`, a trailing `\` and a newline, plus a
+  quoted table, constraint and FK column. Take them through
+  `generate
+  --classes` and import the module.
+- **Repro:** `probe/round5/hostile/gen*.sql` and the matching `gen*/` projects.
+- **Built 2026-09-29** (one pass, B152–B168). `naming.ts#stringLiteral` escapes
+  `\`, the quote, CR/LF, U+2028/2029 and every control character (as `\u`), and
+  picks `deno fmt`'s preferSingle quote so the files stay fmt-clean. Used for
+  enum unions, the table brand, unique labels, relation reverse names and
+  `quote()` lists, `Opaque<'…'>` type names, `propertyName`, and `classes.ts`'s
+  `cosmoModel`. Pins: `naming_test.ts` (every case evaluated back with
+  `new Function`), and a `shapes_test.ts` enum with `\`, a trailing `\`, `'` and
+  a newline, plus a quoted table, schema, constraint and FK column;
+  `deno check` + `deno fmt --check`, a runtime `import()` of the `--classes`
+  module, and an enum round trip through the client.
+
+### B153 — a live query whose setup fails is silent without an `error` listener, `subscription-setup` succeeds on `wal_level=replica`, and a role without REPLICATION says "reconnecting" (landed 2026-09-29)
+
+- **What a user hits:**
+  - After `DROP PUBLICATION cosmo`, or on a `wal_level=replica` server, a live
+    query with only `on('data')` (exactly the README's snippet,
+    `README.md:106-110`, and `docs/querying.md:389`) gets one `data` and then
+    nothing. The process exits 0, and `$metrics().live` shows
+    `transactions: 0 … outages: 0`. Writes through the _same_ client still
+    refresh (`marks: 1`), so a one-process dev test looks fine while a deploy
+    gets no cross-instance updates. `docs/live-queries.md:44-45` says the client
+    "fails with the exact command to run", which is only true with an `error`
+    listener.
+  - On `wal_level=replica`, `subscription-setup` prints
+    `created publication
+    "cosmo" for 7 model tables` and exits 0. psql
+    running the same statement warns
+    `"wal_level" is insufficient to publish logical changes`; cosmo drops the
+    warning. The runtime error is the raw
+    `logical decoding requires
+    "wal_level" >= "logical"`, once, with no
+    hint. `docs/deployment.md` never mentions `wal_level`,
+    `max_replication_slots` or `max_wal_senders`.
+  - A role with DML grants only gets `permission denied to start WAL sender`,
+    then
+    `cosmo: replication stream lost (…) — reconnecting; live results lag
+    until the stream is back`.
+    That is a permanent condition, and `docs/live-queries.md:460-462` promises
+    setup failures are "actionable … not retried".
+- **Where:** `src/client/subscription.ts:915,964` emit `error` on a tseep
+  emitter, which drops an unlistened event. `src/cli/subscription.ts` has no
+  `onnotice` and no `SHOW wal_level`. The walsender's 42501 takes the
+  stream-lost path.
+- **Candidate fix:**
+  - An unlistened `error` on a live surface is printed once per subscription
+    (the `console.error` path the engine already uses for other diagnostics), or
+    thrown as Node's EventEmitter does. Decide which. Also count setup failures
+    in `$metrics().live`.
+  - `subscription-setup` and the migrate hand-off check `SHOW wal_level` and
+    relay server NOTICE/WARNING lines. The runtime's message names the setting
+    (a restart setting; `rds.logical_replication` on RDS).
+  - 42501 from the walsender is a setup failure: name `ALTER ROLE … REPLICATION`
+    and the relay, and don't retry.
+  - Docs: add `on('error')` to the README and querying snippets, and a
+    live-queries section in `deployment.md`.
+- **Repro:** `probe/round5/onboarding/walcopy/src/live2.ts`, `live3.ts`. The
+  replica server is
+  `docker run -d --name cosmo-probe-onb -p
+  127.0.0.1:5461:5432 -e POSTGRES_PASSWORD=postgres postgres:18`.
+- **Built 2026-09-29** (one pass, B152–B168). Printing chosen over throwing: an
+  unlistened `error` goes to `console.error` once per live query and is counted
+  in `live.unheardErrors`. Throwing would be an unhandled rejection on the
+  engine's async paths. `live.ts#setupError` classifies `55000`+`wal_level` and
+  `42501`+WAL sender/replication, counted in `live.setupFailures`.
+  **Departure:** not "not retried". The fork's re-establish loop outlives every
+  subscriber (`../postgres/src/subscribe.js` `reestablish`), so the engine
+  reports the refusal once, drops the retries' repeats, never calls `subscribe`
+  again (that would stack consumers), and recovers when a retry gets through
+  (grant fixed → `onSubscribed` marks everything stale). `subscription-setup`
+  refuses `wal_level != logical` up front (`refuseWalLevel`) and relays notices
+  via `onnotice`. New `tests/integration/live_setup_test.ts`: an unheard error,
+  a role without REPLICATION told once and recovering on
+  `ALTER ROLE … REPLICATION`, and a revoke mid-stream said once. Docs: README,
+  querying, live-queries, deployment.
+
+### B154 — type-checking grows quadratically with the table count: a 1,000-table project takes 31–56 s, and `generate` / `migrate` take 33 s, invisible to the instantiation gate (landed 2026-09-29)
+
+- **What a user feels:** check time on the Node build (tsc 5.9) for the base
+  file alone, plus `createClient`, plus a 21-query consumer on small models:
+
+  | tables | base file | + createClient | + 21 queries | instantiations |
+  | ------ | --------- | -------------- | ------------ | -------------- |
+  | 50     | 0.79 s    | 1.43 s         | 2.68 s       | 345K           |
+  | 200    | 2.33 s    | 2.79 s         | 7.30 s       | 609K           |
+  | 500    | 7.90 s    | 12.30 s        | 13.46 s      | 1.14M          |
+  | 1000   | 31.2 s    | 31.6 s         | 35.1 s       | 2.01M          |
+
+  Through the source import (the Deno path) the 1,000-table consumer takes 56 s.
+  Instantiations stay linear while time goes quadratic, so `bench:types` never
+  notices; its ungated `registry` step shows the same curve (4.9 / 7.2 / 15.9 /
+  33.2 s). `cosmo generate` is 2.2 / 4.2 / 12.7 / 33.1 s, and every `migrate`
+  that applies a file costs the same (33 s at 1,000), because 9.7 of 13 s at 500
+  tables is `getSemanticDiagnostics(base)` (`extract.ts:82`, B71's gate), which
+  is this cost again. The editor's first completion inside `where:` took 4.3 s
+  at 50 tables and wasn't measured larger. At 1,000 it very likely stalls for
+  tens of seconds.
+- **Where:** a CPU profile of `generate --check` at 500 tables:
+  `checkTypeArgumentConstraints → getTypeOfMappedSymbol → isTypeAssignableTo`,
+  with self time in `getUnionOrIntersectionProperty`. The mapped types are
+  `KeyOfType` / `KeyNotOfType` (`src/types/core.ts:536/543`), behind `ScalarKey`
+  and `RelationKey`. Each `BelongsTo` into the hub is a distinct
+  `Hub & BelongsToTag<…>`. Testing it `extends Scalar` resolves all N of the
+  hub's members, so N tables pay N each. The relation wrappers' constraints
+  (`core.ts:458–495`) ask first, and `createClient` asks again through
+  `ModelsCombined` / `ScalarsOption`.
+- **Candidate fix (tried on a scratch copy; the type suite passes):** in both
+  selectors, test `[Obj[Key]] extends [never]`, then
+  `[Obj[Key]] extends [RelationBrand]`, before the structural test.
+  `RelationBrand` is a _non-generic_ union of the five tag discriminants
+  (`__hasOne`, `__hasMany`, `__oneThrough`, `__manyThrough`, `__belongsTo`).
+  Using `RelationTag` makes the tags' defaults circular (TS2315, 509 errors).
+  Every `KeyOfType` call site selects a column kind, so no answer changes.
+  Measured: the base file goes 31.2 → 6.0 s and v2 35.1 → 13.4 s at 1,000 (2–5×
+  faster at every size), while instantiations go _up_ 7–40 % (2.01M → 2.22M). So
+  `bench/types.ts` needs a time- or relation-count-based gate for the registry
+  step, and its ceilings re-baselined. Pins: a `type-tests.ts` case, and a
+  `bench:types` step that would have caught this. Also consider caching
+  `generate --check`'s base-file verdict by hash in `migrate`.
+- **Repro:** `probe/round5/scale/tscn.sh h1000 models.base.ts` (schemas in
+  `scale/sql/`, generator `scale/gen.ts`). The candidate is
+  `scale/candidate-keyoftype.diff`.
+- **Built 2026-09-29** (one pass, B152–B168). The candidate diff as found
+  (`RelationBrand` asked first in `KeyOfType`/`KeyNotOfType`). Measured on
+  `bench/types.ts`'s own fixture: a 1,000-table registry 33.7 → 10.0 s, with
+  queries 40.6 → 15.4 s; 500 tables 13.1 → 6.5 s. `bench/types.ts` now also
+  records tsc's "Assignability cache size", which is deterministic and sees the
+  quadratic (74.5K → 37.7K at 200 tables); it is gated at 41.5K for the registry
+  step. `createClient`'s ceiling was re-baselined 166K → 192K (174.4K with
+  B154 + B155) and "three more queries" lowered to 67K. **Not done:** caching
+  `generate --check`'s base verdict in `migrate`. The check is 3× faster now,
+  and a cache is more state to invalidate.
+
+### B155 — `createClient` costs ~210 instantiations per label of each distinct enum: 100 enums of 96 labels is one 2.06M-instantiation statement, 34 s and 1.8 GB (landed 2026-09-29)
+
+- **What a user feels:**
+
+  | schema (Node build)             | createClient adds | check  | tsc memory |
+  | ------------------------------- | ----------------- | ------ | ---------- |
+  | h50                             | 53K               | 1.4 s  | 152 MB     |
+  | 100 enums × 6 labels            | 163K              | 3.0 s  | 272 MB     |
+  | 100 enums × 24                  | 543K              | 8.4 s  | 714 MB     |
+  | 200 enums × 12                  | 567K              | 12.3 s | 686 MB     |
+  | 100 enums × 96                  | 2.06M             | 33.9 s | 1.83 GB    |
+  | one 250-label enum, 100 columns | 149K              | 2.6 s  | 246 MB     |
+
+  The cost is linear in labels summed over _distinct_ enum types. One shared
+  enum costs nothing extra. By extrapolation (not run), ~24,000 distinct labels
+  would put one statement past the 5M cap (TS2589). With queries, el96 reached
+  3.21M and 39 s.
+- **Where:** all of it is `ScalarsOption` (`src/types/client.ts:985`). Inside
+  it, `OpaqueKey` (`client.ts:933`) computes
+  `Unwrap<NonNullable<col>, OpaqueTag>`, which on `Enum<E>` distributes over
+  every label through the ~20-branch `Unwrap` chain (`core.ts:722`). In el24 the
+  `ModelsCombined` constraint adds 10K and `ScalarsOption` 543K.
+- **Candidate fix (not yet verified):** a non-distributive guard
+  `[NonNullable<Model[Key]>] extends [EnumTag] ? never : …` before the `Unwrap`.
+  B75's objection to asking the tag directly (every wrapper would need to be an
+  intersection) doesn't apply to a guard that only skips enums. Pin a
+  `bench/types.ts` step with many distinct enums.
+- **Repro:** `probe/round5/scale/tscn.sh el96 v1.ts`. `tscn.sh el24 pb.ts`
+  isolates the cost.
+- **Built 2026-09-29** (one pass, B152–B168). The guard as proposed,
+  `[NonNullable<Model[Key]>] extends [EnumTag] ? never` ahead of the `Unwrap` in
+  `OpaqueKey`. 100 enums × 24 labels: 1.19M → 173K instantiations, 14.5 → 5.1 s,
+  930 → 257 MB. It costs ~40 instantiations per table elsewhere. New gate
+  `{ tables: 100, enums: 100 }` on `createClient`: 599K before, 96.9K after,
+  ceiling 107K. `--enums=N` in ad-hoc mode. A type-test pins Enum beside Opaque
+  in every wrapper.
+
+### B156 — a connection URL with a malformed port is printed in full, password included, by the CLI and by `createClient` (landed 2026-09-29)
+
+- **What a user hits:**
+  `cosmo pull --url 'postgres://postgres:PWSECRET@127.0.0.1:notaport/x'` prints
+  `cosmo: TypeError: Invalid URL: 'postgres://postgres:PWSECRET@127.0.0.1:notaport/x'`.
+  The same happens when the URL comes from `$DATABASE_URL`, and
+  `createClient({ connection: '…:bad/x' })` throws a `TypeError` whose
+  `.message` holds the password. That lands in CI logs and crash reports.
+  `specs/cli.md:102–109` and `docs/errors.md:405–410` (B72) promise the URL is
+  never repeated. Refused connections, DNS failures, a wrong password,
+  `mysql://` and a `%zz` escape all hold.
+- **Where:** `src/client/options.ts:177` (`connectionUrlMiss`) and
+  `src/cli/config.ts` (`connectionUrl`) check only the scheme. The driver's
+  `new URL()` then throws with the whole string, and `src/cli/main.ts:394–397`
+  (`report`) prints any codeless error as `cosmo: ${String(error)}`.
+- **Candidate fix:** in both checks, parse the URL the way the driver does (or
+  wrap the `postgres()` construction), and refuse by source name ("the `--url`
+  flag" / "`DATABASE_URL`") without the text. As a backstop, `report` never
+  echoes a codeless message containing `://`. Pins:
+  `tests/integration/config_test.ts` and the options unit test.
+- **Repro:** `probe/round5/hostile/q/conn.ts`.
+- **Built 2026-09-29** (one pass, B152–B168). `options.ts#driverReads` mirrors
+  the driver's `parseUrl` (first host, `%`-decode, `new URL`, userinfo decode),
+  and `connectionUrlMiss` uses it after the scheme check. The CLI and
+  `createClient` both refuse by source name. Backstop: `main.ts#report` masks
+  `//user:pass@` in any codeless error. Pins: `client_options_test.ts` (port,
+  host escape, password escape, bad IPv6) and `cli_test.ts` (`--url` and
+  `$DATABASE_URL`, no `PWSECRET` in stderr).
+
+### B157 — a `.` in a table, column or schema name is quoted as two identifiers: the model can't be read or written, and one such table stops `subscription-setup` for every table (landed 2026-09-29)
+
+- **What a user hits:** with
+  `CREATE TABLE "v1.2" (id int PRIMARY KEY, "a.b"
+  text)` and
+  `plain("x.y" int REFERENCES "v1.2")`, pull and generate succeed and the entry
+  type-checks. Then:
+  - `v12.findMany` fails with
+    `cross-database references are not implemented:
+    "public.v1.2"`; the SQL
+    is `from "public"."v1"."2"`.
+  - `plain.findMany` fails with `syntax error at or near "."`; the SQL is
+    `"t0"."x"."y" as "x"."y"`.
+  - `subscription-setup` fails with the same `0A000`, and no publication is
+    created at all.
+- **Where:** cosmo quotes single names with the driver's `sql(name)`, and
+  postgres.js's `escapeIdentifier` (`node_modules/postgres/src/types.js:216`)
+  turns `.` into `"."`. The call sites are across `compile.ts`, `mutate.ts`,
+  `where.ts`, `agg.ts` and `cli/subscription.ts:155/182/190`.
+  `specs/column-refs.md:189` assumes property names have no dot, but pull's
+  camelCase keeps one.
+- **Candidate fix:** a cosmo identifier helper for single names
+  (`sql.unsafe(quoteIdent(name))`, reusing `client/qualify.ts:49`), and
+  `ident(schema).ident(table)` for qualified ones. Every `sql(<metadata name>)`
+  moves to it. Pins: a dotted table, column and FK in `shapes_test.ts`, and
+  `subscription_test.ts`.
+- **Repro:** `probe/round5/hostile/d*.sql`, `d/`.
+- **Built 2026-09-29** (one pass, B152–B168). `client/names.ts#ident(sql, name)`
+  keeps the driver's own `Identifier` and replaces its text only when the name
+  holds a `.`, so the cache renderer is unchanged. About 170 `sql(name)` sites
+  in `compile`/`mutate`/`context`/`agg`/`cli/subscription` moved to it
+  mechanically. Qualified names are two idents; the publication list is joined
+  fragments, and set keys use `JSON.stringify([schema, table])`.
+  `--replica-identity-full <schema.table>` keeps the driver's split (that is the
+  flag's syntax). **Known limit:** a dotted _schema_ name still misparses in the
+  self-write keys (`schema.table` split at the first dot), which only loses the
+  fast path; the stream still marks. Pins: dotted table, column and FK read,
+  write, update, filter and delete in `shapes_test.ts`, and a
+  `subscription-setup` over them. `specs/column-refs.md` corrected: pull does
+  keep dots.
+
+### B158 — request-shaped queries mint unbounded prepared statements: ~45 KB of client heap and ~33 KB of server memory per distinct shape, per connection (landed 2026-09-29)
+
+- **What a user hits:** an app that passes request JSON through as a query (a
+  filter UI, a GraphQL layer) makes a new statement for every distinct `OR`
+  width, nesting, and `select`/`include`/`orderBy` key set. On one connection:
+
+  | shapes | heap after GC (cache on) | heap after GC (cache off) | `prepare: false` |
+  | ------ | ------------------------ | ------------------------- | ---------------- |
+  | 2,000  | 402 MB                   | 105 MB                    | 11 MB            |
+  | 4,000  | 493 MB                   | 196 MB                    | 11 MB            |
+
+  At 4,000 shapes:
+  `cosmoCacheSize: 512, serverPrepared: 4003, backendMemMB:
+  132, rssMB: 1446`.
+  It stays until the driver's `max_lifetime` (30–60 min) retires the connection,
+  and it multiplies by the pool size. The 512-entry statement cache is bounded
+  by count, not bytes, and held ~350 MB here (~600 KB per heavy entry).
+- **Where:** the driver's per-connection `statements` map
+  (`../postgres/src/connection.js:86,690`) never evicts. Every cosmo dispatch is
+  prepared (`src/client/cache.ts:514–621`), and the LRU caps entries
+  (`cache.ts:500–535,680`).
+- **Candidate fix, to decide between:**
+  - a byte bound on the statement cache;
+  - unprepared dispatch until a shape is seen N times (postgres.js takes
+    `prepare` per query);
+  - an evict / `DEALLOCATE` hook in the fork, tied to cosmo's LRU eviction.
+
+  Also document it in `docs/deployment.md` and `specs/statement-cache.md`,
+  together with B159's caps.
+- **Repro:** `probe/round5/hostile/q/shapes*.ts`.
+- **Built 2026-09-29** (one pass, B152–B168). Chosen: the byte bound **and**
+  prepare-on-second-use with a per-client budget (`cache.maxBytes` 64 MiB,
+  `cache.preparedShapes` 512). No fork change. `entryBytes` is calibrated on V8:
+  320 B per recorded value-tree node (the dominant term; `Recording.nodes`
+  counts them), plus keys, 4× text and extraction steps. Probe `shapes5` at
+  4,000 shapes: 42 server-prepared statements (was 4,003), 2 MB backend (132),
+  86 MB heap flat (336–493). Bypassed compiles and the cache-off path keep the
+  driver's default. The `DEALLOCATE` hook was not needed.
+  `$metrics().cache.bytes` / `.prepared` added. Pins: `cache_test.ts` (first use
+  unprepared, second prepared, budget, bypass prepared, byte eviction, oversized
+  bypass, knob validation). The unit suites compare counters through
+  `util.ts#counters`.
+
+### B159 — `include` / `select` depth has no cap: a 2.2 MB request costs 8 s of synchronous compile and 3.3 GB before it is refused (landed 2026-09-29)
+
+- **What a user hits:** on 50 owners, 2k posts, 20k comments and 4k tags, with
+  every relation included at each level and `_count` everywhere:
+
+  | depth | compile  | SQL     | params  | outcome                                        |
+  | ----- | -------- | ------- | ------- | ---------------------------------------------- |
+  | 3     | 3 ms     | 7 KB    | 86      | Postgres 5.1 s                                 |
+  | 4     | 3 ms     | 15 KB   | 202     | Postgres 29.4 s                                |
+  | 12    | 1,461 ms | 8.8 MB  | 105,080 | refused after 2.1 s (`binds more than 65,534`) |
+  | 14    | 8,105 ms | 42.6 MB | 494,818 | RSS 3,306 MB (a 2,270 KB request)              |
+
+  The compile blocks the event loop. A to-many include has no row cap either: 50
+  owners returned all 20,000 comments. `AbortSignal.timeout` does stop the
+  Postgres side.
+- **Where:** `MAX_FILTER_DEPTH` (`src/client/context.ts:862`, B136) covers
+  filters only. The parameter limit is checked only after the whole statement is
+  built.
+- **Candidate fix:** an include/select depth cap beside `MAX_FILTER_DEPTH`,
+  refused with a named `CosmoError`. A running parameter count that refuses at
+  65,534 during compile. And a guide section, "taking request JSON", listing
+  what an app must cap (include depth and width, `pageSize`, a `signal` timeout,
+  subscriptions per caller, B158's shapes).
+- **Repro:** `probe/round5/hostile/q/cost*.ts`.
+- **Built 2026-09-29** (one pass, B152–B168). `MAX_INCLUDE_DEPTH` 16 and
+  `MAX_RELATION_VALUES` 1,000 (`compile.ts#relationBudget`, on `aliases`'
+  per-statement object), plus a running count in `param`/`params` refusing past
+  `PARAM_CEILING` (moved to `context.ts`, re-exported from `mutate.ts`). The
+  probe fan-out refuses at depth 9 (1,425 scopes at depth 8, 84 ms). A 70K `OR`
+  refuses at ~0.45 s where a 300K one used to take 2 s to build first. Pins:
+  `input_refusals_test.ts`; the e2e B136 test still sees its message. The
+  "taking request JSON" section is in `deployment.md`.
+
+### B160 — `npx cosmo` / `deno run -A npm:cosmo` fetch an unrelated public npm package when the local install is missing (landed 2026-09-29)
+
+- **What a user hits:** after a failed or skipped install, `npx cosmo --help`
+  says `npm error could not determine executable to run`. On Deno,
+  `deno
+  install` warns `Not implemented scheme 'github'` and exits 0, and then
+  `deno run -A npm:cosmo` downloads `registry.npmjs.org/cosmo/-/cosmo-1.0.0.tgz`
+  (a 2022 package by another maintainer). It fails today only because that
+  package has no bin. If it ever gains one, the README's `-A` line runs
+  third-party code with every permission.
+- **Where:** `README.md:198-229`, `docs/live-queries.md:30`.
+- **Candidate fix:** docs use `pnpm exec cosmo` (as examples/blog's README
+  already does) and, on Deno, a `deno.json` task running
+  `./node_modules/cosmo/dist/cli/main.js`. Say that `deno install` can't fetch
+  `github:` dependencies, so pnpm does the install. Longer term, publish under
+  an owned scope or reserve the name; that's the user's call.
+- **Built 2026-09-29** (one pass, B152–B168). Docs only: README and every guide
+  use `pnpm exec cosmo`. Deno runs `./node_modules/cosmo/dist/cli/main.js`
+  through a `deno.json` task. The README says why (npm's `cosmo@1.0.0`) and that
+  `deno install` cannot fetch `github:`. **Decided 2026-09-30 (the user):**
+  cosmo is not published to npm, so neither a scope nor a reserved name. The
+  docs-only fix is the whole item.
+
+### B161 — a `$sql` / `orderBy.$sql` / `CustomSql` builder that returns a plain string type-checks and is bound as a value: `false` in a `where`, every row under `NOT` (landed 2026-09-29)
+
+- **What a user hits:** a forgotten `sql` tag, `$sql: (col) => \`${col('name')}
+  = ${term}\``, passes `deno check`. It
+  compiles to `where ($1)`with`["[object Promise] =
+  alpha"]`and returns 0
+  rows (the driver serializes a boolean parameter as`x
+  === true ? 't' :
+  'f'`).
+  Under`NOT`it matches 6 of 6 rows, so a`deleteMany`written that way
+  removes every row. An`orderBy`builder returning a string sorts by`($1)`without error.`orderBy:
+  { $sql: { expr: 'x' } }`throws the raw`TypeError: entry.expr is not a
+  function`(in`groupBy`too). A`CustomSql` resolver returning a string fails with
+  a misleading "the column's type changed" message with an empty type slot.
+- **Where:** `src/types/inputs.ts:110–113`, where `RawFragment` returns
+  `unknown` (as `specs/raw-sql.md:80,107` specifies). `src/client/where.ts:1383`
+  wraps whatever comes back, and `compile.ts:1585` calls `entry.expr` unchecked.
+- **Candidate fix:** refuse a non-fragment result with a `CosmoError` at
+  `where.ts:1383`, `compile.ts:1585`, the agg path, `custom.ts` and `$raw`, and
+  check that `expr` is a function. Type the builder's return as the driver's
+  fragment type, with a `@ts-expect-error` pin in `type-tests.ts` and an update
+  to `specs/raw-sql.md`.
+- **Repro:** `probe/round5/hostile/q/raw*.ts`.
+- **Built 2026-09-29** (one pass, B152–B168). `RawFragment`, `RawSource` and
+  both `CustomSqlResolver.sql` forms now return `Fragment`.
+  `context.ts#userFragment` refuses a non-fragment (prototype check against
+  ``sql```) at``where.ts``
+  $sql`, `compile.ts` `orderBy.$sql`(also a non-function`expr`, which covers groupBy's order),`colRef`'s CustomSql, and`$raw`. Pins:`raw_test.ts`and three`@ts-expect-error`cases plus a CustomSql one in`type-tests.ts`.`specs/raw-sql.md`and`custom-columns.md`
+  updated. Breaking, in the changelog.
+
+### B162 — a table missing from `Models`, or a stale artifact, reads as `undefined` and `unknown relation`, and nothing says "register it" or "run `cosmo generate`" (landed 2026-09-29)
+
+- **What a user hits:**
+  - After a migration adds `attachments`, `pull` appends an `Attachment` stub
+    ("register each in `Models`"), but the migrate hand-off prints
+    `generate
+    --check … is current`. `generate` prints `7 models` for 8
+    tables, and `task.findMany({ include: { Attachments: true } })` passes tsc
+    and throws `cosmo: unknown relation task.Attachments`. A partial
+    registration fails the same way.
+  - After a column is added and `generate` skipped (migrate did say "stale"),
+    `findOne` returns `priority === undefined` for a field typed `number`. A
+    write or filter says `cosmo: unknown column task.priority`, and a model the
+    artifact lacks gives the raw
+    `TypeError: Cannot read properties of undefined
+    (reading 'findMany')`.
+- **Where:** `src/cli/generate.ts` (no check of relation targets against
+  `Models`), `src/client/mod.ts` (plain-object model accessors), and
+  `src/client/schema.ts:385` (the `unknown column` message). B1's fallback and
+  B133 are the by-design type-level cases; B62 covers the opposite drift.
+- **Candidate fix:** `generate` warns about each relation whose target model
+  isn't registered, and names the `Models` line to add. The migrate hand-off
+  counts unregistered pulled tables. The client's model accessor is a proxy that
+  throws "no model 'task' in the metadata artifact — re-run cosmo generate".
+  `unknown column` / `unknown relation` add the same hint when the base cache
+  knows the name.
+- **Repro:** `probe/round5/onboarding/app` (the attachments migration).
+- **Built 2026-09-29** (one pass, B152–B168). `generate` reports every
+  unregistered pulled base on stderr (new `warn` option; ad-hoc JSON stays
+  clean), naming the dropped relations and the scaffold's own entry names
+  (`entryNames`, keys deduped). The migrate hand-off prints the same through
+  `generate --check`. The client wraps each base client in a `Proxy`: a
+  lowercase unknown name returns a stand-in whose members throw "no model 'x' in
+  the metadata artifact…"; probe names (`then`, `toJSON`, …) and `$`-names stay
+  undefined. `unknown column`/`unknown relation` with no near name add the
+  stale-artifact hint (exact-match tests updated). Pins: `generate_test.ts` and
+  `client_options_test.ts`.
+
+### B163 — `docs/deployment.md`'s own-driver snippet can't be followed as written (landed 2026-09-29)
+
+- **What a user hits:** `import postgres from 'postgres'`
+  (`deployment.md:39-67`) fails with TS2307 and `ERR_MODULE_NOT_FOUND`, because
+  pnpm doesn't hoist the fork, a transitive dependency. The obvious fix,
+  `pnpm add postgres`, installs upstream 3.4.9. tsc then gives 40 lines of
+  `Sql<{}> not assignable to Sql<{}>`, and with the types forced a live query
+  emits `Cannot read properties of undefined (reading 'resumed')`. With the fork
+  added directly and the snippet's exact options, the live query errors
+  `…configured with publications: "alltables" — construct it with
+  publications: 'cosmo'`,
+  and the snippet has no `publications`.
+- **Candidate fix:** docs show
+  `pnpm add
+  postgres@github:ibrahimthecosmic/postgres#v3.8.5` and add
+  `publications: 'cosmo'`. `createClient` detects a driver instance that isn't
+  the fork (no `subscribe('transaction')`) and throws, naming the fork.
+- **Repro:** `probe/round5/onboarding/own`.
+- **Built 2026-09-29** (one pass, B152–B168). `options.ts#nodeMiss` refuses a
+  `postgres()` instance whose options lack the fork's `subscribe_raw`, naming
+  `pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.5` (the version is in
+  the message; bump it with the fork). `deployment.md`'s snippet gains the
+  install line and `publications: 'cosmo'`. Pin: `client_options_test.ts`
+  (connection and a replica).
+
+### B164 — no from-zero guide, and the install and toolchain facts a newcomer needs are unwritten (landed 2026-09-29)
+
+- **What a user hits:**
+  - `docs/README.md:5-6` points to "the schema round trip" in the README, which
+    has no walkthrough.
+  - Nothing says to hand-write `cosmo.json` (`cosmo init` gives unknown
+    command), to create the schema through `migrate`, or that `generate` and
+    `subscription-setup` follow the first migrate.
+  - Nothing says which devDependencies and tsconfig to use. TypeScript 7
+    (today's `latest`) needs `"types": ["node"]`, or it gives
+    `TS2591 Cannot find name
+    'node:process'`. `deno check` with
+    `nodeModulesDir: manual` needs `@types/node` in package.json.
+  - Install paths: npm without pnpm on PATH fails with
+    `git dep preparation
+    failed … pnpm: not found`, because `prepare` is
+    `pnpm run build`. `require('cosmo')` gives `ERR_PACKAGE_PATH_NOT_EXPORTED`,
+    and ESM-only is never stated. Node 24 works unannounced, though the floor
+    is 26.
+  - `bigserial` ids become `bigint`: `JSON.stringify(rows)` throws, and
+    `where: {
+    id: Number(param) }` is a long TS2322. Every guide's schema
+    uses `serial`, and only `postgres-types.md:512` says so.
+- **Candidate fix:** a `docs/getting-started.md` (~60 lines, following this
+  run), listed first in `docs/README.md`. A README table of devDependencies and
+  a known-good tsconfig. State ESM-only, the npm-needs-pnpm fact (or `prepare`
+  as plain `tsc`), and "tested on 26; 24 works" (not a proposal to drop
+  anything). A "bigint ids" note in querying.md. Consider a `default` export
+  condition for `require(esm)` (unverified).
+- **Repro:** `probe/round5/onboarding/{app,npmapp,nopnpm-bin,cjs,n24,tsinit}`.
+- **Built 2026-09-29** (one pass, B152–B168). `docs/getting-started.md` (listed
+  first in `docs/README.md`), and in the README: pnpm-only install and why,
+  ESM-only, Node 26 tested / 24 works (nothing dropped), a devDependencies table
+  and a known-good `tsconfig` with `types: ["node"]`. A "`bigint` ids" section
+  in `querying.md`. **Not done:** a `default` export condition for
+  `require(esm)` (unverified, and ESM-only is now stated).
+
+### B165 — nested-write shapes differ by relation kind, only HasMany's is shown, and many-to-many arrives as `<Target>Via<Join>`, which the docs say is hand-declared (landed 2026-09-29)
+
+- **What a user hits:**
+  - `docs/querying.md:469-525` shows only HasMany's `create: { data: [...] }`.
+    To-one takes the bare payload: `Profile: { create: { data: { bio } } }`
+    fails tsc with the opaque
+    `… & UnknownQueryKey. Property ''unknown query
+    key'' is missing`, and on
+    Node throws `unknown column profile.data`.
+  - The through create, `create: { data: [{ relation: {…}, join? }] }`, is
+    written nowhere in docs/ or specs/. Its runtime message is good.
+  - `docs/schema-workflow.md:217-223` implies pull emits only
+    BelongsTo/HasOne/HasMany. But `src/cli/relations.ts:209-212` always emits
+    `LabelsViaTaskLabels` for a join table.
+  - Renaming it with `extends Omit<TasksBase,'LabelsViaTaskLabels'>` gives the
+    misleading `Models entry 'task' does not extend a pulled base interface`.
+    What works (undocumented) is a second `Labels: HasManyThrough<…>` beside the
+    pulled one.
+- **Candidate fix:** a table in querying.md with each relation kind's create,
+  connect and update shapes. The unknown-key diagnostic names the key. Document
+  the Via rule and the alias recipe in schema-workflow.md, and consider emitting
+  the plain name when it's uncontested. `generate` says Omit on a relation isn't
+  supported.
+- **Repro:** `probe/round5/onboarding/app/src`.
+- **Built 2026-09-29** (one pass, B152–B168). Docs: a per-relation-kind payload
+  table and a to-one create example in `querying.md`, and "Join tables `pull`
+  finds" (the `Via` rule and the alias recipe) in `schema-workflow.md`. Code:
+  `UnknownQueryKey<K>` names the key (`unknown query key: data`), and `generate`
+  names an `Omit`/`Pick` of a pulled base with the recipe. **Decided against:**
+  emitting the plain name when uncontested; it would rename relations in every
+  consumer on the next pull.
+
+### B166 — no escaped case-insensitive substring match, and the Prisma guide maps `mode: 'insensitive'` to raw `iLike` (landed 2026-09-29)
+
+- **What a user hits:** `contains: '%'` correctly matches only `100%`. But
+  `docs/from-prisma.md:97,110` maps Prisma's `contains` + `mode: 'insensitive'`
+  to `iLike: '%x%'`, where a `%` or `_` from a request matches every row. Prisma
+  escapes this case, so a migrating app keeps its call shape and silently loses
+  the escaping.
+- **Where:** `src/client/where.ts:469–513` (only `contains`/`startsWith`/
+  `endsWith` get `likeEscape`, line 277). `mode` is refused.
+- **Candidate fix:** add `iContains`/`iStartsWith`/`iEndsWith` (or accept
+  `mode: 'insensitive'`), compiled to `ilike` with `likeEscape`, in both the
+  type layer and the live matcher. Or export `escapeLike`. Correct the Prisma
+  guide and `querying.md`, and say plainly that `like`/`iLike`/`similarTo` take
+  patterns.
+- **Repro:** `probe/round5/hostile/q/ops.ts`.
+- **Built 2026-09-29** (one pass, B152–B168).
+  `iContains`/`iStartsWith`/`iEndsWith` in the string roster (`ilike` over
+  `likeEscape`d values; `lower()`-based column-ref forms) and in
+  `StringOperators`, plus the JSON string-mode inference list. The live matcher
+  needed nothing (it narrows on equality only). `from-prisma.md` maps
+  `mode: 'insensitive'` to `iContains`, and `querying.md` says which operators
+  take patterns. Pins: `where_test.ts` (escapes, refs) and `read_test.ts` (case
+  and `%`/`_` on real rows).
+
+### B167 — the guides never say that errors and hook events carry row values, and the observability example logs the whole error object (landed 2026-09-29)
+
+- **What a user hits:** a check violation printed with `console.error(err)`
+  shows `Failing row contains (56, c@x, SECRETVAL-pw…)`: every column, not only
+  the constrained one. A unique violation's `JSON.stringify(err)` includes
+  `cause.detail: "Key (email)=(SECRETVAL) already exists."`, and a `DataError`
+  has the value in `.message` and `.stack`. 6 of 7 failing hook events carry it
+  in `params` (documented). `docs/observability.md` shows
+  `console.error(…, event.error)`.
+- **Decided already:** values are user data kept in `cause`
+  (`specs/errors.md:54,291`). This item is only the docs and the example.
+- **Candidate fix:** a "what errors and events contain" section in
+  `docs/errors.md` and `docs/observability.md`, and the example logs
+  `message`/`code`. Optionally, `DatabaseError#toJSON` drops `cause.detail`.
+- **Repro:** `probe/round5/hostile/q/leak*.ts`.
+- **Built 2026-09-29** (one pass, B152–B168). Docs only: "What errors contain"
+  in `errors.md`, "What the events carry" in `observability.md`, and its example
+  now logs name and code. The optional `DatabaseError#toJSON` was not built:
+  values in `cause` are decided (`specs/errors.md:54`), and the docs say how to
+  log.
+
+### B168 — small things found at the edges (landed 2026-09-29)
+
+- **`--tenant-key` on a 63-byte table name** fails with
+  `relation "zzz…"
+  already exists (42P07)`: the index name `${table}_cosmo_ri`
+  (`src/cli/subscription.ts:506`) truncates to the table's own name. Postgres's
+  truncation NOTICE is dumped as a raw object (the CLI pool has no `onnotice`),
+  and the "skipped" hint is unquoted SQL (`ALTER TABLE public.Mixed Case …`).
+  Fix: shorten the index name to 63 bytes with a short hash, set `onnotice`, and
+  quote the hint.
+- **The entry scaffold writes duplicate `Models` keys:** tables `"foo bar"`,
+  `foo_bar`, `"fooBar"` and `"FooBar"` give four `fooBar:` keys (`TS2300` ×4),
+  because `renderEntryScaffold` camelCases after `entryNames` deduped. `--split`
+  writes `Foobar.ts` and `FooBar.ts` for `foobar` + `foo_bar`, which collide on
+  macOS and Windows. Fix: dedupe after camelCasing, and on lowercased file
+  names.
+- **`generate` hides an unresolved import:**
+  `import type {…} from
+  'cosmo/types'` (a wrong subpath) gives
+  `Models entry 'user' has no
+  withRelations slot (use ModelEntry<Model>)`,
+  because the extractor runs before semantic diagnostics
+  (`src/cli/extract.ts:56-83`). Fix: report TS2307/TS2792 first.
+- **A 1,600-column table** costs ~117K instantiations per query (against ~12K on
+  a small model). It's linear, and every CLI command handles it. A note in
+  `docs/typing.md`, not a fix.
+- **Doc nits:**
+  - Every guide preamble imports `./custom.ts`, so a copied preamble gives
+    TS2307 on a schema without custom columns. Show the minimal
+    `createClient<Models>({ connection, metadata })`.
+  - `querying.md:518`: the "BelongsTo/HasOne bare payload" comment sits over a
+    HasMany update.
+  - `querying.md:456`: indexes `perAuthor[0]` under "a group always has rows",
+    and it threw on the blog seed.
+  - `seeding.md:132`: the bare seed function fails strict mode (TS7006).
+  - `$verify()`'s headline says "re-run pull + generate" for a setting-only
+    difference.
+  - `docs/relay.md:114,472` link `#running-a-pair-failover`, but the heading is
+    `#running-a-set-failover`.
+  - `transactions.md:47` uses slug `'hello'`, but the blog seed has
+    `'hello-cosmo'`.
+- **Built 2026-09-29** (one pass, B152–B168). All built. Tenant index name ≤ 63
+  bytes via prefix + 8-char sha256 (`tenantIndexName`; `hasIndex` now computed
+  from the table's index list), `onnotice`, quoted hints. Scaffold `Models` keys
+  deduped after camelCase (`emit.ts#modelKeys`, shared with the appendix);
+  `--split` file names unique ignoring case and apart from `enums.ts`/`mod.ts`.
+  TS2307/TS2792 reported when extraction fails, not before it: asking the
+  checker for diagnostics first reordered an artifact's i18n columns
+  (`roundtrip_test` caught it), which would have made every such artifact stale.
+  The 1,600-column note is in `typing.md`. Doc nits: preambles say once that
+  `custom` is only for schemas with custom columns (README,
+  `schema-workflow.md`, `getting-started.md`) rather than editing 27 preambles;
+  the `querying.md` comment moved and `perAuthor` is iterated; the `seeding.md`
+  parameter is typed; `relay.md` anchors fixed; `transactions.md` uses
+  `hello-cosmo`. `$verify()`'s headline for a settings-only mismatch names no
+  regeneration (`verify_test.ts`). Also found while building: a publication
+  reconcile whose every table was missing used to send an empty `FOR TABLE`
+  list; it is now a `CliError`.
+
+## The suite on a loaded runner (found cutting v0.13.0, 2026-09-29)
+
+### B151 — e2e and unit tests that assume a fast machine redden CI now and then (landed 2026-09-29)
+
+Cutting v0.13.0 sent the whole suite through the PG 13–17 matrix on GitHub's
+runners and through khidmat's Node job at a load average near 3 on 4 cores. Six
+tests failed across three runs, each in a different place and none a product
+bug. Each assumed an ordering or a deadline that a fast machine always meets:
+
+| Test                                     | Assumption                                                        | Fixed in  |
+| ---------------------------------------- | ----------------------------------------------------------------- | --------- |
+| `write_integrity` B122 in-transaction    | `$transaction` passed as a value starts after the lock is held    | `904810f` |
+| `faults` steps 2–4                       | the kill's rejection waits for `killSleeper()` to return          | `904810f` |
+| `live_test` throttle `last=false`        | the burst's last write reaches the stream before a mid-burst emit | `904810f` |
+| `read_cache` "somebody else's write"     | the step's read is admitted (no stray mark lands mid-flight)      | `24e310f` |
+| `relay_test` durable-slot restart        | the client reconnects inside a 500 ms start-up grace              | this item |
+| `replicas_test` "never catches up" (Bun) | two 5 ms polls fit into a 30 ms timeout                           | this item |
+
+Each fix was proven by forcing the slow interleaving (a `sleep` at the racy
+point, or a 1 ms grace) and watching the old test fail the way CI did, except
+`read_cache`, which is diagnosed from `read-cache.ts`'s flight/dirty path.
+
+The rest of the suite likely holds more of these. The candidate fix is an audit
+plus a way to find them before CI does:
+
+1. **Grep for the shapes above.** Short deadlines (`lsnTimeout`, `graceMs`,
+   `throttle`, `sleep(n)` followed by an assertion instead of a wait on the
+   cause), a promise meant to reject that gets its handler after an `await`, an
+   eager API (`$transaction`, `$raw` adopted into one) passed where a lazy query
+   is expected, and a step that assumes an entry or registration exists without
+   checking.
+2. **A loaded local run.** Run `deno task test` and `pnpm test` with every core
+   busy (the 2026-09-29 runs used one `while :; do :; done` per core), or the
+   Postgres container limited with `docker update --cpus 1 cosmo-postgis`. Did
+   not reproduce `read_cache` in 15 loaded runs, so this finds some, not all.
+3. **Keep deadlines out of the product claims.** A pin that depends on
+   replication delivery timing belongs in a unit test against the engine (as
+   `live_engine_test.ts` now pins `last=false`). The e2e step keeps only what
+   timing cannot break.
+
+Not a release blocker: every failure was a test's, and v0.13.0 shipped with the
+matrix green once the first three were fixed.
+
+- **Built 2026-09-29** (the audit). Two new harness helpers in
+  `tests/integration/util.ts`:
+  - `statementGate(url, key)`: a statement whose SQL takes
+    `pg_advisory_xact_lock_shared(key)` waits there while the test holds the
+    key. `untilHeld()` polls `pg_locks` for the waiter, which is proof that the
+    snapshot was taken and the slot is held. It replaces a `pg_sleep(0.4)` hog
+    in five steps that assumed their writes and the replication of those writes
+    would land inside the 0.4 s: `keyed_test` "a row that left" and "a fallback
+    after its destroy", `live_test` "redundant marks", and `membership_test`
+    "race" and "patch during a refresh". Each write in those steps now also
+    waits until its mark reaches the client (`$metrics().live.marks`, or
+    `transactions` for the rename that must arrive mid-statement). The one timer
+    left is the client's own 30–40 ms window, now with a 300 ms margin, which
+    the database's speed cannot move. The steps that use `slowCustom` for
+    ambient slowness only (late joiners, "slow-a/slow-b") keep `pg_sleep`:
+    nothing they pin depends on where a write lands.
+  - `untilStreaming(admin)`, scoped to the database. Ten hand-rolled gates
+    (canonical, precision, limits ×2, relation_agg ×2, refs_structured,
+    subscription, live B104, replicas' own helper) asked `pg_stat_replication`,
+    which lists the whole cluster, so a stream another file's client had left
+    running passed the gate before this client's stream was up. Proven with a
+    `pg_recvlogical` stream held in a second database: the old query answered 1
+    and the scoped one 0. It surfaced as `live_test` B104 "a burst destroyed
+    together" failing after an earlier step in the same file had leaked its
+    client.
+
+  Also fixed:
+  - `migrate_test` race guard: it committed the held ledger row after a fixed
+    400 ms. A runner slower than that read the ledger after the commit, found
+    the file applied and exited 0. It now commits once the runner waits on the
+    lock. Forced: the old test with a 0 ms pause fails "loser exits 1".
+  - `limits_test` B149 and `live_engine_test` backoff: both counted attempts
+    inside a fixed wall time, where a slow machine gives fewer (e2e) or a
+    stretched loop gives more (unit). Both now assert each gap is at least its
+    backed-off delay (100 · 2^k ms), which load can only lengthen.
+
+  Forcing, per the method above: a 700 ms `sleep` before the delete (keyed) and
+  before `dedup-b` (live) failed the old steps ("the splice was abandoned",
+  "exactly one refresh for the two writes") and passes the gated ones.
+
+  A loaded Deno run (8 busy-loop burners, `cosmo-postgis` at `--cpus 1`) went
+  763/0 on the old tests, so load alone reproduced none of these. The forced
+  interleavings are the evidence. Note that `docker update --cpus 0` does not
+  lift a CPU cap; `--cpus 8` (every core) restores it here. Under the same load,
+  `bun test tests/unit/` timed out `param_gate_test` (13.6 s against Bun's
+  default 5 s). CI already passes `--timeout 30000`, and `CLAUDE.md`'s command
+  now does too.
+
+  Audited and left alone:
+  - A `sleep` followed by a "nothing happened" check: load makes those pass more
+    easily, not fail.
+  - The unit suites' timers, where the product's timer is always armed before
+    the test's `sleep` and so fires first however slow the machine.
+  - `live_test` "bare + narrow coalesce (got 2)" (CI 2026-09-27): it has printed
+    `ranSince(mark)` since `0598f98` and has not failed since. The next failure
+    names the extra statement.
+
+## Values at their limits, the server's own lifecycle, sustained live load (assessment 2026-09-28, fourth round)
+
+B138–B144 emptied the list, so this round went after three things every earlier
+round held constant. The fixtures carry ordinary values: nothing at a type's
+edge, nothing past JavaScript's range, nothing with more precision than a JS
+carrier keeps. The server never went away or pushed back, except by a killed
+backend (B110). And no live test ran long enough under enough writes to show a
+trend. The probes live in the git-excluded `probe/` directory until these items
+land: `probe/values/` (scratch database `cosmo_probe_vals` on the usual 5433)
+and `probe/life/` (database `life` on a throwaway `postgres:18` container,
+recreated with
+`docker run -d --name cosmo-probe-life -p 127.0.0.1:5450:5432 -e POSTGRES_PASSWORD=postgres postgres:18 -c wal_level=logical -c max_slot_wal_keep_size=64MB -c max_wal_size=64MB`
+and then `probe/life/setup.ts`, so a restart never touches `cosmo-postgis`).
+Each item carries its own repro.
+
+1. **Values at their limits.** A 31-column table (every integer width, `numeric`
+   plain and `numeric(7,2)`, both floats, `varchar(10)`, `char(5)`, all four
+   date/time types, `interval`, `uuid`, `json` and `jsonb`, `bytea`, text/int/
+   bigint arrays, `money`, `inet`, an enum and an enum array, three range
+   flavors). Seven rows cover each type's maximum and minimum, `NaN` and
+   `±Infinity`, `infinity` and BC dates, µs-precision timestamps and range
+   bounds, `-0`, empty strings, arrays and ranges, NULL array elements, jsonb
+   `null`, and numbers past a double. Every value went through the native read,
+   a belongsTo include and a hasMany include (the JSON transport), a stream,
+   `$raw`, `_min`/`_max`, a `groupBy` key, `=` and `in` filters built from the
+   value just read, a cursor ordered by the column, a create and an update
+   copying the value (return value, re-read, and a Postgres-side comparison with
+   the original), and a live query's first `data` and a refresh. Then eleven
+   array element types holding multi-dimensional values and non-default lower
+   bounds, NUL bytes and lone surrogates, sums and averages at each type's
+   limit, arithmetic ops that overflow, and typmod-bearing columns
+   (`varchar(3)`, `char(3)`, `numeric(4,2)`, `timestamp(0)`, `timestamptz(0)`,
+   `time(0)`, `interval second(0)`, `bit(3)`, `varbit(3)`) filtered and written
+   with values past their typmod, each compared with Postgres's own answer.
+   Filed **B145**, **B146**, **B147**, **B148** and part of **B150**.
+2. **The server's own lifecycle.** A restart (with a warm pool, a live query on
+   a temporary and then a durable slot, an open `$transaction` and a stream
+   mid-read), a 20-second outage, `pg_cancel_backend`, a server
+   `statement_timeout` under a live query,
+   `idle_in_transaction_session_timeout`, `idle_session_timeout`, a role
+   connection limit below the pool size, `default_transaction_read_only`, and a
+   durable slot invalidated (`wal_status = lost`) while its client was away.
+   Filed **B149** and the rest of **B150**.
+3. **Sustained live load.** 500 live queries (300 keyed `findMany`, 100 range
+   `count`s, 100 paginated `findMany`s over a 5,000-row table) under 200 tx/s
+   for 30 s, then as many 5-row transactions as the server would take (~775/s)
+   for 20 s. Heap, slot lag, the engine's `lagMs` and metrics every 5 s, then
+   every subscription compared with a fresh read.
+
+What holds: every value that survives decoding reads the same on the native and
+JSON transports, in streams, `$raw`, aggregates, `groupBy` keys and live results
+(outside `-0`, B150). `in` filters and copies agree with Postgres for every type
+without a typmod, except where B146 and B148 lose the value first. Integer sums
+past their type (`_sum` of two `bigint` maxima) come back exact. Overflowing
+ops, NUL bytes and bad JSON escapes surface as `DataError` with the SQLSTATE.
+Through a restart and a 20-second outage, every subscription got one `error` and
+then converged, on both slot kinds. The open transaction was rolled back, a
+stream mid-read threw, and the pool recovered without a failed read. A lost
+durable slot is recreated and converges, as `docs/durable-slots.md` says.
+`idle_session_timeout` cost neither a read nor the stream. Under load, all 500
+subscriptions matched a fresh read about 2 s after the writers stopped, at both
+rates. The engine consumed every transaction (`transactions` equals the commits
+sent), `lagMs` stayed under 10, the heap returned to 25 MB after a GC, and the
+slot's confirmed position caught up within about 10 s.
+
+Seen and not filed: jsonb numbers past a double (`12345678901234567890`,
+`1e400`) read with JavaScript's precision (`…567000`, `Infinity`), so a copy
+writes the rounded value, and `null` for `1e400`. That is `JSON.parse`, the same
+in every JS driver. A lone UTF-16 surrogate in a string is stored as U+FFFD (the
+driver's UTF-8 encoding). A pool whose `max` is above the role's connection
+limit gets raw `53300` for the excess, which is configuration. Connection loss
+passes through raw by contract (`specs/errors.md`). `char(n)` with `endsWith`
+agrees with Postgres's own `LIKE` on `bpchar`. The live cursor's `next()`
+repeats the anchor row unless the query had `skip: 1`, which is what the spec
+says.
+
+**Decided 2026-09-28** (the user delegated every choice; each item's "Decided"
+bullet is its contract, and the owning spec is updated as the item lands). Build
+order, gated and merged in turn (one branch for the lot is fine, as for
+B138–B144):
+
+1. **B145**: the casts. It is the severe one and the smallest.
+2. **B150's intake and error parts** (json equality, Opaque-array `in`,
+   fractions on integer columns, `ReadOnlyError`). They share `where.ts` with 1.
+3. **The fork release**: B147's lower-bound parse, B150's idle FATAL and
+   `console.error`. One release, pinned in `package.json`. The recipe is in the
+   `fork-test-recipe` memory. B147's cosmo half builds on it.
+4. **B147**: nested list decoding and intake.
+5. **B146**: timestamp text projection, the carried wire text, exact binding.
+6. **B148**: `infinity`. It reuses B146's decode and bind sites, so it goes
+   after.
+7. **B149**: refresh backoff (live engine only).
+
+B145, B146 (a timestamp filter built from a read value now matches), B148
+(`infinity` reads as a valid `Date`) and B149 (fewer `error` events) change
+behaviour; they shipped in v0.13.0 (2026-09-29) beside B117 and B120–B144, with
+an upgrading note in the changelog.
+
+**Status 2026-09-29: all six BUILT** and merged (`e039d69`; each item's "Built"
+bullet has the departures). The driver fork's v3.8.5 is pushed and tagged, and
+`package.json` pins `#v3.8.5`.
+
+### B145 — a typmod in a parameter cast rounds or truncates the value: `in` / `notIn` match rows the value does not equal, and writes silently shorten strings (landed 2026-09-28)
+
+- **What a user hits:** on `code varchar(3)`,
+  `deleteMany({ where: { code: { in: ['abcX'] } } })` deletes the row whose code
+  is `abc`, and `notIn: ['abcX']` leaves it out. On `price numeric(4,2)`,
+  `in: ['1.009']` matches `1.01`. On `at timestamp(0)`, `at: someDate` with
+  `.600` ms matches the row at the next whole second, both as `=` and in `in`.
+  The same holds for `char(n)`, `timestamptz(p)`, `time(p)`, `interval(p)`,
+  `bit(n)` and `varbit(n)` (`=` included for the bit types). Postgres answers
+  each of these with no rows. A write of `'abcX'` to `varchar(3)` stores `abc`,
+  and `'1011'` to `bit(3)` stores `101`, where a plain `INSERT` raises `22001` /
+  `22026`. The live matcher keys the value as given (`'abcX'`), so a live query
+  over such a filter should disagree with its own SQL as well (not probed).
+- **Why:** the casts carry the column's full `format_type()`: `anyList` casts
+  the list to `::${castOf(column)}[]` (`where.ts:212`), B138's zone-free binding
+  casts a date to the column's type, B142 qualifies Opaque equality to it, and
+  `payload.ts#cast` does the same for every write. An explicit cast to a typmod
+  truncates or rounds, while the assignment cast an `INSERT` does raises for
+  strings and bit strings. `where.ts#listCompare` already strips the typmod for
+  list operators ("so a `varchar(n)[]` never truncates the other side"), and
+  `specs/validators.md` "Where this catches what Postgres would not" documents
+  the write truncation as a known gap only a validator closes.
+- **Candidate fix:** cast to the typmod-free type everywhere a parameter meets a
+  column: `character varying`, `character`, `numeric`, `timestamp`, `time`,
+  `interval`, `bit`, `bit varying`. One helper beside `castOf` (the
+  `listCompare` stripping, generalized), used by `anyList`, the scalar
+  comparison and date binding, Opaque equality and `payload.ts#cast`. Writes
+  then get Postgres's assignment behaviour: rounding for `numeric(p,s)` and
+  `timestamp(p)` as before, and `22001` / `22026` for over-long strings. That
+  error maps to `DataError` today. The validators paragraph goes, and a
+  validator's `length` check stays the earlier, friendlier refusal. Check the
+  statement cache key (the cast text is part of the SQL) and `bench:types`
+  (untouched: this is runtime-only).
+- **Decided 2026-09-28:** as the candidate fix. One helper,
+  `qualify.ts#paramCast(column)`, returns the type every parameter meeting that
+  column is cast to: `castOf` with the typmod dropped from the built-in types
+  that take one. `character(n)` → `bpchar` (bare `character` is `char(1)` and
+  truncates to one character), `character varying(n)` → `character varying`,
+  `numeric(p,s)` → `numeric`, `timestamp(p) with[out] time zone` →
+  `timestamp with[out] time zone`, `time(p)` / `time(p) with time zone` → `time`
+  / `timetz`, `interval <fields>(p)` → `interval` (a field qualifier truncates
+  too), `bit(n)` → `varbit` (bare `bit` is `bit(1)`; `bit = varbit` compares),
+  `bit varying(n)` → `varbit`. A trailing `[]` is kept. Every other type is
+  untouched: `vector(3)` and PostGIS typmods constrain rather than round, and
+  B142's qualified names have no typmod. Use it in `anyList`, the scalar
+  comparison operators, B138's date binding, B142's Opaque equality,
+  `listCompare` (replacing its local stripping) and `payload.ts#cast`. Checked
+  in psql 18: with these casts, `in`, `=` and comparisons give Postgres's own
+  answers on all nine types. An `INSERT … SELECT` of the typmod-free value
+  raises `22001` (strings) and `22026` (bit strings), exactly like a plain
+  INSERT, and still rounds `numeric(p,s)` and `timestamp(p)`. Both errors map to
+  `DataError` (confirm `22026` does). Rewrite `specs/validators.md` "Where this
+  catches what Postgres would not": no truncation now; a validator's `length` is
+  only the earlier refusal. Flip its e2e pin "a varchar overflow: rejected, not
+  truncated" to prove the rejection without a validator. Pins: unit SQL pins for
+  each type's cast; an e2e step with `probe/values/typmod.ts`'s table (`in`,
+  `notIn`, `=`, `lt`/`gte` and writes, each against Postgres's answer); one live
+  `in` step on `varchar(n)`. CHANGELOG: over-long strings in writes now raise
+  instead of being cut, and `in`/`notIn` answers change.
+- **Repro:** `probe/values/typmod.ts` (the `mods` table in
+  `probe/values/schema.sql`).
+- **Built 2026-09-28** (one pass with B146–B150): `qualify.ts#paramCast`
+  replaces `castOf` at every parameter cast (`anyList`, `valueParam`'s date
+  cast, Opaque equality, ranges, `listCompare` both sides, `payload.ts#cast`,
+  `createMany`'s `u.cN::…`); `castOf` is module-private now, so nothing casts to
+  a typmod by accident. Every type × operator in `probe/values/typmod.ts` now
+  matches Postgres, and `22026` maps to `DataError` (class 22). Pins:
+  `refs_test.ts` "casts: a parameter meets its column without the typmod" (the
+  spelling table + SQL), the flipped e2e "a varchar overflow, both ways", and
+  `limits_test.ts` (operators, writes, a live `in` on `varchar(3)`).
+
+### B146 — a timestamp's microseconds are lost on every read: a filter built from the value misses, a `gt: last.at` keyset loops forever, and a µs range written back turns empty (landed 2026-09-28)
+
+- **What a user hits:** every `default now()` column holds microseconds, and the
+  `Date` carrier keeps milliseconds.
+  - `findMany({ where: { createdAt: row.createdAt } })` finds nothing.
+  - The keyset idiom `where: { at: { gt: last.at } }, orderBy: { at: 'asc' }`
+    never ends when two rows share a millisecond. Over five rows at `.0001`,
+    `.0002`, `.0003`, `.0010` and `.0015` s it walked `1,2,1,2,1,2,…`. Cursor
+    pagination by primary key walks them correctly.
+  - A row copied with `update({ data: { at: row.at } })` stores the truncated
+    value.
+  - A `tstzrange` `["…00.000001","…00.000002")` reads as two equal `Date` bounds
+    under `[)`. Written back, Postgres normalizes it to `empty`: a non-empty
+    range silently becomes an empty one.
+
+  Nothing in `docs/` says the carrier truncates. B101 made live level 2 compare
+  wire text for the same reason, so the engine already treats sub-millisecond
+  changes as real.
+- **Candidate fixes (a product decision):**
+  1. **Carry the wire text.** The decoder attaches the server's text to each
+     `Date` it makes, under a module-private symbol. The parameter transform
+     binds that text instead of `toISOString()` when the `Date` still holds the
+     same instant (`getTime()` equal to the parse of the text). A value read and
+     passed back is then exact, and a `Date` the app built or changed keeps
+     today's behaviour. Ranges carry it per bound. The cost is one property per
+     decoded `Date`, and the statement cache is unaffected because it binds
+     values.
+  2. **Document it and point at cursors.** A `docs/typing.md` note, the keyset
+     warning in `docs/querying.md`, and `timestamp(3)` as the schema-side fix.
+  3. **A string carrier opt-in** per column (`Timestamp<'text'>`), like the
+     Decimal carrier.
+
+  (1) fixes filters, copies and ranges without an API change. (2) is needed
+  whichever way this goes.
+- **Decided 2026-09-28:** fix (1), carry the wire text, plus (2), the docs.
+  - **Read.** Native reads project every timestamp column as text, as B107 does
+    for naive ones: generalize `valueExpr`'s `isNaiveTimestamp` branch to zoned
+    timestamps (and their lists), decoding with `decode.ts#timestampText`. The
+    JSON transport already sends text. The decoder attaches the server's text to
+    the `Date` under a module-private symbol (`WIRE_TEXT`), **only when the
+    fraction has more than three digits**, so every value without microseconds
+    is exactly today's plain `Date`. The same goes for `ts`/`tstz` range bounds,
+    mutation returns, `groupBy` keys, `_min`/`_max` and relation aggregates.
+    Grep for `decode === 'date'` as B107's build did. A `date` column never has
+    sub-millisecond digits and is untouched.
+  - **Bind.** Wherever a date-family value is bound (B138's zone-free binding,
+    `in` lists through `arrayLiteral`, range literals, writes, `set` in updates,
+    `having`, cursors), a `Date` that carries `WIRE_TEXT`, and whose `getTime()`
+    still equals the text's parse, binds the text. A `Date` the app built or
+    moved binds as today. It must run inside the parameter transform, because a
+    statement-cache hit binds values no compile saw.
+  - **Copies.** The read cache's `Date` clone (`decode.ts:351`) copies the
+    symbol. `structuredClone` and `new Date(d)` drop it, falling back to
+    milliseconds, which is documented.
+  - **Live.** Level 2 already compares text (B101). A level-3 pin keys a `Date`
+    at milliseconds on both sides, so two µs values in one millisecond
+    over-mark, which is the safe direction. No change.
+  - **Docs.** `docs/typing.md`: `Date` keeps milliseconds; a value read through
+    cosmo round-trips exactly; a `Date` you construct is milliseconds; keyset
+    pagination over a µs column works with read values; `timestamp(3)` is the
+    schema-side choice. `docs/querying.md`'s pagination section points at it.
+  - **Cost.** `deno task bench` (decode group) before and after the `::text`
+    projection. B107 already paid it for naive columns.
+  - **Pins:** the five-row keyset walk from `probe/values/batch2.ts` (terminates
+    and visits each row once); a filter by a read µs value finds its row; a copy
+    stores the µs; a µs `tstzrange` copy stays non-empty; a read-cache hit's
+    `Date` still binds exactly; a `Date` changed with `setTime` binds its new
+    value.
+- **Repro:** `probe/values/batch2.ts` (the keyset and cursor walks over
+  `events`), `probe/values/paths.ts` (the `precise` row: `where=`, copies, the
+  range).
+- **Built 2026-09-28**. Departures: the `Date` carries only its sub-millisecond
+  digits and the instant they belong to (`decode.ts#carry`/`microsOf`), not the
+  server's text: the session `TimeZone` is not pinned, so the text's offset
+  varies, and a value read from a `timestamptz` must bind exactly into a
+  `timestamp` column too. The property is a plain symbol assignment, not
+  `defineProperty` (`defineProperty` cost ~500 ns a value; documented that
+  Node's `deepStrictEqual` sees it). `date` columns read as text as well (B148
+  needs it: the driver parses `infinity` to an Invalid Date). Every date-family
+  value binds as typed text cast to the column (`intake.ts#dateParam`, which
+  replaced `wallClockParam`; `exactIso` renders list and range literals). Found
+  by the e2e and fixed: the statement/read cache key (`cache.ts#literal`) and
+  the payload hash (`share.ts`) keyed a `Date` at milliseconds — the read cache
+  answered a µs-different filter with the first one's rows, and emit suppression
+  would have hidden a µs change; both use `decode.ts#dateKey` now. Also fixed:
+  `having` / group `orderBy` / group references compared an aggregate's
+  projection text (`max(x)::text`), which B107 had already done for naive
+  timestamps; `aggregateValue` returns a `compare` expression beside `expr`.
+  Cost (`deno task bench`, group `decode`, rows with a µs `createdAt`): `where`
+  1.1 → 1.6 µs, `include-1` 6.8 → 9.5 µs, `include-3` 25.0 → 26.8 µs, after
+  replacing V8's string date parse (1.2 µs a value with the rewriting) with a
+  hand parser (`decode.ts#stamp`, strict, falling back to the old parse). The
+  "before" never counted the driver's own `Date` parse, which native reads no
+  longer pay. The bench generator was broken on main (B141's number guard
+  refused its string `authorId`) and is fixed.
+
+### B147 — an array column holding a multi-dimensional value, or one whose lower bound is not 1, fails every read of its model (landed 2026-09-28)
+
+- **What a user hits:** Postgres ignores declared array dimensions, so a
+  `bigint[]` column accepts `'{{1,2},{3,4}}'`, and any array accepts
+  `'[0:1]={7,8}'`. One such row, and every read of the model that projects the
+  column fails. `integer[]`, `smallint[]` and `double precision[]` fail with
+  "list.ia (integer[] in the metadata artifact) decodes as a number, but the
+  database sent a object — the column's type changed under this client; re-run
+  `cosmo pull` + `cosmo generate`", which is false advice, like B141's.
+  `bigint[]` throws a raw `SyntaxError: Cannot convert 1,2 to a BigInt` from
+  `decode.ts:233`. `text[]`, `boolean[]` and `uuid[]` read nested arrays, but a
+  copy is then refused ("a `text[]` column takes a string value, got an array").
+  A `[5:5]={9}` in `bigint[]` reads as `[9n]`, and a copy stores `{9}`.
+- **Why:** the `scalarList` decoders map each element through the element
+  family's decoder, and the driver hands back a nested array for a
+  multi-dimensional value and an object for a non-default lower bound.
+- **Candidate fix:** the list decoder recurses into nested arrays, so
+  multi-dimensional values read as nested JS arrays (the element type widens
+  only at runtime; the type layer keeps `T[]`, and a guide line says so). A
+  lower-bound value, or anything else that isn't an array, raises a
+  `SchemaMismatchError` naming the column and the value's shape, not drift.
+  Writes of nested arrays stay refused, since the type says one dimension.
+  Alternative: refuse multi-dimensional values on read too, with an accurate
+  message. That is simpler, and still leaves the whole model unreadable.
+- **Decided 2026-09-28:** read and write nested values; never fail the model.
+  - **Fork:** the array parser strips the `[l:u]=` dimension prefix and returns
+    the elements by dimension, dropping the bounds, as `to_jsonb` does. Today
+    `'[0:1]={7,8}'` parses as `[[7,8]]` and `'[5:5]={9}'::int8[]` as `[['9']]`,
+    checked against the driver directly (`probe/values/lb.ts`).
+  - **cosmo:** `decode.ts#listDecoder` recurses into nested arrays and applies
+    the element decoder at the leaves, on both transports. A multi-dimensional
+    value reads as nested JS arrays. A leaf that is neither the element's
+    carrier nor an array still raises the drift error. Intake mirrors it: a
+    `scalarList` write or list-operator value may be a rectangular nested array,
+    with leaves checked by B144's family check. A ragged one is refused with a
+    `CosmoError` naming the path; Postgres would refuse it anyway.
+  - **Types:** the type layer keeps `T[]`, since Postgres does not record
+    dimensions (`attndims` is not enforced). `docs/postgres-types.md` says a
+    multi-dimensional value reads nested and a lower bound is dropped.
+  - **Pins:** unit decode pins (nested, lower bound, `bigint[]` leaves); an e2e
+    step with the `multi` and `lowerbound` rows (read, include, copy).
+- **Repro:** `probe/values/batch2.ts` (the `lists` rows `multi` and
+  `lowerbound`).
+- **Built 2026-09-28**. Fork v3.8.5 (`b2f8e17`, tag `v3.8.5`) strips the
+  `[l:u]=` prefix in `types.js#arrayParser` (an ordinary array's text can never
+  match: its elements quote `{`). `decode.ts#listDecoder` recurses;
+  `where.ts#arrayLiteral` renders nested lists; `intake.ts#raggedAt` names the
+  first element out of the rectangle, refused in writes
+  (`payload.ts#checkElements`) and list operators
+  (`checkedElements(…, nested)`); an `in` list still takes scalars only.
+  `timestamptz[]` is pulled as Opaque today, so it is outside this item.
+
+### B148 — `infinity` and dates outside JavaScript's range read as an Invalid Date that cannot be written back or filtered; a range with an `infinity` bound throws a raw `RangeError` (landed 2026-09-28)
+
+- **What a user hits:** `valid_until = 'infinity'` is the usual Postgres
+  spelling of "open-ended". It reads as an Invalid Date (as `specs/scalars.md`
+  pins for `infinity`, `-infinity`, BC and years past 275760), so `infinity` and
+  `-infinity` are indistinguishable. Then:
+  - a filter or a write of that value is refused with "`where.d` expects a Date
+    or a date string, got a Date", a message that contradicts itself;
+  - a `tstzrange`/`daterange` `[2026-01-01,infinity)` reads with an Invalid
+    `upper`, and writing it back or filtering by it throws the driver's raw
+    `RangeError: Invalid time value`. The B144 check does not reach range
+    bounds.
+- **Candidate fix, in two parts:**
+  1. **Now:** range bounds get B144's Invalid Date refusal (a `CosmoError`
+     naming the path), and the refusal names the case: "an Invalid Date (what
+     cosmo reads for `infinity`, `-infinity` and dates outside JavaScript's
+     range)".
+  2. **A product decision:** carry `infinity`. Candidates are
+     `new Date(±8.64e15)` (the JS extremes; comparable, and they round-trip if
+     bound back as `'infinity'`), or `Infinity`/`-Infinity` numbers (honest, but
+     they widen every date type to `Date | number`). Either way, write-side
+     binding maps it back. BC and out-of-range dates stay Invalid.
+- **Decided 2026-09-28:** both parts, carrying `infinity` as the JS extreme
+  `Date`s.
+  - **Decode.** `infinity` and `-infinity` read as `new Date(8.64e15)` and
+    `new Date(-8.64e15)` on every date family (date, timestamp, timestamptz),
+    both transports, lists and range bounds. They are valid, ordered `Date`s
+    that compare after and before every other date, and the type layer is
+    unchanged. `±Infinity` numbers were rejected because they would widen every
+    date type to `Date | number`.
+  - **Bind.** A `Date` whose `getTime()` is exactly ±8.64e15 binds as the text
+    `'infinity'` / `'-infinity'`, inside the parameter transform, at the same
+    sites as B146. The strings `'infinity'` and `'-infinity'` are also accepted
+    wherever a date string is. The one collision, a stored
+    `+275760-09-13T00:00:00Z`, is documented.
+  - **Everything else outside JS's range** (BC, and years past 275760) still
+    reads as an Invalid Date. The refusal says so: "an Invalid Date — what cosmo
+    reads for a date before 1 AD or past JavaScript's range". It reaches range
+    bounds too, so there is no more raw `RangeError`.
+  - **Live.** Check the WAL side. The driver's parser turns `'infinity'` into an
+    Invalid Date, so a level-3 pin keyed at 8.64e15 would never match the
+    change. Either render the WAL value to the same key, or never pin a ±∞ value
+    (fall back to level 2). The build picks whichever the matcher's key code
+    makes smaller, and pins it.
+  - **Spec and docs.** `specs/scalars.md` (the Invalid Date line) changes;
+    `docs/postgres-types.md` documents the mapping. CHANGELOG: breaking, since
+    `infinity` no longer reads as an Invalid Date.
+  - **Pins:** decode on both transports, and a list and a range with an
+    `infinity` bound; filter and copy round-trips; a live query filtering on an
+    `infinity` value sees a change.
+- **Repro:** `probe/values/paths.ts` (the `max`, `min` and `special` rows).
+- **Built 2026-09-28** with B146, at the same decode and bind sites
+  (`decode.ts#infinite`, `intake.ts#infinityText`). Live: nothing to change —
+  the WAL side's `infinity` is an Invalid Date to the driver, which
+  `normalizeEq` cannot key, so the matcher doubts and marks; a pin keyed at
+  8.64e15 is therefore sound. Pinned e2e ("a live filter on infinity sees a
+  change"). `showValue` names an Invalid Date as such.
+
+### B149 — a live query whose refresh keeps failing retries every window forever, with no backoff (landed 2026-09-28)
+
+- **What a user hits:** with a server `statement_timeout` set (the usual guard
+  against an overloaded database), a live query whose refresh exceeds it re-runs
+  every throttle window and emits an `error` each time. At a 30 ms throttle that
+  was 11 statements and 10 errors in 2 s. At the default 1 s, N failing
+  subscriptions keep N statements per second, each running to the timeout, on
+  the database the timeout was meant to protect, and never slow down.
+  `docs/live-queries.md` says "the subscription stays stale and retries in the
+  next window", so this is the contract. The contract has no backoff.
+- **Candidate fix:** consecutive refresh failures of one subscription back off
+  exponentially (window × 2ⁿ, capped, e.g. at 60 s), resetting on the first
+  success. A new stale mark does not skip the backoff. Emit `error` on the first
+  failure of a streak and when the error changes, not on every retry.
+  `refreshErrors` keeps counting every attempt. `specs/subscriptions.md` and the
+  guide get the rule.
+- **Decided 2026-09-28:** exponential backoff per subscription.
+  - **Retry schedule.** After the nth consecutive failed refresh, the next
+    attempt waits `min(window × 2^(n−1), 30 s)`, where `window` is the
+    subscription's effective throttle (floor 100 ms). New stale marks during the
+    wait do not bring it forward. The first success resets the streak, and so
+    does `patch()`, since the query changed. A stream-loss reset marks the
+    subscription as usual, but still waits out its backoff.
+  - **Errors.** `error` fires on the first failure of a streak, and again only
+    when the error's class or message changes. The recovering `data` event
+    signals the end of the streak, like stream-loss recovery.
+    `$metrics().live.refreshErrors` still counts every attempt.
+  - **Spec and docs.** `specs/subscriptions.md` ("retry by construction") and
+    `docs/live-queries.md` "Errors and reconnects" get the rule. CHANGELOG:
+    fewer `error` events.
+  - **Pins:** e2e with a database `statement_timeout` and a refresh that exceeds
+    it (as `probe/life/limits.ts stmt`), asserting growing gaps, one `error` for
+    the streak, and recovery after the timeout is lifted.
+- **Repro:** `probe/life/limits.ts stmt`.
+- **Built 2026-09-28**: `live.ts#retryDelay` + `QueryState.failures` (reset on
+  success and in `swap`); `subscription.ts#refreshError` dedupes by
+  `name + message` per streak, and a settled refresh ends the streak. Rides
+  count as failures for every participant. Pins: `live_engine_test.ts`
+  (schedule, coalescing marks, reset) and `limits_test.ts` (a URL
+  `statement_timeout=150` client over a `pg_sleep` knob: ~5 attempts in 2 s, one
+  `error`, recovery).
+
+### B150 — small refusals and messages found at the edges (landed 2026-09-28)
+
+- **Equality on a `json` column** (not `jsonb`): `where: { js: 'str' }` is a raw
+  `42883 operator does not exist: json = unknown`. `groupBy` and `orderBy` on
+  the same column refuse with a cosmo message ("Postgres has no equality
+  operator for json (make the column jsonb)"). `where` should say the same.
+- **`in` on an Opaque array column** (`mood[]`): `where: { moods: { in: [v] } }`
+  is a raw `42883 operator does not exist: mood[] = mood`.
+- **A fractional number against an integer column:** `where: { n: { gt: 1.5 } }`
+  (and `n: 1.5`, and a write) fails with
+  `DataError … invalid input syntax for
+  type integer: "1.5"`. Postgres itself
+  compares `int > 1.5` numerically. Either cast comparison parameters on integer
+  columns to `numeric`, or refuse non-integers at intake with a message (B144's
+  family check).
+- **Read-only server** (`default_transaction_read_only`, or a demoted primary):
+  a `create` fails with the raw
+  `25006 cannot execute SELECT in a read-only
+  transaction`. It says SELECT
+  because writes compile to a CTE chain under a SELECT. Map `25006` to a typed
+  error whose message says the server refused a write.
+- **`idle_in_transaction_session_timeout`:** the server's FATAL `25P03` arrives
+  while the connection is idle, so the next statement in the `$transaction` gets
+  `write CONNECTION_CLOSED` and the reason is lost. The rejection also arrives
+  while the callback is still running. That part is harmless: B126 refuses the
+  callback's later queries. Fork: keep a FATAL that arrived while idle, and give
+  it to the next query in place of `CONNECTION_CLOSED` (B110's fix covers only a
+  query in flight).
+- **The fork prints**
+  `Replication slot … was invalidated - recreating it,
+  retained changes are lost`
+  with `console.error` (`subscribe.js:580`), the same noise B110 removed from
+  the stream-loss path. Report it through the callback. cosmo's reset already
+  signals it.
+- **`-0` in a float column** reads as `-0` natively and as `0` through an
+  include, a mutation's returned row and a live query. Low stakes, but the
+  transports otherwise agree bit for bit.
+- **Decided 2026-09-28**, point by point:
+  - **json equality:** refuse `=`/`in`/`notIn` on a `json` column with
+    `groupBy`'s wording ("Postgres has no equality operator for json (make the
+    column jsonb)").
+  - **Opaque-array `in`:** refuse `in`/`notIn` on an Opaque column whose type is
+    an array. `= any()` over an array of arrays iterates the scalars, so it
+    cannot express this. The message points at `OR` of equalities.
+  - **Fractions on integer columns** (`int2`/`int4`/`int8` and their `number`
+    carrier): `gt`/`lte` bind `Math.floor(v)` and `gte`/`lt` bind
+    `Math.ceil(v)`. For integers that is exactly Postgres's numeric comparison,
+    and it keeps the column's index (a `::numeric` cast would not). It is done
+    in the parameter transform (the cache). `=`, `in`, `notIn`, `not` and writes
+    refuse a non-integer number with B144's family refusal ("an integer column
+    takes a whole number"). Non-finite values stay refused.
+  - **Read-only:** `ReadOnlyError extends DatabaseError` for SQLSTATE `25006`:
+    "cosmo: the server refused a write — it is read-only (a standby, or
+    `default_transaction_read_only`)". Exported beside the other classes, with a
+    row in `specs/errors.md`.
+  - **Idle FATAL:** fork. A FATAL `ErrorResponse` that arrives while the
+    connection is idle is kept, and the next query on that connection is
+    rejected with it instead of `CONNECTION_CLOSED`. That extends B110's
+    in-flight handoff. It goes in the one fork release (build step 3).
+  - **`console.error` on a lost slot:** fork. Report it through the subscribe
+    callback's error path like other stream events; cosmo already resets.
+  - **`-0`:** closed. Postgres's own `to_jsonb(-0::float8)` is `0` (checked),
+    and a text projection of every float for this is not worth it. One line in
+    `docs/postgres-types.md`.
+  - **Pins:** unit refusals, the floor/ceil binds against Postgres's answers,
+    e2e `ReadOnlyError`, and the fork's own tests for the two fork points.
+- **Repro:** `probe/values/paths.ts` (json, Opaque array, `-0`),
+  `probe/values/batch2.ts` (fractions), `probe/life/limits.ts idletx` and
+  `readonly`, `probe/life/lost.ts`.
+- **Built 2026-09-28**: `where.ts#jsonEquality` (the shorthand, `in`, `notIn` on
+  `json`), `opaqueList`, `intake.ts#isIntegerColumn`/`isFraction` (floor/ceil
+  inside the parameter transform, refusals in filters, writes, `createMany` and
+  numeric ops, all re-checked on a cache hit), `ReadOnlyError` (exported,
+  `specs/errors.md`, `docs/errors.md`, which also gained the missing
+  `QueryCancelledError` / `LockTimeoutError` rows). Fork v3.8.5: an idle FATAL
+  is kept (`connection.js#idleFatal`) and is what the close reports and the next
+  query gets — the fork's own reserved-connection test now expects `57P01` for a
+  backend killed while idle — and an invalidated slot goes to `onerror` as
+  `SLOT_INVALIDATED`. Fork suite 291/0 (9 local-only skips); each new fork test
+  fails without its fix.
+
+## The server's settings, poolers and roles, resource bounds (assessment 2026-09-28, third round)
+
+B132–B137 emptied the list, so this round aimed at what every earlier round took
+from its environment. Every suite ran against one Postgres with default settings
+(`TimeZone=UTC`, `DateStyle=ISO`, hex bytea, `public` first on the path),
+connected directly, as a superuser. The probes live in the git-excluded `probe/`
+directory (scratch databases `cosmo_probe_set_*`, role `cosmo_probe_app`) until
+these items land. Each item carries its own repro.
+
+1. **Non-default server settings.** The e2e fixture and seed in a fresh database
+   per variant, each with one `ALTER DATABASE … SET`: `TimeZone` (+05:45 and
+   −03:30), `DateStyle` (`SQL, DMY`, `German`, `Postgres, MDY`, `ISO, DMY`),
+   `IntervalStyle` (three), `bytea_output=escape`, `extra_float_digits` (0 and
+   −3), `search_path` (`auth, public` and empty),
+   `default_transaction_isolation=serializable` and
+   `standard_conforming_strings=off`. Each variant ran the same battery: every
+   model's default read, aggregates, `groupBy`, a filter built from every value
+   just read, a copy of a row written back, and nine live queries under raw-SQL
+   writes, compared with a fresh read. About 184 checks per variant, diffed
+   against the default-settings run. Filed **B138**, **B140**, **B142**.
+2. **Poolers and a least-privileged role.** PgBouncer 1.25 in transaction mode,
+   once with `max_prepared_statements = 0` and once with 200. A concurrent
+   workload ran through each (reads, both `$transaction` forms, `$raw`,
+   streams): 20 at a time, 30 rounds. Then live queries through the pooler. An
+   app role with only DML grants, one table revoked and one column-level grant
+   ran `pull`, `subscription-setup`, `migrate`, reads, writes and a subscribe.
+   Filed **B143**.
+3. **Resource bounds.** A 300,000-row table: memory retained while streaming
+   (with a slow consumer), cursor release after a `break`, a throw and an abort,
+   and inside a `$transaction`. Then the live engine under one transaction that
+   inserts, updates and deletes 300,000–600,000 rows. Last, a 60 MB jsonb row
+   through create, read and a live query.
+4. **Wrong-type values, by family** (a by-product of 1). A boolean filter given
+   `'true'`, `NaN` and `±Infinity` in a float column, and a sweep of object,
+   array, boolean, bigint, `NaN`, function and junk-string values over 18
+   columns in filters and writes. Filed **B139**, **B141**, **B144**.
+
+What holds: `serializable` as the default isolation, `DateStyle=ISO, DMY`,
+`standard_conforming_strings=off` and `search_path=auth, public` for everything
+outside B142 all matched the default run. The artifact `pull` emits does not
+depend on the session's `search_path`. Live results agreed with fresh reads in
+every variant outside B140's formats, including both TimeZones. Through
+PgBouncer with prepared-statement support, or with `prepare: false` (an
+instance, or `?prepare=false` on the URL), 600 of 600 operations succeeded, and
+live queries work through PgBouncer's replication passthrough. Streaming 300,000
+rows retains 2 MB, against 90 MB for the array form, with or without a slow
+consumer and at any chunk size. `break`, a throw and an abort each release the
+cursor, so the next query on a one-connection pool runs at once, and so does one
+inside a `$transaction`. The live engine stayed within ~25 MB through 300,000-
+and 600,000-row transactions, and `count` converged to the exact total. A 60 MB
+jsonb row creates, reads and arrives on a live query.
+
+**All seven landed 2026-09-28 in one pass** (branch `backlog-b138-b144`); each
+item's "Built" bullet records what it did and where it departed.
+
+**Decided 2026-09-28** (the user delegated every open choice; each item's
+"Decided" bullet is its contract, and the owning spec is updated as the item
+lands). Build order, one branch per item or pair, gated and merged in turn:
+
+1. **B139 + B144**: the intake family checks (`where.ts#scalarValue`,
+   `payload.ts#writeValue`). B139 is the severe one, and the two share the
+   function.
+2. **B138**: date/naive binding. It goes after 1 because it changes the same
+   date branch.
+3. **B141**: decode only.
+4. **B140**: startup parameters, the foreign-instance check, `$verify()`.
+5. **B142**: an artifact field plus the compiler's casts and extension calls.
+   The largest; mind `bench:types`.
+6. **B143**: the guide (it also documents B138 and B140), the decoder message,
+   and the `$disconnect` hang (possibly a fork release).
+
+B138, B139 and B144 change behaviour; they shipped in v0.13.0 (2026-09-29) with
+an upgrading note in the changelog.
+
+Seen and not filed: a permission failure (`42501`) surfaces as the raw
+`PostgresError`. That is the errors spec's non-goal, and `docs/live-queries.md`
+names the `REPLICATION` requirement behind "permission denied to start WAL
+sender". An iterator abandoned without `return()` keeps its connection, as
+`docs/streaming-reads.md` says. Creating a 60 MB jsonb row peaks at about six
+times the payload in heap. `equals` on an `xml` (Opaque) column is a raw
+`42883`, because the type has no `=`.
+
+### B138 — a server `TimeZone` other than UTC shifts every `date` and naive `timestamp` a `Date` writes or filters (landed 2026-09-28)
+
+- **What a user hits:** a database whose `TimeZone` is not UTC. `initdb` takes
+  it from the host, and `ALTER DATABASE … SET TimeZone` is routine. At −03:30
+  (`America/St_Johns`),
+  `payment.create({ data: { paidOn: new Date('2026-07-01T00:00:00Z'), localTs: new Date('2026-07-01T12:00:00Z'), … } })`
+  stores `2026-06-30` and `09:30`. A copy of a read row stores the previous day
+  and a shifted wall clock. `updateMany({ data: { paidOn: … } })` stores the day
+  before. `where: { paidOn: row.paidOn }` built from the value just read finds
+  nothing. So do `localTs: row.localTs`,
+  `Payments: { some: { paidOn: row.paidOn } }`, and a `gte` from the read value.
+  At +05:45 the dates survive (the offset is under a day), but the naive column
+  shifts by +05:45 and every equality built from a read `date` misses.
+  `in: [row.paidOn]` matches where `eq` does not, and a `daterange`
+  `containsElement` counts differently from UTC. Reads and live results agree
+  with the stored values, so nothing looks wrong until two hosts or two
+  databases disagree.
+- **Why:** the driver types every JS `Date` parameter as `timestamptz` (oid
+  1184, `types.js` `date.to`). cosmo's `$n::date` /
+  `$n::timestamp without time zone` and a bare `"paid_on" = $n` then convert
+  timestamptz → date/timestamp in the session's `TimeZone`. `specs/scalars.md`
+  "Naive timestamps" says "Postgres drops the zone". That holds for text input,
+  not for a timestamptz value. `in` lists go through `where.ts#arrayLiteral` as
+  text, so they take the text path and disagree with `eq`. The suite only ever
+  runs on a UTC server.
+- **The string half (B107's residue):** an offset-less string is read in the
+  **host's** zone. On a `TZ=Asia/Dhaka` host, `localTs: '2026-07-01T12:00:00'`
+  stores `06:00`, and `paidOn: '2026-07-01T00:00:00'` stores `2026-06-30`. On a
+  UTC host both are stored as written. The filters shift the same way, so each
+  host is self-consistent. B107's contract (UTC wall clock both ways) covered
+  `Date`s and left the `new Date(string)` in the write path alone.
+- **Candidate fix:** bind `date`-family values on a `date` or naive column as
+  text computed from the UTC fields: `YYYY-MM-DD`, and
+  `YYYY-MM-DD HH:MM:SS.sss`. That covers filters, writes, `in`, range bounds,
+  cursors, relation filters and nested writes. The server then parses a
+  zone-free literal, and `TimeZone` drops out. For strings, **a decision**: (1)
+  pass an offset-less string through verbatim, which is Postgres's own reading
+  and means "the wall clock written"; or (2) parse it as UTC wall clock. Either
+  way it is host-independent. Recommend (1), with a `Date` still meaning its UTC
+  wall clock. Pins: the round-trip step B107 added, run against a database set
+  to −03:30 and +05:45, plus a CI step (`ALTER DATABASE … SET TimeZone` on the
+  e2e scratch database) so the suite stops assuming UTC.
+- **Decided 2026-09-28** (the user delegated): bind every `date`-family value on
+  a `date` or naive column as zone-free text built from the `Date`'s UTC fields
+  (`YYYY-MM-DD`; `YYYY-MM-DD HH:MM:SS.sss`), at every site: filters, writes,
+  `in` lists, range bounds, cursors, relation filters, nested writes,
+  `createMany`'s unnest arrays. Strings: option (1), an offset-less string
+  passes through verbatim, so it means the wall clock written, as in Postgres.
+  The write path's `new Date(string)` goes, but the parse check that refuses
+  junk stays. `timestamptz` is unchanged: a `Date` is an instant there. Pins:
+  B107's round-trip step against a −03:30 and a +05:45 database, plus the
+  offset-less string step under `TZ=Asia/Dhaka`. A CI step sets `TimeZone` on
+  one e2e scratch database. CHANGELOG: a behaviour change (rows written on a
+  non-UTC server, and strings written on a non-UTC host, now store what was
+  written) with an upgrading note on checking existing data.
+- **Repro:** `probe/settings.ts tz tzneg` (the `rt.payment.*`, `write.payment`
+  and `lit.*` rows), `probe/tzscope.ts tzneg`, and `TZ=Asia/Dhaka` on
+  `probe/iso.ts`.
+- **Built 2026-09-28** (one pass with B139–B144): `intake.ts#wallClockParam`
+  binds a `date`/naive value (a domain over one too) as text typed `text`, cast
+  to the column's type, at every site the decision lists; the date-string parse
+  check moved into the transform, so a statement-cache hit re-checks it;
+  `footprint.ts#normalizeEq` keys a string on a `date` column by its leading
+  `YYYY-MM-DD`. Departures: **every** string passes verbatim, an offset in it
+  ignored as Postgres ignores it (the decision named offset-less ones; parsing
+  only the offset ones would make `…Z` and `…+05:00` disagree with Postgres);
+  epoch milliseconds stay accepted, as filters already took them. The CI step is
+  the new `tests/integration/server_settings_test.ts` (−03:30 and +05:45 on its
+  own scratch database), added to the non-UTC-host CI step beside
+  `naive_ts_test.ts`, so the string half runs under `TZ=America/New_York`
+  (verified locally under `Asia/Dhaka` too).
+
+### B139 — a boolean filter or write given anything but `true` means `false` (landed 2026-09-28)
+
+- **What a user hits:** `payment.count({ where: { isTest: 'true' } })` (a
+  query-string value passed through) counted the 26 rows where `is_test` is
+  **false**. `isTest: 'yes'`, `isTest: 1` and `isTest: 0` did too.
+  `update({ data: { isTest: 'true' } })` and `{ isTest: 1 }` stored `false`. No
+  error anywhere. This is B132's shape: untyped input silently changes which
+  rows a statement reads or writes.
+- **Why:** the driver's boolean serializer is `x => x === true ? 't' : 'f'`, and
+  cosmo's per-family check (B69, B136) refuses a boolean given to another family
+  but not a non-boolean given to the boolean family. A boolean list element is
+  not checked either: `flags: ['true', 'x']` reached Postgres.
+- **Candidate fix:** in `where.ts#scalarValue` and `payload.ts#writeValue`, the
+  boolean family takes only `true`/`false`: a `CosmoError` naming the path, like
+  every other shape refusal. The same goes for each `scalarList:boolean` element
+  and for `in` lists. Refusing is safer than coercing (`'false'`→false), and the
+  type layer already says `boolean`.
+- **Decided 2026-09-28** (the user delegated): refuse, never coerce. The boolean
+  family takes `true`/`false` only, in filters (`eq`/`neq`/`in`), writes,
+  `scalarList:boolean` elements and list operators: a `CosmoError` naming the
+  path. Built together with B144, which touches the same
+  `scalarValue`/`writeValue`. CHANGELOG: behaviour change.
+- **Repro:** `probe/intake3.ts`.
+- **Built 2026-09-28** with B144: `intake.ts#expectedOf` (boolean: `true` /
+  `false` only) in `where.ts#scalarValue`, `payload.ts#checkShape`, `in` lists
+  and every `scalarList` element (write, `contains`/…, `push`, `remove`),
+  element checks inside the parameter transform (the cache keys a list as one
+  value). Pins: `tests/unit/family_intake_test.ts`.
+
+### B140 — the session's output formats are assumed, never set: `bytea_output=escape` corrupts bytea, a non-ISO `DateStyle` breaks every timestamp (landed 2026-09-28)
+
+- **What a user hits:**
+  - `bytea_output = 'escape'` (a legacy setting some databases still carry):
+    `0xdeadbeef` reads as one byte (`0x36`). A read row written back stores an
+    **empty** bytea, silently destroying the value. Live results stop matching
+    fresh reads on every table with a bytea.
+  - `DateStyle = 'SQL, DMY'`, `'German'` or `'Postgres, MDY'`: every
+    `timestamptz`, naive timestamp and range bound reads as an Invalid Date.
+    Aggregates and `groupBy` over them do the same. Writing a read row back
+    throws a raw `RangeError: Invalid time value`, a filter built from a read
+    value is refused, and live results diverge from fresh reads (48 of 184
+    checks changed). `ISO, DMY` is harmless.
+  - `IntervalStyle`: interval strings change shape (`@ 1 hour`, `1:00:00`,
+    `PT1H`). Interval is string-carried, so a value round-trips, but the carrier
+    documented as "the interval's text" depends on a server setting.
+  - `extra_float_digits` ≤ 0: float results arriving as text lose digits. `_avg`
+    of the bigint `fee` read `4503599627370500` instead of `4503599627370497`,
+    and a `real` sum lost its last digits.
+- **Why:** the driver pins only `client_encoding` at startup. Its parsers (and
+  cosmo's decoders: `decode.ts#timestampText`, `naiveTimestamp`, the range
+  parser) assume ISO dates, hex bytea and shortest-exact floats. Every one of
+  those comes from the server's settings for the database or role. The walsender
+  formats pgoutput's text the same way, so the live path inherits it.
+- **Candidate fix:** pools cosmo opens from a URL pass startup parameters
+  (postgres.js
+  `connection: { DateStyle: 'ISO', IntervalStyle: 'postgres', bytea_output: 'hex', extra_float_digits: '3' }`),
+  and so does the replication connection. For a caller's `postgres()` instance,
+  cosmo cannot set them. `DateStyle` and `IntervalStyle` arrive in
+  `ParameterStatus` (`sql.parameters`), so the first connect can refuse a
+  non-ISO `DateStyle` or a non-`postgres` `IntervalStyle` with a message naming
+  the setting and the `connection` option. `bytea_output` and
+  `extra_float_digits` are not reported, so `$verify()` reads them with
+  `current_setting` and `docs/typing.md` names all four. **A decision:** pin
+  silently on owned pools and refuse on foreign ones (recommended), or pin on
+  owned pools and only document for foreign ones.
+- **Decided 2026-09-28** (the user delegated): pools cosmo opens (and their
+  replication connections) pin `DateStyle=ISO, MDY` and `IntervalStyle=postgres`
+  as startup parameters. PgBouncer tracks both, so B143's pooler keeps working;
+  verify that through the probe pooler before merging. `bytea_output` and
+  `extra_float_digits` are **not** pinned at startup: a pooler rejects a startup
+  parameter it does not track, so pinning them would break every PgBouncer user.
+  Instead `$verify()` reads both with `current_setting` and reports a non-`hex`
+  bytea output or `extra_float_digits < 1` as a `SchemaMismatchError` line
+  naming the setting and the `ALTER DATABASE`/role fix. On a caller's
+  `postgres()` instance, cosmo reads `sql.parameters` after the first statement
+  and refuses from then on (a `CosmoError` naming the setting and the
+  `connection: { DateStyle: 'ISO' }` option) when `DateStyle` is not ISO or
+  `IntervalStyle` is not `postgres`. `docs/typing.md` gets a "Server settings"
+  note covering all four. Pins: `probe/settings.ts`'s variants as an e2e file
+  (each setting on its own scratch database).
+- **Repro:**
+  `probe/settings.ts ds_sql ds_german ds_pg iv_verbose iv_sql iv_iso bytea_escape float0 float_neg`.
+- **Built 2026-09-28**: `settings.ts` — `STARTUP_PARAMETERS` on every pool
+  `mod.ts` opens (the driver's replication connection inherits them) and on the
+  relay CLI's two connections (the walsender prints the stream in them);
+  `settingsCheck` runs before and after every statement and each cursor fetch
+  (`execute.ts`), over the primary and every replica, so a foreign instance is
+  refused from its first statement's result on; `$verify()` reports
+  `bytea_output`/`extra_float_digits` as `kind: 'setting'` (a new
+  `SchemaDifference` kind; `model`/`relation` empty). Verified: the probe
+  battery's `ds_*` and `iv_*` variants went from 48/17/4 diffs to 0 on a
+  cosmo-owned pool, and PgBouncer (both configs) ran 600/600 with the pins.
+  Pins: `server_settings_test.ts` (B140 steps) and the unit settings test.
+
+### B141 — a `NaN` or `±Infinity` in a float column fails every include and every live query on its model with a false "schema changed" error (landed 2026-09-28)
+
+- **What a user hits:** one row with `ratio = 'NaN'` (or `approx = '-Infinity'`)
+  is legal Postgres. A plain read, an aggregate, `groupBy`, a mutation's
+  returned row and a `NaN` filter all handle it. Anything on the JSON transport
+  throws: `article.findOne({ include: { User: true } })`, a live `findOne`, and
+  a live `findMany` including users. The error is "user.ratio (double precision
+  in the metadata artifact) decodes as a number, but the database sent the
+  string "NaN" — the column's type changed under this client; re-run
+  `cosmo pull` + `cosmo generate`". That advice sends the user to regenerate a
+  schema that never changed.
+- **Why:** `to_jsonb` renders non-finite floats as the JSON strings `"NaN"`,
+  `"Infinity"` and `"-Infinity"`, and `decode.ts#numberDecoder` takes a string
+  only when it is a safe integer (the int4→int8 drift guard).
+- **Candidate fix:** `numberDecoder` accepts exactly those three strings, on
+  float columns only (`pgType` float4/float8). An integer column never produces
+  them, so the drift guard keeps its meaning. Check the matcher's key rendering
+  for the same strings off the WAL (B106 pinned NaN equality from filters, not
+  from decoded rows).
+- **Decided 2026-09-28** (the user delegated): as the candidate fix.
+  `numberDecoder` takes `"NaN"`, `"Infinity"` and `"-Infinity"` when the
+  column's `pgType` is `real`/`double precision` (or an aggregate over one), and
+  nothing else changes for integer columns. Also check the WAL path: the
+  matcher's key for a decoded non-finite row value against B106's filter keys.
+  Pins: the four `probe/nan.ts` surfaces (include, live `findOne`, live include,
+  and the matcher).
+- **Repro:** `probe/nan.ts`.
+- **Built 2026-09-28**: `decode.ts#numberDecoder(label, float)` takes the three
+  strings when `isFloat(pgType)`; `compile.ts#aggregateValue` gives a plain
+  numeric `_avg`/`_sum` (float8) the same decoder on the JSON transport. The WAL
+  keys already agreed (`'Infinity'` ↔ `Infinity`, NaN unpinned); a unit pin
+  holds that. Pins: the include and live steps in `server_settings_test.ts`.
+
+### B142 — casts resolve through the session's `search_path`: a same-named type on an earlier schema, or a path without `public`, breaks reads and writes (landed 2026-09-28)
+
+- **What a user hits:** the fixture has an enum `revision_table` in `public` and
+  another in `auth`. Under a role whose `search_path` is `auth, public`,
+  `revision.create`/`updateMany` fail with "column "entity" is of type
+  public.revision_table but expression is of type revision_table", and an `in`
+  filter with "operator does not exist". A plain `eq` and `groupBy` still work,
+  so the failure is partial. Under an empty `search_path` (hardened roles,
+  `pg_dump`-style sessions), every `place` read fails
+  (`function st_asgeojson(public.geography) does not exist`). So do every write
+  to `payment` (`type "payment_status" does not exist`) and to `user` (the
+  `money_amount` domain), and every filter on a `citext` or `ltree` column.
+  Tables are always schema-qualified. Types and extension functions are not.
+- **Why:** `pull` records `pgType` from `format_type()`, which leaves `public`
+  types unqualified (the artifact is identical under either `search_path`, so
+  pull is deterministic). The compiler casts to that text and calls PostGIS by
+  bare name. Both resolve through the runtime session's path.
+- **Candidate fix:** `pull` records every type outside `pg_catalog`
+  schema-qualified (`public.payment_status`, `public.citext`), and the extension
+  functions cosmo emits (`ST_AsGeoJSON`, `ST_SRID`, the vector operators) are
+  qualified by the extension's schema, recorded at pull from
+  `pg_extension.extnamespace`. Operators need the `OPERATOR(schema.<->)`
+  spelling. The artifact changes, so an old artifact keeps today's behaviour
+  until the next `generate`. **A smaller alternative:** document that the app
+  role's path must reach `public` and the extension schemas first, and have
+  `$verify()` check that `current_schemas(true)` resolves each artifact type to
+  the OID pull saw.
+- **Decided 2026-09-28** (the user delegated): qualify, without changing the
+  names users see. `pgType` stays as it is: it is the key for `Opaque<'…'>` tags
+  and `custom` scalar codecs, so qualifying it would break user code. The
+  artifact gains a separate cast name per non-`pg_catalog` column type
+  (`public.payment_status`, `public.citext`), resolved at pull from the type's
+  OID, and the schema of each extension cosmo emits calls for (PostGIS,
+  pgvector), from `pg_extension.extnamespace`. The compiler casts through the
+  cast name and qualifies `ST_*` calls and vector operators
+  (`OPERATOR(<schema>.<->)`). An artifact without the new fields compiles as
+  today, so an old artifact keeps working until the next `generate`. `$verify()`
+  also checks that every artifact type resolves. Mind `bench:types`: the
+  artifact's type surface should not grow. Pins: `probe/enumschema.ts` and the
+  `sp_empty` variant as e2e steps.
+- **Repro:** `probe/settings.ts sp_empty`, `probe/enumschema.ts`.
+- **Built 2026-09-28**: `pull` reads `format_type()` again under
+  `search_path = pg_catalog` in its own transaction
+  (`introspect.ts#introspectCasts`) and records `ColumnMeta.cast` where it
+  differs, plus `CosmoMetadata.extensions` (postgis, vector); `qualify.ts`
+  spells casts, `ST_*`, `geometry`/`geography` and the extension operators from
+  them. Departure: `ColumnMeta.eqSchema` too — under an empty path an
+  unqualified `citext = citext` silently fell back to case-sensitive
+  `text = text`, so opaque equality (value, list and reference, null-safe
+  included) spells `OPERATOR(schema.=)`. Per-column fields, not a type map: the
+  cast sites read the column and nothing else. Not qualified: `_min`/`_max` over
+  an extension type (documented in `docs/deployment.md`). `$verify()` checks
+  each cast with `to_regtype`. The `sp_empty` variant went from 24 diffs to 0
+  and `sp_auth` stayed at 0. Pins: the B142 steps in `server_settings_test.ts`,
+  the qualify unit test.
+
+### B143 — behind a transaction-mode pooler without prepared-statement support, the default client fails with misleading errors and `$disconnect` hangs (landed 2026-09-28)
+
+- **What a user hits:** PgBouncer in transaction mode with
+  `max_prepared_statements = 0`, and `connection: 'postgres://…:6432/db'`. In
+  the probe's first three rounds, 8 of 60 operations failed: "current
+  transaction is aborted", a `TypeError` reading `length`, two 8-second hangs,
+  and "label.id (integer in the metadata artifact) decodes as a number, but the
+  database sent a undefined — the column's type changed under this client". The
+  last is B141's false drift advice again, for a value that is simply missing.
+  Then `$disconnect()` never settled. Nothing in `docs/` mentions poolers beyond
+  "put a pooler in front" (`read-replicas.md`).
+- **Why:** named prepared statements do not survive a transaction-mode pooler
+  that does not track them, and the driver's `prepare` defaults to true. It
+  works with `prepare: false` (an instance, or `?prepare=false` on the URL), or
+  a pooler with prepared-statement support (600/600 either way).
+- **Candidate fix:** (1) a "Behind a pooler" section in `docs/` (a new
+  `docs/deployment.md`, or beside the pooler note in `docs/read-replicas.md`):
+  the two working configurations, the live path through PgBouncer (it works with
+  replication passthrough), and `statementTimeout`/`SET LOCAL` being safe in
+  transaction mode. (2) The drift decoder says "the database sent no value for
+  this column" when the value is `undefined`, instead of "the type changed". (3)
+  Find why `$disconnect` hangs: it should settle, or reject, within the driver's
+  end timeout even when a connection is mid-protocol.
+- **Decided 2026-09-28** (the user delegated): all three parts. (1) A new
+  `docs/deployment.md` (pooler, TimeZone and server-settings guidance from B138
+  and B140, and the replication role), `check:docs`-clean and linked from
+  `docs/README.md`. (2) The number/type drift decoders say "the database sent no
+  value for this column (a connection shared by a pooler that does not keep
+  prepared statements?)" for `undefined`, and keep the drift advice for a real
+  type mismatch. (3) Reproduce the `$disconnect` hang in the fork against the
+  probe pooler; fix it there (a fork release, as with B110) if it is the
+  driver's `end()`, otherwise in `mod.ts`. The pooler itself does not enter CI:
+  the doc carries the two working configurations, and a unit pin covers the
+  message.
+- **Repro:** `probe/pooler.ts url 6432 3`; `probe/pgb*.ts` hold the working
+  variants. The poolers are two throwaway containers (configs in `probe/pgb/`),
+  `docker run -d --name cosmo-probe-pgb0 --network host -v <dir>/pgb0.ini:/etc/pgbouncer/pgbouncer.ini:ro -v <dir>/userlist.txt:/etc/pgbouncer/userlist.txt:ro --entrypoint pgbouncer edoburu/pgbouncer:latest /etc/pgbouncer/pgbouncer.ini`.
+  The `.ini` has `* = host=127.0.0.1 port=5433`, `listen_port = 6432`,
+  `pool_mode = transaction`, `max_prepared_statements = 0`,
+  `default_pool_size = 5` and `auth_type = plain`; the second container is the
+  same on 6433 with `max_prepared_statements = 200`.
+- **Built 2026-09-28**: (1) `docs/deployment.md` (poolers, server settings,
+  `TimeZone`, search paths, a least-privileged role), linked from the index and
+  from `typing.md`/`errors.md`. (2) `decode.ts#driftError` says "the database
+  sent no value for this column — a connection shared by a pooler that does not
+  keep prepared statements?" for `undefined`. (3) **Not a driver bug**:
+  reproduced against the probe pooler, `$disconnect({ timeout: 1000 })` settled
+  in 1004 ms; without a timeout the driver's `end()` waits for in-flight
+  statements by contract (`client-lifecycle.md`), and those statements never
+  complete because their responses went to another client. No fork release; the
+  guide says to pass `timeout`.
+
+### B144 — B69's family checks miss bigint, boolean, function, `NaN` and unparseable-date values (landed 2026-09-28)
+
+- **What a user hits** (untyped callers only; the type layer rejects each):
+  - A text column stores `true` → `'true'`, `5n` → `'5'`, and a function → its
+    source text (`'()=>1'`).
+  - An Opaque column (`citext`) stores an object as `'[object Object]'`. B69
+    fixed that for text and varchar.
+  - `bytea` takes a string (`'zz'` → two bytes) and a bigint (`5n` → eight
+    bytes).
+  - `{ gt: [1] }` on a numeric column is read as `1`.
+  - A bigint against interval/time/uuid/boolean/enum/vector, and a boolean
+    written to numeric/date/uuid/bytea/enum columns, reach Postgres as raw
+    class-42 errors (`42883`, `42846`), which B69's own fix line says should
+    never be emitted.
+  - An unparseable string written to a `date`/`timestamptz` column is a raw
+    `RangeError: Invalid time value`. Filters refuse it; writes do not.
+  - `NaN` or a function against bytea is a raw Node `TypeError`.
+  - A bigint inside a jsonb value is a raw
+    `TypeError: Do not know how to
+    serialize a BigInt`.
+- **Candidate fix:** complete `expect(family, value, at)` for every family in
+  both `scalarValue` and `writeValue`. Scalars take a primitive of the family's
+  carrier (number | bigint | numeric string for the numeric families; string for
+  text/Opaque/interval/time/uuid/enum; `Uint8Array` for bytea; `Date` or string
+  for dates, parsed in writes as filters already do). Operator values that are
+  arrays are refused outside `in`/`notIn`/list operators. A bigint inside a
+  jsonb value is refused with its path.
+- **Decided 2026-09-28** (the user delegated): as the candidate fix, one
+  `expect(family, value, at)` shared by `scalarValue` and `writeValue`. Bytea
+  takes a `Uint8Array` only (strings and bigints are refused, not encoded). A
+  date write parses as filters already do, and B138 then binds the text. A jsonb
+  value is walked once for bigints and functions, which are refused with their
+  path. Arrays outside the list operators are refused. Pins: the
+  `probe/intake.ts` sweep becomes a unit table (every family × every wrong shape
+  → `CosmoError`), so no row may reach Postgres. CHANGELOG: behaviour change for
+  untyped callers.
+- **Repro:** `probe/intake.ts`, `probe/intake2.ts`.
+- **Built 2026-09-28** with B139 (`intake.ts#expectedOf`). Departures: the
+  numeric families take **any** string, not only a numeric one (Postgres judges
+  its text, a class-22 value error, as `specs/errors.md` leaves values); a date
+  also takes epoch milliseconds (filters always did); the equality shorthand on
+  a tsvector/vector/geo column takes a string (its text form) and refuses the
+  rest. The JSON walk (`intake.ts#jsonUnserializable`) runs inside
+  `where.ts#jsonParam`, so writes, patches and JSON filters all get it on every
+  execution. Pins: the 300+-row table in `tests/unit/family_intake_test.ts`;
+  `probe/intake.ts` ended at 0 raw errors and only class-22 value errors
+  reaching Postgres.
+
+## Types against runtime, untrusted input, the upgrade (assessment 2026-09-28, second round)
+
+B120–B131 emptied the list, so this round ran three lenses at what every earlier
+round held constant. The e2e suite drives the client untyped ("the type layer
+has its own regression suite"), and the type suite never runs a query, so
+nothing had checked that a query's value has the shape its type claims. Every
+string cosmo takes is assumed to come from the program, never from a request.
+The CHANGELOG's upgrading notes had never been followed. The probes live in the
+git-excluded `probe/` directory (scratch databases `cosmo_probe_types`,
+`cosmo_probe_up`, `cosmo_probe_up2`) until these items land. Each item carries
+its own repro.
+
+1. **Types against runtime.** The e2e fixture, pulled and generated, with its
+   typed `Models`. About 90 typed queries (every column kind, `select`/`omit`/
+   `include` at depth, `_count` and relation aggregates, polymorphic and through
+   relations, i18n, CustomSql, cursors, `count`/`aggregate`/`groupBy`, `$raw`,
+   every mutation's return, streams, mutation streams, `$transaction` in both
+   forms, and the first `data` and `delta` of every live surface). Each value is
+   printed as a TS literal and assigned to the query's declared result type, so
+   `deno check` compares them key by key, excess properties included. Then the
+   key sets each surface's type accepts (via the compiler API) against what the
+   runtime accepts, key by key, on all 24 models. Filed **B133**, **B134** and
+   **B135**.
+2. **Untrusted input.** A canary string in 90 string-accepting positions
+   (directions, `nulls`, operator and column keys, JSON paths, patch paths,
+   `lang`, lock modes, every `$transaction` option, pagination, geo, vector,
+   range, enum, ltree, refs), with every statement's text captured, to see
+   whether caller input ever reaches SQL text rather than a parameter. Then
+   `undefined` values, `__proto__` keys from `JSON.parse`, nesting to 100,000
+   levels, 70,000-wide lists, and wrong value types. Filed **B132** (the most
+   severe item this round) and **B136**.
+3. **The upgrade.** A small app (a hasOne, a hasOneThrough, soft delete, a
+   durable slot) set up on v0.12.0 (`git archive`), migrated, generated,
+   published and run. Then pointed at `main`, run unchanged, migrated once more,
+   and taken through the CHANGELOG's upgrading notes. Plus `migrate` on a fresh
+   project. Filed **B137**.
+
+What holds: no canary reached SQL text. Every direction, `nulls`, lock mode,
+isolation level, timeout, `readOnly`/`deferrable` and pagination value is
+validated before compile, and values go in as parameters. `__proto__` from
+`JSON.parse` is refused as a key everywhere, and inside a jsonb value it is
+stored as data without polluting a prototype. An `in` list of 70,000 binds as
+one array. `page × pageSize` past 2^53 is refused. Outside the filed items,
+every runtime value matched its type: bigint/numeric/Decimal carriers, naive and
+zoned timestamps, bytea, ranges, geo, vectors, ltree through its codec, nullable
+relations, empty aggregates, `delta` payloads on a composite key, stream rows
+and `$transaction` tuples. The upgrade holds: v0.12.0's artifacts and code run
+unchanged on `main`, its durable slot resumes, its ledger takes a new migration,
+the rename note fires from `migrate`'s hand-off, and after `generate` each
+renamed relation is a type error with "Did you mean".
+
+Seen and not filed: a relation filter nested 800 levels deep takes Postgres 9 s
+to plan (cosmo's compile is 165 ms, the SQL linear in depth). That is the
+planner's cost for absurd input, and B132's decision is the place to say what a
+guide should tell apps that pass request JSON through. A row inserted by raw SQL
+with no translation reads its translated columns as `null` while they are typed
+`string`. `specs/i18n.md` states that assumption (every `create` writes one
+translation), and a backfill is the fix.
+
+### B132 — an `undefined` filter value drops the condition: a bulk write hits every row, `findOne` returns an arbitrary row (landed 2026-09-28)
+
+- **What a user hits:** the ordinary request-handler shape
+  `const userId: number | undefined = req.query.userId`, then
+  `comment.updateMany({ where: { userId }, data: … })` or
+  `friendShip.deleteMany({ where: { userId } })`. It type-checks, and at runtime
+  it rewrote all 3 comments and deleted all 3 friendships in the probe.
+  `apiKey.findOne({ where: { token } })` with `token` undefined returned the
+  first API key, which is an authentication bypass for a lookup-by-secret. The
+  same holds for `count`, `findMany`, `restoreMany`, a relation filter
+  (`Articles: { some: { slug: undefined } }`) and an operator
+  (`{ token: { equals: undefined } }`). The unique verbs are safe:
+  `update`/`delete`/`upsert` refuse "a unique `where` cannot be empty".
+- **Why:** `where.ts#compileWhere` skips a member whose value is `undefined`,
+  and B109 made that the contract: "a condition object with nothing in it (`{}`,
+  or only `undefined` members) means no constraint"
+  (`specs/query-compilation.md` "Logical blocks"). That decision was about
+  boolean algebra. It never weighed that the same rule turns an absent value
+  into "every row" on a bulk write. `docs/querying.md` says touching every row
+  "is the explicit `where: {}`, never an omission", and this is an omission.
+  Prisma has the same footgun, and later added an opt-in strict mode that throws
+  on `undefined`.
+- **Candidate fixes (a decision):**
+  1. Refuse `undefined` as a value anywhere in a `where` (and `having`, `cursor`
+     and relation filters): a `CosmoError` naming the path. "No constraint" is
+     spelled by leaving the key out, or `{}`. This breaks B109's
+     `OR: [{ a: undefined }, x]` row and any caller building filters with
+     optional members.
+  2. Refuse only where it is dangerous: a bulk write or a `findOne` whose
+     `where` folds to true while not being literally `{}`. Reads keep today's
+     rule. This is narrower, but an `undefined` still silently widens a
+     `findMany` or a `count`.
+  3. Option 2 plus an explicit skip marker (Prisma's `skip`) for callers that
+     want the dropping behaviour. Types cannot close this alone:
+     `userId?: number` accepts `number | undefined` unless the app sets
+     `exactOptionalPropertyTypes`.
+- **Recommendation:** option 1. It is one rule, it matches the guide's promise,
+  and every `undefined` is a bug at the call site that the error names. It goes
+  in the changelog as breaking.
+- **Decided 2026-09-28** (user): option 1. `undefined` as a value anywhere a
+  filter is read (a `where` at any depth, its operator objects, logical blocks,
+  relation filters, `having`, `cursor`, and the `where` of nested reads and
+  writes) is a `CosmoError` naming the path. The query options themselves stay
+  optional: `findMany({ where: undefined })` is no `where`. `data` is not a
+  filter: an `undefined` member there still means "leave it".
+
+- **Landed (2026-09-28):** as decided. `context.ts#undefinedFilter` names the
+  path from every filter reader: `whereTerm` (members and logical entries),
+  `opsTerm`, `jsonOpsTerm`, relation filters and relation aggregates, `having`,
+  `mutate.ts#uniquePredicate` and the cursor. The statement cache
+  (`cache.ts#walk`) and the live share key (`share.ts#canonical`,
+  `keepUndefined`) keep a nested `undefined` as shape — both used to drop it, so
+  a warm `{ where: {} }` entry or group would have answered
+  `{ where: { id: undefined } }` without compiling. Top-level options stay
+  skipped. `specs/query-compilation.md` "Logical blocks", `docs/querying.md`,
+  `docs/from-prisma.md`, CHANGELOG Breaking. Pins: `where_test.ts`,
+  `relation_agg_test.ts`, `cache_test.ts`, the e2e repros.
+
+### B133 — a translation table's relation type-checks everywhere and works nowhere (landed 2026-09-28)
+
+- **What a user hits:** `pull` emits the parent's relation to its i18n shadow
+  table (`Article.ArticlesI18ns`, `Post.PostsI18ns` in `examples/blog`), and the
+  client model keeps it (the B1 fallback: an unregistered target keeps its base;
+  `tests/type-tests.ts` `_b1Fallback*` pin that it exists). So `include`,
+  `select`, `where`, `orderBy`, `_count.select` and nested writes all accept it,
+  and all five reads throw at runtime ("unknown relation article.ArticlesI18ns",
+  "unknown column …", "`_count` needs a list relation"). Worse, `_count: true`,
+  which the runtime answers without it, is typed with an `ArticlesI18ns: number`
+  member that is never there. Found by the literal check on
+  `article.update({ include: { _count: true } })`, a live `findMany` and a
+  nested `select: { _count: true }`.
+- **Candidate fixes (a decision):** drop a model's own translation relation from
+  the client model (`ResolveModel` knows the `i18n` entry), so every position
+  rejects it and `_count: true` stops claiming it. Or give it a meaning:
+  `include: { PostsI18ns: true }` reading every translation row is a plausible
+  feature beside `$translations` (which lists only the langs). Dropping is the
+  smaller change and is enough unless the feature is wanted.
+- **Decided 2026-09-28** (user): drop it from the client model.
+
+- **Landed (2026-09-28):** as decided, narrowed to the relation the decision
+  names: a translated model's `HasMany` whose target's table brand is its own
+  table plus `_i18n`, the way `generate` finds the shadow table
+  (`client.ts#ResolveModel`). The first cut dropped every relation to an
+  unregistered branded table from inside the mapped type, and any key remapping
+  (`as`, even `as K`) costs the homomorphic shortcut: +58K instantiations on
+  `bench:types`' first query. The drop now branches before the mapped type
+  (`TranslatedTables`, once per registry), so a registry with no translated
+  model resolves as before: first query 50.3K → 52.1K, translated 132.9K →
+  136.5K. Pins: `_b1Dropped*` in `type-tests.ts`.
+
+### B134 — a polymorphic relation on a text discriminator reads its discriminator as `never` (landed 2026-09-28)
+
+- **What a user hits:** the common Rails-style shape, `taggable_type text`, as
+  `pull` emits it (`string`, here `Unique<string, …>` from a compound unique),
+  with a `BelongsTo` discriminator map `{ Article: Article; Video: Video }`.
+  Every fetched row types `taggableType` as `never`, so
+  `row.taggableType === 'Article'` narrows nothing. The runtime returns
+  `'Article'`/`'Video'`. The enum discriminator in the fixture
+  (`Revision.entity`) works, and so does the guide's literal-union example,
+  which is why no pin caught it.
+- **Where:** `src/types/results.ts:202`,
+  `Record<DiscKey, Extract<Base[DiscKey], Variant>>`. The `Extract` exists to
+  recover a string-enum member, and on a plain `string` it is `never`.
+- **Fix:** fall back to the map key when the `Extract` is empty
+  (`[Extract<…>] extends [never] ? Variant : Extract<…>`). Pin it on the
+  fixture's `Tagging` beside the `Revision` pins. Redeclaring the column as a
+  literal union in the entry file is today's workaround, but it drops the
+  `Unique` tag, and with it the compound `UniqueWhere`.
+
+- **Landed (2026-09-28):** as proposed (`results.ts#DiscValue`, the map key
+  intersected with the column's type). Pinned on a local `B134Tagging` in
+  `type-tests.ts` rather than the shared fixture; the pin also checks the
+  `Unique` tag survives into `UniqueWhere`.
+
+### B135 — `orderBy`, `groupBy` and the aggregate pickers accept columns Postgres or the runtime refuse (landed 2026-09-28)
+
+- **What a user hits** (each type-checks):
+  - `orderBy: { legacyBlob: 'asc' }` on an `xml` column gives raw Postgres
+    `42883` "could not identify an ordering operator".
+  - `groupBy({ by: ['plainJson'] })` on a `json` column gives raw `42883` "could
+    not identify an equality operator". `jsonb` groups fine.
+  - `aggregate({ _min: { settings: true } })` on json/jsonb gets the runtime's
+    own clear refusal ("needs a column Postgres can order"), but only at
+    runtime, and the relation aggregate `_min`/`_max` pickers are the same.
+  - `groupBy({ by: ['totalFBFriends'] })` on a `Custom` column gets a clear
+    refusal ("resolves in the application"), only at runtime.
+  - `groupBy({ by: ['distance'] })` on a `CustomSql` column with arguments
+    throws a raw `TypeError` ("reading 'from'"): `by` has nowhere to pass the
+    args.
+- **Where:** `MinMaxKey` (`src/types/inputs.ts:560`) and the scalar `orderBy`
+  keys take json/xml; `GroupByQuery['by']` is `ScalarKey<Model>`, which includes
+  Custom and args-bearing CustomSql keys.
+- **Fix:** exclude json and xml from ordering and `_min`/`_max`, plain `json`
+  and xml from `by`, and Custom and args-bearing CustomSql from `by`. Argless
+  CustomSql (`nameLength`) groups fine at runtime and stays. For JS callers, the
+  runtime refuses the `42883` shapes with a `CosmoError` before Postgres, like
+  the json `_min` one does.
+
+- **Landed (2026-09-28):** types: `core.ts#UnorderablePgType` (xml and the
+  geometric built-ins, probed: no btree or hash opclass on 18) leaves
+  `OrderByScalar` and `query.ts#GroupByKey`, which also drops Custom and
+  `ArgsCustomSqlKey`; `MinMaxFields` / `MinMaxKey` drop Json (the leak was
+  `KeyOfType`'s rescue distributing over `Json<JsonPure>`'s union and matching
+  its `string` member). Runtime: `compile.ts#refuseUnorderable` for order and
+  group keys (plain `json` included, by `pgType`), `minMaxOnly` judges an
+  Opaque's type against the same list, and a CustomSql builder that throws
+  without args becomes a `CosmoError` (`context.ts#colRef`).
+
+### B136 — wrong input that compiles to broken SQL or throws a raw error (landed 2026-09-28)
+
+For JS callers and request-shaped input (every shape here is a type error).
+Earlier rounds' wrong-input sweep (B64–B72) did not reach these:
+
+- `orderBy: { search: { rank: 'x' } }` and
+  `orderBy: { location: { distanceFrom: point } }` without `dir` put the text
+  `undefined` into the statement: Postgres "syntax error at or near
+  "undefined"". The order suffix should require `dir`, or default it.
+- `where: { seats: { contains: '[1,2)' } }` (a range as a string) binds the
+  string `"undefined"`, giving `22P02`. `location: { dWithin: { geometry, … } }`
+  (the wrong key for `from`) throws
+  `TypeError: Cannot destructure property
+  'srid'`.
+- Wrong value types: `where: { id: true }` passes Postgres's `42883` through
+  unmapped as a raw `PostgresError`. `createdAt: { gt: 'yesterday' }` throws
+  `RangeError: Invalid time value`. `where: { id: [1, 2] }` reads the array as
+  an operator object: "unknown operator '0'".
+- An `OR` over more than 65,534 bound values (`OR: ids.map((id) => ({ id }))`, a
+  sync job's shape) fails with the driver's raw `MAX_PARAMETERS_EXCEEDED`. The
+  error should name the limit and point at `in`, which binds any length as one
+  array.
+- A `where` nested 10,000 deep ends in
+  `RangeError: Maximum call stack size
+  exceeded`. It is a rejection, not a
+  crash, but a raw one. A depth cap with a `CosmoError` would also bound B132's
+  untrusted-input story.
+- Unknown keys pass silently in two places where they are refused everywhere
+  else: `omit: { nope: true }`, and an extra key in an order object
+  (`{ dir: 'asc', collate: 'x' }`).
+- After a rename (B117), an untyped call site's `Profiles: { create }` fails
+  with "unknown column user.Profiles". It is a relation, and the runtime has
+  `nearestName`: "did you mean 'Profile'?" belongs there as it does in the type
+  error.
+
+- **Landed (2026-09-28):** all seven. `dir` is required on the distance, rank
+  and args shapes (`plainDirOf`); an order object's keys are closed
+  (`orderDirOf`); ranges, GeoJSON operands and `dWithin` check their shape;
+  `where.ts#scalarValue` refuses a boolean or Date against another family (the
+  driver binds both typed) and an unparseable date (its serializer throws); an
+  array condition names `in`; `mapError` maps the driver's
+  `MAX_PARAMETERS_EXCEEDED`; `context.ts#filterDepth` caps a filter at 256 path
+  segments (the stack gave out near 2,000, a 1,000-hop relation filter exhausts
+  the Postgres parser), and the cache/share walks give up past it so the
+  compiler's refusal is what surfaces; `omit` keys are checked;
+  `schema.ts#columnOf` / `relationOf` suggest the nearest column or relation
+  (`nearestName` moved to the leaf `names.ts`).
+
+### B137 — CLI messages found following the upgrade (landed 2026-09-28)
+
+- `cosmo migrate` on a fresh project (no artifact yet) prints
+  "`subscription-setup did not run: … cannot load the metadata artifact …:
+  Module not found "file:///…/cosmo.metadata.ts"`",
+  then "`generate --check: …/cosmo.metadata.ts is stale`". The artifact is
+  missing, not stale. The hand-off should say "no metadata artifact yet — run
+  `cosmo generate`, then `cosmo subscription-setup`", once, and skip both steps
+  (`src/cli/main.ts:643`, `:691`, `src/cli/generate.ts:110`).
+- `pull`'s rename note names the base (table-derived) name: "relation
+  Users.Profiles is now Users.Profile". The CHANGELOG's upgrading note shows
+  `User.Profiles`, and the entry file and every call site say `User`/`user`.
+  `pull` knows only the base, so either the note names the base interface as
+  such (`UsersBase.Profiles`), or the CHANGELOG example matches what is printed
+  (`src/cli/pull.ts#reportRenames`).
+
+## Four lenses on writes and operations (assessment 2026-09-28)
+
+B110–B119 emptied the list, so this round ran four lenses aimed at what every
+earlier round held constant. Reads had a reference; writes never had one.
+Nothing had ever written to a row cosmo was writing to at the same moment.
+`migrate` had only ever run the files its own tests wrote. The guides were
+type-checked but never run. The probes live in the git-excluded `probe/`
+directory (scratch databases `cosmo_probe_mut`, `cosmo_probe_mig`,
+`cosmo_probe_docs_*`) until these items land. Each item carries its own repro.
+
+1. **Random mutations against a reference.** A six-table schema (soft delete on
+   two tables, a nullable hasOne, a nullable FK with `on delete set null`, a
+   through table with a join column, a cascading child). There is a Decimal, a
+   bigint, a nullable text list and a shaped jsonb column. About 2,100 random
+   operations over seven seeds: `create`/`update`/`upsert` with nested
+   `create`/`connect`/connect-or-create/`set`/`disconnect`/`update`/`delete` at
+   two levels, every scalar op family, `createMany` with `skipDuplicates`,
+   `updateMany`/`deleteMany`/`restoreMany` under the soft-delete flags, and
+   singular `delete`/`restore`. A JS reference applied the documented semantics
+   to a snapshot, and after each operation the whole database was compared with
+   it. Pool names were kept small, so about 40% of the operations hit a unique
+   violation or a miss on purpose, to test atomicity. Filed **B121**, **B122**,
+   **B123**, **B127**, **B128** and **B129**.
+2. **Concurrency.** Twenty racing upserts on one new key, connect-or-create on
+   one new key, 50 concurrent increments of one row, 40 concurrent `updateMany`
+   increments, `deleteMany` behind a row lock, a deadlock and serializable write
+   skew with and without `retry`, a query awaited after its transaction, and a
+   pool of one. Filed **B120** (the most severe item this round), **B122** and
+   **B126**.
+3. **`migrate` in use.** Postgres constructs the splitter's quoting rules do not
+   name, session state set by a file, a BOM, and three runners at once on a
+   fresh database and on an existing ledger. Filed **B124** and **B125**, and
+   the message half of **B131**.
+4. **The guides, run.** Each guide's `check:docs` probe was executed (lines
+   marked `@ts-expect-error` commented out) against a fresh copy of
+   `examples/blog`, migrated, published and seeded. 17 of 30 run to the end. Of
+   the 13 that don't, most use a `declare`d stand-in client (`geo`, `shops`,
+   `wiki`, `metadata`) or need an extension, a directory or rows the seed does
+   not create. Three are real: filed **B130** and the rest of **B131**.
+
+What holds: outside the filed items, all ~2,100 operations agreed with the
+reference row for row. That covers the numeric op order
+(`(x + inc − dec) × mul
+÷ div`, integer division truncating), Decimal rounding
+at the column's scale, `remove` before `push`, `push` on a NULL list, jsonb
+patch chains (including array-index append), every soft-delete scope on the bulk
+verbs, `skipDuplicates`, and cascades. With no concurrency the returned rows and
+counts matched the database. `MutationStream` follows its contract under both
+`continueOnError` settings. A deadlock surfaces as `ConcurrencyError(40P01)` and
+a serialization failure as `ConcurrencyError(40001)`, and `retry` resolves the
+write skew. With the ledger present, a racing data migration applies once and
+the losers get the race-guard message. A BOM does not break a directive.
+
+**Decided 2026-09-28** (the user delegated every open choice; each item's
+"Decided" bullet is its contract, and the owning spec is updated as the item
+lands). Build order, one branch per item, gated and merged in turn:
+
+1. **B120**: row addressing (mutate.ts write CTEs, bulk counts). Everything
+   below compiles against it.
+2. **B121**: the in-statement check mechanism (mutate.ts close, execute.ts
+   mapping).
+3. **B123**: the overlap check, on B121's mechanism.
+4. **B128**: to-one nested update must-match, on B121's mechanism.
+5. **B122**: branch-gated checks plus the selector-race retry (execute.ts,
+   errors.md).
+6. **B129**, **B127**: small compiler changes.
+7. **B126**, **B130**: transaction client and live surface.
+8. **B124**, **B125**, **B131**: migrate and messages.
+
+B120, B122, B123, B128, B129 and B130 change behaviour; they shipped in v0.13.0
+(2026-09-29) with an upgrading note in the changelog.
+
+**All twelve landed 2026-09-28, in one pass** (the user asked for one pass
+rather than a branch each): one branch, `backlog-b120-b131`, gated once at the
+end. Each item's "Landed" bullet says where the build departed from its
+"Decided" bullet (B122's gate, B123's comparison) and why. The CHANGELOG's
+Unreleased section carries the upgrading notes. The randomized mutation probe
+still disagrees with its reference in about five of 400 operations per seed: the
+reference encodes the old semantics that B123 and B128 changed, plus a handful
+where two errors race and the other one surfaces first; both roll back fully.
+
+Seen and not filed: a query built inside a `$transaction` callback and never
+awaited is never sent. That is the lazy `QueryPromise` contract, and Prisma
+behaves the same way. Using the outer client inside a callback on a
+one-connection pool hangs; that is pool starvation, the driver's to report.
+
+- **Landed (2026-09-28):** `afterMigrate` checks for the artifact once and skips
+  the reconcile and the check with one note; `generate --check` says "does not
+  exist yet" for a missing output. The rename note names the base interface and
+  its table (`UsersBase.Profiles`, `public.users`), and the CHANGELOG example
+  matches it.
+
+### B120 — rows addressed by `ctid` lose concurrent writes: bulk verbs skip rows and still count them, singular verbs report not-found (landed 2026-09-28, `154e81c`)
+
+- **Seen:** every write addresses its rows in two steps. A CTE reads them
+  (`select tableoid, ctid, * … where <where>`), then the write targets
+  `where (tableoid, ctid) in (select … from w1)`. In READ COMMITTED, a row
+  another transaction updated while this statement waited for its lock is
+  re-checked by Postgres against the row's _new_ version, and that version has a
+  new `ctid`. The re-check fails and the row is silently skipped. Measured on
+  Postgres 18:
+  - 50 concurrent `update({ data: { score: { increment: 1 } } })` on one row:
+    about 40 reject with `NotFoundError` for a row that exists, and their
+    increments are lost.
+  - 40 concurrent
+    `updateMany({ where: {}, data: { views: { increment: 1n } } })` over 5 rows:
+    every call returned 5 (200 in all), yet each row went up by 17, not 40. A
+    plain `UPDATE … SET views = views + 1` run the same way reaches 40.
+  - `deleteMany` (soft, and `force: true`) while a raw transaction holds the
+    rows' locks and then commits an unrelated update: 20 rounds of 20 left every
+    row live, and every call reported `5`.
+  - a singular `update` beside raw updates of a _different column_ of the same
+    row: 14 of 15 rejected with `NotFoundError`.
+  - `$transaction(…, { retry: true })` around a deadlock: the retried victim
+    fails with `NotFoundError`, which is not retryable.
+  - concurrent `upsert`s on an existing key: 7 to 13 of 20 reject with
+    `NotFoundError`.
+- **Why the count lies:** the bulk verbs return `count(*) from w1`, the rows the
+  read CTE matched, not the rows the write changed.
+- **Who hits it:** anything with two writers on one row: counters, a worker
+  claiming jobs next to a sweeper, a soft delete while a user edits. The failure
+  is either a false `NotFoundError` or a silent no-op that reports success,
+  which is the worst shape.
+- **Candidate fix:** address rows by primary key
+  (`where (pk…) in (select pk…
+  from w1)`, or a join on the key), so the
+  re-check follows the row's identity and not its physical position. Carry the
+  original `where` into the write itself as well, so a row that no longer
+  matches after the concurrent update is skipped the way a plain
+  `UPDATE … WHERE` skips it. Return the count from the write CTE. `ctid` stays
+  only for a model with no key, where a concurrent update then means a skipped
+  row, documented. The cardinality guard, the self-write images and the
+  soft-delete scopes all read `w1` and need a pass. Pins: the four scenarios
+  above as e2e tests with a lock-holding raw transaction, deterministic (no
+  timing races needed).
+
+- **Decided (2026-09-28, delegated to Claude):** address by primary key. Every
+  write CTE targets
+  `where (pk…) in (select pk… from w1) and <the
+  query's own where + soft-delete scope, compiled against the write's alias>`.
+  Postgres then re-checks the row by identity and re-evaluates the filter on the
+  new version, which is exactly a plain `UPDATE … WHERE`: a row that still
+  matches is written, and one that stopped matching is skipped. The bulk count
+  comes from the write CTE (`count(*) from w3`), never from `w1`. `w1` stays for
+  the cardinality guard, `__matched` and the self-write images; the images read
+  the write's `RETURNING`. `tableoid` goes, since a partitioned table's PK
+  carries the partition key. A model with no primary key keeps `ctid` plus the
+  re-applied `where`. A concurrent update there skips the row, and the count
+  says so truthfully, as `specs/query-compilation.md` will document. Covers
+  `update`/`updateMany`/`delete`/`deleteMany`/`restore`/`restoreMany`, the
+  upsert update branch, and every nested write that addresses existing rows
+  (`disconnect`, `set`'s detach, nested `update`/`delete`, `connect`'s FK
+  update). **Tried and rejected (2026-09-28):** locking the pick
+  (`for no key update of <alias>` on `sel`) does not fix it. Measured with the
+  lock in place: 9 of 50 increments still failed with `NotFoundError`,
+  `updateMany` still overcounted, and `deleteMany` still left rows in 20 of 20
+  rounds. The pick re-checks and returns the newest version, but the `UPDATE`
+  scans with the statement's snapshot, where that version is not visible, so a
+  `ctid` from the pick never matches. Addressing by key lets the `UPDATE` find
+  the old version and follow the update chain to the new one. **Upgrading
+  note:** bulk counts can now come back lower than the matched rows, because
+  they are true.
+
+- **Landed (2026-09-28):** as decided. `mutate.ts#mutateRows` compiles the
+  addressing twice (against `sel` and against the write's own row) and targets
+  `(pk…) in (select pk… from sel)`; bulk counts read the write CTE; a model with
+  no primary key keeps `(tableoid, ctid)` plus the re-applied addressing. The
+  i18n shadow upsert now reads only the rows the parent write reached. The
+  probe's scenarios all pass (50/50 increments, 40×5 `updateMany` = 200 with
+  every row at 40, 0/20 `deleteMany` rounds leaving rows). Pins:
+  `tests/integration/write_integrity_test.ts` (four lock-holding scenarios,
+  deterministic via `pg_stat_activity`), SQL pins moved in the unit suites.
+
+### B121 — a failed nested write commits the rest of the statement outside `$transaction` (landed 2026-09-28, `154e81c`)
+
+- **Seen:** `specs/query-compilation.md` promises nested writes are one
+  statement, "atomic even outside an explicit transaction". Two paths break it:
+  - a `connect` that matches no row is checked in JS after the statement returns
+    (`execute.ts#validateChecks`). The statement has already autocommitted, so
+    the error arrives with every other write kept.
+    `author.create({ data: { …, Posts: { create: { data: [{ …, TagsViaPostTags:
+    { connect: { where: [{ name: 'nope' }] } } }] } } } })`
+    throws `NotFoundError` and leaves the author and the post.
+    `post.update({ where,
+    data: { views: { increment: 5n }, TagsViaPostTags: { connect: … } } })`
+    throws and keeps the increment.
+  - a singular `update`/`upsert` whose root row is missing still runs the nested
+    writes that do not read the root: a through relation's `create` of the
+    target, a belongsTo connect-or-create.
+    `post.update({ where: { slug:
+    'missing' }, data: { TagsViaPostTags: { create: { data: [{ relation: {
+    name: 'orphan' } }] } } } })`
+    throws `NotFoundError` and leaves tag `orphan`. When the created row
+    collides with a unique, the caller sees a `UniqueViolationError` in place of
+    the not-found. Inside `$transaction` both roll back correctly. 81 of the
+    probe's 2,100 operations left writes behind.
+- **Candidate fix:** fail inside the statement. The final select raises when a
+  check fails (a cast of a marker string, `('cosmo:check:<n>')::int`, gives an
+  error the executor maps back to `NotFoundError` with its label), so Postgres
+  aborts the whole statement. Gate every nested write on the root's presence the
+  way the cardinality guard gates the root. Pins: the three repros above outside
+  a transaction, asserting the database is unchanged.
+
+- **Decided (2026-09-28, delegated to Claude):** raise inside the statement
+  whenever the chain holds more than the root write. The final select gains one
+  `case when <failed> then ('cosmo:check:<n>')::int end` column per check. The
+  `22P02` that produces aborts the statement (the WITH writes have run, and the
+  error rolls them back), and `execute.ts` maps the `cosmo:check:<n>` marker
+  back to the error the JS-side check throws today, with the same class and
+  message. Checks raised this way: every `connect` must-match, the root's
+  not-found, the `ifVersion` conflict, and the cardinality guard. A chain that
+  is only the root write keeps today's JS-side path, since nothing was written
+  either way, so its SQL text and pins do not move. The root's not-found is
+  raised in-statement, and that is also what keeps the root-independent nested
+  writes from committing, so no separate gating is needed. B122, B123 and B128
+  reuse this mechanism, so it lands first after B120.
+
+- **Landed (2026-09-28):** as decided. `mutate.ts#checkColumns` raises when the
+  chain holds more than one write; the marker is a sub-select
+  (`(select 'cosmo:check:<n>')::int`), because the planner folds a constant cast
+  in a `CASE` arm at plan time (verified). `execute.ts#markerError` maps it back
+  through the hook-visible path. Found on the way: a to-many/hasOne `connect`
+  under a missing root set the child's FK to NULL and committed (a one-write
+  chain); the FK update and its check now require the parent row. Pins: the
+  repros in `write_integrity_test.ts`.
+
+### B122 — `upsert`: the create branch fails on the update branch's `connect`, and the selector races (landed 2026-09-28, `154e81c`)
+
+- **Seen:**
+  - `author.upsert({ where: { email: 'new@x' }, create: {…}, update: { Posts: {
+    connect: { where: [{ slug: 'nope' }] } } } })`
+    takes the create branch, inserts the author (kept, B121), then throws
+    `NotFoundError` from the _update_ branch's connect check. That check should
+    not exist on the branch that did not run. `set` naming a missing row does
+    the same. Six of the probe's operations hit this.
+  - `specs/errors.md` "Upsert racing an insert" says `upsert` compiles to
+    `INSERT … ON CONFLICT`, "so a duplicate on the upsert's own selector never
+    raises". It compiles to a select plus `insert … where not exists`. Twenty
+    concurrent upserts on one new key: 4 to 8 reject with `UniqueViolationError`
+    on the selector's own constraint, and the rest hit B120. Connect-or-create
+    races the same way (3 to 9 of 20). Prisma has this race too, but the spec
+    says cosmo does not.
+- **Candidate fix:** gate the update branch's checks on its CTE having run. For
+  the race, either compile the root to
+  `insert … on conflict (<selector
+  columns>) do update` where the selector is
+  a plain unique (a partial index needs its predicate, and soft-delete
+  visibility needs thought), or correct the spec and document the race with
+  `retry` as the answer. Needs a decision.
+
+- **Decided (2026-09-28, delegated to Claude):**
+  - the update branch's connect/set checks are gated on the update CTE having
+    written a row (`exists (select 1 from w_update)`), and the create branch's
+    on the insert's.
+  - the race: **no `ON CONFLICT`**. The selector can be a partial or compound
+    unique (`specs/unique.md`), soft-delete visibility decides the branch, and
+    both branches carry nested writes, so a conflict target would have to
+    re-derive all of that. Instead, a `23505` whose constraint is the selector's
+    own unique (known from the artifact) means the race was lost. Outside a
+    transaction the executor re-runs the statement, up to 3 attempts. The failed
+    attempt rolled back whole (B121), and a new READ COMMITTED statement sees
+    the winner's row, so the update branch runs. Inside a transaction it cannot
+    re-run (the error aborted the transaction), so it rejects with
+    `ConcurrencyError` (retryable), which `$transaction({ retry })` already
+    handles. A `connect: { where, create }` that loses the same race on its
+    `where`'s unique gets the same treatment. `specs/errors.md` "Upsert racing
+    an insert" is rewritten to say so. **Upgrading note:** inside a transaction
+    the lost race is a `ConcurrencyError`, not a `UniqueViolationError`.
+
+- **Landed (2026-09-28):** with one change to the decided gate. The checks are
+  gated on the branch having been **taken** (`exists`/`not exists` over the
+  addressing CTE), not on its write having returned a row: a missing connect
+  keeps its own branch's write from running, so a written-row gate would have
+  hidden exactly the failure it guards. For the same reason a belongsTo
+  connect's guard moved from `sel` onto the write, so an upsert whose
+  update-branch connect misses no longer falls through to the create branch. The
+  race: `CompiledMutation.races` names the selector (and every connect-or-create
+  `where`); `model-client.ts#singular` re-runs up to 3 times outside a
+  transaction and raises `ConcurrencyError` inside one. An upsert root not-found
+  (its row changed or went while the statement waited) counts as the same race.
+  A soft-deletable model without `withDeleted` can hide the conflicting row, so
+  there the race is "maybe": re-run outside, surfaced as the
+  `UniqueViolationError` inside. Probe: 20/20 racing upserts and 20/20
+  connect-or-creates succeed.
+
+### B123 — two nested ops that hit one row in one statement: one of them is silently lost (landed 2026-09-28, `154e81c`)
+
+- **Seen:**
+  `author.update({ data: { Posts: { delete: { slug: 'q1' }, update: {
+  where: { slug: 'q1' }, data: { views: { increment: 1n } } } } } })`
+  soft-deletes q1 and drops the increment.
+  `{ update: …, disconnect: { slug: 'q1' } }` keeps the increment and drops the
+  disconnect. Postgres applies only one modification per row per statement, and
+  which one wins depends on the plan. Nothing reports it.
+- **Also:** filter ops (`disconnect`, `update`, `delete`, `set`'s detach) see
+  the pre-statement rows, so a row created in the same payload is untouched by a
+  sibling `disconnect: {}`. That is coherent, but no guide says so.
+- **Candidate fix:** needs a decision. Either chain the ops so each later write
+  reads the earlier one's `RETURNING` (a defined order, as Prisma documents), or
+  refuse at runtime when two write CTEs touched one key (the close can compare
+  their key sets). Either way, document the snapshot rule.
+
+- **Decided (2026-09-28, delegated to Claude):** refuse, don't order. Chaining
+  ops into a defined order makes each later op re-derive its target set from the
+  earlier op's `RETURNING`: a large compiler change for a payload that is almost
+  always a mistake. When two write CTEs in one chain target the same table, the
+  close gets one in-statement check per pair (B121's mechanism):
+  `exists (select 1 from wA join wB using (pk…))`. It raises a `CosmoError`
+  naming both ops and the key ("`Posts.delete` and `Posts.update` both reach
+  post id 7; one statement can apply only one of them — split the call, in a
+  `$transaction` if they must commit together"). This includes the root write
+  against a nested one on a self relation. Only chains with such a pair pay for
+  the check. `docs/querying.md` "Nested writes" gains the snapshot rule: filter
+  ops see the rows as they were before the call, so a row created in the same
+  payload is out of their reach. **Upgrading note:** a payload that silently
+  lost a write now throws.
+
+- **Landed (2026-09-28):** as decided, comparing each pair on the rows it
+  _meant_ to reach, not on `RETURNING`: of two writes that reach one row,
+  Postgres applies one and the other's `RETURNING` silently lacks it (so the
+  decided `wA join wB` never fires — measured). A write addressed through `sel`
+  compares its `sel`; a direct write (`disconnect`, `set`'s detach, a connect's
+  FK update) re-reads its `where` in a pick CTE compiled only when a pair needs
+  it, and before the read-back overrides are installed. `docs/querying.md`
+  "Nested writes" states the snapshot rule.
+
+### B124 — `migrate`: a file that sets `search_path` or a role can never be recorded (landed 2026-09-28, `154e81c`)
+
+- **Seen:** the ledger `INSERT` is unqualified and runs as the file's last
+  statement in the same session. A file that runs `set search_path to app` fails
+  with
+  `recording the ledger row failed: relation "cosmo_migrations" does
+  not exist`,
+  and rolls back every time. `pg_dump` output begins with
+  `SELECT pg_catalog.set_config('search_path', '', false);`, so a dumped schema
+  used as the first migration (the usual adoption path, beside `baseline`)
+  cannot apply. `set role <less privileged>` fails the same way with
+  `permission denied for table cosmo_migrations`. In a no-transaction file the
+  setting also leaks into the next file.
+- **Candidate fix:** resolve the ledger's schema once at connect
+  (`current_schema()`) and qualify every ledger statement. Run
+  `reset role;
+  reset search_path` (or `RESET ALL`) before the ledger insert
+  and between files, so the author's session state never reaches cosmo's
+  statements or the next file. Pins: a pg_dump-shaped file and a `SET ROLE`
+  file.
+
+- **Decided (2026-09-28, delegated to Claude):** resolve the ledger's schema
+  once at connect (`select current_schema()`, before any file runs) and
+  schema-qualify every ledger statement. Run `reset role` right before the
+  ledger insert (inside the file's transaction), so a file's `SET ROLE` never
+  applies to the insert. Between files, run `reset all; reset role` on the
+  session, so a no-transaction file's settings never reach the next file. The
+  migration SQL itself is untouched: a file that sets `search_path` still gets
+  it for its own statements. Pins: a pg_dump-shaped first file
+  (`set_config('search_path', '', false)` + qualified DDL), a `SET ROLE` file,
+  and a no-transaction file whose `SET` must not reach the next file.
+
+- **Landed (2026-09-28):** as decided (`ledger.ts#resolveLedger`, `RESET ROLE`
+  before the insert, `RESET ALL; RESET ROLE` after each file). Pins in
+  `migrate_test.ts`: a pg_dump-shaped file, a `SET ROLE` file, a no-transaction
+  `SET` that must not reach the next file.
+
+### B125 — the migration splitter breaks `BEGIN ATOMIC` bodies and multi-action rules (landed 2026-09-28, `154e81c`)
+
+- **Seen:**
+  `create function one() returns int language sql begin atomic
+  select 1; end;`
+  (the SQL-standard function body, Postgres 14+) splits at the inner `;`. The
+  trailing `end` then reports "cosmo owns the transaction of a migration file",
+  which is wrong advice: `no-transaction` would run the broken halves.
+  `create rule r as on insert to a do also (insert into b …; insert
+  into c …);`
+  splits inside the parentheses and fails with `syntax error at end
+  of input`.
+- **Candidate fix:** do what psql's lexer does. Track parenthesis depth (split
+  only at depth 0), and after `BEGIN ATOMIC` hold `;` until the matching `END`
+  (nested `CASE … END` counts). Pins in the splitter's unit suite.
+
+- **Decided (2026-09-28, delegated to Claude):** as the candidate fix. Paren
+  depth, plus `BEGIN ATOMIC … END` held open with nested `CASE … END` counted.
+  The keywords are only recognized at token boundaries outside quotes and
+  comments, the way the splitter already treats everything else.
+
+- **Landed (2026-09-28):** as decided. Unit pins in `split_test.ts`; an e2e step
+  applies a multi-action rule and (on Postgres 14+) a `BEGIN ATOMIC` function.
+
+### B126 — a query awaited after its `$transaction` ended runs outside it (landed 2026-09-28, `154e81c`)
+
+- **Seen:**
+  `let p; await client.$transaction(async (tx) => { p =
+  tx.author.update({…}); }); await p;`
+  performs the update, autocommitted, after the transaction has committed. The
+  same holds for a read. The lazy `QueryPromise` dispatches on first `await`,
+  and by then the transaction's connection is back in the pool.
+- **Candidate fix:** a transaction client marks itself finished on
+  commit/rollback, and a dispatch after that rejects with a `CosmoError`
+  ("created inside a transaction that has already committed"). This matches what
+  `specs/transactions.md` already does for dead savepoint handles.
+
+- **Decided (2026-09-28, delegated to Claude):** as the candidate fix, rejecting
+  with `CosmoError`. It applies to all three forms (callback, batch, manual
+  after `$commit`/`$rollback`). A `QueryPromise` created inside and first
+  awaited inside still behaves as today.
+
+- **Landed (2026-09-28):** as decided. `ClientCore.ended` is filled at commit /
+  rollback (callback form, and `$commit`/`$rollback`); `runStatement` and
+  `runCursor` refuse a dispatch after that. The batch form adopts outer-client
+  queries, so there is nothing to mark; `$execute` is the driver's own template
+  and stays uncovered.
+
+### B127 — a JSON patch under a missing optional parent does nothing (landed 2026-09-28, `154e81c`)
+
+- **Seen:** with `meta: Json<{ a?: number; b?: { c?: string } }>`,
+  `update({ data: { meta: { patch: [{ path: '.b.c', value: 'x' }] } } })` on
+  `{}` type-checks, succeeds, and leaves `{}`: `jsonb_set` creates only the last
+  key and returns the target unchanged when a parent is missing.
+  `specs/mutation-payloads.md` says "a patch can never address a path whose
+  parents are absent-by-type", but an optional parent is absent at runtime.
+- **Candidate fix:** the path is shape-derived, so each intermediate segment is
+  known to be an object or an array. Compile each patch to create its missing
+  parents (`jsonb_set(doc, '{b}', coalesce(doc->'b', '{}'))` before the leaf),
+  then correct the spec's sentence.
+
+- **Decided (2026-09-28, delegated to Claude):** create missing parents. For
+  each patch, every intermediate prefix of the path is first set to
+  `coalesce(doc #> '{prefix}', <empty>)`, where `<empty>` is `'[]'` when the
+  next segment is numeric and `'{}'` otherwise. The runtime reads that from the
+  path, so no shape is needed in the artifact. The result is that a typed patch
+  always lands. An intermediate that exists but holds a scalar or null (a shape
+  violation already in the data) keeps today's behaviour. Correct the sentence
+  in `specs/mutation-payloads.md`.
+
+- **Landed (2026-09-28):** as decided, with the document named once in a
+  sub-select per deeper patch (repeating it per parent would double the text at
+  every level). One-segment patches compile as before.
+
+### B128 — a to-one nested `update` with nothing to update is a silent no-op (landed 2026-09-28, `154e81c`)
+
+- **Seen:** `author.update({ data: { Profile: { update: { bio } } } })` for an
+  author with no profile succeeds and changes nothing. So does
+  `post.update({
+  data: { Author: { score: { increment: 1 } } } })` for a post
+  with no author, or with a soft-deleted one. A `connect` that matches nothing
+  throws `NotFoundError`. Prisma throws for the nested update too.
+- **Candidate fix:** needs a decision: a must-match check like `connect`'s
+  (raised in-statement once B121 lands), or documenting the no-op in
+  `docs/querying.md` "Nested writes".
+
+- **Decided (2026-09-28, delegated to Claude):** throw `NotFoundError`, as
+  `connect` does and Prisma does, raised in-statement through B121's mechanism
+  so nothing else commits. This covers hasOne/hasOneThrough `update` with no
+  related row, and belongsTo bare-payload `update` with a null FK or a parent
+  that soft-delete hides. The message names the relation ("`update` on
+  author.Profile matched no row (missing, or soft-deleted)"). hasMany
+  `update: { where, data }` stays a filter, so matching zero rows is fine.
+  **Upgrading note:** a nested to-one update that silently did nothing now
+  throws.
+
+- **Landed (2026-09-28):** as decided, checked per parent row
+  (`mutate.ts#mustReach`), so an `updateMany` whose nested to-one update misses
+  under one parent throws too.
+
+### B129 — re-deleting a soft-deleted row moves its `deletedAt` (landed 2026-09-28, `154e81c`)
+
+- **Seen:** `post.delete({ where, withDeleted: true })` on an already-deleted
+  row stamps `now()` again. `specs/soft-delete.md` calls it "a timestamp no-op",
+  and a purge by age (`deletedAt < …`) then keeps a row it should have removed.
+- **Candidate fix:** `set deleted_at = coalesce(deleted_at, now())`, for the
+  singular and the bulk verbs.
+
+- **Decided (2026-09-28, delegated to Claude):** as the candidate fix. A
+  re-delete keeps the first deletion time. **Upgrading note** (behaviour change,
+  one line).
+
+- **Landed (2026-09-28):** as decided.
+
+### B130 — `patch()` on a paginated live query drops `pageSize`, and the next page move throws (landed 2026-09-28, `154e81c`)
+
+- **Seen:** the `docs/live-queries.md` "Controlling a subscription" example runs
+  `recent.patch({ where, orderBy })` and then `recent.jump(3)`. The patch
+  replaces the query, `pageSize` goes with it, and `jump` throws "`page`
+  requires `pageSize`". The guide type-checks but fails when run.
+- **Candidate fix:** carry the surface's `page`/`pageSize` across a patch that
+  omits them (patch is for filter and order, and the guide reads it that way),
+  or reject the patch up front. Needs a decision; then fix the guide either way.
+
+- **Decided (2026-09-28, delegated to Claude):** `patch()` keeps paging. When
+  the patch omits them, `pageSize` (offset surfaces) and `take` (cursor
+  surfaces) carry over from the current query. `page` resets to 1 and a cursor
+  window restarts from the top, because a new filter or order makes the old
+  position meaningless. Passing them in the patch sets them explicitly. The
+  `docs/live-queries.md` sentence on `patch()` says so, and its example then
+  runs as written. **Upgrading note:** `patch()` returns to the first page.
+
+- **Landed (2026-09-28):** as decided. A cursor surface's "top" is the cursor it
+  was opened on (a `CursorPaginatedResult` always has one): a patch without
+  `cursor` restarts there with the opening `take`. The existing live step that
+  pinned "cursor mode cannot lose its cursor" now pins the restart.
+
+### B131 — messages and a guide nit found running things (landed 2026-09-28, `154e81c`)
+
+- `connection.replicas: [process.env.A!, process.env.B!]` with the variables
+  unset (the guide's own shape) fails with "must be an array of connection URLs
+  or postgres() instances, got an array". It should name `replicas[0]` and say
+  it is `undefined`.
+- Three `migrate` runners on a fresh database: the losers of the ledger's
+  `create table if not exists` race get a raw
+  `duplicate key value violates unique constraint "pg_type_typname_nsp_index"`
+  with no file named. Retry the create once on `23505`, or say "another runner
+  is creating the ledger; re-run".
+- `docs/errors.md` shows `updateMany({ where: {}, data: { slug: 'x' } })` as the
+  every-row spelling. Run against any table with two rows it is a unique
+  violation. Use a non-unique column.
+
+- **Decided (2026-09-28, delegated to Claude):** all three as written. The
+  replicas message names the index and the value's type. The ledger create
+  catches `23505`/`42P07`, re-reads, and continues, because the table now
+  exists. The guide uses `data: { tags: [] }`.
+
+- **Landed (2026-09-28):** as decided.
+
+## CI on the self-hosted runner (requested 2026-09-27)
+
+### B119 — CI runs on `khidmat`, a persistent machine, beside GitHub's runners (landed 2026-09-27)
+
+`khidmat` (Ubuntu 24.04, 4 cores / 7 GB) carries three repo-level runners:
+`khidmat` (labelled `postgres`), `khidmat-2`, `khidmat-3`, each a systemd
+service. The split, with a job's `runs-on` defaulting per job and the repository
+variable `RUNS_ON` overriding every job (e.g. `ubuntu-latest` while the machine
+is down):
+
+- **GitHub's runners:** the e2e + coverage job (the longest, ~1.7x slower on
+  khidmat's cores) and the Postgres 13-17 matrix (five suites at once).
+- **`postgres` runner:** the Node e2e job — one e2e suite at a time on the
+  machine. Three at once drove the load to ~6.7 on 4 cores and the live-query
+  pins, which count refreshes inside 40-400 ms throttle windows, failed
+  (`emits: 2/true 7/true 8/true` — every burst write consumed alone).
+- **any self-hosted runner:** static checks, the example, Bun, workerd.
+
+What a persistent host changed, in `.github/start-postgres.sh` and the jobs:
+
+- **Its own Postgres holds 5432**, so under Actions the container takes a port
+  Docker picks and the script hands `PG_NAME`, `PG_PORT` and
+  `COSMO_TEST_ADMIN_URL` to later steps through `$GITHUB_ENV`.
+- **The port is published on loopback only.** `-p 5432:5432` binds 0.0.0.0, and
+  Docker's rules sit ahead of the host firewall: on a public machine that is a
+  `postgres/postgres` superuser on the internet.
+- **Containers outlive jobs.** Each job's container is named for its run,
+  attempt, job and major, is removed in an `if: always()` step, and the script
+  first removes any CI-labelled container older than three hours.
+- **`~/.gitconfig` outlives jobs.** The example job's token rewrite goes to a
+  job-local `GIT_CONFIG_GLOBAL` under `$RUNNER_TEMP`.
+- **What persists is kept:** pnpm is the release binary in the runner's tool
+  cache (`.github/actions/pnpm`; `pnpm/action-setup` npm-installed it every job,
+  ~30 s); the pnpm store stays on disk (the Actions-cache round trip only on a
+  hosted runner); postgis + pgvector is a local image built once and rebuilt
+  when its recipe changes or it is a week old (container start 31 s → ~6 s).
+
+Found on the way: `relay_ha_preference_test.ts` counted relay ports up from
+7600, so two suites on one host collided (`EADDRINUSE`); it now asks the OS for
+free ones. `keyed_test.ts`'s "a failing finish" step took the first emit after
+recovery, which can be the failed refresh's own retry still reading the old row
+(failed once on a hosted runner); it now waits for the emit that reflects the
+recovery write. The live-test pins name the statements or emits behind a
+failure. Unexplained: one `deno lint` on `khidmat-2` reported `no-node-globals`
+for `Buffer` in two files; the same Deno (2.9.7) on the same checkout passes,
+fresh cache or not.
+
+## Four more lenses (assessment 2026-09-27, second round)
+
+B104–B109 emptied the list again, so this round ran four lenses no earlier one
+had used. The probes live in a git-excluded `probe/` directory, with the scratch
+databases `cosmo_probe_diff` and `cosmo_probe_pagila`, until these items land;
+each item carries its own repro.
+
+All nine landed on 2026-09-27 in one pass (branch `second-lenses-fixes`). B117
+breaks current behavior and goes in the next minor's upgrading note.
+
+1. **Random reads against a reference.** A six-table schema (soft-delete on two,
+   a nullable hasOne, two FKs to one table, a self relation, a through table)
+   with NULLs, ties and LIKE metacharacters in the data, in a C-collation
+   database. Random queries went through cosmo and through an in-JS evaluator
+   with Postgres semantics (three-valued logic, NULLS LAST/FIRST, `= any('{}')`
+   false for NULL). About 6,000 queries: `findMany` with nested
+   `where`/`orderBy`/`page`/`distinct`, `include`/`select`/`omit`, `_count` and
+   relation aggregates at every depth, cursors, `count`, `aggregate`, `groupBy`
+   with `having`. Filed **B111**, **B112**, **B113**, **B114** and **B116**.
+2. **Live queries under random writes.** 40–50 random live queries (`findMany`
+   with includes, `findOne`, `count`, `aggregate`, `groupBy`) and 40 batches of
+   raw-SQL writes each, some in one transaction: soft deletes, FK moves, a PK
+   change on the join table, deletes. After each batch settled, every
+   subscription was compared with a fresh read. About 9,500 checks over six
+   seeds, under DEFAULT and FULL replica identity, found **no mismatch**, and
+   the subscriptions did re-emit. The only failure was B114 at subscribe time.
+3. **Connection faults.** `pg_terminate_backend` on the client's backend
+   mid-read, mid-transaction, mid-stream, mid-nested-write and mid-refresh, and
+   on the walsender, with a one-connection pool so a leaked connection shows up
+   as a hang. Filed **B110**. Everything cosmo owns held.
+4. **A real schema, cold.** Pagila (the Postgres port of Sakila: 24
+   tables/views, enums, a domain, `text[]`, a trigger-maintained tsvector, a
+   vector column, `payment` partitioned 55 ways, views, an unpopulated matview).
+   Taken through `pull` (113 ms) → the scaffolded entry → `generate` → a typed
+   script → `subscription-setup` → live queries on the partitioned table. Filed
+   **B115** and **B118**.
+
+What holds: findMany/count/aggregate/groupBy agree with the reference across
+every combination above, except the items below. A cursor whose row is visible
+agrees too. Live results converge under writes that move rows between filters,
+pages, relations and groups. A killed walsender yields one cosmo error and the
+subscription converges, including a write made during the outage. A killed
+refresh surfaces the driver's error, then converges. A killed nested create
+leaves nothing behind. `$disconnect` completes with a stream half-read and with
+a `$transaction` open. Pagila needed no entry-file edit to type-check and run a
+realistic script. Live queries on its partitioned table work, including through
+an entry-authored relation.
+
+### B110 — a connection that dies mid-operation: a crash, a silently truncated stream, a stale error, a hung `end()` (landed 2026-09-27, `5eb09ea`)
+
+All four reproduce on the bare driver fork (`github:ibrahimthecosmic/postgres`
+at `52ef1bd`) with `max: 1`, `pg_terminate_backend` on the query's backend. A
+Postgres restart or failover sends the same `57P01` FATAL to every backend, so
+none of this needs an administrator.
+
+- **Crash (D3):** a `sql.begin` whose backend dies. The callback rejects with
+  `CONNECTION_CLOSED` as it should. Then `begin`'s `rollback` runs on the
+  reserved connection after `closed()` nulled `socket`. `write()` schedules
+  `nextWrite` on a `setImmediate`, and that throws
+  `TypeError: Cannot read
+  properties of null (reading 'write')` outside any
+  promise. The process exits, with code 1 on Node 26, the same on Deno. Every
+  cosmo `$transaction` goes through `begin`.
+- **Silent truncation (D2):**
+  `sql\`…\`.cursor(n)`whose connection dies between
+  two`next()`calls ends normally.`queryError`calls`query.reject`on the
+  promise the previous`next()`already resolved, which is a no-op, and sets`active
+  = false`. The next`next()`sees`executed && !active`and returns`{ done: true
+  }`. A cosmo`findMany({ stream })` over 220 rows, killed at row 7, returned 10
+  rows and no error. An export or batch job believes it finished.
+- **Stale error on the next query (D1):** the in-flight query gets
+  `CONNECTION_CLOSED` rather than the `57P01` the server sent. That error sits
+  in `errorResponse`, which `closed()` never clears. After the reconnect, the
+  first ReadyForQuery delivers it to the next query, which never ran on that
+  backend. Cosmo's plain reads, refreshes and transactions all inherit this.
+- **`end()` hangs (D4):** after an in-flight query's backend dies and nothing
+  else runs on the pool, `sql.end()` never settles. A URL client's `$disconnect`
+  is that `end()`, so a graceful shutdown after a database blip hangs.
+- **Noise (D5, minor):** the fork's `subscribe` `console.error`s "Unexpected
+  error during logical streaming - reconnecting" on every stream loss, beside
+  cosmo's own one-error-per-outage event (`client-lifecycle.md`).
+- **Filed on the fork** (2026-09-27): #6 (D1 + D4: one root, since `closed()`
+  clears neither `query` nor `errorResponse`, and a two-line fix verified
+  against both repros), #7 (D2, fix verified), #8 (D3, which shares #6's stale
+  `query`: the rollback is queued behind it and written to the null socket; two
+  naive guards in `execute` stopped the crash but left `begin` unsettled, so no
+  verified fix), #9 (D5).
+- **Fix:** in the fork. `execute` on a closed reserved connection rejects
+  instead of writing. The cursor iterator keeps a late error and throws it from
+  the next `next()`. `closed()` clears `errorResponse`, and hands it to the
+  in-flight query in place of the generic `CONNECTION_CLOSED` when one arrived.
+  The `end()` path settles when the socket closes with nothing left to do.
+  `subscribe` logs nothing and reports through its callback. On the cosmo side:
+  pin the release, and add e2e pins for a stream killed mid-walk (it must
+  throw), a `$transaction` killed mid-callback (the process survives, and the
+  next query succeeds) and `$disconnect` after a kill (it settles).
+- **Also looked at:** a stream iterator driven by hand and abandoned without
+  `return()` keeps its pool connection checked out. With `max: 1` the next read
+  waits forever. `docs/streaming-reads.md` covers `break`/`return` in
+  `for await` only; a line for the hand-driven case would do.
+- **Landed:** The fork's v3.8.4 carries the fixes (#6–#9 closed); `package.json`
+  pins it. `tests/integration/faults_test.ts` kills a `max: 1` pool's backend
+  mid-stream, mid-`$transaction` and mid-read, and a URL client's before
+  `$disconnect`. Against v3.8.3 the stream step fails and the transaction step
+  takes the process down with the `TypeError`. `docs/streaming-reads.md` covers
+  the hand-driven iterator and the stream that throws. The full gate found one
+  consequence (`636a8e6`): a replica read killed mid-statement now gets `57P01`,
+  which the router counted as a server answer, so it stopped failing over.
+  `replicas.ts#isConnectionError` now counts SQLSTATE class 08 and 57P01–57P03,
+  and a new e2e step kills a real replica backend mid-read.
+
+### B111 — a relation `_count` / aggregate condition that folds to a constant loses its aggregate (landed 2026-09-27, `5badfa8`)
+
+- **Seen:**
+  `tag.findMany({ where: { PostTags: { _max: { postId: { in: [] } } } } })`
+  fails with Postgres `21000`, "more than one row returned by a subquery used as
+  an expression". The same happens with `notIn: []`, operator-level `OR: []`,
+  and `_count: { in: [] }`. It reached `findMany`, `count`, `aggregate` and
+  `groupBy` in the probe. With exactly one related row it runs, and with none it
+  yields NULL instead of the constant, so the row silently drops out.
+- **Why:** B109's folding turns the condition into a constant term, and the
+  scalar subquery is built as `select <condition> from <related rows> …`.
+  Without an aggregate left in the select list, the subquery returns one row per
+  related row (`(select false from "public"."post_tags" as "t1" where …)`).
+- **Fix:** fold before building the subquery. `in: []` against an aggregate or a
+  count is `false` whatever the value (even NULL: `= any('{}')` is false),
+  `notIn: []` is `true`, and a false or true logic block likewise. Emit the
+  constant, with no subquery. Pin each shape against `_count` and all four
+  aggregates in `relation_agg_test.ts` / `count_filter_test.ts`.
+- **Landed:** Operator builders return a `Term`, so `in: []` / `notIn: []` fold
+  like B109's blocks. `where.ts#aggregateTerm` returns the constant instead of
+  building the subquery around it. A TRUE field condition now drops from the
+  `where` instead of rendering `true`. Unit pins every shape; e2e runs findMany,
+  count, groupBy and aggregate on user 1's four articles (21000 before).
+
+### B112 — a cursor whose row is filtered out pages from its position, and `skip: 1` then drops a row (landed 2026-09-27, `02c27b8`)
+
+- **Seen:** post 10 is soft-deleted, and 11, 12, … are live.
+  `findMany({ cursor: { id: 10 }, take: 3, skip: 1, orderBy: { id: 'asc' } })`
+  returns `[12, 13, 14]`: row 11 is lost. With `skip: 0` it returns
+  `[11, 12, 13]`. The same happens for a cursor row that exists but fails
+  `where`. The probe found 21 such windows in 400 random cursor queries. A
+  cursor on a row that doesn't exist returns `[]`.
+- **Contract:** `specs/pagination.md` "Edge cases" says a cursor row that is
+  "deleted, or filtered out by `where`" returns no rows, "following Prisma". The
+  runtime does something else. Prisma's engine is believed (not probed) to read
+  the anchor's order values without applying `where`, as the runtime does, so
+  the spec's "following Prisma" needs checking too. Both the spec and the code
+  need a look.
+- **Who hits it:** stateless paging, which is the usual API shape (`?after=`
+  hands `endCursor` back on the next request with the documented `skip: 1`
+  idiom). The end row is deleted or edited out of the filter between requests,
+  and the next page silently skips one row. A live window re-derives its
+  `endCursor` when the rows change, so it is mostly spared.
+- **Candidate fix:** keep anchoring at the position, since an empty page reads
+  as "no more rows" and dead-ends the walk. But make the anchor row count only
+  when it is visible: `skip: n` against an invisible anchor offsets `n - 1`.
+  Equivalently, compile the anchor as strict when the row is invisible. Then
+  correct the spec's sentence. Needs a decision: position plus a
+  visibility-aware skip (recommended), the spec's empty page, or Prisma's
+  behaviour unchanged.
+- **Landed:** User decision: position + visibility-aware skip.
+  `compile.ts#cursorOffset` compiles
+  `offset ($skip - (not exists(<anchor under where + soft-delete>))::int)` for
+  the plain and the live cursor. `specs/pagination.md` now says so; "no rows"
+  stays for an anchor that does not exist. Whether Prisma's engine does the same
+  was not probed.
+
+### B113 — ordering through a to-one relation reads a soft-deleted target (landed 2026-09-27, `bb4a39b`)
+
+- **Seen:** `post.findMany({ orderBy: { Author: { name: 'asc' } } })` sorts a
+  post whose author is soft-deleted by that author's name. For the same row,
+  `where: { Author: null }` is true (the author counts as absent) and
+  `include: { Author: true }` returns `Author: null`. The probe's differences on
+  to-one orderBy all disappeared once the reference used the deleted row for
+  ordering, and for nothing else.
+- **Why:** `compile.ts#buildOrder`'s to-one branch builds
+  `(select <leaf> from <target> where <join> limit 1)` with no
+  `softDeletePredicate`. `existsRelation` (filters) and the include join both
+  add it.
+- **Fix:** add the predicate, so an absent target orders as NULL (NULLS
+  LAST/FIRST per the key), consistent with the filter and the include. This
+  changes results for anyone sorting by a deleted parent's column; it goes in
+  the changelog. The cursor keyset reads the same expression, so B112's tests
+  should cover the pair.
+- **Landed:** `buildOrder`'s to-one subquery carries `softDeletePredicate`. e2e:
+  an article by soft-deleted Carol sorts as NULL. Changelog marks the order
+  change.
+
+### B114 — a `_count` that counts nothing: an internal error in an embed and on every live query (landed 2026-09-27, `1dff9f1`)
+
+- **Seen:** `_count: { select: {} }` inside an embed, or `_count: true` on a
+  model with no list relations (a join table, `postTag`), throws
+  `cosmo: internal: joinFragments over an empty list`. So does either shape at
+  the top level of a live query:
+  `postTag.findMany({ include: { _count: true }, subscribe: true })`. The same
+  query without `subscribe` returns `_count: {}`.
+- **Fix:** an empty `_count` projects `{}` everywhere, as the plain top level
+  already does. A code generator (or a `_count: true` spread over every model)
+  reaches this shape naturally, so it should not throw. Pin the embed, the live
+  top level and the live embed.
+- **Landed:** An empty `_count` is `jsonb_build_object()` on the JSON transport.
+  e2e pins the plain top level, the embed and both live shapes.
+
+### B115 — `pull` does not see foreign keys declared on a table's partitions (landed 2026-09-27, `52d6d79`)
+
+- **Seen:** Pagila's `payment` is partitioned, and its FKs
+  (`customer_id → customer`, `rental_id → rental`, `staff_id → staff`) are
+  declared on each of the 55 partitions, identically, rather than on the parent.
+  That was the only way to get them before Postgres 11, and schemas carried
+  forward by dump and restore keep the shape. `pull` reads the parent, so
+  `Payment` has no relations and `Customer` has no `Payments`, with no hint why.
+  Authoring `Customer: BelongsTo<…, 'customerId'>` /
+  `Payments: HasMany<Payment,
+  'Customer'>` in the entry file works fully:
+  include, a relation aggregate, a filter through it, and a live `_count` on the
+  partitioned table.
+- **Candidate fix:** lift an FK that every partition declares with the same
+  columns and target onto the parent as a derived relation, marked as such in
+  the base file. Or at least print a `pull` note naming the table and the entry
+  file lines to write. Needs a decision: lift (recommended; partitions are
+  pull's already, `specs/partitions.md`) or note.
+- **Landed:** User decision: lift. The filed "every partition" rule was wrong
+  for the motivating case: Pagila declares the three keys on 6 of 55 partitions.
+  A key lifts unless the parent's own key covers those columns or the partitions
+  point them at two targets. `introspect.ts#liftPartitionKeys`; a JSDoc line on
+  each lifted relation gives `(N of M)`. The Pagila scratch pull lifts Customer,
+  Rental and Staff with their inverses.
+
+### B116 — no `lt`/`lte`/`gt`/`gte` on text columns (landed 2026-09-27, `3b88a9b`)
+
+- **Seen:** `StringOperators` has identity, pattern and `length` operators only,
+  so `where: { title: { gte: 'm' } }` is a type error and a runtime
+  `unknown operator`. That rules out alphabetical ranges, hand-written keysets
+  on a text column, and `_min: { title: { lt: … } }` in a relation-aggregate
+  filter or `having`. Prisma has all four, and `docs/from-prisma.md`'s operator
+  table doesn't mention the difference. Text ordering already exists (`orderBy`,
+  `_min`/`_max`), so the comparison is the missing half.
+- **Candidate fix:** add the four to `StringOperators` (value and column
+  reference operands, as the other ordering operators take). The comparison is
+  the column's collation, which the docs should say, as they do for `orderBy`.
+  The alternative is a row in the Prisma guide saying why not.
+- **Landed:** `StringOperators` and the runtime string roster take
+  `lt`/`lte`/`gt`/`gte` (value or string-column reference), compared under the
+  column's collation. JSON string leaves share the roster.
+
+### B117 — a hasOne inverse is named after the table, so it reads plural (landed 2026-09-27, `3086685`)
+
+- **Seen:** a unique FK `profiles.user_id → users` gives
+  `User.Profiles:
+  HasOne<…>`: one row under a plural name. `relations.ts`
+  names a hasOne (and a hasOneThrough) after the owner's model name as is, the
+  table's name, while the belongsTo fallback was singularized in B56. The e2e
+  fixture pins the plural (`read_test.ts`, `user.Profiles.age`). Pagila's
+  `film_embedding` shows the singular only because that table's name is
+  singular.
+- **Candidate fix:** `singularize` the hasOne and hasOneThrough base, as B56 did
+  for belongsTo. A re-pull renames the relation, so it is breaking for existing
+  entry files and call sites. It goes in the changelog, with `pull` naming the
+  rename. Needs a decision: rename (a breaking change in the next minor) or
+  leave it.
+- **Landed:** User decision: rename, since the singular is the better long-term
+  name. hasOne and hasOneThrough (and the through reverse) are singularized.
+  `pull` compares the previous cache with the new one and names each renamed
+  relation (`cache.ts#relationRenames`). The e2e fixture follows:
+  `User.Profile`, `Article.UserViaAssignments`. Listed under Breaking in the
+  changelog.
+
+### B118 — reading an unpopulated materialized view passes the raw `55000` through (landed 2026-09-27, `3cf80d8`)
+
+- **Seen:** Pagila creates `rental_by_category` `WITH NO DATA`.
+  `rentalByCategory.findMany()` throws the driver's `PostgresError`
+  `materialized view "rental_by_category" has not been populated`. Cosmo knows
+  the model is a `MaterializedView` and has `$refresh()` for exactly this.
+- **Fix:** map `55000` with that message shape (on a matview model's read) to a
+  `CosmoError` naming the model and `client.<model>.$refresh()`, with the
+  driver's error as `cause` (`specs/errors.md`'s schema-drift exception is the
+  precedent). Small.
+- **Landed:** `ViewNotPopulatedError` (a `DatabaseError`, SQLSTATE 55000) names
+  the model and `$refresh()`. Any other 55000 passes through.
+
+## Three more lenses (assessment 2026-09-27)
+
+B99–B103 emptied the list, so this pass looked at three axes no earlier round
+had covered:
+
+1. **Differential against Postgres.** Postgres decides each case, and cosmo's JS
+   side has to agree: the matcher's equality keys against Postgres `=` (35
+   column/value pairs, a live query per pair, then an insert Postgres calls
+   equal, then a comparison with a fresh read), and filter operators at their
+   edges (empty branches, `%`/`_`/`\` escaping, NaN/±Infinity/-0, NULL in
+   lists). Filed **B106** and **B109**, and **B107** as a by-product.
+2. **Composition.** The new surface (relation aggregates, column references)
+   combined with the old: i18n, soft-delete, through, self and polymorphic
+   relations, `$outer`/`$root`, nested includes, streams, transactions, mutation
+   returns, `count`/`groupBy`/`aggregate()`, the read cache. Filed **B105**.
+3. **A long-running client.** Subscription churn, statement-text stability under
+   varying inputs, bulk sizes. Filed **B104** and **B108**.
+
+What holds: 3,000 live-query create/destroy cycles (with 50 live at a time and
+writes in between) leave the heap flat (37 MB at every tenth round), the
+subscription count back at its base and the statement cache at 17 entries. One
+SQL text serves every `in` length, value, cursor and `contains` needle, so
+prepared statements don't grow with the data. Relation aggregates agree with
+hand-written SQL across every combination listed above, including the i18n
+fallback chain and `withDeleted`. The read cache evicts an aggregate projection
+on a child write. Every escaping and float edge matched Postgres. The probes
+lived in a throwaway `probe/` directory and are gone. Each item below carries
+its repro.
+
+**Specified 2026-09-27** (each item's contract is in its owning spec, and the
+user decided B105, B107, B108 and B109). Build order, one branch per item, gated
+and merged in turn:
+
+1. **B104**: engine only. Landed 2026-09-27.
+2. **B109**: the compiler's logic folding. Landed 2026-09-27.
+3. **B108**: shares `joinFragments` with B109, so it goes after. Landed
+   2026-09-27.
+4. **B107**: projection and decode. Landed 2026-09-27.
+5. **B106**: key rendering, plus `pull`'s collation fact; it relies on B107's
+   "naive never pins". Landed 2026-09-27.
+6. **B105**: the largest (intake, every join site, nested writes, types). Landed
+   2026-09-27.
+
+B105, B107 and B109 break current behavior; they shipped in v0.12.0 (2026-09-27)
+with an upgrading note in the changelog.
+
+### B104 — destroying a live query whose refresh is queued crashes the process (landed 2026-09-27)
+
+- **Seen:** the churn soak died on its first run with
+  `TypeError: Cannot read
+  properties of undefined (reading 'causes')` at
+  `live.ts#keyedMarks`, an unhandled rejection. Minimal repro: 40 live queries
+  on one table, one write that marks all of them, `destroy()` on all 40 as soon
+  as the first refresh starts. Every run produced 32 unhandled rejections (40
+  minus the default `concurrency: 8`). Deno and Node both exit on an unhandled
+  rejection by default. A server that tears down a client's live queries when
+  its socket closes hits this under any write burst.
+- **Why:** `LiveEngine.run` calls `begin(state)` and then waits for a
+  concurrency slot. A `destroy()` during that wait removes the state from
+  `byId`, and `refresh()` → `keyedPlan()` → `engine.keyedMarks(id)` then
+  dereferences `this.byId.get(id)!`. `countNeutral` has the same `!`. The
+  `finally` already handles "gone mid-refresh", but the throw escapes through
+  `void this.run(state)` (`schedule`, `runNowUnblocked`).
+- **Fix:** re-check `byId` after the slot wait and return without refreshing.
+  Make `keyedMarks`/`countNeutral` tolerate a missing state, and put a `catch`
+  on both `void this.run(...)` sites so no future throw can escape as an
+  unhandled rejection. Also looked at: the 8 in-flight refreshes cancelled by
+  the same destroys count as `refreshErrors`, which is noise in the metric.
+  Decide whether a refresh cancelled by its own destroy counts.
+- **Pin:** a unit test on `LiveEngine` with `concurrency: 1`, two marked
+  queries, destroying the queued one: no rejection, no refresh statement.
+- **Spec:** `specs/subscriptions.md` Edge cases, "A subscription destroyed while
+  its refresh waits or runs" (specified 2026-09-27). It also covers the second
+  symptom found while specifying: an in-flight refresh destroyed after its
+  statement returned throws inside `settle` (`keepSet` →
+  `ShareGroup.supersetQuery()` on a group the member left), and the throw is
+  swallowed but counted in `refreshErrors`.
+- **Landed:** `LiveEngine.run` re-checks `byId` after the slot wait and hands
+  the slot on to the next waiter. Both fire-and-forget sites go through
+  `launch()`, whose `.catch` routes an escaped error to `transportError` (a
+  destroyed subscription drops it). `BaseLive` checks `destroyed` after every
+  await that can precede dispatch or finish: a keyed statement that fell back,
+  the replica pick (the riders it took along end their ride as failed and
+  refresh in their own windows), a joined flight, and in `settle` both before
+  and after `compiled.finish`. The engine accessors stay non-null. Pins:
+  `tests/unit/live_engine_test.ts` (a destroyed waiter never refreshes and its
+  slot passes on; a throwing refresh reaches the query), e2e `live_test.ts` "a
+  subscription destroyed mid-refresh raises nothing (B104)" (the 40-query burst
+  under an `unhandledRejection` listener, a late joiner, after the statement,
+  inside an app resolver), a `replicas_test.ts` step (leader destroyed during
+  the LSN poll) and a `keyed_test.ts` step (destroyed during a keyed statement
+  that falls back). All four e2e steps fail on the old code: 32 unhandled
+  `causes` TypeErrors in the burst, and phantom `refreshErrors`.
+
+### B105 — the inverse of a polymorphic `BelongsTo` ignores the discriminator (landed 2026-09-27)
+
+- **Seen:** `Article.Revisions: HasMany<Revision, 'Record'>` (the fixture's
+  shape, derived from `Revision.Record`'s reverse) joins on `record_id` alone.
+  With the seed's revisions `(Article, 1)`, `(Video, 1)`, `(Comment, 2)`,
+  `(legacy-note, 1)`:
+  - `article.findMany({ select: { Revisions: … } })` gives article 1 all three
+    `record_id = 1` rows: its own, video 1's and the legacy note.
+  - `video` 1 gets the same three. `comment` 1 gets them too, and `comment` 2
+    gets the Comment row.
+  - `_count` (3), `some`, `every` (false for article 1), `_max.Revisions.id` (4)
+    and ordering by `_count` all read the same wrong set.
+  - Writes:
+    `article.update({ data: { Revisions: { create: { data: [{ … }] } } } })`
+    doesn't stamp `entity`. Without it the insert fails on NOT NULL; with
+    `entity: 'Video'` it creates a Video revision pointing at an article id.
+  - Membership (`subscription-membership.md`) keys the inverse on `record_id`
+    alone too, so it over-invalidates rather than under — the one path the bug
+    doesn't make wrong.
+- **Known in passing, never filed:** `read_test.ts` "relation _count" spells
+  `Revisions: { where: { entity: 'Article' } }`, and a `membership_test.ts`
+  comment counts video rows under an article. No doc or spec says the inverse is
+  unfiltered. `polymorphic-relations.md` covers only the owning side.
+- **Fix:** carry the discriminator onto the reverse relation in the artifact.
+  `generate` knows each arm's discriminator values: `Article` ↦ `['Article']`,
+  `Comment` ↦ `['Comment', 'legacy-note']`, from `DiscMap`. The relation join
+  (`relationJoin`, the lateral builders, `countRelation`, `aggregateRows`,
+  nested writes, membership) would add `disc_col = any(values)` and stamp the
+  column on nested create/connect. A metadata shape change, so check
+  `generate --check` staleness and the relay registration shape. Settle in the
+  spec whether a `DiscMap` entry mapping two values to one model stamps the
+  first value.
+- **Spec:** `specs/polymorphic-relations.md` "The inverse side" (specified
+  2026-09-27). The arm is derived at runtime intake from the owning side's
+  `DiscMap`, with no artifact change. User decision: one arm value is stamped,
+  several make the column required and narrowed to the arm. The type-level
+  `ArmValues` was verified by probe.
+- **Landed:** `src/client/arms.ts` derives each has-relation's arm (a through
+  relation's near and far arms, both on the join rows) from the owning side's
+  map; `buildSchema`, `createValidators` and `generate` (`extract.ts#checkArm`)
+  share the rule, and an inconsistent map is refused by all three.
+  `relationJoin` adds `context.ts#armPredicate`, so every reader follows; the
+  membership lateral of a through hop filters its join rows too. Nested creates
+  stamp one value or take one of several (a statement-cache marker keeps an
+  out-of-arm value off a cached statement); `connect` re-arms, or with several
+  values matches only in-arm rows (the not-found says why); `set` / `disconnect`
+  / `update` / `delete` select the arm, and a through relation's join-row
+  selections carry both arms. `footprint.ts#armConjunct` pins the arm on a live
+  query's registration. Types: `ArmValues` / `ChildCreate` in `inputs.ts` (a
+  text discriminator narrows to the map keys; a nested `Omit` owner keeps the
+  column as declared). Found and fixed in passing: `extract.ts` read an authored
+  through relation's near/far columns in union order (the order TypeScript met
+  the literals); it now picks near by which `BelongsTo` points back at the
+  owner. Pins: `tests/unit/polymorphic_inverse_test.ts` (own fixture), e2e
+  `read_test.ts` (the `_count` workaround dropped; include, `_count`, `_max`,
+  `some`/`every`/`none`, `_count` filter and order for article, video and
+  comment; both through directions over a new `topics`/`taggings` fixture),
+  `mutation_test.ts` (stamp, choose, refuse, re-arm, keep, `set: []`/`delete`
+  leave another arm, through `set` / `disconnect` / `create`),
+  `membership_test.ts` (another arm's write never marks; fails without the
+  conjunct), `generate_test.ts` (two refusals), and `type-tests.ts`.
+
+### B106 — the equality index disagrees with Postgres `=` for seven column kinds (landed 2026-09-27)
+
+- **Seen:** the differential probe. For each pair, a live
+  `findMany({ where: { col: param } })` and an insert Postgres calls equal. A
+  fresh read returns the new row, but the live query never refreshed:
+
+  | Column                                 | Param                       | Stored / wire                       |
+  | -------------------------------------- | --------------------------- | ----------------------------------- |
+  | `char(4)`                              | `'ab'`                      | `'ab  '` (bpchar pads)              |
+  | text with a nondeterministic collation | `'Ab'`                      | `'aB'`                              |
+  | `time`                                 | `'12:00'`, `'12:00:00.000'` | `'12:00:00'`                        |
+  | `timetz`                               | `'12:00+00'`                | `'12:00:00+00'`                     |
+  | `real`                                 | `0.1000000001`, `16777217`  | `0.1`, `16777216` (float4 rounding) |
+  | `uuid`                                 | unhyphenated or `{…}`       | canonical text                      |
+  | `timestamp` (no tz)                    | a `Date`, host not UTC      | parsed as host-local (B107)         |
+
+  The same keys drive the read cache (`registerCache` → the table tries) and
+  relay matching (`registration.ts` ships `normalizeEq` output). Probed on the
+  read cache: a cached `findMany({ where: { c: 'ab' } })` over `char(4)` and a
+  `time` pin both kept serving the old rows after a matching insert, up to the
+  TTL. Updates under default identity escaped only because the unknown old image
+  routes as doubt. A FULL-identity table would miss those too. citext is safe
+  (it maps to `opaque`, which never pins). varchar, text, numeric, int, int8,
+  float8 (-0 as well), bool, enum, domains, `date` and `timestamptz` all agreed.
+- **Why:** `footprint.ts#normalizeEq` canonicalizes by decode family. The
+  `string` family is `s:${value}`, which is byte equality, but bpchar and
+  nondeterministic collations aren't. `time` is also plain text, while Postgres
+  parses. `number` is `Number()`, but a float4 param rounds on the server. uuid
+  only lowercases.
+- **Fix (specified):** `specs/subscription-index.md` "Canonical keys". The query
+  value is rendered into the text Postgres prints for the stored value it
+  equals; the wire side is unchanged, so old relays stay compatible with no
+  protocol change. `real`, naive timestamps and nondeterministic collations
+  never pin, and bare `bpchar` never pins. `pull` records `nondeterministic`
+  from `pg_collation`.
+- **Landed:** `footprint.ts#queryEqKey` renders a query value's key, and
+  `keysOf` (so `extractEquality`, `extractLiveEquality` and `propagate`) goes
+  through it. It is its own function rather than a `side` argument on
+  `normalizeEq`: the wire side's callers don't change at all. A domain resolves
+  to its base type through the artifact's `enums` record (chains followed), so a
+  domain over `character(4)` pads. `propagate` now renders the far column's own
+  keys, and skips a far column that has none (a pin carried onto a `real`, or
+  onto a `character(6)` from a `character(4)`, renders differently). Membership
+  keys (`collectKeys`) are doubt for a nondeterministic or naive join column.
+  `pull` reads `pg_collation.collisdeterministic` over `attcollation` into the
+  cache, `generate` carries `nondeterministic: true` into `ColumnMeta`, and
+  `$verify()` reports a new `SchemaDifference` kind `'collation'` for a column
+  that is nondeterministic in the database but not in the artifact. Pins:
+  `footprint_test.ts` (every row both sides, the doubts, domains, propagation,
+  membership), `verify_test.ts`, and a new e2e `canonical_test.ts` on a
+  FULL-identity table with every kind: one live query and one cached read per
+  column, an insert of an equal value spelled as Postgres prints it (each must
+  refresh and evict, and each pinned subscription must see only its own write),
+  an update moving each pinned row out (only the old image carries the key), the
+  recorded collation, and `$verify()` flagging a column altered to one. It fails
+  on the old keys.
+
+### B107 — `timestamp without time zone` shifts by the host's offset on a round trip (landed 2026-09-27)
+
+- **Seen:** on a host with `TZ=America/New_York`,
+  `create({ data: { ts: new
+  Date('2024-01-01T00:00:00Z') } })` stores
+  `2024-01-01 00:00:00`, but both the returned row and a re-read give
+  `2024-01-01T05:00:00.000Z`. A `where: { ts: row.ts }` built from the value
+  just read finds nothing. Under `TZ=UTC` everything agrees, and that's the only
+  setting CI has ever run.
+- **Why:** the driver serializes a `Date` with `toISOString()` (UTC wall clock),
+  and Postgres drops the zone for a naive column. Reading goes through
+  `new Date('2024-01-01 00:00:00')`, which ECMAScript parses as _local_ time.
+  `read_test.ts` pins the local reading (`new Date('2026-03-01T10:00:00')`), and
+  `mutation_test.ts` compares the create's result with a re-read, never with the
+  input, so the asymmetry has no pin. The `ts` range flavor
+  (`decode.ts#timestampText`) reads bounds the same local way. It's also one row
+  of B106.
+- **Fix (specified):** `specs/scalars.md` "Naive timestamps". User decision: UTC
+  wall clock both ways. Naive columns project as `::text` and cosmo's decoder
+  reads them as UTC, on native and JSON transports and in `ts` range bounds.
+  This is not a driver parser override, which would miss a caller's own `Sql`
+  and would make the relay refuse matching. Breaking; changelog. A CI step runs
+  the round-trip file under `TZ=America/New_York`.
+
+- **Landed:** `decode.ts` gained `naiveTimestamp` (text → the `Date` of that UTC
+  wall clock) and `isNaiveTimestamp` (pgType). `valueExpr` projects a naive
+  column as `::text` on the native transport, `valueDecoder` decodes it on both
+  transports, `aggregateValue` takes `_min`/`_max` as `(agg)::text`, the `ts`
+  range flavor parses bounds as UTC, and a `groupBy` key on a naive column
+  groups by the column while projecting its text. Without that, `orderBy` and
+  `having` on the key failed with 42803. A `timestamp[]` column stays `opaque`
+  as `pull` maps it. Pins: `tests/unit/naive_ts_test.ts` (projection, decode,
+  lists, ranges, aggregates, group keys, infinity/BC). A new e2e
+  `naive_ts_test.ts` covers create, read-back on a caller's `Sql` and a
+  URL-built one, include, filter by the read value, cursor paging, aggregates,
+  `groupBy` with `having` and `orderBy`, a relation `_min`, `tsrange` and
+  infinity. It fails 5 of 7 steps on the old code under `TZ=America/New_York`.
+  `read_test.ts`'s two local-time pins flipped to UTC. CI runs both files again
+  under `TZ=America/New_York` on Deno and on Node. Docs: `typing.md` "Naive
+  timestamps", `raw-sql.md` (`$execute`); the changelog has "Breaking: naive
+  timestamps read as UTC".
+
+### B108 — `createMany` stops working at a few thousand rows (landed 2026-09-27)
+
+- **Seen:** 5 columns × N rows. 1,000 rows take 561 ms, 2,000 take 1,259 ms. At
+  4,000 and 8,000 Postgres fails with `stack depth limit exceeded`, and at 6,000
+  and above the client fails first with
+  `RangeError: Maximum call stack
+  size exceeded`. On timing: 250 → 102 ms, 500
+  → 126 ms, 1,000 → 363 ms, 2,000 → 1,020 ms, so it grows faster than linearly.
+  `where: { OR: [70,000
+  entries] }` hits the same JS stack overflow. An `in`
+  of 70,000 is fine, because it's one array parameter.
+- **Why:** `mutate.ts#compileCreateMany` builds one CTE per element (each
+  element can carry nested creates) and sums the counts as a chain:
+  `(select count(*) from w0) + (select count(*) from w1) + …`, an expression N
+  deep. `context.ts#joinFragments` folds any list with `reduce` into a left-deep
+  fragment tree, so every long `and`/`or`/`,`/`union all` list is N deep in JS
+  too. Separately, the per-row shape makes each distinct length its own SQL
+  text: 40 lengths gave 40 prepared statements per pool connection.
+- **Fix:** join lists flat: one fragment over N parts, not N nested pairs. Sum
+  counts with one `select count(*) from (w0 union all …)`, or better, compile a
+  flat batch (rows with no nested writes, the same column set) as one
+  `insert … select * from unnest($1::t1[], $2::t2[], …)`. That's one SQL text
+  for any length, far fewer parameters and linear time. Keep the per-element CTE
+  path for elements with nested writes, and split around Postgres's
+  65,535-parameter ceiling, or refuse past it with a message that names the
+  ceiling. Add sizes (1k/10k/50k) to the benches.
+- **Spec:** `specs/mutations.md` "`createMany` at scale" and
+  `query-compilation.md` (flat lists). Measured while specifying: even with a
+  flat count, 8,000 per-row CTEs take 20.9 s in Postgres, against 52 ms for one
+  `unnest` insert. So the fix is flat `joinFragments`, a batch `unnest` path per
+  column set, and the per-row path chunked (≤ 65,535 parameters, ≤ 500 elements)
+  inside one transaction (user decision: split atomically).
+- **Landed:** `joinFragments` is flat: one tag call over up to 32 parts
+  (memoized synthetic strings, because the driver holds every tagged call's
+  strings array in a module-level `Map`), 32-wide groups past that, an empty
+  list an internal error. `overrideFor`'s union goes through it too.
+  `compileCreateMany` sorts elements by `perRow`: a batch insert per column set
+  (`unnest` over one `text[]` per column; `payload.ts#batchColumn` shares
+  `writeValue`'s checks and gives each family's text form), a create chain for
+  the rest, and a count as a VALUES sum. The model client splits a call with
+  `createManyChunks` (at most `PER_ROW_CHUNK` = 100 per-row elements and
+  `PARAM_CEILING` = 65,533 estimated parameters per slice). A split call runs
+  its slices on the caller's transaction or in `ownTransaction`, and pushes the
+  images after commit. Measured: compile + render of the batch path at 1k / 10k
+  / 50k rows is 3.8 / 34 / 209 ms (`bench/compile_bench.ts` "createMany").
+  Per-row planning per element: 2.0 ms for statements of 50, 1.5 for 100, 1.6
+  for 200 and 2.0 for 500, which set the chunk. Pins: `mutate_test.ts` (one
+  column set, two with every text form, mixed batch + per-row, the value checks,
+  `createManyChunks`), `where_test.ts` (`joinFragments` at 100,000 and 33
+  parts), e2e `mutation_test.ts` (batch vs `create` across every scalar family
+  on payment / booking / user / document; a slice boundary with its statement
+  count, a rollback across slices, in a callback and a batch `$transaction`,
+  `toSQL()`, a 10,000-entry `OR`, and 70,000 meeting `MAX_PARAMETERS_EXCEEDED`),
+  and `selfwrite_test.ts` (a batch under the image cap marks with two
+  statements, 50,000 rows refresh a live count, a chunked call marks after
+  commit, a rolled-back one hands over nothing).
+
+### B109 — empty logical branches match everything, and an operator-level `OR: []` crashes (landed 2026-09-27)
+
+- **Seen** (the ops probe, nine rows, one NULL):
+  - `where: { OR: [] }` returns every row. Prisma returns none, and
+    `docs/from-prisma.md` lists `AND`/`OR`/`NOT` as "same". The common shape it
+    breaks is access-control style:
+    `where: { OR: allowed.map((id) => ({
+    projectId: id })) }` with nothing
+    allowed returns everything.
+  - `OR: [{}, { s: 'a' }]` returns only the `a` row, where `{}` means "any row",
+    so the disjunction should be every row. `OR: [{ s: undefined }, …]` does the
+    same.
+  - `NOT: {}` returns every row.
+  - `where: { s: { OR: [] } }` throws a raw
+    `TypeError: Reduce of empty array
+    with no initial value` instead of a
+    `CosmoError`.
+- **Why:** `where.ts#compileWhere` drops an entry that compiles to nothing and
+  skips a logical block whose parts are all empty. That's right for `AND`, but
+  the identity element of `OR` is _false_. `NOT` of an empty (true) block is
+  false too. The operator-level `AND`/`OR` (`compileOps`) hands an empty list to
+  `joinFragments`, which uses `reduce` with no seed.
+- **Fix:**
+  - `OR: []` → `false`, following Prisma. An `OR` with any empty entry → `true`.
+    `NOT: {}` → `false`. The operator-level forms follow the same rules.
+  - The footprint and the equality extraction already ignore logical blocks, so
+    `false` can only over-invalidate.
+  - Fix the `from-prisma.md` row and pin all four shapes in `where_test.ts` /
+    `read_test.ts`. This changes results for any caller relying on today's empty
+    `OR`, so it goes in the changelog.
+- **Spec:** `specs/query-compilation.md` "Logical blocks". User decision:
+  boolean algebra with `{}` as true. `OR: []` and `NOT: {}` are false, and an
+  `OR` holding an empty entry is true. An array under `NOT` (never typed) is
+  refused.
+- **Landed:** `context.ts` gained the three-valued `Term` (a fragment,
+  `undefined` for true, `FALSE`) with `foldLogic` / `conjunction` / `negateTerm`
+  / `termClause`. `compileWhere`, the operator-level `compileOps`, the JSON
+  operators and `having` (`agg.ts`) each fold through them, and a false block at
+  the top compiles to the literal `false` (`where false`, `having false`).
+  Relation filters wrap it unchanged (`exists (… and false)`). `NOT` given an
+  array is refused at all four sites (`refuseNotArray`, a new row in
+  `errors.md`). Pins: `where_test.ts` (the spec's table, the operator and JSON
+  forms, `some`/`every` wrapping, the refusal), `agg_test.ts` (`having`), and a
+  `read_test.ts` step "where: empty logical blocks" (row sets, `count`,
+  `groupBy`). `from-prisma.md` and the changelog ("Breaking: empty logical
+  blocks") updated.
+
+## Relation aggregates (requested 2026-09-26)
+
+### B102 — a relation filter cannot test what its rows add up to (landed 2026-09-26)
+
+- **Seen:** `column-refs.md` § Deferred ("relation aggregate filters — its own
+  spec; references make it worth writing"), picked as the next item after
+  B99–B101. "Products priced above their category's average" or "authors who
+  have not published in a year" is `where.$sql` today: no statement cache, a
+  footprint widened to every column, nothing checked.
+- **Spec:** [`specs/relation-aggregates.md`](../specs/relation-aggregates.md).
+  `_avg` / `_sum` / `_min` / `_max` beside `_count` in a list relation's filter.
+  Each block maps a related column to that column's operator object (`having`'s
+  blocks with the owner's reference kit) plus a rows clause (`where`,
+  soft-delete flags). The same blocks work in `orderBy` with `nulls`. User
+  decisions: filters + `orderBy` (projection deferred), the rows clause inside
+  the operator object, and SQL `NULL` for empty relations in all four blocks.
+- **Found while specifying:** `_count: { gt, lt }` renders its subquery once per
+  operator (two SubPlans). The spec moves the condition into the subquery's
+  select list for all five blocks. A plain-JS `_min` over a uuid column in
+  `aggregate()` / `groupBy` reaches Postgres as a bare `42883`; the shared
+  `minMaxOnly` refuses it by name.
+- **Landed:** one stage on branch `relation-aggregates`, the spec's § Types
+  sketch as written. `where.ts#aggregateExpr` holds the cast rules and the
+  column checks (`numericOnly`, new `minMaxOnly`) for the filter, its `orderBy`
+  and `agg.ts#aggValue`; `where.ts#aggregateRows` is the one subquery shape
+  `_count`, the four blocks and both order keys share, the condition in its
+  select list. Found and fixed in passing, beyond the spec: a live `groupBy`
+  page took `max(x::text)` of a bigint / decimal (lexicographic), now
+  `max(x)::text`; a float8 aggregate's `in` list cast to `int8[]`, now
+  `float8[]` (`where.ts#FLOAT_COLUMN`). Deviation: `minMaxOnly` lets `opaque`
+  through, as `numericOnly` does (the database judges a type cosmo does not
+  know). Pins: `tests/type-tests.ts` "Relation aggregates (B102)", a new
+  `tests/unit/relation_agg_test.ts` (its own fixture: every block, the refusals,
+  footprint, the in-passing fixes), `cache_test.ts`, `raw_test.ts`, the
+  re-recorded `_count` pins, and the e2e `relation_agg_test.ts` (each block,
+  NULL owners, rows clause, `$root` hop, cursor paging over NULLs and ties, a
+  live move and a never-marking write on a FULL-identity table).
+  `bench/types.ts` step "a where with relation aggregates": 15.8K, ceiling
+  17.5K.
+
+### B103 — a relation aggregate could be filtered and ordered on, never read (landed 2026-09-27)
+
+- **Seen:** B102 deferred projection (`relation-aggregates.md` § Deferred); the
+  user picked it next. "Each author with their latest post date" filtered and
+  sorted by `Posts._max.publishedAt` but read it back only through `$sql` or a
+  second query.
+- **Spec:** [`specs/relation-aggregates.md`](../specs/relation-aggregates.md) §
+  Projection. `select` / `include` take `_avg` / `_sum` / `_min` / `_max` beside
+  `_count`:
+  `{ select: { <list relation>: { <column>: true | <rows
+  clause> } } }`,
+  values typed as `aggregate()` types them over a possibly empty set (all
+  nullable). No `true` shorthand; the rows clause per column, as in the filter.
+- **Landed:** per relation, the `true` picks of all four blocks ride one
+  lateral, a rows clause its own (`compile.ts#buildAggregates`, over
+  `relationLateral`, which `_count` now shares). `compile.ts#aggregateValue` is
+  the one cell source for `aggregate()` and the projection (the JSON half of
+  `agg.ts#aggValue` moved there). New plan kind `aggregate` (`decode.ts`); keys
+  in query order. Live: one reference per lateral
+  (`footprint.ts#relationEntries`), sharing the embed's scope beside it (B92).
+  Every existing SQL pin unchanged. Type cost: the four pseudo-field slots add
+  ~3K to reading any include result (56.0K → 59.0K); three alternative shapes
+  measured worse (spec § Type cost). `bench/types.ts` step "an include with
+  relation aggregates": 61.0K, ceiling 67K. Pins: `tests/type-tests.ts`
+  "Relation aggregates in the projection", `tests/unit/relation_agg_test.ts`
+  (SQL + decode on both transports, refusals, footprint, cache), e2e
+  `relation_agg_test.ts` (every block on both transports, rows clauses, an
+  update's returned row, a live refresh and a never-marking write).
+
+## Column references (requested 2026-09-25)
+
+### B99 — a filter cannot compare two columns (landed 2026-09-26, five stages)
+
+- **Seen:** asked for directly — Prisma's field references
+  (`prisma.product.fields.cost`) compare two columns of one row in `where`, and
+  cosmo's only spelling was `where.$sql`: no statement cache, a footprint
+  widened to every column, nothing typed or checked. The ask was to go past
+  Prisma, relations included.
+- **Spec:** `specs/column-refs.md` — `{ $ref: 'path' }` (the row, or through
+  to-one hops), `{ $outer: … }` (the row enclosing a relation filter or an
+  include), `{ $root: … }` (the top of the enclosing `where`) as plain-data
+  operands; comparison classes; update data; `_count` operands; `having`
+  references; order operands; five delivery stages with pins and a type budget.
+  Decided with the user: SQL's null rule by default, `nullsEqual: true` for
+  `is
+  [not] distinct from`; the key names `$ref` / `$outer` / `$root`.
+- **Found while specifying (fix inside stage 1, pinned):** level-3 extraction
+  (`footprint.ts#equalityValues`) reads `eq`'s value off the `where` object and
+  relies on `normalizeEq` failing for non-values — but the `uuid` branch
+  normalizes `String(value)`, so `{ eq: { $ref } }` on a uuid column would pin
+  the subscription to `"[object object]"` and it would miss every change. And
+  `whereReadsShadow` looks at keys only, so a reference to a translated prop
+  would leave i18n shadow membership narrowed while the level's rows depend on
+  the shadow table.
+- **Stage 1 built (2026-09-25, branch `column-refs`):** `$ref` in `where` — the
+  row and up to two to-one hops (nested scalar subqueries with each hop's
+  soft-delete and i18n lateral), every scalar family's identity, ordering,
+  string, `length` and `in`-a-list-column operators, the shorthand,
+  `nullsEqual`. Types: kits on the scalar operator sets, classes read off the
+  tag markers, `RefPath`; `Having` and `PrunedWhere` take none. Runtime:
+  `src/client/refs.ts` (resolver, classes, refusals), `src/client/ref-shape.ts`
+  (recognition, a leaf so footprint.ts can read it). Positions that take none
+  refuse by name: unique selectors, cursors, `having`, `_count` operands,
+  `isNull`, and ranges / geo / vector / tsvector / list-against-list until
+  stage 5. Both footprint fixes landed and are pinned (unit and live e2e: the
+  translation test fails with the shadow rule disabled). Pins:
+  `tests/unit/refs_test.ts`, the type-tests B99 section,
+  `tests/integration/refs_test.ts` (every result equal to hand-written SQL),
+  `bench:types` step "a where with references". Guide:
+  `docs/column-references.md`. Type cost: type-tests +3.3% instantiations; on
+  `bench:types` the hub's relation retargeting moved from "include the hub" into
+  "first query" (10.6K → 50.1K; the three query steps together +10.6%) —
+  ceilings reset with that reason (`bench/README.md`). A bare `Unwrap<EnumTag>`
+  never terminates (TS2589 through the conditional tail count), found and
+  guarded on the way; `Unwrap` itself is unchanged.
+- **Stage 2 built (2026-09-25, branch `column-refs-2`):** `$outer` / `$root` —
+  `Scope` carries `outer` / `root`, set by `where.ts#enclose` (`some` / `none` /
+  `every`, to-one filters, each polymorphic arm, the `_count` filter's `where`)
+  and by the to-many include and `_count` select laterals (the parent as
+  `$outer`, no `$root`); `refs.ts#baseOf` picks the base row and refuses a
+  missing one saying which rows exist. A nested write's `where` and a bulk
+  mutation's top have none (`$outer` in writes stays deferred). The to-many and
+  polymorphic hop refusals now point at `$outer`. The footprint needed nothing
+  new: `colRef` records in the region the reference sits in (an include's
+  `$outer` reads the parent's column for shape only — pinned), and the shadow
+  rule already reads references at any depth. Types: `RefArm` per key (the other
+  two keys blocked), `Into` / `EmbedScope`, `WhereIn<Model, S>` (exported) under
+  `Where`, scoped `LogicalOperator` / `ArrayRelationOperator` /
+  `RelationCountFilter`, `NestedManyRead<T, Parent>` through a scope parameter
+  on `FindOneQuery` / `OffsetFindManyQuery`, `CountSelect`'s `where`. Pins: unit
+  (every site, `$root` depth, translated `$outer`, the refusals, footprint
+  regions), type-tests stage 2 section, e2e (each position against hand-written
+  SQL; live: an `$outer` column write moves a row out of a relation filter and
+  re-shapes an include). Cost: stage 1 pins +2.1% under the scoped types, +3.9%
+  with the new pins; existing `bench:types` steps flat; new step "a where with
+  $outer / $root" 12.8K (ceiling 14K). Guide: `docs/column-references.md` "The
+  enclosing row".
+- **Stage 3 built (2026-09-25, branch `column-refs-3`):** a relation `_count`
+  filter's operands and shorthand resolve on the owner row (`countRelation`
+  hands the owner's scope, chain included, so `$outer` there is the owner's own
+  outer row); `having` resolves through a third site kind, `{ group }`
+  (`refs.ts#GroupRefs`): a `by` column, or `'_count._all'` / `'_count.<col>'` /
+  `'_sum.<col>'` / `'_avg.<col>'` / `'_min.<col>'` / `'_max.<col>'`, classed by
+  the aggregate agg.ts compiles; no hops, no `$outer` / `$root`, refusals naming
+  the group's vocabulary. Types: `GroupScope<Model, By>` recognized by `Kit`,
+  `AggPath`, `MinMaxKey`, the aggregate blocks on the group's numeric kit;
+  `RelationCountFilter` / `ArrayRelationOperator` gain the owner scope `O`.
+  **Found:** the client's groupBy narrowed `having` through a plain intersection
+  member whose reference paths depend on `Q['by']`; as a contextual type it
+  widened a reference's literal, `Q` fell back to its by-wide default, and a
+  non-`by` reference passed with the result type widened — now
+  `client.ts#HavingByCheck`, a conditional resolved after inference (both pins
+  fail on the old form). Pins: unit (operands, shorthand, nested owners, every
+  group path and refusal), type-tests stage 3 section, e2e (each against
+  hand-written SQL; live: a `_count` operand's column moves a row in). Cost:
+  stage 2 pins +0.7%; new `bench:types` step "a groupBy with having references"
+  19.5K (ceiling 21.5K; +1.7K on any groupBy from the kit and the check). Guide:
+  "Counts and groups".
+- **Stage 4 built (2026-09-25, branch `column-refs-4`):** references in `update`
+  data — replacements (uncast, so the assignment cast raises 22001 where a cast
+  constant truncates), numeric op operands, list `set` / `push` (an element or a
+  list, cast to the list's type for Postgres 13) / `remove` (an element);
+  `update`, `updateMany`, `upsert`'s update branch, nested and bare belongs-to
+  payloads, each reading its own row through its `UPDATE` alias. Translated
+  props read in an `UPDATE` through `context.ts#shadowRead` (the lateral's pick
+  as a correlated scalar — no FROM item can join the `UPDATE`'s row), wired by a
+  new `Scope.shadow` hook; a translated column written from a reference reads
+  `sel`'s copy in the shadow upsert. Creates, `$outer` / `$root` in data, and a
+  reference as an array element are refused by name; Json and `jsonb[]` keep the
+  keys as data. `createValidators` files a `type` issue on a reference in any
+  value or operand position. Types: `ColumnDataRef` / `DataRef` / `SolidPath`
+  (never-null paths for NOT NULL columns: required, monomorphic belongs-to hops
+  into models without soft delete) and `ListDataRefs` through
+  `ScalarListUpdate`'s new kit. **Found:** the first cut of `DataRef` (a
+  conditional on the paths) made every `update` compute its written columns'
+  path unions, constants included ("three more queries" 86.3K → 91.4K); an
+  object type literal with the paths inside defers them, and every existing
+  `bench:types` step is flat again. **Gap:** a translated column is typed like
+  any column, so a never-null path may reach one whose row has no translation —
+  Postgres's 23502 answers. Pins: unit (every position's SQL, translated read
+  and write, refusals, cache shape, validators), type-tests stage 4 section
+  (incl. result inference), e2e `tests/integration/refs_write_test.ts` against
+  hand-written SQL on Postgres 18 and 13. Cost: stage 3 pins +0.8%; new step "an
+  update with data references" 14.0K (ceiling 15.5K). Guide: "Writes";
+  validators and from-prisma pointers.
+- **Stage 5 built (2026-09-26, branch `column-refs-5`):** the structured
+  families and order operands. Lists against a list of their element class, cast
+  to the subject's array type with the typmod stripped (`varchar(n)[]` would
+  truncate the other side), `eq` / `neq` with `nullsEqual`; ranges against their
+  flavor, uncast, `containsElement` against the element class cast to the
+  subtype; geometry / geography against their family and SRID,
+  `dWithin.distance` against a number; vectors against their dimensions, an
+  undeclared side meeting any (`refs.ts#meets`, and `inputs.ts#VectorColumn` on
+  the types); a tsvector's `query` against text. None of them has a shorthand,
+  and `dWithin: { $ref }` is refused by name. `distanceFrom` / `rank` take
+  `$ref` of the order key's row (hops, no `$outer` / `$root` — an include's
+  order refuses them by name), in a groupBy the group's (`OrderByScalar`'s new
+  scope `S`, `GroupScope` under `OrderByGroupBy`); the cursor anchor recomputes
+  the operand on its own row; an operand naming a translated prop reads the
+  level's shadow (`levelReadsShadow`). **Found and fixed:** `distanceFrom` in a
+  groupBy never compiled, constants included — geo and vector `by` columns group
+  by their projected form; they now also group by the column when the order has
+  a distance (`agg.ts#rawGroupKeys`). **Found and filed:** B100. Pins: unit
+  (every family's SQL and refusals, order operands, cursor, groupBy, shadow
+  rule, footprint region, cache shape), type-tests stage 5 section (a local
+  `RefShop` model and the client), e2e
+  `tests/integration/refs_structured_test.ts` against hand-written SQL on
+  Postgres 18 and 13 (live: a range operand's column moves a row in). Cost:
+  stage 4 pins +1.1%; new step "a where with list references" 7.5K (ceiling
+  8.3K; the list kit is +1.7K on any list filter). Guide: "Lists, ranges,
+  PostGIS, vectors and search", "Order operands".
+
+### B100 — a FULL-identity update marked every live query reading a structured column (found and landed 2026-09-26)
+
+- **Seen:** building B99 stage 5. A live `booking.findMany` whose `where` reads
+  only `period` (a `tstzrange`), with `REPLICA IDENTITY FULL` on the table:
+  `update bookings set seat = seat + 1` marked the subscription and re-read it,
+  though `seat` is neither filtered nor projected. No wrong data, only a wasted
+  refresh per update.
+- **Why:** level 2 (`matcher.ts#valueChanged`) compared the two images through
+  `footprint.ts#normalizeEq`, which has a canonical form for the scalar families
+  only; every range, geometry, vector, list, json, bytes, interval or Opaque
+  column counted as changed on every update.
+- **Landed:** a change test of its own, `matcher.ts#sameImage`, over the decoded
+  carriers: text compares exactly in every family (the driver leaves numeric,
+  int8, ranges, geometry, vectors, intervals and opaque unparsed, and equal
+  output text is one value), numbers only in the number families, bytes byte by
+  byte, lists element by element, `jsonb` structurally (key order kept, numbers
+  doubtful — a JSON parse merges `1.0` and `1`, which `#>>` tells apart), a
+  parsed `json` never. Unknown carriers and differing kinds are changed. **Also
+  closed a real under-invalidation it found:** the old test merged numeric
+  values through `Number` (`'1.00000000000000001'` and `'1'` were "unchanged",
+  so a `gt` filter could go stale); numeric now compares by text. Pins: a
+  per-family unit test in `matcher_test.ts` (the old "'5' vs 5 is unchanged" pin
+  now reads differing carriers as doubt), and `refs_structured_test.ts`'s live
+  step asserts "never marked" again, on PG 18 and 13 (it fails without the fix).
+  Cost (`bench/live_bench.ts`, new `level 2` group): the structured row is ≈1.1
+  µs either way — now it actually drops the reader — and the scalar path halved
+  (≈890 → ≈430 ns), exact text being cheaper than `Number`/`BigInt` parsing.
+  Spec: `subscriptions.md` "Update", level 2.
+
+### B101 — level 2 compared a `Date` to the millisecond (found and landed 2026-09-26)
+
+- **Seen:** designing B100. The driver parses `timestamp` / `timestamptz` into a
+  JS `Date`, dropping microseconds; level 2 compared the two images'
+  `getTime()`. An update that moved a timestamp by less than a millisecond was
+  "verifiably unchanged", so a subscription filtering on it at sub-ms
+  granularity (`gt` a value between the two), or ordering by it with a tie at
+  the millisecond, was dropped though its result moved: under-invalidation.
+  Pre-existing (the old `normalizeEq` compare did the same).
+- **Landed:** level 2 compares the images' **wire text** wherever the transport
+  has it — exact in every family, and it also stops a JSON parse merging
+  `jsonb`'s `1.0` and `1`. An instance cosmo builds now streams with the fork's
+  `subscribe_raw` and the direct transport parses the text itself
+  (`wire.ts#parseChange`, through the instance's own `options.parsers`), so the
+  engine sees the same values as before; the relay's own matching now shares
+  that function instead of its private `parseRow`, and the app's `decodeTx`
+  keeps the frame text of an update. An update's two texts sit in a weak map
+  keyed by its old image (`matcher.ts#keepText`); level 2 reads them first and
+  falls back to B100's `sameImage` when there are none. No fork change was
+  needed. Left as it was, by design: a caller's own `Sql` (raw mode changes the
+  whole stream, their subscribers' included — its `Date`s still compare to the
+  millisecond) and self-write images, which are jsonb (their timestamps are
+  already full-precision strings; a `numeric` / `int8` there goes through a JSON
+  number, so a scale-only or beyond-double change can be missed by the fast
+  path. That only delays the refresh: the replicated copy still marks,
+  `subscription-selfwrite.md` "No suppression"). Pins: `matcher_test.ts` "level
+  2 compares the wire text a transport kept" (direct and relay decodes, a µs
+  apart, jsonb scale, null, TOAST; fails with the text read disabled) and a new
+  e2e, `precision_test.ts`: a `timestamptz` moved 100 µs back onto a `gt`
+  boundary on a FULL table leaves the result, and a write to another column
+  never marks it (with `subscribe_raw` off it never refreshed). Spec:
+  `subscriptions.md` "Wire text" and "Update", level 2.
+
+## Future-work sections, closed out (assessment 2026-09-25)
+
+The specs' "Future work" and "Out of scope / future work" sections, taken to a
+state each: built, closed with its reason in its spec, or parked behind a named
+reopen condition. Closed today: browser relay consumers (`relay.md` — cosmo is
+backend-only, so the authorization layer they need is not a relay feature),
+relay-side coalescing (`relay-matching.md` — closed on its numbers on 2026-09-16
+below, and now said so in the spec), cross-app share groups (folded into the
+relay-hosted cache: staggering apps saves no reads, sharing an answer does),
+relay-side membership for relation filters and aggregates (closed with the app
+side), and **suppressing exposure marks** — measured for the first time:
+`bench/sizes.ts` gained an "Exposure marks" section, and the frame an unexposed
+app drops is 97 bytes against an ordinary mark's 88, the same frame-count saving
+coalescing was closed on. Parked on a counter: a cross-app key-set union
+(`relay-membership.md`). Measuring it found the bench's `posts` relation reading
+to the relay as replica-identity drift — the fixture records the table FULL, the
+relation flagged one key column — so every mark in "Frames per transaction" had
+been a table-level floor; the relation now flags every column, and the figures
+moved only where row images carry the flags (tx mode 1,136 → 1,156 bytes). Stale
+text fixed on the way: `errors.md`'s future-work section held only a built item
+(B78), and `soft-delete.md` still waited on a typed error "TBD" in
+`mutations.md` — `NotFoundError` and `UniqueViolationError` answered it long
+ago.
+
+A second pass the same day swept the rest of the specs for softer deferral
+wording ("later", "own spec if wanted", "additive later"). Closed: the
+server-side replica wait (`read-replicas.md` — Postgres 19 does ship one,
+`WAIT FOR LSN`, probed on 19beta1; polling stays, because a wait holds a pool
+connection per waiter where the shared poll is one statement per replica per
+interval, and the floor is 13), trigram similarity (`full-text-search.md` —
+`docs/raw-sql.md` already spells `%` and `similarity()` through `$sql`). The
+programmatic migrate API was closed in that pass too and reopened the same day
+on review: the argument against it (a second public surface) was weaker than the
+case for it, so it was built as **B98**, below. Stale rows fixed in
+`subscription-index.md` (dynamic membership is built), `relay.md` (HA is no
+longer the supervisor's job) and `enums.md` (its Decisions row still said "cheap
+to add later"). And the README's Deno CLI spelling, which CI had never run, is
+now a step in the example job (`deno run -A npm:cosmo generate
+--check`, checked
+first on upstream Deno 2.9.7).
+
+What stays parked, each with its reopen condition in its spec: the warm mirror
+standby (`relay-ha.md`), a shared store and a relay-hosted cache, the snapshot
+refinement of admission and admitting replica reads (`read-cache.md`), and the
+key-set union. All four turn on a deployment's counters, not on anything this
+repo can measure.
+
+### B98 — a test suite had to shell out to migrate its scratch database (landed 2026-09-25)
+
+- **Seen:** `migrations.md`'s Decisions table called a programmatic API
+  "additive later", and `docs/testing.md` built its scratch database with
+  `execFileSync('npx', ['cosmo', 'migrate', '--url', url, '--no-pull'])`: a
+  subprocess, an exit code instead of a value, and `npx`, which is not how a
+  Deno or Bun suite runs anything. The functions existed, shaped for the CLI
+  (exit codes, printed lines, `CliError`).
+- **Fix:** the core now returns values — `applyMigrations` (`ApplyResult`:
+  applied files with statement counts and durations, the dry run's plan, the
+  missing ledger rows) and `readStatus` (the `Plan`) — and the CLI formats them,
+  so there is one runner. `src/cli/migrate/api.ts` wraps them as `migrate()` /
+  `migrationStatus()`, re-exported by `src/migrate.ts` and a `./migrate` package
+  export. Every refusal is a `MigrationError` (a `CliError`, so the CLI's output
+  is byte-identical); a failed statement's carries `file`, `statement`, `line`
+  and the driver error as `cause`, a lost ledger race `file` and `cause`.
+  Options, not `cosmo.json`; silent unless `log`; no `--repair` / `baseline` /
+  `new` and no pull hand-off.
+- **Pins:** `tests/integration/migrate_api_test.ts` (option checks before any
+  connection, status on an unmigrated database, dry run, the result and the log,
+  a failing statement's error fields and `42P01` cause with the file rolled
+  back, modified + out-of-order refused then `allowOutOfOrder`, a missing file
+  reported, a custom ledger, the defaults under the working directory).
+  `docs/check.ts` maps `cosmo/migrate`; `docs/migrations.md` "From code" and
+  `docs/testing.md`'s scratch database use it, type-checked. Spec:
+  `migrations.md` "Programmatic API".
+
+## Cache and spec leftovers (assessment 2026-09-25)
+
+The last deferrals phrased "later" / "for now" in the specs, after the two
+sweeps below. Closed with reasons, each in its spec: the adaptive membership cap
+(`subscription-membership.md` — the cap is a per-registration bound the relay's
+frames lean on, and a cap moving with the trie would make one query's precision
+depend on every other), `migrate`'s additive list (`migrations.md` — seeds are
+`cosmo seed`, `status`'s CI contract is its exit code), the metadata "later
+hardening pass" (`metadata.md` — `generate --check`, `$verify()` and the intake
+already cover what a type-level correlation would), and watch mode (`cli.md` —
+the runtimes' own watchers, once **B97** stopped `generate` from re-triggering
+them). Worth building: **B96**. Found on the way: the README's Deno CLI line did
+not run (below, with B97).
+
+### B97 — `generate` rewrote current outputs, so a watcher looped (landed 2026-09-25)
+
+- **Seen:** settling `cli.md`'s "no watch mode" by probing the runtimes' own
+  watchers on a copy of `examples/blog`.
+  `node --watch-path=src node_modules/cosmo/dist/cli/main.js generate` ran 8
+  times in 15 s with no edit: `generate` rewrote `cosmo.metadata.ts` / `.json`
+  with identical bytes on every run, the watch saw its own write, and restarted.
+  Watching the entry file alone worked, but misses a `pull` rewriting the base.
+  The same probe found the README's Deno spelling,
+  `deno run -A node_modules/cosmo/src/cli/main.ts`, failing on upstream Deno
+  2.9.7 with `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` (Deno does not strip
+  types under `node_modules`); CI never runs the CLI on Deno, only the example's
+  `deno task start`, which resolves `cosmo` to `dist/`.
+- **Fix:** `generate.ts#writeOut` leaves a file alone when it already reads the
+  rendered text. The README's Deno line is `deno run -A npm:cosmo …` (the
+  package's bin through the local `node_modules`, probed), and the CLI block
+  shows both watch spellings.
+- **Pins:** e2e `generate_test.ts` (a current module keeps its mtime, a stale
+  data file is rewritten, a second current run writes nothing). Probed after the
+  fix: 0 restarts idle and one run per save, on Node 26.5 and upstream Deno
+  2.9.7.
+
+### B96 — every query over a `CustomSql` column compiled fresh (landed 2026-09-25)
+
+- **Seen:** `statement-cache.md` deferred "an opt-in pure expression
+  declaration". Any query reaching a `CustomSql` column set `rec.bypass`, so it
+  compiled on every call: `bench/compile_bench.ts` puts a hit at 7.4 µs against
+  50–320 µs for the compile it replaces. The read cache caches such reads, but
+  compiled on each of them too. The cause was narrow: the builder received its
+  args as raw values, which reach the rendered statement as constants the cache
+  cannot re-bind. Found on the way: `custom-columns.md`'s own example,
+  `ST_GeomFromGeoJSON(${args.from})`, sent `[object Object]` (probed — the
+  driver stringifies a plain-object parameter that way, tagged or `unsafe`).
+- **Fix:** `pure: true` on an expression's config. The runtime
+  (`context.ts#expressionArgs`) then hands each arg over as a `param` recorded
+  at its path in the query — the `select` / `where` / `orderBy` call sites pass
+  `argsAt` — and does not set `bypass`. A plain-object arg binds as its JSON
+  text (a `{·}` value in `markerOf`, so one decision per shape). Non-record args
+  keep the raw value and bypass. Types: `CustomSqlResolver` is a union on
+  `pure`; its `pure: true` arm hands the builder `BoundArgs<Args>` (every arg a
+  `Fragment`), so computing from a value is a compile error. `createClient`
+  refuses a non-boolean `pure`.
+- **Pins:** unit `cache_test.ts` (hit with new values bound in text order under
+  shadow mode, presence as shape, the JSON text re-bound on a hit, an impure
+  expression bypassing, non-record args bypassing, an arg-requiring builder
+  without args storing nothing); unit `raw_test.ts` (`pure: 'yes'` refused);
+  type suite (the bound-arg type, a computed arg rejected, `pure` in the
+  registry and through inference); e2e `raw_test.ts` (a real `ST_Distance` from
+  a GeoJSON arg: results equal to hand-written SQL from two origins, the second
+  a cache hit, clean under `COSMO_SHADOW_CACHE=1`). Guide:
+  `docs/custom-columns.md` "Caching an expression"; specs: `custom-columns.md`
+  "Pure expressions", `statement-cache.md`.
+
+## Raw-SQL and contrib-type surface (assessment 2026-09-25)
+
+The "wait for demand" deferrals the type-and-query sweep below left out — the
+ones in `raw-sql.md`, `streaming-reads.md` and `extensible-scalars.md` — settled
+the same way. Closed with the spelling that covers each: `$sql` in the singular
+verbs' `UniqueWhere` (`UniqueWhere` is a plain value object because it is also
+the cursor anchor, the `connect` target and a delta's identity; `updateMany` /
+`deleteMany` with `where: { id, $sql }` is "this row, only if", and `ifVersion`
+the optimistic form), cursor pagination over `$raw` (the anchor read would
+re-run the source once per order key; a filtering source is `findMany`'s
+`where.$sql`, which has cursor mode), and the contrib-type families (`ltree` /
+`hstore` / `inet` operators are `where.$sql` — pinned in `scalars_test.ts` with
+`<@` and a `citext` `like`; `citext` stays `Opaque` because narrowing on it
+would need JavaScript to fold case exactly as the collation-dependent `lower()`
+does). Worth building: **B94** and **B95**.
+
+### B94 — `groupBy` could not compare two aggregates (landed 2026-09-25)
+
+- **Seen:** `raw-sql.md` deferred `$sql` in `having` and `groupBy.orderBy`. The
+  `having` blocks compare one aggregate of one column with a constant, so
+  `sum(a) > sum(b)`, `count(distinct …)`, an aggregate `filter` and ordering
+  groups by any of them had no spelling short of `$execute`, which drops the
+  typed result and the live form. Both compilers already had the machinery —
+  only `groupedOnly` refused the `$sql` key.
+- **Fix:** `having.$sql` compiles through `where.ts#rawFragments` (bare
+  builders, `{ expr, reads }`, arrays, inside `AND` / `OR` / `NOT`);
+  `orderBy.$sql` through `compile.ts#buildOrder`, so direction, `nulls` and
+  `reads` are checked as in findMany. Types: `Having` and `OrderByGroupBy` gain
+  the same `$sql` members `LogicalOperator` and `OrderBy` have. `col()` offers
+  every column; outside an aggregate the `by` rule is Postgres's to enforce
+  (42803). Live: a raw `having` records the table counted with every column, a
+  raw order inside the `'order'` neutral region.
+- **Pins:** type suite (mixed entries with `reads`, an unknown column and a
+  direction-less order rejected); unit `raw_test.ts` (the statement, a string
+  where the builder belongs, a bad direction, both live footprints); e2e
+  `raw_test.ts` (groups and order equal to the hand-written SQL, and a live
+  `groupBy` whose raw `having` lets a group in on a comment write). Guide:
+  `docs/raw-sql.md` "`$sql` in `groupBy`"; specs: `raw-sql.md`, `aggregates.md`.
+
+### B95 — `$raw` had no streaming form (landed 2026-09-25)
+
+- **Seen:** `streaming-reads.md` deferred `stream` on `$raw` ("a hand-written
+  source — wait for demand"). The case `where.$sql` cannot cover — a CTE, a
+  `union`, a window over the table — is exactly the one that tends to be an
+  export, and the only way to walk it chunk by chunk was the driver's own
+  cursor, undecoded and untyped.
+- **Fix:** `RawQuery` takes `StreamMode` (so `page` / `pageSize` are blocked
+  beside `stream`), and `$raw`'s return type discriminates on `stream` like
+  findMany's. `model-client.ts#rowStream` now takes the verb, the blocked keys
+  and the compile function, so findMany and `$raw` share one walk: chunked
+  decode, resolvers per chunk, one hook event, replica failover before the first
+  row, the transaction callback form.
+- **Pins:** type suite (`RowStream<{ id: number }>`, the array form unchanged,
+  `pageSize` and `subscribe` rejected, a view's `$raw` streams); e2e
+  `stream_test.ts` (row-for-row equal to the array form, resolver once per
+  chunk, `toSQL` parity, one `$raw` hook event, inside `$transaction`, the knob
+  and `page` / `pageSize` guards). Guides: `docs/raw-sql.md`,
+  `docs/streaming-reads.md`; specs: `raw-sql.md`, `streaming-reads.md`.
+
+## Type and query surface (assessment 2026-09-25)
+
+The specs' "waits for demand" deferrals, settled item by item. Closed with the
+spelling that already covers each: multiranges (`pull` emits
+`Opaque<'int4multirange'>`; `where.$sql` for `&&`), range bound filters (the
+positional operators express them, bound-inclusivity-aware — probed: for
+`(12:00, …]`, `lower(x) > '12:00'` is false where `&> '(12:00,)'` is true),
+range functions (`CustomSql`), range arrays (`Opaque`), aggregates inside
+includes (Prisma has only relation `_count`, which cosmo has; `groupBy` on the
+child), argless `CustomSql` aggregation (a generated column), enum comparisons
+and read-only transaction typing (rejected on grounds that still hold). Worth
+building: **B91** (`Decimal` update ops) and **B92** (`include` + `_count`
+membership). Found on the way: **B90**, and its follow-up **B93** (landed the
+same day). The closures landed in the specs themselves (each deferral now says
+_closed 2026-09-25_ and what covers it); `ranges.md` gained a "Bound filters"
+table, probed on Postgres and pinned in `read_test.ts`.
+
+### B90 — a fragment that reads another table left live queries stale (landed 2026-09-25)
+
+- **Seen:** settling "aggregates inside includes", whose natural alternative is
+  a `CustomSql` subquery. The footprint records a `CustomSql` column's own table
+  with `columns: 'all'` (and `$sql` the scope's table) but nothing past the
+  fragment text, so a table a fragment reads through a subquery was never
+  registered — the "never under-invalidate" invariant broken silently. The
+  guides said a fragment "sees the model's own columns" without saying it must
+  not read other tables.
+- **Reproduced:** a scratch e2e with `place.nameLength` =
+  `(select count(*)::int from comments)`: live query showed 3, a comment insert
+  never refreshed it, a fresh read said 4. The read cache registers the same
+  footprint, so it held the stale value too.
+- **Fix:** a fragment names what it reads, by model key — `reads` on a
+  `CustomSql` expression (typed `keyof M & string` through `CustomEntry`'s new
+  `Keys` parameter; `CustomSqlResolver`'s `Keys` defaults to `never` so an
+  annotated resolver stays assignable; checked at `createClient`),
+  `{ expr, reads }` entries in `where.$sql` (`RawPredicate<Model>`), and `reads`
+  on `orderBy.$sql` entries (both checked at compile). Each named model's table
+  joins the footprint as one more scope reading every column, in the fragment's
+  region (`context.ts#recordReads`). Default unchanged: without `reads` a
+  fragment is held to its documented own-table contract — watching every table
+  by default would refresh on every write for the common case.
+- **Pins:** unit (`tests/unit/raw_test.ts`) — the footprint gains the table in
+  the right region for a predicate, an order expression (single key and list)
+  and a projected/filtered `CustomSql` column; bare builders name nothing;
+  malformed entries and unknown keys refused before any builder runs;
+  `createClient` refusals. E2e (`tests/integration/raw_test.ts`) — a `$sql`
+  `exists` over `comments` and a `CustomSql` count of `comments`, each refreshed
+  by a comment written through the client (self-write marks route through the
+  same registrations); both fail with `reads` removed. Type suite — `reads`
+  typed to model keys (a table name rejected), the unkeyed resolver's `never`,
+  `{ expr }` without `reads` rejected. Guides: `docs/raw-sql.md`,
+  `docs/custom-columns.md` "Reading other tables"; specs: both.
+
+### B91 — `Decimal` columns had no update ops (landed 2026-09-25)
+
+- **Seen:** `scalars.md` deferred a `Decimal` `increment` because "exact string
+  arithmetic" was out of the type layer's reach. Probed: `bigint` accepted
+  `{ increment: 1n }` while `Decimal` refused `{ increment: '1.50' }`
+  (`'{ increment: string; }' is not assignable to type 'string'`) — yet
+  `payload.ts#isOpObject` already treated the `decimal` family as numeric, the
+  validator checked its operands as decimal strings, and the e2e had run
+  `amount: { multiply: '2' }` through a loosely typed client all along. No
+  arithmetic was ever the type layer's: the compiler emits `col + $1::numeric`.
+- **Fix:** one branch in `UpdatePayload` keyed on `DecimalTag` (the carrier is
+  the same `string` a text column has, so the value type cannot decide):
+  `X | { increment / decrement / multiply / divide?: string }`.
+- **Pins:** type suite — string operands accepted, a number operand and a text
+  column's `increment` rejected, a `Nullable<Decimal>` keeping `null`, an
+  unknown op rejected. E2e (`mutation_test.ts`) — `199.000` plus `'0.1'` twice
+  is exactly `'199.200'`. Guide: `docs/from-prisma.md` "Update payloads"; specs:
+  `mutation-payloads.md`, `scalars.md`.
+
+### B92 — an include plus its own `_count` floored the child table (landed 2026-09-25)
+
+- **Seen:** `subscription-membership.md`'s single-scope rule, whose Decisions
+  row deferred "the shared-parent proof for `include + _count` until data
+  demands". The shape — the latest few children and their total — is among the
+  commonest list queries, and two scopes on the child table dropped it to the
+  floor: every child write anywhere refreshed every such subscription. Pinned as
+  such in `membership_test.ts` ("a table read by two scopes").
+- **Proof:** the embed and a **projected** `_count` read the child table through
+  the same join from the same parent rows, so a child outside those parents'
+  keys is in neither; the membership conjunct and a root pin's propagation bound
+  both. Their own `where`s bound only themselves, so both drop. Not shared: a
+  `_count` in `where` / `orderBy` (reads every candidate row's children), a
+  through relation (join rows the proof has not covered), polymorphic arms.
+- **Fix:** `footprint.ts#sharesEmbedScope` (direct `hasMany`); a projected
+  `_count` of a relation the same level embeds compiles with
+  `relationJoin(…, countScope: false)` — its columns still join the read set —
+  and `extractLiveEquality` counts the pair as one reference carrying only the
+  propagated join key.
+- **Pins:** unit (`footprint_test.ts`) — the old floor pin now expects the join
+  key only (both `where`s dropped), `_count: true` beside the embed shares, a
+  through embed + count stays at the floor; scopes: projected `_count` 1, lone
+  `_count` 1, `_count` filter 2, `_count` order 2, through 2. E2e
+  (`membership_test.ts`) — include + `_count` silent on a child of an outside
+  parent and refreshing embed and count together on an in-set child; the floor
+  role moved to a `_count` filter, which still refreshes. The silence assertion
+  fails with the source change reverted. `live_test.ts` "include precision" had
+  pinned the floor the same way (a pinned root's include + `_count` refreshed by
+  another author's article); it now expects silence there and a refresh on the
+  root's own. Spec: `subscription-membership.md` "Include plus its `_count`";
+  guide: `docs/live-queries.md` "What triggers a refresh".
+
+### B93 — a `CustomSql` fragment cannot name its own row inside a subquery (landed 2026-09-25)
+
+- **Seen:** writing B90's guide example. An expression names its own columns
+  unqualified and cannot know the alias cosmo gives its table, so in a
+  correlated subquery (`select count(*) from comments where post_id = id`) the
+  outer `id` resolves to `comments.id`. Correlation worked only through a column
+  the inner table does not share. `$sql` did not have the problem: its `col()`
+  qualifies.
+- **Fix:** the expression's third argument is `col`, `$sql`'s helper over the
+  same scope (`context.ts#colRef`: qualified to the use site's alias,
+  i18n-routed). Additive: two-argument expressions are unchanged, and the read
+  set is too (using the expression already widened its table to every column).
+  Typed through a third `CustomSqlResolver` parameter, `Props` (default `never`,
+  like `Keys`), which the registry fills with the model's new
+  `RawColumnProp<Model>` (what `RawColumnRef` now spells its prop as). The filed
+  candidate was "type it like `RawColumnRef<Model>`" — a `Model` parameter
+  measured covariant through that conditional, and the unannotated
+  `CustomSqlResolver` no longer assigned to the registry's slot (the type
+  suite's `ccConfig`); a plain props union measures cleanly.
+- **Pins:** unit (`tests/unit/raw_test.ts`) — `col('id')` renders `"t0"` in
+  projection and predicate, and an included model's own alias when selected
+  through `post.author`. E2e (`tests/integration/raw_test.ts`) — the fixture's
+  `place.distance` now counts the owner's bookings through `col('userId')`
+  (bookings share `user_id`); projection, predicate and order return Berlin 2,
+  Paris 0, and the unqualified spelling returns 2 for both. Type suite — `col`
+  typed to the model's columns (unknown prop and CustomSql prop rejected),
+  unannotated `col` has no props, an explicitly-propped resolver assigns to the
+  slot. Guide: `docs/custom-columns.md` "Reading other tables"; spec:
+  `specs/custom-columns.md`.
+
+### B89 — a relay-matching exposure-mark step flaked on Node (landed 2026-09-24)
+
+- **Seen:** the Node suite during B88's gate (PG 18, 2026-09-24), 1132/1134:
+  `a child write during the statement rides an exposure mark` failed with
+  `the refresh was covered by exposure marks, not by luck`
+  (`tests/integration/relay_match_test.ts:460`). The file alone passed 5/5 on
+  Node right after; the step uses no read cache. A test bug, not a runtime one.
+- **Cause, reproduced:** the step held the exposure window open with a
+  `pg_sleep(0.4)` inside the refresh and aimed the child write into it with a
+  `sleep(250)` measured from the root update. A write that lands after the
+  statement returns is matched against the key set the refresh produced — an
+  ordinary membership mark — so the rerun still shows the rename and the stale
+  assertion still passes, but `exposed` never moves. Sweeping that gap on Deno:
+  250 and 380 ms 3/3 green, 450 and 550 ms 3/3 failing with exactly the CI
+  message. A timer or round trip delayed ~200 ms under full-suite load is the
+  same failure.
+- **Fix:** a latch instead of the clock. The armed `nameLength` expression waits
+  on `pg_advisory_xact_lock_shared(8989)`; the test holds the exclusive lock on
+  a reserved connection, waits until `pg_locks` shows the refresh waiting (a
+  statement past its snapshot), commits the child write, **waits for the
+  exposure mark itself**, and only then unlocks — so the relay provably still
+  holds the empty key set when it matches the write. No sleeps remain in the
+  race. With a delay injected between park and write: 0, 600 and 1,500 ms each
+  3/3 green (600 ms failed every time before). Node: the file 5/5, then the full
+  suite.
+
+## Read-cache future work (assessment 2026-09-24)
+
+`specs/read-cache.md`'s future work, taken item by item. The relay-hosted cache
+is parked on evidence with its admission rule written down (the relay is the one
+place marks are produced, so the in-process register-then-read rule carries over
+with no LSN stamps — which also makes it the home a shared store would have);
+stale-while-revalidate and negative caching are closed with reasons; the
+snapshot refinement and replica admission are parked on the counters that would
+reopen them. One item was worth building:
+
+### B88 — one model could crowd every other out of the read cache (landed 2026-09-24)
+
+- **Seen:** the spec's own future work — `maxBytes` bounds the store, and LRU
+  orders by recency, not cost, so a model whose answers are large and rarely
+  re-read pushes out a small one that is hit constantly. It had been parked on
+  "a policy for what happens when one model's share is free and another's is
+  full".
+- **Fix:** a per-model `maxBytes` that is a **ceiling, not a reservation** — no
+  share is set aside, so there is nothing to borrow and no policy to write. A
+  model over its ceiling evicts its own least recently used entries and only
+  those; the store-wide bounds still apply on top; a result over its model's
+  ceiling is refused as `oversized`. Each capped model keeps its own LRU order
+  beside the store's (`src/client/read-cache.ts`, `Bucket`), so the victim is
+  found without a scan and an uncapped model pays nothing. `model-client.ts`
+  passes the model key into `ReadCache.read`.
+- **Pins:** unit (`tests/unit/read_cache_test.ts`) — resolution (ceiling taken,
+  `true`/`0`/a disabled model set none, malformed refused), a model evicting its
+  own oldest and never an older entry of another model, an entry over its
+  model's ceiling refused while the store had room, the share freed by a mark,
+  `clear()` and expiry. E2e (`tests/integration/read_cache_test.ts`) — `user`
+  under a 256-byte ceiling: its reads run every time and count as `oversized`
+  while `article` beside it keeps hitting. Spec: "Bounds", the Decisions row,
+  future work; guide: `docs/read-cache.md` "How much memory it may use".
+
+## Found cutting v0.10.1 (2026-09-24)
+
+### B87 — a starting same-role relay was warned about as "another database role" (found as a flaky `relay_ha_preference_test.ts` step; landed 2026-09-24)
+
+- **Seen:** the Node suite during B86's gate (PG 18, 2026-09-24), 1127/1129:
+  `a relay under another database role is seen, never preferred` failed with
+  `assertion failed: once per peer, not once per poll: 2`
+  (`tests/integration/relay_ha_preference_test.ts:622`). The file alone passed
+  3/3 right after.
+- **Cause, measured:** Postgres shows a new session's `application_name` before
+  its first `state_change` — a tight connect loop watched by a same-role poller
+  saw 74 of 1,165 samples with the name and a null `state_change` (18.6; 13.23
+  the same), and on 18 some with no `usesysid` either. `summarizePeers` took a
+  null age to mean "another role", so a set member whose poll caught a newly
+  started relay's only session mid-startup logged the another-role warning about
+  it — once per peer, so for good. In the test, the relay so named (the
+  preferred standby, started in an earlier step) was later the leader, and the
+  outsider's correct line made two. A scratch harness restarting a relay beside
+  a polling three-relay set drew the false warning on **2/40 and 3/120** starts.
+  Not only a log line: for that poll the peer's `readable` in `/health` and
+  `/metrics` was false too.
+- **Fix:** the poll reports, per session, the server's own `pg_stat_activity`
+  permission rule applied to the session's role —
+  `pg_has_role(usesysid, 'USAGE') or pg_has_role('pg_read_all_stats', 'USAGE')`
+  — and a peer is unreadable only when every session has no age **and** that
+  rule says `false`; `null` (role not known yet) is a peer still starting,
+  readable and not yet fresh. Freshness is unchanged: it still needs an age.
+  _Probed_ on 13.23 and 18.6: another role's sessions are always `false`, a
+  starting same-role session `true` or (18) `null`, never `false`; a session
+  whose role was dropped under it answers `false`, not an error. The harness
+  drew **0/400** starts with the fix. Unit pins in
+  `tests/unit/relay_preference_test.ts` (a starting session, an unknown role);
+  `specs/relay-ha.md` gained the probe. A NOINHERIT member of
+  `pg_read_all_stats` on 13/14 (where the server checked membership, not
+  privileges) still reads as readable through its sessions' ages — only its
+  startup window could warn.
+
+### B86 — on a fresh database, `migrate` pulls before the tenant-key identities exist (landed 2026-09-24)
+
+- **What a user hits:** following `examples/tasks/README.md` from scratch,
+  `pnpm run migrate` ends by calling `src/cosmo.metadata.json` stale ("re-run
+  cosmo generate") and leaves `src/models.base.ts` and
+  `src/models.base.meta.json` modified: `labels` and `tasks` lose their
+  `labelsCosmoRi` / `tasksCosmoRi` `Unique` tag (the `(id, workspace_id)` index)
+  and the cache records `replicaIdentity: "default"` for both. Following the
+  message's advice, or the README's next line (`pnpm run generate`), bakes that
+  into the artifact; the `setup` after it creates the indexes, and nothing pulls
+  again. Reproduced on v0.10.1 against Postgres 18, on a fresh database with the
+  committed example unmodified; the same `afterMigrate` shipped in v0.10.0, so
+  it is not new.
+- **Why:** the identity indexes are not in `migrations/` — `subscription-setup`
+  creates them from `subscription.tenantKey`. `afterMigrate` (`src/cli/main.ts`)
+  runs `pull` first, then `subscriptionSetup` **without** `tenantKey`
+  (publication reconciliation only), then `generate --check`. On a database that
+  has been set up once the indexes already exist and the pull reads them, so
+  only the first migrate on a fresh database (or a migration that adds a
+  tenant-scoped table) sees the gap. The verdict is literally true — the
+  database does not match the artifact yet — but it names the wrong remedy.
+- **What it costs:** runtime matching reads only `replicaIdentity === 'full'`
+  (`src/client/matcher.ts:65`), so an `index:` → `default` flip changes no
+  routing. The loss is the compound unique in the type layer (a
+  `{ id, workspaceId }` `UniqueWhere` disappears), a dirty tree after a
+  documented command, and a message that sends the user to the wrong fix.
+  Unmeasured: whether `$verify()` reports the extra index against such an
+  artifact.
+- **Candidate fixes**, not yet weighed against `specs/migrations.md` step 8: (a)
+  reorder `afterMigrate` to reconcile first and pass the configured `tenantKey`,
+  then pull, then check — but that makes `migrate` create indexes and change
+  replica identities, which needs the elevated privileges the README says
+  `setup` needs and `migrate` so far does not; (b) keep the order and have the
+  stale verdict say when the only difference is identities `subscription-setup`
+  provisions ("run `cosmo subscription-setup`, then `cosmo pull`"); (c) at least
+  fix the README order to migrate → setup → pull → generate. (b) + (c) are the
+  cheap, privilege-neutral pair.
+- **Landed as (b) + (c).** `afterMigrate` asks, after the pull and the
+  publication reconcile, which tables `subscription-setup --tenant-key` would
+  still change (`subscription.ts#pendingTenantKey`, the same per-table decision
+  `provisionTenantKey` now reads through `tenantKeySkip`). When any would, it
+  skips `generate --check` and prints one line naming them
+  (`public.labels, public.tasks` in the tasks example) and the order that closes
+  the gap: `subscription-setup`, then `pull` and `generate`. Skipping, not
+  annotating: a "stale — re-run generate" verdict beside a line saying the
+  opposite is two instructions, and the verdict on an unprovisioned schema
+  carries nothing the check after `pull` will not. The pull itself still runs
+  (step 8's contract, and it is the database's truth); the example README now
+  runs migrate → setup → pull → generate. (a) stays out: provisioning is
+  `subscription-setup`'s operator step. Verified on the tasks example from this
+  checkout on a fresh PG 18 database — the message names `labels` and `tasks`,
+  and after setup → pull the tree is clean and `generate --check` reads current.
+  The e2e step fails without the fix. The `$verify()` question answers itself:
+  `src/client/verify.ts` compares relations, columns and types, never indexes.
+
+## The Postgres version sweep (assessment 2026-09-23)
+
+`specs/subscriptions.md:633` and `specs/read-replicas.md:55` both say cosmo
+supports **Postgres 13 or newer**, and CI has only ever run **16**. This lens
+runs the whole e2e suite against every major in that claim, on the same
+`postgis/postgis` images CI uses (`tests/` unmodified, one container per major:
+13→5443, 14→5444, 15→5445, 17→5447, 18→5448).
+
+Results are recorded in `plans/implementation-state.md`. Nothing in `src/` reads
+`server_version` — cosmo compiles one dialect and assumes one replication
+behaviour — so every difference below is a behaviour the code never asks about.
+(Since B82 one catalog column is read where present:
+`pg_publication.pubgencols`, 18's.)
+
+### B82 — on Postgres 18, `subscription-setup --full` makes a generated-column table unwritable (landed 2026-09-23)
+
+- **What a user hits:** every `UPDATE` and `DELETE` on the table is refused,
+  with `cannot update table "videos"` /
+  `DETAIL: Replica identity must not contain unpublished generated columns.`
+  Reads and inserts still work, so the table looks half-broken. Both halves are
+  things cosmo itself recommends and provides: a **stored generated column**
+  (`Generated<T>`, B52 — and the canonical case is a generated `tsvector` search
+  column, which the e2e fixture's `videos` table has) and
+  **`REPLICA
+  IDENTITY FULL`**, which `cosmo subscription-setup --full` sets
+  (`src/cli/subscription.ts:45`) and which `specs/subscriptions.md` wants for
+  precise update routing. It is not a cosmo error — the database refuses the
+  write outright — so no cosmo message names the cause.
+- **Why 18:** Postgres 18 added the publication option
+  `publish_generated_columns`, defaulting to `none`, and refuses a write whose
+  replica identity contains a column the publication does not publish. `FULL`
+  means "every column", so it contains the generated one. Measured: PG 17 takes
+  the identical schema and `UPDATE`s it fine.
+- **Trigger is exactly FULL.** `REPLICA IDENTITY DEFAULT` (the PK) and
+  `REPLICA IDENTITY USING INDEX` over ordinary columns both keep working on 18 —
+  probed all three. So `--tenant-key`'s `USING INDEX` path is unaffected unless
+  the indexed column is itself generated.
+- **Where:** `src/cli/subscription.ts:45` (the `--full` ALTER) and `:82`/`:111`
+  (`CREATE PUBLICATION`). Nothing reads `server_version`.
+- **Fix, and it has two halves, because `stored` and `virtual` do not behave
+  alike.** For a **stored** column: create/alter the publication
+  `WITH (publish_generated_columns = stored)`, verified to restore both `UPDATE`
+  and `DELETE`. It **must** be version-gated — PG 17 answers
+  `unrecognized publication parameter: "publish_generated_columns"`. For a
+  **virtual** column (`attgenerated = 'v'`, Postgres 18's new kind) there is
+  **no publication option that helps**: the only valid values are `none` and
+  `stored` (`DETAIL: Valid values are "none" and "stored"`), a virtual column is
+  never published, and `FULL` therefore always contains something unpublished.
+  Probed: `stored` leaves the virtual case still refusing every `UPDATE`. The
+  only remedy there is to **not use `FULL` on that table** — `DEFAULT` and
+  `USING INDEX` both keep working — so `--full` has to skip such tables and say
+  why, which is a real loss of routing precision `specs/subscriptions.md` should
+  record rather than paper over.
+- **Sharper than it looks, because 18 also changed the default.** Under Postgres
+  18, `GENERATED ALWAYS AS (expr)` with neither keyword is **VIRTUAL** (probed:
+  `attgenerated = 'v'`); every earlier major required `STORED` and rejected the
+  bare form. So a table written fresh against 18 lands in the unfixable half by
+  default, not the fixable one.
+- **Worth pinning as part of the fix:** whether the now-published stored columns
+  reach the matcher and the relay's canonicalization as an ordinary column
+  family, since the old image gains columns it never carried before. cosmo
+  re-reads rather than trusting the payload, so the expected answer is "more
+  columns, no behaviour change" — a claim to pin, not to assume.
+- **Contract:** `specs/subscriptions.md` "Live queries need Postgres 13 or
+  newer" is the claim this breaks; `specs/generated-columns.md` "Non-goals"
+  still reads "Postgres 16 has none; when it gains them the tag needs no
+  change", which is true of the _tag_ and false of the _publication_.
+- **Decided: keep 13+.** Requiring 18 was weighed and declined (2026-09-23): it
+  would have saved one version gate and nothing else — the virtual half is
+  18-only whatever the floor — and 13–17 pass the suite unchanged.
+- **Landed, the gate is the catalog, not a version number.** The publication row
+  is read as `to_jsonb(p) ->> 'pubgencols'`, which is null on a server without
+  the column, so one query serves every major and CI on one major covers every
+  branch. `'n'` →
+  `ALTER PUBLICATION … SET
+  (publish_generated_columns = stored)`, logged, on
+  every path that keeps a publication (created, reconciled table list, existing
+  `FOR ALL TABLES`, and `--all-tables` over an existing one). `CREATE` stays one
+  form for every server; the option follows it.
+- **Landed, `--full` skips what it would lock** (`fullBlocker`): a table with a
+  virtual generated column, or with a stored one that **another** publication
+  (updates or deletes published, `pubgencols = 'n'`) covers — directly or
+  through a partition ancestor, probed both ways since
+  `publish_via_partition_root` changes which relid `pg_get_publication_tables`
+  reports. Each skip names the columns or the publications. The e2e also pins
+  the refusal itself (FULL set by hand →
+  `Replica identity must not contain unpublished generated columns`), so a
+  Postgres that lifts the rule shows up as a failing assertion.
+- **The pin found an older bug, and it is the bigger one.** The relay step added
+  for "more columns, no behaviour change" passed on 18 and **failed on 13 and
+  17**: `matchChange`'s level-2 `changed` set was built from the columns the
+  relation streams, so a registration reading a column the stream never carries
+  — every generated column before 18 — was dropped by an update that moved only
+  its inputs. A live query selecting `search` did not refresh when `meta`
+  changed; the same hole reached `countNeutral` and `keyedRow`, so an ordering
+  or count over such a column could be "proved" unmoved. Fixed by one rule in
+  `touches`: a column the row does not carry counts as changed (self-write rows
+  are whole table rows, so they are unaffected). Pinned in
+  `tests/unit/matcher_test.ts` (read, count and placement sets) and by the relay
+  step on every major. `bench/live_bench.ts` is unchanged (route + match at
+  1K/10K registrations, update matching).
+- **CI** now runs the e2e jobs and the example on `postgis/postgis:18-3.6`
+  (trixie: no bullseye-security workaround); B83 keeps the matrix.
+- **Moving the gate to 18 uncovered one line of `live.ts`** — the transaction
+  loop's `catch`, reached only when a streamed transaction aborts. Every test
+  passed; the gate did not. `live_test.ts`'s top-level-abort step ran
+  `BEGIN; INSERT …; ROLLBACK` as one script and asserted only silence, which
+  holds whether or not anything streamed — and on 18 the abort never reached the
+  iterator (the likely reading, not proved: decoded after its ROLLBACK, the
+  transaction is skipped rather than streamed). The step now holds the
+  transaction open until `pg_stat_replication_slots` shows it streamed, then
+  rolls back: the abort path provably runs (13 streams nothing, proto v1, and
+  waits for nothing). A test that passes vacuously on one major is what B83's
+  matrix is for.
+
+### B83 — the version claim is documented but CI proves one major of six (landed 2026-09-24)
+
+- **What a user hits:** nothing directly; this is the reason B82 shipped. The
+  supported range is 13–18 (six majors) and CI proved one of them — since B82,
+  **18** (it was 16), the major with the extra publication rule.
+- **Landed:** `.github/workflows/pg-matrix.yml`, the Deno e2e suite (no coverage
+  gate — coverage is a property of the source, measured on 18) on
+  `postgis/postgis:{13,14,15,16,17}-3.5`, `fail-fast: false`. Not per push: it
+  runs weekly (Mondays 04:17 UTC), on every `v*` tag, by hand
+  (`workflow_dispatch`), and on pushes to `main` that touch what differs between
+  majors — the catalog reads (`introspect.ts`, `pgtypes.ts`, `verify.ts`), the
+  replication stream and its consumers (`subscription.ts`, `relay.ts`,
+  `src/relay/`, `matcher.ts`, `wire.ts`, `transport.ts`), `fixture.sql`, the
+  driver pin (`package.json`, `pnpm-lock.yaml`) and the matrix's own files. The
+  path list is a judgement, not a proof — the weekly run and the tag run are
+  what guarantee a regression is seen before a release.
+- **One start script for every major:** `.github/start-postgres.sh <tag>`
+  replaces the two inline copies in `ci.yml` (the example job keeps its own: it
+  needs no pgvector). It reads `VERSION_CODENAME` and drops `bullseye-security`
+  only on bullseye (13–17), then installs `postgresql-<major>-pgvector` and
+  restarts. `PG_NAME` / `PG_PORT` run it beside the local container. actionlint
+  and shellcheck clean.
+- **Verified before the push**, through the script, one major at a time on port
+  5460: 13.21, 14.18, 15.13, 16.9, 17.5 — each **574 passed, 0 failed** (~6 min
+  each). The `-3.5` images ship older patch releases than the `-3.4` ones the
+  2026-09-23 sweep used (14.18 vs 14.24): the matrix proves whatever patch the
+  image carries, which is the floor a user is likelier to run anyway.
+
+### B84 — `migrate`'s `generate --check` calls a current artifact stale (landed 2026-09-23)
+
+- **What a user hits:** on a fresh database, `cosmo migrate` in `examples/blog`
+  prints
+  `cosmo generate --check: …/src/cosmo.metadata.json is stale — re-run cosmo generate`
+  after its `pull`, while a standalone `cosmo generate --check` straight after
+  reports `…/src/cosmo.metadata.ts is current`, and `pull` reproduces the
+  committed files byte for byte. The verdict is printed, never an exit code, so
+  nothing fails — but it tells the user to regenerate a file that is fine.
+- **Repro (found 2026-09-23 while checking B82's example job on 18; the same on
+  16, so not a version difference):** `createdb` a scratch database, then in
+  `examples/blog`: `DATABASE_URL=… deno run -A ../../src/cli/main.ts migrate`.
+- **Where:** `src/cli/main.ts#afterMigrate` → `generate({ check: true })`. Both
+  call sites pass the same `importSource` ('cosmo') and paths; the difference is
+  elsewhere — the in-process `pull` just before, or which file the check
+  compares first. Not investigated further.
+- **Landed, it was the publication.** B48 made the artifact record
+  `cosmo.json#publication`, and wired it into the `generate` command only;
+  `afterMigrate`'s check derived without it, so its JSON lacked the one member
+  the committed artifact has, and the JSON is the first file compared — hence
+  the `.json` in the message. The hand-off now passes the same `publication` it
+  already reads for the reconcile. The e2e pinned only the "stale" verdict (no
+  artifact yet); `migrate_test.ts` now pins "current" too — generate with a
+  publication configured, apply a data-only migration — and fails without the
+  fix.
+
+### B85 — a partition could wedge a relay HA set (found as a flaky `relay_ha_test.ts` step; landed 2026-09-24)
+
+- **What a user hits:** after a network partition long enough to trip
+  `stallTimeoutMs`, the relay can come back **holding the slot with a stream it
+  does not serve from**: its core is a standby (apps get `503 not leader`), the
+  supervisor thinks it leads (so it logs nothing), and every other relay sees
+  the slot held. The set stays wedged until the process restarts. In CI it was
+  "a leader that cannot even ask demotes on the stall timeout" failing with
+  `timed out waiting: e re-acquires the slot` — 2 of 4 full runs on 2026-09-23,
+  then 1 in 13 runs the next day, never alone.
+- **Cause:** `Supervisor.schedule()` guarded a _pending_ timer, not a _running_
+  poll. The stall timer's demotion lands while the leader's poll hangs on the
+  partitioned database (cancelled only after `max(2 s, interval × 3)`), and
+  `demote()` → `schedule()` started a second loop beside it; when the hung poll
+  finished it rescheduled too. From then on two standby loops polled; on
+  recovery both attempted, the winner's subscribe promoted the relay, and the
+  loser's `55006` (the winner's own walsender) ran the catch's
+  `relay.demote('acquisition failed')` — while the winner assigned its stream.
+  Found by a diagnostic in the step (slot held by a walsender carrying the
+  relay's own instance id, confirmed position still advancing, no log line for
+  45 s), then reproduced in a harness looping just that scenario with a jittered
+  resume: wedged within 4–12 iterations, and a counter showed two concurrent
+  ticks in **every** iteration.
+- **Landed:** `PollLoop` (`src/cli/relay.ts`) owns the cadence — a pending timer
+  or the poll it started, never both, never two; `schedule()` while a poll runs
+  does nothing, `reset()` replaces only a pending poll (the step-down hold is
+  read when the running poll reschedules), `stop()` is shutdown. The harness ran
+  80 and 60 iterations clean after it. Pinned in `tests/unit/relay_test.ts`
+  without Postgres or timing luck (a reset mid-poll must start nothing; fails
+  without the guard), and recorded in `specs/relay-ha.md` (Acquisition, and a
+  decisions row).
+
+## Three lenses in one pass (assessment 2026-09-18)
+
+B50–B57 emptied the list on 2026-09-17, so three lenses ran together the next
+day, each aimed at an axis every earlier round held constant:
+
+1. **Schema drift while the app runs** — nothing had ever changed a table under
+   a live client. Filed **B58–B63**; all six landed 2026-09-18/19, with B79 (the
+   driver half of B63).
+2. **The wrong-input sweep** — ~330 deliberately wrong inputs through every CLI
+   command and client surface, judged by the message a user gets. Filed
+   **B64–B72**.
+3. **A large schema** — 200 tables, 2,500 columns, 300 foreign keys, measured at
+   50 / 100 / 200. Filed **B73–B77**.
+
+What the three proved _holds_ is in `plans/implementation-state.md`; it is worth
+as much as what they found, and most of it was a live suspicion when they
+started. Each item below names the probe that produced its numbers.
+
+### B58 — a failing read on a cached model is an unhandled rejection (landed 2026-09-18, `c36f1e2`)
+
+- **What a user hits:** with `cache: { reads: … }` on for a model, _any_
+  statement error on a miss rejects the caller **and** a second promise nobody
+  observes. Node's default terminates the process; Deno prints
+  `Uncaught (in
+  promise)` and exits. Not drift-specific — a plain `22003`
+  out-of-range value does it, deterministically, twice for two failing reads.
+- **Where:** `src/client/read-cache.ts:344-359` — the single-flight `rows`
+  promise is created for joiners, `fail(error)` is called on `exec()` failure,
+  and with no joiner the rejection has no handler.
+- **Fix:** attach a no-op catch to `rows` at construction; joiners still see the
+  rejection through their own await. `specs/read-cache.md` "Single flight" never
+  said what a failing flight does, and the observed answer was a crash.
+
+### B59 — a dropped-and-recreated table leaves every subscription on it silently stale (landed 2026-09-18, `6a5e9d4`; placement settled 2026-09-19, `81c31fb`)
+
+- **What a user hits:** `DROP TABLE` + `CREATE TABLE` (what a "rebuild this
+  lookup table" migration does) removes the table from the publication. On the
+  running client, existing **and new** subscriptions emit their initial `data`
+  and then never refresh, while plain reads keep working. Nothing is logged.
+  Only a _fresh_ client raises the loud `subscription-setup` error. Re-running
+  `cosmo subscription-setup` repairs it and the old subscriptions recover by
+  themselves.
+- **Where:** `src/client/live.ts:883` computes `missing` once at transport
+  start, and `verifyPublished` only re-checks tables already in it, so a table
+  that leaves the publication later is never doubted. `cosmo migrate`'s hand-off
+  runs `pull` + `generate --check` but not the publication reconcile, so the CLI
+  path that creates the state does not repair it either.
+- **Fix, two halves:** `migrate` also reconciles the publication when the config
+  names one; and a `subscribe()` registering a table for which no wire relation
+  has been seen since transport start re-checks that table's membership.
+- **Contract:** violates `specs/subscriptions.md` — "a live query on such a
+  table re-checks once and fails with a loud error naming the exact
+  `cosmo subscription-setup` command".
+
+### B60 — a singular `update` / `delete` can address more than one row (landed 2026-09-18, `2f83067`)
+
+Two lenses reached the same site by different inputs, and it needs both fixes.
+
+- **Drift half:** drop a unique the artifact still tags, insert duplicates, and
+  `update({ where: { email } })` rewrites **every** duplicate while returning
+  one row; `delete` removes them all. The type layer cannot defend a constraint
+  the database no longer has.
+- **Wrong-input half:** an untyped caller (a JS consumer, a validator-less HTTP
+  payload — `where` is explicitly outside `specs/validators.md`) passes a
+  plainly non-unique `where` (`{ name: 'Dup' }`, `{ id: { gt: 1 } }`) and gets
+  the same multi-row write reported as one row. `upsert` and `findOne` compile
+  the same way; `findOne` returns an arbitrary row.
+- **Where:** `src/client/mutate.ts:252` (`uniquePredicate` — "the type layer
+  guarantees exactly one selector; the runtime just compiles what it is
+  handed"), `:1140` / `:1180`, `src/client/compile.ts:1278` (`compileFindOne`).
+- **Fix:** an intake check that the where's own keys are exactly the primary key
+  or one declared unique group, with plain non-operator values; **and** a
+  cardinality guard in the statement, so a group the database no longer enforces
+  raises instead of writing.
+- **Contract:** `specs/mutations.md` — "targeting exactly one row is enforced at
+  the type level, not by convention"; the type level is what both inputs defeat.
+
+### B61 — `int → bigint` silently changes the decoded JS type (landed 2026-09-18, `87b2dde`)
+
+- **What a user hits:** after `ALTER COLUMN views TYPE bigint` under the old
+  artifact, a `Numeric<number>` column arrives as a **string** on every read,
+  with no error: `findMany(…)[0].views === "0"`, `increment` returns `"1"`,
+  while `_sum` / `_avg` still return numbers — the two surfaces disagree.
+  `bigint → text` fails loudly; only the widening is silent.
+- **Where:** `src/client/decode.ts:112-116` — the `number` family has no
+  decoder, so the driver's string is carried faithfully, and the artifact's
+  `decode: 'number'` is never checked against the wire value.
+- **Fix:** coerce a safe-integer string, and raise a named error otherwise.
+- **Contract:** `specs/metadata.md` calls a silently stale schema "the worst bug
+  class this design can produce" and gates only the artifact's format version.
+
+### B62 — nothing checks the artifact against the database, and the first symptom names a SQL alias (landed 2026-09-18, `96c6eba`)
+
+- **What a user hits:** `createClient` over an artifact naming a dropped column
+  builds without complaint, and the first symptom is the driver's
+  `column t0.body does not exist` (`t1.body` from an include) — no model name,
+  no property, no hint that the artifact is stale.
+- **Where:** `src/client/schema.ts:184` gates the format version only; `42703` /
+  `42P01` fall through unmapped by design.
+- **Fix:** map those two codes, when raised by a cosmo-compiled statement, to a
+  `SchemaDriftError` carrying the model, the property resolved from the alias,
+  and the `cosmo pull` + `cosmo generate` hint; raw statements keep passing
+  through. Amends `specs/errors.md`'s "No wrapping of unknown SQLSTATEs" with
+  the two-code exception and its reason.
+- **Left open:** an opt-in `verifySchema` at connect — one
+  `information_schema.columns` query for the artifact's tables, the
+  deployment-ordering answer users ask for. Recorded in `specs/errors.md` future
+  work; **not built** (see B78).
+
+### B63 — `0A000` after a type change surfaces raw, and masks the real error (landed 2026-09-18, `ddf8777`; the masking half with B79)
+
+- **What a user hits:** after `ALTER COLUMN … TYPE`, every prepared statement
+  whose result type changed fails once per connection. Outside a transaction the
+  driver retries and the user sees nothing — **unless the retry fails for its
+  own reason, in which case the original `0A000` is reported and the real error
+  (a `22001`, say) is swallowed**. Inside `$transaction` the retry runs in an
+  aborted transaction and `0A000` reaches the caller raw.
+- **Where:** cosmo `src/client/transaction.ts:103` (`retryPlan` retries
+  serialization failures only). Fork `src/connection.js:541` reports
+  `query.retried` — the first error — when a retry fails.
+- **Fix:** cosmo treats `0A000` with routine `RevalidateCachedQuery` as
+  retryable in `$transaction`. The masking half is a **fork** change (report the
+  second error, keep the first as `cause`) and is filed separately (B79).
+
+### B64 — `updateMany` / `deleteMany` without `where` rewrite the whole table (landed 2026-09-19, `b0127a7`)
+
+- **What a user hits:** `tag.updateMany({ data })` with no `where` is compiled
+  exactly like `where: {}` and updates every row (measured: a unique violation
+  on the second row proved every row was targeted). `deleteMany({})` likewise.
+- **Where:** `src/client/mutate.ts:2161` / `:2181` / `:2202` read `query.where`
+  as optional.
+- **Fix:** three guards — `where` is required; `where: {}` stays the explicit
+  spelling for every row.
+- **Contract:** `specs/mutations.md:239` already decided it — "an accidental
+  table-wide update from an omitted key is the worst default in an ORM" — and
+  the runtime does not enforce what the sentence promises.
+
+### B65 — pagination knobs are never validated (landed 2026-09-19, `4c0160f`)
+
+- **What a user hits:** `page: 1.5` silently reads page 1.5 (offset 5);
+  `pageSize: 0` returns nothing; `page: 0` / `-1` / `NaN` / `pageSize: -5` reach
+  the driver as `2201X` / `2201W` / a bigint syntax error; `page: 1e15` loses
+  precision; `take` / `skip` without a cursor, `pageSize` without `page`, a
+  cursor beside `page`, and an include's `limit: -1` are silently dropped — all
+  three shapes the type layer blocks with `never`.
+- **Where:** `src/client/compile.ts:999` / `:1571` / `:1037`,
+  `src/client/agg.ts:476`, the cursor `skip` in `compileCursorFind`.
+- **Fix:** one positive-integer / non-negative-integer helper at the five sites,
+  plus the three mixing refusals. `specs/pagination.md:167` already states the
+  rule for `take: 0`; the rest inherit it.
+
+### B66 — the cursor is trusted to be the primary key, and `orderBy` to exist (landed 2026-09-19, `4c0160f`)
+
+- **What a user hits:** `cursor` with a missing `orderBy` dies in
+  `Object.entries`; `cursor: {}` or `orderBy: {}` in `Reduce of empty array`;
+  `cursor: { name }` (a non-key column) **anchors silently on an arbitrary row
+  of that name** and pages from it; a partial composite cursor anchors on one
+  column; `cursor: '1'` reports `unknown column user.0`.
+- **Where:** `src/client/compile.ts:1300-1400`, `:803`.
+- **Fix:** the cursor's keys must be exactly the primary key and `orderBy` must
+  be non-empty, both named in the message. Shares B60's unique-selector helper.
+- **Contract:** `specs/pagination.md:25,70` states both rules.
+
+### B67 — one intake validator per verb: missing members, wrong containers, unknown options (landed 2026-09-19, `b0127a7` + `0abf6d0` for the selection half)
+
+- **What a user hits:** ~40 shapes reach `Object.entries`, `.map` or a property
+  read as a raw `TypeError` — `findMany(null)`, `create()`, `create({})`,
+  `update` without `data`, `delete({})`, `createMany({ data: {} })`,
+  `where: null`, `select: null`, `distinct: 'id'`, `by: []`,
+  `groupBy({ by:
+  'role' })`. A string where an object belongs walks as an
+  array and reports `unknown column user.0`. `findMany('x')` is treated as `{}`
+  — a silent full read. Unknown top-level keys are ignored, so `wher: {…}` is a
+  full-table read; `select: { id: false }` (Prisma's own idiom) **selects** the
+  column, as do `5`, `'yes'` and `{}`; `include` beside `select` is dropped;
+  `isNull: 'yes'` means _not null_.
+- **Where:** entry points in `src/client/model-client.ts`, then ~15 compiler
+  sites that each assume their member exists.
+- **Fix:** at intake, as B50's fix was — the query a plain object, the verb's
+  required members present, each member the right container type, the top-level
+  key set closed with a did-you-mean, and `select` / `include` values exactly
+  `true` or a plain object. The compiler sites then need no guard of their own.
+
+### B68 — update-op objects and relation payloads are read without being checked (op half landed 2026-09-19, `48c2036` + `0bd0139`; relation half landed 2026-09-20, `5c164b9`)
+
+- **What a user hits:** a typo'd op (`incremnt`), an empty op object, or a
+  second key alongside `increment` compiles to `set col = col` and **reports
+  success**; an op object on `create` is stored as `[object Object]`;
+  `patch: 'x'` and a patch entry without `path` are raw `TypeError`s, and a path
+  without a leading dot replaces the whole document. On relations, Prisma's
+  `connect: { id: 1 }` (cosmo's shape is `connect: { where }`), `set: 5`,
+  `create: 'x'`, `author: null` and a bare `posts: true` are `TypeError`s or
+  silent drops.
+- **Where:** `src/client/payload.ts:75-170`, `src/client/mutate.ts:700-745`,
+  `:1020-1045`, `:1360-1380`.
+- **Fix:** validate the op object once per family, refuse ops on `create`, and
+  one relation-op normalizer at the top of both walkers whose message names the
+  documented shape — which is also the Prisma-shape pointer.
+- **What landed:** the scalar half — the op object checked once per family
+  (known keys with a did-you-mean, at least one of them, `set` a list, `patch` a
+  non-empty list of `{ path: '.…', value }`), ops refused on `create`, and the
+  written value checked against its column. **What is left:** the relation
+  walkers in `mutate.ts` — `connect: { id: 1 }`, `set: 5`, `create: 'x'`,
+  `author: null`, a bare `posts: true`. They are a separate surface with their
+  own nesting, and were outside the boundary the read-intake pass was given.
+- **What landed, the relation half:** one check where the payload is split
+  (`mutate.ts#partitionData`), which both walkers reach their relations through,
+  so every depth is covered once: the value an object of the ops its kind takes
+  in the verb (a belongsTo update: `connect` or the row's own fields), a
+  did-you-mean, at least one op, and each op's container as documented — with
+  Prisma's spellings translated in the message (`docs/from-prisma.md`). The five
+  named cases, plus the silent ones the walk found: an unknown op (`createMany`,
+  `connectOrCreate`) and an empty `{}` were dropped with the write reporting
+  success, a to-many `update` with no `where` rewrote every child, and a
+  connect-or-create `create` past the last `where` was dropped. The shape table
+  moved out of `validate.ts` into `relation-ops.ts` and is shared, so the
+  validators and the compiler cannot drift; the validators now refuse an empty
+  nested write in an update too. Pinned in `tests/unit/relation_ops_test.ts`
+  (every kind, both verbs, whole messages) and `tests/unit/mutate_test.ts`
+  (through the compilers).
+
+### B69 — operator and aggregate values are not checked against the column's family (landed 2026-09-19, `984e9f5` + `96160cb` + `67f7f38` + `0bd0139` + `ffc076f`)
+
+- **What a user hits:** `in: 5` → `values.map is not a function`;
+  `contains: null` / `5` → `replaceAll is not a function`; `$sql: 'x'` →
+  `build is not a function`; `orderBy: { posts: 'asc' }` (a relation given a
+  direction) → a property read on undefined; a scalar written to a list column →
+  the same; a plain object written to a text column is stored as
+  `[object Object]`. `_sum` on a text column and `_avg` on a boolean surface as
+  raw `42883`; `having` / `orderBy` naming a column outside `by` as `42803`;
+  `orderBy: { _count: 'asc' }` reports `unknown column user.0`.
+- **Where:** `src/client/where.ts:57` / `:98` / `:171` / `:184` / `:738`,
+  `src/client/compile.ts:815`, `src/client/payload.ts:33`,
+  `src/client/agg.ts:120-400`.
+- **Fix:** an `expect(family, value, at)` in the operator compiler and in
+  `writeValue`, and a family check per aggregate. Class-42 errors pass through
+  by design (`specs/errors.md` non-goals); the point is not to emit them.
+
+### B70 — `createClient` reads its options and the artifact before checking either (landed 2026-09-20)
+
+- **What a user hits:** `createClient()` and `createClient({ connection })`
+  crash on a property read; an artifact missing `models`, `enums`, a model's
+  `columns` or a column's `decode` crashes in `buildSchema`; an artifact whose
+  `decode` is nonsense, whose `primaryKey` names a column that does not exist,
+  or which maps two models to one table builds happily.
+  `connection: { primary }` with no `replicas` crashes; `cache: true`,
+  `subscribe: { throttle: -1 | 'x' }` and `onQuery: 'x'` are accepted, and the
+  live path then runs with a negative timer.
+- **Where:** `src/client/mod.ts:232-320`, `src/client/schema.ts:180-230`,
+  `src/client/relay.ts:104`, `src/client/read-cache.ts:115`.
+- **Fix:** `validateClientOptions` before anything is read, plus a shape pass in
+  `buildSchema` — the artifact is generated, but it is also hand-edited, copied
+  between projects and version-skewed.
+- **Landed:** `src/client/options.ts` — the options are a plain object,
+  `connection` and `metadata` are required, every key set is closed at every
+  depth with a did-you-mean, and each member carries the container its key
+  means. `buildSchema` gained the artifact's shape: the members the client reads
+  are there and are their kind, every member that names a column names a
+  declared one, every `decode` is a family this library knows
+  (`decode.ts#isDecodeFamily`), and each `schema.table` is claimed by one model.
+- **The owner of a value keeps its rule.** The step closes key sets and checks
+  containers; it does not re-judge anything another validator already owns — the
+  slot name is still the fork's regex, the relay's URLs still
+  `validateRelayOptions`'s, `cache.statements` still `buildCache`'s,
+  `cache.reads`'s values still `resolveReadCache`'s (it resolves them against
+  model keys this step has not seen), and a relation's target, a discriminator's
+  map, an enum reference and an i18n column keep the referential messages that
+  name what does not resolve. That is what keeps every one of those messages
+  reachable — the B71 lesson, applied on purpose this time rather than
+  discovered.
+- **One branch did go dead, and is marked.** `where.ts#rosterFor`'s "no
+  operators for decode family" was the only thing that ever noticed a bogus
+  `decode`, and only if you filtered on that column; a plain read decoded it as
+  text and said nothing. With the family checked at intake and `json` routed
+  before the lookup, the throw cannot be reached — it is a
+  `deno-coverage-ignore` range that keeps the failure loud if a family is ever
+  added without a roster. The e2e case that used to pin it now pins the refusal
+  at `createClient` (`tests/integration/read_test.ts`).
+- **Measured, once per client:** the options walk is **3 µs**; the artifact pass
+  takes `buildSchema` from **0.77 ms to 1.57 ms at 200 tables / 2,400 columns**,
+  and from 49 µs to 123 µs at ten tables. Both are construction costs a client
+  pays once, against a 636 KB artifact import that costs 140 ms (B76).
+- **Also found in the gate:** the workerd smoke fixture
+  (`tests/workers/worker.ts`) had never carried `uniques` or `replicaIdentity`,
+  both non-optional on `ModelMeta` — it is the one file the root `deno check`
+  cannot see, so the type never said so and nothing read them. `connection` had
+  no shape at all either: `connection: 5` died reading `options` off a number,
+  and `{ primary }` with no `replicas` died in `replicas.map`. Requiring both
+  members of the object form made `isReplicaConnection`'s
+  `'primary' in connection` redundant, so it is now the `typeof` alone.
+
+### B71 — `generate` emits an artifact for an entry file that does not type-check (landed 2026-09-20)
+
+- **What a user hits:** `generate` builds a `ts.Program` and reads no
+  diagnostics, so an entry with a syntax error, or an incompatible override
+  `deno check` rejects with TS2430, produces an artifact and exit 0. Worse, the
+  artifact takes the override: dropping `Unique` empties `uniques` while the
+  database constraint remains, and dropping `PKey` empties `primaryKey` — which
+  disables cursor pagination and every unique-selector check. Separately,
+  `DeletedAt` is accepted on a non-timestamp or NOT NULL column (every row then
+  reads as deleted) and `Version` on a nullable one, where the `UpdatedAt` check
+  beside them refuses both. `--classes` aimed at the entry or base file
+  overwrites it and reports success; `--metadata x.json` writes a TS module.
+- **Where:** `src/cli/extract.ts:36-49` and `:190-215`,
+  `src/cli/generate.ts:99-118`.
+- **Fix:** fail on the program's syntactic and semantic diagnostics, reporting
+  the first with file:line; the two tag rules beside the `UpdatedAt` one; and
+  refuse an output path that is the entry, the base, or a `.json` artifact.
+- **Contract:** `specs/cli.md` — "incompatible overrides fail".
+- **Landed:** parse errors before extraction, semantic diagnostics for the entry
+  and the base after it, both before anything is written; the first is rendered
+  in tsc's own `file(line,col): error TSxxxx` form with a count of the rest.
+  `DeletedAt` now needs a nullable timestamp column and `Version` a NOT NULL
+  integer one. `--metadata` / `--classes` refuse the entry file, the base file,
+  each other, and any path that is not a `.ts` module.
+- **The order is the design.** Semantic diagnostics run _after_ extraction, so
+  the extractor's own messages — which name the model, the property and the rule
+  — still win wherever it has something to say, and the compiler speaks only for
+  what it alone knows. Running them before extraction instead turned nine of the
+  error-matrix fixtures into TS2344/TS2430 reports: cosmo's "reverse relation
+  'Nope' not found on 'post'" would have become "Type '\"Nope\"' does not
+  satisfy the constraint 'RelationKey<Post>'". An entry file that does not
+  type-check is exactly the file those messages are for, so they are worth
+  keeping in front.
+- **Scope is per file, and measured.** Semantics are asked of the entry and the
+  base only. Inside the command — where extraction has already warmed the
+  checker — that costs **0.12 s of `generate`'s 1.5 s on examples/blog**; asking
+  for the whole program instead measured **1.0 s against 0.71 s** on a project
+  that imports cosmo as TypeScript source, and every extra millisecond went on
+  re-checking cosmo's own files, which a user cannot fix from here.
+- **Also found:** `DeletedAt` on a non-timestamp or NOT NULL column and an entry
+  that drops a tag are all TS2430 — the compiler would catch them if anyone ran
+  it. Both extractor rules are kept anyway, for the same reason `UpdatedAt`'s
+  was: the file this command is handed is often one nobody has checked, and the
+  domain message is the better one. The discriminator half of the sweep turned
+  out differently — see B81.
+
+### B81 — a discriminator cannot be added to a relation `pull` emitted (landed 2026-09-23)
+
+- **What a user hits:** single-table inheritance over a real foreign key —
+  `posts.author_id` pointing at a `users` table that holds `Admin` and `Member`
+  rows, told apart by `posts.kind` — cannot be declared. It would mean
+  redeclaring the pulled
+  `Author: BelongsTo<UsersBase, 'id', 'Posts', PostsBase, 'authorId'>` as
+  `BelongsTo<Admin | Member, …, 'kind', { admin: Admin; member: Member }>`, and
+  that override is **TS2430**: `BelongsTo`'s two discriminator slots default to
+  `never`, and nothing but `never` is assignable to `never`. Every other
+  override works — the tag's remaining slots are covariant, so retargeting at
+  the entry models (the escape hatch `specs/cli.md` documents) type-checks.
+- **Where:** `src/types/core.ts` `BelongsToTag` / `BelongsTo`
+  (`specs/polymorphic-relations.md` "Tag and tagger"). The `never` default is
+  deliberate: `[DiscMap] extends [never]` in `results.ts` is how the read path
+  decides not to narrow.
+- **Found by:** B71. `extract.ts#extractRelation` had a branch that read a
+  discriminator off a **cache-derived** relation; the diagnostics gate made it
+  unreachable and it was removed. A polymorphic FK has no constraint, so `pull`
+  never emits one and the realistic declaration is authored whole — which is
+  what `tests/integration/roundtrip_test.ts` exercises.
+- **Landed:** the pair rides in one slot declared as a **method** —
+  `__belongsToDisc(key: DiscKey, map: DiscMap): void` — and the entry-file
+  override type-checks. `extract.ts#discriminatorOf` reads the pair off that
+  method's two parameters instead of two properties.
+- **A method, not the filed `(key, map) => void`.** The candidate fix was a
+  contravariant property, and it does fix the filed case — but it broke the
+  opposite override, which the suite already pins: `LinkFixed`
+  (`tests/models.split.ts`) NARROWS an already-discriminated base's map from
+  `*Base` targets to the entry models (`{ Left: LeftBase }` → `{ Left: Left }`),
+  the escape hatch for an unresolvable relation target. Contravariance trades
+  one override for the other; both have to type-check, so the slot has to be
+  **bivariant**, and a method's parameters are the one position TypeScript still
+  compares that way even under `strictFunctionTypes`. Probed both shapes before
+  touching the sources.
+- **Bivariance costs nothing here.** A rename is still rejected — two concrete
+  keys (`'kind'` vs `'other'`) are assignable in neither direction, pinned. An
+  override that _drops_ the pair is accepted, but always was: `never` extends
+  anything, so the property form allowed it too; the read path then just doesn't
+  narrow, which is the honest answer. And the wildcards are untouched —
+  bivariantly both `unknown` and `never` match any concrete tag, so the five
+  other params' `unknown` convention still holds and no pattern site changed.
+  (Under contravariance `unknown` would have matched nothing, and
+  `results.ts#DiscriminatedRelationKey` would have needed a `never` instead.)
+- **Cost:** none measurable. `deno task bench:types` is unchanged on all five
+  ceilings, which is expected — the tag gains a method type and loses a
+  property, and every pattern site kept its arity.
+
+### B72 — config and CLI message gaps (landed 2026-09-21)
+
+- A misspelled `cosmo.json` key is silently ignored: `model` for `models` makes
+  `pull` print to stdout and write nothing, exit 0; `metadat` is never named.
+  Every _known_ key is type-checked; nothing looks at the rest.
+- A publication name is never checked against the identifier rule, and the fork
+  interpolates it into `START_REPLICATION`, so a name with a space or a quote
+  breaks or rewrites the command.
+- `$transaction`'s `isolationLevel` is interpolated into `BEGIN` unchecked
+  (`'bogus'` → raw `42601`; a string with a semicolon reaches the server
+  verbatim); `retry`, `readOnly` and the callback are not checked either.
+- `pull --schema nope` reports `0 models`, exit 0. A stray positional and a
+  repeated single-value flag are last-wins in silence. Connection failures wear
+  the class name (`cosmo: PostgresError: …`), and a `mysql://` URL reports a DNS
+  failure instead of the scheme. `client.nope.findMany` is a `TypeError` where a
+  proxy could name the model.
+- **Landed, `$transaction`:** the options are read before a connection is
+  reserved — a plain object with a closed key set, and every member that becomes
+  SQL checked by the function that writes it (`beginOptions`,
+  `timeoutStatements`, `retryPlan`). **The semicolon was a working injection on
+  the manual form**, not just a value that reached the server: that form sends
+  `BEGIN` through `unsafe()` with no parameters, which postgres.js runs over the
+  simple protocol, and `isolationLevel: 'serializable; drop table t; commit'`
+  dropped the table (probed). The callback and batch forms went through the
+  driver's `begin`, which strips all but letters. Also refused now:
+  `readOnly:
+  'yes'` (was not read only), `deferrable` off its one combination
+  (Postgres ignored it), a signal that is not one, `retry: false` (**retried
+  three times**), `retry: { attemps }` (retried three), a non-function `on`, and
+  a first argument that is not a callback, an array or an options object —
+  `$transaction(5)` and the options-first `$transaction(options, fn)` both
+  opened a manual transaction and never ran `fn`. `$savepoint` takes a non-empty
+  string.
+- **Landed, the publication:** lowercase letters, digits and underscores, 1–63
+  characters — the fork's slot-name rule — checked at `createClient` (the option
+  and the artifact's member), in `cosmo.json` and on `--publication`. Worse than
+  filed: `MyPub` passed every check (subscription-setup creates it quoted, the
+  client's catalog check binds it) and then **streamed nothing** — the stream
+  reads the name unquoted and folded it to `mypub`, and the fork reconnected in
+  a loop while the subscription sat on its first result with no `error` event.
+  `a,b` was read as two publications. Probed on PG 16.
+- **Landed, the CLI:** `cosmo.json` key sets closed at every depth with a
+  did-you-mean; each command refuses the flags it does not read (`--url` and
+  `--config` are everyone's) — `migrate --check` **applied every pending file**,
+  `pull --dry-run` wrote; a single-value flag given twice, and a positional a
+  command does not take, are refused; `subscription-setup` refuses `--drop-slot`
+  beside an action and `--narrow` beside `--all-tables`; the URL must be a
+  `postgres://`/`postgresql://` URL and not empty (an empty one connected as the
+  OS user), named by source and never echoed; database and network failures read
+  as `cosmo <cmd>: [cannot connect to the database: ]<message> (<code>)`;
+  `pull --schema` must name a user schema the database has, and an empty pull
+  says so on stderr.
+- **Found on the way, and fixed with it:** the introspection queries excluded
+  `NOT LIKE 'pg_%'`, whose `_` is a wildcard, so a user schema named `pgboss`
+  was never pulled (it is `left(nspname, 3) <> 'pg_'` now); `pull --base` with
+  no `.ts` wrote the cache over the base, and a base equal to the entry file
+  overwrote the user's models; the manual form's failed `SET LOCAL` handed the
+  connection back **inside an aborted transaction**, so every later query on it
+  answered `25P02` (it rolls back first now); and `createClient` repeated a
+  connection string — password included — in two of B70's messages.
+- **Decided against:** a proxy naming an unknown model. Code the client is
+  handed to probes it for optional members — Fastify's `decorate` reads
+  `.getter`/`.setter` off the value (checked against fastify@5's source), a
+  thenable check `.then`, CJS interop `__esModule` — so a get trap that throws
+  crashes them, and one that throws only on a near miss crashes them depending
+  on the schema's model names. The typed client rejects `client.nope` at compile
+  time. Recorded in `specs/errors.md` Decisions.
+
+### B73 — `LangLive` walks the whole-schema relation closure even when nothing is translated (landed 2026-09-20, `f81422f`; the translated half moved to B74)
+
+- **What a user hit:** the first query on any model paid a type-level walk of
+  every model's adjacency, whether anything was translated or not. On
+  `bench/types.ts`'s hub-shaped schema with nothing translated, the first query
+  cost **38K / 346K instantiations at 50 / 200 tables**, and a four-query
+  consumer 1.04M at 200.
+- **Where:** `src/types/client.ts` `Closure`. Its first round forces `Adjacent`
+  for every key, and each `Adjacent` is an O(N) `RegisteredKey` scan, so the
+  round is O(N²) even when `Live` starts empty and the answer — `never` — is
+  known before it begins. The doc comment claimed "N adjacency lookups"; each
+  lookup is O(N).
+- **Landed:** `Closure` answers `never` for an empty start before the first
+  round. The first query goes **346K → 34K** at 200 tables (−90 %), the
+  four-query consumer **1.04M → 0.73M** (−30 %), free for every schema without a
+  translation table, and the doc comment states the real cost. The behaviour was
+  already pinned — `noI18nClient` in `tests/type-tests.ts` is the empty-start
+  path, the rest of the B9 block the others — and the cost is now pinned by
+  `bench/types.ts` "first query", the probe this item asked for.
+- **Not built:** the reversed expansion (test each key against the live models'
+  `withRelations`, O(N × |Live|) per round) — probed 2.8× cheaper per round but
+  2.4× worse at the fixed point.
+- **Moved to B74:** a schema with a translated model still runs the closure, and
+  it is still quadratic — **360K / 1.27M / 4.78M at 200 / 400 / 800 tables** for
+  the first query. The 800 figure is 4 % under the 5M cap where TS2589 fires,
+  and that consumer takes 64 s to check. `Adjacent` is the same structural scan
+  as `Registered`, so B74's nominal index is the fix for both.
+
+### B74 — relation retargeting is an O(N) structural scan per distinct target (landed 2026-09-20)
+
+- **What a user hits:** every query's marginal cost grows with the schema even
+  when the query touches one small model — **5.4K → 18.2K instantiations per
+  `findMany` at 50 → 200**, about **100 instantiations per registered model per
+  relation target**. A 40-query module cold-checks in 9.3 s at 200 against 5.4 s
+  at 50.
+- **Where:** `src/types/client.ts` `RegisteredKey` / `Registered` / `Retarget` —
+  a structural compare of every registered model against the relation's `*Base`
+  target, cached per distinct target but paid once per target per program.
+- **Fix:** make the match nominal. `pull` knows the table identity, so emit a
+  brand on each base and let `Registered` read a reverse index computed once per
+  registry — O(1) per relation, with the structural scan kept as the fallback
+  for hand-written models. Medium effort; it changes every emitted base file.
+- **Head-room — corrected 2026-09-20: this is a cap risk.** Linear holds per
+  relation target, but a model with N relations has N distinct targets, so
+  including the hub of a hub-shaped schema is N scans of N: **23K / 301K / 1.16M
+  / 4.56M at 50 / 200 / 400 / 800 tables** (`bench/types.ts` "include the hub"),
+  9 % under the 5M cap at 800. B73's translated half is the same scan, in
+  `Adjacent`: 360K / 1.27M / 4.78M for the first query of a schema with one
+  translated model. The nominal index fixes both.
+- **What landed.** `pull` writes the table into every base as a **call
+  signature** — `(table: never): 'public.posts'` — and `RegisteredKey` reads it
+  through `TableIndex`, a table → key map built once per registry. A property
+  would have been a column: `ScalarKey`/`RelationKey` split a model's keys by
+  value type and `Select`/`WhereCondition` map over raw `keyof`, so it would
+  have surfaced as selectable in every nested model. `keyof`, `Pick`, `Omit` and
+  mapped types all drop call signatures, and `getProperties()` — what
+  `generate`'s extractor walks — does not see it either, measured against the TS
+  API and confirmed end to end by `generate --check` staying green on both
+  examples with their metadata artifacts unchanged. A target with no brand still
+  resolves by the structural scan, so hand-written models and bases pulled
+  before this keep working; `tests/models.ts` and `TieModels` are left unbranded
+  on purpose to hold that path.
+- **Measured (`bench/types.ts`).** Including the hub goes **23K / 301K / 1.16M /
+  4.56M → 7.9K / 29.9K / 59.3K / 118.1K** at 50 / 200 / 400 / 800 tables:
+  quadratic to linear, **39× at 800**, and a whole 800-table consumer's first
+  query now costs 1.09M against the 5M cap where the include alone used to cost
+  4.56M. The first query drops 34K → 10.6K at 200, and the translated first
+  query — B73's half, the closure in `Adjacent` — **360K / 1.27M → 95.6K /
+  185.1K** at 200 / 400, linear where it was quadratic. `createClient` is
+  untouched at 150.9K, as expected: it never retargets.
+- **The lookup's spelling is the whole cost**, and two obvious ones are worse
+  than no index at all. On the 200-table translated first query:
+  `TableIndex<M>[Id & keyof TableIndex<M>]` costs **1.06M** and
+  `Id extends keyof TableIndex<M> ? TableIndex<M>[Id] : never` costs **2.03M**,
+  against 360K before the change — both walk the whole key union on every
+  lookup, which is the O(N) the index exists to remove.
+  `TableIndex<M> extends Record<Id, infer K> ? K : never` is one property lookup
+  and costs **95.6K**. Worth remembering wherever a type indexes a generated
+  map: keeping an indexed access total is not free.
+- **Two things the build corrected.** The brand cannot be written
+  `(table: never) => infer Id extends string ? …`: a function type's return
+  swallows the conditional's own `?`, so it must be spelled in braces,
+  `{ (table: never): infer Id extends string }`. And the tie rule shifts —
+  models on **different** tables no longer tie just because one is structurally
+  assignable to the other's base (that superset case is gone), while two models
+  registered on **one** table still tie and still keep the declared target. Both
+  are pinned in `tests/type-tests.ts` against `tests/models.split.ts`, which now
+  carries brands the way a pulled file does.
+
+### B75 — the `createClient<Models>({…})` call costs ~1.4K instantiations per model (closed 2026-09-20 without a change, `5e16d98`)
+
+- **What was filed:** 87K → 274K instantiations at 50 → 200 tables, ~1.0 s of an
+  8.9 s check, blamed on `ModelsCombined`, `CustomConfig` and `ScalarsOption`,
+  with a fix that deferred both per-model surfaces behind a
+  `[CustomModels<M>] extends [never]` test.
+- **What `bench/types.ts` measured:** the call adds **45K / 151K / 292K / 573K
+  at 50 / 200 / 400 / 800 tables** — linear, ~720 per table, ~0.3 s of check
+  time at 200 — and it is exactly two things: the registry checked against
+  `ModelsCombined` (+47K at 200; every `Client<Models>` pays that too) and
+  `ScalarsOption` (+104K). **`CustomConfig` is never evaluated**: `custom` is
+  optional and absent from the call, so nothing asks for it.
+- **Why closed:** the guard cannot skip the scan — deciding that no model needs
+  a surface _is_ the scan — and on a realistic schema it would not fire anyway:
+  two tables in three of the fixture carry an `Opaque` column, like the original
+  200-table probe's 139. Cheapening the per-column test was probed too: asking
+  `extends OpaqueTag` directly instead of unwrapping each column saves 12K of
+  `ScalarsOption`'s 104K (1.6 % of a four-query consumer), not worth trading the
+  codebase's unwrap idiom for a reliance on every wrapper being an intersection.
+  What is left is linear, paid once per program, and far from the cap;
+  `bench/types.ts` "createClient" holds it under a ceiling.
+
+### B76 — the metadata artifact is a 636 KB TypeScript module parsed on every process start (landed 2026-09-22)
+
+- **What a user hits:** importing `cosmo.metadata.ts` at 200 tables costs
+  **142–150 ms on Deno cold, 134 ms on Node's strip-types path, against 3.6 ms
+  to `JSON.parse` the same value** — 40× the cost of the data and 20× the whole
+  of `createClient` (7 ms). It is the dominant cold-start cost of a client,
+  which matters where cosmo already runs (workerd) and on every CLI command that
+  loads the artifact. It also costs each consumer type-check 0.26 s / 61K
+  instantiations for `as const satisfies CosmoMetadata` over 25,638 lines.
+- **Where:** `src/cli/generate.ts#renderMetadataModule`.
+- **Fix:** emit a `.json` artifact plus a thin `.ts` that imports it with a type
+  attribute and re-exports `Models` — parsed natively on Node, Deno, Bun and
+  workerd, and the checker never walks the value (the `satisfies` moves into
+  `generate`, which already holds a `CosmoMetadata`). Less invasive: compact
+  rendering, which roughly halves the bytes and keeps the transpile.
+- **Landed as filed:** `generate` writes `cosmo.metadata.json` beside
+  `cosmo.metadata.ts`, and the module is four statements — the type import, the
+  JSON import with `with { type: 'json' }`,
+  `export const metadata = data as
+  unknown as CosmoMetadata`, and the `Models`
+  re-export. User code imports the same module it always did. **Re-measured on a
+  fresh 200-table schema** (~3,000 columns, 298 FKs, pulled and generated for
+  real; the literal was 703 KB): the import went from **128–180 → 8–10 ms on
+  Deno cold**, from 122–127 → 50–55 ms on Node — of which ~48 ms is Node loading
+  _any_ first `.ts` file, so the artifact's own share went from ~75 to ~5 ms —
+  and from 34 → 4–9 ms on Bun. The value is the same: identical `sourceHash`,
+  and `JSON.stringify` of old and new equal, on that schema and on both
+  examples.
+- **The type-check half was smaller than filed.** `as const satisfies` costs
+  ~100 instantiations (88,291 → 88,189 on a module that imports only the
+  artifact), not 61K; what it costs is check time, **0.2–0.3 s** in `tsc` and in
+  `deno check`, and that is what the cast removes. The cast is `as unknown as`
+  because the JSON's inferred type (`kind: string`, `pairs: string[][]`) is not
+  comparable to `CosmoMetadata` in either direction.
+- **Decided: the JSON is in `deno fmt`'s layout, not compact.** Compact is 421
+  KB against 749 KB, and `deno fmt` — which CI runs over `examples/`, and which
+  a Deno project runs over its own tree — expands it straight back to 746 KB, so
+  a compact artifact would be a diff on every format and a `generate --check`
+  that never passes. `src/cli/json.ts` renders dprint's own layout (objects one
+  member per line; an array inline while its line, comma included, fits in 80
+  columns — probed at 80/81), which `deno fmt` leaves byte-identical. The whole
+  gain was always the parse, not the bytes: `JSON.parse` takes 3.2 ms compact
+  and 3.6 ms pretty.
+- **What it asks of a consumer:** `tsc` accepts the import attribute under
+  `module: nodenext`/`node18`/`node20`, `esnext` + bundler resolution, or
+  `preserve`, all of which imply `resolveJsonModule`; `es2022` and older refuse
+  it (TS2823, probed). Both examples' `NodeNext` configs pass unchanged.
+- **Also:** `--check` diffs the module, the data and the classes and names the
+  first that differs (a schema change moves only the data); ad-hoc `generate`
+  prints the data rather than a module that would import a missing file; a
+  `--metadata` whose data file would be the introspection cache
+  (`models.base.meta.ts` beside `models.base.ts`) is refused before anything is
+  read; the workerd smoke worker now loads its fixture as a JSON module through
+  wrangler's bundle, so that half of "every runtime" is a CI job, not a claim.
+  `loadMetadata` needed nothing: `seed` and `subscription-setup` import the
+  module, which works for either form, and ran on Node, Deno and Bun against
+  `examples/tasks`.
+
+### B77 — the introspection cache is 4.5× the base file it describes (landed 2026-09-22)
+
+- **What a user hits:** `models.base.meta.json` is **747 KB at 200 tables** (177
+  → 366 → 747, linear) beside a 166 KB base file, pretty-printed and committed
+  by consumers. Read once by `generate`, so the cost is repository bytes and
+  diff noise rather than time.
+- **Where:** the `JSON.stringify(…, null, 2)` in `src/cli/pull.ts`.
+- **Fix:** compact, or one line per model.
+- **Both filed fixes lose to `deno fmt`**, for the reason B76 gives: it expands
+  a compact or one-line-per-model file to 755 KB, and a diff whose unit is a
+  whole model line (or the whole file) is worse noise than the one it replaced.
+  Chosen with the user instead: the same fmt-stable layout as B76's data, and a
+  **smaller content**. A column carries `nullable`, `auto` and `generated`, and
+  nearly all of them are `false`; `cacheVersion: 2` writes a flag only when it
+  is true. On the 200-table schema: **804 KB → 577 KB** (−28 %; the layout alone
+  is −6 %), 5.2× → 3.7× the 156 KB base file.
+- **Compatible both ways that matter:** `generate` still reads a version-1 cache
+  and restores absent flags as `false` on parse (`src/cli/cache.ts#parseCache`),
+  so no reader changed; an older CLI refuses version 2 with its "re-run
+  `cosmo
+  pull`" message instead of reading absent flags as `undefined`. The
+  writer and reader sit together in `cache.ts` now (`renderCache` /
+  `parseCache`), where the format is.
+
+### B78 — an opt-in schema verification at connect (landed 2026-09-22)
+
+Named by B62 and left unbuilt: `createClient({ verifySchema: true })` runs one
+query for the artifact's tables at connect and raises drift early. It is the
+answer to the deployment-ordering question every user asks — "what happens if
+the app starts against a database the artifact does not match" — and the answer
+was "the first query that touches the changed column".
+
+**Landed as two surfaces, and neither is the filed error class.**
+
+- **`client.$verify()`** — the check on demand, always present, always a fresh
+  read: what a boot sequence awaits and what a readiness probe calls. The filing
+  had only the option, which cannot answer at boot, because `createClient` is
+  synchronous and a client that does no query until traffic arrives learns
+  nothing until then.
+- **`createClient({ verifySchema: true })`** — the same check once at
+  `createClient`, with every statement of the client waiting on it
+  (`execute.ts#runStatement` and the cursor walk, the one place a cosmo
+  statement is awaited). **Off by default, no environment sniffing**:
+  `src/client` reads no runtime API by design (CLAUDE.md keeps them in
+  `src/runtime/`) and workerd has no ambient environment to read, so the
+  "default on outside production" half of the open question is answered no.
+- **`SchemaMismatchError`, not `SchemaDriftError`** (the user's call, put to
+  them because it is public surface). `SchemaDriftError extends DatabaseError`,
+  whose `code` and `cause: Error` are both required — and this check compares
+  the catalog to the artifact, so there is no SQLSTATE and no driver error to
+  carry. Reusing it meant inventing both, or widening `DatabaseError.cause` to
+  optional for every mapped error. The new class follows the rule
+  `NotFoundError` and `VersionConflictError` already state — no statement
+  failed, so it is a `CosmoError` — and carries `differences`, every way the two
+  disagree, the way `ValidationError` carries every issue.
+
+**`pg_catalog`, not the filed `information_schema.columns`** — both probed:
+`information_schema.columns` reports no materialized-view columns at all (cosmo
+has that model kind, so each one would read as a dropped relation), and it shows
+only the columns the connecting role has privileges on (a least-privilege role
+saw one of two, so its own columns would read as dropped). `pg_attribute`
+answers for every relkind, needs no privileges, and is what `pull` read through
+the same `format_type()`.
+
+**It compares existence and column type, not nullability.** A generated
+`TsVector` column is recorded non-null by `extract.ts` whatever the catalog says
+— and the catalog says nullable for every generated column not declared
+`NOT NULL` (probed) — so comparing nullability would report a difference on
+every schema with a full-text column. Type comparison earns its place: an
+`ALTER COLUMN … TYPE` is exactly the drift no 42703 ever raises, and the one B61
+showed decodes silently wrong. Its one soft spot is that `format_type()`
+qualifies a name the session's `search_path` does not reach, so a qualifier on
+either side is compared away.
+
+**A check that could not be made is not drift**: an unreachable database opens
+the gate rather than poisoning the client with a boot-time blip for its whole
+life; the statement behind it meets the same failure and reports it as its own.
+Contract: `specs/metadata.md` "Schema verification"; classes: `specs/errors.md`;
+guide: `docs/errors.md` "Asking first, instead of finding out", cross-referenced
+from `docs/migrations.md` CI.
+
+### B79 — the fork reports the wrong error when a retry fails (landed 2026-09-19, fork `52ef1bd`/v3.8.3 + `2b2d4ca`)
+
+From B63: `../postgres/src/connection.js:541` answered a failed retry with
+`query.retried`, the error that _triggered_ the retry, so a `0A000` plan-cache
+retry that then failed on a real `22001` reported the `0A000`. The retry's own
+error now surfaces with the trigger as `cause`.
+
+It does not stop at the fork. Inside a transaction the retry is exactly what
+fails — the server aborted the block first — so cosmo's own `staleCachedPlan()`
+saw the condition move from the top-level error to `cause`, and B63's retry
+would have gone quiet had the pin been bumped without it. The predicate reads
+both spellings and both are pinned; `specs/transactions.md` "Retry" says so.
+
+### B80 — `OrderByGroupBy` is not restricted to the `by` columns (landed 2026-09-20, `e88c665`)
+
+- **What a user hits:**
+  `groupBy({ by: ['authorId'], orderBy: { title: 'asc' } })` type-checks.
+  `Having<Model, By>` is `Pick<WhereCondition<Model>, By>` plus a `never` for
+  every other scalar, so HAVING is covered; `OrderByGroupBy<Model>` takes no
+  `By` at all and is the plain `OrderByScalar<Model>`.
+- **Where:** `src/types/inputs.ts:528`, used at `src/types/query.ts:268` — where
+  `By` is already in scope, so it is a parameter away.
+- **Fix:** `OrderByGroupBy<Model, By>` over `Pick<Model, By>` for the scalar
+  half, leaving the aggregate blocks as they are. Needs the probe → fix → pin
+  loop and a `@ts-expect-error` pin in `tests/type-tests.ts`.
+- Found while closing B69, which put the runtime half in
+  (`src/client/agg.ts#groupedOnly`): the compiler now refuses an ungrouped
+  column in either clause, so this is the type layer catching up with the
+  runtime, not an unguarded hole.
+- **Landed:** `OrderByGroupBy<Model, By>` picks the scalar half to `By` and
+  blocks every other scalar; `GroupByQuery` passes its `By`, and the client
+  re-checks `orderBy` against the query's actual `by` beside `having`. **The
+  block is a marker type, not `never`** — probed: while the client infers Q, a
+  key of the block reads its property type, and under `never` the `'asc'`
+  literal widens to `string`, the candidate fails Q's constraint, Q falls back
+  to it (every column grouped) and the check passes anything. `having` survives
+  `never` because its values are operator objects. Pinned in
+  `tests/type-tests.ts` both ways, each pin checked against the regression it
+  guards; `docs/errors.md` had named this as the one case the types miss, and
+  its snippet now carries the `@ts-expect-error`.
+
+## Schema-shape sweep (assessment 2026-09-17; all eight landed the same day)
+
+The fourth lens, after specs-vs-Prisma/Drizzle, benchmarks and the dogfood:
+**hand Postgres shapes the e2e fixture does not carry to `pull`, `generate` and
+the client, and read what comes out.** B49 was found that way by accident — a
+re-pull of a real database — so the vein was worth working deliberately. Five
+scratch databases, ~25 shapes, everything legal SQL.
+
+What held, and is now known to hold: partial (`WHERE`) and expression unique
+indexes are excluded from `Unique` tags, so a soft-delete unique never claims to
+address one row; a nullable unique column is `Unique<Nullable<T>>` on read but
+`NonNullable` in `UniqueWhere`, so `findOne({ where: { email: null } })` is
+rejected (`isNull` is the filter, by design); reserved words survive end to end
+(a table named `order` with columns `select` / `from` / `group` reads, writes,
+joins, aggregates and groups); mixed-case database columns (`"firstName"`) and
+an enum label carrying a quote (`o'brien`) round-trip; composite types, `money`
+and `citext[]` pass through as `Opaque`; model-name and column-name collisions
+(`foo_bar` + `"fooBar"`) are already deduped; a domain over an array maps
+through its base type.
+
+Eight things did not, and **all eight landed 2026-09-17**, in the order below
+(judged value, highest first). The regression pins are
+`tests/unit/
+proto_keys_test.ts`, `tests/unit/naming_test.ts`, the `Generated`
+block at the end of `tests/type-tests.ts`, and
+`tests/integration/shapes_test.ts` — one scratch database carrying every shape,
+driven pull → check → generate → client. `plans/implementation-state.md` has
+what the builds settled.
+
+### B50 — a query key that is an `Object.prototype` member escaped every guard (landed 2026-09-17)
+
+Reachable on **any** model, no odd schema required. `meta.relations[prop]` /
+`meta.columns[prop]` / `schema.models[key]` were plain-object lookups, so a key
+like `toString`, `constructor`, `valueOf` or `hasOwnProperty` read as a hit off
+`Object.prototype` — the compiler took the relation branch, `relation.target`
+was `undefined`, and `schema.models[undefined].meta` threw. Measured on an
+ordinary model:
+
+```
+findMany({ select: { toString: true } })   TypeError: Cannot read properties of
+findMany({ where: { hasOwnProperty: 'x' } })   undefined (reading 'meta')
+findMany({ orderBy: { toString: 'asc' } })     (same)
+update({ data: { toString: 'x' } })            TypeError: … (reading 'map')
+create({ data: { toString: 'x' } })            accepted, key silently dropped
+findMany({ select: { nope: true } })           CosmoError: unknown column user.nope
+```
+
+The last line is the behaviour every unknown key gets now. Fixed at intake,
+where the artifact is read once, rather than at the ~12 call sites:
+`src/client/schema.ts` rebuilds each model's `columns` and `relations` (and a
+polymorphic discriminator's `map`, which row data indexes) prototype-less, and
+the `models` record with them. The CLI needed the same treatment — the docs side
+channel (`extract.ts`) and the introspection cache (`generate.ts`, through a
+`JSON.parse` reviver), both keyed by names the database chose.
+
+Two things the fix uncovered, both now covered: `include` pushed **every** key
+through as a relation, so any unknown key there (a typo, or a column) reached
+the relation builder as `undefined` — there is a `relationOf` beside `columnOf`
+now, and the message is `unknown relation post.title`; and a column actually
+named `constructor` broke `--classes`, because a class may not declare a field
+of that name (the computed form, `declare ['constructor']`, is what TypeScript
+accepts).
+
+### B51 — the emitter never checked that a name is a TS identifier (landed 2026-09-17)
+
+`pull` reported success and wrote a file that does not parse. One column was
+enough to take the whole base file with it, every model in it, and the
+consumer's only recourse was renaming the database column.
+
+```ts
+export interface DevicesBase {
+  2faEnabled: Auto<boolean>;        // "2fa_enabled"  → SyntaxError
+  order#: Nullable<Numeric<number>>; // "order#"
+  we"ird: Nullable<string>;          // "we""ird"
+}
+export interface 2023ArchiveBase { … } // table "2023_archive"
+```
+
+`naming.ts` now owns the rule, and every emitter goes through it: a **property**
+position quotes (`'2faEnabled'`, `'order#'`, `'we"ird'` — single quotes, which
+`deno fmt` keeps under this repo's config), a **type** position sanitizes
+(`_2023ArchiveBase`), and a **class field** takes the computed form for the one
+name a class refuses. Emitted names also dodge the names their own file imports:
+an enum alias dodges the type layer's (`Json` → `JsonEnum`), an entry name the
+scaffold's (`ModelEntry` → `ModelEntry_`). A column whose camelCase is empty
+(`"_"`) keeps its own spelling instead — `''` is a legal TS key but
+`select "_" as ""` is a syntax error, which the round-trip test found.
+
+### B52 — a stored generated column was writable in the type layer (landed 2026-09-17)
+
+`total numeric GENERATED ALWAYS AS (quantity * unit_price) STORED` emitted
+`Auto<Nullable<Decimal>>` — `Auto` means "defaulted, optional on create", not
+"never writable" — so both of these compiled and neither could ever succeed:
+
+```
+create({ data: { quantity: 2, unitPrice: '3.00', total: '99.00' } })
+  → 428C9 cannot insert a non-DEFAULT value into column "total"
+update({ where: { id: 1 }, data: { total: '99.00' } })
+  → 428C9 column "total" can only be updated to DEFAULT
+```
+
+`Generated<Type>` is the tag (`specs/generated-columns.md`,
+`docs/generated-columns.md`): emitted by `pull` for `attgenerated <> ''`,
+dropped from `CreatePayload` and `UpdatePayload` — the `Auto` half included,
+which is how `UpdatedAt` / `Version` already keep out — and refused by the
+mutation compiler with the column's name for untyped callers. An entry may also
+declare it on a trigger-maintained column, and `generate` records that: the tag
+counts beside the catalog, like `Auto` does. `examples/blog` carries one now
+(`comments.body_length`), which is what the guide's snippets run against.
+
+### B53 — through relations missed the commonest join table (landed 2026-09-17)
+
+A join table with a surrogate key got no `HasManyThrough` at either end:
+
+```sql
+CREATE TABLE post_tags (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  post_id integer NOT NULL REFERENCES posts(id),
+  tag_id  integer NOT NULL REFERENCES tags(id),
+  UNIQUE (post_id, tag_id)
+);
+```
+
+`Posts` got `PostTags` and nothing else — no `TagsViaPostTags`. The detector
+required every primary-key column to be an FK column, which the `id` fails;
+`specs/cli.md` said only "two-FK tables", so the restriction was the
+implementation's. A two-FK table is now a join table when its primary key **or
+any one of its unique groups** covers exactly the union of the two FK column
+sets — the group is in `table.uniques` already, and complete since B49.
+
+### B54 — a belongsTo and an inverse could claim the same property (landed 2026-09-17)
+
+Prop names were deduped twice, independently: belongsTo names per owner, inverse
+names per target, with nothing comparing the two sets — so a model could be
+emitted carrying one name twice. Mutual foreign keys were enough
+(`users.profiles_id → profiles`, `profiles.user_id → users`):
+
+```ts
+export interface UsersBase {
+  Profiles: BelongsTo<
+    Nullable<ProfilesBase>,
+    'id',
+    'Users',
+    UsersBase,
+    'profilesId'
+  >;
+  Profiles: HasMany<ProfilesBase, 'User'>; // TS2300 Duplicate identifier
+}
+```
+
+Pass 2 now treats a name the target's own belongsTo props have claimed as
+contested, which takes the `Via<belongsToProp>` form it already uses for
+several-FKs-one-name — `ProfilesViaUser`. Order-independent, as before.
+
+### B55 — inheritance children vanished without a word (landed 2026-09-17)
+
+`CREATE TABLE click_events () INHERITS (events)` was skipped by the
+`NOT EXISTS (pg_inherits)` filter that exists for partition children, so the
+table was simply not in the pull — no model, no warning, nothing in the cache.
+`pull` now warns once per child, naming its parent, and `specs/cli.md` says why
+cosmo cannot model one: a child does not inherit the parent's primary key, so
+`id` is not unique across the hierarchy and no model could address one row.
+(`introspectInherited` is the new query; the `partitions` list a parent carries
+is restricted to real partitions at the same time.)
+
+### B56 — derived relation names read wrong for two common shapes (landed 2026-09-17)
+
+Both were naming, and both change what a consumer's entry file calls a relation
+— `pull` re-run, one rename each:
+
+- An FK to a natural key got a **plural name for a to-one**:
+  `shipments.warehouse_code → warehouses(code)` emitted
+  `Warehouses: BelongsTo<…>`, because the rule stripped only `_id` / `Id` /
+  `_fk`. It now drops the referenced column's own name as a suffix
+  (`warehouse_code` → `Warehouse`) and singularizes the fallback.
+- A self-referencing FK named the children after the model:
+  `categories.parent_id → categories` emitted `Parent` and `Categories` on one
+  interface. A self relation always takes the `Via` form now —
+  `CategoriesViaParent`.
+
+Measured against the e2e fixture before committing: the two renames are the only
+diff in 23 models (`Comments.Comments` → `CommentsViaParent`, and
+`profiles.id → users(id)` giving `User` instead of `Users`).
+
+### B57 — three type mappings fell back to `Opaque` where a family fits (landed 2026-09-17)
+
+`uuid[]` is `ScalarList<string>` (the driver already hands back strings), and a
+typmod spelled in words — `interval year to month`, `interval day to second(3)`,
+the shape ported Oracle schemas carry — is `Interval` rather than opaque text.
+Composite types and `money` stay opaque; they have no family.
+
+Found while testing B51, fixed here: a **user type whose name shadows a
+built-in** was mapped as the built-in. `CREATE TYPE json AS ENUM (…)` in
+`public` is what an unqualified `json` column resolves to, and `format_type`
+prints it bare, so the column decoded as JSON instead of as the enum. A public
+type that shadows now wins; anywhere else `format_type` qualifies the name,
+which the ordinary registry lookup catches exactly.
+
+## Install and distribution
+
+Closed 2026-09-12: **B5** (private-repo installs). The distribution story is
+decided — cosmo stays private, so the two public options (a public repository,
+an npm publish) are out, and a consumer needing git access to the repo is a
+property of the distribution rather than a defect. The third option, a prebuilt
+`dist/` on a release branch, was **measured and dropped**: B5's premise was
+wrong. It read pnpm's git clone as a consequence of the `prepare` script ("no
+codeload tarball"), but a probe against pnpm 11.5.2 shows the determinant is
+public vs private, not `prepare` and not the kind of ref:
+
+- The **private** repo on a branch with `dist/` committed and no `prepare` still
+  resolved to `git+https://…` — a clone. Removing `prepare` moved nothing.
+- The **public** driver fork resolved to
+  `https://codeload.github.com/…/tar.gz/<sha>` — a tarball — on a tag _and_ on a
+  branch ref, **despite having its own `prepare`**, which pnpm simply runs after
+  extracting.
+
+So while cosmo is private the codeload path is unreachable whatever the package
+looks like: pnpm does not send credentials to that URL, and git is the only
+fetch it can authenticate. A release branch would therefore buy no credential
+simplification at all — only the install-time `tsc` (a cold install measured
+21.2 s with the build, 9.2 s from a prebuilt branch) and one of the three
+`pnpm-workspace.yaml` lines consumers add. The other two are the driver fork's,
+not cosmo's: it is a git-hosted subdependency that builds on install, so
+`blockExoticSubdeps: false` and `allowBuilds: postgres: true` stay regardless.
+Not worth a release process that commits build output per tag and can go stale;
+reopen if cold-install time ever matters. Also verified in the same probe: a
+token over HTTPS (three `insteadOf` rewrites, no SSH key) installs the private
+repo on a developer machine exactly as it does in CI — the credential
+requirement is a token _or_ a key, not a key, and the README now says why the
+clone happens.
+
+## Feature gaps (assessment 2026-09-12, vs Prisma / Drizzle)
+
+Second pass, after the 2026-09-05 list (B11–B21) landed in full. Found by
+reading the specs' non-goals, `docs/from-prisma.md`, `src/types/query.ts` /
+`inputs.ts` and the guides against what Prisma and Drizzle ship. Each item below
+was checked absent in the type layer **and** absent from every spec's non-goals,
+so none re-opens a decision. Checked and found present (not gaps): `distinct`,
+multi-schema `pull`, compound keys, `generate --check`, `migrate --dry-run`,
+defaulted columns optional on `create` (`Auto`), driver options through a
+caller-supplied `Sql`. Checked and found decided: bulk and nested `upsert`,
+`maxWait` / whole-transaction timeout, aggregates over relation columns,
+`$connect` / health checks, `$raw` with `subscribe`.
+
+Closed 2026-09-13 without code: **B41** (`groupBy` offset pagination) was filed
+in error — the assessment read `GroupByQuery` as lacking `page` / `pageSize`,
+but the type inherits both through `AggregateFields` (only `orderBy` is omitted
+and re-added), `agg.ts` renders `limit` / `offset` after `having` in the plain
+and the live form, and unit, e2e (`read_test` "grouped paging", the live
+`groupBy` page) and type pins already cover it. The one gap was documentation:
+the Prisma guide's pagination section now shows the `groupBy` page form beside
+`findMany`'s.
+
+Landed 2026-09-12: **B39** (two guides — `docs/typing.md`: the rule that
+everything handed to the client or crossing a relation is typed through
+`ClientModel<Models, K>`, then `Result` / `CreatePayload` / `UpdatePayload` /
+`Where` / `OrderBy` / `Select` / `FindManyQuery` and the three client types;
+`docs/testing.md`: a scratch database per suite via `cosmo migrate --no-pull`,
+the seed module run in-process as the fixture, a manual transaction per test
+rolled back in `finally`, savepoints around expected errors, factories over
+`CreatePayload`, `toSQL()` against an unreachable URL; the testing guide's
+blocks were also run as a real `node --test` file against Postgres), **B40**
+(database comments as JSDoc — `pull` renders `COMMENT ON TABLE / COLUMN / TYPE`
+as `/** … */` above the base interface, the property and the enum alias, `*/`
+escaped; `generate --classes` re-emits every JSDoc the checker sees on the entry
+file's interfaces onto the class and its fields, the database comments inherited
+through `extends` and the user's own alike, through a `docs` side channel of the
+extraction that never touches the artifact or `sourceHash`; `specs/cli.md`
+"pull" step 4, `decorated-classes.md`), **B38** (relation `_count` in `where` —
+`Comments: { _count: { gte: 3, where?, withDeleted? } }` or a plain number,
+compiled as the `some` join geometry with `count(*)` in place of `exists` and
+compared through the `having` compiler's number roster; the footprint and the
+live matcher needed nothing new, as predicted: the subquery reads the counted
+table through the same scope machinery, and a live e2e shows membership moving
+when the counted table changes; `specs/aggregates.md`, the Prisma guide),
+**B37** (row locking — `lock` on `findOne` / `findMany`, typed onto a
+transaction's clients through an `InTx` parameter on `BaseClient`, compiled as a
+root-only `for <mode> of "t0"` after the limits; and the claim form of
+`updateMany` / `deleteMany`: `limit` + `orderBy` + `lock` on the sel CTE, always
+`for update` when bounded; `specs/row-locking.md`, the Transactions guide.
+Probed against Postgres rather than assumed: `for update` inside the snapshot
+CTE, after `limit … offset`, beside `left join lateral` includes and through the
+driver's cursor all execute; `nowait` raises 55P03, so it is
+`LockTimeoutError`).
+
+Decided against 2026-09-13: **live-query framework bindings** — cosmo is
+backend-only (`specs/README.md` "Settled decisions" 4); a `Subscription` is an
+emitter the application adapts to its own UI transport.
+
+Cut by decision, not gaps (users will still ask): RLS / session context,
+`findFirst` / `*OrThrow`, `$extends` / middleware, generated migrations, a split
+relation-load strategy.
+
+## Subscription efficiency (assessment 2026-09-05)
+
+Ordered by where the cost goes. Items marked **spec-neutral** fit the current
+contracts; the last group needs a product decision because it touches the "the
+index holds no rows" non-goal of `subscriptions.md`.
+
+### B22 — Transport scales per process: the relay (closed 2026-09-14, all three steps)
+
+- **What a user hit:** every client instance held its own slot — N app instances
+  were N logical decoders; nothing serverless could subscribe; every app role
+  needed `REPLICATION`.
+- **Step 1 (2026-09-06):** `subscription-setup` reconciles a `FOR TABLE`
+  publication from the metadata artifact (`publish_via_partition_root` on), and
+  the runtime checks membership at transport start (`specs/relay.md` "Step 1").
+- **Step 2 (2026-09-14):** `cosmo relay` — one durable slot per database, the
+  stream decoded once (fork `subscribe_raw` + a `subscribe_tables` predicate
+  over the union of the connections' watch sets), fanned out over WebSocket to
+  relay-mode clients (`subscribe.relay: { url, token }`), which hold no slot and
+  need no `REPLICATION`. Bounded replay buffer keyed by the commit record's end
+  LSN, per-connection table filtering with a `watching` acknowledgement, a
+  position watermark, `reset` on a recreated slot, a per-connection backlog cap,
+  `/healthz` + `/metrics`, a bearer token. Fork **3.8.2** added
+  `TransactionInfo.end` and `SubscriptionHandle.position` for it. Details and
+  the build-time deviations: `specs/relay.md`; the guide: `docs/relay.md`;
+  `plans/implementation-state.md` "The relay".
+- **Step 3 (2026-09-14):** matching in the relay — `subscribe.relay.matching`
+  registers each subscription's footprint, the relay runs one trie per table for
+  the whole database and sends stale marks (ids + neutrality + keyed rows)
+  instead of rows, deduplicated so N instances of one query cost one match.
+  Opt-in and negotiated, so `tx` mode is untouched for everyone else. The relay
+  runs the client's own `TableTrie`/`matchChange` and canonicalizes with the
+  client's own `parseValue` + `normalizeEq` on the driver's parser table —
+  parity by construction, probed per family. Tables carrying dynamic membership
+  conjuncts ride "rows mode" and are matched in-process, so opting in costs no
+  include precision. `specs/relay-matching.md`, `docs/relay.md`,
+  `plans/implementation-state.md` "Relay matching".
+
+### B30 — Invalidation-backed read cache (closed 2026-09-14)
+
+Built as `specs/read-cache.md`. `cache: { reads: { ttl, models } }` holds a
+non-live read's raw rows per client and evicts the entry the moment a mark
+touches it — Prisma Accelerate's paid feature, on machinery cosmo already owned.
+
+The four product decisions the item was parked on, taken the same day the build
+landed (the spec's table carries the reasoning):
+
+- **Opt-in per model** under a client default, on the existing `cache` option
+  beside the statement cache's `statements` / `shadow`.
+- **In-process, per client, bounded LRU.** A shared store stays future work, and
+  the blocker is admission rather than the adapter: one instance's pre-commit
+  rows written back after another evicted them stay stale for a full TTL with no
+  mark left to evict them. LSN-stamped entries and evictions would fix it.
+- **A hit is never knowingly stale.** Marks evict immediately, doubt refuses
+  admission, an outage or reset clears the store, and `ttl` is only the ceiling
+  on what invalidation could not prove.
+- **It needs a transport**, and configuring it opens one with the client.
+
+Three things the build settled differently, all recorded as _built_ paragraphs
+in the spec: admission is enforced by **ordering** (the footprint registers
+before the statement dispatches; any mark while it runs refuses it) rather than
+by a snapshot on the wire, which keeps a cached read running _exactly_ the
+statement an uncached one runs — probed, including includes; a cacheable read
+**runs on the primary**, because the standby barrier is keyed to a mark's LSN
+and an admission has none; and "requires a transport" **cannot be a config
+error**, since `subscribe` is optional and defaulted — instead a stream that
+cannot be established empties the store, warns once, and leaves reads uncached.
+
+## Dogfood: a multi-tenant app on a relay (assessment 2026-09-16)
+
+`examples/tasks` — a second consumer project, built because the two earlier
+backlog rounds came from reading the specs against Prisma/Drizzle and from
+benchmarks, and nothing had yet run cosmo the way an application does: **many
+tenants, several instances, live queries through a relay**. It is a server
+(sessions, a tenant boundary, optimistic concurrency, work claiming) run as a
+fleet of two instances behind one `cosmo relay`, with `src/drive.ts` asserting
+what each instance sees.
+
+Most of what it touched held, and the parts nothing had exercised in anger held
+best: the relay fan-out (a subscriber on one instance saw another instance's
+write), cross-tenant precision (with `subscription.tenantKey` set, four
+transactions from the other workspace produced **zero** emissions here), the
+outage path (the relay killed with a write in the dark, then resumed — the write
+arrived on reconnect), row locking under contention (10 concurrent creates → 10
+distinct per-workspace numbers; 6 concurrent claims with `skipLocked` → 6
+distinct tasks), `ifVersion`, the read cache (68 hits / 30 misses, and a board
+whose `include` reaches an uncached model was never served stale), validators,
+streaming reads, typed-error mapping, and the same app running unchanged on
+Node, Deno and Bun.
+
+Three things it found, highest value first. The first two were the same symptom
+— cosmo says non-null, Postgres says null — reached by two independent code
+paths; they were fixed together. All three landed 2026-09-17.
+
+### B46 — a tagged nullable column is not nullable in the type layer (landed 2026-09-17)
+
+### B47 — an optional `belongsTo` is typed non-nullable (landed 2026-09-17)
+
+One symptom — cosmo says non-null, Postgres says null — down two independent
+paths, and fixed together because the pull output only reads right when both are
+right.
+
+- **B46, the mechanism:** `null & Tag` is `never`, so every bare-intersection
+  tagger deleted a `Nullable` it wrapped, and `pull`'s own house order
+  (`PKey <
+  Unique < PartitionKey < FKey < Auto < Nullable < carrier`) is the
+  destroying one. Nullability was decided by _tag order_, silently:
+  `Unwrap<FKey<Nullable<Numeric<number>>>>` was `number`,
+  `Unwrap<Nullable<FKey<Numeric<number>>>>` was `number | null`.
+- **The fix took the `DeletedAt` shape and generalized it.** `core.ts` grew one
+  private helper —
+  `Tagged<Type, TypeTag> = (Type & TypeTag) | Extract<Type,
+  null>` — and
+  `Auto`, `PKey`, `FKey`, `Custom`, `CustomSql`, `PartitionKey`, `Unique`,
+  `Hidden` and `Json` all route through it. The order now means nothing, which
+  was the point: emitting `Nullable` outermost would have fixed the generated
+  file and left every hand-written entry file silently wrong. Taggers with a
+  bound that excludes null (`Numeric`, `Enum`, `ScalarList`, `Vector`, the range
+  and PostGIS families) were left alone — they reject a nullable argument loudly
+  instead of dropping it, and `Opaque` carries its type as a phantom, so it
+  never intersected the null away.
+- **The other half was tag _detection_.** A tagged nullable column is now a
+  union, and `KeyOfType`'s `extends` would have stopped seeing the tag. It does
+  not, and that is not luck: `KeyOfType`'s `infer T | undefined` fallback binds
+  the whole union to a type parameter, and the inner conditional distributes
+  over it. Probed on all eight selectors; `ScalarKey`, `NullableKey` and
+  `RelationKey` classify it correctly too. No selector needed changing.
+- **B47 was decided before any type was written:** `relations.ts:129` hardcoded
+  `nullable: false` for every derived `belongsTo`. It is now derived — optional
+  exactly when one of the FK's columns is nullable, which is what Postgres's
+  default MATCH SIMPLE means. The `hasOne` inverse's own rule (always nullable)
+  was already right and is untouched.
+- **Verified** with the probe → fix → pin loop: 195 lines in
+  `tests/type-tests.ts` pinning Unwrap for each tagger, the whole house-order
+  stack, all eight key selectors, and the three surfaces a user actually hits (a
+  nullable FK reads `number | null`, takes `null` on create, and takes `null` on
+  update — "unassign this row", which `UpdatePayload`'s own comment claimed was
+  already spellable and was not). Reverting `core.ts` alone turns 18 of them
+  red. `tests/models.ts` now carries both orders on real models
+  (`Hidden<Nullable<string>>` beside `Nullable<Hidden<string>>`), the pull e2e
+  pins that `comments.parent_id` yields `Parent: BelongsTo<Nullable<…>>` while
+  the NOT NULL sibling does not, and `generate_test.ts` pins that the artifact
+  records `nullable: true` for `Custom<Nullable<…>>` as well as
+  `Nullable<Custom<…>>` — the extractor reads the tag through the union.
+- **Re-pulled `examples/tasks`**, the app that found both: `assigneeId` is
+  `FKey<Nullable<Numeric<number>>>` reading back `number | null`, and `Assignee`
+  is `BelongsTo<Nullable<UsersBase>, …>` while `Workspace` (NOT NULL) stays
+  non-nullable.
+- **Cost:** cold `deno check tests/type-tests.ts` 12.7 s against 12.3 s at HEAD
+  — ~3%, and that includes the 195 new lines. Well inside the 20% budget.
+- **Left behind:** `pull` still emits `Nullable` innermost. It is now cosmetic
+  and the emitted file reads better that way, so the order stayed; the comment
+  in `emit.ts` says so.
+
+### B48 — the publication name was configured twice (landed 2026-09-17)
+
+- **What a user hit:** `cosmo.json#publication` is what every CLI command reads,
+  but `createClient` never saw that file — the runtime option was
+  `subscribe.publication`, default `'cosmo'`. An app whose publication is named
+  anything else passed the whole CLI pipeline and then failed at the first live
+  query, with an error that named the default rather than the mismatch and
+  advised creating a _second_ publication called `cosmo`.
+- **The fix is the artifact.** `generate` already reads `cosmo.json`, so the
+  name rides along as an optional `publication` on `CosmoMetadata` (additive;
+  `version: 1` stays) and `createClient` uses it when `subscribe.publication` is
+  absent. One place to configure it, and the explicit option still wins for a
+  deployment that overrides.
+- **Absent, not defaulted.** An unconfigured project leaves the field out rather
+  than writing `'cosmo'`: an artifact should not claim a name the project never
+  chose, and defaulting would have made every pre-existing artifact report as
+  drift under `generate --check`.
+- **`sourceHash` was left alone** — it fingerprints the extracted schema, and
+  the publication is not schema. `--check` still catches a change to it, because
+  it diffs the whole rendered module rather than the hash.
+- **Verified** in `tests/integration/config_test.ts`: a project whose
+  publication is `app_pub` generates an artifact carrying it, and a client told
+  _nothing_ subscribes successfully against it — reverting the one line in
+  `createClient` turns that red. The negative control pins that an explicit
+  override still wins and that the error then names the publication actually
+  looked for. A second test pins the unconfigured case (no key in the artifact)
+  and `--publication` as a flag.
+- **The dogfood's workaround is gone** as of the v0.8.0 pin bump:
+  `examples/tasks/src/client.ts` repeated `publication: 'cosmo_tasks'` with a
+  comment naming this bug, and now declares the name once, in `cosmo.json`. The
+  same commit re-pulled it (B47's `Nullable` on `Assignee`) and regenerated the
+  artifact.
+
+### B49 — a column in two unique constraints kept only one of them (landed 2026-09-17)
+
+- **Where it came from:** re-pulling `examples/tasks` at the v0.8.0 pin bump
+  (2026-09-17), after `subscription-setup --tenant-key workspace_id` had created
+  its replica-identity indexes.
+- **What a user hit:** `tasks` has `UNIQUE (workspace_id, number)` and, after
+  `subscription-setup`, a second unique index
+  `tasks_cosmo_ri (id,
+  workspace_id)`. `workspace_id` belongs to both — but a
+  column carried exactly one `Unique<…, 'group'>` tag, and `emit.ts` kept one
+  label per column (`keys.uniqueLabels` was a `Map`, so the last writer won).
+  `generate` then derived `tasksCosmoRi: ['id']` — a two-column constraint
+  recorded as one.
+- **Filed as "not a correctness bug today", and that was true only of that
+  schema**: the truncated group there was `['id']`, already the primary key. A
+  fixture table with two _overlapping compound_ constraints shows what the shape
+  actually does. `tickets` has `UNIQUE (workspace_id, number)`,
+  `UNIQUE (workspace_id, slug)` and a single-column `UNIQUE (slug)`; run through
+  the old emitter (measured, not argued) it produced
+  `ticketWorkspaceNumber: ['number']` and
+  `ticketWorkspaceSlug:
+  ['workspaceId']` — two groups claiming uniqueness for
+  columns that have none. `client.ticket.update({ where: { number: 3 } })`
+  compiled and addressed rows by a non-unique column.
+- **The spec had pinned the limit as a decision**, not an oversight:
+  `specs/unique.md` "Groups per column — at most one", on the grounds that
+  overlapping constraints are rare and that union labels "would force every
+  group derivation to distribute". Both halves were wrong, and the evidence for
+  each is now in the repo. Overlaps are not rare: cosmo's own
+  `subscription-setup --tenant-key` creates one on every tenant-keyed table that
+  already had a business key. And the derivations already distributed — probed
+  before any change: `Unwrap` strips a union-labelled tag untouched, and
+  `UniqueGroup` already flattened, because the mapped type's index access unions
+  the per-key label unions and `Exclude` distributes over the result.
+- **The fix is two `extends` in the other direction.** A column's labels are a
+  set, so `UniqueGroupKeys` asks `G extends UniqueGroupOf<…>` (is this label
+  among them) instead of the reverse, and `SingleUniqueKey` asks
+  `'' extends UniqueGroupOf<…>`. `emit.ts` collects every label per column and
+  spells them as a union (sorted, `''` first, so the union does not depend on
+  catalog order), and `extract.ts` registers the column under each. The cache
+  was always right — it records constraints, not tags — which is why the
+  member-set reconciliation in `extract.ts` now restores catalog column order
+  instead of falling back to property order.
+- **Consequence beyond the metadata:** `errors.ts` matches a violated
+  constraint's columns against the groups and needs every column to resolve, so
+  a 23505 on an overlapped constraint used to report no group at all. It names
+  it now (`tests/integration/errors_test.ts`, "a column in two groups").
+- **Pinned** at every layer: `tests/type-tests.ts` (the four selectors and the
+  three rejections, on a `Ticket` in `tests/models.ts` mirroring the fixture),
+  `tests/integration/roundtrip_test.ts` (the emitted union, the `'' | label`
+  union, all three groups in the artifact), `errors_test.ts` (the 23505 group
+  label) and `subscription_test.ts` (the original cause end to end: a re-pull
+  after `--tenant-key` keeps the business key beside the identity index).
+- **For the next release:** a consumer whose schema has overlapping constraints
+  re-runs `pull` + `generate` and gains the groups that were missing; a selector
+  that leaned on a _false_ group (a group the old emitter truncated to one
+  column) stops compiling, which is the fix working. `examples/tasks` is
+  re-pulled at the pin bump, as the dogfood items were.
+
+## Measured (assessment 2026-09-16, `bench/`)
+
+The benchmark suite landed as `bench/` — the gap named at the end of this file.
+`deno task bench` times it, `deno task bench:sizes` weighs it. Every item below
+came out of running it, and each carries the number that makes it a decision
+rather than an argument. The suite's own README maps each group to the spec
+sentence it answers.
+
+Two things it settled without opening an item. **The trie pays for itself and
+then some**: routed-then-matched against matched-on-all is 15× at 100
+registrations, 44× at 1,000 and 64× at 10,000, and a membership resync that
+keeps the discriminant order is a ~1.7 µs branch edit against a ~410 µs rebuild
+(≈250×) — `subscription-index.md`'s pre-filter and
+`subscription-membership.md`'s "Trie maintenance", both confirmed. **The relay's
+fan-out is flat**: one transaction costs 13 µs at one app and 21 µs at a
+hundred, so `relay.md`'s "decoded once, fanned out" holds; and the marks/tx
+trade is now two numbers rather than one — the relay pays ~4× the CPU to match
+on the apps' behalf, and each app receives 88 bytes per transaction instead of
+1,136 (12.9× less wire). Relay-side dedup, isolated so both arms match the same
+changes, saves 1.26× at 10 instances and 1.7× at 100: real, and bounded by the
+fan-out it cannot remove.
+
+### B42 — copy-on-share reached for the wrong copy primitive (landed 2026-09-16)
+
+- **What a user hit:** a shared live refresh — and, by the same path, every
+  read-cache hit — was slower than the whole-row clone it replaced whenever the
+  rows carried a json, array, `Date` or `bytea` column. `decodeValue` called
+  `structuredClone` once per flagged carrier per row, and that call's fixed
+  overhead dwarfed the copy. Over 50 rows with one carrier each, copy-on-share
+  measured **1.7–2.3× slower** than the per-rider `structuredClone(raw)` B27
+  removed, so `read-cache.md`'s "decode-per-consumer already measured cheaper
+  than clone-per-consumer" did not hold as written.
+- **The fix:** `decode.ts#copyShared` copies each carrier **by its own kind** —
+  a `Date` through its epoch, a byte array through the base `Uint8Array`
+  constructor, json and GeoJSON by structural recursion, a list by mapping the
+  same function over a fresh array. Per carrier that is **5–45× cheaper** than
+  `structuredClone` (`bench/decode_bench.ts` group `carrier`), and it turns the
+  `share` group around: copy-on-share now runs **1.7–2.6× faster** than
+  clone-then-decode at 2 and 8 riders. The two whole-wrapper clones in
+  `subscription.ts` (live `aggregate`, live `groupBy` — the second is a _page_
+  of groups, not the "tiny" row the comment claimed) went the same way.
+- **Two traps worth keeping:** a structural copy beats the JSON round trip this
+  item originally proposed by ~10×, so the round trip never landed; and
+  `.slice()` on a byte carrier is an **aliasing bug on Node only** — the driver
+  parses `bytea` with `Buffer.from`, and `Buffer.prototype.slice` returns a
+  view. `tests/unit/decode_test.ts` pins every carrier kind against both.
+- **Left behind:** the copier dispatches on the value rather than on a
+  compile-time family. Measured at 1.23× slower than a per-family copier carried
+  on the plan, against ~20× either way versus `structuredClone` — not worth the
+  plan-shape change, and dispatching on the value cannot be wrong about a family
+  the way a mis-mapped table could.
+
+### B45 — emit suppression's hash is no longer obviously cheap (closed 2026-09-16: the break-even had not moved)
+
+- **Where it came from:** `bench/decode_bench.ts` group `suppress`, re-read
+  after **B42** landed.
+- **What it claimed:** that `subscription-index.md`'s "unchanged rows cost one
+  hash, not N decodes" had stopped being comfortable — hashing a 50-row wrapper
+  costs **813 µs** against **198 µs** to decode it for one member, so "on decode
+  alone the hash only pays from about **four members** up".
+- **It was measuring the wrong side, and said so:** "a suppressed emit skips
+  more than the decode… the honest next step is to measure the rest of what
+  suppression skips before touching anything." Measured, and it settles the
+  item. A member the raw hash does **not** suppress computes `payloadHash` over
+  its own finished payload in `emitData` — **865 µs** for the same 50 rows — so
+  the raw hash does not _add_ a hash to the decode, it _replaces_ both. The
+  comparison is 813 µs against **1.1 ms** at one member and **8.7 ms** at eight:
+  **1.33× and 10.7×**. The claim holds from one member up, which is where it
+  always was. The bench now carries `decode + emit hash` beside `decode` so the
+  floor cannot be read as the whole cost again.
+- **The candidate fix landed anyway, on its own merits.** Folding the two FNV
+  accumulators over `share.ts`'s canonical walk in place, instead of building
+  the serialization and folding the characters, is **1.25–1.36×** faster across
+  a 50-row wrapper, its decoded payload and a single row
+  (`bench/decode_bench.ts` group `hash`, which keeps the old form as its
+  baseline). `share.ts#hashCanonical`; `payloadHash` is now a one-line call to
+  it.
+- **Why the duplicated walk is safe:** the digest is compared only against
+  another digest the same process computed — never persisted, never sent — so it
+  needs no readable encoding (strings are length-prefixed rather than escaped,
+  and `bytea` folds its bytes rather than its hex). And where the two walks
+  could drift, they drift in one direction only: a value `canonical` accepts but
+  `hashCanonical` rejects simply never suppresses, and the reverse makes a group
+  of one. A unit test pins the correspondence in both directions.
+
+### B43 — registration compression: the dictionary is out, the delta is in (landed 2026-09-16)
+
+- **Where it came from:** `bench/sizes.ts`, "Compression candidates". This
+  closes the "Measure first" that `relay-matching.md` and `relay-membership.md`
+  both parked on.
+- **What the numbers said:** fifty bare registrations are 19,251 bytes. The
+  **shared dictionary** for repeated column names — the candidate as filed —
+  gets that to 7,767 (59.7%). Plain **`deflate-raw` over the same bytes gets 361
+  (98.1%)**, because a registration batch is mostly repeated short strings,
+  which is exactly what a general compressor is for. On the case
+  `relay-membership.md` says the bytes have actually moved to — one registration
+  carrying 1,000 membership keys, 11,428 bytes, of which **96.7% is the key
+  set** at a flat 11 bytes a key — the dictionary gets 1.2% and deflate 80.7%.
+- **The dictionary is dropped** on those numbers: beaten decisively on its own
+  target by something that needs no protocol at all, and irrelevant on the case
+  the bytes have moved to. `relay-matching.md`'s future work now says so with
+  the figures rather than parking on "measure first".
+- **The delta shipped:** `register-delta` — `{ sub, epoch, base, tables }`,
+  where `tables` is per column `{ add, remove }` — negotiated through
+  `hello.deltas` / `ready.deltas`, sent only when everything but `eqDyn` is
+  byte-identical to the last registration the relay **acknowledged**, and only
+  when it is the shorter of the two frames. **150 bytes against 11,428 — 98.7%**
+  for the measured swap, still 14.7× better than deflate. That is the frame as
+  built, envelope and hash included, not the 42-byte idealization the item was
+  filed with. `specs/relay-membership.md` "The delta", `docs/relay.md`,
+  `$metrics().live.relay.deltas` / `deltaBytes` / `resends`, and
+  `membership_deltas_total` / `membership_resends_total` on the relay.
+- **`base` is a hash of the key sets, not an epoch** — the candidate fix said
+  epoch, and it would have been wrong. The two sides number a reconnect's
+  registrations differently by design: `hello` carries every registration the
+  app holds and the relay applies them at epoch 1, while the app's own counter
+  keeps climbing. "The epoch the relay holds" is therefore not a number the app
+  knows; a content hash is, and it is the stronger check anyway.
+- **A delta that does not fit is a `resend`, never a guess**, and that is sound
+  for a reason already in the design: the app is still inside its **exposure
+  window** when the resend arrives, because the window closes on `registered`
+  and a resend is not one. The interval over-invalidates rather than under-.
+- **It costs the relay no per-connection memory.** The delta applies to the
+  _deduplicated_ registration entry, which is where the relay already holds the
+  wire form — N apps running one query hold one copy, and a subscription holds a
+  pointer per table.
+- **Transport compression was checked and is not the alternative:** `ws` has
+  `perMessageDeflate` (off by default since ws 7), Deno's `upgradeWebSocket` has
+  no equivalent (`protocol`, `idleTimeout`, `socket`). The 98.1% is available on
+  the Node listener for one line and not at all on the Deno one.
+
+### B44 — byte-accounted read-cache bounds (landed 2026-09-16)
+
+- **Where it came from:** `bench/sizes.ts`, "Read-cache entries". This closes
+  `read-cache.md`'s "`maxEntries` is a count; a row-size estimate would bound
+  memory better and needs measurement first".
+- **What a user hit:** one number bounded wildly different amounts of memory.
+  Retained heap per entry runs from **2,764 bytes** (10 rows × 5 columns) to
+  **1,207,420 bytes** (1,000 rows × 20 columns) — a **437× spread**, so the
+  default `maxEntries: 1000` was a 3 MB cache for one application and a **1,151
+  MB** one for another, with nothing in the configuration to say which.
+- **The fix:** `cache.reads.maxBytes`, default **64 MiB**, beside the count;
+  both bounds evict LRU, whichever binds first. A result whose own estimate
+  exceeds the bound is never admitted (storing it would empty the store to hold
+  one answer) and is counted as `oversized`; `$metrics().readCache.bytes` is the
+  gauge. `maxBytes: 0` removes it. `specs/read-cache.md` "Bounds",
+  `docs/read-cache.md` "How much memory it may use".
+- **The filed fix was wrong, and the benchmark that filed it is why.** "Retained
+  heap ran 1.3–1.6× the entry's JSON size" held only for the text-only corpus it
+  was measured on. Across carriers, JSON is **0.01×** a `bytea`'s real cost (the
+  backing store is outside the JS heap _and_ outside the serialization),
+  **4.8×** a `bigint`'s — and `JSON.stringify` throws on a `bigint` outright, so
+  a sampled serialization would have crashed the admission path on the first
+  `int8` column. `estimateBytes` prices each value by kind instead, the same
+  move `copyShared` made in B42: a string by length, a `bytea` by `byteLength`,
+  a `Date` / `bigint` / non-Smi number by their own allocations, `null` and
+  booleans at nothing, lists and json structurally. Sampled at 16 rows on a
+  **stride**, not the head — a page whose heavy rows are last must not be priced
+  as though they were not there.
+- **What keeps it honest:** the constants are V8's under pointer compression,
+  which is exactly the kind of thing that rots. `bench/sizes.ts` now measures
+  retained heap (JS heap **plus external** — the old column could not see a
+  `bytea` at all) and prints `est/heap` beside it for every shape and every
+  carrier kind: **0.88–1.10×** today, and visibly wrong the day a runtime
+  changes underneath it.
+
+### Not worth building, on the numbers: relay-side coalescing
+
+`relay-matching.md` parked it with its own caveat — "the saving is frames, not
+matching" — and the measurement agrees, at a scale that settles it. A connected
+app receives **exactly one frame per transaction** (measured, both modes), and
+in marks mode that frame is **88 bytes**. Coalescing K transactions into one
+throttle window therefore saves K−1 frames of 88 bytes and no payload at all,
+against a protocol addition (the walker's windows on the wire) and a delay added
+to every mark. Close it unless a deployment appears whose transaction rate makes
+frame count itself the bottleneck; the numbers to re-check are in
+`bench/sizes.ts`, "Frames per transaction".
+
+Suggested order (revised 2026-09-16): **B42 landed** the day it was filed — it
+was a measured regression on a hot path and the fix was fifteen lines, and **B44
+landed the same day**, for the reason it was ordered first: a bound that means
+anything from 3 MB to 1,151 MB is a bound in name only. **B43** landed the same
+day too, and so did **B45** — the measurement it asked for closed the doubt
+rather than confirming it, and its candidate fix landed on separate evidence.
+**The Measured section is now empty of open items**, and the dogfood's three —
+**B46**, **B47** and **B48**, filed the same day by `examples/tasks` — **all
+landed 2026-09-17**. B46 and B47 went together, as they were ordered: the type
+layer and the pull emitter each lost a column's nullability by their own route,
+so cosmo returned nulls its types denied and "unassign this task" had no typed
+spelling. B48 followed — the publication name now travels in the artifact, so it
+is configured once. Their records are above, and **the dogfood round is closed**
+— though re-pulling the example at the v0.8.0 pin bump opened **B49**, a
+one-label-per-column limit in the unique-group emitter that was older than all
+three and that nothing had covered — **landed 2026-09-17**, the day after, and
+with it the backlog's open list was briefly empty again. It cost two `extends`
+in the other direction, and the reason it had stood was a spec decision
+(`unique.md`, "Groups per column") whose two premises the fix measured and
+falsified. B49 is also what suggested the next lens: it was found by re-pulling
+a real database, so the **schema-shape sweep** at the top of this file did that
+deliberately, filed **B50–B57**, and **all eight landed the same day** — the two
+that mattered most being B50 (a query key off `Object.prototype` escaped every
+guard, on any model, with `create` dropping it in silence) and B51 (one awkward
+column name made `pull` write a file that does not parse). **The open list was
+empty again** — until 2026-09-18, when three lenses run in parallel (schema
+drift under a live client, a wrong-input sweep, a 200-table schema) filed
+**B58–B79**. What remains beyond all of them is named in the specs' own
+future-work sections, and **v0.5.0 and v0.6.0 closed most of what was there** —
+relay HA, the persistent replay buffer (closed rather than deferred), the
+Prometheus exposition, the kick endpoint, the step-down endpoint, and membership
+in the relay. What was left there was closed out on 2026-09-25 ("Future-work
+sections, closed out", at the top of this file): nothing in those sections is
+open, and four items are parked on a deployment's counters. The two compression
+items, and the honest gap behind them — the repo had **no benchmark suite**, so
+every performance claim in the specs was an argument rather than a number — are
+closed as of 2026-09-16: `bench/` landed, and what it found is the **Measured**
+section above (B42–B44, plus relay-side coalescing closed on its numbers).
+Landed 2026-09-13: **B28** (keyed refresh — when every mark behind a refresh is
+an update to a root row the last result held, and none of the changed columns
+decide which rows the page holds or where they sit, the refresh re-reads those
+rows alone and splices them into the rows it kept. The footprint gained a
+_placement_ region for this: `count`'s columns plus the ordering's, so an order
+column is count-neutral but not placement-neutral. The retained rows are the one
+place the live machinery keeps rows — a member's own, read by nothing else,
+bounded by `subscribe.keyedRefreshCap` (default 1000, `0` disables). A keyed
+refresh deliberately never observes its snapshot (a partial read proves nothing
+about the rest) and never shares. `specs/subscriptions.md` "Keyed refresh",
+`docs/live-queries.md`, `$metrics().live.keyed`. Found by building it: a
+self-write ships whole images, but replication delivers the same transaction
+moments later and a refresh answers every pending mark — so on a table without a
+complete identity that second copy still forces the full statement, and the path
+is in practice a FULL-identity feature), **B29** (delta emissions — the two row
+surfaces emit a `delta` beside every `data`: `{ added, changed, removed }`, rows
+for the first two and primary keys for the third, with the same settled flag.
+Opt-in by listener, so a consumer that never asks pays one boolean per emit;
+what is retained is one key and one payload hash per row, never rows, which is
+what keeps the "index holds no rows" non-goal intact. Live list statements now
+project the primary key whether or not the caller selected it — injected under
+the plan's internals and stripped after resolvers, as the cursor surface always
+did — so the key never depends on the projection. A suppressed `data` reports no
+delta and moves no baseline; navigation reads as a swap. Surfaces with no row
+membership (`findOne`, `count`, `aggregate`, `groupBy`) carry no event at all,
+and neither does a model with no primary key: the delta key is
+`PrimaryKeyWhere<Model>`, which is `never` there. `specs/subscriptions.md`
+"Delta emissions", `docs/live-queries.md`. Probed rather than assumed: threading
+the key type through the surfaces made `SubscriptionData` an excessively deep
+instantiation on the cursor branch, so the extractor now guards each branch on a
+member only that surface has). Landed 2026-09-12: **B36** (direct-mode
+`subscribe_tables` — cosmo narrows its own replication connection to the trie's
+table set, so a change to an unwatched table is dropped before its row is
+parsed; `specs/subscriptions.md` "Transport filtering". The candidate fix's
+hazard was real and was confirmed by probe: the fork took a relation's verdict
+when pgoutput announced it and remembered it, so a table registered later could
+never be decoded again on that connection — silent staleness. Rather than
+reconnect on every widen, the fork now asks a _predicate_ per change and
+remembers only the array form's verdict, which is what its own README already
+promised ("change what you watch at runtime"); fixed as `43737f1` / **v3.8.1**),
+**B21** (read replicas — `connection: { primary, replicas }`, round-robin reads,
+`client.$primary` for read-your-writes, connection-level failover with a
+cooldown park, and the commit-LSN barrier a live refresh proves before it will
+read a standby; `specs/read-replicas.md`, `docs/read-replicas.md`,
+`src/client/replicas.ts`. The failover discriminator is `syscall`, not the
+driver's `CONNECTION_*` codes — a host that is down raises a raw Node socket
+error, which a probe caught and the first draft would have missed), **B35** (a
+query cancelled while parked in a `begin` / `reserve` scope's local queue
+stalled that scope forever — reproduced from a cursor inside the scope, which is
+all it takes to park the connection in `full`; fixed in the fork as `8f173fe`
+and released as **v3.8.0** with the relay's two subscribe options, no cosmo code
+change, [issues #3–#5][fork-issues]), and with it the fork half of the relay.
+Landed 2026-09-10: B16 (payload validators — `createValidators` over the
+metadata artifact, Standard Schema v1, no codegen and no Zod dependency;
+`specs/validators.md`, `docs/validators.md`), B33 (the fork's `query.cancel()`
+returns the CancelRequest's promise, release v3.7.4, and cosmo swallows it in
+`execute.ts`) — which opened B34. Landed 2026-09-11: B20 (`cosmo seed` — a
+module run against a client the command builds from `cosmo.json`, `defineSeed`
+typing, no implicit transaction; `specs/seeding.md`, `docs/seeding.md` — plus
+Bun and Cloudflare Workers coverage: the example and `cosmo seed` run on Bun
+unchanged, the unit suite runs there too as a CI job, and a workerd smoke worker
+in `tests/workers/` bundles `src/mod.ts` for the `workerd` condition and
+executes it over the fork's `cf/` build. The backlog's "unit suite on Workers"
+was ruled out with cause — `tests/unit/util.ts` imports the driver's `types.js`
+**by path**, bypassing the export map, so the suite cannot exercise the `cf/`
+build at all), B34 (a query cancelled while its connection was still handshaking
+stranded that connection — a lost pool slot per occurrence and a hung
+`sql.end()`; upstream behaviour, fixed in the fork as `27ff466` / **v3.7.5** and
+pinned here, no cosmo code change), which in turn recorded B35 — landed a day
+later, above. Landed 2026-09-09: B19 (transaction retry / `SET LOCAL`
+statement + lock timeouts / `signal` on every query shape;
+`specs/transactions.md` revised, `specs/cancellation.md` added), B18 (hidden
+columns — a `Hidden<T>` column tag instead of a client-level `omit` map, which
+TypeScript cannot infer beside an explicit `Models`; `specs/hidden-columns.md`),
+B32 (the two share-group live steps wait on causes, not the clock — `atLeast()`
+count waits, the resolver hook as the in-flight signal, a metrics drain for the
+throttle windows). Landed 2026-09-07: B15 (streaming reads —
+`findMany({ stream })` over the driver's cursor; `specs/streaming-reads.md`),
+B17 (`UpdatedAt` / `Version` tags with `ifVersion`;
+`specs/timestamps-versions.md`), B14 (extensible scalars — `Opaque`
+pass-through + typed codecs, pgvector `Vector`; `specs/extensible-scalars.md`),
+B13 (raw SQL inside typed queries — `where.$sql` / `orderBy.$sql` builders and
+`$raw` sources; `specs/raw-sql.md`), B31 (self-write images on default-identity
+tables). Landed: B11 (typed errors) and B12 (observability) 2026-09-05 —
+`specs/errors.md`, `specs/observability.md`; B23 (redundant-mark dedup, by
+snapshot visibility rather than LSN) and B24 (count reuse) 2026-09-06 —
+`specs/subscriptions.md` "Redundant marks" / "Count reuse"; B25 (late joiners),
+B26 (raw-hash fast path) and B27 (copy-on-share decode instead of per-rider
+`structuredClone`) 2026-09-06 — `specs/subscription-index.md` "Late joiners" /
+"Emit suppression" / "Execution flow". B27's timer-wheel and waiter-queue ideas
+were measured and dropped (`plans/implementation-state.md`).
+
+[fork-issues]: https://github.com/ibrahimthecosmic/postgres/issues?q=is%3Aissue+is%3Aclosed

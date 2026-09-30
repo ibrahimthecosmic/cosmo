@@ -22,11 +22,14 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
 4. `specs/` — per‑feature contracts (`specs/README.md` is the roadmap),
 5. `docs/` — user-facing guides, snippets type-checked (`deno task check:docs`).
 
-Milestone status, cross-session decisions, and environment bootstrap live in
-**`plans/implementation-state.md`** — read it before starting milestone work,
-and update it at every milestone close. Open non-milestone items (friction,
-gaps, ideas, each with its candidate fix) live in **`plans/backlog.md`**; add
-findings there, and remove items when they land.
+Where the work stands — status, what is in flight, what is next, the release
+ritual and the environment bootstrap — lives in
+**`plans/implementation-state.md`**; read it at the start of a session, and keep
+it current and short. Open items (friction, gaps, ideas, each with its candidate
+fix) live in **`plans/backlog.md`**; add findings there. When an item lands, it
+moves to **`plans/history/backlog-landed.md`** — that archive is where a
+B-number in a comment resolves. `plans/history/` also keeps the milestone plan
+and the dated journal of how each milestone and item was built.
 
 Not published to npm — installed from GitHub. Node consumers get `dist/` from
 the `prepare` build; Deno consumes the TS source directly.
@@ -101,6 +104,9 @@ docs/           user guides (README.md = index); check.ts concatenates each
 examples/blog/  a consumer project installed from GitHub (own pnpm workspace,
                 own deno.json); CI runs its script on Node, Deno and Bun, and
                 `cosmo seed` over its src/seed.ts
+plans/          implementation-state.md (where things stand), backlog.md (open
+                items), history/ (landed backlog items, the dated journal,
+                the M1–M12 plan)
 bench/          the benchmark suite: what every performance claim in the specs
                 actually measures (README.md maps group → claim). Reuses the
                 unit fixture; Deno-only; only types.ts (instantiation
@@ -181,8 +187,10 @@ The gate before a merge is the toolchain list above: `deno task check`,
 `test:coverage` (the coverage gate is part of it), `pnpm test`, `deno lint`,
 `deno fmt`, `pnpm run build`, plus `check:docs` and `bench:types` when the
 change can move them. Record what a landed item did in its `plans/backlog.md`
-entry (or `plans/implementation-state.md` for milestone work) — the commit
-message carries the reasoning, those files carry the state.
+entry, then move the entry to `plans/history/backlog-landed.md` (the backlog's
+header says how), and update `plans/implementation-state.md` if the status, what
+is in flight or what is next changed — the commit message carries the reasoning,
+the archive carries the record.
 
 ## Conventions
 

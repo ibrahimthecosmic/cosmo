@@ -84,7 +84,7 @@ transactions from the other workspace produced **zero** emissions for this one.
 ## What this found
 
 Building it surfaced three things worth fixing, all recorded in
-`plans/backlog.md`:
+`plans/backlog.md` (now `plans/history/backlog-landed.md`):
 
 1. **A tagged nullable column is not nullable in the type layer.** `null & Tag`
    reduces to `never`, and `pull` emits `Nullable` _inside_ the tags, so a

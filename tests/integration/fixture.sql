@@ -1,10 +1,10 @@
 -- The e2e fixture schema: exercises every pattern tests/models.ts encodes
--- (plans/implementation-plan.md M1 acceptance) plus the pull edge cases —
--- every scalar family, arrays, enums + domains, cross-schema homonyms,
--- unique/compound-unique (incl. overlapping constraints), generated tsvector
--- (weighted + concatenated), PostGIS with SRID, all six ranges, partitioned
--- tables, views, matviews, replica identities, join tables (incl. self-join
--- + unique-FK through).
+-- (plans/history/implementation-plan.md M1 acceptance) plus the pull edge
+-- cases — every scalar family, arrays, enums + domains, cross-schema
+-- homonyms, unique/compound-unique (incl. overlapping constraints), generated
+-- tsvector (weighted + concatenated), PostGIS with SRID, all six ranges,
+-- partitioned tables, views, matviews, replica identities, join tables (incl.
+-- self-join + unique-FK through).
 CREATE EXTENSION IF NOT EXISTS postgis;
 -- Extensible scalars (specs/extensible-scalars.md): types with no family
 -- (citext, ltree — Opaque pass-through) and pgvector.

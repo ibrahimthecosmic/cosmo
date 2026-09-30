@@ -35,10 +35,10 @@ first‑class:
 > 100 % line/branch e2e coverage against a real Postgres, on Node and Deno
 > alike, with every performance claim they make measured by
 > [`bench/`](bench/README.md) rather than asserted. Every feature's contract
-> lives in [`specs/`](specs/README.md); milestone history in
+> lives in [`specs/`](specs/README.md); where the work stands in
 > [`plans/implementation-state.md`](plans/implementation-state.md), and what
-> changed in [`CHANGELOG.md`](CHANGELOG.md). Not yet on npm — install from
-> GitHub (below).
+> changed in [`CHANGELOG.md`](CHANGELOG.md). Not on npm — install from GitHub
+> (below).
 
 ## Schema as plain TypeScript
 

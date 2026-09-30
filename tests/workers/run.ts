@@ -1,5 +1,5 @@
 // Drives tests/workers/worker.ts under workerd and checks what it returns
-// (plans/implementation-state.md, "Seeding, and the Bun / Workers runtimes").
+// (plans/history/journal.md, "Seeding, and the Bun / Workers runtimes").
 // `deno task test:workers` / `pnpm run test:workers`.
 //
 // Wrangler's programmatic dev server boots the same workerd the platform

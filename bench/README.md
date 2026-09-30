@@ -67,34 +67,34 @@ ceilings in the same commit.
 
 ## What it found
 
-`plans/backlog.md` "Measured" carries the results and what each one decides.
-**B42** — copy-on-share reaching for `structuredClone` on every carrier — was a
-measured regression on the live-query hot path and **landed the same day**; the
-`carrier` group is now its witness (5–45× per carrier), and the `share` group
-records the turnaround (1.4–2.3× slower than the clone it replaced, to 1.7–2.6×
-faster). **B44** landed next: the read cache gained `maxBytes`, and the two
-"Read-cache entries" sections changed job — they opened the item by measuring a
-437× spread under one count, and they now hold the estimator that enforces the
-bound against measured retained heap, shape by shape and carrier by carrier
-(0.88–1.10×). That second table is also where the item's _filed_ fix died: a
-text-only corpus made serialized size look like a usable proxy, and it is 0.01×
-a `bytea`'s real cost. **B43** landed with it: the "Compression candidates"
-tables dropped the shared dictionary (1.2% on the case that matters, against
-80.7% for plain deflate) and the membership **delta** shipped instead — the last
-row of that section is now the frame as built, at 150 bytes against 11,428.
-**B45** closed the other way: the measurement it asked for — what a member that
-is _not_ suppressed actually pays, which is its decode _and_ the payload hash it
-then computes — says the raw hash pays from one member up (1.33×) and 10.7× at
-eight, so the break-even had not moved at all. The `suppress` group now carries
-`decode + emit hash` beside `decode` so its floor cannot be read as the whole
-cost again, and the new `hash` groups justify the one change that did land: the
-hash folds the canonical walk in place instead of building the string,
-1.25–1.36×. Relay-side coalescing was closed on its numbers. Suppressing
-exposure marks closed on the same kind of number (2026-09-25): the frame an app
-that is not exposed drops is 97 bytes against an ordinary mark's 88. Building
-the section also found the bench's own relation reading to the relay as
-replica-identity drift, so its marks had been measured at table level; a fixture
-fix, not a product one.
+`plans/history/backlog-landed.md` "Measured" carries the results and what each
+one decides. **B42** — copy-on-share reaching for `structuredClone` on every
+carrier — was a measured regression on the live-query hot path and **landed the
+same day**; the `carrier` group is now its witness (5–45× per carrier), and the
+`share` group records the turnaround (1.4–2.3× slower than the clone it
+replaced, to 1.7–2.6× faster). **B44** landed next: the read cache gained
+`maxBytes`, and the two "Read-cache entries" sections changed job — they opened
+the item by measuring a 437× spread under one count, and they now hold the
+estimator that enforces the bound against measured retained heap, shape by shape
+and carrier by carrier (0.88–1.10×). That second table is also where the item's
+_filed_ fix died: a text-only corpus made serialized size look like a usable
+proxy, and it is 0.01× a `bytea`'s real cost. **B43** landed with it: the
+"Compression candidates" tables dropped the shared dictionary (1.2% on the case
+that matters, against 80.7% for plain deflate) and the membership **delta**
+shipped instead — the last row of that section is now the frame as built, at 150
+bytes against 11,428. **B45** closed the other way: the measurement it asked for
+— what a member that is _not_ suppressed actually pays, which is its decode
+_and_ the payload hash it then computes — says the raw hash pays from one member
+up (1.33×) and 10.7× at eight, so the break-even had not moved at all. The
+`suppress` group now carries `decode + emit hash` beside `decode` so its floor
+cannot be read as the whole cost again, and the new `hash` groups justify the
+one change that did land: the hash folds the canonical walk in place instead of
+building the string, 1.25–1.36×. Relay-side coalescing was closed on its
+numbers. Suppressing exposure marks closed on the same kind of number
+(2026-09-25): the frame an app that is not exposed drops is 97 bytes against an
+ordinary mark's 88. Building the section also found the bench's own relation
+reading to the relay as replica-identity drift, so its marks had been measured
+at table level; a fixture fix, not a product one.
 
 **B73** is the first finding of `types.ts`, and landed with it. The relation
 closure that decides where `lang` is live ran its first round — every model's

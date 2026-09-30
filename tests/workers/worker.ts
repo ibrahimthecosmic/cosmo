@@ -1,4 +1,4 @@
-// The Cloudflare Workers smoke test (plans/implementation-state.md,
+// The Cloudflare Workers smoke test (plans/history/journal.md,
 // "Seeding, and the Bun / Workers runtimes"). Not a test *runner* — a worker
 // that proves the four things only workerd can prove about the client:
 //

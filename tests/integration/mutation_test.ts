@@ -1,5 +1,5 @@
-// M3 mutations (plans/implementation-plan.md §M3): create / update / upsert
-// / delete / restore, their bulk forms, nested writes as data-modifying CTE
+// M3 mutations (plans/history/implementation-plan.md §M3): create / update /
+// upsert / delete / restore, their bulk forms, nested writes as data-modifying CTE
 // chains, payload ops (numeric / ScalarList / JSON patch), soft-delete
 // rewriting, i18n write semantics, and MutationStream — driven through the
 // full pipeline (pull → generate → createClient) against the fixture DB.

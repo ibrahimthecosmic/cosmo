@@ -1,5 +1,5 @@
-// M2 read path (plans/implementation-plan.md §M2): findOne / findMany /
-// count / aggregate / groupBy against the seeded fixture DB, driven through
+// M2 read path (plans/history/implementation-plan.md §M2): findOne /
+// findMany / count / aggregate / groupBy against the seeded fixture DB, driven through
 // the full pipeline (pull → generate → createClient). Every operation is
 // also checked to execute exactly ONE statement (the query-compilation.md
 // contract) via the driver's debug hook.
