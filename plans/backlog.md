@@ -72,6 +72,12 @@ relay HA lens covered failover, not a torn frame), `cosmo seed` interrupted, and
 `pull --split` leaving files for dropped tables behind. Also the earlier rounds'
 lists.
 
+**Decided 2026-09-30** (the user): B178 takes the advisory lock, B181 goes
+through a fork release (send time and pool queues exposed) to `queuedMs` plus
+`$metrics().pool`, B184 builds `CONCURRENTLY` with B176's invalid-index check.
+The rest take their candidate fixes. All nine build in one pass on one branch;
+the fork change for B181 lands first (tag, push, pin), as v3.8.6 did.
+
 ### B176 — the documented idempotent `CREATE INDEX CONCURRENTLY IF NOT EXISTS` records an invalid index as applied, exit 0
 
 - **What a user hits:** `docs/migrations.md` ("Statements that refuse a
@@ -157,7 +163,8 @@ lists.
   also protects no-transaction files, which have no guard today. The decision
   row is revisited with this evidence. Lighter alternative: on a statement
   failure, re-read the ledger on a fresh connection and report the race when the
-  file is now recorded. Repro: `probe/round7/m1`.
+  file is now recorded. Repro: `probe/round7/m1`. **Decided: the advisory lock**
+  (2026-09-30); `specs/migrations.md`'s "Races" row changes with it.
 
 ### B179 — Ctrl-C on `migrate` leaves the statement running on the server, holding its lock until it finishes, then rolls it back
 
@@ -214,7 +221,8 @@ lists.
   the wait as `queuedMs` on the event. Add `pool: { size, busy,
   waiting }` to
   `$metrics()` from the driver's connection queues (a fork accessor). Repro:
-  `probe/round7/dur.ts`.
+  `probe/round7/dur.ts`. **Decided: the full fix** (2026-09-30), a fork release
+  first.
 
 ### B182 — a transaction that fails at COMMIT counts as success in `$metrics()` and `onQuery`
 
@@ -265,4 +273,5 @@ lists.
   with B176's invalid-index check (drop and fail with a message on an invalid
   build), then the `REPLICA IDENTITY USING INDEX`. Or keep it plain and document
   the lock with the table sizes it matters at. Repro: the timing in this entry,
-  on `cosmo_probe_r7_mig`.
+  on `cosmo_probe_r7_mig`. **Decided: `CONCURRENTLY` with the check**
+  (2026-09-30).
