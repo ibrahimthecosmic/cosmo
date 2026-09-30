@@ -2209,6 +2209,55 @@ test('M3 mutations', async (t) => {
         );
       });
 
+      await t.step(
+        'streams: a (...args) listener beside another gets every argument',
+        async () => {
+          // B193: tseep's default build called listeners with as many
+          // arguments as the event's listeners declared — none for a rest
+          // parameter — once a second listener joined.
+          const stream: Loose = client.video.createMany({
+            data: [
+              { title: 'rest 1', url: 'r', meta: {}, authorId: 1 },
+              { title: 'Brand new', url: 'dup', meta: {}, authorId: 1 },
+            ],
+            stream: true,
+            continueOnError: true,
+            select: { title: true },
+          });
+          const seen: Record<string, Loose[][]> = {
+            data: [],
+            error: [],
+            finish: [],
+          };
+          const finished = new Promise<void>((resolve) => {
+            for (const type of ['data', 'error', 'finish']) {
+              stream.on(type, (...args: Loose[]) => {
+                seen[type].push(args);
+                if (type === 'finish') resolve();
+              });
+              stream.on(type, (_first: Loose) => {});
+            }
+          });
+          await finished;
+          assert(
+            seen.data.length === 1 && seen.data[0][0].title === 'rest 1' &&
+              seen.data[0][1] === 0,
+            `data(row, index): ${show(seen.data)}`,
+          );
+          assert(
+            seen.error.length === 1 && seen.error[0][0] instanceof Error &&
+              seen.error[0][1] === 1,
+            `error(error, index): ${show(seen.error)}`,
+          );
+          assertSame(
+            seen.finish.map((args) => args.slice(0, 2)),
+            [[1, true]],
+            'finish(count, committed)',
+          );
+          await client.video.deleteMany({ where: { title: 'rest 1' } });
+        },
+      );
+
       await t.step('streams: update / delete / restore', async () => {
         const upd = await collect(client.comment.updateMany({
           where: { articleId: { eq: 1 } },

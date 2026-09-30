@@ -9,7 +9,7 @@ type errors a user reads, and the runtime at 1,000 tables. Then the seventh's
 (B176–B184): cosmo's own commands run twice or stopped halfway, and the numbers
 `$metrics()` and `onQuery` report. Then the eighth's (B186–B192): the test suite
 a user writes, cross-runtime parity, and results leaving the process. These need
-the driver fork's v3.8.8.
+the driver fork's v3.8.8. Last, what building the eighth found (B193, B194).
 
 **Upgrading:** re-run `cosmo pull` and `cosmo generate`. Base files quote
 differently where a name or label holds a quote, backslash or line break. A few
@@ -38,6 +38,19 @@ a transaction-mode pooler.
   a `CosmoError` naming how it ended. The fork refuses the same at its layer (a
   released `reserve()` rejects with `RESERVATION_RELEASED`, an ended `begin`
   scope with `TRANSACTION_ENDED`).
+- **A write just before a client's first live query came up was never seen**
+  (B194). A live query's first read does not wait for the replication stream,
+  and a commit between that read and the stream's start was on no stream: the
+  live query stayed stale until some later change touched it. Common in tests
+  (subscribe, await the first `data`, write) and at an app's boot under load.
+  When the stream starts, cosmo takes one snapshot and re-reads the live queries
+  whose first read does not already see every commit it sees — on a quiet
+  database, none. The relay's first connect does the same.
+- **Two listeners on one event broke a live query or stream** (B193). The
+  emitter compiled a two-listener dispatch with `eval`, sized by the listeners'
+  declared parameters: a `(...args)` listener got no arguments once a second
+  listener joined, and under Cloudflare Workers, which refuses `eval`, the emit
+  threw `EvalError`. Every listener now gets every argument, on every runtime.
 - **A script that never called `$disconnect` never exited** (B189). The pool's
   idle connections held the event loop on Node, Deno and Bun alike. The fork now
   unrefs a connection's socket while it sits idle in the pool, so a finished

@@ -55,6 +55,24 @@ export function visibleIn(snapshot: Snapshot, xid: number): boolean {
   return !snapshot.xip.has(full);
 }
 
+/** Whether a read under `snapshot` reflects every transaction that had
+ * completed when `floor` was taken: none that `floor` saw is in progress
+ * or yet to start for `snapshot`. An aborted transaction counts as
+ * completed — the answer errs toward "not covered", which costs a refresh,
+ * never a missed change. */
+export function covers(snapshot: Snapshot, floor: Snapshot): boolean {
+  for (const xid of snapshot.xip) {
+    if (xid < floor.xmax && !floor.xip.has(xid)) return false;
+  }
+  // Transactions that started after `snapshot` and before `floor` must all
+  // have been in progress at `floor` — at most as many as its xip holds.
+  if (floor.xmax - snapshot.xmax > BigInt(floor.xip.size)) return false;
+  for (let xid = snapshot.xmax; xid < floor.xmax; xid++) {
+    if (!floor.xip.has(xid)) return false;
+  }
+  return true;
+}
+
 /** The strictest read barrier across a shared execution's participants
  * (specs/read-replicas.md "Live refreshes"): the highest commit LSN among
  * them, and null as soon as one of them has a cause replication never
@@ -95,6 +113,10 @@ export class Marks {
   private anonymous = false;
   private anonymousNeutral = true;
   private anonymousKeys: Set<string> | null = new Set();
+  /** The stream-start mark (B194): stale unless the answering snapshot
+   * covers this one. Only the latest is kept — covering it covers every
+   * earlier one. */
+  private floor: Snapshot | null = null;
   private asked = false;
   /** The highest commit LSN among the wire marks (specs/read-replicas.md
    * "Live refreshes"); null before the first. */
@@ -132,6 +154,17 @@ export class Marks {
     else if (this.lsn === null || lsn > this.lsn) this.lsn = lsn;
   }
 
+  /** The mark the first stream start places (B194): the query may have
+   * missed a commit that `floor` saw, all of which precede `lsn` — so a
+   * standby replayed past it holds them. Count-moving and unkeyable; a
+   * refresh whose snapshot covers `floor` answers it (`prune`). */
+  addFloor(floor: Snapshot, lsn: bigint): void {
+    if (this.floor === null || floor.xmax > this.floor.xmax) {
+      this.floor = floor;
+    }
+    if (this.lsn === null || lsn > this.lsn) this.lsn = lsn;
+  }
+
   /** The read barrier of the marks a refresh answers (specs/read-replicas.md
    * "Live refreshes"): the highest commit LSN behind them, or null when the
    * set holds anything replication did not report — an anonymous mark
@@ -149,7 +182,7 @@ export class Marks {
    * full statement (specs/subscriptions.md "Keyed refresh"). Null for an
    * empty set too: there is nothing to re-read. */
   get keyed(): string[] | null {
-    if (this.asked) return null;
+    if (this.asked || this.floor !== null) return null;
     const keys = new Set<string>();
     if (this.anonymous) {
       if (this.anonymousKeys === null) return null;
@@ -170,14 +203,15 @@ export class Marks {
   }
 
   get empty(): boolean {
-    return !this.asked && !this.anonymous && this.xids.size === 0;
+    return !this.asked && !this.anonymous && this.floor === null &&
+      this.xids.size === 0;
   }
 
   /** Every mark in the set is count-neutral (vacuously true when empty —
    * callers ask only about the marks a refresh answers, never an empty
    * set). */
   get neutral(): boolean {
-    if (this.asked) return false;
+    if (this.asked || this.floor !== null) return false;
     if (this.anonymous && !this.anonymousNeutral) return false;
     for (const set of this.xids.values()) {
       if (!set.neutral) return false;
@@ -185,9 +219,9 @@ export class Marks {
     return true;
   }
 
-  /** Drop every wire mark whose transaction the snapshot saw; returns how
-   * many were dropped. Anonymous marks have no transaction to test and
-   * stay. `neutralOnly` is the refresh that carried its total forward rather
+  /** Drop every wire mark whose transaction the snapshot saw, and a floor
+   * it covers; returns how many were dropped. Anonymous marks have no
+   * transaction to test and stay. `neutralOnly` is the refresh that carried its total forward rather
    * than recounting (specs/subscriptions.md "Count reuse"): its rows reflect
    * everything the snapshot saw, but its total reflects only the marks it
    * answered — so a count-moving mark it happened to see is NOT answered and
@@ -198,6 +232,10 @@ export class Marks {
       if (!visibleIn(snapshot, xid)) continue;
       if (neutralOnly && !set.neutral) continue;
       this.xids.delete(xid);
+      dropped++;
+    }
+    if (this.floor !== null && !neutralOnly && covers(snapshot, this.floor)) {
+      this.floor = null;
       dropped++;
     }
     return dropped;
@@ -212,6 +250,7 @@ export class Marks {
     for (const [xid, set] of other.xids) {
       this.add(xid, set.neutral, other.lsn, set.keys);
     }
+    if (other.floor !== null) this.addFloor(other.floor, other.lsn!);
     if (other.unproven) this.unproven = true;
     if (other.anonymous) {
       this.add(null, other.anonymousNeutral, null, other.anonymousKeys);

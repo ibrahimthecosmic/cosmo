@@ -153,7 +153,8 @@ no extra plumbing. The obligations:
 
 | Connect              | Slot      | `resumed` | Engine action                                                                     |
 | -------------------- | --------- | --------- | --------------------------------------------------------------------------------- |
-| First on this engine | any       | any       | None — every registration is fresh, as today.                                     |
+| First on this engine | any       | `false`   | Mark every registration that may have missed a commit stale (B194, below).        |
+| First on this engine | durable   | `true`    | **Nothing.** The replay covers the window (below).                                |
 | Re-establish         | temporary | `false`   | Mark all stale (unchanged).                                                       |
 | Re-establish         | durable   | `true`    | **Nothing.** The gap replays as transactions.                                     |
 | Re-establish         | durable   | `false`   | Mark all stale — the slot was dropped or invalidated while away; history is gone. |
@@ -167,8 +168,16 @@ against the new process's registrations. For subscriptions that just ran their
 initial query those marks are redundant (the query's snapshot saw the replayed
 transactions) and are dropped; a transaction the initial query missed — one
 committing between it and the stream's establishment — marks as usual. The
-replay thus closes that window for every connect except the slot's very first
-creation, at no refresh cost when nothing was missed.
+replay thus closes that window at no refresh cost when nothing was missed. A
+stream that did not resume — a temporary slot, a durable slot's first creation —
+has no replay. Its first connect takes one snapshot on the primary
+(`pg_current_snapshot()`, with `pg_current_wal_lsn()` beside it): every commit
+in the window completed before it. A registration whose last snapshot already
+covers it (sees every transaction it saw complete) missed nothing; any other is
+marked stale with that snapshot as its floor — a refresh already in flight
+answers the mark when its snapshot covers the floor — and with that position as
+its read barrier (B194). On a quiet database no query re-reads; emit suppression
+hides a re-read that finds nothing changed.
 
 ### Lifecycle
 

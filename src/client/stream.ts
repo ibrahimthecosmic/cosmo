@@ -5,7 +5,7 @@
 // `continueOnError: true` wraps each row in a savepoint and commits the
 // survivors.
 import type { Sql, TransactionSql } from 'postgres';
-import { EventEmitter } from 'tseep';
+import { EventEmitter } from 'tseep/lib/ee-safe.js'; // B193, see subscription.ts
 import { CosmoError } from './errors.ts';
 import type { RuntimeModel } from './schema.ts';
 import {
