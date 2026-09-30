@@ -533,6 +533,16 @@ export type Scalar =
 
 // ---------------------- Utils ----------------------
 
+/** A key a shape refuses, typed as the reason itself (B174): the checker
+ * prints a string literal verbatim — "Type 'number' is not assignable to type
+ * '"ifVersion needs a Version column…"'" — where a `?: never` block printed
+ * only "…not assignable to type 'undefined'". No value a caller writes is
+ * that sentence. A literal rather than an object brand (`Strict`'s spelling):
+ * on a key whose real values are objects (`include`, `select`), an object
+ * type in the union changes which member the checker reports against. And a
+ * literal carries no alias, so a named reason still prints as its text. */
+export type Refused<Why extends string> = Why;
+
 export type KeyOfType<Obj, Type> = {
   [Key in keyof Obj]: [Obj[Key]] extends [never] ? Key
     : [Obj[Key]] extends [RelationBrand] ? never

@@ -201,6 +201,37 @@ test('M12 client lifecycle', async (t) => {
       );
 
       await t.step(
+        'URL client: a disconnect under load leaves no connection open (B171)',
+        async () => {
+          // More reads in flight than the pool has connections: the rest
+          // wait in the driver's queue. An ending connection used to
+          // reconnect for them and then park open, so the process never
+          // exited after a graceful shutdown.
+          const name = 'cosmo_e2e_b171';
+          const loaded = createClient({
+            connection: `${url}?application_name=${name}&max=2`,
+            ...options({}),
+          }) as Loose;
+          const reads = Array.from(
+            { length: 5 },
+            () => Promise.resolve(loaded.label.count()),
+          );
+          await sleep(0); // dispatched
+          await loaded.$disconnect();
+          for (const read of reads) {
+            assert(Number(await read) >= 0, 'every read answered');
+          }
+          await until(async () => {
+            const [{ n }] = await admin`
+              select count(*)::int as n from pg_stat_activity
+              where application_name = ${name}
+            `;
+            return n === 0;
+          }, 'no backend left for the disconnected pool');
+        },
+      );
+
+      await t.step(
         'instance client: the caller keeps the pool and the stream',
         async () => {
           const SLOT = 'cosmo_e2e_lifecycle_inst';

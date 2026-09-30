@@ -259,6 +259,9 @@ export class LiveEngine {
    * on a publishable table not in this set re-checks its membership; one the
    * stream has vouched for costs nothing. */
   private readonly streamed = new Set<string>();
+  /** The membership check in flight for a table, shared by every
+   * registration that asks while it runs (B173). */
+  private readonly checking = new Map<string, Promise<Set<string>>>();
   private connected = false;
   /** Per table the transport is still acknowledging (specs/relay.md "Watch
    * acknowledgement"): a first read on it waits. Empty in direct mode. */
@@ -956,7 +959,7 @@ export class LiveEngine {
     // One statement for the whole registration: a table per round trip on
     // the caller's pool is what made this check both slow and impossible to
     // place, and the answer is the same shape either way.
-    const gone = await this.unpublished(asked);
+    const gone = await this.unpublishedShared(asked);
     const still = new Set<string>();
     for (const key of doubtful) {
       if (gone.has(key)) still.add(key);
@@ -973,17 +976,53 @@ export class LiveEngine {
     }
   }
 
+  /** `unpublished`, with one check in flight per table (B173): a burst of
+   * subscriptions on one rarely written table asked the catalog once each,
+   * all of them at once. A registration joins the check already running
+   * for a table and asks only for the rest. */
+  private async unpublishedShared(
+    keys: readonly string[],
+  ): Promise<Set<string>> {
+    const fresh = keys.filter((key) => !this.checking.has(key));
+    if (fresh.length > 0) {
+      const batch = this.unpublished(fresh);
+      for (const key of fresh) this.checking.set(key, batch);
+      const done = () => {
+        for (const key of fresh) this.checking.delete(key);
+      };
+      batch.then(done, done);
+    }
+    const answers = keys.map((key) => this.checking.get(key)!);
+    const gone = new Set<string>();
+    for (const [index, answer] of (await Promise.all(answers)).entries()) {
+      if (answer.has(keys[index])) gone.add(keys[index]);
+    }
+    return gone;
+  }
+
   /** Which of `keys` (schema.table) the publication's explicit table list
-   * lacks (pg_publication_rel — what ADD/DROP TABLE manipulates). */
+   * lacks (pg_publication_rel — what ADD/DROP TABLE manipulates). Keyed by
+   * the relation's OID, which the catalog indexes (B173): matching on
+   * `nspname || '.' || relname` scanned every row of the publication, 3 ms
+   * per check at 1,000 tables. A dropped table resolves to no OID, so it
+   * reads as missing, and a recreated one to an OID the list lacks. */
   private async unpublished(keys: readonly string[]): Promise<Set<string>> {
+    const schemas: string[] = [];
+    const tables: string[] = [];
+    for (const key of keys) {
+      const dot = key.indexOf('.');
+      schemas.push(key.slice(0, dot));
+      tables.push(key.slice(dot + 1));
+    }
     const rows = await this.sql<{ name: string }[]>`
-      select n.nspname || '.' || c.relname as name
-      from pg_publication_rel r
-        join pg_publication p on p.oid = r.prpubid
-        join pg_class c on c.oid = r.prrelid
-        join pg_namespace n on n.oid = c.relnamespace
-      where p.pubname = ${this.options.publication}
-        and n.nspname || '.' || c.relname = any(${keys})
+      select k.s || '.' || k.t as name
+      from unnest(${schemas}::text[], ${tables}::text[]) as k(s, t)
+      where exists (
+        select from pg_publication_rel r
+          join pg_publication p on p.oid = r.prpubid
+        where p.pubname = ${this.options.publication}
+          and r.prrelid = to_regclass(format('%I.%I', k.s, k.t))
+      )
     `;
     const found = new Set(rows.map((row) => row.name));
     return new Set(keys.filter((key) => !found.has(key)));

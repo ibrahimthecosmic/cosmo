@@ -153,6 +153,14 @@ import type {
 type Eq<A, B> = [A] extends [B] ? [B] extends [A] ? true : false : false;
 type Expect<T extends true> = T;
 type Has<K extends PropertyKey, T> = K extends keyof T ? true : false;
+// A payload names the columns it refuses, with why (B174): present, but only
+// as the refusal.
+type Writable<K extends PropertyKey, T> = K extends keyof T
+  ? NonNullable<T[K]> extends `not writable: ${string}` ? false : true
+  : false;
+type WritableKeys<T> = {
+  [K in keyof T]-?: Writable<K, T> extends true ? K : never;
+}[keyof T];
 
 type User = Models['user']['withRelations'];
 type Article = Models['article']['withRelations'];
@@ -177,8 +185,8 @@ void client.user.findMany({
 
 // ---------------- H2 — Custom<T> is read-only --------------------------
 
-type _h2a = Expect<Eq<Has<'totalFBFriends', CreatePayload<User>>, false>>;
-type _h2b = Expect<Eq<Has<'totalFBFriends', UpdatePayload<User>>, false>>;
+type _h2a = Expect<Eq<Writable<'totalFBFriends', CreatePayload<User>>, false>>;
+type _h2b = Expect<Eq<Writable<'totalFBFriends', UpdatePayload<User>>, false>>;
 
 const _h2c: CreatePayload<User> = {
   name: 'a',
@@ -1240,8 +1248,8 @@ void client.comment.groupBy({
 // column while where/orderBy/select keep it (the auto-filter is a default,
 // not a wall).
 type _sd1 = Expect<Eq<Result<Article>['deletedAt'], Date | null>>;
-type _sd2 = Expect<Eq<Has<'deletedAt', CreatePayload<Article>>, false>>;
-type _sd3 = Expect<Eq<Has<'deletedAt', UpdatePayload<Article>>, false>>;
+type _sd2 = Expect<Eq<Writable<'deletedAt', CreatePayload<Article>>, false>>;
+type _sd3 = Expect<Eq<Writable<'deletedAt', UpdatePayload<Article>>, false>>;
 void client.article.findMany({
   where: { deletedAt: { lt: new Date() } },
   orderBy: { deletedAt: 'desc' },
@@ -2614,10 +2622,10 @@ void client.booking.aggregate({
 // like any other but vanish from both payloads — cosmo writes them.
 type _tv1 = Expect<Eq<Result<Article>['updatedAt'], Date>>;
 type _tv2 = Expect<Eq<Result<Article>['version'], number>>;
-type _tv3 = Expect<Eq<Has<'updatedAt', CreatePayload<Article>>, false>>;
-type _tv4 = Expect<Eq<Has<'version', CreatePayload<Article>>, false>>;
-type _tv5 = Expect<Eq<Has<'updatedAt', UpdatePayload<Article>>, false>>;
-type _tv6 = Expect<Eq<Has<'version', UpdatePayload<Article>>, false>>;
+type _tv3 = Expect<Eq<Writable<'updatedAt', CreatePayload<Article>>, false>>;
+type _tv4 = Expect<Eq<Writable<'version', CreatePayload<Article>>, false>>;
+type _tv5 = Expect<Eq<Writable<'updatedAt', UpdatePayload<Article>>, false>>;
+type _tv6 = Expect<Eq<Writable<'version', UpdatePayload<Article>>, false>>;
 type _tv7 = Expect<Eq<UpdatedAtKey<Article>, 'updatedAt'>>;
 type _tv8 = Expect<Eq<VersionKey<Article>, 'version'>>;
 type _tv9 = Expect<Eq<VersionKey<User>, never>>;
@@ -2906,8 +2914,8 @@ type _st4 = Expect<
 type _ft1 = Expect<Eq<Has<'search', Pick<Video, ScalarKey<Video>>>, true>>;
 // …but is filter/order-only: absent from default reads and payloads.
 type _ft2 = Expect<Eq<Has<'search', Result<Article>>, false>>;
-type _ft3 = Expect<Eq<Has<'search', CreatePayload<Article>>, false>>;
-type _ft4 = Expect<Eq<Has<'search', UpdatePayload<Video>>, false>>;
+type _ft3 = Expect<Eq<Writable<'search', CreatePayload<Article>>, false>>;
+type _ft4 = Expect<Eq<Writable<'search', UpdatePayload<Video>>, false>>;
 
 // The one query flavor: websearch semantics, with the house closers.
 void client.video.findMany({
@@ -3046,8 +3054,8 @@ type _cc1 = Expect<
 >;
 type _cc2 = Expect<Eq<Has<'mutualFriends', Result<User>>, false>>;
 type _cc3 = Expect<Eq<Has<'distance', Result<Place>>, false>>;
-type _cc4 = Expect<Eq<Has<'distance', CreatePayload<Place>>, false>>;
-type _cc5 = Expect<Eq<Has<'mutualFriends', UpdatePayload<User>>, false>>;
+type _cc4 = Expect<Eq<Writable<'distance', CreatePayload<Place>>, false>>;
+type _cc5 = Expect<Eq<Writable<'mutualFriends', UpdatePayload<User>>, false>>;
 void client.user.findOne({
   omit: {
     // @ts-expect-error dead knob — custom columns aren't in default reads
@@ -4002,7 +4010,7 @@ const _cvCsBadArgs: Where<Place> = {
 // Plain SortDir, unlike args-bearing distance's `{ args, dir }`.
 void client.place.findMany({ orderBy: { nameLength: 'asc' } });
 type _cvCs1 = Expect<Eq<Has<'nameLength', Result<Place>>, false>>;
-type _cvCs2 = Expect<Eq<Has<'nameLength', CreatePayload<Place>>, false>>;
+type _cvCs2 = Expect<Eq<Writable<'nameLength', CreatePayload<Place>>, false>>;
 void client.place.aggregate({
   _min: {
     // @ts-expect-error computed columns aren't aggregable, same as distance
@@ -6195,14 +6203,27 @@ void client.invoice.update({
 });
 type _genCreate = Expect<
   Eq<
-    Extract<keyof CreatePayload<InvoiceM>, 'total' | 'reference' | 'slug'>,
+    Extract<
+      WritableKeys<CreatePayload<InvoiceM>>,
+      'total' | 'reference' | 'slug'
+    >,
     never
   >
 >;
 type _genUpdate = Expect<
   Eq<
-    Extract<keyof UpdatePayload<InvoiceM>, 'total' | 'reference' | 'slug'>,
+    Extract<
+      WritableKeys<UpdatePayload<InvoiceM>>,
+      'total' | 'reference' | 'slug'
+    >,
     never
+  >
+>;
+// …and each refusal says why (B174).
+type _genWhy = Expect<
+  Eq<
+    NonNullable<CreatePayload<InvoiceM>['total']>,
+    'not writable: Postgres computes this column'
   >
 >;
 
@@ -7507,4 +7528,52 @@ void client.user.findOne({
     // @ts-expect-error an option beside `select`
     _avg: { select: { Articles: { version: true } }, where: {} },
   },
+});
+
+// ---------------------------------------------------------------------------
+// The refusals a user reads say why (backlog B174). A `?: never` block
+// printed "Type 'number' is not assignable to type 'undefined'"; each of these
+// is a string literal the checker prints verbatim instead. `select` beside
+// `include` / `omit` stays `never`-blocked: see SelectOmitInclude.
+type _why1 = Expect<
+  Eq<
+    NonNullable<FindOneQuery<User>['withDeleted']>,
+    'withDeleted, onlyDeleted and force need a DeletedAt (soft-delete) column, and this model has none'
+  >
+>;
+type _why2 = Expect<
+  Eq<
+    NonNullable<Extract<UniqueWhere<User>, { id: number }>['email']>,
+    'not in this unique where: it names one unique selector (the primary key, a unique column or a whole unique group) and nothing else'
+  >
+>;
+type _why3 = Expect<
+  Eq<
+    NonNullable<CreatePayload<User>['totalFBFriends']>,
+    'not writable: a Custom column is computed when read, never stored'
+  >
+>;
+type _why4 = Expect<
+  Eq<
+    NonNullable<UpdatePayload<Article>['deletedAt']>,
+    'not writable: delete and restore set the soft-delete column'
+  >
+>;
+type _why5 = Expect<
+  Eq<
+    NonNullable<UpdatePayload<Article>['version']>,
+    'not writable: cosmo sets this column on every write'
+  >
+>;
+void client.user.update({
+  where: { id: 1 },
+  data: {},
+  // @ts-expect-error no Version column on user
+  ifVersion: 1,
+});
+void client.article.updateMany({
+  where: {},
+  data: {},
+  // @ts-expect-error a set of rows has no one version
+  ifVersion: 1,
 });

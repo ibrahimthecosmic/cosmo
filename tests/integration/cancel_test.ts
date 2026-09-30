@@ -398,6 +398,38 @@ test('cancellation: signal on every query', async (t) => {
           'destroyed',
           'the surface is dead',
         );
+        // A long-lived signal outlives the subscriptions made on it: each
+        // one destroyed by hand takes its listener with it (B172).
+        const app = new AbortController();
+        let listening = 0;
+        const add = app.signal.addEventListener.bind(app.signal);
+        const remove = app.signal.removeEventListener.bind(app.signal);
+        Object.assign(app.signal, {
+          addEventListener: (...args: Parameters<typeof add>) => {
+            listening++;
+            add(...args);
+          },
+          removeEventListener: (...args: Parameters<typeof remove>) => {
+            listening--;
+            remove(...args);
+          },
+        });
+        for (let i = 0; i < 20; i++) {
+          const sub = client.label.count({
+            subscribe: true,
+            signal: app.signal,
+          });
+          sub.destroy();
+        }
+        assertSame(listening, 0, 'no listener left on the shared signal');
+        const kept = client.label.count({
+          subscribe: true,
+          signal: app.signal,
+        });
+        const gone = new Promise((resolve) => kept.on('destroy', resolve));
+        assertSame(listening, 1, 'a live one keeps its listener');
+        app.abort();
+        await gone; // …and the abort still destroys it
       });
 
       await t.step(
@@ -476,6 +508,104 @@ test('cancellation: signal on every query', async (t) => {
             raised = error;
           }
           assertSame(raised, reason, 'the query’s own signal fired first');
+        },
+      );
+
+      await t.step(
+        'on a warm, saturated pool a deadline holds (B169)',
+        async () => {
+          // One connection, open, and busy for 1.5 s. The driver used to
+          // pipeline the next query onto it, where a cancel could only mark
+          // it: a fast read resolved after the sleep, and a queued write
+          // could commit past its deadline.
+          const one = postgres(url, { max: 1 });
+          const busy: Loose = createClient({
+            cache: CACHE_OPTIONS,
+            connection: one,
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM,
+          });
+          await busy.user.count({}); // warm: the connection is open
+          // …and knows the holder's statement: a first run describes before
+          // it executes, which parks the connection as full, not busy.
+          await slow(busy, 0);
+          // A query promise is lazy: resolve it to start the holder.
+          const hold = () => Promise.resolve(slow(busy, 1.5));
+          /** How long `run` took to reject, and with what. */
+          const timed = async (run: () => Promise<unknown>) => {
+            const started = performance.now();
+            let raised: Loose;
+            try {
+              await run();
+            } catch (error) {
+              raised = error;
+            }
+            return { raised, ms: performance.now() - started };
+          };
+          const deadline = () => AbortSignal.timeout(150);
+          const within = (ms: number, what: string) =>
+            assert(ms < 1000, `${what} settled at ${Math.round(ms)} ms`);
+
+          let holding = hold();
+          await sleep(50);
+          const read = await timed(() =>
+            busy.user.count({ signal: deadline() })
+          );
+          assertSame(read.raised?.name, 'TimeoutError', 'a fast read rejects');
+          within(read.ms, 'the fast read');
+          const write = await timed(() =>
+            busy.label.create({
+              data: { name: 'saturated' },
+              signal: deadline(),
+            })
+          );
+          assertSame(write.raised?.name, 'TimeoutError', 'a write rejects');
+          within(write.ms, 'the write');
+          await holding;
+          assertSame(
+            await busy.label.count({ where: { name: { eq: 'saturated' } } }),
+            0,
+            'and was never sent',
+          );
+
+          // The transaction forms waited for a connection with no signal at
+          // all: they rejected once the holder freed it.
+          let ran = false;
+          holding = hold();
+          await sleep(50);
+          const callback = await timed(() =>
+            busy.$transaction(async (tx: Loose) => {
+              ran = true;
+              await tx.label.create({ data: { name: 'saturated' } });
+            }, { signal: deadline() })
+          );
+          assertSame(callback.raised?.name, 'TimeoutError', 'callback form');
+          within(callback.ms, 'the callback form');
+          const batch = await timed(() =>
+            busy.$transaction(
+              [busy.label.create({ data: { name: 'saturated' } })],
+              { signal: deadline() },
+            )
+          );
+          assertSame(batch.raised?.name, 'TimeoutError', 'batch form');
+          within(batch.ms, 'the batch form');
+          const manual = await timed(() =>
+            busy.$transaction({ signal: deadline() })
+          );
+          assertSame(manual.raised?.name, 'TimeoutError', 'manual form');
+          within(manual.ms, 'the manual form');
+          await holding;
+          // The connection each form got late went back: a pool of one
+          // still answers, and none of the bodies ran.
+          assertSame(
+            await busy.label.count({ where: { name: { eq: 'saturated' } } }),
+            0,
+            'nothing was written',
+          );
+          assertSame(ran, false, 'the callback never ran');
+          await busy.$disconnect();
+          await one.end();
         },
       );
 

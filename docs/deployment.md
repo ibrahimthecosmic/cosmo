@@ -43,7 +43,7 @@ spelling. `pnpm add postgres` installs upstream instead, which `createClient`
 refuses by name:
 
 ```sh
-pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.5'
+pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.6'
 ```
 
 ```ts

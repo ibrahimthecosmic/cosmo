@@ -177,9 +177,15 @@ interface Cursorable {
 
 /** …and as far as cancellation needs it. The driver hands back the promise
  * for the second connection a CancelRequest opens (fork v3.7.4+; earlier
- * versions returned `null`). */
+ * versions returned `null`). `cancellable()` (fork v3.8.6+) keeps the
+ * statement off a busy connection's pipeline: pipelined, it is on the wire
+ * but not running, and a cancel could only mark it — the CancelRequest went
+ * out once the statement ahead of it had finished, so a deadline on a
+ * saturated pool settled when the pool freed up (B169). Queued in the pool
+ * instead, a cancel dequeues it. */
 interface Cancelable {
   cancel(): Promise<void> | void;
+  cancellable(): unknown;
 }
 
 /** Cancel one dispatched statement, swallowing the CancelRequest's own
@@ -218,6 +224,7 @@ async function awaitStatement<T>(
 ): Promise<T> {
   const pending = statement as unknown as PromiseLike<T>;
   if (signal === undefined) return await pending;
+  (statement as unknown as Cancelable).cancellable();
   const onAbort = () => cancelStatement(statement);
   signal.addEventListener('abort', onAbort, { once: true });
   try {
@@ -253,6 +260,9 @@ export async function* runCursor(
   let delivered = 0;
   let error: unknown;
   signal?.throwIfAborted();
+  if (signal !== undefined) {
+    (statement as unknown as Cancelable).cancellable();
+  }
   const onAbort = () => cancelStatement(statement);
   signal?.addEventListener('abort', onAbort, { once: true });
   try {

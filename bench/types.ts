@@ -466,8 +466,11 @@ const GATES: {
       // (2026-09-27). Almost all of it is reading an include's result at
       // all: the same read over `include: { Children: true }` is 59.0K here
       // and 56.0K before B103 — the four new pseudo-field slots cost every
-      // include result ~3K; the aggregates themselves ~2K.
-      'an include with relation aggregates': 67_000,
+      // include result ~3K; the aggregates themselves ~2K. B175 flattened
+      // result rows (`Flat` in results.ts) and it fell to 8.9K (2026-09-30):
+      // reading a field of the intersection an include result was cost the
+      // rest.
+      'an include with relation aggregates': 10_000,
     },
   },
   {

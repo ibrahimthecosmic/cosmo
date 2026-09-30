@@ -7,6 +7,7 @@ import type {
   CustomSqlKey,
   Decimal,
   Numeric,
+  Refused,
   ScalarKey,
   TsVectorKey,
   UnorderableKey,
@@ -310,9 +311,17 @@ export type CreateQuery<
 // version raises VersionConflictError. Never-blocked on models without a
 // Version column (the DeletedFilter pattern); the bulk verbs tombstone it —
 // a set of rows has no single version to conflict on.
-export type VersionGuard<Model> = [VersionKey<Model>] extends [never]
-  ? { ifVersion?: never }
+export type VersionGuard<Model> = [VersionKey<Model>] extends [never] ? {
+    ifVersion?: Refused<
+      'ifVersion needs a Version column, and this model has none'
+    >;
+  }
   : { ifVersion?: number };
+
+// The bulk verbs' tombstone for it.
+type SingularOnly = Refused<
+  'ifVersion is for the singular verbs: a set of rows has no one version'
+>;
 
 // update/upsert/delete carry DeletedFilter too (specs/soft-delete.md):
 // soft-deleted rows are invisible to mutations by default; `withDeleted: true`
@@ -416,7 +425,7 @@ export type UpdateManyQuery<
   & {
     where: Where<Model>;
     data: UpdatePayload<Model>;
-    ifVersion?: never; // singular verbs only (specs/timestamps-versions.md)
+    ifVersion?: SingularOnly; // specs/timestamps-versions.md
   };
 
 export type DeleteManyQuery<
@@ -433,7 +442,7 @@ export type DeleteManyQuery<
   & {
     where: Where<Model>;
     soft?: never; // retired placeholder — see DeleteQuery
-    ifVersion?: never;
+    ifVersion?: SingularOnly;
   };
 
 // Restore (specs/soft-delete.md): the inverse verbs, addressing soft-deleted
@@ -466,7 +475,7 @@ export type RestoreManyQuery<
     where: Where<Model>;
     withDeleted?: never;
     onlyDeleted?: never;
-    ifVersion?: never;
+    ifVersion?: SingularOnly;
   };
 
 // ---------------------- Strict (exact-key) checking ------------------------
