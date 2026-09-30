@@ -10,6 +10,277 @@ Ordering within a section is by judged value, highest first.
 `plans/implementation-state.md` stays the milestone ledger; this file is what
 comes after the milestones.
 
+## Cancellation under load, the type errors a user reads, the runtime at 1,000 tables (assessment 2026-09-30, sixth round)
+
+B152–B168 emptied the list, so this round ran three lenses at what every earlier
+round held constant. `cancel_test.ts` cancels on an idle pool, one query at a
+time, so the spec's "the case that matters most under load" had never met load.
+The type suite pins which shapes are accepted and which are rejected, but nobody
+had read the errors a user gets, or what an editor shows on hover. And the
+runtime and live engine had been measured at 50 tables only. One agent (no
+subagents) ran all three. The probes live in the git-excluded `probe/round6/`
+(`cancel/`, `types/`, `scale/`) until these items land. The scratch databases on
+5433 are `cosmo_probe_r6_cancel` (the blog schema, published as `cosmo`) and
+round five's `cosmo_probe_scale_{h50,h200,h1000}`, reused. Each item carries its
+own repro.
+
+1. **Cancellation under load.** Abort and `AbortSignal.timeout` against a pool
+   whose connections are all busy (`pg_sleep`, and a table lock held by another
+   session). Tried on a fast read, a slow read, a singular write, all three
+   `$transaction` forms, read-cache single flight (leader and joiner signalled
+   in turn, and a pre-aborted joiner), and one long-lived signal shared by
+   20,000 reads, a 20,000-statement transaction, 2,000 streams and 500
+   subscriptions. Listeners were counted with `events.getEventListeners` on Node
+   26 and the heap measured after GC. Everything ran on Deno (flow) and Node 26.
+   Filed **B169**, **B170**, **B171** and **B172**.
+2. **The type errors a user reads.** 48 common mistakes against the blog's
+   generated `Models`: misspelled columns and relations, wrong value types,
+   Prisma habits (`findUnique`, `mode: 'insensitive'`, `create: [...]`,
+   camelCase relations), required keys missing, and keys the model does not
+   allow (`restore`/`withDeleted`/`ifVersion` on the wrong model, generated and
+   Custom columns in `data`, non-unique `update`/`cursor`/`connect`). Each
+   diagnostic was read through the compiler API (TypeScript 5.9): whether it
+   fires, where it anchors, its length, and whether it names the problem. Then
+   the language service's quick info on ten common result types. Filed **B174**
+   and **B175**.
+3. **The runtime at 1,000 tables.** Round five's `rt.ts` and `live.ts` at 50,
+   200 and 1,000 tables: artifact import, `createClient`, `$verify`, first and
+   warm queries, a three-statement sweep of every model, and 500 equality plus
+   500 range subscriptions under 1,000-transaction write bursts. The one outlier
+   was traced with `log_min_duration_statement`. Then a 20-query consumer
+   type-checked at 50 and 1,000. Filed **B173**.
+
+What holds: an abort on a cold pool dequeues, and one in flight stops the
+backend. A shared long-lived signal ends with 0 listeners and a flat heap after
+20,000 reads, a 20,000-statement transaction (`AbortSignal.any` per statement)
+and 2,000 streams broken early. A pre-aborted signal on a cache hit rejects. Of
+the 48 mistakes, 44 are type errors and 43 anchor on the offending key. Five say
+"Did you mean" (`emial`→`email`, `posts`→`Posts`, `DESC`→`desc`, `authors`→
+`author`). A `select` result hovers as its plain shape. The three silent ones
+are by design: a date string in a filter (`operators.ts:313`, junk refused at
+runtime by B144), a nested write in `updateMany` (the runtime runs it), and
+`findOne({})`. At 1,000 tables, import takes 29 ms, `createClient` 52 ms,
+`$verify` 113 ms, and a warm query 0.44 ms p50 (0.50 ms at 200). The 3,012-
+statement sweep holds 3.6 MB of heap. Per-transaction client CPU is flat
+(352–409 µs at 1,000, 323–396 µs at 50), and so is heap per subscription (8.3 KB
+equality, 6 KB range). `generate` is 9.3 s, and the consumer checks in 14.5 s
+(B154 holds).
+
+Seen and not filed: the local `deno` is flow, but every Deno result here was
+also run on Node 26. A 300 ms deadline committed the queued write on Deno and
+rolled it back on Node. That is the race B169 describes, not a runtime
+difference. `$metrics().readCache.inflight` counts joins, not open flights, as
+its doc comment says.
+
+Not covered, for a later round: the type-error lens on a schema with hasOne,
+many-to-many, polymorphic and translated relations (the blog has none of the
+first three), and on TypeScript 7. Cancellation through a relay and through
+PgBouncer. Also round five's list: the i18n/custom-column/soft-delete/Hidden
+guides on a fresh schema, hostile names in translation tables, views and
+partitions, and tsserver past 50 tables.
+
+### B169 — on a busy pool a signal does not bound the wait: a 300 ms deadline settles after the statement ahead of it, and a `$transaction` waits for a free connection
+
+- **What a user hits:** `docs/cancellation.md` promises "Deadlines come free"
+  and `specs/cancellation.md` says "an abort while the pool is saturated: the
+  statement is dequeued, never sent… the one that matters most under load". On a
+  warm pool of 3 with every connection running a 2 s statement, three queries
+  each given `AbortSignal.timeout(300)`:
+
+  | query              | Deno (flow)                   | Node 26                     |
+  | ------------------ | ----------------------------- | --------------------------- |
+  | `author.count()`   | **resolved** at 2,102 ms      | **resolved** at 2,112 ms    |
+  | `post.count` (1 s) | rejected at 2,109 ms          | rejected at 2,144 ms        |
+  | `comment.create`   | **resolved, committed** 2,132 | rejected, not written 2,145 |
+
+  A fast query never rejects at all: it waits out the statement ahead of it and
+  returns rows. A slow one rejects when the head of the line finishes, not at
+  the deadline. Whether a queued write commits is a race. On a pool of 1 all
+  three `$transaction` forms given a 300 ms deadline reject at ~1,450 ms, when
+  the 1.5 s holder frees the connection. On a **cold** pool (connections still
+  opening) the same abort dequeues in 1 ms, and that is the only case
+  `cancel_test.ts` exercises.
+- **Why:** postgres.js pipelines. With no idle connection it writes the query
+  onto a busy one (`node_modules/postgres/src/index.js:375`,
+  `busy.length ? go(busy.shift(), query)`, up to `max_pipeline` = 100). A
+  pipelined query has `state` but is not `active`, so `cancel()` only marks it
+  (`index.js:386–397`). The CancelRequest goes out when it becomes active
+  (`connection.js:631`), by which time a fast statement has finished.
+  Transactions never reach that path: `sql.begin` / `sql.reserve` wait in the
+  pool with no signal (`src/client/transaction.ts:367–375`, `:495–497`).
+  "Control statements are never cancelled" was written for BEGIN on the wire,
+  not for the wait before it.
+- **Candidate fix:** in the fork, never pipeline a query that can be cancelled.
+  A per-query option (cosmo sets it whenever an effective signal exists) sends
+  it to the pool queue instead of a busy connection, where `cancel()` already
+  dequeues. The late-success rule stays exact. For transactions, race the
+  connection wait against the signal. On abort, reject with the reason. If the
+  connection arrives later, the body sees the aborted signal before the caller's
+  function runs and rolls back (the manual form releases the reserved
+  connection). Pin both paths with a warm, saturated pool in `cancel_test.ts`,
+  and state in the spec what a pipelined query costs when the option is off.
+- **Repro:** `probe/round6/cancel/c4.ts` (bare driver, cold vs warm), `c5.ts` /
+  `c5.node.ts` (pool of 3), `c6.ts tx`.
+
+### B170 — the read cache's single flight runs under the first caller's signal: another request's abort rejects a read that never asked to be cancelled
+
+- **What a user hits:** with `cache.reads` on, two identical reads in flight
+  share one statement. Its reads were held with a table lock for 1 s:
+
+  | leader        | joiner                 | result                                                |
+  | ------------- | ---------------------- | ----------------------------------------------------- |
+  | aborts 200 ms | no signal              | **joiner rejects at 209 ms with the leader's reason** |
+  | no signal     | aborts 200 ms          | joiner's abort ignored: resolves at 1,019 ms          |
+  | no signal     | signal already aborted | joiner resolves with rows (should reject at once)     |
+
+  In a server, one client closing a tab cancels another client's page load with
+  the first client's error.
+- **Where:** `src/client/model-client.ts:612–618` runs the flight's statement
+  under the leader's `signal`. `src/client/read-cache.ts:373–376` hands a joiner
+  `joined.rows` without looking at the joiner's own signal.
+- **Candidate fix:** the flight runs with no caller's signal. Each caller races
+  the shared `rows` against its own signal (`throwIfAborted` first, then an
+  abort listener that rejects that caller only). Cancel the statement only when
+  every waiter has aborted, via a waiter count on the flight. A flight that
+  fails with an abort admits nothing, as today. Pin all three rows above in the
+  read-cache e2e.
+- **Repro:** `probe/round6/cancel/c7.ts`.
+
+### B171 — `$disconnect()` / `sql.end()` resolve with a connection still open when more statements were in flight than the pool has connections: the process never exits
+
+- **What a user hits:** a graceful shutdown under load (SIGTERM →
+  `await client.$disconnect()` → let the event loop drain) hangs until something
+  kills it. Every statement resolves, `$disconnect` resolves, and one backend
+  stays connected and idle. On a cosmo-owned pool (default `max` 10), 10 reads
+  in flight at `$disconnect` exit cleanly and 11 or 30 do not, on both Node and
+  Deno. The bare driver does the same: 5 queries on `max: 4`, then `end()`.
+- **Where:** the fork's pool `onclose` (`../postgres/src/index.js:457–463`) runs
+  `queries.length && connect(c, queries.shift())`. When `end()` terminates a
+  connection while queries still wait in the pool queue, the connection
+  reconnects to serve them. The reconnected connection's `ending` was cleared by
+  `terminate()` (`connection.js:455`), so after the query its ReadyForQuery
+  takes the `onopen` branch and it parks in `open` with nothing left to end it.
+  The line is upstream postgres.js's, so upstream likely has the same bug.
+- **Candidate fix (fork):** while the pool is ending, a connection finishing its
+  own work drains the pool queue before it terminates, or `onclose` refuses to
+  reconnect once `ending` is set and rejects the queued queries with
+  `CONNECTION_ENDED` (that is what a query arriving after `end()` already gets).
+  The first loses nothing a caller already awaited. A fork test: `max: 4`, 5
+  queries, `end()`, assert no socket is left. Also a cosmo e2e: `$disconnect`
+  with pool-size + 1 reads in flight, then assert no backend remains for the
+  database.
+- **Repro:** `probe/round6/cancel/endrace.node.ts 5 await-then` (driver),
+  `exit3.node.ts 11` / `exit3.deno.ts 30` (cosmo).
+
+### B172 — a subscription destroyed by hand keeps its abort listener: a long-lived signal retains every subscription ever made on it
+
+- **What a user hits:** passing one app-wide signal (a shutdown controller, or a
+  per-socket signal that outlives many subscriptions) to `subscribe: true` reads
+  that are later `destroy()`ed. After 500 create/destroy cycles on one signal,
+  `getEventListeners(signal, 'abort')` is 500 and the heap is 2.7 MB higher.
+  Each listener closes over its subscription (rows, plan, emitter). The spec
+  says "each registers and removes its own listener, so nothing accumulates on a
+  long-lived signal". Reads, transactions and streams keep that (0 listeners
+  after 20,000 of each); subscriptions don't.
+- **Where:** `src/client/subscription.ts:263–266` adds the listener
+  `{ once: true }` and never removes it. `destroy()` does not know it exists.
+- **Candidate fix:** keep the handler on the instance and remove it in
+  `destroy()` (idempotent, and a no-op when the abort itself caused the
+  destroy). Pin: create and destroy N with one controller, then assert the
+  listener count is 0 (Node's `getEventListeners`, or a counting signal stub in
+  the unit suite).
+- **Repro:** `probe/round6/cancel/leak.node.ts 200 0`.
+
+### B173 — every subscription on a table with no streamed change re-checks publication membership with a query that scans the whole publication: 0.4 ms at 50 tables, 3 ms at 1,000
+
+- **What a user hits:** 500 equality subscriptions on one table reach their
+  first `data` in 341 ms at 50 tables, 515 ms at 200 and 1,262 ms at 1,000.
+  Client CPU is the same at 50 and 1,000 (442 vs 474 ms), and the initial read
+  itself costs the same on the server (≈0.45 ms plan, 0.4 ms execute in both
+  databases). The difference is a statement `onQuery` never shows. On every
+  registration, `verifyPublished` asks whether the table is still published,
+  once per subscription, until a change on that table has streamed. On a rarely
+  written table that means every subscribe, forever. It runs on the caller's
+  pool.
+- **Where:** `src/client/live.ts:978–990`. The filter
+  `n.nspname || '.' || c.relname = any($2)` can't use an index, so the query
+  joins and scans every `pg_publication_rel` row of the publication.
+  `EXPLAIN ANALYZE` for one key: 0.41 ms at 50 tables, 1.07 ms at 200, 2.96 ms
+  at 1,000. Keyed by OID (`r.prrelid = any(array[to_regclass('public.t0005')])`)
+  it is 0.14 / 0.13 ms, flat. The start-time check binds all 1,004 names (~6 KB
+  of parameters) once, which is fine.
+- **Candidate fix:** key the lookup by relation OID (resolve `schema.table` →
+  OID once per table and cache it; a drop-and-recreate changes the OID, which is
+  exactly the case the re-check exists for, so a cached OID that no longer
+  resolves means "not published"). Then dedupe it: one in-flight check per
+  table, and a positive answer reused for a short window, since the window only
+  bounds how late a drop-and-recreate is noticed and B59's stream-side detection
+  stays. Measure with `probe/round6/scale/sub.ts h1000`.
+- **Repro:** `probe/round6/scale/sub.ts <h50|h200|h1000> 500`, and `sub2.ts`
+  with `alter database … set log_min_duration_statement = 0`.
+
+### B174 — the type errors that give no reason: "not assignable to type 'undefined'", a `deleteMany({})` error that never says `where`, and generated/Custom columns called "unknown"
+
+- **What a user hits** (TypeScript 5.9, blog schema; full list in
+  `probe/round6/types/mistakes.ts`, `node diag.mjs`):
+  - `author.update({ where: { name: 'x' } })`: _Type 'string' is not assignable
+    to type 'undefined'._ Nothing says `update` needs a unique key. The same
+    bare message comes from a non-unique `cursor`, `ifVersion` on a model with
+    no version column, and `withDeleted` on a model without soft delete (50–52
+    chars each).
+  - `select` with `include`, or `select` with `omit`: 457–465 chars that end in
+    _Type '{ Posts: true; }' is not assignable to type 'undefined'._ They are
+    anchored on the whole argument, and nothing says the two are exclusive.
+  - `author.deleteMany({})`: 308 chars, _Argument of type '{}' is not assignable
+    to parameter of type 'DeleteManyQuery<…> & NoInfer<{ signal?: unknown; … 11
+    more … }>'_. `where` is never named, and that is the whole mistake.
+  - `bodyLength: 3` (a `Generated` column) or `avatarUrl: 'x'` (a `Custom` one)
+    in `create` data: _…'unknown query key: bodyLength'…_. The key is a real
+    column. It just isn't writable.
+  - Number columns: the message for `id: '1'` is 321 chars, most of it the
+    column-reference union (`{ $ref: "id" } & { $outer?: undefined; … }`) that
+    B99 added to every scalar's accepted type.
+- **Where:** the `?: undefined` exclusions in `src/types/query.ts` (the
+  unique-where, `withDeleted`, `ifVersion` and select/include/omit branches) and
+  `UniqueWhere` (`src/types/inputs.ts:778`). `Strict`'s single brand is at
+  `query.ts:498–499`.
+- **Candidate fix:** reuse `Strict`'s mechanism with a reason in the brand, e.g.
+  `{ 'update needs a unique key: id | email': never }`,
+  `{ 'generated column, not writable: bodyLength': never }`,
+  `{ 'select and include are exclusive': never }` in place of `undefined`, and
+  make `where` on `deleteMany` fail as a missing property rather than a failed
+  intersection. Each is a `type-tests.ts` pin on the message text
+  (`@ts-expect-error` can't pin text, so `docs/check.ts`-style diagnostics or a
+  compiler-API test). Watch `bench:types`, since these sit on every query.
+  Whether the `$ref` union can be kept out of the error text (for example,
+  through a named alias) needs a probe.
+- **Repro:** `probe/round6/types/` (`node diag.mjs`, `FULL=1` for full text).
+
+### B175 — hovering a query result shows the type machinery, not the columns
+
+- **What a user hits:** in an editor (the language service's quick info),
+  `await client.author.findMany()` is
+  `UnwrapModel<Omit<ScalarPart<ResolveMembers<Models, Author>>, "avatarUrl" | "passwordHash">, false>[]`.
+  The same happens for `findOne`, `create`, `include` (plus
+  `& IncludeResult<…>`), `omit` (`Required<Omit<UnwrapModel<…>>>`), `groupBy`
+  (`GroupByResult<…>`) and a subscription (289 chars of `PaginatedResult<…>`).
+  None of them shows a single column. Only a `select` result reads as its shape
+  (`{ id: number; title: string; Author: { name: string } }[]`). The same alias
+  chains appear in errors
+  (`Property 'Posts' does not exist on type
+  'UnwrapModel<…>'`), so a user
+  can't see what the row does have.
+- **Where:** the result types in `src/types/results.ts` and the model-client
+  signatures in `src/types/client.ts`. No earlier item or spec mentions hover
+  output.
+- **Candidate fix:** flatten at the public boundary with an identity mapped type
+  (`{ [K in keyof T]: T[K] } & {}`) on each verb's resolved row type, so quick
+  info expands to the row's own keys, and measure the cost with `bench:types`
+  (it adds one instantiation per result and may change display depth for nested
+  includes). A quick-info pin (a language-service test over a fixture file)
+  keeps it from regressing.
+- **Repro:** `probe/round6/types/hover.ts`, `node hover.mjs`.
+
 ## The first hour, hostile names and request-shaped cost, schema scale (assessment 2026-09-29, fifth round)
 
 B151 emptied the list, so this round ran three lenses at what every earlier
@@ -479,8 +750,9 @@ Not covered, for a later round:
 - **Built 2026-09-29** (one pass, B152–B168). Docs only: README and every guide
   use `pnpm exec cosmo`. Deno runs `./node_modules/cosmo/dist/cli/main.js`
   through a `deno.json` task. The README says why (npm's `cosmo@1.0.0`) and that
-  `deno install` cannot fetch `github:`. **Open, the user's call:** publishing
-  under an owned scope, or reserving the name.
+  `deno install` cannot fetch `github:`. **Decided 2026-09-30 (the user):**
+  cosmo is not published to npm, so neither a scope nor a reserved name. The
+  docs-only fix is the whole item.
 
 ### B161 — a `$sql` / `orderBy.$sql` / `CustomSql` builder that returns a plain string type-checks and is bound as a value: `false` in a `where`, every row under `NOT` (landed 2026-09-29)
 
@@ -950,7 +1222,7 @@ an upgrading note in the changelog.
 bullet has the departures). The driver fork's v3.8.5 is pushed and tagged, and
 `package.json` pins `#v3.8.5`.
 
-### B145 — a typmod in a parameter cast rounds or truncates the value: `in` / `notIn` match rows the value does not equal, and writes silently shorten strings
+### B145 — a typmod in a parameter cast rounds or truncates the value: `in` / `notIn` match rows the value does not equal, and writes silently shorten strings (landed 2026-09-28)
 
 - **What a user hits:** on `code varchar(3)`,
   `deleteMany({ where: { code: { in: ['abcX'] } } })` deletes the row whose code
@@ -1021,7 +1293,7 @@ bullet has the departures). The driver fork's v3.8.5 is pushed and tagged, and
   spelling table + SQL), the flipped e2e "a varchar overflow, both ways", and
   `limits_test.ts` (operators, writes, a live `in` on `varchar(3)`).
 
-### B146 — a timestamp's microseconds are lost on every read: a filter built from the value misses, a `gt: last.at` keyset loops forever, and a µs range written back turns empty
+### B146 — a timestamp's microseconds are lost on every read: a filter built from the value misses, a `gt: last.at` keyset loops forever, and a µs range written back turns empty (landed 2026-09-28)
 
 - **What a user hits:** every `default now()` column holds microseconds, and the
   `Date` carrier keeps milliseconds.
@@ -1117,7 +1389,7 @@ bullet has the departures). The driver fork's v3.8.5 is pushed and tagged, and
   longer pay. The bench generator was broken on main (B141's number guard
   refused its string `authorId`) and is fixed.
 
-### B147 — an array column holding a multi-dimensional value, or one whose lower bound is not 1, fails every read of its model
+### B147 — an array column holding a multi-dimensional value, or one whose lower bound is not 1, fails every read of its model (landed 2026-09-28)
 
 - **What a user hits:** Postgres ignores declared array dimensions, so a
   `bigint[]` column accepts `'{{1,2},{3,4}}'`, and any array accepts
@@ -1169,7 +1441,7 @@ bullet has the departures). The driver fork's v3.8.5 is pushed and tagged, and
   (`checkedElements(…, nested)`); an `in` list still takes scalars only.
   `timestamptz[]` is pulled as Opaque today, so it is outside this item.
 
-### B148 — `infinity` and dates outside JavaScript's range read as an Invalid Date that cannot be written back or filtered; a range with an `infinity` bound throws a raw `RangeError`
+### B148 — `infinity` and dates outside JavaScript's range read as an Invalid Date that cannot be written back or filtered; a range with an `infinity` bound throws a raw `RangeError` (landed 2026-09-28)
 
 - **What a user hits:** `valid_until = 'infinity'` is the usual Postgres
   spelling of "open-ended". It reads as an Invalid Date (as `specs/scalars.md`
@@ -1227,7 +1499,7 @@ bullet has the departures). The driver fork's v3.8.5 is pushed and tagged, and
   8.64e15 is therefore sound. Pinned e2e ("a live filter on infinity sees a
   change"). `showValue` names an Invalid Date as such.
 
-### B149 — a live query whose refresh keeps failing retries every window forever, with no backoff
+### B149 — a live query whose refresh keeps failing retries every window forever, with no backoff (landed 2026-09-28)
 
 - **What a user hits:** with a server `statement_timeout` set (the usual guard
   against an overloaded database), a live query whose refresh exceeds it re-runs
@@ -1269,7 +1541,7 @@ bullet has the departures). The driver fork's v3.8.5 is pushed and tagged, and
   `statement_timeout=150` client over a `pg_sleep` knob: ~5 attempts in 2 s, one
   `error`, recovery).
 
-### B150 — small refusals and messages found at the edges
+### B150 — small refusals and messages found at the edges (landed 2026-09-28)
 
 - **Equality on a `json` column** (not `jsonb`): `where: { js: 'str' }` is a raw
   `42883 operator does not exist: json = unknown`. `groupBy` and `orderBy` on
