@@ -1591,7 +1591,14 @@ function mutateRows(
       pick: sel,
     });
   } else {
-    const sets: Fragment[] = ownedSets(ctx, model, alias);
+    // An update that sets no root column is a read (B218): no stamp, no
+    // version bump, no UPDATE at all — so a find-or-create `upsert` with
+    // `update: {}` takes no row lock, refreshes no live query and fails no
+    // concurrent `ifVersion` edit. Nested writes still run; a translation
+    // still stamps the parent, whose translated value changed.
+    const changes = action.kind !== 'update' || partition.scalars.length > 0 ||
+      fkSets.length > 0 || partition.shadow.length > 0;
+    const sets: Fragment[] = changes ? ownedSets(ctx, model, alias) : [];
     if (action.kind === 'softDelete' || action.kind === 'restore') {
       const column = ident(sql, columnOf(model, model.meta.deletedAt!).column);
       // A re-delete keeps the first deletion time (B129): a purge by age
