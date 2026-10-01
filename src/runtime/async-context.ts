@@ -5,9 +5,10 @@
 // there is no `node:` module at all (workerd without the flag, which the
 // Workers smoke test bundles), and there the context is simply absent.
 
-/** The two members of an `AsyncLocalStorage` cosmo uses. */
+/** The members of an `AsyncLocalStorage` cosmo uses. */
 export interface AsyncContext<T> {
   run<R>(store: T, fn: () => R): R;
+  exit<R>(fn: () => R): R;
   getStore(): T | undefined;
 }
 

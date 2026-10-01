@@ -305,7 +305,7 @@ test('streaming reads: findMany({ stream })', async (t) => {
             await assertThrows(
               () =>
                 client.$transaction([client.user.findMany({ stream: true })]),
-              'not-yet-dispatched cosmo queries only',
+              'not-yet-dispatched cosmo queries and `$execute` statements only',
               'batch form',
             );
           },

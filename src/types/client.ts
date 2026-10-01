@@ -33,7 +33,6 @@ import type {
   DeleteManyQuery,
   DeleteQuery,
   FindManyArgs,
-  FindManyQuery,
   FindOneQuery,
   GroupByKey,
   GroupByQuery,

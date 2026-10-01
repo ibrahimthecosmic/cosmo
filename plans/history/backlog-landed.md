@@ -354,7 +354,13 @@ line is the contract to build. Build order on one branch:
   `transaction_test.ts` (a read, a write, a live query, the `$primary` scope, a
   nested `$transaction`, a lazy query dispatched inside; the mark does not
   outlive the callback, and a different client is allowed) and by a unit test
-  for a host with no async context.
+  for a host with no async context. The full gate found the mark too wide: a
+  live query the callback's `tx` opens (documented to ride the client scope)
+  inherited the context, and its refreshes were refused as the outer client, so
+  it emitted `error` (`live_test.ts`, "subscribe inside $transaction rides
+  client scope"). The fix: the mark goes off when the callback settles, and a
+  live query is built outside it (`AsyncLocalStorage#exit`). A timer the
+  callback starts that runs after the commit is pinned as allowed.
 
 ### B214 — a `Custom` column silently shadows a real column a later migration adds (landed 2026-10-01)
 

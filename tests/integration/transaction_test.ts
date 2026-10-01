@@ -697,6 +697,16 @@ test('M3 transactions', async (t) => {
             typeof (await client.user.count()) === 'number',
             'the mark does not outlive the callback',
           );
+          // Work the callback started that runs after it settled inherits
+          // the context, not the refusal: the transaction is over.
+          let later: Promise<unknown> | undefined;
+          await client.$transaction((tx: Loose) => {
+            later = new Promise((resolve) => setTimeout(resolve, 20)).then(
+              () => client.user.count(),
+            );
+            return tx.user.count();
+          });
+          assert(typeof (await later) === 'number', 'a timer it started');
           // Another client is another pool: it is not this callback's to
           // refuse.
           const other: Loose = createClient({

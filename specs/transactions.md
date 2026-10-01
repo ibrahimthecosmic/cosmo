@@ -444,7 +444,12 @@ client.$transaction({ retry: true }); // …on the manual form too
   transaction's writes and holds a second connection: at pool-size concurrency
   every connection is held by a transaction waiting for another, forever
   (`{"max":10,"busy":10,"waiting":10}` in the round-10 probe). The transaction's
-  own scopes pass; another client passes. The context comes from
+  own scopes pass; another client passes. The mark goes off when the callback
+  settles: a timer it started that fires after the commit inherits the context
+  but is not refused. A live query the callback's `tx` opens rides the client
+  scope, so it is built outside the mark (`AsyncLocalStorage#exit`) and its
+  refreshes, during the transaction or after it, are not the outer client inside
+  a callback. The context comes from
   `process.getBuiltinModule('node:async_hooks')`
   (`src/runtime/async-context.ts`) — Node, Deno, Bun, workerd under
   `nodejs_compat`; without it nothing is refused. No acquire timeout: it would

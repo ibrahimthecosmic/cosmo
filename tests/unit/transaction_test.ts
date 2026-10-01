@@ -542,7 +542,7 @@ test('transaction: a savepoint name is a non-empty string, and any string is quo
   assertEq(calls.at(-1), 'savepoint "cosmo_sp_0"', 'generated');
 });
 
-test('transaction: the callback mark needs an async context (B213)', () => {
+test('transaction: the callback mark needs an async context (B213)', async () => {
   // workerd without nodejs_compat has no process and no node: modules;
   // the client loads there and simply does not detect.
   assertEq(asyncContext({}), undefined, 'no process');
@@ -556,13 +556,14 @@ test('transaction: the callback mark needs an async context (B213)', () => {
   const unmarked = callbackScope(undefined);
   const counters = {} as Mark['counters'];
   assertEq(
-    unmarked.inside(counters, () => {
+    await unmarked.inside(counters, () => {
       unmarked.refuse({ counters }, 'client.user.count()');
-      return 5;
+      return Promise.resolve(5);
     }),
     5,
     'the body runs, unrefused',
   );
+  assertEq(unmarked.outside(() => 6), 6, 'outside runs it too');
   const context = asyncContext<number>();
   assert(context !== undefined, 'this runtime has one');
   assertEq(context.run(7, () => context.getStore()), 7, 'it carries a store');

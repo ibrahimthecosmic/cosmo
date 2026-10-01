@@ -499,7 +499,7 @@ export type Models = {
           .replace('export interface Comment extends CommentsBase {}\n', '')
           .replace('  postTag: ModelEntry<PostTag>;\n', '')
           .replace('  comment: ModelEntry<Comment>;\n', '')
-          .replace(/  CommentsBase,\n|  PostTagsBase,\n/g, ''),
+          .replace(/ {2}CommentsBase,\n| {2}PostTagsBase,\n/g, ''),
       );
       result = await run();
       assert(result.code === 1, `generate passed: ${result.out}`);
