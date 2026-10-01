@@ -77,6 +77,31 @@ async function holdLock(url: string, key: string) {
 
 const TRY_LOCK = '%pg_try_advisory_lock%';
 
+/** Wait until a waiter has looked up the lock's holders: its first failed
+ * `pg_try_advisory_lock` is followed by the `pg_locks` lookup, then the next
+ * attempt — so a try-lock that started after the first one seen is past the
+ * lookup. Releasing on the first sighting races the lookup (the waiter then
+ * reports `pid unknown`). */
+async function untilWaiting(admin: Sql): Promise<void> {
+  const started = async (): Promise<string | undefined> => {
+    const rows = await admin.unsafe(
+      `SELECT query_start::text AS at FROM pg_stat_activity
+       WHERE datname = current_database() AND pid <> pg_backend_pid()
+         AND query LIKE $1`,
+      [TRY_LOCK],
+    );
+    return rows[0]?.at as string | undefined;
+  };
+  let first: string | undefined;
+  for (let tries = 0; tries < 1000; tries++) {
+    const at = await started();
+    if (at !== undefined && first === undefined) first = at;
+    else if (at !== undefined && at !== first) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('the waiter never polled the lock a second time');
+}
+
 test('cosmo migrate: a second run waits, a signal stops it, invalid indexes are refused', async (t) => {
   await withDatabase('process_migrate', undefined, async (url) => {
     const dir = makeProjectDir();
@@ -109,7 +134,7 @@ test('cosmo migrate: a second run waits, a signal stops it, invalid indexes are 
           write(A, text);
           const lock = await holdLock(url, LEDGER_KEY);
           const running = runCli(base);
-          await untilRunning(admin, TRY_LOCK);
+          await untilWaiting(admin);
           // The run holding the lock applies the file meanwhile.
           await lock.holder.unsafe(text);
           await lock.holder.unsafe(`CREATE TABLE cosmo_migrations (
@@ -415,7 +440,7 @@ test('cosmo subscription-setup: a second run waits, a signal stops it, the tenan
           async () => {
             const lock = await holdLock(url, 'publication:cosmo');
             const running = runCli(setup);
-            await untilRunning(admin, TRY_LOCK);
+            await untilWaiting(admin);
             // The run holding the lock creates the publication meanwhile.
             await lock.holder.unsafe('CREATE PUBLICATION cosmo FOR ALL TABLES');
             await lock.release();

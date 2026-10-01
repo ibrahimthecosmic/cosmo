@@ -483,6 +483,28 @@ test('read replicas: a live refresh runs on a node proven caught up', async (t) 
       await Promise.all([ready(first), ready(second)]);
       const admin = postgres(url, { prepare: false });
       await untilStreaming(admin);
+      // The first stream start's floor (B194) marks both registrations; a
+      // commit between their read and the start (an autoanalyze of the
+      // seeded tables, say) leaves a snapshot that does not cover it, and
+      // the re-read is one more live statement — settle it before counting.
+      // The marks land together and their refresh waits out a throttle
+      // window, so a 5 ms poll sees them before anything answers them:
+      // every mark not deduped is then answered by a refresh or a ride.
+      for (let i = 0; client.$metrics().live.marks < 2; i++) {
+        assert(i < 400, 'the stream start marked both registrations');
+        await sleep(5);
+      }
+      const atFloor = client.$metrics().live;
+      const owed = 2 - atFloor.deduped;
+      const answered = () => {
+        const m = client.$metrics().live;
+        return m.refreshes + m.rides - atFloor.refreshes - atFloor.rides >=
+            owed && liveOn().length === m.refreshes;
+      };
+      for (let i = 0; !answered(); i++) {
+        assert(i < 400, 'the floor marks were answered');
+        await sleep(5);
+      }
 
       await t.step('the refresh is served by the replica', async () => {
         events.length = 0;
