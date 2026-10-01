@@ -86,7 +86,8 @@ function column(
 }
 
 const EXTRA: CosmoMetadata = {
-  version: 1,
+  version: 2,
+  generatedBy: 'test',
   sourceHash: 'validate-fixture',
   models: {
     thing: {
@@ -331,9 +332,14 @@ test('validators: the surface', async (t) => {
 
   await t.step('a stale artifact is refused', () => {
     assertThrowsMessage(
-      () => createValidators<Loose>({ version: 2 } as Loose),
-      'unsupported metadata version 2',
-      'version',
+      () => createValidators<Loose>({ version: 1 } as Loose),
+      'unsupported metadata version 1: the artifact was written by a cosmo older than 0.15',
+      'older format',
+    );
+    assertThrowsMessage(
+      () => createValidators<Loose>({ version: 99 } as Loose),
+      'unsupported metadata version 99',
+      'newer format',
     );
     assertThrowsMessage(
       () => createValidators<Loose>(undefined as Loose),

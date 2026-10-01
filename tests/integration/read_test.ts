@@ -2451,7 +2451,7 @@ test('M2 read path', async (t) => {
             );
           };
           await attempt(
-            (doctored) => doctored.version = 2,
+            (doctored) => (doctored as { version: number }).version = 3,
             'unsupported metadata version',
             'version gate',
           );

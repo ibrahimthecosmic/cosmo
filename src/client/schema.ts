@@ -12,6 +12,7 @@ import { armedRelations, type RuntimeRelation } from './arms.ts';
 import { isDecodeFamily } from './decode.ts';
 import { CosmoError } from './errors.ts';
 import { nearestName } from './names.ts';
+import { VERSION } from '../version.ts';
 
 /** The value-level slice of CustomConfig the runtime consumes: per model,
  * an app resolver per Custom column and a SQL expression per CustomSql
@@ -119,10 +120,52 @@ type Rec = Record<string, unknown>;
 
 const NO_PROPS: ReadonlySet<string> = new Set();
 
+/** The artifact format this cosmo writes (specs/metadata.md "Format
+ * version", B226). Every change to what the artifact records bumps it, an
+ * additive member included: a runtime refuses a format newer than its own
+ * rather than dropping members it does not know. */
+export const ARTIFACT_FORMAT = 2;
+
+/** The oldest format this cosmo reads. A release whose fix needs a
+ * regenerate — a member whose absence means the old, wrong behaviour —
+ * raises it, and its upgrading note becomes this check's message. */
+export const OLDEST_ARTIFACT_FORMAT = 2;
+
+/** Why this cosmo cannot read `metadata`'s format, or undefined when it
+ * can. The message leaves out the `cosmo:` prefix: `createClient` and
+ * `createValidators` raise it as a CosmoError, the CLI's artifact loader as
+ * its own one-line failure. */
+export function artifactFormatProblem(metadata: unknown): string | undefined {
+  const envelope = metadata as
+    | { version?: unknown; generatedBy?: unknown }
+    | null
+    | undefined;
+  const format = envelope?.version;
+  if (typeof format !== 'number' || !Number.isInteger(format)) {
+    return `unsupported metadata version ${
+      JSON.stringify(format)
+    } — this is not an artifact \`cosmo generate\` wrote; re-run it`;
+  }
+  const by = typeof envelope?.generatedBy === 'string'
+    ? `cosmo ${envelope.generatedBy}`
+    : 'a cosmo older than 0.15';
+  const reads = OLDEST_ARTIFACT_FORMAT === ARTIFACT_FORMAT
+    ? `format ${ARTIFACT_FORMAT}`
+    : `formats ${OLDEST_ARTIFACT_FORMAT}–${ARTIFACT_FORMAT}`;
+  if (format < OLDEST_ARTIFACT_FORMAT) {
+    return `unsupported metadata version ${format}: the artifact was written by ${by}, and cosmo ${VERSION} reads ${reads} — re-run \`cosmo generate\` (after \`cosmo pull\`, if the schema moved)`;
+  }
+  if (format > ARTIFACT_FORMAT) {
+    return `unsupported metadata version ${format}: the artifact was written by ${by}, newer than this one (cosmo ${VERSION} reads ${reads}) — run the cosmo version that generated it, or re-run \`cosmo generate\` with this one`;
+  }
+  return undefined;
+}
+
 /** The envelope, checked right after the version gate. `sourceHash` is not
  * here: `generate --check` owns drift, and a client is given the artifact it
  * is given. */
 const ENVELOPE_MEMBERS: Members = [
+  ['generatedBy', 'name'],
   ['models', 'record'],
   ['enums', 'record'],
   ['extensions', 'record', true],
@@ -487,13 +530,8 @@ export function buildSchema(
   custom: RuntimeCustomConfig,
   scalars: RuntimeScalarsConfig = {},
 ): RuntimeSchema {
-  if (metadata?.version !== 1) {
-    throw new CosmoError(
-      `cosmo: unsupported metadata version ${
-        JSON.stringify(metadata?.version)
-      } — re-run \`cosmo generate\` with this library version`,
-    );
-  }
+  const problem = artifactFormatProblem(metadata);
+  if (problem !== undefined) throw new CosmoError(`cosmo: ${problem}`);
   checkMembers(
     'the artifact',
     metadata as unknown as Rec,

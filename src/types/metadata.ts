@@ -167,8 +167,15 @@ export type EnumMeta =
  * exports it as `metadata`; `createClient` validates it once and caches the
  * parsed form. */
 export type CosmoMetadata = {
-  /** Format version; the runtime rejects majors it doesn't support. */
-  version: 1;
+  /** The artifact format (specs/metadata.md "Format version", B226). A
+   * runtime reads a range of formats and refuses the rest by name — an older
+   * one when a fix needs the artifact regenerated, a newer one rather than
+   * dropping members it does not know. */
+  version: 2;
+  /** The cosmo version whose `generate` wrote the artifact, for the skew
+   * message. `generate --check` does not compare it: a newer cosmo that
+   * writes the same format finds the artifact current. */
+  generatedBy: string;
   /** Content hash over the model sources `generate` read (drift defense). */
   sourceHash: string;
   /** The publication `cosmo.json#publication` names, carried so the client

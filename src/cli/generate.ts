@@ -13,6 +13,8 @@ import { extractModels } from './extract.ts';
 import { renderClassesModule } from './classes.ts';
 import { ENTRY_IMPORTS, renderImport } from './emit.ts';
 import { renderJson } from './json.ts';
+import { ARTIFACT_FORMAT } from '../client/schema.ts';
+import { VERSION } from '../version.ts';
 import { cachePathFor } from './pull.ts';
 import { camelCase, entryNames } from './naming.ts';
 
@@ -60,7 +62,8 @@ export function generate(options: GenerateOptions): number {
   reportUnregistered(unregistered, cache, options.warn);
   const sourceHash = hashMetadata(models, enums);
   const metadata: CosmoMetadata = {
-    version: 1,
+    version: ARTIFACT_FORMAT as CosmoMetadata['version'],
+    generatedBy: VERSION,
     sourceHash,
     // Omitted rather than defaulted: an artifact that spells 'cosmo' would
     // claim a name the project never chose, and `--check` would call every
@@ -115,7 +118,7 @@ export function generate(options: GenerateOptions): number {
   if (options.check) {
     for (const [path, text, shown] of outputs) {
       const current = readCurrent(path);
-      if (current === text) continue;
+      if (current === text || sameButWriter(current, text)) continue;
       // A file that is not there is missing, not stale (B137).
       options.log(
         current === undefined
@@ -243,6 +246,17 @@ function refuseBadOutputs(
         `data to ${data}, the introspection cache generate reads`,
     );
   }
+}
+
+/** The artifact's `generatedBy` line. It says who wrote the artifact, not
+ * what it records: `--check` under a newer cosmo that writes the same format
+ * finds the artifact current, so a dependency bump alone does not fail CI
+ * (B226). A format change moves `version`, which is compared. */
+const GENERATED_BY = /^ {2}"generatedBy": "[^"\n]*",$/m;
+
+function sameButWriter(current: string | undefined, text: string): boolean {
+  return current !== undefined &&
+    current.replace(GENERATED_BY, '') === text.replace(GENERATED_BY, '');
 }
 
 function readCurrent(path: string): string | undefined {

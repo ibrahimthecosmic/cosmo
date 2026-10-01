@@ -93,7 +93,8 @@ const COLUMNS: Record<string, ColumnMeta> = {
 };
 
 const METADATA: CosmoMetadata = {
-  version: 1,
+  version: 2,
+  generatedBy: 'test',
   sourceHash: '',
   models: {
     row: {

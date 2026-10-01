@@ -4668,7 +4668,8 @@ void client.user.findMany({
 // to exactly the registration slots tests/models.ts writes by hand.
 
 const _metadataSample = {
-  version: 1,
+  version: 2,
+  generatedBy: '0.15.0',
   sourceHash: 'abc123',
   models: {
     user: {
@@ -4804,11 +4805,12 @@ const _metadataSample = {
     },
   },
 } as const satisfies CosmoMetadata;
-type _metadataSampleOk = Expect<Eq<typeof _metadataSample.version, 1>>;
+type _metadataSampleOk = Expect<Eq<typeof _metadataSample.version, 2>>;
 
 const _metadataBadVersion = {
-  // @ts-expect-error — version 2 is not a supported format major
-  version: 2,
+  // @ts-expect-error — format 1 is not the format this cosmo writes (B226)
+  version: 1,
+  generatedBy: '0.14.0',
   sourceHash: '',
   models: {},
   enums: {},
@@ -4816,7 +4818,8 @@ const _metadataBadVersion = {
 type _metadataBadVersionPin = typeof _metadataBadVersion;
 
 const _metadataBadFields = {
-  version: 1,
+  version: 2,
+  generatedBy: '0.15.0',
   sourceHash: '',
   models: {
     user: {

@@ -300,8 +300,8 @@ cosmo generate --check        # the artifact matches the models
 ```
 
 Only a check's finding exits 1. A usage or `cosmo.json` mistake exits 2, a
-database that cannot be reached exits 3, and a command that ran and failed
-exits 4, so a script can branch on what happened
+database that cannot be reached exits 3, and a command that ran and failed exits
+4, so a script can branch on what happened
 ([specs/cli.md "Exit codes"](../specs/cli.md)):
 
 ```sh

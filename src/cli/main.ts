@@ -5,7 +5,7 @@
 // (a module run against a client, specs/seeding.md), `relay` (one slot per
 // database fanned out to app instances, specs/relay.md). One config
 // (`cosmo.json`), flags override.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { exit, getArgs, getCwd, isMain } from '../runtime/env.ts';
 import {
@@ -21,6 +21,7 @@ import {
 } from './config.ts';
 import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
 import { nearestName } from '../client/names.ts';
+import { VERSION } from '../version.ts';
 import { pull, type PullOptions } from './pull.ts';
 // `generate` is loaded where it runs (B202): it reaches the TypeScript
 // compiler (extract.ts), ~280 ms and ~70 MB that `migrate status`, `seed`
@@ -191,7 +192,7 @@ export async function main(args: string[]): Promise<number> {
     return EXIT.ok;
   }
   if (values.version === true) {
-    console.log(packageVersion());
+    console.log(VERSION);
     return EXIT.ok;
   }
   if (command === undefined) {
@@ -440,16 +441,6 @@ function parseFailure(error: Error): string {
     } — \`cosmo --help\` lists every option`;
   }
   return `cosmo: ${error.message} — \`cosmo --help\` lists every option`;
-}
-
-/** The installed package's version: package.json sits two levels above
- * this file both as source (src/cli/) and built (dist/cli/). */
-function packageVersion(): string {
-  const text = readFileSync(
-    new URL('../../package.json', import.meta.url),
-    'utf8',
-  );
-  return (JSON.parse(text) as { version: string }).version;
 }
 
 /** Failures that happen before a connection is up: the network's, the

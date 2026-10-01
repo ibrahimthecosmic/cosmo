@@ -172,10 +172,10 @@ and `53300`. A failure without a code is a bug, and keeps its class name for
 whoever reports it.
 
 An unknown option is one line too, with the nearest flag cosmo knows, and an
-unknown command names the nearest command; the help prints only for `--help`
-(on stdout) and a bare `cosmo` (on stderr, a usage error). Node's own
-`parseArgs` text — advice about `--` and positionals — followed by the whole
-help on stderr was what both used to print (B230):
+unknown command names the nearest command; the help prints only for `--help` (on
+stdout) and a bare `cosmo` (on stderr, a usage error). Node's own `parseArgs`
+text — advice about `--` and positionals — followed by the whole help on stderr
+was what both used to print (B230):
 
 ```
 cosmo: unknown option --verison (did you mean --version?) — `cosmo --help` lists every option
@@ -189,14 +189,14 @@ Scripts branch on the exit code, so it says which kind of outcome happened
 (B230). Every failure used to exit 1, and `cosmo migrate status || ./apply.sh`
 read a database outage as "migrations pending":
 
-| Code | Meaning                                                                                                                                                                                         |
-| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0    | Done.                                                                                                                                                                                           |
-| 1    | The check found something: `migrate status` (pending, modified, out-of-order, a squash to record or blocked), `generate --check` (stale or missing artifact). Only a check exits 1.              |
+| Code | Meaning                                                                                                                                                                                           |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Done.                                                                                                                                                                                             |
+| 1    | The check found something: `migrate status` (pending, modified, out-of-order, a squash to record or blocked), `generate --check` (stale or missing artifact). Only a check exits 1.               |
 | 2    | Usage or configuration: an unknown command, subcommand or option, an option given twice or with a bad value, a `cosmo.json` that does not parse, a path or connection URL that is not configured. |
-| 3    | The database could not be reached or refused the login — the "cannot connect" failures above.                                                                                                   |
-| 4    | The command ran and failed: a migration statement, a seed that threw, a refused model, a server refusal mid-command.                                                                            |
-| 130  | Interrupted by SIGINT or SIGTERM (specs/migrations.md "Interruption").                                                                                                                          |
+| 3    | The database could not be reached or refused the login — the "cannot connect" failures above.                                                                                                     |
+| 4    | The command ran and failed: a migration statement, a seed that threw, a refused model, a server refusal mid-command.                                                                              |
+| 130  | Interrupted by SIGINT or SIGTERM (specs/migrations.md "Interruption").                                                                                                                            |
 
 Usage errors are a class of their own in the source (`UsageError`, a
 `CliError`), raised where the flag or key is judged; anything else a command

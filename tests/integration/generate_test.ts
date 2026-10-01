@@ -10,6 +10,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { ARTIFACT_FORMAT } from '../../src/client/schema.ts';
+import { VERSION } from '../../src/version.ts';
 import {
   assert,
   assertContains,
@@ -986,6 +988,48 @@ export type Models = { user: ModelEntry<User> };
         mtime(mdPath) === moduleAt && mtime(dataPath) === dataAt,
         'a second current run writes nothing',
       );
+    });
+
+    // B226: the artifact says which cosmo wrote it and in which format.
+    // `--check` compares the format, not the writer: a newer cosmo writing
+    // the same format finds the artifact current.
+    await t.step('the artifact records its format and its writer', async () => {
+      const mdPath = join(dir, 'md_format.ts');
+      const dataPath = join(dir, 'md_format.json');
+      const args = [
+        'generate',
+        '--entry',
+        entry,
+        '--base',
+        base,
+        '--import',
+        importSource,
+        '--metadata',
+        mdPath,
+      ];
+      const written = await runCli(args);
+      assert(written.code === 0, `generate failed: ${written.err}`);
+      const data = readFileSync(dataPath, 'utf8');
+      assertContains(
+        data,
+        `{\n  "version": ${ARTIFACT_FORMAT},\n  "generatedBy": "${VERSION}",\n`,
+      );
+      writeFileSync(
+        dataPath,
+        data.replace(`"generatedBy": "${VERSION}"`, '"generatedBy": "0.0.1"'),
+      );
+      const otherWriter = await runCli([...args, '--check']);
+      assert(otherWriter.code === 0, `writer only: ${otherWriter.out}`);
+      writeFileSync(
+        dataPath,
+        data.replace(
+          `"version": ${ARTIFACT_FORMAT}`,
+          `"version": ${ARTIFACT_FORMAT - 1}`,
+        ),
+      );
+      const otherFormat = await runCli([...args, '--check']);
+      assert(otherFormat.code === 1, `format: ${otherFormat.out}`);
+      assertContains(otherFormat.out, `${dataPath} is stale`);
     });
 
     await t.step('entry that the compiler cannot load', async () => {

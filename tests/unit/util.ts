@@ -66,7 +66,8 @@ export function render(fragment: Fragment): Rendered {
 // ---------------------- the fixture schema ----------------------
 
 export const METADATA: CosmoMetadata = {
-  version: 1,
+  version: 2,
+  generatedBy: 'test',
   sourceHash: 'unit-fixture',
   models: {
     user: {

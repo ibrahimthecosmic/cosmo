@@ -57,7 +57,8 @@ const hasMany = (target: string, remote: string): RelationMeta => ({
 });
 
 const AGG: CosmoMetadata = {
-  version: 1,
+  version: 2,
+  generatedBy: 'test',
   sourceHash: 'relation-agg-fixture',
   models: {
     shop: {

@@ -31,6 +31,7 @@ import type {
   Validators,
 } from '../types/validators.ts';
 import { CosmoError, ValidationError } from './errors.ts';
+import { artifactFormatProblem } from './schema.ts';
 import { isOpObject } from './payload.ts';
 import { classOf } from './refs.ts';
 import { refKeyOf } from './ref-shape.ts';
@@ -76,13 +77,8 @@ export function createValidators<M extends ModelsCombined>(
 ): Validators<M> {
   // The envelope check `createClient` makes, for the same reason: a stale
   // artifact is a wrong answer, not a missing one.
-  if (metadata?.version !== 1) {
-    throw new CosmoError(
-      `cosmo: unsupported metadata version ${
-        JSON.stringify(metadata?.version)
-      } — re-run \`cosmo generate\` with this library version`,
-    );
-  }
+  const problem = artifactFormatProblem(metadata);
+  if (problem !== undefined) throw new CosmoError(`cosmo: ${problem}`);
   const ctx: Ctx = {
     models: metadata.models,
     enums: metadata.enums,

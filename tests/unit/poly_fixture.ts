@@ -51,7 +51,8 @@ function owner(table: string, relations: ModelMeta['relations']): ModelMeta {
 }
 
 export const POLY: CosmoMetadata = {
-  version: 1,
+  version: 2,
+  generatedBy: 'test',
   sourceHash: 'polymorphic-inverse-fixture',
   models: {
     article: owner('articles', {
