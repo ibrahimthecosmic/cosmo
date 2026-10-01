@@ -5,6 +5,7 @@
 // checks, and decode the read-back row / count. Used by the model-client
 // verbs, the MutationStream row loop and the live refreshes.
 import type { Fragment, Sql } from 'postgres';
+import { refuseOuterScope } from './callback-scope.ts';
 import type { QueryEvent } from '../types/client.ts';
 import type { Ctx } from './context.ts';
 import {
@@ -125,6 +126,9 @@ export async function runStatement<T extends unknown[]>(
   // becomes a statement (specs/cancellation.md).
   signal?.throwIfAborted();
   refuseEnded(core);
+  // A query built outside a callback and awaited inside one (B213): the
+  // model clients refuse the call itself, this the dispatch.
+  refuseOuterScope(core, `client.${op.model}.${op.verb}()`);
   // And before that, for a `verifySchema: true` client: the one schema check
   // the client made at `createClient` (specs/metadata.md "Schema
   // verification"). Here rather than around `createClient`, which is

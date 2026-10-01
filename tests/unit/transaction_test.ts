@@ -6,6 +6,8 @@
 // B72), over a driver stand-in that records what reached it.
 import type { Sql } from 'postgres';
 import { test } from '../runtime.ts';
+import { asyncContext } from '../../src/runtime/async-context.ts';
+import { callbackScope, type Mark } from '../../src/client/callback-scope.ts';
 import { assert, assertEq, assertThrowsMessage, SCHEMA } from './util.ts';
 import {
   beginOptions,
@@ -83,9 +85,22 @@ test('transaction: the retry plan and its defaults', () => {
   const off = retryPlan(undefined);
   assertEq(off.attempts, 1, 'no retry means one attempt');
   const defaults = retryPlan(true);
-  assertEq(defaults.attempts, 3, 'default budget');
-  assertEq(defaults.delay(1), 0, 'default delay: none');
-  assertEq(defaults.delay(9), 0, '…at every attempt');
+  assertEq(defaults.attempts, 10, 'default budget (B210)');
+  // Full jitter: anywhere in [0, min(1000, 10 · 2^attempt)).
+  for (const [attempt, ceiling] of [[1, 20], [4, 160], [9, 1000], [20, 1000]]) {
+    for (let draw = 0; draw < 50; draw++) {
+      const wait = defaults.delay(attempt);
+      assert(
+        wait >= 0 && wait < ceiling,
+        `default delay after attempt ${attempt}: ${wait} not in [0, ${ceiling})`,
+      );
+    }
+  }
+  // The object form takes the same defaults for what it leaves out.
+  const partial = retryPlan({ on: () => true });
+  assertEq(partial.attempts, 10, 'object-form budget');
+  assertEq(partial.delay, defaults.delay, 'object-form delay: the jitter');
+  assertEq(retryPlan({ delay: () => 0 }).delay(3), 0, 'the old no-delay');
   const info = {
     code: '40001',
     model: undefined,
@@ -525,4 +540,30 @@ test('transaction: a savepoint name is a non-empty string, and any string is quo
   assertEq(calls.at(-1), 'savepoint "before ""import"""', 'quoted');
   await tx.$savepoint();
   assertEq(calls.at(-1), 'savepoint "cosmo_sp_0"', 'generated');
+});
+
+test('transaction: the callback mark needs an async context (B213)', () => {
+  // workerd without nodejs_compat has no process and no node: modules;
+  // the client loads there and simply does not detect.
+  assertEq(asyncContext({}), undefined, 'no process');
+  assertEq(asyncContext({ process: {} }), undefined, 'no getBuiltinModule');
+  assertEq(
+    asyncContext({ process: { getBuiltinModule: () => undefined } }),
+    undefined,
+    'no async_hooks',
+  );
+  // Unmarked, nothing is refused.
+  const unmarked = callbackScope(undefined);
+  const counters = {} as Mark['counters'];
+  assertEq(
+    unmarked.inside(counters, () => {
+      unmarked.refuse({ counters }, 'client.user.count()');
+      return 5;
+    }),
+    5,
+    'the body runs, unrefused',
+  );
+  const context = asyncContext<number>();
+  assert(context !== undefined, 'this runtime has one');
+  assertEq(context.run(7, () => context.getStore()), 7, 'it carries a store');
 });

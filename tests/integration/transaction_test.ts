@@ -514,6 +514,55 @@ test('M3 transactions', async (t) => {
         await other.end();
       });
 
+      await t.step(
+        'retry: the default carries 20 transactions over one hot spot (B210)',
+        async () => {
+          // Serializable count-then-insert on the same rows: every pair
+          // conflicts. The first attempts are held at a barrier after their
+          // read, so all twenty overlap however loaded the machine is; the
+          // retries then run free. Three immediate attempts lost 16 of 20.
+          const N = 20;
+          const pool: Loose = createClient({
+            cache: CACHE_OPTIONS,
+            connection: `${url}?max=${N}`,
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM,
+          });
+          let arrived = 0;
+          let open!: () => void;
+          const barrier = new Promise<void>((resolve) => (open = resolve));
+          const deadline = setTimeout(() => open(), 10_000);
+          const before = pool.$metrics().transactions;
+          const results = await Promise.allSettled(
+            Array.from({ length: N }, (_, worker) => {
+              let attempt = 0;
+              return pool.$transaction(async (tx: Loose) => {
+                attempt++;
+                const n = await tx.label.count({
+                  where: { name: { startsWith: 'hot-' } },
+                });
+                if (attempt === 1 && ++arrived === N) open();
+                if (attempt === 1) await barrier;
+                await tx.label.create({
+                  data: { name: `hot-${worker}-${n}-${attempt}` },
+                });
+              }, { isolationLevel: 'serializable', retry: true });
+            }),
+          );
+          clearTimeout(deadline);
+          const after = pool.$metrics().transactions;
+          await pool.$disconnect();
+          const failed = results.filter((r) => r.status === 'rejected');
+          assertSame(
+            failed.map((r) => String((r as PromiseRejectedResult).reason)),
+            [],
+            'no transaction lost',
+          );
+          assert(after.retries - before.retries > 0, 'they did conflict');
+        },
+      );
+
       await t.step('retry: a cached plan a migration invalidated', async () => {
         // `ALTER COLUMN … TYPE` under a running client invalidates every
         // prepared statement that projects the column. Outside a transaction
@@ -574,6 +623,94 @@ test('M3 transactions', async (t) => {
           await admin.end();
         }
       });
+
+      await t.step(
+        'the outer client inside a callback is refused (B213)',
+        async () => {
+          const refused = (call: string) =>
+            `cosmo: \`${call}\` inside a \`$transaction\` callback runs outside the transaction and can deadlock the pool — use the callback's \`tx\``;
+          const inside = async (body: (tx: Loose) => unknown) => {
+            try {
+              await client.$transaction(async (tx: Loose) => {
+                await body(tx);
+              });
+            } catch (error) {
+              return (error as Error).message;
+            }
+            return 'committed';
+          };
+          assertSame(
+            await inside(() => client.user.count()),
+            refused('client.user.count()'),
+            'a read',
+          );
+          assertSame(
+            await inside(() =>
+              client.comment.create({
+                data: { content: 'outer', userId: 1, articleId: 1 },
+              })
+            ),
+            refused('client.comment.create()'),
+            'a write',
+          );
+          assertSame(
+            await inside(() => client.user.findMany({ subscribe: true })),
+            refused('client.user.findMany()'),
+            'a live query, before it is built',
+          );
+          assertSame(
+            await inside(() => client.$primary.user.findMany({})),
+            refused('client.user.findMany()'),
+            'the $primary scope',
+          );
+          assertSame(
+            await inside(() => client.$execute`select 1`),
+            refused('client.$execute'),
+            '$execute',
+          );
+          assertSame(
+            await inside(() => client.$transaction(async () => {})),
+            refused('client.$transaction()'),
+            'a second transaction',
+          );
+          // Built outside, awaited inside: refused at dispatch.
+          const early = client.user.count();
+          assertSame(
+            await inside(() => early),
+            refused('client.user.count()'),
+            'a lazy query dispatched inside',
+          );
+          // The callback's own client after a timer, and the outer client
+          // once the callback is over, both work.
+          assertSame(
+            await inside(async (tx) => {
+              await new Promise((resolve) => setTimeout(resolve, 1));
+              await tx.user.count();
+            }),
+            'committed',
+            'tx inside',
+          );
+          assert(
+            typeof (await client.user.count()) === 'number',
+            'the mark does not outlive the callback',
+          );
+          // Another client is another pool: it is not this callback's to
+          // refuse.
+          const other: Loose = createClient({
+            cache: CACHE_OPTIONS,
+            connection: url,
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM,
+          });
+          assertSame(
+            await inside(() => other.user.count()),
+            'committed',
+            'a different client',
+          );
+          await other.$disconnect();
+        },
+      );
 
       await t.step('retry is the callback form’s alone', async () => {
         // The type layer keeps `retry` off both option types; this is the

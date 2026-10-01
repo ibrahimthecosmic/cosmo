@@ -5,6 +5,7 @@
 // specs/query-compilation.md — multiple statements by definition; every
 // member query individually honors the single-statement contract.
 import type { Sql } from 'postgres';
+import { insideCallback, refuseOuterScope } from './callback-scope.ts';
 import { adoptQueryPromise } from './query-promise.ts';
 import type { Ended, SelfWriteContext, SelfWriteImages } from './execute.ts';
 import { nearestName, showValue } from './context.ts';
@@ -289,6 +290,16 @@ function staleCachedPlan(error: unknown): boolean {
 const RETRYABLE = (error: unknown) =>
   error instanceof ConcurrencyError || staleCachedPlan(error);
 
+/** The default retry budget and backoff (B210): ten attempts, waiting a
+ * full-jitter exponential `random() · min(1000, 10 · 2^attempt)` ms after
+ * each failed one. "No delay" held for two transactions only: N losers that
+ * restart together collide again, and at N=20 three immediate attempts lost
+ * 16 of 20 transactions on one hot spot. Ten jittered attempts lost none at
+ * N=20 or N=40 (five lost 8 of 20). */
+export const DEFAULT_ATTEMPTS = 10;
+export const jitteredDelay = (attempt: number): number =>
+  Math.random() * Math.min(1000, 10 * 2 ** attempt);
+
 /** `retry: false` read as the object form with every default, so it retried
  * three times; it is refused now, with the spelling that means one attempt
  * (specs/transactions.md: `attempts: 1`). */
@@ -309,11 +320,11 @@ export function retryPlan(knob: true | RetryOptions | undefined): Retry {
   }
   const options: RetryOptions = raw === true ? {} : raw;
   closeKeys(options as Rec, RETRY_KEYS, 'retry.');
-  const attempts = options.attempts ?? 3;
+  const attempts = options.attempts ?? DEFAULT_ATTEMPTS;
   if (!Number.isInteger(attempts) || attempts < 1) {
     refuse('retry.attempts', 'must be an integer of at least 1', attempts);
   }
-  const delay = options.delay ?? 0;
+  const delay = options.delay ?? jitteredDelay;
   if (
     typeof delay !== 'function' && !(Number.isFinite(delay) && delay >= 0)
   ) {
@@ -484,7 +495,11 @@ export function makeTransaction(
     try {
       result = await begin(
         options,
-        (tx) => fn(buildBase(tx, scope.context, options?.signal, ended)),
+        (tx) =>
+          insideCallback(
+            counters,
+            () => fn(buildBase(tx, scope.context, options?.signal, ended)),
+          ),
       );
     } catch (error) {
       ended.reason = 'rolled back';
@@ -498,6 +513,9 @@ export function makeTransaction(
     first?: unknown,
     second?: unknown,
   ): Promise<unknown> => {
+    // A transaction opened from inside a callback holds a second
+    // connection, as any outer-scope statement does (B213).
+    refuseOuterScope({ counters }, 'client.$transaction()');
     if (typeof first === 'function') {
       const options = checkOptions(second, 'callback');
       const fn = first as (client: Rec) => Promise<unknown>;
