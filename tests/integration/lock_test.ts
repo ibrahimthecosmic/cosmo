@@ -406,6 +406,39 @@ test('row locking', async (t) => {
               'elsewhere',
               'the writer kept its change',
             );
+            // A row the stream's own earlier write removed (here a trigger;
+            // a self-referencing cascade alike) is skipped, not a
+            // NotFoundError.
+            await sql.unsafe(`
+              create function b208_sweep() returns trigger language plpgsql
+                as $$ begin
+                  delete from comments where id = new.id + 1;
+                  return null;
+                end $$;
+              create trigger b208_sweep after update on comments for each row
+                when (new.content = 'sweeping') execute function b208_sweep();
+            `);
+            await sql`insert into comments (user_id, article_id, content)
+              select 1, 3, 'swept' from generate_series(1, 3)`;
+            const swept = (await client.comment.findMany({
+              where: { content: 'swept' },
+              select: { id: true },
+              orderBy: { id: 'asc' },
+            })).map((row: Loose) => row.id as number);
+            const sweep = await drain(client.comment.updateMany({
+              where: { content: 'swept' },
+              data: { content: 'sweeping' },
+              orderBy: { id: 'asc' },
+              limit: 10,
+              stream: true,
+              select: { id: true },
+            }));
+            await sql.unsafe('drop trigger b208_sweep on comments');
+            assertSame(
+              sweep.got,
+              [swept[0], swept[2]],
+              'the removed row skipped',
+            );
           },
         );
 

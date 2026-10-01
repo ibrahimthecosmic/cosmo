@@ -229,7 +229,7 @@ function aborted(ended: Ended, wire: unknown): unknown {
   const by = failure === undefined
     ? ''
     : ` (${failure.op.model}.${failure.op.verb}: ${
-      (failure.error as Error).name ?? 'Error'
+      (failure.error as Error).name
     })`;
   return new TransactionAbortedError(
     `cosmo: this transaction was aborted by an earlier statement${by} — every statement after it fails until the transaction ends; to continue past a failure, catch it inside a \`$savepoint\` (on a manual transaction, \`await client.$transaction()\`)`,

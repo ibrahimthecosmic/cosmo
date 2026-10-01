@@ -26,7 +26,7 @@ import {
   renderEntryAppendix,
   renderEntryScaffold,
 } from './emit.ts';
-import { customShadows, keepLine, vanished } from './drift.ts';
+import { customShadows, keepClause, vanished } from './drift.ts';
 import { entryNames } from './naming.ts';
 
 export interface PullOptions {
@@ -44,7 +44,7 @@ export interface PullOptions {
    * (specs/migrations.md "Ledger"). Matched in every schema. */
   exclude: string[];
   /** `pull.exclude` (B220): `name` or `schema.name`, `*` globs. */
-  excludePatterns?: string[];
+  excludePatterns: string[];
   importSource: string;
   log: (line: string) => void;
   warn: (line: string) => void;
@@ -75,7 +75,7 @@ export async function pull(options: PullOptions): Promise<void> {
       }
     }
     checkSchemas(options.schemas, schemas);
-    const configured = (options.excludePatterns ?? []).map(globOf);
+    const configured = options.excludePatterns.map(globOf);
     const inSchemas = (schema: string) =>
       options.schemas.length === 0 || options.schemas.includes(schema);
     const wanted = (schema: string, name: string) =>
@@ -297,14 +297,11 @@ function reportChanges(
     // model that extends it may be called anything (`User` over
     // `UsersBase`), so the note cannot name it (B137).
     const { schema, table } = next.models[`${model}Base`];
-    const keep = keepLine(baseText, `${model}Base`, to, from);
     warn(
       `cosmo pull: relation ${model}Base.${from} is now ${model}Base.${to} ` +
         `(table ${schema}.${table}) — rename it on the entry model and ` +
         `wherever a query names it${
-          keep === undefined
-            ? ''
-            : `, or keep the old name with one line in the entry model: \`${keep}\``
+          keepClause(baseText, `${model}Base`, to, from)
         }`,
     );
   }

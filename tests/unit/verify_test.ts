@@ -423,6 +423,27 @@ test('verify: enum labels and nullability (B215)', () => {
     ],
     'a label added',
   );
+  assertEq(
+    enumDiff(enums, labels(['admin'])).map((d) => d.message),
+    [
+      'enum public.role (user.role): the artifact has "member", which the database lacks — re-run `cosmo pull` and `cosmo generate`',
+    ],
+    'a label dropped',
+  );
+  // An enum two columns decode through is compared once, named by the
+  // first.
+  const twice = {
+    ...SCHEMA,
+    models: {
+      ...SCHEMA.models,
+      admin: { ...SCHEMA.models.user, key: 'admin' },
+    },
+  };
+  assertEq(
+    enumsOf(twice).map((one) => [one.key, one.model]),
+    [['role', 'user']],
+    'shared',
+  );
   const [renamed] = enumDiff(enums, labels(['admin', 'regular']));
   assertEq(
     [renamed.kind, renamed.expected, renamed.actual],

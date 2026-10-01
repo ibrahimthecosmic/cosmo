@@ -491,6 +491,19 @@ export type Models = {
         result.err,
         "cosmo: Models entry 'postTag': PostTag extends PostTagsBase, which pull no longer emits — its table is not in the database (dropped or renamed); remove the entry and its Models line, or point it at the renamed table's base (pull emitted PostCommentsBase, which no entry extends)",
       );
+      // Once an entry extends every base pull emitted, there is no rename
+      // to point at.
+      writeFileSync(
+        entry,
+        readFileSync(entry, 'utf8') +
+          'export interface PostComment extends PostCommentsBase {}\n',
+      );
+      result = await run();
+      assertContains(
+        result.err,
+        "cosmo: Models entry 'postTag': PostTag extends PostTagsBase, which pull no longer emits — its table is not in the database (dropped or renamed); remove the entry and its Models line",
+      );
+      assert(!result.err.includes('point it at'), `a rename: ${result.err}`);
       // With the dangling models gone, the renamed column is next.
       writeFileSync(
         entry,

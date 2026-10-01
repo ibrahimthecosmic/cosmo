@@ -195,3 +195,17 @@ export function keepLine(
     .replace(/<\s/g, '<').replace(/\s>/g, '>');
   return `${keep}: ${type};`;
 }
+
+/** `keepLine` as the tail of pull's relation-rename warning: empty when the
+ * base text does not have the line. */
+export function keepClause(
+  baseText: string,
+  base: string,
+  prop: string,
+  keep: string,
+): string {
+  const line = keepLine(baseText, base, prop, keep);
+  return line === undefined
+    ? ''
+    : `, or keep the old name with one line in the entry model: \`${line}\``;
+}

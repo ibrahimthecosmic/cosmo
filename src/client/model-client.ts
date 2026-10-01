@@ -1365,8 +1365,8 @@ export function buildModelClient(
   // callbacks, is refused at the call (B213) — before a lazy query, a
   // stream or a live query is even built.
   if (core.transaction !== true) {
+    // Every member is a verb.
     for (const [verb, member] of Object.entries(client)) {
-      if (typeof member !== 'function') continue;
       const call = `client.${model.key}.${verb}()`;
       client[verb] = (...args: unknown[]) => {
         refuseOuterScope(core, call);

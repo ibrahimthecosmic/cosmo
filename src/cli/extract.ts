@@ -1008,9 +1008,11 @@ class Extractor {
 
   /** The property names an entry interface declares itself. */
   private ownProps(symbol: ts.Symbol): string[] {
-    return (symbol.declarations ?? []).filter(ts.isInterfaceDeclaration)
+    // An index or call signature names nothing.
+    return symbol.declarations!.filter(ts.isInterfaceDeclaration)
       .flatMap((declaration) =>
-        declaration.members.map((member) => member.name?.getText() ?? '')
+        declaration.members.filter((member) => member.name !== undefined)
+          .map((member) => member.name!.getText())
       );
   }
 

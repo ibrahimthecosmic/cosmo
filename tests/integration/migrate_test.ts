@@ -1369,6 +1369,18 @@ CREATE TABLE sq_c (id int);
       'a database that ran the range records the squash and retires the rows',
       async () => {
         for (const name of [A, B, C]) remove(name);
+        const before = await runCli([
+          'migrate',
+          'status',
+          '--url',
+          url,
+          '--dir',
+          migrations,
+        ]);
+        assertContains(
+          before.out,
+          `squash        ${SQUASH}  (records as applied, retiring the 3 files it squashes)`,
+        );
         result = await run(['--dry-run']);
         assertContains(
           result.out,
