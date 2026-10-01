@@ -99,6 +99,16 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
   never read at all (backlog B72). `publication` is held to the stream's rule
   (`subscriptions.md` "The publication name"), and `migrations.table` stays an
   identifier.
+- **Tables pull leaves out** (B220): cosmo's own ledger (`migrations.table`),
+  silently; other tools' ledgers in any schema — `_prisma_migrations`,
+  `knex_migrations`, `knex_migrations_lock`, `SequelizeMeta`,
+  `schema_migrations`, `ar_internal_metadata`, `django_migrations`,
+  `flyway_schema_history`, `goose_db_version`, and
+  `drizzle.__drizzle_migrations` — each named on stderr; and `pull.exclude`, a
+  list of `name` (any schema) or `schema.name` patterns with `*` globs,
+  silently. None is emitted, so `generate` never warns about one as
+  unregistered. TypeORM's `migrations` is too common a real table name for the
+  built-in list.
 - **The connection URL is a Postgres URL.** Whichever source wins — `--url`,
   then `url` (directly or through `env:`), then `$DATABASE_URL` — it is not
   empty and its scheme is `postgres://` or `postgresql://`. The driver reads any

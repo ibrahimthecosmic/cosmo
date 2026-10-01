@@ -511,3 +511,82 @@ export type Models = {
     rmSync(dir, { recursive: true });
   });
 });
+
+test("pull: other tools' ledgers and pull.exclude (B220)", async (t) => {
+  const sql = `
+    CREATE TABLE users (id serial PRIMARY KEY);
+    CREATE TABLE _prisma_migrations (id text PRIMARY KEY);
+    CREATE TABLE knex_migrations (id serial PRIMARY KEY);
+    CREATE TABLE "SequelizeMeta" (name text PRIMARY KEY);
+    CREATE SCHEMA drizzle;
+    CREATE TABLE drizzle.__drizzle_migrations (id serial PRIMARY KEY);
+    CREATE TABLE migrations (id serial PRIMARY KEY);
+    CREATE TABLE audit_tmp_1 (id serial PRIMARY KEY);
+    CREATE TABLE audit_tmp_2 (id serial PRIMARY KEY);
+    CREATE SCHEMA scratch;
+    CREATE TABLE scratch.things (id serial PRIMARY KEY);
+    CREATE TABLE scratch.migrations_kept (id serial PRIMARY KEY);
+  `;
+  await withDatabase('pull_exclude', sql, async (url) => {
+    const dir = makeProjectDir();
+    writeFileSync(
+      join(dir, 'cosmo.json'),
+      JSON.stringify({
+        url,
+        import: importSourceFor(dir),
+        models: { base: 'models.base.ts', entry: 'models.ts' },
+        pull: { exclude: ['migrations', 'audit_*', 'scratch.th*'] },
+      }),
+    );
+    const result = await runCli(['pull'], { cwd: dir });
+    assert(result.code === 0, `pull failed: ${result.err}`);
+    const baseText = readFileSync(join(dir, 'models.base.ts'), 'utf8');
+
+    await t.step('a known ledger is skipped, out loud', () => {
+      for (
+        const table of [
+          'public._prisma_migrations',
+          'public.knex_migrations',
+          'public.SequelizeMeta',
+          'drizzle.__drizzle_migrations',
+        ]
+      ) {
+        assertContains(
+          result.err,
+          `cosmo pull: skipped ${table} — another tool's migration ledger (pull.exclude in cosmo.json keeps out more)`,
+        );
+      }
+      assert(!baseText.includes('PrismaMigrations'), 'no Prisma model');
+      assert(!baseText.includes('KnexMigrations'), 'no Knex model');
+    });
+
+    await t.step('pull.exclude keeps out names, globs and one schema', () => {
+      assert(!/interface MigrationsBase /.test(baseText), 'migrations');
+      assert(!baseText.includes('AuditTmp'), 'audit_*');
+      assert(!baseText.includes('ScratchThings'), 'scratch.th*');
+      assertContains(baseText, 'export interface ScratchMigrationsKeptBase {');
+      assertContains(baseText, 'export interface UsersBase {');
+      assert(
+        !result.err.includes('public.migrations'),
+        `an excluded table is not reported: ${result.err}`,
+      );
+    });
+
+    await t.step('generate does not warn about them', async () => {
+      const generated = await runCli([
+        'generate',
+        '--metadata',
+        join(dir, 'm.ts'),
+      ], {
+        cwd: dir,
+      });
+      assert(generated.code === 0, `generate: ${generated.err}`);
+      assert(
+        !generated.err.includes('migrations') &&
+          !generated.err.includes('audit'),
+        `generate warned: ${generated.err}`,
+      );
+    });
+    rmSync(dir, { recursive: true });
+  });
+});

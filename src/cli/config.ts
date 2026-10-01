@@ -35,6 +35,12 @@ export interface CosmoConfig {
   };
   /** Import specifier emitted for cosmo types (default `cosmo`). */
   import?: string;
+  /** `cosmo pull` (specs/cli.md). */
+  pull?: {
+    /** Tables pull neither emits nor warns about: `name` (any schema) or
+     * `schema.name`, `*` matching any run of characters (B220). */
+    exclude?: string[];
+  };
   /** `cosmo migrate` (specs/migrations.md). */
   migrations?: {
     /** Migration files directory, config-relative (default `migrations`). */
@@ -98,10 +104,12 @@ const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
     'publication',
     'subscription',
     'import',
+    'pull',
     'migrations',
     'relay',
   ]],
   ['models', ['base', 'entry']],
+  ['pull', ['exclude']],
   ['subscription', ['tenantKey']],
   ['migrations', ['dir', 'table']],
   ['relay', [
@@ -210,6 +218,21 @@ function parseConfig(text: string, path: string): CosmoConfig {
     closed('subscription', sub);
     if (sub.tenantKey !== undefined && typeof sub.tenantKey !== 'string') {
       bad('subscription.tenantKey');
+    }
+  }
+  if (config.pull !== undefined) {
+    const pull = config.pull;
+    if (pull === null || typeof pull !== 'object' || Array.isArray(pull)) {
+      bad('pull');
+    }
+    const p = pull as Record<string, unknown>;
+    closed('pull', p);
+    if (
+      p.exclude !== undefined &&
+      (!Array.isArray(p.exclude) ||
+        !p.exclude.every((item) => typeof item === 'string' && item !== ''))
+    ) {
+      bad('pull.exclude');
     }
   }
   if (config.migrations !== undefined) {

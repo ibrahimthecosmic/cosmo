@@ -612,6 +612,7 @@ function pullOptions(
     scaffold: values['no-scaffold'] !== true,
     schemas: values.schema ?? [],
     exclude: [config.migrations?.table ?? DEFAULT_MIGRATIONS_TABLE],
+    excludePatterns: config.pull?.exclude ?? [],
     importSource: values.import ?? config.import ?? 'cosmo',
     log: console.log,
     warn: console.error,
