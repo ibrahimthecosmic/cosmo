@@ -444,6 +444,29 @@ void client.user.findMany({
 void client.user.findMany({
   where: { OR: [{ name: 'a' }, { name: { startsWith: 'b' } }] },
 });
+// Prisma's `take` without a `cursor` (B223): the error is on `take`, and
+// the message says what to write — not on the query's first key.
+void client.user.findMany({
+  where: { name: 'x' },
+  // @ts-expect-error take needs a cursor; offset pages are page / pageSize
+  take: 10,
+});
+void client.user.findMany({
+  select: { id: true },
+  // @ts-expect-error skip needs a cursor; offset pages are page / pageSize
+  skip: 5,
+});
+void client.user.findMany({
+  // @ts-expect-error inside an include, the same
+  include: { Articles: { take: 3 } },
+});
+void client.user.findMany({
+  cursor: { id: 1 },
+  orderBy: { id: 'asc' },
+  take: 10,
+  skip: 1,
+});
+
 // Case-insensitive equality (B217): text, or a column reference.
 void client.user.findMany({ where: { name: { iEq: 'ALICE' } } });
 void client.user.findMany({
@@ -2820,10 +2843,11 @@ void client.user.findMany({
     $sql: [{ expr: (_col, sql) => sql`random()`, dir: 'asc', nulls: 'last' }],
   },
 });
+// Reported at the argument since B223 let the offset arm admit `take`.
+// @ts-expect-error the keyset needs real columns
 void client.user.findMany({
   cursor: { id: 1 },
   take: 10,
-  // @ts-expect-error the keyset needs real columns
   orderBy: { $sql: { expr: (_col, sql) => sql`random()`, dir: 'asc' } },
 });
 

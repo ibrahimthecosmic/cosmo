@@ -161,6 +161,15 @@ client.user.upsert({ where: {}, update: {}, create: /* … */ }); // now rejecte
 
 ## Edge cases
 
+- **Prisma's `take` without a `cursor`** (B223): the client's `findMany` admits
+  `take` / `skip` in the offset arm (`FindManyArgs`) so the query still matches
+  it, and `CursorlessPaging<Q>` refuses them with the message as the type —
+  "take needs a cursor; offset pages are page / pageSize" — on the `take` line.
+  Against a `never` the failed match was reported at the literal's first key
+  (`where` "is not assignable to undefined"). An include arm's offset query
+  carries the same message on its `take`. The cost: a cursor query with a `$sql`
+  order is now refused at the argument rather than at `orderBy`.
+
 - **Cursor row gone** (hard-deleted, no such key): no rows.
   `startCursor`/`endCursor` are `null` on an empty page. The keyset reads the
   anchor's order values from the row itself, and there is none.

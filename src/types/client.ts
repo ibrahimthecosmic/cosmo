@@ -29,8 +29,10 @@ import type {
   CreateManyQuery,
   CreateQuery,
   CursorFindManyQuery,
+  CursorlessPaging,
   DeleteManyQuery,
   DeleteQuery,
+  FindManyArgs,
   FindManyQuery,
   FindOneQuery,
   GroupByKey,
@@ -374,7 +376,7 @@ export type ModelClient<
     findMany: {
       (): QueryPromise<Result<Model>[]>;
       <
-        Q extends FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>,
+        Q extends FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>,
         R = Result<
           Model,
           Q['select'] extends Select<Model> ? Q['select'] : undefined,
@@ -384,8 +386,9 @@ export type ModelClient<
       >(
         query:
           & Q
-          & Strict<Q, FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>>
-          & NoInfer<FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>>,
+          & Strict<Q, FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>>
+          & NoInfer<FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>>
+          & CursorlessPaging<Q>,
       ): Q['stream'] extends StreamKnob ? RowStream<R>
         : Q['subscribe'] extends SubscribeKnob ? (
             Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
