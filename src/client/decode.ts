@@ -410,15 +410,18 @@ export function driftError(
   value: unknown,
 ): CosmoError {
   if (value === undefined) {
-    return new CosmoError(
-      `cosmo: ${label} decodes as ${carrier}, but the database sent no value for this column — a connection shared by a pooler that does not keep prepared statements? (docs/deployment.md)`,
-    );
+    return new CosmoError({
+      reason: 'unexpected-value',
+      message:
+        `cosmo: ${label} decodes as ${carrier}, but the database sent no value for this column — a connection shared by a pooler that does not keep prepared statements? (docs/deployment.md)`,
+    });
   }
-  return new CosmoError(
-    `cosmo: ${label} decodes as ${carrier}, but the database sent ${
+  return new CosmoError({
+    reason: 'unexpected-value',
+    message: `cosmo: ${label} decodes as ${carrier}, but the database sent ${
       describeValue(value)
     } — the column's type changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``,
-  );
+  });
 }
 
 /** What arrived, for a decode error: the type, and a short form of the value
@@ -795,9 +798,11 @@ export async function runCustoms(
     );
     const values = await custom.resolve(resolverRows, custom.args);
     if (values.length !== rows.length) {
-      throw new CosmoError(
-        `cosmo: custom resolver for '${custom.prop}' returned ${values.length} values for ${rows.length} rows`,
-      );
+      throw new CosmoError({
+        reason: 'unexpected-value',
+        message:
+          `cosmo: custom resolver for '${custom.prop}' returned ${values.length} values for ${rows.length} rows`,
+      });
     }
     rows.forEach((row, index) => row[custom.prop] = values[index]);
   }

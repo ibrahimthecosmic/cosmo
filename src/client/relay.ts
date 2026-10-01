@@ -118,29 +118,36 @@ export function validateRelayOptions(
   slot: string | undefined,
 ): void {
   if (slot !== undefined) {
-    throw new CosmoError(
-      'cosmo: subscribe.relay and subscribe.slot are exclusive — a relay-mode client holds no replication slot (specs/relay.md)',
-    );
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message:
+        'cosmo: subscribe.relay and subscribe.slot are exclusive — a relay-mode client holds no replication slot (specs/relay.md)',
+    });
   }
   const urls = typeof options.url === 'string' ? [options.url] : options.url;
   if (urls.length === 0) {
-    throw new CosmoError(
-      "cosmo: subscribe.relay.url is an empty list — give the relay's URL, or every relay of an --ha pair (specs/relay-ha.md)",
-    );
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message:
+        "cosmo: subscribe.relay.url is an empty list — give the relay's URL, or every relay of an --ha pair (specs/relay-ha.md)",
+    });
   }
   for (const entry of urls) {
     let url: URL;
     try {
       url = new URL(entry);
     } catch {
-      throw new CosmoError(
-        `cosmo: subscribe.relay.url "${entry}" is not a URL`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message: `cosmo: subscribe.relay.url "${entry}" is not a URL`,
+      });
     }
     if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
-      throw new CosmoError(
-        `cosmo: subscribe.relay.url must be a ws:// or wss:// URL, got "${entry}"`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message:
+          `cosmo: subscribe.relay.url must be a ws:// or wss:// URL, got "${entry}"`,
+      });
     }
   }
 }
@@ -360,12 +367,13 @@ export class RelayTransport implements Transport {
       const pending = this.pending;
       this.pending = undefined;
       pending?.reject(
-        new CosmoError(
-          `cosmo: cannot reach the relay at ${
+        new CosmoError({
+          reason: 'live-stream',
+          message: `cosmo: cannot reach the relay at ${
             [...this.refusals].map(([url, why]) => `${url} (${why})`).join(', ')
           } — is \`cosmo relay\` running, does subscribe.relay.url name its stream path (${STREAM_PATH}; any other path is refused), does subscribe.relay.token match its token, and (with \`--ha\`) does subscribe.relay.url list the leader's address? (specs/relay.md, specs/relay-ha.md)`,
-          { cause: error },
-        ),
+          cause: error,
+        }),
       );
       return;
     }

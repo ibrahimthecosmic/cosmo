@@ -55,9 +55,11 @@ export function queryPromise<R>(
       // (specs/transactions.md edge cases) — the rows already went to the
       // original connection.
       if (started !== undefined) {
-        throw new CosmoError(
-          'cosmo: cannot adopt an already-dispatched query into $transaction',
-        );
+        throw new CosmoError({
+          reason: 'invalid-state',
+          message:
+            'cosmo: cannot adopt an already-dispatched query into $transaction',
+        });
       }
       return (started = run(sql, selfWrite, anySignal(signal, scope)));
     },
@@ -79,9 +81,11 @@ export function adoptQueryPromise(
     return adoptable[ADOPT]!(sql, selfWrite, signal);
   }
   if (isPendingStatement(query)) return adoptStatement(query, sql);
-  throw new CosmoError(
-    'cosmo: $transaction batches take not-yet-dispatched cosmo queries and `$execute` statements only',
-  );
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message:
+      'cosmo: $transaction batches take not-yet-dispatched cosmo queries and `$execute` statements only',
+  });
 }
 
 /** The driver's pending statement, as `$execute` returns it: lazy like a
@@ -114,17 +118,21 @@ function isPendingStatement(value: unknown): value is PendingStatement {
  * a `describe()` and a COPY stream are not one statement's rows. */
 function adoptStatement(query: PendingStatement, sql: Sql): Promise<unknown> {
   if (query.executed) {
-    throw new CosmoError(
-      'cosmo: cannot adopt an already-dispatched $execute statement into $transaction',
-    );
+    throw new CosmoError({
+      reason: 'invalid-state',
+      message:
+        'cosmo: cannot adopt an already-dispatched $execute statement into $transaction',
+    });
   }
   if (
     query.cursorFn !== undefined || query.onlyDescribe === true ||
     query.streaming === true || (!query.tagged && query.strings.length !== 1)
   ) {
-    throw new CosmoError(
-      'cosmo: a $transaction batch takes plain `$execute` statements — not a cursor, describe(), a COPY stream or a file()',
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        'cosmo: a $transaction batch takes plain `$execute` statements — not a cursor, describe(), a COPY stream or a file()',
+    });
   }
   query.executed = true;
   // The batch reports a failure; the statement's own promise carries it too,

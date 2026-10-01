@@ -110,7 +110,7 @@ test('transaction: the retry plan and its defaults', () => {
     cause: new Error('wire'),
   };
   assert(
-    defaults.on(new ConcurrencyError('x', info), 1),
+    defaults.on(new ConcurrencyError({ message: 'x', ...info }), 1),
     'default predicate: a ConcurrencyError retries',
   );
   assert(

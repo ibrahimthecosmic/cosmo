@@ -142,13 +142,14 @@ function selectionValue(
   at: Path,
 ): void {
   if (value === true || plainObject(value)) return;
-  throw new CosmoError(
-    `cosmo: ${model.key}: \`${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model.key}: \`${
       showPath(at)
     }\` must be true or an argument object, got ${
       showValue(value)
     } — a selection picks, it does not toggle (specs/query-compilation.md)`,
-  );
+  });
 }
 
 /** A relation argument's keys, against the fixed set its kind takes. An
@@ -168,11 +169,14 @@ function relationArgs(
   for (const key of Object.keys(value as Rec)) {
     if ((value as Rec)[key] === undefined || known.includes(key)) continue;
     const near = nearestName(key, known);
-    throw new CosmoError(
-      `cosmo: ${model.key}: \`${showPath(at)}\` has no option '${key}'${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${model.key}: \`${
+        showPath(at)
+      }\` has no option '${key}'${
         near === undefined ? '' : ` (did you mean '${near}'?)`
       } — a ${many ? 'to-many' : 'to-one'} embed takes ${known.join(', ')}`,
-    );
+    });
   }
 }
 
@@ -184,22 +188,24 @@ function countArg(model: RuntimeModel, value: unknown, at: Path): void {
   if (plainObject(value) && plainObject((value as Rec).select)) {
     for (const key of Object.keys(value as Rec)) {
       if (key !== 'select' && (value as Rec)[key] !== undefined) {
-        throw new CosmoError(
-          `cosmo: ${model.key}: \`${
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: ${model.key}: \`${
             showPath(at)
           }\` has no option '${key}' — \`_count\` takes true or { select }`,
-        );
+        });
       }
     }
     return;
   }
-  throw new CosmoError(
-    `cosmo: ${model.key}: \`${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model.key}: \`${
       showPath(at)
     }\` must be true or { select: { <relation>: true } }, got ${
       showValue(value)
     } (specs/aggregates.md)`,
-  );
+  });
 }
 
 const PROJECTION_AGGREGATES: ReadonlySet<string> = new Set([
@@ -221,22 +227,24 @@ function aggregateArg(
   if (plainObject(value) && plainObject((value as Rec).select)) {
     for (const key of Object.keys(value as Rec)) {
       if (key !== 'select' && (value as Rec)[key] !== undefined) {
-        throw new CosmoError(
-          `cosmo: ${model.key}: \`${
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: ${model.key}: \`${
             showPath(at)
           }\` has no option '${key}' — \`${block}\` takes { select }`,
-        );
+        });
       }
     }
     return (value as Rec).select as Rec;
   }
-  throw new CosmoError(
-    `cosmo: ${model.key}: \`${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model.key}: \`${
       showPath(at)
     }\` must be { select: { <relation>: { <column>: true } } }, got ${
       showValue(value)
     } (specs/relation-aggregates.md)`,
-  );
+  });
 }
 
 /** Normalize select XOR include/omit into one picked shape
@@ -259,11 +267,12 @@ export function selectionOf(
     // second, so a query asking for both quietly got one.
     for (const other of ['include', 'omit']) {
       if (query[other] !== undefined) {
-        throw new CosmoError(
-          `cosmo: ${model.key}: \`${
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: ${model.key}: \`${
             showPath([...at, 'select'])
           }\` and \`${other}\` are mutually exclusive — pick fields with \`select\`, or adjust the default row with \`include\`/\`omit\` (specs/query-compilation.md)`,
-        );
+        });
       }
     }
     for (const [prop, value] of Object.entries(select)) {
@@ -309,11 +318,12 @@ export function selectionOf(
     if (typeof value === 'boolean') continue;
     // `omit` is the one selection member whose value is a flag, not a pick:
     // anything but a boolean used to read as "keep it".
-    throw new CosmoError(
-      `cosmo: ${model.key}: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${model.key}: \`${
         showPath([...at, 'omit', prop])
       }\` must be true or false, got ${showValue(value)}`,
-    );
+    });
   }
   for (const [prop, column] of Object.entries(model.meta.columns)) {
     if (!defaultProjected(column)) continue;
@@ -659,9 +669,11 @@ function buildProjection(
   if (
     selection.customs.length > 0 && scope.model.meta.primaryKey.length === 0
   ) {
-    throw new CosmoError(
-      `cosmo: model '${scope.model.key}' has no primary key — Custom columns need row identity (specs/metadata.md)`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: model '${scope.model.key}' has no primary key — Custom columns need row identity (specs/metadata.md)`,
+    });
   }
   for (const { prop, args } of selection.customs) {
     const config = ctx.schema.custom[scope.model.key]!.resolvers![prop];
@@ -924,9 +936,11 @@ function listRelation(
     relation === undefined ||
     (relation.kind !== 'hasMany' && relation.kind !== 'hasManyThrough')
   ) {
-    throw new CosmoError(
-      `cosmo: ${block} needs a list relation, got '${scope.model.key}.${prop}'`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${block} needs a list relation, got '${scope.model.key}.${prop}'`,
+    });
   }
   return relation;
 }
@@ -1013,24 +1027,28 @@ function aggregatePick(
 ): Rec | undefined {
   if (value === true) return undefined;
   if (!plainObject(value)) {
-    throw new CosmoError(
-      `cosmo: ${model.key}: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${model.key}: \`${
         showPath(at)
       }\` must be true or { where?, withDeleted?, onlyDeleted? }, got ${
         showValue(value)
       } (specs/relation-aggregates.md)`,
-    );
+    });
   }
   let defined = false;
   for (const [key, entry] of Object.entries(value as Rec)) {
     if (entry === undefined) continue;
     if (!ROWS_CLAUSE.includes(key)) {
       const near = nearestName(key, ROWS_CLAUSE);
-      throw new CosmoError(
-        `cosmo: ${model.key}: \`${showPath(at)}\` has no option '${key}'${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${model.key}: \`${
+          showPath(at)
+        }\` has no option '${key}'${
           near === undefined ? '' : ` (did you mean '${near}'?)`
         } — an aggregated column takes true or ${ROWS_CLAUSE.join(', ')}`,
-      );
+      });
     }
     defined = true;
   }
@@ -1066,11 +1084,12 @@ function buildAggregates(
       const relationAt = [...at, 'select', prop];
       listRelation(scope, block, prop);
       if (!plainObject(columns)) {
-        throw new CosmoError(
-          `cosmo: ${scope.model.key}: \`${
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: ${scope.model.key}: \`${
             showPath(relationAt)
           }\` takes { <column>: true }, got ${showValue(columns)}`,
-        );
+        });
       }
       for (const [name, value] of Object.entries(columns as Rec)) {
         if (value === undefined) continue;
@@ -1238,18 +1257,21 @@ function relationBudget(ctx: Ctx, parent: Scope, at: Path): void {
   const depth = at.filter((key) => key === 'include' || key === 'select')
     .length;
   if (depth > MAX_INCLUDE_DEPTH) {
-    throw new CosmoError(
-      `cosmo: ${parent.model.key}: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${parent.model.key}: \`${
         showPath(at)
       }\` nests relations ${depth} levels deep — ${MAX_INCLUDE_DEPTH} is the most one query includes; read deeper rows with a second query (specs/query-compilation.md)`,
-    );
+    });
   }
   const count = (ctx.aliases.relations ?? 0) + 1;
   ctx.aliases.relations = count;
   if (count > MAX_RELATION_VALUES) {
-    throw new CosmoError(
-      `cosmo: ${parent.model.key}: the query includes more than ${MAX_RELATION_VALUES} relation values — narrow its include / select; a request that includes every relation at every level grows several-fold per level (specs/query-compilation.md)`,
-    );
+    throw new CosmoError({
+      reason: 'limit',
+      message:
+        `cosmo: ${parent.model.key}: the query includes more than ${MAX_RELATION_VALUES} relation values — narrow its include / select; a request that includes every relation at every level grows several-fold per level (specs/query-compilation.md)`,
+    });
   }
 }
 
@@ -1479,18 +1501,20 @@ export function orderDirOf(value: unknown, at: Path): {
       continue;
     }
     const near = nearestName(key, ['dir', 'nulls']);
-    throw new CosmoError(
-      `cosmo: \`${showPath(at)}\`: unknown order key '${key}'${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${showPath(at)}\`: unknown order key '${key}'${
         near === undefined ? '' : ` (did you mean '${near}'?)`
       } — an order object takes dir and nulls`,
-    );
+    });
   }
   if (input.dir !== 'asc' && input.dir !== 'desc') {
-    throw new CosmoError(
-      `cosmo: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
         showPath(at)
       }\` must be 'asc', 'desc' or { dir, nulls }, got ${showValue(value)}`,
-    );
+    });
   }
   // `nulls` reaches SQL as a bare word, so a wrong one is a syntax error
   // from the database rather than a wrong sort.
@@ -1498,11 +1522,12 @@ export function orderDirOf(value: unknown, at: Path): {
     input.nulls !== undefined && input.nulls !== 'first' &&
     input.nulls !== 'last'
   ) {
-    throw new CosmoError(
-      `cosmo: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
         showPath([...at, 'nulls'])
       }\` must be 'first' or 'last', got ${showValue(input.nulls)}`,
-    );
+    });
   }
   return { dir: input.dir, nulls: input.nulls as 'first' | 'last' | undefined };
 }
@@ -1512,11 +1537,12 @@ export function orderDirOf(value: unknown, at: Path): {
  * a missing one was the text `undefined` in the SQL (B136). */
 function plainDirOf(value: unknown, at: Path): 'asc' | 'desc' {
   if (value === 'asc' || value === 'desc') return value;
-  throw new CosmoError(
-    `cosmo: \`${showPath(at)}\` must be 'asc' or 'desc', got ${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: \`${showPath(at)}\` must be 'asc' or 'desc', got ${
       showValue(value)
     }`,
-  );
+  });
 }
 
 /** Refuse ordering or grouping (`what`) by a column Postgres cannot
@@ -1530,8 +1556,9 @@ export function refuseUnorderable(
 ): void {
   if (!unorderable(column)) return;
   const pgType = column.pgType.replace(/\[\]$/, '');
-  throw new CosmoError(
-    `cosmo: \`${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: \`${
       showPath(at)
     }\`: cannot ${what} by ${scope.model.key}.${prop} — Postgres has no ${
       what === 'order' ? 'ordering' : 'equality'
@@ -1542,7 +1569,7 @@ export function refuseUnorderable(
           : ' (make the column jsonb)'
         : ''
     }`,
-  );
+  });
 }
 
 /** What a to-many relation's order object takes. */
@@ -1606,11 +1633,13 @@ export function buildOrder(
       for (const entry of entries) {
         const what = `${scope.model.key}.orderBy.$sql`;
         if (typeof entry?.expr !== 'function') {
-          throw new CosmoError(
-            `cosmo: ${what} takes { expr: (col, sql) => sql\`…\`, dir }, got ${
-              showValue(entry)
-            } (specs/raw-sql.md)`,
-          );
+          throw new CosmoError({
+            reason: 'invalid-query',
+            message:
+              `cosmo: ${what} takes { expr: (col, sql) => sql\`…\`, dir }, got ${
+                showValue(entry)
+              } (specs/raw-sql.md)`,
+          });
         }
         // The tables the expression reads beyond this scope's own
         // (specs/raw-sql.md "Reading other tables").
@@ -1657,13 +1686,14 @@ export function buildOrder(
                 Array.isArray(block)))
           )
         ) {
-          throw new CosmoError(
-            `cosmo: \`${
+          throw new CosmoError({
+            reason: 'invalid-query',
+            message: `cosmo: \`${
               showPath([...at, prop])
             }\` is a to-many relation — order by its size or an aggregate of one column, \`{ ${prop}: { _count: 'asc' } }\` / \`{ ${prop}: { _avg: { <column>: 'desc' } } }\`, got ${
               showValue(value)
             }`,
-          );
+          });
         }
         for (const [key, block] of blocks) {
           if (key === '_count') {
@@ -1711,13 +1741,14 @@ export function buildOrder(
         // correlated scalar subquery. A direction given here would recurse
         // into the string's own indices and report `unknown column <m>.0`.
         if (typeof value !== 'object' || value === null) {
-          throw new CosmoError(
-            `cosmo: \`${
+          throw new CosmoError({
+            reason: 'invalid-query',
+            message: `cosmo: \`${
               showPath([...at, prop])
             }\` is a relation — order by one of its columns, \`{ ${prop}: { <column>: 'asc' } }\`, got ${
               showValue(value)
             }`,
-          );
+          });
         }
         const { target, from, joined } = relationJoin(
           ctx,
@@ -1756,13 +1787,14 @@ export function buildOrder(
       const fromAt = [...at, prop, 'distanceFrom'];
       const ref = operandRef(distanceFrom, fromAt, classOf(column)!);
       if (ref === undefined && !isGeoJson(distanceFrom)) {
-        throw new CosmoError(
-          `cosmo: ${scope.model.key}: \`${
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: ${scope.model.key}: \`${
             showPath(fromAt)
           }\` expects a GeoJSON geometry, { type, coordinates }, got ${
             showValue(distanceFrom)
           }`,
-        );
+        });
       }
       items.push({
         expr: sql`${colRef(ctx, scope, prop)} ${
@@ -1855,11 +1887,12 @@ export function wholeNumber(
   if (
     !Number.isInteger(value) || (value as number) < (positive ? 1 : 0)
   ) {
-    throw new CosmoError(
-      `cosmo: \`${showPath(at)}\` must be a ${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${showPath(at)}\` must be a ${
         positive ? 'positive' : 'non-negative'
       } integer, got ${showValue(value)}`,
-    );
+    });
   }
   return value as number;
 }
@@ -1881,7 +1914,10 @@ export function pageLimits(
   const { sql } = ctx;
   if (pageSize === undefined) {
     if (page !== undefined) {
-      throw new CosmoError('cosmo: `page` requires `pageSize`');
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: 'cosmo: `page` requires `pageSize`',
+      });
     }
     return undefined;
   }
@@ -2073,14 +2109,18 @@ export function lockClause(
   const knob = (typeof lock === 'string' ? { mode: lock } : lock) as Rec;
   const mode = knob.mode;
   if (typeof mode !== 'string' || !LOCK_MODES.has(mode)) {
-    throw new CosmoError(
-      'cosmo: `lock` mode must be one of update, no key update, share, key share',
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        'cosmo: `lock` mode must be one of update, no key update, share, key share',
+    });
   }
   if (((query.distinct as unknown[] | undefined) ?? []).length > 0) {
-    throw new CosmoError(
-      'cosmo: `lock` cannot be combined with `distinct` — Postgres does not allow FOR UPDATE with DISTINCT',
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        'cosmo: `lock` cannot be combined with `distinct` — Postgres does not allow FOR UPDATE with DISTINCT',
+    });
   }
   const clause = sql`for ${sql.unsafe(mode)} of ${ident(sql, scope.alias)}`;
   return sql`${clause}${lockWait(ctx, knob)}`;
@@ -2091,9 +2131,10 @@ export function lockClause(
 export function lockWait(ctx: Ctx, knob: Rec): Fragment {
   const { sql } = ctx;
   if (knob.skipLocked === true && knob.nowait === true) {
-    throw new CosmoError(
-      'cosmo: `lock` takes `skipLocked` or `nowait`, not both',
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: 'cosmo: `lock` takes `skipLocked` or `nowait`, not both',
+    });
   }
   if (knob.skipLocked === true) return sql` skip locked`;
   if (knob.nowait === true) return sql` nowait`;
@@ -2143,9 +2184,11 @@ export function compileRaw(
   query: Rec,
 ): CompiledRead {
   if (query.lock !== undefined) {
-    throw new CosmoError(
-      'cosmo: `lock` is not available on $raw — the source is a subquery with no root row to lock (specs/row-locking.md)',
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        'cosmo: `lock` is not available on $raw — the source is a subquery with no root row to lock (specs/row-locking.md)',
+    });
   }
   const scope = newScope(ctx, model);
   const from = ctx.sql`(${source}) as ${ident(ctx.sql, scope.alias)}`;
@@ -2292,9 +2335,11 @@ function cursorOffset(
  * (specs/metadata.md edge cases — PK-less models reject it loudly). */
 function requireCursorPk(model: RuntimeModel): void {
   if (model.meta.primaryKey.length === 0) {
-    throw new CosmoError(
-      `cosmo: model '${model.key}' has no primary key — cursor pagination needs row identity (specs/metadata.md)`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: model '${model.key}' has no primary key — cursor pagination needs row identity (specs/metadata.md)`,
+    });
   }
 }
 
@@ -2319,7 +2364,10 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
   const at = `cosmo: ${model.key}.findMany: `;
   const take = query.take;
   if (take === 0 || !Number.isInteger(take)) {
-    throw new CosmoError('cosmo: cursor `take` must be a non-zero integer');
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: 'cosmo: cursor `take` must be a non-zero integer',
+    });
   }
   const skip = query.skip === undefined
     ? 0
@@ -2328,9 +2376,10 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
   if (
     typeof cursor !== 'object' || cursor === null || Array.isArray(cursor)
   ) {
-    throw new CosmoError(
-      `${at}\`cursor\` must be an object, got ${showValue(cursor)}`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `${at}\`cursor\` must be an object, got ${showValue(cursor)}`,
+    });
   }
   const keys = Object.keys(cursor);
   for (const key of keys) {
@@ -2342,13 +2391,14 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
   if (
     keys.length !== pk.length || !pk.every((prop) => keys.includes(prop))
   ) {
-    throw new CosmoError(
-      `${at}\`cursor\` must be exactly the primary key (${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `${at}\`cursor\` must be exactly the primary key (${
         pk.join(', ')
       }), got ${
         keys.length === 0 ? 'nothing' : keys.join(', ')
       } — extra conditions belong in \`where\` (specs/pagination.md)`,
-    );
+    });
   }
   for (const prop of pk) {
     const value = (cursor as Rec)[prop];
@@ -2357,11 +2407,13 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
       (typeof value === 'object' && !(value instanceof Date) &&
         !(value instanceof Uint8Array))
     ) {
-      throw new CosmoError(
-        `${at}\`cursor.${prop}\` must be a plain primary-key value, got ${
-          showValue(value)
-        } (specs/pagination.md)`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `${at}\`cursor.${prop}\` must be a plain primary-key value, got ${
+            showValue(value)
+          } (specs/pagination.md)`,
+      });
     }
   }
   const orderBy = query.orderBy;
@@ -2369,16 +2421,19 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
     typeof orderBy !== 'object' || orderBy === null ||
     Object.values(orderBy).every((value) => value === undefined)
   ) {
-    throw new CosmoError(
-      `${at}cursor pagination needs a non-empty \`orderBy\`, got ${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `${at}cursor pagination needs a non-empty \`orderBy\`, got ${
         showValue(orderBy)
       } — without a stable order a cursor silently skips or repeats rows (specs/pagination.md)`,
-    );
+    });
   }
   if (hasRawOrder(orderBy as Rec)) {
-    throw new CosmoError(
-      'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (specs/raw-sql.md)',
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (specs/raw-sql.md)',
+    });
   }
   return {
     take: take as number,
@@ -2629,7 +2684,10 @@ export function compileLiveList(
   delete level.page;
   delete level.pageSize;
   if (pageSize === undefined && page !== undefined) {
-    throw new CosmoError('cosmo: `page` requires `pageSize`');
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: 'cosmo: `page` requires `pageSize`',
+    });
   }
   // The primary key rides every live list row (specs/subscriptions.md
   // "Delta emissions"): a delta names a departed row by its key, so the key

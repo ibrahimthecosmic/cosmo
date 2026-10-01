@@ -80,7 +80,10 @@ export interface RuntimeSchema {
 }
 
 function fail(message: string): never {
-  throw new CosmoError(`cosmo: invalid metadata — ${message}`);
+  throw new CosmoError({
+    reason: 'invalid-metadata',
+    message: `cosmo: invalid metadata — ${message}`,
+  });
 }
 
 // ---------------------- the artifact's shape ----------------------
@@ -531,7 +534,12 @@ export function buildSchema(
   scalars: RuntimeScalarsConfig = {},
 ): RuntimeSchema {
   const problem = artifactFormatProblem(metadata);
-  if (problem !== undefined) throw new CosmoError(`cosmo: ${problem}`);
+  if (problem !== undefined) {
+    throw new CosmoError({
+      reason: 'invalid-metadata',
+      message: `cosmo: ${problem}`,
+    });
+  }
   checkMembers(
     'the artifact',
     metadata as unknown as Rec,
@@ -608,9 +616,11 @@ function validateScalars(
   const codecs = new Map<string, RuntimeScalarCodec>();
   for (const [pgType, codec] of Object.entries(scalars)) {
     if (!opaqueTypes.has(pgType)) {
-      throw new CosmoError(
-        `cosmo: scalars['${pgType}'] matches no Opaque column in the metadata (keys are the column's Postgres type as pull spelled it)`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message:
+          `cosmo: scalars['${pgType}'] matches no Opaque column in the metadata (keys are the column's Postgres type as pull spelled it)`,
+      });
     }
     codecs.set(pgType, codec);
   }
@@ -644,11 +654,12 @@ export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {
       ...Object.keys(model.meta.columns),
       ...Object.keys(model.meta.relations),
     ]);
-    throw new CosmoError(
-      `cosmo: unknown column ${model.key}.${prop}${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: unknown column ${model.key}.${prop}${
         near === undefined ? STALE : ` (did you mean '${near}'?)`
       }`,
-    );
+    });
   }
   return column;
 }
@@ -661,11 +672,12 @@ export function relationOf(model: RuntimeModel, prop: string): RelationMeta {
   const relation = model.meta.relations[prop];
   if (relation === undefined) {
     const near = nearestName(prop, Object.keys(model.meta.relations));
-    throw new CosmoError(
-      `cosmo: unknown relation ${model.key}.${prop}${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: unknown relation ${model.key}.${prop}${
         near === undefined ? STALE : ` (did you mean '${near}'?)`
       }`,
-    );
+    });
   }
   return relation;
 }

@@ -73,9 +73,12 @@ export interface RefOperand {
 }
 
 function refuse(model: string, at: Path, message: string): never {
-  throw new CosmoError(
-    `cosmo: ${model}: \`${showPath(at)}\` ${message} (specs/column-refs.md)`,
-  );
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model}: \`${
+      showPath(at)
+    }\` ${message} (specs/column-refs.md)`,
+  });
 }
 
 // ---------------------- classes ----------------------

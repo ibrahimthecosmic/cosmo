@@ -115,22 +115,26 @@ function checkOps(
     if (ops[key] === undefined) continue;
     if (!known.includes(key)) {
       const near = nearestName(key, known);
-      throw new CosmoError(
-        `cosmo: \`${showPath(at)}\`: unknown update op '${key}'${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${showPath(at)}\`: unknown update op '${key}'${
           near === undefined ? '' : ` (did you mean '${near}'?)`
         } — a ${family} column takes ${
           known.join(', ')
         } (specs/mutation-payloads.md)`,
-      );
+      });
     }
     given++;
   }
   if (given === 0) {
-    throw new CosmoError(
-      `cosmo: \`${showPath(at)}\`: an update op object needs at least one of ${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
+        showPath(at)
+      }\`: an update op object needs at least one of ${
         known.join(', ')
       } — as written it compiles to \`set col = col\` and reports success (specs/mutation-payloads.md)`,
-    );
+    });
   }
 }
 
@@ -143,37 +147,41 @@ function checkPatches(
   at: Path,
 ): { path: string; value: unknown }[] {
   if (!Array.isArray(patches) || patches.length === 0) {
-    throw new CosmoError(
-      `cosmo: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
         showPath([...at, 'patch'])
       }\` must be a non-empty array of { path, value }, got ${
         showValue(patches)
       } (specs/mutation-payloads.md)`,
-    );
+    });
   }
   patches.forEach((patch, index) => {
     const entryAt = [...at, 'patch', index];
     if (!plainObject(patch)) {
-      throw new CosmoError(
-        `cosmo: \`${showPath(entryAt)}\` must be { path, value }, got ${
-          showValue(patch)
-        }`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
+          showPath(entryAt)
+        }\` must be { path, value }, got ${showValue(patch)}`,
+      });
     }
     const { path, value } = patch as { path: unknown; value: unknown };
     if (typeof path !== 'string' || !path.startsWith('.')) {
-      throw new CosmoError(
-        `cosmo: \`${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
           showPath([...entryAt, 'path'])
         }\` must be a dotted Shape path starting with '.', got ${
           showValue(path)
         } — without the leading dot the patch replaces the whole document`,
-      );
+      });
     }
     if (value === undefined && !('value' in (patch as Rec))) {
-      throw new CosmoError(
-        `cosmo: \`${showPath(entryAt)}\` has a path but no \`value\``,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${showPath(entryAt)}\` has a path but no \`value\``,
+      });
     }
   });
   return patches as { path: string; value: unknown }[];
@@ -257,24 +265,26 @@ function checkShape(
   // the op object itself: `{"increment":1}` into an integer column (a 22P02
   // from the driver) and `{"patch":[]}` as the document.
   if (isOpObject(column, value)) {
-    throw new CosmoError(
-      `cosmo: \`${showPath(at)}\`: ${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${showPath(at)}\`: ${
         opsOf(column.decode).join('/')
       } are update ops — this position takes a value (specs/mutation-payloads.md)`,
-    );
+    });
   }
   if (encoding?.param === arrayParam) {
     // `arrayLiteral` walks the value; a bare element died in `values.map`.
     // (`push`/`remove` DO take a bare element — they never come through
     // here, they bind their own param.)
     if (!Array.isArray(value)) {
-      throw new CosmoError(
-        `cosmo: \`${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
           showPath(at)
         }\`: a \`${column.pgType}\` column takes an array, got ${
           showValue(value)
         } (specs/mutation-payloads.md)`,
-      );
+      });
     }
     refuseElementRefs(column, value, at, refs);
     checkElements(ctx, column, value, at);
@@ -287,13 +297,14 @@ function checkShape(
     encoding?.plain === true && typeof value === 'object' &&
     !(value instanceof Date) && !(value instanceof Uint8Array)
   ) {
-    throw new CosmoError(
-      `cosmo: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
         showPath(at)
       }\`: a \`${column.pgType}\` column takes a single value, got ${
         showValue(value)
       } — it would be stringified into the column (specs/mutation-payloads.md)`,
-    );
+    });
   }
   // The single value's carrier (B139, B144): the driver's serializers take
   // anything, so `'true'` wrote `false` and `5n` the text `5`.
@@ -311,11 +322,12 @@ function refuseFamily(
 ): void {
   const expected = expectedOf(ctx, column, family, value);
   if (expected === undefined) return;
-  throw new CosmoError(
-    `cosmo: \`${showPath(at)}\`: a \`${column.pgType}\` column takes ${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: \`${showPath(at)}\`: a \`${column.pgType}\` column takes ${
       family === 'boolean' ? 'true or false' : expected
     }, got ${showValue(value)} (specs/mutation-payloads.md)`,
-  );
+  });
 }
 
 /** A list value's elements against the element family (B139: a boolean
@@ -333,11 +345,12 @@ function checkElements(
   // A multi-dimensional value (B147) is rectangular, its leaves checked.
   const ragged = bare ? undefined : raggedAt(values);
   if (ragged !== undefined) {
-    throw new CosmoError(
-      `cosmo: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
         showPath([...at, ...ragged])
       }\`: a multi-dimensional \`${column.pgType}\` value is rectangular — every element at one depth is an array of the same length, or none is (specs/mutation-payloads.md)`,
-    );
+    });
   }
   const leaf = (value: unknown, path: Path): void => {
     if (value === null || refKeyOf(value) !== undefined) return;
@@ -686,11 +699,14 @@ export function updateValue(
       ops.set !== undefined && !Array.isArray(ops.set) &&
       !isRef(column, ops.set)
     ) {
-      throw new CosmoError(
-        `cosmo: \`${showPath([...at, 'set'])}\` must be an array, got ${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
+          showPath([...at, 'set'])
+        }\` must be an array, got ${
           showValue(ops.set)
         } — \`set\` replaces the whole list (specs/mutation-payloads.md)`,
-      );
+      });
     }
     return listUpdate(ctx, column, current, ops, at, refs);
   }

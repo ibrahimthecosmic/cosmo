@@ -305,9 +305,11 @@ function renderValue(x: unknown, params: unknown[], kinds: Kinds): string {
     // The compiler never builds with `sql(object)`/`sql(array)` helpers
     // (query-compilation.md runtime notes); a future misuse fails loudly
     // rather than miscompiling.
-    throw new CosmoError(
-      'cosmo: the statement cache cannot render a driver helper (sql(object)) — compile with identifiers and fragments',
-    );
+    throw new CosmoError({
+      reason: 'internal',
+      message:
+        'cosmo: the statement cache cannot render a driver helper (sql(object)) — compile with identifiers and fragments',
+    });
   }
   if (proto === kinds.query) return renderFragment(x as Q, params, kinds);
   if (proto === kinds.identifier) return (x as { value: string }).value;
@@ -324,9 +326,11 @@ function renderValue(x: unknown, params: unknown[], kinds: Kinds): string {
   }
   const value = proto === kinds.parameter ? (x as { value: unknown }).value : x;
   if (value === undefined) {
-    throw new CosmoError(
-      'cosmo: undefined value in a compiled statement (the driver rejects undefined parameters)',
-    );
+    throw new CosmoError({
+      reason: 'internal',
+      message:
+        'cosmo: undefined value in a compiled statement (the driver rejects undefined parameters)',
+    });
   }
   params.push(x);
   return `$${params.length}`;
@@ -386,11 +390,12 @@ export function readPath(query: Rec, path: Path): unknown {
     current = (current as Rec)[step as string];
   }
   if (current === undefined) {
-    throw new CosmoError(
-      `cosmo: statement cache found no value at ${
+    throw new CosmoError({
+      reason: 'internal',
+      message: `cosmo: statement cache found no value at ${
         JSON.stringify(path)
       } in a query of a cached shape — extraction path disagrees with the compiler`,
-    );
+    });
   }
   return current;
 }
@@ -645,11 +650,13 @@ export class StatementCache {
       if (
         bound instanceof Placeholder && !deepEqual(bound.value, values[index])
       ) {
-        throw new CosmoError(
-          `cosmo: statement cache extraction for ${op} disagrees with the compiler at $${
-            index + 1
-          } (${JSON.stringify(bound.paths)})`,
-        );
+        throw new CosmoError({
+          reason: 'internal',
+          message:
+            `cosmo: statement cache extraction for ${op} disagrees with the compiler at $${
+              index + 1
+            } (${JSON.stringify(bound.paths)})`,
+        });
       }
     });
     this.stats.compiles++;
@@ -731,9 +738,10 @@ export class StatementCache {
     const ctx = makeCtx();
     const fresh = this.compileFresh(ctx, compile);
     const fail = (what: string): never => {
-      throw new CosmoError(
-        `cosmo: statement cache shadow mismatch for ${op}: ${what}`,
-      );
+      throw new CosmoError({
+        reason: 'internal',
+        message: `cosmo: statement cache shadow mismatch for ${op}: ${what}`,
+      });
     };
     if (fresh.rendered.text !== entry.text) {
       let at = 0;

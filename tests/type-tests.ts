@@ -5482,6 +5482,7 @@ type _b74NotAKey = Expect<
 // option, and `instanceof` narrowing to the typed error classes.
 import {
   ConcurrencyError,
+  CosmoError,
   createClient,
   DatabaseError,
   ForeignKeyError,
@@ -5492,6 +5493,7 @@ import {
 import type {
   ClientOptions,
   CompiledSql,
+  CosmoErrorReason,
   Metrics,
   QueryEvent,
   SchemaDifference,
@@ -5584,7 +5586,9 @@ try {
     const _group: string | undefined = error.group;
     const _pk: boolean = error.primaryKey;
     const _code: string = error.code;
-    const _cause: Error = error.cause;
+    // The driver's error, or undefined on one an application constructed
+    // (B231).
+    const _cause: Error | undefined = error.cause;
   } else if (error instanceof ForeignKeyError) {
     const _kind: 'missing' | 'referenced' = error.kind;
     const _relation: string | undefined = error.relation;
@@ -5617,6 +5621,44 @@ try {
     const _table: string | undefined = error.table;
   }
 }
+
+// B231: every error class takes one options object, and the message is
+// derived when omitted — an application's tests construct them to stand in
+// for cosmo. A subclass with a SQLSTATE of its own defaults `code`.
+new NotFoundError({ model: 'user', verb: 'update' });
+new UniqueViolationError({ model: 'user', props: ['email'] });
+new ForeignKeyError({ kind: 'missing', model: 'post', props: ['authorId'] });
+new ConcurrencyError();
+new DatabaseError({ code: '23505', message: 'x' });
+new SchemaMismatchError({ differences: [] });
+// @ts-expect-error the base DatabaseError has no SQLSTATE of its own
+new DatabaseError({ message: 'x' });
+// @ts-expect-error ForeignKeyError needs its direction
+new ForeignKeyError({ model: 'post' });
+// @ts-expect-error the positional form is gone
+new NotFoundError('cosmo: no row', 'user', 'update');
+// A refusal cosmo raises as the base class names its kind: a closed set to
+// branch on, where the message text is not part of the contract.
+const _reason: CosmoErrorReason | undefined = new CosmoError({
+  reason: 'invalid-query',
+  message: 'x',
+}).reason;
+type _reasons = Expect<
+  Eq<
+    CosmoErrorReason,
+    | 'invalid-query'
+    | 'invalid-option'
+    | 'invalid-metadata'
+    | 'invalid-state'
+    | 'server-setup'
+    | 'unexpected-value'
+    | 'limit'
+    | 'live-stream'
+    | 'internal'
+  >
+>;
+// @ts-expect-error not a reason cosmo raises
+new CosmoError({ reason: 'misspelled', message: 'x' });
 
 // `$verify()` is the check on demand, and it is the client's, not a model's
 // or a transaction scope's.

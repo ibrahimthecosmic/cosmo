@@ -214,7 +214,7 @@ try {
 } catch (error) {
   if (error instanceof QueryCancelledError) {
     error.code; // '57014'
-    error.cause.message; // 'canceling statement due to statement timeout'
+    error.cause?.message; // 'canceling statement due to statement timeout'
   }
 }
 ```

@@ -166,9 +166,10 @@ export function compileAggregate(
   const scope = newScope(ctx, model);
   const entries = aggEntries(ctx, scope, query);
   if (entries.length === 0) {
-    throw new CosmoError(
-      'cosmo: aggregate() needs at least one aggregate block',
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: 'cosmo: aggregate() needs at least one aggregate block',
+    });
   }
   const preds: Fragment[] = [];
   const softDelete = softDeletePredicate(ctx, scope, query);
@@ -224,13 +225,14 @@ function groupedOnly(
   at: Path,
 ): void {
   if (by.has(key)) return;
-  throw new CosmoError(
-    `cosmo: ${scope.model.key}: \`${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${scope.model.key}: \`${
       showPath(at)
     }\` is not one of the grouped columns (${
       [...by].join(', ')
     }) — a groupBy reads a plain column only where it is grouped, everything else through an aggregate block (specs/aggregates.md)`,
-  );
+  });
 }
 
 /** What a reference in a grouped query resolves against: a `by` column or
@@ -602,7 +604,10 @@ export function compileGroupByLive(
 
   const { page, pageSize } = query as { page?: number; pageSize?: number };
   if (pageSize === undefined && page !== undefined) {
-    throw new CosmoError('cosmo: `page` requires `pageSize`');
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: 'cosmo: `page` requires `pageSize`',
+    });
   }
   const statement = liveListStatement(
     ctx,

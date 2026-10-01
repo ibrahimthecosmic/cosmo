@@ -123,9 +123,11 @@ export function runMutationStream(
   kind: StreamKind,
 ): unknown {
   if (kind !== 'create' && model.meta.primaryKey.length === 0) {
-    throw new CosmoError(
-      `cosmo: model '${model.key}' has no primary key — a ${kind} stream cannot address its rows`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: model '${model.key}' has no primary key — a ${kind} stream cannot address its rows`,
+    });
   }
   const emitter = new EventEmitter<{
     data(row: Rec, index: number): void;

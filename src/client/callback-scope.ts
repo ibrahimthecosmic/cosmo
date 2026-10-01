@@ -49,9 +49,11 @@ export function callbackScope(context: AsyncContext<Mark> | undefined) {
       if (scope.transaction === true) return;
       const mark = context?.getStore();
       if (mark?.counters !== scope.counters || !mark.open) return;
-      throw new CosmoError(
-        `cosmo: \`${call}\` inside a \`$transaction\` callback runs outside the transaction and can deadlock the pool — use the callback's \`tx\``,
-      );
+      throw new CosmoError({
+        reason: 'invalid-state',
+        message:
+          `cosmo: \`${call}\` inside a \`$transaction\` callback runs outside the transaction and can deadlock the pool — use the callback's \`tx\``,
+      });
     },
   };
 }

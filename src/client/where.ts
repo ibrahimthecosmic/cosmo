@@ -98,11 +98,12 @@ function refuse(
   expected: string,
   value: unknown,
 ): never {
-  throw new CosmoError(
-    `cosmo: ${env.model}: \`${showPath(at)}\` expects ${expected}, got ${
-      showValue(value)
-    }`,
-  );
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${env.model}: \`${
+      showPath(at)
+    }\` expects ${expected}, got ${showValue(value)}`,
+  });
 }
 
 /** Wrap a builder with the shape its value must have. */
@@ -587,17 +588,21 @@ export function opaqueText(
 export function vectorLiteral(column: ColumnMeta): (value: unknown) => unknown {
   return (value) => {
     if (!Array.isArray(value) || value.some((n) => typeof n !== 'number')) {
-      throw new CosmoError(
-        `cosmo: column '${column.column}' expects an array of numbers, got ${
-          showValue(value)
-        }`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: column '${column.column}' expects an array of numbers, got ${
+            showValue(value)
+          }`,
+      });
     }
     const values = value as number[];
     if (column.dims !== undefined && values.length !== column.dims) {
-      throw new CosmoError(
-        `cosmo: column '${column.column}' expects ${column.dims} dimensions, got ${values.length}`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: column '${column.column}' expects ${column.dims} dimensions, got ${values.length}`,
+      });
     }
     return `[${values.join(',')}]`;
   };
@@ -625,7 +630,10 @@ export function vectorDistance(
 ): Fragment {
   const operator = VECTOR_OPERATORS[(metric as string | undefined) ?? 'l2'];
   if (operator === undefined) {
-    throw new CosmoError(`cosmo: unknown vector metric '${metric}'`);
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: unknown vector metric '${metric}'`,
+    });
   }
   const { sql } = ctx;
   return sql`${expr} ${
@@ -678,11 +686,12 @@ function opaqueList(negate: boolean): OpBuilder {
   const build = inList(negate, (env) => opaqueText(env.ctx, env.column));
   return (env, value, at) => {
     if (env.column.pgType.endsWith('[]')) {
-      throw new CosmoError(
-        `cosmo: ${env.model}: \`${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${env.model}: \`${
           showPath(at)
         }\`: an array column (${env.column.pgType}) takes no \`in\` / \`notIn\` list — write an \`OR\` of equalities, one per array`,
-      );
+      });
     }
     return build(env, value, at);
   };
@@ -840,11 +849,12 @@ export function rangeLiteral(value: unknown, at: Path = []): string {
   for (const side of ['lower', 'upper'] as const) {
     const bound = range[side];
     if (bound instanceof Date && Number.isNaN(bound.getTime())) {
-      throw new CosmoError(
-        `cosmo: \`${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
           showPath([...at, side])
         }\` is an Invalid Date — what cosmo reads for a date past JavaScript's range; a range bound takes a valid Date, or null for an unbounded side`,
-      );
+      });
     }
   }
   const bounds = range.bounds ?? '[)';
@@ -1124,13 +1134,14 @@ export function jsonParam(
   return (value) => {
     const found = jsonUnserializable(value);
     if (found !== undefined) {
-      throw new CosmoError(
-        `cosmo: \`${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
           showPath([...at, ...found.at])
         }\`: a JSON value cannot hold ${
           showValue(found.value)
         } — JSON has no bigint or function (convert it first, e.g. a bigint to a string)`,
-      );
+      });
     }
     return ctx.sql.json(value as never);
   };
@@ -1288,7 +1299,10 @@ function jsonPredicate(
     }
   }
   if (preds.length === 0) {
-    throw new CosmoError('cosmo: empty JSON filter condition');
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: 'cosmo: empty JSON filter condition',
+    });
   }
   return joinFragments(env.ctx, preds, ' and ');
 }
@@ -1299,11 +1313,12 @@ function jsonPredicate(
  * `::jsonb` and is fine. */
 function jsonEquality(env: OpEnv, at: Path): void {
   if (env.column.pgType.replace(/\[\]$/, '') !== 'json') return;
-  throw new CosmoError(
-    `cosmo: ${env.model}: \`${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${env.model}: \`${
       showPath(at)
     }\`: Postgres has no equality operator for json (make the column jsonb, or compare inside it with \`{ where: { eq } }\`)`,
-  );
+  });
 }
 
 function jsonOpsTerm(
@@ -1365,7 +1380,10 @@ function jsonOpsTerm(
       ));
     } else {
       if (key === 'in' || key === 'notIn') jsonEquality(env, [...env.at, key]);
-      throw new CosmoError(`cosmo: unknown JSON operator '${key}'`);
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: unknown JSON operator '${key}'`,
+      });
     }
   }
   return conjunction(env.ctx, terms);
@@ -1430,11 +1448,13 @@ export function rawFragments(
       reads.push(...withReads.reads);
       continue;
     }
-    throw new CosmoError(
-      `cosmo: ${scope.model.key}: \`$sql\` takes a fragment builder — (col, sql) => sql\`…\` — or { expr, reads }, got ${
-        showValue(entry)
-      } (specs/raw-sql.md)`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${scope.model.key}: \`$sql\` takes a fragment builder — (col, sql) => sql\`…\` — or { expr, reads }, got ${
+          showValue(entry)
+        } (specs/raw-sql.md)`,
+    });
   }
   recordReads(ctx, reads, `${scope.model.key}.$sql`);
   const col = rawColumnRef(ctx, scope);
@@ -1489,7 +1509,10 @@ function rosterFor(column: ColumnMeta): Roster {
   // kept so that adding a family without one fails by name instead of
   // inside compileOps.
   if (roster === undefined) {
-    throw new CosmoError(`cosmo: no operators for decode family '${family}'`);
+    throw new CosmoError({
+      reason: 'internal',
+      message: `cosmo: no operators for decode family '${family}'`,
+    });
   }
   // deno-coverage-ignore-stop
   return roster;
@@ -1572,13 +1595,14 @@ function opsTerm(
           'AND',
           'OR',
         ]);
-        throw new CosmoError(
-          `cosmo: ${env.model}: \`${
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: ${env.model}: \`${
             showPath([...env.at, key])
           }\`: unknown operator '${key}'${
             near === undefined ? '' : ` (did you mean '${near}'?)`
           }`,
-        );
+        });
       }
       terms.push(builder(env, value, [...env.at, key]));
     }
@@ -1623,11 +1647,12 @@ function valueConditionTerm(
   if (condition === null) return ctx.sql`${expr} is null`;
   if (Array.isArray(condition) && column.decode !== 'json') {
     // Read as an operator object, `[1, 2]` was "unknown operator '0'" (B136).
-    throw new CosmoError(
-      `cosmo: ${model}: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${model}: \`${
         showPath(at)
       }\` is an array — a condition is a value or an operator object; \`{ in: [...] }\` matches any of several values`,
-    );
+    });
   }
   if (
     typeof condition !== 'object' || condition instanceof Date ||
@@ -1754,9 +1779,11 @@ function numericOnly(
   column: ColumnMeta,
 ): void {
   if (NUMERIC_AGG.has(column.decode)) return;
-  throw new CosmoError(
-    `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a numeric column — it is ${column.decode} (specs/aggregates.md)`,
-  );
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message:
+      `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a numeric column — it is ${column.decode} (specs/aggregates.md)`,
+  });
 }
 
 function minMaxOnly(
@@ -1772,11 +1799,13 @@ function minMaxOnly(
   ) {
     return;
   }
-  throw new CosmoError(
-    `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a column Postgres can order — it is ${
-      column.decode === 'opaque' ? column.pgType : column.decode
-    } (specs/relation-aggregates.md)`,
-  );
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message:
+      `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a column Postgres can order — it is ${
+        column.decode === 'opaque' ? column.pgType : column.decode
+      } (specs/relation-aggregates.md)`,
+  });
 }
 
 /** One column aggregate as a native SQL value, with the column descriptor
@@ -1991,11 +2020,12 @@ function aggregateRelation(
   at: Path,
 ): Term[] {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new CosmoError(
-      `cosmo: ${scope.model.key}: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${scope.model.key}: \`${
         showPath(at)
       }\` takes { <column>: <condition> }, got ${showValue(value)}`,
-    );
+    });
   }
   const preds: Term[] = [];
   for (const [name, entry] of Object.entries(value)) {
@@ -2030,11 +2060,12 @@ export function aggregateOf(
   at: Path,
 ): { expr: Fragment; column: ColumnMeta } {
   if (columnOf(target.model, name).custom !== undefined) {
-    throw new CosmoError(
-      `cosmo: ${target.model.key}: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${target.model.key}: \`${
         showPath([...at, name])
       }\` is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)`,
-    );
+    });
   }
   return aggregateExpr(ctx, target, block, name);
 }
@@ -2058,11 +2089,12 @@ function refuseToOneAggregate(
   if (typeof value !== 'object' || value === null) return;
   for (const [key, entry] of Object.entries(value)) {
     if (entry === undefined || !RELATION_AGGREGATES.has(key)) continue;
-    throw new CosmoError(
-      `cosmo: ${scope.model.key}: \`${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${scope.model.key}: \`${
         showPath([...at, key])
       }\` aggregates a list relation's rows — ${prop} is to-one: filter its columns directly, \`{ ${prop}: { col: … } }\` (specs/relation-aggregates.md)`,
-    );
+    });
   }
 }
 
@@ -2138,7 +2170,10 @@ function relationPredicate(
           ...aggregateRelation(ctx, scope, relation, key, inner, innerAt),
         );
       } else {
-        throw new CosmoError(`cosmo: unknown relation filter '${key}'`);
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: unknown relation filter '${key}'`,
+        });
       }
     }
     return conjunction(ctx, preds);
@@ -2220,11 +2255,12 @@ function whereTerm(
     } else if (key === '$sql') {
       terms.push(...rawFragments(ctx, scope, value));
     } else if (key === '$ref' || key === '$outer' || key === '$root') {
-      throw new CosmoError(
-        `cosmo: ${scope.model.key}: \`${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${scope.model.key}: \`${
           showPath([...at, key])
         }\`: a column reference goes in an operator's value — { col: { gt: { $ref: 'other' } } } (specs/column-refs.md)`,
-      );
+      });
     } else if (scope.model.meta.relations[key] !== undefined) {
       terms.push(
         relationPredicate(

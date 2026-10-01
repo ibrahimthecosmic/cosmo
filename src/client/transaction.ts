@@ -99,9 +99,12 @@ function isSignal(value: unknown): boolean {
 
 /** A member refused by name, with what arrived. */
 function refuse(key: string, rule: string, value: unknown, hint = ''): never {
-  throw new CosmoError(
-    `cosmo: $transaction ${key} ${rule}, got ${showValue(value)}${hint}`,
-  );
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: $transaction ${key} ${rule}, got ${
+      showValue(value)
+    }${hint}`,
+  });
 }
 
 /** A key set closed with a did-you-mean — `retry: { attemps: 5 }` used to
@@ -115,11 +118,12 @@ function closeKeys(
   for (const key of Object.keys(record)) {
     if (known.includes(key)) continue;
     const near = nearestName(key, known);
-    throw new CosmoError(
-      `cosmo: $transaction: unknown option '${prefix}${key}'${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: $transaction: unknown option '${prefix}${key}'${
         near === undefined ? '' : ` (did you mean '${prefix}${near}'?)`
       }`,
-    );
+    });
   }
 }
 
@@ -140,9 +144,11 @@ export function checkOptions(
     refuse('signal', 'must be an AbortSignal', options.signal);
   }
   if (form !== 'callback' && options.retry !== undefined) {
-    throw new CosmoError(
-      `cosmo: $transaction retry is the callback form's alone — the ${form} form has no callback to re-run (specs/transactions.md)`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: $transaction retry is the callback form's alone — the ${form} form has no callback to re-run (specs/transactions.md)`,
+    });
   }
   return options as TransactionOptions;
 }
@@ -185,9 +191,11 @@ export function beginOptions(options: TransactionOptions | undefined): string {
   if (readOnly === true) parts.push('read only');
   if (deferrable === true) {
     if (isolationLevel !== 'serializable' || readOnly !== true) {
-      throw new CosmoError(
-        "cosmo: $transaction deferrable needs isolationLevel 'serializable' and readOnly: true — Postgres ignores DEFERRABLE on any other transaction (specs/transactions.md)",
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          "cosmo: $transaction deferrable needs isolationLevel 'serializable' and readOnly: true — Postgres ignores DEFERRABLE on any other transaction (specs/transactions.md)",
+      });
     }
     parts.push('deferrable');
   }
@@ -560,18 +568,22 @@ export function makeTransaction(
     // and so did the options-first `$transaction(options, fn)` — which
     // reserved a connection, began, and never ran the callback.
     if (first !== undefined && !isRecord(first)) {
-      throw new CosmoError(
-        `cosmo: $transaction takes a callback, an array of queries, or an options object, got ${
-          showValue(first)
-        }`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: $transaction takes a callback, an array of queries, or an options object, got ${
+            showValue(first)
+          }`,
+      });
     }
     if (second !== undefined) {
-      throw new CosmoError(
-        `cosmo: $transaction(options) takes one argument, got a second (${
-          showValue(second)
-        }) — the callback form is $transaction(fn, options), callback first`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: $transaction(options) takes one argument, got a second (${
+            showValue(second)
+          }) — the callback form is $transaction(fn, options), callback first`,
+      });
     }
     // Where the caller opened it, for `$disconnect`'s report of one never
     // committed or rolled back (B188). Taken here, before any await, so the
@@ -669,9 +681,11 @@ async function manualTransaction(
    * transaction. */
   const dead = async (what: string): Promise<never> => {
     await (ending as Promise<void>).catch(() => {});
-    throw new CosmoError(
-      `cosmo: ${what} on a $transaction that has already ${ended.reason} — the transaction is over and its connection back in the pool; open another $transaction (specs/transactions.md)`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-state',
+      message:
+        `cosmo: ${what} on a $transaction that has already ${ended.reason} — the transaction is over and its connection back in the pool; open another $transaction (specs/transactions.md)`,
+    });
   };
   // Ended whatever the command answers: either way the connection is
   // released. A failed COMMIT rolled back.
@@ -714,11 +728,12 @@ async function manualTransaction(
   // is Postgres's zero-length identifier error.
   client.$savepoint = async (name?: unknown) => {
     if (name !== undefined && (typeof name !== 'string' || name === '')) {
-      throw new CosmoError(
-        `cosmo: $savepoint name must be a non-empty string, got ${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: $savepoint name must be a non-empty string, got ${
           showValue(name)
         }`,
-      );
+      });
     }
     if (ending !== undefined) return dead('$savepoint');
     const ident = quoteIdent(

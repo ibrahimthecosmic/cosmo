@@ -92,19 +92,24 @@ function connection(
   verb: string,
 ): { url: string; dir: string; table: string } {
   if (options === null || typeof options !== 'object') {
-    throw new MigrationError(`cosmo ${verb}: options must be an object`);
+    throw new MigrationError({
+      message: `cosmo ${verb}: options must be an object`,
+    });
   }
   if (typeof options.url !== 'string' || options.url === '') {
-    throw new MigrationError(`cosmo ${verb}: \`url\` is required`);
+    throw new MigrationError({ message: `cosmo ${verb}: \`url\` is required` });
   }
   if (options.dir !== undefined && typeof options.dir !== 'string') {
-    throw new MigrationError(`cosmo ${verb}: \`dir\` must be a string`);
+    throw new MigrationError({
+      message: `cosmo ${verb}: \`dir\` must be a string`,
+    });
   }
   const table = options.table ?? DEFAULT_MIGRATIONS_TABLE;
   if (typeof table !== 'string' || !IDENTIFIER.test(table)) {
-    throw new MigrationError(
-      `cosmo ${verb}: \`table\` must be an identifier (letters, digits, _)`,
-    );
+    throw new MigrationError({
+      message:
+        `cosmo ${verb}: \`table\` must be an identifier (letters, digits, _)`,
+    });
   }
   return {
     url: options.url,
@@ -195,33 +200,37 @@ export async function subscriptionSetup(
 ): Promise<void> {
   const verb = 'subscription-setup';
   if (options === null || typeof options !== 'object') {
-    throw new MigrationError(`cosmo ${verb}: options must be an object`);
+    throw new MigrationError({
+      message: `cosmo ${verb}: options must be an object`,
+    });
   }
   if (typeof options.url !== 'string' || options.url === '') {
-    throw new MigrationError(`cosmo ${verb}: \`url\` is required`);
+    throw new MigrationError({ message: `cosmo ${verb}: \`url\` is required` });
   }
   const metadata = options.metadata as unknown;
   if (
     metadata === null || typeof metadata !== 'object' ||
     typeof (metadata as { models?: unknown }).models !== 'object'
   ) {
-    throw new MigrationError(
-      `cosmo ${verb}: \`metadata\` must be the artifact \`cosmo generate\` emitted`,
-    );
+    throw new MigrationError({
+      message:
+        `cosmo ${verb}: \`metadata\` must be the artifact \`cosmo generate\` emitted`,
+    });
   }
   for (const key of ['publication', 'tenantKey'] as const) {
     const value = options[key];
     if (value !== undefined && (typeof value !== 'string' || value === '')) {
-      throw new MigrationError(
-        `cosmo ${verb}: \`${key}\` must be a non-empty string`,
-      );
+      throw new MigrationError({
+        message: `cosmo ${verb}: \`${key}\` must be a non-empty string`,
+      });
     }
   }
   const full = options.replicaIdentityFull ?? [];
   if (!Array.isArray(full) || full.some((t) => typeof t !== 'string')) {
-    throw new MigrationError(
-      `cosmo ${verb}: \`replicaIdentityFull\` must be an array of table names`,
-    );
+    throw new MigrationError({
+      message:
+        `cosmo ${verb}: \`replicaIdentityFull\` must be an array of table names`,
+    });
   }
   try {
     await reconcile({
@@ -237,8 +246,9 @@ export async function subscriptionSetup(
     // A refusal of the command's own (a CliError) keeps its message; anything
     // else is the driver's, and rides as `cause`.
     throw error instanceof CliError
-      ? new MigrationError(error.message)
-      : new MigrationError(`cosmo ${verb}: ${(error as Error).message}`, {
+      ? new MigrationError({ message: error.message })
+      : new MigrationError({
+        message: `cosmo ${verb}: ${(error as Error).message}`,
         cause: error,
       });
   }

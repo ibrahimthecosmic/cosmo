@@ -46,13 +46,15 @@ export function settingsCheck(instances: readonly Sql[]): () => void {
       for (const { name, ok } of REPORTED) {
         const value = parameters[name];
         if (value === undefined || ok(value)) continue;
-        throw new CosmoError(
-          `cosmo: the server's ${name} is "${value}", and cosmo reads ${
-            name === 'DateStyle'
-              ? 'ISO dates'
-              : "intervals in the 'postgres' style"
-          } — open the postgres() instance with \`connection: { DateStyle: 'ISO, MDY', IntervalStyle: 'postgres' }\`, or pass cosmo the URL and it pins both (docs/deployment.md)`,
-        );
+        throw new CosmoError({
+          reason: 'server-setup',
+          message:
+            `cosmo: the server's ${name} is "${value}", and cosmo reads ${
+              name === 'DateStyle'
+                ? 'ISO dates'
+                : "intervals in the 'postgres' style"
+            } — open the postgres() instance with \`connection: { DateStyle: 'ISO, MDY', IntervalStyle: 'postgres' }\`, or pass cosmo the URL and it pins both (docs/deployment.md)`,
+        });
       }
     }
   };

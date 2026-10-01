@@ -323,10 +323,10 @@ string code, `error.name` is `PostgresError` for server errors.
 
 ## Queries cosmo refuses itself
 
-Not every `CosmoError` comes from the database. A `CosmoError` with no `code`
-and no `cause` means cosmo read the query, found a shape it could not compile —
-or could compile into SQL that answers a different question than the one asked —
-and refused before sending anything.
+Not every `CosmoError` comes from the database. A `CosmoError` raised as the
+base class carries a `reason`, and `'invalid-query'` means cosmo read the query,
+found a shape it could not compile — or could compile into SQL that answers a
+different question than the one asked — and refused before sending anything.
 
 The line is drawn at the **shape** of the query object, not at its values. A
 value too long for the column, a number out of range, a foreign key to a missing
@@ -414,6 +414,63 @@ Every one of these names the model, the path in the query object as you wrote it
 `DatabaseError`: nothing failed in the database, so `code` is undefined.
 [`specs/errors.md`](../specs/errors.md) "Input the database never sees" has the
 full list of what is checked and what is passed through.
+
+## Telling refusals apart
+
+The message text is for people and changes between releases. A program reads
+`reason` instead, which every `CosmoError` raised as the base class carries. It
+comes from a short, closed set:
+
+| `reason`             | What cosmo refused                                                                     |
+| -------------------- | -------------------------------------------------------------------------------------- |
+| `'invalid-query'`    | a query, payload or argument: an unknown option or column, a wrong value, a bad shape  |
+| `'invalid-option'`   | `createClient`'s options, a cache or relay setting, `customFrom`, a `scalars` codec    |
+| `'invalid-metadata'` | the metadata artifact: a format this cosmo does not read, a hole, a dangling reference |
+| `'invalid-state'`    | a call at the wrong time: an ended transaction, a destroyed subscription               |
+| `'server-setup'`     | the server lacks what a feature needs: logical decoding, a privilege, a publication    |
+| `'unexpected-value'` | a value received in the wrong shape: from the database, or from a custom resolver      |
+| `'limit'`            | a protocol or safety limit: too many bind parameters, too many relation values         |
+| `'live-stream'`      | the live-query stream, replication or relay, failed or was lost                        |
+| `'internal'`         | cosmo's own invariant broke: a bug to report                                           |
+
+A subclass (`NotFoundError`, `DatabaseError`, …) is its own answer, and its
+`reason` is undefined.
+
+```ts
+import { CosmoError } from 'cosmo';
+
+try {
+  await client.post.findMany({ where: { id: 1 } });
+} catch (error) {
+  if (error instanceof CosmoError && error.reason === 'invalid-query') {
+    // a bug in the caller, not an outage: report it, do not retry
+  }
+  throw error;
+}
+```
+
+## Constructing errors in tests
+
+The constructors are public: a test that stands in for cosmo constructs the
+class the code under test catches. Each takes one options object, and the
+message is derived when you leave it out. A `DatabaseError` subclass with a
+SQLSTATE of its own defaults `code`, and `cause` is undefined unless you give it
+one, since there is no driver error behind a test double:
+
+```ts
+const missing = new NotFoundError({ model: 'post', verb: 'update' });
+missing.message; // 'cosmo: post.update matched no row'
+
+const duplicate = new UniqueViolationError({
+  model: 'author',
+  props: ['email'],
+  group: 'email',
+});
+duplicate.code; // '23505'
+
+const deadlock = new ConcurrencyError({ code: '40P01' });
+deadlock.retryable; // true
+```
 
 ## The client's own options
 

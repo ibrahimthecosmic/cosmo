@@ -231,17 +231,16 @@ function aborted(ended: Ended, wire: unknown): unknown {
     : ` (${failure.op.model}.${failure.op.verb}: ${
       (failure.error as Error).name
     })`;
-  return new TransactionAbortedError(
-    `cosmo: this transaction was aborted by an earlier statement${by} — every statement after it fails until the transaction ends; to continue past a failure, catch it inside a \`$savepoint\` (on a manual transaction, \`await client.$transaction()\`)`,
-    {
-      code: '25P02',
-      model: undefined,
-      schema: undefined,
-      table: undefined,
-      constraint: undefined,
-      cause: (failure?.error ?? raised.cause ?? raised) as Error,
-    },
-  );
+  return new TransactionAbortedError({
+    message:
+      `cosmo: this transaction was aborted by an earlier statement${by} — every statement after it fails until the transaction ends; to continue past a failure, catch it inside a \`$savepoint\` (on a manual transaction, \`await client.$transaction()\`)`,
+    code: '25P02',
+    model: undefined,
+    schema: undefined,
+    table: undefined,
+    constraint: undefined,
+    cause: (failure?.error ?? raised.cause ?? raised) as Error,
+  });
 }
 
 /** Why a transaction scope refuses a statement, or undefined while it is
@@ -257,9 +256,11 @@ export function endedAs(ended: Ended | undefined): string | undefined {
 function refuseEnded(core: ClientCore): void {
   const reason = endedAs(core.ended);
   if (reason === undefined) return;
-  throw new CosmoError(
-    `cosmo: this query was created inside a $transaction that has already ${reason} — await it inside the transaction, or build it on the client to run it on its own (specs/transactions.md)`,
-  );
+  throw new CosmoError({
+    reason: 'invalid-state',
+    message:
+      `cosmo: this query was created inside a $transaction that has already ${reason} — await it inside the transaction, or build it on the client to run it on its own (specs/transactions.md)`,
+  });
 }
 
 /** The driver's pending query, as far as streaming needs it. */
@@ -323,7 +324,14 @@ function deadline(
   if (ms === undefined || op.untimed === true) return undefined;
   const controller = new AbortController();
   const timer = setTimeout(
-    () => controller.abort(new QueryTimeoutError(op.model, op.verb, ms)),
+    () =>
+      controller.abort(
+        new QueryTimeoutError({
+          model: op.model,
+          verb: op.verb,
+          timeoutMs: ms,
+        }),
+      ),
     ms,
   );
   (timer as { unref?: () => void }).unref?.();
@@ -515,23 +523,24 @@ function checkError(check: Check, detail: string): Error {
   const owner = check.label.slice(0, check.label.indexOf('.'));
   if (check.kind === 'overlap') {
     const [a, b] = check.ops!;
-    return new CosmoError(
-      `cosmo: \`${a}\` and \`${b}\` both reach ${check.model} ${
+    return new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${a}\` and \`${b}\` both reach ${check.model} ${
         check.key!.join(', ')
       } ${detail}; one statement can apply only one of them — split the call, in a \`$transaction\` if they must commit together`,
-    );
+    });
   }
   // The label is `model.relation` (mutate.ts): the op's owner.
   const verb = check.kind === 'update' ? 'update' : 'connect';
-  return new NotFoundError(
-    `cosmo: \`${verb}\` on ${check.label} matched no row (${
+  return new NotFoundError({
+    message: `cosmo: \`${verb}\` on ${check.label} matched no row (${
       check.hint === undefined
         ? 'missing, or soft-deleted'
         : `missing, soft-deleted, or ${check.hint}`
     })`,
-    owner,
+    model: owner,
     verb,
-  );
+  });
 }
 
 function validateChecks(compiled: CompiledMutation, row: Rec): void {
@@ -566,14 +575,22 @@ function notFoundReason(
     // which is exactly what carries `unique` (mutate.ts) — an absent
     // count reads as NaN here and never enters this branch.
     const named = compiled.unique!.join(', ');
-    return new CosmoError(
-      `cosmo: ${op.model}.${op.verb} addressed ${matched} rows through \`${named}\`, which the metadata artifact records as unique — the database does not (a dropped constraint or index); nothing was written. Re-run \`cosmo pull\` + \`cosmo generate\``,
-    );
+    return new CosmoError({
+      reason: 'invalid-metadata',
+      message:
+        `cosmo: ${op.model}.${op.verb} addressed ${matched} rows through \`${named}\`, which the metadata artifact records as unique — the database does not (a dropped constraint or index); nothing was written. Re-run \`cosmo pull\` + \`cosmo generate\``,
+    });
   }
   // `__present` rides along only when `ifVersion` was given: the row is
   // there, its version is not the expected one
   // (specs/timestamps-versions.md).
-  if (present) return new VersionConflictError(op.model, op.verb, ifVersion!);
+  if (present) {
+    return new VersionConflictError({
+      model: op.model,
+      verb: op.verb,
+      expected: ifVersion!,
+    });
+  }
   return null;
 }
 
@@ -607,11 +624,12 @@ function markerError(
         ifVersion,
       );
       if (reason !== null) return reason;
-      return new NotFoundError(
-        `cosmo: ${op.model}.${op.verb} matched no row (missing, or hidden by soft-delete visibility)`,
-        op.model,
-        op.verb,
-      );
+      return new NotFoundError({
+        message:
+          `cosmo: ${op.model}.${op.verb} matched no row (missing, or hidden by soft-delete visibility)`,
+        model: op.model,
+        verb: op.verb,
+      });
     }
     return checkError(compiled.checks[Number(head)], rest.join(':'));
   };
@@ -705,23 +723,22 @@ export function lostRace(
  * it, so the statement cannot re-run there — the whole transaction can. */
 export function raceError(op: Op, error: Error): Error {
   const unique = error instanceof UniqueViolationError ? error : undefined;
-  return new ConcurrencyError(
-    `cosmo: ${op.model}.${op.verb} lost a race to a concurrent transaction (${
-      unique === undefined
-        ? 'its row changed while the statement waited for it'
-        : `an insert on ${
-          unique.props.map((prop) => `${unique.model}.${prop}`).join(', ')
-        }`
-    }) — retry the transaction`,
-    {
-      code: unique?.code ?? '40001',
-      model: unique?.model ?? op.model,
-      schema: unique?.schema,
-      table: unique?.table,
-      constraint: unique?.constraint,
-      cause: error,
-    },
-  );
+  return new ConcurrencyError({
+    message:
+      `cosmo: ${op.model}.${op.verb} lost a race to a concurrent transaction (${
+        unique === undefined
+          ? 'its row changed while the statement waited for it'
+          : `an insert on ${
+            unique.props.map((prop) => `${unique.model}.${prop}`).join(', ')
+          }`
+      }) — retry the transaction`,
+    code: unique?.code ?? '40001',
+    model: unique?.model ?? op.model,
+    schema: unique?.schema,
+    table: unique?.table,
+    constraint: unique?.constraint,
+    cause: error,
+  });
 }
 
 /** Race retries outside a transaction (B122): the failed attempt rolled
@@ -729,9 +746,10 @@ export function raceError(op: Op, error: Error): Error {
 export const RACE_ATTEMPTS = 3;
 
 export function notFound(model: RuntimeModel, verb: string): never {
-  throw new NotFoundError(
-    `cosmo: ${model.key}.${verb} matched no row (missing, or hidden by soft-delete visibility)`,
-    model.key,
+  throw new NotFoundError({
+    message:
+      `cosmo: ${model.key}.${verb} matched no row (missing, or hidden by soft-delete visibility)`,
+    model: model.key,
     verb,
-  );
+  });
 }

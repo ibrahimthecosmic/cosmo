@@ -232,16 +232,20 @@ function keyOf(key: readonly string[], row: Rec): string {
 export function setupError(error: Error): CosmoError | undefined {
   const { code } = error as { code?: unknown };
   if (code === '55000' && /wal_level/.test(error.message)) {
-    return new CosmoError(
-      `cosmo: live queries cannot stream: the server runs without logical decoding (${error.message}) — set wal_level = logical and restart the server (ALTER SYSTEM SET wal_level = logical; on Amazon RDS / Aurora the parameter group's rds.logical_replication = 1; on Cloud SQL the cloudsql.logical_decoding flag), see docs/deployment.md`,
-      { cause: error },
-    );
+    return new CosmoError({
+      reason: 'server-setup',
+      message:
+        `cosmo: live queries cannot stream: the server runs without logical decoding (${error.message}) — set wal_level = logical and restart the server (ALTER SYSTEM SET wal_level = logical; on Amazon RDS / Aurora the parameter group's rds.logical_replication = 1; on Cloud SQL the cloudsql.logical_decoding flag), see docs/deployment.md`,
+      cause: error,
+    });
   }
   if (code === '42501' && /WAL sender|replication/i.test(error.message)) {
-    return new CosmoError(
-      `cosmo: live queries cannot stream: the database role may not open a replication connection (${error.message}) — grant it (ALTER ROLE <role> REPLICATION), or run a relay that streams for the app (docs/relay.md)`,
-      { cause: error },
-    );
+    return new CosmoError({
+      reason: 'server-setup',
+      message:
+        `cosmo: live queries cannot stream: the database role may not open a replication connection (${error.message}) — grant it (ALTER ROLE <role> REPLICATION), or run a relay that streams for the app (docs/relay.md)`,
+      cause: error,
+    });
   }
   return undefined;
 }
@@ -1009,11 +1013,12 @@ export class LiveEngine {
     for (const key of targets) if (gone.has(key)) still.add(key);
     if (still.size > 0) {
       const { publication } = this.options;
-      throw new CosmoError(
-        `cosmo: publication "${publication}" does not cover ${
+      throw new CosmoError({
+        reason: 'server-setup',
+        message: `cosmo: publication "${publication}" does not cover ${
           [...still].map((key) => `"${key}"`).join(', ')
         } — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) after adding a model`,
-      );
+      });
     }
   }
 
@@ -1077,9 +1082,11 @@ export class LiveEngine {
       where pubname = ${publication}
     `;
     if (rows.length === 0) {
-      throw new CosmoError(
-        `cosmo: publication "${publication}" does not exist in this database — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) once, with sufficient privileges`,
-      );
+      throw new CosmoError({
+        reason: 'server-setup',
+        message:
+          `cosmo: publication "${publication}" does not exist in this database — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) once, with sufficient privileges`,
+      });
     }
     this.tableList = !rows[0].allTables;
     if (this.tableList) {
@@ -1120,7 +1127,10 @@ export class LiveEngine {
    * (specs/client-lifecycle.md): loud and synchronous, at registration. */
   assertOpen(): void {
     if (this.stopped) {
-      throw new CosmoError('cosmo: subscribe on a disconnected client');
+      throw new CosmoError({
+        reason: 'invalid-state',
+        message: 'cosmo: subscribe on a disconnected client',
+      });
     }
   }
 
@@ -1220,11 +1230,12 @@ export class LiveEngine {
     // Nothing can be vouched for while the stream is down: the store empties
     // and admits nothing until it is back (specs/read-cache.md).
     this.readCache?.clear();
-    const wrapped = new CosmoError(
-      message ??
+    const wrapped = new CosmoError({
+      reason: 'live-stream',
+      message: message ??
         `cosmo: ${this.options.transport.kind} lost (${error.message}) — reconnecting; live results lag until the stream is back`,
-      { cause: error },
-    );
+      cause: error,
+    });
     for (const state of this.byId.values()) {
       state.query.transportError(wrapped);
     }

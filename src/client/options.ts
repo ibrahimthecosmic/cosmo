@@ -319,11 +319,12 @@ function checkGroup(prefix: string, record: Rec, spec: Group): void {
     const member = spec.keys.get(key);
     if (member === undefined) {
       const near = nearestName(key, spec.keys.keys());
-      throw new CosmoError(
-        `cosmo: createClient: unknown option '${prefix}${key}'${
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message: `cosmo: createClient: unknown option '${prefix}${key}'${
           near === undefined ? '' : ` (did you mean '${prefix}${near}'?)`
         }`,
-      );
+      });
     }
     const value = record[key];
     if (value === undefined) continue;
@@ -338,20 +339,24 @@ function checkGroup(prefix: string, record: Rec, spec: Group): void {
         ? value as unknown[]
         : [];
       const index = nodes.findIndex((node) => !isNode(node));
-      throw new CosmoError(
-        index === -1
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message: index === -1
           ? `cosmo: createClient: \`${prefix}${key}\` ${miss}, got ${
             arrived(value, connection)
           }`
           : `cosmo: createClient: \`${prefix}${key}[${index}]\` ${NODE}, got ${
             arrived(nodes[index], true)
           }`,
-      );
+      });
     }
     if (connection) {
       const url = urlMiss(member.kind, value, `${prefix}${key}`);
       if (url !== undefined) {
-        throw new CosmoError(`cosmo: createClient: ${url}`);
+        throw new CosmoError({
+          reason: 'invalid-option',
+          message: `cosmo: createClient: ${url}`,
+        });
       }
     }
     // The connection's two other forms are not key sets; every group that
@@ -362,9 +367,10 @@ function checkGroup(prefix: string, record: Rec, spec: Group): void {
   }
   for (const [key, why] of spec.required) {
     if (record[key] === undefined) {
-      throw new CosmoError(
-        `cosmo: createClient: \`${prefix}${key}\` is required${why}`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message: `cosmo: createClient: \`${prefix}${key}\` is required${why}`,
+      });
     }
   }
 }
@@ -373,11 +379,12 @@ function checkGroup(prefix: string, record: Rec, spec: Group): void {
 export function validateClientOptions(options: unknown): void {
   if (!isRecord(options)) {
     // `createClient(process.env.DATABASE_URL)` is the likely string here.
-    throw new CosmoError(
-      `cosmo: createClient: the options must be an object, got ${
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message: `cosmo: createClient: the options must be an object, got ${
         arrived(options, true)
       }`,
-    );
+    });
   }
   checkGroup('', options as Rec, OPTIONS);
 }
