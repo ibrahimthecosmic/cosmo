@@ -9,6 +9,41 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## The matrix before v0.14.0 (found 2026-10-01; landed 2026-10-01)
+
+### B205 — two e2e steps first run on Postgres 13 race their own test, not the server (landed 2026-10-01)
+
+- **What happened:** the `pg-matrix` dispatch before tagging v0.14.0 (run
+  36833604566 on `aaf0394`) passed 14–17 and failed two steps on 13, both from
+  rounds the matrix had never run (its last run predates B176):
+  `process_test.ts` "B180: a second run waits for the lock" read `(pid unknown)`
+  where it expected the holder's pid, and `replicas_test.ts` "the refresh is
+  served by the replica" counted `[0, 0]` live statements where it expected
+  `[0]`. CI on 18 passed the same commit.
+- **Why:** nothing version-specific; 13's runner was the one that lost each
+  race. B180's step released the lock on the first sighting of the waiter's
+  `pg_try_advisory_lock` in `pg_stat_activity`, but `sessionLock` looks the
+  holders up in `pg_locks` only after that first attempt fails. A release in
+  between leaves nobody to name, and `unknown` is the truthful answer
+  (reproduced 1 in 3 locally on 13). The replica step reset its event log once
+  the stream was up, but the first start's floor (B194) marks both
+  registrations, and a commit between their read and the start (an autoanalyze
+  of the seeded tables, say) leaves them uncovered. Their re-read then ran on
+  the replica inside the step, ahead of the insert's refresh.
+- **Landed:** both tests, no `src/` change. `process_test.ts#untilWaiting` waits
+  for a try-lock whose `query_start` is later than the first one seen, a poll
+  that can only come after the lookup. B178's migrate twin and B180 use it
+  (10/10 on 13). `replicas_test.ts` settles the floor before its first step: it
+  waits for both marks, then until every mark not deduped is answered by a
+  refresh or a ride and every issued refresh has reported. The marks land
+  together and their refresh waits out the throttle window, so a 5 ms poll
+  counts them first. Forced with an xid held open across the first read, which
+  keeps the stream down until a commit the read cannot see: the floor then
+  refreshes every time, the settle waits through it (one replica statement and a
+  ride), and the step counts only the insert's refresh. Without the settle, the
+  forced floor merged into the insert's refresh window, so it passed by luck of
+  timing, not by design.
+
 ## A bad network, long uptime, cold start, the editor (assessment 2026-10-01, ninth round; landed 2026-10-01)
 
 B186–B194 emptied the list, so this round ran four lenses at what every earlier
