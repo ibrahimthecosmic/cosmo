@@ -101,7 +101,7 @@ test('wrong input is refused by name', async (t) => {
                 client.user.count({
                   where: { Articles: { some: { slug: undefined } } },
                 }),
-              `\`where.Articles.some.slug\` ${UNDEFINED}`,
+              `cosmo: user: \`where.Articles.some.slug\` (on article) ${UNDEFINED}`,
               'a relation filter',
             );
             await assertThrows(
@@ -130,7 +130,7 @@ test('wrong input is refused by name', async (t) => {
                 client.user.findMany({
                   include: { Comments: { where: { content: undefined } } },
                 }),
-              `\`include.Comments.where.content\` ${UNDEFINED}`,
+              `cosmo: user: \`include.Comments.where.content\` (on comment) ${UNDEFINED}`,
               'a nested read',
             );
           },

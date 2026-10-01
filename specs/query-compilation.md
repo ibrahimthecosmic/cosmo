@@ -182,12 +182,15 @@ one. An `undefined` value anywhere a filter is read — a `where` at any depth,
 its operator objects, logical blocks and their entries, relation filters and
 relation aggregates, `having`, `cursor`, a unique `where`, and the `where` of
 nested reads and writes — is a `CosmoError` naming its path
-(`context.ts#undefinedFilter`). "No constraint" is spelled by leaving the key
-out, or `{}`. The query's own options stay optional
-(`findMany({ where:
-undefined })` is no `where`, as is an include's
-`where: undefined`), and `data` is not a filter: an `undefined` member there
-still means "leave it".
+(`context.ts#undefinedFilter`). The path runs from the query's root, so the root
+model heads the message, and a condition nested in a relation names its own
+model beside it: `post: \`where.Author.email\` (on user) is
+undefined`(B224). "No constraint" is spelled by leaving the key
+out, or`{}`. The query's own options stay optional
+(`findMany({
+where: undefined })`is no`where`, as is an include's`where:
+undefined`), and`data`is not a filter: an`undefined` member there still means
+"leave it".
 
 The statement cache and the live share key both keep an `undefined` member below
 the top level as part of the shape (`cache.ts#walk`, `share.ts#canonical` with

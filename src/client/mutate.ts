@@ -413,7 +413,9 @@ function uniquePredicate(
 ): Fragment {
   const preds: Fragment[] = [];
   for (const [prop, value] of Object.entries(where)) {
-    if (value === undefined) undefinedFilter(scope.model.key, [...at, prop]);
+    if (value === undefined) {
+      undefinedFilter(ctx, scope.model.key, [...at, prop]);
+    }
     preds.push(
       compileFieldCondition(ctx, scope, prop, value, [...at, prop], {
         refused: 'a unique selector names one row by value',

@@ -263,10 +263,14 @@ test('where: logical blocks fold by boolean algebra', () => {
 // It used to drop the condition, so an unset variable widened the filter to
 // every row; `{}` stays the spelling of "no condition".
 test('where: an undefined filter value is refused, at any depth', () => {
+  // The path runs from the root, so the root model heads the message and a
+  // nested condition names its own model beside it (B224).
   const refused = (where: Rec, path: string, owner = 'user') =>
     assertThrowsMessage(
       () => whereSql('user', where),
-      `cosmo: ${owner}: \`${path}\` is undefined — a filter refuses an undefined value`,
+      `cosmo: user: \`${path}\`${
+        owner === 'user' ? '' : ` (on ${owner})`
+      } is undefined — a filter refuses an undefined value`,
       path,
     );
   refused({ name: undefined }, 'where.name');

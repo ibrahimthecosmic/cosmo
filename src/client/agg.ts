@@ -274,7 +274,9 @@ function havingTerm(
   const refs: RefSite = { group: groupRefs(ctx, scope, by) };
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(having)) {
-    if (value === undefined) undefinedFilter(scope.model.key, [...at, key]);
+    if (value === undefined) {
+      undefinedFilter(ctx, scope.model.key, [...at, key]);
+    }
     if (key === 'AND' || key === 'OR') {
       const entries = Array.isArray(value)
         ? value.map((entry, index) => [entry, [...at, key, index]])
@@ -284,7 +286,7 @@ function havingTerm(
         key,
         (entries as [Rec, Path][]).map(([entry, entryAt]) =>
           entry === undefined
-            ? undefinedFilter(scope.model.key, entryAt)
+            ? undefinedFilter(ctx, scope.model.key, entryAt)
             : havingTerm(ctx, scope, entry, entryAt, by)
         ),
       ));
@@ -302,7 +304,7 @@ function havingTerm(
     } else if (isAggBlock(key)) {
       for (const [name, condition] of Object.entries(value as Rec)) {
         if (condition === undefined) {
-          undefinedFilter(scope.model.key, [...at, key, name]);
+          undefinedFilter(ctx, scope.model.key, [...at, key, name]);
         }
         const cell = aggValue(ctx, scope, key, name, 'native');
         terms.push(

@@ -2335,7 +2335,7 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
   const keys = Object.keys(cursor);
   for (const key of keys) {
     if ((cursor as Rec)[key] === undefined) {
-      undefinedFilter(model.key, ['cursor', key]);
+      undefinedFilter(undefined, model.key, ['cursor', key]);
     }
   }
   const pk = model.meta.primaryKey;

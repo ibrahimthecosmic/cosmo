@@ -9,8 +9,11 @@ import { rmSync } from 'node:fs';
 import postgres from 'postgres';
 import {
   createClient,
+  DatabaseError,
   LockTimeoutError,
   QueryCancelledError,
+  TransactionAbortedError,
+  UniqueViolationError,
 } from '../../src/mod.ts';
 import {
   assert,
@@ -758,6 +761,55 @@ test('M3 transactions', async (t) => {
           'cannot adopt an already-dispatched $execute statement',
           'dispatched',
         );
+      });
+
+      await t.step('a statement after a caught failure (B224)', async () => {
+        // A caught failure leaves the transaction aborted: the next
+        // statement is a TransactionAbortedError naming the statement that
+        // aborted it, with that statement's error as its cause.
+        let after: Loose;
+        await assertThrows(
+          () =>
+            client.$transaction(async (tx: Loose) => {
+              await tx.label.create({ data: { name: 'news' } }).catch(
+                () => undefined,
+              );
+              try {
+                await tx.label.count();
+              } catch (error) {
+                after = error;
+                throw error;
+              }
+            }),
+          'this transaction was aborted by an earlier statement (label.create: UniqueViolationError)',
+          'the next statement',
+        );
+        assert(after instanceof TransactionAbortedError, 'the class');
+        assert(after instanceof DatabaseError, 'a DatabaseError');
+        assertSame(after.code, '25P02', 'its SQLSTATE');
+        assert(after.cause instanceof UniqueViolationError, 'the cause');
+        assert(after.message.includes('`$savepoint`'), 'the way out');
+        // A manual transaction says the same, and its way out — a savepoint
+        // rolled back past the failure — keeps the transaction usable; the
+        // next abort names the next failure.
+        const tx = await client.$transaction();
+        const sp = await tx.$savepoint();
+        await tx.label.create({ data: { name: 'news' } }).catch(() => {});
+        await assertThrows(
+          () => tx.label.findMany(),
+          '(label.create: UniqueViolationError)',
+          'manual form',
+        );
+        await sp.rollback();
+        assert(typeof await tx.label.count() === 'number', 'usable again');
+        await tx.label.update({ where: { id: 1 }, data: { name: 'tech' } })
+          .catch(() => {});
+        await assertThrows(
+          () => tx.label.count(),
+          '(label.update: UniqueViolationError)',
+          'the last failure',
+        );
+        await tx.$rollback();
       });
 
       await t.step('retry is the callback form’s alone', async () => {

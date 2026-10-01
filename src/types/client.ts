@@ -1226,12 +1226,13 @@ export type TransactionOptions =
 // callback to re-run, so the other two overloads take TransactionOptions
 // itself and a fresh literal carrying `retry` fails there.
 export type RetryKnob = true | {
-  /** Total attempts including the first; an integer ≥ 1, default 3.
+  /** Total attempts including the first; an integer ≥ 1, default 10.
    * `attempts: 1` spells "no retry". */
   attempts?: number;
   /** Milliseconds before the nth retry, 1-based (`delay(1)` runs before the
-   * first one). Default 0: the transaction this one lost to has already
-   * ended by the time Postgres raises 40001 / 40P01. */
+   * first one). Default a full-jitter backoff,
+   * `random() · min(1000, 10 · 2^n)` (B210): losers that restart together
+   * collide again. */
   delay?: number | ((attempt: number) => number);
   /** Which failures to retry; `attempt` is the 1-based number of the one
    * that just failed. Default: `error instanceof ConcurrencyError`. */

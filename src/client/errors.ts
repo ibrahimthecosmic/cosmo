@@ -339,6 +339,16 @@ export class ReadOnlyError extends DatabaseError {
   override name = 'ReadOnlyError';
 }
 
+/** SQLSTATE 25P02 (B224): a statement inside a transaction that an earlier
+ * statement already aborted. Its `cause` is that earlier statement's error,
+ * which the transaction scope recorded — the one that matters — and the
+ * message names it and the way to carry on past a failure (a savepoint).
+ * The driver's own 25P02 (Postgres's "current transaction is aborted") gave
+ * neither. */
+export class TransactionAbortedError extends DatabaseError {
+  override name = 'TransactionAbortedError';
+}
+
 /** SQLSTATE 55000 on a materialized view created `WITH NO DATA` and never
  * refreshed: the model's own `$refresh()` is the fix, so the message names
  * it (B118). Any other 55000 (object not in prerequisite state) passes

@@ -68,6 +68,12 @@ your own error, or a typed one from a statement inside. There is no
 savepoints are the honest Postgres spelling of what nesting would mean (the
 manual form has them).
 
+Catching a statement's error inside the body does not undo it: Postgres has
+already aborted the transaction, and every later statement fails with
+`TransactionAbortedError`, whose `cause` is the error you caught. To carry on
+past a failure, run the statement inside a savepoint on a manual transaction and
+roll the savepoint back.
+
 ## Isolation, read-only, deferrable
 
 Lowercase SQL spellings, the three levels Postgres actually honors. The options

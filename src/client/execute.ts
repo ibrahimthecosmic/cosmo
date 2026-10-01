@@ -14,6 +14,7 @@ import {
   mapError,
   NotFoundError,
   QueryTimeoutError,
+  TransactionAbortedError,
   UniqueViolationError,
   VersionConflictError,
 } from './errors.ts';
@@ -154,6 +155,12 @@ export async function runStatement<T extends unknown[]>(
   } catch (raised) {
     failed = true;
     error = remap?.(raised) ?? mapError(core.schema, raised, op.model);
+    if (core.ended !== undefined) {
+      error = aborted(core.ended, error);
+      if (!(error instanceof TransactionAbortedError)) {
+        core.ended.failure = { error, op };
+      }
+    }
   } finally {
     timeout?.clear();
   }
@@ -202,6 +209,39 @@ function timing(
 export interface Ended {
   reason?: 'committed' | 'rolled back';
   closing?: boolean;
+  /** The scope's last statement failure (B224): the error that aborted
+   * the transaction, when a later statement meets 25P02. The last, not the
+   * first — after a savepoint rolled back past one failure, the next abort
+   * is the next failure's. */
+  failure?: { error: unknown; op: Op };
+}
+
+/** A 25P02 in cosmo's words (B224): which statement aborted the
+ * transaction, as its cause. A driver retry that failed this way (a stale
+ * cached plan, fork 3.8.3) keeps its own cause, which the retry predicate
+ * reads. */
+function aborted(ended: Ended, wire: unknown): unknown {
+  const raised = wire as Error & { code?: unknown; cause?: unknown };
+  if (raised?.code !== '25P02' || raised.name !== 'PostgresError') {
+    return wire;
+  }
+  const failure = ended.failure;
+  const by = failure === undefined
+    ? ''
+    : ` (${failure.op.model}.${failure.op.verb}: ${
+      (failure.error as Error).name ?? 'Error'
+    })`;
+  return new TransactionAbortedError(
+    `cosmo: this transaction was aborted by an earlier statement${by} — every statement after it fails until the transaction ends; to continue past a failure, catch it inside a \`$savepoint\` (on a manual transaction, \`await client.$transaction()\`)`,
+    {
+      code: '25P02',
+      model: undefined,
+      schema: undefined,
+      table: undefined,
+      constraint: undefined,
+      cause: (failure?.error ?? raised.cause ?? raised) as Error,
+    },
+  );
 }
 
 /** Why a transaction scope refuses a statement, or undefined while it is

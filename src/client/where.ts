@@ -1146,7 +1146,7 @@ function jsonPredicate(
   const { sql } = env.ctx;
   // A document filter nests through here, not through `jsonOpsTerm`.
   filterDepth(env.model, at);
-  if (condition === undefined) undefinedFilter(env.model, at);
+  if (condition === undefined) undefinedFilter(env.ctx, env.model, at);
   if (typeof condition === 'boolean') {
     // A boolean leaf's condition IS the expected value (JsonFilter<'boolean'>).
     return sql`(${jsonExpr} #>> '{}')::boolean = ${
@@ -1198,7 +1198,7 @@ function jsonPredicate(
   // document modes read theirs by name, so an undefined one would be
   // skipped (B132).
   for (const [key, value] of Object.entries(cond)) {
-    if (value === undefined) undefinedFilter(env.model, [...at, key]);
+    if (value === undefined) undefinedFilter(env.ctx, env.model, [...at, key]);
   }
   const json = (op: string) => jsonParam(env.ctx, [...at, op]);
   const preds: Fragment[] = [];
@@ -1320,7 +1320,9 @@ function jsonOpsTerm(
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(cond)) {
     if (key === 'as' && value === undefined) continue;
-    if (value === undefined) undefinedFilter(env.model, [...env.at, key]);
+    if (value === undefined) {
+      undefinedFilter(env.ctx, env.model, [...env.at, key]);
+    }
     if (key === 'as') continue;
     if (key === 'where') {
       terms.push(jsonPredicate(env, jsonExpr, value, as, [...env.at, 'where']));
@@ -1512,7 +1514,9 @@ function opsTerm(
   for (const [key, value] of Object.entries(cond)) {
     // `args` is a CustomSql column's arguments, read by the caller.
     if (key === 'args') continue;
-    if (value === undefined) undefinedFilter(env.model, [...env.at, key]);
+    if (value === undefined) {
+      undefinedFilter(env.ctx, env.model, [...env.at, key]);
+    }
     if (key === 'isNull') {
       // Anything but `true` used to mean "not null", so `isNull: 'yes'`
       // filtered the opposite way (specs/scalars.md: the operator is a
@@ -1549,11 +1553,13 @@ function opsTerm(
           key,
           value,
           (entry, at) =>
-            entry === undefined ? undefinedFilter(env.model, at) : opsTerm(
-              { ...env, at },
-              roster,
-              entry as Record<string, unknown>,
-            ),
+            entry === undefined
+              ? undefinedFilter(env.ctx, env.model, at)
+              : opsTerm(
+                { ...env, at },
+                roster,
+                entry as Record<string, unknown>,
+              ),
         ),
       ));
     } else {
@@ -1994,7 +2000,7 @@ function aggregateRelation(
   const preds: Term[] = [];
   for (const [name, entry] of Object.entries(value)) {
     const entryAt = [...at, name];
-    if (entry === undefined) undefinedFilter(scope.model.key, entryAt);
+    if (entry === undefined) undefinedFilter(ctx, scope.model.key, entryAt);
     const { rows, condition } = splitRows(entry);
     if (comparesNothing(condition)) continue;
     preds.push(aggregateTerm(ctx, scope, relation, rows, entryAt, (target) => {
@@ -2094,7 +2100,7 @@ function relationPredicate(
       )
     ) {
       const innerAt = [...at, key];
-      if (inner === undefined) undefinedFilter(scope.model.key, innerAt);
+      if (inner === undefined) undefinedFilter(ctx, scope.model.key, innerAt);
       if (key === 'some') {
         preds.push(
           existsRelation(ctx, scope, relation, relation.target, inner, innerAt),
@@ -2183,7 +2189,9 @@ function whereTerm(
   filterDepth(scope.model.key, at);
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(where)) {
-    if (value === undefined) undefinedFilter(scope.model.key, [...at, key]);
+    if (value === undefined) {
+      undefinedFilter(ctx, scope.model.key, [...at, key]);
+    }
     if (key === 'AND' || key === 'OR') {
       terms.push(foldLogic(
         ctx,
@@ -2194,7 +2202,7 @@ function whereTerm(
           value,
           (entry, entryAt) =>
             entry === undefined
-              ? undefinedFilter(scope.model.key, entryAt)
+              ? undefinedFilter(ctx, scope.model.key, entryAt)
               : whereTerm(
                 ctx,
                 scope,
