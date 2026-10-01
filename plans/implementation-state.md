@@ -25,7 +25,8 @@ built and released in v0.14.0, and the backlog is empty.
 
 - **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
   `CHANGELOG.md` is the record.
-- **Unreleased on `main`:** nothing.
+- **Unreleased on `main`:** B206 (a unit-test timing margin; nothing a user
+  sees).
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client.
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
@@ -36,9 +37,7 @@ Nothing on a branch; `main` is pushed.
 
 ## Next
 
-1. Drop `probe/round7/`, `probe/round8/` and the `cosmo_probe_r6_*`,
-   `cosmo_probe_r7_*` / `cosmo_probe_r8_*` databases.
-2. Another assessment round, or feature work, when the user picks one.
+Another assessment round, or feature work, when the user picks one.
 
 ## Cutting a release
 
