@@ -37,7 +37,11 @@ Nothing on a branch; `main` is pushed.
 
 ## Next
 
-Another assessment round, or feature work, when the user picks one.
+The tenth assessment round is filed as B208–B224 in `plans/backlog.md`, with
+every decision made (each item's `Decided` line) and a build order in the
+section intro: B208, B209, B212 and B211 first as v0.14.1, then the rest toward
+v0.15.0. Its probes are in `probe/round10/`, with scratch databases
+`cosmo_probe_r10_{evo,sq,prisma}`. Drop both once the round lands.
 
 ## Cutting a release
 
