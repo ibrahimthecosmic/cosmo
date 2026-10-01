@@ -5547,9 +5547,16 @@ try {
     // the error, and it is a CosmoError — nothing failed at the server, so
     // there is no SQLSTATE to read.
     const _differences: readonly SchemaDifference[] = error.differences;
-    // `setting`: a server setting the readers depend on (B140).
-    const _kind: 'relation' | 'column' | 'type' | 'collation' | 'setting' =
-      error.differences[0].kind;
+    // `setting`: a server setting the readers depend on (B140); `enum` and
+    // `nullability`: drift an old build's types would lie about (B215).
+    const _kind:
+      | 'relation'
+      | 'column'
+      | 'type'
+      | 'collation'
+      | 'setting'
+      | 'enum'
+      | 'nullability' = error.differences[0].kind;
     const _model: string = error.differences[0].model;
     const _prop: string | undefined = error.differences[0].prop;
     // @ts-expect-error SchemaMismatchError is not a DatabaseError

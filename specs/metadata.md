@@ -362,10 +362,20 @@ records. Nothing else:
   plain text, where `=` compares under the collation (`subscription-index.md`
   "Canonical keys"). The reverse is not drift: an artifact that calls a column
   nondeterministic only stops pinning it.
-- **Nullability is not compared.** `generate` records a generated `TsVector`
-  column as non-null whatever the catalog says (`extract.ts`, and the catalog
-  says nullable for every generated column not declared `NOT NULL`), so the
-  comparison would report a difference on every schema that has one.
+- **Nullability, in the dangerous direction** (B215): a column the database
+  allows NULL in and the artifact says never holds one is a `nullability`
+  difference — a build from before a `DROP NOT NULL` reads `null` into a field
+  typed without it. The reverse only refuses writes the types still allow, and
+  the server says so (`23502`). Two exceptions: a view's or materialized view's
+  columns, which the catalog always calls nullable, and a `TsVector`, which
+  `generate` records as non-null whatever the generated column allows and no
+  read ever projects.
+- **Enum labels** (B215): for every enum a column decodes through, a label the
+  artifact lists that the database lacks (renamed or dropped: every query naming
+  it fails) and one the database has that the artifact lacks (added: it reads
+  into a union that does not list it) are one `enum` difference, reported
+  against the first column that uses the enum. Label order is not compared. An
+  enum the database lacks is left to the columns' own type differences.
 
 **`pg_catalog`, not `information_schema`.** Both were probed against the test
 server. `information_schema.columns` does not report materialized-view columns

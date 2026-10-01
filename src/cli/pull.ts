@@ -26,6 +26,7 @@ import {
   renderEntryAppendix,
   renderEntryScaffold,
 } from './emit.ts';
+import { customShadows } from './drift.ts';
 import { entryNames } from './naming.ts';
 
 export interface PullOptions {
@@ -141,6 +142,15 @@ export async function pull(options: PullOptions): Promise<void> {
         `${Object.keys(emitted.cache.enums).length} enums → ` +
         `${options.split ? dirname(entryImportPath) : options.basePath}`,
     );
+
+    // A Custom the entry declares over a column the table now has (B214);
+    // `generate` refuses it, and this says so at the pull that found it.
+    if (options.entryPath !== undefined && existsSync(options.entryPath)) {
+      const entryText = readFileSync(options.entryPath, 'utf8');
+      for (const line of customShadows(entryText, emitted.cache)) {
+        options.warn(line);
+      }
+    }
 
     if (options.entryPath === undefined || !options.scaffold) return;
     // i18n shadow tables (`<parent>_i18n`, specs/i18n.md) are not client

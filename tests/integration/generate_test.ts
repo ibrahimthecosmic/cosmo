@@ -163,6 +163,7 @@ test('generate error matrix', async (t) => {
     const header = `import type {
   BelongsTo,
   Custom,
+  CustomSql,
   DeletedAt,
   HasMany,
   HasManyThrough,
@@ -415,6 +416,56 @@ export type Models = { user: ModelEntry<User>; post: ModelEntry<Post> };
       'cosmo: user.Posts: Hidden marks a scalar column',
     );
 
+    // `string & CustomTag` is assignable to the pulled `email: string`, so
+    // tsc takes it; the resolver would shadow the stored column on every
+    // read, and every create would fail on it (B214).
+    await expectError(
+      'a Custom over a real column',
+      `export interface User extends UsersBase {
+  email: Custom<string>;
+}
+export type Models = { user: ModelEntry<User> };
+`,
+      'cosmo: user.email is declared Custom, but public.users has a column email (added since?) — drop the Custom declaration and its resolver, or rename the custom column',
+    );
+
+    await t.step('…and pull says the same when it sees it', async () => {
+      writeFileSync(
+        entry,
+        header + `export interface User extends UsersBase {
+  readonly email: Custom<string>;
+  /** Not a column: fine. */
+  vip: CustomSql<boolean>;
+}
+export interface Post extends PostsBase {
+  title: CustomSql<string>;
+}
+export type Models = { user: ModelEntry<User>; post: ModelEntry<Post> };
+`,
+      );
+      const result = await runCli([
+        'pull',
+        '--url',
+        url,
+        '--base',
+        base,
+        '--entry',
+        entry,
+        '--import',
+        importSource,
+      ]);
+      assert(result.code === 0, `pull failed: ${result.err}`);
+      assertContains(
+        result.err,
+        'cosmo: User.email is declared Custom, but public.users has a column email (added since?)',
+      );
+      assertContains(
+        result.err,
+        'cosmo: Post.title is declared CustomSql, but public.posts has a column title (added since?) — drop the CustomSql declaration and its expression, or rename the custom column',
+      );
+      assert(!result.err.includes('vip'), `vip is no column: ${result.err}`);
+    });
+
     await expectError(
       'column missing from the introspection cache',
       `export interface User extends UsersBase {
@@ -618,7 +669,7 @@ export type Models = { user: ModelEntry<User> };
 }
 export type Models = { user: ModelEntry<User> };
 `,
-      "models.ts(28,18): error TS2430: Interface 'User' incorrectly extends " +
+      "models.ts(29,18): error TS2430: Interface 'User' incorrectly extends " +
         "interface 'UsersBase'.",
     );
 
@@ -642,7 +693,7 @@ export type Models = { user: ModelEntry<User>; post: ModelEntry<Post> };
       'an entry file that does not parse',
       `export type Models = {
 `,
-      "models.ts(29,1): error TS1005: '}' expected.",
+      "models.ts(30,1): error TS1005: '}' expected.",
     );
 
     await t.step(

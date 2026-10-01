@@ -154,6 +154,59 @@ test('verify: the artifact against the database it was generated from', async (t
         );
       });
 
+      await t.step(
+        'enum labels and a loosened NOT NULL are drift too (B215)',
+        async () => {
+          await admin`alter type payment_status rename value 'settled' to 'cleared'`;
+          await admin`alter type payment_status add value 'archived'`;
+          await admin`alter table payments alter column fee drop not null`;
+          const error = await thrown(() => client.$verify());
+          assert(error instanceof SchemaMismatchError, `got ${error}`);
+          const enumDiff = one(
+            error.differences.find((difference: Loose) =>
+              difference.kind === 'enum'
+            ),
+            'an enum difference',
+          );
+          assertSame(
+            [enumDiff.model, enumDiff.prop, enumDiff.relation],
+            ['payment', 'status', 'public.payments'],
+            'the first column that uses it',
+          );
+          assertSame(
+            enumDiff.message,
+            'enum public.payment_status (payment.status): the database has "cleared", "archived", which the artifact lacks; the artifact has "settled", which the database lacks — re-run `cosmo pull` and `cosmo generate`',
+            'both directions, named',
+          );
+          const loose = one(
+            error.differences.find((difference: Loose) =>
+              difference.kind === 'nullability'
+            ),
+            'a nullability difference',
+          );
+          assertSame(
+            [loose.prop, loose.expected, loose.actual],
+            ['fee', 'not null', 'nullable'],
+            'the loosened column',
+          );
+          // The old build's query naming the renamed label is drift, not
+          // bad data; a label nobody ever had is still the caller's.
+          const renamed = await thrown(() =>
+            client.payment.count({ where: { status: 'settled' } })
+          );
+          assertSame(renamed.name, 'SchemaDriftError', `got ${renamed}`);
+          assertSame(
+            renamed.message,
+            'cosmo: the database\'s enum payment_status has no value "settled", which the metadata artifact lists — the schema changed under this client; re-run `cosmo pull` + `cosmo generate`',
+            'the drift message',
+          );
+          const bogus = await thrown(() =>
+            client.$execute`select 'bogus'::payment_status`
+          );
+          assertSame(bogus.name, 'PostgresError', '$execute is not mapped');
+        },
+      );
+
       await client.$disconnect();
       await sql.end();
       await admin.end();

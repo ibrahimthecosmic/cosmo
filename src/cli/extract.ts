@@ -14,6 +14,7 @@ import type {
 } from '../types/metadata.ts';
 import type { CacheColumn, CacheModel, PullCache } from './cache.ts';
 import { CliError } from './config.ts';
+import { customShadowLine } from './drift.ts';
 
 export interface ExtractResult {
   models: Record<string, ModelMeta>;
@@ -439,6 +440,21 @@ class Extractor {
       ? 'sql'
       : undefined;
     if (custom !== undefined) {
+      // A real column under the same name (B214): the resolver's value
+      // would shadow it on every read, and a NOT NULL one would fail every
+      // create on a column cosmo refuses to write. Its default would have
+      // made it Auto, which tsc catches; without one nothing did.
+      const real = handle.cacheModel.columns[name];
+      if (real !== undefined) {
+        throw new CliError(
+          customShadowLine(
+            `${handle.key}.${name}`,
+            custom,
+            handle.cacheModel,
+            real.column,
+          ),
+        );
+      }
       return {
         meta: {
           column: name,

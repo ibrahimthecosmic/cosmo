@@ -454,6 +454,40 @@ function schemaDrift(
   );
 }
 
+const INVALID_ENUM = /^invalid input value for enum (.+): "(.*)"$/s;
+
+/** `22P02` on an enum label the artifact lists (B215): a label renamed or
+ * dropped since `cosmo generate`, so every query an old build makes with it
+ * fails as bad data. It is drift — the label was right when the artifact
+ * was written. A label the artifact does not list either is the caller's
+ * own bad value, a DataError as before. The server names the type as
+ * `format_type` spells it: bare, quoted, or schema-qualified. */
+function enumDrift(
+  schema: RuntimeSchema,
+  wire: Error & Wire,
+  info: DatabaseErrorInfo,
+): SchemaDriftError | undefined {
+  const match = INVALID_ENUM.exec(wire.message);
+  if (match === null) return undefined;
+  const [, named, label] = match;
+  for (const meta of Object.values(schema.metadata.enums)) {
+    if (meta.kind !== 'enum' || !meta.members.includes(label)) continue;
+    const quoted = `"${meta.pgName.replaceAll('"', '""')}"`;
+    const spellings = [meta.pgName, quoted].flatMap((name) => [
+      name,
+      `${meta.schema}.${name}`,
+      `"${meta.schema}".${name}`,
+    ]);
+    if (!spellings.includes(named)) continue;
+    return new SchemaDriftError(
+      `cosmo: the database's enum ${named} has no value "${label}", which the metadata artifact lists — ${DRIFT_HINT}`,
+      info,
+      {},
+    );
+  }
+  return undefined;
+}
+
 function propsOf(model: RuntimeModel, columns: readonly string[]): string[] {
   const props: string[] = [];
   for (const column of columns) {
@@ -707,6 +741,10 @@ export function mapError(
         info,
       );
     default:
+      if (code === '22P02') {
+        const drift = enumDrift(schema, wire, info);
+        if (drift !== undefined) return drift;
+      }
       if (code.startsWith('22')) {
         return new DataError(
           `cosmo: invalid data for Postgres — ${wire.message} (SQLSTATE ${code})`,

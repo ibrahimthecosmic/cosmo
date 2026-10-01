@@ -1398,8 +1398,19 @@ export type SchemaDifference = {
    * plain text (specs/subscription-index.md "Canonical keys"). `setting`: a
    * server setting cosmo's readers depend on has a value they cannot read
    * (`bytea_output`, `extra_float_digits`; docs/deployment.md) — `column`
-   * names the setting. */
-  kind: 'relation' | 'column' | 'type' | 'collation' | 'setting';
+   * names the setting. `enum` (B215): the labels of an enum a column
+   * decodes through differ — `expected` / `actual` list both sides, and
+   * `prop` / `column` name the first column that uses it. `nullability`
+   * (B215): the database allows NULL in a column the artifact says never
+   * holds one (`'not null'` expected, `'nullable'` actual). */
+  kind:
+    | 'relation'
+    | 'column'
+    | 'type'
+    | 'collation'
+    | 'setting'
+    | 'enum'
+    | 'nullability';
   /** The model key whose declaration this is; empty on a `setting`. */
   model: string;
   /** `schema.table` the artifact declares it on — the i18n shadow table for

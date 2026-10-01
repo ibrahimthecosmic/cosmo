@@ -84,7 +84,7 @@ CosmoError                       every deliberate cosmo failure (unchanged)
       ├── QueryCancelledError    57014   the server stopped the statement
       ├── LockTimeoutError       55P03   a lock wait gave up
       ├── ReadOnlyError          25006   the server refused a write (B150)
-      ├── SchemaDriftError       42703 | 42P01   prop?, column?, relation?
+      ├── SchemaDriftError       42703 | 42P01 | 22P02 (enum)  prop?, column?, relation?
       ├── ViewNotPopulatedError  55000   a materialized view never refreshed (B118)
       └── DataError              22xxx (data exception class)
 ```
@@ -138,7 +138,11 @@ Field rules:
   writes compile to a CTE chain under a `SELECT`; the cosmo message says what
   was refused, and the server's rides in `cause` (B150).
 - `SchemaDriftError` (`42703`, `42P01`) is the artifact naming something the
-  database does not have. The server names an alias
+  database does not have. So is a `22P02` "invalid input value for enum" whose
+  label the artifact's enum lists (B215): renamed or dropped since `generate`,
+  so an old build's every query naming it fails; the message names the enum and
+  the label. A label the artifact does not list either is the caller's own bad
+  value and stays a `DataError`. The server names an alias
   (`column t0.body does not
   exist`), which tells a user nothing, so the
   mapping resolves it through the artifact instead: `column` / `relation` carry
