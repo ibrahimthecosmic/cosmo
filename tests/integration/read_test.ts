@@ -298,6 +298,11 @@ test('M2 read path', async (t) => {
               [{ iEndsWith: 'EXAMPLE.COM' }, undefined],
               [{ iContains: '%' }, 0],
               [{ iContains: '_' }, 0],
+              // Equality, case-insensitive and escaped (B217).
+              [{ iEq: 'ALICE@EXAMPLE.COM' }, 1],
+              [{ iEq: 'alice' }, 0],
+              [{ iEq: 'ALICE@EXAMPL_.COM' }, 0],
+              [{ iEq: '%' }, 0],
             ] as const
           ) {
             const rows = await one(() =>

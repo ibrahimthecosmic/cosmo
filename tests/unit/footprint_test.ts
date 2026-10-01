@@ -151,6 +151,7 @@ test('extractEquality: non-extractable conjuncts are ignored, not fatal', () => 
   const predicates = extractEquality(model('user'), {
     id: 7,
     name: { contains: 'a' }, // not an equality
+    email: { iEq: 'A@B' }, // case-insensitive: 'a@b' matches too (B217)
     posts: { some: {} }, // relation predicate
     OR: [{ age: 1 }], // logical block
     profile: { eq: { a: 1 } }, // no canonical form

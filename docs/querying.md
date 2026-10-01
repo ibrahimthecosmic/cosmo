@@ -122,17 +122,18 @@ when their `where` matches nothing ([errors](errors.md)).
 
 Every scalar column takes an operator object. The families that matter here:
 
-| Family          | Operators                                                                                                                                                                                            |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| String          | `eq`, `neq`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte` (collation order), `contains`, `startsWith`, `endsWith`, `iContains`, `iStartsWith`, `iEndsWith`, `like`, `iLike`, `similarTo`, `length`, `isNull` |
-| Number / Date   | `eq`, `neq`, `in`, `notIn`, `lt`, `lte`, `gt`, `gte`, `isNull`                                                                                                                                       |
-| `ScalarList<T>` | `eq`, `neq`, `lt`/`lte`/`gt`/`gte` (array order), `contains`, `containedBy`, `overlap`, `length`, `isNull`                                                                                           |
-| `Json<Shape>`   | `as` (which shape to read the value as) plus a `where` typed from that shape; see below                                                                                                              |
+| Family          | Operators                                                                                                                                                                                                   |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| String          | `eq`, `neq`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte` (collation order), `contains`, `startsWith`, `endsWith`, `iEq`, `iContains`, `iStartsWith`, `iEndsWith`, `like`, `iLike`, `similarTo`, `length`, `isNull` |
+| Number / Date   | `eq`, `neq`, `in`, `notIn`, `lt`, `lte`, `gt`, `gte`, `isNull`                                                                                                                                              |
+| `ScalarList<T>` | `eq`, `neq`, `lt`/`lte`/`gt`/`gte` (array order), `contains`, `containedBy`, `overlap`, `length`, `isNull`                                                                                                  |
+| `Json<Shape>`   | `as` (which shape to read the value as) plus a `where` typed from that shape; see below                                                                                                                     |
 
 `contains`, `startsWith` and `endsWith` — and their case-insensitive forms
 `iContains`, `iStartsWith` and `iEndsWith` — match the text you give them: a
-`%`, `_` or `\` in it is a character, so request text can go straight in.
-`like`, `iLike` and `similarTo` take _patterns_, where `%` and `_` are
+`%`, `_` or `\` in it is a character, so request text can go straight in. So
+does `iEq`, case-insensitive equality: `email: { iEq: input }` is the login
+lookup. `like`, `iLike` and `similarTo` take _patterns_, where `%` and `_` are
 wildcards; never hand them request text, or a search for `%` matches every row:
 
 ```ts

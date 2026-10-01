@@ -428,6 +428,12 @@ void client.user.findMany({
 void client.user.findMany({
   where: { OR: [{ name: 'a' }, { name: { startsWith: 'b' } }] },
 });
+// Case-insensitive equality (B217): text, or a column reference.
+void client.user.findMany({ where: { name: { iEq: 'ALICE' } } });
+void client.user.findMany({
+  // @ts-expect-error iEq takes text
+  where: { name: { iEq: 5 } },
+});
 
 // ---------------- §4 — count takes no pagination -----------------------
 

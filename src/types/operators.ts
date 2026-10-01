@@ -46,6 +46,10 @@ export interface StringOperators<
   contains?: string | R['value'];
   startsWith?: string | R['value'];
   endsWith?: string | R['value'];
+  /** Case-insensitive equality: `ilike` over the escaped value, so `%` and
+   * `_` are characters — the safe port of Prisma's `equals` + `mode:
+   * 'insensitive'`. `NOT: { iEq }` is its negation. */
+  iEq?: string | R['value'];
   /** The same three, case-insensitive (`ilike` over the escaped value). */
   iContains?: string | R['value'];
   iStartsWith?: string | R['value'];

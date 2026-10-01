@@ -160,6 +160,19 @@ test('where: LIKE metacharacters are escaped in contains/startsWith/endsWith onl
     [],
     'against a column',
   );
+  // Case-insensitive equality (B217): escaped, no wildcard around it.
+  assertSql(
+    whereSql('user', { name: { iEq: '50%_x' } }),
+    '"t0"."name" ilike $1',
+    ['50\\%\\_x'],
+    'iEq escapes',
+  );
+  assertSql(
+    whereSql('user', { name: { iEq: { $ref: 'email' } } }),
+    'lower("t0"."name") = lower("t0"."email")',
+    [],
+    'iEq against a column',
+  );
 });
 
 test('where: string length delegates to the numeric roster', () => {

@@ -282,6 +282,7 @@ function likeEscape(value: string): string {
 const likeContains = (value: unknown) => `%${likeEscape(value as string)}%`;
 const likeStartsWith = (value: unknown) => `${likeEscape(value as string)}%`;
 const likeEndsWith = (value: unknown) => `%${likeEscape(value as string)}`;
+const likeExact = (value: unknown) => likeEscape(value as string);
 
 // ---------------------- shared builders ----------------------
 
@@ -496,6 +497,16 @@ const stringOps: Roster = {
   // The same three, case-insensitive (B166): `ilike` over the escaped
   // value, so a `%` or `_` from a request is a character, not a wildcard —
   // the escaping Prisma's `mode: 'insensitive'` has and raw `iLike` lacks.
+  // Case-insensitive equality (B217): the same `ilike` over the escaped
+  // value with no wildcard around it, so the collation and the case folding
+  // are `iContains`'s own — and an input of `%` matches only `%`.
+  iEq: textOp(
+    (env, operand) => env.ctx.sql`lower(${env.expr}) = lower(${operand})`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} ilike ${
+        param(env.ctx, at, value, { transform: likeExact })
+      }`,
+  ),
   iContains: textOp(
     (env, operand) =>
       env.ctx.sql`strpos(lower(${env.expr}), lower(${operand})) > 0`,
@@ -1079,6 +1090,7 @@ function inferJsonMode(cond: Record<string, unknown>): JsonMode {
       'contains',
       'startsWith',
       'endsWith',
+      'iEq',
       'iContains',
       'iStartsWith',
       'iEndsWith',
