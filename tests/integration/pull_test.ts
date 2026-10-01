@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import postgres from 'postgres';
 import {
   assert,
   assertContains,
@@ -388,5 +389,125 @@ test('pull: what it is asked to read, and where it writes (B72)', async (t) => {
         rmSync(dir, { recursive: true });
       },
     );
+  });
+});
+
+test('pull: what a migration took away since the last pull (B219)', async (t) => {
+  const sql = `
+    CREATE TABLE users (id serial PRIMARY KEY);
+    CREATE TABLE posts (
+      id serial PRIMARY KEY,
+      author_id integer NOT NULL REFERENCES users (id),
+      body text NOT NULL,
+      title text NOT NULL
+    );
+    CREATE TABLE post_tags (id serial PRIMARY KEY, post_id integer);
+    CREATE TABLE comments (id serial PRIMARY KEY, note text);
+  `;
+  await withDatabase('pull_vanished', sql, async (url) => {
+    const dir = makeProjectDir();
+    const importSource = importSourceFor(dir);
+    const base = join(dir, 'models.base.ts');
+    const entry = join(dir, 'models.ts');
+    const metadata = join(dir, 'cosmo.metadata.ts');
+    const flags = [
+      '--url',
+      url,
+      '--base',
+      base,
+      '--entry',
+      entry,
+      '--import',
+      importSource,
+    ];
+    const first = await runCli(['pull', ...flags, '--no-scaffold']);
+    assert(first.code === 0, `pull failed: ${first.err}`);
+    writeFileSync(
+      entry,
+      `import type { Hidden, ModelEntry } from '${importSource}';
+import type {
+  CommentsBase,
+  PostsBase,
+  PostTagsBase,
+  UsersBase,
+} from './models.base.ts';
+export interface User extends UsersBase {}
+export interface Post extends PostsBase {
+  body: Hidden<string>;
+}
+export interface PostTag extends PostTagsBase {}
+export interface Comment extends CommentsBase {}
+export type Models = {
+  user: ModelEntry<User>;
+  post: ModelEntry<Post>;
+  postTag: ModelEntry<PostTag>;
+  comment: ModelEntry<Comment>;
+};
+`,
+    );
+    const admin = postgres(url, { prepare: false, onnotice: () => {} });
+    await admin.unsafe(`
+      ALTER TABLE posts RENAME COLUMN body TO content;
+      ALTER TABLE posts ADD COLUMN editor_id integer REFERENCES users (id);
+      DROP TABLE post_tags;
+      ALTER TABLE comments RENAME TO post_comments;
+    `);
+    await admin.end();
+    const again = await runCli(['pull', ...flags, '--no-scaffold']);
+    assert(again.code === 0, `re-pull failed: ${again.err}`);
+
+    await t.step('pull names what is gone, and the likely rename', () => {
+      assertContains(
+        again.err,
+        "cosmo pull: public.posts.body is gone since the last pull (dropped or renamed); public.posts.content is new, of the same type (renamed?) — the entry's Post.body now names no column",
+      );
+      assertContains(
+        again.err,
+        "cosmo pull: public.post_tags is gone since the last pull (dropped or renamed) — the entry's PostTag extends PostTagsBase, which pull no longer emits",
+      );
+      // Two tables gone and one new: no guess which one it was.
+      assert(
+        !again.err.includes('post_comments is new'),
+        `guessed a rename among two: ${again.err}`,
+      );
+      assertContains(
+        again.err,
+        "cosmo pull: public.comments is gone since the last pull (dropped or renamed) — the entry's Comment extends CommentsBase, which pull no longer emits",
+      );
+    });
+
+    await t.step('a renamed relation says how to keep its name', () => {
+      assertContains(
+        again.err,
+        "cosmo pull: relation UsersBase.Posts is now UsersBase.PostsViaAuthor (table public.users) — rename it on the entry model and wherever a query names it, or keep the old name with one line in the entry model: `Posts: HasMany<PostsBase, 'Author'>;`",
+      );
+    });
+
+    await t.step('generate says what the cache shows', async () => {
+      const run = () => runCli(['generate', ...flags, '--metadata', metadata]);
+      let result = await run();
+      assert(result.code === 1, `generate passed: ${result.out}`);
+      assertContains(
+        result.err,
+        "cosmo: Models entry 'postTag': PostTag extends PostTagsBase, which pull no longer emits — its table is not in the database (dropped or renamed); remove the entry and its Models line, or point it at the renamed table's base (pull emitted PostCommentsBase, which no entry extends)",
+      );
+      // With the dangling models gone, the renamed column is next.
+      writeFileSync(
+        entry,
+        readFileSync(entry, 'utf8')
+          .replace('export interface PostTag extends PostTagsBase {}\n', '')
+          .replace('export interface Comment extends CommentsBase {}\n', '')
+          .replace('  postTag: ModelEntry<PostTag>;\n', '')
+          .replace('  comment: ModelEntry<Comment>;\n', '')
+          .replace(/  CommentsBase,\n|  PostTagsBase,\n/g, ''),
+      );
+      result = await run();
+      assert(result.code === 1, `generate passed: ${result.out}`);
+      assertContains(
+        result.err,
+        'cosmo: post.body names no column of public.posts — the database has none, so `cosmo pull` will not add one. If the column was renamed, rename the override (public.posts has content, title, which the entry does not override); otherwise remove it, or declare it Custom/CustomSql',
+      );
+    });
+    rmSync(dir, { recursive: true });
   });
 });

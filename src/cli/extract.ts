@@ -471,9 +471,23 @@ class Extractor {
     const cached = handle.cacheModel.columns[name] ??
       i18n?.shadowColumns[name];
     if (cached === undefined) {
+      // Said as what the cache shows (B219): after a migration renamed the
+      // column the entry overrides, the override is a property of its own,
+      // and the pull that just ran cannot bring the old name back.
+      const { schema, table } = handle.cacheModel;
+      const family = this.carrierDecode(nonNull);
+      const own = new Set(this.ownProps(handle.symbol));
+      const candidates = Object.entries(handle.cacheModel.columns)
+        .filter(([prop, column]) => !own.has(prop) && column.decode === family)
+        .map(([, column]) => column.column);
       throw new CliError(
-        `cosmo: ${handle.key}.${name} is not in the introspection cache — ` +
-          `re-run \`cosmo pull\`, or declare it Custom/CustomSql`,
+        `cosmo: ${handle.key}.${name} names no column of ${schema}.${table} — the database has none, so \`cosmo pull\` will not add one. If the column was renamed, rename the override${
+          candidates.length === 0
+            ? ''
+            : ` (${schema}.${table} has ${
+              candidates.slice(0, 3).join(', ')
+            }, which the entry does not override)`
+        }; otherwise remove it, or declare it Custom/CustomSql`,
       );
     }
     // The family is pull's; an Opaque column's carrier (however the entry
@@ -966,10 +980,58 @@ class Extractor {
         `cosmo: Models entry '${key}' extends ${narrowed.helper}<${narrowed.base}, …> — an entry extends its pulled base whole; ${narrowed.helper} of a pulled column or relation is not supported. To name a relation differently, keep the pulled one and declare yours beside it (\`Labels: HasManyThrough<…>\`, docs/schema-workflow.md)`,
       );
     }
+    // A base the heritage clause names that pull no longer emits (B219):
+    // its table was dropped or renamed, and the pull that just ran says
+    // which. "Re-run pull" changed nothing.
+    const gone = this.missingBase(symbol);
+    if (gone !== undefined) {
+      const unclaimed = Object.keys(this.cache.models).filter((base) =>
+        !new RegExp(`\\b${base}\\b`).test(
+          symbol.declarations![0].getSourceFile().text,
+        )
+      );
+      throw new CliError(
+        `cosmo: Models entry '${key}': ${symbol.getName()} extends ${gone}, which pull no longer emits — its table is not in the database (dropped or renamed); remove the entry and its Models line${
+          unclaimed.length === 0
+            ? ''
+            : `, or point it at the renamed table's base (pull emitted ${
+              unclaimed.slice(0, 3).join(', ')
+            }, which no entry extends)`
+        }`,
+      );
+    }
     throw new CliError(
       `cosmo: Models entry '${key}' does not extend a pulled base ` +
         `interface — re-run \`cosmo pull\` or fix the entry file`,
     );
+  }
+
+  /** The property names an entry interface declares itself. */
+  private ownProps(symbol: ts.Symbol): string[] {
+    return (symbol.declarations ?? []).filter(ts.isInterfaceDeclaration)
+      .flatMap((declaration) =>
+        declaration.members.map((member) => member.name?.getText() ?? '')
+      );
+  }
+
+  /** An `XBase` the interface's heritage clause names that the cache does
+   * not have. */
+  private missingBase(symbol: ts.Symbol): string | undefined {
+    for (
+      const declaration of symbol.declarations!.filter(
+        ts.isInterfaceDeclaration,
+      )
+    ) {
+      for (const clause of declaration.heritageClauses ?? []) {
+        for (const type of clause.types) {
+          const name = type.expression.getText().replace(/^.*\./, '');
+          if (name.endsWith('Base') && this.cache.models[name] === undefined) {
+            return name;
+          }
+        }
+      }
+    }
+    return undefined;
   }
 
   /** An `Omit<XBase, …>` / `Pick<XBase, …>` in the interface's own

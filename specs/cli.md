@@ -398,6 +398,20 @@ one file on macOS and Windows).
    a pulled base is named as such (B165): an entry extends its base whole, and
    the message names the recipe for another relation name (a second relation
    beside the pulled one) instead of "does not extend a pulled base interface".
+   After a migration (B219) the two stale-entry refusals say what the cache
+   shows rather than "re-run pull", which has just run: an entry extending an
+   `XBase` pull no longer emits names it, says its table is gone (dropped or
+   renamed), and lists the bases pull emitted that no entry extends; an override
+   naming no column of its table says the database has none and lists the
+   table's columns of the same family the entry does not override (the renamed
+   one, usually). `pull` itself, holding the previous cache, prints each table
+   and column gone since the last pull, a likely rename beside it (the one table
+   gone from a schema and the one new in it; a column gone and the one new of
+   the same type on its table), and the entry members left naming them
+   (`src/cli/drift.ts#vanished`). A relation pull renamed is reported with the
+   one entry line that keeps the old name
+   (`Posts: HasMany<PostsBase,
+   'Author'>;`).
 5. Report on stderr every pulled base no `Models` entry registers (i18n shadow
    tables aside), with the registered relations that point at it — the artifact
    leaves them out, and a relation into an unregistered table compiled and read

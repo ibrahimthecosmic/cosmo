@@ -468,12 +468,13 @@ export type Models = { user: ModelEntry<User>; post: ModelEntry<Post> };
 
     await expectError(
       'column missing from the introspection cache',
+      // No boolean column for a rename to have come from: no candidates.
       `export interface User extends UsersBase {
-  extra: string;
+  extra: boolean;
 }
 export type Models = { user: ModelEntry<User> };
 `,
-      'cosmo: user.extra is not in the introspection cache',
+      'cosmo: user.extra names no column of public.users — the database has none, so `cosmo pull` will not add one. If the column was renamed, rename the override; otherwise remove it, or declare it Custom/CustomSql',
     );
 
     await expectError(

@@ -26,7 +26,7 @@ import {
   renderEntryAppendix,
   renderEntryScaffold,
 } from './emit.ts';
-import { customShadows } from './drift.ts';
+import { customShadows, keepLine, vanished } from './drift.ts';
 import { entryNames } from './naming.ts';
 
 export interface PullOptions {
@@ -135,7 +135,17 @@ export async function pull(options: PullOptions): Promise<void> {
       entryImportPath = options.basePath;
       cachePath = options.basePath.replace(/\.ts$/, '.meta.json');
     }
-    reportRenames(cachePath, emitted.cache, options.warn);
+    const entryText = options.entryPath !== undefined &&
+        existsSync(options.entryPath)
+      ? readFileSync(options.entryPath, 'utf8')
+      : undefined;
+    reportChanges(
+      cachePath,
+      emitted.cache,
+      emitted.base,
+      entryText,
+      options.warn,
+    );
     writeFileSync(cachePath, renderCache(emitted.cache));
     options.log(
       `cosmo pull: ${emitted.models.length} models, ` +
@@ -145,8 +155,7 @@ export async function pull(options: PullOptions): Promise<void> {
 
     // A Custom the entry declares over a column the table now has (B214);
     // `generate` refuses it, and this says so at the pull that found it.
-    if (options.entryPath !== undefined && existsSync(options.entryPath)) {
-      const entryText = readFileSync(options.entryPath, 'utf8');
+    if (entryText !== undefined) {
       for (const line of customShadows(entryText, emitted.cache)) {
         options.warn(line);
       }
@@ -180,14 +189,14 @@ export async function pull(options: PullOptions): Promise<void> {
       options.log(`cosmo pull: scaffolded entry file → ${options.entryPath}`);
       return;
     }
-    const entryText = readFileSync(options.entryPath, 'utf8');
+    const current = readFileSync(options.entryPath, 'utf8');
     const missing = scaffoldModels.filter((name) =>
-      !new RegExp(`extends\\s+${name}Base\\b`).test(entryText)
+      !new RegExp(`extends\\s+${name}Base\\b`).test(current)
     );
     if (missing.length === 0) return;
     writeFileSync(
       options.entryPath,
-      entryText +
+      current +
         renderEntryAppendix(missing, emitted.kinds, importFrom, names),
     );
     options.log(
@@ -247,12 +256,16 @@ function checkSchemas(
   }
 }
 
-/** Name each relation the previous pull emitted under another property. A
- * previous cache that cannot be read (absent, from a newer cosmo, edited by
- * hand) has nothing to compare, and pull goes on without the note. */
-function reportRenames(
+/** What changed since the previous pull, against its cache: each relation
+ * now emitted under another property, and the tables and columns that are
+ * gone (B219). A previous cache that cannot be read (absent, from a newer
+ * cosmo, edited by hand) has nothing to compare, and pull goes on without
+ * the notes. */
+function reportChanges(
   cachePath: string,
   next: PullCache,
+  baseText: string,
+  entryText: string | undefined,
   warn: (line: string) => void,
 ): void {
   let previous: PullCache;
@@ -266,12 +279,18 @@ function reportRenames(
     // model that extends it may be called anything (`User` over
     // `UsersBase`), so the note cannot name it (B137).
     const { schema, table } = next.models[`${model}Base`];
+    const keep = keepLine(baseText, `${model}Base`, to, from);
     warn(
       `cosmo pull: relation ${model}Base.${from} is now ${model}Base.${to} ` +
         `(table ${schema}.${table}) — rename it on the entry model and ` +
-        `wherever a query names it`,
+        `wherever a query names it${
+          keep === undefined
+            ? ''
+            : `, or keep the old name with one line in the entry model: \`${keep}\``
+        }`,
     );
   }
+  for (const line of vanished(previous, next, entryText)) warn(line);
 }
 
 /** `./models.base.ts`-style specifier from the entry file to the base. */
