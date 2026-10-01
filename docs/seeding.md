@@ -184,6 +184,6 @@ and recorded in the ledger — right for a lookup table that is part of the
 schema, wrong for development fixtures you want to redo. Seeds are the second
 kind.
 
-Failures are ordinary. A seed that throws exits 1 with its error, the rows it
+Failures are ordinary. A seed that throws exits 4 with its error, the rows it
 already wrote stay written (no implicit transaction), and the pool closes on the
 way out either way.

@@ -270,7 +270,7 @@ test('subscription-setup', async (t) => {
             '--publication',
             'live_queries',
           ]);
-          assert(result.code === 1, 'no metadata is an error');
+          assert(result.code === 4, 'no metadata is an error');
           assertContains(result.err, 'no metadata artifact configured');
           assertContains(result.err, '--all-tables');
           assert(
@@ -453,7 +453,7 @@ test('subscription-setup', async (t) => {
             '--metadata',
             path,
           ]);
-          assert(result.code === 1, `${path} is an error`);
+          assert(result.code === 4, `${path} is an error`);
           assertContains(result.err, message);
         }
         assert(
@@ -911,7 +911,7 @@ test('subscription-setup', async (t) => {
               '--drop-slot',
               'cosmo_e2e_busy',
             ]);
-            assert(result.code === 1, 'active slot is an error');
+            assert(result.code === 4, 'active slot is an error');
             assertContains(
               result.err,
               'replication slot "cosmo_e2e_busy" is active (pid ',

@@ -137,7 +137,7 @@ test('seed: the bare function form, positional path and flags', async (t) => {
     // A seed that throws: the failure is the command's exit code, and the
     // pool still closes — Deno's resource sanitizer fails this step if it
     // does not.
-    await t.step('a seed that throws: exit 1, the error reported', async () => {
+    await t.step('a seed that throws: exit 4, the error reported', async () => {
       writeFileSync(
         join(dir, 'boom.ts'),
         `export default async () => {
@@ -153,7 +153,7 @@ test('seed: the bare function form, positional path and flags', async (t) => {
         '--metadata',
         metadataPath,
       ], { cwd: dir });
-      assert(result.code === 1, 'a throwing seed exits 1');
+      assert(result.code === 4, 'a throwing seed exits 4');
       assertContains(result.err, 'seed exploded');
     });
   });
@@ -173,14 +173,14 @@ test('seed: what it refuses', async (t) => {
     await t.step('no seed module configured', async () => {
       writeConfig(dir, { url, metadata: 'cosmo.metadata.ts' });
       const result = await runCli(['seed'], { cwd: dir });
-      assert(result.code === 1, 'exit 1');
+      assert(result.code === 2, 'exit 2');
       assertContains(result.err, 'no seed module');
     });
 
     await t.step('no metadata artifact configured', async () => {
       writeConfig(dir, { url, seed: 'gadgets.seed.ts' });
       const result = await runCli(['seed'], { cwd: dir });
-      assert(result.code === 1, 'exit 1');
+      assert(result.code === 2, 'exit 2');
       assertContains(result.err, 'no metadata artifact');
     });
 
@@ -193,7 +193,7 @@ test('seed: what it refuses', async (t) => {
         '--metadata',
         metadataPath,
       ], { cwd: dir });
-      assert(result.code === 1, 'exit 1');
+      assert(result.code === 4, 'exit 4');
       assertContains(result.err, 'cosmo seed: cannot load ');
     });
 
@@ -215,7 +215,7 @@ test('seed: what it refuses', async (t) => {
           '--metadata',
           metadataPath,
         ], { cwd: dir });
-        assert(result.code === 1, 'exit 1');
+        assert(result.code === 4, 'exit 4');
         assertContains(result.err, 'must default-export a function');
       });
     }
@@ -231,7 +231,7 @@ test('seed: what it refuses', async (t) => {
         '--metadata',
         path,
       ], { cwd: dir });
-      assert(result.code === 1, 'exit 1');
+      assert(result.code === 4, 'exit 4');
       assertContains(result.err, 'does not export a cosmo metadata artifact');
     });
   });

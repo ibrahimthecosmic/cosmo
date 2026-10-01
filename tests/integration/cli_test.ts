@@ -2,7 +2,7 @@
 // the ad-hoc stdout modes, and one real subprocess run for the `isMain`
 // entry block (in-process runs cover everything else for coverage).
 import { denoExecutable, isDeno, spawnCapture, test } from '../runtime.ts';
-import { readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
 import { join } from 'node:path';
 import {
@@ -31,24 +31,67 @@ test('cli: -h with a command also prints usage', async () => {
   assertContains(result.out, 'Usage:');
 });
 
-test('cli: no arguments prints usage and exits 1', async () => {
+test('cli: no arguments prints usage and exits 2', async () => {
   const result = await runCli([]);
-  assert(result.code === 1, 'no-args exit code');
-  assertContains(result.out, 'Usage:');
+  assert(result.code === 2, 'no-args exit code');
+  // A usage error: the help goes to stderr, stdout stays clean.
+  assertContains(result.err, 'Usage:');
+  assert(result.out === '', `nothing on stdout: ${result.out}`);
 });
 
-test('cli: unknown command errors with usage', async () => {
+// One line naming the nearest command or flag, not node's parseArgs text and
+// the whole help (B230).
+test('cli: an unknown command is one line, with the nearest one', async () => {
   const result = await runCli(['frobnicate']);
-  assert(result.code === 1, 'unknown-command exit code');
-  assertContains(result.err, "unknown command 'frobnicate'");
-  assertContains(result.err, 'Usage:');
+  assert(result.code === 2, 'unknown-command exit code');
+  assertContains(
+    result.err,
+    "cosmo: unknown command 'frobnicate' — `cosmo --help` lists the commands",
+  );
+  assert(!result.err.includes('Usage:'), `no help: ${result.err}`);
+  const near = await runCli(['genrate']);
+  assert(near.code === 2, 'near-miss exit code');
+  assertContains(
+    near.err,
+    "unknown command 'genrate' (did you mean 'generate'?)",
+  );
 });
 
-test('cli: unknown flag errors with usage', async () => {
+test('cli: an unknown option is one line, with the nearest one', async () => {
   const result = await runCli(['pull', '--frobnicate']);
-  assert(result.code === 1, 'bad-flag exit code');
-  assertContains(result.err, 'cosmo: ');
-  assertContains(result.err, 'Usage:');
+  assert(result.code === 2, 'bad-flag exit code');
+  assertContains(
+    result.err,
+    'cosmo: unknown option --frobnicate — `cosmo --help` lists every option',
+  );
+  assert(!result.err.includes('Usage:'), `no help: ${result.err}`);
+  assert(!result.err.includes("'--'"), `no parseArgs advice: ${result.err}`);
+  const near = await runCli(['--verison']);
+  assertContains(
+    near.err,
+    'unknown option --verison (did you mean --version?)',
+  );
+  const short = await runCli(['pull', '-x']);
+  assert(short.code === 2, 'short-flag exit code');
+  assertContains(short.err, 'cosmo: unknown option -x');
+  const missing = await runCli(['pull', '--url']);
+  assert(missing.code === 2, 'missing-value exit code');
+  assertContains(missing.err, "Option '--url <value>' argument missing");
+  assertContains(missing.err, '`cosmo --help` lists every option');
+});
+
+test('cli: --version and -v print the package version', async () => {
+  const { version } = JSON.parse(
+    readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+  ) as { version: string };
+  for (const flag of ['--version', '-v']) {
+    const result = await runCli([flag]);
+    assert(result.code === 0, `${flag} exit code`);
+    assert(result.out === version, `${flag}: ${result.out}`);
+  }
+  // Beside a command it still only prints the version.
+  const beside = await runCli(['pull', '--version']);
+  assert(beside.code === 0 && beside.out === version, beside.out);
 });
 
 test('cli: pull with no URL anywhere errors', async () => {
@@ -57,7 +100,7 @@ test('cli: pull with no URL anywhere errors', async () => {
     cwd: dir,
     env: { DATABASE_URL: undefined },
   });
-  assert(result.code === 1, 'no-url exit code');
+  assert(result.code === 2, 'no-url exit code');
   assertContains(result.err, 'no connection URL');
   rmSync(dir, { recursive: true });
 });
@@ -68,7 +111,7 @@ test('cli: unreachable URL is reported as a plain error', async () => {
     '--url',
     'postgres://postgres:postgres@127.0.0.1:9/nowhere?connect_timeout=2',
   ]);
-  assert(result.code === 1, 'bad-url exit code');
+  assert(result.code === 3, 'bad-url exit code');
   // It read `cosmo: Error: connect ECONNREFUSED …` — a class name, which
   // reads like a crash inside cosmo (backlog B72).
   assertContains(result.err, 'cosmo pull: cannot connect to the database: ');
@@ -80,7 +123,7 @@ test('cli: the database and the network are read as their message and code', asy
     // A refused login: the server's own words and its SQLSTATE.
     const wrong = url.replace(/\/\/([^:/@]+):[^@]*@/, '//$1:wrong-password@');
     const login = await runCli(['pull', '--url', wrong]);
-    assert(login.code === 1, 'exit code');
+    assert(login.code === 3, 'exit code');
     assertContains(
       login.err,
       'cosmo pull: cannot connect to the database: password authentication failed for user',
@@ -97,7 +140,7 @@ test('cli: the database and the network are read as their message and code', asy
       '--replica-identity-full',
       'no_such_table',
     ]);
-    assert(missing.code === 1, 'exit code');
+    assert(missing.code === 4, 'exit code');
     assertContains(
       missing.err,
       'cosmo subscription-setup: relation "no_such_table" does not exist (42P01)',
@@ -114,7 +157,7 @@ test('cli: the database and the network are read as their message and code', asy
       '--base',
       join(dir, 'a-file', 'db', 'models.base.ts'),
     ]);
-    assert(blocked.code === 1, 'exit code');
+    assert(blocked.code === 4, 'exit code');
     assertContains(blocked.err, 'cosmo pull: ENOTDIR');
     assert(
       blocked.err.indexOf('ENOTDIR') === blocked.err.lastIndexOf('ENOTDIR'),
@@ -214,7 +257,7 @@ test('cli: subprocess entry (isMain + exit code)', async () => {
   assertContains(ok.stdout, 'Usage:');
 
   const bad = await run(['frobnicate']);
-  assert(bad.code === 1, 'subprocess unknown command should exit 1');
+  assert(bad.code === 2, 'subprocess unknown command should exit 2');
   assertContains(bad.stderr, "unknown command 'frobnicate'");
 });
 
@@ -255,7 +298,7 @@ test('cli: a flag the command does not read is refused, naming whose it is', asy
   ];
   for (const [args, message] of cases) {
     const result = await runCli(args);
-    assert(result.code === 1, `exit code for ${args.join(' ')}`);
+    assert(result.code === 2, `exit code for ${args.join(' ')}`);
     assertContains(result.err, message);
   }
   // `--url` and `--config` are every command's: generate opens no
@@ -280,7 +323,7 @@ test('cli: a single-value flag given twice is refused, and nothing else repeated
     '--url',
     'postgres://b:second@127.0.0.1:9/b',
   ]);
-  assert(twice.code === 1, 'exit code');
+  assert(twice.code === 2, 'exit code');
   // The second used to replace the first in silence.
   assertContains(twice.err, 'cosmo pull: --url given twice — pass it once');
   assert(!twice.err.includes('first'), 'the URLs are not repeated');
@@ -330,14 +373,14 @@ test('cli: a positional the command does not take is refused', async () => {
   ];
   for (const [args, message] of cases) {
     const result = await runCli(args);
-    assert(result.code === 1, `exit code for ${args.join(' ')}`);
+    assert(result.code === 2, `exit code for ${args.join(' ')}`);
     assertContains(result.err, message);
   }
 });
 
 test('cli: --publication is a name the replication stream can read', async () => {
   const result = await runCli(['subscription-setup', '--publication', 'MyPub']);
-  assert(result.code === 1, 'exit code');
+  assert(result.code === 2, 'exit code');
   assertContains(
     result.err,
     'cosmo: --publication "MyPub" is not a name the replication stream can read: use lowercase letters, digits and underscores, 1–63 characters',
@@ -359,14 +402,14 @@ test('cli: subscription-setup refuses two requests it can answer only one of', a
   ];
   for (const [flags, fragment] of cases) {
     const result = await runCli(['subscription-setup', ...flags]);
-    assert(result.code === 1, `exit code for ${flags.join(' ')}`);
+    assert(result.code === 2, `exit code for ${flags.join(' ')}`);
     assertContains(
       result.err,
       `cosmo subscription-setup: --drop-slot drops the slot and does nothing else, so ${fragment} — run them separately`,
     );
   }
   const both = await runCli(['subscription-setup', '--narrow', '--all-tables']);
-  assert(both.code === 1, 'exit code');
+  assert(both.code === 2, 'exit code');
   assertContains(
     both.err,
     'cosmo subscription-setup: --narrow and --all-tables ask for opposite publications',

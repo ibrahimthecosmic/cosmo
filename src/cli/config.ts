@@ -132,6 +132,13 @@ const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
 /** A config error is a user error: reported, exit 1, no stack trace. */
 export class CliError extends Error {}
 
+/** The command line or the configuration cannot be used as given — an
+ * unknown or repeated flag, a bad flag value, a cosmo.json that does not
+ * parse, a path or URL that is not configured. Exit 2, where a command that
+ * ran and failed is 4 (specs/cli.md "Exit codes", B230): a script can tell
+ * "fix the invocation" from "the run went wrong". */
+export class UsageError extends CliError {}
+
 function readIfExists(path: string): string | undefined {
   try {
     return readFileSync(path, 'utf8');
@@ -145,14 +152,14 @@ function parseConfig(text: string, path: string): CosmoConfig {
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    throw new CliError(`cosmo: invalid JSON in ${path}: ${String(error)}`);
+    throw new UsageError(`cosmo: invalid JSON in ${path}: ${String(error)}`);
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new CliError(`cosmo: ${path} must contain a JSON object`);
+    throw new UsageError(`cosmo: ${path} must contain a JSON object`);
   }
   const config = parsed as Record<string, unknown>;
   const bad = (key: string): never => {
-    throw new CliError(`cosmo: ${path}: invalid value for "${key}"`);
+    throw new UsageError(`cosmo: ${path}: invalid value for "${key}"`);
   };
   const closed = (block: string, record: Record<string, unknown>): void => {
     const known = KEYS.get(block)!;
@@ -160,7 +167,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
     for (const key of Object.keys(record)) {
       if (known.includes(key)) continue;
       const near = nearestName(key, known);
-      throw new CliError(
+      throw new UsageError(
         `cosmo: ${path}: unknown key "${prefix}${key}"${
           near === undefined ? '' : ` (did you mean "${prefix}${near}"?)`
         }`,
@@ -185,7 +192,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
   if (
     config.publication !== undefined && !isPublicationName(config.publication)
   ) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo: ${path}: publication ${
         JSON.stringify(config.publication)
       } ${PUBLICATION_RULE}`,
@@ -268,7 +275,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
     if (r.token !== undefined) {
       if (typeof r.token !== 'string') bad('relay.token');
       if (!(r.token as string).startsWith('env:')) {
-        throw new CliError(
+        throw new UsageError(
           `cosmo: ${path}: relay.token must be an env: reference — credentials never live in the config file`,
         );
       }
@@ -321,7 +328,7 @@ export function loadConfig(
     const path = resolve(cwd, configPath);
     const text = readIfExists(path);
     if (text === undefined) {
-      throw new CliError(`cosmo: config not found: ${path}`);
+      throw new UsageError(`cosmo: config not found: ${path}`);
     }
     return { config: parseConfig(text, path), dir: dirname(path) };
   }
@@ -358,7 +365,7 @@ export function connectionUrl(
       const name = config.url.slice(4);
       url = getEnv(name);
       if (url === undefined) {
-        throw new CliError(
+        throw new UsageError(
           `cosmo: config url points at env:${name}, which is not set`,
         );
       }
@@ -372,16 +379,16 @@ export function connectionUrl(
     source = '$DATABASE_URL';
   }
   if (url === undefined) {
-    throw new CliError(
+    throw new UsageError(
       'cosmo: no connection URL (pass --url, set cosmo.json url, or set DATABASE_URL)',
     );
   }
   if (url === '') {
-    throw new CliError(`cosmo: the connection URL from ${source} is empty`);
+    throw new UsageError(`cosmo: the connection URL from ${source} is empty`);
   }
   const miss = connectionUrlMiss(url);
   if (miss !== undefined) {
-    throw new CliError(`cosmo: the connection URL from ${source} ${miss}`);
+    throw new UsageError(`cosmo: the connection URL from ${source} ${miss}`);
   }
   return url;
 }
@@ -392,7 +399,7 @@ export function resolveEnvRef(value: string, what: string): string {
   const name = value.slice(4);
   const resolved = getEnv(name);
   if (resolved === undefined) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo: ${what} points at env:${name}, which is not set`,
     );
   }

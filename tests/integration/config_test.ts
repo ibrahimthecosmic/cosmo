@@ -89,7 +89,7 @@ test('config: --config pointing nowhere errors', async () => {
   const result = await runCli(['pull', '--config', 'missing.json'], {
     cwd: dir,
   });
-  assert(result.code === 1, 'missing config exit code');
+  assert(result.code === 2, 'missing config exit code');
   assertContains(result.err, 'cosmo: config not found:');
   rmSync(dir, { recursive: true });
 });
@@ -98,7 +98,7 @@ test('config: invalid JSON errors', async () => {
   const dir = makeProjectDir();
   writeConfig(dir, '{ not json');
   const result = await runCli(['pull'], { cwd: dir });
-  assert(result.code === 1, 'invalid json exit code');
+  assert(result.code === 2, 'invalid json exit code');
   assertContains(result.err, 'invalid JSON in');
   rmSync(dir, { recursive: true });
 });
@@ -108,7 +108,7 @@ test('config: non-object JSON errors', async () => {
   for (const bad of ['[1, 2]', '"url"', 'null']) {
     writeConfig(dir, bad);
     const result = await runCli(['pull'], { cwd: dir });
-    assert(result.code === 1, `non-object exit code for ${bad}`);
+    assert(result.code === 2, `non-object exit code for ${bad}`);
     assertContains(result.err, 'must contain a JSON object');
   }
   rmSync(dir, { recursive: true });
@@ -152,7 +152,7 @@ test('config: wrongly-typed keys error by name', async () => {
   for (const [config, needle] of cases) {
     writeConfig(dir, config);
     const result = await runCli(['pull'], { cwd: dir });
-    assert(result.code === 1, `exit code for ${JSON.stringify(config)}`);
+    assert(result.code === 2, `exit code for ${JSON.stringify(config)}`);
     assertContains(result.err, `invalid value for ${needle}`);
   }
   rmSync(dir, { recursive: true });
@@ -192,7 +192,7 @@ test('config: an unknown key is named at any depth, with the nearest one (B72)',
   for (const [config, needle] of cases) {
     const path = writeConfig(dir, config);
     const result = await runCli(['pull'], { cwd: dir });
-    assert(result.code === 1, `exit code for ${JSON.stringify(config)}`);
+    assert(result.code === 2, `exit code for ${JSON.stringify(config)}`);
     assertContains(result.err, `cosmo: ${path}: ${needle}`);
   }
   assert(readdirSync(dir).length === 1, 'nothing but the config written');
@@ -206,7 +206,7 @@ test('config: a publication is a name the replication stream can read (B72)', as
   for (const publication of ['MyPub', 'a,b', "it's", 'p'.repeat(64), '']) {
     const path = writeConfig(dir, { publication });
     const result = await runCli(['subscription-setup'], { cwd: dir });
-    assert(result.code === 1, `exit code for ${JSON.stringify(publication)}`);
+    assert(result.code === 2, `exit code for ${JSON.stringify(publication)}`);
     assertContains(
       result.err,
       `cosmo: ${path}: publication ${
@@ -233,7 +233,7 @@ test('config: env: URL indirection', async () => {
       cwd: dir,
       env: { COSMO_TEST_URL_INDIR: undefined, DATABASE_URL: url },
     });
-    assert(result.code === 1, 'unset env indirection exit code');
+    assert(result.code === 2, 'unset env indirection exit code');
     assertContains(
       result.err,
       'config url points at env:COSMO_TEST_URL_INDIR, which is not set',

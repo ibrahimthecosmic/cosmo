@@ -11,7 +11,7 @@ import {
   relationRenames,
   renderCache,
 } from './cache.ts';
-import { CliError } from './config.ts';
+import { UsageError } from './config.ts';
 import {
   introspectCasts,
   introspectExtensions,
@@ -235,12 +235,12 @@ function checkPaths(options: PullOptions): void {
   const { basePath, entryPath } = options;
   if (basePath === undefined || options.split) return;
   if (!basePath.endsWith('.ts')) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo pull: the base file must be a .ts module — its introspection cache is written beside it as <name>.meta.json — got ${basePath}`,
     );
   }
   if (entryPath !== undefined && resolve(basePath) === resolve(entryPath)) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo pull: the base file and the entry file are both ${basePath} — pull overwrites the base, and the entry is yours`,
     );
   }
@@ -259,12 +259,12 @@ function checkSchemas(
   for (const name of requested) {
     if (user.includes(name)) continue;
     if (present.some((schema) => schema.name === name)) {
-      throw new CliError(
+      throw new UsageError(
         `cosmo pull: --schema ${name} is one of Postgres's own schemas — pull reads user schemas only`,
       );
     }
     const near = nearestName(name, user);
-    throw new CliError(
+    throw new UsageError(
       `cosmo pull: --schema ${name} names no schema in this database — ${
         near === undefined
           ? `it has ${user.join(', ')}`

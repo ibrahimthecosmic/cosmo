@@ -689,19 +689,19 @@ test('B22 relay', async (t) => {
           cwd: dir,
           env,
         });
-        assert(literal.code === 1, 'a literal token is refused');
+        assert(literal.code === 2, 'a literal token is refused');
         assertContains(literal.err, 'never the secret itself');
         const bytes = await runCli(['relay', '--replay-bytes', 'x'], {
           cwd: dir,
           env,
         });
-        assert(bytes.code === 1, 'a bad byte count is refused');
+        assert(bytes.code === 2, 'a bad byte count is refused');
         assertContains(bytes.err, '--replay-bytes must be a positive integer');
         const unset = await runCli(['relay'], {
           cwd: dir,
           env: { ...env, COSMO_RELAY_TOKEN: undefined },
         });
-        assert(unset.code === 1, 'an unset token variable is refused');
+        assert(unset.code === 2, 'an unset token variable is refused');
         assertContains(
           unset.err,
           'relay.token points at env:COSMO_RELAY_TOKEN',
@@ -714,7 +714,7 @@ test('B22 relay', async (t) => {
           ['relay', '--config', join(dir, 'literal.json')],
           { cwd: dir, env },
         );
-        assert(inFile.code === 1, 'a literal token in the file is refused');
+        assert(inFile.code === 2, 'a literal token in the file is refused');
         assertContains(inFile.err, 'credentials never live in the config file');
 
         // No config at all: every default, and the loopback-only no-auth
@@ -728,14 +728,14 @@ test('B22 relay', async (t) => {
           '--insecure-no-auth',
           '--temporary',
         ]);
-        assert(bare.code === 1, 'stops at the missing publication');
+        assert(bare.code === 4, 'stops at the missing publication');
         assertContains(bare.err, 'publication "nope" does not exist');
         // The config's values, up to the same check.
         const fromConfig = await runCli(['relay', '--publication', 'nope'], {
           cwd: dir,
           env,
         });
-        assert(fromConfig.code === 1, 'config values, same stop');
+        assert(fromConfig.code === 4, 'config values, same stop');
         assertContains(fromConfig.err, 'publication "nope" does not exist');
 
         // The command proper: every flag overriding the file, started, then

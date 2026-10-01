@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, relative, resolve } from 'node:path';
 import type { CosmoMetadata } from '../types/metadata.ts';
 import { parseCache, type PullCache } from './cache.ts';
-import { CliError } from './config.ts';
+import { CliError, UsageError } from './config.ts';
 import { extractModels } from './extract.ts';
 import { renderClassesModule } from './classes.ts';
 import { ENTRY_IMPORTS, renderImport } from './emit.ts';
@@ -39,7 +39,7 @@ export interface GenerateOptions {
 
 export function generate(options: GenerateOptions): number {
   if (options.basePath === undefined) {
-    throw new CliError(
+    throw new UsageError(
       'cosmo: generate needs the base path to find the introspection cache ' +
         '(pass --base or set models.base in cosmo.json)',
     );
@@ -50,7 +50,7 @@ export function generate(options: GenerateOptions): number {
 
   const cache = loadCache(options.basePath);
   if (!existsSync(entryPath)) {
-    throw new CliError(`cosmo: entry file not found: ${entryPath}`);
+    throw new UsageError(`cosmo: entry file not found: ${entryPath}`);
   }
   const { models, enums, docs, unregistered } = extractModels(
     entryPath,
@@ -78,7 +78,7 @@ export function generate(options: GenerateOptions): number {
 
   if (options.metadataPath === undefined) {
     if (options.check) {
-      throw new CliError(
+      throw new UsageError(
         'cosmo: --check needs a metadata path (pass --metadata or set ' +
           'metadata in cosmo.json)',
       );
@@ -207,14 +207,14 @@ function refuseBadOutputs(
   for (const [flag, given] of outputs) {
     const path = resolve(given);
     if (path === entryPath || path === basePath) {
-      throw new CliError(
+      throw new UsageError(
         `cosmo generate: ${flag} ${given} is the ` +
           `${path === entryPath ? 'entry' : 'base'} file — generate would ` +
           'overwrite the models it reads (specs/cli.md)',
       );
     }
     if (!/\.[cm]?ts$/.test(path)) {
-      throw new CliError(
+      throw new UsageError(
         `cosmo generate: ${flag} ${given} is not a TypeScript module — both ` +
           'outputs are `.ts`, and the artifact writes its data beside its ' +
           'module as `.json` (specs/cli.md)',
@@ -224,7 +224,7 @@ function refuseBadOutputs(
   if (
     outputs.length === 2 && resolve(outputs[0][1]) === resolve(outputs[1][1])
   ) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo generate: --metadata and --classes are the same file ` +
         `(${options.metadataPath}) — the second write would erase the first`,
     );
@@ -238,7 +238,7 @@ function refuseBadOutputs(
     data !== undefined &&
     [cachePathFor(basePath, false), cachePathFor(basePath, true)].includes(data)
   ) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo generate: --metadata ${options.metadataPath} would write its ` +
         `data to ${data}, the introspection cache generate reads`,
     );

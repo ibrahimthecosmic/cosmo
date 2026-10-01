@@ -299,6 +299,20 @@ cosmo migrate                 # apply (a deploy step)
 cosmo generate --check        # the artifact matches the models
 ```
 
+Only a check's finding exits 1. A usage or `cosmo.json` mistake exits 2, a
+database that cannot be reached exits 3, and a command that ran and failed
+exits 4, so a script can branch on what happened
+([specs/cli.md "Exit codes"](../specs/cli.md)):
+
+```sh
+cosmo migrate status
+case $? in
+  0) echo "up to date" ;;
+  1) cosmo migrate ;;           # pending files: apply them
+  *) exit 1 ;;                  # the check itself could not run
+esac
+```
+
 `status` and `--dry-run` both run the full file validation, so a broken
 migration file fails a pull request before it reaches a database.
 

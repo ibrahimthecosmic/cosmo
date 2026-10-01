@@ -190,7 +190,7 @@ import type {
 } from './models.base.ts';
 `;
     /** Write an entry variant and run generate against it, expecting the
-     * given error fragment on stderr with exit 1. */
+     * given error fragment on stderr with exit 4. */
     async function expectError(
       name: string,
       body: string,
@@ -208,7 +208,7 @@ import type {
           importSource,
         ]);
         assert(
-          result.code === 1,
+          result.code === 4,
           `expected failure, got ${result.code}: ${result.out}\n${result.err}`,
         );
         assertContains(result.err, fragment);
@@ -998,7 +998,7 @@ export type Models = { user: ModelEntry<User> };
         '--base',
         base,
       ]);
-      assert(result.code === 1, 'unloadable entry exit code');
+      assert(result.code === 4, 'unloadable entry exit code');
       assertContains(result.err, 'cosmo: cannot load entry file');
     });
 
@@ -1010,13 +1010,13 @@ export type Models = { user: ModelEntry<User> };
         '--base',
         base,
       ]);
-      assert(result.code === 1, 'missing entry exit code');
+      assert(result.code === 2, 'missing entry exit code');
       assertContains(result.err, 'cosmo: entry file not found:');
     });
 
     await t.step('generate without --entry', async () => {
       const result = await runCli(['generate', '--base', base], { cwd: dir });
-      assert(result.code === 1, 'no-entry exit code');
+      assert(result.code === 2, 'no-entry exit code');
       assertContains(result.err, 'cosmo: no entry file');
     });
 
@@ -1030,7 +1030,7 @@ export type Models = { user: ModelEntry<User> };
       const result = await runCli(['generate', '--entry', entry], {
         cwd: dir,
       });
-      assert(result.code === 1, 'no-base exit code');
+      assert(result.code === 2, 'no-base exit code');
       assertContains(result.err, 'cosmo: generate needs the base path');
     });
 
@@ -1045,7 +1045,7 @@ export type Models = { user: ModelEntry<User> };
         importSource,
         '--check',
       ]);
-      assert(result.code === 1, 'check-no-metadata exit code');
+      assert(result.code === 2, 'check-no-metadata exit code');
       assertContains(result.err, 'cosmo: --check needs a metadata path');
     });
 
@@ -1060,7 +1060,7 @@ export type Models = { user: ModelEntry<User> };
         '--base',
         orphanBase,
       ]);
-      assert(result.code === 1, 'missing cache exit code');
+      assert(result.code === 4, 'missing cache exit code');
       assertContains(result.err, 'cosmo: no introspection cache next to');
       rmSync(orphanDir, { recursive: true });
     });
@@ -1080,7 +1080,7 @@ export type Models = { user: ModelEntry<User> };
         '--base',
         orphanBase,
       ]);
-      assert(result.code === 1, 'bad cacheVersion exit code');
+      assert(result.code === 4, 'bad cacheVersion exit code');
       assertContains(
         result.err,
         'cosmo: unsupported introspection cache version',
@@ -1090,7 +1090,7 @@ export type Models = { user: ModelEntry<User> };
 
     // Output paths (backlog B71): both outputs are overwritten without being
     // read, so one that names an input destroys it — and reports success.
-    /** Run generate with extra flags, expecting exit 1 and `fragment`. */
+    /** Run generate with extra flags, expecting exit 2 and `fragment`. */
     async function expectPathError(
       name: string,
       flags: string[],
@@ -1108,7 +1108,7 @@ export type Models = { user: ModelEntry<User> };
           ...flags,
         ]);
         assert(
-          result.code === 1,
+          result.code === 2,
           `expected failure, got ${result.code}: ${result.out}\n${result.err}`,
         );
         assertContains(result.err, fragment);

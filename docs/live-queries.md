@@ -288,7 +288,7 @@ pnpm exec cosmo subscription-setup --replica-identity-full comments \
 
 `--tenant-key` builds its index with `CREATE UNIQUE INDEX CONCURRENTLY`, so the
 table keeps taking writes while it builds. A build that fails is dropped and
-reported, the other tables go on, and the command exits 1; a re-run retries it.
+reported, the other tables go on, and the command exits 4; a re-run retries it.
 Two `subscription-setup` runs at once (one per replica at boot, say) take turns
 instead of failing: the second waits for the first, then finds nothing to do.
 

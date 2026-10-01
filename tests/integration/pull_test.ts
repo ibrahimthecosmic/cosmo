@@ -291,7 +291,7 @@ test('pull: what it is asked to read, and where it writes (B72)', async (t) => {
         // A schema the database lacks pulled nothing and reported `0 models`
         // at exit 0, over the base file it had just emptied.
         let result = await runCli(['pull', '--url', url, '--schema', 'nope']);
-        assert(result.code === 1, 'exit code');
+        assert(result.code === 2, 'exit code');
         assertContains(
           result.err,
           'cosmo pull: --schema nope names no schema in this database — it has empty_one, pgboss, public',
@@ -347,7 +347,7 @@ test('pull: what it is asked to read, and where it writes (B72)', async (t) => {
           '--base',
           join(dir, 'models.base'),
         ]);
-        assert(result.code === 1, 'exit code');
+        assert(result.code === 2, 'exit code');
         assertContains(
           result.err,
           'cosmo pull: the base file must be a .ts module — its introspection cache is written beside it as <name>.meta.json',
@@ -364,7 +364,7 @@ test('pull: what it is asked to read, and where it writes (B72)', async (t) => {
           '--entry',
           entry,
         ]);
-        assert(result.code === 1, 'exit code');
+        assert(result.code === 2, 'exit code');
         assertContains(
           result.err,
           `cosmo pull: the base file and the entry file are both ${entry} — pull overwrites the base, and the entry is yours`,
@@ -486,7 +486,7 @@ export type Models = {
     await t.step('generate says what the cache shows', async () => {
       const run = () => runCli(['generate', ...flags, '--metadata', metadata]);
       let result = await run();
-      assert(result.code === 1, `generate passed: ${result.out}`);
+      assert(result.code === 4, `generate passed: ${result.out}`);
       assertContains(
         result.err,
         "cosmo: Models entry 'postTag': PostTag extends PostTagsBase, which pull no longer emits — its table is not in the database (dropped or renamed); remove the entry and its Models line, or point it at the renamed table's base (pull emitted PostCommentsBase, which no entry extends)",
@@ -515,7 +515,7 @@ export type Models = {
           .replace(/ {2}CommentsBase,\n| {2}PostTagsBase,\n/g, ''),
       );
       result = await run();
-      assert(result.code === 1, `generate passed: ${result.out}`);
+      assert(result.code === 4, `generate passed: ${result.out}`);
       assertContains(
         result.err,
         'cosmo: post.body names no column of public.posts — the database has none, so `cosmo pull` will not add one. If the column was renamed, rename the override (public.posts has content, title, which the entry does not override); otherwise remove it, or declare it Custom/CustomSql',
