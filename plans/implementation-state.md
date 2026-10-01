@@ -21,7 +21,8 @@ complete and pinned by `tests/type-tests.ts`). Since then the work has been the
 backlog: feature items through B103, then assessment rounds (B104–B192), each
 filing its findings as one backlog section and building them in one pass. The
 eighth round (B186–B192) is built, and so are B193 and B194, which building it
-found. The backlog is empty.
+found. The ninth round (a bad network, long uptime, cold start, the editor) is
+filed as B195–B204 and awaits the user's decisions.
 
 - **Latest release:** v0.13.0 (2026-09-29). `CHANGELOG.md` is the record.
 - **Unreleased on `main`:** B151 (load-sensitive tests), B152–B168 (the fifth
@@ -38,10 +39,12 @@ Nothing on a branch. `main` is not pushed. It carries B176–B194 on fork v3.8.8
 
 ## Next
 
-1. Push `main` and cut **v0.14.0** (the ritual below), then drop
-   `probe/round7/`, `probe/round8/` and the `cosmo_probe_r7_*` /
+1. The user decides B195–B204's open contracts and build order; then they are
+   built in one pass. Drop `probe/round9/` and the `cosmo_probe_r9_*`
+   databases once they land.
+2. Push `main` and cut **v0.14.0** (the ritual below) when the user says so,
+   then drop `probe/round7/`, `probe/round8/` and the `cosmo_probe_r7_*` /
    `cosmo_probe_r8_*` databases.
-2. With the backlog empty, the next assessment round refills it.
 
 ## Cutting a release
 
