@@ -311,6 +311,25 @@ final confirm position first, so an orderly restart resumes every app. A crash
 within one watermark interval of a keepalive advance can still leave an app's
 `since` behind the slot's confirmed point — that app resets once.
 
+**Heartbeat.** _Built (B197)._ Neither side used to notice a link that stopped
+delivering without closing — a partition, a NAT dropping state: the app's live
+results went stale with no `error`, and the relay kept the connection, its
+backlog and its watches. Both now watch for silence:
+
+- The relay writes a `position` frame (the head) to a connection that has been
+  sent nothing for `heartbeatMs` (default 5000), whatever it watches, and
+  `ready` announces the interval as `heartbeat`. A busy connection carries no
+  extra frames: every frame restarts its clock.
+- The client treats three heartbeat intervals without a frame as a lost
+  connection: it abandons the socket (closing it with 4000 `heartbeat`; a close
+  handshake over a dead link could never complete), reports one outage, and
+  reconnects as after any close. A relay that announces no heartbeat (an older
+  one) gets no check.
+- The relay pings each app socket every `pingMs` (default 30000) and drops one
+  that has not answered the previous ping — the `ws` package's ping/pong under
+  Node, `Deno.upgradeWebSocket`'s `idleTimeout` under Deno — which frees what it
+  held.
+
 **Watch acknowledgement.** The relay answers every `watch` frame with `watching`
 carrying the position at which the new set took effect. The client waits for
 that acknowledgement before the initial run of a subscription that introduced a
@@ -469,10 +488,15 @@ const client = createClient<Models>({
 
 - `subscribe.relay` and `subscribe.slot` together are a `CosmoError` at
   `createClient` (a relay-mode client holds no slot); so is a `url` that is not
-  a `ws://` or `wss://` URL. `publication` is still used for the widened table
-  verification, which runs against the client's own pool. The `postgres()`
-  instance cosmo builds carries no `publications` in relay mode, and the
-  engine's `publications` assertion is skipped.
+  a `ws://` or `wss://` URL. A URL with no path (`ws://relay:7433`, or
+  `…:7433/`) dials the relay's own `/v1/stream` (B204): the relay answers any
+  other path with a 404, which a WebSocket client sees only as a failed
+  handshake (code 1006). Any other path is kept as given — a reverse proxy may
+  map its own — and the unreachable-relay error names the stream path among its
+  hints. `publication` is still used for the widened table verification, which
+  runs against the client's own pool. The `postgres()` instance cosmo builds
+  carries no `publications` in relay mode, and the engine's `publications`
+  assertion is skipped.
 - The engine takes its transactions from a **transport seam**
   (`src/client/transport.ts`): the direct transport (the fork's stream on the
   client's own slot) and the relay transport present one shape — an async

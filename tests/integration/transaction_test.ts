@@ -253,6 +253,27 @@ test('M3 transactions', async (t) => {
           'statement_timeout',
           'a timeout past the server range',
         );
+        // The callback form pipelines the SET LOCAL ahead of the body (B203):
+        // the body's statement then fails with 25P02, and the SET's own
+        // error is what the caller sees.
+        await assertThrows(
+          () =>
+            client.$transaction((tx: Loose) => tx.user.count({}), {
+              statementTimeout: 2 ** 31,
+            }),
+          'statement_timeout',
+          'the cause, not the aborted transaction it left',
+        );
+        // A body that sent nothing succeeded on its own; the refused SET
+        // still fails the transaction.
+        await assertThrows(
+          () =>
+            client.$transaction(() => Promise.resolve(1), {
+              statementTimeout: 2 ** 31,
+            }),
+          'statement_timeout',
+          'a body that never queried',
+        );
         assert(
           (await client.user.count({})) === 2,
           'connection still usable after the failed SET LOCAL',

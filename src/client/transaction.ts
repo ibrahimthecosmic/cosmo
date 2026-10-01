@@ -222,6 +222,33 @@ export function timeoutStatements(
   return out;
 }
 
+/** Dispatch `texts` on one connection scope now, in order, without waiting
+ * for any: the driver pipelines them, and whatever the caller sends next
+ * queues behind them on the wire (B203). Each promise has a handler
+ * attached, so one nobody awaits (BEGIN failed first) cannot surface as an
+ * unhandled rejection; the caller awaits them for the outcome. */
+function pipelined(sql: Sql, texts: readonly string[]): Promise<unknown>[] {
+  return texts.map((text) => {
+    const query = sql.unsafe(text).execute();
+    query.catch(() => {});
+    return query;
+  });
+}
+
+/** The first of `sent` to reject, or undefined when all succeeded. */
+async function firstFailure(
+  sent: readonly Promise<unknown>[],
+): Promise<unknown> {
+  for (const query of sent) {
+    try {
+      await query;
+    } catch (error) {
+      return error;
+    }
+  }
+  return undefined;
+}
+
 /** The retry budget and predicate (specs/transactions.md "Retry"): `true`
  * takes every default; the object form overrides any of the three. Validated
  * before the first BEGIN. */
@@ -414,10 +441,19 @@ export function makeTransaction(
             // its rejection already: none of the body runs, and the throw
             // rolls the empty transaction back.
             signal?.throwIfAborted();
-            for (const statement of timeouts) {
-              await (tx as unknown as Sql).unsafe(statement);
+            // Sent, not awaited (B203): the body's first statement pipelines
+            // behind them, so the timeouts cost no round trip of their own.
+            const sets = pipelined(tx as unknown as Sql, timeouts);
+            let result: R;
+            try {
+              result = await body(tx as unknown as Sql);
+            } catch (error) {
+              // A refused SET LOCAL aborted the transaction, and the body
+              // failed on that (25P02): the SET's error is the cause.
+              throw (await firstFailure(sets)) ?? error;
             }
-            const result = await body(tx as unknown as Sql);
+            const refused = await firstFailure(sets);
+            if (refused !== undefined) throw refused;
             committing = true;
             return result;
           } catch (error) {
@@ -569,10 +605,15 @@ async function manualTransaction(
   }
   counters.transactions.count++;
   let begun = false;
+  // BEGIN and the timeouts in one pipeline (B203): one round trip.
+  const [beginning, ...sets] = pipelined(reserved, [
+    `begin ${suffix}`,
+    ...timeouts,
+  ]);
   try {
-    await reserved.unsafe(`begin ${suffix}`);
+    await beginning;
     begun = true;
-    for (const statement of timeouts) await reserved.unsafe(statement);
+    for (const set of sets) await set;
   } catch (error) {
     counters.transactions.failed++;
     // A `SET LOCAL` Postgres refuses (a timeout past its range) fails after

@@ -43,7 +43,7 @@ spelling. `pnpm add postgres` installs upstream instead, which `createClient`
 refuses by name:
 
 ```sh
-pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.8'
+pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.9'
 ```
 
 ```ts
@@ -135,11 +135,16 @@ and leaves the rest to you:
   the gauges. Queries through a `$sql` builder or a non-`pure` `CustomSql`
   column bypass the cache and prepare as the driver does; with the cache off
   (`statements: false`) every shape prepares, so take `?prepare=false` there.
+  Behind `?prepare=false` the driver describes each statement text once per pool
+  and then runs it in one round trip (fork v3.8.9; before, every parameterized
+  query took two).
 - **Yours to cap:** include depth and width below cosmo's limits, `pageSize`, a
-  deadline on every request-driven read (`signal: AbortSignal.timeout(…)`, see
-  [Cancelling queries](cancellation.md)), and live subscriptions per caller.
-  Never pass request text to `like`, `iLike`, `similarTo` or a `$sql` builder's
-  template: those take patterns and SQL.
+  deadline on every request-driven read (`signal: AbortSignal.timeout(…)`, or
+  `queryTimeout` on the client for every statement without one — see
+  [Cancelling queries](cancellation.md); without either, a statement on a
+  connection that stopped answering waits until TCP gives up), and live
+  subscriptions per caller. Never pass request text to `like`, `iLike`,
+  `similarTo` or a `$sql` builder's template: those take patterns and SQL.
 
 ## Server settings
 

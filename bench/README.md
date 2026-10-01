@@ -7,6 +7,7 @@ numbers.
 deno task bench         # timing, deno bench over bench/*_bench.ts
 deno task bench:sizes   # the size report, printed as markdown
 deno task bench:types   # the type-cost report — the one that gates
+deno task bench:editor  # what tsserver takes per keystroke inside a query
 ```
 
 Both are Deno-only, like `tests/coverage_gate.ts` — `deno bench` has no Node or
@@ -19,6 +20,13 @@ shared runner; these exist to be read when a decision needs a number. What CI
 does run is `deno check bench/` and `deno task bench:sizes` (a few seconds,
 deterministic), so the harness, the corpus self-check and the byte measurements
 cannot rot unnoticed while nobody is looking at the timings.
+
+**The editor is timed, not gated.** `deno task bench:editor` builds `dist/`,
+opens `bench/types.ts`'s schema in `tsserver` as an installed app sees it (the
+`.d.ts`), and times a completion inside a query after an edit — each edit is a
+fresh checker, so it pays the call's inference in full — against a plain
+function's argument as the floor. Milliseconds are the runner's, so it is read,
+never gated; the instantiation ceilings below are what holds the line.
 
 **One count does gate.** `deno task bench:types` measures the type layer, not
 the runtime: what each step of a consumer — the registry, `createClient`, a
@@ -64,6 +72,7 @@ ceilings in the same commit.
 |                    | `a groupBy with having references` | **B99** stage 3 — `column-refs.md` "Aggregates and counts": `having` references, its re-check against `by`, a `_count` operand.    |
 |                    | `an update with data references`   | **B99** stage 4 — `column-refs.md` "Writes": data references through a never-null hop, a numeric operand, a list `push`.           |
 |                    | `a where with list references`     | **B99** stage 5 — `column-refs.md` "Operator coverage": a structured family's kit, a list against a list, `length` against a hop.  |
+| `editor.ts`        | completion after an edit           | **B199** — `typing.md` "What a schema costs": a keystroke inside `where`, `select`, `data` and `count`, at 25 and 200 tables.      |
 
 ## What it found
 

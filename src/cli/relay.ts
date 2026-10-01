@@ -96,6 +96,8 @@ export interface RelayCommandOptions {
   log: (line: string) => void;
   /** Test knobs (specs/relay.md "Filtering and the position watermark"). */
   positionDelayMs?: number;
+  heartbeatMs?: number;
+  pingMs?: number;
   lingerMs?: number;
 }
 
@@ -821,6 +823,7 @@ export async function startRelay(
     replayBytes: options.replayBytes,
     socketBytes: options.socketBytes,
     positionDelayMs: options.positionDelayMs,
+    heartbeatMs: options.heartbeatMs,
     lingerMs: options.lingerMs,
     graceMs: options.graceMs,
     instance,
@@ -855,6 +858,7 @@ export async function startRelay(
         port,
         route: (request) => relay.route(request),
         accept: (socket) => relay.connect(socket),
+        pingMs: options.pingMs,
       });
     } catch (error) {
       throw new CliError(

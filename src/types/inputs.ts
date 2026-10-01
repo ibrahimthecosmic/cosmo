@@ -5,7 +5,6 @@ import type { UnionToIntersection } from 'utility-types';
 import type {
   AutoPart,
   BelongsToTag,
-  Bytes,
   BytesTag,
   CustomKey,
   CustomSqlKey,
@@ -14,7 +13,6 @@ import type {
   Decimal,
   DecimalTag,
   DeletedAtKey,
-  Enum,
   EnumTag,
   FKeyKey,
   FKeyPart,
@@ -26,7 +24,6 @@ import type {
   HasManyThroughTag,
   HasOne,
   HasOneThroughTag,
-  Interval,
   IntervalTag,
   Json,
   JsonPure,
@@ -50,7 +47,6 @@ import type {
   ScalarListTag,
   ScalarPart,
   SingleUniqueKey,
-  Time,
   TimeTag,
   TsVectorKey,
   TsVectorTag,
@@ -60,7 +56,6 @@ import type {
   Unwrap,
   UnwrapModel,
   UpdatedAtKey,
-  UUID,
   UuidTag,
   VectorTag,
   VersionKey,
@@ -647,98 +642,126 @@ export type WhereCondition<
   Model,
   S extends RefScope = TopScope<Model>,
 > = {
+  // The family is read off the column's tags directly, bracketed so an
+  // Enum or a Geometry subtype union does not distribute (B199): the old
+  // `Unwrap<T, Family> extends Family` per family stripped the column's tags
+  // one by one, against a different `Till` each time, about fifteen times
+  // per column — the bulk of what an editor pays per keystroke, which
+  // resolves every key's type on a fresh checker. A family test is true
+  // exactly when the column carries the family's tag, which is what the
+  // stripping found; the branches that extract something (a list's
+  // element, a Json shape, a geometry's SRID, a range's flavor, an opaque's
+  // type) keep their extraction behind the test.
   [Key in keyof Model]?: Model[Key] extends infer T | null
-    ? Unwrap<T, ScalarList<PGScalar>> extends ScalarList<infer Type>
-      ? ScalarListOperators<
-        Unwrap<Type>,
-        Kit<S, RefClass<T>>,
-        Kit<S, 'numeric'>
-      >
-    : Unwrap<T, Json<JsonPure>> extends Json<infer Shape extends JsonPure>
-      ? JsonOperators<JsonShape<Shape>>
-      // The tag-check group — scalar families (specs/scalars.md) and Enum
-      // (specs/enums.md). Must run before the plain-unwrap fallthrough: fully
-      // unwrapped, these carriers are bare strings and would leak
-      // StringOperators. Mutually exclusive tags, so order-free among
-      // themselves. Plain-value shorthands follow the StringOperators | string
-      // convention; Bytes deliberately has none (equality-by-content on a
-      // binary blob is almost never a real query). A reference takes the
-      // shorthand's place wherever a plain value does (specs/column-refs.md).
-    : Unwrap<T, UUID> extends UUID
-      ? UuidOperators<Kit<S, 'uuid'>> | string | Kit<S, 'uuid'>['eq']
-    : Unwrap<T, Decimal> extends Decimal ?
-        | DecimalOperators<Kit<S, 'numeric'>>
-        | string
-        | number
-        | Kit<S, 'numeric'>['eq']
-    : Unwrap<T, Bytes> extends Bytes ? BytesOperators<Kit<S, 'bytes'>>
-    : Unwrap<T, Interval> extends Interval ?
-        | IntervalOperators<Kit<S, 'interval'>>
-        | string
-        | Kit<S, 'interval'>['eq']
-    : Unwrap<T, Time> extends Time
-      ? TimeOperators<Kit<S, 'time'>> | string | Kit<S, 'time'>['eq']
-      // PostGIS (specs/postgis.md): Till is the bare tag — a geo column is an
-      // intersection carrying it, so Unwrap stops immediately and the SRID
-      // infers off the concrete tag. Bracketed: a bare Geometry (subtype-
-      // union) column must not distribute. No plain-value shorthand (the
-      // Bytes stance): there is no single obvious predicate a naked GeoJSON
-      // literal would mean.
-    : [Unwrap<T, GeometryTag>] extends [GeometryTag<GeoSubtype, infer Srid>]
-      ? GeometryOperators<Srid, Kit<S, `geometry:${Srid}`>, Kit<S, 'numeric'>>
-    : [Unwrap<T, GeographyTag>] extends [GeographyTag<GeoSubtype, infer Srid>]
-      ? GeographyOperators<
-        Srid,
-        Kit<S, `geography:${Srid}`>,
-        Kit<S, 'numeric'>
-      >
-      // Ranges (specs/ranges.md): Till is the bare tag, the flavor infers off
-      // the concrete tag and picks the filter-element convention. Bracketed —
-      // the carrier is a union (bounds | empty) and must not distribute.
-    : [Unwrap<T, RangeTag>] extends [RangeTag<infer Flavor>] ? RangeOperators<
-        RangeFilterElement<Flavor>,
-        Kit<S, `range:${Flavor}`>,
-        Kit<S, Flavor extends 'int4' | 'int8' | 'num' ? 'numeric' : 'date'>
-      >
-      // Full-text search (specs/full-text-search.md): the carrier is the tag
-      // itself, so Till stops immediately. No shorthand — `{ query }` is the
-      // only spelling.
-    : [Unwrap<T, TsVectorTag>] extends [TsVectorTag]
-      ? TsVectorOperators<Kit<S, 'string'>>
-      // Extensible scalars (specs/extensible-scalars.md): Opaque filters by
-      // identity over the declared carrier — the plain-value shorthand only
-      // for primitive carriers, since an object literal would be read as the
-      // operator object at runtime. Vector filters by distance only.
-    : [Unwrap<T, OpaqueTag>] extends [OpaqueTag<infer PgType>] ?
-        | OpaqueOperators<Unwrap<T>, Kit<S, `opaque:${BaseType<PgType>}`>>
-        | (Unwrap<T> extends PGScalar
-          ? Unwrap<T> | Kit<S, `opaque:${BaseType<PgType>}`>['eq']
-          : never)
-    : [Unwrap<T, VectorTag>] extends [VectorTag<infer Dims>]
-      ? VectorOperators<Kit<S, `vector:${Dims}`>, Kit<S, 'numeric'>>
-      // Custom columns (specs/custom-columns.md): app-resolver values are
-      // computed after the query runs — no SQL to filter on — so the key is
-      // never-blocked, before the plain unwrap can leak the carrier's
-      // operators. CustomSql expressions do run in SQL: they filter through
-      // the value type's operator set, args required beside the operators.
-    : [Unwrap<T, CustomTag>] extends [CustomTag] ? never
-    : [Unwrap<T, CustomSqlTag>] extends [CustomSqlTag<infer A>]
-      ? CustomSqlCondition<Unwrap<T>, A, S>
-      // Bracketed on purpose: Enum<'a' | 'b'> is itself a union (the tag
-      // intersection distributes over the members), so a naked extends splits
-      // it and pins each `in:` element to a different single member. The value
-      // type is the full unwrap — the plain member type; `& string`
-      // re-satisfies the bound after the unconstrained Unwrap.
-    : [Unwrap<T, Enum<string>>] extends [Enum<string>] ?
-        | EnumOperators<
-          Unwrap<T> & string,
-          Kit<S, `enum:${Unwrap<T> & string}`>
-        >
-        | (Unwrap<T> & string)
-        | Kit<S, `enum:${Unwrap<T> & string}`>['eq']
-      // Compute the plain unwrapped type once; `[U] extends [...]` keeps the
-      // original non-distributive comparison semantics.
-    : Unwrap<T> extends infer U ? [U] extends [string] ?
+    // The plain value, unwrapped once for every branch that needs it.
+    ? Unwrap<T> extends infer U
+      ? [T] extends [ScalarListTag]
+        ? Unwrap<T, ScalarList<PGScalar>> extends ScalarList<infer Type>
+          ? ScalarListOperators<
+            Unwrap<Type>,
+            Kit<S, RefClass<T>>,
+            Kit<S, 'numeric'>
+          >
+        : never
+      : [T] extends [JsonTag]
+        ? Unwrap<T, Json<JsonPure>> extends Json<infer Shape extends JsonPure>
+          ? JsonOperators<JsonShape<Shape>>
+        : never
+        // The tag-check group — scalar families (specs/scalars.md) and Enum
+        // (specs/enums.md). Must run before the plain-unwrap fallthrough: fully
+        // unwrapped, these carriers are bare strings and would leak
+        // StringOperators. Mutually exclusive tags, so order-free among
+        // themselves. Plain-value shorthands follow the StringOperators | string
+        // convention; Bytes deliberately has none (equality-by-content on a
+        // binary blob is almost never a real query). A reference takes the
+        // shorthand's place wherever a plain value does (specs/column-refs.md).
+      : [T] extends [UuidTag]
+        ? UuidOperators<Kit<S, 'uuid'>> | string | Kit<S, 'uuid'>['eq']
+      : [T] extends [DecimalTag] ?
+          | DecimalOperators<Kit<S, 'numeric'>>
+          | string
+          | number
+          | Kit<S, 'numeric'>['eq']
+      : [T] extends [BytesTag] ? BytesOperators<Kit<S, 'bytes'>>
+      : [T] extends [IntervalTag] ?
+          | IntervalOperators<Kit<S, 'interval'>>
+          | string
+          | Kit<S, 'interval'>['eq']
+      : [T] extends [TimeTag]
+        ? TimeOperators<Kit<S, 'time'>> | string | Kit<S, 'time'>['eq']
+        // PostGIS (specs/postgis.md): Till is the bare tag — a geo column is an
+        // intersection carrying it, so Unwrap stops immediately and the SRID
+        // infers off the concrete tag. Bracketed: a bare Geometry (subtype-
+        // union) column must not distribute. No plain-value shorthand (the
+        // Bytes stance): there is no single obvious predicate a naked GeoJSON
+        // literal would mean.
+      : [T] extends [GeometryTag]
+        ? [Unwrap<T, GeometryTag>] extends [GeometryTag<GeoSubtype, infer Srid>]
+          ? GeometryOperators<
+            Srid,
+            Kit<S, `geometry:${Srid}`>,
+            Kit<S, 'numeric'>
+          >
+        : never
+      : [T] extends [GeographyTag] ? [Unwrap<T, GeographyTag>] extends [
+          GeographyTag<GeoSubtype, infer Srid>,
+        ] ? GeographyOperators<
+            Srid,
+            Kit<S, `geography:${Srid}`>,
+            Kit<S, 'numeric'>
+          >
+        : never
+        // Ranges (specs/ranges.md): Till is the bare tag, the flavor infers off
+        // the concrete tag and picks the filter-element convention. Bracketed —
+        // the carrier is a union (bounds | empty) and must not distribute.
+      : [T] extends [RangeTag]
+        ? [Unwrap<T, RangeTag>] extends [RangeTag<infer Flavor>]
+          ? RangeOperators<
+            RangeFilterElement<Flavor>,
+            Kit<S, `range:${Flavor}`>,
+            Kit<S, Flavor extends 'int4' | 'int8' | 'num' ? 'numeric' : 'date'>
+          >
+        : never
+        // Full-text search (specs/full-text-search.md): the carrier is the tag
+        // itself. No shorthand — `{ query }` is the only spelling.
+      : [T] extends [TsVectorTag] ? TsVectorOperators<Kit<S, 'string'>>
+        // Extensible scalars (specs/extensible-scalars.md): Opaque filters by
+        // identity over the declared carrier — the plain-value shorthand only
+        // for primitive carriers, since an object literal would be read as the
+        // operator object at runtime. Vector filters by distance only.
+      : [T] extends [OpaqueTag]
+        ? [Unwrap<T, OpaqueTag>] extends [OpaqueTag<infer PgType>] ?
+            | OpaqueOperators<U, Kit<S, `opaque:${BaseType<PgType>}`>>
+            | (U extends PGScalar
+              ? U | Kit<S, `opaque:${BaseType<PgType>}`>['eq']
+              : never)
+        : never
+      : [T] extends [VectorTag]
+        ? [Unwrap<T, VectorTag>] extends [VectorTag<infer Dims>]
+          ? VectorOperators<Kit<S, `vector:${Dims}`>, Kit<S, 'numeric'>>
+        : never
+        // Custom columns (specs/custom-columns.md): app-resolver values are
+        // computed after the query runs — no SQL to filter on — so the key is
+        // never-blocked, before the plain unwrap can leak the carrier's
+        // operators. CustomSql expressions do run in SQL: they filter through
+        // the value type's operator set, args required beside the operators.
+      : [T] extends [CustomTag] ? never
+      : [T] extends [CustomSqlTag]
+        ? [Unwrap<T, CustomSqlTag>] extends [CustomSqlTag<infer A>]
+          ? CustomSqlCondition<U, A, S>
+        : never
+        // Bracketed on purpose: Enum<'a' | 'b'> is itself a union (the tag
+        // intersection distributes over the members), so a naked extends splits
+        // it and pins each `in:` element to a different single member. The value
+        // type is the full unwrap — the plain member type; `& string`
+        // re-satisfies the bound after the unconstrained Unwrap.
+      : [T] extends [EnumTag] ?
+          | EnumOperators<U & string, Kit<S, `enum:${U & string}`>>
+          | (U & string)
+          | Kit<S, `enum:${U & string}`>['eq']
+        // `[U] extends [...]` keeps the original non-distributive comparison
+        // semantics.
+      : [U] extends [string] ?
           | StringOperators<Kit<S, 'string'>, Kit<S, 'numeric'>>
           | string
           | Kit<S, 'string'>['eq']

@@ -75,9 +75,56 @@ const recent = await client.post.findMany({
 ```
 
 That is a client-side deadline: it stops cosmo waiting and cancels the
-statement. For a bound the _server_ enforces — including on a statement that has
-stopped answering — use a transaction's `statementTimeout`
-([Transactions](transactions.md)), which is Postgres's own `statement_timeout`.
+statement. For a bound the _server_ enforces on a long statement, use a
+transaction's `statementTimeout` ([Transactions](transactions.md)), which is
+Postgres's own `statement_timeout`.
+
+## A connection that stopped answering
+
+A network path can stop delivering without closing: a failover that moves the
+address, a NAT or firewall dropping its state, a partition. A statement on such
+a connection gets no answer and no error — on Linux defaults TCP gives up after
+about a quarter of an hour. A deadline is what bounds it:
+
+- an aborted **read** rejects with your reason at the abort;
+- an aborted **write** waits up to 2 s for its real outcome — one that committed
+  resolves — and then rejects;
+- 2 s after the cancel the driver gives up on the connection: what it still held
+  fails with `CONNECTION_CLOSED`, and the pool opens a new one for what comes
+  next.
+
+To give every statement a deadline without threading signals, set `queryTimeout`
+(milliseconds) on the client. A statement with no signal of its own is cancelled
+past it and rejects with `QueryTimeoutError`; one with a signal keeps its own.
+It covers live refreshes too, but not `stream: true` walks (signal those
+yourself), transaction control statements or `$refresh`:
+
+```ts
+import { QueryTimeoutError } from 'cosmo';
+
+const bounded = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
+  {
+    connection: process.env.DATABASE_URL!,
+    metadata,
+    custom,
+    defaultLang: 'en',
+    queryTimeout: 5000,
+  },
+);
+
+async function countOrGiveUp(): Promise<number | null> {
+  try {
+    return await bounded.post.count();
+  } catch (error) {
+    if (error instanceof QueryTimeoutError) return null; // error.timeoutMs
+    throw error;
+  }
+}
+```
+
+Pick it above your slowest legitimate statement: it is a deadline, not a hint.
+Statements under a deadline (or a signal) wait for a free connection rather than
+pipelining behind a busy one, which is what lets a cancel dequeue them.
 
 ## The rejection is your reason
 
@@ -112,9 +159,10 @@ cosmo performed for your signal never surfaces as that class.
 
 ## What is not cancelled
 
-**Work that already succeeded.** If the abort loses the race, the query
-resolves. That matters most for mutations: a row that committed must not be
-reported as cancelled, because cosmo cannot un-commit it. Treat a cancelled
+**A write that already succeeded.** If the abort loses the race, a mutation
+resolves: a row that committed must not be reported as cancelled, because cosmo
+cannot un-commit it. cosmo waits up to 2 s after the abort for that answer; a
+read rejects at once, its result being of no use to you. Treat a cancelled
 mutation as "unknown, probably not applied" and check, rather than assuming
 nothing happened.
 

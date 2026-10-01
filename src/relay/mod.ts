@@ -76,6 +76,12 @@ export interface RelayOptions {
   /** Quiet time after a withheld transaction before a `position` frame
    * tells a connection where the stream is (default 5000). */
   positionDelayMs?: number;
+  /** The heartbeat (B197): a connection that has been sent nothing for this
+   * long gets a `position` frame, so the app can tell a quiet relay from a
+   * link that stopped delivering — `ready` announces it, and an app that
+   * hears nothing for three of them drops the connection and reconnects
+   * (default 5000). */
+  heartbeatMs?: number;
   /** How long a table nobody watches any more keeps being decoded, so a
    * connection that comes straight back resumes instead of resetting
    * (default 30000). */
@@ -155,6 +161,8 @@ interface Connection {
   /** A transaction was withheld since the last frame. */
   behind: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** The heartbeat's timer, from `ready` until the connection goes. */
+  beat: ReturnType<typeof setTimeout> | undefined;
   connectedAt: number;
 }
 
@@ -316,6 +324,7 @@ function sameToken(a: string, b: string): boolean {
 export class Relay {
   private readonly options: RelayOptions;
   private readonly positionDelay: number;
+  private readonly heartbeat: number;
   private readonly lingerMs: number;
   private readonly graceMs: number;
   /** The start-up grace: decode everything (see `graceMs`). */
@@ -378,6 +387,7 @@ export class Relay {
     this.instance = options.instance ?? newInstance();
     this.priority = options.priority ?? 0;
     this.positionDelay = options.positionDelayMs ?? 5000;
+    this.heartbeat = options.heartbeatMs ?? 5000;
     this.lingerMs = options.lingerMs ?? 30_000;
     this.graceMs = options.graceMs ?? 2000;
     this.match = options.parsers === undefined
@@ -883,6 +893,7 @@ export class Relay {
       lastSent: Date.now(),
       behind: false,
       timer: undefined,
+      beat: undefined,
       connectedAt: Date.now(),
     };
     this.connections.set(conn.id, conn);
@@ -1076,6 +1087,7 @@ export class Relay {
       resumed,
       slot: this.options.slot,
       position: formatLsn(this.head),
+      heartbeat: this.heartbeat,
     };
     if (frame.matching === true) ready.matching = conn.matching;
     // Membership rides matching: a relay that matches can hold key sets
@@ -1101,6 +1113,7 @@ export class Relay {
       }
     }
     this.write(conn, JSON.stringify(ready), null);
+    this.beat(conn);
     if (resumed) {
       for (const entry of buffer.after(since!)) {
         if (!this.connections.has(conn.id)) return; // closed mid-replay
@@ -1198,6 +1211,26 @@ export class Relay {
     }, wait);
   }
 
+  /** The heartbeat (B197): after `heartbeat` ms in which nothing was
+   * written to the connection, a `position` frame. Rearmed for whatever is
+   * left of the interval when something else went out meanwhile, so a busy
+   * connection carries no extra frames. A dropped connection's timer is
+   * cleared by `forget`. */
+  private beat(conn: Connection, wait = this.heartbeat): void {
+    conn.beat = setTimeout(() => {
+      const idle = Date.now() - conn.lastSent;
+      if (idle < this.heartbeat) return this.beat(conn, this.heartbeat - idle);
+      // Rearmed before the write, so a write that drops the connection
+      // (backlog) clears the new timer with the rest of it.
+      this.beat(conn);
+      const frame: PositionFrame = { t: 'position', lsn: formatLsn(this.head) };
+      this.write(conn, JSON.stringify(frame), null);
+    }, wait);
+    // The socket is what keeps a relay running; a heartbeat outliving a
+    // connection nobody closed (a test's) must not hold the process.
+    (conn.beat as { unref?: () => void }).unref?.();
+  }
+
   private drop(conn: Connection, reason: string): void {
     if (!this.connections.has(conn.id)) return;
     this.forget(conn, reason);
@@ -1217,6 +1250,7 @@ export class Relay {
     if (!this.connections.delete(conn.id)) return;
     if (conn.matching) this.match?.dropConnection(conn.id);
     if (conn.timer !== undefined) clearTimeout(conn.timer);
+    if (conn.beat !== undefined) clearTimeout(conn.beat);
     for (const table of conn.watch) this.unwatch(table);
     this.counters.disconnects[reason] =
       (this.counters.disconnects[reason] ?? 0) + 1;

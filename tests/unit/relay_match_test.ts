@@ -301,6 +301,19 @@ test('relay matching: count neutrality and the keyed row travel with the mark', 
   );
 });
 
+test('relay matching: a relay that can match, with no matching connection, sends rows', async () => {
+  const { relay } = await make();
+  // Nobody connected yet: the transaction only moves the head.
+  await commit(relay, '0/180', [insert(posts, 9, 5)]);
+  // A tx-mode client on a relay with a parser table: the match is skipped
+  // for the whole transaction, not run for nobody.
+  const plain = connect(relay);
+  plain.send({ t: 'hello', since: null, watch: ['public.posts'] });
+  await commit(relay, '0/200', [insert(posts, 1, 5)]);
+  assertEq(plain.socket.of('tx').length, 1, 'the transaction, as rows');
+  assertEq(plain.socket.marks(), [], 'and no marks');
+});
+
 test('relay matching: rows mode hands the table back to the app', async () => {
   const { relay } = await make();
   const peer = hello(relay);

@@ -107,11 +107,12 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 );
 ```
 
-`url` must be `ws://` or `wss://`; `token` matches the relay's.
-`subscribe.relay` and `subscribe.slot` are exclusive — a relay-mode client holds
-no slot, so naming one is a `CosmoError` at `createClient`. `url` also takes a
-**list**, which is how an app follows a relay pair — see
-[Running a set](#running-a-set-failover).
+`url` must be `ws://` or `wss://`; one with no path (`ws://relay:7433`) means
+the relay's `/v1/stream`, and any other path is used as given, for a proxy that
+maps its own. `token` matches the relay's. `subscribe.relay` and
+`subscribe.slot` are exclusive — a relay-mode client holds no slot, so naming
+one is a `CosmoError` at `createClient`. `url` also takes a **list**, which is
+how an app follows a relay pair — see [Running a set](#running-a-set-failover).
 
 Everything else about live queries is unchanged: `subscribe: true` on any read,
 the same events, the same throttle, self-writes, keyed refreshes, count reuse.
@@ -227,6 +228,13 @@ subscription stale once. In plain terms:
 A quiet app is not left behind: when transactions it does not watch move the
 stream, the relay sends it a position every few seconds, so a reconnect after an
 idle hour still resumes.
+
+**A link that stops delivering without closing** — a partition, a NAT or a
+firewall dropping its state — is noticed from both ends. The relay writes to
+every connection at least every 5 s (a position when there is nothing else), so
+a client that hears nothing for 15 s drops the connection, reports one outage
+and reconnects. The relay pings each app every 30 s and drops one that stopped
+answering, freeing what it held.
 
 ## Running a set (failover)
 

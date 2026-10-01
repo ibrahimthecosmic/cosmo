@@ -20,7 +20,15 @@ export interface ServeOptions {
   port: number;
   route(request: HttpRequest): Route;
   accept(socket: RelaySocket): SocketHandlers;
+  /** How often an app socket is pinged (B197); one that has not answered
+   * the previous ping by the next is dropped, which frees its backlog and
+   * its watches. A link that stopped delivering without closing would
+   * otherwise hold both until TCP gives up (default 30000). */
+  pingMs?: number;
 }
+
+/** `ServeOptions.pingMs`'s default. */
+export const PING_MS = 30_000;
 
 export interface Listener {
   hostname: string;
@@ -66,7 +74,7 @@ interface DenoHost {
     };
     upgradeWebSocket(
       request: Request,
-      options: { protocol: string },
+      options: { protocol: string; idleTimeout?: number },
     ): { socket: DenoWebSocket; response: Response };
   };
 }
@@ -133,8 +141,15 @@ function serveDeno(
               headers: headersOf(route),
             });
           }
+          // Deno pings an idle socket and closes one that does not answer
+          // within `idleTimeout` seconds — the same check the Node path
+          // runs by hand.
           const { socket, response } = deno.upgradeWebSocket(request, {
             protocol: route.protocol,
+            idleTimeout: Math.max(
+              1,
+              Math.round((options.pingMs ?? PING_MS) / 1000),
+            ),
           });
           const handlers = options.accept({
             send: (text) => socket.send(text),
@@ -216,6 +231,18 @@ async function serveNode(options: ServeOptions): Promise<Listener> {
     }
     selected = route.protocol;
     wss.handleUpgrade(request, socket, head, (ws) => {
+      // Ping each interval; no pong since the last one is a dead link.
+      let answered = true;
+      ws.on('pong', () => answered = true);
+      const pinger = setInterval(() => {
+        if (!answered) {
+          ws.terminate();
+          return;
+        }
+        answered = false;
+        ws.ping();
+      }, options.pingMs ?? PING_MS);
+      ws.on('close', () => clearInterval(pinger));
       const handlers = options.accept({
         send: (text) => ws.send(text),
         close: (code, reason) => ws.close(code, reason),

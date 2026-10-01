@@ -155,6 +155,10 @@ export interface ReadyFrame {
   /** The relay takes `register-delta` frames. Absent — an older relay —
    * means every membership swap carries its whole key set. */
   deltas?: boolean;
+  /** The relay's heartbeat in ms (B197): it writes a frame at least this
+   * often, so three intervals of silence mean the link stopped delivering.
+   * Absent — an older relay — leaves the client without that check. */
+  heartbeat?: number;
 }
 /** A registration took effect at `position`; the subscription's first read
  * waits for it (specs/relay-matching.md "the registration

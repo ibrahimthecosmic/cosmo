@@ -8,8 +8,10 @@ hundreds of tables. Then the sixth's (B169–B175): cancellation under load, the
 type errors a user reads, and the runtime at 1,000 tables. Then the seventh's
 (B176–B184): cosmo's own commands run twice or stopped halfway, and the numbers
 `$metrics()` and `onQuery` report. Then the eighth's (B186–B192): the test suite
-a user writes, cross-runtime parity, and results leaving the process. These need
-the driver fork's v3.8.8. Last, what building the eighth found (B193, B194).
+a user writes, cross-runtime parity, and results leaving the process. Then what
+building the eighth found (B193, B194). Last, the ninth's (B195–B204): a network
+that stops delivering without closing, long uptime, cold start, and the editor.
+These need the driver fork's v3.8.9.
 
 **Upgrading:** re-run `cosmo pull` and `cosmo generate`. Base files quote
 differently where a name or label holds a quote, backslash or line break. A few
@@ -23,6 +25,53 @@ a transaction-mode pooler.
 
 ### Fixed
 
+- **A live query on a link that stopped delivering went stale forever,
+  silently** (B195, B197). A failover that moves the address, a NAT dropping
+  state or a partition left every live result stale with no `error`, until TCP
+  gave up (about a quarter of an hour). The replication stream now asks the
+  server for a reply every 10 s and is treated as lost after 30 s of silence
+  (fork v3.8.9); the relay connection is lost after three of the relay's 5 s
+  heartbeats, and the relay drops an app socket that stops answering its pings.
+  Either way: one `error`, a reconnect, and the refresh that follows any outage.
+- **An aborted query on a connection that stopped answering never rejected**
+  (B196). The cancel reached a backend that was running nothing, and cosmo
+  waited for the statement: a query under `AbortSignal.timeout(1500)` was still
+  pending at 6 s, and every later statement the pool routed to that connection
+  hung too. An aborted read now rejects at the abort; an aborted write waits up
+  to 2 s for its real outcome (a committed write still resolves), then rejects;
+  and the driver destroys a connection whose cancelled statement has not settled
+  2 s after the cancel, so the pool replaces it.
+- **Paging from a `data` listener waited a whole throttle window per page**
+  (B198). `next()`, `reload()` or `patch()` called while a refresh was still
+  emitting was deferred to the next window (a second at the default throttle);
+  it now runs as soon as that refresh ends.
+- **Every keystroke inside a query cost the editor 0.5–2.5 s** (B199). The
+  completion after an edit on a three-model schema took ~870 ms and now ~150 ms;
+  at 25 tables ~600–860 ms → ~200 ms; at 200 tables 1.7–2.6 s → about a second.
+  `where` reads a column's family off its tags instead of unwrapping it fifteen
+  ways, the exactness check steps aside when the query is the shape itself, the
+  query parameter carries the shape for completion to agree on, `createClient`'s
+  registry check names only the slot it reads, and `lang`'s reach is a search
+  from the queried model rather than the registry's closure. The batch counts
+  fell with it (`createClient` at 200 tables 174K → 86K instantiations).
+  `deno task bench:editor` measures it.
+- **Go-to-definition, find-references and rename stopped at the query** (B201).
+  From a `where`, `select`, `orderBy` or `data` key and from a result row's
+  property they now reach the model's declaration, so "find all references" on a
+  column lists the queries that use it.
+- **An extra round trip on every unprepared statement** (B200). With
+  `?prepare=false` (the transaction-pooler setting) every parameterized query
+  took two round trips, describing its parameters before binding them. The
+  driver now describes a statement text once per pool and then sends it in one
+  pipeline (fork v3.8.9).
+- **A transaction's timeouts cost a round trip** (B203). `statementTimeout` /
+  `lockTimeout` now ride the pipeline with `BEGIN` or with the first statement.
+- **Every CLI command loaded the TypeScript compiler** (B202): ~280 ms and ~70
+  MB per `migrate status`, and half of an idle `cosmo relay`'s memory. Only
+  `generate` (and `migrate`'s check that runs it) loads it now.
+- **A relay URL without its path was reported as an unreachable relay** (B204).
+  `ws://relay:7433` (or `…/`) now dials the relay's `/v1/stream`, and the error
+  for an unreachable relay names the stream path among its hints.
 - **A finished transaction's handles reached another request's transaction**
   (B186). After a manual transaction ended, its connection went back to the
   pool, but `$commit`, `$rollback`, `$savepoint`, a savepoint handle and
@@ -191,6 +240,11 @@ a transaction-mode pooler.
 
 ### Added
 
+- `createClient({ queryTimeout })` and `QueryTimeoutError` (B196): a deadline in
+  milliseconds for every statement without a signal of its own, live refreshes
+  included; off by default.
+- `deno task bench:editor` (B199): tsserver's completion latency after an edit,
+  at 25 and 200 tables. Read, never gated.
 - `subscriptionSetup({ url, metadata })` from `cosmo/migrate` (B190): the
   `subscription-setup` command as a function, so a test suite's scratch database
   can serve live queries. `docs/testing.md` gains a live-query section that
@@ -239,6 +293,12 @@ a transaction-mode pooler.
   callback). Each used to run on a connection the transaction no longer owned.
 - Server notices go to stderr, not stdout (B187); pass `onNotice` to keep them
   elsewhere.
+- An aborted read rejects at the abort, even if its rows were about to arrive
+  (B196); only a write still resolves when it succeeded after the abort (within
+  2 s).
+- `ModelsCombined` names only `withRelations` (and `i18n`) (B199). A registry is
+  still built with `ModelEntry`; code that read `M[K]['base']` or
+  `M[K]['unwrapped']` through the constraint needs its own bound.
 
 ## v0.13.0 — 2026-09-29
 

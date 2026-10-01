@@ -317,6 +317,7 @@ test('relay: hello, watching, and every protocol error', async () => {
     resumed: false,
     slot: 'cosmo_relay_test',
     position: '0/100',
+    heartbeat: 5000,
   }], 'a first connect is never a resume');
   assertEq(
     relay.metrics().watched,
@@ -472,6 +473,7 @@ test('relay: reconnects resume from the buffer or reset', async () => {
     resumed: true,
     slot: 'cosmo_relay_test',
     position: '0/400',
+    heartbeat: 5000,
   }, 'resumed');
   assertEq(
     again.socket.of('tx').map((f) => f.lsn),
@@ -595,6 +597,28 @@ test('relay: advance moves the head without a transaction', async () => {
   a.handlers.closed();
   const back = hello(relay, ['public.posts'], '0/900');
   assert(back.socket.of('ready')[0].resumed, 'resumes at the advanced head');
+  relay.close();
+});
+
+test('relay: a quiet connection gets a heartbeat position (B197)', async () => {
+  const { relay } = await make({ heartbeatMs: 30, positionDelayMs: 10_000 });
+  const a = hello(relay, ['public.posts']);
+  assertEq(a.socket.of('ready')[0].heartbeat, 30, 'ready announces it');
+  await sleep(100);
+  const beats = a.socket.of('position').length;
+  assert(beats >= 2, `positions while nothing happens (${beats})`);
+  // A busy connection carries no extra frames: each frame resets the clock.
+  const b = hello(relay, ['public.posts']);
+  for (let i = 0; i < 6; i++) {
+    await commit(relay, `0/${(0x200 + i).toString(16)}`, [insert(posts, i)]);
+    await sleep(10);
+  }
+  assertEq(b.socket.of('position'), [], 'none between frames 10 ms apart');
+  // Gone: its heartbeat stops with it.
+  a.handlers.closed();
+  const before = a.socket.sent.length;
+  await sleep(80);
+  assertEq(a.socket.sent.length, before, 'a closed connection hears nothing');
   relay.close();
 });
 

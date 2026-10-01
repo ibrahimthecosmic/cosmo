@@ -4,7 +4,7 @@
 // would take it as host-local time) and cosmo decodes it; on the JSON
 // transport jsonb already carries the text.
 import { test } from '../runtime.ts';
-import { assert, assertEq, assertSql, ctx, schemaFor } from './util.ts';
+import { assertEq, assertSql, ctx, schemaFor } from './util.ts';
 import { compileFindMany } from '../../src/client/compile.ts';
 import { compileAggregate, compileGroupBy } from '../../src/client/agg.ts';
 import { decodeRow, parseRange } from '../../src/client/decode.ts';

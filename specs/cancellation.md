@@ -50,9 +50,9 @@ The rejection is the signal's own `reason`, which is what makes
   `AbortSignal.timeout` stay distinguishable. `errors.md`'s "every deliberate
   cosmo failure is a `CosmoError`" is untouched: cosmo did not fail here, the
   caller withdrew the request.
-- **No cancellation of a committed mutation.** A statement that already
-  succeeded resolves, even if the abort raced in behind it — see Edge cases.
-  Nothing rolls back a `COMMIT` because a signal fired late.
+- **No cancellation of a committed mutation.** A write that already succeeded
+  resolves, even if the abort raced in behind it — see Edge cases. Nothing rolls
+  back a `COMMIT` because a signal fired late.
 - **No `signal` on live refreshes.** The engine owns refresh statements
   (`subscriptions.md`); a subscription's `signal` ends the subscription, it does
   not reach into a refresh in flight.
@@ -132,6 +132,49 @@ A `QueryPromise` that is never awaited never dispatches, so an abort on its
 signal is a no-op — as it is for an aborted signal on a query that was never
 built.
 
+### When the rejection comes (B196)
+
+A read rejects with the reason **at the abort**: its result is worth nothing to
+a caller who withdrew, and the statement may never settle at all — on a
+connection that stopped answering without closing (a partition, a NAT dropping
+state, a failover that moved the address) the `CancelRequest` reaches a backend
+that is running nothing, and the statement waits for TCP to give up, a quarter
+of an hour on Linux defaults. Before B196 the caller waited with it: a query
+under `AbortSignal.timeout(1500)` on such a connection was still pending at 6 s.
+
+A write waits up to `WRITE_GRACE_MS` (2 s) after the abort for its real outcome:
+a committed write resolves, so the late-success rule below holds for every
+mutation a server can answer; anything else rejects with the reason when the
+grace is out. Either way the statement is left to settle on its own, with a
+handler attached.
+
+The driver bounds the connection itself (fork v3.8.9 `cancel_timeout`, the same
+2 s): a statement still unsettled that long after its `CancelRequest` is on a
+connection that stopped answering, so the driver destroys its socket — what it
+held fails with `CONNECTION_CLOSED` and the pool replaces it, instead of routing
+every later statement to the dead connection. A statement pipelined behind the
+cancelled one fails with it rather than hanging; the one after runs on a fresh
+connection.
+
+### A client-wide deadline (`queryTimeout`)
+
+`createClient({ queryTimeout: ms })` gives every statement that has no signal of
+its own a deadline: past it, the statement is cancelled exactly as an aborted
+one is (a read at the deadline, a write after the grace) and the query rejects
+with **`QueryTimeoutError`** (`errors.md`), a `CosmoError` carrying `timeoutMs`
+— cosmo's own deadline, not a caller's withdrawal, so not the signal-reason
+contract. A query's own `signal`, or a transaction's, replaces it. It covers
+live refreshes, which take no signal; not `stream: true` walks (a walk is as
+long as its consumer makes it), transaction control statements, or `$refresh` (a
+view takes as long as it takes to build). Off by default.
+
+What it is for is the half-open connection above: without any signal, a
+statement on one hangs until TCP gives up. A statement under a deadline is
+marked `cancellable()`, like a signalled one, so it waits in the pool queue
+rather than pipelining behind a busy connection. This is a client-side deadline
+and changes nothing on the server; the non-goal above (no server-side
+`statement_timeout` outside a transaction) stands.
+
 ### Two signals
 
 A query inside a `$transaction(fn, { signal })` can carry a `signal` of its own.
@@ -152,22 +195,28 @@ keeps one cache entry per shape whether the caller passes a signal or not.
 
 ## Decisions
 
-| Decision           | Choice                                                   | Why                                                                                                                                               |
-| ------------------ | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The knob           | `signal?: AbortSignal` on the query object               | The platform's cancellation type; already threaded through server frameworks, `fetch` and React tear-downs. No cosmo vocabulary to learn.         |
-| The rejection      | `signal.reason`, verbatim                                | `throwIfAborted()`'s contract. Preserves `TimeoutError` vs `AbortError` vs a caller's own error class, which a wrapper would flatten.             |
-| Server-side cancel | The driver's `CancelRequest`, not just an unhooked await | Freeing the client while the backend keeps scanning is the bug, not the fix.                                                                      |
-| Late success       | Resolve, do not reject                                   | A mutation that committed must not be reported as cancelled. The caller can ignore a result; it cannot un-commit a row.                           |
-| Cache key          | `signal` skipped                                         | A per-call value, and (being function-bearing) one that would otherwise make every signalled query uncacheable.                                   |
-| Subscriptions      | Abort → `destroy()`                                      | A live query's unit of cancellation is its lifetime; the alternative (cancel one refresh) leaves a subscription that immediately refreshes again. |
-| Streams            | Abort ends the iteration with the reason                 | An async iterable's cancellation is a rejected `next()`; `break` is the consumer's own spelling and already worked.                               |
-| Custom resolvers   | No signal                                                | They are app functions between statements, not statements. A resolver that wants a deadline closes over the signal it was given.                  |
+| Decision           | Choice                                                      | Why                                                                                                                                                                                                                               |
+| ------------------ | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The knob           | `signal?: AbortSignal` on the query object                  | The platform's cancellation type; already threaded through server frameworks, `fetch` and React tear-downs. No cosmo vocabulary to learn.                                                                                         |
+| The rejection      | `signal.reason`, verbatim                                   | `throwIfAborted()`'s contract. Preserves `TimeoutError` vs `AbortError` vs a caller's own error class, which a wrapper would flatten.                                                                                             |
+| Server-side cancel | The driver's `CancelRequest`, not just an unhooked await    | Freeing the client while the backend keeps scanning is the bug, not the fix.                                                                                                                                                      |
+| Late success       | A write resolves within a 2 s grace; a read rejects at once | A mutation that committed must not be reported as cancelled — the caller can ignore a result, it cannot un-commit a row. A read's late result is worth nothing, and waiting for it on a dead connection was without bound (B196). |
+| Client deadline    | `queryTimeout`, opt-in, `QueryTimeoutError`                 | The bound a statement without a signal otherwise lacks on a half-open connection (B196); cosmo's own failure, so a `CosmoError`.                                                                                                  |
+| Cache key          | `signal` skipped                                            | A per-call value, and (being function-bearing) one that would otherwise make every signalled query uncacheable.                                                                                                                   |
+| Subscriptions      | Abort → `destroy()`                                         | A live query's unit of cancellation is its lifetime; the alternative (cancel one refresh) leaves a subscription that immediately refreshes again.                                                                                 |
+| Streams            | Abort ends the iteration with the reason                    | An async iterable's cancellation is a rejected `next()`; `break` is the consumer's own spelling and already worked.                                                                                                               |
+| Custom resolvers   | No signal                                                   | They are app functions between statements, not statements. A resolver that wants a deadline closes over the signal it was given.                                                                                                  |
 
 ## Edge cases
 
-- **The abort races a successful statement**: the rows resolve. `cancel()` on a
-  settled query is a no-op in the driver, and the listener is removed in the
-  `finally`, so nothing leaks.
+- **The abort races a successful statement**: a write's rows resolve if they
+  arrive within the grace; a read rejects with the reason (B196). `cancel()` on
+  a settled query is a no-op in the driver, and the listener is removed when the
+  statement settles, so nothing leaks.
+- **A connection that stopped answering**: see "When the rejection comes". The
+  read rejects at the abort, the write after the grace, and the driver loses the
+  connection 2 s after the `CancelRequest`; a `$disconnect()` without a timeout
+  no longer waits on the dead statement past that.
 - **The abort races an unrelated failure** (a unique violation raised at the
   same moment): the caller sees the abort reason, because `throwIfAborted` runs
   first in the catch. Unresolvable in principle — the platform makes the same

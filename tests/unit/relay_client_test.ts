@@ -9,6 +9,7 @@ import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
 import {
   RelayTransport,
+  streamUrl,
   validateRelayOptions,
 } from '../../src/client/relay.ts';
 import type { TransportSink } from '../../src/client/transport.ts';
@@ -1084,4 +1085,68 @@ test('relay client: a relay that asks for a resend gets the whole registration',
   } finally {
     (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
   }
+});
+
+test('relay client: a relay that falls silent past its heartbeat is lost (B197)', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const { transport, sink: s, seen } = make();
+    const started = transport.start(s);
+    const first = FakeWebSocket.last();
+    first.open();
+    first.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 's',
+      position: '0/1',
+      heartbeat: 20,
+    });
+    await started;
+    // Frames inside the window keep it alive.
+    for (let i = 0; i < 4; i++) {
+      await sleep(30);
+      first.frame({ t: 'position', lsn: `0/${i + 2}` });
+    }
+    assertEq(seen.lost, [], 'a relay that keeps writing is never lost');
+    // Then nothing — no close either: the link stopped delivering.
+    await sleep(120);
+    assertEq(seen.lost.length, 1, `one outage (${seen.lost})`);
+    assert(seen.lost[0].includes('silent'), seen.lost[0]);
+    assertEq(first.closed?.code, 4000, 'the silent socket is abandoned');
+    // The reconnect goes ahead without waiting for that close to complete,
+    // and a late close of the old socket is not a second outage.
+    await sleep(70);
+    assertEq(FakeWebSocket.instances.length, 2, 'reconnected');
+    first.drop();
+    assertEq(seen.lost.length, 1, 'still one');
+    // An older relay announces no heartbeat: no check.
+    const second = FakeWebSocket.last();
+    second.open();
+    second.frame({ t: 'ready', resumed: true, slot: 's', position: '0/5' });
+    await sleep(100);
+    assertEq(seen.lost.length, 1, 'no heartbeat, no watchdog');
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: a URL without a path dials the stream path (B204)', () => {
+  assertEq(
+    [
+      'ws://relay:7433',
+      'ws://relay:7433/',
+      'wss://relay.example.com/?x=1',
+      'ws://relay:7433/v1/stream',
+      'wss://edge.example.com/cosmo/stream',
+    ].map(streamUrl),
+    [
+      'ws://relay:7433/v1/stream',
+      'ws://relay:7433/v1/stream',
+      'wss://relay.example.com/v1/stream?x=1',
+      'ws://relay:7433/v1/stream',
+      'wss://edge.example.com/cosmo/stream',
+    ],
+    "a bare origin gets the path; any other path is a proxy's to map",
+  );
 });

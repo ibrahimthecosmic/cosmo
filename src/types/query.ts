@@ -543,8 +543,17 @@ type StrictValue<V, T> = [T] extends [V] ? unknown
 // the homomorphic mapped type is a reverse-inference site, and a union-typed
 // argument (a wide FindOneQuery variable re-passed) yields a second, mangled
 // Q candidate that fails the very shape it came from.
+//
+// The `[Shape] extends [Sub]` fast path (B199): a query that is the shape
+// itself has no key the shape does not know. It is what an editor resolves
+// the call with while completing inside the argument — inference blocked, Q
+// falls back to its constraint, the whole query union — and without it the
+// mapped type distributes over that union, intersects with it, and every
+// member's StrictValue is resolved to reduce the result: most of a
+// keystroke's cost. Against an inferred literal the test fails at the first
+// key the literal requires and the shape leaves optional.
 export type Strict<Sub, Shape> = NoInfer<
-  {
+  [Shape] extends [Sub] ? unknown : {
     [K in keyof Sub]?: K extends keyof Shape
       ? StrictValue<NonNullable<Sub[K]>, NonNullable<Shape[K]>>
       : UnknownQueryKey<K>;

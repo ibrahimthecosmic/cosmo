@@ -206,10 +206,14 @@ function fakeSql(fail?: (text: string) => Error | undefined) {
   const calls: string[] = [];
   let released = 0;
   const reserved = {
-    unsafe(text: string): Promise<unknown[]> {
+    unsafe(text: string): Promise<unknown[]> & { execute(): unknown } {
       calls.push(text);
       const error = fail?.(text);
-      return error === undefined ? Promise.resolve([]) : Promise.reject(error);
+      const answer = error === undefined
+        ? Promise.resolve([])
+        : Promise.reject(error);
+      // The driver's pending query dispatches on `execute()` (B203).
+      return Object.assign(answer, { execute: () => answer });
     },
     release(): void {
       released++;
@@ -467,7 +471,13 @@ test('transaction: a failed BEGIN only releases; a failed SET LOCAL rolls back f
     'connection went away',
     'the BEGIN failure, as it came',
   );
-  assertEq(gone.calls, ['reserve', 'begin '], 'no rollback');
+  // The SET LOCAL rode BEGIN's pipeline (B203): sent, and answered — by a
+  // connection that was gone — but never rolled back.
+  assertEq(
+    gone.calls,
+    ['reserve', 'begin ', 'set local statement_timeout = 5'],
+    'no rollback',
+  );
   assertEq(gone.released(), 1, 'released');
   assertEq(gone.counters.transactions.count, 1, 'it reached BEGIN');
   // A timeout past Postgres's range fails after BEGIN, inside an aborted

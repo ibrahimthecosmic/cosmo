@@ -121,6 +121,19 @@ a refresh of everything (temporary or recreated slot) or of exactly what the
 replayed gap touched (durable, resumed). No "recovered" event: the emit contract
 has no such kind and `data` is the recovery.
 
+**A stream that stops delivering is an outage too** (B195). A link that goes
+quiet without closing — a failover that moved the address, a NAT dropping state,
+a partition — used to leave every live result stale with no `error` at all,
+until TCP gave up retransmitting (a quarter of an hour on Linux defaults); the
+server dropped the walsender at `wal_sender_timeout` and the client never
+learned. The fork (v3.8.9 `subscribe_timeout`, 30 s) sends a status update
+asking for a reply every third of the timeout — a walsender answers at once —
+and loses the stream's connection when nothing at all arrived for the whole of
+it, reported as `SUBSCRIPTION_TIMEOUT`. That is the loss above: one `error` per
+subscription, then the refresh when the stream is back. A paused stream
+(backpressure) is not watched. The relay transport has the same check on its own
+heartbeat (`relay.md` "Heartbeat", B197).
+
 Transport _setup_ failures (publication missing, misconfigured `publications`, a
 held durable slot) are not outages: they surface as today, once per attempt,
 with their actionable messages, and the next subscribe or reload retries.

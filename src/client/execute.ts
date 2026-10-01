@@ -12,6 +12,7 @@ import {
   CosmoError,
   mapError,
   NotFoundError,
+  QueryTimeoutError,
   UniqueViolationError,
   VersionConflictError,
 } from './errors.ts';
@@ -57,6 +58,9 @@ export interface ClientCore {
   counters: Counters;
   /** The query hook, when the client set one. */
   onQuery?: (event: QueryEvent) => void;
+  /** `queryTimeout` (B196): the deadline, in ms, of a statement that has no
+   * signal of its own. */
+  queryTimeout?: number;
   /** A connection scope's cancellation signal: a $transaction's `signal`
    * option, which every statement of that transaction honors beside the
    * query's own (specs/cancellation.md). Unset on the client's own scope. */
@@ -96,6 +100,12 @@ export interface Op {
   verb: string;
   live?: boolean;
   replica?: number;
+  /** The statement writes (B196): an abort waits `WRITE_GRACE_MS` for its
+   * real outcome before rejecting, so a committed write resolves. */
+  write?: boolean;
+  /** Outside `queryTimeout` — `$refresh`, which runs as long as the view
+   * takes to build and has no signal to opt in with. */
+  untimed?: boolean;
 }
 
 /** Await one dispatched statement: time it, count it, map a rejection to
@@ -127,14 +137,21 @@ export async function runStatement<T extends unknown[]>(
   let rows: T | undefined;
   let failed = false;
   let error: unknown;
+  const timeout = signal === undefined ? deadline(core, op) : undefined;
   try {
-    rows = await awaitStatement<T>(statement, signal);
+    rows = await awaitStatement<T>(
+      statement,
+      signal ?? timeout?.signal,
+      op.write === true,
+    );
     // The first statement on a fresh pool is the first that knows the
     // server's settings: its rows were read under them.
     core.settings?.();
   } catch (raised) {
     failed = true;
     error = remap?.(raised) ?? mapError(core.schema, raised, op.model);
+  } finally {
+    timeout?.clear();
   }
   const { durationMs, queuedMs } = timing(statement, started);
   const { statements } = core.counters;
@@ -241,31 +258,85 @@ export function anySignal(
   return AbortSignal.any([own, scope]);
 }
 
+/** How long an aborted write waits for its real outcome (B196): a server
+ * that is there answers the CancelRequest — or finishes the statement —
+ * well within it, and a committed write then resolves rather than being
+ * reported as cancelled. The driver loses a connection whose cancelled
+ * statement is still unsettled after its own `cancel_timeout` (the same 2
+ * s), so a write on a connection that stopped answering settles then. */
+export const WRITE_GRACE_MS = 2000;
+
+/** The `queryTimeout` deadline of a statement with no signal of its own
+ * (B196): a signal whose reason is the `QueryTimeoutError`, and `clear` for
+ * when the statement settled first. Undefined without the option, or for an
+ * `untimed` statement. The timer is unref'd: a pending deadline never holds
+ * a process open. */
+function deadline(
+  core: ClientCore,
+  op: Op,
+): { signal: AbortSignal; clear(): void } | undefined {
+  const ms = core.queryTimeout;
+  if (ms === undefined || op.untimed === true) return undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new QueryTimeoutError(op.model, op.verb, ms)),
+    ms,
+  );
+  (timer as { unref?: () => void }).unref?.();
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
 /** Await one dispatched statement under the caller's cancellation contract
  * (specs/cancellation.md): an abort in flight cancels it through the driver
  * — a queued query is dequeued, an active one gets a CancelRequest — and the
  * rejection the caller sees is the signal's own `reason`, never the 57014 our
- * own cancel caused. A statement that already succeeded resolves: a committed
- * mutation is not reported as cancelled. The driver dispatches on the first
- * `then` (after a microtask), so the caller's pre-dispatch check has already
- * kept an aborted query off the wire. */
-async function awaitStatement<T>(
+ * own cancel caused. The driver dispatches on the first `then` (after a
+ * microtask), so the caller's pre-dispatch check has already kept an aborted
+ * query off the wire.
+ *
+ * When the rejection comes (B196): a read rejects at the abort — its result
+ * is worth nothing to a caller who withdrew, and on a connection that
+ * stopped answering the statement may never settle at all. A write waits up
+ * to `WRITE_GRACE_MS` for its real outcome: one that committed resolves (a
+ * committed mutation is not reported as cancelled), anything else rejects
+ * with the reason. Either way the statement is left to settle on its own,
+ * with a handler attached. */
+function awaitStatement<T>(
   statement: Fragment,
   signal: AbortSignal | undefined,
+  write: boolean,
 ): Promise<T> {
   const pending = statement as unknown as PromiseLike<T>;
-  if (signal === undefined) return await pending;
-  (statement as unknown as Cancelable).cancellable();
-  const onAbort = () => cancelStatement(statement);
-  signal.addEventListener('abort', onAbort, { once: true });
-  try {
-    return await pending;
-  } catch (raised) {
-    signal.throwIfAborted();
-    throw raised;
-  } finally {
-    signal.removeEventListener('abort', onAbort);
+  // `then` is what dispatches a driver query, and both paths call it in the
+  // same tick: a signalled statement must not overtake an unsignalled one
+  // dispatched before it (`Promise.resolve` of a thenable adds a hop).
+  if (signal === undefined) {
+    return new Promise<T>((resolve, reject) => pending.then(resolve, reject));
   }
+  (statement as unknown as Cancelable).cancellable();
+  return new Promise<T>((resolve, reject) => {
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      cancelStatement(statement);
+      if (!write) return reject(signal.reason);
+      grace = setTimeout(() => reject(signal.reason), WRITE_GRACE_MS);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    const settle = () => {
+      signal.removeEventListener('abort', onAbort);
+      clearTimeout(grace);
+    };
+    pending.then(
+      (rows) => {
+        settle();
+        resolve(rows);
+      },
+      (raised) => {
+        settle();
+        reject(signal.aborted ? signal.reason : raised);
+      },
+    );
+  });
 }
 
 /** Walk one statement through a server-side cursor
@@ -516,7 +587,7 @@ export async function executeSingular(
 ): Promise<{ row: Rec | null; images: SelfWriteImages[] }> {
   const rows = await runStatement<Rec[]>(
     core,
-    op,
+    { ...op, write: true },
     compiled.statement,
     signal,
     markerError(compiled, op, ifVersion),
@@ -550,7 +621,7 @@ export async function executeCount(
 ): Promise<{ count: number; images: SelfWriteImages[] }> {
   const rows = await runStatement<Rec[]>(
     core,
-    op,
+    { ...op, write: true },
     compiled.statement,
     signal,
     markerError(compiled, op, undefined),

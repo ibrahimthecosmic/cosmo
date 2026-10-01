@@ -66,7 +66,7 @@ const TSC_FLAGS = [
 
 /** A hub every table belongs to, and a chain through the tables — the shape
  * `cosmo pull` gives an account-scoped schema. */
-interface Schema {
+export interface Schema {
   /** Tables besides the hub. */
   tables: number;
   /** How many of them are translated — an `i18n` entry and its table. */
@@ -99,9 +99,12 @@ const name = (i: number) => `T${String(i).padStart(3, '0')}`;
 const key = (i: number) => `t${String(i).padStart(3, '0')}`;
 const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 
-function baseFile({ tables, translated, enums = 0 }: Schema): string {
+function baseFile(
+  { tables, translated, enums = 0 }: Schema,
+  source = COSMO,
+): string {
   const out = [
-    `import type { Auto, BelongsTo, Enum, FKey, HasMany, Json, JsonPure, Nullable, Numeric, Opaque, PKey, ScalarList, Unique } from '${COSMO}';`,
+    `import type { Auto, BelongsTo, Enum, FKey, HasMany, Json, JsonPure, Nullable, Numeric, Opaque, PKey, ScalarList, Unique } from '${source}';`,
     '',
     ...range(enums).map((i) =>
       `export type ${name(i)}Kind = ${
@@ -175,9 +178,12 @@ function baseFile({ tables, translated, enums = 0 }: Schema): string {
   return out.join('\n') + '\n';
 }
 
-function entryFile({ tables, translated }: Schema): string {
+function entryFile(
+  { tables, translated }: Schema,
+  source = COSMO,
+): string {
   const out = [
-    `import type { I18nTable, ModelEntry } from '${COSMO}';`,
+    `import type { I18nTable, ModelEntry } from '${source}';`,
     "import type * as base from './models.base.ts';",
     '',
     'export interface Account extends base.AccountsBase {}',
@@ -205,10 +211,10 @@ function entryFile({ tables, translated }: Schema): string {
   return out.join('\n') + '\n';
 }
 
-function consumerFile(step: Step): string {
+function consumerFile(step: Step, source = COSMO): string {
   const at = STEPS.indexOf(step);
   const out = [
-    `import { createClient, type CosmoMetadata } from '${COSMO}';`,
+    `import { createClient, type CosmoMetadata } from '${source}';`,
     "import type { Models } from './models.ts';",
     '',
     'declare const metadata: CosmoMetadata;',
@@ -336,11 +342,19 @@ function consumerFile(step: Step): string {
   return out.join('\n') + '\n';
 }
 
-async function emit(dir: string, schema: Schema, step: Step): Promise<void> {
+/** Write one step's fixture into `dir`, importing cosmo from `source` — the
+ * sources by default; `bench/editor.ts` points it at the built `.d.ts`, as
+ * an installed app sees it. */
+export async function emit(
+  dir: string,
+  schema: Schema,
+  step: Step = STEPS.at(-1)!,
+  source = COSMO,
+): Promise<void> {
   await Deno.writeTextFile(`${dir}/package.json`, '{ "type": "module" }\n');
-  await Deno.writeTextFile(`${dir}/models.base.ts`, baseFile(schema));
-  await Deno.writeTextFile(`${dir}/models.ts`, entryFile(schema));
-  await Deno.writeTextFile(`${dir}/consumer.ts`, consumerFile(step));
+  await Deno.writeTextFile(`${dir}/models.base.ts`, baseFile(schema, source));
+  await Deno.writeTextFile(`${dir}/models.ts`, entryFile(schema, source));
+  await Deno.writeTextFile(`${dir}/consumer.ts`, consumerFile(step, source));
 }
 
 // ---------------------- measuring ----------------------
@@ -415,7 +429,10 @@ const GATES: {
     ceilings: {
       // B75 — linear, paid once per program. 151K until 2026-09-29, then
       // 166.2K with B154's brand test and 174.4K with B155's enum guard.
-      'createClient': 192_000,
+      // B199 — 85.5K (2026-10-01): the registry is checked against the one
+      // slot the client reads, and `OpaqueKey` asks the tag over every key
+      // instead of unwrapping every scalar.
+      'createClient': 94_000,
       // B73 — 346K before the closure learned to skip an empty start;
       // B74 — 34K before the table index replaced the structural scan.
       // B99 — 10.6K before column references (2026-09-25): a where's
@@ -428,8 +445,9 @@ const GATES: {
       // cap; the table index made it linear, 30K at 200 and 118K at 800.
       // B99 — 1.9K since "first query" retargets the hub (29.9K before).
       'include the hub': 2_200,
-      // 60.5K measured 2026-09-29.
-      'three more queries': 67_000,
+      // 60.5K measured 2026-09-29; 32.8K after B199 (2026-10-01) —
+      // `WhereCondition` reads a column's family off its tags.
+      'three more queries': 36_000,
       // B99 — a two-hop `$ref` on a model no step touched before.
       'a where with references': 5_700,
       // B99 stage 2 — `$outer` / `$root` in a `some` and a to-one filter,
@@ -443,7 +461,8 @@ const GATES: {
       // here and 17.5K on the stage 2 types: the group kit and the check type
       // that re-reads `having` against the query's `by` (client.ts
       // HavingByCheck) are +1.7K on any groupBy, the references +0.3K.
-      'a groupBy with having references': 21_500,
+      // 11.3K after B199 (2026-10-01).
+      'a groupBy with having references': 12_500,
       // B99 stage 4 — an update whose data takes a replacement through a
       // never-null hop, a nullable slot's reference, a numeric op's operand
       // and a list `push`: 14.0K at its first measurement (2026-09-25); the
@@ -451,7 +470,9 @@ const GATES: {
       // sit inside an object type literal so a constant never computes them
       // (inputs.ts DataRef) — the first cut, a conditional on the paths, put
       // "three more queries" at 91.4K and the constant update at 12.8K.
-      'an update with data references': 15_500,
+      // B199 — 15.6K (2026-10-01): the query parameter's `NoInfer<Shape>`
+      // member relates the argument to the shape once more.
+      'an update with data references': 17_200,
       // B99 stage 5 — a list against a list and its `length` against a hop:
       // 7.5K at its first measurement (2026-09-26). The same filter with
       // constants is 8.2K here and 6.5K on the stage 4 types: the list kit
@@ -460,7 +481,8 @@ const GATES: {
       // B102 — an `_avg` with an owner `$ref` and a `_max` with a rows
       // clause: 15.8K at its first measurement (2026-09-26), the rows
       // clause's `where` over a model no step touched before most of it.
-      'a where with relation aggregates': 17_500,
+      // 11.3K after B199 (2026-10-01).
+      'a where with relation aggregates': 12_500,
       // B103 — an include projecting an `_avg` and a `_max` with a rows
       // clause, one value read back: 61.0K at its first measurement
       // (2026-09-27). Almost all of it is reading an include's result at
@@ -474,19 +496,23 @@ const GATES: {
     },
   },
   {
-    // The closure really runs, once per registry — every model's adjacency,
-    // one index read per relation target since B74 (360K before it). B99:
+    // `lang` reach really runs: until B199 the registry's closure, every
+    // model's adjacency, one index read per relation target since B74 (360K
+    // before it); now a search from the queried model. B99:
     // 95.2K before column references — the hub's retargeting and the
-    // reference kits, as in the untranslated first query.
+    // reference kits, as in the untranslated first query. B199 — 54.0K
+    // (2026-10-01): `LangLive` searches outward from the queried model and
+    // stops at the first translated one, instead of the registry's closure.
     schema: { tables: 200, translated: 1 },
-    ceilings: { 'first query': 146_000 },
+    ceilings: { 'first query': 59_500 },
   },
   {
     // B155 — a distinct 24-label enum on each of 100 tables: `ScalarsOption`
     // unwrapped every label through the whole `Unwrap` chain, 599K here
-    // before `OpaqueKey` skipped enum columns; 96.9K after (2026-09-29).
+    // before `OpaqueKey` skipped enum columns; 96.9K after (2026-09-29);
+    // 44.7K once it asked the tag directly (B199, 2026-10-01).
     schema: { tables: 100, translated: 0, enums: 100 },
-    ceilings: { 'createClient': 107_000 },
+    ceilings: { 'createClient': 49_000 },
   },
 ];
 
@@ -583,7 +609,9 @@ async function report(schema: Schema): Promise<void> {
 const arg = (flag: string) =>
   Deno.args.find((a) => a.startsWith(`--${flag}=`))?.split('=')[1];
 
-if (arg('tables') === undefined) {
+if (!import.meta.main) {
+  // Imported for its fixture (bench/editor.ts): nothing runs.
+} else if (arg('tables') === undefined) {
   if (!await gate()) {
     console.error('\ncosmo: a type-cost ceiling was crossed (bench/types.ts)');
     Deno.exit(1);
