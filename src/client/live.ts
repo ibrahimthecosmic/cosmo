@@ -94,6 +94,11 @@ interface QueryState {
    * next attempt (`retryDelay`). A success resets it, and so does a new
    * query (swap). */
   failures: number;
+  /** An explicit ask (reload, navigation, patch) arrived while a refresh
+   * was running (B198): the refresh's end launches the next one at once
+   * instead of opening a window — the ask is "now", and a `data` listener
+   * that pages on is the common caller. */
+  asked: boolean;
 }
 
 /** The ceiling of a failing subscription's retry wait (B149). */
@@ -323,6 +328,7 @@ export class LiveEngine {
       exposed: false,
       unacked: 0,
       failures: 0,
+      asked: false,
     });
     this.watch(this.index(query), []);
     this.publish(query, true);
@@ -701,7 +707,12 @@ export class LiveEngine {
       state.timer = undefined;
     }
     state.pending.ask();
-    if (state.running) return; // answered by the window after this refresh
+    // Mid-refresh (a `data` listener is the usual caller — `data` is
+    // emitted while the refresh still runs): answered as soon as it ends.
+    if (state.running) {
+      state.asked = true;
+      return;
+    }
     this.launch(state);
   }
 
@@ -817,7 +828,10 @@ export class LiveEngine {
     state.failures = ok ? 0 : state.failures + 1;
     this.touchExposure(state);
     if (!ok) state.pending.ask();
-    if (!state.pending.empty) this.schedule(state);
+    if (state.asked) {
+      state.asked = false;
+      this.launch(state);
+    } else if (!state.pending.empty) this.schedule(state);
   }
 
   private async run(state: QueryState): Promise<void> {

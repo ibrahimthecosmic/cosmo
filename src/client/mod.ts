@@ -71,6 +71,7 @@ export {
   NotFoundError,
   NotNullViolationError,
   QueryCancelledError,
+  QueryTimeoutError,
   ReadOnlyError,
   SchemaDriftError,
   SchemaMismatchError,
@@ -205,6 +206,20 @@ export interface ClientOptionsBase<
    * `client.$verify()` is the same check, on demand — what a boot sequence
    * or a readiness probe awaits. */
   verifySchema?: boolean;
+  /** A deadline in milliseconds for every statement that has no `signal`
+   * of its own (specs/cancellation.md "A client-wide deadline", B196): past
+   * it, the statement is cancelled like an aborted one and the query
+   * rejects with `QueryTimeoutError` — a read at the deadline, a write
+   * after a short grace for its real outcome. It covers live refreshes,
+   * which take no signal; not `stream: true` walks (a walk is as long as
+   * its consumer makes it — give it a signal), transaction control
+   * statements, or `$refresh`. Off by default. What it bounds is a
+   * connection that stopped answering without closing (a partition, a NAT
+   * dropping state): without a deadline a statement on it waits until TCP
+   * gives up, a quarter of an hour on Linux defaults. A statement under a
+   * deadline waits in the pool queue rather than pipelining behind a busy
+   * connection, as a signalled one does. */
+  queryTimeout?: number;
   /** The query hook (specs/observability.md): called once per statement
    * cosmo dispatches, after it settles, with model, verb, SQL text,
    * parameters, duration, row count and the (mapped) error. Read-only — it
@@ -460,6 +475,7 @@ export function createClient<
   const settings = settingsCheck([sql, ...nodes.map((node) => node.sql)]);
   const counters = newCounters();
   const onQuery = options.onQuery;
+  const queryTimeout = options.queryTimeout;
   const engine = new LiveEngine(sql, schema, {
     publication,
     transport: relay === undefined
@@ -511,6 +527,7 @@ export function createClient<
     cache,
     counters,
     onQuery,
+    queryTimeout,
     readers,
     verify,
     settings,
@@ -553,6 +570,7 @@ export function createClient<
         cache,
         counters,
         onQuery,
+        queryTimeout,
         signal,
         readers: route,
         transaction,

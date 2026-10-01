@@ -31,7 +31,9 @@ import {
 } from './wire.ts';
 
 export interface RelayClientOptions {
-  /** `ws://` or `wss://…/v1/stream`. A list is a relay pair or group
+  /** `ws://…/v1/stream` or `wss://…/v1/stream`; a URL with no path
+   * (`ws://relay:7433`) means the relay's own `/v1/stream`. A list is a
+   * relay pair or group
    * (specs/relay-ha.md "The client: a list of relay URLs"): one attempt
    * tries each in order — a standby answers `503 not leader` before the
    * handshake — and only a whole round of failures takes the backoff. */
@@ -90,6 +92,25 @@ interface WebSocketLike {
   onclose: ((event: { code: number; reason: string }) => void) | null;
   onerror: (() => void) | null;
 }
+
+/** The path `cosmo relay` serves its stream on. */
+export const STREAM_PATH = '/v1/stream';
+
+/** A relay URL as dialled (B204): one with no path (`ws://relay:7433`, or
+ * `…:7433/`) means the relay's own stream path — the relay answers any other
+ * path with a 404, which a WebSocket client sees only as a failed
+ * handshake. Any other path is kept: a reverse proxy in front of the relay
+ * may map its own. */
+export function streamUrl(entry: string): string {
+  const url = new URL(entry);
+  if (url.pathname !== '/') return entry;
+  url.pathname = STREAM_PATH;
+  return url.toString();
+}
+
+/** How many of the relay's heartbeat intervals may pass without a frame
+ * before the connection is treated as lost (B197). */
+export const HEARTBEAT_MISSES = 3;
 
 /** Validated once, synchronously, at `createClient`. */
 export function validateRelayOptions(
@@ -182,6 +203,10 @@ export class RelayTransport implements Transport {
   private declined = false;
   /** Transactions are handed to the engine strictly in stream order. */
   private chain: Promise<void> = Promise.resolve();
+  /** When the current socket last delivered a frame, and the check that
+   * a relay announcing a heartbeat keeps delivering (B197). */
+  private heard = 0;
+  private watchdog: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     options: RelayClientOptions,
@@ -191,9 +216,9 @@ export class RelayTransport implements Transport {
     this.options = options;
     this.sql = sql;
     this.counters = counters;
-    this.urls = typeof options.url === 'string' ? [options.url] : [
+    this.urls = (typeof options.url === 'string' ? [options.url] : [
       ...options.url,
-    ];
+    ]).map(streamUrl);
     counters.relay = {
       reconnects: 0,
       resumed: 0,
@@ -271,13 +296,10 @@ export class RelayTransport implements Transport {
     };
     socket.onerror = () => {}; // the close follows
     socket.onclose = (event) => {
-      if (this.socket !== socket) return;
       // stop() detaches the socket before closing it, so this is never a
       // close we asked for.
-      this.socket = undefined;
-      this.ready = false;
-      this.acks.splice(0).forEach((ack) => ack());
-      this.failed(
+      this.lose(
+        socket,
         new Error(
           `relay connection closed (code ${event.code}${
             event.reason ? `, ${event.reason}` : ''
@@ -285,6 +307,42 @@ export class RelayTransport implements Transport {
         ),
       );
     };
+  }
+
+  /** The current socket is gone — closed, or silent past the heartbeat. */
+  private lose(socket: WebSocketLike, error: Error): void {
+    if (this.socket !== socket) return;
+    this.socket = undefined;
+    this.ready = false;
+    this.quiet();
+    this.acks.splice(0).forEach((ack) => ack());
+    this.failed(error);
+  }
+
+  /** Watch for silence on `socket` (B197): the relay writes at least once
+   * per `heartbeat` ms, so `HEARTBEAT_MISSES` of them without a frame is a
+   * link that stopped delivering without closing — a partition, a NAT
+   * dropping state. The socket is abandoned (its close handshake could
+   * never complete) and the outage reported at once; the reconnect
+   * follows as for any close. */
+  private heartbeat(socket: WebSocketLike, heartbeat: number): void {
+    this.quiet();
+    this.heard = Date.now();
+    const limit = heartbeat * HEARTBEAT_MISSES;
+    this.watchdog = setInterval(() => {
+      if (Date.now() - this.heard <= limit) return;
+      this.lose(
+        socket,
+        new Error(`relay connection silent for ${limit} ms (heartbeat)`),
+      );
+      socket.close(4000, 'heartbeat');
+    }, heartbeat);
+    (this.watchdog as { unref?: () => void }).unref?.();
+  }
+
+  private quiet(): void {
+    if (this.watchdog !== undefined) clearInterval(this.watchdog);
+    this.watchdog = undefined;
   }
 
   /** A connect attempt or an established connection failed: try the next
@@ -305,7 +363,7 @@ export class RelayTransport implements Transport {
         new CosmoError(
           `cosmo: cannot reach the relay at ${
             [...this.refusals].map(([url, why]) => `${url} (${why})`).join(', ')
-          } — is \`cosmo relay\` running, does subscribe.relay.token match its token, and (with \`--ha\`) does subscribe.relay.url list the leader's address? (specs/relay.md, specs/relay-ha.md)`,
+          } — is \`cosmo relay\` running, does subscribe.relay.url name its stream path (${STREAM_PATH}; any other path is refused), does subscribe.relay.token match its token, and (with \`--ha\`) does subscribe.relay.url list the leader's address? (specs/relay.md, specs/relay-ha.md)`,
           { cause: error },
         ),
       );
@@ -338,10 +396,14 @@ export class RelayTransport implements Transport {
       return;
     }
     const relay = this.counters.relay!;
+    this.heard = Date.now();
     switch (frame.t) {
       case 'ready': {
         this.ready = true;
         this.attempt = 0;
+        if (typeof frame.heartbeat === 'number' && frame.heartbeat > 0) {
+          this.heartbeat(socket, frame.heartbeat);
+        }
         const position = parseLsn(frame.position);
         // Resumed: the replayed frames after `since` follow and advance it
         // themselves. Not resumed: everything is stale anyway; history
@@ -633,6 +695,7 @@ export class RelayTransport implements Transport {
     this.stopped = true;
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = undefined;
+    this.quiet();
     const socket = this.socket;
     this.socket = undefined;
     socket?.close(1000, 'disconnect');

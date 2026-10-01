@@ -50,12 +50,12 @@ let nextId = 1_000_000;
 
 /** A query whose refresh stays in flight until released, or throws when
  * `broken` is set. */
-function fake(broken?: Error): Fake {
+function fake(broken?: Error, throttle = 0): Fake {
   let release = () => {};
   const query: Fake = {
     id: nextId++,
     tables: new Map([['public.labels', REG]]),
-    throttle: 0,
+    throttle,
     refreshes: 0,
     errors: [],
     release: () => release(),
@@ -173,6 +173,29 @@ test('live engine: consecutive failed refreshes back off (B149)', async () => {
   live.markStale(query.id, null, false);
   await sleep(150);
   assert(at.length > swapped, 'a swapped query runs at once');
+  live.unregister(query);
+  live.stop();
+});
+
+test('live engine: an explicit ask during a refresh runs when it ends, not a window later (B198)', async () => {
+  // `reload()` / `next()` / `patch()` from a `data` listener: `data` is
+  // emitted while the refresh still runs, so the ask lands mid-refresh. A
+  // one-minute throttle: a window would hold the next refresh past the test.
+  const live = engine(8);
+  const query = fake(undefined, 60_000);
+  live.register(query);
+  live.runNow(query);
+  await tick();
+  assertEq(query.refreshes, 1, 'the first refresh is in flight');
+  live.runNow(query); // the listener asks for the next page
+  query.release();
+  await tick();
+  assertEq(query.refreshes, 2, 'answered at once');
+  // A mark (not an ask) during that refresh still waits for its window.
+  live.markStale(query.id, null, false);
+  query.release();
+  await tick();
+  assertEq(query.refreshes, 2, 'a mark waits for the window');
   live.unregister(query);
   live.stop();
 });

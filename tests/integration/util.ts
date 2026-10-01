@@ -5,6 +5,7 @@ import postgres from 'postgres';
 import type { Sql } from 'postgres';
 import process from 'node:process';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { main } from '../../src/cli/main.ts';
@@ -193,6 +194,104 @@ export async function untilStreaming(admin: Sql): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error('timed out waiting for the replication stream to start');
+}
+
+/** A TCP proxy a test puts between a client and a server (round 9, B195–
+ * B204): `stall` stops forwarding on the open connections it picks, both
+ * ways, without closing anything — the half-open link a partition, a NAT
+ * dropping state or a failover that moved the address leaves behind.
+ * Connections opened after a stall pass through. `turns` counts round trips
+ * the client started: client data after silence or a server answer. */
+export interface FaultProxy {
+  port: number;
+  turns: number;
+  /** `replication`: only Postgres replication connections (their startup
+   * message carries `replication`); `app`: every other one. */
+  stall(which?: 'all' | 'replication' | 'app'): void;
+  close(): Promise<void>;
+}
+
+export async function faultProxy(
+  target: number,
+  host = '127.0.0.1',
+): Promise<FaultProxy> {
+  interface Pair {
+    client: net.Socket;
+    upstream: net.Socket;
+    stalled: boolean;
+    replication: boolean | undefined;
+    /** The last chunk went client → server. */
+    asking: boolean;
+  }
+  const pairs = new Set<Pair>();
+  const server = net.createServer((client) => {
+    const upstream = net.connect(target, host);
+    const pair: Pair = {
+      client,
+      upstream,
+      stalled: false,
+      replication: undefined,
+      asking: false,
+    };
+    pairs.add(pair);
+    client.on('data', (chunk) => {
+      pair.replication ??= chunk.includes('replication\0database');
+      if (pair.stalled) return;
+      if (!pair.asking) proxy.turns++;
+      pair.asking = true;
+      upstream.write(chunk);
+    });
+    upstream.on('data', (chunk) => {
+      if (pair.stalled) return;
+      pair.asking = false;
+      client.write(chunk);
+    });
+    const end = () => {
+      pairs.delete(pair);
+      client.destroy();
+      upstream.destroy();
+    };
+    for (const socket of [client, upstream]) {
+      socket.on('error', end);
+      socket.on('close', end);
+    }
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve())
+  );
+  const proxy: FaultProxy = {
+    port: (server.address() as net.AddressInfo).port,
+    turns: 0,
+    stall(which = 'all') {
+      for (const pair of pairs) {
+        if (
+          which === 'all' ||
+          (which === 'replication') === (pair.replication === true)
+        ) pair.stalled = true;
+      }
+    },
+    close() {
+      for (const pair of pairs) {
+        pair.client.destroy();
+        pair.upstream.destroy();
+      }
+      return new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+  return proxy;
+}
+
+/** `url` with its host and port swapped for a local proxy's. */
+export function throughProxy(url: string, port: number): string {
+  const parsed = new URL(url);
+  parsed.hostname = '127.0.0.1';
+  parsed.port = String(port);
+  return parsed.toString();
+}
+
+/** The port a Postgres URL names (5432 when it names none). */
+export function portOf(url: string): number {
+  return Number(new URL(url).port || 5432);
 }
 
 export async function withDatabase(

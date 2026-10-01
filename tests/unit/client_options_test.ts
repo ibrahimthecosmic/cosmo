@@ -320,6 +320,11 @@ test('client options: a number that arms a timer or a cap is in range', () => {
       'cosmo: createClient: `subscribe.throttle` must be a non-negative number of milliseconds, got Infinity',
     ],
     [
+      'queryTimeout: 0 — every statement would time out at once (B196)',
+      { connection: URL, metadata: METADATA, queryTimeout: 0 },
+      'cosmo: createClient: `queryTimeout` must be a positive integer, got 0',
+    ],
+    [
       'concurrency: 0 — no refresh would ever be admitted',
       { connection: URL, metadata: METADATA, subscribe: { concurrency: 0 } },
       'cosmo: createClient: `subscribe.concurrency` must be a positive integer, got 0',
@@ -798,7 +803,7 @@ test('client options: an instance of upstream postgres is refused by name (B163)
   // Upstream's instance: a function with options, none of the fork's.
   const upstream = Object.assign(() => {}, { options: { host: ['h'] } });
   const message =
-    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.8) and build the instance from it, or hand createClient the connection URL";
+    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.9) and build the instance from it, or hand createClient the connection URL";
   assertThrowsMessage(
     () => createClient({ connection: upstream, metadata: METADATA } as never),
     `cosmo: createClient: \`connection\` ${message}`,
@@ -822,7 +827,7 @@ test('client options: an instance of the fork before v3.8.7 is refused (B169, B1
   });
   assertThrowsMessage(
     () => createClient({ connection: older, metadata: METADATA } as never),
-    "cosmo: createClient: `connection` is a postgres() instance from a release of cosmo's driver fork before v3.8.7 — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.8) and build the instance from it, or hand createClient the connection URL",
+    "cosmo: createClient: `connection` is a postgres() instance from a release of cosmo's driver fork before v3.8.7 — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.9) and build the instance from it, or hand createClient the connection URL",
     'the connection',
   );
   // The installed fork passes.

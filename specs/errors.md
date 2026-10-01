@@ -71,6 +71,8 @@ CosmoError                       every deliberate cosmo failure (unchanged)
 │     model, verb, expected      (timestamps-versions.md; not retryable blindly)
 ├── SchemaMismatchError          `$verify()` / `verifySchema` read the catalog and it
 │     differences                disagrees with the artifact (metadata.md)
+├── QueryTimeoutError            a statement outlived the client's `queryTimeout`
+│     timeoutMs                  and was cancelled (cancellation.md, B196)
 └── DatabaseError                a PostgresError cosmo mapped
       code, model?, schema?, table?, constraint?, cause
       ├── UniqueViolationError   23505   columns, props, group?, primaryKey
@@ -198,6 +200,7 @@ Cosmo-worded, model vocabulary first, the raw handle in parentheses:
 | `SchemaDriftError` 42703     | `cosmo: the database has no column "body" (the metadata artifact declares comment.body) — the schema changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``                                                                                          |
 | `SchemaDriftError` 42P01     | `cosmo: the database has no relation "public.page_views" (the metadata artifact declares model pageView on it) — …` (same hint)                                                                                                                                      |
 | `ViewNotPopulatedError`      | `cosmo: materialized view "rental_by_category" (model rentalByCategory) has never been refreshed, so it has no rows to read — \`await client.rentalByCategory.$refresh()\` first (SQLSTATE 55000)`; no model resolved:`… — \`REFRESH MATERIALIZED VIEW\` it first …` |
+| `QueryTimeoutError`          | `cosmo: user.count did not settle within queryTimeout (5000 ms) and was cancelled — raise the option, or give this query a signal of its own (specs/cancellation.md)`                                                                                                |
 | `SchemaMismatchError`        | `cosmo: the database does not match the metadata artifact (3 differences) — re-run \`cosmo pull\` + \`cosmo generate\`, or start this build against the schema it was generated from:` + one line per difference                                                     |
 
 When `model` could not be resolved the message falls back to the table name;

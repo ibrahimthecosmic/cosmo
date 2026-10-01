@@ -18,6 +18,7 @@ export {
   NotFoundError,
   NotNullViolationError,
   QueryCancelledError,
+  QueryTimeoutError,
   ReadOnlyError,
   SchemaDriftError,
   SchemaMismatchError,

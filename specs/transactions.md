@@ -46,7 +46,11 @@ Row locks inside a transaction (`lock` on `findOne` / `findMany`) are
   `{ attempts, delay, on }` to set the budget, the backoff and the predicate.
 - `statementTimeout` / `lockTimeout` (milliseconds) on all three forms, emitted
   as `SET LOCAL` after `BEGIN` so a pooled connection is handed back with the
-  session's own values.
+  session's own values. They cost no round trip of their own (B203): the manual
+  form sends them in `BEGIN`'s pipeline, the callback form sends them without
+  waiting, and the callback's first statement queues behind them on the wire. A
+  `SET LOCAL` Postgres refuses aborts the transaction; its error, not the
+  `25P02` the body's statement then got, is what the caller sees.
 - `signal` on all three forms: every statement the transaction dispatches is
   cancellable through the driver, and an abort stops the retry loop
   (`cancellation.md`).

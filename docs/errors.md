@@ -31,6 +31,7 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 CosmoError
 ├── NotFoundError              a singular mutation, or a `connect`, matched no row
 ├── SchemaMismatchError        `$verify()` found the database and the artifact disagreeing
+├── QueryTimeoutError          a statement outlived `queryTimeout` and was cancelled
 └── DatabaseError              a driver error cosmo mapped; `code` is the SQLSTATE
     ├── UniqueViolationError   23505
     ├── ForeignKeyError        23503

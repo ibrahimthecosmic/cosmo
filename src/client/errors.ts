@@ -39,6 +39,24 @@ export function rawSourceError(
   );
 }
 
+/** A statement outlived the client's `queryTimeout` (specs/cancellation.md
+ * "A client-wide deadline", B196) and was cancelled. Not a `DatabaseError`:
+ * the server did not stop it — cosmo gave up waiting, and the driver's
+ * CancelRequest went out behind it. A read rejects at the deadline; a write
+ * waits a short grace for its real outcome first, so one that committed
+ * resolves instead. */
+export class QueryTimeoutError extends CosmoError {
+  override name = 'QueryTimeoutError';
+  /** The deadline that expired, in milliseconds. */
+  readonly timeoutMs: number;
+  constructor(model: string, verb: string, timeoutMs: number) {
+    super(
+      `cosmo: ${model}.${verb} did not settle within queryTimeout (${timeoutMs} ms) and was cancelled — raise the option, or give this query a signal of its own (specs/cancellation.md)`,
+    );
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 /** A singular mutation, or a `connect`, matched no row
  * (specs/mutations.md: Prisma's P2025 analogue). */
 export class NotFoundError extends CosmoError {

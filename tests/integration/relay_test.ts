@@ -392,6 +392,16 @@ test('B22 relay', async (t) => {
         );
         subB = watch(clientB.label.findMany({ subscribe: true }), 'B');
         await subB.next('data');
+        // B's read ran before its stream started, and the start's floor
+        // (B194) covers whatever committed in between, users or not: a
+        // write before it lands would refresh B once. Its mark is B's
+        // first; dropped when B's snapshot covers it, else B reads again —
+        // either way B is settled before the write.
+        await until(
+          () => clientB.$metrics().live.marks >= 1,
+          "B's stream started",
+        );
+        if (clientB.$metrics().live.deduped === 0) await subB.after('data', 1);
         await admin`insert into users (name, email, tags, settings)
                     values ('relayed', 'relayed@x', '{}', '{}')`;
         await subA.until((rows) => rows.length === before + 1);

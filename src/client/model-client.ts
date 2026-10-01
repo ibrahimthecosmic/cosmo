@@ -1314,7 +1314,7 @@ export function buildModelClient(
         ) => {
           const rows = await runStatement<Rec[]>(
             core,
-            op('$deleteTranslation'),
+            { ...op('$deleteTranslation'), write: true },
             compile(sql).statement,
             signal,
           );
@@ -1350,7 +1350,7 @@ export function buildModelClient(
       const view = sql(`${model.meta.schema}.${model.meta.table}`);
       await runStatement(
         core,
-        op('$refresh'),
+        { ...op('$refresh'), untimed: true },
         options?.concurrently === true
           ? sql`refresh materialized view concurrently ${view}`
           : sql`refresh materialized view ${view}`,

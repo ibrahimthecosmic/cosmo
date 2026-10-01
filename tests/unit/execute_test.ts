@@ -11,12 +11,15 @@ import {
   executeSingular,
   lostRace,
   raceError,
+  runStatement,
+  WRITE_GRACE_MS,
 } from '../../src/client/execute.ts';
 import type { CompiledMutation } from '../../src/client/mutate.ts';
 import {
   ConcurrencyError,
   CosmoError,
   NotFoundError,
+  QueryTimeoutError,
   UniqueViolationError,
   VersionConflictError,
 } from '../../src/client/errors.ts';
@@ -239,4 +242,103 @@ test('execute: which failures are a lost race (B122)', () => {
     ],
     'from a changed row',
   );
+});
+
+/** A statement on a connection that stopped answering (B196): it never
+ * settles unless `settle` is called, and records the driver calls cosmo
+ * makes on it. */
+function hanging() {
+  let settle: (rows: unknown[]) => void = () => {};
+  const promise = new Promise<unknown[]>((resolve) => settle = resolve);
+  const calls: string[] = [];
+  const statement = {
+    then: promise.then.bind(promise),
+    cancellable: () => calls.push('cancellable'),
+    cancel: () => {
+      calls.push('cancel');
+      return Promise.resolve();
+    },
+  } as unknown as Fragment;
+  return { statement, calls, settle: (rows: unknown[]) => settle(rows) };
+}
+
+const read = { model: 'post', verb: 'findMany' };
+
+test('execute: an aborted read rejects at the abort, settled or not (B196)', async () => {
+  const { statement, calls } = hanging();
+  const controller = new AbortController();
+  const reason = new Error('gave up');
+  const pending = runStatement(core, read, statement, controller.signal);
+  const started = Date.now();
+  controller.abort(reason);
+  assertEq(await rejection(() => pending), reason, 'the reason, at once');
+  assert(Date.now() - started < 500, 'without waiting for the statement');
+  assertEq(calls, ['cancellable', 'cancel'], 'and the statement cancelled');
+});
+
+test('execute: an aborted write waits the grace for its real outcome (B196)', async () => {
+  // Committed within the grace: resolves — a write is never reported as
+  // cancelled once it committed.
+  const late = hanging();
+  const controller = new AbortController();
+  const pending = runStatement(
+    core,
+    { ...read, write: true },
+    late.statement,
+    controller.signal,
+  );
+  controller.abort(new Error('gave up'));
+  setTimeout(() => late.settle([{ n: 1 }]), 50);
+  assertEq(await pending, [{ n: 1 }], 'the late success resolves');
+  // Never settled: the reason, once the grace is out.
+  const dead = hanging();
+  const second = new AbortController();
+  const reason = new Error('gave up again');
+  const started = Date.now();
+  const stuck = runStatement(
+    core,
+    { ...read, write: true },
+    dead.statement,
+    second.signal,
+  );
+  second.abort(reason);
+  assertEq(await rejection(() => stuck), reason, 'the reason');
+  assert(
+    Date.now() - started >= WRITE_GRACE_MS - 1,
+    'after the grace, not before',
+  );
+});
+
+test('execute: queryTimeout bounds a statement without a signal (B196)', async () => {
+  const timed: ClientCore = { ...core, queryTimeout: 30 };
+  const { statement, calls } = hanging();
+  // The deadline's timer is unref'd (it never holds a process open); a real
+  // statement's socket would hold this one.
+  const alive = setTimeout(() => {}, 5000);
+  const error = await rejection(() => runStatement(timed, read, statement));
+  clearTimeout(alive);
+  assert(error instanceof QueryTimeoutError, `the class (${error})`);
+  assertEq((error as QueryTimeoutError).timeoutMs, 30, 'the deadline');
+  assert(
+    (error as Error).message.includes('post.findMany'),
+    'names the query',
+  );
+  assertEq(calls, ['cancellable', 'cancel'], 'cancelled like an abort');
+  // A statement's own signal replaces the deadline; `untimed` is outside it.
+  const own = hanging();
+  const controller = new AbortController();
+  const mine = runStatement(timed, read, own.statement, controller.signal);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  own.settle([]);
+  assertEq(await mine, [], 'its own signal, not the deadline');
+  const refresh = hanging();
+  const untimed = runStatement(
+    timed,
+    { ...read, untimed: true },
+    refresh.statement,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  refresh.settle([]);
+  assertEq(await untimed, [], 'untimed runs past it');
+  assertEq(refresh.calls, [], 'and never becomes cancellable');
 });

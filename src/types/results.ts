@@ -135,26 +135,40 @@ type ResolveAgg<Model, Block, Arg> = Arg extends { select: infer S } ? {
   }
   : never;
 
+// A row's columns and relations are mapped over the model's own keys,
+// filtered by the select (B201): a key remapped with `as` keeps its link to
+// the declaration, so go-to-definition from `row.title` lands on the model's
+// `title`, and find-references on a column lists the rows that read it. A
+// mapping over the select's keys linked the row to the query literal instead.
+// The `_count` and relation-aggregate blocks are the select's own.
 export type SelectResult<
   Model,
   _Select extends Select<Model> | undefined = undefined,
 > = _Select extends undefined ? DefaultResult<Model>
-  : {
-    [Key in keyof _Select]: Key extends '_count'
-      ? ResolveCount<Model, _Select[Key]>
-      : Key extends RelationAggBlock ? ResolveAgg<Model, Key, _Select[Key]>
-      : Key extends keyof Model ? Model[Key] extends Scalar ? Unwrap<Model[Key]>
-        : ResolveRelation<Model[Key], _Select[Key]>
+  :
+    & {
+      [Key in keyof Model as Key extends keyof _Select ? Key : never]:
+        Model[Key] extends Scalar ? Unwrap<Model[Key]>
+          : ResolveRelation<Model[Key], _Select[Key & keyof _Select]>;
+    }
+    & {
+      [Key in Exclude<keyof _Select, keyof Model>]: Key extends '_count'
+        ? ResolveCount<Model, _Select[Key]>
+        : Key extends RelationAggBlock ? ResolveAgg<Model, Key, _Select[Key]>
+        : never;
+    };
+
+export type IncludeResult<Model, _Include extends Include<Model>> =
+  & {
+    [Key in keyof Model as Key extends keyof _Include ? Key : never]:
+      ResolveRelation<Model[Key], _Include[Key & keyof _Include]>;
+  }
+  & {
+    [Key in Exclude<keyof _Include, keyof Model>]: Key extends '_count'
+      ? ResolveCount<Model, _Include[Key]>
+      : Key extends RelationAggBlock ? ResolveAgg<Model, Key, _Include[Key]>
       : never;
   };
-
-export type IncludeResult<Model, _Include extends Include<Model>> = {
-  [Key in keyof _Include]: Key extends '_count'
-    ? ResolveCount<Model, _Include[Key]>
-    : Key extends RelationAggBlock ? ResolveAgg<Model, Key, _Include[Key]>
-    : Key extends keyof Model ? ResolveRelation<Model[Key], _Include[Key]>
-    : never;
-};
 
 // Polymorphic-relation discriminator (specs/polymorphic-relations.md). `Select`/`Include`/`Where` only ever see
 // the union's common keys — there's no row yet to know which `Ref` member

@@ -8,7 +8,6 @@ import type {
   CustomSqlTag,
   CustomTag,
   DeletedAtKey,
-  EnumTag,
   HasManyTag,
   HasManyThroughTag,
   HasOneTag,
@@ -18,7 +17,6 @@ import type {
   PKeyPart,
   RelationKey,
   RelationTag,
-  ScalarKey,
   ScalarPart,
   StripModelTags,
   Unwrap,
@@ -89,10 +87,14 @@ type HavingByCheck<Model, Q> = Q extends { having: infer H; by: infer By }
 
 // ---------------------- Client ----------------------
 
+// The registry `createClient<M>` takes. `ModelEntry` fills `base` and
+// `unwrapped` too, for the runtime and codegen; the constraint names only the
+// slots the client types read (B199). Checking `M` against it resolves each
+// named slot of every entry, and `base` / `unwrapped` run the key selectors
+// over every model — a cost linear in the schema, paid wherever a file's
+// client type is re-derived, which in an editor is every keystroke.
 export interface ModelsCombined {
   [Key: string]: {
-    base: object;
-    unwrapped: object;
     withRelations: object;
     // The derived I18nTable, when the model is translated (specs/i18n.md).
     // Its presence turns `lang` on and adds the $translations surface.
@@ -326,6 +328,13 @@ export type ModelClient<
   InTx extends boolean = false,
 > =
   & {
+    // Every query parameter is `Q & Strict<Q, Shape> & NoInfer<Shape>`. The
+    // last member changes nothing a query may be (Q already extends Shape):
+    // it is the contextual type an editor completes against (B199). Without
+    // it, completing inside the argument unions the inferred literal's
+    // types with the constraint's, and building that union's members
+    // resolves every key of a `where` on a fresh checker per keystroke;
+    // with it, both resolutions agree and the union collapses.
     // The optional-query reads are no-arg + required-arg overload pairs, not
     // a single `query?:` signature: an optional parameter's `| undefined`
     // makes inference decompose a union-typed argument and Q collapses to
@@ -350,7 +359,8 @@ export type ModelClient<
       >(
         query:
           & Q
-          & Strict<Q, FindOneQuery<Model, Lang, HasI18n> & Lockable<InTx>>,
+          & Strict<Q, FindOneQuery<Model, Lang, HasI18n> & Lockable<InTx>>
+          & NoInfer<FindOneQuery<Model, Lang, HasI18n> & Lockable<InTx>>,
       ): Q['subscribe'] extends SubscribeKnob
         ? Subscription<FindOneQuery<Model, Lang, HasI18n>, R>
         : QueryPromise<R>;
@@ -374,7 +384,8 @@ export type ModelClient<
       >(
         query:
           & Q
-          & Strict<Q, FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>>,
+          & Strict<Q, FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>>
+          & NoInfer<FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>>,
       ): Q['stream'] extends StreamKnob ? RowStream<R>
         : Q['subscribe'] extends SubscribeKnob ? (
             Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
@@ -408,14 +419,20 @@ export type ModelClient<
         >,
       >(
         source: RawSource,
-        query: Q & Strict<Q, RawQuery<Model, Lang, HasI18n>>,
+        query:
+          & Q
+          & Strict<Q, RawQuery<Model, Lang, HasI18n>>
+          & NoInfer<RawQuery<Model, Lang, HasI18n>>,
       ): Q['stream'] extends StreamKnob ? RowStream<R> : QueryPromise<R[]>;
     };
 
     count: {
       (): QueryPromise<number>;
       <Q extends CountQuery<Model, Lang, HasI18n>>(
-        query: Q & Strict<Q, CountQuery<Model, Lang, HasI18n>>,
+        query:
+          & Q
+          & Strict<Q, CountQuery<Model, Lang, HasI18n>>
+          & NoInfer<CountQuery<Model, Lang, HasI18n>>,
       ): Q['subscribe'] extends SubscribeKnob
         ? Subscription<CountQuery<Model, Lang, HasI18n>, number>
         : QueryPromise<number>;
@@ -429,7 +446,10 @@ export type ModelClient<
         Q extends AggregateQuery<Model, Lang, HasI18n>,
         R = AggregateResult<Model, Q>,
       >(
-        query: Q & Strict<Q, AggregateQuery<Model, Lang, HasI18n>>,
+        query:
+          & Q
+          & Strict<Q, AggregateQuery<Model, Lang, HasI18n>>
+          & NoInfer<AggregateQuery<Model, Lang, HasI18n>>,
       ): Q['subscribe'] extends SubscribeKnob
         ? Subscription<AggregateQuery<Model, Lang, HasI18n>, R>
         : QueryPromise<R>;
@@ -448,7 +468,8 @@ export type ModelClient<
         & Q
         & HavingByCheck<Model, Q>
         & { orderBy?: OrderByGroupBy<Model, Q['by'][number]> }
-        & Strict<Q, GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>>,
+        & Strict<Q, GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>>
+        & NoInfer<GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>>,
     ) => Q['subscribe'] extends SubscribeKnob ? PaginatedResult<
         GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>,
         GroupByResult<Model, Q>
@@ -466,7 +487,10 @@ export type ModelClient<
         HasI18n
       >,
     >(
-      query: Q & Strict<Q, CreateQuery<Model, Lang, HasI18n>>,
+      query:
+        & Q
+        & Strict<Q, CreateQuery<Model, Lang, HasI18n>>
+        & NoInfer<CreateQuery<Model, Lang, HasI18n>>,
     ) => QueryPromise<
       Result<
         Model,
@@ -483,7 +507,10 @@ export type ModelClient<
         HasI18n
       >,
     >(
-      query: Q & Strict<Q, CreateManyQuery<Model, Lang, HasI18n>>,
+      query:
+        & Q
+        & Strict<Q, CreateManyQuery<Model, Lang, HasI18n>>
+        & NoInfer<CreateManyQuery<Model, Lang, HasI18n>>,
     ) => Q extends { stream: true } ? MutationStream<
         Result<
           Model,
@@ -501,7 +528,10 @@ export type ModelClient<
         HasI18n
       >,
     >(
-      query: Q & Strict<Q, UpdateQuery<Model, Lang, HasI18n>>,
+      query:
+        & Q
+        & Strict<Q, UpdateQuery<Model, Lang, HasI18n>>
+        & NoInfer<UpdateQuery<Model, Lang, HasI18n>>,
     ) => QueryPromise<
       Result<
         Model,
@@ -518,7 +548,10 @@ export type ModelClient<
         HasI18n
       >,
     >(
-      query: Q & Strict<Q, UpdateManyQuery<Model, Lang, HasI18n>>,
+      query:
+        & Q
+        & Strict<Q, UpdateManyQuery<Model, Lang, HasI18n>>
+        & NoInfer<UpdateManyQuery<Model, Lang, HasI18n>>,
     ) => Q extends { stream: true } ? MutationStream<
         Result<
           Model,
@@ -536,7 +569,10 @@ export type ModelClient<
         HasI18n
       >,
     >(
-      query: Q & Strict<Q, UpsertQuery<Model, Lang, HasI18n>>,
+      query:
+        & Q
+        & Strict<Q, UpsertQuery<Model, Lang, HasI18n>>
+        & NoInfer<UpsertQuery<Model, Lang, HasI18n>>,
     ) => QueryPromise<
       Result<
         Model,
@@ -553,7 +589,10 @@ export type ModelClient<
         HasI18n
       >,
     >(
-      query: Q & Strict<Q, DeleteQuery<Model, Lang, HasI18n>>,
+      query:
+        & Q
+        & Strict<Q, DeleteQuery<Model, Lang, HasI18n>>
+        & NoInfer<DeleteQuery<Model, Lang, HasI18n>>,
     ) => QueryPromise<
       Result<
         Model,
@@ -570,7 +609,10 @@ export type ModelClient<
         HasI18n
       >,
     >(
-      query: Q & Strict<Q, DeleteManyQuery<Model, Lang, HasI18n>>,
+      query:
+        & Q
+        & Strict<Q, DeleteManyQuery<Model, Lang, HasI18n>>
+        & NoInfer<DeleteManyQuery<Model, Lang, HasI18n>>,
     ) => Q extends { stream: true } ? MutationStream<
         Result<
           Model,
@@ -597,7 +639,10 @@ type SoftDeleteClient<Model, Lang extends string, HasI18n extends boolean> =
           HasI18n
         >,
       >(
-        query: Q & Strict<Q, RestoreQuery<Model, Lang, HasI18n>>,
+        query:
+          & Q
+          & Strict<Q, RestoreQuery<Model, Lang, HasI18n>>
+          & NoInfer<RestoreQuery<Model, Lang, HasI18n>>,
       ) => QueryPromise<
         Result<
           Model,
@@ -614,7 +659,10 @@ type SoftDeleteClient<Model, Lang extends string, HasI18n extends boolean> =
           HasI18n
         >,
       >(
-        query: Q & Strict<Q, RestoreManyQuery<Model, Lang, HasI18n>>,
+        query:
+          & Q
+          & Strict<Q, RestoreManyQuery<Model, Lang, HasI18n>>
+          & NoInfer<RestoreManyQuery<Model, Lang, HasI18n>>,
       ) => Q extends { stream: true } ? MutationStream<
           Result<
             Model,
@@ -667,15 +715,17 @@ type HasI18nEntry<Entry> = Entry extends { i18n: object } ? true : false;
 // relations — a nested read inherits the top-level lang, so an untranslated
 // parent including a translated child is exactly where the knob does work.
 // The never-block stays for models that reach no translation table (and for
-// a client with none at all): there the knob is dead. Computed once per
-// registry as a fixed point — the translated keys, then every key whose
-// relations point at a live key, until nothing new joins — not a per-query
-// graph walk, but still quadratic: the first round looks up every model's
-// adjacency and the later rounds reuse the cached lookups. Each lookup is
-// one `TableIndex` read for a branded target (B74) and an O(N)
-// structural scan for an unbranded one. A registry with no translated
-// model pays none of it: the closure of no keys is no keys, answered before
-// the first round (B73 — that round was ~310K instantiations of a 200-table
+// a client with none at all): there the knob is dead. A search outward from
+// the one model asked about (B199), level by level, that stops at the first
+// translated model it reaches: what a query pays is the part of the graph
+// between its model and a translation table, usually a hop or two. It was
+// the registry's whole closure — every model that reaches one, a fixed point
+// over every model's adjacency — which a file pays again whenever its client
+// type is re-derived, and an editor re-derives it on every keystroke. Each
+// adjacency lookup is one `TableIndex` read for a branded target (B74) and
+// an O(N) structural scan for an unbranded one. A registry with no
+// translated model pays none of it: no translated keys, answered before the
+// first step (B73 — that round was ~310K instantiations of a 200-table
 // schema's first query; `deno task bench:types` holds the line). `Adjacent`
 // is the registered keys a model's relation targets resolve to, by the same
 // structural rule as `Registered`, except a tie counts every candidate:
@@ -698,21 +748,30 @@ type TranslatedKeys<M extends ModelsCombined> = {
   [K in keyof M]: HasI18nEntry<M[K]> extends true ? K : never;
 }[keyof M];
 
-type Expand<M extends ModelsCombined, Live extends keyof M> =
-  | Live
-  | {
-    [K in keyof M]: [Extract<Adjacent<M, K>, Live>] extends [never] ? never
-      : K;
-  }[keyof M];
-
-type Closure<M extends ModelsCombined, Live extends keyof M> = [Live] extends
-  [never] ? never
-  : Expand<M, Live> extends infer Next ? [Next] extends [Live] ? Live
-    : Closure<M, Next & keyof M>
+/** The adjacency of every key of `Frontier` (distributes). */
+type AdjacentOf<M extends ModelsCombined, Frontier> = Frontier extends keyof M
+  ? Adjacent<M, Frontier>
   : never;
 
-type LangLive<M extends ModelsCombined, K extends keyof M> = K extends
-  Closure<M, TranslatedKeys<M>> ? true : false;
+/** One level of the search: true once the frontier holds a translated key,
+ * false once it is empty; otherwise the next frontier is what it reaches
+ * that was not seen before. Tail-recursive. */
+type Reaches<
+  M extends ModelsCombined,
+  Frontier extends keyof M,
+  Seen extends keyof M,
+  Translated extends keyof M,
+> = [Frontier] extends [never] ? false
+  : [Extract<Frontier, Translated>] extends [never]
+    ? Exclude<AdjacentOf<M, Frontier>, Seen> extends infer Next extends keyof M
+      ? Reaches<M, Next, Seen | Next, Translated>
+    : false
+  : true;
+
+type LangLive<M extends ModelsCombined, K extends keyof M> =
+  TranslatedKeys<M> extends infer Translated extends keyof M
+    ? [Translated] extends [never] ? false : Reaches<M, K, K, Translated>
+    : false;
 
 // StripModelTags removes the view brand keys before the model reaches the
 // query machinery, so `__view` never surfaces in Select/Where/Result.
@@ -930,21 +989,26 @@ export interface ScalarCodec<T> {
   serialize(value: T): string;
 }
 
-// The Opaque columns of one model: property → PgType key. An enum column is
-// skipped before the `Unwrap`, which distributes over every label through
-// its whole branch chain — ~210 instantiations per label of every distinct
-// enum, so 100 enums of 96 labels made `createClient` one 2.06M-
-// instantiation statement (B155). The guard asks the tag without unwrapping
-// and without distributing; B75's objection to asking tags directly (every
-// wrapper an intersection) does not apply to a guard that only skips.
+// The Opaque columns of one model: property → PgType key. The tag is asked
+// directly, without unwrapping (B199): `Unwrap<T, OpaqueTag>` stopped at the
+// column itself whenever it carried the tag, so its answer always was "does
+// it carry OpaqueTag" — reached by stripping every other column's tags one
+// at a time first, and distributing over an enum's labels (B155: 100 enums
+// of 96 labels made `createClient` one 2.06M-instantiation statement). Every
+// tagger is an intersection (`Tagged`), which is what makes the direct test
+// exact; B75 judged the saving not worth leaving the unwrap idiom when the
+// scan was paid once per program, but an editor pays it on every keystroke
+// in any file that re-derives the client's type. Over every key, not
+// `ScalarKey`: that selector's relation test was most of what remained, and
+// no relation carries the tag. A `never`-typed key is skipped explicitly —
+// `ScalarKey` counted it as every type.
 type OpaqueKey<Model> = {
-  [Key in ScalarKey<Model>]: [NonNullable<Model[Key]>] extends [EnumTag] ? never
-    : [Unwrap<NonNullable<Model[Key]>, OpaqueTag>] extends [OpaqueTag] ? Key
+  [Key in keyof Model]-?: [Model[Key]] extends [never] ? never
+    : [NonNullable<Model[Key]>] extends [OpaqueTag] ? Key
     : never;
-}[ScalarKey<Model>];
-type OpaquePgType<Model, Key extends keyof Model> = Unwrap<
-  NonNullable<Model[Key]>,
-  OpaqueTag
+}[keyof Model];
+type OpaquePgType<Model, Key extends keyof Model> = NonNullable<
+  Model[Key]
 > extends OpaqueTag<infer P, unknown> ? P : never;
 
 /** Every PgType the registry's Opaque columns name. */

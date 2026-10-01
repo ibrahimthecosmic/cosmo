@@ -20,7 +20,10 @@ import {
 } from './config.ts';
 import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
 import { pull, type PullOptions } from './pull.ts';
-import { generate } from './generate.ts';
+// `generate` is loaded where it runs (B202): it reaches the TypeScript
+// compiler (extract.ts), ~280 ms and ~70 MB that `migrate status`, `seed`
+// and a long-running `relay` never use.
+const loadGenerate = () => import('./generate.ts');
 import { pendingTenantKey, subscriptionSetup } from './subscription.ts';
 import { seed } from './seed.ts';
 import { Interrupted } from './session.ts';
@@ -198,6 +201,7 @@ export async function main(args: string[]): Promise<number> {
           (config.classes !== undefined
             ? resolvePath(dir, config.classes)
             : undefined);
+        const { generate } = await loadGenerate();
         return generate({
           entryPath,
           basePath,
@@ -729,6 +733,7 @@ class HandOff {
       );
       return;
     }
+    const { generate } = await loadGenerate();
     try {
       generate({
         entryPath: options.entryPath,
