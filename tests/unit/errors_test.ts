@@ -13,13 +13,16 @@ import {
   ExclusionViolationError,
   ForeignKeyError,
   keyColumns,
+  LockTimeoutError,
   mapError,
   NotFoundError,
   NotNullViolationError,
+  QueryCancelledError,
   QueryTimeoutError,
   rawSourceError,
   ReadOnlyError,
   SchemaDriftError,
+  TransactionAbortedError,
   UniqueViolationError,
   ValidationError,
   VersionConflictError,
@@ -698,6 +701,26 @@ test('errors: every class constructs from one options object', () => {
     ['cosmo: the database: the statement failed (SQLSTATE XX000)', true],
     'base class',
   );
+  // Every class whose options are all optional constructs bare, with its
+  // own SQLSTATE.
+  const bare: [DatabaseError, string][] = [
+    [new SchemaDriftError(), '42703'],
+    [new UniqueViolationError(), '23505'],
+    [new NotNullViolationError(), '23502'],
+    [new CheckViolationError(), '23514'],
+    [new ExclusionViolationError(), '23P01'],
+    [new ConcurrencyError(), '40001'],
+    [new QueryCancelledError(), '57014'],
+    [new LockTimeoutError(), '55P03'],
+    [new ReadOnlyError(), '25006'],
+    [new TransactionAbortedError(), '25P02'],
+    [new ViewNotPopulatedError(), '55000'],
+    [new DataError(), '22000'],
+  ];
+  for (const [error, code] of bare) {
+    assertEq(error.code, code, `${error.name} code`);
+    assert(error.message.endsWith(`(SQLSTATE ${code})`), error.message);
+  }
   assertEq(
     new ValidationError({ model: 'user', verb: 'create', issues: [] })
       .message,

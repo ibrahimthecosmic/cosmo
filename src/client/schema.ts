@@ -152,9 +152,10 @@ export function artifactFormatProblem(metadata: unknown): string | undefined {
   const by = typeof envelope?.generatedBy === 'string'
     ? `cosmo ${envelope.generatedBy}`
     : 'a cosmo older than 0.15';
-  const reads = OLDEST_ARTIFACT_FORMAT === ARTIFACT_FORMAT
-    ? `format ${ARTIFACT_FORMAT}`
-    : `formats ${OLDEST_ARTIFACT_FORMAT}–${ARTIFACT_FORMAT}`;
+  // `format 2`, or `format 2–3` once the floor and the format part.
+  const reads = `format ${
+    [...new Set([OLDEST_ARTIFACT_FORMAT, ARTIFACT_FORMAT])].join('–')
+  }`;
   if (format < OLDEST_ARTIFACT_FORMAT) {
     return `unsupported metadata version ${format}: the artifact was written by ${by}, and cosmo ${VERSION} reads ${reads} — re-run \`cosmo generate\` (after \`cosmo pull\`, if the schema moved)`;
   }
