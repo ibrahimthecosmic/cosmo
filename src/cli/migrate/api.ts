@@ -56,6 +56,9 @@ export interface MigrateResult {
   /** Ledger rows whose file is not in `dir`. Not an error: the file may have
    * been squashed or moved. */
   missing: string[];
+  /** Squash files recorded as applied by this call, their ranges' rows
+   * retired (`-- cosmo: squashes`, docs/migrations.md "Squashing history"). */
+  squashed: string[];
 }
 
 export interface LedgerEntry {
@@ -71,10 +74,16 @@ export interface MigrationStatus {
   modified: LedgerEntry[];
   /** Pending files that sort before an applied one. */
   outOfOrder: string[];
-  /** Ledger rows with no file in `dir`. */
+  /** Ledger rows with no file in `dir` (less those a squash file stands
+   * for). */
   missing: LedgerEntry[];
-  /** Nothing pending, modified or out of order — what `cosmo migrate status`
-   * exits 0 on. */
+  /** Squash files to be recorded as applied: the ledger holds the range
+   * each squashes. */
+  squashed: string[];
+  /** Squash files the ledger holds only part of the range for. */
+  blocked: string[];
+  /** Nothing pending, modified, out of order or squash-recordable — what
+   * `cosmo migrate status` exits 0 on. */
   current: boolean;
 }
 
@@ -124,6 +133,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
     applied: result.applied,
     pending: result.wouldApply.map((file) => file.name),
     missing: result.missing.map((row) => row.name),
+    squashed: result.squashed,
   };
 }
 
@@ -146,8 +156,11 @@ export async function migrationStatus(
       name: row.name,
       appliedAt: row.appliedAt,
     })),
+    squashed: plan.squashed.map(({ file }) => file.name),
+    blocked: plan.partial.map(({ file }) => file.name),
     current: plan.pending.length + plan.modified.length +
-        plan.outOfOrder.length === 0,
+        plan.outOfOrder.length + plan.squashed.length +
+        plan.partial.length === 0,
   };
 }
 

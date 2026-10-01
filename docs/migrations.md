@@ -127,7 +127,9 @@ it and refuse to continue when history has been rewritten:
 | `pending`      | On disk, not in the ledger                                       | applies it                            | exit 1   |
 | `modified`     | Applied, but the file's checksum differs from the ledger         | error; `--repair` re-records          | exit 1   |
 | `out-of-order` | Pending, but sorts before an already-applied file (a late merge) | error; `--allow-out-of-order` applies | exit 1   |
-| `missing`      | In the ledger, no file on disk (squashed or renamed history)     | warning, continues                    | exit 0   |
+| `missing`      | In the ledger, no file on disk (renamed or deleted history)      | warning, continues                    | exit 0   |
+| `squash`       | A squash file whose whole range the ledger holds                 | records it, retires the range's rows  | exit 1   |
+| `blocked`      | A squash file whose range the ledger holds only part of          | error: deploy up to the squash first  | exit 1   |
 
 `--repair` only re-records checksums; it applies nothing. Renaming an applied
 file makes the old name `missing` and the new one `pending`, and applying it
@@ -167,10 +169,18 @@ Put the current schema into a first migration file, then tell the ledger it is
 already applied:
 
 ```sh
-pg_dump --schema-only --no-owner "$DATABASE_URL" > migrations/20260904000000_initial_schema.sql
+pg_dump --schema-only --no-owner --exclude-table=cosmo_migrations \
+  "$DATABASE_URL" > migrations/20260904000000_initial_schema.sql
 cosmo migrate baseline        # records every present file; runs no SQL
 cosmo migrate status          # exit 0: nothing pending
 ```
+
+`--exclude-table` keeps the ledger out of the dump (`cosmo migrate` creates it
+itself, and a dump that creates it fails on a fresh database with
+`relation "cosmo_migrations" already exists`). The dump is a migration file as
+written: pg_dump's `\restrict` / `\unrestrict` lines (every pg_dump since the
+August 2025 minor releases) are skipped, and any other psql meta-command is
+refused.
 
 `baseline` refuses a non-empty ledger. `--force` records only the files the
 ledger lacks, for the rare case of a database that was hand-patched to match a
@@ -178,6 +188,36 @@ later file.
 
 A fresh database (a CI job, a new developer) needs no baseline: `cosmo migrate`
 creates the ledger and applies every file from the start.
+
+## Squashing history
+
+A long history can be replaced by one file holding the schema it built. Dump the
+schema (as above, `--exclude-table` included), name the range it replaces in its
+leading comments, and delete the files it replaces:
+
+```sql
+-- cosmo: squashes 20260101000000_users .. 20260904140000_backfill
+CREATE TABLE public.users (…);
+```
+
+The names are the first and last files of the range, with or without `.sql`;
+every file between them is part of it. What `migrate` does with the squash
+depends on the database:
+
+- **A database that ran the whole range** (its ledger holds both ends): the
+  squash is recorded as applied without running, and the range's ledger rows are
+  deleted in the same transaction, so `missing` warnings for them stop.
+- **A fresh database** (none of the range): the squash applies like any file.
+- **A database that ran only part of the range**: an error. Deploy the original
+  files up to the end of the range first — from the commit before the squash —
+  then the squash.
+
+A squash file is never `out-of-order`, it may not sort inside its own range, and
+a file of the range still on disk is refused (both would apply on a fresh
+database). Files after the range keep applying as before. Without the directive,
+a dump that sorts before the applied history is `out-of-order`, and when every
+applied file is gone from disk the error says to add the directive rather than
+`--allow-out-of-order`, which would run the whole schema over itself.
 
 ## From code: `cosmo/migrate`
 

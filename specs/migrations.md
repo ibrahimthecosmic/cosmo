@@ -87,9 +87,25 @@ no config and no flags the defaults above apply against `$DATABASE_URL`.
   the pattern is an error naming the file. Other files in the directory (a
   README) are ignored.
 - **Directives** are `-- cosmo: <name>` comment lines in the leading comment
-  block, before the first statement. One directive exists:
-  `-- cosmo: no-transaction`. An unknown directive, or a directive after the
-  first statement, is an error.
+  block, before the first statement. Two exist: `-- cosmo: no-transaction`, and
+  `-- cosmo: squashes <first> .. <last>` (B216). An unknown directive, or a
+  directive after the first statement, is an error.
+- **A squash file** stands for the files `first` through `last` (by name,
+  inclusive, `.sql` optional), which were deleted when it was written. On a
+  ledger holding both ends it is recorded as applied with no SQL run, and the
+  range's rows are deleted in the same transaction, so they stop warning as
+  `missing`; on a ledger holding none of the range it applies as any file; on a
+  ledger holding part of it the run stops before anything, naming the end it
+  lacks ("deploy the files up to the squash first"). It is never `out-of-order`.
+  It may not sort inside its range, and a file of its range still on disk is
+  refused. Rows in the range of a squash file on disk are not `missing`. When
+  every applied row is `missing`, the `out-of-order` error suggests the
+  directive instead of `--allow-out-of-order`. No `migrate forget`: the squash
+  retires its rows.
+- **pg_dump's `\restrict` / `\unrestrict` lines** (every pg_dump since the
+  August 2025 minors) are skipped by the splitter: psql-only guards with no SQL
+  effect, so a dump is a migration file as written (B216). Any other psql
+  meta-command is refused.
 - **Checksum**: sha256 over the file's bytes with `\r\n` normalized to `\n`
   (git's autocrlf must not flip a checksum), hex-encoded.
 

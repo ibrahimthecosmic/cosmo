@@ -186,7 +186,7 @@ test('parseDirectives: leading comment block only', () => {
   const unknown = attempt('-- cosmo: fast\nselect 1;');
   assertEq(
     unknown.message,
-    'unknown directive `-- cosmo: fast` (the only directive is `no-transaction`)',
+    'unknown directive `-- cosmo: fast` (the directives are `no-transaction` and `squashes <first> .. <last>`)',
     'unknown directive message',
   );
   assertEq(unknown.line, 1, 'unknown directive line');
@@ -342,4 +342,63 @@ test('identifiers: bare words folded, quoted ones as written, literals and comme
   ) {
     assert(!names.has(name), `skips ${name}`);
   }
+});
+
+test("split: pg_dump's \\restrict pair is skipped (B216)", () => {
+  const dump = [
+    '--',
+    '-- PostgreSQL database dump',
+    '--',
+    '',
+    '\\restrict Fg8XKm3tgcmOM3ncFKv4Wan',
+    '',
+    "SELECT pg_catalog.set_config('search_path', '', false);",
+    'CREATE TABLE public.t (id integer);',
+    '',
+    '\\unrestrict Fg8XKm3tgcmOM3ncFKv4Wan',
+  ].join('\n');
+  const statements = splitStatements(dump);
+  assertEq(
+    statements.map((statement) => statement.text),
+    [
+      "SELECT pg_catalog.set_config('search_path', '', false)",
+      'CREATE TABLE public.t (id integer)',
+    ],
+    'the guards are not statements',
+  );
+  assertEq(statements[1].line, 8, 'lines still count');
+  // Only that pair: another meta-command, or a lookalike, is psql's.
+  assertSplitError(
+    'select 1;\n\\restricted x',
+    'psql meta-commands are not SQL (a line starting with `\\`)',
+    2,
+    'a lookalike',
+  );
+});
+
+test('split: the squashes directive (B216)', () => {
+  assertEq(
+    parseDirectives(
+      '-- cosmo: squashes 20260101000000_a .. 20260101000200_c.sql\nselect 1;',
+    ),
+    {
+      noTransaction: false,
+      squashes: {
+        first: '20260101000000_a.sql',
+        last: '20260101000200_c.sql',
+      },
+    },
+    'both ends, .sql optional',
+  );
+  let message = '';
+  try {
+    parseDirectives('-- cosmo: squashes 2026_b.sql .. 2026_a.sql\nselect 1;');
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  assertEq(
+    message,
+    '`-- cosmo: squashes` names 2026_b.sql after 2026_a.sql — the range runs oldest to newest',
+    'a backwards range',
+  );
 });

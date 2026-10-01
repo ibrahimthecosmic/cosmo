@@ -60,7 +60,17 @@ export interface MigrationFile {
   checksum: string;
   noTransaction: boolean;
   statements: Statement[];
+  /** `-- cosmo: squashes <first> .. <last>` (B216). */
+  squashes?: { first: string; last: string };
 }
+
+/** Whether `name` falls in a squash file's range. */
+const squashedBy = (
+  name: string,
+  file: MigrationFile,
+): boolean =>
+  file.squashes !== undefined && name >= file.squashes.first &&
+  name <= file.squashes.last;
 
 const FILE_NAME = /^\d{14}_[a-z0-9_]+\.sql$/;
 const byName = <T extends { name: string }>(a: T, b: T): number =>
@@ -151,17 +161,46 @@ export function loadMigrationFiles(dir: string): MigrationFile[] {
           );
         }
       }
+      if (directives.squashes !== undefined) {
+        const { first, last } = directives.squashes;
+        for (const end of [first, last]) {
+          if (!FILE_NAME.test(end)) {
+            problems.push(
+              `${name}: \`-- cosmo: squashes\` names ${end}, which is not a migration file name`,
+            );
+          }
+        }
+        if (name >= first && name <= last) {
+          problems.push(
+            `${name}: a squash file cannot sort inside the range it squashes (${first} .. ${last})`,
+          );
+        }
+      }
       files.push({
         name,
         path,
         checksum: checksum(source),
         noTransaction: directives.noTransaction,
         statements,
+        ...(directives.squashes === undefined
+          ? {}
+          : { squashes: directives.squashes }),
       });
     } catch (error) {
       // parseDirectives/splitStatements throw SplitError only.
       const split = error as SplitError;
       problems.push(`${name} (line ${split.line}): ${split.message}`);
+    }
+  }
+  // A squashed file still on disk would apply beside its squash on a fresh
+  // database: the squash replaces it, so it goes.
+  for (const squash of files.filter((file) => file.squashes !== undefined)) {
+    for (const file of files) {
+      if (file !== squash && squashedBy(file.name, squash)) {
+        problems.push(
+          `${file.name}: squashed by ${squash.name} — delete it (the squash file stands for it)`,
+        );
+      }
     }
   }
   if (problems.length > 0) {
@@ -181,8 +220,15 @@ export interface Plan {
   modified: { file: MigrationFile; row: LedgerRow }[];
   /** Pending files that sort before the newest ledger row. */
   outOfOrder: MigrationFile[];
-  /** Ledger rows with no file on disk. */
+  /** Ledger rows with no file on disk — less those a squash file on disk
+   * stands for. */
   missing: LedgerRow[];
+  /** Squash files the ledger holds every end of the range for (B216): to
+   * be recorded as applied, retiring `rows`, with no SQL run. */
+  squashed: { file: MigrationFile; rows: LedgerRow[] }[];
+  /** Squash files the ledger holds only part of the range for: the ends it
+   * lacks. */
+  partial: { file: MigrationFile; lacking: string[] }[];
 }
 
 export function planMigrations(
@@ -193,15 +239,33 @@ export function planMigrations(
   const fileNames = new Set(files.map((file) => file.name));
   // `readLedger` orders by name, so the newest row is the last.
   const newest = rows.length === 0 ? undefined : rows[rows.length - 1].name;
+  const squashes = files.filter((file) => file.squashes !== undefined);
   const plan: Plan = {
     applied: [],
     pending: [],
     modified: [],
     outOfOrder: [],
-    missing: rows.filter((row) => !fileNames.has(row.name)),
+    missing: rows.filter((row) =>
+      !fileNames.has(row.name) &&
+      !squashes.some((squash) => squashedBy(row.name, squash))
+    ),
+    squashed: [],
+    partial: [],
   };
   for (const file of files) {
     const row = byName.get(file.name);
+    if (row === undefined && file.squashes !== undefined) {
+      // A squash is never out-of-order: on a database that ran its range
+      // it is recorded, not run; on one that ran none of it, it applies.
+      const inRange = rows.filter((one) => squashedBy(one.name, file));
+      const lacking = [file.squashes.first, file.squashes.last]
+        .filter((end) => !byName.has(end));
+      if (inRange.length === 0) plan.pending.push(file);
+      else if (lacking.length === 0) {
+        plan.squashed.push({ file, rows: inRange });
+      } else plan.partial.push({ file, lacking });
+      continue;
+    }
     if (row !== undefined) {
       (row.checksum === file.checksum ? plan.applied : plan.modified).push({
         file,
@@ -325,6 +389,8 @@ export interface ApplyResult {
   wouldApply: MigrationFile[];
   /** Ledger rows with no file on disk (also passed to `warn`). */
   missing: LedgerRow[];
+  /** Squash files recorded as applied, their ranges' rows retired (B216). */
+  squashed: string[];
 }
 
 /** Apply the pending files (specs/migrations.md "`cosmo migrate`"). Every
@@ -339,10 +405,12 @@ export async function applyMigrations(
     applied: [],
     wouldApply: [],
     missing: [],
+    squashed: [],
   };
   try {
     await ensureLedger(sql, ledger);
-    const plan = planMigrations(files, await readLedger(sql, ledger));
+    const rows = await readLedger(sql, ledger);
+    const plan = planMigrations(files, rows);
     warnMissing(plan, options);
     result.missing = plan.missing;
 
@@ -367,11 +435,30 @@ export async function applyMigrations(
           'from the ledger; `--repair` re-records it)',
       );
     }
+    for (const { file, lacking } of plan.partial) {
+      problems.push(
+        `${file.name} squashes ${file.squashes!.first} .. ${
+          file.squashes!.last
+        }, but the ledger holds only part of that range (not ${
+          lacking.join(' or ')
+        }) — deploy the files up to the squash first, then the squash`,
+      );
+    }
     if (!options.allowOutOfOrder) {
+      // Every applied file gone from disk: the history was replaced, and
+      // the file is likely its squash — applying it would run the whole
+      // schema over itself (B216).
+      const replaced = rows.length > 0 && plan.missing.length === rows.length;
       for (const file of plan.outOfOrder) {
         problems.push(
-          `${file.name} is pending but sorts before an applied migration ` +
-            '(`--allow-out-of-order` applies it anyway)',
+          replaced
+            ? `${file.name} is pending but sorts before an applied migration, and no applied migration's file is on disk — if it replaces them, add \`-- cosmo: squashes ${
+              rows[0].name
+            } .. ${
+              rows[rows.length - 1].name
+            }\` to its leading comments (docs/migrations.md "Squashing history")`
+            : `${file.name} is pending but sorts before an applied migration ` +
+              '(`--allow-out-of-order` applies it anyway)',
         );
       }
     }
@@ -388,6 +475,11 @@ export async function applyMigrations(
     await warnInvalid(sql, toApply, options);
     if (options.dryRun) {
       result.wouldApply = toApply;
+      for (const { file, rows } of plan.squashed) {
+        options.log(
+          `would record ${file.name} as applied (it squashes ${rows.length} applied files; no SQL runs)`,
+        );
+      }
       for (const file of toApply) {
         options.log(
           `would apply ${file.name} (${file.statements.length} statements, ` +
@@ -398,6 +490,15 @@ export async function applyMigrations(
       return result;
     }
 
+    for (const { file, rows } of plan.squashed) {
+      await recordSquash(session, file, rows);
+      result.squashed.push(file.name);
+      options.log(
+        `recorded ${file.name} as applied — it squashes ${rows.length} applied files (${
+          file.squashes!.first
+        } .. ${file.squashes!.last}); their ledger rows are retired`,
+      );
+    }
     for (const file of toApply) {
       const ms = await applyFile(session, file);
       result.applied.push({
@@ -410,8 +511,10 @@ export async function applyMigrations(
       );
     }
     options.log(
-      result.applied.length === 0
+      result.applied.length === 0 && result.squashed.length === 0
         ? 'cosmo migrate: nothing to apply'
+        : result.applied.length === 0
+        ? `cosmo migrate: ${result.squashed.length} squash recorded`
         : `cosmo migrate: ${result.applied.length} applied`,
     );
   } catch (error) {
@@ -420,6 +523,29 @@ export async function applyMigrations(
     await closeSession(session);
   }
   return result;
+}
+
+/** Record a squash file as applied on a database that ran everything it
+ * squashes, and retire those rows, in one transaction: no SQL of the
+ * file's runs — the schema it builds is already there (B216). */
+async function recordSquash(
+  session: Session,
+  file: MigrationFile,
+  rows: LedgerRow[],
+): Promise<void> {
+  const { sql, guard, ledger } = session;
+  await sql.begin(async (tx) => {
+    await guard.run(insertLedgerRow(tx, ledger, {
+      name: file.name,
+      checksum: file.checksum,
+      durationMs: 0,
+    }));
+    await guard.run(
+      tx.unsafe(`DELETE FROM ${ledger} WHERE name = ANY($1::text[])`, [
+        rows.map((row) => row.name),
+      ]),
+    );
+  });
 }
 
 /** The names of the invalid indexes a no-transaction file's statements
@@ -660,6 +786,22 @@ export async function migrateStatus(
       text: `out-of-order  ${file.name}  (sorts before an applied migration)`,
     });
   }
+  for (const { file, rows } of plan.squashed) {
+    lines.push({
+      name: file.name,
+      text:
+        `squash        ${file.name}  (records as applied, retiring the ${rows.length} files it squashes)`,
+    });
+  }
+  for (const { file, lacking } of plan.partial) {
+    lines.push({
+      name: file.name,
+      text:
+        `blocked       ${file.name}  (squashes a range the ledger holds only part of; not ${
+          lacking.join(' or ')
+        })`,
+    });
+  }
   for (const row of plan.missing) {
     lines.push({
       name: row.name,
@@ -671,7 +813,7 @@ export async function migrateStatus(
   lines.sort(byName);
   for (const line of lines) options.log(line.text);
   const blocking = plan.pending.length + plan.modified.length +
-    plan.outOfOrder.length;
+    plan.outOfOrder.length + plan.squashed.length + plan.partial.length;
   options.log(
     `cosmo migrate status: ${plan.applied.length} applied, ` +
       `${plan.pending.length} pending, ${plan.modified.length} modified, ` +
