@@ -8,10 +8,12 @@ import type {
   Client,
   CosmoMetadata,
   CustomConfig,
+  IfStrictNullChecks,
   LangConfig,
   Metrics,
   ModelsCombined,
   QueryEvent,
+  RequireStrictNullChecks,
   ScalarsOption,
 } from '../types/mod.ts';
 import {
@@ -387,7 +389,9 @@ function reportOpen(open: OpenTransactions): void {
 export function createClient<
   M extends ModelsCombined,
   L extends LangConfig = LangConfig,
->(options: ClientOptions<M, L>): Client<M, L> {
+>(
+  options: ClientOptions<M, L> & RequireStrictNullChecks,
+): IfStrictNullChecks<Client<M, L>> {
   // The options are read once, here, before a pool is opened or the
   // artifact is walked (specs/metadata.md "Runtime intake"): every member
   // below is then known to exist and known to be the kind its key means.

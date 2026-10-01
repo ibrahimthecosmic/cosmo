@@ -2,7 +2,8 @@
 # push and pull request: static checks + the Node build, the e2e suite under
 # the 100 % line/branch coverage gate against Postgres 18 with PostGIS (Deno),
 # the same suite on Node, the unit suite on Bun and the client under workerd,
-# and the consumer example installed from GitHub and run on Node, Deno and Bun.
+# the types under a consumer's compilers (TypeScript 5.9 and 7), and the
+# consumer example installed from GitHub and run on Node, Deno and Bun.
 # The older supported majors (13-17) run in pg-matrix.yml.
 #
 # Where the jobs run: `khidmat` is a persistent 4-core machine with three
@@ -199,6 +200,31 @@ jobs:
       # through Hyperdrive or a bound socket.
       - name: Workers smoke test
         run: pnpm run test:workers
+
+  consumer:
+    name: consumer compilers · TypeScript 5.9 + 7
+    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/pnpm # version from package.json#packageManager
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      # The compilers live in their own package, pinned: the supported floor
+      # (5.9) and the newest major (7). Deno's bundled compiler, which `deno
+      # task check` uses, is neither (backlog B229).
+      - name: Install the compilers
+        run: pnpm install --frozen-lockfile
+        working-directory: tests/consumer
+      # The built package installed into a scratch project: the type suite,
+      # the example, the strictest settings, bundler resolution, declaration
+      # emit (B228), strictNullChecks off (B227) and CommonJS (B232), under
+      # each compiler; then require() of both entries on Node.
+      - name: Consumer checks
+        run: pnpm run test:consumer
 
   example:
     name: example · install from GitHub · Node + Deno + Bun

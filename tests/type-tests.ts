@@ -1308,11 +1308,10 @@ void client.article.findMany({ withDeleted: true });
 void client.article.count({ withDeleted: true });
 void client.article.aggregate({ withDeleted: true, _count: true });
 void client.article.groupBy({ by: ['userId'], onlyDeleted: true });
-void client.article.findMany({
-  withDeleted: true,
-  // @ts-expect-error withDeleted and onlyDeleted are mutually exclusive
-  onlyDeleted: true,
-});
+// One line, so the directive covers the whole call: TypeScript 5.9 reports
+// the refusal on the argument, 6.0 and 7 on the property (B229).
+// @ts-expect-error withDeleted and onlyDeleted are mutually exclusive
+void client.article.findMany({ withDeleted: true, onlyDeleted: true });
 void client.user.findMany({
   // @ts-expect-error user is not soft-deletable
   withDeleted: true,
@@ -2905,11 +2904,8 @@ async function _streamConsumer() {
   for await (const row of _st2) row.Articles[0].slug;
 }
 void _streamConsumer;
-void client.user.findMany({
-  stream: true,
-  // @ts-expect-error a stream is not live
-  subscribe: true,
-});
+// @ts-expect-error a stream is not live (one line: see B229 above)
+void client.user.findMany({ stream: true, subscribe: true });
 // @ts-expect-error a stream is not a page
 void client.user.findMany({ stream: true, page: 2, pageSize: 10 });
 // @ts-expect-error no keyset on a stream
@@ -5962,12 +5958,9 @@ void client.user.updateMany({
   stream: true,
   select: { id: true },
 });
-void client.user.updateMany({
-  where: {},
-  data: { name: 'x' },
-  // @ts-expect-error orderBy on a bulk verb needs limit
-  orderBy: { id: 'asc' },
-});
+void client.user.updateMany({ where: {}, data: {} });
+// @ts-expect-error orderBy on a bulk verb needs limit (one line: B229)
+void client.user.updateMany({ where: {}, data: {}, orderBy: { id: 'asc' } });
 void client.user.deleteMany({
   where: {},
   // @ts-expect-error one wait policy

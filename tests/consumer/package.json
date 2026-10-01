@@ -1,0 +1,13 @@
+{
+  "name": "cosmo-consumer-compilers",
+  "private": true,
+  "type": "module",
+  "description": "Its own package so the compilers a consumer runs (the supported floor and the newest major) stay out of cosmo's dependency tree; run.ts checks cosmo's types and built package under each.",
+  "scripts": {
+    "check": "node run.ts"
+  },
+  "devDependencies": {
+    "ts-floor": "npm:typescript@5.9.3",
+    "ts-next": "npm:typescript@^7.0.2"
+  }
+}

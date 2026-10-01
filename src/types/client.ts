@@ -267,7 +267,10 @@ type RetargetRelation<M extends ModelsCombined, T> = T extends BelongsToTag<
       >
   : T;
 
-type ResolveMembers<M extends ModelsCombined, T> = {
+// Exported (as machinery, B225) because a live query's and an aggregate's
+// result types carry it unevaluated: a consumer's declaration emit has to
+// name it, and an unexported alias fails that with TS4023 (B228).
+export type ResolveMembers<M extends ModelsCombined, T> = {
   [K in keyof T]: T[K] extends RelationTag ? RetargetRelation<M, T[K]> : T[K];
 };
 
@@ -1256,6 +1259,22 @@ export type TransactionClient<
   $rollback: () => Promise<void>;
   $savepoint: (name?: string) => Promise<Savepoint>;
 };
+
+// cosmo's types need `strictNullChecks` (B227). Without it `undefined` is
+// assignable to everything, so the overloads keyed on `stream?: true` /
+// `subscribe?: true` and the `undefined`-defaulted select/include parameters
+// all match the wrong branch: `findMany` types as a RowStream and rows as `{}`,
+// fifty errors pointing into cosmo. `createClient` takes its options
+// intersected with the first type and returns through the second, so the
+// setting produces one error naming the fix and an untyped client behind it.
+// `undefined extends string` is not generic: under strictNullChecks both
+// resolve on the spot, to `unknown` and to the client type itself.
+export type RequireStrictNullChecks = undefined extends string ? {
+    'cosmo requires strictNullChecks (or strict) in tsconfig.json': never;
+  }
+  : unknown;
+// deno-lint-ignore no-explicit-any -- the error above is the one to read; a typed client would add fifty more
+export type IfStrictNullChecks<T> = undefined extends string ? any : T;
 
 // Overload order is load-bearing: function, then array, then the bare-options
 // manual form as the catch-all. A plain Promise in the ops array does not

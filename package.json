@@ -7,11 +7,13 @@
   "exports": {
     ".": {
       "types": "./dist/mod.d.ts",
-      "import": "./dist/mod.js"
+      "import": "./dist/mod.js",
+      "default": "./dist/mod.js"
     },
     "./migrate": {
       "types": "./dist/migrate.d.ts",
-      "import": "./dist/migrate.js"
+      "import": "./dist/migrate.js",
+      "default": "./dist/migrate.js"
     }
   },
   "bin": {
@@ -28,6 +30,7 @@
     "build": "tsc -p tsconfig.build.json",
     "test": "COSMO_SHADOW_CACHE=1 node --test --test-concurrency=1 --test-timeout=300000 'tests/unit/*_test.ts' 'tests/integration/*_test.ts'",
     "test:workers": "WRANGLER_SEND_METRICS=false node tests/workers/run.ts",
+    "test:consumer": "node tests/consumer/run.ts",
     "prepare": "pnpm run build"
   },
   "packageManager": "pnpm@11.5.2",
