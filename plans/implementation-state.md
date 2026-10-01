@@ -21,8 +21,9 @@ complete and pinned by `tests/type-tests.ts`). Since then the work has been the
 backlog: feature items through B103, then assessment rounds (B104–B204), each
 filing its findings as one backlog section and building them in one pass. The
 tenth round (a schema over time, porting from Prisma, contention, one option
-across every verb; B208–B224) is built and merged, unreleased, and the backlog
-is empty.
+across every verb; B208–B224) is built and merged, unreleased. The eleventh
+round (the 1.0 surface, the consumer's compiler; B225–B232) is filed and waits
+for the user's decisions.
 
 - **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
   `CHANGELOG.md` is the record.
@@ -44,8 +45,9 @@ pushed**: the user reviews it and pushes.
 Push `main`, then cut v0.15.0 (below; run `pg-matrix` first). The round's probes
 stay in `probe/round10/` with scratch databases
 `cosmo_probe_r10_{evo,sq,prisma}` until the push, as the repro for its
-measurements. Drop both after that. After the release, an assessment round
-refills the empty backlog.
+measurements. Drop both after that. Then the eleventh round: decide B225–B232
+(each entry names the contract question), build them in one pass. Its probes are
+`probe/round11/` and `cosmo_probe_r11_{blog,art}`, kept until it lands.
 
 ## Cutting a release
 
