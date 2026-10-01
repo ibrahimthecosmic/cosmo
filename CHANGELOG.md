@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.14.0 — 2026-10-01
 
 The fifth assessment's findings (B152–B168): following the docs from zero,
 database text that cosmo turns into code, request-shaped input, and schemas of

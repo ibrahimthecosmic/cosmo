@@ -21,28 +21,23 @@ complete and pinned by `tests/type-tests.ts`). Since then the work has been the
 backlog: feature items through B103, then assessment rounds (B104–B204), each
 filing its findings as one backlog section and building them in one pass. The
 ninth round (a bad network, long uptime, cold start, the editor; B195–B204) is
-built, and the backlog is empty.
+built and released in v0.14.0, and the backlog is empty.
 
-- **Latest release:** v0.13.0 (2026-09-29). `CHANGELOG.md` is the record.
-- **Unreleased on `main`:** B151 (load-sensitive tests), B152–B168 (the fifth
-  round), B169–B175 (the sixth), B176–B184 (the seventh), B185 (a load flake in
-  `suppress_test`), B186–B192 (the eighth), B193 and B194, B195–B204 (the
-  ninth).
+- **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
+  `CHANGELOG.md` is the record.
+- **Unreleased on `main`:** nothing.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client.
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
 
 ## In flight
 
-Nothing on a branch. `main` is not pushed. It carries B176–B204 on fork v3.8.9
-(pushed and pinned 2026-10-01).
+Nothing on a branch; `main` is pushed.
 
 ## Next
 
-1. Push `main` and cut **v0.14.0** (the ritual below) when the user says so,
-   then drop `probe/round7/`, `probe/round8/` and the `cosmo_probe_r7_*` /
-   `cosmo_probe_r8_*` databases. The changelog's `Unreleased` already carries
-   B195–B204; `examples/blog` re-pins in the commit after the tag.
+1. Drop `probe/round7/`, `probe/round8/` and the `cosmo_probe_r6_*`,
+   `cosmo_probe_r7_*` / `cosmo_probe_r8_*` databases.
 2. Another assessment round, or feature work, when the user picks one.
 
 ## Cutting a release

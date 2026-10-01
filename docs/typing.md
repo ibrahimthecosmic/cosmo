@@ -380,6 +380,6 @@ Two shapes are worth knowing about:
   checks fine, and every CLI command handles it; if a few such queries sit in
   one file, the editor feels it.
 - **Hundreds of tables**: a 1,000-table registry checks in about 10 s (it took
-  34 s before the next release after v0.13.0, B154); the relation types are the
-  bulk of it. `deno task bench:types` in the repository measures a generated
-  schema of any size (`--tables=N`).
+  34 s before v0.14.0, B154); the relation types are the bulk of it.
+  `deno task bench:types` in the repository measures a generated schema of any
+  size (`--tables=N`).

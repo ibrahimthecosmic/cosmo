@@ -27,7 +27,7 @@ Then install, and add the `tsconfig.json` from the
 [README](../README.md#install-from-github--not-published-to-npm):
 
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.13.0'
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.14.0'
 pnpm add -D typescript @types/node
 ```
 
