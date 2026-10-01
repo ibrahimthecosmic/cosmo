@@ -215,9 +215,11 @@ test('replicas: a refresh with no barrier reads the primary', async () => {
 });
 
 test('replicas: a barrier waits for the node to replay past it', async () => {
-  // Behind, behind, then past the barrier.
+  // Behind, behind, then past the barrier. The timeout is a ceiling, not
+  // the wait: three polls fit in the default 60 ms only while timers run on
+  // time, and a loaded runner's ran late (Bun, khidmat; B206).
   const stub = node('0/50', '0/90', '0/120');
-  const r = router([stub]);
+  const r = router([stub], { cooldown: 50, lsnTimeout: 5_000, lsnInterval: 5 });
   const picked = await r.pickFor(parseLsn('0/100'));
   assertEq(picked?.index, 0, 'served once it caught up');
   assertEq(stub.polls, 3, 'polled until it did');

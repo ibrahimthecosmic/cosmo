@@ -9,7 +9,24 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
-## The matrix before v0.14.0 (found 2026-10-01; landed 2026-10-01)
+## The matrix and CI around v0.14.0 (found 2026-10-01; landed 2026-10-01)
+
+### B206 — a unit barrier test fits three polls in 60 ms only while timers run on time (landed 2026-10-01)
+
+- **What happened:** CI on `main` at the v0.14.0 commit (b1421da, run
+  36839704813) failed "replicas: a barrier waits for the node to replay past it"
+  in the Bun unit suite after 94 ms with
+  `served once it caught up: actual
+  undefined`. The tag's run on the same
+  commit passed. Two CI runs were sharing khidmat's three runners.
+- **Why:** the test needs three replay polls 5 ms apart inside the default
+  `router()` options' 60 ms `lsnTimeout`; late timers spent it, `pickFor` fell
+  back to the primary and returned null. The neighbouring "never catches up"
+  test was widened to 300 ms for the same runner earlier.
+- **Landed:** the test passes `lsnTimeout: 5_000`. That is a ceiling, not the
+  wait: a node that catches up returns at once, so a passing run is no slower.
+  Forced by delaying every stub poll 40 ms: the old test fails with the CI
+  message, the new one passes. Bun, Deno and Node 18/18.
 
 ### B205 — two e2e steps first run on Postgres 13 race their own test, not the server (landed 2026-10-01)
 
