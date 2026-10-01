@@ -36,7 +36,6 @@ export function queryPromise<R>(
   let started: Promise<R> | undefined;
   const start = () => (started ??= run(undefined, undefined, signal));
   const promise = {
-    __queryPromise: true,
     toSQL: describe,
     then: (
       onFulfilled?: ((value: R) => unknown) | null,

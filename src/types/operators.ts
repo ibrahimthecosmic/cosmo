@@ -18,6 +18,7 @@ type JsonOperatorAs = 'string' | 'number' | 'boolean' | 'array' | 'object';
 // kit its column's class allows — WhereCondition builds it from the model —
 // and defaults to `NoRefs`, which is how every position where a reference
 // means nothing (JSON filters, `having`, partition pruning) refuses one.
+/** @internal */
 export type RefKit = {
   /** An ordering or pattern operand: a reference of the subject's class. */
   value: unknown;
@@ -26,6 +27,7 @@ export type RefKit = {
   /** An `in` / `notIn` operand: a reference to a list of that class. */
   list: unknown;
 };
+/** @internal */
 export type NoRefs = { value: never; eq: never; list: never };
 
 // `L` is the kit of the number `length` derives from the string.
@@ -200,6 +202,7 @@ export interface EnumOperators<E extends string, R extends RefKit = NoRefs> {
 // plain-value shorthand and no eq/neq/in quartet: `=` on geometry compares
 // serialized forms, a trap — `equals` (ST_Equals, spatial equality) is the
 // honest spelling.
+/** @internal */
 export type GeoArg<Srid extends number = number> =
   & GeoJsonGeometry
   & { srid?: Srid };
@@ -316,6 +319,7 @@ export interface TsVectorOperators<R extends RefKit = NoRefs> {
 // family's own filter convention — wider than the carrier where the family's
 // operators are (Date | string for the date-ish flavors, string | number for
 // numrange's Decimal-carried bounds).
+/** @internal */
 export type RangeFilterElement<Flavor extends RangeFlavor = RangeFlavor> =
   Flavor extends 'int4' ? number
     : Flavor extends 'int8' ? bigint
@@ -459,8 +463,11 @@ export type JsonOperators<T extends JsonPure = JsonPure> =
 // `R` holds the column references each slot takes (specs/column-refs.md
 // "Writes"; UpdatePayload builds it): a list for a replacement, an element
 // or a list for `push`, an element for `remove`.
+/** @internal */
 export type ListUpdateRefs = { set: unknown; push: unknown; element: unknown };
+/** @internal */
 export type NoListUpdateRefs = { set: never; push: never; element: never };
+/** @internal */
 export type ScalarListUpdate<
   Type extends PGScalar,
   R extends ListUpdateRefs = NoListUpdateRefs,
@@ -492,6 +499,7 @@ export type JsonPatch<T, P extends string = ''> = T extends readonly (infer E)[]
 // partially via `patch`: an ordered list compiled to chained jsonb_set calls
 // (later patches see earlier results). No key deletion on purpose — the
 // declared Shape is a closed contract and deletion would violate it.
+/** @internal */
 export type JsonUpdate<Shape extends JsonPure> =
   | Shape // whole replacement (existing spelling, still the full shape)
   | { patch: JsonPatch<Shape>[] };

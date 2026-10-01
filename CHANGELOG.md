@@ -18,6 +18,16 @@ inside a `$transaction` callback now throws, where it used to run outside the
 transaction. An update whose payload sets nothing no longer writes, so it bumps
 neither `UpdatedAt` nor the version. See Breaking.
 
+The eleventh assessment's findings (B225–B232) follow: the review that freezes
+what 1.0 promises, and cosmo under a consumer's compilers.
+
+**Upgrading (B225–B232):** re-run `cosmo generate` once. The artifact is format
+2, and this cosmo refuses a format-1 artifact by name instead of reading one
+without the facts later fixes added. Error constructors take one options object
+(`new NotFoundError({ model, verb })`). CLI exit codes say what happened: a
+script that read any non-zero `migrate status` as "pending" should test for 1.
+See Breaking.
+
 ### Fixed
 
 - **A streamed claim wrote rows it had not locked** (B208). `updateMany` /
@@ -81,8 +91,39 @@ neither `UpdatedAt` nor the version. See Breaking.
   model, and the nested model beside the path (`post: \`where.Author.email\` (on
   user)`).
 
+- **Declaration emit failed on a live query or an aggregate** (B228):
+  `TS4023 … has or is using name 'ResolveMembers' … but cannot be named`. The
+  type is exported, and a consumer-compiler check pins declaration emit.
+- **`strictNullChecks` off produced fifty errors inside cosmo's types** (B227).
+  `createClient` now refuses the setting in one error that names it
+  (`cosmo requires strictNullChecks (or strict) in tsconfig.json`), and hands
+  back an untyped client so nothing else errors.
+- **Three type-test pins failed under plain `tsc` 5.9** (B229), because 5.9 puts
+  the error on the argument, not the property. They are one-line calls now, and
+  CI checks the types with `tsc` 5.9.3 and 7 (`tests/consumer/`).
+- **`require('cosmo')` failed with `ERR_PACKAGE_PATH_NOT_EXPORTED`** although
+  `tsc` accepted it (B232). Both exports entries carry `default`, so Node's
+  `require(esm)` loads them, and CI requires both from a `.cjs` file.
+- **A metadata artifact from another cosmo was read without a word** (B226): an
+  older one brought fixed bugs back, and a newer one's unknown members were
+  dropped. See Breaking.
+- **Every CLI failure exited 1** (B230), so `migrate status || apply` read a
+  database outage as "pending". An unknown option printed node's `parseArgs`
+  text and the whole help.
+
 ### Added
 
+- `cosmo --version` / `-v` (B230); a nearest-match hint for an unknown option or
+  command.
+- `reason` on every error cosmo raises as the base `CosmoError` (B231): one of
+  `invalid-query`, `invalid-option`, `invalid-metadata`, `invalid-state`,
+  `server-setup`, `unexpected-value`, `limit`, `live-stream`, `internal`. The
+  types `CosmoErrorReason`, `CosmoErrorOptions`, `DatabaseErrorOptions`.
+- `docs/compatibility.md` (B225): what 1.0 will promise and what it leaves out.
+  It lists every export, and `tests/unit/surface_test.ts` holds the code to that
+  list. The 153 machinery types carry `@internal`.
+- `generatedBy` in the metadata artifact (B226).
+- `tests/consumer/` and its CI job (B227–B229, B232).
 - `squashes <first> .. <last>`, a migration directive (B216). A ledger holding
   the whole range records the squash file as applied and retires those rows. A
   fresh ledger applies the file. A ledger holding only part of the range is
@@ -117,6 +158,20 @@ neither `UpdatedAt` nor the version. See Breaking.
 - `generate` refuses a `Custom` property over a real column (B214).
 - A `25P02` inside a transaction is a `TransactionAbortedError`, a
   `DatabaseError`, not the driver's `PostgresError` (B224).
+- The metadata artifact is format 2 (`version: 2`, plus `generatedBy`), and a
+  format-1 artifact is refused: re-run `cosmo generate` (B226). An artifact in a
+  newer format than the runtime reads is refused too.
+- CLI exit codes (B230): 1 only when a check found something
+  (`migrate
+  status`, `generate --check`), 2 a usage or configuration error, 3
+  the database unreachable, 4 a command that ran and failed, 130 interrupted.
+  Every failure used to be 1. A bare `cosmo` exits 2 and prints the help on
+  stderr.
+- Every error class's constructor takes one options object, with the message
+  derived when omitted (B231); `MigrationError` too. `DatabaseError.cause` is
+  `Error | undefined`.
+- The query promise's `__queryPromise` key is gone (B225). The brand is
+  type-only.
 
 ## v0.14.0 — 2026-10-01
 
