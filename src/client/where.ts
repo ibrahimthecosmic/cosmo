@@ -1324,11 +1324,20 @@ function jsonOpsTerm(
     if (key === 'as') continue;
     if (key === 'where') {
       terms.push(jsonPredicate(env, jsonExpr, value, as, [...env.at, 'where']));
-    } else if (key === 'isNull') {
+    } else if (key === 'isNull' || key === 'isJsonNull') {
+      if (typeof value !== 'boolean') {
+        refuse(env, [...env.at, key], 'true or false', value);
+      }
+      // `isNull` is SQL NULL; `isJsonNull` the JSON value `null` (B222). A
+      // SQL NULL row is neither JSON null nor anything else.
       terms.push(
-        value === true
-          ? sql`${env.expr} is null`
-          : sql`${env.expr} is not null`,
+        key === 'isNull'
+          ? value === true
+            ? sql`${env.expr} is null`
+            : sql`${env.expr} is not null`
+          : value === true
+          ? sql`${jsonExpr} = 'null'::jsonb`
+          : sql`${jsonExpr} <> 'null'::jsonb`,
       );
     } else if (key === 'NOT') {
       refuseNotArray(env.model, [...env.at, key], value);

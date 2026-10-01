@@ -3062,6 +3062,49 @@ test('M2 read path', async (t) => {
             await client.trendingArticle.$refresh({ concurrently: false });
           },
         );
+
+        await t.step(
+          'JSON null and SQL NULL are two tests (B222)',
+          async () => {
+            // Bob holds the JSON value null, everyone else something or SQL
+            // NULL; restored afterwards.
+            const [{ id: bob }] =
+              await sql`select id from users where name = 'Bob'`;
+            const before =
+              await sql`select id, plain_json::text as v from users`;
+            await sql`update users set plain_json = 'null'::json where id = ${bob}`;
+            try {
+              const ids = async (plainJson: Loose) =>
+                (await client.user.findMany({
+                  where: { plainJson },
+                  withDeleted: true,
+                  select: { id: true },
+                  orderBy: { id: 'asc' },
+                })).map((row: Loose) => row.id);
+              const sqlNull = before.filter((row) =>
+                row.v === null && row.id !== bob
+              ).map((row) => row.id).sort((a, b) => a - b);
+              assertSame(await ids({ isJsonNull: true }), [bob], 'JSON null');
+              assertSame(await ids({ isNull: true }), sqlNull, 'SQL NULL only');
+              assert(
+                !(await ids({ isJsonNull: false })).includes(bob),
+                'not JSON null',
+              );
+              await assertThrows(
+                () =>
+                  client.user.findMany({
+                    where: { plainJson: { isJsonNull: 'yes' } },
+                  }),
+                'true or false',
+                'a boolean',
+              );
+            } finally {
+              for (const row of before) {
+                await sql`update users set plain_json = ${row.v}::json where id = ${row.id}`;
+              }
+            }
+          },
+        );
       } finally {
         await sql.end();
         rmSync(dir, { recursive: true });

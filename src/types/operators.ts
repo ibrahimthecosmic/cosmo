@@ -425,15 +425,28 @@ type JsonFilter<As extends JsonOperatorAs, T = JsonPure> = As extends 'string'
     ? JsonObjectFilter<T extends JsonObject ? T : JsonObject>
   : never;
 
-export type JsonOperators<T extends JsonPure = JsonPure> = {
+/** `isNull` is SQL NULL (no value at all); `isJsonNull` the JSON value
+ * `null` stored in the column (Prisma's `DbNull` and `JsonNull`). */
+type JsonNullTests = {
+  isNull?: boolean;
+  isJsonNull?: boolean;
+};
+
+/** The null tests alone read no value, so they need no `as` (B222). */
+type JsonNullOperators = JsonNullTests & { as?: never; where?: never };
+
+type JsonValueOperators<T extends JsonPure> = JsonNullTests & {
   as: JsonAsOf<T>;
   where?: JsonFilter<JsonAsOf<T>, T>;
-  isNull?: boolean;
 
-  NOT?: Omit<JsonOperators<T>, 'NOT'>;
+  NOT?: Omit<JsonValueOperators<T>, 'NOT'> | JsonNullOperators;
   AND?: JsonOperators<T>[] | JsonOperators<T>;
   OR?: JsonOperators<T>[] | JsonOperators<T>;
 };
+
+export type JsonOperators<T extends JsonPure = JsonPure> =
+  | JsonValueOperators<T>
+  | JsonNullOperators;
 
 // Update-side field operators (specs/mutation-payloads.md). They live here
 // beside their filter cousins: operators.ts is the field-operator module, and

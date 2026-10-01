@@ -238,8 +238,18 @@ comment; // { id: number }
 
 This is what cosmo's lazy queries are for: a model method builds a query and
 dispatches it on the first `await`, so a batch can adopt one that has not run
-yet and re-route it onto the transaction's connection. A plain `Promise` has
-already started, so it cannot be batched:
+yet and re-route it onto the transaction's connection. A `$execute` statement is
+lazy the same way, so it can be a member too — Prisma's `$executeRaw` in a
+batch:
+
+```ts
+const [, touched] = await client.$transaction([
+  client.post.update({ where: { id: 1 }, data: { title: 'renamed' } }),
+  client.$execute`UPDATE authors SET name = name WHERE id = ${1} RETURNING id`,
+]);
+```
+
+A plain `Promise` has already started, so it cannot be batched:
 
 ```ts
 declare const fetched: Promise<number>;

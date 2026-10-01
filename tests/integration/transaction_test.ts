@@ -712,6 +712,54 @@ test('M3 transactions', async (t) => {
         },
       );
 
+      await t.step('a $execute statement joins a batch (B222)', async () => {
+        const raw = client.$execute`select 7 as n`;
+        const [count, updated, unsafe] = await client.$transaction([
+          client.label.count(),
+          client
+            .$execute`update labels set name = name where id = ${3} returning id`,
+          client.$execute.unsafe('select $1::int as m', [5]),
+        ]);
+        assert(typeof count === 'number', 'the cosmo member');
+        assertSame([...updated].map((row: Loose) => row.id), [3], 'tagged');
+        assertSame(unsafe[0].m, 5, 'unsafe');
+        // In order, on one connection, all-or-nothing.
+        await assertThrows(
+          () =>
+            client.$transaction([
+              client.$execute`insert into labels (name) values ('b222')`,
+              client.$execute`select 1 / 0`,
+            ]),
+          'division by zero',
+          'the failing member',
+        );
+        assertSame(
+          await client.label.count({ where: { name: 'b222' } }),
+          0,
+          'rolled back',
+        );
+        // `.values()` rides along; a describe() is no statement's rows.
+        const [values] = await client.$transaction([
+          client.$execute`select 1 as a, 2 as b`.values(),
+        ]);
+        assertSame([...values[0]], [1, 2], 'values()');
+        await assertThrows(
+          () => client.$transaction([client.$execute`select 1`.describe()]),
+          'a $transaction batch takes plain `$execute` statements',
+          'describe()',
+        );
+        // The statement's own promise settles with the batch's run.
+        await client.$transaction([raw]);
+        assertSame((await raw)[0].n, 7, 'the original resolves');
+        const ran = client.$execute`select 1`;
+        await ran;
+        await assertThrows(
+          () => client.$transaction([ran]),
+          'cannot adopt an already-dispatched $execute statement',
+          'dispatched',
+        );
+      });
+
       await t.step('retry is the callback form’s alone', async () => {
         // The type layer keeps `retry` off both option types; this is the
         // untyped caller (a pre-built options object dodges the excess

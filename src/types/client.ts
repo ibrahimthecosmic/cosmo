@@ -1,5 +1,5 @@
 // The typed client surface: per-model methods and the top-level Client.
-import type { Fragment, Sql } from 'postgres';
+import type { Fragment, PendingQuery, Row, Sql } from 'postgres';
 import type { UnionToIntersection } from 'utility-types';
 import type {
   BelongsToTag,
@@ -1268,8 +1268,12 @@ export type Client<
   ): Promise<R>;
   // The variadic [...P] keeps per-element inference: [qNumber, qString]
   // resolves Promise<[number, string]>, not Promise<(number | string)[]>.
-  // Executed sequentially in one transaction, all-or-nothing.
-  $transaction<P extends readonly QueryPromise<unknown>[]>(
+  // Executed sequentially in one transaction, all-or-nothing. A
+  // `$execute` statement is a member too (B222): lazy like a cosmo query,
+  // it runs in order on the transaction's connection.
+  $transaction<
+    P extends readonly (QueryPromise<unknown> | PendingQuery<Row[]>)[],
+  >(
     ops: [...P],
     options?: TransactionOptions,
   ): Promise<{ -readonly [K in keyof P]: Awaited<P[K]> }>;

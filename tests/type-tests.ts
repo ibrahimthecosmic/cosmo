@@ -293,6 +293,22 @@ const _j6: Where<User> = {
   },
 };
 
+// The null tests need no `as` (B222): SQL NULL, and the JSON value null.
+const _jn1: Where<User> = { settings: { isNull: true } };
+const _jn2: Where<User> = { settings: { isJsonNull: true } };
+const _jn3: Where<User> = { settings: { isNull: false, isJsonNull: false } };
+const _jn4: Where<User> = {
+  settings: { as: 'object', isJsonNull: false, NOT: { isNull: true } },
+};
+const _jn5: Where<User> = {
+  // @ts-expect-error a value test still needs `as`
+  settings: { where: { filter: { key: 'theme', condition: { eq: 'x' } } } },
+};
+const _jn6: Where<User> = {
+  // @ts-expect-error isJsonNull is a boolean
+  settings: { isJsonNull: 'yes' },
+};
+
 // ---------------- Cleanup pass — Custom<T> opt-in on reads --------------
 
 type DefaultUser = Result<User>;
@@ -1916,6 +1932,13 @@ type _tx2 = Expect<Eq<Awaited<typeof txEmpty>, []>>;
 void client.$transaction([client.user.count()], {
   isolationLevel: 'serializable',
 });
+// A `$execute` statement joins a batch (B222), its rows typed as the
+// driver types them.
+const txExec = client.$transaction([
+  client.user.count(),
+  client.$execute`UPDATE users SET name = name WHERE id = ${1}`,
+]);
+type _tx2b = Expect<Eq<Awaited<typeof txExec>[0], number>>;
 
 // M12 (specs/client-lifecycle.md): $disconnect on the client — not on a
 // transaction client, whose connection belongs to the transaction.

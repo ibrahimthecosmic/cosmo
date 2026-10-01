@@ -33,7 +33,11 @@ Row locks inside a transaction (`lock` on `findOne` / `findMany`) are
   serializable-read-only-only constraint of `DEFERRABLE` enforced by the type.
 - Batch form: `$transaction([q1, q2, …], options?)` resolves a tuple typed
   element-wise (`[R1, R2, …]`), executed sequentially in one transaction,
-  all-or-nothing.
+  all-or-nothing. A `$execute` statement is a member too (B222): the
+  driver's pending query is lazy, so the batch re-issues it on the
+  transaction's connection in order (`query-promise.ts#adoptStatement`) and
+  settles the statement's own promise with that run; a dispatched one, a
+  cursor, `describe()` or a COPY stream is refused.
 - `QueryPromise<R>`: every Promise-returning `ModelClient` method returns this
   brand instead of bare `Promise<R>` — a thenable that dispatches on first
   `await`/`.then`, or when adopted by a batch `$transaction`. Awaiting works
