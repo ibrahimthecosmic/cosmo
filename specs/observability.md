@@ -249,6 +249,10 @@ subscription set's size.
   started on its connection — waiting for a walker slot is not query time, and
   neither is waiting for a pool connection or behind a pipelined statement,
   which is `queuedMs` (measured from dispatch, after the slot was granted).
+- **The start is the client's observation**: a pipelined statement starts on the
+  server as soon as the one ahead finishes, but the client marks it when it
+  reads that one's `ReadyForQuery`. Event-loop lag at that moment moves
+  milliseconds from `durationMs` into `queuedMs`; their sum is unchanged (B207).
 - **`lagMs` on a client that never subscribed**: `null`.
 
 ## Interactions

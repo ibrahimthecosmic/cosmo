@@ -11,6 +11,31 @@ current contract.
 
 ## The matrix and CI around v0.14.0 (found 2026-10-01; landed 2026-10-01)
 
+### B207 — B181's step assumes a pipelined statement's start is marked when the server starts it (landed 2026-10-01)
+
+- **What happened:** the same `main` run as B206 (b1421da, run 36839704813)
+  failed "B181: durationMs is time on the connection, queuedMs the wait" in the
+  Node e2e job with `on the connection ~200 ms: 172.9` for a `pg_sleep(0.2)`.
+  The tag's run on the same commit passed.
+- **Why:** the three statements share text. The first is described before it
+  runs. The fork (v3.8.9) caches the description, so the second, built once the
+  first completes, needs none, and the third pipelines behind it. The fork's
+  `startedAt` for a pipelined statement is when the client reads the one ahead's
+  `ReadyForQuery`, but the server begins it as soon as that one finishes.
+  Event-loop lag at that moment moves time from `durationMs` into `queuedMs`,
+  while their sum stays dispatch to settle. The step's `durationMs >= 190` held
+  only while that lag stayed under 10 ms.
+- **Landed:** the step asserts what holds under lag: `durationMs + queuedMs`
+  covers the server's 200 ms, and `durationMs` sits in 100–400 ms, far from the
+  ~400 ms and ~600 ms a wait-inclusive time would show. `specs/observability.md`
+  "Edge cases" records that the start is the client's observation. Forced by
+  blocking the event loop for 100 ms from 350 ms, across the second statement's
+  end: the old step fails with CI's message (the third measured 160 ms), the new
+  one passes 3/3. Two first attempts at forcing, blocking across the _first_
+  statement's end, never failed: nothing pipelines behind the first, and its own
+  `durationMs` absorbs the lag. That is how the second-and-third shape was
+  found.
+
 ### B206 — a unit barrier test fits three polls in 60 ms only while timers run on time (landed 2026-10-01)
 
 - **What happened:** CI on `main` at the v0.14.0 commit (b1421da, run

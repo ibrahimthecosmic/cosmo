@@ -25,8 +25,8 @@ built and released in v0.14.0, and the backlog is empty.
 
 - **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
   `CHANGELOG.md` is the record.
-- **Unreleased on `main`:** B206 (a unit-test timing margin; nothing a user
-  sees).
+- **Unreleased on `main`:** B206 and B207 (two test timing assumptions; a spec
+  note on what `durationMs` measures, no code change).
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client.
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
