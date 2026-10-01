@@ -61,10 +61,10 @@ refilled by an assessment round.
    on its own for tags, a weekly cron and pushes touching version-sensitive
    files, so a batch can otherwise reach a tag never having run on 13–17.
 3. Move `CHANGELOG.md`'s `Unreleased` into the version (with an upgrading note
-   for anything breaking), bump `package.json#version` and `src/version.ts`
-   (a unit test holds them equal; the artifacts' `generatedBy` need no
-   regenerate — `generate --check` does not compare it), commit, annotated tag,
-   push both; CI must go green on the tag.
+   for anything breaking), bump `package.json#version` and `src/version.ts` (a
+   unit test holds them equal; the artifacts' `generatedBy` need no regenerate —
+   `generate --check` does not compare it), commit, annotated tag, push both; CI
+   must go green on the tag.
 4. Re-pin `examples/blog` to the tag in the **next** commit — pnpm resolves the
    ref from the remote, so the pin cannot ride the release commit.
 
