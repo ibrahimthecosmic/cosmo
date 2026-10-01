@@ -227,9 +227,11 @@ function countParam(ctx: Ctx): void {
   const count = (ctx.aliases.params ?? 0) + 1;
   ctx.aliases.params = count;
   if (count <= PARAM_CEILING) return;
-  throw new CosmoError(
-    `cosmo: the statement binds more than 65,534 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array (refused while compiling)`,
-  );
+  throw new CosmoError({
+    reason: 'limit',
+    message:
+      `cosmo: the statement binds more than 65,534 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array (refused while compiling)`,
+  });
 }
 
 /** A parameter computed from several query values (each recorded as a
@@ -351,11 +353,12 @@ export function recordReads(
 ): void {
   for (const key of reads) {
     if (typeof key !== 'string' || !Object.hasOwn(ctx.schema.models, key)) {
-      throw new CosmoError(
-        `cosmo: ${where}: \`reads\` names ${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${where}: \`reads\` names ${
           showValue(key)
         }, which is not a model (specs/raw-sql.md)`,
-      );
+      });
     }
     if (ctx.footprint === undefined) continue;
     const meta = ctx.schema.models[key].meta;
@@ -463,18 +466,22 @@ export function colRef(
       // A column declared with arguments, read where none can be passed
       // (a groupBy's `by`): the builder dereferenced `undefined` and the
       // caller saw a bare TypeError from their own code (B136).
-      throw new CosmoError(
-        `cosmo: CustomSql column ${scope.model.key}.${prop} failed to build without arguments (${
-          (error as Error).message
-        }) — a column that takes arguments needs them at its key, \`{ args, … }\`, and a groupBy's \`by\` has nowhere to pass them`,
-        { cause: error },
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: CustomSql column ${scope.model.key}.${prop} failed to build without arguments (${
+            (error as Error).message
+          }) — a column that takes arguments needs them at its key, \`{ args, … }\`, and a groupBy's \`by\` has nowhere to pass them`,
+        cause: error,
+      });
     }
   }
   if (column.custom === 'app') {
-    throw new CosmoError(
-      `cosmo: Custom column ${scope.model.key}.${prop} resolves in the application — it cannot appear in SQL`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: Custom column ${scope.model.key}.${prop} resolves in the application — it cannot appear in SQL`,
+    });
   }
   if (scope.model.shadowProps.has(prop)) {
     if (scope.shadow !== undefined) return scope.shadow(prop);
@@ -729,7 +736,10 @@ export function joinFragments(
   // logical blocks fold to TRUE/FALSE first (foldLogic), every other list is
   // non-empty by construction.
   if (fragments.length === 0) {
-    throw new CosmoError('cosmo: internal: joinFragments over an empty list');
+    throw new CosmoError({
+      reason: 'internal',
+      message: 'cosmo: internal: joinFragments over an empty list',
+    });
   }
   // Flat, not a left-deep fold (specs/query-compilation.md "Writes"): N
   // nested pairs made N levels of nesting, which the driver's stringify and
@@ -814,11 +824,12 @@ export function termClause(ctx: Ctx, term: Term): Fragment | undefined {
  * meant has its own spelling. */
 export function refuseNotArray(model: string, at: Path, value: unknown): void {
   if (!Array.isArray(value)) return;
-  throw new CosmoError(
-    `cosmo: ${model}: \`${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model}: \`${
       showPath(at)
     }\` takes one condition object, got an array — for "none of these" write NOT: { OR: [a, b] }, for "not all of these" NOT: { AND: [a, b] } (specs/query-compilation.md "Logical blocks")`,
-  );
+  });
 }
 
 // ---------------------- wrong-input messages ----------------------
@@ -846,11 +857,12 @@ export function userFragment(
   ) {
     return value as Fragment;
   }
-  throw new CosmoError(
-    `cosmo: ${what} returned ${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${what} returned ${
       showValue(value)
     }, not a fragment — build it with the \`sql\` tag it is handed, (col, sql) => sql\`…\`; a plain template string would be bound as one value (specs/raw-sql.md)`,
-  );
+  });
 }
 
 export function showValue(value: unknown): string {
@@ -921,11 +933,12 @@ export function undefinedFilter(
   // `user: where.Author.email` on a post query read as a relation user
   // does not have.
   const root = ctx?.rootModel ?? model;
-  throw new CosmoError(
-    `cosmo: ${root}: \`${showPath(at)}\`${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${root}: \`${showPath(at)}\`${
       root === model ? '' : ` (on ${model})`
     } is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)`,
-  );
+  });
 }
 
 /** How deep a filter may nest, in path segments (`where.AND.0.NOT` is 4).
@@ -938,9 +951,10 @@ export const MAX_FILTER_DEPTH = 256;
 
 export function filterDepth(model: string, at: Path): void {
   if (at.length <= MAX_FILTER_DEPTH) return;
-  throw new CosmoError(
-    `cosmo: ${model}: \`${
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model}: \`${
       showPath(at.slice(0, 6))
     }…\` nests deeper than ${MAX_FILTER_DEPTH} keys — flatten it: \`AND\` and \`OR\` take a list of any length, and \`in\` any number of values`,
-  );
+  });
 }

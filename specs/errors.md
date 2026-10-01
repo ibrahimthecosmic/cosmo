@@ -221,6 +221,28 @@ Cosmo-worded, model vocabulary first, the raw handle in parentheses:
 When `model` could not be resolved the message falls back to the table name;
 when neither is known, to the driver's message.
 
+### Constructors and reasons (B231)
+
+Every class is exported, so its constructor is API, and each takes **one options
+object**: the fields the class carries, plus `message`, derived when omitted. A
+`DatabaseError` subclass with a SQLSTATE of its own (`23505`, `23503`, …;
+`40001` for `ConcurrencyError`, `22000` for `DataError`) defaults `code`, so
+`new UniqueViolationError({ model, props })` is a whole test double. `cause` is
+the driver's error on everything cosmo maps, and undefined on an error an
+application constructed: its type is `Error | undefined`. The positional
+constructors before this (`NotFoundError(message, model, verb)`,
+`VersionConflictError(model, verb, expected)`, `DatabaseError(message, info)`)
+were internal, inconsistent, and threw a `TypeError` when a test called one with
+the wrong arity; `MigrationError` (`cosmo/migrate`) takes the same shape.
+
+An error cosmo raises as the base `CosmoError` carries **`reason`**, a closed
+set: `invalid-query`, `invalid-option`, `invalid-metadata`, `invalid-state`,
+`server-setup`, `unexpected-value`, `limit`, `live-stream`, `internal`
+(`CosmoErrorReason`; `docs/errors.md` says what each covers). A subclass is its
+own answer and leaves it undefined. The message text is not part of the contract
+(`docs/compatibility.md`) — `reason`, the class and its fields are. Adding a
+reason is a minor change; renaming one is breaking.
+
 ### Where mapping happens
 
 Every statement cosmo dispatches — reads, mutations, streams' per-row

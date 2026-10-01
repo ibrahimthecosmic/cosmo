@@ -98,15 +98,19 @@ import type { OffsetFindManyQuery } from './query.ts';
 // its args (spell it as a typed key instead). `col` returns the driver's
 // Fragment so it interpolates into the tag, and the builder returns one too:
 // a forgotten tag returned a string, bound as a single value (B161).
+/** @internal */
 export type RawColumnProp<Model> = Exclude<
   ScalarKey<Model>,
   CustomKey<Model> | CustomSqlKey<Model>
 >;
+/** @internal */
 export type RawColumnRef<Model> = (prop: RawColumnProp<Model>) => Fragment;
+/** @internal */
 export type RawFragment<Model> = (
   col: RawColumnRef<Model>,
   sql: Sql,
 ) => Fragment;
+/** @internal */
 export type RawOrder<Model> = {
   expr: RawFragment<Model>;
   dir: SortDir;
@@ -118,11 +122,13 @@ export type RawOrder<Model> = {
  * reads beyond its own (a subquery, an `exists`) — a live query or cached
  * read over it is then invalidated by their writes too (specs/raw-sql.md
  * "Reading other tables"). Model keys are checked when the query compiles:
+ * @internal
  * `Where<Model>` does not see the registry. */
 export type RawPredicate<Model> =
   | RawFragment<Model>
   | { expr: RawFragment<Model>; reads: readonly string[] };
 
+/** @internal */
 export type LogicalOperator<
   Model,
   S extends RefScope = TopScope<Model>,
@@ -143,6 +149,7 @@ export type LogicalOperator<
 // `O` is the owner row's scope: the count's operands are references there,
 // and the shorthand takes one beside a number (specs/column-refs.md
 // "Aggregates and counts").
+/** @internal */
 export type RelationCountFilter<
   Model,
   S extends RefScope = TopScope<Model>,
@@ -161,6 +168,7 @@ export type RelationCountFilter<
 
 // `S` is the related rows' scope (specs/column-refs.md "Which row"), `O` the
 // owner row's.
+/** @internal */
 export type ArrayRelationOperator<
   Model,
   S extends RefScope = TopScope<Model>,
@@ -234,6 +242,7 @@ type RelationAggMinMax<Model, S extends RefScope, O extends RefScope> = {
 // countable outright or through a filter. `true` counts every list relation.
 // The filtered entry carries the counted relation's DeletedFilter
 // (specs/soft-delete.md): live rows by default, flags to count the rest.
+/** @internal */
 export type CountSelect<Model, _RelPart = RelationPart<Model>> = {
   [
     Key in keyof _RelPart as _RelPart[Key] extends Array<unknown> ? Key : never
@@ -243,6 +252,7 @@ export type CountSelect<Model, _RelPart = RelationPart<Model>> = {
     : never;
 };
 
+/** @internal */
 export type CountArg<Model> = true | { select: CountSelect<Model> };
 
 // Relation aggregates in the projection (specs/relation-aggregates.md
@@ -258,6 +268,7 @@ type AggProjectionKey<Ref, Block> = Block extends '_avg' | '_sum'
   ? KeyOfType<Ref, Numeric | Decimal>
   : MinMaxKey<Ref>;
 
+/** @internal */
 export type AggSelect<Model, Block, _RelPart = RelationPart<Model>> = {
   [
     Key in keyof _RelPart as _RelPart[Key] extends Array<unknown> ? Key : never
@@ -268,6 +279,7 @@ export type AggSelect<Model, Block, _RelPart = RelationPart<Model>> = {
     : never;
 };
 
+/** @internal */
 export type AggArg<Model, Block> = { select: AggSelect<Model, Block> };
 
 /** The pseudo-fields `select` and `include` share: the relation `_count`
@@ -333,6 +345,7 @@ export type Include<Model> =
 // specs/custom-columns.md): neither is ever in a default result, so
 // `omit`-ing one (or picking it in the aggregate blocks) would be a dead
 // knob — rejected, per house policy, not ignored.
+/** @internal */
 export type SelectScalarFields<Model, Type = Scalar, Value = true> = Partial<
   Record<
     Exclude<
@@ -348,6 +361,7 @@ export type SelectScalarFields<Model, Type = Scalar, Value = true> = Partial<
 // and time but has no min(uuid)/max(uuid) — and Json, which `KeyOfType`'s
 // `| undefined` rescue let in through the `string` member of its value union
 // (no min(json)/min(jsonb) either; B135).
+/** @internal */
 export type MinMaxFields<Model, Value = true> = Omit<
   SelectScalarFields<Model, Numeric | string | Date, Value>,
   KeyOfType<Model, UuidTag | JsonTag>
@@ -360,6 +374,7 @@ export type MinMaxFields<Model, Value = true> = Omit<
 // (B174): the checker picks the member to report against by the `undefined`
 // they leave, and a reason in their place made five other messages worse —
 // a misspelled include key was reported against the select branch too.
+/** @internal */
 export type SelectOmitInclude<Model> =
   | { select?: Select<Model>; include?: never; omit?: never }
   | {
@@ -386,6 +401,7 @@ type BaseType<PgType extends string> = PgType extends
  * never names — Json, TsVector, Custom, CustomSql. Read off the family tags
  * directly: WhereCondition's `Unwrap` chain costs thousands of
  * instantiations per column type, and a path union classes every column it
+ * @internal
  * reaches. Distributes, so an enum's class is one member per label. */
 export type RefClass<T> = RefClassOf<NonNullable<T>>;
 
@@ -497,6 +513,7 @@ type RefHops<Model> = {
 
 /** Dotted paths from `Model` to a column of class `C`, through at most two
  * to-one hops (the runtime takes any depth; the cap keeps the union's growth,
+ * @internal
  * fan-out to the power of the depth, off the checker). */
 export type RefPath<Model, C, Depth extends 0[] = []> =
   | RefColumn<Model, C>
@@ -510,8 +527,10 @@ export type RefPath<Model, C, Depth extends 0[] = []> =
 /** The rows a reference may start from at one point of a `where` tree
  * (specs/column-refs.md "Which row"): `$ref` the row the condition is on,
  * `$outer` the row one level out, `$root` the row the tree filters at its
+ * @internal
  * top — `never` where there is no such row. */
 export type RefScope = { self: unknown; outer: unknown; root: unknown };
+/** @internal */
 export type TopScope<Model> = { self: Model; outer: never; root: never };
 
 /** One level into a relation filter from `S`, whose row is `Model`: the
@@ -556,6 +575,7 @@ type RefEqOperand<Key extends RefKeyName, Path> =
 type RefKeyName = '$ref' | '$outer' | '$root';
 
 /** A reference operand of class `C` in scope `S`; `never` when no path
+ * @internal
  * reaches that class from any row, so the operand does not appear at all. */
 export type ColumnRef<S extends RefScope, C, Eq extends boolean = false> =
   | RefArm<'$ref', S['self'], C, Eq>
@@ -563,6 +583,7 @@ export type ColumnRef<S extends RefScope, C, Eq extends boolean = false> =
   | RefArm<'$root', S['root'], C, Eq>;
 
 /** A grouped row's scope (`having`): no row of its own to hop from or
+ * @internal
  * around it — `$ref` names a `by` column or an aggregate of its rows. */
 export type GroupScope<Model, By> = {
   self: never;
@@ -638,6 +659,7 @@ type CustomSqlCondition<V, Args, S extends RefScope> = [Args] extends [never]
 // `S` is where references start from (specs/column-refs.md "Which row");
 // `never` takes none — `having` and partition pruning read the conditions
 // without them.
+/** @internal */
 export type WhereCondition<
   Model,
   S extends RefScope = TopScope<Model>,
@@ -812,6 +834,7 @@ type NotInUniqueWhere = Refused<
 // delta names a departed row by (specs/subscriptions.md "Delta emissions").
 // `never` for a model with no PKey — which is exactly when the runtime has no
 // key to report, so the delta event disappears from that surface with it.
+/** @internal */
 export type PrimaryKeyWhere<Model> = [PKeyKey<Model>] extends [never] ? never
   : UniqueBranch<Model, PKeyKey<Model>>;
 
@@ -838,6 +861,7 @@ export type Where<Model, Unique = false> = Unique extends false
   : UniqueWhere<Model>;
 
 /** A `where` object at one point of its tree: `S` says which rows its
+ * @internal
  * references start from (specs/column-refs.md "Which row"). */
 export type WhereIn<Model, S extends RefScope> =
   & WhereCondition<Model, S>
@@ -860,6 +884,7 @@ type HavingDecimalOps<Keys extends PropertyKey, R extends RefKit> = {
   [K in Keys]?: DecimalOperators<R> | string | number | R['eq'];
 };
 
+/** @internal */
 export type Having<Model, By extends keyof Model = never> =
   & Pick<
     WhereCondition<Model, GroupScope<Model, By>>,
@@ -904,6 +929,7 @@ type HavingBlocks<Model, By extends keyof Model, R extends RefKit> = {
 // level of `where` (operators allowed — a range is the typical predicate).
 // Against constants only: Postgres prunes from comparisons with values, and a
 // column-to-column comparison prunes nothing (specs/column-refs.md).
+/** @internal */
 export type PrunedWhere<Model> = {
   [Key in PartitionKeyKey<Model>]-?: NonNullable<
     WhereCondition<Model, never>[Key]
@@ -913,6 +939,7 @@ export type PrunedWhere<Model> = {
 // Intersected onto every where-bearing query type. On non-partitioned models
 // the flag is `never`-blocked, so even `pruned: false` is rejected rather
 // than silently no-oping on the wrong model.
+/** @internal */
 export type PartitionPruning<Model> = [PartitionKeyKey<Model>] extends [never]
   ? {
     pruned?: Refused<'pruned needs a partitioned model, and this one is not'>;
@@ -924,6 +951,7 @@ export type PartitionPruning<Model> = [PartitionKeyKey<Model>] extends [never]
 // Reads (and updates/deletes) exclude soft-deleted rows by default; these
 // mutually-exclusive flags override per query. Never-blocked on untagged
 // models, following the `pruned` precedent.
+/** @internal */
 export type DeletedFilter<Model> = [DeletedAtKey<Model>] extends [never]
   ? { withDeleted?: NoSoftDelete; onlyDeleted?: NoSoftDelete }
   :
@@ -937,6 +965,7 @@ type DeletedExclusive = Refused<'withDeleted and onlyDeleted are exclusive'>;
 
 // `force: true` turns a (default-soft) delete into a hard DELETE on tagged
 // models; untagged models hard-delete unconditionally and reject the flag.
+/** @internal */
 export type HardDelete<Model> = [DeletedAtKey<Model>] extends [never]
   ? { force?: NoSoftDelete }
   : { force?: true };
@@ -945,6 +974,7 @@ export type HardDelete<Model> = [DeletedAtKey<Model>] extends [never]
 
 export type SortDir = 'asc' | 'desc';
 
+/** @internal */
 export type SortInput = {
   nulls?: 'first' | 'last';
   dir: SortDir;
@@ -953,6 +983,7 @@ export type SortInput = {
 // `S` is what a `distanceFrom` / `rank` operand's reference resolves against
 // (specs/column-refs.md "Order operands"): the order key's own row, or — in a
 // groupBy — the group (a `by` column or an aggregate).
+/** @internal */
 export type OrderByScalar<
   Model,
   _ScalarPart = ScalarPart<Model>,
@@ -1064,6 +1095,7 @@ export type OrderBy<
 // objects, which survive the widening.
 type NotGrouped = { 'not one of the by columns': never };
 
+/** @internal */
 export type OrderByGroupBy<
   Model,
   By extends keyof Model = ScalarKey<Model>,
@@ -1089,6 +1121,7 @@ export type OrderByGroupBy<
  * "Writes", B105): the arm a has-relation onto a polymorphic `BelongsTo`
  * reaches. Mutual assignability, so two structurally identical arm models
  * count as each other's — the type then requires the column, the safe
+ * @internal
  * direction; the runtime compares model keys and stays exact. */
 export type ArmValues<DiscMap, Owner> = {
   [K in keyof DiscMap]: [DiscMap[K]] extends [Owner]

@@ -331,7 +331,7 @@ test('verify: SchemaMismatchError lists the differences it carries', () => {
     row.table !== 'posts' && !(row.table === 'users' && row.column === 'email')
   );
   const differences = diff(expectationsOf(SCHEMA), rows);
-  const error = new SchemaMismatchError(differences);
+  const error = new SchemaMismatchError({ differences });
   assert(error instanceof SchemaMismatchError, 'the class');
   assertEq(error.name, 'SchemaMismatchError', 'the name');
   assertEq(error.differences.length, 2, 'both differences ride along');
@@ -344,9 +344,10 @@ test('verify: SchemaMismatchError lists the differences it carries', () => {
   );
   // One reads as one.
   assert(
-    new SchemaMismatchError(differences.slice(0, 1)).message.includes(
-      '(1 difference)',
-    ),
+    new SchemaMismatchError({ differences: differences.slice(0, 1) }).message
+      .includes(
+        '(1 difference)',
+      ),
     'singular',
   );
 });
@@ -361,7 +362,7 @@ test('verify: a settings-only mismatch names no regeneration (B168)', () => {
     actual: 'escape',
     message: "the server's bytea_output is escape, and cosmo reads hex",
   };
-  const error = new SchemaMismatchError([setting]);
+  const error = new SchemaMismatchError({ differences: [setting] });
   assertEq(
     error.message,
     "cosmo: the database does not match the metadata artifact (1 difference) — a server setting differs from what cosmo needs; each line names the change:\n  - the server's bytea_output is escape, and cosmo reads hex",
@@ -374,9 +375,10 @@ test('verify: a settings-only mismatch names no regeneration (B168)', () => {
     ),
   );
   assert(
-    new SchemaMismatchError([setting, ...column]).message.includes(
-      're-run `cosmo pull` + `cosmo generate`',
-    ),
+    new SchemaMismatchError({ differences: [setting, ...column] }).message
+      .includes(
+        're-run `cosmo pull` + `cosmo generate`',
+      ),
     'a schema difference beside it still sends to pull + generate',
   );
 });
@@ -385,10 +387,12 @@ test('verify: a message lists ten differences and counts the rest', () => {
   // Everything gone: one difference per relation the artifact declares.
   const differences = diff(expectationsOf(SCHEMA), []);
   assertEq(differences.length, 9, 'one per relation');
-  const error = new SchemaMismatchError(differences);
+  const error = new SchemaMismatchError({ differences });
   const lines = error.message.split('\n');
   assertEq(lines.length, 10, 'nine listed under the summary');
-  const twenty = new SchemaMismatchError([...differences, ...differences]);
+  const twenty = new SchemaMismatchError({
+    differences: [...differences, ...differences],
+  });
   const listed = twenty.message.split('\n');
   assertEq(listed.length, 12, 'ten listed, then the count');
   assertEq(

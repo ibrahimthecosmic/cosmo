@@ -30,6 +30,9 @@ export {
 } from './client/mod.ts';
 export type {
   ClientOptions,
+  CosmoErrorOptions,
+  CosmoErrorReason,
+  DatabaseErrorOptions,
   SeedClientOptions,
   SeedModule,
   ServerNotice,

@@ -34,10 +34,12 @@ export function customFrom<S extends readonly CustomSource[]>(
   const config: Record<string, object> = {};
   const claim = (model: string, block: object, origin: string): void => {
     if (model in config) {
-      throw new CosmoError(
-        `cosmo: customFrom: model '${model}' is configured by more than one ` +
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message:
+          `cosmo: customFrom: model '${model}' is configured by more than one ` +
           `source (${origin} repeats an earlier one)`,
-      );
+      });
     }
     config[model] = block;
   };
@@ -53,12 +55,14 @@ export function customFrom<S extends readonly CustomSource[]>(
     ) {
       if (statics.cosmo === undefined) continue;
       if (typeof statics.cosmoModel !== 'string') {
-        throw new CosmoError(
-          `cosmo: customFrom: ${describe(source)} has a 'cosmo' block but ` +
+        throw new CosmoError({
+          reason: 'invalid-option',
+          message:
+            `cosmo: customFrom: ${describe(source)} has a 'cosmo' block but ` +
             `no 'cosmoModel' static — regenerate the classes file ` +
             `(cosmo generate --classes) or declare ` +
             `\`static readonly cosmoModel = '<model>' as const\``,
-        );
+        });
       }
       claim(statics.cosmoModel, statics.cosmo, describe(source));
       continue;

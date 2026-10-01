@@ -327,7 +327,7 @@ export async function verifySchema(
     ...unresolved.map((cast) => unresolvedDifference(cast, casts.get(cast)!)),
     ...settingsDifferences(settings),
   ];
-  if (differences.length > 0) throw new SchemaMismatchError(differences);
+  if (differences.length > 0) throw new SchemaMismatchError({ differences });
 }
 
 /** One enum the artifact decodes a column through, with the first column

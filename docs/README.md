@@ -40,6 +40,7 @@ the [README](../README.md) for install details and the CLI; read
 | [Typing application code](typing.md)                | `ClientModel`, `Result`, `CreatePayload`, `Where`, the client types: naming rows, payloads and query pieces outside a query.                                                             |
 | [Testing](testing.md)                               | A scratch database per suite, a rolled-back transaction per test, seeds as fixtures, expected errors, `toSQL()` without a DB.                                                            |
 | [Deploying against a real server](deployment.md)    | Poolers (PgBouncer's two working configurations), what live queries need from the server, taking request JSON, the settings cosmo pins or checks, search paths, a least-privileged role. |
+| [Compatibility](compatibility.md)                   | What 1.0 promises: every export, the options, errors and their `reason`, CLI exit codes, the artifact format, the support windows — and what it leaves out.                              |
 
 ## The snippets are checked
 

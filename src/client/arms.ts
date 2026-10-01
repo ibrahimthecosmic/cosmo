@@ -53,11 +53,13 @@ function armOn(
       discriminator.map[value] === side
     );
     if (values.length === 0) {
-      throw new CosmoError(
-        `cosmo: invalid metadata — relation ${label} is the inverse of ${on}.${prop}, whose discriminator map ${
-          JSON.stringify(discriminator.map)
-        } names no value for '${side}' — re-run \`cosmo generate\``,
-      );
+      throw new CosmoError({
+        reason: 'invalid-metadata',
+        message:
+          `cosmo: invalid metadata — relation ${label} is the inverse of ${on}.${prop}, whose discriminator map ${
+            JSON.stringify(discriminator.map)
+          } names no value for '${side}' — re-run \`cosmo generate\``,
+      });
     }
     return { column: discriminator.column, values };
   }

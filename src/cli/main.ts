@@ -17,8 +17,11 @@ import {
   loadConfig,
   resolveEnvRef,
   resolvePath,
+  UsageError,
 } from './config.ts';
 import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
+import { nearestName } from '../client/names.ts';
+import { VERSION } from '../version.ts';
 import { pull, type PullOptions } from './pull.ts';
 // `generate` is loaded where it runs (B202): it reaches the TypeScript
 // compiler (extract.ts), ~280 ms and ~70 MB that `migrate status`, `seed`
@@ -141,22 +144,60 @@ and generate options its hand-off uses):
                          disables failback (config: relay.failbackAfterMs;
                          default 30000).
   -h, --help             Show this help.
+  -v, --version          Print cosmo's version.
+
+Exit codes:
+  0    done
+  1    the check found something: migrate status (pending, modified, …),
+       generate --check (stale or missing artifact)
+  2    usage or configuration error: an unknown command or flag, a bad
+       value, cosmo.json, a path or URL not configured
+  3    could not reach the database
+  4    the command ran and failed (a migration statement, a seed, …)
+  130  interrupted (SIGINT / SIGTERM)
 `;
+
+/** What the exit code means (specs/cli.md "Exit codes", B230). Part of the
+ * CLI's contract: CI scripts branch on these. */
+export const EXIT = {
+  ok: 0,
+  found: 1,
+  usage: 2,
+  unreachable: 3,
+  failed: 4,
+} as const;
+
+const COMMANDS = [
+  'pull',
+  'generate',
+  'subscription-setup',
+  'migrate',
+  'seed',
+  'relay',
+];
 
 export async function main(args: string[]): Promise<number> {
   let parsed: ReturnType<typeof parseCliArgs>;
   try {
     parsed = parseCliArgs(args);
   } catch (error) {
-    console.error(`cosmo: ${(error as Error).message}\n\n${USAGE}`);
-    return 1;
+    console.error(parseFailure(error as Error));
+    return EXIT.usage;
   }
   const { values, positionals, tokens } = parsed;
 
   const command = positionals[0];
-  if (values.help === true || command === undefined) {
+  if (values.help === true) {
     console.log(USAGE);
-    return command === undefined && values.help !== true ? 1 : 0;
+    return EXIT.ok;
+  }
+  if (values.version === true) {
+    console.log(VERSION);
+    return EXIT.ok;
+  }
+  if (command === undefined) {
+    console.error(USAGE);
+    return EXIT.usage;
   }
 
   try {
@@ -165,7 +206,7 @@ export async function main(args: string[]): Promise<number> {
       values.publication !== undefined &&
       !isPublicationName(values.publication)
     ) {
-      throw new CliError(
+      throw new UsageError(
         `cosmo: --publication ${
           JSON.stringify(values.publication)
         } ${PUBLICATION_RULE}`,
@@ -185,7 +226,7 @@ export async function main(args: string[]): Promise<number> {
             ? resolvePath(dir, config.models.entry)
             : undefined);
         if (entryPath === undefined) {
-          throw new CliError(
+          throw new UsageError(
             'cosmo: no entry file (pass --entry or set models.entry in cosmo.json)',
           );
         }
@@ -225,7 +266,7 @@ export async function main(args: string[]): Promise<number> {
         if (sub === 'new') {
           const name = positionals[2];
           if (name === undefined) {
-            throw new CliError('cosmo migrate new: a name is required');
+            throw new UsageError('cosmo migrate new: a name is required');
           }
           return migrateNew({ dir: migrationsDir, name, log: console.log });
         }
@@ -267,7 +308,7 @@ export async function main(args: string[]): Promise<number> {
             ? resolvePath(dir, config.seed)
             : undefined);
         if (seedPath === undefined) {
-          throw new CliError(
+          throw new UsageError(
             'cosmo seed: no seed module (pass the file, or set seed in cosmo.json)',
           );
         }
@@ -276,7 +317,7 @@ export async function main(args: string[]): Promise<number> {
             ? resolvePath(dir, config.metadata)
             : undefined);
         if (metadataPath === undefined) {
-          throw new CliError(
+          throw new UsageError(
             'cosmo seed: no metadata artifact (pass --metadata or set metadata in cosmo.json)',
           );
         }
@@ -289,7 +330,7 @@ export async function main(args: string[]): Promise<number> {
           'cosmo';
         const tokenRef = values.token ?? config.relay?.token;
         if (tokenRef !== undefined && !tokenRef.startsWith('env:')) {
-          throw new CliError(
+          throw new UsageError(
             'cosmo relay: --token takes an env: reference (--token env:COSMO_RELAY_TOKEN), never the secret itself',
           );
         }
@@ -341,13 +382,13 @@ export async function main(args: string[]): Promise<number> {
               ? undefined
               : 'replica-identity-full');
           if (also !== undefined) {
-            throw new CliError(
+            throw new UsageError(
               `cosmo subscription-setup: --drop-slot drops the slot and does nothing else, so --${also} would be ignored — run them separately`,
             );
           }
         }
         if (values.narrow === true && values['all-tables'] === true) {
-          throw new CliError(
+          throw new UsageError(
             'cosmo subscription-setup: --narrow and --all-tables ask for opposite publications — --all-tables creates one FOR ALL TABLES, --narrow recreates that form as the model table list',
           );
         }
@@ -370,14 +411,36 @@ export async function main(args: string[]): Promise<number> {
         });
         return 0;
       }
-      default:
-        console.error(`cosmo: unknown command '${command}'\n\n${USAGE}`);
-        return 1;
+      default: {
+        const near = nearestName(command, COMMANDS);
+        console.error(
+          `cosmo: unknown command '${command}'${
+            near === undefined ? '' : ` (did you mean '${near}'?)`
+          } — \`cosmo --help\` lists the commands`,
+        );
+        return EXIT.usage;
+      }
     }
   } catch (error) {
     console.error(report(command, error));
-    return error instanceof Interrupted ? error.exitCode : 1;
+    if (error instanceof Interrupted) return error.exitCode;
+    if (error instanceof UsageError) return EXIT.usage;
+    return connecting(error) ? EXIT.unreachable : EXIT.failed;
   }
+}
+
+/** node's parseArgs refusal as one line of cosmo's (B230): the flag, the
+ * nearest one cosmo knows, and where the list is — not node's advice about
+ * `--` and positionals, and not the whole help. */
+function parseFailure(error: Error): string {
+  const unknown = /^Unknown option '(-{1,2})([^']*)'/.exec(error.message);
+  if (unknown !== null) {
+    const near = nearestName(unknown[2], Object.keys(OPTIONS));
+    return `cosmo: unknown option ${unknown[1]}${unknown[2]}${
+      near === undefined ? '' : ` (did you mean --${near}?)`
+    } — \`cosmo --help\` lists every option`;
+  }
+  return `cosmo: ${error.message} — \`cosmo --help\` lists every option`;
 }
 
 /** Failures that happen before a connection is up: the network's, the
@@ -413,10 +476,16 @@ function report(command: string, error: unknown): string {
       String(error).replaceAll(/(\/\/[^\s/@:]*):[^\s/@]*@/g, '$1:***@')
     }`;
   }
-  const connecting = CONNECT_CODES.has(code) || /^(08|28|3D)/.test(code);
   return `cosmo ${command}: ${
-    connecting ? 'cannot connect to the database: ' : ''
+    connecting(error) ? 'cannot connect to the database: ' : ''
   }${error.message}${error.message.includes(code) ? '' : ` (${code})`}`;
+}
+
+/** A failure to reach or log in to the database: exit 3. */
+function connecting(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' &&
+    (CONNECT_CODES.has(code) || /^(08|28|3D)/.test(code));
 }
 
 /** What each invocation takes beyond `--url`, `--config` and `--help`: the
@@ -507,7 +576,12 @@ const INVOCATIONS: ReadonlyMap<string, Invocation> = new Map([
 /** Every command's: where the config is, and where the database is — a
  * command that opens no connection ignores `--url` as it ignores
  * `cosmo.json#url`. */
-const GENERAL: ReadonlySet<string> = new Set(['url', 'config', 'help']);
+const GENERAL: ReadonlySet<string> = new Set([
+  'url',
+  'config',
+  'help',
+  'version',
+]);
 
 const MIGRATE_SUBCOMMANDS = ['status', 'new', 'baseline'];
 
@@ -517,7 +591,7 @@ function invocation(command: string, positionals: string[]): string {
   const sub = positionals[1];
   if (command !== 'migrate' || sub === undefined) return command;
   if (!MIGRATE_SUBCOMMANDS.includes(sub)) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo migrate: unknown subcommand '${sub}' (status, new, baseline)`,
     );
   }
@@ -547,7 +621,7 @@ function checkInvocation(
       OPTIONS[token.name as keyof typeof OPTIONS];
     if (option.type === 'string' && option.multiple !== true) {
       if (seen.has(token.name)) {
-        throw new CliError(
+        throw new UsageError(
           `cosmo ${name}: --${token.name} given twice — pass it once`,
         );
       }
@@ -560,7 +634,7 @@ function checkInvocation(
     const list = owners.length === 1
       ? owners[0]
       : `${owners.slice(0, -1).join(', ')} and ${owners.at(-1)}`;
-    throw new CliError(
+    throw new UsageError(
       `cosmo ${name}: --${token.name} is not a ${name} option (${list} ${
         owners.length === 1 ? 'takes' : 'take'
       } it)`,
@@ -578,7 +652,7 @@ function checkInvocation(
     const repeatable = before.kind === 'option' &&
       (OPTIONS[before.name as keyof typeof OPTIONS] as { multiple?: boolean })
           .multiple === true;
-    throw new CliError(
+    throw new UsageError(
       `cosmo ${name}: unexpected argument '${extra}'${
         repeatable
           ? ` (--${before.name} takes one value — repeat it for each)`
@@ -771,7 +845,7 @@ function byteFlag(value: string | undefined, flag: string): number | undefined {
   if (value === undefined) return undefined;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 1) {
-    throw new CliError(`cosmo relay: ${flag} must be a positive integer`);
+    throw new UsageError(`cosmo relay: ${flag} must be a positive integer`);
   }
   return parsed;
 }
@@ -788,10 +862,10 @@ function integerFlag(
   if (value === undefined) return undefined;
   const parsed = Number(value);
   if (!Number.isInteger(parsed)) {
-    throw new CliError(`cosmo relay: ${flag} must be an integer`);
+    throw new UsageError(`cosmo relay: ${flag} must be an integer`);
   }
   if (min !== undefined && parsed < min) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo relay: ${flag} must be an integer of at least ${min}`,
     );
   }
@@ -841,6 +915,7 @@ const OPTIONS = {
   'ha-priority': { type: 'string' },
   'failback-after': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'v' },
 } as const;
 
 function parseCliArgs(args: string[]) {

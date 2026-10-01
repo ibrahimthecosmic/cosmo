@@ -119,7 +119,8 @@ test('proto keys: a column really named `toString` is an ordinary column', () =>
   // The same bug from the other side: `create` wrote NULL for such a column
   // without a word, because the payload walker read it as a relation.
   const metadata: CosmoMetadata = {
-    version: 1,
+    version: 2,
+    generatedBy: 'test',
     sourceHash: 'proto-fixture',
     models: {
       odd: {

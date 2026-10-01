@@ -187,14 +187,19 @@ test('execute: a 22P02 that is no marker takes the ordinary mapping', async () =
 
 test('execute: which failures are a lost race (B122)', () => {
   const unique = (model: string, props: string[]) =>
-    new UniqueViolationError('dup', {
+    new UniqueViolationError({
+      message: 'dup',
       code: '23505',
       model,
       schema: 'public',
       table: 't',
       constraint: 'c',
       cause: new Error('dup'),
-    }, { columns: props, props, group: undefined, primaryKey: false });
+      columns: props,
+      props,
+      group: undefined,
+      primaryKey: false,
+    });
   const races = compiled(failing({}), {
     races: [
       { model: 'tag', props: ['label'], certain: true },
@@ -206,12 +211,18 @@ test('execute: which failures are a lost race (B122)', () => {
   assertEq(lostRace(races, unique('tag', ['id'])), false, 'another unique');
   assertEq(lostRace(races, unique('tag', ['label', 'id'])), false, 'wider');
   assertEq(
-    lostRace(races, new NotFoundError('x', 'tag', 'upsert')),
+    lostRace(
+      races,
+      new NotFoundError({ message: 'x', model: 'tag', verb: 'upsert' }),
+    ),
     'certain',
     "an upsert's changed row",
   );
   assertEq(
-    lostRace(races, new NotFoundError('x', 'tag', 'connect')),
+    lostRace(
+      races,
+      new NotFoundError({ message: 'x', model: 'tag', verb: 'connect' }),
+    ),
     false,
     'a connect miss',
   );
@@ -232,7 +243,7 @@ test('execute: which failures are a lost race (B122)', () => {
   );
   const fromMiss = raceError(
     { model: 'tag', verb: 'upsert' },
-    new NotFoundError('x', 'tag', 'upsert'),
+    new NotFoundError({ message: 'x', model: 'tag', verb: 'upsert' }),
   );
   assertEq(
     [fromMiss.message, (fromMiss as ConcurrencyError).code],

@@ -281,7 +281,7 @@ test('relay HA preference', async (t) => {
           '--ha-priority',
           '1.5',
         ]);
-        assert(fraction.code === 1, 'a fractional priority is refused');
+        assert(fraction.code === 2, 'a fractional priority is refused');
         assertContains(fraction.err, '--ha-priority must be an integer');
         // A value starting with a dash needs the `=` form: Node's parseArgs
         // cannot tell `--failback-after -1` from a missing argument, and
@@ -293,7 +293,7 @@ test('relay HA preference', async (t) => {
           url,
           '--failback-after=-1',
         ]);
-        assert(negative.code === 1, 'a negative failback window is refused');
+        assert(negative.code === 2, 'a negative failback window is refused');
         assertContains(
           negative.err,
           '--failback-after must be an integer of at least 0',
@@ -305,7 +305,7 @@ test('relay HA preference', async (t) => {
           '--ha-priority',
           '-5',
         ]);
-        assert(dashed.code === 1, 'and the bare dashed form is refused');
+        assert(dashed.code === 2, 'and the bare dashed form is refused');
         assertContains(dashed.err, "use '--ha-priority=-XYZ'");
         // And both accepted at their edges — a negative priority in the `=`
         // form, a failback window of 0 — which is visible only in what
@@ -318,7 +318,7 @@ test('relay HA preference', async (t) => {
           '--failback-after',
           '0',
         ]);
-        assert(accepted.code === 1, 'the run still stops');
+        assert(accepted.code === 2, 'the run still stops');
         assertContains(accepted.err, 'cosmo relay: no token');
       });
 

@@ -104,9 +104,11 @@ function joinWrap(relation: RuntimeRelation, verb: Verb): Shape {
   // deno-coverage-ignore-start -- a through relation always names its join
   // model (the artifact's own invariant); the guard keeps the types honest
   if (through === undefined) {
-    throw new CosmoError(
-      `cosmo: relation to '${relation.target}' is a through relation without a join model — re-run \`cosmo generate\``,
-    );
+    throw new CosmoError({
+      reason: 'invalid-metadata',
+      message:
+        `cosmo: relation to '${relation.target}' is a through relation without a join model — re-run \`cosmo generate\``,
+    });
   }
   // deno-coverage-ignore-stop
   const arms = joinArms(relation);
@@ -302,9 +304,11 @@ export function checkRelationOp(
 ): void {
   const label = `${model}.${prop}`;
   if (relation.discriminator !== undefined) {
-    throw new CosmoError(
-      `cosmo: ${label} is polymorphic — write the discriminator and FK columns directly`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${label} is polymorphic — write the discriminator and FK columns directly`,
+    });
   }
   // A belongsTo update is the target's own update payload or a `connect`;
   // the compiler's discriminant is the key's presence.
@@ -322,13 +326,16 @@ export function checkRelationOp(
         unlink(relation)
       }`
       : '';
-    throw new CosmoError(
-      `cosmo: \`${showPath(at)}\`: a relation takes an object of ops — ${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
+        showPath(at)
+      }\`: a relation takes an object of ops — ${
         payloadOrConnect
           ? "`connect`, or the related row's fields"
           : Object.keys(ops).join(', ')
       } — got ${showValue(value)}${hint}`,
-    );
+    });
   }
   const present = Object.keys(value).filter((key) => value[key] !== undefined);
   if (payloadOrConnect) {
@@ -337,20 +344,22 @@ export function checkRelationOp(
         if (targetHas(key)) continue;
         const meant = belongsToUpdateOp(key, prop, relation);
         if (meant !== undefined) {
-          throw new CosmoError(
-            `cosmo: \`${showPath([...at, key])}\`: ${meant}`,
-          );
+          throw new CosmoError({
+            reason: 'invalid-query',
+            message: `cosmo: \`${showPath([...at, key])}\`: ${meant}`,
+          });
         }
       }
       return;
     }
     const beside = present.find((key) => key !== 'connect');
     if (beside !== undefined) {
-      throw new CosmoError(
-        `cosmo: \`${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
           showPath(at)
         }\`: \`connect\` re-points the relation, so it stands alone — '${beside}' beside it would be dropped`,
-      );
+      });
     }
     checkOp('connect', ops.connect, value.connect, [...at, 'connect']);
     return;
@@ -358,33 +367,40 @@ export function checkRelationOp(
   for (const key of present) {
     if (ops[key as keyof typeof ops] !== undefined) continue;
     const near = nearestName(key, Object.keys(ops));
-    throw new CosmoError(
-      `cosmo: \`${showPath(at)}\`: unknown relation op '${key}'${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${showPath(at)}\`: unknown relation op '${key}'${
         near === undefined ? '' : ` (did you mean '${near}'?)`
       } — in ${verb === 'create' ? 'a create' : 'an update'}, ${label} takes ${
         Object.keys(ops).join(', ')
       }${prismaOp(key, ops)}`,
-    );
+    });
   }
   if (verb === 'create' && relation.kind === 'belongsTo') {
     // The belongsTo half of a create feeds the root's FK columns: exactly
     // one of create / connect.
     if (value.create !== undefined && value.connect !== undefined) {
-      throw new CosmoError(
-        `cosmo: ${label} got both \`create\` and \`connect\` — pick one (connect-or-create is \`connect.create\`)`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${label} got both \`create\` and \`connect\` — pick one (connect-or-create is \`connect.create\`)`,
+      });
     }
     if (present.length === 0) {
-      throw new CosmoError(
-        `cosmo: ${label} needs \`create\` or \`connect\``,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${label} needs \`create\` or \`connect\``,
+      });
     }
   } else if (present.length === 0) {
-    throw new CosmoError(
-      `cosmo: \`${showPath(at)}\`: a nested write needs at least one of ${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
+        showPath(at)
+      }\`: a nested write needs at least one of ${
         Object.keys(ops).join(', ')
       } — as written it does nothing and reports success`,
-    );
+    });
   }
   for (const key of present) {
     checkOp(key, ops[key as keyof typeof ops], value[key], [...at, key]);
@@ -401,18 +417,20 @@ function checkOp(op: string, shape: Shape, value: unknown, at: Path): void {
       ? '`connect: { where: [{ id: 1 }] }`'
       : '`connect: { where: { id: 1 } }`';
     if (Array.isArray(value)) {
-      throw new CosmoError(
-        `cosmo: \`${showPath(at)}\` takes ${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${showPath(at)}\` takes ${
           spell(shape)
         }, got an array — Prisma's \`connect: [{ id: 1 }]\` is ${cosmo} here`,
-      );
+      });
     }
     if (isPlainObject(value) && value.where === undefined) {
-      throw new CosmoError(
-        `cosmo: \`${showPath(at)}\` needs \`where\` — it takes ${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${showPath(at)}\` needs \`where\` — it takes ${
           spell(shape)
         }; Prisma's \`connect: { id: 1 }\` is ${cosmo} here`,
-      );
+      });
     }
     // A to-many connect-or-create pairs `create[i]` with `where[i]`; a
     // create past the last `where` has nothing to fall back from, and the
@@ -421,22 +439,24 @@ function checkOp(op: string, shape: Shape, value: unknown, at: Path): void {
       isPlainObject(value) && Array.isArray(value.where) &&
       Array.isArray(value.create) && value.create.length > value.where.length
     ) {
-      throw new CosmoError(
-        `cosmo: \`${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
           showPath(at)
         }\` has ${value.create.length} \`create\` entries for ${value.where.length} \`where\` — each create is the fallback for the \`where\` at its index`,
-      );
+      });
     }
   }
   if (
     op === 'create' && shape.of === 'fields' && 'data' in shape.fields &&
     Array.isArray(value)
   ) {
-    throw new CosmoError(
-      `cosmo: \`${showPath(at)}\` takes ${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${showPath(at)}\` takes ${
         spell(shape)
       }, got an array — Prisma's \`create: [ … ]\` is \`create: { data: [ … ] }\` here`,
-    );
+    });
   }
   checkShape(
     shape,
@@ -462,37 +482,45 @@ function checkShape(
     case 'create':
     case 'update':
       if (isPlainObject(value)) return;
-      throw new CosmoError(
-        `cosmo: \`${path}\` takes the fields of a ${shape.model} row, got ${
-          showValue(value)
-        }`,
-      );
-    case 'unique':
-      if (isPlainObject(value)) return;
-      throw new CosmoError(
-        `cosmo: \`${path}\` takes a unique filter on ${shape.model}, got ${
-          showValue(value)
-        }`,
-      );
-    case 'where':
-      if (isPlainObject(value)) return;
-      throw new CosmoError(
-        `cosmo: \`${path}\` takes a filter — \`{}\` matches every row — got ${
-          showValue(value)
-        }`,
-      );
-    case 'boolean':
-      if (typeof value === 'boolean') return;
-      throw new CosmoError(
-        `cosmo: \`${path}\` takes a boolean, got ${showValue(value)}`,
-      );
-    case 'list':
-      if (!Array.isArray(value)) {
-        throw new CosmoError(
-          `cosmo: \`${path}\` takes a list${listHint || ','} got ${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: \`${path}\` takes the fields of a ${shape.model} row, got ${
             showValue(value)
           }`,
-        );
+      });
+    case 'unique':
+      if (isPlainObject(value)) return;
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: \`${path}\` takes a unique filter on ${shape.model}, got ${
+            showValue(value)
+          }`,
+      });
+    case 'where':
+      if (isPlainObject(value)) return;
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: \`${path}\` takes a filter — \`{}\` matches every row — got ${
+            showValue(value)
+          }`,
+      });
+    case 'boolean':
+      if (typeof value === 'boolean') return;
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${path}\` takes a boolean, got ${showValue(value)}`,
+      });
+    case 'list':
+      if (!Array.isArray(value)) {
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: \`${path}\` takes a list${listHint || ','} got ${
+            showValue(value)
+          }`,
+        });
       }
       value.forEach((item, index) => {
         // A to-many connect's `create` aligns with `where` by index, and an
@@ -503,15 +531,21 @@ function checkShape(
       return;
     case 'fields': {
       if (!isPlainObject(value)) {
-        throw new CosmoError(
-          `cosmo: \`${path}\` takes ${spell(shape)}, got ${showValue(value)}`,
-        );
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: \`${path}\` takes ${spell(shape)}, got ${
+            showValue(value)
+          }`,
+        });
       }
       for (const key of shape.required) {
         if (value[key] === undefined) {
-          throw new CosmoError(
-            `cosmo: \`${path}\` needs \`${key}\` — it takes ${spell(shape)}`,
-          );
+          throw new CosmoError({
+            reason: 'invalid-query',
+            message: `cosmo: \`${path}\` needs \`${key}\` — it takes ${
+              spell(shape)
+            }`,
+          });
         }
       }
       for (const [key, item] of Object.entries(value)) {
@@ -519,11 +553,12 @@ function checkShape(
         const field = shape.fields[key];
         if (field === undefined) {
           const near = nearestName(key, Object.keys(shape.fields));
-          throw new CosmoError(
-            `cosmo: \`${path}\`: unknown key '${key}'${
+          throw new CosmoError({
+            reason: 'invalid-query',
+            message: `cosmo: \`${path}\`: unknown key '${key}'${
               near === undefined ? '' : ` (did you mean '${near}'?)`
             } — it takes ${spell(shape)}`,
-          );
+          });
         }
         checkShape(field, item, [...at, key]);
       }

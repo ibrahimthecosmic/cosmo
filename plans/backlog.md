@@ -10,12 +10,10 @@ the fix turned out to be, what it found on the way), mark its heading
 section has landed — to the top of `plans/history/backlog-landed.md`. An item
 decided against moves there too, with the reason in the entry and, where it
 settles a contract, in the relevant spec. Numbering continues from the highest
-B-number in the archive, or in this file (B224 at this writing).
+B-number in the archive, or in this file (B232 at this writing).
 
 Ordering within a section is by judged value, highest first. Assessment rounds
 file their findings as one section each, newest first.
 
-The tenth round (B208–B224) landed 2026-10-01, after the ninth (B195–B204) and
-B205–B207 (test races found around v0.14.0); all are archived in
-`plans/history/backlog-landed.md`. The list is empty: the next assessment round
-refills it.
+The eleventh round (B225–B232) landed 2026-10-01, after the tenth (B208–B224);
+all are archived in `plans/history/backlog-landed.md`. The list is empty.

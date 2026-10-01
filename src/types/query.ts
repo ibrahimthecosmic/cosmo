@@ -39,6 +39,7 @@ import type {
 // client's configured lang union. Never-blocked elsewhere — a dead knob on an
 // untranslated model is rejected, not ignored. Top-level only: nested reads
 // inherit the query's lang (their embeds keep the `false` default).
+/** @internal */
 export type I18nLang<Lang extends string, HasI18n extends boolean> =
   HasI18n extends true ? { lang?: Lang } : { lang?: never };
 
@@ -46,8 +47,10 @@ export type I18nLang<Lang extends string, HasI18n extends boolean> =
 // off the wire; an abort in flight cancels it through the driver and the query
 // rejects with the signal's own `reason`. A per-call value, never part of a
 // statement's shape — the cache key walk skips it.
+/** @internal */
 export type Cancellable = { signal?: AbortSignal };
 
+/** @internal */
 export type QueryCommon<
   Model,
   Lang extends string = string,
@@ -57,16 +60,19 @@ export type QueryCommon<
 // The live-query knob (specs/subscriptions.md): `true` subscribes with the
 // client-level throttle; the object form overrides the trailing-edge
 // throttle window (milliseconds) per subscription.
+/** @internal */
 export type SubscribeKnob = true | { throttle?: number };
 
 // The streaming knob (specs/streaming-reads.md): `true` walks the result
 // through a server-side cursor in chunks of the default size; the object form
 // sets the rows fetched per round trip.
+/** @internal */
 export type StreamKnob = true | { chunk?: number };
 
 // The offset form of findMany either streams or paginates/subscribes — never
 // both (the DeletedFilter never-block pattern): a stream is unbounded and
 // forward-only, and a live query has to hold the whole result to diff it.
+/** @internal */
 export type StreamMode =
   | { stream?: never }
   | { stream: StreamKnob; subscribe?: never; page?: never; pageSize?: never };
@@ -78,7 +84,8 @@ export type LockMode = 'update' | 'no key update' | 'share' | 'key share';
 export type LockWait =
   | { skipLocked?: boolean; nowait?: never }
   | { nowait?: boolean; skipLocked?: never };
-/** The bare mode locks and waits; the object form adds the wait policy. */
+/** The bare mode locks and waits; the object form adds the wait policy.
+ * @internal */
 export type LockKnob = LockMode | ({ mode: LockMode } & LockWait);
 
 // A lock outside a transaction is released when the statement ends, so the
@@ -87,6 +94,7 @@ export type LockKnob = LockMode | ({ mode: LockMode } & LockWait);
 // locked read cannot `subscribe` (a live query never locks) and cannot
 // `distinct` (Postgres refuses FOR UPDATE with DISTINCT — the outer layer
 // the distinct form wraps the statement in has no root to lock).
+/** @internal */
 export type Lockable<InTx extends boolean> = InTx extends true ?
     | { lock?: never }
     | { lock: LockKnob; subscribe?: never; distinct?: never }
@@ -97,6 +105,7 @@ export type Lockable<InTx extends boolean> = InTx extends true ?
 // without a bound is a dead knob), and `lock` sets the wait policy on the
 // pick — `for update` is implied, the mutation locks its rows regardless;
 // `skipLocked` is what makes a queue of workers claim disjoint rows.
+/** @internal */
 export type BulkClaim<Model> =
   & ({ limit?: never; orderBy?: never } | {
     limit: number;
@@ -216,7 +225,8 @@ export type FindManyArgs<
   )
   | CursorFindManyQuery<Model, Lang, HasI18n>;
 
-/** `take` / `skip` without a `cursor` (B223), refused on the key. */
+/** `take` / `skip` without a `cursor` (B223), refused on the key.
+ * @internal */
 export type CursorlessPaging<Q> = Q extends { cursor: object } ? unknown
   : Q extends { take: unknown } | { skip: unknown } ? {
       take?: {
@@ -233,7 +243,9 @@ export type CursorlessPaging<Q> = Q extends { cursor: object } ? unknown
 // cosmo did not compile has no footprint), no soft-delete filter (the source
 // is the row set), no cursor mode (a filtering source is findMany's
 // `where.$sql`, which has one). `stream` walks it like findMany's (B95).
+/** @internal */
 export type RawSource = (sql: Sql) => Fragment;
+/** @internal */
 export type RawQuery<
   Model,
   Lang extends string = string,
@@ -307,6 +319,7 @@ export type AggregateQuery<
  * (it resolves in the application), not a CustomSql column with arguments
  * (`by` has nowhere to pass them), and not an Opaque type Postgres cannot
  * compare (xml, the geometric types — B135). Plain `json` cannot group
+ * @internal
  * either, but the types cannot tell it from `jsonb`: the runtime refuses it. */
 export type GroupByKey<Model> = Exclude<
   ScalarKey<Model>,
@@ -351,6 +364,7 @@ export type CreateQuery<
 // version raises VersionConflictError. Never-blocked on models without a
 // Version column (the DeletedFilter pattern); the bulk verbs tombstone it —
 // a set of rows has no single version to conflict on.
+/** @internal */
 export type VersionGuard<Model> = [VersionKey<Model>] extends [never] ? {
     ifVersion?: Refused<
       'ifVersion needs a Version column, and this model has none'
@@ -425,6 +439,7 @@ export type DeleteQuery<
 
 // Bulk mutations default to a count; only `stream: true` unlocks a projection,
 // since a count can't be projected (specs/mutations.md).
+/** @internal */
 export type BulkMutationMode<Model> =
   & Cancellable
   & (
@@ -592,6 +607,7 @@ type StrictValue<V, T> = [T] extends [V] ? unknown
 // member's StrictValue is resolved to reduce the result: most of a
 // keystroke's cost. Against an inferred literal the test fails at the first
 // key the literal requires and the shape leaves optional.
+/** @internal */
 export type Strict<Sub, Shape> = NoInfer<
   [Shape] extends [Sub] ? unknown : {
     [K in keyof Sub]?: K extends keyof Shape

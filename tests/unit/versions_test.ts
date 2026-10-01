@@ -253,7 +253,11 @@ test('versions: ifVersion on a model without a Version column throws', () => {
 });
 
 test('versions: VersionConflictError carries model, verb and expected', () => {
-  const error = new VersionConflictError('post', 'update', 3);
+  const error = new VersionConflictError({
+    model: 'post',
+    verb: 'update',
+    expected: 3,
+  });
   assert(error instanceof CosmoError, 'CosmoError');
   assert(!(error instanceof DatabaseError), 'not a DatabaseError');
   assertEq(error.name, 'VersionConflictError', 'name');

@@ -105,14 +105,14 @@ is available and rarely wanted.
 1. Resolve the module: the positional argument (against cwd) if given, else
    `cosmo.json#seed` (against the config's directory). Neither is an error.
 2. Import it and validate the default export. A module that is missing, fails to
-   load, or exports neither form is a `CliError` — reported, exit 1, no stack.
+   load, or exports neither form is a `CliError` — reported, exit 4, no stack.
 3. Load the metadata artifact (`--metadata` > `cosmo.json#metadata`) the way
    `subscription-setup` does. No artifact configured is an error.
 4. `createClient({ ...options, connection: url, metadata })`.
 5. `await run(client)`, then `$disconnect()` in a `finally` — the pool the
    command opened is the command's to close, whether the seed succeeded or
    threw.
-6. Exit 0, logging the module and the elapsed time. A seed that throws exits 1
+6. Exit 0, logging the module and the elapsed time. A seed that throws exits 4
    with its error.
 
 ## Decisions
@@ -132,7 +132,7 @@ is available and rarely wanted.
 - **A seed wanting atomicity** writes it:
   `await client.$transaction(async (tx) => …)` inside `run`. All of
   `transactions.md` applies, `retry` included.
-- **A seed that throws** propagates: exit 1, the error as reported by the CLI's
+- **A seed that throws** propagates: exit 4, the error as reported by the CLI's
   usual handler, and the pool closed on the way out. Rows written before the
   throw stay written — that is what "no implicit transaction" means.
 - **Live queries in a seed** work (the client is a full `Client`), and

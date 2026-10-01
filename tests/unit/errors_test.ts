@@ -13,16 +13,23 @@ import {
   ExclusionViolationError,
   ForeignKeyError,
   keyColumns,
+  LockTimeoutError,
   mapError,
   NotFoundError,
   NotNullViolationError,
+  QueryCancelledError,
+  QueryTimeoutError,
   rawSourceError,
   ReadOnlyError,
   SchemaDriftError,
+  TransactionAbortedError,
   UniqueViolationError,
+  ValidationError,
+  VersionConflictError,
   ViewNotPopulatedError,
 } from '../../src/client/errors.ts';
 import { describe } from '../../src/client/cache.ts';
+import { createClient } from '../../src/client/mod.ts';
 import { queryPromise } from '../../src/client/query-promise.ts';
 
 // deno-lint-ignore no-explicit-any
@@ -130,7 +137,7 @@ test('errors: unique violation resolves model, props, group, primary key', () =>
   assertEq(single.props, ['email'], 'props');
   assertEq(single.group, 'email', 'group');
   assertEq(single.primaryKey, false, 'not the pk');
-  assert(single.cause.name === 'PostgresError', 'cause is the driver error');
+  assert(single.cause?.name === 'PostgresError', 'cause is the driver error');
   assertEq(
     single.message,
     'cosmo: user.email must be unique (constraint users_email_key)',
@@ -413,11 +420,11 @@ test('errors: not-null, check, exclusion, concurrency, data', () => {
 });
 
 test('errors: NotFoundError carries model and verb', () => {
-  const error = new NotFoundError(
-    'cosmo: user.update matched no row',
-    'user',
-    'update',
-  );
+  const error = new NotFoundError({
+    message: 'cosmo: user.update matched no row',
+    model: 'user',
+    verb: 'update',
+  });
   assert(error instanceof CosmoError, 'CosmoError');
   assert(!(error instanceof DatabaseError), 'not a DatabaseError');
   assertEq(error.name, 'NotFoundError', 'name');
@@ -645,4 +652,113 @@ test('errors: 22P02 on a label the artifact lists is drift (B215)', () => {
     'SchemaDriftError',
     'past a domain',
   );
+});
+
+// B231: the constructors are public and take one options object; the
+// message is derived when omitted, and a class with a SQLSTATE of its own
+// defaults `code` — what an application's test double needs, and no more.
+test('errors: every class constructs from one options object', () => {
+  const missing = new NotFoundError({ model: 'user', verb: 'update' });
+  assertEq(missing.message, 'cosmo: user.update matched no row', 'derived');
+  assertEq(missing.reason, undefined, 'a subclass carries no reason');
+  const unique = new UniqueViolationError({ model: 'user', props: ['email'] });
+  assertEq(
+    [unique.code, unique.props, unique.columns, unique.primaryKey],
+    ['23505', ['email'], [], false],
+    'unique defaults',
+  );
+  assertEq(
+    unique.message,
+    'cosmo: user: a unique constraint was violated (SQLSTATE 23505)',
+    'unique message',
+  );
+  assertEq(unique.cause, undefined, 'no driver error behind a double');
+  const deadlock = new ConcurrencyError({ code: '40P01' });
+  assertEq([deadlock.code, deadlock.retryable], ['40P01', true], 'code wins');
+  const foreign = new ForeignKeyError({ kind: 'referenced', table: 'posts' });
+  assertEq(
+    foreign.message,
+    'cosmo: posts: the row is still referenced (SQLSTATE 23503)',
+    'foreign key message',
+  );
+  const timeout = new QueryTimeoutError({
+    model: 'post',
+    verb: 'findMany',
+    timeoutMs: 50,
+  });
+  assertEq([timeout.model, timeout.verb], ['post', 'findMany'], 'timeout');
+  const conflict = new VersionConflictError({
+    model: 'post',
+    verb: 'update',
+    expected: 3,
+    message: 'mine',
+  });
+  assertEq(conflict.message, 'mine', 'a given message wins');
+  const cause = new Error('driver');
+  const db = new DatabaseError({ code: 'XX000', cause });
+  assertEq(
+    [db.message, db.cause === cause],
+    ['cosmo: the database: the statement failed (SQLSTATE XX000)', true],
+    'base class',
+  );
+  // Every class whose options are all optional constructs bare, with its
+  // own SQLSTATE.
+  const bare: [DatabaseError, string][] = [
+    [new SchemaDriftError(), '42703'],
+    [new UniqueViolationError(), '23505'],
+    [new NotNullViolationError(), '23502'],
+    [new CheckViolationError(), '23514'],
+    [new ExclusionViolationError(), '23P01'],
+    [new ConcurrencyError(), '40001'],
+    [new QueryCancelledError(), '57014'],
+    [new LockTimeoutError(), '55P03'],
+    [new ReadOnlyError(), '25006'],
+    [new TransactionAbortedError(), '25P02'],
+    [new ViewNotPopulatedError(), '55000'],
+    [new DataError(), '22000'],
+  ];
+  for (const [error, code] of bare) {
+    assertEq(error.code, code, `${error.name} code`);
+    assert(error.message.endsWith(`(SQLSTATE ${code})`), error.message);
+  }
+  assertEq(
+    new ValidationError({ model: 'user', verb: 'create', issues: [] })
+      .message,
+    'cosmo: user.create: 0 validation issues',
+    'no issues',
+  );
+});
+
+// A refusal cosmo raises as the base class names its kind (B231), so a
+// program branches on `reason` and leaves the message text alone.
+test('errors: a base-class refusal carries its reason', () => {
+  const reasonOf = (run: () => unknown): unknown => {
+    try {
+      run();
+    } catch (error) {
+      assert(error instanceof CosmoError, String(error));
+      return error.reason;
+    }
+    throw new Error('expected a refusal');
+  };
+  assertEq(
+    reasonOf(() =>
+      createClient({ connection: sql, metadata: METADATA, bogus: 1 } as never)
+    ),
+    'invalid-option',
+    'an unknown createClient option',
+  );
+  assertEq(
+    reasonOf(() =>
+      createClient({
+        connection: sql,
+        metadata: { ...METADATA, version: 99 },
+      } as never)
+    ),
+    'invalid-metadata',
+    'an artifact format',
+  );
+  const error = new CosmoError({ reason: 'internal', message: 'x', cause: 1 });
+  assertEq([error.reason, error.cause], ['internal', 1], 'fields');
+  assert(!('cause' in new CosmoError({ message: 'y' })), 'no cause key');
 });

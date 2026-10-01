@@ -119,11 +119,13 @@ export class DirectTransport implements Transport {
     const configured =
       (this.sql.options as unknown as { publications?: unknown }).publications;
     if (configured !== publication) {
-      throw new CosmoError(
-        `cosmo: live queries need the replication stream to read publication "${publication}", but the postgres() instance was configured with \`publications: ${
-          JSON.stringify(configured)
-        }\` — construct it with \`publications: '${publication}'\`, or hand createClient the connection URL instead`,
-      );
+      throw new CosmoError({
+        reason: 'server-setup',
+        message:
+          `cosmo: live queries need the replication stream to read publication "${publication}", but the postgres() instance was configured with \`publications: ${
+            JSON.stringify(configured)
+          }\` — construct it with \`publications: '${publication}'\`, or hand createClient the connection URL instead`,
+      });
     }
   }
 
@@ -138,11 +140,13 @@ export class DirectTransport implements Transport {
         where slot_name = ${slot} and active_pid is not null
       `;
       if (holders.length > 0) {
-        throw new CosmoError(
-          `cosmo: replication slot "${slot}" is already streaming to pid ${
-            String(holders[0].active_pid)
-          } — each client instance needs its own slot; stop that consumer or configure a different subscribe.slot (specs/durable-slots.md)`,
-        );
+        throw new CosmoError({
+          reason: 'server-setup',
+          message:
+            `cosmo: replication slot "${slot}" is already streaming to pid ${
+              String(holders[0].active_pid)
+            } — each client instance needs its own slot; stop that consumer or configure a different subscribe.slot (specs/durable-slots.md)`,
+        });
       }
     }
     // The consumer's promise is the fork's ack (specs/durable-slots.md "Ack

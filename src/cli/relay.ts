@@ -21,7 +21,7 @@ import type {
   TransactionChange,
   TransactionInfo,
 } from 'postgres';
-import { CliError } from './config.ts';
+import { CliError, UsageError } from './config.ts';
 import { Relay } from '../relay/mod.ts';
 import {
   advertise,
@@ -120,14 +120,14 @@ export function parseListen(
 ): { hostname: string; port: number } {
   const match = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(listen);
   if (match === null) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo relay: --listen must be host:port, got "${listen}"`,
     );
   }
   const hostname = match[1].startsWith('[') ? match[1].slice(1, -1) : match[1];
   const port = Number(match[2]);
   if (port > 65535) {
-    throw new CliError(`cosmo relay: port ${match[2]} is out of range`);
+    throw new UsageError(`cosmo relay: port ${match[2]} is out of range`);
   }
   return { hostname, port };
 }
@@ -769,23 +769,23 @@ export async function startRelay(
   const { hostname, port } = parseListen(options.listen);
   if (options.token === null) {
     if (!options.insecureNoAuth) {
-      throw new CliError(
+      throw new UsageError(
         'cosmo relay: no token — set cosmo.json relay.token to an env: reference (or pass --token env:NAME), or pass --insecure-no-auth to run unauthenticated on loopback',
       );
     }
     if (!isLoopback(hostname)) {
-      throw new CliError(
+      throw new UsageError(
         `cosmo relay: --insecure-no-auth is only allowed on a loopback listen address, not "${hostname}"`,
       );
     }
   }
   if (!options.temporary && !SLOT_NAME.test(options.slot)) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo relay: slot "${options.slot}" is not a valid replication slot name — use lowercase letters, digits and underscores, 1–63 characters`,
     );
   }
   if (options.ha === true && options.temporary) {
-    throw new CliError(
+    throw new UsageError(
       'cosmo relay: --ha needs a durable slot — a temporary slot dies with the process that made it, so there is nothing for a standby to take over (specs/relay-ha.md)',
     );
   }

@@ -307,7 +307,7 @@ test('cosmo migrate: a second run waits, a signal stops it, invalid indexes are 
             '-- cosmo: no-transaction\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS accounts_email_key ON accounts (email);',
           );
           const failed = await runCli(base);
-          assert(failed.code === 1, `the duplicate fails it: ${failed.out}`);
+          assert(failed.code === 4, `the duplicate fails it: ${failed.out}`);
           assertContains(failed.err, 'could not create unique index');
           assertContains(
             failed.err,
@@ -319,7 +319,7 @@ test('cosmo migrate: a second run waits, a signal stops it, invalid indexes are 
           // EXISTS would skip it and record the file.
           await admin.unsafe(`DELETE FROM accounts WHERE id = 3`);
           const refused = await runCli(base);
-          assert(refused.code === 1, `refused: ${refused.out}`);
+          assert(refused.code === 4, `refused: ${refused.out}`);
           assertContains(
             refused.err,
             `cosmo migrate: ${F}: index public.accounts_email_key is INVALID (left by an earlier failed or interrupted build); IF NOT EXISTS would skip it — run DROP INDEX CONCURRENTLY public.accounts_email_key; then re-run`,
@@ -356,7 +356,7 @@ test('cosmo migrate: a second run waits, a signal stops it, invalid indexes are 
             "-- cosmo: no-transaction\nUPDATE pg_index SET indisvalid = false WHERE indexrelid = 'accounts_email_key'::regclass;",
           );
           const left = await runCli(base);
-          assert(left.code === 1, `left invalid: ${left.out}`);
+          assert(left.code === 4, `left invalid: ${left.out}`);
           assertContains(
             left.err,
             `cosmo migrate: ${G} left index public.accounts_email_key INVALID; nothing recorded, the file stays pending — run DROP INDEX CONCURRENTLY public.accounts_email_key; then re-run`,
@@ -470,7 +470,7 @@ test('cosmo subscription-setup: a second run waits, a signal stops it, the tenan
         );
 
         await t.step(
-          'B184: a failed build is dropped and reported, the others go on, exit 1',
+          'B184: a failed build is dropped and reported, the others go on, exit 4',
           async () => {
             const endSnapshot = await openSnapshot(url);
             let result;
@@ -486,7 +486,7 @@ test('cosmo subscription-setup: a second run waits, a signal stops it, the tenan
             } finally {
               await endSnapshot();
             }
-            assert(result.code === 1, `exit 1: ${result.out}`);
+            assert(result.code === 4, `exit 4: ${result.out}`);
             for (const table of ['tenants_a', 'tenants_b']) {
               assertContains(
                 result.out,

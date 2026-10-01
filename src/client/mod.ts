@@ -8,10 +8,12 @@ import type {
   Client,
   CosmoMetadata,
   CustomConfig,
+  IfStrictNullChecks,
   LangConfig,
   Metrics,
   ModelsCombined,
   QueryEvent,
+  RequireStrictNullChecks,
   ScalarsOption,
 } from '../types/mod.ts';
 import {
@@ -80,6 +82,11 @@ export {
   ValidationError,
   VersionConflictError,
   ViewNotPopulatedError,
+} from './errors.ts';
+export type {
+  CosmoErrorOptions,
+  CosmoErrorReason,
+  DatabaseErrorOptions,
 } from './errors.ts';
 export { customFrom, defineCustom } from './custom.ts';
 export { defineSeed } from './seed.ts';
@@ -296,14 +303,18 @@ function resolveSlot(
   const inherited = typeof instance === 'string' ? instance : null;
   if (configured === undefined) return inherited;
   if (!SLOT_NAME.test(configured)) {
-    throw new CosmoError(
-      `cosmo: subscribe.slot "${configured}" is not a valid replication slot name — use lowercase letters, digits and underscores, 1–63 characters (specs/durable-slots.md)`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message:
+        `cosmo: subscribe.slot "${configured}" is not a valid replication slot name — use lowercase letters, digits and underscores, 1–63 characters (specs/durable-slots.md)`,
+    });
   }
   if (inherited !== null && inherited !== configured) {
-    throw new CosmoError(
-      `cosmo: subscribe.slot "${configured}" disagrees with the postgres() instance's slot "${inherited}" — configure the slot in one place`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message:
+        `cosmo: subscribe.slot "${configured}" disagrees with the postgres() instance's slot "${inherited}" — configure the slot in one place`,
+    });
   }
   return configured;
 }
@@ -318,18 +329,20 @@ function resolvePublication(
   recorded: unknown,
 ): string {
   if (recorded !== undefined && !isPublicationName(recorded)) {
-    throw new CosmoError(
-      `cosmo: invalid metadata — publication ${
+    throw new CosmoError({
+      reason: 'invalid-metadata',
+      message: `cosmo: invalid metadata — publication ${
         showValue(recorded)
       } ${PUBLICATION_RULE} (set cosmo.json#publication and re-run \`cosmo generate\`)`,
-    );
+    });
   }
   if (configured !== undefined && !isPublicationName(configured)) {
-    throw new CosmoError(
-      `cosmo: createClient: subscribe.publication ${
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message: `cosmo: createClient: subscribe.publication ${
         showValue(configured)
       } ${PUBLICATION_RULE}`,
-    );
+    });
   }
   return configured ?? recorded ?? 'cosmo';
 }
@@ -341,13 +354,14 @@ function buildCache(
   if (statements === false) return undefined;
   const count = (name: string, value: unknown, floor: number): number => {
     if (!Number.isInteger(value) || (value as number) < floor) {
-      throw new CosmoError(
-        `cosmo: cache.${name} must be ${
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message: `cosmo: cache.${name} must be ${
           floor === 1 ? 'a positive' : 'a non-negative'
         } integer${name === 'statements' ? ' or false' : ''}, got ${
           String(value)
         }`,
-      );
+      });
     }
     return value as number;
   };
@@ -387,7 +401,9 @@ function reportOpen(open: OpenTransactions): void {
 export function createClient<
   M extends ModelsCombined,
   L extends LangConfig = LangConfig,
->(options: ClientOptions<M, L>): Client<M, L> {
+>(
+  options: ClientOptions<M, L> & RequireStrictNullChecks,
+): IfStrictNullChecks<Client<M, L>> {
   // The options are read once, here, before a pool is opened or the
   // artifact is walked (specs/metadata.md "Runtime intake"): every member
   // below is then known to exist and known to be the kind its key means.

@@ -171,6 +171,37 @@ network's, the driver's connect timeout, SQLSTATE classes 08, 28 and 3D, `57P03`
 and `53300`. A failure without a code is a bug, and keeps its class name for
 whoever reports it.
 
+An unknown option is one line too, with the nearest flag cosmo knows, and an
+unknown command names the nearest command; the help prints only for `--help` (on
+stdout) and a bare `cosmo` (on stderr, a usage error). Node's own `parseArgs`
+text — advice about `--` and positionals — followed by the whole help on stderr
+was what both used to print (B230):
+
+```
+cosmo: unknown option --verison (did you mean --version?) — `cosmo --help` lists every option
+```
+
+`cosmo --version` (`-v`) prints the installed package's version.
+
+#### Exit codes
+
+Scripts branch on the exit code, so it says which kind of outcome happened
+(B230). Every failure used to exit 1, and `cosmo migrate status || ./apply.sh`
+read a database outage as "migrations pending":
+
+| Code | Meaning                                                                                                                                                                                           |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Done.                                                                                                                                                                                             |
+| 1    | The check found something: `migrate status` (pending, modified, out-of-order, a squash to record or blocked), `generate --check` (stale or missing artifact). Only a check exits 1.               |
+| 2    | Usage or configuration: an unknown command, subcommand or option, an option given twice or with a bad value, a `cosmo.json` that does not parse, a path or connection URL that is not configured. |
+| 3    | The database could not be reached or refused the login — the "cannot connect" failures above.                                                                                                     |
+| 4    | The command ran and failed: a migration statement, a seed that threw, a refused model, a server refusal mid-command.                                                                              |
+| 130  | Interrupted by SIGINT or SIGTERM (specs/migrations.md "Interruption").                                                                                                                            |
+
+Usage errors are a class of their own in the source (`UsageError`, a
+`CliError`), raised where the flag or key is judged; anything else a command
+throws is 4 unless it is a connection failure.
+
 ### The split-file convention
 
 `pull` owns `models.base.ts` (single file by default; `--split` emits
@@ -505,7 +536,7 @@ build (B184; a plain build held a SHARE lock — every write waited for it). A
 build that fails (a cancel, a deadlock, a timeout; a duplicate `(pk…, key)`
 cannot happen) leaves an INVALID index, which is dropped
 (`DROP INDEX CONCURRENTLY IF EXISTS`); that table is reported failed with
-Postgres's message, the remaining tables go on, and the command exits 1 once
+Postgres's message, the remaining tables go on, and the command exits 4 once
 every table was tried. An existing `<table>_cosmo_ri` that is INVALID — an
 earlier run killed mid-build — is dropped and rebuilt, never reused
 (`REPLICA IDENTITY USING INDEX` rejects an invalid index); tables already `FULL`

@@ -198,9 +198,11 @@ function keyColumnsOf(model: RuntimeModel): string[] {
   // UniqueWhere = never; no typed caller can route a written table with no
   // identity into a read-back.
   if (props === undefined) {
-    throw new CosmoError(
-      `cosmo: model '${model.key}' has no primary key or unique group — cannot resolve written rows`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: model '${model.key}' has no primary key or unique group — cannot resolve written rows`,
+    });
   }
   // deno-coverage-ignore-stop
   return props.map((prop) => columnOf(model, prop).column);
@@ -316,16 +318,20 @@ function partitionData(
     }
     const column = columnOf(model, prop);
     if (column.custom !== undefined) {
-      throw new CosmoError(
-        `cosmo: column ${model.key}.${prop} is a Custom column — it cannot be written`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: column ${model.key}.${prop} is a Custom column — it cannot be written`,
+      });
     }
     // The database computes it and refuses the write with 428C9; say so
     // here, where the column has a name (specs/generated-columns.md, B52).
     if (column.generated) {
-      throw new CosmoError(
-        `cosmo: column ${model.key}.${prop} is a generated column — the database computes it`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: column ${model.key}.${prop} is a generated column — the database computes it`,
+      });
     }
     if (model.shadowProps.has(prop)) partition.shadow.push([prop, value]);
     else partition.scalars.push([prop, value]);
@@ -337,9 +343,11 @@ function partitionData(
  * written (specs/i18n.md write semantics). */
 function requireLang(ctx: Ctx, model: RuntimeModel): never {
   if (ctx.lang === undefined) {
-    throw new CosmoError(
-      `cosmo: writing translated model '${model.key}' needs a query lang or a client defaultLang`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: writing translated model '${model.key}' needs a query lang or a client defaultLang`,
+    });
   }
   return langParam(ctx);
 }
@@ -423,7 +431,10 @@ function uniquePredicate(
     );
   }
   if (preds.length === 0) {
-    throw new CosmoError('cosmo: a unique `where` cannot be empty');
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: 'cosmo: a unique `where` cannot be empty',
+    });
   }
   return joinFragments(ctx, preds, ' and ');
 }
@@ -571,22 +582,24 @@ function armStamps(
         of: (value) => inArm(arm, value) ? 'in' : 'out',
       });
       if (inArm(arm, given[1])) continue;
-      throw new CosmoError(
-        `cosmo: \`${showPath([...at, arm.column])}\`: ${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${showPath([...at, arm.column])}\`: ${
           stamp!.label
         } reaches the ${model.key} rows whose ${arm.column} is ${
           showArm(arm)
         } — got ${showValue(given[1])}`,
-      );
+      });
     }
     if (arm.values.length > 1) {
-      throw new CosmoError(
-        `cosmo: \`${showPath(at)}\` needs \`${arm.column}\` — ${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${showPath(at)}\` needs \`${arm.column}\` — ${
           stamp!.label
         } reaches the ${model.key} rows whose ${arm.column} is one of ${
           showArm(arm)
         }, and cosmo cannot choose`,
-      );
+      });
     }
     const column = columnOf(model, arm.column);
     out.push([
@@ -666,9 +679,11 @@ function createChain(
   }
   for (const [column, value] of fkValues) {
     if (columns.includes(column)) {
-      throw new CosmoError(
-        `cosmo: ${model.key} create sets column '${column}' both directly and through a relation`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key} create sets column '${column}' both directly and through a relation`,
+      });
     }
     columns.push(column);
     values.push(value);
@@ -690,9 +705,11 @@ function createChain(
     for (const [childProp, parentProp] of parent.pairs) {
       const column = columnOf(model, childProp).column;
       if (columns.includes(column)) {
-        throw new CosmoError(
-          `cosmo: ${model.key} create sets column '${column}' both directly and through its parent relation`,
-        );
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message:
+            `cosmo: ${model.key} create sets column '${column}' both directly and through its parent relation`,
+        });
       }
       columns.push(column);
       values.push(
@@ -718,9 +735,11 @@ function createChain(
     // columns; an all-defaults conditional insert cannot be spelled from the
     // typed surface.
     if (guards.length > 0 || parents.length > 0) {
-      throw new CosmoError(
-        `cosmo: ${model.key} create needs at least one column in this position`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key} create needs at least one column in this position`,
+      });
     }
     // deno-coverage-ignore-stop
     body = sql`insert into ${target} default values${conflict} returning *`;
@@ -1317,15 +1336,20 @@ interface RowMutation {
 export function checkClaim(query: Rec): void {
   const limit = query.limit;
   if (query.orderBy !== undefined && limit === undefined) {
-    throw new CosmoError(
-      'cosmo: `orderBy` on a bulk mutation needs `limit` — an order without a bound changes nothing (specs/row-locking.md)',
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        'cosmo: `orderBy` on a bulk mutation needs `limit` — an order without a bound changes nothing (specs/row-locking.md)',
+    });
   }
   if (
     limit !== undefined &&
     (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1)
   ) {
-    throw new CosmoError('cosmo: `limit` must be a positive integer');
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: 'cosmo: `limit` must be a positive integer',
+    });
   }
 }
 
@@ -1476,9 +1500,11 @@ function mutateRows(
     return preds;
   };
   if (options.ifVersion !== undefined && model.meta.version === undefined) {
-    throw new CosmoError(
-      `cosmo: ${model.key} has no Version column — \`ifVersion\` needs one (specs/timestamps-versions.md)`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${model.key} has no Version column — \`ifVersion\` needs one (specs/timestamps-versions.md)`,
+    });
   }
   const scope = newScope(ctx, model);
   // The addressing without the version guard (unique where + visibility),

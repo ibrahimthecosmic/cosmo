@@ -80,7 +80,8 @@ const belongsTo = (target: string, local: string): RelationMeta => ({
  * row (`HasOne`) and an approver through the approvals table
  * (`HasOneThrough`); an order carries one column of every family. */
 const REFS: CosmoMetadata = {
-  version: 1,
+  version: 2,
+  generatedBy: 'test',
   sourceHash: 'refs-fixture',
   models: {
     account: {

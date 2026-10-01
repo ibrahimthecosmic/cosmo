@@ -165,10 +165,11 @@ fails with `git dep preparation failed … pnpm: not found`. Deno's own
 `Not implemented scheme 'github'` and carries on), so a Deno project installs
 with pnpm too.
 
-cosmo is **ESM only**: `require('cosmo')` fails with
-`ERR_PACKAGE_PATH_NOT_EXPORTED`; use `import` (a `package.json` without `"type"`
-works when the files are `.ts`/`.mts`). It is tested on Node 26; Node 24 runs it
-as well.
+cosmo is ESM. A CommonJS project loads it too: `require('cosmo')` and
+`require('cosmo/migrate')` go through Node's `require(esm)`, which works because
+cosmo's module graph has no top-level await (CI requires both entries from a
+`.cjs` file, so that stays true). It is tested on Node 26; Node 24 runs it as
+well.
 
 | devDependency | Why                                                                                                                                                        |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -193,6 +194,20 @@ A `tsconfig.json` known to work with the generated files:
   "include": ["src"]
 }
 ```
+
+**TypeScript 5.9 through 7.x** is the supported range. CI checks the type suite,
+the example, declaration emit and the settings below with plain `tsc` at both
+ends (5.9.3 and 7), not only with the compiler Deno bundles. **`strict` is
+required** — `strictNullChecks` specifically: without it `undefined` is
+assignable to everything, the overloads keyed on `stream` and `subscribe` pick
+the wrong branch, and rows type as `{}`. `createClient` says so in one error
+(`cosmo requires strictNullChecks (or strict) in tsconfig.json`) rather than
+fifty pointing into cosmo. `exactOptionalPropertyTypes`,
+`noPropertyAccessFromIndexSignature`, `skipLibCheck: false`, `declaration: true`
+and bundler resolution all work.
+
+What 1.0 will promise, and what it leaves out (message text, SQL text, the
+machinery types), is [docs/compatibility.md](docs/compatibility.md).
 
 cosmo supports **Postgres 13 or newer**: the whole suite has run on every major
 from 13 to 18: CI runs it on 18 on every push, and on 13–17 weekly and for every

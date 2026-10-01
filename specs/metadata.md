@@ -110,7 +110,8 @@ because JSON quotes its keys.
 
 ```ts
 type CosmoMetadata = {
-  version: 1; // format version; runtime rejects unknown majors
+  version: 2; // the artifact format; a runtime reads a range and refuses the rest
+  generatedBy: string; // the cosmo version whose generate wrote it
   sourceHash: string; // hash over the model source files generate read
   publication?: string; // cosmo.json#publication, for createClient
   models: Record<string, ModelMeta>; // keyed by model (interface) name
@@ -118,9 +119,7 @@ type CosmoMetadata = {
 };
 ```
 
-- `version` gates library ↔ artifact compatibility: the runtime throws at
-  `createClient` on a version it doesn't support, with a "re-run cosmo generate"
-  message.
+- `version` gates library ↔ artifact compatibility; see "Format version" below.
 - `sourceHash` is the artifact's fingerprint: sha256 over the canonical JSON of
   the extracted `models` + `enums` (definition in `cli.md`). It changes exactly
   when something the runtime would see changes; formatting and compile-time-only
@@ -138,6 +137,41 @@ type CosmoMetadata = {
   stands and a pre-existing artifact is not drift. It sits outside `sourceHash`
   (which fingerprints the extracted schema); `--check` catches a change to it
   the same way it catches any other, by diffing the rendered artifact.
+
+### Format version
+
+`version` is the artifact format, and `generatedBy` the cosmo that wrote it
+(B226). Each cosmo writes one format (`ARTIFACT_FORMAT`, 2 since 0.15) and reads
+a range, from the oldest it trusts (`OLDEST_ARTIFACT_FORMAT`) up to its own.
+`createClient`, `createValidators` and the CLI's artifact loader
+(`subscription-setup`, `seed`) refuse anything outside it, naming both versions:
+
+```
+cosmo: unsupported metadata version 1: the artifact was written by a cosmo older than 0.15, and cosmo 0.15.0 reads format 2 — re-run `cosmo generate` (after `cosmo pull`, if the schema moved)
+```
+
+The rules for moving the numbers:
+
+- **Every change to what the artifact records bumps the format**, an additive
+  member included. A runtime refuses a newer format instead of reading it: the
+  members it does not know are facts the newer generator recorded for a runtime
+  to act on, and dropping them is a silent wrong result. Before this, `version`
+  stayed 1 through every additive change, and an older runtime read an artifact
+  with three unknown members and returned rows.
+- **A fix that needs a regenerate raises the floor.** A member added since an
+  older format is optional to the reader, and its absence means the old
+  behaviour, so an un-regenerated artifact brings a fixed bug back without a
+  word (an artifact from before B142 casts through the unqualified `pgType`
+  again; one from before B106 gives a nondeterministic column an equality key in
+  live queries). Raising `OLDEST_ARTIFACT_FORMAT` turns the release's "re-run
+  `cosmo generate`" upgrading note into the error itself.
+- **`generatedBy` is not compared by `generate --check`.** It says who wrote the
+  artifact, not what it records, so a newer cosmo that writes the same format
+  finds the artifact current and a dependency bump alone does not fail a CI
+  gate. It is required in format 2, and only the messages read it.
+
+`$verify()` needs no check of its own: a client exists only once its artifact
+passed this gate.
 
 ### Per-model contents
 
@@ -440,7 +474,7 @@ parallel.
   `createClient` fails — every `enum:<name>`/domain reference must resolve
   within the artifact.
 - **Unknown `decode` family** (artifact newer than library, or hand-edited):
-  named at `createClient`, per column. The version gate catches an artifact that
+  named at `createClient`, per column. The format gate catches an artifact that
   says it is newer; a family outside the set is what a same-version artifact
   with a typo in it carries, and nothing rejected it — the decoder's default arm
   hands the wire value through untouched, so the column decoded as text and said

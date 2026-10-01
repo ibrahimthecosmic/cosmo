@@ -267,7 +267,11 @@ type RetargetRelation<M extends ModelsCombined, T> = T extends BelongsToTag<
       >
   : T;
 
-type ResolveMembers<M extends ModelsCombined, T> = {
+// Exported (as machinery, B225) because a live query's and an aggregate's
+// result types carry it unevaluated: a consumer's declaration emit has to
+// name it, and an unexported alias fails that with TS4023 (B228).
+/** @internal */
+export type ResolveMembers<M extends ModelsCombined, T> = {
   [K in keyof T]: T[K] extends RelationTag ? RetargetRelation<M, T[K]> : T[K];
 };
 
@@ -296,6 +300,7 @@ type ShadowRelationKey<T, Shadow extends string> = {
     : never;
 }[keyof T];
 
+/** @internal */
 export type ResolveModel<M extends ModelsCombined, T> =
   [TranslatedTables<M>] extends [never] ? ResolveMembers<M, T>
     : TableOf<T> extends infer Id extends TranslatedTables<M>
@@ -818,6 +823,7 @@ export type BaseClient<
 // computes them like any column); nested relations expose their own custom
 // columns, which a runtime must reject (top-level-only enforcement — the
 // recursive parallel Select isn't worth the surface).
+/** @internal */
 export type DepsSelect<Model> = Omit<Select<Model>, CustomKey<Model>>;
 
 // The batched app resolver: one call per query, rows in / values out,
@@ -905,6 +911,7 @@ export type CustomSqlResolver<
 /** A pure expression's args (B96): each one a bound parameter for the
  * fragment to interpolate. Its value is the call's, not the compile's, so
  * nothing may be computed from it; a plain-object arg (a GeoJSON point)
+ * @internal
  * binds as its JSON text. */
 export type BoundArgs<Args> = { [K in keyof Args]: Fragment };
 
@@ -1080,6 +1087,7 @@ export type ModelCustomConfig<M extends ModelsCombined, K extends keyof M> =
 
 /** The statics `customFrom` reads off a class: the model key `generate
  * --classes` emits, and — on a subclass that configures its model — the
+ * @internal
  * config block. */
 export type CustomStatics<M extends ModelsCombined, K extends keyof M> = {
   readonly cosmoModel: K;
@@ -1089,6 +1097,7 @@ export type CustomStatics<M extends ModelsCombined, K extends keyof M> = {
 /** What `customFrom` accepts: a class carrying the statics (`cosmo` optional
  * — a bare shape class contributes nothing), or a plain object of per-model
  * slices for config that lives elsewhere. A class with `cosmo` but no
+ * @internal
  * `cosmoModel` fits neither arm. */
 export type CustomSource =
   | { readonly cosmoModel: string; readonly cosmo?: object }
@@ -1111,6 +1120,7 @@ type SourceConfig<Src> = Src extends
  * per-model slices of the models the sources cover, which `createClient`'s
  * `custom: CustomConfig<M>` then checks for completeness (a covered model
  * carries its exact slice; a model with custom columns nobody covers is the
+ * @internal
  * usual "property is missing"). */
 export type CustomFrom<S extends readonly CustomSource[]> = UnionToIntersection<
   { [I in keyof S]: SourceConfig<S[I]> }[number]
@@ -1128,7 +1138,8 @@ type Writable<T> = T extends (...args: never[]) => unknown ? T
 type DepsArg<X, Model> = X extends DepsSelect<Model> ? Writable<X> & X
   : undefined;
 
-/** The deps map `defineCustom` infers: one slot per Custom column. */
+/** The deps map `defineCustom` infers: one slot per Custom column.
+ * @internal */
 export type CustomDeps<M extends ModelsCombined, K extends keyof M> = Record<
   CustomKey<RawModelOf<M, K>>,
   unknown
@@ -1167,6 +1178,7 @@ export type DefineCustomConfig<
  * as a value so `K` and the deps map infer together (TS infers all type
  * arguments or none, which is why `M` alone lives on the outer call). The
  * result is the registry slice `CustomConfig<M>[K]`, i.e. exactly what a
+ * @internal
  * class's `cosmo` static and `customFrom` expect. */
 export type CustomDefiner<M extends ModelsCombined> = <
   K extends keyof M,
@@ -1224,6 +1236,7 @@ export type TransactionOptions =
 // QueryPromises dispatch once by contract and a manual transaction has no
 // callback to re-run, so the other two overloads take TransactionOptions
 // itself and a fresh literal carrying `retry` fails there.
+/** @internal */
 export type RetryKnob = true | {
   /** Total attempts including the first; an integer ≥ 1, default 10.
    * `attempts: 1` spells "no retry". */
@@ -1256,6 +1269,24 @@ export type TransactionClient<
   $rollback: () => Promise<void>;
   $savepoint: (name?: string) => Promise<Savepoint>;
 };
+
+// cosmo's types need `strictNullChecks` (B227). Without it `undefined` is
+// assignable to everything, so the overloads keyed on `stream?: true` /
+// `subscribe?: true` and the `undefined`-defaulted select/include parameters
+// all match the wrong branch: `findMany` types as a RowStream and rows as `{}`,
+// fifty errors pointing into cosmo. `createClient` takes its options
+// intersected with the first type and returns through the second, so the
+// setting produces one error naming the fix and an untyped client behind it.
+// `undefined extends string` is not generic: under strictNullChecks both
+// resolve on the spot, to `unknown` and to the client type itself.
+/** @internal */
+export type RequireStrictNullChecks = undefined extends string ? {
+    'cosmo requires strictNullChecks (or strict) in tsconfig.json': never;
+  }
+  : unknown;
+// deno-lint-ignore no-explicit-any -- the error above is the one to read; a typed client would add fifty more
+/** @internal */
+export type IfStrictNullChecks<T> = undefined extends string ? any : T;
 
 // Overload order is load-bearing: function, then array, then the bare-options
 // manual form as the catch-all. A plain Promise in the ops array does not

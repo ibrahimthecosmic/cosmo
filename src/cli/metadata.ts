@@ -8,6 +8,7 @@
 import { pathToFileURL } from 'node:url';
 import type { CosmoMetadata } from '../types/metadata.ts';
 import { CliError } from './config.ts';
+import { artifactFormatProblem } from '../client/schema.ts';
 
 /** Import `path` and return its `metadata` export. `command` names the
  * caller in both failure messages — a missing file and a module that is not
@@ -31,6 +32,13 @@ export async function loadMetadata(
     throw new CliError(
       `cosmo ${command}: ${path} does not export a cosmo metadata artifact`,
     );
+  }
+  // The runtime's own gate (B226): `subscription-setup` reads the table set
+  // from it, and an artifact this cosmo does not write would be read for
+  // facts it may not record the same way.
+  const problem = artifactFormatProblem(metadata);
+  if (problem !== undefined) {
+    throw new CliError(`cosmo ${command}: ${path}: ${problem}`);
   }
   return metadata;
 }

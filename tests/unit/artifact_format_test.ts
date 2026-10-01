@@ -1,0 +1,128 @@
+// specs/metadata.md "Format version" (B226): the artifact records the format
+// it is in and the cosmo that wrote it, and every reader — createClient,
+// createValidators, the CLI's artifact loader — refuses a format outside the
+// range it reads, by name, instead of reading an older artifact without the
+// facts a fix added or dropping the members a newer one carries.
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from '../runtime.ts';
+import { assert, assertThrowsMessage, METADATA } from './util.ts';
+import {
+  ARTIFACT_FORMAT,
+  artifactFormatProblem,
+  buildSchema,
+  OLDEST_ARTIFACT_FORMAT,
+} from '../../src/client/schema.ts';
+import { createValidators } from '../../src/client/validate.ts';
+import { loadMetadata } from '../../src/cli/metadata.ts';
+import { VERSION } from '../../src/version.ts';
+import type { CosmoMetadata } from '../../src/types/metadata.ts';
+
+const at = (version: unknown, generatedBy?: string) =>
+  ({ ...METADATA, version, generatedBy }) as unknown as CosmoMetadata;
+
+test('artifact format: the version constant is the package version', () => {
+  const pkg = JSON.parse(
+    readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+  ) as { version: string };
+  assert(
+    VERSION === pkg.version,
+    `src/version.ts says ${VERSION}, package.json ${pkg.version} — bump both`,
+  );
+});
+
+test('artifact format: the range this cosmo reads', async (t) => {
+  await t.step('its own format reads', () => {
+    assert(artifactFormatProblem(METADATA) === undefined, 'current format');
+    assert(
+      OLDEST_ARTIFACT_FORMAT <= ARTIFACT_FORMAT,
+      'the floor is at or below the format written',
+    );
+  });
+
+  await t.step('an older format names its writer and the fix', () => {
+    const older = OLDEST_ARTIFACT_FORMAT - 1;
+    assertThrowsMessage(
+      () => buildSchema(at(older, '0.13.0'), {}),
+      `cosmo: unsupported metadata version ${older}: the artifact was written by cosmo 0.13.0, and cosmo ${VERSION} reads format ${ARTIFACT_FORMAT} — re-run \`cosmo generate\``,
+      'older, with a writer',
+    );
+    // Format 1 recorded no writer.
+    assertThrowsMessage(
+      () => buildSchema(at(1), {}),
+      'written by a cosmo older than 0.15',
+      'older, no writer',
+    );
+  });
+
+  await t.step('a newer format is refused, not read in part', () => {
+    const newer = ARTIFACT_FORMAT + 1;
+    assertThrowsMessage(
+      () => buildSchema(at(newer, '9.0.0'), {}),
+      `unsupported metadata version ${newer}: the artifact was written by cosmo 9.0.0, newer than this one (cosmo ${VERSION} reads format ${ARTIFACT_FORMAT}) — run the cosmo version that generated it`,
+      'newer',
+    );
+    assertThrowsMessage(
+      () => createValidators(at(newer, '9.0.0')),
+      `unsupported metadata version ${newer}`,
+      'validators, newer',
+    );
+  });
+
+  await t.step('something that is not a format', () => {
+    for (const version of [undefined, '2', 2.5, null]) {
+      assertThrowsMessage(
+        () => buildSchema(at(version), {}),
+        `unsupported metadata version ${
+          JSON.stringify(version)
+        } — this is not an artifact \`cosmo generate\` wrote`,
+        String(version),
+      );
+    }
+    assertThrowsMessage(
+      () => buildSchema(undefined as unknown as CosmoMetadata, {}),
+      'unsupported metadata version undefined',
+      'no artifact',
+    );
+  });
+
+  await t.step('the current format names its writer', () => {
+    const { generatedBy: _, ...anonymous } = METADATA;
+    assertThrowsMessage(
+      () => buildSchema(anonymous as CosmoMetadata, {}),
+      'the artifact has no generatedBy',
+      'missing',
+    );
+    assertThrowsMessage(
+      () => buildSchema(at(ARTIFACT_FORMAT, ''), {}),
+      'the artifact.generatedBy',
+      'empty',
+    );
+  });
+});
+
+test('artifact format: the CLI loader refuses it the same way', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cosmo-format-'));
+  try {
+    const path = join(dir, 'old.metadata.ts');
+    writeFileSync(
+      path,
+      'export const metadata = { version: 1, models: {}, enums: {} };\n',
+    );
+    let message = '';
+    try {
+      await loadMetadata(path, 'subscription-setup');
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    assert(
+      message.startsWith(
+        `cosmo subscription-setup: ${path}: unsupported metadata version 1: the artifact was written by a cosmo older than 0.15`,
+      ),
+      message,
+    );
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});

@@ -1055,7 +1055,10 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
 
   protected assertLive(what: string): void {
     if (this.destroyed) {
-      throw new CosmoError(`cosmo: ${what}() on a destroyed subscription`);
+      throw new CosmoError({
+        reason: 'invalid-state',
+        message: `cosmo: ${what}() on a destroyed subscription`,
+      });
     }
   }
 }
@@ -1195,7 +1198,10 @@ abstract class PaginatedLive extends BaseLive {
   jump(page: number): void {
     this.assertLive('jump');
     if (!Number.isInteger(page) || page < 1) {
-      throw new CosmoError(`cosmo: jump(${page}) — pages are 1-based integers`);
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: jump(${page}) — pages are 1-based integers`,
+      });
     }
     this.page = page;
     this.move({ ...this.query, page });
@@ -1298,9 +1304,11 @@ class ListLive extends PaginatedLive {
       query.cursor !== undefined || query.take !== undefined ||
       query.skip !== undefined
     ) {
-      throw new CosmoError(
-        'cosmo: patch() cannot switch an offset PaginatedResult into cursor mode (specs/pagination.md)',
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          'cosmo: patch() cannot switch an offset PaginatedResult into cursor mode (specs/pagination.md)',
+      });
     }
   }
 }
@@ -1340,9 +1348,10 @@ class GroupByLive extends PaginatedLive {
 
   protected validate(query: Rec): void {
     if (!Array.isArray(query.by) || query.by.length === 0) {
-      throw new CosmoError(
-        'cosmo: a groupBy subscription patch needs a non-empty `by`',
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: 'cosmo: a groupBy subscription patch needs a non-empty `by`',
+      });
     }
   }
 }
@@ -1443,9 +1452,11 @@ class CursorLive extends BaseLive {
       query.cursor === undefined || typeof query.take !== 'number' ||
       query.page !== undefined || query.pageSize !== undefined
     ) {
-      throw new CosmoError(
-        'cosmo: a CursorPaginatedResult patch needs `cursor` + `take` and no `page`/`pageSize` (specs/pagination.md)',
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          'cosmo: a CursorPaginatedResult patch needs `cursor` + `take` and no `page`/`pageSize` (specs/pagination.md)',
+      });
     }
   }
 

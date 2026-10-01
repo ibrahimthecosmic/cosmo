@@ -126,7 +126,7 @@ test('subscription-setup', async (t) => {
         `{ schema: '${schema}', table: '${table}', kind: '${kind}'${extra} }`;
       const artifactPath = artifact(
         'cosmo.metadata.ts',
-        `export const metadata = { version: 1, models: {
+        `export const metadata = { version: 2, models: {
           user: ${model('public', 'users')},
           authUser: ${model('auth', 'users')},
           project: ${
@@ -270,7 +270,7 @@ test('subscription-setup', async (t) => {
             '--publication',
             'live_queries',
           ]);
-          assert(result.code === 1, 'no metadata is an error');
+          assert(result.code === 4, 'no metadata is an error');
           assertContains(result.err, 'no metadata artifact configured');
           assertContains(result.err, '--all-tables');
           assert(
@@ -388,7 +388,7 @@ test('subscription-setup', async (t) => {
       await t.step('a single model table reads singular', async () => {
         const solo = artifact(
           'solo.metadata.ts',
-          `export const metadata = { version: 1, models: { org: ${
+          `export const metadata = { version: 2, models: { org: ${
             model('public', 'orgs')
           } } };\n`,
         );
@@ -417,7 +417,7 @@ test('subscription-setup', async (t) => {
       await t.step('unusable artifacts are errors', async () => {
         const viewsOnly = artifact(
           'views.metadata.ts',
-          `export const metadata = { version: 1, models: { stats: ${
+          `export const metadata = { version: 2, models: { stats: ${
             model('public', 'stats', 'view')
           } } };\n`,
         );
@@ -430,7 +430,7 @@ test('subscription-setup', async (t) => {
         // (it used to reach Postgres as a syntax error).
         const ghosts = artifact(
           'ghosts.metadata.ts',
-          `export const metadata = { version: 1, models: { ghost: ${
+          `export const metadata = { version: 2, models: { ghost: ${
             model('public', 'ghost')
           } } };\n`,
         );
@@ -453,7 +453,7 @@ test('subscription-setup', async (t) => {
             '--metadata',
             path,
           ]);
-          assert(result.code === 1, `${path} is an error`);
+          assert(result.code === 4, `${path} is an error`);
           assertContains(result.err, message);
         }
         assert(
@@ -530,7 +530,7 @@ test('subscription-setup', async (t) => {
           }
           const generatedArtifact = artifact(
             'generated.metadata.ts',
-            `export const metadata = { version: 1, models: {
+            `export const metadata = { version: 2, models: {
               searchable: ${model('public', 'searchable')},
               ledger: ${model('public', 'ledger', 'partitionedTable')},
               ${pg18 ? `computed: ${model('public', 'computed')},` : ''}
@@ -911,7 +911,7 @@ test('subscription-setup', async (t) => {
               '--drop-slot',
               'cosmo_e2e_busy',
             ]);
-            assert(result.code === 1, 'active slot is an error');
+            assert(result.code === 4, 'active slot is an error');
             assertContains(
               result.err,
               'replication slot "cosmo_e2e_busy" is active (pid ',

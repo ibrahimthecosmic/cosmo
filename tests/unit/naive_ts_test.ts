@@ -20,7 +20,8 @@ const column = (name: string, pgType: string, decode: string) => ({
 });
 
 const metadata = {
-  version: 1,
+  version: 2,
+  generatedBy: 'test',
   sourceHash: 'naive-ts',
   models: {
     schedule: {

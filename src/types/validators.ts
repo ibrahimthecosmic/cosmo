@@ -14,6 +14,7 @@ export interface StandardSchemaV1<Input = unknown, Output = Input> {
   readonly '~standard': StandardSchemaProps<Input, Output>;
 }
 
+/** @internal */
 export interface StandardSchemaProps<Input = unknown, Output = Input> {
   readonly version: 1;
   readonly vendor: string;
@@ -23,24 +24,29 @@ export interface StandardSchemaProps<Input = unknown, Output = Input> {
   readonly types?: StandardSchemaTypes<Input, Output> | undefined;
 }
 
+/** @internal */
 export interface StandardSchemaTypes<Input = unknown, Output = Input> {
   readonly input: Input;
   readonly output: Output;
 }
 
+/** @internal */
 export type StandardSchemaResult<Output> =
   | StandardSchemaSuccess<Output>
   | StandardSchemaFailure;
 
+/** @internal */
 export interface StandardSchemaSuccess<Output> {
   readonly value: Output;
   readonly issues?: undefined;
 }
 
+/** @internal */
 export interface StandardSchemaFailure {
   readonly issues: ReadonlyArray<StandardSchemaIssue>;
 }
 
+/** @internal */
 export interface StandardSchemaIssue {
   readonly message: string;
   readonly path?: ReadonlyArray<PropertyKey | { readonly key: PropertyKey }>;
@@ -74,6 +80,7 @@ export type ParseResult<Output> =
  * the synchronous half. Assignable to `StandardSchemaProps` (a sync return is
  * assignable to `Result | Promise<Result>`), so the schema still satisfies the
  * interface — but a caller reaching through `~standard` directly gets a plain
+ * @internal
  * result to narrow, not a union with a promise. */
 export interface StandardSchemaSyncProps<Input = unknown, Output = Input>
   extends StandardSchemaProps<Input, Output> {
@@ -103,6 +110,7 @@ export type ModelValidators<Model> = {
 };
 
 /** Models with writable payloads — views and materialized views have none,
+ * @internal
  * and get no key at all (the `ReadonlyModelClient` rule). */
 export type WritableModelKey<M extends ModelsCombined> = {
   [Key in keyof M]: M[Key]['withRelations'] extends ViewTag ? never : Key;

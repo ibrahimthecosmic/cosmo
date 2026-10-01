@@ -144,53 +144,63 @@ export function resolveReadCache(
 ): ReadCacheOptions {
   const ttl = options.ttl;
   if (!Number.isFinite(ttl) || ttl < 0) {
-    throw new CosmoError(
-      `cosmo: cache.reads.ttl must be a non-negative number of milliseconds, got ${
-        String(ttl)
-      }`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message:
+        `cosmo: cache.reads.ttl must be a non-negative number of milliseconds, got ${
+          String(ttl)
+        }`,
+    });
   }
   const maxEntries = options.maxEntries ?? READ_CACHE_DEFAULTS.maxEntries;
   if (!Number.isInteger(maxEntries) || maxEntries < 1) {
-    throw new CosmoError(
-      `cosmo: cache.reads.maxEntries must be a positive integer, got ${
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message: `cosmo: cache.reads.maxEntries must be a positive integer, got ${
         String(maxEntries)
       }`,
-    );
+    });
   }
   const maxBytes = options.maxBytes ?? READ_CACHE_DEFAULTS.maxBytes;
   if (!Number.isInteger(maxBytes) || maxBytes < 0) {
-    throw new CosmoError(
-      `cosmo: cache.reads.maxBytes must be a non-negative integer, got ${
-        String(maxBytes)
-      }`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message:
+        `cosmo: cache.reads.maxBytes must be a non-negative integer, got ${
+          String(maxBytes)
+        }`,
+    });
   }
   const known = new Set(modelKeys);
   const models = new Map<string, number>();
   const modelBytes = new Map<string, number>();
   const add = (key: string, entry: boolean | ReadCacheModelOptions): void => {
     if (!known.has(key)) {
-      throw new CosmoError(
-        `cosmo: cache.reads.models names ${key}, which is not a model`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message: `cosmo: cache.reads.models names ${key}, which is not a model`,
+      });
     }
     if (entry === false) return;
     const own = entry === true ? ttl : entry.ttl ?? ttl;
     if (!Number.isFinite(own) || own < 0) {
-      throw new CosmoError(
-        `cosmo: cache.reads.models.${key}.ttl must be a non-negative number of milliseconds, got ${
-          String(own)
-        }`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message:
+          `cosmo: cache.reads.models.${key}.ttl must be a non-negative number of milliseconds, got ${
+            String(own)
+          }`,
+      });
     }
     const bytes = entry === true ? 0 : entry.maxBytes ?? 0;
     if (!Number.isInteger(bytes) || bytes < 0) {
-      throw new CosmoError(
-        `cosmo: cache.reads.models.${key}.maxBytes must be a non-negative integer, got ${
-          String(bytes)
-        }`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message:
+          `cosmo: cache.reads.models.${key}.maxBytes must be a non-negative integer, got ${
+            String(bytes)
+          }`,
+      });
     }
     // `ttl: 0` disables the model, the way `keyedRefreshCap: 0` does.
     if (own === 0) return;

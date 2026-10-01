@@ -96,16 +96,18 @@ export class MigrationError extends CliError {
   /** The failing statement's first line in the file. */
   readonly line?: number;
 
-  constructor(
-    message: string,
-    detail: {
-      file?: string;
-      statement?: number;
-      line?: number;
-      cause?: unknown;
-    } = {},
-  ) {
-    super(message, 'cause' in detail ? { cause: detail.cause } : undefined);
+  /** One options object, like cosmo's other error classes (B231). */
+  constructor(detail: {
+    message: string;
+    file?: string;
+    statement?: number;
+    line?: number;
+    cause?: unknown;
+  }) {
+    super(
+      detail.message,
+      'cause' in detail ? { cause: detail.cause } : undefined,
+    );
     this.name = 'MigrationError';
     if (detail.file !== undefined) this.file = detail.file;
     if (detail.statement !== undefined) this.statement = detail.statement;
@@ -119,10 +121,10 @@ export class MigrationError extends CliError {
  * reported together, before any connection is made. */
 export function loadMigrationFiles(dir: string): MigrationFile[] {
   if (!existsSync(dir)) {
-    throw new MigrationError(
-      `cosmo migrate: no migrations directory at ${dir} ` +
+    throw new MigrationError({
+      message: `cosmo migrate: no migrations directory at ${dir} ` +
         '(`cosmo migrate new <name>` creates it)',
-    );
+    });
   }
   const problems: string[] = [];
   const files: MigrationFile[] = [];
@@ -204,10 +206,10 @@ export function loadMigrationFiles(dir: string): MigrationFile[] {
     }
   }
   if (problems.length > 0) {
-    throw new MigrationError(
-      `cosmo migrate: invalid migration files in ${dir}:\n  ` +
+    throw new MigrationError({
+      message: `cosmo migrate: invalid migration files in ${dir}:\n  ` +
         problems.join('\n  '),
-    );
+    });
   }
   return files;
 }
@@ -463,9 +465,11 @@ export async function applyMigrations(
       }
     }
     if (problems.length > 0) {
-      throw new MigrationError(
-        `cosmo migrate: integrity check failed:\n  ${problems.join('\n  ')}`,
-      );
+      throw new MigrationError({
+        message: `cosmo migrate: integrity check failed:\n  ${
+          problems.join('\n  ')
+        }`,
+      });
     }
 
     const toApply = options.allowOutOfOrder
@@ -623,12 +627,13 @@ async function applyFile(
     before = await invalidIndexes(sql);
     const [leftover] = leftoversIn(file, before);
     if (leftover !== undefined) {
-      throw new MigrationError(
-        `cosmo migrate: ${file.name}: index ${leftover.qualified} is INVALID (left by an earlier failed or interrupted build); IF NOT EXISTS would skip it — run ${
-          dropStatement(leftover)
-        } then re-run`,
-        { file: file.name },
-      );
+      throw new MigrationError({
+        message:
+          `cosmo migrate: ${file.name}: index ${leftover.qualified} is INVALID (left by an earlier failed or interrupted build); IF NOT EXISTS would skip it — run ${
+            dropStatement(leftover)
+          } then re-run`,
+        file: file.name,
+      });
     }
   }
   // What a no-transaction file's statements left invalid: a concurrent
@@ -644,12 +649,13 @@ async function applyFile(
     current = -1;
     const [left] = file.noTransaction ? await leftBehind() : [];
     if (left !== undefined) {
-      throw new MigrationError(
-        `cosmo migrate: ${file.name} left index ${left.qualified} INVALID; nothing recorded, the file stays pending — run ${
-          dropStatement(left)
-        } then re-run`,
-        { file: file.name },
-      );
+      throw new MigrationError({
+        message:
+          `cosmo migrate: ${file.name} left index ${left.qualified} INVALID; nothing recorded, the file stays pending — run ${
+            dropStatement(left)
+          } then re-run`,
+        file: file.name,
+      });
     }
     // The file's `SET ROLE` is its own, not the ledger's: a less
     // privileged role could not record the row (B124).
@@ -696,7 +702,8 @@ async function applyFile(
         ? `another runner applied ${file.name}; re-run to continue${twice}`
         : `${file.name}: recording the ledger row failed: ${message}`;
       // deno-coverage-ignore-stop
-      throw new MigrationError(`cosmo migrate: ${reason}`, {
+      throw new MigrationError({
+        message: `cosmo migrate: ${reason}`,
         file: file.name,
         cause: error,
       });
@@ -730,10 +737,11 @@ async function applyFile(
         detail,
       );
     }
-    throw new MigrationError(
-      `cosmo migrate: ${where}: ${message}\n  ${firstLine}\n  ${outcome}`,
-      detail,
-    );
+    throw new MigrationError({
+      message:
+        `cosmo migrate: ${where}: ${message}\n  ${firstLine}\n  ${outcome}`,
+      ...detail,
+    });
   }
   return Date.now() - started;
 }
@@ -833,16 +841,19 @@ export interface NewOptions {
 /** `cosmo migrate new <name>` — scaffold `<UTC now>_<slug>.sql`. */
 export function migrateNew(options: NewOptions): number {
   if (!SLUG.test(options.name)) {
-    throw new MigrationError(
-      `cosmo migrate new: '${options.name}' is not a valid name (a-z, 0-9, _)`,
-    );
+    throw new MigrationError({
+      message:
+        `cosmo migrate new: '${options.name}' is not a valid name (a-z, 0-9, _)`,
+    });
   }
   const now = options.now ?? new Date();
   const stamp = now.toISOString().replace(/\D/g, '').slice(0, 14);
   const name = `${stamp}_${options.name}.sql`;
   const path = join(options.dir, name);
   if (existsSync(path)) {
-    throw new MigrationError(`cosmo migrate new: ${path} already exists`);
+    throw new MigrationError({
+      message: `cosmo migrate new: ${path} already exists`,
+    });
   }
   mkdirSync(options.dir, { recursive: true });
   writeFileSync(
@@ -878,10 +889,11 @@ export async function migrateBaseline(
     await ensureLedger(sql, ledger);
     const rows = await readLedger(sql, ledger);
     if (rows.length > 0 && !options.force) {
-      throw new MigrationError(
-        `cosmo migrate baseline: the ledger already has ${rows.length} row(s); ` +
+      throw new MigrationError({
+        message:
+          `cosmo migrate baseline: the ledger already has ${rows.length} row(s); ` +
           '`--force` baselines only the files it lacks',
-      );
+      });
     }
     const plan = planMigrations(files, rows);
     warnMissing(plan, options);

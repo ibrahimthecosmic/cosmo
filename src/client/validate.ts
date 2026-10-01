@@ -31,6 +31,7 @@ import type {
   Validators,
 } from '../types/validators.ts';
 import { CosmoError, ValidationError } from './errors.ts';
+import { artifactFormatProblem } from './schema.ts';
 import { isOpObject } from './payload.ts';
 import { classOf } from './refs.ts';
 import { refKeyOf } from './ref-shape.ts';
@@ -76,12 +77,12 @@ export function createValidators<M extends ModelsCombined>(
 ): Validators<M> {
   // The envelope check `createClient` makes, for the same reason: a stale
   // artifact is a wrong answer, not a missing one.
-  if (metadata?.version !== 1) {
-    throw new CosmoError(
-      `cosmo: unsupported metadata version ${
-        JSON.stringify(metadata?.version)
-      } — re-run \`cosmo generate\` with this library version`,
-    );
+  const problem = artifactFormatProblem(metadata);
+  if (problem !== undefined) {
+    throw new CosmoError({
+      reason: 'invalid-metadata',
+      message: `cosmo: ${problem}`,
+    });
   }
   const ctx: Ctx = {
     models: metadata.models,
@@ -122,7 +123,9 @@ function makeValidator<T>(ctx: Ctx, key: string, verb: Verb): Validator<T> {
     },
     parse: (value: unknown) => {
       const result = run(value);
-      if (!result.ok) throw new ValidationError(key, verb, result.issues);
+      if (!result.ok) {
+        throw new ValidationError({ model: key, verb, issues: result.issues });
+      }
       return result.value;
     },
     safeParse: run,
@@ -154,9 +157,10 @@ function planFor(ctx: Ctx, key: string): Plan {
   if (cached !== undefined) return cached;
   const model = ctx.models[key];
   if (model === undefined) {
-    throw new CosmoError(
-      `cosmo: no model '${key}' in the metadata artifact`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: no model '${key}' in the metadata artifact`,
+    });
   }
   const fkeys = new Set<string>();
   for (const relation of Object.values(model.relations)) {
@@ -941,9 +945,11 @@ function checkEnum(
 ): unknown {
   const meta = ctx.enums[name];
   if (meta === undefined) {
-    throw new CosmoError(
-      `cosmo: column '${column.column}' references enum '${name}', which the metadata artifact does not carry — re-run \`cosmo generate\``,
-    );
+    throw new CosmoError({
+      reason: 'invalid-metadata',
+      message:
+        `cosmo: column '${column.column}' references enum '${name}', which the metadata artifact does not carry — re-run \`cosmo generate\``,
+    });
   }
   // A domain is its base type wearing a name: check the base, and leave the
   // domain's own CHECK to the database (specs/validators.md non-goals).

@@ -407,32 +407,35 @@ function kindMiss(kind: Kind, value: unknown): string | undefined {
 function intake(model: RuntimeModel, name: string, query: unknown): Rec {
   const spec = INTAKE.get(name)!;
   if (!isRecord(query)) {
-    throw new CosmoError(
-      `cosmo: ${model.key}.${name}: the query must be an object, got ${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${model.key}.${name}: the query must be an object, got ${
         showValue(query)
       }`,
-    );
+    });
   }
   const rec = query as Rec;
   for (const key of Object.keys(rec)) {
     const kind = spec.keys.get(key);
     if (kind === undefined) {
       const near = nearestName(key, spec.keys.keys());
-      throw new CosmoError(
-        `cosmo: ${model.key}.${name}: unknown option '${key}'${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${model.key}.${name}: unknown option '${key}'${
           near === undefined ? '' : ` (did you mean '${near}'?)`
         }`,
-      );
+      });
     }
     const value = rec[key];
     if (value === undefined) continue;
     const miss = kindMiss(kind, value);
     if (miss !== undefined) {
-      throw new CosmoError(
-        `cosmo: ${model.key}.${name}: \`${key}\` ${miss}, got ${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${model.key}.${name}: \`${key}\` ${miss}, got ${
           showValue(value)
         }`,
-      );
+      });
     }
   }
   // The offset is a product, and a product of two safe integers need not be
@@ -443,19 +446,22 @@ function intake(model: RuntimeModel, name: string, query: unknown): Rec {
     typeof page === 'number' && typeof size === 'number' &&
     !Number.isSafeInteger((page - 1) * size)
   ) {
-    throw new CosmoError(
-      `cosmo: ${model.key}.${name}: \`page\` ${page} × \`pageSize\` ${size} overflows an exact offset — the value the driver would bind is rounded`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${model.key}.${name}: \`page\` ${page} × \`pageSize\` ${size} overflows an exact offset — the value the driver would bind is rounded`,
+    });
   }
   for (const key of spec.required) {
     if (rec[key] === undefined) {
-      throw new CosmoError(
-        `cosmo: ${model.key}.${name}: \`${key}\` is required${
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${model.key}.${name}: \`${key}\` is required${
           REQUIRED_WHY[name] !== undefined && key === 'where'
             ? REQUIRED_WHY[name]
             : ''
         }`,
-      );
+      });
     }
   }
   return rec;
@@ -472,17 +478,21 @@ function pageMode(model: RuntimeModel, query: Rec): void {
   const cursor = query.cursor !== undefined;
   for (const key of ['take', 'skip']) {
     if (query[key] !== undefined && !cursor) {
-      throw new CosmoError(
-        `cosmo: ${model.key}.findMany: \`${key}\` needs a \`cursor\` — the offset form is \`page\`/\`pageSize\` (specs/pagination.md)`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key}.findMany: \`${key}\` needs a \`cursor\` — the offset form is \`page\`/\`pageSize\` (specs/pagination.md)`,
+      });
     }
   }
   if (!cursor) return;
   for (const key of ['page', 'pageSize']) {
     if (query[key] !== undefined) {
-      throw new CosmoError(
-        `cosmo: ${model.key}.findMany: \`cursor\` cannot be combined with \`${key}\` — cursor and offset pagination are alternatives (specs/pagination.md)`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key}.findMany: \`cursor\` cannot be combined with \`${key}\` — cursor and offset pagination are alternatives (specs/pagination.md)`,
+      });
     }
   }
 }
@@ -511,9 +521,11 @@ function bulkIntake(model: RuntimeModel, name: string, raw: unknown): Rec {
   if (query.stream === undefined) {
     for (const key of ['select', 'omit', 'include', 'continueOnError']) {
       if (query[key] !== undefined) {
-        throw new CosmoError(
-          `cosmo: ${model.key}.${name}: \`${key}\` needs \`stream: true\` — a bulk verb resolves a count, which cannot be projected (specs/mutations.md)`,
-        );
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message:
+            `cosmo: ${model.key}.${name}: \`${key}\` needs \`stream: true\` — a bulk verb resolves a count, which cannot be projected (specs/mutations.md)`,
+        });
       }
     }
     return query;
@@ -522,11 +534,12 @@ function bulkIntake(model: RuntimeModel, name: string, raw: unknown): Rec {
   // form is findMany's (specs/streaming-reads.md), and anything else was a
   // silent fall back to the plain count.
   if (query.stream !== true) {
-    throw new CosmoError(
-      `cosmo: ${model.key}.${name}: \`stream\` must be true, got ${
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${model.key}.${name}: \`stream\` must be true, got ${
         showValue(query.stream)
       } — the { chunk } form belongs to findMany (specs/streaming-reads.md)`,
-    );
+    });
   }
   return query;
 }
@@ -838,15 +851,19 @@ export function buildModelClient(
     const { stream, ...rest } = query;
     const chunk = stream === true ? DEFAULT_CHUNK : streamChunk(stream);
     if (chunk === undefined) {
-      throw new CosmoError(
-        `cosmo: ${model.key}.${verb}: \`stream\` takes true or { chunk: <positive integer> }`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key}.${verb}: \`stream\` takes true or { chunk: <positive integer> }`,
+      });
     }
     for (const key of blocked) {
       if (rest[key] !== undefined) {
-        throw new CosmoError(
-          `cosmo: ${model.key}.${verb}: \`stream\` cannot be combined with \`${key}\``,
-        );
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message:
+            `cosmo: ${model.key}.${verb}: \`stream\` cannot be combined with \`${key}\``,
+        });
       }
     }
     const walk = (sql: Sql | undefined, on: Op) => {
@@ -905,14 +922,18 @@ export function buildModelClient(
   const lockGuard = (verb: string, query: Rec) => {
     if (query.lock === undefined) return;
     if (core.transaction !== true) {
-      throw new CosmoError(
-        `cosmo: ${model.key}.${verb}: \`lock\` needs a transaction — a row lock outside one is released when the statement ends (specs/row-locking.md)`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key}.${verb}: \`lock\` needs a transaction — a row lock outside one is released when the statement ends (specs/row-locking.md)`,
+      });
     }
     if (isSubscribeQuery(query)) {
-      throw new CosmoError(
-        `cosmo: ${model.key}.${verb}: \`lock\` cannot be combined with \`subscribe\` — a live query never locks`,
-      );
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key}.${verb}: \`lock\` cannot be combined with \`subscribe\` — a live query never locks`,
+      });
     }
   };
 
@@ -1025,11 +1046,13 @@ export function buildModelClient(
     $raw: (source: (sql: Sql) => Fragment, raw: Rec = {}) => {
       const query = intake(model, '$raw', raw);
       if (typeof source !== 'function') {
-        throw new CosmoError(
-          `cosmo: ${model.key}.$raw: the source must be a function taking the driver's \`sql\`, got ${
-            showValue(source)
-          } (specs/raw-sql.md)`,
-        );
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message:
+            `cosmo: ${model.key}.$raw: the source must be a function taking the driver's \`sql\`, got ${
+              showValue(source)
+            } (specs/raw-sql.md)`,
+        });
       }
       const compileWith = (rest: Rec, sql?: Sql) => {
         const ctx = ctxFor(core, rest, sql);
@@ -1326,16 +1349,19 @@ export function buildModelClient(
             remaining: string[];
           };
           if (!row.parent_found || !row.existed) {
-            throw new NotFoundError(
-              `cosmo: ${model.key}.$deleteTranslation matched no translation row for lang '${query.lang}'`,
-              model.key,
-              '$deleteTranslation',
-            );
+            throw new NotFoundError({
+              message:
+                `cosmo: ${model.key}.$deleteTranslation matched no translation row for lang '${query.lang}'`,
+              model: model.key,
+              verb: '$deleteTranslation',
+            });
           }
           if (Number(row.deleted) === 0) {
-            throw new CosmoError(
-              `cosmo: cannot delete the last remaining translation of a ${model.key} row — remove the parent instead (specs/i18n.md)`,
-            );
+            throw new CosmoError({
+              reason: 'invalid-query',
+              message:
+                `cosmo: cannot delete the last remaining translation of a ${model.key} row — remove the parent instead (specs/i18n.md)`,
+            });
           }
           return row.remaining;
         },
@@ -1406,9 +1432,11 @@ function scopedExecute(sql: ClientCore['sql'], ended: Ended): unknown {
   return guardedExecute(sql, () => {
     const reason = endedAs(ended);
     if (reason === undefined) return;
-    throw new CosmoError(
-      `cosmo: $execute on a $transaction client that has already ${reason} — the transaction is over and its connection back in the pool; run the statement on the client, or inside another $transaction (specs/transactions.md)`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-state',
+      message:
+        `cosmo: $execute on a $transaction client that has already ${reason} — the transaction is over and its connection back in the pool; run the statement on the client, or inside another $transaction (specs/transactions.md)`,
+    });
   });
 }
 
@@ -1469,9 +1497,11 @@ function missingModel(target: Rec, prop: string | symbol, receiver: unknown) {
     return Reflect.get(target, prop, receiver);
   }
   const refusal = () => {
-    throw new CosmoError(
-      `cosmo: no model '${prop}' in the metadata artifact — if its table is in the database, register it in the entry file's \`Models\` and re-run \`cosmo generate\` (the client reads the artifact, not the types)`,
-    );
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: no model '${prop}' in the metadata artifact — if its table is in the database, register it in the entry file's \`Models\` and re-run \`cosmo generate\` (the client reads the artifact, not the types)`,
+    });
   };
   return new Proxy({}, {
     get: (_stand, member) =>

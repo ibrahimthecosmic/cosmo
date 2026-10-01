@@ -208,7 +208,8 @@ for its own statements.
    each file's `RESET ALL`), so the backend of a runner killed outright —
    SIGKILL, a lost container — aborts within a second instead of holding its
    locks until its statement ends. Postgres 13 has no such setting.
-4. **Integrity**, all findings reported together, exit 1 on any:
+4. **Integrity**, all findings reported together, exit 4 on any (specs/cli.md
+   "Exit codes"):
    - an applied file whose checksum differs from the ledger → "modified after
      apply". `--repair` re-records the current checksums for modified files
      (runs no SQL) and exits 0.
@@ -220,7 +221,7 @@ for its own statements.
    transaction mode) and exit 0 — after step 4, which still fails.
 6. Apply pending files in order. On the first failure: stop, print
    `cosmo migrate: <file> statement <n> (line <l>): <postgres message>` (the
-   statement's first line as context), exit 1. A transactional file rolls back
+   statement's first line as context), exit 4. A transactional file rolls back
    whole; a no-transaction file leaves its earlier statements applied and stays
    pending — the message says so and names the statement to resume from.
    - **Invalid indexes** (B176), for no-transaction files only (a failed build
@@ -253,7 +254,7 @@ for its own statements.
 7. **Race guard**, behind the lock: the ledger `INSERT` failing with `23505`
    (unique violation) means another runner applied that file first — a runner
    that took no lock (an older cosmo, a hand-inserted row). The transaction (DDL
-   included) rolls back; exit 1 with "another runner applied <file>; re-run to
+   included) rolls back; exit 4 with "another runner applied <file>; re-run to
    continue". For a no-transaction file the same message applies but the DDL has
    already run. Two cosmo runners never get here: the lock serializes them, and
    the second applies nothing the first did.
@@ -288,7 +289,7 @@ for its own statements.
    identities, the operator step `subscription-setup` owns. **Exit 0 regardless
    of drift** — the migration succeeded; the artifact is the developer's to-do
    and CI gates it with its own `generate --check`. A `pull` failure (write
-   error) is exit 1.
+   error) is exit 4.
 
 Output per applied file: `applied <name> (<n> statements, <ms> ms)`.
 
@@ -297,8 +298,9 @@ Output per applied file: `applied <name> (<n> statements, <ms> ms)`.
 Read-only. Lists every file and ledger row under one of: `applied`, `pending`,
 `modified`, `out-of-order`, `missing`, each with its `applied_at` where there is
 one. Exit 1 when anything is `pending`, `modified` or `out-of-order`; `missing`
-alone exits 0 (with the same warning `migrate` prints). Runs file validation
-(step 2) first — an invalid file is exit 1 too.
+alone exits 0 (with the same warning `migrate` prints). 1 is the check's answer
+and nothing else: a database that cannot be reached is 3, and an invalid file
+(file validation, step 2, runs first) is 4 (B230).
 
 ### `cosmo migrate new <name>`
 
@@ -317,7 +319,7 @@ Prints the path. Refuses to overwrite an existing file.
 ### `cosmo migrate baseline`
 
 For adopting migrations on a database that already carries the schema. Requires
-an **empty ledger**; otherwise exit 1 pointing at `--force`, which marks only
+an **empty ledger**; otherwise exit 4 pointing at `--force`, which marks only
 the pending files. Inserts one row per present file (current checksum,
 `duration_ms` 0) in a single transaction, runs no migration SQL, and prints each
 `baselined <name>`. Runs file validation first. No files → "nothing to
@@ -431,7 +433,7 @@ subscriptionSetup({
   the tag matches `[A-Za-z_][A-Za-z0-9_]*` or is empty; a bare `$1` is ordinary
   text.
 - **Very large files**: read whole; no streaming. Migration files are code.
-- **`--dry-run` with an unreachable database**: fails at connect (exit 1) — the
+- **`--dry-run` with an unreachable database**: fails at connect (exit 3) — the
   plan needs the ledger. File validation errors are reported before that.
 
 ## Runtime and CLI obligations

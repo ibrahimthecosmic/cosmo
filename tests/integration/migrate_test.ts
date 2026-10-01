@@ -66,7 +66,7 @@ test('cosmo migrate: apply, integrity, status, no-transaction, race guard', asyn
       'missing directory is an error that names `migrate new`',
       async () => {
         const result = await runCli([...base, '--no-pull']);
-        assert(result.code === 1, `expected exit 1, got ${result.code}`);
+        assert(result.code === 4, `expected exit 4, got ${result.code}`);
         assertContains(result.err, `no migrations directory at ${migrations}`);
         assertContains(result.err, 'cosmo migrate new <name>');
       },
@@ -93,10 +93,10 @@ test('cosmo migrate: apply, integrity, status, no-transaction, race guard', asyn
         rmSync(join(migrations, created[0]));
 
         const bad = await runCli([...base, 'new', 'Add-Users']);
-        assert(bad.code === 1, 'bad slug rejected');
+        assert(bad.code === 4, 'bad slug rejected');
         assertContains(bad.err, "'Add-Users' is not a valid name");
         const nameless = await runCli([...base, 'new']);
-        assert(nameless.code === 1, 'name required');
+        assert(nameless.code === 2, 'name required');
         assertContains(nameless.err, 'a name is required');
 
         // The same second twice: the clock is injectable for this one.
@@ -154,7 +154,7 @@ test('cosmo migrate: apply, integrity, status, no-transaction, race guard', asyn
           '--url',
           'postgres://nobody@127.0.0.1:1/none',
         ]);
-        assert(result.code === 1, 'invalid files exit 1');
+        assert(result.code === 4, 'invalid files exit 4');
         assertContains(result.err, `invalid migration files in ${migrations}`);
         assertContains(
           result.err,
@@ -191,7 +191,7 @@ test('cosmo migrate: apply, integrity, status, no-transaction, race guard', asyn
         );
         // status validates too
         const status = await runCli([...base, 'status']);
-        assert(status.code === 1, 'status exits 1 on invalid files');
+        assert(status.code === 4, 'status exits 4 on invalid files');
         assertContains(status.err, 'invalid migration files');
         for (const name of readdirSync(migrations)) {
           rmSync(join(migrations, name));
@@ -273,7 +273,7 @@ INSERT INTO posts (user_id) VALUES ('not a number');`,
       'a failing statement rolls the file back and names itself',
       async () => {
         const result = await runCli([...base, '--no-pull']);
-        assert(result.code === 1, 'failure exits 1');
+        assert(result.code === 4, 'failure exits 4');
         assertContains(
           result.err,
           `cosmo migrate: ${POSTS} statement 2 (line 2): `,
@@ -307,7 +307,7 @@ INSERT INTO posts (user_id) SELECT id FROM users;`,
           '\n-- touched after apply\n',
       );
       const result = await runCli([...base, '--no-pull']);
-      assert(result.code === 1, 'modified ⇒ exit 1');
+      assert(result.code === 4, 'modified ⇒ exit 4');
       assertContains(result.err, 'cosmo migrate: integrity check failed:');
       assertContains(result.err, `${SEED} was modified after it was applied`);
       const status = await runCli([...base, 'status']);
@@ -333,7 +333,7 @@ INSERT INTO posts (user_id) SELECT id FROM users;`,
       async () => {
         write(EARLY, 'CREATE TABLE early (id int);');
         const result = await runCli([...base, '--no-pull']);
-        assert(result.code === 1, 'out of order ⇒ exit 1');
+        assert(result.code === 4, 'out of order ⇒ exit 4');
         assertContains(
           result.err,
           `${EARLY} is pending but sorts before an applied migration`,
@@ -424,7 +424,7 @@ INSERT INTO nt_partial VALUES ('x');
 CREATE TABLE nt_never (id int);`,
         );
         const partial = await runCli([...base, '--no-pull']);
-        assert(partial.code === 1, 'partial failure exits 1');
+        assert(partial.code === 4, 'partial failure exits 4');
         assertContains(partial.err, `${PARTIAL} statement 2 (line 3): `);
         assertContains(
           partial.err,
@@ -440,7 +440,7 @@ CREATE TABLE nt_never (id int);`,
 INSERT INTO nt_partial VALUES ('x');`,
         );
         const first = await runCli([...base, '--no-pull']);
-        assert(first.code === 1, 'first-statement failure exits 1');
+        assert(first.code === 4, 'first-statement failure exits 4');
         assertContains(
           first.err,
           'no-transaction file: nothing recorded; the file stays pending',
@@ -495,7 +495,7 @@ COMMIT;`,
           await untilWaiting();
           await holder.unsafe('COMMIT');
           const result = await running;
-          assert(result.code === 1, 'loser exits 1');
+          assert(result.code === 4, 'loser exits 4');
           assertContains(
             result.err,
             `cosmo migrate: another runner applied ${RACE}; re-run to continue`,
@@ -522,7 +522,7 @@ COMMIT;`,
           await untilWaiting();
           await holder.unsafe('COMMIT');
           const lost = await runningNt;
-          assert(lost.code === 1, 'no-tx loser exits 1');
+          assert(lost.code === 4, 'no-tx loser exits 4');
           assertContains(
             lost.err,
             `another runner applied ${RACE_NT}; re-run to continue (a no-transaction file: its statements ran twice)`,
@@ -536,7 +536,7 @@ COMMIT;`,
 
     await t.step('unknown subcommand', async () => {
       const result = await runCli([...base, 'rollback']);
-      assert(result.code === 1, 'unknown subcommand exits 1');
+      assert(result.code === 2, 'unknown subcommand exits 2');
       assertContains(
         result.err,
         "unknown subcommand 'rollback' (status, new, baseline)",
@@ -643,7 +643,7 @@ test('cosmo migrate: racing ledger create, session state a file sets, splitter b
                 migrations,
                 '--no-pull',
               ]);
-              assert(result.code === 1, 'the create failed');
+              assert(result.code === 4, 'the create failed');
               assertContains(result.err, 'already exists');
             },
           );
@@ -799,7 +799,7 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
       ) {
         writeConfig(bad);
         const result = await run(['status']);
-        assert(result.code === 1, `${key}: exit 1`);
+        assert(result.code === 2, `${key}: exit 2`);
         assertContains(result.err, `invalid value for "${key}"`);
       }
       writeConfig(config);
@@ -847,7 +847,7 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
         assertContains(status.out, `applied       ${A}`);
 
         const refused = await run(['baseline']);
-        assert(refused.code === 1, 'non-empty ledger refused');
+        assert(refused.code === 4, 'non-empty ledger refused');
         assertContains(
           refused.err,
           'the ledger already has 2 row(s); `--force` baselines only the files it lacks',
@@ -881,7 +881,7 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
         // fails on its columns, not on `42P01`, and surfaces as-is.
         writeConfig({ ...config, migrations: { table: 'authors' } });
         const result = await run(['status']);
-        assert(result.code === 1, 'wrong-shape ledger exits 1');
+        assert(result.code === 4, 'wrong-shape ledger exits 4');
         assertContains(result.err, 'column "checksum" does not exist');
         writeConfig(config);
       },
@@ -1165,7 +1165,7 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
           const L = '20260301000392_touch.sql';
           write(L, `INSERT INTO tags (label) VALUES ('b177');`);
           const dead = await run([]);
-          assert(dead.code === 1, `the pull fails: ${dead.out}`);
+          assert(dead.code === 4, `the pull fails: ${dead.out}`);
           assertContains(dead.out, `applied ${L}`);
           assertContains(
             dead.out,
@@ -1342,7 +1342,7 @@ CREATE TABLE sq_c (id int);
       write(MID, `-- cosmo: squashes ${A} .. ${C}\nselect 1;`);
       write(ODD, '-- cosmo: squashes 00000000000000_x .. zz\nselect 1;');
       result = await run();
-      assert(result.code === 1, 'exit 1');
+      assert(result.code === 4, 'exit 4');
       assertContains(
         result.err,
         `${MID}: a squash file cannot sort inside the range it squashes (${A} .. ${C})`,
@@ -1358,7 +1358,7 @@ CREATE TABLE sq_c (id int);
     await t.step('a squashed file still on disk is refused', async () => {
       write(SQUASH, SQUASHED);
       result = await run();
-      assert(result.code === 1, 'exit 1');
+      assert(result.code === 4, 'exit 4');
       assertContains(
         result.err,
         `${B}: squashed by ${SQUASH} — delete it (the squash file stands for it)`,
@@ -1458,7 +1458,7 @@ CREATE TABLE sq_c (id int);
         remove(A);
         write(SQUASH, SQUASHED);
         const result = await run();
-        assert(result.code === 1, 'exit 1');
+        assert(result.code === 4, 'exit 4');
         assertContains(
           result.err,
           `${SQUASH} squashes ${A} .. ${C}, but the ledger holds only part of that range (not ${C}) — deploy the files up to the squash first, then the squash`,

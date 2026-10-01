@@ -34,8 +34,14 @@ import type {
 // the query onto the transaction's connection. $refresh, $commit/$rollback/
 // $savepoint and the i18n management verbs stay plain Promise: commands, not
 // queries.
+// The brand is a symbol the barrel does not export (B225): a string key
+// (`__queryPromise`) showed in every query's autocomplete beside `then` and
+// `toSQL`, and was a name a consumer could come to depend on. Type-only — at
+// runtime the batch $transaction recognizes a query by a symbol of its own.
+declare const queryPromiseBrand: unique symbol;
+
 export interface QueryPromise<R> extends Promise<R> {
-  readonly __queryPromise: true;
+  readonly [queryPromiseBrand]: true;
   /** The statement this query would send — text with `$n` parameters and
    * the parameter values in order — compiled without executing
    * (specs/observability.md). */

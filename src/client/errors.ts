@@ -9,8 +9,62 @@ import type { ValidationIssue } from '../types/validators.ts';
 import type { SchemaDifference } from '../types/client.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 
+/** Why cosmo refused, on an error it raised as the base `CosmoError`
+ * (B231): a short closed set, so a program can tell the kinds apart without
+ * matching message text, which is not part of the contract
+ * (docs/compatibility.md). A subclass is its own answer and leaves it
+ * undefined. A new reason is a minor change; a renamed one is breaking. */
+export type CosmoErrorReason =
+  /** A query, payload or argument cosmo does not take: an unknown option,
+   * column or relation, a value of the wrong kind, options that exclude each
+   * other, a shape outside what cosmo supports. The type layer refuses most
+   * of these at compile time; this is the runtime's half, for callers the
+   * types do not reach. */
+  | 'invalid-query'
+  /** `createClient`'s options, and the other configuration values: a cache
+   * knob, a relay URL, `customFrom`'s sources, a `scalars` codec. */
+  | 'invalid-option'
+  /** The metadata artifact: a format this cosmo does not read, a structural
+   * hole, a reference that does not resolve. */
+  | 'invalid-metadata'
+  /** A call at the wrong time: on a transaction that has ended, a destroyed
+   * subscription, a disconnected client, a query already dispatched. */
+  | 'invalid-state'
+  /** The server or the database lacks what a feature needs: logical
+   * decoding, a replication privilege, a publication, a server setting. */
+  | 'server-setup'
+  /** A value cosmo received did not have the shape it must: a column value
+   * the database sent, a custom resolver's result. */
+  | 'unexpected-value'
+  /** A protocol or safety limit: more bind parameters than Postgres takes,
+   * more relation values than one query may include. */
+  | 'limit'
+  /** The live-query stream — replication or relay — failed or was lost. */
+  | 'live-stream'
+  /** cosmo's own invariant broke: a bug to report. */
+  | 'internal';
+
+export interface CosmoErrorOptions {
+  message: string;
+  /** Set on every error cosmo raises as the base class. */
+  reason?: CosmoErrorReason;
+  cause?: unknown;
+}
+
+/** Every error cosmo raises on purpose (specs/errors.md). The constructors
+ * of it and of every subclass take one options object and are public
+ * (B231): an application's tests construct them to stand in for cosmo. */
 export class CosmoError extends Error {
   override name = 'CosmoError';
+  /** Why a base-class error was raised; undefined on a subclass. */
+  readonly reason: CosmoErrorReason | undefined;
+  constructor(options: CosmoErrorOptions) {
+    super(
+      options.message,
+      'cause' in options ? { cause: options.cause } : undefined,
+    );
+    this.reason = options.reason;
+  }
 }
 
 /** A `$raw` source that does not yield a column the wrapping query reads
@@ -33,10 +87,12 @@ export function rawSourceError(
     return undefined;
   }
   const column = message.slice(prefix.length, -suffix.length);
-  return new CosmoError(
-    `cosmo: ${modelKey}.$raw: the source yields no column "${column}", which the query reads — select it (or select *), or narrow the query with select; if the table itself lost the column, that is drift ($verify() tells)`,
-    { cause: raised },
-  );
+  return new CosmoError({
+    reason: 'invalid-query',
+    message:
+      `cosmo: ${modelKey}.$raw: the source yields no column "${column}", which the query reads — select it (or select *), or narrow the query with select; if the table itself lost the column, that is drift ($verify() tells)`,
+    cause: raised,
+  });
 }
 
 /** A statement outlived the client's `queryTimeout` (specs/cancellation.md
@@ -47,13 +103,23 @@ export function rawSourceError(
  * resolves instead. */
 export class QueryTimeoutError extends CosmoError {
   override name = 'QueryTimeoutError';
+  readonly model: string;
+  readonly verb: string;
   /** The deadline that expired, in milliseconds. */
   readonly timeoutMs: number;
-  constructor(model: string, verb: string, timeoutMs: number) {
-    super(
-      `cosmo: ${model}.${verb} did not settle within queryTimeout (${timeoutMs} ms) and was cancelled — raise the option, or give this query a signal of its own (specs/cancellation.md)`,
-    );
-    this.timeoutMs = timeoutMs;
+  constructor(options: {
+    model: string;
+    verb: string;
+    timeoutMs: number;
+    message?: string;
+  }) {
+    super({
+      message: options.message ??
+        `cosmo: ${options.model}.${options.verb} did not settle within queryTimeout (${options.timeoutMs} ms) and was cancelled — raise the option, or give this query a signal of its own (specs/cancellation.md)`,
+    });
+    this.model = options.model;
+    this.verb = options.verb;
+    this.timeoutMs = options.timeoutMs;
   }
 }
 
@@ -63,10 +129,13 @@ export class NotFoundError extends CosmoError {
   override name = 'NotFoundError';
   readonly model: string;
   readonly verb: string;
-  constructor(message: string, model: string, verb: string) {
-    super(message);
-    this.model = model;
-    this.verb = verb;
+  constructor(options: { model: string; verb: string; message?: string }) {
+    super({
+      message: options.message ??
+        `cosmo: ${options.model}.${options.verb} matched no row`,
+    });
+    this.model = options.model;
+    this.verb = options.verb;
   }
 }
 
@@ -80,13 +149,19 @@ export class VersionConflictError extends CosmoError {
   readonly verb: string;
   /** The `ifVersion` value the caller supplied. */
   readonly expected: number;
-  constructor(model: string, verb: string, expected: number) {
-    super(
-      `cosmo: ${model}.${verb}: expected version ${expected} but the row has moved on — reload and retry`,
-    );
-    this.model = model;
-    this.verb = verb;
-    this.expected = expected;
+  constructor(options: {
+    model: string;
+    verb: string;
+    expected: number;
+    message?: string;
+  }) {
+    super({
+      message: options.message ??
+        `cosmo: ${options.model}.${options.verb}: expected version ${options.expected} but the row has moved on — reload and retry`,
+    });
+    this.model = options.model;
+    this.verb = options.verb;
+    this.expected = options.expected;
   }
 }
 
@@ -101,17 +176,22 @@ export class ValidationError extends CosmoError {
   /** `create` or `update`. */
   readonly verb: string;
   readonly issues: readonly ValidationIssue[];
-  constructor(
-    model: string,
-    verb: string,
-    issues: readonly ValidationIssue[],
-  ) {
-    const first = issues[0].message.replace(/^cosmo: /, '');
-    super(
-      `cosmo: ${model}.${verb}: ${issues.length} validation issue${
-        issues.length === 1 ? '' : 's'
-      } — ${first}`,
-    );
+  constructor(options: {
+    model: string;
+    verb: string;
+    issues: readonly ValidationIssue[];
+    message?: string;
+  }) {
+    const { model, verb, issues } = options;
+    const first = issues.length === 0
+      ? ''
+      : ` — ${issues[0].message.replace(/^cosmo: /, '')}`;
+    super({
+      message: options.message ??
+        `cosmo: ${model}.${verb}: ${issues.length} validation issue${
+          issues.length === 1 ? '' : 's'
+        }${first}`,
+    });
     this.model = model;
     this.verb = verb;
     this.issues = issues;
@@ -131,47 +211,55 @@ const LISTED = 10;
  * found the other way, by a statement Postgres refused. */
 export class SchemaMismatchError extends CosmoError {
   override name = 'SchemaMismatchError';
-  /** Every difference the check found, in artifact order — never empty. */
+  /** Every difference the check found, in artifact order. */
   readonly differences: readonly SchemaDifference[];
-  constructor(differences: readonly SchemaDifference[]) {
-    const listed = differences.slice(0, LISTED).map((difference) =>
-      `\n  - ${difference.message}`
-    ).join('');
-    const rest = differences.length - LISTED;
-    // A server setting is fixed on the server, not by regenerating (B168):
-    // each such line names its fix, and the headline only sends the reader
-    // to pull + generate when something in the schema moved.
-    const settingsOnly = differences.every((difference) =>
-      difference.kind === 'setting'
-    );
-    super(
-      `cosmo: the database does not match the metadata artifact (${differences.length} difference${
-        differences.length === 1 ? '' : 's'
-      }) — ${
-        settingsOnly
-          ? 'a server setting differs from what cosmo needs; each line names the change'
-          : 're-run `cosmo pull` + `cosmo generate`, or start this build against the schema it was generated from'
-      }:${listed}${
-        rest > 0
-          ? `\n  … and ${rest} more (every one is on \`differences\`)`
-          : ''
-      }`,
-    );
+  constructor(options: {
+    differences: readonly SchemaDifference[];
+    message?: string;
+  }) {
+    const { differences } = options;
+    super({ message: options.message ?? mismatchMessage(differences) });
     this.differences = differences;
   }
 }
 
+function mismatchMessage(differences: readonly SchemaDifference[]): string {
+  const listed = differences.slice(0, LISTED).map((difference) =>
+    `\n  - ${difference.message}`
+  ).join('');
+  const rest = differences.length - LISTED;
+  // A server setting is fixed on the server, not by regenerating (B168):
+  // each such line names its fix, and the headline only sends the reader
+  // to pull + generate when something in the schema moved.
+  const settingsOnly = differences.every((difference) =>
+    difference.kind === 'setting'
+  );
+  return `cosmo: the database does not match the metadata artifact (${differences.length} difference${
+    differences.length === 1 ? '' : 's'
+  }) — ${
+    settingsOnly
+      ? 'a server setting differs from what cosmo needs; each line names the change'
+      : 're-run `cosmo pull` + `cosmo generate`, or start this build against the schema it was generated from'
+  }:${listed}${
+    rest > 0 ? `\n  … and ${rest} more (every one is on \`differences\`)` : ''
+  }`;
+}
+
 /** The facts every mapped driver error carries (specs/errors.md "The
- * classes"). */
-export interface DatabaseErrorInfo {
+ * classes"), as a `DatabaseError` subclass's constructor takes them. Each
+ * subclass with a SQLSTATE of its own defaults `code` to it; the message is
+ * derived when omitted. */
+export interface DatabaseErrorOptions {
   /** SQLSTATE, verbatim. */
-  code: string;
+  code?: string;
+  message?: string;
   /** Model key whose table (or i18n shadow table) the error names. */
-  model: string | undefined;
-  schema: string | undefined;
-  table: string | undefined;
-  constraint: string | undefined;
-  cause: Error;
+  model?: string;
+  schema?: string;
+  table?: string;
+  constraint?: string;
+  /** The driver's error; absent on one an application constructed. */
+  cause?: Error;
 }
 
 export class DatabaseError extends CosmoError {
@@ -181,16 +269,41 @@ export class DatabaseError extends CosmoError {
   readonly schema: string | undefined;
   readonly table: string | undefined;
   readonly constraint: string | undefined;
-  override readonly cause: Error;
-  constructor(message: string, info: DatabaseErrorInfo) {
-    super(message, { cause: info.cause });
-    this.code = info.code;
-    this.model = info.model;
-    this.schema = info.schema;
-    this.table = info.table;
-    this.constraint = info.constraint;
-    this.cause = info.cause;
+  override readonly cause: Error | undefined;
+  constructor(options: DatabaseErrorOptions & { code: string }) {
+    const { code } = options;
+    super({
+      message: options.message ??
+        `cosmo: ${
+          options.model ?? options.table ?? 'the database'
+        }: the statement failed (SQLSTATE ${code})`,
+      cause: options.cause,
+    });
+    this.code = code;
+    this.model = options.model;
+    this.schema = options.schema;
+    this.table = options.table;
+    this.constraint = options.constraint;
+    this.cause = options.cause;
   }
+}
+
+/** `options` with the class's SQLSTATE as the default code and `describe`
+ * as the default message's tail. */
+function coded(
+  options: DatabaseErrorOptions,
+  code: string,
+  describe: string,
+): DatabaseErrorOptions & { code: string } {
+  const sqlstate = options.code ?? code;
+  return {
+    ...options,
+    code: sqlstate,
+    message: options.message ??
+      `cosmo: ${
+        options.model ?? options.table ?? 'the database'
+      }: ${describe} (SQLSTATE ${sqlstate})`,
+  };
 }
 
 /** SQLSTATE 42703 (undefined column) / 42P01 (undefined table) raised by a
@@ -210,14 +323,20 @@ export class SchemaDriftError extends DatabaseError {
   /** The relation the server named (42P01). */
   readonly relation: string | undefined;
   constructor(
-    message: string,
-    info: DatabaseErrorInfo,
-    parts: { prop?: string; column?: string; relation?: string },
+    options: DatabaseErrorOptions & {
+      prop?: string;
+      column?: string;
+      relation?: string;
+    } = {},
   ) {
-    super(message, info);
-    this.prop = parts.prop;
-    this.column = parts.column;
-    this.relation = parts.relation;
+    super(coded(
+      options,
+      options.relation !== undefined ? '42P01' : '42703',
+      'the database no longer matches the metadata artifact',
+    ));
+    this.prop = options.prop;
+    this.column = options.column;
+    this.relation = options.relation;
   }
 }
 
@@ -234,20 +353,18 @@ export class UniqueViolationError extends DatabaseError {
   /** `props` is the model's primary key. */
   readonly primaryKey: boolean;
   constructor(
-    message: string,
-    info: DatabaseErrorInfo,
-    fields: {
-      columns: readonly string[];
-      props: readonly string[];
-      group: string | undefined;
-      primaryKey: boolean;
-    },
+    options: DatabaseErrorOptions & {
+      columns?: readonly string[];
+      props?: readonly string[];
+      group?: string;
+      primaryKey?: boolean;
+    } = {},
   ) {
-    super(message, info);
-    this.columns = fields.columns;
-    this.props = fields.props;
-    this.group = fields.group;
-    this.primaryKey = fields.primaryKey;
+    super(coded(options, '23505', 'a unique constraint was violated'));
+    this.columns = options.columns ?? [];
+    this.props = options.props ?? [];
+    this.group = options.group;
+    this.primaryKey = options.primaryKey ?? false;
   }
 }
 
@@ -263,20 +380,24 @@ export class ForeignKeyError extends DatabaseError {
    * `referenced`: a delete or key update left child rows behind. */
   readonly kind: 'missing' | 'referenced';
   constructor(
-    message: string,
-    info: DatabaseErrorInfo,
-    fields: {
-      columns: readonly string[];
-      props: readonly string[];
-      relation: string | undefined;
+    options: DatabaseErrorOptions & {
       kind: 'missing' | 'referenced';
+      columns?: readonly string[];
+      props?: readonly string[];
+      relation?: string;
     },
   ) {
-    super(message, info);
-    this.columns = fields.columns;
-    this.props = fields.props;
-    this.relation = fields.relation;
-    this.kind = fields.kind;
+    super(coded(
+      options,
+      '23503',
+      options.kind === 'missing'
+        ? 'a foreign key references a row that does not exist'
+        : 'the row is still referenced',
+    ));
+    this.columns = options.columns ?? [];
+    this.props = options.props ?? [];
+    this.relation = options.relation;
+    this.kind = options.kind;
   }
 }
 
@@ -286,25 +407,28 @@ export class NotNullViolationError extends DatabaseError {
   readonly column: string | undefined;
   readonly prop: string | undefined;
   constructor(
-    message: string,
-    info: DatabaseErrorInfo,
-    column: string | undefined,
-    prop: string | undefined,
+    options: DatabaseErrorOptions & { column?: string; prop?: string } = {},
   ) {
-    super(message, info);
-    this.column = column;
-    this.prop = prop;
+    super(coded(options, '23502', 'a column must not be null'));
+    this.column = options.column;
+    this.prop = options.prop;
   }
 }
 
 /** SQLSTATE 23514. */
 export class CheckViolationError extends DatabaseError {
   override name = 'CheckViolationError';
+  constructor(options: DatabaseErrorOptions = {}) {
+    super(coded(options, '23514', 'a check constraint was violated'));
+  }
 }
 
 /** SQLSTATE 23P01. */
 export class ExclusionViolationError extends DatabaseError {
   override name = 'ExclusionViolationError';
+  constructor(options: DatabaseErrorOptions = {}) {
+    super(coded(options, '23P01', 'an exclusion constraint was violated'));
+  }
 }
 
 /** SQLSTATE 40001 (serialization failure) or 40P01 (deadlock detected):
@@ -312,6 +436,13 @@ export class ExclusionViolationError extends DatabaseError {
 export class ConcurrencyError extends DatabaseError {
   override name = 'ConcurrencyError';
   readonly retryable = true;
+  constructor(options: DatabaseErrorOptions = {}) {
+    super(coded(
+      options,
+      '40001',
+      'transaction failed on a concurrent write — retry the transaction',
+    ));
+  }
 }
 
 /** SQLSTATE 57014: the server stopped the statement — a `statementTimeout`
@@ -322,6 +453,9 @@ export class ConcurrencyError extends DatabaseError {
  * (specs/cancellation.md). */
 export class QueryCancelledError extends DatabaseError {
   override name = 'QueryCancelledError';
+  constructor(options: DatabaseErrorOptions = {}) {
+    super(coded(options, '57014', 'the server cancelled the statement'));
+  }
 }
 
 /** SQLSTATE 55P03: a lock wait gave up — `lockTimeout` expiring, or a
@@ -329,6 +463,9 @@ export class QueryCancelledError extends DatabaseError {
  * held), but the obvious second member of a `retry` predicate. */
 export class LockTimeoutError extends DatabaseError {
   override name = 'LockTimeoutError';
+  constructor(options: DatabaseErrorOptions = {}) {
+    super(coded(options, '55P03', 'could not acquire a lock'));
+  }
 }
 
 /** SQLSTATE 25006: the server refused a write because it is read-only — a
@@ -337,6 +474,11 @@ export class LockTimeoutError extends DatabaseError {
  * since a write compiles to a CTE chain under one (B150). */
 export class ReadOnlyError extends DatabaseError {
   override name = 'ReadOnlyError';
+  constructor(options: DatabaseErrorOptions = {}) {
+    super(
+      coded(options, '25006', 'the server refused a write — it is read-only'),
+    );
+  }
 }
 
 /** SQLSTATE 25P02 (B224): a statement inside a transaction that an earlier
@@ -347,6 +489,13 @@ export class ReadOnlyError extends DatabaseError {
  * neither. */
 export class TransactionAbortedError extends DatabaseError {
   override name = 'TransactionAbortedError';
+  constructor(options: DatabaseErrorOptions = {}) {
+    super(coded(
+      options,
+      '25P02',
+      'the transaction was already aborted by an earlier statement',
+    ));
+  }
 }
 
 /** SQLSTATE 55000 on a materialized view created `WITH NO DATA` and never
@@ -355,15 +504,24 @@ export class TransactionAbortedError extends DatabaseError {
  * through. */
 export class ViewNotPopulatedError extends DatabaseError {
   override name = 'ViewNotPopulatedError';
+  constructor(options: DatabaseErrorOptions = {}) {
+    super(coded(options, '55000', 'the materialized view was never refreshed'));
+  }
 }
 
 /** SQLSTATE class 22 — a value Postgres rejected (too long, out of range,
  * malformed). */
 export class DataError extends DatabaseError {
   override name = 'DataError';
+  constructor(options: DatabaseErrorOptions = {}) {
+    super(coded(options, '22000', 'Postgres rejected a value'));
+  }
 }
 
 // ---------------------- mapping ----------------------
+
+/** What the mapping knows of every driver error it maps. */
+type DatabaseErrorInfo = DatabaseErrorOptions & { code: string; cause: Error };
 
 /** The driver's PostgresError, structurally: the fields the server sent. */
 interface Wire {
@@ -442,11 +600,13 @@ function schemaDrift(
     const declares = model === undefined
       ? ''
       : ` (the metadata artifact declares model ${model.key} on it)`;
-    return new SchemaDriftError(
-      `cosmo: the database has no relation "${relation}"${declares} — ${DRIFT_HINT}`,
-      { ...info, model: model?.key },
-      { relation },
-    );
+    return new SchemaDriftError({
+      ...info,
+      message:
+        `cosmo: the database has no relation "${relation}"${declares} — ${DRIFT_HINT}`,
+      model: model?.key,
+      relation,
+    });
   }
   const match = MISSING_COLUMN.exec(wire.message);
   if (match === null) return wire;
@@ -457,11 +617,15 @@ function schemaDrift(
     ? ''
     : ` (the metadata artifact declares ${names.join(', ')})`;
   const one = props.length === 1 ? props[0] : undefined;
-  return new SchemaDriftError(
-    `cosmo: the database has no column "${column}"${declares} — ${DRIFT_HINT}`,
-    { ...info, model: one?.model ?? info.model, table: match[3] ?? info.table },
-    { prop: one?.prop, column },
-  );
+  return new SchemaDriftError({
+    ...info,
+    message:
+      `cosmo: the database has no column "${column}"${declares} — ${DRIFT_HINT}`,
+    model: one?.model ?? info.model,
+    table: match[3] ?? info.table,
+    prop: one?.prop,
+    column,
+  });
 }
 
 const INVALID_ENUM = /^invalid input value for enum (.+): "(.*)"$/s;
@@ -489,11 +653,11 @@ function enumDrift(
       `"${meta.schema}".${name}`,
     ]);
     if (!spellings.includes(named)) continue;
-    return new SchemaDriftError(
-      `cosmo: the database's enum ${named} has no value "${label}", which the metadata artifact lists — ${DRIFT_HINT}`,
-      info,
-      {},
-    );
+    return new SchemaDriftError({
+      ...info,
+      message:
+        `cosmo: the database's enum ${named} has no value "${label}", which the metadata artifact lists — ${DRIFT_HINT}`,
+    });
   }
   return undefined;
 }
@@ -555,12 +719,14 @@ function notPopulated(
   const fix = model === undefined
     ? '`REFRESH MATERIALIZED VIEW` it'
     : `\`await client.${model.key}.$refresh()\``;
-  return new ViewNotPopulatedError(
-    `cosmo: materialized view "${view}"${
+  return new ViewNotPopulatedError({
+    ...info,
+    message: `cosmo: materialized view "${view}"${
       model === undefined ? '' : ` (model ${model.key})`
     } has never been refreshed, so it has no rows to read — ${fix} first (SQLSTATE 55000)`,
-    { ...info, model: model?.key, table: view },
-  );
+    model: model?.key,
+    table: view,
+  });
 }
 
 /** Map a driver error to its cosmo class, or return it unchanged: anything
@@ -579,10 +745,12 @@ export function mapError(
     // the protocol's limit, not a failure in the database. The usual source
     // is a long `OR` of equalities (a sync job's `ids.map((id) => ({ id }))`),
     // which one `in` binds as a single array parameter (B136).
-    return new CosmoError(
-      `cosmo: the statement binds more than 65,534 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array`,
-      { cause: error },
-    );
+    return new CosmoError({
+      reason: 'limit',
+      message:
+        `cosmo: the statement binds more than 65,534 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array`,
+      cause: error,
+    });
   }
   if (
     typeof error !== 'object' || error === null ||
@@ -639,7 +807,9 @@ export function mapError(
         : `cosmo: ${names} must be unique${
           (props.length > 0 ? props : columns).length > 1 ? ' together' : ''
         } ${constraint}`;
-      return new UniqueViolationError(message, info, {
+      return new UniqueViolationError({
+        ...info,
+        message,
         columns,
         props,
         group,
@@ -691,7 +861,9 @@ export function mapError(
         message =
           `cosmo: the row is still referenced by ${owner} ${constraint}`;
       }
-      return new ForeignKeyError(message, info, {
+      return new ForeignKeyError({
+        ...info,
+        message,
         columns,
         props,
         relation,
@@ -706,60 +878,64 @@ export function mapError(
       const name = column === undefined
         ? label(model, table)
         : `${label(model, table)}.${prop ?? column}`;
-      return new NotNullViolationError(
-        `cosmo: ${name} must not be null`,
-        info,
+      return new NotNullViolationError({
+        ...info,
+        message: `cosmo: ${name} must not be null`,
         column,
         prop,
-      );
+      });
     }
     case '23514':
-      return new CheckViolationError(
-        `cosmo: check constraint ${
+      return new CheckViolationError({
+        ...info,
+        message: `cosmo: check constraint ${
           JSON.stringify(wire.constraint_name ?? '?')
         } violated on ${label(model, table)}`,
-        info,
-      );
+      });
     case '23P01':
-      return new ExclusionViolationError(
-        `cosmo: exclusion constraint ${
+      return new ExclusionViolationError({
+        ...info,
+        message: `cosmo: exclusion constraint ${
           JSON.stringify(wire.constraint_name ?? '?')
         } violated on ${label(model, table)}`,
-        info,
-      );
+      });
     case '57014':
-      return new QueryCancelledError(
-        `cosmo: the server cancelled the statement — ${wire.message} (SQLSTATE 57014)`,
-        info,
-      );
+      return new QueryCancelledError({
+        ...info,
+        message:
+          `cosmo: the server cancelled the statement — ${wire.message} (SQLSTATE 57014)`,
+      });
     case '25006':
-      return new ReadOnlyError(
-        'cosmo: the server refused a write — it is read-only (a standby, or `default_transaction_read_only`) (SQLSTATE 25006)',
-        info,
-      );
+      return new ReadOnlyError({
+        ...info,
+        message:
+          'cosmo: the server refused a write — it is read-only (a standby, or `default_transaction_read_only`) (SQLSTATE 25006)',
+      });
     case '55P03':
-      return new LockTimeoutError(
-        `cosmo: could not acquire a lock — ${wire.message} (SQLSTATE 55P03)`,
-        info,
-      );
+      return new LockTimeoutError({
+        ...info,
+        message:
+          `cosmo: could not acquire a lock — ${wire.message} (SQLSTATE 55P03)`,
+      });
     case '40001':
     case '40P01':
-      return new ConcurrencyError(
-        `cosmo: transaction failed on a concurrent write (${
+      return new ConcurrencyError({
+        ...info,
+        message: `cosmo: transaction failed on a concurrent write (${
           code === '40001' ? 'serialization failure' : 'deadlock detected'
         }) — retry the transaction`,
-        info,
-      );
+      });
     default:
       if (code === '22P02') {
         const drift = enumDrift(schema, wire, info);
         if (drift !== undefined) return drift;
       }
       if (code.startsWith('22')) {
-        return new DataError(
-          `cosmo: invalid data for Postgres — ${wire.message} (SQLSTATE ${code})`,
-          info,
-        );
+        return new DataError({
+          ...info,
+          message:
+            `cosmo: invalid data for Postgres — ${wire.message} (SQLSTATE ${code})`,
+        });
       }
       return error;
   }

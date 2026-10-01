@@ -8,11 +8,13 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, relative, resolve } from 'node:path';
 import type { CosmoMetadata } from '../types/metadata.ts';
 import { parseCache, type PullCache } from './cache.ts';
-import { CliError } from './config.ts';
+import { CliError, UsageError } from './config.ts';
 import { extractModels } from './extract.ts';
 import { renderClassesModule } from './classes.ts';
 import { ENTRY_IMPORTS, renderImport } from './emit.ts';
 import { renderJson } from './json.ts';
+import { ARTIFACT_FORMAT } from '../client/schema.ts';
+import { VERSION } from '../version.ts';
 import { cachePathFor } from './pull.ts';
 import { camelCase, entryNames } from './naming.ts';
 
@@ -39,7 +41,7 @@ export interface GenerateOptions {
 
 export function generate(options: GenerateOptions): number {
   if (options.basePath === undefined) {
-    throw new CliError(
+    throw new UsageError(
       'cosmo: generate needs the base path to find the introspection cache ' +
         '(pass --base or set models.base in cosmo.json)',
     );
@@ -50,7 +52,7 @@ export function generate(options: GenerateOptions): number {
 
   const cache = loadCache(options.basePath);
   if (!existsSync(entryPath)) {
-    throw new CliError(`cosmo: entry file not found: ${entryPath}`);
+    throw new UsageError(`cosmo: entry file not found: ${entryPath}`);
   }
   const { models, enums, docs, unregistered } = extractModels(
     entryPath,
@@ -60,7 +62,8 @@ export function generate(options: GenerateOptions): number {
   reportUnregistered(unregistered, cache, options.warn);
   const sourceHash = hashMetadata(models, enums);
   const metadata: CosmoMetadata = {
-    version: 1,
+    version: ARTIFACT_FORMAT as CosmoMetadata['version'],
+    generatedBy: VERSION,
     sourceHash,
     // Omitted rather than defaulted: an artifact that spells 'cosmo' would
     // claim a name the project never chose, and `--check` would call every
@@ -78,7 +81,7 @@ export function generate(options: GenerateOptions): number {
 
   if (options.metadataPath === undefined) {
     if (options.check) {
-      throw new CliError(
+      throw new UsageError(
         'cosmo: --check needs a metadata path (pass --metadata or set ' +
           'metadata in cosmo.json)',
       );
@@ -115,7 +118,7 @@ export function generate(options: GenerateOptions): number {
   if (options.check) {
     for (const [path, text, shown] of outputs) {
       const current = readCurrent(path);
-      if (current === text) continue;
+      if (current === text || sameButWriter(current, text)) continue;
       // A file that is not there is missing, not stale (B137).
       options.log(
         current === undefined
@@ -207,14 +210,14 @@ function refuseBadOutputs(
   for (const [flag, given] of outputs) {
     const path = resolve(given);
     if (path === entryPath || path === basePath) {
-      throw new CliError(
+      throw new UsageError(
         `cosmo generate: ${flag} ${given} is the ` +
           `${path === entryPath ? 'entry' : 'base'} file — generate would ` +
           'overwrite the models it reads (specs/cli.md)',
       );
     }
     if (!/\.[cm]?ts$/.test(path)) {
-      throw new CliError(
+      throw new UsageError(
         `cosmo generate: ${flag} ${given} is not a TypeScript module — both ` +
           'outputs are `.ts`, and the artifact writes its data beside its ' +
           'module as `.json` (specs/cli.md)',
@@ -224,7 +227,7 @@ function refuseBadOutputs(
   if (
     outputs.length === 2 && resolve(outputs[0][1]) === resolve(outputs[1][1])
   ) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo generate: --metadata and --classes are the same file ` +
         `(${options.metadataPath}) — the second write would erase the first`,
     );
@@ -238,11 +241,22 @@ function refuseBadOutputs(
     data !== undefined &&
     [cachePathFor(basePath, false), cachePathFor(basePath, true)].includes(data)
   ) {
-    throw new CliError(
+    throw new UsageError(
       `cosmo generate: --metadata ${options.metadataPath} would write its ` +
         `data to ${data}, the introspection cache generate reads`,
     );
   }
+}
+
+/** The artifact's `generatedBy` line. It says who wrote the artifact, not
+ * what it records: `--check` under a newer cosmo that writes the same format
+ * finds the artifact current, so a dependency bump alone does not fail CI
+ * (B226). A format change moves `version`, which is compared. */
+const GENERATED_BY = /^ {2}"generatedBy": "[^"\n]*",$/m;
+
+function sameButWriter(current: string | undefined, text: string): boolean {
+  return current !== undefined &&
+    current.replace(GENERATED_BY, '') === text.replace(GENERATED_BY, '');
 }
 
 function readCurrent(path: string): string | undefined {
