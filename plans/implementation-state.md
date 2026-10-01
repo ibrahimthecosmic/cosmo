@@ -21,33 +21,37 @@ complete and pinned by `tests/type-tests.ts`). Since then the work has been the
 backlog: feature items through B103, then assessment rounds (B104–B204), each
 filing its findings as one backlog section and building them in one pass. The
 tenth round (a schema over time, porting from Prisma, contention, one option
-across every verb; B208–B224) is built and merged, unreleased. The eleventh
-round (the 1.0 surface, the consumer's compiler; B225–B232) is filed and waits
-for the user's decisions.
+across every verb; B208–B224) and the eleventh (the 1.0 surface, the consumer's
+compiler; B225–B232) are built and merged, unreleased. The backlog is empty.
+`docs/compatibility.md` is the draft of what 1.0 promises, held by
+`tests/unit/surface_test.ts`.
 
 - **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
   `CHANGELOG.md` is the record.
 - **Unreleased on `main`:** B206 and B207 (two test timing assumptions), and the
-  tenth round, B208–B224, toward **v0.15.0** (B210, B213 and B218 change
-  behaviour; `CHANGELOG.md` carries their upgrading notes). It needs driver fork
+  tenth and eleventh rounds, B208–B232, toward **v0.15.0** (B210, B213, B218,
+  B226, B230 and B231 change behaviour; `CHANGELOG.md` carries their upgrading
+  notes, and every artifact needs one `cosmo generate`). It needs driver fork
   v3.8.10, which is pushed and tagged.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
-  13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client.
+  13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9
+  through 7.x with `strictNullChecks` (`tests/consumer/`, its own CI job).
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
 
 ## In flight
 
-Nothing on a branch. The tenth round is merged into the local `main` and **not
-pushed**: the user reviews it and pushes.
+Nothing on a branch. The tenth and eleventh rounds are merged into the local
+`main` and **not pushed**: the user reviews them and pushes.
 
 ## Next
 
 Push `main`, then cut v0.15.0 (below; run `pg-matrix` first). The round's probes
 stay in `probe/round10/` with scratch databases
 `cosmo_probe_r10_{evo,sq,prisma}` until the push, as the repro for its
-measurements. Drop both after that. Then the eleventh round: decide B225–B232
-(each entry names the contract question), build them in one pass. Its probes are
-`probe/round11/` and `cosmo_probe_r11_{blog,art}`, kept until it lands.
+measurements. Drop both after that (round 11's were dropped when it landed).
+Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
+user's behalf (a support window narrows only in a major). An empty backlog is
+refilled by an assessment round.
 
 ## Cutting a release
 
@@ -57,7 +61,9 @@ measurements. Drop both after that. Then the eleventh round: decide B225–B232
    on its own for tags, a weekly cron and pushes touching version-sensitive
    files, so a batch can otherwise reach a tag never having run on 13–17.
 3. Move `CHANGELOG.md`'s `Unreleased` into the version (with an upgrading note
-   for anything breaking), bump `package.json#version`, commit, annotated tag,
+   for anything breaking), bump `package.json#version` and `src/version.ts`
+   (a unit test holds them equal; the artifacts' `generatedBy` need no
+   regenerate — `generate --check` does not compare it), commit, annotated tag,
    push both; CI must go green on the tag.
 4. Re-pin `examples/blog` to the tag in the **next** commit — pnpm resolves the
    ref from the remote, so the pin cannot ride the release commit.

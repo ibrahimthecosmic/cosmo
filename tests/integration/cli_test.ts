@@ -4,6 +4,8 @@
 import { denoExecutable, isDeno, spawnCapture, test } from '../runtime.ts';
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
+import { ARTIFACT_FORMAT } from '../../src/client/schema.ts';
+import { VERSION } from '../../src/version.ts';
 import { join } from 'node:path';
 import {
   assert,
@@ -232,7 +234,10 @@ test('cli: generate stdout mode (no --metadata)', async () => {
     assert(result.code === 0, `generate failed: ${result.err}\n${result.out}`);
     // Ad hoc, the artifact's data: the module that imports it means nothing
     // without the file beside it.
-    assertContains(result.out, '{\n  "version": 1,\n  "sourceHash": "');
+    assertContains(
+      result.out,
+      `{\n  "version": ${ARTIFACT_FORMAT},\n  "generatedBy": "${VERSION}",\n  "sourceHash": "`,
+    );
     assertContains(result.out, '"table": "gadgets",');
     rmSync(dir, { recursive: true });
   });
