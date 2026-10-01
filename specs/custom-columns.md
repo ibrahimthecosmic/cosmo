@@ -394,6 +394,17 @@ this registry and changes nothing below.
 
 ## Edge cases
 
+- **A Custom over a real column** (B214): a migration adds `users.avatar_url`
+  after the entry declared `avatarUrl: Custom<string>`. `string & CustomTag` is
+  assignable to the pulled `string`, so tsc takes the override; the resolver
+  would shadow the stored column on every read, and a NOT NULL column would fail
+  every create on a column cosmo refuses to write. `generate` refuses a Custom
+  or CustomSql property whose name the table has a column for, naming the column
+  and both ways out (drop the declaration and its resolver or expression, or
+  rename the custom column); `pull` prints the same line, read from the entry's
+  text, when it emits such a column (`src/cli/drift.ts`). A column with a
+  default is `Auto`, which tsc already rejects.
+
 - **Nullable custom columns** (`Nullable<Custom<number>>`): the value type keeps
   `| null` through `Unwrap`; selection still requires `NonNullable` at the tag
   check.

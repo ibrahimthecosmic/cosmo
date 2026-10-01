@@ -19,6 +19,7 @@ import {
 } from './execute.ts';
 import { compileThrough } from './cache.ts';
 import {
+  checkClaim,
   compileCreate,
   compileDelete,
   compileRestore,
@@ -35,8 +36,16 @@ export type StreamKind = 'create' | 'update' | 'delete' | 'restore';
  * emitted with its index (default, non-continueOnError mode). */
 class StreamAbort extends Error {}
 
-/** The matched-row identities for update/delete/restore streams, fetched
- * first inside the transaction, ordered by PK for deterministic emission. */
+/** The matched-row identities for update/delete/restore streams, picked
+ * first inside the stream's transaction — the claim form's own pick
+ * (specs/row-locking.md): `where`, then `orderBy` and `limit` when the
+ * query bounds it (primary-key order otherwise, for deterministic
+ * emission), always `for update` with the claim's wait policy. The lock is
+ * what makes the stream report exactly the rows it took: a row another
+ * writer moved out of `where` before the lock is re-checked and left out,
+ * and no later write can move a picked row until the stream commits
+ * (B208; before, the pick dropped `limit`, `orderBy` and `lock` and took
+ * no lock at all). */
 async function matchedKeys(
   core: ClientCore,
   sql: Sql,
@@ -45,19 +54,23 @@ async function matchedKeys(
   kind: StreamKind,
   signal: AbortSignal | undefined,
 ): Promise<Rec[]> {
+  checkClaim(query);
   const keyProps = model.meta.primaryKey;
   const select: Rec = {};
-  const orderBy: Rec = {};
+  const byKey: Rec = {};
   for (const prop of keyProps) {
     select[prop] = true;
-    orderBy[prop] = 'asc';
+    byKey[prop] = 'asc';
   }
+  const lock = (query.lock ?? {}) as Rec;
   const find: Rec = {
     select,
-    orderBy,
+    orderBy: query.orderBy ?? byKey,
+    pageSize: query.limit,
     where: query.where,
     withDeleted: query.withDeleted,
     onlyDeleted: kind === 'restore' ? true : query.onlyDeleted,
+    lock: { mode: 'update', skipLocked: lock.skipLocked, nowait: lock.nowait },
   };
   const compiled = compileThrough(
     core.cache,
@@ -157,12 +170,16 @@ export function runMutationStream(
     );
     // Reported under the bulk verb the caller invoked (specs/observability.md
     // edge cases).
+    // A picked row is locked, but this stream's own earlier rows can still
+    // remove it (a cascade, a trigger): one the write finds gone is skipped,
+    // not emitted, like a skipDuplicates conflict.
     const { row, images } = await executeSingular(
       core,
       { model: model.key, verb: `${kind}Many` },
       compiled,
       undefined,
       signal,
+      kind !== 'create',
     );
     selfWrite?.push(images);
     return row;

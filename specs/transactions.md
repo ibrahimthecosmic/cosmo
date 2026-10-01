@@ -33,7 +33,11 @@ Row locks inside a transaction (`lock` on `findOne` / `findMany`) are
   serializable-read-only-only constraint of `DEFERRABLE` enforced by the type.
 - Batch form: `$transaction([q1, q2, …], options?)` resolves a tuple typed
   element-wise (`[R1, R2, …]`), executed sequentially in one transaction,
-  all-or-nothing.
+  all-or-nothing. A `$execute` statement is a member too (B222): the driver's
+  pending query is lazy, so the batch re-issues it on the transaction's
+  connection in order (`query-promise.ts#adoptStatement`) and settles the
+  statement's own promise with that run; a dispatched one, a cursor,
+  `describe()` or a COPY stream is refused.
 - `QueryPromise<R>`: every Promise-returning `ModelClient` method returns this
   brand instead of bare `Promise<R>` — a thenable that dispatches on first
   `await`/`.then`, or when adopted by a batch `$transaction`. Awaiting works
@@ -149,9 +153,10 @@ export type TransactionOptions =
 // Callback form only — the batch and manual overloads take the options type
 // above, so a fresh literal carrying `retry` is a compile error there.
 export type RetryKnob = true | {
-  /** Total attempts including the first; integer ≥ 1, default 3. */
+  /** Total attempts including the first; integer ≥ 1, default 10. */
   attempts?: number;
-  /** Milliseconds before the nth retry (1-based); default 0. */
+  /** Milliseconds before the nth retry (1-based); default the full-jitter
+   * `random() · min(1000, 10 · 2^n)`. */
   delay?: number | ((attempt: number) => number);
   /** Which failures to retry; default: a ConcurrencyError, or a cached plan
    * a column's type change invalidated (`0A000`/`RevalidateCachedQuery`). */
@@ -171,13 +176,19 @@ overload.
 
 `retry: true` takes the defaults; the object form sets any of the three:
 
-- **`attempts`** — total attempts including the first, default 3. An integer ≥
-  1; `1` is a legal way to spell "no retry".
+- **`attempts`** — total attempts including the first, default 10 (B210; 3
+  before). An integer ≥ 1; `1` is a legal way to spell "no retry".
 - **`delay`** — milliseconds to wait before the *n*th retry (`delay(1)` runs
   before the first one), a number or a function of the attempt number. Default
-  0: by the time Postgres raises `40001` or `40P01`, the transaction this one
-  lost to has already ended, so there is nothing to wait for. `delay` is for
-  contended workloads that want backoff — `(n) => 2 ** n * 25`.
+  full-jitter exponential backoff, `random() · min(1000, 10 · 2^n)`
+  (`transaction.ts#jitteredDelay`), for both `retry: true` and an object form
+  that leaves `delay` out. The old default, 0, reasoned that the transaction
+  this one lost to has already ended — true of two transactions; N losers that
+  restart together collide again. Measured on one serializable hot spot (count,
+  20 ms of work, insert): three immediate attempts lost 16 of 20 at N=20 and 35
+  of 40 at N=40; ten immediate attempts half; five jittered attempts 8 of 20;
+  ten jittered attempts none at either N. `delay: () => 0` restores immediate
+  retries.
 - **`on(error, attempt)`** — the predicate, default: a `ConcurrencyError`
   (exactly the two SQLSTATEs `errors.md` marks `retryable`) **or a stale cached
   plan** — `0A000` raised by `RevalidateCachedQuery`, which is what Postgres
@@ -412,14 +423,37 @@ client.$transaction({ retry: true }); // …on the manual form too
 | `$refresh` & co.      | Stay plain `Promise`                                         | Commands, not queries: nothing to adopt into a batch; keeps the brand meaningful ("undispatched query").                                          |
 | Retry scope           | Callback form only, opt-in                                   | The only form with something to re-run. Opt-in because a retry is sound only when the callback is idempotent, which cosmo cannot know.            |
 | Retry default set     | `ConcurrencyError` (`40001` / `40P01`)                       | The two failures Postgres itself says to retry unchanged; `errors.md` already marks them `retryable`. Anything wider is the caller's `on`.        |
-| Retry default delay   | None                                                         | The loser of a serialization conflict or a deadlock is raised only once the winner has ended — there is nothing to wait for. Backoff is a knob.   |
-| `attempts` counting   | Total attempts, not extra ones                               | "3 attempts" needs no arithmetic to read, and `attempts: 1` spells "no retry" without a second flag.                                              |
+| Retry default delay   | Full-jitter exponential, 10 ms base, 1 s cap (B210)          | "Nothing to wait for" holds for two transactions; N losers restarting together collide again. Measured: no delay lost 16 of 20 at N=20.           |
+| `attempts` counting   | Total attempts, not extra ones; default 10                   | "3 attempts" needs no arithmetic to read, and `attempts: 1` spells "no retry" without a second flag.                                              |
 | Timeout units         | Milliseconds, integers                                       | Every cosmo knob is ms, and both GUCs already take a bare integer as ms. `'5s'` strings would need a parser and a validation story.               |
 | Timeout emission      | `SET LOCAL` after `BEGIN`                                    | `SET LOCAL` reverts at COMMIT, so a pooled connection cannot inherit the knob; interpolated, since `SET` takes no parameters (validated integer). |
 | Timeout scope         | `TransactionOptions`, not per query                          | Outside a transaction there is no window Postgres reverts on its own; a per-query `SET` would mutate pooled connection state — `signal` is that.  |
 | `signal` scope        | All three forms, every statement inside                      | The transaction is the unit a caller abandons; threading one signal into every query of a callback by hand is exactly the noise it removes.       |
 
 ## Edge cases
+
+- **The outer client inside a callback** (B213; `callback-scope.ts`): a callback
+  runs inside an `AsyncLocalStorage` context marked with its client (the
+  counters every scope of one client shares). While the mark is on, the client's
+  own scopes refuse with `CosmoError` — "`client.user.count()` inside a
+  `$transaction` callback runs outside the transaction and can deadlock the pool
+  — use the callback's `tx`": every model-client verb at the call (so no lazy
+  query, stream or live query is built), `client.$execute`, a nested
+  `client.$transaction` of any form, and `runStatement` for a query built
+  outside the callback and awaited inside. Such a statement cannot see the
+  transaction's writes and holds a second connection: at pool-size concurrency
+  every connection is held by a transaction waiting for another, forever
+  (`{"max":10,"busy":10,"waiting":10}` in the round-10 probe). The transaction's
+  own scopes pass; another client passes. The mark goes off when the callback
+  settles: a timer it started that fires after the commit inherits the context
+  but is not refused. A live query the callback's `tx` opens rides the client
+  scope, so it is built outside the mark (`AsyncLocalStorage#exit`) and its
+  refreshes, during the transaction or after it, are not the outer client inside
+  a callback. The context comes from
+  `process.getBuiltinModule('node:async_hooks')`
+  (`src/runtime/async-context.ts`) — Node, Deno, Bun, workerd under
+  `nodejs_compat`; without it nothing is refused. No acquire timeout: it would
+  treat the symptom.
 
 - **Dispatch-on-construction is gone**: building a query and never awaiting it
   now (by contract) never hits the database. Fire-and-forget

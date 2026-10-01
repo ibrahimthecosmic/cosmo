@@ -87,9 +87,25 @@ no config and no flags the defaults above apply against `$DATABASE_URL`.
   the pattern is an error naming the file. Other files in the directory (a
   README) are ignored.
 - **Directives** are `-- cosmo: <name>` comment lines in the leading comment
-  block, before the first statement. One directive exists:
-  `-- cosmo: no-transaction`. An unknown directive, or a directive after the
-  first statement, is an error.
+  block, before the first statement. Two exist: `-- cosmo: no-transaction`, and
+  `-- cosmo: squashes <first> .. <last>` (B216). An unknown directive, or a
+  directive after the first statement, is an error.
+- **A squash file** stands for the files `first` through `last` (by name,
+  inclusive, `.sql` optional), which were deleted when it was written. On a
+  ledger holding both ends it is recorded as applied with no SQL run, and the
+  range's rows are deleted in the same transaction, so they stop warning as
+  `missing`; on a ledger holding none of the range it applies as any file; on a
+  ledger holding part of it the run stops before anything, naming the end it
+  lacks ("deploy the files up to the squash first"). It is never `out-of-order`.
+  It may not sort inside its range, and a file of its range still on disk is
+  refused. Rows in the range of a squash file on disk are not `missing`. When
+  every applied row is `missing`, the `out-of-order` error suggests the
+  directive instead of `--allow-out-of-order`. No `migrate forget`: the squash
+  retires its rows.
+- **pg_dump's `\restrict` / `\unrestrict` lines** (every pg_dump since the
+  August 2025 minors) are skipped by the splitter: psql-only guards with no SQL
+  effect, so a dump is a migration file as written (B216). Any other psql
+  meta-command is refused.
 - **Checksum**: sha256 over the file's bytes with `\r\n` normalized to `\n`
   (git's autocrlf must not flip a checksum), hex-encoded.
 
@@ -243,24 +259,30 @@ for its own statements.
    the second applies nothing the first did.
 8. After the files, on every run that got through them (not `--dry-run`, not
    `--repair`), whether or not a file applied: when the project names a
-   publication (`cosmo.json#publication` or `--publication`), reconcile it
-   exactly as `cosmo subscription-setup` would, with the artifact the apps still
-   run on. A table a migration dropped and recreated has left a table-list
-   publication, and a running client's subscriptions on it would otherwise stay
-   silent (`subscriptions.md` edge cases). The reconcile is a database step, not
-   a pull step (B177): it runs first, regardless of `--no-pull` and of
-   `models.base`, so a re-run repairs what a run that died after its files (a
-   failed pull, a SIGKILL) left behind — "nothing to apply" no longer means
-   nothing is done. A missing artifact is the one line B137 prints; a failure is
-   printed and does not change the exit code. Then, after ≥ 1 file applied and
-   unless `--no-pull`: run `pull` exactly as `cosmo pull` would with the same
-   config (scaffold included), then evaluate `generate --check` and print its
-   verdict. When `cosmo.json#subscription.tenantKey` is set and a table still
-   lacks the identity `subscription-setup --tenant-key` provisions (a fresh
-   database, or a migration that added a tenant-scoped table), the check is
-   skipped instead: `pull` could not see the `(pk…, key)` unique that index
-   adds, so the verdict would send the developer to `generate` and bake the gap
-   into the artifact. The line names those tables and the order that closes it —
+   publication (`cosmo.json#publication` or `--publication`), reconcile it as
+   `cosmo subscription-setup` would, with the artifact the apps still run on —
+   **adding only** (B221). That artifact is from before the migration: a table
+   the migration renamed reads as missing, and the renamed one as covered by no
+   model, while Postgres kept it published (membership follows the OID).
+   Dropping it was the reconcile making things worse. A table it skips as
+   missing gets "run `cosmo subscription-setup` after `cosmo generate`", which
+   reconciles both ways against the current artifact. A table a migration
+   dropped and recreated has left a table-list publication, and a running
+   client's subscriptions on it would otherwise stay silent (`subscriptions.md`
+   edge cases). The reconcile is a database step, not a pull step (B177): it
+   runs first, regardless of `--no-pull` and of `models.base`, so a re-run
+   repairs what a run that died after its files (a failed pull, a SIGKILL) left
+   behind — "nothing to apply" no longer means nothing is done. A missing
+   artifact is the one line B137 prints; a failure is printed and does not
+   change the exit code. Then, after ≥ 1 file applied and unless `--no-pull`:
+   run `pull` exactly as `cosmo pull` would with the same config (scaffold
+   included), then evaluate `generate --check` and print its verdict. When
+   `cosmo.json#subscription.tenantKey` is set and a table still lacks the
+   identity `subscription-setup --tenant-key` provisions (a fresh database, or a
+   migration that added a tenant-scoped table), the check is skipped instead:
+   `pull` could not see the `(pk…, key)` unique that index adds, so the verdict
+   would send the developer to `generate` and bake the gap into the artifact.
+   The line names those tables and the order that closes it —
    `subscription-setup`, then `pull` and `generate` (backlog B86). Migrate does
    not provision them itself: that creates indexes and changes replica
    identities, the operator step `subscription-setup` owns. **Exit 0 regardless

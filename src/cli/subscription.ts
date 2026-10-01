@@ -47,6 +47,12 @@ export interface SubscriptionSetupOptions {
   /** SIGINT / SIGTERM cancel the statement in flight (B179): the CLI's
    * behaviour. The programmatic API leaves its host's signals alone. */
   signals?: boolean;
+  /** `migrate`'s reconcile (B221): add what the models need, never drop.
+   * It runs against the artifact from before the migration, so a table the
+   * migration renamed reads as one no model covers — and Postgres had kept
+   * it published, the rename following the oid. Dropping is this command's
+   * job, run against a current artifact. */
+  addOnly?: boolean;
 }
 
 /** One reserved connection holds the publication's advisory lock for the
@@ -268,7 +274,7 @@ async function reconcilePublication(
     log(`cosmo subscription-setup: ${qualified(table)} → added`);
     changes++;
   }
-  for (const table of published) {
+  for (const table of options.addOnly === true ? [] : published) {
     if (want.has(refKey(table))) continue;
     await guard.run(
       sql`ALTER PUBLICATION ${ident(sql, publication)} DROP TABLE ${
@@ -377,9 +383,13 @@ async function modelTables(
   const found = wanted.filter((ref) => {
     if (exists.has(refKey(ref))) return true;
     options.log(
-      `cosmo subscription-setup: ${
-        qualified(ref)
-      }: skipped — not in the database (metadata ahead of the schema?)`,
+      options.addOnly === true
+        ? `cosmo subscription-setup: ${
+          qualified(ref)
+        }: skipped — not in the database (renamed or dropped?); run \`cosmo subscription-setup\` after \`cosmo generate\``
+        : `cosmo subscription-setup: ${
+          qualified(ref)
+        }: skipped — not in the database (metadata ahead of the schema?)`,
     );
     return false;
   });

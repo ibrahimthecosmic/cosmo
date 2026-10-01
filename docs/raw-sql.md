@@ -165,13 +165,14 @@ await client.author.findMany({
 
 Cursor pagination cannot use a raw order key: the keyset needs to read the
 anchor row's value for every order expression, and a raw expression has none the
-compiler can read back. It is rejected where you write it:
+compiler can read back. The call is rejected (the error says `cursor` is not
+allowed, since no cursor query matches the `orderBy`):
 
 ```ts
+// @ts-expect-error cursor pagination orders by real columns only
 await client.post.findMany({
   cursor: { id: 10 },
   take: 10,
-  // @ts-expect-error cursor pagination orders by real columns only
   orderBy: { $sql: { expr: (col, sql) => sql`random()`, dir: 'asc' } },
 });
 ```

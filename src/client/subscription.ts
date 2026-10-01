@@ -13,6 +13,7 @@
 // the listeners' declared arity — a `(...args)` listener got none once a
 // second joined, and workerd refuses `eval` outright.
 import { EventEmitter } from 'tseep/lib/ee-safe.js';
+import { outsideCallback } from './callback-scope.ts';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import { type ClientCore, ctxFor, type Op, runStatement } from './execute.ts';
@@ -1484,18 +1485,23 @@ export function createSubscription(
   query: Rec,
   kind: 'findOne' | 'findMany' | 'count' | 'aggregate' | 'groupBy',
 ): unknown {
-  switch (kind) {
-    case 'findOne':
-      return new FindOneLive(live, model, query).start();
-    case 'count':
-      return new CountLive(live, model, query).start();
-    case 'aggregate':
-      return new AggregateLive(live, model, query).start();
-    case 'groupBy':
-      return new GroupByLive(live, model, query).start();
-    default:
-      return query.cursor !== undefined
-        ? new CursorLive(live, model, query).start()
-        : new ListLive(live, model, query).start();
-  }
+  // A live query rides the client scope, even one a `$transaction`
+  // callback's `tx` opens: its refreshes run outside the callback's mark
+  // (B213), or each would be refused as the outer client inside it.
+  return outsideCallback(() => {
+    switch (kind) {
+      case 'findOne':
+        return new FindOneLive(live, model, query).start();
+      case 'count':
+        return new CountLive(live, model, query).start();
+      case 'aggregate':
+        return new AggregateLive(live, model, query).start();
+      case 'groupBy':
+        return new GroupByLive(live, model, query).start();
+      default:
+        return query.cursor !== undefined
+          ? new CursorLive(live, model, query).start()
+          : new ListLive(live, model, query).start();
+    }
+  });
 }

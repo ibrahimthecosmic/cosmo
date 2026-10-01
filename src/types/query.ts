@@ -146,13 +146,26 @@ export type OffsetFindManyQuery<
   Lang extends string = string,
   HasI18n extends boolean = false,
   S extends RefScope = TopScope<Model>,
+> = OffsetPaging<Model, Lang, HasI18n, S> & {
+  // Prisma's offset spelling (B223): `take` / `skip` without a `cursor`. A
+  // `never` here sent an include arm's error nowhere useful; a brand lands it
+  // on `take` and says what to write. Written out rather than aliased, so the
+  // error spells the message.
+  take?: { 'take needs a cursor; offset pages are page / pageSize': never };
+  skip?: { 'skip needs a cursor; offset pages are page / pageSize': never };
+};
+
+/** The offset mode without its answer to `take` / `skip`. */
+type OffsetPaging<
+  Model,
+  Lang extends string,
+  HasI18n extends boolean,
+  S extends RefScope,
 > = FindOneQuery<Model, Lang, HasI18n, S> & StreamMode & {
   page?: number;
   pageSize?: number;
   distinct?: DistinctKey<Model>[];
   cursor?: never;
-  take?: never;
-  skip?: never;
 };
 
 export type CursorFindManyQuery<
@@ -187,6 +200,33 @@ export type FindManyQuery<
 > =
   | OffsetFindManyQuery<Model, Lang, HasI18n>
   | CursorFindManyQuery<Model, Lang, HasI18n>;
+
+// What the client's `findMany` admits before it checks (B223): the two modes,
+// the offset one admitting Prisma's `take` / `skip` so the query still matches
+// an arm — then `CursorlessPaging` refuses them, its error on `take` itself. Against the two arms alone, the failed match reported the
+// literal's first key instead (`where` "is not assignable to undefined").
+export type FindManyArgs<
+  Model,
+  Lang extends string = string,
+  HasI18n extends boolean = false,
+> =
+  | (
+    & OffsetPaging<Model, Lang, HasI18n, TopScope<Model>>
+    & { take?: unknown; skip?: unknown }
+  )
+  | CursorFindManyQuery<Model, Lang, HasI18n>;
+
+/** `take` / `skip` without a `cursor` (B223), refused on the key. */
+export type CursorlessPaging<Q> = Q extends { cursor: object } ? unknown
+  : Q extends { take: unknown } | { skip: unknown } ? {
+      take?: {
+        'take needs a cursor; offset pages are page / pageSize': never;
+      };
+      skip?: {
+        'skip needs a cursor; offset pages are page / pageSize': never;
+      };
+    }
+  : unknown;
 
 // A raw row source (specs/raw-sql.md): the caller's SELECT becomes the root
 // FROM; everything else compiles as in findMany. No `subscribe` (a source

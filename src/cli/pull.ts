@@ -26,6 +26,7 @@ import {
   renderEntryAppendix,
   renderEntryScaffold,
 } from './emit.ts';
+import { customShadows, keepClause, vanished } from './drift.ts';
 import { entryNames } from './naming.ts';
 
 export interface PullOptions {
@@ -42,6 +43,8 @@ export interface PullOptions {
   /** Table names that never become models — the migrations ledger
    * (specs/migrations.md "Ledger"). Matched in every schema. */
   exclude: string[];
+  /** `pull.exclude` (B220): `name` or `schema.name`, `*` globs. */
+  excludePatterns: string[];
   importSource: string;
   log: (line: string) => void;
   warn: (line: string) => void;
@@ -72,9 +75,25 @@ export async function pull(options: PullOptions): Promise<void> {
       }
     }
     checkSchemas(options.schemas, schemas);
+    const configured = options.excludePatterns.map(globOf);
+    const inSchemas = (schema: string) =>
+      options.schemas.length === 0 || options.schemas.includes(schema);
     const wanted = (schema: string, name: string) =>
-      (options.schemas.length === 0 || options.schemas.includes(schema)) &&
-      !options.exclude.includes(name);
+      inSchemas(schema) && !options.exclude.includes(name) &&
+      !configured.some((glob) => glob(schema, name)) &&
+      !otherLedger(schema, name);
+    // Other tools' ledgers are skipped out loud: a table someone might have
+    // meant to model, and the line says how to keep a table out on purpose.
+    for (const table of allTables) {
+      if (
+        !inSchemas(table.schema) || options.exclude.includes(table.name) ||
+        configured.some((glob) => glob(table.schema, table.name)) ||
+        !otherLedger(table.schema, table.name)
+      ) continue;
+      options.warn(
+        `cosmo pull: skipped ${table.schema}.${table.name} — another tool's migration ledger (pull.exclude in cosmo.json keeps out more)`,
+      );
+    }
     const tables = allTables.filter((table) =>
       wanted(table.schema, table.name)
     );
@@ -134,13 +153,31 @@ export async function pull(options: PullOptions): Promise<void> {
       entryImportPath = options.basePath;
       cachePath = options.basePath.replace(/\.ts$/, '.meta.json');
     }
-    reportRenames(cachePath, emitted.cache, options.warn);
+    const entryText = options.entryPath !== undefined &&
+        existsSync(options.entryPath)
+      ? readFileSync(options.entryPath, 'utf8')
+      : undefined;
+    reportChanges(
+      cachePath,
+      emitted.cache,
+      emitted.base,
+      entryText,
+      options.warn,
+    );
     writeFileSync(cachePath, renderCache(emitted.cache));
     options.log(
       `cosmo pull: ${emitted.models.length} models, ` +
         `${Object.keys(emitted.cache.enums).length} enums → ` +
         `${options.split ? dirname(entryImportPath) : options.basePath}`,
     );
+
+    // A Custom the entry declares over a column the table now has (B214);
+    // `generate` refuses it, and this says so at the pull that found it.
+    if (entryText !== undefined) {
+      for (const line of customShadows(entryText, emitted.cache)) {
+        options.warn(line);
+      }
+    }
 
     if (options.entryPath === undefined || !options.scaffold) return;
     // i18n shadow tables (`<parent>_i18n`, specs/i18n.md) are not client
@@ -170,14 +207,14 @@ export async function pull(options: PullOptions): Promise<void> {
       options.log(`cosmo pull: scaffolded entry file → ${options.entryPath}`);
       return;
     }
-    const entryText = readFileSync(options.entryPath, 'utf8');
+    const current = readFileSync(options.entryPath, 'utf8');
     const missing = scaffoldModels.filter((name) =>
-      !new RegExp(`extends\\s+${name}Base\\b`).test(entryText)
+      !new RegExp(`extends\\s+${name}Base\\b`).test(current)
     );
     if (missing.length === 0) return;
     writeFileSync(
       options.entryPath,
-      entryText +
+      current +
         renderEntryAppendix(missing, emitted.kinds, importFrom, names),
     );
     options.log(
@@ -237,12 +274,16 @@ function checkSchemas(
   }
 }
 
-/** Name each relation the previous pull emitted under another property. A
- * previous cache that cannot be read (absent, from a newer cosmo, edited by
- * hand) has nothing to compare, and pull goes on without the note. */
-function reportRenames(
+/** What changed since the previous pull, against its cache: each relation
+ * now emitted under another property, and the tables and columns that are
+ * gone (B219). A previous cache that cannot be read (absent, from a newer
+ * cosmo, edited by hand) has nothing to compare, and pull goes on without
+ * the notes. */
+function reportChanges(
   cachePath: string,
   next: PullCache,
+  baseText: string,
+  entryText: string | undefined,
   warn: (line: string) => void,
 ): void {
   let previous: PullCache;
@@ -259,9 +300,12 @@ function reportRenames(
     warn(
       `cosmo pull: relation ${model}Base.${from} is now ${model}Base.${to} ` +
         `(table ${schema}.${table}) — rename it on the entry model and ` +
-        `wherever a query names it`,
+        `wherever a query names it${
+          keepClause(baseText, `${model}Base`, to, from)
+        }`,
     );
   }
+  for (const line of vanished(previous, next, entryText)) warn(line);
 }
 
 /** `./models.base.ts`-style specifier from the entry file to the base. */
@@ -275,4 +319,46 @@ export function cachePathFor(basePath: string, split: boolean): string {
   return split
     ? join(basePath.replace(/\.ts$/, ''), 'models.base.meta.json')
     : basePath.replace(/\.ts$/, '.meta.json');
+}
+
+/** Other tools' migration ledgers, in any schema (B220): Prisma, Knex,
+ * Sequelize, Rails (and golang-migrate, dbmate), Django, Flyway, goose — and
+ * Drizzle's, in its own schema. TypeORM's `migrations` is too common a real
+ * table name to skip unasked; `pull.exclude` covers it. */
+const LEDGERS: ReadonlySet<string> = new Set([
+  '_prisma_migrations',
+  'knex_migrations',
+  'knex_migrations_lock',
+  'SequelizeMeta',
+  'schema_migrations',
+  'ar_internal_metadata',
+  'django_migrations',
+  'flyway_schema_history',
+  'goose_db_version',
+]);
+
+function otherLedger(schema: string, name: string): boolean {
+  return LEDGERS.has(name) ||
+    (schema === 'drizzle' && name === '__drizzle_migrations');
+}
+
+/** One `pull.exclude` pattern as a test: `name` matches in every schema,
+ * `schema.name` in one; `*` is any run of characters. */
+function globOf(pattern: string): (schema: string, name: string) => boolean {
+  const dot = pattern.indexOf('.');
+  const regex = (part: string) =>
+    new RegExp(
+      `^${
+        part.split('*').map((piece) =>
+          piece.replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+        ).join('.*')
+      }$`,
+    );
+  if (dot === -1) {
+    const name = regex(pattern);
+    return (_schema, table) => name.test(table);
+  }
+  const schema = regex(pattern.slice(0, dot));
+  const name = regex(pattern.slice(dot + 1));
+  return (inSchema, table) => schema.test(inSchema) && name.test(table);
 }

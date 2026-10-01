@@ -44,6 +44,9 @@ export interface Ctx {
    * carries the compile's running budgets (B159): query values bound so
    * far, and relation values built. */
   aliases: { count: number; params?: number; relations?: number };
+  /** The model the compile started from — its first scope's (B224): what a
+   * root-relative path in a message is relative to. */
+  rootModel?: string;
   /** Live-query footprint (specs/subscriptions.md): when set, tableRef and
    * colRef record every table and column the compile touches. Ordinary
    * (non-subscription) compiles leave it unset. */
@@ -301,6 +304,7 @@ export function newScope(
   model: RuntimeModel,
   countScope = true,
 ): Scope {
+  ctx.rootModel ??= model.key;
   if (ctx.footprint !== undefined && countScope) {
     recordScope(
       ctx.footprint,
@@ -907,11 +911,20 @@ export function unorderable(column: ColumnMeta): boolean {
  * widened a bulk write or a `findOne` to every row. A filter now says so;
  * "no condition" is spelled by leaving the key out, or `{}`. The query's own
  * options stay optional: `where: undefined` is no `where`. */
-export function undefinedFilter(model: string, at: Path): never {
+export function undefinedFilter(
+  ctx: Ctx | undefined,
+  model: string,
+  at: Path,
+): never {
+  // The path runs from the query's root, so the root model heads the
+  // message; a nested condition names its own model beside it (B224) —
+  // `user: where.Author.email` on a post query read as a relation user
+  // does not have.
+  const root = ctx?.rootModel ?? model;
   throw new CosmoError(
-    `cosmo: ${model}: \`${
-      showPath(at)
-    }\` is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)`,
+    `cosmo: ${root}: \`${showPath(at)}\`${
+      root === model ? '' : ` (on ${model})`
+    } is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)`,
   );
 }
 

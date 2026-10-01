@@ -5,7 +5,12 @@
 import { test } from '../runtime.ts';
 import { assert, assertEq, METADATA, SCHEMA, schemaFor } from './util.ts';
 import type { CatalogColumn } from '../../src/client/verify.ts';
-import { diff, expectationsOf } from '../../src/client/verify.ts';
+import {
+  diff,
+  enumDiff,
+  enumsOf,
+  expectationsOf,
+} from '../../src/client/verify.ts';
 import { SchemaMismatchError } from '../../src/client/errors.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
 
@@ -392,4 +397,87 @@ test('verify: a message lists ten differences and counts the rest', () => {
     'the tail',
   );
   assertEq(twenty.differences.length, 18, 'all of them ride along');
+});
+
+test('verify: enum labels and nullability (B215)', () => {
+  const enums = enumsOf(SCHEMA);
+  assertEq(
+    enums.map((one) => [one.key, one.model, one.prop, one.members]),
+    [['role', 'user', 'role', ['admin', 'member']]],
+    'the enums a column decodes through',
+  );
+  const labels = (members: string[]) => [
+    { schema: 'public', name: 'role', members },
+  ];
+  assertEq(enumDiff(enums, labels(['admin', 'member'])), [], 'in sync');
+  assertEq(
+    enumDiff(enums, labels(['member', 'admin'])),
+    [],
+    'order is not compared',
+  );
+  assertEq(enumDiff(enums, []), [], 'a missing type is the column’s to say');
+  assertEq(
+    enumDiff(enums, labels(['admin', 'member', 'owner'])).map((d) => d.message),
+    [
+      'enum public.role (user.role): the database has "owner", which the artifact lacks — re-run `cosmo pull` and `cosmo generate`',
+    ],
+    'a label added',
+  );
+  assertEq(
+    enumDiff(enums, labels(['admin'])).map((d) => d.message),
+    [
+      'enum public.role (user.role): the artifact has "member", which the database lacks — re-run `cosmo pull` and `cosmo generate`',
+    ],
+    'a label dropped',
+  );
+  // An enum two columns decode through is compared once, named by the
+  // first.
+  const twice = {
+    ...SCHEMA,
+    models: {
+      ...SCHEMA.models,
+      admin: { ...SCHEMA.models.user, key: 'admin' },
+    },
+  };
+  assertEq(
+    enumsOf(twice).map((one) => [one.key, one.model]),
+    [['role', 'user']],
+    'shared',
+  );
+  const [renamed] = enumDiff(enums, labels(['admin', 'regular']));
+  assertEq(
+    [renamed.kind, renamed.expected, renamed.actual],
+    ['enum', 'admin, member', 'admin, regular'],
+    'a label renamed',
+  );
+  // Nullability: only the database allowing what the artifact says never
+  // happens, and never on a view.
+  const loosened = catalog().map((row) =>
+    row.table === 'users' && row.column === 'role'
+      ? { ...row, nullable: true }
+      : row
+  );
+  assertEq(
+    messages(loosened),
+    [
+      'public.users.role allows NULL in the database, but the artifact says it never is (user.role) — re-run `cosmo pull` and `cosmo generate`',
+    ],
+    'a dropped NOT NULL',
+  );
+  assertEq(
+    messages(loosened.map((row) => ({ ...row, view: true }))),
+    [],
+    'a view column is always nullable in the catalog',
+  );
+  assertEq(
+    messages(
+      catalog().map((row) =>
+        row.table === 'users' && row.column === 'name'
+          ? { ...row, nullable: true }
+          : row
+      ),
+    ),
+    [],
+    'a column the artifact already calls nullable',
+  );
 });

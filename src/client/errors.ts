@@ -339,6 +339,16 @@ export class ReadOnlyError extends DatabaseError {
   override name = 'ReadOnlyError';
 }
 
+/** SQLSTATE 25P02 (B224): a statement inside a transaction that an earlier
+ * statement already aborted. Its `cause` is that earlier statement's error,
+ * which the transaction scope recorded — the one that matters — and the
+ * message names it and the way to carry on past a failure (a savepoint).
+ * The driver's own 25P02 (Postgres's "current transaction is aborted") gave
+ * neither. */
+export class TransactionAbortedError extends DatabaseError {
+  override name = 'TransactionAbortedError';
+}
+
 /** SQLSTATE 55000 on a materialized view created `WITH NO DATA` and never
  * refreshed: the model's own `$refresh()` is the fix, so the message names
  * it (B118). Any other 55000 (object not in prerequisite state) passes
@@ -452,6 +462,40 @@ function schemaDrift(
     { ...info, model: one?.model ?? info.model, table: match[3] ?? info.table },
     { prop: one?.prop, column },
   );
+}
+
+const INVALID_ENUM = /^invalid input value for enum (.+): "(.*)"$/s;
+
+/** `22P02` on an enum label the artifact lists (B215): a label renamed or
+ * dropped since `cosmo generate`, so every query an old build makes with it
+ * fails as bad data. It is drift — the label was right when the artifact
+ * was written. A label the artifact does not list either is the caller's
+ * own bad value, a DataError as before. The server names the type as
+ * `format_type` spells it: bare, quoted, or schema-qualified. */
+function enumDrift(
+  schema: RuntimeSchema,
+  wire: Error & Wire,
+  info: DatabaseErrorInfo,
+): SchemaDriftError | undefined {
+  const match = INVALID_ENUM.exec(wire.message);
+  if (match === null) return undefined;
+  const [, named, label] = match;
+  for (const meta of Object.values(schema.metadata.enums)) {
+    if (meta.kind !== 'enum' || !meta.members.includes(label)) continue;
+    const quoted = `"${meta.pgName.replaceAll('"', '""')}"`;
+    const spellings = [meta.pgName, quoted].flatMap((name) => [
+      name,
+      `${meta.schema}.${name}`,
+      `"${meta.schema}".${name}`,
+    ]);
+    if (!spellings.includes(named)) continue;
+    return new SchemaDriftError(
+      `cosmo: the database's enum ${named} has no value "${label}", which the metadata artifact lists — ${DRIFT_HINT}`,
+      info,
+      {},
+    );
+  }
+  return undefined;
 }
 
 function propsOf(model: RuntimeModel, columns: readonly string[]): string[] {
@@ -707,6 +751,10 @@ export function mapError(
         info,
       );
     default:
+      if (code === '22P02') {
+        const drift = enumDrift(schema, wire, info);
+        if (drift !== undefined) return drift;
+      }
       if (code.startsWith('22')) {
         return new DataError(
           `cosmo: invalid data for Postgres — ${wire.message} (SQLSTATE ${code})`,

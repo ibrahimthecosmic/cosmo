@@ -1,5 +1,5 @@
 // The typed client surface: per-model methods and the top-level Client.
-import type { Fragment, Sql } from 'postgres';
+import type { Fragment, PendingQuery, Row, Sql } from 'postgres';
 import type { UnionToIntersection } from 'utility-types';
 import type {
   BelongsToTag,
@@ -29,9 +29,10 @@ import type {
   CreateManyQuery,
   CreateQuery,
   CursorFindManyQuery,
+  CursorlessPaging,
   DeleteManyQuery,
   DeleteQuery,
-  FindManyQuery,
+  FindManyArgs,
   FindOneQuery,
   GroupByKey,
   GroupByQuery,
@@ -374,7 +375,7 @@ export type ModelClient<
     findMany: {
       (): QueryPromise<Result<Model>[]>;
       <
-        Q extends FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>,
+        Q extends FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>,
         R = Result<
           Model,
           Q['select'] extends Select<Model> ? Q['select'] : undefined,
@@ -384,8 +385,9 @@ export type ModelClient<
       >(
         query:
           & Q
-          & Strict<Q, FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>>
-          & NoInfer<FindManyQuery<Model, Lang, HasI18n> & Lockable<InTx>>,
+          & Strict<Q, FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>>
+          & NoInfer<FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>>
+          & CursorlessPaging<Q>,
       ): Q['stream'] extends StreamKnob ? RowStream<R>
         : Q['subscribe'] extends SubscribeKnob ? (
             Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
@@ -1223,12 +1225,13 @@ export type TransactionOptions =
 // callback to re-run, so the other two overloads take TransactionOptions
 // itself and a fresh literal carrying `retry` fails there.
 export type RetryKnob = true | {
-  /** Total attempts including the first; an integer ≥ 1, default 3.
+  /** Total attempts including the first; an integer ≥ 1, default 10.
    * `attempts: 1` spells "no retry". */
   attempts?: number;
   /** Milliseconds before the nth retry, 1-based (`delay(1)` runs before the
-   * first one). Default 0: the transaction this one lost to has already
-   * ended by the time Postgres raises 40001 / 40P01. */
+   * first one). Default a full-jitter backoff,
+   * `random() · min(1000, 10 · 2^n)` (B210): losers that restart together
+   * collide again. */
   delay?: number | ((attempt: number) => number);
   /** Which failures to retry; `attempt` is the 1-based number of the one
    * that just failed. Default: `error instanceof ConcurrencyError`. */
@@ -1268,8 +1271,12 @@ export type Client<
   ): Promise<R>;
   // The variadic [...P] keeps per-element inference: [qNumber, qString]
   // resolves Promise<[number, string]>, not Promise<(number | string)[]>.
-  // Executed sequentially in one transaction, all-or-nothing.
-  $transaction<P extends readonly QueryPromise<unknown>[]>(
+  // Executed sequentially in one transaction, all-or-nothing. A
+  // `$execute` statement is a member too (B222): lazy like a cosmo query,
+  // it runs in order on the transaction's connection.
+  $transaction<
+    P extends readonly (QueryPromise<unknown> | PendingQuery<Row[]>)[],
+  >(
     ops: [...P],
     options?: TransactionOptions,
   ): Promise<{ -readonly [K in keyof P]: Awaited<P[K]> }>;
@@ -1398,8 +1405,19 @@ export type SchemaDifference = {
    * plain text (specs/subscription-index.md "Canonical keys"). `setting`: a
    * server setting cosmo's readers depend on has a value they cannot read
    * (`bytea_output`, `extra_float_digits`; docs/deployment.md) — `column`
-   * names the setting. */
-  kind: 'relation' | 'column' | 'type' | 'collation' | 'setting';
+   * names the setting. `enum` (B215): the labels of an enum a column
+   * decodes through differ — `expected` / `actual` list both sides, and
+   * `prop` / `column` name the first column that uses it. `nullability`
+   * (B215): the database allows NULL in a column the artifact says never
+   * holds one (`'not null'` expected, `'nullable'` actual). */
+  kind:
+    | 'relation'
+    | 'column'
+    | 'type'
+    | 'collation'
+    | 'setting'
+    | 'enum'
+    | 'nullability';
   /** The model key whose declaration this is; empty on a `setting`. */
   model: string;
   /** `schema.table` the artifact declares it on — the i18n shadow table for

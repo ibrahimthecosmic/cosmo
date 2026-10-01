@@ -75,6 +75,7 @@ export {
   ReadOnlyError,
   SchemaDriftError,
   SchemaMismatchError,
+  TransactionAbortedError,
   UniqueViolationError,
   ValidationError,
   VersionConflictError,

@@ -282,6 +282,7 @@ function likeEscape(value: string): string {
 const likeContains = (value: unknown) => `%${likeEscape(value as string)}%`;
 const likeStartsWith = (value: unknown) => `${likeEscape(value as string)}%`;
 const likeEndsWith = (value: unknown) => `%${likeEscape(value as string)}`;
+const likeExact = (value: unknown) => likeEscape(value as string);
 
 // ---------------------- shared builders ----------------------
 
@@ -496,6 +497,16 @@ const stringOps: Roster = {
   // The same three, case-insensitive (B166): `ilike` over the escaped
   // value, so a `%` or `_` from a request is a character, not a wildcard —
   // the escaping Prisma's `mode: 'insensitive'` has and raw `iLike` lacks.
+  // Case-insensitive equality (B217): the same `ilike` over the escaped
+  // value with no wildcard around it, so the collation and the case folding
+  // are `iContains`'s own — and an input of `%` matches only `%`.
+  iEq: textOp(
+    (env, operand) => env.ctx.sql`lower(${env.expr}) = lower(${operand})`,
+    (env, value, at) =>
+      env.ctx.sql`${env.expr} ilike ${
+        param(env.ctx, at, value, { transform: likeExact })
+      }`,
+  ),
   iContains: textOp(
     (env, operand) =>
       env.ctx.sql`strpos(lower(${env.expr}), lower(${operand})) > 0`,
@@ -1079,6 +1090,7 @@ function inferJsonMode(cond: Record<string, unknown>): JsonMode {
       'contains',
       'startsWith',
       'endsWith',
+      'iEq',
       'iContains',
       'iStartsWith',
       'iEndsWith',
@@ -1134,7 +1146,7 @@ function jsonPredicate(
   const { sql } = env.ctx;
   // A document filter nests through here, not through `jsonOpsTerm`.
   filterDepth(env.model, at);
-  if (condition === undefined) undefinedFilter(env.model, at);
+  if (condition === undefined) undefinedFilter(env.ctx, env.model, at);
   if (typeof condition === 'boolean') {
     // A boolean leaf's condition IS the expected value (JsonFilter<'boolean'>).
     return sql`(${jsonExpr} #>> '{}')::boolean = ${
@@ -1186,7 +1198,7 @@ function jsonPredicate(
   // document modes read theirs by name, so an undefined one would be
   // skipped (B132).
   for (const [key, value] of Object.entries(cond)) {
-    if (value === undefined) undefinedFilter(env.model, [...at, key]);
+    if (value === undefined) undefinedFilter(env.ctx, env.model, [...at, key]);
   }
   const json = (op: string) => jsonParam(env.ctx, [...at, op]);
   const preds: Fragment[] = [];
@@ -1308,15 +1320,26 @@ function jsonOpsTerm(
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(cond)) {
     if (key === 'as' && value === undefined) continue;
-    if (value === undefined) undefinedFilter(env.model, [...env.at, key]);
+    if (value === undefined) {
+      undefinedFilter(env.ctx, env.model, [...env.at, key]);
+    }
     if (key === 'as') continue;
     if (key === 'where') {
       terms.push(jsonPredicate(env, jsonExpr, value, as, [...env.at, 'where']));
-    } else if (key === 'isNull') {
+    } else if (key === 'isNull' || key === 'isJsonNull') {
+      if (typeof value !== 'boolean') {
+        refuse(env, [...env.at, key], 'true or false', value);
+      }
+      // `isNull` is SQL NULL; `isJsonNull` the JSON value `null` (B222). A
+      // SQL NULL row is neither JSON null nor anything else.
       terms.push(
-        value === true
-          ? sql`${env.expr} is null`
-          : sql`${env.expr} is not null`,
+        key === 'isNull'
+          ? value === true
+            ? sql`${env.expr} is null`
+            : sql`${env.expr} is not null`
+          : value === true
+          ? sql`${jsonExpr} = 'null'::jsonb`
+          : sql`${jsonExpr} <> 'null'::jsonb`,
       );
     } else if (key === 'NOT') {
       refuseNotArray(env.model, [...env.at, key], value);
@@ -1491,7 +1514,9 @@ function opsTerm(
   for (const [key, value] of Object.entries(cond)) {
     // `args` is a CustomSql column's arguments, read by the caller.
     if (key === 'args') continue;
-    if (value === undefined) undefinedFilter(env.model, [...env.at, key]);
+    if (value === undefined) {
+      undefinedFilter(env.ctx, env.model, [...env.at, key]);
+    }
     if (key === 'isNull') {
       // Anything but `true` used to mean "not null", so `isNull: 'yes'`
       // filtered the opposite way (specs/scalars.md: the operator is a
@@ -1528,11 +1553,13 @@ function opsTerm(
           key,
           value,
           (entry, at) =>
-            entry === undefined ? undefinedFilter(env.model, at) : opsTerm(
-              { ...env, at },
-              roster,
-              entry as Record<string, unknown>,
-            ),
+            entry === undefined
+              ? undefinedFilter(env.ctx, env.model, at)
+              : opsTerm(
+                { ...env, at },
+                roster,
+                entry as Record<string, unknown>,
+              ),
         ),
       ));
     } else {
@@ -1973,7 +2000,7 @@ function aggregateRelation(
   const preds: Term[] = [];
   for (const [name, entry] of Object.entries(value)) {
     const entryAt = [...at, name];
-    if (entry === undefined) undefinedFilter(scope.model.key, entryAt);
+    if (entry === undefined) undefinedFilter(ctx, scope.model.key, entryAt);
     const { rows, condition } = splitRows(entry);
     if (comparesNothing(condition)) continue;
     preds.push(aggregateTerm(ctx, scope, relation, rows, entryAt, (target) => {
@@ -2073,7 +2100,7 @@ function relationPredicate(
       )
     ) {
       const innerAt = [...at, key];
-      if (inner === undefined) undefinedFilter(scope.model.key, innerAt);
+      if (inner === undefined) undefinedFilter(ctx, scope.model.key, innerAt);
       if (key === 'some') {
         preds.push(
           existsRelation(ctx, scope, relation, relation.target, inner, innerAt),
@@ -2162,7 +2189,9 @@ function whereTerm(
   filterDepth(scope.model.key, at);
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(where)) {
-    if (value === undefined) undefinedFilter(scope.model.key, [...at, key]);
+    if (value === undefined) {
+      undefinedFilter(ctx, scope.model.key, [...at, key]);
+    }
     if (key === 'AND' || key === 'OR') {
       terms.push(foldLogic(
         ctx,
@@ -2173,7 +2202,7 @@ function whereTerm(
           value,
           (entry, entryAt) =>
             entry === undefined
-              ? undefinedFilter(scope.model.key, entryAt)
+              ? undefinedFilter(ctx, scope.model.key, entryAt)
               : whereTerm(
                 ctx,
                 scope,

@@ -27,9 +27,15 @@ export class SplitError extends Error {
 
 export interface Directives {
   noTransaction: boolean;
+  /** `-- cosmo: squashes <first> .. <last>` (B216): the file stands for
+   * the applied files from `first` to `last`, inclusive — names as the
+   * ledger holds them, `.sql` and all. */
+  squashes?: { first: string; last: string };
 }
 
-const DIRECTIVE = /^--\s*cosmo:\s*(\S+)\s*$/;
+const DIRECTIVE = /^--\s*cosmo:\s*(\S.*?)\s*$/;
+const SQUASHES = /^squashes\s+(\S+)\s*\.\.\s*(\S+)$/;
+const withSql = (name: string) => name.endsWith('.sql') ? name : `${name}.sql`;
 
 /** Read the `-- cosmo: <name>` directives from the leading comment block —
  * the run of blank and `--` lines before the first statement. A directive
@@ -44,10 +50,22 @@ export function parseDirectives(source: string): Directives {
     if (!line.startsWith('--')) break;
     const match = DIRECTIVE.exec(line);
     if (match === null) continue;
+    const squashes = SQUASHES.exec(match[1]);
+    if (squashes !== null) {
+      const [first, last] = [withSql(squashes[1]), withSql(squashes[2])];
+      if (first > last) {
+        throw new SplitError(
+          `\`-- cosmo: squashes\` names ${first} after ${last} — the range runs oldest to newest`,
+          index + 1,
+        );
+      }
+      directives.squashes = { first, last };
+      continue;
+    }
     if (match[1] !== 'no-transaction') {
       throw new SplitError(
-        `unknown directive \`-- cosmo: ${match[1]}\` (the only directive is ` +
-          '`no-transaction`)',
+        `unknown directive \`-- cosmo: ${match[1]}\` (the directives are ` +
+          '`no-transaction` and `squashes <first> .. <last>`)',
         index + 1,
       );
     }
@@ -153,6 +171,14 @@ export function splitStatements(source: string): Statement[] {
       continue;
     }
     if (c === '\\' && lineStart) {
+      // pg_dump's own pair since the August 2025 minors (13.22, 14.19,
+      // 15.14, 16.10, 17.6, 18): psql-only guards with no SQL effect, so a
+      // dump is a migration file as written (B216). Any other meta-command
+      // is psql's, and refused.
+      if (/^\\(?:un)?restrict(?:\s|$)/.test(source.slice(i, i + 12))) {
+        while (i < n && source[i] !== '\n') i++;
+        continue;
+      }
       throw new SplitError(
         'psql meta-commands are not SQL (a line starting with `\\`)',
         line,

@@ -299,6 +299,150 @@ test('row locking', async (t) => {
         );
 
         await t.step(
+          'a streamed claim takes exactly the rows it locks (B208)',
+          async () => {
+            const drain = (stream: Loose) =>
+              new Promise<{ got: number[]; count: number }>(
+                (resolve, reject) => {
+                  const got: number[] = [];
+                  stream.on('data', (row: Loose) => got.push(row.id));
+                  stream.on('error', reject);
+                  stream.on(
+                    'finish',
+                    (count: number) => resolve({ got, count }),
+                  );
+                },
+              );
+            const queue = async (n: number): Promise<number[]> => {
+              await sql`insert into comments (user_id, article_id, content)
+                select 1, 3, 'queued' from generate_series(1, ${n})`;
+              return (await client.comment.findMany({
+                where: { content: 'queued' },
+                select: { id: true },
+                orderBy: { id: 'asc' },
+              })).map((row: Loose) => row.id as number);
+            };
+            const queued = await queue(12);
+            // The bound and the order: three rows, newest first.
+            const top = await drain(client.comment.updateMany({
+              where: { content: 'queued' },
+              data: { content: 'taken' },
+              limit: 3,
+              orderBy: { id: 'desc' },
+              stream: true,
+              select: { id: true },
+            }));
+            assertSame(top.got, queued.slice(-3).reverse(), 'limit + orderBy');
+            assertSame(top.count, 3, 'three counted');
+            assertSame(
+              await client.comment.count({ where: { content: 'taken' } }),
+              3,
+              'three updated',
+            );
+            const removed = await drain(client.comment.deleteMany({
+              where: { content: 'queued' },
+              limit: 2,
+              orderBy: { id: 'asc' },
+              stream: true,
+              select: { id: true },
+            }));
+            assertSame(removed.got, queued.slice(0, 2), 'a bounded delete');
+            assertSame(
+              await client.comment.count({ where: { content: 'queued' } }),
+              7,
+              'only two deleted',
+            );
+            // Four claimants over seven rows: every row is taken once.
+            const runs = await Promise.all(
+              [1, 2, 3, 4].map(() =>
+                drain(client.comment.updateMany({
+                  where: { content: 'queued' },
+                  data: { content: 'running' },
+                  limit: 3,
+                  orderBy: { id: 'asc' },
+                  lock: { skipLocked: true },
+                  stream: true,
+                  select: { id: true },
+                }))
+              ),
+            );
+            const taken = runs.flatMap((run) => run.got).sort((a, b) => a - b);
+            assertSame(taken, queued.slice(2, 9), 'disjoint, and all taken');
+            // A writer moves a row out of `where` while the stream's pick
+            // waits on its lock: the pick re-checks it and leaves it out.
+            const fresh = (await queue(3)).filter((id) => !queued.includes(id));
+            const writer: Loose = await client.$transaction();
+            await writer.comment.updateMany({
+              where: { id: fresh[1] },
+              data: { content: 'elsewhere' },
+            });
+            const waiting = drain(client.comment.updateMany({
+              where: { content: 'queued' },
+              data: { content: 'running' },
+              stream: true,
+              select: { id: true },
+            }));
+            const deadline = Date.now() + 10_000;
+            while (
+              (await sql`select count(*)::int as n from pg_stat_activity
+                where datname = current_database()
+                  and wait_event_type = 'Lock'`)[0].n === 0
+            ) {
+              if (Date.now() > deadline) {
+                await writer.$rollback();
+                throw new Error('the stream never waited on the lock');
+              }
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            await writer.$commit();
+            assertSame(
+              (await waiting).got,
+              [fresh[0], fresh[2]],
+              'the moved row is not written',
+            );
+            assertSame(
+              (await client.comment.findOne({ where: { id: fresh[1] } }))
+                .content,
+              'elsewhere',
+              'the writer kept its change',
+            );
+            // A row the stream's own earlier write removed (here a trigger;
+            // a self-referencing cascade alike) is skipped, not a
+            // NotFoundError.
+            await sql.unsafe(`
+              create function b208_sweep() returns trigger language plpgsql
+                as $$ begin
+                  delete from comments where id = new.id + 1;
+                  return null;
+                end $$;
+              create trigger b208_sweep after update on comments for each row
+                when (new.content = 'sweeping') execute function b208_sweep();
+            `);
+            await sql`insert into comments (user_id, article_id, content)
+              select 1, 3, 'swept' from generate_series(1, 3)`;
+            const swept = (await client.comment.findMany({
+              where: { content: 'swept' },
+              select: { id: true },
+              orderBy: { id: 'asc' },
+            })).map((row: Loose) => row.id as number);
+            const sweep = await drain(client.comment.updateMany({
+              where: { content: 'swept' },
+              data: { content: 'sweeping' },
+              orderBy: { id: 'asc' },
+              limit: 10,
+              stream: true,
+              select: { id: true },
+            }));
+            await sql.unsafe('drop trigger b208_sweep on comments');
+            assertSame(
+              sweep.got,
+              [swept[0], swept[2]],
+              'the removed row skipped',
+            );
+          },
+        );
+
+        await t.step(
           'lock with subscribe is refused inside a transaction too',
           async () => {
             await client.$transaction(async (tx: Loose) => {

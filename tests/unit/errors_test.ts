@@ -593,3 +593,56 @@ test('errors: an unpopulated materialized view names its $refresh (B118)', () =>
   });
   assert(mapError(schema, other) === other, 'any other 55000 passes through');
 });
+
+test('errors: 22P02 on a label the artifact lists is drift (B215)', () => {
+  const invalid = (type: string, label: string) =>
+    map({
+      code: '22P02',
+      message: `invalid input value for enum ${type}: "${label}"`,
+    });
+  for (const type of ['role', '"role"', 'public.role', '"public".role']) {
+    const drift = invalid(type, 'admin') as Loose;
+    assertEq(drift.name, 'SchemaDriftError', `spelled ${type}`);
+    assertEq(
+      drift.message,
+      `cosmo: the database's enum ${type} has no value "admin", which the metadata artifact lists — the schema changed under this client; re-run \`cosmo pull\` + \`cosmo generate\``,
+      `message for ${type}`,
+    );
+  }
+  // A label the artifact never had is the caller's bad value; another
+  // enum's label, or another enum, is not this one; other 22P02s are data.
+  assertEq((invalid('role', 'owner') as Loose).name, 'DataError', 'unlisted');
+  assertEq((invalid('mood', 'admin') as Loose).name, 'DataError', 'other');
+  assertEq(
+    (map({
+      code: '22P02',
+      message: 'invalid input syntax for type integer',
+    }) as Loose)
+      .name,
+    'DataError',
+    'not an enum',
+  );
+  const withDomain = schemaFor({
+    ...METADATA,
+    enums: {
+      email: {
+        kind: 'domain',
+        pgName: 'email',
+        schema: 'public',
+        baseType: 'text',
+      },
+      ...METADATA.enums,
+    },
+  });
+  assertEq(
+    (mapError(
+      withDomain,
+      pg({
+        code: '22P02',
+        message: 'invalid input value for enum role: "admin"',
+      }),
+    ) as Loose).name,
+    'SchemaDriftError',
+    'past a domain',
+  );
+});

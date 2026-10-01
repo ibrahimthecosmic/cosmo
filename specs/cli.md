@@ -99,6 +99,16 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
   never read at all (backlog B72). `publication` is held to the stream's rule
   (`subscriptions.md` "The publication name"), and `migrations.table` stays an
   identifier.
+- **Tables pull leaves out** (B220): cosmo's own ledger (`migrations.table`),
+  silently; other tools' ledgers in any schema — `_prisma_migrations`,
+  `knex_migrations`, `knex_migrations_lock`, `SequelizeMeta`,
+  `schema_migrations`, `ar_internal_metadata`, `django_migrations`,
+  `flyway_schema_history`, `goose_db_version`, and
+  `drizzle.__drizzle_migrations` — each named on stderr; and `pull.exclude`, a
+  list of `name` (any schema) or `schema.name` patterns with `*` globs,
+  silently. None is emitted, so `generate` never warns about one as
+  unregistered. TypeORM's `migrations` is too common a real table name for the
+  built-in list.
 - **The connection URL is a Postgres URL.** Whichever source wins — `--url`,
   then `url` (directly or through `env:`), then `$DATABASE_URL` — it is not
   empty and its scheme is `postgres://` or `postgresql://`. The driver reads any
@@ -398,6 +408,20 @@ one file on macOS and Windows).
    a pulled base is named as such (B165): an entry extends its base whole, and
    the message names the recipe for another relation name (a second relation
    beside the pulled one) instead of "does not extend a pulled base interface".
+   After a migration (B219) the two stale-entry refusals say what the cache
+   shows rather than "re-run pull", which has just run: an entry extending an
+   `XBase` pull no longer emits names it, says its table is gone (dropped or
+   renamed), and lists the bases pull emitted that no entry extends; an override
+   naming no column of its table says the database has none and lists the
+   table's columns of the same family the entry does not override (the renamed
+   one, usually). `pull` itself, holding the previous cache, prints each table
+   and column gone since the last pull, a likely rename beside it (the one table
+   gone from a schema and the one new in it; a column gone and the one new of
+   the same type on its table), and the entry members left naming them
+   (`src/cli/drift.ts#vanished`). A relation pull renamed is reported with the
+   one entry line that keeps the old name
+   (`Posts: HasMany<PostsBase,
+   'Author'>;`).
 5. Report on stderr every pulled base no `Models` entry registers (i18n shadow
    tables aside), with the registered relations that point at it — the artifact
    leaves them out, and a relation into an unregistered table compiled and read

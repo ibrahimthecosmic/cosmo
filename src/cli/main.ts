@@ -612,6 +612,7 @@ function pullOptions(
     scaffold: values['no-scaffold'] !== true,
     schemas: values.schema ?? [],
     exclude: [config.migrations?.table ?? DEFAULT_MIGRATIONS_TABLE],
+    excludePatterns: config.pull?.exclude ?? [],
     importSource: values.import ?? config.import ?? 'cosmo',
     log: console.log,
     warn: console.error,
@@ -671,7 +672,9 @@ class HandOff {
   /** A table the migration dropped and recreated has left a table-list
    * publication, and a running client cannot see that from the stream:
    * reconcile it, with the artifact the apps still run on, whenever the
-   * project names a publication. */
+   * project names a publication. Adding only (B221): that artifact is from
+   * before the migration, so a table it renamed looks like one no model
+   * covers. */
   async reconcile(): Promise<void> {
     const publication = this.publication;
     if (publication === undefined || this.noArtifact()) return;
@@ -683,6 +686,7 @@ class HandOff {
         replicaIdentityFull: [],
         log: console.log,
         signals: true,
+        addOnly: true,
       });
     } catch (error) {
       console.log(

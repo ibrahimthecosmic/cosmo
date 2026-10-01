@@ -986,6 +986,32 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
           (await published()).includes('tags'),
           'tags is published again after the migration',
         );
+        // A rename keeps the table published (membership follows the
+        // OID), and the reconcile, still on the artifact from before it,
+        // must not drop it as a table no model covers (B221).
+        const G2 = '20260301000351_tags_renamed.sql';
+        write(G2, 'ALTER TABLE tags RENAME TO tag_labels;');
+        // `--no-pull`: the reconcile still runs, and the entry file is left
+        // as the rest of the steps expect it.
+        const renamed = await run(['--no-pull']);
+        assert(renamed.code === 0, `rename: ${renamed.err}\n${renamed.out}`);
+        assertContains(
+          renamed.out,
+          'cosmo subscription-setup: public.tags: skipped — not in the database (renamed or dropped?); run `cosmo subscription-setup` after `cosmo generate`',
+        );
+        assert(
+          !renamed.out.includes('→ dropped'),
+          `the reconcile dropped a table: ${renamed.out}`,
+        );
+        assert(
+          (await published()).includes('tag_labels'),
+          'the renamed table is still published',
+        );
+        const G3 = '20260301000352_tags_renamed_back.sql';
+        write(G3, 'ALTER TABLE tag_labels RENAME TO tags;');
+        const back = await run(['--no-pull']);
+        assert(back.code === 0, `rename back: ${back.err}\n${back.out}`);
+        assert((await published()).includes('tags'), 'and back');
         // A reconcile that cannot run is reported, and the exit code is
         // still the migration's.
         writeConfig({ ...config, publication: 'cosmo', metadata: undefined });
@@ -1267,5 +1293,201 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
     );
 
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+test('cosmo migrate: squashing history (B216)', async (t) => {
+  const A = '20260101000000_a.sql';
+  const B = '20260101000100_b.sql';
+  const C = '20260101000200_c.sql';
+  const SQUASH = '20260201000000_squash.sql';
+  const LATER = '20260301000000_later.sql';
+  const files = (dir: string) => {
+    const migrations = join(dir, 'migrations');
+    mkdirSync(migrations, { recursive: true });
+    return {
+      migrations,
+      write: (name: string, text: string) =>
+        writeFileSync(join(migrations, name), text),
+      remove: (name: string) => rmSync(join(migrations, name)),
+    };
+  };
+  const SQUASHED = `-- cosmo: squashes ${A.slice(0, -4)} .. ${C}
+CREATE TABLE sq_a (id int);
+CREATE TABLE sq_b (id int);
+CREATE TABLE sq_c (id int);
+`;
+  await withDatabase('migrate_squash', undefined, async (url) => {
+    const dir = makeProjectDir();
+    const { migrations, write, remove } = files(dir);
+    const run = (args: string[] = []) =>
+      runCli([
+        'migrate',
+        '--url',
+        url,
+        '--dir',
+        migrations,
+        '--no-pull',
+        ...args,
+      ]);
+    write(A, 'CREATE TABLE sq_a (id int);');
+    write(B, 'CREATE TABLE sq_b (id int);');
+    write(C, 'CREATE TABLE sq_c (id int);');
+    let result = await run();
+    assert(result.code === 0, `apply: ${result.err}`);
+
+    await t.step('a squash range is checked before anything runs', async () => {
+      const MID = '20260101000150_mid.sql';
+      const ODD = '20260101000250_odd.sql';
+      write(MID, `-- cosmo: squashes ${A} .. ${C}\nselect 1;`);
+      write(ODD, '-- cosmo: squashes 00000000000000_x .. zz\nselect 1;');
+      result = await run();
+      assert(result.code === 1, 'exit 1');
+      assertContains(
+        result.err,
+        `${MID}: a squash file cannot sort inside the range it squashes (${A} .. ${C})`,
+      );
+      assertContains(
+        result.err,
+        `${ODD}: \`-- cosmo: squashes\` names zz.sql, which is not a migration file name`,
+      );
+      remove(MID);
+      remove(ODD);
+    });
+
+    await t.step('a squashed file still on disk is refused', async () => {
+      write(SQUASH, SQUASHED);
+      result = await run();
+      assert(result.code === 1, 'exit 1');
+      assertContains(
+        result.err,
+        `${B}: squashed by ${SQUASH} — delete it (the squash file stands for it)`,
+      );
+    });
+
+    await t.step(
+      'a database that ran the range records the squash and retires the rows',
+      async () => {
+        for (const name of [A, B, C]) remove(name);
+        const before = await runCli([
+          'migrate',
+          'status',
+          '--url',
+          url,
+          '--dir',
+          migrations,
+        ]);
+        assertContains(
+          before.out,
+          `squash        ${SQUASH}  (records as applied, retiring the 3 files it squashes)`,
+        );
+        result = await run(['--dry-run']);
+        assertContains(
+          result.out,
+          `would record ${SQUASH} as applied (it squashes 3 applied files; no SQL runs)`,
+        );
+        result = await run();
+        assert(result.code === 0, `squash: ${result.err}\n${result.out}`);
+        assertContains(
+          result.out,
+          `recorded ${SQUASH} as applied — it squashes 3 applied files (${A} .. ${C}); their ledger rows are retired`,
+        );
+        assert(!result.err.includes('missing'), `warned: ${result.err}`);
+        assert(
+          JSON.stringify(await ledgerNames(url)) === JSON.stringify([SQUASH]),
+          'one row left',
+        );
+        result = await run();
+        assertContains(result.out, 'cosmo migrate: nothing to apply');
+        assert(!result.err.includes('missing'), `no missing warnings after`);
+        const status = await runCli([
+          'migrate',
+          'status',
+          '--url',
+          url,
+          '--dir',
+          migrations,
+        ]);
+        assert(status.code === 0, `status: ${status.out}`);
+      },
+    );
+
+    await t.step('later files apply after it', async () => {
+      write(LATER, 'CREATE TABLE sq_later (id int);');
+      result = await run();
+      assertContains(result.out, `applied ${LATER}`);
+    });
+    rmSync(dir, { recursive: true });
+  });
+
+  await withDatabase('migrate_squash_fresh', undefined, async (url) => {
+    const dir = makeProjectDir();
+    const { migrations, write } = files(dir);
+    const run = () =>
+      runCli(['migrate', '--url', url, '--dir', migrations, '--no-pull']);
+    await t.step('a fresh database applies the squash', async () => {
+      write(SQUASH, SQUASHED);
+      write(LATER, 'CREATE TABLE sq_later (id int);');
+      const result = await run();
+      assert(result.code === 0, `fresh: ${result.err}`);
+      assertContains(result.out, `applied ${SQUASH}`);
+      assertContains(result.out, `applied ${LATER}`);
+      assert(await tableExists(url, 'sq_c'), 'the squash ran');
+    });
+    rmSync(dir, { recursive: true });
+  });
+
+  await withDatabase('migrate_squash_partial', undefined, async (url) => {
+    const dir = makeProjectDir();
+    const { migrations, write, remove } = files(dir);
+    const run = (args: string[] = []) =>
+      runCli([
+        'migrate',
+        '--url',
+        url,
+        '--dir',
+        migrations,
+        '--no-pull',
+        ...args,
+      ]);
+    write(A, 'CREATE TABLE sq_a (id int);');
+    assert((await run()).code === 0, 'a applied');
+    await t.step(
+      'a database that ran part of the range is told to catch up',
+      async () => {
+        remove(A);
+        write(SQUASH, SQUASHED);
+        const result = await run();
+        assert(result.code === 1, 'exit 1');
+        assertContains(
+          result.err,
+          `${SQUASH} squashes ${A} .. ${C}, but the ledger holds only part of that range (not ${C}) — deploy the files up to the squash first, then the squash`,
+        );
+        const status = await runCli([
+          'migrate',
+          'status',
+          '--url',
+          url,
+          '--dir',
+          migrations,
+        ]);
+        assert(status.code === 1, 'status says so');
+        assertContains(status.out, `blocked       ${SQUASH}`);
+      },
+    );
+    await t.step(
+      'a dump without the directive points at it when the history is gone',
+      async () => {
+        remove(SQUASH);
+        const EARLY = '20251201000000_initial_schema.sql';
+        write(EARLY, 'CREATE TABLE sq_a (id int);');
+        const result = await run();
+        assertContains(
+          result.err,
+          `${EARLY} is pending but sorts before an applied migration, and no applied migration's file is on disk — if it replaces them, add \`-- cosmo: squashes ${A} .. ${A}\` to its leading comments (docs/migrations.md "Squashing history")`,
+        );
+      },
+    );
+    rmSync(dir, { recursive: true });
   });
 });

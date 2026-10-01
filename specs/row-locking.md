@@ -166,8 +166,14 @@ select (select count(*) from "w1") as n
 - `limit` is a **value** (`$n`, positive integer, checked); `orderBy` and the
   policy are shape. `orderBy` compiles through the read compiler's `buildOrder`
   — relation columns, `_count`, `$sql` expressions included.
-- `stream: true` on the bulk verbs is unchanged: the same CTE feeds the row
-  stream, so a streamed claim reports exactly the rows it took.
+- `stream: true` on the bulk verbs runs the same pick as a statement of its own,
+  first in the stream's transaction (`stream.ts#matchedKeys`: the `where`, the
+  `orderBy` and `limit`, `for update` with the wait policy), then writes the
+  picked rows one by one by key. The rows stay locked until the stream commits,
+  so a streamed claim reports exactly the rows it took, and concurrent streamed
+  claimants take disjoint rows. Without `limit` or `lock` the pick still locks
+  (B208: it used to be an unlocked `findMany` of `where` alone, so `limit`,
+  `orderBy` and `lock` were dropped and every claimant wrote every row).
 - The CTE is referenced twice (the action and the count), so Postgres
   materializes it once: the pick happens exactly once per statement.
 

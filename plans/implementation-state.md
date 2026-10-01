@@ -20,24 +20,32 @@ Every milestone is closed (M1–M13, 2026-08-21 → 2026-09-04; the type layer i
 complete and pinned by `tests/type-tests.ts`). Since then the work has been the
 backlog: feature items through B103, then assessment rounds (B104–B204), each
 filing its findings as one backlog section and building them in one pass. The
-ninth round (a bad network, long uptime, cold start, the editor; B195–B204) is
-built and released in v0.14.0, and the backlog is empty.
+tenth round (a schema over time, porting from Prisma, contention, one option
+across every verb; B208–B224) is built and merged, unreleased, and the backlog
+is empty.
 
 - **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
   `CHANGELOG.md` is the record.
-- **Unreleased on `main`:** B206 and B207 (two test timing assumptions; a spec
-  note on what `durationMs` measures, no code change).
+- **Unreleased on `main`:** B206 and B207 (two test timing assumptions), and the
+  tenth round, B208–B224, toward **v0.15.0** (B210, B213 and B218 change
+  behaviour; `CHANGELOG.md` carries their upgrading notes). It needs driver fork
+  v3.8.10, which is pushed and tagged.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client.
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
 
 ## In flight
 
-Nothing on a branch; `main` is pushed.
+Nothing on a branch. The tenth round is merged into the local `main` and **not
+pushed**: the user reviews it and pushes.
 
 ## Next
 
-Another assessment round, or feature work, when the user picks one.
+Push `main`, then cut v0.15.0 (below; run `pg-matrix` first). The round's probes
+stay in `probe/round10/` with scratch databases
+`cosmo_probe_r10_{evo,sq,prisma}` until the push, as the repro for its
+measurements. Drop both after that. After the release, an assessment round
+refills the empty backlog.
 
 ## Cutting a release
 

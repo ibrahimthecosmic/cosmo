@@ -161,6 +161,19 @@ CREATE TABLE archive.snapshots (
 
 -- Partial and expression unique indexes address no single row, so neither
 -- may become a Unique tag (checked by the sweep, pinned here).
+CREATE TYPE "Role" AS ENUM ('USER', 'ADMIN');
+CREATE TYPE "order" AS ENUM ('asc', 'desc');
+CREATE TYPE archive."Level" AS ENUM ('low', 'high');
+CREATE DOMAIN "Email" AS text;
+CREATE TABLE "Member" (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  role "Role" NOT NULL,
+  roles "Role"[],
+  sort "order",
+  level archive."Level",
+  email "Email"
+);
+
 CREATE TABLE memberships (
   id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   org_id integer NOT NULL,
@@ -329,6 +342,19 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
       assert(fmt.ok, `deno fmt --check failed:\n${fmt.output}`);
     });
 
+    await t.step('a type whose name needs quoting maps (B211)', () => {
+      // Prisma names its enums like its models; format_type quotes them.
+      const block = /export interface MemberBase \{[^}]*\}/.exec(baseText);
+      assert(block !== null, 'MemberBase emitted');
+      assertContains(block[0], '  role: Enum<Role>;');
+      assertContains(block[0], '  sort: Nullable<Enum<Order>>;');
+      assertContains(block[0], '  level: Nullable<Enum<ArchiveLevel>>;');
+      assertContains(block[0], '  email: Nullable<string>;');
+      // An enum array passes through as its text, as every enum array does
+      // (`mood[]` too), under the spelling a scalars codec keys on.
+      assertContains(block[0], `  roles: Nullable<Opaque<'"Role"[]'>>;`);
+    });
+
     await t.step('a generated column is Generated, not Auto', () => {
       assertContains(baseText, '  total: Generated<Nullable<Decimal>>;');
     });
@@ -436,6 +462,21 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
       );
     });
 
+    await t.step('…and the artifact knows its members (B211)', () => {
+      const decodes = metadata.models.member.columns;
+      assert(
+        decodes.role.decode.startsWith('enum:') &&
+          decodes.level.decode.startsWith('enum:'),
+        `enum decodes: ${JSON.stringify(decodes)}`,
+      );
+      const members = Object.values(metadata.enums).map((meta) =>
+        (meta as { members?: string[] }).members?.join(',')
+      );
+      for (const expected of ['USER,ADMIN', 'asc,desc', 'low,high']) {
+        assert(members.includes(expected), `enum members: ${members}`);
+      }
+    });
+
     await t.step('--classes quotes its fields too', async () => {
       const classes = readFileSync(classesPath, 'utf8');
       assertContains(classes, "  declare '2faEnabled': boolean;");
@@ -474,6 +515,27 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
           select: { 'order#': true, _: true },
         });
         assert(found.length === 1 && found[0]._ === 'underscore', 'select');
+      });
+
+      await t.step('a quoted enum writes, reads and is checked', async () => {
+        const row = await client.member.create({
+          data: { role: 'ADMIN', sort: 'desc', level: 'high', email: 'a@b' },
+        });
+        assert(
+          row.role === 'ADMIN' && row.level === 'high' && row.sort === 'desc',
+          `written: ${JSON.stringify(row)}`,
+        );
+        assert(
+          (await client.member.count({ where: { role: 'ADMIN' } })) === 1,
+          'filtered',
+        );
+        let message = '';
+        try {
+          await client.member.findMany({ where: { role: 'ADMN' } });
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        assertContains(message, 'ADMN');
       });
 
       await t.step('a lifted relation reads both ways (B115)', async () => {

@@ -75,10 +75,70 @@ export function adoptQueryPromise(
   signal?: AbortSignal,
 ): Promise<unknown> {
   const adoptable = query as Partial<Adoptable> | null;
-  if (typeof adoptable?.[ADOPT] !== 'function') {
+  if (typeof adoptable?.[ADOPT] === 'function') {
+    return adoptable[ADOPT]!(sql, selfWrite, signal);
+  }
+  if (isPendingStatement(query)) return adoptStatement(query, sql);
+  throw new CosmoError(
+    'cosmo: $transaction batches take not-yet-dispatched cosmo queries and `$execute` statements only',
+  );
+}
+
+/** The driver's pending statement, as `$execute` returns it: lazy like a
+ * cosmo query — it runs on its first `then` (fork `src/query.js`). */
+interface PendingStatement extends Promise<unknown> {
+  tagged: boolean;
+  strings: readonly string[] & { raw?: readonly string[] };
+  args: unknown[];
+  options: Record<string, unknown>;
+  executed: boolean;
+  isRaw?: unknown;
+  cursorFn?: unknown;
+  onlyDescribe?: boolean;
+  streaming?: boolean;
+  resolve(value: unknown): void;
+  reject(reason: unknown): void;
+}
+
+function isPendingStatement(value: unknown): value is PendingStatement {
+  const query = value as Partial<PendingStatement> | null;
+  return value instanceof Promise && typeof query?.executed === 'boolean' &&
+    Array.isArray(query.strings) && Array.isArray(query.args) &&
+    typeof query.resolve === 'function';
+}
+
+/** A batch's `$execute` member (B222): the statement is re-issued on the
+ * transaction's connection, in order, and its own promise settles with that
+ * run — marked executed first, so it never reaches the pool it was built
+ * on. A dispatched one is refused, as a dispatched cosmo query is; a cursor,
+ * a `describe()` and a COPY stream are not one statement's rows. */
+function adoptStatement(query: PendingStatement, sql: Sql): Promise<unknown> {
+  if (query.executed) {
     throw new CosmoError(
-      'cosmo: $transaction batches take not-yet-dispatched cosmo queries only',
+      'cosmo: cannot adopt an already-dispatched $execute statement into $transaction',
     );
   }
-  return adoptable[ADOPT]!(sql, selfWrite, signal);
+  if (
+    query.cursorFn !== undefined || query.onlyDescribe === true ||
+    query.streaming === true || (!query.tagged && query.strings.length !== 1)
+  ) {
+    throw new CosmoError(
+      'cosmo: a $transaction batch takes plain `$execute` statements — not a cursor, describe(), a COPY stream or a file()',
+    );
+  }
+  query.executed = true;
+  // The batch reports a failure; the statement's own promise carries it too,
+  // claimed here so nobody else awaiting it is no unhandled rejection.
+  query.catch(() => {});
+  const run =
+    (query.tagged
+      ? sql(query.strings as TemplateStringsArray, ...(query.args as never[]))
+      : sql.unsafe(
+        query.strings[0],
+        query.args as never[],
+        query.options,
+      )) as unknown as PendingStatement;
+  if (query.isRaw !== undefined) run.isRaw = query.isRaw;
+  run.then(query.resolve, query.reject);
+  return run;
 }

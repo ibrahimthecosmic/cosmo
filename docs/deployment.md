@@ -1,10 +1,38 @@
 # Deploying against a real server
 
 Every other guide assumes a database with Postgres's default settings, reached
-directly. Production often differs in three ways: a pooler sits in front, the
-database or the app's role carries non-default settings, and the app connects as
-a least-privileged role. This guide covers what cosmo needs from each, and what
-it does for you.
+directly by one process. Production sizes its pools, and often differs in three
+more ways: a pooler sits in front, the database or the app's role carries
+non-default settings, and the app connects as a least-privileged role. This
+guide covers what cosmo needs from each, and what it does for you.
+
+## Sizing the pool
+
+A client opens a pool of **10** connections to each server it is given (3 under
+Cloudflare Workers). A statement waits for a free one, so the pool size caps how
+many statements and transactions run at once — size it for the concurrency you
+expect, and below the server's `max_connections` divided by the number of
+processes. Set it on the URL, or on an instance of your own:
+
+```ts
+import process from 'node:process';
+import { createClient } from 'cosmo';
+import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
+
+const sized = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>({
+  connection: `${process.env.DATABASE_URL!}?max=20`,
+  metadata,
+  custom,
+  defaultLang: 'en',
+});
+```
+
+`PGMAX=20` in the environment does the same for a URL without `?max=`.
+`createClient` refuses a `?max=` that is not a positive integer, by name.
+`$metrics().pool` reports the size and how many connections are busy and how
+many statements are waiting for one. Before driver fork v3.8.10, `?max=` and
+`PGMAX` built a pool of one connection whatever they said.
 
 ## Behind a pooler
 
@@ -43,7 +71,7 @@ spelling. `pnpm add postgres` installs upstream instead, which `createClient`
 refuses by name:
 
 ```sh
-pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.9'
+pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.10'
 ```
 
 ```ts

@@ -47,7 +47,8 @@ import {
 import { batchColumn, updateValue, writeValue } from './payload.ts';
 import { paramCast } from './qualify.ts';
 import { checkRelationOp, joinArms, type Verb } from './relation-ops.ts';
-import type { RowPlan } from './decode.ts';
+import { isNaiveTimestamp, type RowPlan } from './decode.ts';
+import { typesOf } from './footprint.ts';
 import { ident } from './names.ts';
 
 type Rec = Record<string, unknown>;
@@ -345,14 +346,31 @@ function requireLang(ctx: Ctx, model: RuntimeModel): never {
 
 // ---------------------- cosmo-owned columns ----------------------
 
+/** The stamp cosmo writes into a timestamp column it maintains (UpdatedAt,
+ * the soft-delete DeletedAt): `now()` for `timestamptz`. A naive
+ * `timestamp` holds the UTC wall clock (B107), but `now()` converts to it in
+ * the session's TimeZone — under `America/New_York` every stamp read back
+ * four or five hours in the past (B212) — so it gets `now()` at UTC, and a
+ * `date` the UTC day. */
+function nowFor(ctx: Ctx, model: RuntimeModel, prop: string): Fragment {
+  const { sql } = ctx;
+  const type = typesOf(ctx.schema)(columnOf(model, prop));
+  if (isNaiveTimestamp(type)) return sql`(now() at time zone 'UTC')`;
+  if (type === 'date') return sql`(now() at time zone 'UTC')::date`;
+  return sql`now()`;
+}
+
 /** Insert values for the cosmo-maintained columns
- * (specs/timestamps-versions.md): `now()` for UpdatedAt, `1` for Version.
+ * (specs/timestamps-versions.md): the stamp for UpdatedAt, `1` for Version.
  * Payloads cannot carry either, so there is nothing to merge with. */
 function ownedInserts(ctx: Ctx, model: RuntimeModel): [string, Fragment][] {
   const { sql } = ctx;
   const out: [string, Fragment][] = [];
   if (model.meta.updatedAt !== undefined) {
-    out.push([columnOf(model, model.meta.updatedAt).column, sql`now()`]);
+    out.push([
+      columnOf(model, model.meta.updatedAt).column,
+      nowFor(ctx, model, model.meta.updatedAt),
+    ]);
   }
   if (model.meta.version !== undefined) {
     out.push([columnOf(model, model.meta.version).column, sql`1`]);
@@ -368,7 +386,9 @@ function ownedSets(ctx: Ctx, model: RuntimeModel, alias: string): Fragment[] {
   const out: Fragment[] = [];
   if (model.meta.updatedAt !== undefined) {
     const column = columnOf(model, model.meta.updatedAt).column;
-    out.push(sql`${ident(sql, column)} = now()`);
+    out.push(
+      sql`${ident(sql, column)} = ${nowFor(ctx, model, model.meta.updatedAt)}`,
+    );
   }
   if (model.meta.version !== undefined) {
     const column = columnOf(model, model.meta.version).column;
@@ -393,7 +413,9 @@ function uniquePredicate(
 ): Fragment {
   const preds: Fragment[] = [];
   for (const [prop, value] of Object.entries(where)) {
-    if (value === undefined) undefinedFilter(scope.model.key, [...at, prop]);
+    if (value === undefined) {
+      undefinedFilter(ctx, scope.model.key, [...at, prop]);
+    }
     preds.push(
       compileFieldCondition(ctx, scope, prop, value, [...at, prop], {
         refused: 'a unique selector names one row by value',
@@ -1289,6 +1311,24 @@ interface RowMutation {
   present?: string;
 }
 
+/** The claim's guards for untyped callers, shared with the streamed form's
+ * pick (stream.ts): `orderBy` needs `limit`, and `limit` is a positive
+ * integer. */
+export function checkClaim(query: Rec): void {
+  const limit = query.limit;
+  if (query.orderBy !== undefined && limit === undefined) {
+    throw new CosmoError(
+      'cosmo: `orderBy` on a bulk mutation needs `limit` — an order without a bound changes nothing (specs/row-locking.md)',
+    );
+  }
+  if (
+    limit !== undefined &&
+    (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1)
+  ) {
+    throw new CosmoError('cosmo: `limit` must be a positive integer');
+  }
+}
+
 /** The claim form of a bulk verb (specs/row-locking.md), appended to the
  * sel CTE: `order by … limit $n for update [skip locked | nowait]`. With a
  * bound the pick is always locked — two claimants must not pick the same
@@ -1301,17 +1341,10 @@ function claimClause(ctx: Ctx, scope: Scope, query: Rec): Fragment {
   const { sql } = ctx;
   const limit = query.limit;
   const lock = query.lock as Rec | undefined;
-  if (query.orderBy !== undefined && limit === undefined) {
-    throw new CosmoError(
-      'cosmo: `orderBy` on a bulk mutation needs `limit` — an order without a bound changes nothing (specs/row-locking.md)',
-    );
-  }
+  checkClaim(query);
   if (limit === undefined && lock === undefined) return sql``;
   let clause = sql``;
   if (limit !== undefined) {
-    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1) {
-      throw new CosmoError('cosmo: `limit` must be a positive integer');
-    }
     const order = buildOrder(ctx, scope, query.orderBy as Rec | undefined, [
       'orderBy',
     ]);
@@ -1560,14 +1593,23 @@ function mutateRows(
       pick: sel,
     });
   } else {
-    const sets: Fragment[] = ownedSets(ctx, model, alias);
+    // An update that sets no root column is a read (B218): no stamp, no
+    // version bump, no UPDATE at all — so a find-or-create `upsert` with
+    // `update: {}` takes no row lock, refreshes no live query and fails no
+    // concurrent `ifVersion` edit. Nested writes still run; a translation
+    // still stamps the parent, whose translated value changed.
+    const changes = action.kind !== 'update' || partition.scalars.length > 0 ||
+      fkSets.length > 0 || partition.shadow.length > 0;
+    const sets: Fragment[] = changes ? ownedSets(ctx, model, alias) : [];
     if (action.kind === 'softDelete' || action.kind === 'restore') {
       const column = ident(sql, columnOf(model, model.meta.deletedAt!).column);
       // A re-delete keeps the first deletion time (B129): a purge by age
       // must not see a row it already outlived come back young.
       sets.push(
         action.kind === 'softDelete'
-          ? sql`${column} = coalesce(${ident(sql, alias)}.${column}, now())`
+          ? sql`${column} = coalesce(${ident(sql, alias)}.${column}, ${
+            nowFor(ctx, model, model.meta.deletedAt!)
+          })`
           : sql`${column} = null`,
       );
     }

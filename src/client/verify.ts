@@ -35,6 +35,18 @@ export interface CatalogColumn {
   type: string;
   /** Under a nondeterministic collation (backlog B106). */
   nondeterministic: boolean;
+  /** `not attnotnull` (B215); absent reads as NOT NULL. */
+  nullable?: boolean;
+  /** On a view or materialized view, whose columns the catalog always calls
+   * nullable — the entry's word is the only one there is. */
+  view?: boolean;
+}
+
+/** One enum's labels as the database has them (B215). */
+export interface CatalogEnum {
+  schema: string;
+  name: string;
+  members: string[];
 }
 
 /** One column the artifact declares on a relation. Two shapes, and the
@@ -54,6 +66,8 @@ type ExpectedColumn =
      * one. */
     cast?: string;
     nondeterministic: boolean;
+    /** The artifact's `nullable` (B215). */
+    nullable: boolean;
   }
   | {
     column: string;
@@ -64,6 +78,7 @@ type ExpectedColumn =
     pgType?: undefined;
     cast?: undefined;
     nondeterministic?: undefined;
+    nullable?: undefined;
   };
 
 /** One relation the artifact declares, with every column it puts on it. */
@@ -112,6 +127,9 @@ export function expectationsOf(schema: RuntimeSchema): Expectation[] {
         pgType: column.pgType,
         ...(column.cast === undefined ? {} : { cast: column.cast }),
         nondeterministic: column.nondeterministic === true,
+        // A TsVector is never projected, and `generate` writes it NOT NULL
+        // whatever the generated column allows: no read meets its NULL.
+        nullable: column.nullable || column.decode === 'tsvector',
       });
     }
   }
@@ -219,6 +237,24 @@ export function diff(
             `${at} has a nondeterministic collation in the database, which the artifact does not record (${column.declared}) — re-run \`cosmo pull\` and \`cosmo generate\``,
         });
       }
+      // Only this direction is drift too (B215): the database allowing NULL
+      // where the artifact says never, so a build from before a
+      // `DROP NOT NULL` reads `null` into a field typed without it. The
+      // other direction only refuses writes the types still allow, and
+      // says so itself (23502).
+      if (row.nullable === true && !column.nullable && row.view !== true) {
+        differences.push({
+          kind: 'nullability',
+          model: expected.model,
+          relation: expected.key,
+          prop: column.prop,
+          column: column.column,
+          expected: 'not null',
+          actual: 'nullable',
+          message:
+            `${at} allows NULL in the database, but the artifact says it never is (${column.declared}) — re-run \`cosmo pull\` and \`cosmo generate\``,
+        });
+      }
       if (sameType(column.pgType, actual)) continue;
       differences.push({
         kind: 'type',
@@ -253,7 +289,9 @@ async function readCatalog(
            c.relname as "table",
            a.attname as "column",
            pg_catalog.format_type(a.atttypid, a.atttypmod) as "type",
-           coalesce(not coll.collisdeterministic, false) as "nondeterministic"
+           coalesce(not coll.collisdeterministic, false) as "nondeterministic",
+           not a.attnotnull as "nullable",
+           c.relkind in ('v', 'm') as "view"
     from pg_catalog.pg_attribute a
       join pg_catalog.pg_class c on c.oid = a.attrelid
       join pg_catalog.pg_namespace n on n.oid = c.relnamespace
@@ -276,17 +314,129 @@ export async function verifySchema(
 ): Promise<void> {
   const expectations = expectationsOf(schema);
   const casts = castsOf(expectations);
-  const [rows, settings, unresolved] = await Promise.all([
+  const enums = enumsOf(schema);
+  const [rows, settings, unresolved, labels] = await Promise.all([
     readCatalog(sql, expectations),
     readSettings(sql),
     readUnresolved(sql, [...casts.keys()]),
+    readEnums(sql, enums),
   ]);
   const differences = [
     ...diff(expectations, rows),
+    ...enumDiff(enums, labels),
     ...unresolved.map((cast) => unresolvedDifference(cast, casts.get(cast)!)),
     ...settingsDifferences(settings),
   ];
   if (differences.length > 0) throw new SchemaMismatchError(differences);
+}
+
+/** One enum the artifact decodes a column through, with the first column
+ * that does — the difference is reported against it. */
+export interface ExpectedEnum {
+  key: string;
+  schema: string;
+  name: string;
+  members: readonly string[];
+  model: string;
+  relation: string;
+  prop: string;
+  column: string;
+}
+
+/** Every enum some column decodes through (B215), in artifact order. */
+export function enumsOf(schema: RuntimeSchema): ExpectedEnum[] {
+  const found = new Map<string, ExpectedEnum>();
+  for (const model of Object.values(schema.models)) {
+    for (const [prop, column] of Object.entries(model.meta.columns)) {
+      if (!column.decode.startsWith('enum:')) continue;
+      const key = column.decode.slice('enum:'.length);
+      const meta = schema.metadata.enums[key];
+      if (meta?.kind !== 'enum' || found.has(key)) continue;
+      found.set(key, {
+        key,
+        schema: meta.schema,
+        name: meta.pgName,
+        members: meta.members,
+        model: model.key,
+        relation: `${model.meta.schema}.${model.meta.table}`,
+        prop,
+        column: column.column,
+      });
+    }
+  }
+  return [...found.values()];
+}
+
+/** The labels the artifact and the database disagree on, per enum (B215):
+ * a label the artifact names that the database lacks fails every query
+ * naming it with `22P02`; one the database has that the artifact lacks
+ * reads into a union that does not list it, past an exhaustive `switch`.
+ * Order is not compared — it only moves a range filter, which no enum
+ * filter has. An enum the database lacks is left to the column's own
+ * type difference. Pure — the statement is the caller's. */
+export function enumDiff(
+  enums: readonly ExpectedEnum[],
+  rows: readonly CatalogEnum[],
+): SchemaDifference[] {
+  const differences: SchemaDifference[] = [];
+  for (const expected of enums) {
+    const row = rows.find((found) =>
+      found.schema === expected.schema && found.name === expected.name
+    );
+    if (row === undefined) continue;
+    const lacking = expected.members.filter((label) =>
+      !row.members.includes(label)
+    );
+    const extra = row.members.filter((label) =>
+      !expected.members.includes(label)
+    );
+    if (lacking.length === 0 && extra.length === 0) continue;
+    const quote = (labels: string[]) =>
+      labels.map((label) => JSON.stringify(label)).join(', ');
+    const parts = [
+      ...(extra.length === 0
+        ? []
+        : [`the database has ${quote(extra)}, which the artifact lacks`]),
+      ...(lacking.length === 0
+        ? []
+        : [`the artifact has ${quote(lacking)}, which the database lacks`]),
+    ];
+    differences.push({
+      kind: 'enum',
+      model: expected.model,
+      relation: expected.relation,
+      prop: expected.prop,
+      column: expected.column,
+      expected: expected.members.join(', '),
+      actual: row.members.join(', '),
+      message:
+        `enum ${expected.schema}.${expected.name} (${expected.model}.${expected.prop}): ${
+          parts.join('; ')
+        } — re-run \`cosmo pull\` and \`cosmo generate\``,
+    });
+  }
+  return differences;
+}
+
+/** The labels of every enum the artifact decodes through, in sort order. */
+async function readEnums(
+  sql: Sql,
+  enums: readonly ExpectedEnum[],
+): Promise<CatalogEnum[]> {
+  return await sql<CatalogEnum[]>`
+    select n.nspname as "schema", t.typname as "name",
+           array_agg(e.enumlabel::text order by e.enumsortorder) as "members"
+    from pg_catalog.pg_type t
+      join pg_catalog.pg_namespace n on n.oid = t.typnamespace
+      join pg_catalog.pg_enum e on e.enumtypid = t.oid
+    where (n.nspname, t.typname) in (
+      select * from unnest(
+        ${enums.map((one) => one.schema)}::text[],
+        ${enums.map((one) => one.name)}::text[]
+      )
+    )
+    group by n.nspname, t.typname
+  `;
 }
 
 /** Where a qualified cast is first used: the column and the relation it

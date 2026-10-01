@@ -45,6 +45,7 @@ Every key the file can carry, at every depth (`src/cli/config.ts`):
 | `publication`            | `subscription-setup` | Publication name; `generate` carries it into the artifact so the runtime reads it in one place. |
 | `subscription.tenantKey` | `subscription-setup` | Tenant column exposed via `REPLICA IDENTITY USING INDEX` on every table carrying it.            |
 | `import`                 | `pull` / `generate`  | Import specifier emitted for cosmo's own types (default `'cosmo'`).                             |
+| `pull.exclude`           | `pull`               | Tables pull neither emits nor warns about: `name`, `schema.name`, `*` globs.                    |
 | `migrations.dir`         | `migrate`            | Migration files directory, config-relative (default `migrations`).                              |
 | `migrations.table`       | `migrate`            | The ledger table name, an identifier (default `cosmo_migrations`).                              |
 | `relay.*`                | `relay`              | Listen address, slot, `env:`-only token, buffer caps, HA knobs — see [The relay](relay.md).     |

@@ -37,9 +37,16 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 ## The callback form
 
 The parameter is a client of its own — every model, every verb, on the
-transaction's connection. Use it, not the outer `client`: a query on the outer
-client runs outside the transaction (and on a small pool will simply wait for
-the connection the transaction is holding).
+transaction's connection. Use it, not the outer `client`. A query on the outer
+client would run outside the transaction, unable to see its writes, on a second
+connection — and once as many requests are inside callbacks as the pool has
+connections, every connection is held by a transaction waiting for another, and
+nothing ever finishes. So the outer client refuses inside its own callbacks:
+`client.user.count()` there throws a `CosmoError` that says to use the
+callback's `tx`, and so do `client.$primary`, `client.$execute`, a live query
+and a second `client.$transaction`. A different client, over its own pool, is
+not refused. (The check needs `AsyncLocalStorage`; on workerd it needs the
+`nodejs_compat` flag, and without it nothing is checked.)
 
 ```ts
 const moved = await client.$transaction(async (tx) => {
@@ -60,6 +67,12 @@ your own error, or a typed one from a statement inside. There is no
 `$transaction` on the callback's client: a transaction does not nest, and
 savepoints are the honest Postgres spelling of what nesting would mean (the
 manual form has them).
+
+Catching a statement's error inside the body does not undo it: Postgres has
+already aborted the transaction, and every later statement fails with
+`TransactionAbortedError`, whose `cause` is the error you caught. To carry on
+past a failure, run the statement inside a savepoint on a manual transaction and
+roll the savepoint back.
 
 ## Isolation, read-only, deferrable
 
@@ -116,10 +129,16 @@ const total = await client.$transaction(async (tx) => {
 }, { isolationLevel: 'serializable', retry: true });
 ```
 
-`retry: true` means three attempts (the first plus two more), retried on a
-`ConcurrencyError` and nothing else, with no delay — by the time Postgres raises
-`40001`, the transaction this one lost to has already ended, so there is nothing
-to wait for. The object form sets any of the three:
+`retry: true` means ten attempts (the first plus nine more), retried on a
+`ConcurrencyError` and nothing else, waiting a random time before each retry
+that grows with the attempt: anywhere up to `min(1000, 10 · 2^attempt)` ms — 20
+ms after the first failure, 40 ms after the second, up to a second. The wait
+matters once more than two transactions compete: the losers of one round would
+otherwise restart together and collide again. Twenty serializable transactions
+counting and then inserting on one hot spot lost 16 of 20 with three immediate
+attempts, half with ten immediate ones, and none with the default; forty lost
+none either. The object form sets any of the three, and takes the defaults for
+the rest:
 
 ```ts
 await client.$transaction(async (tx) => {
@@ -149,7 +168,8 @@ is your contention rate. `failed` counts the attempts that did not commit, and
 
 To turn retry off in a config object, leave it out or set `attempts: 1`;
 `retry: false` is refused rather than read — it used to mean the object form
-with every default, which is three attempts.
+with every default. `delay: () => 0` retries at once, which is what every retry
+did before v0.15.0.
 
 `retry` is the callback form's alone — a batch's queries dispatch once by
 contract, and a manual transaction has no callback to re-run:
@@ -224,8 +244,18 @@ comment; // { id: number }
 
 This is what cosmo's lazy queries are for: a model method builds a query and
 dispatches it on the first `await`, so a batch can adopt one that has not run
-yet and re-route it onto the transaction's connection. A plain `Promise` has
-already started, so it cannot be batched:
+yet and re-route it onto the transaction's connection. A `$execute` statement is
+lazy the same way, so it can be a member too — Prisma's `$executeRaw` in a
+batch:
+
+```ts
+const [, touched] = await client.$transaction([
+  client.post.update({ where: { id: 1 }, data: { title: 'renamed' } }),
+  client.$execute`UPDATE authors SET name = name WHERE id = ${1} RETURNING id`,
+]);
+```
+
+A plain `Promise` has already started, so it cannot be batched:
 
 ```ts
 declare const fetched: Promise<number>;

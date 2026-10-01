@@ -7,6 +7,7 @@
 // every lazy query supplies its `toSQL()` describer
 // (specs/observability.md).
 import type { Fragment, Sql } from 'postgres';
+import { refuseOuterScope } from './callback-scope.ts';
 import type { RuntimeModel } from './schema.ts';
 import type { RowStream } from '../types/results.ts';
 import {
@@ -1360,6 +1361,19 @@ export function buildModelClient(
       live.engine.markTableStale(model.meta.schema, model.meta.table);
     };
   }
+  // The outer scope, from inside one of its client's `$transaction`
+  // callbacks, is refused at the call (B213) — before a lazy query, a
+  // stream or a live query is even built.
+  if (core.transaction !== true) {
+    // Every member is a verb.
+    for (const [verb, member] of Object.entries(client)) {
+      const call = `client.${model.key}.${verb}()`;
+      client[verb] = (...args: unknown[]) => {
+        refuseOuterScope(core, call);
+        return (member as (...a: unknown[]) => unknown)(...args);
+      };
+    }
+  }
   return client;
 }
 
@@ -1369,7 +1383,7 @@ export function buildModelClient(
 export function buildBaseClient(core: ClientCore, live: LiveContext): Rec {
   const client: Rec = {
     $execute: core.ended === undefined
-      ? core.sql
+      ? outerExecute(core)
       : scopedExecute(core.sql, core.ended),
   };
   for (const model of Object.values(core.schema.models)) {
@@ -1389,13 +1403,27 @@ export function buildBaseClient(core: ClientCore, live: LiveContext): Rec {
 const RUNS: ReadonlySet<string | symbol> = new Set(['unsafe', 'file']);
 
 function scopedExecute(sql: ClientCore['sql'], ended: Ended): unknown {
-  const refuse = () => {
+  return guardedExecute(sql, () => {
     const reason = endedAs(ended);
     if (reason === undefined) return;
     throw new CosmoError(
       `cosmo: $execute on a $transaction client that has already ${reason} — the transaction is over and its connection back in the pool; run the statement on the client, or inside another $transaction (specs/transactions.md)`,
     );
-  };
+  });
+}
+
+/** The client's own `$execute`, refused from inside one of its callbacks
+ * (B213). */
+function outerExecute(core: ClientCore): unknown {
+  return guardedExecute(
+    core.sql,
+    () => refuseOuterScope(core, 'client.$execute'),
+  );
+}
+
+/** The driver's tagged template with `refuse` run before every statement
+ * it would send. */
+function guardedExecute(sql: ClientCore['sql'], refuse: () => void): unknown {
   return new Proxy(sql, {
     apply(target, self, args) {
       refuse();

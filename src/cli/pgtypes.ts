@@ -55,15 +55,32 @@ export function buildTypeRegistry(
   // no public homonym exists.
   for (const t of types) {
     const entry = { tsName: nameOf(t), key: keyOf(t), meta: t };
-    byQualified.set(`${t.schema}.${t.name}`, entry);
-    if (t.schema === 'public' || !byQualified.has(t.name)) {
-      const existing = byQualified.get(t.name);
-      if (existing === undefined || existing.meta.schema !== 'public') {
-        byQualified.set(t.name, entry);
+    // `format_type` quotes a name that needs it — mixed case, a reserved
+    // word, a space: Prisma's `"Role"` — and the column's type arrives
+    // spelled that way (B211; before, the lookup missed and every Prisma
+    // enum column was Opaque). A name is registered both ways, quoted and
+    // bare: a bare name format_type would have quoted never reaches the
+    // lookup, so the extra keys cannot misfire.
+    for (const schema of spellings(t.schema)) {
+      for (const name of spellings(t.name)) {
+        byQualified.set(`${schema}.${name}`, entry);
+      }
+    }
+    for (const name of spellings(t.name)) {
+      if (t.schema === 'public' || !byQualified.has(name)) {
+        const existing = byQualified.get(name);
+        if (existing === undefined || existing.meta.schema !== 'public') {
+          byQualified.set(name, entry);
+        }
       }
     }
   }
   return { byQualified };
+}
+
+/** An identifier as written bare and as `quote_ident` quotes it. */
+function spellings(name: string): string[] {
+  return [name, `"${name.replaceAll('"', '""')}"`];
 }
 
 const NUMBER = { source: 'Numeric<number>', imports: ['Numeric'] };

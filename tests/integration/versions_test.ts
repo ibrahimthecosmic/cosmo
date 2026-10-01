@@ -62,7 +62,14 @@ test('versions: UpdatedAt / Version columns and ifVersion', async (t) => {
         },
       };
       let statements = 0;
-      const sql = postgres(url, { max: 1, debug: () => statements++ });
+      const texts: string[] = [];
+      const sql = postgres(url, {
+        max: 1,
+        debug: (_connection: number, query: string) => {
+          statements++;
+          texts.push(query);
+        },
+      });
       const client: Loose = createClient({
         cache: CACHE_OPTIONS,
         connection: sql,
@@ -405,6 +412,90 @@ test('versions: UpdatedAt / Version columns and ifVersion', async (t) => {
             );
           },
         );
+        await t.step('an empty payload is a read (B218)', async () => {
+          const before = await client.article.findOne({
+            where: { slug: 'versioned' },
+            select: pick,
+          });
+          const writes = () =>
+            texts.filter((text) => /\bupdate "public"\."articles"/.test(text))
+              .length;
+          const written = writes();
+          assert(written > 0, 'the log sees the earlier updates');
+          const read = await one(() =>
+            client.article.update({
+              where: { slug: 'versioned' },
+              data: {},
+              select: pick,
+            })
+          );
+          assertSame(
+            read,
+            before,
+            'update({ data: {} }) returns the row as is',
+          );
+          // Find-or-create: the update branch is a lookup.
+          const found = await one(() =>
+            client.article.upsert({
+              where: { slug: 'versioned' },
+              create: {
+                userId: 1,
+                slug: 'versioned',
+                tags: [],
+                title: 'never',
+                meta: { description: '', keywords: [] },
+                content: 'c',
+              },
+              update: {},
+              select: pick,
+            })
+          );
+          assertSame(found, before, 'upsert({ update: {} })');
+          assertSame(
+            await client.article.updateMany({
+              where: { slug: 'versioned' },
+              data: {},
+            }),
+            1,
+            'updateMany counts the match',
+          );
+          // ifVersion still checks, and does not bump.
+          assertSame(
+            (await client.article.update({
+              where: { slug: 'versioned' },
+              ifVersion: before.version,
+              data: {},
+              select: pick,
+            })).version,
+            before.version,
+            'a matching guard',
+          );
+          assert(
+            (await thrown(() =>
+              client.article.update({
+                where: { slug: 'versioned' },
+                ifVersion: before.version - 1,
+                data: {},
+              })
+            )) instanceof VersionConflictError,
+            'a stale guard still conflicts',
+          );
+          assertSame(writes(), written, 'no UPDATE reached the server');
+          assert(
+            (await thrown(() =>
+              client.article.update({ where: { slug: 'nope' }, data: {} })
+            )).name === 'NotFoundError',
+            'a miss is still NotFoundError',
+          );
+          assertSame(
+            await client.article.findOne({
+              where: { slug: 'versioned' },
+              select: pick,
+            }),
+            before,
+            'nothing changed',
+          );
+        });
       } finally {
         await sql.end();
         rmSync(dir, { recursive: true, force: true });

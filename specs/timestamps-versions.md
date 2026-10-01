@@ -17,7 +17,7 @@ on.
   cannot, see payloads) and on **every** update-kind mutation cosmo compiles:
   `update`, `updateMany`, `upsert`'s update branch, soft `delete`/`deleteMany`,
   `restore`/`restoreMany`, the stream forms, and translation-only updates (the
-  model changed).
+  model changed) — **unless the payload sets no column** (B218, below).
 - `Version<number>` — `1` on create, `+ 1` on every update-kind mutation; an
   optional **`ifVersion`** on the singular verbs (`update`, `upsert`, `delete`,
   `restore`) adds `version = $expected` to the row addressing and raises
@@ -179,10 +179,28 @@ client.post.updateMany({ where: {}, ifVersion: 1, data: {} }); // singular verbs
   nested creates): when the model has `updatedAt`, the insert's column list
   gains it with `now()`; when it has `version`, with `1`. (Payloads cannot carry
   either, so there is nothing to merge with.)
+- **The stamp** (`mutate.ts#nowFor`, B212) is `now()` for a `timestamptz`
+  column. A naive `timestamp` holds the UTC wall clock (`scalars.md` "Naive
+  timestamps"), and `now()` converts to it in the session's `TimeZone`, so a
+  naive column gets `(now() at time zone 'UTC')` and a `date` column
+  `(now() at time zone 'UTC')::date`. The soft-delete `DeletedAt` stamp
+  (`soft-delete.md`) is chosen the same way. Wherever the text below says
+  `now()`, it means this stamp.
 - **Update-kind actions** in `mutateRows` (`update`, `softDelete`, `restore`):
   the SET list gains `updated_at = now()` and `version = version + 1` before the
   caller's assignments — so a data-only-translations update still emits the root
-  update (the SET list is never empty on such a model).
+  update.
+- **An empty payload is a read** (B218). An `update` whose payload sets no root
+  column — no scalar, no belongsTo `connect`, no translated value — stamps
+  nothing and emits no UPDATE: the root is read from `sel`, so the row comes
+  back, `NotFoundError` still fires on a miss, and `ifVersion` checks the
+  version without bumping it (a stale guard still conflicts). This covers
+  `update({ data: {} })`, `upsert({ update: {} })` (the find-or-create idiom:
+  Prisma runs only SELECTs for it) and `updateMany({ data: {} })`, which returns
+  the matched count. Nested writes under an empty root payload still run and
+  leave the root unstamped. Before, every one of these took a row lock, advanced
+  `updatedAt` and `version`, refreshed every live query reading the row, and
+  failed a concurrent `ifVersion` edit though nothing had changed.
 - **`ifVersion`**: `uniquePredicate` is joined by `version = $ifVersion` in the
   `sel` addressing. `closeSingular`'s spine gains `__present` —
   `exists(select 1
@@ -204,16 +222,16 @@ predicate and the `__present` column, which the shape key already reflects
 
 ## Decisions
 
-| Decision                    | Choice                                          | Why                                                                                                                                       |
-| --------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Auto built into the taggers | `UpdatedAt` / `Version` include `AutoTag`       | The entry re-declares a pulled `Auto<…>` column; the override must be a subtype, and the caller indeed never writes them.                 |
-| Guard spelling              | `ifVersion` beside `where`                      | `UniqueWhere` is exactly-one-selector by construction; threading an optional extra key through its branches would fight that shape.       |
-| Conflict vs not-found       | `__present` spine column                        | Two failures with two remedies (reload vs. give up); one `exists` on the unique key tells them apart inside the same statement.           |
-| Which verbs bump            | Every update-kind action, translations included | A version that survives a soft delete or a translation edit would let a stale writer clobber a changed row.                               |
-| Bulk `ifVersion`            | Not offered                                     | No single row to conflict on; `where: { version: n }` + the count is the honest bulk spelling.                                            |
-| Initial version             | `1`, written by cosmo                           | "Born at 1" without a DB default; a DB default that says otherwise loses on cosmo's paths, which is the documented rule for both columns. |
-| Error class                 | `VersionConflictError extends CosmoError`       | No driver error involved; a `ConcurrencyError` (40001) would claim `retryable`, which a blind retry here would abuse.                     |
-| Decode requirements         | `date` / `number` only, `Version` NOT NULL      | `now()` into a non-timestamp or `+ 1` into a non-integer is a runtime error; `+ 1` on a NULL counter is no error at all, which is worse.  |
+| Decision                    | Choice                                                             | Why                                                                                                                                       |
+| --------------------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Auto built into the taggers | `UpdatedAt` / `Version` include `AutoTag`                          | The entry re-declares a pulled `Auto<…>` column; the override must be a subtype, and the caller indeed never writes them.                 |
+| Guard spelling              | `ifVersion` beside `where`                                         | `UniqueWhere` is exactly-one-selector by construction; threading an optional extra key through its branches would fight that shape.       |
+| Conflict vs not-found       | `__present` spine column                                           | Two failures with two remedies (reload vs. give up); one `exists` on the unique key tells them apart inside the same statement.           |
+| Which verbs bump            | Every update-kind action that sets a column, translations included | A version that survives a soft delete or a translation edit would let a stale writer clobber a changed row.                               |
+| Bulk `ifVersion`            | Not offered                                                        | No single row to conflict on; `where: { version: n }` + the count is the honest bulk spelling.                                            |
+| Initial version             | `1`, written by cosmo                                              | "Born at 1" without a DB default; a DB default that says otherwise loses on cosmo's paths, which is the documented rule for both columns. |
+| Error class                 | `VersionConflictError extends CosmoError`                          | No driver error involved; a `ConcurrencyError` (40001) would claim `retryable`, which a blind retry here would abuse.                     |
+| Decode requirements         | `date` / `number` only, `Version` NOT NULL                         | `now()` into a non-timestamp or `+ 1` into a non-integer is a runtime error; `+ 1` on a NULL counter is no error at all, which is worse.  |
 
 ## Edge cases
 

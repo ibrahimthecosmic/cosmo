@@ -293,6 +293,22 @@ const _j6: Where<User> = {
   },
 };
 
+// The null tests need no `as` (B222): SQL NULL, and the JSON value null.
+const _jn1: Where<User> = { settings: { isNull: true } };
+const _jn2: Where<User> = { settings: { isJsonNull: true } };
+const _jn3: Where<User> = { settings: { isNull: false, isJsonNull: false } };
+const _jn4: Where<User> = {
+  settings: { as: 'object', isJsonNull: false, NOT: { isNull: true } },
+};
+const _jn5: Where<User> = {
+  // @ts-expect-error a value test still needs `as`
+  settings: { where: { filter: { key: 'theme', condition: { eq: 'x' } } } },
+};
+const _jn6: Where<User> = {
+  // @ts-expect-error isJsonNull is a boolean
+  settings: { isJsonNull: 'yes' },
+};
+
 // ---------------- Cleanup pass — Custom<T> opt-in on reads --------------
 
 type DefaultUser = Result<User>;
@@ -427,6 +443,35 @@ void client.user.findMany({
 });
 void client.user.findMany({
   where: { OR: [{ name: 'a' }, { name: { startsWith: 'b' } }] },
+});
+// Prisma's `take` without a `cursor` (B223): the error is on `take`, and
+// the message says what to write — not on the query's first key.
+void client.user.findMany({
+  where: { name: 'x' },
+  // @ts-expect-error take needs a cursor; offset pages are page / pageSize
+  take: 10,
+});
+void client.user.findMany({
+  select: { id: true },
+  // @ts-expect-error skip needs a cursor; offset pages are page / pageSize
+  skip: 5,
+});
+void client.user.findMany({
+  // @ts-expect-error inside an include, the same
+  include: { Articles: { take: 3 } },
+});
+void client.user.findMany({
+  cursor: { id: 1 },
+  orderBy: { id: 'asc' },
+  take: 10,
+  skip: 1,
+});
+
+// Case-insensitive equality (B217): text, or a column reference.
+void client.user.findMany({ where: { name: { iEq: 'ALICE' } } });
+void client.user.findMany({
+  // @ts-expect-error iEq takes text
+  where: { name: { iEq: 5 } },
 });
 
 // ---------------- §4 — count takes no pagination -----------------------
@@ -1910,6 +1955,13 @@ type _tx2 = Expect<Eq<Awaited<typeof txEmpty>, []>>;
 void client.$transaction([client.user.count()], {
   isolationLevel: 'serializable',
 });
+// A `$execute` statement joins a batch (B222), its rows typed as the
+// driver types them.
+const txExec = client.$transaction([
+  client.user.count(),
+  client.$execute`UPDATE users SET name = name WHERE id = ${1}`,
+]);
+type _tx2b = Expect<Eq<Awaited<typeof txExec>[0], number>>;
 
 // M12 (specs/client-lifecycle.md): $disconnect on the client — not on a
 // transaction client, whose connection belongs to the transaction.
@@ -2791,10 +2843,11 @@ void client.user.findMany({
     $sql: [{ expr: (_col, sql) => sql`random()`, dir: 'asc', nulls: 'last' }],
   },
 });
+// Reported at the argument since B223 let the offset arm admit `take`.
+// @ts-expect-error the keyset needs real columns
 void client.user.findMany({
   cursor: { id: 1 },
   take: 10,
-  // @ts-expect-error the keyset needs real columns
   orderBy: { $sql: { expr: (_col, sql) => sql`random()`, dir: 'asc' } },
 });
 
@@ -5547,9 +5600,16 @@ try {
     // the error, and it is a CosmoError — nothing failed at the server, so
     // there is no SQLSTATE to read.
     const _differences: readonly SchemaDifference[] = error.differences;
-    // `setting`: a server setting the readers depend on (B140).
-    const _kind: 'relation' | 'column' | 'type' | 'collation' | 'setting' =
-      error.differences[0].kind;
+    // `setting`: a server setting the readers depend on (B140); `enum` and
+    // `nullability`: drift an old build's types would lie about (B215).
+    const _kind:
+      | 'relation'
+      | 'column'
+      | 'type'
+      | 'collation'
+      | 'setting'
+      | 'enum'
+      | 'nullability' = error.differences[0].kind;
     const _model: string = error.differences[0].model;
     const _prop: string | undefined = error.differences[0].prop;
     // @ts-expect-error SchemaMismatchError is not a DatabaseError
