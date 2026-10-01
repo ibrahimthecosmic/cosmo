@@ -1,5 +1,123 @@
 # Changelog
 
+## Unreleased
+
+The tenth assessment's findings (B208–B224). It followed one project through
+eleven migrations, with a build from before each change still running. It pulled
+a Prisma-made database and checked the queries that compile and then behave
+differently. It ran transactions that compete for the same rows. And it tried
+one option against every verb that takes it. These need the driver fork's
+v3.8.10.
+
+**Upgrading:** re-run `cosmo pull` and `cosmo generate`. A quoted enum or domain
+(every Prisma enum) now gets its union type. Tables of other tools' migration
+ledgers (`_prisma_migrations` and the like) stop being pulled. `retry: true` now
+makes ten attempts with a jittered backoff, and an object form without `delay`
+waits too (pass `delay: () => 0` for the old timing). A call on the outer client
+inside a `$transaction` callback now throws, where it used to run outside the
+transaction. An update whose payload sets nothing no longer writes, so it bumps
+neither `UpdatedAt` nor the version. See Breaking.
+
+### Fixed
+
+- **A streamed claim wrote rows it had not locked** (B208). `updateMany` /
+  `deleteMany` with `stream` ignored `limit`, `orderBy` and `lock`, so a
+  `limit: 5, lock: { skipLocked: true }` claim wrote every matching row,
+  including rows other workers held and rows its `where` no longer matched. The
+  stream now picks with the claim's own `where`, `orderBy`, `limit` and lock on
+  its transaction, and a row that is gone by the time its write runs is skipped.
+- **`?max=20` on the connection URL built a pool of one connection** (B209). The
+  driver read `max` from a URL as a string. Fork v3.8.10 reads it as a number
+  (and `PGMAX` too). `createClient` refuses a URL `max` that is not a positive
+  integer. `docs/deployment.md` gains "Sizing the pool".
+- **`retry: true` lost most transactions under contention** (B210). Three
+  immediate attempts lost 16 of 20 transactions on one hot row, because losers
+  that restart together collide again. Ten attempts with full-jitter backoff
+  (`random() · min(1000, 10 · 2^attempt)` ms) lost none at 20 or 40.
+- **`pull` typed an enum whose name needs quoting as `Opaque`** (B211): every
+  Prisma enum (`"Role"`), a reserved word (`"order"`), and the same names in
+  another schema and as domains. They are now `Enum<…>`. Arrays of enums stay
+  `Opaque`, as they were for every enum.
+- **`UpdatedAt` and soft-delete stamps on a naive `timestamp` were shifted by
+  the server's `TimeZone`** (B212). cosmo now writes `now() at time zone 'UTC'`
+  (`::date` for a date column), which matches how naive timestamps are read.
+- **The outer client inside a `$transaction` callback deadlocked the pool** at
+  pool-size concurrency, and even below that it could not see the transaction's
+  writes (B213). It now throws: "`client.user.count()` inside a `$transaction`
+  callback runs outside the transaction and can deadlock the pool — use the
+  callback's `tx`". The check needs `AsyncLocalStorage`. A host without it
+  (workerd without `nodejs_compat`) skips the check.
+- **A `Custom` column silently shadowed a real column that a later migration
+  added** (B214). `generate` refuses it, naming the column and both ways out,
+  and `pull` prints the same line.
+- **`$verify` missed enum and nullability drift** (B215). It now reports
+  `kind: 'enum'` (labels missing on either side) and `kind: 'nullability'` (the
+  database allows NULL where the types say never). A query on an enum label the
+  database no longer has is a `SchemaDriftError`, not a `DataError`.
+- **The documented adopt-a-database recipe produced a file `migrate` refused**
+  (B216). pg_dump's `\restrict` / `\unrestrict` lines are skipped, and the
+  recipe excludes `cosmo_migrations`.
+- **An empty update wrote** (B218). `data: {}` and find-or-create's
+  `upsert({ update: {} })` bumped `UpdatedAt` and the version and refreshed live
+  queries. An empty payload is now a read: it returns the row, and
+  `NotFoundError` and `ifVersion` still apply.
+- **After a migration dropped or renamed something, `generate` said to re-run
+  the `pull` that had just run** (B219). `pull` now names each table and column
+  gone, a likely rename, and the entry members still naming it; a renamed
+  relation's line carries the one entry line that keeps the old name.
+  `generate`'s messages say what the cache shows.
+- **Other tools' migration ledgers became models** (B220), and `generate` warned
+  about them on every run. `pull` skips the well-known ones and names what it
+  skipped.
+- **`migrate` dropped a renamed table from the publication** and told nobody
+  (B221). Its reconcile now only adds; a table it skips says to run
+  `cosmo subscription-setup` after `cosmo generate`.
+- **`take` without `cursor` was reported against the query's first key** (B223).
+  The error is now on `take`, and says offset pages are `page` / `pageSize`.
+- **After a caught error inside a transaction, the next statement threw the
+  driver's raw `25P02`** (B224). It is now a `TransactionAbortedError` naming
+  the statement that aborted the transaction, with that statement's error as its
+  `cause`. An `undefined` deep in a filter is reported with the query's root
+  model, and the nested model beside the path (`post: \`where.Author.email\` (on
+  user)`).
+
+### Added
+
+- `squashes <first> .. <last>`, a migration directive (B216). A ledger holding
+  the whole range records the squash file as applied and retires those rows. A
+  fresh ledger applies the file. A ledger holding only part of the range is
+  refused. `docs/migrations.md` gains "Squashing history".
+- `pull.exclude` in the config (B220): table names or `schema.table`, with `*`
+  globs.
+- `iEq` (B217): case-insensitive equality that escapes `%` and `_`, the port of
+  Prisma's `equals` with `mode: 'insensitive'`.
+- `isJsonNull` on `Json` columns (B222): the JSON value `null`, where `isNull`
+  is SQL NULL. A null test alone needs no `as` any more.
+- A `$execute` statement can be a member of a batch `$transaction` (B222).
+- `TransactionAbortedError` (B224); `SchemaDifference` kinds `'enum'` and
+  `'nullability'` (B215); `SubscriptionSetupOptions.addOnly` (B221).
+- `docs/from-prisma.md` gains "Pulling a Prisma database" (B222).
+
+### Breaking
+
+- `retry: true` is ten attempts with jittered backoff, and the object form's
+  defaults are `attempts: 10` and the same jitter (B210). It was three attempts
+  with no delay. `delay: () => 0` keeps the old timing.
+- A call on the client's own outer scope from inside one of its `$transaction`
+  callbacks throws (B213): model verbs, live queries, streams, `$primary`,
+  `$execute` and a nested `$transaction`. Use the callback's `tx`.
+- An update, upsert or `updateMany` whose payload sets no root column writes
+  nothing (B218): no `UpdatedAt`, no version bump, no live refresh. A
+  translations-only update still stamps.
+- `createClient` refuses a connection URL whose `max` is not a positive integer
+  (B209).
+- A `-- cosmo: …` line of more than one word in a migration's leading comments
+  is now read as a directive, and an unknown one is an error (B216). It used to
+  be ignored as a comment.
+- `generate` refuses a `Custom` property over a real column (B214).
+- A `25P02` inside a transaction is a `TransactionAbortedError`, a
+  `DatabaseError`, not the driver's `PostgresError` (B224).
+
 ## v0.14.0 — 2026-10-01
 
 The fifth assessment's findings (B152–B168): following the docs from zero,
