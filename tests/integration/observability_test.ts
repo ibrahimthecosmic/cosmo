@@ -371,9 +371,20 @@ test('observability: time on the connection, the wait, the pool, failed transact
           // ahead of it completes.
           await Promise.all([slow(200), slow(200), slow(200)]);
           assertSame(events.length, 3, 'three events');
+          // The first is described before it runs; the third, its text
+          // described by then, pipelines behind the second. A pipelined
+          // start is the client reading the one ahead's ReadyForQuery, a
+          // little after the server began it, so event-loop lag there moves
+          // time from durationMs into queuedMs (B207).
+          // Their sum covers the server's 200 ms, and durationMs stays far
+          // below the ~400 ms and ~600 ms a wait-inclusive time would show.
           for (const event of events) {
             assert(
-              event.durationMs >= 190 && event.durationMs < 400,
+              event.durationMs + event.queuedMs >= 190,
+              `dispatch to settle covers the sleep: ${event.durationMs} + ${event.queuedMs}`,
+            );
+            assert(
+              event.durationMs >= 100 && event.durationMs < 400,
               `on the connection ~200 ms: ${event.durationMs}`,
             );
           }
