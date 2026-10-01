@@ -40,13 +40,17 @@ After its files, every run reconciles the publication when `cosmo.json` names
 one, whether or not a file applied: a table a migration drops and recreates has
 left it, and every live query on it in a running app would otherwise stay silent
 (see [live queries](live-queries.md)). Because it runs every time, a re-run
-repairs a publication that a run which died after its files left behind. Then,
-when at least one file applied, `migrate` re-runs `pull` (so
-`src/models.base.ts` and the cache follow the new schema, and any new table gets
-an entry-file stub) and prints the `generate --check` verdict. The verdict is
-information, not an exit code: the migration succeeded, and regenerating the
-artifact is your next step. `--no-pull` skips the pull and the check; the
-publication reconcile still runs.
+repairs a publication that a run which died after its files left behind. The
+reconcile only adds: it runs on the artifact from before the migration, so a
+table the migration renamed looks like one no model covers, and Postgres has
+kept it published anyway. It says which tables it skipped, and that
+`cosmo subscription-setup` after `cosmo generate` finishes the job — that run,
+on the current artifact, also drops tables no model covers any more. Then, when
+at least one file applied, `migrate` re-runs `pull` (so `src/models.base.ts` and
+the cache follow the new schema, and any new table gets an entry-file stub) and
+prints the `generate --check` verdict. The verdict is information, not an exit
+code: the migration succeeded, and regenerating the artifact is your next step.
+`--no-pull` skips the pull and the check; the publication reconcile still runs.
 
 With `subscription.tenantKey` set, the identity indexes `subscription-setup`
 creates are not in your migrations, so the first `migrate` of a tenant-scoped

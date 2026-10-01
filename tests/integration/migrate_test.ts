@@ -986,6 +986,32 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
           (await published()).includes('tags'),
           'tags is published again after the migration',
         );
+        // A rename keeps the table published (membership follows the
+        // OID), and the reconcile, still on the artifact from before it,
+        // must not drop it as a table no model covers (B221).
+        const G2 = '20260301000351_tags_renamed.sql';
+        write(G2, 'ALTER TABLE tags RENAME TO tag_labels;');
+        // `--no-pull`: the reconcile still runs, and the entry file is left
+        // as the rest of the steps expect it.
+        const renamed = await run(['--no-pull']);
+        assert(renamed.code === 0, `rename: ${renamed.err}\n${renamed.out}`);
+        assertContains(
+          renamed.out,
+          'cosmo subscription-setup: public.tags: skipped — not in the database (renamed or dropped?); run `cosmo subscription-setup` after `cosmo generate`',
+        );
+        assert(
+          !renamed.out.includes('→ dropped'),
+          `the reconcile dropped a table: ${renamed.out}`,
+        );
+        assert(
+          (await published()).includes('tag_labels'),
+          'the renamed table is still published',
+        );
+        const G3 = '20260301000352_tags_renamed_back.sql';
+        write(G3, 'ALTER TABLE tag_labels RENAME TO tags;');
+        const back = await run(['--no-pull']);
+        assert(back.code === 0, `rename back: ${back.err}\n${back.out}`);
+        assert((await published()).includes('tags'), 'and back');
         // A reconcile that cannot run is reported, and the exit code is
         // still the migration's.
         writeConfig({ ...config, publication: 'cosmo', metadata: undefined });

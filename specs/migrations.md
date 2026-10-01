@@ -243,24 +243,30 @@ for its own statements.
    the second applies nothing the first did.
 8. After the files, on every run that got through them (not `--dry-run`, not
    `--repair`), whether or not a file applied: when the project names a
-   publication (`cosmo.json#publication` or `--publication`), reconcile it
-   exactly as `cosmo subscription-setup` would, with the artifact the apps still
-   run on. A table a migration dropped and recreated has left a table-list
-   publication, and a running client's subscriptions on it would otherwise stay
-   silent (`subscriptions.md` edge cases). The reconcile is a database step, not
-   a pull step (B177): it runs first, regardless of `--no-pull` and of
-   `models.base`, so a re-run repairs what a run that died after its files (a
-   failed pull, a SIGKILL) left behind — "nothing to apply" no longer means
-   nothing is done. A missing artifact is the one line B137 prints; a failure is
-   printed and does not change the exit code. Then, after ≥ 1 file applied and
-   unless `--no-pull`: run `pull` exactly as `cosmo pull` would with the same
-   config (scaffold included), then evaluate `generate --check` and print its
-   verdict. When `cosmo.json#subscription.tenantKey` is set and a table still
-   lacks the identity `subscription-setup --tenant-key` provisions (a fresh
-   database, or a migration that added a tenant-scoped table), the check is
-   skipped instead: `pull` could not see the `(pk…, key)` unique that index
-   adds, so the verdict would send the developer to `generate` and bake the gap
-   into the artifact. The line names those tables and the order that closes it —
+   publication (`cosmo.json#publication` or `--publication`), reconcile it as
+   `cosmo subscription-setup` would, with the artifact the apps still run on —
+   **adding only** (B221). That artifact is from before the migration: a table
+   the migration renamed reads as missing, and the renamed one as covered by no
+   model, while Postgres kept it published (membership follows the OID).
+   Dropping it was the reconcile making things worse. A table it skips as
+   missing gets "run `cosmo subscription-setup` after `cosmo generate`", which
+   reconciles both ways against the current artifact. A table a migration
+   dropped and recreated has left a table-list publication, and a running
+   client's subscriptions on it would otherwise stay silent (`subscriptions.md`
+   edge cases). The reconcile is a database step, not a pull step (B177): it
+   runs first, regardless of `--no-pull` and of `models.base`, so a re-run
+   repairs what a run that died after its files (a failed pull, a SIGKILL) left
+   behind — "nothing to apply" no longer means nothing is done. A missing
+   artifact is the one line B137 prints; a failure is printed and does not
+   change the exit code. Then, after ≥ 1 file applied and unless `--no-pull`:
+   run `pull` exactly as `cosmo pull` would with the same config (scaffold
+   included), then evaluate `generate --check` and print its verdict. When
+   `cosmo.json#subscription.tenantKey` is set and a table still lacks the
+   identity `subscription-setup --tenant-key` provisions (a fresh database, or a
+   migration that added a tenant-scoped table), the check is skipped instead:
+   `pull` could not see the `(pk…, key)` unique that index adds, so the verdict
+   would send the developer to `generate` and bake the gap into the artifact.
+   The line names those tables and the order that closes it —
    `subscription-setup`, then `pull` and `generate` (backlog B86). Migrate does
    not provision them itself: that creates indexes and changes replica
    identities, the operator step `subscription-setup` owns. **Exit 0 regardless
