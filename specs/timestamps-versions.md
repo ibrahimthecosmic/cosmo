@@ -179,6 +179,13 @@ client.post.updateMany({ where: {}, ifVersion: 1, data: {} }); // singular verbs
   nested creates): when the model has `updatedAt`, the insert's column list
   gains it with `now()`; when it has `version`, with `1`. (Payloads cannot carry
   either, so there is nothing to merge with.)
+- **The stamp** (`mutate.ts#nowFor`, B212) is `now()` for a `timestamptz`
+  column. A naive `timestamp` holds the UTC wall clock (`scalars.md` "Naive
+  timestamps"), and `now()` converts to it in the session's `TimeZone`, so a
+  naive column gets `(now() at time zone 'UTC')` and a `date` column
+  `(now() at time zone 'UTC')::date`. The soft-delete `DeletedAt` stamp
+  (`soft-delete.md`) is chosen the same way. Wherever the text below says
+  `now()`, it means this stamp.
 - **Update-kind actions** in `mutateRows` (`update`, `softDelete`, `restore`):
   the SET list gains `updated_at = now()` and `version = version + 1` before the
   caller's assignments — so a data-only-translations update still emits the root

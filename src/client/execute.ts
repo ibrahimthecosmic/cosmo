@@ -584,6 +584,8 @@ export async function executeSingular(
   compiled: CompiledMutation,
   ifVersion?: number,
   signal?: AbortSignal,
+  /** A stream's row (B208): the root gone is a skip, not a NotFoundError. */
+  missIsSkip = false,
 ): Promise<{ row: Rec | null; images: SelfWriteImages[] }> {
   const rows = await runStatement<Rec[]>(
     core,
@@ -596,6 +598,7 @@ export async function executeSingular(
   validateChecks(compiled, row);
   const images = imagesOf(compiled, row);
   if (row.__found !== true) {
+    if (missIsSkip) return { row: null, images };
     const reason = notFoundReason(
       compiled,
       op,

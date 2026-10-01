@@ -331,8 +331,12 @@ export function typesOf(schema: RuntimeSchema | undefined): TypeOf {
     const bases = new Map<string, string>();
     for (const meta of Object.values(schema.metadata.enums)) {
       if (meta.kind !== 'domain') continue;
-      bases.set(meta.pgName, meta.baseType);
-      bases.set(`${meta.schema}.${meta.pgName}`, meta.baseType);
+      // Bare and as format_type quotes it (`"Email"`, B211).
+      const quoted = `"${meta.pgName.replaceAll('"', '""')}"`;
+      for (const name of [meta.pgName, quoted]) {
+        bases.set(name, meta.baseType);
+        bases.set(`${meta.schema}.${name}`, meta.baseType);
+      }
     }
     types = (column) => {
       let type = column.pgType;

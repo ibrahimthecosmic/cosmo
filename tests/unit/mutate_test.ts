@@ -9,8 +9,10 @@ import {
   assertSql,
   assertThrowsMessage,
   ctx,
+  METADATA,
   model,
   render,
+  schemaFor,
 } from './util.ts';
 import {
   compileCreate,
@@ -193,6 +195,28 @@ test('mutate: delete on a soft-delete model routes to a deleted_at update', () =
     [1, 1],
     'soft delete',
   );
+});
+
+test('mutate: a naive or date DeletedAt is stamped in UTC (B212)', () => {
+  for (
+    const [pgType, stamp] of [
+      ['timestamp(3) without time zone', `(now() at time zone 'UTC')`],
+      ['date', `(now() at time zone 'UTC')::date`],
+      ['timestamp with time zone', 'now()'],
+    ]
+  ) {
+    const metadata = structuredClone(METADATA);
+    metadata.models.post.columns.deletedAt.pgType = pgType;
+    const schema = schemaFor(metadata);
+    const text = render(
+      compileDelete(ctx({ schema }), schema.models.post, { where: { id: 1 } })
+        .statement,
+    ).text;
+    assert(
+      text.includes(`coalesce("u2"."deleted_at", ${stamp}) `),
+      `${pgType}: ${text}`,
+    );
+  }
 });
 
 test('mutate: force delete hard-deletes even with deletedAt tagged', () => {

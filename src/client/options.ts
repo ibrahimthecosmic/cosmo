@@ -181,9 +181,10 @@ const NODE = 'must be a connection URL or a postgres() instance';
  * connection string carries credentials. */
 export function connectionUrlMiss(url: string): string | undefined {
   if (/^postgres(?:ql)?:\/\//i.test(url)) {
-    return driverReads(url)
-      ? undefined
-      : 'is not a URL the driver can read — check the host, the port and any %-escapes';
+    if (!driverReads(url)) {
+      return 'is not a URL the driver can read — check the host, the port and any %-escapes';
+    }
+    return poolSizeMiss(url);
   }
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url)?.[1];
   return scheme === undefined
@@ -209,6 +210,19 @@ function driverReads(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** A `?max=` the pool cannot be sized by. The driver coerces it to a
+ * number (fork v3.8.10; before, `?max=20` built a pool of one connection,
+ * B209); a value that is not a positive integer would size the pool by
+ * `NaN` or a fraction, so it is refused, named, before a connection opens. */
+function poolSizeMiss(url: string): string | undefined {
+  const query = url.indexOf('?');
+  if (query === -1) return undefined;
+  const max = new URLSearchParams(url.slice(query + 1)).get('max');
+  return max === null || /^[1-9][0-9]*$/.test(max)
+    ? undefined
+    : `has ?max=${max} — the pool size must be a positive integer`;
 }
 
 /** The first URL in a connection member the driver would misread, as the
@@ -238,7 +252,7 @@ function nodeMiss(node: unknown): string | undefined {
   if (!isSql(node)) return undefined;
   const options = (node as { options: Record<string, unknown> }).options;
   const install =
-    'install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.9) and build the instance from it, or hand createClient the connection URL';
+    'install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.10) and build the instance from it, or hand createClient the connection URL';
   if (!('subscribe_raw' in options)) {
     return `is a postgres() instance from upstream postgres, not cosmo's driver fork — ${install}`;
   }

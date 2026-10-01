@@ -152,6 +152,16 @@ export type MutationStream<R> = IEventEmitter<MutationStreamEvents<R>>;
 Execution contract for a runtime: rows mutate one-by-one inside a single
 transaction, emitting `data` per row.
 
+- **The pick** (`updateMany`/`deleteMany`; B208): the stream's transaction first
+  selects the rows' keys with the claim form's own pick (`row-locking.md` "The
+  claim form") — `where`, then `orderBy` and `limit` when given, primary-key
+  order otherwise — **always `for update`**, with `lock`'s wait policy. The rows
+  emitted are exactly the rows picked, in that order: a row a concurrent writer
+  moved out of `where` before the lock is re-checked by Postgres and left out,
+  and none can move afterwards. Each row is then written by its key. A picked
+  row this stream's own earlier rows removed (a cascade, a trigger) is skipped:
+  no `data`, not counted, not an error.
+
 - **default (`continueOnError` absent/false):** `error` fires once with the
   row's index, the transaction rolls back, `finish(0, false)` fires. Rows
   already emitted via `data` were never committed — all-or-nothing.

@@ -796,6 +796,29 @@ test('client options: a connection URL is a Postgres URL, described and never re
       'cosmo: createClient: `connection` is not a URL the driver can read — check the host, the port and any %-escapes',
       connection,
     );
+  } // The pool size from the URL (B209): a positive integer passes and
+  // reaches the driver as a number; anything else is refused, named.
+  const sized = build({
+    connection: 'postgres://u@h/d?max=20&sslmode=disable',
+    metadata: METADATA,
+  });
+  assertEq(
+    (sized as { $metrics(): { pool: { max: unknown } } }).$metrics().pool.max,
+    20,
+    'pool max from the URL',
+  );
+  for (const max of ['0', '-1', '2.5', 'twenty', '']) {
+    let refusal = '';
+    try {
+      build({ connection: `postgres://u@h/d?max=${max}`, metadata: METADATA });
+    } catch (error) {
+      refusal = (error as Error).message;
+    }
+    assertEq(
+      refusal,
+      `cosmo: createClient: \`connection\` has ?max=${max} — the pool size must be a positive integer`,
+      max,
+    );
   }
 });
 
@@ -803,7 +826,7 @@ test('client options: an instance of upstream postgres is refused by name (B163)
   // Upstream's instance: a function with options, none of the fork's.
   const upstream = Object.assign(() => {}, { options: { host: ['h'] } });
   const message =
-    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.9) and build the instance from it, or hand createClient the connection URL";
+    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.10) and build the instance from it, or hand createClient the connection URL";
   assertThrowsMessage(
     () => createClient({ connection: upstream, metadata: METADATA } as never),
     `cosmo: createClient: \`connection\` ${message}`,
@@ -827,7 +850,7 @@ test('client options: an instance of the fork before v3.8.7 is refused (B169, B1
   });
   assertThrowsMessage(
     () => createClient({ connection: older, metadata: METADATA } as never),
-    "cosmo: createClient: `connection` is a postgres() instance from a release of cosmo's driver fork before v3.8.7 — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.9) and build the instance from it, or hand createClient the connection URL",
+    "cosmo: createClient: `connection` is a postgres() instance from a release of cosmo's driver fork before v3.8.7 — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.10) and build the instance from it, or hand createClient the connection URL",
     'the connection',
   );
   // The installed fork passes.

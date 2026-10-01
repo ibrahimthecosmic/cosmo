@@ -524,6 +524,83 @@ test('the server settings cosmo reads under (B138, B140, B141, B142)', async (t)
             }
           },
         );
+
+        // Last: it retypes the articles' stamps, which no step above reads.
+        await t.step(
+          'B212: cosmo stamps a naive UpdatedAt / DeletedAt in UTC',
+          async () => {
+            await admin.unsafe(`
+              ALTER TABLE articles
+                ALTER updated_at TYPE timestamp(3)
+                  USING updated_at AT TIME ZONE 'UTC',
+                ALTER deleted_at TYPE timestamp(3)
+                  USING deleted_at AT TIME ZONE 'UTC',
+                ALTER updated_at SET DEFAULT (now() AT TIME ZONE 'UTC')`);
+            const naive = await generateFixtureArtifacts(url);
+            await admin.unsafe(
+              `ALTER DATABASE ${database} SET TimeZone = 'America/New_York'`,
+            );
+            const client: Loose = createClient({
+              cache: CACHE_OPTIONS,
+              connection: url,
+              metadata: naive.metadata,
+              custom: CUSTOM,
+              defaultLang: 'en',
+            } as never);
+            /** A stamp written within the step reads back within a minute of
+             * now; the zone's offset is four hours. */
+            const fresh = (stamp: Date, label: string) =>
+              assert(
+                Math.abs(stamp.getTime() - Date.now()) < 60_000,
+                `${label}: ${stamp.toISOString()} is not now`,
+              );
+            try {
+              const updated = await client.article.update({
+                where: { id: 1 },
+                data: { title: 'stamped' },
+              });
+              fresh(updated.updatedAt, 'update');
+              await client.article.updateMany({
+                where: { id: 1 },
+                data: { slug: 'stamped-many' },
+              });
+              fresh(
+                (await client.article.findOne({ where: { id: 1 } })).updatedAt,
+                'updateMany',
+              );
+              const created = await client.article.create({
+                data: {
+                  slug: 'b212',
+                  tags: [],
+                  title: 'B212',
+                  meta: { description: 'd', keywords: [] },
+                  content: 'c',
+                  User: { connect: { where: { id: 1 } } },
+                },
+              });
+              fresh(created.updatedAt, 'create');
+              await client.article.delete({ where: { id: created.id } });
+              const deleted = await client.article.findOne({
+                where: { id: created.id },
+                withDeleted: true,
+              });
+              fresh(deleted.deletedAt, 'soft delete');
+              // The SQL says so: a timestamptz column keeps now().
+              assert(
+                client.article.update({
+                  where: { id: 1 },
+                  data: { title: 'x' },
+                })
+                  .toSQL().text.includes(`(now() at time zone 'UTC')`),
+                'the naive stamp is UTC',
+              );
+            } finally {
+              await client.$disconnect();
+              await admin.unsafe(`ALTER DATABASE ${database} RESET ALL`);
+              rmSync(naive.dir, { recursive: true, force: true });
+            }
+          },
+        );
       } finally {
         await admin.end();
         rmSync(dir, { recursive: true, force: true });
