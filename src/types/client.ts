@@ -1294,8 +1294,8 @@ export type RequireStrictNullChecks = undefined extends string ? {
     'cosmo requires strictNullChecks (or strict) in tsconfig.json': never;
   }
   : unknown;
-// deno-lint-ignore no-explicit-any -- the error above is the one to read; a typed client would add fifty more
 /** @internal */
+// deno-lint-ignore no-explicit-any -- the error above is the one to read; a typed client would add fifty more
 export type IfStrictNullChecks<T> = undefined extends string ? any : T;
 
 // Overload order is load-bearing: function, then array, then the bare-options

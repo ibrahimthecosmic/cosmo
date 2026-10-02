@@ -28,6 +28,20 @@ without the facts later fixes added. Error constructors take one options object
 script that read any non-zero `migrate status` as "pending" should test for 1.
 See Breaking.
 
+The twelfth assessment's findings (B233–B242) follow: query plans measured at
+volume (1M posts, 4M comments), extension workloads (pgvector, PostGIS,
+full-text), the 3am incident, and the specs read as the 1.0 contract.
+
+**Upgrading (B233–B242):** a cursor walk now orders by your keys and then the
+primary key, so rows that tie on your order come in key order, where they came
+in any order before — spell a first page's order the same way. A typed JSON
+filter compares only the JSON type it names: `condition: true` stops matching
+`"true"` and `1`, and `5` stops matching `"5"`. `cosmo migrate` waits at most 5
+s for a table lock and then retries the file (set `migrations.lockTimeout: 0`
+for the old wait-forever). Sessions cosmo opens are named `cosmo` in
+`pg_stat_activity`, not `postgres.js`. A `$transaction` callback is abandoned
+the moment its `signal` aborts. See Breaking.
+
 ### Fixed
 
 - **A streamed claim wrote rows it had not locked** (B208). `updateMany` /
@@ -110,6 +124,43 @@ See Breaking.
 - **Every CLI failure exited 1** (B230), so `migrate status || apply` read a
   database outage as "pending". An unknown option printed node's `parseArgs`
   text and the whole help.
+- **A live feed over a large table took seconds a refresh** (B233). The live
+  statement projected every matching row to JSON (includes and all) before it
+  took the page: 9.2 s for 20 of 1M posts, every refresh, holding a connection;
+  a live KNN lost its HNSW order (1.7 s against 2.7 ms). The window is now
+  chosen over the bare rows and JSON built for it alone: 112 ms with the count,
+  6.6 ms without (`subscribe: { count: false }`, Added).
+- **A cursor page cost as much as every row before it, and a walk over ties
+  never ended** (B234). The keyset was a NULL-aware disjunction no index could
+  use (223 ms at depth 500k, now 0.5 ms), and over an order with ties
+  `cursor: endCursor, skip: 1` restarted among the anchor's equals: 90 rows
+  visited in 30 pages of a 20-row table. See Breaking.
+- **One malformed JSON value broke every typed filter on the table** (B235):
+  `"maybe"` under a boolean key was `22P02` for every query, and `true` matched
+  `"true"` and `1`. Leaves are type-exact now, and an equality on a key directly
+  under the column also compiles to `@>`, which a GIN index serves (415 ms to
+  0.05 ms over 1M rows). See Breaking.
+- **`cosmo migrate` behind a long transaction was the outage** (B236): it waited
+  for its `ALTER TABLE` lock with no timeout and no word, and every app query on
+  the table queued behind it. Each statement now runs under `lock_timeout` (5
+  s), a transactional file that trips it is retried up to 5 times with jittered
+  backoff, and while it waits `migrate` prints the session holding the lock
+  (pid, `application_name`, state, how long its transaction has been open).
+- **A transaction's `signal` was not a deadline** (B237): with the callback
+  awaiting anything but a statement, the abort reached nothing, and the
+  transaction held its connection. The callback form now rejects with the reason
+  and rolls back at once.
+- **A query starved of a connection was reported as slow** (B238):
+  `QueryTimeoutError` now carries `started`, and one that never started says it
+  waited for a connection and prints the pool (`busy 2, idle 0, waiting 1`).
+- **`nulls: 'last'` on a `NOT NULL` column turned an index read into a sort**
+  (B240): 316 ms against 0.06 ms. The clause is dropped where the column holds
+  no NULLs.
+- **Specs and messages that said what the code no longer does** (B242): the
+  include-depth cap, the parameter limit (65,533), `take: 0`, RLS, B19's retry,
+  a renamed function; the include-depth refusal now names the query's model, and
+  `include: { where }` says the key belongs one level down instead of blaming
+  the artifact.
 
 ### Added
 
@@ -138,6 +189,24 @@ See Breaking.
 - `TransactionAbortedError` (B224); `SchemaDifference` kinds `'enum'` and
   `'nullability'` (B215); `SubscriptionSetupOptions.addOnly` (B221).
 - `docs/from-prisma.md` gains "Pulling a Prisma database" (B222).
+- `subscribe: { count: false }` on an offset `findMany` (B233): a live page with
+  no total — `UncountedPaginatedResult`, no `count`, `pages` or `last()`,
+  `hasNext` from one peeked row.
+- `label` on every verb (B239): the statement carries it as a leading
+  `/* label */` comment, and the `onQuery` event as `label`.
+  `docs/observability.md` gains "Tracing a statement to its code", with the
+  EXPLAIN recipe.
+- `migrations.lockTimeout` in the config, `lockTimeout` in `cosmo/migrate`, and
+  a `-- cosmo: lock-timeout <ms>` directive (B236).
+- `QueryTimeoutError.started` and `.pool` (B238); `docs/transactions.md` gains
+  "A transaction that never ends" (`idle_in_transaction_session_timeout`).
+- `pull` stubs a new table's vector columns `Hidden<XBase['col']>`, and names a
+  vector column a migration adds to a modelled table (B241).
+  `docs/extensible-scalars.md` gains filtered KNN under HNSW
+  (`hnsw.iterative_scan`) and the distance as a value; `docs/postgres-types.md`
+  the distance in metres.
+- `tests/unit/doc_refs_test.ts` (B242): every `file.ts#symbol` reference in the
+  specs and guides resolves.
 
 ### Breaking
 
@@ -172,6 +241,24 @@ See Breaking.
   `Error | undefined`.
 - The query promise's `__queryPromise` key is gone (B225). The brand is
   type-only.
+- A cursor walk appends the primary key to its order, in the last key's
+  direction (B234): rows that tie on the caller's order come in key order. A
+  first page read without a cursor should spell the same order
+  (`{ createdAt: 'desc', id: 'desc' }`).
+- A typed JSON leaf matches only its own JSON type (B235): `true` no longer
+  matches `"true"` or `1`, `5` no longer matches `"5"`, and a row holding
+  another type is no match instead of an error.
+- `cosmo migrate` runs every statement under `lock_timeout = 5000` and retries a
+  transactional file that trips it (B236). `migrations.lockTimeout: 0` waits
+  forever, as before.
+- A pool cosmo opens from a URL sets `application_name = cosmo` unless the URL
+  or `PGAPPNAME` names one (B239); dashboards keyed on `postgres.js` need the
+  new name.
+- A `$transaction(fn, { signal })` rejects and rolls back when the signal
+  aborts, even with `fn` still running; a statement `fn` issues after that is
+  refused (B237).
+- `QueryEvent` has a `label` member (B239), so an object literal typed
+  `QueryEvent` needs it.
 
 ## v0.14.0 — 2026-10-01
 
