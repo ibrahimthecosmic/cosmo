@@ -44,13 +44,21 @@ plain tables; B244–B259) are built and merged, unreleased.
 
 ## In flight
 
-Nothing on a branch. Rounds ten to thirteen are merged into the local `main` and
-**not pushed**: the user reviews them and pushes. Open: B260 (tenant scopes,
-spec first), B261 (the blog's partial slug index, at the re-pin) and B262
-(filters on a domain over an enum). The round probes stay until the push, as the
-repro for their measurements: `probe/round12/`
-(`cosmo_probe_r12_{plans,ext,spec}`; the plans one took 6.5 min to load) and
-`probe/round13/` (`cosmo_probe_r13_{app,drz,drz2,bulk,pg}`).
+Branch **`round13`** (B244–B259, built; head commits `faf5549` → `da1d4fc` →
+`cf447d1`), not yet merged into `main`. Gate so far: `test:coverage` green (843
+tests, 76 files 100%), `pnpm test` 1649/1651 (one load-sensitive read-cache
+step, widened in `cf447d1`, passes alone 5/5), `check`, `build`, `check:docs`
+(298 snippets), upstream-Deno lint + fmt clean; the new e2e files also pass on
+PG 13 (`cosmo-pg13`, port 5443). Still to run before the `--no-ff` merge:
+`deno task bench:types`, `bun test --timeout 30000 tests/unit/`,
+`deno task test:workers`, the consumer compilers (`tests/consumer/`), a rerun of
+`pnpm test` (or at least `read_cache_test.ts`) and `deno task check`. Then merge
+into the local `main`, which also holds rounds ten to twelve **not pushed** —
+the user reviews and pushes. Open: B260 (tenant scopes, spec first), B261 (the
+blog's partial slug index, at the re-pin) and B262 (filters on a domain over an
+enum). The round probes stay until the push: `probe/round12/`
+(`cosmo_probe_r12_{plans,ext,spec}`) and `probe/round13/`
+(`cosmo_probe_r13_{app,drz,drz2,bulk,pg}`).
 
 ## Next
 
