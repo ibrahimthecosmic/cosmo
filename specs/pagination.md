@@ -5,15 +5,16 @@ Status: **implemented** — `src/types/query.ts`, `src/types/inputs.ts`,
 
 ## Overview
 
-The ORM paginates two ways: offset (`page`/`pageSize` on `FindManyQuery`, backed
-by the reactive `PaginatedResult` — `pages`, `count`,
-`jump`/`next`/`prev`/`first`/`last`), and **Prisma-style cursor pagination**,
-anchoring at a known row via its primary key and walking forward/backward from
-it. Offset degrades on large or fast-moving tables (deep `OFFSET` scans, rows
-shifting between pages); cursor mode avoids both. Reference semantics are
-Prisma's `cursor`/`take`/`skip`. A third way to walk a large result — unbounded
-and forward-only, without holding it — is `findMany({ stream })`
-(`streaming-reads.md`); it excludes both pagination modes.
+The ORM paginates two ways: offset (`page`/`pageSize` on `FindManyQuery`, or an
+arbitrary `offset` with `pageSize` as the limit — B254 — backed by the reactive
+`PaginatedResult` — `pages`, `count`, `jump`/`next`/`prev`/`first`/`last`), and
+**Prisma-style cursor pagination**, anchoring at a known row via its primary key
+and walking forward/backward from it. Offset degrades on large or fast-moving
+tables (deep `OFFSET` scans, rows shifting between pages); cursor mode avoids
+both. Reference semantics are Prisma's `cursor`/`take`/`skip`. A third way to
+walk a large result — unbounded and forward-only, without holding it — is
+`findMany({ stream })` (`streaming-reads.md`); it excludes both pagination
+modes.
 
 ## Goals
 
@@ -29,8 +30,9 @@ and forward-only, without holding it — is `findMany({ stream })`
 
 - No cursor on `aggregate`/`groupBy`/relation includes — cursors need row
   identity; groups don't. Those stay offset-only.
-- No standalone `take`/`skip` offset mode. One offset spelling
-  (`page`/`pageSize`); `take`/`skip` only valid alongside `cursor`.
+- No standalone `take`/`skip` offset mode: `take`/`skip` only valid alongside
+  `cursor`. An offset page is `page`/`pageSize`, or `offset`/`pageSize` for a
+  start that is not a page boundary (B254, below).
 - No opaque/encoded cursor strings (GraphQL-Relay style) — the cursor is the
   plain PK object.
 
@@ -153,13 +155,24 @@ client.user.upsert({ where: {}, update: {}, create: /* … */ }); // now rejecte
 | Mode mixing                    | Hard exclusion via `never` fields, two-branch union   | `never` survives generic-constraint checking where excess-property checks don't.                  |
 | Result type                    | New `CursorPaginatedResult`, conditional on the query | `pages`/`jump`/`last` are offset concepts; typing them away beats a surface full of conditionals. |
 | Cursor field                   | PK only, required, plain values (`UniqueWhere`)       | Minimal shape over Prisma's `AtLeast` filter-hybrid — extra filters go in `where`.                |
-| `take`/`skip` standalone       | Rejected                                              | Would duplicate `page`/`pageSize`; one offset spelling.                                           |
+| `take`/`skip` standalone       | Rejected                                              | Would duplicate `page`/`pageSize`; Prisma's pair keeps its cursor meaning.                        |
+| An arbitrary offset (B254)     | `offset` beside `pageSize`, exclusive with `page`     | `?offset=37&limit=5` is not a page; a port read two pages and sliced. Reopened 2026-10-02.        |
 | `orderBy` in cursor mode       | Required                                              | No stable order ⇒ silent skip/repeat; cheap to enforce at compile time.                           |
 | Total `count` in cursor result | Omitted                                               | Avoiding count queries is half the point of cursors; `model.count()` remains available.           |
 | Scope                          | `findMany` only                                       | Groups/aggregates have no row identity to anchor.                                                 |
 | `Where<Model, true>`           | Tightened to required plain PK                        | Closes the `{}`-is-unique hole in `upsert`.                                                       |
 
 ## Edge cases
+
+- **`offset`** (B254): the rows skipped before the page, `pageSize` the limit
+  (absent: every row after it). Beside `page` it is refused — the type at the
+  `offset` key (`CursorlessPaging`), the runtime by name — and like `page` it is
+  offset-arm only: a cursor or a stream refuses it. An include's window takes it
+  the same way. The SQL is `limit $n offset $m` whatever the values, so the
+  statement cache keeps one entry for every offset. On a live query `page` reads
+  the page the offset falls in, `next()` / `prev()` move the offset by
+  `pageSize` (never below 0), `hasNext` / `hasPrev` compare it with the count,
+  and `jump(n)` lands on numbered page `n`, dropping the offset.
 
 - **Prisma's `take` without a `cursor`** (B223): the client's `findMany` admits
   `take` / `skip` in the offset arm (`FindManyArgs`) so the query still matches

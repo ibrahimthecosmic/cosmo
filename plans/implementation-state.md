@@ -22,18 +22,21 @@ backlog: feature items through B103, then assessment rounds (B104–B204), each
 filing its findings as one backlog section and building them in one pass. The
 tenth round (a schema over time, porting from Prisma, contention, one option
 across every verb; B208–B224), the eleventh (the 1.0 surface, the consumer's
-compiler; B225–B232) and the twelfth (query plans at volume, specs as the 1.0
-contract, extension workloads, the 3am incident; B233–B242) are built and
-merged, unreleased. `docs/compatibility.md` is the draft of what 1.0 promises,
-held by `tests/unit/surface_test.ts`.
+compiler; B225–B232), the twelfth (query plans at volume, specs as the 1.0
+contract, extension workloads, the 3am incident; B233–B242) and the thirteenth
+(app patterns under races, porting from Drizzle, bulk data, Postgres beyond
+plain tables; B244–B259) are built and merged, unreleased.
+`docs/compatibility.md` is the draft of what 1.0 promises, held by
+`tests/unit/surface_test.ts`.
 
 - **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
   `CHANGELOG.md` is the record.
 - **Unreleased on `main`:** B206 and B207 (two test timing assumptions), and the
-  tenth to twelfth rounds, B208–B242, and B243, toward **v0.15.0** (B210, B213,
-  B218, B226, B230, B231, B234, B235, B236, B237 and B239 change behaviour;
-  `CHANGELOG.md` carries their upgrading notes, and every artifact needs one
-  `cosmo generate`). It needs driver fork v3.8.11, which is pushed and tagged.
+  tenth to thirteenth rounds, B208–B259 (with B243), toward **v0.15.0** (B210,
+  B213, B218, B226, B230, B231, B234, B235, B236, B237, B239, B250, B251 and
+  B252 change behaviour; `CHANGELOG.md` carries their upgrading notes, and every
+  artifact needs one `cosmo pull` + `cosmo generate`). It needs driver fork
+  v3.8.13, which is pushed and tagged.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9
   through 7.x with `strictNullChecks` (`tests/consumer/`, its own CI job).
@@ -41,19 +44,31 @@ held by `tests/unit/surface_test.ts`.
 
 ## In flight
 
-Nothing on a branch. Rounds ten to twelve are merged into the local `main` and
-**not pushed**: the user reviews them and pushes. B243 (found building round 12)
-is merged beside them; the backlog is empty. The round-12 probes stay in
-`probe/round12/` with databases `cosmo_probe_r12_{plans,ext,spec}` (the plans
-one took 6.5 min to load) until the push, as the repro for its measurements.
+Branch **`round13`** (B244–B259, built; head commits `faf5549` → `da1d4fc` →
+`cf447d1`), not yet merged into `main`. Gate so far: `test:coverage` green (843
+tests, 76 files 100%), `pnpm test` 1649/1651 (one load-sensitive read-cache
+step, widened in `cf447d1`, passes alone 5/5), `check`, `build`, `check:docs`
+(298 snippets), upstream-Deno lint + fmt clean; the new e2e files also pass on
+PG 13 (`cosmo-pg13`, port 5443). `bench:types`, Bun (720/720) and
+`deno task check` green too. Still to run before the `--no-ff` merge:
+`deno task test:workers`, the consumer compilers (`tests/consumer/`) and a rerun
+of `pnpm test` (at least `read_cache_test.ts`). Then merge into the local
+`main`, which also holds rounds ten to twelve **not pushed** — the user reviews
+and pushes. Open: B260 (tenant scopes, spec first), B261 (the blog's partial
+slug index, at the re-pin) and B262 (filters on a domain over an enum). The
+round probes stay until the push: `probe/round12/`
+(`cosmo_probe_r12_{plans,ext,spec}`) and `probe/round13/`
+(`cosmo_probe_r13_{app,drz,drz2,bulk,pg}`).
 
 ## Next
 
-Push `main`, then cut v0.15.0 (below; run `pg-matrix` first). After the push,
-drop `probe/round10/` and `probe/round12/` with their scratch databases
-(`cosmo_probe_r10_{evo,sq,prisma}`, `cosmo_probe_r12_{plans,ext,spec}`). Before
-1.0, confirm the policy lines `docs/compatibility.md` states on the user's
-behalf (a support window narrows only in a major).
+Push `main`, then cut v0.15.0 (below; run `pg-matrix` first — round 13's new e2e
+files ran on 13 and 18 locally). The re-pin commit after the tag carries B261.
+After the push, drop `probe/round10/`, `probe/round12/` and `probe/round13/`
+with their scratch databases (`cosmo_probe_r10_{evo,sq,prisma}`,
+`cosmo_probe_r12_{plans,ext,spec}`, `cosmo_probe_r13_{app,drz,drz2,bulk,pg}`).
+Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
+user's behalf (a support window narrows only in a major).
 
 ## Cutting a release
 

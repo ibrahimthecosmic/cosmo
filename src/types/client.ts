@@ -25,6 +25,7 @@ import type {
 } from './core.ts';
 import type {
   AggregateQuery,
+  ConflictMode,
   CountQuery,
   CreateManyQuery,
   CreateQuery,
@@ -527,7 +528,8 @@ export type ModelClient<
       query:
         & Q
         & Strict<Q, CreateManyQuery<Model, Lang, HasI18n>>
-        & NoInfer<CreateManyQuery<Model, Lang, HasI18n>>,
+        & NoInfer<CreateManyQuery<Model, Lang, HasI18n>>
+        & ConflictMode<Q>,
     ) => Q extends { stream: true } ? MutationStream<
         Result<
           Model,

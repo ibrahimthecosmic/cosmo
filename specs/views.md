@@ -119,6 +119,16 @@ client.articleStats.$refresh; // plain views don't refresh
 
 ## Edge cases
 
+- **Live queries on a plain view** (B257; user decision 2026-10-02: coarse).
+  `pull` records a view's base tables (`ModelMeta.reads`: `pg_depend` over its
+  rewrite rule, through nested views, a partition as its root), and a live query
+  on the view records each in its footprint with every column read — any write
+  to one marks it, at table level. `subscription-setup` publishes a base table
+  no model covers when it has a replica identity, and names it otherwise
+  (publishing a table without one would make Postgres refuse its updates and
+  deletes, B250). A base table reached only through a materialized view is not
+  followed (a matview publishes nothing; `$refresh` it).
+
 - **Cursor pagination on views** requires a `PKey`-tagged column (Prisma
   requires a unique field on views for `findUnique`). Without one,
   `UniqueWhere<Model>` collapses to `never` and the cursor branch of `findMany`

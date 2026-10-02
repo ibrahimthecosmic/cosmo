@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import postgres from 'postgres';
 import { nearestName } from '../client/context.ts';
+import { MARKS_TABLE } from '../client/wire.ts';
 import {
   parseCache,
   type PullCache,
@@ -82,7 +83,7 @@ export async function pull(options: PullOptions): Promise<void> {
     const wanted = (schema: string, name: string) =>
       inSchemas(schema) && !options.exclude.includes(name) &&
       !configured.some((glob) => glob(schema, name)) &&
-      !otherLedger(schema, name);
+      !otherLedger(schema, name) && name !== MARKS_TABLE;
     // Other tools' ledgers are skipped out loud: a table someone might have
     // meant to model, and the line says how to keep a table out on purpose.
     for (const table of allTables) {

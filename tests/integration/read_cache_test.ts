@@ -501,8 +501,10 @@ test('read cache', async (t) => {
                   where wait_event_type = 'Lock' and query like '%articles%'
                 `)[0].n,
               );
+            // The cancel reaches the server's activity view in its own
+            // time; 400 ms missed it once under a loaded full Node run.
             let n = await waiting();
-            for (let i = 0; i < 40 && n > 0; i++) {
+            for (let i = 0; i < 200 && n > 0; i++) {
               await sleep(10);
               n = await waiting();
             }

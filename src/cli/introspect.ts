@@ -29,6 +29,10 @@ export interface IntrospectedUnique {
   /** Constraint or index name — pull uses it as the compound-group label. */
   name: string;
   columns: string[];
+  /** A partial unique index `WHERE <column> IS NULL` (B251): the column
+   * whose null rows it holds unique — soft delete's live rows when it is
+   * the `DeletedAt` column. */
+  whereNull?: string;
 }
 
 export type IntrospectedReplicaIdentity =
@@ -52,6 +56,9 @@ export interface IntrospectedTable {
   /** relreplident, with the identity index named when one is set. */
   replicaIdentity: IntrospectedReplicaIdentity;
   foreignKeys: IntrospectedForeignKey[];
+  /** A plain view's base tables (B257): every table its definition reads,
+   * through nested views, a partition as its root. Absent otherwise. */
+  reads?: { schema: string; table: string }[];
 }
 
 export interface IntrospectedForeignKey {
@@ -102,10 +109,39 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
              END,
              'foreignKeys', COALESCE(foreign_key_info.foreignKeys, '[]'::json),
              'partitionForeignKeys',
-             COALESCE(partition_fk_info.foreignKeys, '[]'::json)
+             COALESCE(partition_fk_info.foreignKeys, '[]'::json),
+             'reads', view_reads.reads
            ) AS _
     FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
+      -- A view's base tables (B257): the relations its rewrite rule depends
+      -- on, through nested views; a partition as its root, the name its
+      -- changes are published under.
+      LEFT JOIN LATERAL (
+        WITH RECURSIVE dep(oid) AS (
+          SELECT c.oid WHERE c.relkind = 'v'
+          UNION
+          SELECT d.refobjid FROM dep
+            -- through plain views only: a materialized view's rows change
+            -- on REFRESH, not on its tables' writes
+            JOIN pg_class v ON v.oid = dep.oid AND v.relkind = 'v'
+            JOIN pg_rewrite r ON r.ev_class = dep.oid
+            JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass
+              AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass
+              AND d.refobjid <> dep.oid
+        )
+        SELECT json_agg(DISTINCT jsonb_build_object(
+                 'schema', rn.nspname, 'table', rc.relname
+               )) AS reads
+        FROM dep
+          JOIN pg_class base ON base.oid = dep.oid
+            AND base.relkind IN ('r', 'p')
+          JOIN pg_class rc ON rc.oid = CASE
+            WHEN base.relispartition THEN pg_partition_root(base.oid)
+            ELSE base.oid
+          END
+          JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+      ) view_reads ON true
       -- Columns with optional defaults, nullability, identity and generated
       -- flags (pg_attribute.attgenerated — audit 2026-07 gap)
       LEFT JOIN LATERAL (
@@ -164,10 +200,15 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
           AND pk_col.attnum > 0
       ) partition_key_info ON true
       -- Unique constraints and plain unique indexes (audit 2026-07 gap;
-      -- specs/unique.md). PK, partial and expression indexes excluded.
+      -- specs/unique.md). PK and expression indexes excluded, and partial
+      -- ones but for WHERE <column> IS NULL — soft delete's uniqueness
+      -- among live rows (B251), recorded with its column.
       LEFT JOIN LATERAL (
         SELECT json_agg(
-                 json_build_object('name', u.name, 'columns', u.columns)
+                 json_strip_nulls(json_build_object(
+                   'name', u.name, 'columns', u.columns,
+                   'whereNull', u.where_null
+                 ))
                  ORDER BY u.name
                ) AS uniques
         FROM (
@@ -176,13 +217,22 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                   FROM unnest(i.indkey) WITH ORDINALITY AS key_col(attnum, ord)
                     JOIN pg_attribute a
                       ON a.attrelid = i.indrelid AND a.attnum = key_col.attnum
-                 ) AS columns
+                 ) AS columns,
+                 pred.attname AS where_null
           FROM pg_index i
             JOIN pg_class ic ON ic.oid = i.indexrelid
+            LEFT JOIN LATERAL (
+              SELECT a.attname
+              FROM pg_attribute a
+              WHERE a.attrelid = i.indrelid AND a.attnum > 0
+                AND NOT a.attisdropped
+                AND pg_catalog.pg_get_expr(i.indpred, i.indrelid) =
+                    '(' || quote_ident(a.attname) || ' IS NULL)'
+            ) pred ON true
           WHERE i.indrelid = c.oid
             AND i.indisunique
             AND NOT i.indisprimary
-            AND i.indpred IS NULL
+            AND (i.indpred IS NULL OR pred.attname IS NOT NULL)
             AND i.indexprs IS NULL
             AND 0 <> ALL (i.indkey::int2[])
         ) u
@@ -289,11 +339,14 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
  * when the dump was made). Not lifted: columns the parent's own foreign key
  * covers, and columns the partitions point at more than one target. */
 function liftPartitionKeys(
-  row: IntrospectedTable & {
+  row: Omit<IntrospectedTable, 'reads'> & {
     partitionForeignKeys: (IntrospectedForeignKey & { declaring: number })[];
+    reads: IntrospectedTable['reads'] | null;
   },
 ): IntrospectedTable {
-  const { partitionForeignKeys, ...table } = row;
+  const { partitionForeignKeys, reads, ...rest } = row;
+  // Null on everything but a plain view.
+  const table: IntrospectedTable = reads === null ? rest : { ...rest, reads };
   const local = (fk: IntrospectedForeignKey) =>
     JSON.stringify(Object.keys(fk.columns));
   const own = new Set(table.foreignKeys.map(local));

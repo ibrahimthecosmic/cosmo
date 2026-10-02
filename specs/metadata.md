@@ -193,6 +193,8 @@ passed this gate.
   enums, `weights`/`sources` for tsvector.
 - **Keys**: `primaryKey` (ordered column list), `uniques` (labeled groups — the
   `Unique<T, Group>` labels; single-column uniques are singleton groups),
+  `liveUniques` (the labels the database holds unique among live rows only — a
+  partial index `WHERE <the DeletedAt column> IS NULL`, B251; absent when none),
   `partitionKey` (when `PartitionKey` is tagged), `deletedAt` (the soft-delete
   column key, when `DeletedAt` is tagged), `updatedAt` / `version` (the
   cosmo-maintained column keys, when `UpdatedAt` / `Version` are tagged —
@@ -214,6 +216,10 @@ passed this gate.
   (`default | full | index:<name> | nothing`) — recorded by `pull`, consumed by
   the invalidation matcher to decide precise vs. table-level fallback
   (`subscriptions.md`).
+- **View reads** (B257): a plain view's `reads`, the `{ schema, table }` list of
+  the base tables its definition reads (`pull`, from `pg_depend` over the view's
+  rewrite rule) — a live query on the view watches them whole (`views.md` "Live
+  queries"). Absent on every other kind.
 
 `EnumMeta` carries `pgName`, `schema`, `members` (ordered); domains carry
 `baseType` instead of members.

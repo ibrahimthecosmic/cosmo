@@ -120,16 +120,22 @@ export interface Marker {
  * produced, for the miss-time extraction self-check. */
 export class Placeholder {
   readonly paths: readonly Path[];
-  readonly transform: ((...values: unknown[]) => unknown) | undefined;
+  /** Of the one value at `paths[0]`, or — `many` — of the array of the
+   * values at every path (one argument: a spread of a 100,000-row batch's
+   * column overflows the engine's argument limit, B245). */
+  readonly transform: ((value: unknown) => unknown) | undefined;
+  readonly many: boolean;
   readonly value: unknown;
 
   constructor(
     paths: readonly Path[],
-    transform: ((...values: unknown[]) => unknown) | undefined,
+    transform: ((value: unknown) => unknown) | undefined,
+    many: boolean,
     value: unknown,
   ) {
     this.paths = paths;
     this.transform = transform;
+    this.many = many;
     this.value = value;
   }
 }
@@ -213,6 +219,7 @@ export function param(
   return new Placeholder(
     [path],
     transform,
+    false,
     transform === undefined ? value : transform(value),
   ) as never;
 }
@@ -244,15 +251,20 @@ export function params(
   ctx: Ctx,
   paths: readonly Path[],
   values: readonly unknown[],
-  transform: (...values: unknown[]) => unknown,
+  transform: (values: readonly unknown[]) => unknown,
 ): never {
   const rec = ctx.rec;
   countParam(ctx);
   if (rec === undefined || rec.constantDepth > 0) {
-    return transform(...values) as never;
+    return transform(values) as never;
   }
   for (const path of paths) valueNode(rec, path);
-  return new Placeholder(paths, transform, transform(...values)) as never;
+  return new Placeholder(
+    paths,
+    transform as (value: unknown) => unknown,
+    true,
+    transform(values),
+  ) as never;
 }
 
 /** A parameter that is a function of the shape (or of client config), not
@@ -318,6 +330,12 @@ export function newScope(
       model.meta.table,
       ctx.neutral,
     );
+    // A plain view publishes nothing: its base tables are what a live query
+    // on it watches, whole — any write to one marks it (B257).
+    for (const base of model.meta.reads ?? []) {
+      recordScope(ctx.footprint, base.schema, base.table, ctx.neutral);
+      recordAllColumns(ctx.footprint, base.schema, base.table, ctx.neutral);
+    }
   }
   const scope: Scope = { model, alias: nextAlias(ctx, 't') };
   if (model.meta.i18n !== undefined) {

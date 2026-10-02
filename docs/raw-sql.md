@@ -207,9 +207,12 @@ regulars[0]._count; // the typed blocks and `$sql` mix freely
 ```
 
 Outside an aggregate, a column must be one of the `by` columns, as everywhere in
-a grouped query; Postgres enforces that one (`42803`). `reads` works here as it
-does in `where`, and a live `groupBy` treats a raw `having` like a raw `where`:
-every column of the table counts as read.
+a grouped query; Postgres enforces that one (`42803`). To group by an expression
+— counts per day, `group by date_trunc('day', created_at)` — declare it as an
+argless `CustomSql` column and put that in `by`
+([custom columns](custom-columns.md#sql-expressions)); no `$sql` is needed.
+`reads` works here as it does in `where`, and a live `groupBy` treats a raw
+`having` like a raw `where`: every column of the table counts as read.
 
 ## `$raw`: a typed result from your own `SELECT`
 

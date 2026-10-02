@@ -367,14 +367,20 @@ type Extraction =
   | {
     kind: 'value';
     paths: readonly Path[];
-    transform: ((...values: unknown[]) => unknown) | undefined;
+    transform: ((value: unknown) => unknown) | undefined;
+    many: boolean;
   }
   | { kind: 'constant'; value: unknown };
 
 function extractionOf(params: unknown[]): Extraction[] {
   return params.map((entry) =>
     entry instanceof Placeholder
-      ? { kind: 'value', paths: entry.paths, transform: entry.transform }
+      ? {
+        kind: 'value',
+        paths: entry.paths,
+        transform: entry.transform,
+        many: entry.many,
+      }
       : { kind: 'constant', value: entry }
   );
 }
@@ -407,9 +413,10 @@ function extract(extraction: readonly Extraction[], query: Rec): unknown[] {
   return extraction.map((entry) => {
     if (entry.kind === 'constant') return entry.value;
     const values = entry.paths.map((path) => readPath(query, path));
+    if (entry.many) return entry.transform!(values);
     return entry.transform === undefined
       ? values[0]
-      : entry.transform(...values);
+      : entry.transform(values[0]);
   });
 }
 

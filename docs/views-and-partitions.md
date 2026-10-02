@@ -129,14 +129,15 @@ logical-replication events of their own, so an external
 `REFRESH MATERIALIZED VIEW` (psql, a cron job, another process) is invisible to
 it — a documented limitation, not a bug to work around.
 
-A **plain view** is not publishable (only tables join a publication), so no
-write ever marks a live query on one stale: it answers its initial read and then
-re-reads only when you ask — `reload()`, a `patch()` or page navigation — or
-when a reconnect has to reset every subscription (see
-[Errors and reconnects](live-queries.md#errors-and-reconnects)). For a view that
-should follow its tables, subscribe to the underlying tables directly, or make
-the view materialized and `$refresh()` it after the writes that should be
-visible.
+A **plain view** is not publishable (only tables join a publication), but its
+base tables are: `cosmo pull` records the tables a view's definition reads —
+through nested views, a partition as its root — and a live query on the view
+watches each of them whole. Any write to one refreshes it: coarse (an update to
+a column the view never selects refreshes it too) but never stale.
+`cosmo subscription-setup` publishes a base table no model covers, unless it has
+no replica identity (no primary key) — publishing that would make Postgres
+refuse every `UPDATE` and `DELETE` on it, so setup names it instead, and a live
+query on the view does not see writes to that table.
 
 ## Partitioned tables
 
@@ -241,12 +242,35 @@ error, same as `pruned: true`.
 
 ### Live queries over partitions
 
-`cosmo subscription-setup` publishes the **leaf** partitions individually
-(`publish_via_partition_root = true`), not the parent, but the wire events still
-arrive tagged with the parent's identity — a live query on the partitioned model
-refreshes on a write to any leaf, with no special handling at the call site:
+`cosmo subscription-setup` publishes the **parent** with
+`publish_via_partition_root = true`: Postgres then covers every partition, one
+created later included, and the wire events arrive tagged with the parent's
+identity — a live query on the partitioned model refreshes on a write to any
+leaf, with no special handling at the call site:
 
 ```ts
 const count = analytics.pageView.count({ subscribe: true });
 count.on('data', (n) => {/* … */}); // moves on an insert into any partition
 ```
+
+Retention is the other half. Logical replication carries row changes, not DDL,
+and under `publish_via_partition_root` it drops a `TRUNCATE` of a single leaf —
+so detaching, attaching or dropping a partition, or truncating one, would leave
+a live query holding rows the table no longer has. For each schema with a
+partitioned model, `subscription-setup` installs what turns those into a row
+change the stream does carry:
+
+- a small table, `__cosmo_marks`, published beside the models — each insert
+  names a table, and every live query on it refreshes;
+- a statement-level `AFTER TRUNCATE` trigger on each leaf, `__cosmo_mark_<oid>`;
+- the event triggers `__cosmo_partitions_end` (an `ALTER TABLE` on a partitioned
+  table — `DETACH` / `ATTACH` — marks its root, and a new partition gets its
+  `TRUNCATE` trigger) and `__cosmo_partitions_drop` (a dropped leaf marks its
+  root).
+
+The functions run with the definer's rights and never fail the statement that
+fired them (a failure is a `WARNING`); a mark row lives a day. Creating an event
+trigger takes a superuser: without one, setup says so and installs the rest,
+which leaves `DETACH` / `ATTACH` / `DROP` unseen (`reload()` the query after a
+retention job) and a partition created later without its `TRUNCATE` trigger
+until setup runs again.

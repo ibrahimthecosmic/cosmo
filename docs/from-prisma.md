@@ -264,9 +264,10 @@ await client.author.findMany({
 
 ### Pagination
 
-Offset pagination is `page`/`pageSize`, not `take`/`skip`. `take`/`skip` exist
-only next to `cursor`, where `orderBy` is required; the cursor is a unique
-selector, not a filter.
+Offset pagination is `page`/`pageSize` — or `offset`/`pageSize` for a start that
+is not a page boundary — not `take`/`skip`. `take`/`skip` exist only next to
+`cursor`, where `orderBy` is required; the cursor is a unique selector, not a
+filter.
 
 ```ts
 const second = await client.post.findMany({

@@ -193,7 +193,9 @@ export function deriveRelations(
     // surrogate key and a unique constraint over exactly the two FKs (B53).
     const keyedByFks = info.table.primaryKey.length > 0 &&
       info.table.primaryKey.every((column) => fkColumns.has(column));
+    // A partial unique (B251) holds only live rows unique: no shape.
     const uniqueOverFks = info.table.uniques.some((unique) =>
+      unique.whereNull === undefined &&
       unique.columns.length === fkColumns.size &&
       unique.columns.every((column) => fkColumns.has(column))
     );
@@ -314,5 +316,7 @@ function isUniqueColumnSet(
   const matches = (group: string[]) =>
     group.length === set.size && group.every((column) => set.has(column));
   return matches(table.primaryKey) ||
-    table.uniques.some((unique) => matches(unique.columns));
+    table.uniques.some((unique) =>
+      unique.whereNull === undefined && matches(unique.columns)
+    );
 }

@@ -583,6 +583,8 @@ const MISSING_COLUMN =
   /^column (?:"([^"]+)"|(?:[^". ]+\.)?([^". ]+))(?: of relation "([^"]+)")? does not exist/;
 const MISSING_RELATION = /^relation "([^"]+)" does not exist/;
 const NOT_POPULATED = /^materialized view "([^"]+)" has not been populated/;
+const NO_IDENTITY =
+  /^cannot (update|delete from) table "([^"]+)" because it does not have a replica identity and publishes (updates|deletes)/;
 
 const DRIFT_HINT =
   'the schema changed under this client; re-run `cosmo pull` + `cosmo generate`';
@@ -722,6 +724,28 @@ function propList(
   return names.map((name) => `${owner}.${name}`).join(', ');
 }
 
+/** 55000 for a write to a published table with no replica identity
+ * (B250): Postgres refuses every UPDATE and DELETE on it, for every
+ * application on the database. The usual cause is an inheritance child
+ * (keys are not inherited) published with its parent; a raw PostgresError
+ * named neither the fix nor the setup that caused it. */
+function noIdentity(
+  wire: Error & Wire,
+  info: DatabaseErrorInfo,
+): DatabaseError | undefined {
+  const match = NO_IDENTITY.exec(wire.message);
+  if (match === null) return undefined;
+  const [, verb, table, publishes] = match;
+  return new DatabaseError({
+    ...info,
+    table,
+    message:
+      `cosmo: table "${table}" is in a publication that publishes ${publishes} but has no replica identity, so Postgres refuses every ${
+        verb === 'update' ? 'UPDATE' : 'DELETE'
+      } on it — give it a primary key or \`ALTER TABLE … REPLICA IDENTITY FULL\`, or take it out of the publication (an inheritance child published with its parent: re-run \`cosmo subscription-setup\`, which publishes ONLY the model tables) (SQLSTATE 55000)`,
+  });
+}
+
 /** 55000 for a materialized view nobody refreshed yet. The server names the
  * view by relname alone; the op's model is preferred when it is that view,
  * else the one materialized-view model of that name. */
@@ -755,6 +779,16 @@ function notPopulated(
     model: model?.key,
     table: view,
   });
+}
+
+/** A violation the server reports with no constraint name — a row no
+ * partition takes (`no partition of relation "docs" found for row`, the
+ * 3am case of next month's partition not yet created), among others
+ * (B252): the server's message is the cause, where a `"?"` constraint
+ * named none. Its detail holds the row's values, user data, and stays in
+ * `cause` (specs/errors.md "No parsing of values"). */
+function unnamed(wire: Error & Wire, on: string): string {
+  return `cosmo: ${on}: ${wire.message} (SQLSTATE ${wire.code})`;
 }
 
 /** Map a driver error to its cosmo class, or return it unchanged: anything
@@ -814,7 +848,22 @@ export function mapError(
   if (code === '42703' || code === '42P01') {
     return schemaDrift(schema, wire, info, opModel);
   }
-  if (code === '55000') return notPopulated(schema, wire, info, opModel);
+  if (code === '55000') {
+    return noIdentity(wire, info) ?? notPopulated(schema, wire, info, opModel);
+  }
+  if (
+    code === '21000' &&
+    wire.message.startsWith('ON CONFLICT DO UPDATE command cannot affect row')
+  ) {
+    // A bulk upsert whose rows repeat a conflict key (B255): Postgres
+    // writes a row once per statement.
+    return new DatabaseError({
+      ...info,
+      message:
+        `cosmo: two rows of a createMany({ onConflict }) share the conflict target's key — one statement writes a row once; drop the repeats (SQLSTATE 21000)`,
+      model: opModel,
+    });
+  }
   switch (code) {
     case '23505': {
       let group: string | undefined;
@@ -916,16 +965,20 @@ export function mapError(
     case '23514':
       return new CheckViolationError({
         ...info,
-        message: `cosmo: check constraint ${
-          JSON.stringify(wire.constraint_name ?? '?')
-        } violated on ${label(model, table)}`,
+        message: wire.constraint_name === undefined
+          ? unnamed(wire, label(model, table))
+          : `cosmo: check constraint ${
+            JSON.stringify(wire.constraint_name)
+          } violated on ${label(model, table)}`,
       });
     case '23P01':
       return new ExclusionViolationError({
         ...info,
-        message: `cosmo: exclusion constraint ${
-          JSON.stringify(wire.constraint_name ?? '?')
-        } violated on ${label(model, table)}`,
+        message: wire.constraint_name === undefined
+          ? unnamed(wire, label(model, table))
+          : `cosmo: exclusion constraint ${
+            JSON.stringify(wire.constraint_name)
+          } violated on ${label(model, table)}`,
       });
     case '57014':
       return new QueryCancelledError({

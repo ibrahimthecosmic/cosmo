@@ -417,10 +417,16 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
       },
     );
 
-    await t.step('no Unique tag from a partial or expression index', () => {
+    await t.step('a Unique tag from a partial index on IS NULL alone', () => {
       const block = /export interface MembershipsBase \{[^}]*\}/.exec(baseText);
       assert(block !== null, 'MembershipsBase emitted');
-      assert(!block[0].includes('Unique<'), `unique tag: ${block[0]}`);
+      // `WHERE deleted_at IS NULL` is soft delete's uniqueness among live
+      // rows (B251); the expression index on lower(email) gives none.
+      assertContains(
+        block[0],
+        "orgId: Unique<Numeric<number>, 'membershipsLive'>",
+      );
+      assertContains(block[0], "email: Unique<string, 'membershipsLive'>");
     });
 
     const generate = await runCli([
@@ -458,7 +464,7 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
       );
       assert(
         Object.keys(metadata.models.membership.uniques).length === 0,
-        'no unique groups from partial/expression indexes',
+        'no unique group: the scaffold tags no DeletedAt, so the partial one is left out',
       );
     });
 

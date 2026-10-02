@@ -123,6 +123,7 @@ const TO_MANY_ARGS = [
   'orderBy',
   'page',
   'pageSize',
+  'offset',
   'distinct',
   'pruned',
 ];
@@ -529,6 +530,8 @@ export interface LevelQuery extends Rec {
   orderBy?: Rec;
   page?: number;
   pageSize?: number;
+  /** The rows skipped before the page (B254), instead of `page`. */
+  offset?: number;
   distinct?: string[];
 }
 
@@ -1659,6 +1662,18 @@ export function buildOrder(
             `${scope.model.key}.orderBy.$sql`,
           );
         }
+        // The order object's own message names `{ dir, nulls }`, the column
+        // form; a raw order is `{ expr, dir }` (B252).
+        if (entry.dir !== 'asc' && entry.dir !== 'desc') {
+          throw new CosmoError({
+            reason: 'invalid-query',
+            message: `cosmo: \`${
+              showPath([...at, '$sql', 'dir'])
+            }\` must be 'asc' or 'desc' — a raw order is { expr, dir, nulls? }, got ${
+              showValue(entry.dir)
+            }`,
+          });
+        }
         const { dir, nulls } = orderDirOf({
           dir: entry.dir,
           nulls: entry.nulls,
@@ -1930,6 +1945,10 @@ export function wholeNumber(
 export const offsetOf = (page: unknown, pageSize: unknown): number =>
   (((page as number | undefined) ?? 1) - 1) * (pageSize as number);
 
+/** `offsetOf` as a `params` transform: of the `[page, pageSize]` pair. */
+const pageOffset = ([page, pageSize]: readonly unknown[]): number =>
+  offsetOf(page, pageSize);
+
 /** The `limit … offset …` tail for a page/pageSize pair at `at`. Whether
  * the offset clause exists follows from page = 1 / pageSize = 0, both of
  * which the numeric shape markers carry. */
@@ -1963,7 +1982,7 @@ export function pageLimits(
         ctx,
         [[...at, 'page'], [...at, 'pageSize']],
         [page, pageSize],
-        offsetOf,
+        pageOffset,
       )
     }`;
 }
@@ -1973,7 +1992,34 @@ function limitOffset(
   query: LevelQuery,
   at: Path,
 ): Fragment | undefined {
-  return pageLimits(ctx, query.page, query.pageSize, at);
+  if (query.offset === undefined) {
+    return pageLimits(ctx, query.page, query.pageSize, at);
+  }
+  return offsetLimits(ctx, query.offset, query.pageSize, query.page, at);
+}
+
+/** The `[limit …] offset …` tail of an arbitrary offset (B254): `pageSize`
+ * rows (all of them, when it is absent) after the first `offset`. The
+ * clause is there whenever the key is, so no value changes the text. */
+function offsetLimits(
+  ctx: Ctx,
+  offset: number,
+  pageSize: number | undefined,
+  page: number | undefined,
+  at: Path,
+): Fragment {
+  const { sql } = ctx;
+  if (page !== undefined) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: 'cosmo: `offset` cannot be combined with `page`',
+    });
+  }
+  wholeNumber(offset, [...at, 'offset'], false);
+  const skip = sql`offset ${param(ctx, [...at, 'offset'], offset)}`;
+  if (pageSize === undefined) return skip;
+  wholeNumber(pageSize, [...at, 'pageSize'], false);
+  return sql`limit ${param(ctx, [...at, 'pageSize'], pageSize)} ${skip}`;
 }
 
 /** One level's compiled parts, before they are assembled into a SELECT:
@@ -2920,8 +2966,28 @@ export function pageLimit(
       ctx,
       [['page'], ['pageSize']],
       [page, pageSize],
-      offsetOf,
+      pageOffset,
     ) as unknown as Fragment,
+  };
+}
+
+/** `pageLimit` for an arbitrary offset (B254): `limit all` without a
+ * `pageSize`. Intake checked both numbers. */
+function offsetLimit(
+  ctx: Ctx,
+  offset: number,
+  pageSize: number | undefined,
+  peek: boolean,
+): LiveLimit {
+  const { sql } = ctx;
+  const limit = pageSize === undefined
+    ? sql`all`
+    : peek
+    ? param(ctx, ['pageSize'], pageSize, { transform: peekOf })
+    : param(ctx, ['pageSize'], pageSize);
+  return {
+    limit: limit as unknown as Fragment,
+    offset: param(ctx, ['offset'], offset) as unknown as Fragment,
   };
 }
 
@@ -2952,9 +3018,10 @@ export function compileLiveList(
 ): CompiledLiveList {
   const scope = newScope(ctx, model);
   const level: LevelQuery = { ...(query as LevelQuery) };
-  const { page, pageSize } = level;
+  const { page, pageSize, offset } = level;
   delete level.page;
   delete level.pageSize;
+  delete level.offset;
   if (pageSize === undefined && page !== undefined) {
     throw new CosmoError({
       reason: 'invalid-query',
@@ -2967,7 +3034,9 @@ export function compileLiveList(
   // with the plan's internals after resolvers ran, exactly as the cursor
   // surface has always done.
   const injected = injectPk(model, level);
-  const limit = pageLimit(ctx, page, pageSize, peek);
+  const limit = offset === undefined
+    ? pageLimit(ctx, page, pageSize, peek)
+    : offsetLimit(ctx, offset, pageSize, peek);
   const window = buildLiveWindow(ctx, scope, level, limit);
   window.plan.internals.push(...injected);
   const statement = liveWindowStatement(

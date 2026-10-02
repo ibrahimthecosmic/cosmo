@@ -6,8 +6,10 @@ import { createHash } from 'node:crypto';
 import postgres from 'postgres';
 import type { Fragment, ReservedSql, Sql } from 'postgres';
 import { ident, quoteIdent } from '../client/names.ts';
+import { MARKS_TABLE } from '../client/wire.ts';
 import type { CosmoMetadata } from '../types/metadata.ts';
 import { CliError } from './config.ts';
+import { installPartitionMarks } from './marks.ts';
 import { loadMetadata } from './metadata.ts';
 import {
   CHECK_CONNECTION,
@@ -235,7 +237,9 @@ async function reconcilePublication(
       `cosmo subscription-setup: dropped publication "${publication}" (FOR ALL TABLES) to recreate it as a table list`,
     );
   }
-  const wanted = await modelTables(sql, options);
+  const wanted = await modelTables(sql, guard, options);
+  // What the line counts: the models' tables, not the marks beside them.
+  const counted = wanted.filter((ref) => ref.table !== MARKS_TABLE).length;
   if (existing.length === 0 || existing[0].allTables) {
     await guard.run(
       sql`CREATE PUBLICATION ${ident(sql, publication)} FOR TABLE ${
@@ -243,8 +247,8 @@ async function reconcilePublication(
       } WITH (publish_via_partition_root = true)`,
     );
     log(
-      `cosmo subscription-setup: created publication "${publication}" for ${wanted.length} model table${
-        wanted.length === 1 ? '' : 's'
+      `cosmo subscription-setup: created publication "${publication}" for ${counted} model table${
+        counted === 1 ? '' : 's'
       }`,
     );
     await publishGenerated(sql, guard, publication, log);
@@ -268,7 +272,7 @@ async function reconcilePublication(
     if (have.has(refKey(table))) continue;
     await guard.run(
       sql`ALTER PUBLICATION ${ident(sql, publication)} ADD TABLE ${
-        tableName(sql, table)
+        member(sql, table)
       }`,
     );
     log(`cosmo subscription-setup: ${qualified(table)} → added`);
@@ -302,8 +306,8 @@ async function reconcilePublication(
   changes += await publishGenerated(sql, guard, publication, log);
   if (changes === 0) {
     log(
-      `cosmo subscription-setup: publication "${publication}" is up to date (${wanted.length} model table${
-        wanted.length === 1 ? '' : 's'
+      `cosmo subscription-setup: publication "${publication}" is up to date (${counted} model table${
+        counted === 1 ? '' : 's'
       })`,
     );
   }
@@ -331,8 +335,17 @@ function tableName(sql: Sql, ref: TableRef): Fragment {
   return sql`${ident(sql, ref.schema)}.${ident(sql, ref.table)}`;
 }
 
+/** A model table as a publication member: `ONLY` (B250), so an
+ * inheritance child cosmo does not model is not published with its parent —
+ * one without a primary key has no replica identity, and Postgres then
+ * refuses every UPDATE and DELETE on it. A partitioned table's partitions
+ * are covered either way. */
+function member(sql: Sql, ref: TableRef): Fragment {
+  return sql`only ${tableName(sql, ref)}`;
+}
+
 function tableList(sql: Sql, refs: TableRef[]): Fragment {
-  return refs.map((ref) => tableName(sql, ref))
+  return refs.map((ref) => member(sql, ref))
     .reduce((list, next) => sql`${list}, ${next}`);
 }
 
@@ -342,6 +355,7 @@ function tableList(sql: Sql, refs: TableRef[]): Fragment {
  * the schema) is reported and skipped. */
 async function modelTables(
   sql: Sql,
+  guard: Interrupts,
   options: SubscriptionSetupOptions,
 ): Promise<TableRef[]> {
   if (options.metadata === undefined && options.metadataPath === undefined) {
@@ -358,14 +372,41 @@ async function modelTables(
     seen.add(refKey(ref));
     wanted.push(ref);
   };
+  const viewReads: TableRef[] = [];
   for (const meta of Object.values(metadata.models)) {
+    // A plain view's base tables carry its live queries (B257).
+    if (meta.kind === 'view') viewReads.push(...meta.reads ?? []);
     if (meta.kind !== 'table' && meta.kind !== 'partitionedTable') continue;
     add({ schema: meta.schema, table: meta.table });
     if (meta.i18n !== undefined) {
       add({ schema: meta.i18n.schema, table: meta.i18n.table });
     }
   }
-  wanted.sort((a, b) => qualified(a).localeCompare(qualified(b)));
+  // One no model covers is published only with a replica identity: without
+  // one, Postgres would refuse every UPDATE and DELETE on it (B250).
+  const extra = viewReads.filter((ref) => !seen.has(refKey(ref)));
+  const identified = extra.length === 0 ? [] : await sql<TableRef[]>`
+    SELECT n.nspname AS schema, c.relname AS table
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname || '.' || c.relname = ANY(${extra.map(qualified)})
+      AND (c.relreplident IN ('f', 'i') OR (c.relreplident = 'd' AND EXISTS (
+        SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary
+      )))
+  `;
+  const publishable = new Set(identified.map(refKey));
+  for (const ref of extra) {
+    if (publishable.has(refKey(ref))) {
+      add(ref);
+      continue;
+    }
+    if (seen.has(refKey(ref))) continue;
+    seen.add(refKey(ref));
+    options.log(
+      `cosmo subscription-setup: ${
+        qualified(ref)
+      }: a view reads it, but it has no replica identity (no primary key) — not published, so a live query on the view does not see writes to it; give it a primary key or REPLICA IDENTITY FULL`,
+    );
+  }
   if (wanted.length === 0) {
     throw new CliError(
       `cosmo subscription-setup: ${
@@ -373,6 +414,13 @@ async function modelTables(
       } declares no table-backed model — nothing to publish (pass --all-tables for a FOR ALL TABLES publication)`,
     );
   }
+  // Partition retention reaches live queries as marks-table rows (B247).
+  for (
+    const ref of await installPartitionMarks(sql, guard, metadata, options.log)
+  ) {
+    add(ref);
+  }
+  wanted.sort((a, b) => qualified(a).localeCompare(qualified(b)));
   const present = await sql<TableRef[]>`
     SELECT n.nspname AS schema, c.relname AS table
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -396,6 +444,27 @@ async function modelTables(
   if (found.length === 0) {
     throw new CliError(
       `cosmo subscription-setup: none of the model tables is in the database — run \`cosmo migrate\` first, or check the connection URL`,
+    );
+  }
+  // Table inheritance (not declarative partitions): the children are not
+  // models and are not published (`member`), so say what that leaves out.
+  const children = await sql<(TableRef & { parent: string })[]>`
+    SELECT pn.nspname || '.' || p.relname AS parent,
+           n.nspname AS schema, c.relname AS table
+    FROM pg_inherits i
+      JOIN pg_class c ON c.oid = i.inhrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_class p ON p.oid = i.inhparent
+      JOIN pg_namespace pn ON pn.oid = p.relnamespace
+    WHERE NOT c.relispartition
+      AND pn.nspname || '.' || p.relname = ANY(${found.map(qualified)})
+    ORDER BY 1, 2, 3
+  `;
+  for (const child of children) {
+    options.log(
+      `cosmo subscription-setup: ${child.parent}: inheritance child ${
+        qualified(child)
+      } is not published (cosmo models declarative partitions, not table inheritance) — a live query on the parent does not see writes to it`,
     );
   }
   return found;

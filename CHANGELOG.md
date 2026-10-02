@@ -42,6 +42,20 @@ for the old wait-forever). Sessions cosmo opens are named `cosmo` in
 `pg_stat_activity`, not `postgres.js`. A `$transaction` callback is abandoned
 the moment its `signal` aborts. See Breaking.
 
+The thirteenth assessment's findings (B244–B259) follow: the patterns an app
+writes under a 20-way race, a port from Drizzle, a million rows moved in bulk,
+and Postgres beyond plain tables (domains, triggers, partitions, views,
+inheritance). These need the driver fork's v3.8.13.
+
+**Upgrading (B244–B259):** re-run `cosmo pull`, `cosmo generate` and
+`cosmo subscription-setup`. A partial unique index `WHERE <column> IS NULL` now
+pulls as `Unique`; `generate` leaves one whose column is not the model's
+`DeletedAt` out of the artifact, and says so — tag the column `DeletedAt` if it
+is your soft delete. Setup publishes model tables `ONLY`, so an inheritance
+child an earlier run published is dropped from the publication; it installs a
+`__cosmo_marks` table and triggers beside partitioned models, and publishes the
+base tables plain views read. See Breaking.
+
 ### Fixed
 
 - **A streamed claim wrote rows it had not locked** (B208). `updateMany` /
@@ -170,8 +184,80 @@ the moment its `signal` aborts. See Breaking.
   `include: { where }` says the key belongs one level down instead of blaming
   the artifact.
 
+- **Every `CustomSql<Date>` read as an Invalid Date** (B244). A custom column
+  has no Postgres type in the artifact, and the date parser read that as a
+  `date`, so a timestamp expression's text did not parse. An unknown type now
+  reads by its shape: a day, an instant with an offset, or a naive timestamp's
+  UTC wall clock.
+- **`createMany` overflowed the stack past ~100,000 rows** (B245), since each
+  column's values reached its parameter transform as spread arguments. They go
+  as one array now, and a call past 1,000 rows compiles outside the statement
+  cache, whose shape for it was a value per row and column: 100,000 rows take
+  3.1 s and 278 MB where they took 4.0 s and ~600 MB, and 250,000 succeed.
+- **The driver kept the first call of every statement alive** (B246): after one
+  100,000-row `createMany`, 404 MB stayed on the heap for the life of the
+  process. Its per-statement origin `Error` held the call's frames, and through
+  their closures the arguments. Fork v3.8.13 keeps the stack's text instead (on
+  Deno an Error holds its frames even once formatted), and a cached batch shape
+  no longer holds the call's `data`.
+- **Live queries on a partitioned model missed partition retention** (B247): a
+  leaf `TRUNCATE`, and `DROP` / `DETACH` / `ATTACH PARTITION`, left the result
+  stale indefinitely. `subscription-setup` installs the triggers that turn each
+  into a mark (see Added), and the guide no longer says the leaves are
+  published.
+- **`in` / `notIn` on a domain column ran the domain's check on the list**
+  (B248): one malformed value from a request failed the lookup as a
+  `CheckViolationError`. Filter values are cast to the domain's base type;
+  writes keep the domain.
+- **Connecting a many-to-many row that was already linked threw** (B249): a
+  double click or a retried request failed on the join table's key. The join
+  insert takes `ON CONFLICT (<the link's key>) DO NOTHING`, as `set` does, when
+  the join model's key is exactly the link.
+- **`subscription-setup` broke writes to an inheritance child** (B250): it
+  published the parent with its children, and a child without a primary key has
+  no replica identity, so Postgres refused every `UPDATE` and `DELETE` on it,
+  for every application. Model tables are published `ONLY`, setup names a
+  parent's unpublished children, and that `55000` maps to a `DatabaseError`
+  naming the table and the fix.
+- **A partial unique index cost the column its `Unique`** (B251) — the very
+  index `docs/soft-delete.md` recommends. `pull` reads one on
+  `<DeletedAt> IS
+  NULL` as `Unique`, the artifact records it unique among live
+  rows only, and a singular write that reaches deleted rows through it is
+  refused up front instead of failing as "a dropped constraint".
+- **Three messages named the wrong cause** (B252): a row no partition takes read
+  `check constraint "?" violated` (it now carries the server's message); a write
+  a `BEFORE` trigger suppressed read "matched no row" (it now names the
+  trigger); `orderBy.$sql` without `dir` named `{ dir, nulls }` (it now names
+  `{ expr, dir }`).
+- **A `createMany` stream ran one statement per row** (B256): 10,000 rows took
+  4.4 s. It runs a statement per 1,000 rows (0.5 s), rows in input order, and a
+  slice that skips or fails reruns row by row so every index stays exact.
+  `docs/querying.md` states the cost of the other streams.
+- **A live query on a plain view never refreshed** (B257). See Added.
+- **`examples/tasks`' tenant scope could be overwritten** (B258): it spread the
+  scope first, so a caller's `workspaceId` won. It spreads it last.
+
 ### Added
 
+- `createMany({ onConflict: { target, update } })`, a bulk upsert on the batch
+  path (B255): one statement for a sync by natural key, 165 ms where 5,000
+  `upsert`s took 1.5 s. The types `BulkConflict` and `ConflictMode`.
+- `offset` beside `pageSize` on `findMany` and in includes (B254), for a start
+  that is not a page boundary; on a live query `next()` / `prev()` move it by
+  `pageSize`.
+- `by` in `groupBy` takes an argless `CustomSql` column (B253): counts per day
+  without `$raw`.
+- Live queries on plain views (B257): `pull` records a view's base tables
+  (`ModelMeta.reads`), a live query on the view watches them whole, and setup
+  publishes them.
+- Partition retention marks (B247): per schema with a partitioned model, a
+  `__cosmo_marks` table, a `TRUNCATE` trigger on each leaf, and the event
+  triggers `__cosmo_partitions_end` / `__cosmo_partitions_drop` (a superuser's;
+  without one setup says what stays unseen).
+- `ModelMeta.liveUniques` (B251).
+- `docs/from-drizzle.md` (B259): the reflex table and the migrations-folder
+  rename.
 - `cosmo --version` / `-v` (B230); a nearest-match hint for an unknown option or
   command.
 - `reason` on every error cosmo raises as the base `CosmoError` (B231): one of
@@ -267,6 +353,18 @@ the moment its `signal` aborts. See Breaking.
   refused (B237).
 - `QueryEvent` has a `label` member (B239), so an object literal typed
   `QueryEvent` needs it.
+- `pull` tags a column of a partial unique index `WHERE <column> IS NULL`
+  `Unique` (B251), so a base file regenerated over one changes; `generate`
+  records the group only when the column is the model's `DeletedAt`.
+- `subscription-setup` publishes model tables `ONLY` (B250), so a table that
+  inherits from a model's table is no longer published with it — a re-run drops
+  one an earlier run added.
+- A singular write that reaches deleted rows through a live-scoped unique
+  (`withDeleted`, `onlyDeleted`, `restore`) is refused (B251); address the row
+  by its primary key.
+- A singular write whose row a `BEFORE` trigger suppressed throws
+  `NotFoundError` with a new message (B252), and a check or exclusion violation
+  without a constraint name carries the server's message instead of `"?"`.
 
 ## v0.14.0 — 2026-10-01
 

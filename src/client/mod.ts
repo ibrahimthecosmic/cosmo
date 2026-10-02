@@ -28,6 +28,7 @@ import { ShareRegistry } from './share.ts';
 import type { LiveContext } from './subscription.ts';
 import type { ClientCore, Ended, SelfWriteContext } from './execute.ts';
 import { tableKey } from './footprint.ts';
+import { MARKS_TABLE } from './wire.ts';
 import {
   attachCache,
   DEFAULT_MAX_BYTES,
@@ -456,7 +457,10 @@ export function createClient<
           // registered later is honored from its next change on. An
           // instance cosmo did not build is left alone — it may carry
           // subscribers of its own, and this narrows the whole stream.
+          // A marks table (B247) is always decoded: it says which table to
+          // mark, not itself.
           subscribe_tables: (schema: string, table: string) =>
+            table === MARKS_TABLE ||
             transport.engine!.watches(tableKey(schema, table)),
           // Text in, parsed by the transport through this instance's own
           // parsers: level 2 compares the wire text (backlog B101).

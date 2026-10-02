@@ -360,7 +360,7 @@ test('errors: not-null, check, exclusion, concurrency, data', () => {
   const checkBare = map({ code: '23514' }) as Error;
   assertEq(
     checkBare.message,
-    'cosmo: check constraint "?" violated on the database',
+    'cosmo: the database: pg failure (SQLSTATE 23514)',
     'check without names',
   );
 
@@ -378,7 +378,7 @@ test('errors: not-null, check, exclusion, concurrency, data', () => {
   const exclusionBare = map({ code: '23P01' }) as Error;
   assertEq(
     exclusionBare.message,
-    'cosmo: exclusion constraint "?" violated on the database',
+    'cosmo: the database: pg failure (SQLSTATE 23P01)',
     'exclusion without names',
   );
 

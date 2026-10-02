@@ -293,7 +293,17 @@ export function dateParser(type: string): (raw: string) => Date {
   const base = type.replace(/(\[\])+$/, '');
   if (isNaiveTimestamp(base)) return naiveTimestamp;
   if (base.startsWith('timestamp')) return timestampText;
+  if (base === '') return anyDate;
   return dayText;
+}
+
+/** A date-family value whose Postgres type is unknown — a `CustomSql<Date>`
+ * expression, recorded with no type (B244) — read by its shape: a day has
+ * no time, so no colon (`0044-03-15 BC`, `12345-06-01`); a time with an
+ * offset is an instant, one without is a naive timestamp's UTC wall clock. */
+export function anyDate(raw: string): Date {
+  if (raw.length === 10 || !raw.includes(':')) return dayText(raw);
+  return stamp(raw, true) ?? wide(raw, 'zoned') ?? naiveTimestamp(raw);
 }
 
 const RANGE_ELEMENTS: Record<string, RangeElement> = {
@@ -504,13 +514,8 @@ export function decoderFor(
     case 'date':
       // Every date-family value reads as text on both transports
       // (compile.ts#valueExpr; valueDecoder picks the parser by the
-      // column's type). Bare, the family is a `date` or an instant — a
-      // day has no time, so no colon (`0044-03-15 BC`, `12345-06-01`).
-      return nullSafe((value) =>
-        (value as string).length === 10 || !(value as string).includes(':')
-          ? dayText(value as string)
-          : timestampText(value as string)
-      );
+      // column's type). Bare, the family is read by its shape.
+      return nullSafe((value) => anyDate(value as string));
     case 'bytes':
       // bytea rides JSON as base64 (the projection encodes it); natively the
       // driver hands back a Uint8Array already.

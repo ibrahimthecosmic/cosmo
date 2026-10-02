@@ -128,8 +128,8 @@ test('raw: $sql order expressions with direction and nulls', () => {
           $sql: { expr: (_c: Col, sql_: Sql) => sql_`1`, dir: 'sideways' },
         },
       }),
-    "`orderBy.$sql` must be 'asc', 'desc' or { dir, nulls }",
-    'direction validated like any key',
+    "`orderBy.$sql.dir` must be 'asc' or 'desc' — a raw order is { expr, dir, nulls? }, got \"sideways\"",
+    'direction validated, the message naming the raw form (B252)',
   );
   assertSql(
     compileFindMany(ctx(), model('user'), {
@@ -245,7 +245,7 @@ test('raw: groupBy takes $sql in having and orderBy (B94)', () => {
           $sql: { expr: (_c: Col, sql_: Sql) => sql_`count(*)`, dir: 'up' },
         },
       }),
-    "`orderBy.$sql` must be 'asc', 'desc' or { dir, nulls }",
+    "`orderBy.$sql.dir` must be 'asc' or 'desc'",
     'direction validated like findMany',
   );
 

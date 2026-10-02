@@ -27,6 +27,8 @@ export interface ExtractResult {
    * tables aside, which stay out by design), each with the registered
    * relations that point at it and were left out of the artifact (B162). */
   unregistered: { base: string; dropped: string[] }[];
+  /** Lines for the operator: what the artifact left out, and why. */
+  warnings: string[];
 }
 
 export interface ModelDocs {
@@ -158,6 +160,7 @@ interface ModelHandle {
 }
 
 class Extractor {
+  readonly warnings: string[] = [];
   private readonly modelBySymbol = new Map<ts.Symbol, string>();
   private readonly handles: ModelHandle[] = [];
   private readonly usedEnums = new Set<string>();
@@ -228,7 +231,13 @@ class Extractor {
     for (const [key, meta] of Object.entries(this.cache.enums)) {
       if (meta.kind === 'domain' || this.usedEnums.has(key)) enums[key] = meta;
     }
-    return { models, enums, docs, unregistered: this.unregistered(models) };
+    return {
+      models,
+      enums,
+      docs,
+      unregistered: this.unregistered(models),
+      warnings: this.warnings,
+    };
   }
 
   /** The pulled bases no entry registers, with what leaving each out cost:
@@ -408,6 +417,31 @@ class Extractor {
         : props;
     }
 
+    // A partial unique holds only the rows whose column is null unique
+    // (B251): among live rows when that column is the DeletedAt one. On any
+    // other column its key repeats among the rest, so the artifact records
+    // no group — said, not refused: a fresh scaffold tags no DeletedAt, and
+    // the cardinality guard still stops a write that addresses two rows.
+    const liveUniques: string[] = [];
+    for (const label of Object.keys(uniques)) {
+      const prop = cacheModel.uniquesWhereNull?.[label];
+      if (prop === undefined) continue;
+      if (prop !== deletedAt) {
+        this.warnings.push(
+          `cosmo generate: ${handle.key}: the unique ${
+            JSON.stringify(uniques[label])
+          } is a partial index (WHERE ${
+            columns[prop].column
+          } IS NULL), so its key repeats among the other rows — left out of the artifact; tag ${prop} \`DeletedAt\` if it is soft delete's uniqueness among live rows, or re-declare the column${
+            uniques[label].length === 1 ? '' : 's'
+          } without \`Unique\` (Omit from the base interface)`,
+        );
+        delete uniques[label];
+        continue;
+      }
+      liveUniques.push(label);
+    }
+
     return {
       table: cacheModel.table,
       schema: cacheModel.schema,
@@ -415,6 +449,7 @@ class Extractor {
       columns,
       primaryKey: orderedPk,
       uniques,
+      ...(liveUniques.length > 0 ? { liveUniques: liveUniques.sort() } : {}),
       ...(partitionKey.length > 0 ? { partitionKey } : {}),
       ...(deletedAt !== undefined ? { deletedAt } : {}),
       ...(updatedAt !== undefined ? { updatedAt } : {}),
@@ -422,6 +457,7 @@ class Extractor {
       relations,
       ...(i18n !== undefined ? { i18n: i18n.meta } : {}),
       replicaIdentity: cacheModel.replicaIdentity,
+      ...(cacheModel.reads === undefined ? {} : { reads: cacheModel.reads }),
     };
   }
 

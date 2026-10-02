@@ -7,6 +7,7 @@ import type {
   IntrospectedColumn,
   IntrospectedTable,
   IntrospectedType,
+  IntrospectedUnique,
 } from './introspect.ts';
 import type { CacheColumn, CacheModel, PullCache } from './cache.ts';
 import { camelCase, modelName, propertyName, stringLiteral } from './naming.ts';
@@ -348,11 +349,15 @@ function renderModel(
   lines.push('}');
 
   const uniques: Record<string, string[]> = {};
-  for (const unique of table.uniques) {
+  const whereNull: Record<string, string> = {};
+  for (const unique of uniquesOf(table)) {
     const label = unique.columns.length === 1
       ? propOf(unique.columns[0])
       : camelCase(unique.name);
     uniques[label] = unique.columns.map((column) => propOf(column));
+    if (unique.whereNull !== undefined) {
+      whereNull[label] = propOf(unique.whereNull);
+    }
   }
 
   const cacheModel: CacheModel = {
@@ -364,9 +369,13 @@ function renderModel(
     columns,
     primaryKey: table.primaryKey.map((column) => propOf(column)),
     uniques,
+    ...(Object.keys(whereNull).length > 0
+      ? { uniquesWhereNull: whereNull }
+      : {}),
     ...(table.partitionKey.length > 0
       ? { partitionKey: table.partitionKey.map((column) => propOf(column)) }
       : {}),
+    ...(table.reads === undefined ? {} : { reads: table.reads }),
     relations: cacheRelations,
   };
 
@@ -400,9 +409,21 @@ function splitFileNames(models: string[]): Map<string, string> {
   return files;
 }
 
+/** The table's uniques, a partial one (B251) dropped where a full one holds
+ * the same columns: the full one is the stronger promise. */
+function uniquesOf(table: IntrospectedTable): IntrospectedUnique[] {
+  const full = new Set(
+    table.uniques.filter((unique) => unique.whereNull === undefined)
+      .map((unique) => JSON.stringify(unique.columns)),
+  );
+  return table.uniques.filter((unique) =>
+    unique.whereNull === undefined || !full.has(JSON.stringify(unique.columns))
+  );
+}
+
 function uniqueLabelsByColumn(table: IntrospectedTable): Map<string, string[]> {
   const labels = new Map<string, string[]>();
-  for (const unique of table.uniques) {
+  for (const unique of uniquesOf(table)) {
     const label = unique.columns.length === 1 ? '' : camelCase(unique.name);
     for (const column of unique.columns) {
       const seen = labels.get(column);

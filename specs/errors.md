@@ -45,7 +45,14 @@ cosmo's to reword.
   a shape the mapping does not recognize still passes through. **A third, added
   for materialized views** (B118): `55000` whose message is
   `materialized view "…" has not been populated`. The fix is the model's own
-  `$refresh()`, which the message names. Every other `55000` passes through.
+  `$refresh()`, which the message names. **And a fourth** (B250): `55000` whose
+  message is
+  `cannot update table "…" because it does not have a replica
+  identity and publishes updates`
+  (or `delete from` / `deletes`) becomes a plain `DatabaseError` naming the
+  table, the fix (a primary key or `REPLICA IDENTITY FULL`) and the usual cause,
+  an inheritance child published with its parent. Every other `55000` passes
+  through.
 - **No mapping of `$execute` errors.** Raw SQL is the driver's tagged template
   itself (`transactions.md`); cosmo never sees its statements or its errors.
 - **No retry here.** `ConcurrencyError.retryable` says a retry is sound;

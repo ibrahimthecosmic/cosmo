@@ -47,6 +47,7 @@ import { refKeyOf } from './ref-shape.ts';
 import {
   equalityOperator,
   extensionOperator,
+  filterCast,
   paramCast,
   postgis,
 } from './qualify.ts';
@@ -198,7 +199,9 @@ export function arrayLiteral(values: readonly unknown[]): string {
         Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join('')
       }`
       : String(value);
-    return `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+    return text.includes('\\') || text.includes('"')
+      ? `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+      : `"${text}"`;
   });
   return `{${parts.join(',')}}`;
 }
@@ -217,7 +220,7 @@ function anyList(
 ): Term {
   const { sql } = env.ctx;
   if (values.length === 0) return negate ? undefined : FALSE;
-  const cast = sql.unsafe(`::${paramCast(env.column)}[]`);
+  const cast = sql.unsafe(`::${filterCast(env.ctx, env.column)}[]`);
   const checked = checkedElements(env, env.column.decode, at);
   const transform = element === undefined
     ? (value: unknown) => arrayLiteral(checked(value))
@@ -392,7 +395,7 @@ function valueParam(
     return date(value);
   };
   return ctx.sql`${param(ctx, at, checked, { transform })}${
-    ctx.sql.unsafe(`::${paramCast(column)}`)
+    ctx.sql.unsafe(`::${filterCast(ctx, column)}`)
   }`;
 }
 
@@ -1213,7 +1216,7 @@ function jsonPredicate(
         env.ctx,
         [under.keyAt, valueAt],
         [under.key, value],
-        (key, of) => sql.json({ [String(key)]: of } as never),
+        ([key, of]) => sql.json({ [String(key)]: of } as never),
       )
     }::jsonb`;
   };

@@ -8,6 +8,7 @@
 // none, and every helper here then spells what the compiler always spelled.
 import type { ColumnMeta } from '../types/metadata.ts';
 import type { Ctx } from './context.ts';
+import { typesOf } from './footprint.ts';
 import { quoteIdent } from './names.ts';
 
 /** The type a value for `column` is cast to. `pgType` comes from
@@ -45,6 +46,19 @@ export function paramCast(column: ColumnMeta): string {
     if (pattern.test(base)) return base.replace(pattern, free) + lists;
   }
   return type;
+}
+
+/** The type a filter value on `column` is cast to (B248): the column's own
+ * (`paramCast`), except on a domain, whose base type it is — a cast to the
+ * domain (or its array) runs its `CHECK` on the value, so one malformed
+ * value in a request's `in` list failed the whole lookup as a constraint
+ * violation, where an uncast `eq` with it matches nothing. Writes keep the
+ * domain's cast. (A domain over an enum compares with nothing, B262.) */
+export function filterCast(ctx: Ctx, column: ColumnMeta): string {
+  const base = typesOf(ctx.schema)(column);
+  return base === column.pgType
+    ? paramCast(column)
+    : paramCast({ ...column, pgType: base, cast: undefined });
 }
 
 /** The schema an extension cosmo calls into is installed in, if recorded. */
