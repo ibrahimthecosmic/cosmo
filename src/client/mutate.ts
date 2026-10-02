@@ -542,6 +542,9 @@ interface CreateOptions {
   parents?: ParentLink[];
   /** `skipDuplicates` → ON CONFLICT DO NOTHING. */
   onConflictNothing?: boolean;
+  /** An existing row with these columns' values is no conflict to raise:
+   * ON CONFLICT (…) DO NOTHING on exactly them (a through connect, B249). */
+  conflictColumns?: readonly string[];
   /** The polymorphic arms the row joins, and the relation that reaches it
    * (armStamps). */
   stamp?: Stamp;
@@ -728,6 +731,14 @@ function createChain(
   const target = tableRef(ctx, model.meta.schema, model.meta.table);
   const conflict = options.onConflictNothing === true
     ? sql` on conflict do nothing`
+    : options.conflictColumns !== undefined
+    ? sql` on conflict (${
+      joinFragments(
+        ctx,
+        options.conflictColumns.map((column) => sql`${ident(sql, column)}`),
+        ', ',
+      )
+    }) do nothing`
     : sql``;
   let body: Fragment;
   if (columns.length === 0) {
@@ -995,7 +1006,7 @@ function insertJoinRow(
   targetCte: string,
   joinData: Rec | undefined,
   joinAt: Path,
-  options: { onConflictNothing?: boolean } = {},
+  options: { onConflictNothing?: boolean; linkOnce?: boolean } = {},
 ): string {
   const through = modelOf(ctx, relation.through!);
   const target = modelOf(ctx, relation.target);
@@ -1017,8 +1028,35 @@ function insertJoinRow(
       },
     ],
     onConflictNothing: options.onConflictNothing,
+    conflictColumns: options.linkOnce === true
+      ? linkKey(through, relation)
+      : undefined,
     stamp: stampOf(label, joinArms(relation)),
   });
+}
+
+/** The join model's columns a link is unique on, when its primary key or a
+ * unique group is exactly the near and far foreign keys (B249): connecting
+ * a row that is already linked then inserts nothing, as `set` does, where
+ * it raised the join key's unique violation — a retried request or a
+ * double click failed. A join table keyed otherwise keeps the plain insert,
+ * and any other unique it holds still raises. */
+function linkKey(
+  through: RuntimeModel,
+  relation: RuntimeRelation,
+): string[] | undefined {
+  const link = new Set([
+    ...relation.pairs.map(([, throughProp]) => throughProp),
+    ...relation.targetPairs!.map(([throughProp]) => throughProp),
+  ]);
+  const groups = [
+    through.meta.primaryKey,
+    ...Object.values(through.meta.uniques),
+  ];
+  const key = groups.find((group) =>
+    group.length === link.size && group.every((prop) => link.has(prop))
+  );
+  return key?.map((prop) => columnOf(through, prop).column);
 }
 
 /** One nested relation op inside a create payload (everything but the
@@ -1299,6 +1337,7 @@ function connectThrough(
     resolved,
     connect.create?.join,
     [...at.create, 'join'],
+    { linkOnce: true },
   );
 }
 
@@ -3056,7 +3095,7 @@ function batchInsert(
           ctx,
           paths,
           raws,
-          (...all) =>
+          (all) =>
             arrayLiteral(all.map((raw, row) => batch.text(raw, paths[row]))),
         )
       }::text[]`,

@@ -83,6 +83,10 @@ export type { ClientCore };
 /** Rows per cursor fetch when `stream: true` (specs/streaming-reads.md). */
 const DEFAULT_CHUNK = 100;
 
+/** The most `createMany` rows a statement compiles through the statement
+ * cache with (B245). */
+export const UNCACHED_ROWS = 1_000;
+
 /** The object form's chunk, or undefined when the knob is malformed. */
 function streamChunk(knob: unknown): number | undefined {
   if (typeof knob !== 'object' || knob === null) return undefined;
@@ -839,7 +843,12 @@ export function buildModelClient(
     selfWrite: SelfWriteContext | undefined,
   ): CompiledMutation =>
     compileThrough(
-      core.cache,
+      // A large batch compiles outside the cache (B245): its shape holds a
+      // value per row and column, recorded, extracted and compared for an
+      // entry too big to keep, which no other call's row count would hit.
+      Array.isArray(query.data) && query.data.length > UNCACHED_ROWS
+        ? undefined
+        : core.cache,
       `${model.key}.${verb}`,
       query,
       sql ?? core.sql,

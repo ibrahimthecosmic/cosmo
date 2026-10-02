@@ -268,7 +268,7 @@ async function reconcilePublication(
     if (have.has(refKey(table))) continue;
     await guard.run(
       sql`ALTER PUBLICATION ${ident(sql, publication)} ADD TABLE ${
-        tableName(sql, table)
+        member(sql, table)
       }`,
     );
     log(`cosmo subscription-setup: ${qualified(table)} → added`);
@@ -331,8 +331,17 @@ function tableName(sql: Sql, ref: TableRef): Fragment {
   return sql`${ident(sql, ref.schema)}.${ident(sql, ref.table)}`;
 }
 
+/** A model table as a publication member: `ONLY` (B250), so an
+ * inheritance child cosmo does not model is not published with its parent —
+ * one without a primary key has no replica identity, and Postgres then
+ * refuses every UPDATE and DELETE on it. A partitioned table's partitions
+ * are covered either way. */
+function member(sql: Sql, ref: TableRef): Fragment {
+  return sql`only ${tableName(sql, ref)}`;
+}
+
 function tableList(sql: Sql, refs: TableRef[]): Fragment {
-  return refs.map((ref) => tableName(sql, ref))
+  return refs.map((ref) => member(sql, ref))
     .reduce((list, next) => sql`${list}, ${next}`);
 }
 
@@ -396,6 +405,27 @@ async function modelTables(
   if (found.length === 0) {
     throw new CliError(
       `cosmo subscription-setup: none of the model tables is in the database — run \`cosmo migrate\` first, or check the connection URL`,
+    );
+  }
+  // Table inheritance (not declarative partitions): the children are not
+  // models and are not published (`member`), so say what that leaves out.
+  const children = await sql<(TableRef & { parent: string })[]>`
+    SELECT pn.nspname || '.' || p.relname AS parent,
+           n.nspname AS schema, c.relname AS table
+    FROM pg_inherits i
+      JOIN pg_class c ON c.oid = i.inhrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_class p ON p.oid = i.inhparent
+      JOIN pg_namespace pn ON pn.oid = p.relnamespace
+    WHERE NOT c.relispartition
+      AND pn.nspname || '.' || p.relname = ANY(${found.map(qualified)})
+    ORDER BY 1, 2, 3
+  `;
+  for (const child of children) {
+    options.log(
+      `cosmo subscription-setup: ${child.parent}: inheritance child ${
+        qualified(child)
+      } is not published (cosmo models declarative partitions, not table inheritance) — a live query on the parent does not see writes to it`,
     );
   }
   return found;

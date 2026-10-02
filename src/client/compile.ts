@@ -1659,6 +1659,18 @@ export function buildOrder(
             `${scope.model.key}.orderBy.$sql`,
           );
         }
+        // The order object's own message names `{ dir, nulls }`, the column
+        // form; a raw order is `{ expr, dir }` (B252).
+        if (entry.dir !== 'asc' && entry.dir !== 'desc') {
+          throw new CosmoError({
+            reason: 'invalid-query',
+            message: `cosmo: \`${
+              showPath([...at, '$sql', 'dir'])
+            }\` must be 'asc' or 'desc' — a raw order is { expr, dir, nulls? }, got ${
+              showValue(entry.dir)
+            }`,
+          });
+        }
         const { dir, nulls } = orderDirOf({
           dir: entry.dir,
           nulls: entry.nulls,
@@ -1930,6 +1942,10 @@ export function wholeNumber(
 export const offsetOf = (page: unknown, pageSize: unknown): number =>
   (((page as number | undefined) ?? 1) - 1) * (pageSize as number);
 
+/** `offsetOf` as a `params` transform: of the `[page, pageSize]` pair. */
+const pageOffset = ([page, pageSize]: readonly unknown[]): number =>
+  offsetOf(page, pageSize);
+
 /** The `limit … offset …` tail for a page/pageSize pair at `at`. Whether
  * the offset clause exists follows from page = 1 / pageSize = 0, both of
  * which the numeric shape markers carry. */
@@ -1963,7 +1979,7 @@ export function pageLimits(
         ctx,
         [[...at, 'page'], [...at, 'pageSize']],
         [page, pageSize],
-        offsetOf,
+        pageOffset,
       )
     }`;
 }
@@ -2920,7 +2936,7 @@ export function pageLimit(
       ctx,
       [['page'], ['pageSize']],
       [page, pageSize],
-      offsetOf,
+      pageOffset,
     ) as unknown as Fragment,
   };
 }

@@ -27,8 +27,12 @@ export type TaskWhere = Where<ClientModel<Models, 'task'>>;
 export type LabelWhere = Where<ClientModel<Models, 'label'>>;
 export type MembershipWhere = Where<ClientModel<Models, 'membership'>>;
 
-/** The tenant boundary as a value. The scope comes first in each spread so a
- * caller's `workspaceId` cannot overwrite it — which is the whole point. */
+/** The tenant boundary as a value. The scope comes last in each spread, so
+ * a caller's `workspaceId` cannot overwrite it — which is the whole point:
+ * the `Omit` only guards a typed caller, and a `where` built from request
+ * JSON is exactly what is not typed. (In `{ workspaceId, ...where }` the
+ * caller's key would win.) A caller's `OR` / `NOT` cannot widen it either:
+ * top-level keys are ANDed. */
 export function workspaceScope(workspaceId: number): {
   task: (where?: Omit<TaskWhere, 'workspaceId'>) => TaskWhere;
   label: (where?: Omit<LabelWhere, 'workspaceId'>) => LabelWhere;
@@ -37,9 +41,9 @@ export function workspaceScope(workspaceId: number): {
   ) => MembershipWhere;
 } {
   return {
-    task: (where) => ({ workspaceId, ...where }),
-    label: (where) => ({ workspaceId, ...where }),
-    membership: (where) => ({ workspaceId, ...where }),
+    task: (where) => ({ ...where, workspaceId }),
+    label: (where) => ({ ...where, workspaceId }),
+    membership: (where) => ({ ...where, workspaceId }),
   };
 }
 
