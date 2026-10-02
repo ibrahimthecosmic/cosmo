@@ -588,10 +588,11 @@ export class Relay {
    * all. */
   private matchers(): boolean {
     if (this.match === undefined) return false;
-    for (const conn of this.connections.values()) {
-      if (conn.matching && conn.ready) return true;
-    }
-    return false;
+    // `some`, not a `for…of` with a `return` inside: the merged coverage of
+    // the full run loses that loop's fall-through arm, though
+    // relay_match_test takes it.
+    return Array.from(this.connections.values())
+      .some((conn) => conn.matching && conn.ready);
   }
 
   /** The position the stream confirms (the fork's `handle.position`), read

@@ -608,11 +608,12 @@ test('cancellation: signal on every query', async (t) => {
           await Promise.all(hung);
 
           // Inside a transaction there is one connection and no pool: the
-          // wait is behind the transaction's own earlier statement.
-          // (The driver fails the transaction over the dequeued statement,
-          // with a raw 57014: backlog B243.)
+          // wait is behind the transaction's own earlier statement. It never
+          // reached the server, so the transaction is not aborted: caught,
+          // it lets the callback commit (B243; it used to fail the
+          // transaction with the driver's raw 57014).
           let behind: Loose;
-          await starved.$transaction(async (tx: Loose) => {
+          const outcome = await starved.$transaction(async (tx: Loose) => {
             // A signal of its own: no queryTimeout on the long one.
             const long = slow(tx, 1, { signal: new AbortController().signal });
             const first = Promise.resolve(long).catch(() => {});
@@ -623,7 +624,10 @@ test('cancellation: signal on every query', async (t) => {
               behind = error;
             }
             await first;
-          }).catch(() => {});
+            await tx.label.count({}); // the transaction still takes statements
+            return 'committed';
+          });
+          assertSame(outcome, 'committed', 'the transaction commits');
           assert(behind instanceof QueryTimeoutError, `the class (${behind})`);
           assert(
             behind.started === false && behind.pool === undefined &&

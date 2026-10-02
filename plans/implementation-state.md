@@ -30,10 +30,10 @@ held by `tests/unit/surface_test.ts`.
 - **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
   `CHANGELOG.md` is the record.
 - **Unreleased on `main`:** B206 and B207 (two test timing assumptions), and the
-  tenth to twelfth rounds, B208–B242, toward **v0.15.0** (B210, B213, B218,
-  B226, B230, B231, B234, B235, B236, B237 and B239 change behaviour;
+  tenth to twelfth rounds, B208–B242, and B243, toward **v0.15.0** (B210, B213,
+  B218, B226, B230, B231, B234, B235, B236, B237 and B239 change behaviour;
   `CHANGELOG.md` carries their upgrading notes, and every artifact needs one
-  `cosmo generate`). It needs driver fork v3.8.10, which is pushed and tagged.
+  `cosmo generate`). It needs driver fork v3.8.11, which is pushed and tagged.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9
   through 7.x with `strictNullChecks` (`tests/consumer/`, its own CI job).
@@ -42,8 +42,8 @@ held by `tests/unit/surface_test.ts`.
 ## In flight
 
 Nothing on a branch. Rounds ten to twelve are merged into the local `main` and
-**not pushed**: the user reviews them and pushes. The backlog holds B243 (found
-building round 12; needs a decision). The round-12 probes stay in
+**not pushed**: the user reviews them and pushes. B243 (found building round 12)
+is merged beside them; the backlog is empty. The round-12 probes stay in
 `probe/round12/` with databases `cosmo_probe_r12_{plans,ext,spec}` (the plans
 one took 6.5 min to load) until the push, as the repro for its measurements.
 
@@ -53,7 +53,7 @@ Push `main`, then cut v0.15.0 (below; run `pg-matrix` first). After the push,
 drop `probe/round10/` and `probe/round12/` with their scratch databases
 (`cosmo_probe_r10_{evo,sq,prisma}`, `cosmo_probe_r12_{plans,ext,spec}`). Before
 1.0, confirm the policy lines `docs/compatibility.md` states on the user's
-behalf (a support window narrows only in a major), and decide B243.
+behalf (a support window narrows only in a major).
 
 ## Cutting a release
 

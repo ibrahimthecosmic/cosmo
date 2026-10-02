@@ -7,7 +7,7 @@ eleven migrations, with a build from before each change still running. It pulled
 a Prisma-made database and checked the queries that compile and then behave
 differently. It ran transactions that compete for the same rows. And it tried
 one option against every verb that takes it. These need the driver fork's
-v3.8.10.
+v3.8.11.
 
 **Upgrading:** re-run `cosmo pull` and `cosmo generate`. A quoted enum or domain
 (every Prisma enum) now gets its union type. Tables of other tools' migration
@@ -153,6 +153,14 @@ the moment its `signal` aborts. See Breaking.
 - **A query starved of a connection was reported as slow** (B238):
   `QueryTimeoutError` now carries `started`, and one that never started says it
   waited for a connection and prints the pool (`busy 2, idle 0, waiting 1`).
+- **A deadline on a statement queued inside a transaction failed the
+  transaction** (B243). The statement waiting behind an earlier one of its
+  `$transaction` rejected with `QueryTimeoutError`, and a callback that caught
+  it and returned still saw the transaction reject, with the driver's raw
+  `57014`, though the statement never reached the server. Fork v3.8.11 leaves a
+  statement cancelled before it was written out of its transaction's outcome:
+  caught, the callback carries on and commits. A statement cancelled while
+  running still fails the transaction, as the server aborted it.
 - **`nulls: 'last'` on a `NOT NULL` column turned an index read into a sort**
   (B240): 316 ms against 0.06 ms. The clause is dropped where the column holds
   no NULLs.
