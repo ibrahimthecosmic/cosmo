@@ -175,6 +175,41 @@ export function vanished(
   return lines;
 }
 
+/** A vector column added to a table the entry already models (B241): the
+ * entry's stub for a new table hides it, but a column added later rides
+ * every default read of the model from this pull on, ~6 KB a row at 1536
+ * dimensions. One line each, naming the `Hidden` spelling; nothing when an
+ * entry interface over the base declares the column itself already. */
+export function newVectors(
+  previous: PullCache,
+  next: PullCache,
+  entryText: string | undefined,
+): string[] {
+  const lines: string[] = [];
+  const entries = entryText === undefined ? [] : entryInterfaces(entryText);
+  for (const [key, after] of Object.entries(next.models)) {
+    const before = previous.models[key];
+    if (before === undefined) continue;
+    const known = new Set(
+      Object.values(before.columns).map((column) => column.column),
+    );
+    const declaring = entries.filter((entry) => entry.bases.includes(key));
+    for (const [prop, column] of Object.entries(after.columns)) {
+      if (column.decode !== 'vector' || known.has(column.column)) continue;
+      const open = declaring.filter((entry) =>
+        !declarations(entry.body).some((declared) => declared.prop === prop)
+      );
+      if (open.length === 0) continue;
+      lines.push(
+        `cosmo pull: ${after.schema}.${after.table}.${column.column} is a new ${column.pgType} column, and every default read of ${
+          open.map((entry) => entry.name).join(', ')
+        } now carries it — to read it only on \`select\`, declare ${prop}: Hidden<${key}['${prop}']> in the entry`,
+      );
+    }
+  }
+  return lines;
+}
+
 /** One relation's declaration as the base spells it, under another name:
  * the line that keeps an entry's old relation name after a pull renamed it
  * (B219). Undefined when the base text does not have it in the shape pull

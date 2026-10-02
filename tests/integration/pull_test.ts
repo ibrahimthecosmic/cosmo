@@ -603,3 +603,129 @@ test("pull: other tools' ledgers and pull.exclude (B220)", async (t) => {
     rmSync(dir, { recursive: true });
   });
 });
+
+test('pull: a vector column is scaffolded Hidden, and a new one is named (B241)', async (t) => {
+  const sql = `
+    CREATE EXTENSION IF NOT EXISTS vector;
+    CREATE TABLE gadgets (id serial PRIMARY KEY, name text NOT NULL);
+  `;
+  await withDatabase('pull_vectors', sql, async (url) => {
+    const dir = makeProjectDir();
+    const importSource = importSourceFor(dir);
+    const base = join(dir, 'models.base.ts');
+    const entry = join(dir, 'models.ts');
+    const metadata = join(dir, 'cosmo.metadata.ts');
+    const flags = [
+      '--url',
+      url,
+      '--base',
+      base,
+      '--entry',
+      entry,
+      '--import',
+      importSource,
+    ];
+    const admin = postgres(url, { prepare: false, onnotice: () => {} });
+    const pull = async (extra: string[] = []) => {
+      const result = await runCli(['pull', ...flags, ...extra]);
+      assert(result.code === 0, `pull failed: ${result.err}`);
+      return result;
+    };
+    try {
+      await pull();
+      assert(
+        !readFileSync(entry, 'utf8').includes('Hidden'),
+        'no vector, no Hidden',
+      );
+
+      await t.step('a new table: the stub hides its vectors', async () => {
+        await admin.unsafe(
+          'CREATE TABLE places (id serial PRIMARY KEY, title text NOT NULL, embedding vector(3));',
+        );
+        await pull();
+        const text = readFileSync(entry, 'utf8');
+        // renderImport wraps it past 80 columns.
+        assertContains(
+          text,
+          `import type {\n  Hidden,\n} from '${importSource}';`,
+        );
+        assertContains(
+          text,
+          "export interface Place extends PlacesBase {\n  // Out of every default read — a vector is wide and a list rarely\n  // wants it; `select` still reads it. Delete the line to read it.\n  embedding: Hidden<PlacesBase['embedding']>;\n}",
+        );
+        await admin.unsafe(
+          'CREATE TABLE notes (id serial PRIMARY KEY, vec vector(2) NOT NULL);',
+        );
+        await pull();
+        const after = readFileSync(entry, 'utf8');
+        assert(
+          after.split(`  Hidden,\n} from`).length === 2,
+          'Hidden is imported once',
+        );
+        assertContains(after, "  vec: Hidden<NotesBase['vec']>;");
+        // Register both, and generate reads them as hidden.
+        writeFileSync(
+          entry,
+          after.replace(
+            '  gadget: ModelEntry<Gadget>;',
+            '  gadget: ModelEntry<Gadget>;\n  place: ModelEntry<Place>;\n  note: ModelEntry<Note>;',
+          ),
+        );
+        const generate = await runCli([
+          'generate',
+          ...flags,
+          '--metadata',
+          metadata,
+        ]);
+        assert(generate.code === 0, `generate failed: ${generate.err}`);
+        const artifact = readFileSync(
+          metadata.replace(/\.ts$/, '.json'),
+          'utf8',
+        );
+        const hidden = artifact.match(/"hidden": true/g) ?? [];
+        assert(hidden.length === 2, `two hidden columns: ${hidden.length}`);
+      });
+
+      await t.step(
+        'a vector column added to a modelled table is named once',
+        async () => {
+          await admin.unsafe('ALTER TABLE gadgets ADD COLUMN emb vector(4);');
+          // An entry may declare a column before the migration adds it.
+          writeFileSync(
+            entry,
+            readFileSync(entry, 'utf8').replace(
+              "  embedding: Hidden<PlacesBase['embedding']>;",
+              "  embedding: Hidden<PlacesBase['embedding']>;\n  extra: Hidden<PlacesBase['extra']>;",
+            ),
+          );
+          await admin.unsafe('ALTER TABLE places ADD COLUMN extra vector(2);');
+          const result = await pull();
+          assertContains(
+            result.err,
+            "cosmo pull: public.gadgets.emb is a new vector(4) column, and every default read of Gadget now carries it — to read it only on `select`, declare emb: Hidden<GadgetsBase['emb']> in the entry",
+          );
+          assert(
+            !result.err.includes('places.extra'),
+            `declared already: ${result.err}`,
+          );
+          // A base-only pull has no entry to read: nothing to name.
+          await admin.unsafe('ALTER TABLE gadgets ADD COLUMN emb2 vector(4);');
+          const baseOnly = await runCli([
+            'pull',
+            '--url',
+            url,
+            '--base',
+            base,
+            '--import',
+            importSource,
+          ]);
+          assert(baseOnly.code === 0, `pull failed: ${baseOnly.err}`);
+          assert(!baseOnly.err.includes('emb2'), baseOnly.err);
+        },
+      );
+    } finally {
+      await admin.end();
+      rmSync(dir, { recursive: true });
+    }
+  });
+});

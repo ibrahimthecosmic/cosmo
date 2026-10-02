@@ -122,8 +122,51 @@ await geo.place.create({
 });
 ```
 
-Selecting a computed distance (`ST_Distance` as a result value) is a `CustomSql`
-expression, not part of this family — see [Custom columns](custom-columns.md).
+The distance itself, in metres, is a [`CustomSql`](custom-columns.md) column
+selected beside the order, which a GiST index on the column still serves (it
+matches `<->` in `ORDER BY`, so order by `distanceFrom`, not by the custom
+column). A GeoJSON argument of a `pure` expression is bound as its JSON text,
+ready for `ST_GeomFromGeoJSON`:
+
+```ts
+import type { CustomSql } from 'cosmo';
+import { defineCustom } from 'cosmo';
+
+type Point = { type: 'Point'; coordinates: [number, number] };
+
+interface Shop {
+  id: PKey<Auto<Numeric<number>>>;
+  name: string;
+  location: Geography<'Point'>;
+  metres: CustomSql<number, { from: Point }>;
+}
+type ShopModels = { shop: ModelEntry<Shop> };
+
+const shopCustom = {
+  shop: defineCustom<ShopModels>()('shop', {
+    expressions: {
+      metres: {
+        pure: true,
+        sql: (sql, { from }) =>
+          sql`ST_Distance(location, ST_GeomFromGeoJSON(${from})::geography)::float8`,
+      },
+    },
+  }),
+};
+void shopCustom;
+
+declare const shops: Client<ShopModels>;
+const here: Point = { type: 'Point', coordinates: [13.4, 52.5] };
+const closest = await shops.shop.findMany({
+  select: { name: true, metres: { args: { from: here } } },
+  where: { location: { dWithin: { from: here, distance: 2000 } } },
+  orderBy: { location: { distanceFrom: here, dir: 'asc' } },
+  pageSize: 5,
+});
+closest[0].metres satisfies number;
+```
+
+`dWithin` on a geography column is in metres too, and uses the same index.
 
 ## Full-text search: `TsVector`
 

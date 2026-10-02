@@ -23,10 +23,11 @@ import {
 import {
   emitPull,
   ENTRY_IMPORTS,
+  hiddenVectors,
   renderEntryAppendix,
   renderEntryScaffold,
 } from './emit.ts';
-import { customShadows, keepClause, vanished } from './drift.ts';
+import { customShadows, keepClause, newVectors, vanished } from './drift.ts';
 import { entryNames } from './naming.ts';
 
 export interface PullOptions {
@@ -202,6 +203,7 @@ export async function pull(options: PullOptions): Promise<void> {
           importFrom,
           options.importSource,
           names,
+          hiddenVectors(emitted.cache),
         ),
       );
       options.log(`cosmo pull: scaffolded entry file → ${options.entryPath}`);
@@ -215,7 +217,15 @@ export async function pull(options: PullOptions): Promise<void> {
     writeFileSync(
       options.entryPath,
       current +
-        renderEntryAppendix(missing, emitted.kinds, importFrom, names),
+        renderEntryAppendix(
+          missing,
+          emitted.kinds,
+          importFrom,
+          names,
+          hiddenVectors(emitted.cache),
+          options.importSource,
+          current,
+        ),
     );
     options.log(
       `cosmo pull: appended ${missing.length} entry stub(s) → ` +
@@ -306,6 +316,7 @@ function reportChanges(
     );
   }
   for (const line of vanished(previous, next, entryText)) warn(line);
+  for (const line of newVectors(previous, next, entryText)) warn(line);
 }
 
 /** `./models.base.ts`-style specifier from the entry file to the base. */
