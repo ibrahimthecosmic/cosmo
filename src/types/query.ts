@@ -501,17 +501,29 @@ export type CreateManyQuery<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
-> = BulkMutationMode<Model> & I18nLang<Lang, HasI18n> & ConflictMode<Model> & {
+> = BulkMutationMode<Model> & I18nLang<Lang, HasI18n> & {
   data: CreatePayload<Model>[];
+  skipDuplicates?: boolean;
+  onConflict?: BulkConflict<Model>;
 };
 
 // A conflict on a unique key is skipped (`skipDuplicates`) or updated
 // (`onConflict`, B255) — never both, and an upsert is one batch statement,
-// so it does not stream.
+// so it does not stream. A refusal over the query rather than a union in
+// `CreateManyQuery`: a second union there leaves TypeScript 5.9 unable to
+// discriminate, and it reports every refused key at the argument instead.
 /** @internal */
-export type ConflictMode<Model> =
-  | { skipDuplicates?: boolean; onConflict?: never }
-  | { onConflict: BulkConflict<Model>; skipDuplicates?: never; stream?: never };
+export type ConflictMode<Q> = Q extends { onConflict: object }
+  ? Q extends { skipDuplicates: unknown } ? {
+      skipDuplicates?: {
+        'onConflict and skipDuplicates are alternatives': never;
+      };
+    }
+  : Q extends { stream: unknown } ? {
+      stream?: { 'an onConflict upsert does not stream': never };
+    }
+  : unknown
+  : unknown;
 
 /** A columns-only key a conflict can be on: the primary key's, or a unique's.
  * The runtime holds the set to exactly one of them. */

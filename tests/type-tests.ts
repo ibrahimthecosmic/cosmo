@@ -7792,13 +7792,13 @@ void client.user.createMany({
 });
 void client.user.createMany({
   data: [],
-  // @ts-expect-error beside skipDuplicates
   onConflict: { target: 'id', update: 'all' },
+  // @ts-expect-error beside skipDuplicates
   skipDuplicates: true,
 });
 void client.user.createMany({
   data: [],
-  // @ts-expect-error beside a stream
   onConflict: { target: 'id', update: 'all' },
+  // @ts-expect-error beside a stream
   stream: true,
 });
