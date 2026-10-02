@@ -22,7 +22,9 @@ backlog: feature items through B103, then assessment rounds (B104–B204), each
 filing its findings as one backlog section and building them in one pass. The
 tenth round (a schema over time, porting from Prisma, contention, one option
 across every verb; B208–B224) and the eleventh (the 1.0 surface, the consumer's
-compiler; B225–B232) are built and merged, unreleased. The backlog is empty.
+compiler; B225–B232) are built and merged, unreleased. The twelfth round (query
+plans at volume, specs as the 1.0 contract, extension workloads, the 3am
+incident) is filed as B233–B242 and decided, ready to build.
 `docs/compatibility.md` is the draft of what 1.0 promises, held by
 `tests/unit/surface_test.ts`.
 
@@ -41,7 +43,10 @@ compiler; B225–B232) are built and merged, unreleased. The backlog is empty.
 ## In flight
 
 Nothing on a branch. The tenth and eleventh rounds are merged into the local
-`main` and **not pushed**: the user reviews them and pushes.
+`main` and **not pushed**: the user reviews them and pushes. The twelfth round's
+section is in `plans/backlog.md` (uncommitted when filed); its probes are in
+`probe/round12/` with databases `cosmo_probe_r12_{plans,ext,spec}` — keep them
+until the round lands, they are the repro.
 
 ## Next
 
@@ -50,8 +55,9 @@ stay in `probe/round10/` with scratch databases
 `cosmo_probe_r10_{evo,sq,prisma}` until the push, as the repro for its
 measurements. Drop both after that (round 11's were dropped when it landed).
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
-user's behalf (a support window narrows only in a major). An empty backlog is
-refilled by an assessment round.
+user's behalf (a support window narrows only in a major). Then the twelfth
+round: B233–B242 are decided (each item's `Decided` line) and are built in one
+pass on one branch. B234 and B235 change results, so they belong before 1.0.
 
 ## Cutting a release
 
