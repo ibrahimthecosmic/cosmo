@@ -223,6 +223,26 @@ Rules for writing the fragment:
   `number`, `StringOperators` for a `string`, and so on). An argless expression
   orders with a plain `'asc'`/`'desc'`.
 
+An expression that yields a date is declared `CustomSql<Date>` and reads as a
+`Date` — over a `timestamptz`, a naive `timestamp` (its UTC wall clock, as the
+column itself reads) or a `date` alike. An argless one also groups: `by` takes
+it, and the group is the expression. The dashboard's per-day count, with
+`day: CustomSql<Date>` configured as `date_trunc('day', created_at)`:
+
+<!-- docs-check: skip -->
+
+```ts
+const perDay = await client.post.groupBy({
+  by: ['day'],
+  _count: true,
+  orderBy: { day: 'asc' },
+});
+perDay[0]?.day; // Date
+```
+
+An expression with arguments cannot group (`by` has nowhere to pass them), nor
+can an app resolver's column, which never reaches SQL.
+
 Two costs to know about. A statement that uses a `CustomSql` column **bypasses
 the statement cache** unless the expression is `pure` (below): the fragment is
 user-built per call, so there is no shape to cache by. And a live query over

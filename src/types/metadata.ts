@@ -119,6 +119,10 @@ export type ModelMeta = {
    * `Unique<T, Group>` label; single-column uniques are singleton groups keyed
    * by the property name. Values are ordered property keys. */
   uniques: Readonly<Record<string, readonly string[]>>;
+  /** The `uniques` labels the database holds among live rows only — a
+   * partial unique index `WHERE <the DeletedAt column> IS NULL` (B251,
+   * specs/soft-delete.md "Uniqueness"). Absent when there is none. */
+  liveUniques?: readonly string[];
   /** Property keys tagged `PartitionKey` (specs/partitions.md). */
   partitionKey?: readonly string[];
   /** The soft-delete property key, when `DeletedAt` is tagged. */
@@ -144,6 +148,10 @@ export type ModelMeta = {
   /** Recorded by `pull`, consumed by the subscription matcher
    * (specs/subscriptions.md precision selection). */
   replicaIdentity: ReplicaIdentity;
+  /** A plain view's base tables (B257, specs/views.md "Live queries"):
+   * the tables its definition reads, which a live query on it watches whole.
+   * Absent on tables and materialized views. */
+  reads?: readonly { schema: string; table: string }[];
 };
 
 export type EnumMeta =

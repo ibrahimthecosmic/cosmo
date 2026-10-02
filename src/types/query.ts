@@ -6,11 +6,16 @@ import type {
   CustomKey,
   CustomSqlKey,
   Decimal,
+  DeletedAtKey,
+  GeneratedKey,
   Numeric,
+  PKeyKey,
   Refused,
   ScalarKey,
   TsVectorKey,
+  UniqueKey,
   UnorderableKey,
+  UpdatedAtKey,
   VersionKey,
 } from './core.ts';
 import type {
@@ -92,7 +97,13 @@ export type StreamKnob = true | { chunk?: number };
 /** @internal */
 export type StreamMode =
   | { stream?: never }
-  | { stream: StreamKnob; subscribe?: never; page?: never; pageSize?: never };
+  | {
+    stream: StreamKnob;
+    subscribe?: never;
+    page?: never;
+    pageSize?: never;
+    offset?: never;
+  };
 
 // Row locking (specs/row-locking.md): the locking clause a read appends —
 // `for <mode> of <root>` — with at most one wait policy. `skipLocked` and
@@ -190,6 +201,9 @@ type OffsetPaging<
 > = FindOneQuery<Model, Lang, HasI18n, S> & StreamMode & {
   page?: number;
   pageSize?: number;
+  // An arbitrary start (B254): the rows skipped before the page, instead of
+  // `page`; `pageSize` is the limit. `CursorlessPaging` refuses the pair.
+  offset?: number;
   distinct?: DistinctKey<Model>[];
   cursor?: never;
   subscribe?: ListSubscribeKnob;
@@ -217,6 +231,7 @@ export type CursorFindManyQuery<
     skip?: number;
     page?: never;
     pageSize?: never;
+    offset?: never;
     stream?: never; // offset form only (specs/streaming-reads.md)
   };
 
@@ -252,6 +267,13 @@ export type CursorlessPaging<Q> = Q extends { cursor: object } ? unknown
       };
       skip?: {
         'skip needs a cursor; offset pages are page / pageSize': never;
+      };
+    }
+  // `offset` beside `page` (B254): two starts for one page.
+  : Q extends { offset: unknown; page: unknown } ? {
+      offset?: {
+        'offset and page are alternatives: { offset, pageSize } or { page, pageSize }':
+          never;
       };
     }
   : unknown;
@@ -479,9 +501,41 @@ export type CreateManyQuery<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
-> = BulkMutationMode<Model> & I18nLang<Lang, HasI18n> & {
+> = BulkMutationMode<Model> & I18nLang<Lang, HasI18n> & ConflictMode<Model> & {
   data: CreatePayload<Model>[];
-  skipDuplicates?: boolean;
+};
+
+// A conflict on a unique key is skipped (`skipDuplicates`) or updated
+// (`onConflict`, B255) — never both, and an upsert is one batch statement,
+// so it does not stream.
+/** @internal */
+export type ConflictMode<Model> =
+  | { skipDuplicates?: boolean; onConflict?: never }
+  | { onConflict: BulkConflict<Model>; skipDuplicates?: never; stream?: never };
+
+/** A columns-only key a conflict can be on: the primary key's, or a unique's.
+ * The runtime holds the set to exactly one of them. */
+type ConflictKey<Model> = PKeyKey<Model> | UniqueKey<Model>;
+
+/** A column an upsert may take from the incoming row. */
+type UpsertColumn<Model> = Exclude<
+  ScalarKey<Model>,
+  | CustomKey<Model>
+  | CustomSqlKey<Model>
+  | DeletedAtKey<Model>
+  | GeneratedKey<Model>
+  | TsVectorKey<Model>
+  | UpdatedAtKey<Model>
+  | VersionKey<Model>
+>;
+
+/** `createMany({ onConflict })` (B255, specs/mutations.md "Bulk upsert"):
+ * `target` is the key the conflict is on; `update` the columns a row that is
+ * already there takes from the incoming one — `'all'` for every column the
+ * row sets beyond the target. */
+export type BulkConflict<Model> = {
+  target: ConflictKey<Model> | [ConflictKey<Model>, ...ConflictKey<Model>[]];
+  update: 'all' | [UpsertColumn<Model>, ...UpsertColumn<Model>[]];
 };
 
 // `where` is required on bulk update/delete — an all-rows mutation must be an

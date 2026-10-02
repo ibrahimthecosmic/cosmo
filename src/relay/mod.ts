@@ -16,6 +16,8 @@ import {
   formatLsn,
   frameTables,
   type HelloFrame,
+  markOf,
+  MARKS_TABLE,
   type MarksFrame,
   parseFrame,
   parseLsn,
@@ -488,7 +490,8 @@ export class Relay {
   /** The `subscribe_tables` predicate: decode a table while any connection
    * watches it, or watched it a moment ago. */
   watches(schema: string, table: string): boolean {
-    return this.everything || this.union.has(`${schema}.${table}`);
+    return this.everything || table === MARKS_TABLE ||
+      this.union.has(`${schema}.${table}`);
   }
 
   /** The consume handler: one transaction read to COMMIT, one frame,
@@ -505,7 +508,14 @@ export class Relay {
     const doubtful = new Set<string>();
     if (info.streaming) this.open.add(doubtful);
     try {
-      for await (const change of changes) buffered.push(change);
+      for await (const change of changes) {
+        // A marks-table insert (B247) travels as the `m` change on the
+        // table it names, which every app already reads as a whole-table
+        // mark.
+        const marked = markOf(change);
+        if (marked === undefined) buffered.push(change);
+        else doubtful.add(`${marked.schema}.${marked.table}`);
+      }
     } catch {
       // Whole-transaction abort or stream loss: nothing committed.
       this.open.delete(doubtful);

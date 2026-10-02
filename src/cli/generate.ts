@@ -54,12 +54,13 @@ export function generate(options: GenerateOptions): number {
   if (!existsSync(entryPath)) {
     throw new UsageError(`cosmo: entry file not found: ${entryPath}`);
   }
-  const { models, enums, docs, unregistered } = extractModels(
+  const { models, enums, docs, unregistered, warnings } = extractModels(
     entryPath,
     cache,
     basePath,
   );
   reportUnregistered(unregistered, cache, options.warn);
+  for (const line of warnings) options.warn(line);
   const sourceHash = hashMetadata(models, enums);
   const metadata: CosmoMetadata = {
     version: ARTIFACT_FORMAT as CosmoMetadata['version'],

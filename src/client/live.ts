@@ -17,7 +17,7 @@ import type { SelfWriteImages } from './execute.ts';
 import type { EqPredicate } from './footprint.ts';
 import { tableKey } from './footprint.ts';
 import { encodeRegistration } from './registration.ts';
-import type { WireMark } from './wire.ts';
+import { markOf, type WireMark } from './wire.ts';
 import type { Transport } from './transport.ts';
 
 type Rec = Record<string, unknown>;
@@ -1282,10 +1282,22 @@ export class LiveEngine {
       else entry.keys?.add(key);
     };
     try {
-      for await (const change of changes) {
+      for await (let change of changes) {
         if (change.command === 'abort') {
           buffers.delete(change.xid);
           continue;
+        }
+        // A partition's retention DDL, as a marks-table insert (B247): a
+        // truncate of the table it names.
+        const marked = markOf(change);
+        if (marked !== undefined) {
+          change = {
+            command: 'truncate',
+            relations: [{ ...marked, columns: [], keys: [] }],
+            cascade: false,
+            restartIdentity: false,
+            xid: change.xid,
+          };
         }
         if (change.command === 'truncate') {
           const buffer = bufferFor(change.xid);

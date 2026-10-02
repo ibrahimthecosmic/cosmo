@@ -6,8 +6,10 @@ import { createHash } from 'node:crypto';
 import postgres from 'postgres';
 import type { Fragment, ReservedSql, Sql } from 'postgres';
 import { ident, quoteIdent } from '../client/names.ts';
+import { MARKS_TABLE } from '../client/wire.ts';
 import type { CosmoMetadata } from '../types/metadata.ts';
 import { CliError } from './config.ts';
+import { installPartitionMarks } from './marks.ts';
 import { loadMetadata } from './metadata.ts';
 import {
   CHECK_CONNECTION,
@@ -235,7 +237,9 @@ async function reconcilePublication(
       `cosmo subscription-setup: dropped publication "${publication}" (FOR ALL TABLES) to recreate it as a table list`,
     );
   }
-  const wanted = await modelTables(sql, options);
+  const wanted = await modelTables(sql, guard, options);
+  // What the line counts: the models' tables, not the marks beside them.
+  const counted = wanted.filter((ref) => ref.table !== MARKS_TABLE).length;
   if (existing.length === 0 || existing[0].allTables) {
     await guard.run(
       sql`CREATE PUBLICATION ${ident(sql, publication)} FOR TABLE ${
@@ -243,8 +247,8 @@ async function reconcilePublication(
       } WITH (publish_via_partition_root = true)`,
     );
     log(
-      `cosmo subscription-setup: created publication "${publication}" for ${wanted.length} model table${
-        wanted.length === 1 ? '' : 's'
+      `cosmo subscription-setup: created publication "${publication}" for ${counted} model table${
+        counted === 1 ? '' : 's'
       }`,
     );
     await publishGenerated(sql, guard, publication, log);
@@ -302,8 +306,8 @@ async function reconcilePublication(
   changes += await publishGenerated(sql, guard, publication, log);
   if (changes === 0) {
     log(
-      `cosmo subscription-setup: publication "${publication}" is up to date (${wanted.length} model table${
-        wanted.length === 1 ? '' : 's'
+      `cosmo subscription-setup: publication "${publication}" is up to date (${counted} model table${
+        counted === 1 ? '' : 's'
       })`,
     );
   }
@@ -351,6 +355,7 @@ function tableList(sql: Sql, refs: TableRef[]): Fragment {
  * the schema) is reported and skipped. */
 async function modelTables(
   sql: Sql,
+  guard: Interrupts,
   options: SubscriptionSetupOptions,
 ): Promise<TableRef[]> {
   if (options.metadata === undefined && options.metadataPath === undefined) {
@@ -367,14 +372,41 @@ async function modelTables(
     seen.add(refKey(ref));
     wanted.push(ref);
   };
+  const viewReads: TableRef[] = [];
   for (const meta of Object.values(metadata.models)) {
+    // A plain view's base tables carry its live queries (B257).
+    if (meta.kind === 'view') viewReads.push(...meta.reads ?? []);
     if (meta.kind !== 'table' && meta.kind !== 'partitionedTable') continue;
     add({ schema: meta.schema, table: meta.table });
     if (meta.i18n !== undefined) {
       add({ schema: meta.i18n.schema, table: meta.i18n.table });
     }
   }
-  wanted.sort((a, b) => qualified(a).localeCompare(qualified(b)));
+  // One no model covers is published only with a replica identity: without
+  // one, Postgres would refuse every UPDATE and DELETE on it (B250).
+  const extra = viewReads.filter((ref) => !seen.has(refKey(ref)));
+  const identified = extra.length === 0 ? [] : await sql<TableRef[]>`
+    SELECT n.nspname AS schema, c.relname AS table
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname || '.' || c.relname = ANY(${extra.map(qualified)})
+      AND (c.relreplident IN ('f', 'i') OR (c.relreplident = 'd' AND EXISTS (
+        SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary
+      )))
+  `;
+  const publishable = new Set(identified.map(refKey));
+  for (const ref of extra) {
+    if (publishable.has(refKey(ref))) {
+      add(ref);
+      continue;
+    }
+    if (seen.has(refKey(ref))) continue;
+    seen.add(refKey(ref));
+    options.log(
+      `cosmo subscription-setup: ${
+        qualified(ref)
+      }: a view reads it, but it has no replica identity (no primary key) — not published, so a live query on the view does not see writes to it; give it a primary key or REPLICA IDENTITY FULL`,
+    );
+  }
   if (wanted.length === 0) {
     throw new CliError(
       `cosmo subscription-setup: ${
@@ -382,6 +414,13 @@ async function modelTables(
       } declares no table-backed model — nothing to publish (pass --all-tables for a FOR ALL TABLES publication)`,
     );
   }
+  // Partition retention reaches live queries as marks-table rows (B247).
+  for (
+    const ref of await installPartitionMarks(sql, guard, metadata, options.log)
+  ) {
+    add(ref);
+  }
+  wanted.sort((a, b) => qualified(a).localeCompare(qualified(b)));
   const present = await sql<TableRef[]>`
     SELECT n.nspname AS schema, c.relname AS table
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace

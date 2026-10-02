@@ -66,6 +66,7 @@ Auto
 BaseClient
 BelongsTo
 BooleanOperators
+BulkConflict
 Bytes
 BytesOperators
 Client
@@ -238,7 +239,7 @@ editor shows on hover. They are **not covered**: any release may rename, reshape
 or remove one. Write the public type that contains one instead.
 
 <details>
-<summary>The machinery type exports (153)</summary>
+<summary>The machinery type exports (154)</summary>
 
 <!-- surface: cosmo machinery -->
 
@@ -258,6 +259,7 @@ BulkMutationMode
 BytesTag
 Cancellable
 ColumnRef
+ConflictMode
 CountArg
 CountSelect
 CursorlessPaging

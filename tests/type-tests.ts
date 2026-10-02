@@ -466,6 +466,29 @@ void client.user.findMany({
   take: 10,
   skip: 1,
 });
+// An arbitrary offset (B254): `offset` beside `pageSize`, alone, in an
+// include and live; refused beside `page`, a cursor or a stream.
+void client.article.findMany({ offset: 37, pageSize: 5 });
+void client.article.findMany({ offset: 37 });
+void client.user.findMany({
+  include: { Articles: { offset: 2, pageSize: 3 } },
+});
+client.article.findMany({ offset: 10, pageSize: 5, subscribe: true }).next();
+void client.article.findMany({
+  // @ts-expect-error offset and page are alternatives
+  offset: 37,
+  page: 2,
+  pageSize: 5,
+});
+// @ts-expect-error offset beside a cursor (reported at the argument)
+void client.article.findMany({
+  cursor: { id: 1 },
+  take: 5,
+  offset: 3,
+  orderBy: { id: 'asc' },
+});
+// @ts-expect-error offset beside a stream (reported at the argument)
+void client.article.findMany({ stream: true, offset: 3 });
 
 // Case-insensitive equality (B217): text, or a column reference.
 void client.user.findMany({ where: { name: { iEq: 'ALICE' } } });
@@ -1240,6 +1263,12 @@ const commentGroups = client.comment.groupBy({
   pageSize: 10,
   subscribe: true,
 });
+// An argless CustomSql groups (B253), its key typed from the carrier.
+void client.place.groupBy({ by: ['nameLength'], _count: true }).then(
+  (rows) => {
+    type _g = Expect<Eq<typeof rows[number]['nameLength'], number>>;
+  },
+);
 commentGroups.on('data', (d) => {
   type Row = typeof d['data'][number];
   type _r1 = Expect<Eq<Row['articleId'], number>>;
@@ -7743,4 +7772,33 @@ void client.article.updateMany({
   data: {},
   // @ts-expect-error a set of rows has no one version
   ifVersion: 1,
+});
+
+// Bulk upsert (B255): `createMany({ onConflict: { target, update } })` — the
+// target a primary-key or unique property (or a list of them), `update` all
+// or named columns; never beside skipDuplicates or a stream.
+void client.user.createMany({
+  data: [],
+  onConflict: { target: 'email', update: 'all' },
+});
+void client.user.createMany({
+  data: [],
+  onConflict: { target: ['id'], update: ['name'] },
+});
+void client.user.createMany({
+  data: [],
+  // @ts-expect-error name is not a unique
+  onConflict: { target: 'name', update: 'all' },
+});
+void client.user.createMany({
+  data: [],
+  // @ts-expect-error beside skipDuplicates
+  onConflict: { target: 'id', update: 'all' },
+  skipDuplicates: true,
+});
+void client.user.createMany({
+  data: [],
+  // @ts-expect-error beside a stream
+  onConflict: { target: 'id', update: 'all' },
+  stream: true,
 });

@@ -229,6 +229,23 @@ client.article.create({ data: { deletedAt: new Date() /* … */ } }); // not wri
 
 ## Edge cases
 
+- **Live-scoped uniques** (B251; user decision 2026-10-02: runtime refusal).
+  `pull` reads a partial unique index whose predicate is exactly
+  `<column> IS
+  NULL` as `Unique` (and records the column in the cache,
+  `uniquesWhereNull`); `generate` lists the group in `ModelMeta.liveUniques`
+  when that column is the `DeletedAt` one; otherwise such a key repeats among
+  the rows outside the index, and `generate` leaves the group out of the
+  artifact with a warning (not a refusal: `pull`'s scaffold tags no `DeletedAt`,
+  and the cardinality guard still stops a write that addresses two rows). A full
+  unique on the same columns wins over a partial one. The singular writes
+  (`update`, `upsert`, `delete`, `restore`) refuse a selector that is exactly a
+  live-scoped group when they reach deleted rows — `withDeleted`, `onlyDeleted`,
+  or `restore` itself — before any SQL: there the key may repeat, and the
+  cardinality guard caught it only once it did, under a message about a dropped
+  constraint. Not a type-level refusal: the selector type would have to read a
+  sibling flag of the same object. `createMany({ onConflict })` on such a target
+  carries the index predicate.
 - **Restore into a unique conflict**: delete `slug: 'x'`, create a new live
   `'x'`, restore the old row ⇒ runtime unique-violation. Documented, not typed.
 - **Upsert on a soft-deleted row** (no `withDeleted`): looks missing ⇒ create

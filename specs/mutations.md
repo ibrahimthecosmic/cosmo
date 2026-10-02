@@ -51,7 +51,9 @@ over a server-side cursor, not an emitter.)
   `CreatePayload`/`UpdatePayload` are untouched here.
 - No `createManyAndReturn`-style row-returning bulk Promise forms —
   `stream: true` is this ORM's one row-returning bulk spelling.
-- No bulk upsert.
+- No bulk upsert beyond `createMany({ onConflict })` (B255, "Bulk upsert"
+  below): no nested writes in it, no stream of it. (Decided against until
+  2026-10-02; a sync by natural key cost one statement a row.)
 - The bulk verbs' claim form (`limit` / `orderBy` / `lock` on `updateMany` /
   `deleteMany`) is `row-locking.md`'s; the singular verbs take none of it.
 - No nested-write changes (relation `create`/`connect`/`set` branches inside
@@ -149,8 +151,17 @@ export type MutationStream<R> = IEventEmitter<MutationStreamEvents<R>>;
   the enclosing transaction committed. The streaming path's version of the count
   the Promise path returns.
 
-Execution contract for a runtime: rows mutate one-by-one inside a single
-transaction, emitting `data` per row.
+Execution contract for a runtime: the rows mutate inside a single transaction,
+emitting `data` per row in input order with its index. An all-or-nothing
+`createMany` stream batches (B256): BATCH_ROWS (1,000) rows per statement — the
+batch path's insert, its rows read back through the projection in insert order,
+which is the input's (`mutate.ts#compileCreateRows`, one numbering per column
+set). Each slice runs in a savepoint; one whose returned rows do not pair with
+its input (a `skipDuplicates` conflict, a trigger that suppressed a row) or that
+fails is undone and runs row by row, so a failure's index stays exact. Every
+other stream — `updateMany`, `deleteMany`, `restore`, any `continueOnError` —
+mutates one row per statement (about 0.4 ms a row; `docs/querying.md` states the
+price).
 
 - **The pick** (`updateMany`/`deleteMany`; B208): the stream's transaction first
   selects the rows' keys with the claim form's own pick (`row-locking.md` "The
@@ -322,9 +333,43 @@ Three causes, each fixed on its own:
 The order of statements follows the order of first appearance (a column set's
 batch statement runs where its first element sits), which only matters for
 constraint timing, and deferred constraints see the whole call at commit.
-`skipDuplicates` rides every statement. The streamed form (`stream: true`) is
-unchanged: it is already a statement per row. `toSQL()` on a call that splits
-describes the first slice's statement.
+`skipDuplicates` rides every statement. The streamed form (`stream: true`)
+batches on its own (B256, "`MutationStream`" above). `toSQL()` on a call that
+splits describes the first slice's statement.
+
+Past `UNCACHED_ROWS` (1,000) rows a statement compiles outside the statement
+cache (B245): its shape records a value per row and column, which no other
+call's row count would hit, and recording, extracting and comparing it for an
+entry too big to keep cost more than the insert. Each column binds as one array
+argument — the parameter transform takes the values as an array, never a spread,
+so no row count reaches the engine's argument limit (a 120,000-row call
+overflowed the stack). A cached shape's transforms close over the column's
+encoder and row indexes alone, never the call's `data`.
+
+### Bulk upsert (B255, specified and built 2026-10-02)
+
+`createMany({ data, onConflict: { target, update } })` is the batch path with
+`ON CONFLICT (<target>) DO UPDATE`:
+
+- `target` is the primary key's property or a unique group's properties — a
+  property or a list, matching one key exactly (the runtime refuses any other
+  set, naming the keys). A live-scoped unique (B251, a partial index
+  `WHERE <the
+  DeletedAt column> IS NULL`) carries its predicate, so Postgres
+  infers that index and a soft-deleted twin does not conflict.
+- `update` is `'all'` — every column the rows set beyond the target — or a
+  non-empty list of columns, each of which every row must set (a column a row
+  leaves out would take its default). Nothing to update is refused, naming
+  `skipDuplicates`.
+- The set also advances `UpdatedAt` and `Version`. On a soft-delete model the
+  update applies only to a live row (`DO UPDATE … WHERE <deletedAt> IS NULL`): a
+  deleted row holding the key is left alone and not counted.
+- The count is the rows inserted plus the rows updated (the CTE's `RETURNING`).
+  The self-write image is the `upsert` kind — changed, not inserted.
+- Refused: a row the batch cannot take (a nested write, a geometry, a translated
+  model's row), `skipDuplicates` beside it, `stream` beside it. Two rows with
+  one key in one call are Postgres's `21000`, mapped to a `DatabaseError` that
+  says so.
 
 Pins:
 

@@ -739,9 +739,10 @@ function noIdentity(
   return new DatabaseError({
     ...info,
     table,
-    message: `cosmo: table "${table}" is in a publication that publishes ${publishes} but has no replica identity, so Postgres refuses every ${
-      verb === 'update' ? 'UPDATE' : 'DELETE'
-    } on it — give it a primary key or \`ALTER TABLE … REPLICA IDENTITY FULL\`, or take it out of the publication (an inheritance child published with its parent: re-run \`cosmo subscription-setup\`, which publishes ONLY the model tables) (SQLSTATE 55000)`,
+    message:
+      `cosmo: table "${table}" is in a publication that publishes ${publishes} but has no replica identity, so Postgres refuses every ${
+        verb === 'update' ? 'UPDATE' : 'DELETE'
+      } on it — give it a primary key or \`ALTER TABLE … REPLICA IDENTITY FULL\`, or take it out of the publication (an inheritance child published with its parent: re-run \`cosmo subscription-setup\`, which publishes ONLY the model tables) (SQLSTATE 55000)`,
   });
 }
 
@@ -849,6 +850,19 @@ export function mapError(
   }
   if (code === '55000') {
     return noIdentity(wire, info) ?? notPopulated(schema, wire, info, opModel);
+  }
+  if (
+    code === '21000' &&
+    wire.message.startsWith('ON CONFLICT DO UPDATE command cannot affect row')
+  ) {
+    // A bulk upsert whose rows repeat a conflict key (B255): Postgres
+    // writes a row once per statement.
+    return new DatabaseError({
+      ...info,
+      message:
+        `cosmo: two rows of a createMany({ onConflict }) share the conflict target's key — one statement writes a row once; drop the repeats (SQLSTATE 21000)`,
+      model: opModel,
+    });
   }
   switch (code) {
     case '23505': {

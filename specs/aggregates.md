@@ -407,6 +407,13 @@ child table. Prisma cannot do it; Drizzle needs a subquery. |
 
 ## Edge cases
 
+- **Grouping by an expression** (B253): `by` takes an argless `CustomSql` column
+  (`GroupByKey` admits it; app `Custom` and argumented `CustomSql` are
+  excluded). The `GROUP BY` and the projection both use its expression, the key
+  decodes by its carrier (a `CustomSql<Date>` is a `Date`, B244), and `orderBy`
+  / `having` reach it as a `by` column. A live `groupBy` over it reads every
+  column of the table (`custom-columns.md`).
+
 - **Empty table, `aggregate()`**: `_avg`/`_sum`/`_min`/`_max` all `null`;
   `_count` is `0`. The types force the null check exactly once, at the global
   aggregate — never per group.

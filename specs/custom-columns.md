@@ -415,10 +415,13 @@ this registry and changes nothing below.
 - **Custom columns in nested relation selects** work — `Select<Ref>` is the same
   type at every depth; batching is per relation level.
 - **`_count`/`distinct`/`by` and custom columns**: aggregate pickers and `omit`
-  exclude them (dead knobs); `by` remains unguarded like every non-result knob —
-  grouping by a computed column is a runtime rejection. `distinct` excludes
-  custom keys (`DistinctKey`, `query.ts`): an app resolver never reaches SQL, so
-  `DISTINCT ON` it is unimplementable, not merely odd.
+  exclude them (dead knobs). `by` takes an argless `CustomSql` (B253): the group
+  is its expression, the result key typed from its carrier — a per-day count is
+  `by: ['day']` over `CustomSql<Date>` of `date_trunc('day', created_at)`; an
+  app `Custom` (it resolves in the application) and an argumented `CustomSql`
+  (`by` has nowhere to pass its args) are excluded (`GroupByKey`). `distinct`
+  excludes custom keys (`DistinctKey`, `query.ts`): an app resolver never
+  reaches SQL, so `DISTINCT ON` it is unimplementable, not merely odd.
 - **Two custom columns selected at once**: independent resolver calls; deps
   deduplicated by the runtime, not the types.
 - **Resolver throw / length mismatch**: fails the whole query (silently nulling

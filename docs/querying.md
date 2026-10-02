@@ -372,6 +372,21 @@ const second = await client.post.findMany({
 });
 ```
 
+A start that is not a page boundary — `?offset=37&limit=5`, infinite scroll by
+count — is `offset` with `pageSize` as the limit. It takes the place of `page`,
+never sits beside it, and works inside an include too. On a live query `next()`
+/ `prev()` move the offset by `pageSize`:
+
+```ts
+const window = await client.post.findMany({
+  offset: 37,
+  pageSize: 5,
+  orderBy: { id: 'asc' },
+});
+// @ts-expect-error `offset` and `page` are alternatives
+client.post.findMany({ offset: 37, page: 2, pageSize: 5 });
+```
+
 **Cursor** anchors on a row's primary key and walks forward or backward from it
 with `take` (signed — negative walks backward) and optional `skip`. `orderBy` is
 required — there is no stable cursor without a stable order:
@@ -731,10 +746,19 @@ await client.post.update({
 
 `createManyAndReturn`/`updateManyAndReturn` don't exist as such — `stream: true`
 on any bulk verb switches its return from `Promise<number>` to a
-`MutationStream<Result>` emitter, unlocking `select`/`include` on it. Rows
-mutate one by one inside a single transaction; by default any row's failure
-rolls the whole batch back, and `continueOnError: true` commits the survivors
-instead.
+`MutationStream<Result>` emitter, unlocking `select`/`include` on it. The whole
+stream is one transaction; by default any row's failure rolls it back, and
+`continueOnError: true` commits the survivors instead.
+
+What a row costs depends on the verb. A `createMany` stream writes 1,000 rows
+per statement and reads them back in input order (10,000 rows: about 0.5 s); a
+slice whose rows it cannot pair with the input — a `skipDuplicates` row skipped,
+a trigger that suppressed one — or that fails runs again row by row, so every
+`error` still carries its row's index. `updateMany`, `deleteMany` and `restore`
+streams, and every `continueOnError` stream, run one statement per row: about
+0.4 ms each here, so 100,000 rows take most of a minute where the counting form
+takes the server's time for one `UPDATE`. Stream rows when you need them back;
+count them otherwise.
 
 ```ts
 const stream = client.comment.createMany({
@@ -757,6 +781,36 @@ client.comment.createMany({ data: [], select: { id: true } });
 For [streaming reads](streaming-reads.md), `findMany({ stream: true })` is the
 unrelated read-side form: an async iterable over a server-side cursor, not an
 emitter.
+
+## Bulk upsert
+
+A sync by natural key is one `createMany` with `onConflict`: `target` names the
+primary key or a unique group, exactly, and `update` the columns a row that is
+already there takes from the incoming one — `'all'` for every column the rows
+set beyond the target. The count is the rows inserted plus the rows updated.
+`UpdatedAt` and `Version` advance on the updated rows; a soft-deleted row that
+holds the key is left alone and not counted. It is one batch statement: rows
+with a nested write are refused, and so are `stream` and `skipDuplicates` (the
+other answer to a conflict). Two rows of one call with the same key are a
+`DatabaseError` — Postgres writes a row once per statement.
+
+```ts
+const synced: number = await client.author.createMany({
+  data: [
+    { email: 'ada@example.com', name: 'Ada Lovelace' },
+    { email: 'new@example.com', name: 'Newcomer' },
+  ],
+  onConflict: { target: 'email', update: ['name'] },
+});
+client.author.createMany({
+  data: [],
+  // @ts-expect-error the target is a primary key or a unique column
+  onConflict: { target: 'name', update: 'all' },
+});
+```
+
+A translated model's rows each write a shadow row too, so a bulk upsert refuses
+them; `upsert` per row is the form there.
 
 ```ts
 await client.$disconnect();

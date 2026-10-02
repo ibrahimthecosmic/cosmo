@@ -536,9 +536,11 @@ test('lists: a multi-dimensional value decodes at its leaves (B147)', () => {
   const num = decoderFor('scalarList:number', 'json', 'row.nums')!;
   assertEq(num([[1, 2], [3, 4]]), [[1, 2], [3, 4]], 'number');
   const days = decoderFor('scalarList:date', 'json', 'row.days')!;
+  // A naive leaf is its UTC wall clock, as a naive column reads (B244: the
+  // bare family read it as host-local time).
   assertEq(
     days([['2026-01-01T00:00:00']]),
-    [[new Date('2026-01-01T00:00:00')]],
+    [[new Date('2026-01-01T00:00:00Z')]],
     'a date leaf on JSON',
   );
   // A leaf that is not the carrier is still the element decoder's refusal.

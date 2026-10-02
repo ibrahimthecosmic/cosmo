@@ -462,6 +462,23 @@ test('B22 relay', async (t) => {
         },
       );
 
+      await t.step(
+        'a marks-table insert travels as a whole-table mark (B247)',
+        async () => {
+          // What subscription-setup installed beside the fixture's
+          // partitioned models (src/cli/marks.ts), written by hand: the
+          // relay decodes it whoever watches, and forwards the table its
+          // row names.
+          const before = clientB.$metrics().live.marks;
+          await admin`insert into __cosmo_marks (schema_name, table_name)
+                      values ('public', 'labels')`;
+          await until(
+            () => clientB.$metrics().live.marks > before,
+            'B marked by a mark on labels',
+          );
+        },
+      );
+
       await t.step('a kicked connection resumes from the buffer', async () => {
         const idA = relay.relay.metrics().clients.find((c) =>
           c.watched.includes('public.users')

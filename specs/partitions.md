@@ -165,6 +165,28 @@ client.pageView.update({
   constraint. A sub-partitioned partition counts through its own declared keys,
   not through its leaves'.
 
+- **Live queries and retention** (B247; user decision 2026-10-02: install,
+  degrading). The publication holds the parent with
+  `publish_via_partition_root`, which covers every partition (one created later
+  too) but drops a leaf's `TRUNCATE`, and DDL never travels.
+  `subscription-setup` installs, per schema holding a partitioned model, a
+  `__cosmo_marks` table (published; each insert names a table, which the client
+  — direct stream and relay alike, `wire.ts#markOf` — reads as the whole-table
+  mark a truncate is), a `SECURITY DEFINER` function writing to it, an
+  `AFTER TRUNCATE … FOR EACH
+  STATEMENT` trigger on every leaf named
+  `__cosmo_mark_<root oid>`, and two event triggers: `ddl_command_end` on
+  `ALTER TABLE` / `CREATE TABLE` (an alter of a partitioned table — `DETACH` /
+  `ATTACH` — marks its root; any leaf without the trigger gets it) and
+  `sql_drop` on `DROP TABLE` (a dropped leaf trigger's name carries the root's
+  oid, the one fact `sql_drop` still reports). Every function swallows its own
+  failure as a `WARNING`: retention DDL must never fail because of cosmo. Marks
+  older than a day are deleted as new ones are written. A logical message would
+  need no table, but pgoutput delivers one only from Postgres 14 on (the floor
+  is 13). Event triggers take a superuser: without one setup logs the gap
+  (DETACH / ATTACH / DROP unseen, `reload()` is the remedy) and installs the
+  rest.
+
 ## Runtime
 
 - Planner-level guarantees are not typed: `pruned: true` proves the predicate

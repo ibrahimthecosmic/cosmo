@@ -318,9 +318,9 @@ refusal came only after the whole statement was built — 2 s for a 300,000-entr
    rows arrive — external calls, not extra SQL (`custom-columns.md`).
 2. **`$refresh`** on materialized views: `REFRESH MATERIALIZED VIEW` is its own
    statement by nature (`views.md`).
-3. **Mutation streaming** (`stream: true`): row-by-row delivery over one
-   statement where the driver allows; where it doesn't, the spec'd
-   `continueOnError` batching governs (`mutations.md` owns semantics).
+3. **Mutation streaming** (`stream: true`): row-by-row delivery inside one
+   transaction — a create in slices of 1,000 rows a statement (B256), the other
+   verbs a statement per row (`mutations.md` owns semantics).
 4. **`$transaction`**: multiple statements by definition; each member query
    individually honors this spec.
 5. **Subscription refresh**: a re-run of the compiled single statement — the

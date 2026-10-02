@@ -592,21 +592,6 @@ function notFoundReason(
         `cosmo: ${op.model}.${op.verb} addressed ${matched} rows through \`${named}\`, which the metadata artifact records as unique — the database does not (a dropped constraint or index); nothing was written. Re-run \`cosmo pull\` + \`cosmo generate\``,
     });
   }
-  // The selector found its row (past any version guard), or the verb
-  // inserts, yet the statement returned none: a BEFORE trigger returned
-  // NULL and suppressed the write (B252) — "matched no row" named neither.
-  // An update's addressing does not lock, so a row deleted between the
-  // statement's snapshot and its write reads the same.
-  const inserts = op.verb === 'create' || op.verb === 'upsert';
-  if (matched === 1 || (inserts && !present)) {
-    return new NotFoundError({
-      message: matched === 1
-        ? `cosmo: ${op.model}.${op.verb} matched its row but wrote none — a BEFORE trigger on its table returned NULL (suppressing the write), or a concurrent transaction removed the row first`
-        : `cosmo: ${op.model}.${op.verb} inserted no row — a BEFORE INSERT trigger on its table returned NULL, suppressing the write`,
-      model: op.model,
-      verb: op.verb,
-    });
-  }
   // `__present` rides along only when `ifVersion` was given: the row is
   // there, its version is not the expected one
   // (specs/timestamps-versions.md).
@@ -615,6 +600,21 @@ function notFoundReason(
       model: op.model,
       verb: op.verb,
       expected: ifVersion!,
+    });
+  }
+  // The selector found its row, or the verb inserts, yet the statement
+  // returned none: a BEFORE trigger returned NULL and suppressed the write
+  // (B252) — "matched no row" named neither. An update's addressing does
+  // not lock, so a row deleted between the statement's snapshot and its
+  // write reads the same.
+  const inserts = op.verb === 'create' || op.verb === 'upsert';
+  if (matched === 1 || inserts) {
+    return new NotFoundError({
+      message: matched === 1
+        ? `cosmo: ${op.model}.${op.verb} matched its row but wrote none — a BEFORE trigger on its table returned NULL (suppressing the write), or a concurrent transaction removed the row first`
+        : `cosmo: ${op.model}.${op.verb} inserted no row — a BEFORE INSERT trigger on its table returned NULL, suppressing the write`,
+      model: op.model,
+      verb: op.verb,
     });
   }
   return null;
@@ -701,6 +701,27 @@ export async function executeSingular(
   const decoded = decodeRow(plan, row);
   await runCustoms(plan, [decoded]);
   return { row: decoded, images };
+}
+
+/** Run a many-row mutation that reads its rows back (a batched create
+ * stream, B256): the rows decoded and resolved in result order, and the
+ * self-write images the first row carries. */
+export async function executeRows(
+  core: ClientCore,
+  op: Op,
+  compiled: CompiledMutation,
+  signal?: AbortSignal,
+): Promise<{ rows: Rec[]; images: SelfWriteImages[] }> {
+  const raw = await runStatement<Rec[]>(
+    core,
+    { ...op, write: true },
+    compiled.statement,
+    signal,
+  );
+  const plan = compiled.plan!;
+  const rows = raw.map((row) => decodeRow(plan, row));
+  await runCustoms(plan, rows);
+  return { rows, images: raw.length === 0 ? [] : imagesOf(compiled, raw[0]) };
 }
 
 /** Run a bulk (count-returning) mutation. */

@@ -218,6 +218,7 @@ const INTAKE: ReadonlyMap<string, VerbIntake> = new Map([
       ...FIND_ONE,
       page: 'page',
       pageSize: 'pageSize',
+      offset: 'skip',
       distinct: 'array',
       stream: 'free',
       cursor: 'object',
@@ -306,6 +307,7 @@ const INTAKE: ReadonlyMap<string, VerbIntake> = new Map([
       ...COMMON,
       data: 'rowArray',
       skipDuplicates: 'boolean',
+      onConflict: 'object',
       stream: 'free',
       continueOnError: 'boolean',
     }, ['data']),
@@ -493,17 +495,26 @@ function intake(model: RuntimeModel, name: string, query: unknown): Rec {
  * the documented default, and every embed spells its window that way. */
 function pageMode(model: RuntimeModel, query: Rec): void {
   const cursor = query.cursor !== undefined;
+  // An offset is the page's start, so a page number beside it is a second
+  // answer to the same question (B254).
+  if (query.offset !== undefined && query.page !== undefined) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${model.key}.findMany: \`offset\` cannot be combined with \`page\` — an offset page is { offset, pageSize }, a numbered one { page, pageSize } (specs/pagination.md)`,
+    });
+  }
   for (const key of ['take', 'skip']) {
     if (query[key] !== undefined && !cursor) {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          `cosmo: ${model.key}.findMany: \`${key}\` needs a \`cursor\` — the offset form is \`page\`/\`pageSize\` (specs/pagination.md)`,
+          `cosmo: ${model.key}.findMany: \`${key}\` needs a \`cursor\` — the offset form is \`page\`/\`pageSize\`, or \`offset\`/\`pageSize\` (specs/pagination.md)`,
       });
     }
   }
   if (!cursor) return;
-  for (const key of ['page', 'pageSize']) {
+  for (const key of ['page', 'pageSize', 'offset']) {
     if (query[key] !== undefined) {
       throw new CosmoError({
         reason: 'invalid-query',
@@ -511,6 +522,37 @@ function pageMode(model: RuntimeModel, query: Rec): void {
           `cosmo: ${model.key}.findMany: \`cursor\` cannot be combined with \`${key}\` — cursor and offset pagination are alternatives (specs/pagination.md)`,
       });
     }
+  }
+}
+
+/** A singular write addressed through a unique the database holds among
+ * live rows only (B251), with the deleted rows in view — `withDeleted`,
+ * `onlyDeleted`, or a `restore` — is refused before any SQL: among those
+ * rows the key may repeat, which the guard found only once it did, and
+ * named as a dropped constraint. */
+function liveUniqueGuard(model: RuntimeModel, verb: string, query: Rec): void {
+  const live = model.meta.liveUniques;
+  if (live === undefined) return;
+  const deleted = query.withDeleted === true || query.onlyDeleted === true ||
+    verb === 'restore';
+  if (!deleted) return;
+  const where = query.where as Rec;
+  const keys = Object.keys(where).filter((key) => where[key] !== undefined);
+  for (const label of live) {
+    const group = model.meta.uniques[label];
+    if (group.length !== keys.length || !group.every((p) => keys.includes(p))) {
+      continue;
+    }
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${model.key}.${verb}: \`${
+        group.join(', ')
+      }\` is unique among live rows only (a partial index WHERE ${
+        model.meta.columns[model.meta.deletedAt!].column
+      } IS NULL), and ${
+        verb === 'restore' ? 'a restore' : 'withDeleted / onlyDeleted'
+      } reaches deleted rows, where it may repeat — address the row by its primary key, found with findOne first (specs/soft-delete.md "Uniqueness")`,
+    });
   }
 }
 
@@ -716,8 +758,9 @@ export function buildModelClient(
     verb: string,
     compile: (ctx: Ctx) => CompiledMutation,
     query: Rec,
-  ) =>
-    queryPromise(
+  ) => {
+    liveUniqueGuard(model, verb, query);
+    return queryPromise(
       async (sql?: Sql, adopted?: SelfWriteContext, signal?: AbortSignal) => {
         const selfWrite = sql === undefined ? core.selfWrite : adopted;
         // Outside a transaction a lost insert race re-runs the statement
@@ -756,6 +799,7 @@ export function buildModelClient(
       () => sqlOf(mutation(verb, query, undefined, compile, core.selfWrite)),
       signalOf(query),
     );
+  };
 
   const bulk = (
     kind: StreamKind,
@@ -1011,7 +1055,15 @@ export function buildModelClient(
         return rowStream(
           'findMany',
           query,
-          ['subscribe', 'page', 'pageSize', 'cursor', 'take', 'skip'],
+          [
+            'subscribe',
+            'page',
+            'pageSize',
+            'offset',
+            'cursor',
+            'take',
+            'skip',
+          ],
           (rest, sql) =>
             compiled(
               'findMany',
@@ -1260,6 +1312,19 @@ export function buildModelClient(
 
     createMany: (raw: Rec) => {
       const query = bulkIntake(model, 'createMany', raw);
+      if (query.onConflict !== undefined) {
+        // An upsert is one batch statement (B255): a stream writes row by
+        // row, and a skipped duplicate is the other answer to a conflict.
+        for (const key of ['skipDuplicates', 'stream']) {
+          if (query[key] !== undefined) {
+            throw new CosmoError({
+              reason: 'invalid-query',
+              message:
+                `cosmo: ${model.key}.createMany: \`onConflict\` cannot be combined with \`${key}\` (specs/mutations.md "Bulk upsert")`,
+            });
+          }
+        }
+      }
       if (query.stream !== true) {
         const chunks = createManyChunks(model, query.data as Rec[]);
         if (chunks.length > 1) return chunkedCreateMany(query, chunks);

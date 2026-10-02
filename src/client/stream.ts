@@ -1,9 +1,10 @@
 // MutationStream (specs/mutations.md): `stream: true` bulk mutations execute
-// row-by-row inside ONE transaction — enumerated exception 3 of
-// specs/query-compilation.md — emitting each applied row. Default mode is
-// all-or-nothing (first failure → rollback → finish(0, false));
-// `continueOnError: true` wraps each row in a savepoint and commits the
-// survivors.
+// inside ONE transaction — enumerated exception 3 of
+// specs/query-compilation.md — emitting each applied row: an all-or-nothing
+// create in slices of a statement each (B256), everything else row by row.
+// Default mode is all-or-nothing (first failure → rollback → finish(0,
+// false)); `continueOnError: true` wraps each row in a savepoint and commits
+// the survivors.
 import type { Sql, TransactionSql } from 'postgres';
 import { EventEmitter } from 'tseep/lib/ee-safe.js'; // B193, see subscription.ts
 import { CosmoError } from './errors.ts';
@@ -12,6 +13,7 @@ import {
   anySignal,
   type ClientCore,
   ctxFor,
+  executeRows,
   executeSingular,
   mutationEnv,
   runStatement,
@@ -19,8 +21,10 @@ import {
 } from './execute.ts';
 import { compileThrough } from './cache.ts';
 import {
+  batchable,
   checkClaim,
   compileCreate,
+  compileCreateRows,
   compileDelete,
   compileRestore,
   compileUpdate,
@@ -31,6 +35,13 @@ import { decodeRow } from './decode.ts';
 type Rec = Record<string, unknown>;
 
 export type StreamKind = 'create' | 'update' | 'delete' | 'restore';
+
+/** Rows per statement of a batched create stream (B256). */
+const BATCH_ROWS = 1_000;
+
+/** Thrown inside a batch's savepoint to undo it: the slice runs row by row
+ * instead. */
+class RowByRow extends Error {}
 
 /** Thrown to roll the transaction back after a row failure was already
  * emitted with its index (default, non-continueOnError mode). */
@@ -187,6 +198,45 @@ export function runMutationStream(
     return row;
   };
 
+  /** One slice as a batch, in its own savepoint: its rows with their
+   * positions in the slice, or undefined (undone) when it must run row by
+   * row. */
+  const batch = async (
+    tx: TransactionSql,
+    slice: Rec[],
+  ): Promise<[number, Rec][] | undefined> => {
+    if (!batchable(model, slice)) return undefined;
+    const sliceQ = { ...query, data: slice };
+    let result: [number, Rec][] | undefined;
+    try {
+      await tx.savepoint(async (sp) => {
+        const on = sp as unknown as Sql;
+        const compiled = compileThrough(
+          undefined,
+          `${model.key}.createMany`,
+          sliceQ,
+          on,
+          () => ctxFor(core, sliceQ, on, selfWrite),
+          (ctx) => compileCreateRows(ctx, model, sliceQ),
+        );
+        const { rows, images } = await executeRows(
+          core,
+          { model: model.key, verb: 'createMany' },
+          compiled,
+          signal,
+        );
+        if (rows.length !== slice.length) throw new RowByRow();
+        selfWrite?.push(images);
+        result = rows.map((row, index) => [compiled.order[index], row]);
+      });
+    } catch (error) {
+      // An abort is the caller's: no slice runs again under it.
+      if (signal?.aborted === true) throw error;
+      return undefined;
+    }
+    return result!.sort((a, b) => a[0] - b[0]);
+  };
+
   (async () => {
     let committed = false;
     try {
@@ -201,7 +251,29 @@ export function runMutationStream(
             kind,
             signal,
           );
-        for (let index = 0; index < items.length; index++) {
+        // An all-or-nothing create batches (B256): a statement per
+        // BATCH_ROWS rows instead of one per row — 10,000 rows took 4.4 s
+        // one at a time, each its own round trip and plan. A slice that
+        // cannot pair its rows with the input (a skipped duplicate, a
+        // trigger that suppressed one) or that fails is undone to its
+        // savepoint and runs row by row, which emits the failing index.
+        const batched = kind === 'create' && !continueOnError &&
+          model.meta.primaryKey.length > 0;
+        let from = 0;
+        while (batched && from < items.length) {
+          const slice = items.slice(from, from + BATCH_ROWS);
+          const rows = await batch(tx as TransactionSql, slice);
+          if (rows === undefined) break;
+          for (const [position, row] of rows) {
+            count++;
+            emitter.emit('data', row, from + position);
+            // A handler that aborts stops the stream at that row, as the
+            // row-by-row path would before its next statement.
+            signal?.throwIfAborted();
+          }
+          from += slice.length;
+        }
+        for (let index = from; index < items.length; index++) {
           let row: Rec | null;
           if (continueOnError) {
             try {

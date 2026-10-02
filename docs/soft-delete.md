@@ -176,6 +176,18 @@ indexes so a deleted row's slug is reusable at once:
 CREATE UNIQUE INDEX posts_slug_live ON posts (slug) WHERE deleted_at IS NULL;
 ```
 
+`cosmo pull` reads such an index — a partial unique whose predicate is exactly
+`<column> IS NULL` — as a `Unique` column, so `update`, `upsert` and `connect`
+take it as a selector, and `cosmo generate` records it as unique among live rows
+(when the predicate's column is the model's `DeletedAt`; on any other column its
+key repeats among the other rows, so `generate` leaves it out of the artifact
+and says so — tag the column `DeletedAt` if it is your soft delete). Among
+deleted rows the key may repeat, so a singular write that reaches them through
+it — with `withDeleted` or `onlyDeleted`, or a `restore` — is refused before any
+SQL runs: address that row by its primary key, found with `findOne` first. A
+bulk upsert (`createMany({ onConflict: { target: 'slug', … } })`) on it
+conflicts with the live row alone.
+
 The flip side is documented rather than typed: restoring a row whose slug a live
 row has since taken fails with the database's unique-violation error.
 

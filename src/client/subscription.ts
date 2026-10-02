@@ -700,6 +700,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const query: Rec = { ...this.query, where };
     delete query.page;
     delete query.pageSize;
+    delete query.offset;
     delete query.orderBy;
     return query;
   }
@@ -1164,6 +1165,14 @@ class AggregateLive extends BaseLive {
 
 // ---------------------- PaginatedResult ----------------------
 
+/** The page a query shows: numbered, or the one an offset (B254) falls in. */
+function pageOf(query: Rec): number {
+  const offset = query.offset as number | undefined;
+  if (offset === undefined) return (query.page as number | undefined) ?? 1;
+  const size = (query.pageSize as number | undefined) ?? Infinity;
+  return Math.floor(offset / Math.max(1, size)) + 1;
+}
+
 abstract class PaginatedLive extends BaseLive {
   page: number;
   count = 0;
@@ -1171,19 +1180,28 @@ abstract class PaginatedLive extends BaseLive {
 
   constructor(live: LiveContext, model: RuntimeModel, query: Rec) {
     super(live, model, query);
-    this.page = (query.page as number | undefined) ?? 1;
+    this.page = pageOf(query);
   }
 
   get pageSize(): number {
     return (this.query.pageSize as number | undefined) ?? Infinity;
   }
 
+  /** An offset page (B254) starts at its row, not at a page boundary. */
+  private get offset(): number | undefined {
+    return this.query.offset as number | undefined;
+  }
+
   get hasNext(): boolean {
-    return this.page < this.pages;
+    const offset = this.offset;
+    return offset === undefined
+      ? this.page < this.pages
+      : offset + this.pageSize < this.count;
   }
 
   get hasPrev(): boolean {
-    return this.page > 1;
+    const offset = this.offset;
+    return offset === undefined ? this.page > 1 : offset > 0;
   }
 
   protected updatePagination(count: number): void {
@@ -1205,15 +1223,30 @@ abstract class PaginatedLive extends BaseLive {
       });
     }
     this.page = page;
-    this.move({ ...this.query, page });
+    const query: Rec = { ...this.query, page };
+    delete query.offset;
+    this.move(query);
   }
 
+  /** On an offset page, `next()`/`prev()` move the offset by `pageSize`
+   * (to no less than 0); `jump(n)` lands on numbered page `n`. */
   next(): void {
-    if (this.hasNext) this.jump(this.page + 1);
+    if (!this.hasNext) return;
+    const offset = this.offset;
+    if (offset === undefined) this.jump(this.page + 1);
+    else this.slide('next', offset + this.pageSize);
   }
 
   prev(): void {
-    if (this.hasPrev) this.jump(this.page - 1);
+    if (!this.hasPrev) return;
+    const offset = this.offset;
+    if (offset === undefined) this.jump(this.page - 1);
+    else this.slide('prev', Math.max(0, offset - this.pageSize));
+  }
+
+  private slide(method: string, offset: number): void {
+    this.assertLive(method);
+    this.move({ ...this.query, offset });
   }
 
   first(): void {
@@ -1225,7 +1258,7 @@ abstract class PaginatedLive extends BaseLive {
   }
 
   protected override move(query: Rec): void {
-    this.page = (query.page as number | undefined) ?? 1;
+    this.page = pageOf(query);
     super.move(query);
   }
 
@@ -1234,7 +1267,10 @@ abstract class PaginatedLive extends BaseLive {
     if (merged.pageSize === undefined && this.query.pageSize !== undefined) {
       merged.pageSize = this.query.pageSize;
     }
-    if (merged.pageSize !== undefined && merged.page === undefined) {
+    if (
+      merged.pageSize !== undefined && merged.page === undefined &&
+      merged.offset === undefined
+    ) {
       merged.page = 1;
     }
   }

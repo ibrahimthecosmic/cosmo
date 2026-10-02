@@ -58,7 +58,12 @@ export interface CacheModel {
   primaryKey: string[];
   /** Label → ordered property names. */
   uniques: Record<string, string[]>;
+  /** Label → the property a partial unique holds null rows unique on
+   * (`WHERE <column> IS NULL`, B251). Absent when no unique is partial. */
+  uniquesWhereNull?: Record<string, string>;
   partitionKey?: string[];
+  /** A plain view's base tables (B257). */
+  reads?: { schema: string; table: string }[];
   /** Keyed by emitted relation property name. */
   relations: Record<string, CacheRelation>;
 }

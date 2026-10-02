@@ -330,6 +330,12 @@ export function newScope(
       model.meta.table,
       ctx.neutral,
     );
+    // A plain view publishes nothing: its base tables are what a live query
+    // on it watches, whole — any write to one marks it (B257).
+    for (const base of model.meta.reads ?? []) {
+      recordScope(ctx.footprint, base.schema, base.table, ctx.neutral);
+      recordAllColumns(ctx.footprint, base.schema, base.table, ctx.neutral);
+    }
   }
   const scope: Scope = { model, alias: nextAlias(ctx, 't') };
   if (model.meta.i18n !== undefined) {

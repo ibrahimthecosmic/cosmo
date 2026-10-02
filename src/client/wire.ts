@@ -24,6 +24,28 @@ export const TOKEN_PROTOCOL_PREFIX = 'cosmo-relay-token.';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/** The table `subscription-setup` installs beside a schema's partitioned
+ * models (B247, `src/cli/marks.ts`): each insert is a whole-table mark on
+ * the table its row names — a partition truncated, detached, attached or
+ * dropped, which the stream never carries itself. */
+export const MARKS_TABLE = '__cosmo_marks';
+
+/** The table one change marks whole, when it is an insert into a marks
+ * table; undefined for every other change. Text or parsed, the two name
+ * columns are strings. */
+export function markOf(
+  change: TransactionChange,
+): { schema: string; table: string } | undefined {
+  if (change.command !== 'insert' || change.relation.table !== MARKS_TABLE) {
+    return undefined;
+  }
+  const row = change.row as Record<string, unknown>;
+  return {
+    schema: row.schema_name as string,
+    table: row.table_name as string,
+  };
+}
+
 function base64url(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);

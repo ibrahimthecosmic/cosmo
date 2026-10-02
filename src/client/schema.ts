@@ -699,6 +699,7 @@ const RELATION_ARGUMENTS: ReadonlySet<string> = new Set([
   'orderBy',
   'page',
   'pageSize',
+  'offset',
   'distinct',
   'withDeleted',
   'onlyDeleted',

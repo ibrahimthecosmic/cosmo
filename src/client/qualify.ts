@@ -52,23 +52,13 @@ export function paramCast(column: ColumnMeta): string {
  * (`paramCast`), except on a domain, whose base type it is — a cast to the
  * domain (or its array) runs its `CHECK` on the value, so one malformed
  * value in a request's `in` list failed the whole lookup as a constraint
- * violation, where an uncast `eq` with it matches nothing. A base that is
- * one of the artifact's enums takes its qualified spelling. Writes keep the
- * domain's cast. */
+ * violation, where an uncast `eq` with it matches nothing. Writes keep the
+ * domain's cast. (A domain over an enum compares with nothing, B262.) */
 export function filterCast(ctx: Ctx, column: ColumnMeta): string {
   const base = typesOf(ctx.schema)(column);
-  if (base === column.pgType) return paramCast(column);
-  const named = Object.values(ctx.schema.metadata.enums).find((meta) =>
-    meta.kind === 'enum' &&
-    (meta.pgName === base || `${meta.schema}.${meta.pgName}` === base)
-  );
-  return paramCast({
-    ...column,
-    pgType: base,
-    cast: named === undefined
-      ? undefined
-      : `${quoteIdent(named.schema)}.${quoteIdent(named.pgName)}`,
-  });
+  return base === column.pgType
+    ? paramCast(column)
+    : paramCast({ ...column, pgType: base, cast: undefined });
 }
 
 /** The schema an extension cosmo calls into is installed in, if recorded. */

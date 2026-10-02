@@ -2513,6 +2513,7 @@ function pickOf(
 function imageColumns(
   ctx: Ctx,
   chain: Chain,
+  once: boolean,
 ): { items: Fragment[]; images: ImageColumn[] } {
   const { sql } = ctx;
   const items: Fragment[] = [];
@@ -2545,10 +2546,17 @@ function imageColumns(
         ),
         ' union all ',
       );
-      items.push(
+      const value =
         sql`(select coalesce(jsonb_agg(x.j), '[]'::jsonb) from (${rows} limit ${
           constant(watch.cap + 1)
-        }) as x) as ${ident(sql, alias)}`,
+        }) as x)`;
+      // A many-row result carries the images on its first row alone.
+      items.push(
+        once
+          ? sql`case when row_number() over () = 1 then ${value} end as ${
+            ident(sql, alias)
+          }`
+          : sql`${value} as ${ident(sql, alias)}`,
       );
       images.push({ schema, table, alias, kind, key: writes[0].keyColumns });
     }
@@ -2767,7 +2775,7 @@ function closeSingular(
   }
   const checks = checkColumns(ctx, chain, { found, matched, present });
   spine.push(...checks.items);
-  const { items, images } = imageColumns(ctx, chain);
+  const { items, images } = imageColumns(ctx, chain, false);
   spine.push(...items);
   const statement = assemble(
     ctx,
@@ -2807,7 +2815,7 @@ function closeCount(
   addOverlaps(ctx, chain);
   const checks = checkColumns(ctx, chain);
   items.push(...checks.items);
-  const imaged = imageColumns(ctx, chain);
+  const imaged = imageColumns(ctx, chain, false);
   items.push(...imaged.items);
   return {
     statement: assemble(
@@ -3074,6 +3082,7 @@ function batchInsert(
   indices: readonly number[],
   props: readonly string[],
   onConflictNothing: boolean,
+  upsert?: BulkUpsert,
 ): string {
   const { sql } = ctx;
   const refs = { scope: undefined, model: model.key };
@@ -3091,13 +3100,7 @@ function batchInsert(
     columns.push(sql`${ident(sql, column.column)}`);
     arrays.push(
       sql`${
-        params(
-          ctx,
-          paths,
-          raws,
-          (all) =>
-            arrayLiteral(all.map((raw, row) => batch.text(raw, paths[row]))),
-        )
+        params(ctx, paths, raws, columnText(batch, indices, prop))
       }::text[]`,
     );
     values.push(
@@ -3109,22 +3112,182 @@ function batchInsert(
     values.push(value);
   }
   const names = props.map((_, position) => sql`${sql(`c${position}`)}`);
-  const conflict = onConflictNothing ? sql` on conflict do nothing` : sql``;
+  const conflict = upsert !== undefined
+    ? upsertClause(ctx, model, upsert, props)
+    : onConflictNothing
+    ? sql` on conflict do nothing`
+    : sql``;
+  const target = tableRef(ctx, model.meta.schema, model.meta.table);
   const root = addCte(
     ctx,
     chain,
-    sql`insert into ${tableRef(ctx, model.meta.schema, model.meta.table)} (${
-      joinFragments(ctx, columns, ', ')
-    }) select ${joinFragments(ctx, values, ', ')} from unnest(${
-      joinFragments(ctx, arrays, ', ')
-    }) as u(${joinFragments(ctx, names, ', ')})${conflict} returning *`,
+    sql`insert into ${target}${
+      upsert === undefined ? sql`` : sql` as ${ident(sql, UPSERT_ALIAS)}`
+    } (${joinFragments(ctx, columns, ', ')}) select ${
+      joinFragments(ctx, values, ', ')
+    } from unnest(${joinFragments(ctx, arrays, ', ')}) as u(${
+      joinFragments(ctx, names, ', ')
+    })${conflict} returning *`,
   );
   recordWrite(chain, model.meta.schema, model.meta.table, {
     cte: root,
-    kind: 'insert',
+    // An upserted row may be one that was there (specs/mutations.md "Bulk
+    // upsert"): its image says changed, not inserted.
+    kind: upsert === undefined ? 'insert' : 'upsert',
     keyColumns: keyColumnsOf(model),
   });
   return root;
+}
+
+/** One batch column's parameter transform: its values' text forms as one
+ * array literal. Built out here, over the column's encoder, prop and row
+ * indexes alone: a closure inside `batchInsert` held the call's `data`, and
+ * a statement cache entry keeps the transform for the life of the shape
+ * (B246). */
+function columnText(
+  batch: ReturnType<typeof batchColumn>,
+  indices: readonly number[],
+  prop: string,
+): (values: readonly unknown[]) => string {
+  return (all) =>
+    arrayLiteral(
+      all.map((raw, row) => batch.text(raw, ['data', indices[row], prop])),
+    );
+}
+
+/** `createMany({ onConflict })` (B255, specs/mutations.md "Bulk upsert"):
+ * the unique the conflict is on, and the columns a conflicting row takes
+ * from the incoming one — `'all'` for every column the row sets beyond the
+ * target. */
+export interface BulkUpsert {
+  target: readonly string[];
+  update: 'all' | readonly string[];
+}
+
+/** The alias an upsert's existing row goes by in its `DO UPDATE`. */
+const UPSERT_ALIAS = '__t';
+
+/** ` on conflict (…) [where …] do update set …` for one column set: the
+ * target is the primary key or a unique group, exactly (Postgres infers the
+ * index from the column set, and a live-scoped one from its predicate —
+ * B251); the set takes each update column from `excluded`, advances the
+ * `UpdatedAt` / `Version` stamps, and leaves a soft-deleted row holding the
+ * key alone, so it is neither updated nor counted. */
+function upsertClause(
+  ctx: Ctx,
+  model: RuntimeModel,
+  upsert: BulkUpsert,
+  props: readonly string[],
+): Fragment {
+  const { sql } = ctx;
+  const target = upsert.target;
+  const updates = upsert.update === 'all'
+    ? props.filter((prop) => !target.includes(prop))
+    : upsert.update;
+  for (const prop of updates) {
+    if (!props.includes(prop)) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key}.createMany: \`onConflict.update\` names '${prop}', which a row of \`data\` does not set — its value would be the column's default`,
+      });
+    }
+  }
+  const sets = [
+    ...updates.map((prop) => {
+      const column = ident(sql, columnOf(model, prop).column);
+      return sql`${column} = excluded.${column}`;
+    }),
+    ...ownedSets(ctx, model, UPSERT_ALIAS),
+  ];
+  if (sets.length === 0) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${model.key}.createMany: \`onConflict\` has nothing to update — every column the rows set is the target; \`skipDuplicates: true\` keeps the rows that are there`,
+    });
+  }
+  const columns = joinFragments(
+    ctx,
+    target.map((prop) => sql`${ident(sql, columnOf(model, prop).column)}`),
+    ', ',
+  );
+  const deletedAt = model.meta.deletedAt === undefined
+    ? undefined
+    : ident(sql, columnOf(model, model.meta.deletedAt).column);
+  const live = deletedAt !== undefined && liveGroupOf(model, target);
+  return sql` on conflict (${columns})${
+    live ? sql` where ${deletedAt} is null` : sql``
+  } do update set ${joinFragments(ctx, sets, ', ')}${
+    deletedAt === undefined
+      ? sql``
+      : sql` where ${ident(sql, UPSERT_ALIAS)}.${deletedAt} is null`
+  }`;
+}
+
+/** Whether `props` is exactly a unique group the database holds among live
+ * rows only (B251). */
+function liveGroupOf(model: RuntimeModel, props: readonly string[]): boolean {
+  return (model.meta.liveUniques ?? []).some((label) =>
+    sameProps(model.meta.uniques[label], props)
+  );
+}
+
+function sameProps(
+  group: readonly string[] | undefined,
+  props: readonly string[],
+): boolean {
+  return group !== undefined && group.length === props.length &&
+    group.every((prop) => props.includes(prop));
+}
+
+/** `onConflict` as written, checked (B255): a target that is the primary
+ * key or a unique group, and an `update` of `'all'` or writable columns. */
+function bulkUpsertOf(model: RuntimeModel, raw: unknown): BulkUpsert {
+  const label = `cosmo: ${model.key}.createMany: \`onConflict\``;
+  // An object: the intake checked it.
+  const spec = raw as { target?: unknown; update?: unknown };
+  const target = typeof spec.target === 'string' ? [spec.target] : spec.target;
+  const keys = [
+    model.meta.primaryKey,
+    ...Object.values(model.meta.uniques),
+  ];
+  if (
+    !Array.isArray(target) || target.length === 0 ||
+    !keys.some((key) => sameProps(key, target as string[]))
+  ) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `${label}.target must name the primary key or a unique group, exactly (${
+          keys.filter((key) => key.length > 0).map((key) => JSON.stringify(key))
+            .join(', ')
+        }), got ${showValue(spec.target)}`,
+    });
+  }
+  const update = spec.update;
+  if (
+    update !== 'all' &&
+    !(Array.isArray(update) && update.length > 0 &&
+      update.every((prop) =>
+        typeof prop === 'string' && Object.hasOwn(model.meta.columns, prop)
+      ))
+  ) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `${label}.update takes 'all' or a non-empty list of columns, got ${
+          showValue(update)
+        }`,
+    });
+  }
+  return { target: target as string[], update: update as BulkUpsert['update'] };
+}
+
+/** Whether every row can take a batch insert: none holds a nested write,
+ * a geometry or no column, and the model is not translated. */
+export function batchable(model: RuntimeModel, data: readonly Rec[]): boolean {
+  return !data.some((element) => perRow(model, element));
 }
 
 /** `createMany` as one statement: a batch insert per column set of the
@@ -3141,12 +3304,23 @@ export function compileCreateMany(
   const chain = newChain();
   const data = query.data as Rec[];
   const onConflictNothing = query.skipDuplicates === true;
+  const upsert = query.onConflict === undefined
+    ? undefined
+    : bulkUpsertOf(model, query.onConflict);
   // Column sets in order of first appearance: a set's insert sits where its
   // first element does.
   const sets = new Map<string, { props: string[]; indices: number[] }>();
   const order: ({ set: string } | { index: number })[] = [];
   data.forEach((element, index) => {
     if (perRow(model, element)) {
+      // A row the batch cannot take has no ON CONFLICT of its own to run.
+      if (upsert !== undefined) {
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message:
+            `cosmo: ${model.key}.createMany: \`onConflict\` takes rows of plain columns — \`data[${index}]\` holds a nested write, a geometry or no column, or is a translated model's row`,
+        });
+      }
       order.push({ index });
       return;
     }
@@ -3185,6 +3359,7 @@ export function compileCreateMany(
       set.indices,
       set.props,
       onConflictNothing,
+      upsert,
     );
   });
   // The count is the sum of the root-insert counts (children, shadow rows
@@ -3202,6 +3377,94 @@ export function compileCreateMany(
       joinFragments(ctx, counts, ', ')
     }) as v(c))`;
   return closeCount(ctx, chain, summed);
+}
+
+/** A `createMany({ stream: true })` slice as one statement (B256): a batch
+ * insert per column set, its rows read back through the projection in input
+ * order. Postgres returns an `INSERT … SELECT`'s rows in the order it
+ * inserted them, which is the select's — numbered per set (`__s`, `__r`) and
+ * ordered by both; `order` lists the input index of each position. The
+ * stream checks the row count against it (a skipped duplicate or a trigger
+ * that suppressed a row breaks the pairing) and runs the slice row by row
+ * instead. Every row must be `batchable`. */
+export function compileCreateRows(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+): CompiledMutation & { order: number[] } {
+  const { sql } = ctx;
+  const data = query.data as Rec[];
+  const chain = newChain();
+  const sets = new Map<string, { props: string[]; indices: number[] }>();
+  data.forEach((element, index) => {
+    partitionData(ctx, model, element, 'create', ['data', index]);
+    const props = Object.keys(element)
+      .filter((prop) => element[prop] !== undefined)
+      .sort();
+    const key = props.join('\0');
+    const set = sets.get(key);
+    if (set === undefined) sets.set(key, { props, indices: [index] });
+    else set.indices.push(index);
+  });
+  const groups = [...sets.values()];
+  const roots = groups.map((set) =>
+    batchInsert(
+      ctx,
+      chain,
+      model,
+      data,
+      set.indices,
+      set.props,
+      query.skipDuplicates === true,
+    )
+  );
+  buildOverrides(ctx, chain);
+  const scope = newScope(ctx, model);
+  const numbered = joinFragments(
+    ctx,
+    roots.map((root, set) =>
+      sql`select ${
+        sql.unsafe(String(set))
+      } as __s, row_number() over () as __r, r.* from ${ident(sql, root)} as r`
+    ),
+    ' union all ',
+  );
+  const position = (column: string) => ({
+    expr: () => sql`${sql.unsafe(column)}`,
+    dir: 'asc',
+  });
+  const core = buildLevelCore(
+    ctx,
+    scope,
+    {
+      select: query.select as Rec | undefined,
+      omit: query.omit as Rec | undefined,
+      include: query.include as Rec | undefined,
+      withDeleted: true,
+      orderBy: { $sql: [position('__s'), position('__r')] },
+    },
+    'native',
+    [],
+    sql`(${numbered}) as ${ident(sql, scope.alias)}`,
+  );
+  const { items, images } = imageColumns(ctx, chain, true);
+  const statement = assemble(
+    ctx,
+    chain,
+    sql`select q.*${
+      items.length === 0 ? sql`` : sql`, ${joinFragments(ctx, items, ', ')}`
+    } from (${core.query}) as q`,
+  );
+  return {
+    statement,
+    plan: core.plan,
+    checks: chain.checks,
+    images,
+    cap: ctx.selfWrite?.cap ?? 0,
+    tables: [...chain.writes.keys()],
+    races: chain.races,
+    order: groups.flatMap((set) => set.indices),
+  };
 }
 
 export function compileUpdateMany(
