@@ -168,11 +168,15 @@ statement never reached a backend — it waited the whole deadline for a pool
 connection, or inside a transaction behind an earlier statement on the
 transaction's own — and then `pool` holds the pool's gauges at that moment and
 the message names a starved pool instead of advising a longer timeout. A hung
-transaction on a full pool used to read as a slow query. A query's own `signal`,
-or a transaction's, replaces it. It covers live refreshes, which take no signal;
-not `stream: true` walks (a walk is as long as its consumer makes it),
-transaction control statements, or `$refresh` (a view takes as long as it takes
-to build). Off by default.
+transaction on a full pool used to read as a slow query. Inside a transaction a
+statement that never started fails only itself: the server never saw it, so the
+transaction is not aborted, and a callback that catches the error carries on and
+commits (B243; driver fork v3.8.11 leaves a statement it dequeued out of its
+transaction's outcome, where it used to fail the transaction with a raw
+`57014`). A query's own `signal`, or a transaction's, replaces it. It covers
+live refreshes, which take no signal; not `stream: true` walks (a walk is as
+long as its consumer makes it), transaction control statements, or `$refresh` (a
+view takes as long as it takes to build). Off by default.
 
 What it is for is the half-open connection above: without any signal, a
 statement on one hangs until TCP gives up. A statement under a deadline is

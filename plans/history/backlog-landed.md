@@ -9,6 +9,60 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Found while building the twelfth round (2026-10-02; landed 2026-10-02)
+
+### B243 — a deadline on a statement queued inside a transaction fails the whole transaction with a raw `57014` (landed 2026-10-02)
+
+- **What a user hits:** inside `$transaction(fn)` on a client with
+  `queryTimeout`, a statement issued while an earlier one of the same
+  transaction is still running waits behind it on the transaction's connection.
+  When its deadline fires first, the statement itself rejects with the right
+  `QueryTimeoutError` (`started: false`, B238) and the callback can catch it —
+  but the transaction then rejects anyway, with
+  `Error: 57014: canceling statement due to user request` raised in the driver's
+  `Query.cancel` (`../postgres/src/index.js`, the "not yet sent" branch:
+  `queries.remove(query); query.reject(Errors.generic('57014', …))`). It is the
+  driver's own error, not a cosmo class, though the statement never reached the
+  server and the earlier one finished normally.
+- **Where:** found writing B238's e2e (`tests/integration/cancel_test.ts`, "a
+  timeout that never started says what it waited for", which catches the
+  transaction's rejection to stay on topic). Pre-existing: the same flow failed
+  the same way before B238.
+- **Candidate fix:** decide what a dequeued statement means to its transaction.
+  It never ran, so nothing on the server is aborted: the fork's `begin` scope
+  should not count a statement it dequeued as a failure of the transaction (fork
+  change, then a version bump here). Failing that, cosmo maps the rejection: a
+  `57014` from a dequeue inside a scope whose statement already rejected with a
+  `QueryTimeoutError` becomes that error, so the caller sees one cosmo class,
+  not the driver's.
+- **Decision needed:** whether a timed-out queued statement should fail the
+  transaction at all (Postgres would not have aborted it) or only itself.
+- **Repro:** the B238 step above without its trailing `.catch(() => {})`.
+- **Decided 2026-10-02:** the fork fix — a statement that never ran fails only
+  itself, as Postgres would not have aborted the transaction.
+- **Built:** driver fork v3.8.11 (`33bd764`, tagged and pushed). The cause was
+  narrower than the entry's guess: the "not yet sent" branch of `cancel()`
+  removes the query from the pool's queue, but inside `begin()` it sat in the
+  scope's own queue (behind a describe-first run or a cursor, which park the
+  connection as full), and the scope's handler records every rejection of a
+  statement it dispatched as the transaction's `uncaughtError`, rethrown after
+  the callback returns. The handler now skips a query whose `cancelled` is
+  `true` — set only by that branch; a written statement's cancel gets the
+  CancelRequest's `{ resolve, reject }`, and its `57014` from the server still
+  fails the transaction (pinned by a new fork test beside the dequeue one). The
+  fork's own "Cancel while queued behind a cursor in a transaction" pinned the
+  old outcome and now expects a commit. Here: the pin moves to `#v3.8.11`
+  (`package.json`, the install hint in `options.ts`, `docs/deployment.md`);
+  B238's e2e step in `cancel_test.ts` drops its `.catch(() => {})` and asserts
+  the transaction commits and takes a statement after the timeout (failing on
+  v3.8.10 with the raw `57014`); `specs/cancellation.md` and
+  `docs/transactions.md` (the "catching does not undo it" paragraph) state the
+  exception; `CHANGELOG.md` gains a Fixed entry. On the way: the gate's coverage
+  run missed the fall-through of the `for…of` in the relay's `matchers()`
+  (`src/relay/mod.ts`), which `relay_match_test` takes on every run alone — the
+  merged lcov lost it, the shape of B72's loop. It is a `.some()` now; the next
+  full run covered it.
+
 ## Query plans at volume, specs as the 1.0 contract, extension workloads, the 3am incident (assessment 2026-10-02, twelfth round; landed 2026-10-02)
 
 **Decided 2026-10-02** (each item's `Decided` line); B237, B238, B240 and B242

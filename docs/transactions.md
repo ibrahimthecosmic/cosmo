@@ -74,6 +74,11 @@ already aborted the transaction, and every later statement fails with
 past a failure, run the statement inside a savepoint on a manual transaction and
 roll the savepoint back.
 
+The one exception is a statement that never reached the server: a
+`QueryTimeoutError` whose `started` is `false` timed out waiting behind an
+earlier statement of the transaction, so nothing was aborted. Caught, it fails
+only itself, and the transaction carries on and commits.
+
 ## Isolation, read-only, deferrable
 
 Lowercase SQL spellings, the three levels Postgres actually honors. The options
