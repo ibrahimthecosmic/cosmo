@@ -800,7 +800,7 @@ export const LOCK_ATTEMPTS = 5;
 
 /** The wait before attempt `attempt + 1`: doubling from ~0.5 s, jittered,
  * so two deploys behind one lock do not retry in step. */
-function lockBackoff(attempt: number): number {
+export function lockBackoff(attempt: number): number {
   return (0.5 + Math.random() / 2) * 500 * 2 ** (attempt - 1);
 }
 

@@ -2384,10 +2384,10 @@ function lastDirection(value: unknown): 'asc' | 'desc' {
   if (typeof value !== 'object' || value === null) return 'asc';
   const input = value as Rec;
   if (input.dir === 'asc' || input.dir === 'desc') return input.dir;
-  const entries = Object.values(input).filter((entry) => entry !== undefined);
-  return entries.length === 0
-    ? 'asc'
-    : lastDirection(entries[entries.length - 1]);
+  // An empty one (`{ author: {} }`) ends in nothing: `asc`, above.
+  return lastDirection(
+    Object.values(input).filter((entry) => entry !== undefined).at(-1),
+  );
 }
 
 /** A cursor walk's order: the caller's keys, then every primary-key column

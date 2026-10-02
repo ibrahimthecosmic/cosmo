@@ -391,6 +391,16 @@ test('read: a cursor order ends in the primary key, and its keyset is sargable (
       nullable.endsWith('order by "t0"."age" asc, "t0"."id" asc limit $7'),
     `nullable lead: ${nullable}`,
   );
+  // An empty to-one order ends in nothing: the key goes on ascending.
+  const empty = render(
+    compileFindMany(ctx(), model('post'), {
+      select: { id: true },
+      cursor: { id: 5 },
+      take: 2,
+      orderBy: { author: {} },
+    }).statement,
+  ).text;
+  assert(empty.endsWith('order by "t0"."id" asc limit $2'), empty);
   // The key already in the order is not appended again.
   assert(
     where({ id: 'desc', createdAt: 'asc' }).endsWith(

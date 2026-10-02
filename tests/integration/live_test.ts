@@ -1075,6 +1075,33 @@ test('M4 live queries', async (t) => {
           w.sub.destroy();
           await admin`delete from labels where name in ('page-9', 'page-99')`;
 
+          // Two members of one share group with different selects: each
+          // payload is pruned to its own projection.
+          const narrow = watch(client.label.findMany({
+            select: { name: true },
+            orderBy: { name: 'asc' },
+            pageSize: 2,
+            subscribe: { count: false },
+          }));
+          const wide = watch(client.label.findMany({
+            select: { id: true, name: true },
+            orderBy: { name: 'asc' },
+            pageSize: 2,
+            subscribe: { count: false },
+          }));
+          const [n, w2] = await Promise.all([
+            narrow.seen('data'),
+            wide.seen('data'),
+          ]);
+          assert(
+            Object.keys(n.args[0].data[0]).join() === 'name' &&
+              Object.keys(w2.args[0].data[0]).sort().join() === 'id,name' &&
+              !('count' in n.args[0]),
+            'each member sees its own projection, and no total',
+          );
+          narrow.sub.destroy();
+          wide.sub.destroy();
+
           const all = watch(
             client.label.findMany({ subscribe: { count: false } }),
           );

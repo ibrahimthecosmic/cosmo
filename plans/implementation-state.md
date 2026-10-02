@@ -21,20 +21,19 @@ complete and pinned by `tests/type-tests.ts`). Since then the work has been the
 backlog: feature items through B103, then assessment rounds (B104–B204), each
 filing its findings as one backlog section and building them in one pass. The
 tenth round (a schema over time, porting from Prisma, contention, one option
-across every verb; B208–B224) and the eleventh (the 1.0 surface, the consumer's
-compiler; B225–B232) are built and merged, unreleased. The twelfth round (query
-plans at volume, specs as the 1.0 contract, extension workloads, the 3am
-incident) is filed as B233–B242 and decided, ready to build.
-`docs/compatibility.md` is the draft of what 1.0 promises, held by
-`tests/unit/surface_test.ts`.
+across every verb; B208–B224), the eleventh (the 1.0 surface, the consumer's
+compiler; B225–B232) and the twelfth (query plans at volume, specs as the 1.0
+contract, extension workloads, the 3am incident; B233–B242) are built and
+merged, unreleased. `docs/compatibility.md` is the draft of what 1.0 promises,
+held by `tests/unit/surface_test.ts`.
 
 - **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
   `CHANGELOG.md` is the record.
 - **Unreleased on `main`:** B206 and B207 (two test timing assumptions), and the
-  tenth and eleventh rounds, B208–B232, toward **v0.15.0** (B210, B213, B218,
-  B226, B230 and B231 change behaviour; `CHANGELOG.md` carries their upgrading
-  notes, and every artifact needs one `cosmo generate`). It needs driver fork
-  v3.8.10, which is pushed and tagged.
+  tenth to twelfth rounds, B208–B242, toward **v0.15.0** (B210, B213, B218,
+  B226, B230, B231, B234, B235, B236, B237 and B239 change behaviour;
+  `CHANGELOG.md` carries their upgrading notes, and every artifact needs one
+  `cosmo generate`). It needs driver fork v3.8.10, which is pushed and tagged.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9
   through 7.x with `strictNullChecks` (`tests/consumer/`, its own CI job).
@@ -42,22 +41,19 @@ incident) is filed as B233–B242 and decided, ready to build.
 
 ## In flight
 
-Nothing on a branch. The tenth and eleventh rounds are merged into the local
-`main` and **not pushed**: the user reviews them and pushes. The twelfth round's
-section is in `plans/backlog.md` (uncommitted when filed); its probes are in
-`probe/round12/` with databases `cosmo_probe_r12_{plans,ext,spec}` — keep them
-until the round lands, they are the repro.
+Nothing on a branch. Rounds ten to twelve are merged into the local `main` and
+**not pushed**: the user reviews them and pushes. The backlog holds B243 (found
+building round 12; needs a decision). The round-12 probes stay in
+`probe/round12/` with databases `cosmo_probe_r12_{plans,ext,spec}` (the plans
+one took 6.5 min to load) until the push, as the repro for its measurements.
 
 ## Next
 
-Push `main`, then cut v0.15.0 (below; run `pg-matrix` first). The round's probes
-stay in `probe/round10/` with scratch databases
-`cosmo_probe_r10_{evo,sq,prisma}` until the push, as the repro for its
-measurements. Drop both after that (round 11's were dropped when it landed).
-Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
-user's behalf (a support window narrows only in a major). Then the twelfth
-round: B233–B242 are decided (each item's `Decided` line) and are built in one
-pass on one branch. B234 and B235 change results, so they belong before 1.0.
+Push `main`, then cut v0.15.0 (below; run `pg-matrix` first). After the push,
+drop `probe/round10/` and `probe/round12/` with their scratch databases
+(`cosmo_probe_r10_{evo,sq,prisma}`, `cosmo_probe_r12_{plans,ext,spec}`). Before
+1.0, confirm the policy lines `docs/compatibility.md` states on the user's
+behalf (a support window narrows only in a major), and decide B243.
 
 ## Cutting a release
 

@@ -191,4 +191,13 @@ test('live groupBy: group count rides along unless the refresh reuses it', () =>
     ['authorId', '__a0', 5],
     'slim groupBy',
   );
+  // A later page offsets the slice of groups.
+  const paged = render(
+    compileGroupByLive(ctx(), model('post'), { ...query, page: 3 }).statement,
+  );
+  assert(
+    paged.text.includes('(select * from q limit $3 offset $4)'),
+    paged.text,
+  );
+  assertEq(paged.params.slice(2), [5, 10], 'pageSize, then the offset');
 });
