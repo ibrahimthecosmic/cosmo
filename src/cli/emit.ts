@@ -77,6 +77,7 @@ const BASE_IMPORTS: ReadonlySet<string> = new Set([
 /** The scaffold's own imports — an entry interface may not take one of
  * these names or the entry file conflicts with itself. */
 export const ENTRY_IMPORTS: ReadonlySet<string> = new Set([
+  'Hidden',
   'MaterializedView',
   'ModelEntry',
   'View',
@@ -716,19 +717,55 @@ export function renderImport(rawNames: string[], from: string): string {
 // model name to its scaffolded entry name (naming.ts#entryNames — singular,
 // literal on collision); base interfaces keep the table-literal name.
 
+/** A new table's vector columns, by base model name: the stub declares
+ * each `Hidden` (B241, decided 2026-10-02). A `vector(1536)` is ~6 KB a
+ * row, and 100 rows of one took 20.9 ms to read against 0.6 ms for the
+ * rest of the row — while a list read rarely wants it. Only in the stub: in
+ * the base it could not be undone (an entry can add a tag, never remove
+ * one), and a re-pull would change every existing model's default read. */
+export function hiddenVectors(cache: PullCache): Map<string, string[]> {
+  const found = new Map<string, string[]>();
+  for (const [base, model] of Object.entries(cache.models)) {
+    const props = Object.entries(model.columns)
+      .filter(([, column]) => column.decode === 'vector')
+      .map(([prop]) => prop);
+    if (props.length > 0) found.set(base.slice(0, -'Base'.length), props);
+  }
+  return found;
+}
+
+/** One stub: `{}`, or the `Hidden` re-declarations of its vector columns
+ * through the base's own member type (no carrier import needed). */
+function stubBody(name: string, hidden: Map<string, string[]>): string {
+  const props = hidden.get(name);
+  if (props === undefined) return '{}';
+  return [
+    '{',
+    '  // Out of every default read — a vector is wide and a list rarely',
+    '  // wants it; `select` still reads it. Delete the line to read it.',
+    ...props.map((prop) =>
+      `  ${propertyName(prop)}: Hidden<${name}Base[${stringLiteral(prop)}]>;`
+    ),
+    '}',
+  ].join('\n');
+}
+
 export function renderEntryScaffold(
   models: string[],
   kinds: Map<string, IntrospectedTable['type']>,
   basePath: string,
   importSource: string,
   names: Map<string, string>,
+  hidden: Map<string, string[]>,
 ): string {
   const needsView = models.some((name) => kinds.get(name) === 'view');
   const needsMatView = models.some((name) =>
     kinds.get(name) === 'materializedView'
   );
+  const needsHidden = models.some((name) => hidden.has(name));
   const cosmoImports = [
     'ModelEntry',
+    ...(needsHidden ? ['Hidden'] : []),
     ...(needsMatView ? ['MaterializedView'] : []),
     ...(needsView ? ['View'] : []),
   ].sort();
@@ -742,7 +779,11 @@ export function renderEntryScaffold(
     '',
   ];
   for (const name of models) {
-    parts.push(`export interface ${entry(name)} extends ${name}Base {}\n`);
+    parts.push(
+      `export interface ${entry(name)} extends ${name}Base ${
+        stubBody(name, hidden)
+      }\n`,
+    );
   }
   parts.push('');
   const keys = modelKeys(names);
@@ -789,25 +830,38 @@ function registrationType(
   return `ModelEntry<${entry(name)}>`;
 }
 
-/** Append-only stubs for base interfaces the entry file doesn't reference. */
+/** Append-only stubs for base interfaces the entry file doesn't reference.
+ * `importSource` is where `Hidden` comes from, when a stub needs it and the
+ * entry does not import it yet (`current`). */
 export function renderEntryAppendix(
   missing: string[],
   kinds: Map<string, IntrospectedTable['type']>,
   basePath: string,
   names: Map<string, string>,
+  hidden: Map<string, string[]>,
+  importSource: string,
+  current: string,
 ): string {
   const entry = (name: string) => names.get(name) as string;
   const keys = modelKeys(names);
   const parts = [
     '\n// cosmo pull: scaffold for new tables — register each in `Models`.\n',
   ];
+  if (
+    missing.some((name) => hidden.has(name)) &&
+    !/import\s+type\s*\{[^}]*\bHidden\b[^}]*\}/.test(current)
+  ) {
+    parts.push(renderImport(['Hidden'], importSource));
+  }
   parts.push(renderImport(missing.map((name) => `${name}Base`), basePath));
   for (const name of missing) {
     parts.push(
       `// Models entry: ${propertyName(keys.get(name) as string)}: ${
         registrationType(name, kinds, entry)
       }\n` +
-        `export interface ${entry(name)} extends ${name}Base {}\n`,
+        `export interface ${entry(name)} extends ${name}Base ${
+          stubBody(name, hidden)
+        }\n`,
     );
   }
   return parts.join('');

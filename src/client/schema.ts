@@ -676,9 +676,30 @@ export function relationOf(model: RuntimeModel, prop: string): RelationMeta {
     throw new CosmoError({
       reason: 'invalid-query',
       message: `cosmo: unknown relation ${model.key}.${prop}${
-        near === undefined ? STALE : ` (did you mean '${near}'?)`
+        near !== undefined
+          ? ` (did you mean '${near}'?)`
+          : RELATION_ARGUMENTS.has(prop)
+          // A typo, not a stale artifact (B242): the advice to re-run
+          // `generate` was given for `include: { where: … }`.
+          ? ` — \`${prop}\` belongs one level down, in a relation's own argument: \`include: { <relation>: { ${prop}: … } }\``
+          : STALE
       }`,
     });
   }
   return relation;
 }
+
+/** The keys of one relation's argument (`{ where, select, … }`), which a
+ * slip writes into the include map itself. */
+const RELATION_ARGUMENTS: ReadonlySet<string> = new Set([
+  'where',
+  'select',
+  'include',
+  'omit',
+  'orderBy',
+  'page',
+  'pageSize',
+  'distinct',
+  'withDeleted',
+  'onlyDeleted',
+]);

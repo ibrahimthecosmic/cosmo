@@ -5,6 +5,7 @@
 // `$metrics()` (statement, cache and live counters after known sequences).
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
+import process from 'node:process';
 import postgres from 'postgres';
 import {
   CosmoError,
@@ -139,6 +140,122 @@ test('observability: query hook, toSQL, $metrics', async (t) => {
           assertSame(failed.rows, undefined, 'no rows');
           assert(failed.error instanceof UniqueViolationError, 'mapped class');
           assert(failed.error === caught, 'the very error the caller received');
+        },
+      );
+
+      await t.step(
+        'B239: a label rides the statement as a comment and the event as label',
+        async () => {
+          // 2 and 3: a 1 is a shape class of its own (cache.ts#markerOf).
+          await client.user.findMany({ where: { id: 3 } });
+          const plain = last();
+          assertSame(plain.label, undefined, 'unlabelled');
+          const compiles = client.$metrics().cache?.compiles;
+          await client.user.findMany({ where: { id: 2 }, label: 'users.byId' });
+          const labelled = last();
+          assertSame(labelled.label, 'users.byId', 'the event carries it');
+          assertSame(
+            labelled.sql,
+            `/* users.byId */ ${plain.sql}`,
+            'a leading comment on the same statement',
+          );
+          assertSame(
+            wire[wire.length - 1].text,
+            labelled.sql,
+            'what the server sees',
+          );
+          assertSame(
+            client.$metrics().cache?.compiles,
+            compiles,
+            'the label is not part of the shape',
+          );
+          await client.label.count({ label: 'labels.count' });
+          assert(
+            last().sql.startsWith('/* labels.count */ select count(*)'),
+            `count: ${last().sql}`,
+          );
+          await client.label.create({
+            data: { name: 'labelled' },
+            label: 'labels.create',
+          });
+          assertSame(last().label, 'labels.create', 'a mutation');
+          await client.label.deleteMany({
+            where: { name: 'labelled' },
+            label: 'labels.purge',
+          });
+          assertSame(last().label, 'labels.purge', 'a bulk verb');
+          // The cache-off path labels the tagged fragment.
+          const uncached: Loose = createClient({
+            cache: { statements: false },
+            connection: sql,
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM as Loose,
+            onQuery: (event: QueryEvent) => void events.push(event),
+          });
+          await uncached.user.findMany({ where: { id: 1 }, label: 'nocache' });
+          assert(
+            last().sql.startsWith('/* nocache */ select') &&
+              last().label === 'nocache',
+            `uncached: ${last().sql}`,
+          );
+          await uncached.$disconnect();
+          // It rides in a comment, so nothing that could end one gets in.
+          for (
+            const bad of [
+              '*/ drop table users; --',
+              '',
+              'x'.repeat(129),
+              'tab\t',
+            ]
+          ) {
+            let message = '';
+            try {
+              await client.user.findMany({ label: bad });
+            } catch (error) {
+              message = (error as Error).message;
+            }
+            assert(
+              message.includes(
+                '`label` must be 1–128 printable ASCII characters without `*`',
+              ),
+              `refused ${JSON.stringify(bad)}: ${message}`,
+            );
+          }
+        },
+      );
+
+      await t.step(
+        'B239: a pool cosmo opens names itself cosmo, below the URL and PGAPPNAME',
+        async () => {
+          const nameOf = async (connection: string) => {
+            const named: Loose = createClient({
+              connection,
+              metadata,
+              custom: CUSTOM as Loose,
+            });
+            try {
+              const [row] = await named.$execute`
+                select current_setting('application_name') as name`;
+              return row.name;
+            } finally {
+              await named.$disconnect();
+            }
+          };
+          assertSame(await nameOf(url), 'cosmo', 'the default');
+          assertSame(
+            await nameOf(`${url}?application_name=api-web`),
+            'api-web',
+            'the URL wins',
+          );
+          const before = process.env.PGAPPNAME;
+          process.env.PGAPPNAME = 'from-env';
+          try {
+            assertSame(await nameOf(url), 'from-env', 'PGAPPNAME wins');
+          } finally {
+            if (before === undefined) delete process.env.PGAPPNAME;
+            else process.env.PGAPPNAME = before;
+          }
         },
       );
 
@@ -325,6 +442,15 @@ test('observability: query hook, toSQL, $metrics', async (t) => {
         first.destroy();
         second.destroy();
         assertSame(client.$metrics().live.subscriptions, 0, 'deregistered');
+        // A live query's statements carry the subscription's label (B239).
+        const feed = client.label.findMany({
+          subscribe: true,
+          label: 'labels.feed',
+        });
+        await new Promise((resolve) => feed.on('data', resolve));
+        feed.destroy();
+        const refresh = events.findLast((event) => event.live);
+        assertSame(refresh?.label, 'labels.feed', 'a live refresh');
       });
 
       await client.$disconnect();

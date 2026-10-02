@@ -19,7 +19,7 @@ import { columnOf, type RuntimeModel } from './schema.ts';
 import { type ClientCore, ctxFor, type Op, runStatement } from './execute.ts';
 import type { ReplicaNode } from './replicas.ts';
 import type { Fragment, Sql } from 'postgres';
-import type { Ctx } from './context.ts';
+import { type Ctx, showValue } from './context.ts';
 import { type Compiled, compileThrough } from './cache.ts';
 import { compileGroupByLive, compileLiveAggregate } from './agg.ts';
 import {
@@ -59,6 +59,7 @@ import {
 const READ_VERB: Record<SurfaceKind, string> = {
   findOne: 'findOne',
   list: 'findMany',
+  uncounted: 'findMany',
   cursor: 'findMany',
   count: 'count',
   aggregate: 'aggregate',
@@ -1240,7 +1241,7 @@ abstract class PaginatedLive extends BaseLive {
 }
 
 class ListLive extends PaginatedLive {
-  protected override readonly kind = 'list';
+  protected override readonly kind: 'list' | 'uncounted' = 'list';
 
   protected override get rowSurface(): boolean {
     return true;
@@ -1311,6 +1312,104 @@ class ListLive extends PaginatedLive {
       });
     }
   }
+}
+
+/** The offset surface opened with `subscribe: { count: false }` (B233): page
+ * navigation without a total. No refresh counts — on a large table the
+ * count was the cost left once the window stopped projecting every row —
+ * and `hasNext` reads one row peeked past the page. `last()` has no page to
+ * go to; the type layer leaves it, `count` and `pages` out. */
+class UncountedListLive extends ListLive {
+  protected override readonly kind = 'uncounted';
+  /** The last refresh found a row past the page. */
+  private more = false;
+
+  override get hasNext(): boolean {
+    return this.more;
+  }
+
+  override last(): void {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        'cosmo: last() needs the total, and this PaginatedResult was opened with subscribe: { count: false } — jump(n) to a page, or subscribe with the count',
+    });
+  }
+
+  protected override get reusesCount(): boolean {
+    return false;
+  }
+
+  protected override projectPayload(payload: unknown): unknown {
+    const keep = this.keepSet();
+    if (keep === null) return payload;
+    const result = payload as { data: Rec[] };
+    return { data: result.data.map((row) => projectRow(row, keep)) };
+  }
+
+  protected override compile(
+    query: Rec,
+    mode: CompileMode,
+    sql?: Sql,
+  ): CompiledRefresh {
+    const compiled = this.cached(
+      query,
+      mode,
+      (ctx) => compileLiveList(ctx, this.model, query, false, true),
+      sql,
+    );
+    // The page's rows: the peek row is beyond it.
+    const pageSize = query.pageSize as number | undefined;
+    const pageRows = (rows: Rec[]) =>
+      pageSize === undefined ? rows : rows.slice(0, pageSize);
+    return {
+      statement: compiled.statement,
+      footprint: compiled.footprint,
+      pure: !hasCustoms(compiled.plan),
+      finish: async (raw, copy) => {
+        const row = decodeRow(compiled.plan, raw[0], copy);
+        const all = row.data as Rec[];
+        const rows = pageRows(all);
+        this.more = rows.length < all.length;
+        this.captureKeys(rows);
+        row.data = rows; // resolvers see (and internals strip from) the page
+        await runCustoms(compiled.plan, [row]);
+        return { data: rows };
+      },
+      // The peek row's children never affect the emitted rows
+      // (specs/subscription-membership.md), as on the cursor surface.
+      rows: (raw) => ({
+        plan: compiled.level,
+        rows: pageRows(raw[0].data as Rec[]),
+      }),
+    };
+  }
+}
+
+/** The offset findMany's `subscribe.count`: absent or `true` counts,
+ * `false` opens the uncounted surface. The other live surfaces have no
+ * total to opt out of, so the key there is refused rather than ignored. */
+function uncounted(query: Rec, surface: string | undefined): boolean {
+  const knob = query.subscribe;
+  if (typeof knob !== 'object' || knob === null) return false;
+  const count = (knob as Rec).count;
+  if (count === undefined) return false;
+  if (surface !== undefined) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: subscribe.count is the offset findMany's — a live ${surface} has no total to leave out`,
+    });
+  }
+  if (typeof count !== 'boolean') {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: subscribe.count must be true or false, got ${
+        showValue(count)
+      }`,
+    });
+  }
+  return !count;
 }
 
 class GroupByLive extends PaginatedLive {
@@ -1500,6 +1599,11 @@ export function createSubscription(
   // callback's `tx` opens: its refreshes run outside the callback's mark
   // (B213), or each would be refused as the outer client inside it.
   return outsideCallback(() => {
+    const offset = kind === 'findMany' && query.cursor === undefined;
+    const bare = uncounted(
+      query,
+      offset ? undefined : kind === 'findMany' ? 'cursor findMany' : kind,
+    );
     switch (kind) {
       case 'findOne':
         return new FindOneLive(live, model, query).start();
@@ -1510,8 +1614,9 @@ export function createSubscription(
       case 'groupBy':
         return new GroupByLive(live, model, query).start();
       default:
-        return query.cursor !== undefined
-          ? new CursorLive(live, model, query).start()
+        if (!offset) return new CursorLive(live, model, query).start();
+        return bare
+          ? new UncountedListLive(live, model, query).start()
           : new ListLive(live, model, query).start();
     }
   });

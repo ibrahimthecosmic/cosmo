@@ -163,10 +163,16 @@ its own a deadline: past it, the statement is cancelled exactly as an aborted
 one is (a read at the deadline, a write after the grace) and the query rejects
 with **`QueryTimeoutError`** (`errors.md`), a `CosmoError` carrying `timeoutMs`
 — cosmo's own deadline, not a caller's withdrawal, so not the signal-reason
-contract. A query's own `signal`, or a transaction's, replaces it. It covers
-live refreshes, which take no signal; not `stream: true` walks (a walk is as
-long as its consumer makes it), transaction control statements, or `$refresh` (a
-view takes as long as it takes to build). Off by default.
+contract. It also says which wait it was (B238): `started: false` when the
+statement never reached a backend — it waited the whole deadline for a pool
+connection, or inside a transaction behind an earlier statement on the
+transaction's own — and then `pool` holds the pool's gauges at that moment and
+the message names a starved pool instead of advising a longer timeout. A hung
+transaction on a full pool used to read as a slow query. A query's own `signal`,
+or a transaction's, replaces it. It covers live refreshes, which take no signal;
+not `stream: true` walks (a walk is as long as its consumer makes it),
+transaction control statements, or `$refresh` (a view takes as long as it takes
+to build). Off by default.
 
 What it is for is the half-open connection above: without any signal, a
 statement on one hangs until TCP gives up. A statement under a deadline is

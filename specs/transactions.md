@@ -73,10 +73,14 @@ Row locks inside a transaction (`lock` on `findOne` / `findMany`) are
 - **No `maxWait`, no whole-transaction `timeout`** (Prisma has both). `maxWait`
   is pool-acquire tuning, which belongs to the driver's own pool settings; a
   total-elapsed budget is `signal: AbortSignal.timeout(ms)`, which the platform
-  already spells and which cosmo honors. What cosmo emits instead is Postgres's
-  own pair — `statement_timeout` and `lock_timeout` — because those are server
-  side: they bound a statement that has stopped answering, which no client-side
-  timer can.
+  already spells and which cosmo honors: on abort the callback form rejects with
+  the reason and rolls back at once, whatever the callback is awaiting (B237 —
+  it used to reach only a statement in flight, so a callback awaiting an HTTP
+  call held its transaction and connection past the deadline), and a statement
+  the abandoned callback issues later is refused before dispatch. What cosmo
+  emits instead is Postgres's own pair — `statement_timeout` and `lock_timeout`
+  — because those are server side: they bound a statement that has stopped
+  answering, which no client-side timer can.
 - **No retry on the batch or manual form.** A batch's `QueryPromise`s dispatch
   once by contract (re-adoption is already an error), and a manual transaction's
   statements have left the caller's hands one at a time — there is no callback
@@ -568,7 +572,10 @@ client.$transaction({ retry: true }); // …on the manual form too
 
 - Connection/pool mechanics, advisory locks and `LOCK TABLE` are not modeled
   here. Retry-on-serialization-failure is, as of the B19 revision above.
-- RLS/session context (`$withContext`) is a future spec building on these
-  transaction clients.
+- RLS/session context (`$withContext`) is not planned: it was brainstormed and
+  kept closed (2026-09-27) — policy tables are invisible to live footprints, a
+  per-request setting would split the statement cache, and it costs a
+  transaction per read. `SET LOCAL` through `$execute` inside a transaction
+  remains the spelling.
 - Dispatch (lazy `QueryPromise`, sequential batch execution, savepoint SQL) is
   implemented against our postgres.js fork's transaction events (see CLAUDE.md).

@@ -122,8 +122,51 @@ await geo.place.create({
 });
 ```
 
-Selecting a computed distance (`ST_Distance` as a result value) is a `CustomSql`
-expression, not part of this family — see [Custom columns](custom-columns.md).
+The distance itself, in metres, is a [`CustomSql`](custom-columns.md) column
+selected beside the order, which a GiST index on the column still serves (it
+matches `<->` in `ORDER BY`, so order by `distanceFrom`, not by the custom
+column). A GeoJSON argument of a `pure` expression is bound as its JSON text,
+ready for `ST_GeomFromGeoJSON`:
+
+```ts
+import type { CustomSql } from 'cosmo';
+import { defineCustom } from 'cosmo';
+
+type Point = { type: 'Point'; coordinates: [number, number] };
+
+interface Shop {
+  id: PKey<Auto<Numeric<number>>>;
+  name: string;
+  location: Geography<'Point'>;
+  metres: CustomSql<number, { from: Point }>;
+}
+type ShopModels = { shop: ModelEntry<Shop> };
+
+const shopCustom = {
+  shop: defineCustom<ShopModels>()('shop', {
+    expressions: {
+      metres: {
+        pure: true,
+        sql: (sql, { from }) =>
+          sql`ST_Distance(location, ST_GeomFromGeoJSON(${from})::geography)::float8`,
+      },
+    },
+  }),
+};
+void shopCustom;
+
+declare const shops: Client<ShopModels>;
+const here: Point = { type: 'Point', coordinates: [13.4, 52.5] };
+const closest = await shops.shop.findMany({
+  select: { name: true, metres: { args: { from: here } } },
+  where: { location: { dWithin: { from: here, distance: 2000 } } },
+  orderBy: { location: { distanceFrom: here, dir: 'asc' } },
+  pageSize: 5,
+});
+closest[0].metres satisfies number;
+```
+
+`dWithin` on a geography column is in metres too, and uses the same index.
 
 ## Full-text search: `TsVector`
 
@@ -412,6 +455,26 @@ Besides `filter`, an object accepts `eq`/`neq`/`contains` against the whole
 shape and `keys` (`ScalarListOperators<string>`) against its own key set; an
 array accepts `eq`/`neq`/`contains`/`length` and a `filter` keyed by numeric
 `index` instead of a property name.
+
+A leaf compares only the JSON type it reads as: `condition: { eq: 5 }` matches
+the number `5` (and `5.0`), never the string `"5"`; `true` never matches
+`"true"` or `1`. A row whose key holds another type is simply not a match — it
+does not make the query fail, as a cast would. A missing key reads as SQL
+`NULL`, so a `NOT` around a leaf leaves out rows without the key, as it leaves
+out a `NULL` column.
+
+**Which spelling an index serves.** A GIN index on the column
+(`using gin (settings jsonb_path_ops)`, or the default `jsonb_ops`) serves
+containment, `@>`: `where: { contains: { theme: 'dark' } }`, and an equality on
+a key directly under the column —
+`filter: { key: 'theme', condition: { eq:
+'dark' } }` also compiles to
+`settings @> '{"theme":"dark"}'` beside the typed comparison, outside a `NOT`. A
+range (`gt`, `lte`), a string operator (`startsWith`) or a key two levels down
+reads every row unless an expression index covers it
+(`create index on accounts (((settings ->> 'theme')))` for a text key, matched
+only by a hand-written `$sql` predicate). Over 1M rows a rare value through the
+containment index is 0.03 ms; a sequential scan, 415 ms.
 
 Updates take the whole shape (replacement) or `{ patch: […] }` — an ordered list
 of `{ path, value }` pairs compiled to chained `jsonb_set` calls, where `path`

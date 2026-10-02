@@ -345,7 +345,7 @@ test('wrong input is refused by name', async (t) => {
             assert(caught instanceof CosmoError, `a CosmoError: ${caught}`);
             assert(
               (caught as Error).message.startsWith(
-                'cosmo: the statement binds more than 65,534 values',
+                'cosmo: the statement binds more than 65,533 values',
               ) && (caught as Error).message.includes('`{ in: [...] }`'),
               (caught as Error).message,
             );
@@ -368,7 +368,7 @@ test('wrong input is refused by name', async (t) => {
             assert(raw instanceof CosmoError, `a CosmoError: ${raw}`);
             assert(
               (raw as Error).message.startsWith(
-                'cosmo: the statement binds more than 65,534 values',
+                'cosmo: the statement binds more than 65,533 values',
               ),
               (raw as Error).message,
             );

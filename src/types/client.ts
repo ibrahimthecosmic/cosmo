@@ -36,6 +36,7 @@ import type {
   FindOneQuery,
   GroupByKey,
   GroupByQuery,
+  ListSubscribeKnob,
   Lockable,
   OffsetFindManyQuery,
   RawQuery,
@@ -69,6 +70,7 @@ import type {
   Result,
   RowStream,
   Subscription,
+  UncountedPaginatedResult,
 } from './results.ts';
 
 // A groupBy's `having` re-checked against the query's actual `by` columns
@@ -394,13 +396,21 @@ export type ModelClient<
           & NoInfer<FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>>
           & CursorlessPaging<Q>,
       ): Q['stream'] extends StreamKnob ? RowStream<R>
-        : Q['subscribe'] extends SubscribeKnob ? (
+        // The list knob: `{ count: false }` alone shares no key with the
+        // plain knob's weak `{ throttle? }`, so it would not match that.
+        : Q['subscribe'] extends ListSubscribeKnob ? (
             Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
                 Model,
                 CursorFindManyQuery<Model, Lang, HasI18n>,
                 R,
                 PrimaryKeyWhere<Model>
               >
+              : Q['subscribe'] extends { count: false }
+                ? UncountedPaginatedResult<
+                  OffsetFindManyQuery<Model, Lang, HasI18n>,
+                  R,
+                  PrimaryKeyWhere<Model>
+                >
               : PaginatedResult<
                 OffsetFindManyQuery<Model, Lang, HasI18n>,
                 R,
@@ -1284,8 +1294,8 @@ export type RequireStrictNullChecks = undefined extends string ? {
     'cosmo requires strictNullChecks (or strict) in tsconfig.json': never;
   }
   : unknown;
-// deno-lint-ignore no-explicit-any -- the error above is the one to read; a typed client would add fifty more
 /** @internal */
+// deno-lint-ignore no-explicit-any -- the error above is the one to read; a typed client would add fifty more
 export type IfStrictNullChecks<T> = undefined extends string ? any : T;
 
 // Overload order is load-bearing: function, then array, then the bare-options
@@ -1350,6 +1360,9 @@ export type QueryEvent = {
   /** The model-client method the statement served (`findMany`, `create`,
    * `updateMany`, `$translations`, …). */
   verb: string;
+  /** The query's `label` (B239), which the statement also carries as its
+   * leading `/* label *\/` comment; `undefined` on an unlabelled query. */
+  label: string | undefined;
   /** The statement ran on behalf of a live query (initial run, window
    * refresh, reload, navigation). */
   live: boolean;

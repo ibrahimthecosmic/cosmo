@@ -30,6 +30,7 @@ export const created = () =>
     select: { id: true },
   });
 export const stream = () => client.post.findMany({ stream: true });
+// deno-lint-ignore require-await -- an async callback's emitted type is the point
 export const tx = () => client.$transaction(async (t) => t.post.findMany({}));
 export const translated = () => client.post.findMany({ lang: 'bn' });
 export const updated = () =>

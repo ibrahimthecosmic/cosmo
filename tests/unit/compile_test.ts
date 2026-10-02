@@ -133,6 +133,31 @@ test('read: nulls ordering renders the suffix', () => {
   );
 });
 
+test('read: a NULLS clause on a NOT NULL column is dropped (B240)', () => {
+  // `desc nulls last` over a column with no NULLs orders the same as
+  // `desc`, and only `desc` matches an index on it.
+  assertSql(
+    compileFindMany(ctx(), model('user'), {
+      select: { id: true },
+      orderBy: { createdAt: { dir: 'desc', nulls: 'last' } },
+    }).statement,
+    'select "t0"."id" as "id" from "public"."users" as "t0" order by "t0"."created_at" desc',
+    [],
+    'not null: no clause',
+  );
+  // Through a to-one hop the subquery is NULL when the row is missing,
+  // whatever the column: the clause stays.
+  const hop = compileFindMany(ctx(), model('post'), {
+    select: { id: true },
+    orderBy: { author: { createdAt: { dir: 'asc', nulls: 'first' } } },
+  }).statement;
+  assertEq(
+    render(hop).text.endsWith('asc nulls first'),
+    true,
+    'to-one hop keeps it',
+  );
+});
+
 test('read: to-one relation ordering becomes a correlated subquery', () => {
   assertSql(
     compileFindMany(ctx(), model('post'), {
@@ -301,19 +326,88 @@ test('read: cursor pagination builds the inclusive keyset anchor', () => {
   });
   const anchor =
     '(select "t1"."id" from "public"."users" as "t1" where "t1"."id" = $';
+  // A NOT NULL key compares with a bare operator, which the primary key's
+  // index serves as an index condition (B234).
   assertSql(
     compiled.statement,
     'select "t0"."id" as "id", "t0"."email" as "email", "t0"."name" as "name", "t0"."age" as "age", ' +
       '"t0"."active" as "active", "t0"."role" as "role", "t0"."tags" as "tags", ' +
       '"t0"."profile" as "profile", "t0"."created_at"::text as "createdAt" from "public"."users" as "t0" ' +
-      `where ((("t0"."id" > ${anchor}1 limit 1) or ` +
-      `("t0"."id" is null and ${anchor}2 limit 1) is not null))) or ` +
-      `("t0"."id" is not distinct from ${anchor}3 limit 1))) ` +
-      'order by "t0"."id" asc limit $4',
-    [5, 5, 5, 2],
+      `where "t0"."id" >= ${anchor}1 limit 1) ` +
+      'order by "t0"."id" asc limit $2',
+    [5, 2],
     'forward cursor',
   );
   assertEq(compiled.reversed, false, 'forward is not reversed');
+});
+
+test('read: a cursor order ends in the primary key, and its keyset is sargable (B234)', () => {
+  const where = (orderBy: Rec) => {
+    const text = render(
+      compileFindMany(ctx(), model('user'), {
+        select: { id: true },
+        cursor: { id: 5 },
+        take: 2,
+        orderBy,
+      }).statement,
+    ).text;
+    return text.slice(text.indexOf(' where ') + 7);
+  };
+  // Each key's anchor is one subquery (alias `t<k>`), bound once per use.
+  const at = (column: string, n: number, k = n) =>
+    `(select "t${k}"."${column}" from "public"."users" as "t${k}" where "t${k}"."id" = $${n} limit 1)`;
+  // One direction over NOT NULL keys: a row comparison, the tiebreaker
+  // taking the last key's direction so one index scan serves it.
+  assertEq(
+    where({ createdAt: 'desc' }),
+    `("t0"."created_at", "t0"."id") <= (${at('created_at', 1)}, ${
+      at('id', 2)
+    }) order by "t0"."created_at" desc, "t0"."id" desc limit $3`,
+    'row comparison',
+  );
+  // Mixed directions: the expanded form, led by a sargable bound on the
+  // first key.
+  assertEq(
+    where({ active: 'asc', email: 'desc' }),
+    `("t0"."active" >= ${at('active', 1, 1)} and (("t0"."active" > ${
+      at('active', 2, 1)
+    }) or ("t0"."active" = ${at('active', 3, 1)} and "t0"."email" < ${
+      at('email', 4, 2)
+    }) or ("t0"."active" = ${at('active', 5, 1)} and "t0"."email" = ${
+      at('email', 6, 2)
+    } and "t0"."id" < ${at('id', 7, 3)}) or ("t0"."active" = ${
+      at('active', 8, 1)
+    } and "t0"."email" = ${at('email', 9, 2)} and "t0"."id" = ${
+      at('id', 10, 3)
+    }))) order by "t0"."active" asc, "t0"."email" desc, "t0"."id" desc limit $11`,
+    'mixed directions',
+  );
+  // A nullable lead keeps the null-aware disjunction, with no bound.
+  const nullable = where({ age: 'asc' });
+  assert(
+    nullable.startsWith('((("t0"."age" > ') &&
+      nullable.includes('"t0"."age" is null and') &&
+      nullable.includes('"t0"."age" is not distinct from') &&
+      nullable.endsWith('order by "t0"."age" asc, "t0"."id" asc limit $7'),
+    `nullable lead: ${nullable}`,
+  );
+  // An empty to-one order ends in nothing: the key goes on ascending.
+  const empty = render(
+    compileFindMany(ctx(), model('post'), {
+      select: { id: true },
+      cursor: { id: 5 },
+      take: 2,
+      orderBy: { author: {} },
+    }).statement,
+  ).text;
+  assert(empty.endsWith('order by "t0"."id" asc limit $2'), empty);
+  // The key already in the order is not appended again.
+  assert(
+    where({ id: 'desc', createdAt: 'asc' }).endsWith(
+      'order by "t0"."id" desc, "t0"."created_at" asc limit $7',
+    ),
+    'no second id',
+  );
 });
 
 test('read: a cursor skip counts the anchor only when the query sees it (B112)', () => {
@@ -329,7 +423,7 @@ test('read: a cursor skip counts the anchor only when the query sees it (B112)',
   const offset = text.slice(text.indexOf(' offset '));
   assertEq(
     offset,
-    ' offset ($6 - (not exists(select 1 from "public"."posts" as "t2" where "t2"."id" = $7 and "t2"."deleted_at" is null and "t2"."title" like $8))::int)',
+    ' offset ($4 - (not exists(select 1 from "public"."posts" as "t2" where "t2"."id" = $5 and "t2"."deleted_at" is null and "t2"."title" like $6))::int)',
     'the anchor’s visibility: soft-delete and where',
   );
 });
@@ -347,11 +441,9 @@ test('read: negative take flips the walk and reports reversed', () => {
     'select "t0"."id" as "id", "t0"."email" as "email", "t0"."name" as "name", "t0"."age" as "age", ' +
       '"t0"."active" as "active", "t0"."role" as "role", "t0"."tags" as "tags", ' +
       '"t0"."profile" as "profile", "t0"."created_at"::text as "createdAt" from "public"."users" as "t0" ' +
-      `where ((("t0"."id" < ${anchor}1 limit 1) or ` +
-      `(${anchor}2 limit 1) is null and "t0"."id" is not null))) or ` +
-      `("t0"."id" is not distinct from ${anchor}3 limit 1))) ` +
-      'order by "t0"."id" desc limit $4',
-    [5, 5, 5, 2],
+      `where "t0"."id" <= ${anchor}1 limit 1) ` +
+      'order by "t0"."id" desc limit $2',
+    [5, 2],
     'reversed cursor',
   );
   assertEq(compiled.reversed, true, 'reversed flag');
@@ -571,7 +663,7 @@ test('lock: a read appends the locking clause after its limits, naming the root 
     }).statement,
   ).text;
   assert(
-    cursor.endsWith('order by "t0"."id" asc limit $4 for update of "t0"'),
+    cursor.endsWith('order by "t0"."id" asc limit $2 for update of "t0"'),
     `cursor form: ${cursor}`,
   );
 });

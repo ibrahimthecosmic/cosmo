@@ -456,6 +456,14 @@ test('refusals: omit keys and a misspelt column or relation (B136)', () => {
     'cosmo: unknown relation user.zzzzzz',
     'include, far',
   );
+  // A relation's argument written one level up is a slip, not a stale
+  // artifact (B242).
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('user'), { include: { where: { id: 1 } } }),
+    "cosmo: unknown relation user.where — `where` belongs one level down, in a relation's own argument: `include: { <relation>: { where: … } }`",
+    'include, a misplaced argument',
+  );
 });
 
 // ---------------------- B159: request-shaped cost ----------------------
@@ -482,6 +490,28 @@ test('include nests at most MAX_INCLUDE_DEPTH relations deep (B159)', () => {
     () => read(MAX_INCLUDE_DEPTH + 1),
     `levels deep — ${MAX_INCLUDE_DEPTH} is the most one query includes`,
     'one level past the cap',
+  );
+  // Headed by the query's model, as the path is (B242): a user query whose
+  // chain continues through a post self-relation hits the cap on a post
+  // level, and the message read `cosmo: post:` for a query on user.
+  const metadata: CosmoMetadata = structuredClone(METADATA);
+  (metadata.models.post.relations as Rec).next = {
+    kind: 'hasMany',
+    target: 'post',
+    pairs: [['id', 'id']],
+  };
+  const schema = schemaFor(metadata);
+  let nested: Rec = { next: true };
+  for (let i = 1; i < MAX_INCLUDE_DEPTH; i++) {
+    nested = { next: { include: nested } };
+  }
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx({ schema }), schema.models.user, {
+        include: { posts: { include: nested } },
+      }),
+    'cosmo: user: `include.posts.include.next.',
+    'the root model heads it',
   );
 });
 
@@ -523,7 +553,7 @@ test('a statement past the protocol’s parameter limit is refused while compili
   wide(PARAM_CEILING);
   assertThrowsMessage(
     () => wide(PARAM_CEILING + 1),
-    "binds more than 65,534 values, the Postgres protocol's limit",
+    "binds more than 65,533 values, the Postgres protocol's limit",
     'one value past the ceiling',
   );
 });

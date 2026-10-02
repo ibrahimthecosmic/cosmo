@@ -1,0 +1,323 @@
+// Query plans the twelfth assessment round (2026-10-02) measured at volume,
+// pinned by shape so the pins hold at any row count: each statement is the
+// one cosmo dispatched (captured with `onQuery`), EXPLAINed by the server.
+// A cursor page is an index condition, never a filter over every row before
+// the anchor (B234); a cursor walk over an order with ties visits every row
+// once (B234); a live window runs its include lateral once per page row, not
+// once per matching row (B233); a NULLS clause on a NOT NULL column does not
+// turn an index read into a sort (B240); a JSON key filter compares the type
+// it names and reaches a GIN index (B235).
+import { test } from '../runtime.ts';
+import { rmSync } from 'node:fs';
+import postgres from 'postgres';
+import { createClient, type QueryEvent } from '../../src/mod.ts';
+import {
+  assert,
+  CACHE_OPTIONS,
+  generateFixtureArtifacts,
+  runCli,
+  withDatabase,
+} from './util.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const SCHEMA = `
+create table authors (id serial primary key, name text not null);
+create table posts (
+  id serial primary key,
+  author_id int not null references authors (id),
+  k int not null,
+  n int,
+  created_at timestamptz not null,
+  meta jsonb not null default '{}'
+);
+create index posts_created on posts (created_at, id);
+create index posts_author on posts (author_id);
+insert into authors (name) select 'a' || i from generate_series(1, 50) i;
+insert into posts (author_id, k, n, created_at, meta)
+  select 1 + i % 50, i % 4, case when i % 3 = 0 then null else i % 5 end,
+         '2026-01-01'::timestamptz + (i / 3) * interval '1 minute',
+         jsonb_build_object('lang', case when i % 1000 = 0 then 'xx' else 'en' end)
+  from generate_series(1, 5000) i;
+create index posts_meta on posts using gin (meta jsonb_path_ops);
+-- B235: one key holding every JSON type, in rows of their own.
+insert into posts (author_id, k, created_at, meta) values
+  (50, 0, '2025-01-01', '{"flag": true}'),
+  (50, 0, '2025-01-01', '{"flag": "true"}'),
+  (50, 0, '2025-01-01', '{"flag": 1}'),
+  (50, 0, '2025-01-01', '{"flag": "maybe"}'),
+  (50, 0, '2025-01-01', '{"flag": false}'),
+  (50, 0, '2025-01-01', '{"num": 5}'),
+  (50, 0, '2025-01-01', '{"num": "5"}'),
+  (50, 0, '2025-01-01', '{"num": "five"}');
+analyze;
+`;
+
+const entry = (importSource: string) => `
+import type { ModelEntry } from '${importSource}';
+import type { AuthorsBase, PostsBase } from './models.base.ts';
+export interface Author extends AuthorsBase {}
+export interface Post extends PostsBase {}
+export type Models = { author: ModelEntry<Author>; post: ModelEntry<Post> };
+`;
+
+interface PlanNode {
+  'Node Type': string;
+  'Relation Name'?: string;
+  'Index Cond'?: string;
+  'Rows Removed by Filter'?: number;
+  'Actual Loops'?: number;
+  Plans?: PlanNode[];
+}
+
+function nodes(plan: PlanNode, out: PlanNode[] = []): PlanNode[] {
+  out.push(plan);
+  for (const child of plan.Plans ?? []) nodes(child, out);
+  return out;
+}
+
+test('query plans at volume, by shape (B233, B234, B235, B240)', async (t) => {
+  await withDatabase('plans', SCHEMA, async (url) => {
+    const { dir, metadata, metadataPath } = await generateFixtureArtifacts(
+      url,
+      entry,
+    );
+    const admin = postgres(url, { prepare: false, onnotice: () => {} });
+    let last: QueryEvent | undefined;
+    const client: Loose = createClient({
+      cache: CACHE_OPTIONS,
+      connection: url,
+      metadata,
+      subscribe: { throttle: 30 },
+      onQuery: (event: QueryEvent) => {
+        last = event;
+      },
+    } as never);
+    /** The plan of the statement `run` dispatched last. */
+    const planOf = async (run: () => Promise<unknown>) => {
+      await run();
+      const { sql, params } = last!;
+      const [row] = await admin.unsafe(
+        `explain (analyze, format json) ${sql}`,
+        params as never[],
+      );
+      return nodes((row['QUERY PLAN'] as { Plan: PlanNode }[])[0].Plan);
+    };
+    try {
+      const setup = await runCli([
+        'subscription-setup',
+        '--url',
+        url,
+        '--publication',
+        'cosmo',
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
+
+      await t.step('B234: a cursor page is an index condition', async () => {
+        for (
+          const [label, orderBy, column] of [
+            ['by id', { id: 'asc' }, 'id'],
+            ['by createdAt desc', { createdAt: 'desc' }, 'created_at'],
+          ] as const
+        ) {
+          for (const take of [10, -10]) {
+            const plan = await planOf(() =>
+              client.post.findMany({
+                cursor: { id: 2500 },
+                take,
+                skip: 1,
+                orderBy,
+                select: { id: true },
+              })
+            );
+            // The walk's own scan bounds the key (the anchor subquery's
+            // scans are `id = …`).
+            const scan = plan.find((node) =>
+              node['Relation Name'] === 'posts' &&
+              (node['Index Cond'] ?? '').includes(column) &&
+              /[<>]/.test(node['Index Cond'] ?? '')
+            );
+            assert(
+              scan !== undefined,
+              `${label}, take ${take}: no index condition on ${column}: ${
+                JSON.stringify(plan.map((node) => node['Node Type']))
+              }`,
+            );
+            const removed = Math.max(
+              0,
+              ...plan.map((node) => node['Rows Removed by Filter'] ?? 0),
+            );
+            assert(
+              removed <= 2,
+              `${label}, take ${take}: ${removed} rows filtered out — the walk read from the start`,
+            );
+          }
+        }
+      });
+
+      await t.step(
+        'B234: a cursor walk over ties visits every row once',
+        async () => {
+          const where = { authorId: 7 };
+          const total = await client.post.count({ where });
+          for (
+            const orderBy of [
+              { k: 'asc' },
+              { k: 'desc' },
+              { n: 'asc' },
+              { n: { dir: 'desc', nulls: 'last' } },
+              { k: 'asc', n: 'desc' },
+            ] as Loose[]
+          ) {
+            // The first page spells the walk's order: the caller's keys,
+            // then the primary key in the last key's direction.
+            const lastKey = Object.values(orderBy).at(-1) as Loose;
+            const dir = typeof lastKey === 'string' ? lastKey : lastKey.dir;
+            let page: Loose[] = await client.post.findMany({
+              where,
+              orderBy: { ...orderBy, id: dir },
+              pageSize: 7,
+              select: { id: true },
+            });
+            const seen: number[] = [];
+            for (let pages = 0; page.length > 0; pages++) {
+              assert(pages < 100, `${JSON.stringify(orderBy)}: never ended`);
+              seen.push(...page.map((row) => row.id));
+              page = await client.post.findMany({
+                where,
+                cursor: { id: page[page.length - 1].id },
+                take: 7,
+                skip: 1,
+                orderBy,
+                select: { id: true },
+              });
+            }
+            assert(
+              seen.length === total && new Set(seen).size === total,
+              `${JSON.stringify(orderBy)}: visited ${seen.length}, ${
+                new Set(seen).size
+              } distinct, of ${total}`,
+            );
+          }
+        },
+      );
+
+      await t.step(
+        'B240: nulls on a NOT NULL column keeps the index',
+        async () => {
+          const plan = await planOf(() =>
+            client.post.findMany({
+              orderBy: { createdAt: { dir: 'desc', nulls: 'last' } },
+              pageSize: 5,
+              select: { id: true },
+            })
+          );
+          assert(
+            !plan.some((node) => node['Node Type'].includes('Sort')),
+            `sorted: ${JSON.stringify(plan.map((node) => node['Node Type']))}`,
+          );
+        },
+      );
+
+      await t.step(
+        'B235: a JSON key filter compares one type, never throws, and uses the index',
+        async () => {
+          const ids = async (where: Loose) =>
+            (await client.post.findMany({
+              where: { authorId: 50, meta: where },
+              select: { meta: true },
+              orderBy: { id: 'asc' },
+            })).map((row: Loose) => JSON.stringify(row.meta));
+          const key = (k: string, condition: unknown) => ({
+            where: { filter: { key: k, condition } },
+          });
+          // `"maybe"` and `"five"` were `22P02` for every such query.
+          assert(
+            (await ids(key('flag', true))).join() === '{"flag":true}',
+            'true matches the boolean alone, not "true" or 1',
+          );
+          assert(
+            (await ids(key('num', { eq: 5 }))).join() === '{"num":5}',
+            '5 matches the number alone, not "5"',
+          );
+          assert(
+            (await ids(key('num', { gt: 1 }))).join() === '{"num":5}',
+            'a bound reads the numbers alone, and "five" does not throw',
+          );
+          assert(
+            (await ids(key('num', { eq: '5' }))).join() === '{"num":"5"}',
+            "'5' matches the string alone",
+          );
+          // Three-valued, as before: the leaf is NULL where the key is
+          // missing or holds another type, and a NOT excludes those rows.
+          assert(
+            (await ids({ NOT: key('flag', true) })).join() ===
+              '{"flag":false}',
+            'NOT keeps the rows the leaf is false for',
+          );
+          const plan = await planOf(() =>
+            client.post.findMany({
+              where: { meta: key('lang', { eq: 'xx' }) },
+              select: { id: true },
+            })
+          );
+          assert(
+            plan.some((node) =>
+              node['Node Type'] === 'Bitmap Index Scan' &&
+              (node as Loose)['Index Name'] === 'posts_meta'
+            ),
+            `no GIN scan: ${
+              JSON.stringify(plan.map((node) => node['Node Type']))
+            }`,
+          );
+        },
+      );
+
+      await t.step(
+        'B233: a live window projects its page, not the table',
+        async () => {
+          const sub = client.post.findMany({
+            include: { Author: true },
+            orderBy: { k: 'asc' },
+            pageSize: 5,
+            subscribe: true,
+          });
+          try {
+            await new Promise<void>((resolve, reject) => {
+              sub.on('data', () => resolve());
+              sub.on('error', reject);
+            });
+            assert(last!.live, 'the live statement was the last one');
+            const { sql, params } = last!;
+            const [row] = await admin.unsafe(
+              `explain (analyze, format json) ${sql}`,
+              params as never[],
+            );
+            const plan = nodes(
+              (row['QUERY PLAN'] as { Plan: PlanNode }[])[0].Plan,
+            );
+            const authors = plan.filter((node) =>
+              node['Relation Name'] === 'authors'
+            );
+            assert(authors.length > 0, 'the include reads authors');
+            for (const node of authors) {
+              assert(
+                (node['Actual Loops'] ?? 1) <= 5,
+                `the include ran ${node['Actual Loops']} times for a page of 5`,
+              );
+            }
+          } finally {
+            sub.destroy();
+          }
+        },
+      );
+    } finally {
+      await client.$disconnect();
+      await admin.end();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -74,6 +74,10 @@ export interface Ctx {
    * to same-statement table reads, so every table the chain wrote is
    * re-routed to a snapshot ∪ CTE-delta subquery, keyed `schema.table`. */
   tableOverrides?: Map<string, Fragment>;
+  /** How many `NOT`s enclose the predicate compiling now (`underNot`): a
+   * rewrite that is equivalent only in two-valued logic — FALSE where the
+   * plain predicate is NULL — holds outside every negation alone (B235). */
+  negated?: number;
 }
 
 export interface Scope {
@@ -230,7 +234,7 @@ function countParam(ctx: Ctx): void {
   throw new CosmoError({
     reason: 'limit',
     message:
-      `cosmo: the statement binds more than 65,534 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array (refused while compiling)`,
+      `cosmo: the statement binds more than 65,533 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array (refused while compiling)`,
   });
 }
 
@@ -805,6 +809,16 @@ export function foldLogic(
 export function conjunction(ctx: Ctx, terms: readonly Term[]): Term {
   if (terms.includes(FALSE)) return FALSE;
   return allOf(ctx, terms.filter((term) => term !== undefined) as Fragment[]);
+}
+
+/** Compile `body` as the operand of a negation (`Ctx.negated`). */
+export function underNot<T>(ctx: Ctx, body: () => T): T {
+  ctx.negated = (ctx.negated ?? 0) + 1;
+  try {
+    return body();
+  } finally {
+    ctx.negated--;
+  }
 }
 
 /** `NOT` over a block: TRUE and FALSE swap, a fragment is negated. */

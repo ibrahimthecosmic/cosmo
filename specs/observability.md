@@ -65,6 +65,7 @@ const client = createClient<Models>({
 | ------------ | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `model`      | `string`              | Model key (`user`).                                                                                                                                                                                                    |
 | `verb`       | `string`              | `findOne`, `findMany`, `count`, `aggregate`, `groupBy`, `create`, `update`, `upsert`, `delete`, `restore`, `createMany`, `updateMany`, `deleteMany`, `restoreMany`, `$translations`, `$deleteTranslation`, `$refresh`. |
+| `label`      | `string \| undefined` | The query's `label` ("Tracing a statement" below); `undefined` on an unlabelled query.                                                                                                                                 |
 | `live`       | `boolean`             | The statement was a live-query refresh (initial run, window refresh, reload, navigation).                                                                                                                              |
 | `sql`        | `string`              | Statement text as dispatched (`$n` parameters).                                                                                                                                                                        |
 | `params`     | `readonly unknown[]`  | Parameter values in `$n` order, unwrapped from the driver's typed-parameter wrappers.                                                                                                                                  |
@@ -83,6 +84,29 @@ swallow.
 
 Verb names are the model-client method names; live refreshes carry the surface's
 read verb (`findMany` for list and cursor surfaces) with `live: true`.
+
+### Tracing a statement (B239, decided 2026-10-02)
+
+A slow statement found in `pg_stat_activity` named no code: every cosmo session
+read `application_name = postgres.js`, and two call sites of one shape sent the
+same text. Two additions:
+
+- **`application_name`** defaults to `cosmo` on every pool cosmo opens from a
+  URL (primary and replicas). The URL's `?application_name=` and `PGAPPNAME`
+  win; a caller's `postgres()` instance keeps its own.
+- **`label`**, a per-call option on every verb (typed beside `signal`,
+  `Cancellable`), rides the statement as a leading `/* label */` comment and the
+  event as `label`. It is added at dispatch (`cache.ts#compileThrough` and the
+  cache's `dispatch`), so it is not part of the shape key: labelled and
+  unlabelled calls of one shape share an entry, and each label is its own
+  statement text to the driver's prepared-statement cache. Intake refuses any
+  label that is not 1–128 printable ASCII characters without `*`, so nothing
+  inside it ends the comment. A live query's refreshes carry its subscription's
+  label; a share group's members are keyed on it, so the leader's label is every
+  member's.
+
+`docs/observability.md` "Tracing a statement to its code" carries the EXPLAIN
+recipe over an event's `sql` and `params`.
 
 ### `toSQL()`
 

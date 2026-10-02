@@ -43,12 +43,23 @@ import type {
 export type I18nLang<Lang extends string, HasI18n extends boolean> =
   HasI18n extends true ? { lang?: Lang } : { lang?: never };
 
+// The per-call options every verb takes beside its query, neither of which
+// is part of a statement's shape (the cache key walk skips both).
 // Cancellation (specs/cancellation.md): an aborted signal keeps the statement
 // off the wire; an abort in flight cancels it through the driver and the query
-// rejects with the signal's own `reason`. A per-call value, never part of a
-// statement's shape — the cache key walk skips it.
+// rejects with the signal's own `reason`. `label`: `QueryLabel`.
 /** @internal */
-export type Cancellable = { signal?: AbortSignal };
+export type Cancellable = { signal?: AbortSignal; label?: QueryLabel };
+
+// A call-site label (specs/observability.md "Tracing a statement", B239):
+// the statement carries it as a leading `/* label */` comment — what
+// `pg_stat_activity`, `pg_stat_statements` and the slow-query log show — and
+// the `onQuery` event as `label`. Static per call site, not per request:
+// each label is its own statement text, prepared on its own. 1–128
+// printable ASCII characters, no `*` (it would end the comment); the runtime
+// refuses any other. Not part of the statement cache's shape key.
+/** @internal */
+export type QueryLabel = string;
 
 /** @internal */
 export type QueryCommon<
@@ -62,6 +73,12 @@ export type QueryCommon<
 // throttle window (milliseconds) per subscription.
 /** @internal */
 export type SubscribeKnob = true | { throttle?: number };
+
+// The offset findMany's knob adds `count: false` (B233): the live surface
+// without its total — no refresh counts, and `count`/`pages`/`last()` are
+// typed away. Only the literal: the result type follows it.
+/** @internal */
+export type ListSubscribeKnob = true | { throttle?: number; count?: false };
 
 // The streaming knob (specs/streaming-reads.md): `true` walks the result
 // through a server-side cursor in chunks of the default size; the object form
@@ -175,6 +192,7 @@ type OffsetPaging<
   pageSize?: number;
   distinct?: DistinctKey<Model>[];
   cursor?: never;
+  subscribe?: ListSubscribeKnob;
 };
 
 export type CursorFindManyQuery<
@@ -295,6 +313,7 @@ type AggregateFields<Model> = {
   pageSize?: number;
   subscribe?: SubscribeKnob;
   signal?: AbortSignal;
+  label?: QueryLabel;
 };
 
 export type AggregateQuery<

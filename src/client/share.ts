@@ -17,6 +17,7 @@ type Rec = Record<string, unknown>;
 export type SurfaceKind =
   | 'findOne'
   | 'list'
+  | 'uncounted'
   | 'cursor'
   | 'count'
   | 'aggregate'

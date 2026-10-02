@@ -24,7 +24,12 @@ import {
   withDatabase,
 } from './util.ts';
 import { checksum } from '../../src/cli/migrate/split.ts';
-import { migrateNew } from '../../src/cli/migrate/mod.ts';
+import {
+  applyMigrations,
+  LOCK_ATTEMPTS,
+  migrateNew,
+  MigrationError,
+} from '../../src/cli/migrate/mod.ts';
 import { resolveLedger } from '../../src/cli/migrate/ledger.ts';
 
 const LEDGER = 'cosmo_migrations';
@@ -795,6 +800,14 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
             'migrations.table',
           ],
           [{ ...config, migrations: { table: 7 } }, 'migrations.table'],
+          [
+            { ...config, migrations: { lockTimeout: -1 } },
+            'migrations.lockTimeout',
+          ],
+          [
+            { ...config, migrations: { lockTimeout: '5s' } },
+            'migrations.lockTimeout',
+          ],
         ] as [unknown, string][]
       ) {
         writeConfig(bad);
@@ -1490,4 +1503,211 @@ CREATE TABLE sq_c (id int);
     );
     rmSync(dir, { recursive: true });
   });
+
+  await withDatabase(
+    'migrate_locks',
+    'CREATE TABLE posts (id int); INSERT INTO posts VALUES (1);',
+    async (url) => {
+      const dir = makeProjectDir();
+      const migrations = join(dir, 'migrations');
+      mkdirSync(migrations, { recursive: true });
+      const write = (name: string, text: string): void =>
+        writeFileSync(join(migrations, name), text);
+      const admin = postgres(url, { prepare: false, max: 2 });
+      /** A session that has read `posts` inside a transaction, as a report
+       * query has: an ALTER waits for its ACCESS EXCLUSIVE lock behind it.
+       * Resolves once it holds the lock; `release()` commits. */
+      const holdPosts = async () => {
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => (release = resolve));
+        let held!: () => void;
+        const holding = new Promise<void>((resolve) => (held = resolve));
+        const done = admin.begin(async (tx) => {
+          await tx`select * from posts`;
+          held();
+          await released;
+        });
+        await holding;
+        return { release: async () => (release(), await done) };
+      };
+      const lines: string[] = [];
+      const apply = (lockTimeout?: number) =>
+        applyMigrations({
+          url,
+          dir: migrations,
+          table: LEDGER,
+          log: (line) => void lines.push(line),
+          warn: (line) => void lines.push(line),
+          dryRun: false,
+          repair: false,
+          allowOutOfOrder: false,
+          lockTimeout,
+          lockBackoff: () => 100,
+        });
+      const failure = async (run: () => Promise<unknown>) => {
+        try {
+          await run();
+        } catch (error) {
+          return error as MigrationError;
+        }
+        throw new Error('expected a MigrationError');
+      };
+
+      await t.step(
+        'B236: a lock wait is bounded, retried, and names who holds the lock',
+        async () => {
+          const holder = await holdPosts();
+          write(
+            '20260201000000_flag.sql',
+            'ALTER TABLE posts ADD COLUMN flag int;',
+          );
+          lines.length = 0;
+          // Released after the first attempt's 300 ms and its backoff.
+          const releasing = new Promise((resolve) => setTimeout(resolve, 500))
+            .then(() => holder.release());
+          const result = await apply(300);
+          await releasing;
+          assert(
+            result.applied.map((file) => file.name).join() ===
+              '20260201000000_flag.sql',
+            'applied once the lock was free',
+          );
+          assertContains(
+            lines.join('\n'),
+            '20260201000000_flag.sql statement 1 is waiting for a lock held by pid ',
+          );
+          assertContains(
+            lines.join('\n'),
+            'idle in transaction, transaction open ',
+          );
+          assertContains(
+            lines.join('\n'),
+            'a lock wait passed lock_timeout (300 ms) — rolled back; retrying in 100 ms (attempt 2 of 5)',
+          );
+        },
+      );
+
+      await t.step(
+        'B236: past the last attempt it fails, and says what to do',
+        async () => {
+          const holder = await holdPosts();
+          write(
+            '20260201000100_more.sql',
+            'ALTER TABLE posts ADD COLUMN more int;',
+          );
+          lines.length = 0;
+          const error = await failure(() => apply(200));
+          await holder.release();
+          assert(error instanceof MigrationError, `the class (${error})`);
+          assertContains(
+            error.message,
+            `tried ${LOCK_ATTEMPTS} times, each waiting lock_timeout (200 ms); the lock was held by pid `,
+          );
+          assertContains(
+            error.message,
+            'raise migrations.lockTimeout, or put `-- cosmo: lock-timeout 0` in the file',
+          );
+          assert(
+            error.file === '20260201000100_more.sql' && error.statement === 1,
+            'the file and statement',
+          );
+          assert(
+            lines.filter((line) => line.includes('retrying in')).length ===
+              LOCK_ATTEMPTS - 1,
+            'retried in between',
+          );
+          // It stays pending: the next run applies it.
+          const result = await apply(200);
+          assert(result.applied.length === 1, 'applied once free');
+        },
+      );
+
+      await t.step(
+        'B236: a no-transaction file takes the timeout without the retry',
+        async () => {
+          const holder = await holdPosts();
+          write(
+            '20260201000200_free.sql',
+            '-- cosmo: no-transaction\n-- cosmo: lock-timeout 1\nALTER TABLE posts ADD COLUMN free int;',
+          );
+          lines.length = 0;
+          const error = await failure(() => apply());
+          await holder.release();
+          assertContains(
+            error.message,
+            'tried once (a no-transaction file is not retried), each waiting lock_timeout (1 ms) — end that session',
+          );
+          assert(!lines.some((line) => line.includes('retrying')), 'no retry');
+          await apply();
+        },
+      );
+
+      await t.step(
+        'B236: `lock-timeout 0` waits as long as it takes, reporting the blocker once',
+        async () => {
+          const holder = await holdPosts();
+          write(
+            '20260201000300_wait.sql',
+            '-- cosmo: lock-timeout 0\nALTER TABLE posts ADD COLUMN wait int;',
+          );
+          lines.length = 0;
+          const releasing = new Promise((resolve) => setTimeout(resolve, 2300))
+            .then(() => holder.release());
+          const result = await apply(50);
+          await releasing;
+          assert(result.applied.length === 1, 'applied after the wait');
+          assert(
+            lines.filter((line) => line.includes('is waiting for a lock'))
+              .length ===
+              1,
+            `reported once, though asked twice: ${lines.join(' | ')}`,
+          );
+        },
+      );
+
+      await t.step(
+        'B236: a slow statement that waits on no lock reports nothing',
+        async () => {
+          write('20260201000400_slow.sql', 'SELECT pg_sleep(0.4);');
+          lines.length = 0;
+          await apply(300);
+          assert(
+            !lines.some((line) => line.includes('waiting for a lock')),
+            lines.join(' | '),
+          );
+        },
+      );
+
+      await t.step(
+        'B236: migrations.lockTimeout reaches the CLI run',
+        async () => {
+          writeFileSync(
+            join(dir, 'cosmo.json'),
+            JSON.stringify({
+              migrations: { dir: 'migrations', lockTimeout: 150 },
+            }),
+          );
+          const holder = await holdPosts();
+          write(
+            '20260201000500_cli.sql',
+            '-- cosmo: no-transaction\nALTER TABLE posts ADD COLUMN cli int;',
+          );
+          const result = await runCli([
+            'migrate',
+            '--url',
+            url,
+            '--config',
+            join(dir, 'cosmo.json'),
+            '--no-pull',
+          ]);
+          await holder.release();
+          assert(result.code === 4, `exit 4 (${result.code}): ${result.err}`);
+          assertContains(result.err, 'each waiting lock_timeout (150 ms)');
+        },
+      );
+
+      await admin.end();
+      rmSync(dir, { recursive: true });
+    },
+  );
 });

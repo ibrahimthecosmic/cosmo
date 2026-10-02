@@ -37,6 +37,10 @@ export interface MigrateOptions extends MigrationOptions {
   dryRun?: boolean;
   /** Apply pending files that sort before an applied one. */
   allowOutOfOrder?: boolean;
+  /** Each statement's `lock_timeout`, milliseconds (default 5000; `0` waits
+   * as long as it takes). A transactional file that trips it is retried, up
+   * to five attempts; a file's `-- cosmo: lock-timeout` wins. */
+  lockTimeout?: number;
   /** The lines `cosmo migrate` prints, one per call. Silent by default. */
   log?: (line: string) => void;
 }
@@ -125,6 +129,16 @@ function connection(
  * `cause`, its file rolled back. */
 export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
   const target = connection(options, 'migrate');
+  const { lockTimeout } = options;
+  if (
+    lockTimeout !== undefined &&
+    (!Number.isSafeInteger(lockTimeout) || lockTimeout < 0)
+  ) {
+    throw new MigrationError({
+      message:
+        'cosmo migrate: `lockTimeout` must be a whole number of milliseconds (0 waits as long as it takes)',
+    });
+  }
   const log = options.log ?? (() => {});
   const result = await applyMigrations({
     ...target,
@@ -133,6 +147,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
     dryRun: options.dryRun === true,
     repair: false,
     allowOutOfOrder: options.allowOutOfOrder === true,
+    lockTimeout,
   });
   return {
     applied: result.applied,

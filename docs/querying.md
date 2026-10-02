@@ -335,9 +335,13 @@ to `null` (`_sum` included — that is Postgres's answer, not `0`).
 
 `orderBy` is one object; key order is sort order — there is no array form.
 Sorting through a to-one relation nests the same way filtering does; a list
-relation sorts by `_count` or one of the four aggregate blocks. An empty
-relation's aggregate is `NULL`, which Postgres's `desc` puts **first** by
-default — `nulls: 'last'` is usually what you want:
+relation sorts by `_count` or one of the four aggregate blocks. A nullable
+column, a to-one hop with no row and an empty relation's aggregate are `NULL`,
+which Postgres's `desc` puts **first** by default — `nulls: 'last'` is usually
+what you want there. On a `NOT NULL` column the clause would change nothing, so
+cosmo leaves it out of the statement: Postgres matches an index on the NULLS
+placement too, and `desc nulls last` over a `NOT NULL` column would sort the
+table where `desc` reads the index.
 
 ```ts
 await client.post.findMany({
@@ -392,6 +396,29 @@ client.post.findMany({
 });
 ```
 
+The walk orders by your keys and then by the primary key, in the direction of
+your last key: `orderBy: { createdAt: 'desc' }` walks `createdAt desc, id desc`,
+so rows that tie on `createdAt` neither repeat nor vanish between pages. A first
+page read without a cursor orders by exactly what it spells, so spell the same
+order there:
+
+```ts
+const first = await client.post.findMany({
+  orderBy: { createdAt: 'desc', id: 'desc' },
+  pageSize: 20,
+});
+const next = await client.post.findMany({
+  cursor: { id: first[first.length - 1].id },
+  take: 20,
+  skip: 1,
+  orderBy: { createdAt: 'desc' }, // the walk appends `id: 'desc'` itself
+});
+```
+
+A cursor page costs the same at any depth when an index covers the walk's order
+(`(created_at, id)` here): the keyset is a row comparison on the order's columns
+when they are `NOT NULL` and share one direction.
+
 `distinct` (an array of scalar columns, `DISTINCT ON`-style) is available in
 both modes.
 
@@ -415,6 +442,26 @@ page.pages; // total pages, from `count`
 page.hasNext;
 page.next(); // also: prev(), first(), last(), jump(n)
 page.destroy();
+```
+
+The total is a `count(*)` over the query's `where`, and a refresh that an insert
+or a delete caused re-counts — around 100 ms a refresh over a million rows. A
+feed that needs no page count opts out with `count: false`: no refresh counts,
+`data` carries no `count`, and `count`, `pages` and `last()` are typed away.
+`hasNext` still works, from one row read past the page:
+
+```ts
+const uncountedFeed = client.post.findMany({
+  orderBy: { createdAt: 'desc' },
+  pageSize: 20,
+  subscribe: { count: false },
+});
+uncountedFeed.on('data', ({ data }) => {/* … */});
+uncountedFeed.hasNext;
+uncountedFeed.next();
+// @ts-expect-error no total, so no last page
+uncountedFeed.last();
+uncountedFeed.destroy();
 ```
 
 Cursor mode returns a `CursorPaginatedResult` instead — no `count`/`pages`

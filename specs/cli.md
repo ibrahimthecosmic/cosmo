@@ -266,6 +266,16 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
   literal name (`post` + `posts`) or two models share a singular, those stubs
   keep the literal name. A wrong guess is a stub the user renames once — the
   entry file is theirs.
+- **A new table's vector columns are stubbed `Hidden`** (B241, decided
+  2026-10-02): `embedding: Hidden<PlacesBase['embedding']>;` under a one-line
+  comment saying why, so a list read does not carry ~6 KB a row (100 rows of
+  `vector(1536)`: 20.9 ms against 0.6 ms without). In the stub, never the base:
+  an entry can add a tag but not remove one (TS2430), and a re-pull would change
+  every existing model's default read. The indexed-access spelling needs only
+  `Hidden` imported, which an appendix adds when the entry lacks it. A vector
+  column a migration adds to a table already modelled, which no stub covers, is
+  named by a `pull` warning with the same spelling, unless an entry interface
+  over the base declares the column already.
 - Overriding a base member (e.g. narrowing a `Json` column's shape, wrapping a
   column in `DeletedAt`) uses TS's own rule: the extending interface may
   redeclare a property with a compatible type. Incompatible overrides fail

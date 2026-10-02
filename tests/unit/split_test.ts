@@ -186,10 +186,28 @@ test('parseDirectives: leading comment block only', () => {
   const unknown = attempt('-- cosmo: fast\nselect 1;');
   assertEq(
     unknown.message,
-    'unknown directive `-- cosmo: fast` (the directives are `no-transaction` and `squashes <first> .. <last>`)',
+    'unknown directive `-- cosmo: fast` (the directives are `no-transaction`, `squashes <first> .. <last>` and `lock-timeout <ms>`)',
     'unknown directive message',
   );
   assertEq(unknown.line, 1, 'unknown directive line');
+  // B236: a file's own lock_timeout, in milliseconds.
+  assertEq(
+    parseDirectives('-- cosmo: lock-timeout 30000\nselect 1;'),
+    { noTransaction: false, lockTimeout: 30000 },
+    'lock-timeout',
+  );
+  assertEq(
+    parseDirectives('-- cosmo: lock-timeout 0\nselect 1;').lockTimeout,
+    0,
+    'zero waits as long as it takes',
+  );
+  for (const bad of ['5s', '-1', '1.5', '99999999999999999999']) {
+    assertEq(
+      attempt(`-- cosmo: lock-timeout ${bad}\nselect 1;`).message,
+      `\`-- cosmo: lock-timeout\` takes milliseconds, a whole number (0 waits as long as it takes), got ${bad}`,
+      `refused ${bad}`,
+    );
+  }
   const late = attempt('select 1;\n-- cosmo: no-transaction\nselect 2;');
   assertEq(
     late.message,

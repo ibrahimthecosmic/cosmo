@@ -205,6 +205,7 @@ TstzRange
 TsVector
 TsVectorOperators
 TsWeight
+UncountedPaginatedResult
 Unique
 UniqueWhere
 Unwrap
@@ -301,6 +302,7 @@ JsonTag
 JsonUpdate
 KeyNotOfType
 KeyOfType
+ListSubscribeKnob
 ListUpdateRefs
 Lockable
 LockKnob
@@ -326,6 +328,7 @@ PKeyTag
 PrimaryKeyWhere
 PrunedWhere
 QueryCommon
+QueryLabel
 RangeElement
 RangeFilterElement
 RangeFlavor
@@ -446,8 +449,9 @@ kind of value) stays refused.
 The commands, their flags and positionals, `cosmo --version`, the `cosmo.json`
 keys (`url`, `models.base`, `models.entry`, `metadata`, `classes`, `seed`,
 `publication`, `subscription.tenantKey`, `import`, `pull.exclude`,
-`migrations.dir`, `migrations.table`, the `relay` block), and the exit codes,
-which scripts branch on ([specs/cli.md "Exit codes"](../specs/cli.md)):
+`migrations.dir`, `migrations.table`, `migrations.lockTimeout`, the `relay`
+block), and the exit codes, which scripts branch on
+([specs/cli.md "Exit codes"](../specs/cli.md)):
 
 | Code | Meaning                                                          |
 | ---- | ---------------------------------------------------------------- |
@@ -489,7 +493,7 @@ A window narrows only in a major release, and widens in any.
 
 - **Message text**: errors, warnings, CLI output. Read an error's class, its
   fields and `reason`, never its message.
-- **SQL text**, and so `toSQL()`'s output and the `onQuery` event's `text`: the
+- **SQL text**, and so `toSQL()`'s output and the `onQuery` event's `sql`: the
   statements cosmo compiles change as the compiler improves. What a query
   returns is covered; how it asks is not.
 - **`$metrics()` additions**: a new key may appear in any release. Existing keys

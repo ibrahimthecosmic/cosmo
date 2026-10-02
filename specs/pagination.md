@@ -187,10 +187,20 @@ client.user.upsert({ where: {}, update: {}, create: /* … */ }); // now rejecte
   `offset ($skip - (not exists(<anchor row under the query's where and
   soft-delete>))::int)`.
 - **Negative `take`** reverses walk direction. `take: 0` is type-legal but
-  meaningless; runtime should reject it.
+  meaningless; the runtime refuses it ("cursor `take` must be a non-zero
+  integer").
 - **Non-unique `orderBy`**: types require _an_ `orderBy` but can't prove it's a
-  total order — ties can still skip/duplicate rows; recommend appending the PK
-  as a tiebreaker.
+  total order, so the cursor mode makes it one (B234): every primary-key column
+  the caller did not order by is appended as the final key, in the direction of
+  the caller's last key (`orderBy: { createdAt: 'desc' }` walks
+  `created_at desc, id desc`). The cursor names the anchor by its key while the
+  keyset compares on the order, so over ties the anchor's equals sorted in any
+  order and `cursor: endCursor, skip: 1` restarted among them — a walk over 20
+  rows in four values visited 90 rows in 30 pages and never ended. A first page
+  fetched without a cursor orders by what it spells, so it spells the same total
+  order (`{ createdAt: 'desc', id: 'desc' }`) or its last ties can repeat on the
+  next page. The tiebreaker changed which rows a page holds when the order has
+  ties (before, arbitrary); `CHANGELOG.md` carries the upgrading note.
 - **`hasNext`/`hasPrev`** imply the runtime peeks (`take` n+1 or an existence
   probe).
 - **Composite PKs**: `UniqueWhere` requires every PK column, so compound cursors
@@ -232,9 +242,19 @@ the driver had already rounded.
 
 `errors.md` "Input the database never sees" states the general line.
 
-- Cursor queries compile to keyset predicates on the PK (`(id) > (42)` style,
-  direction/inclusivity per `take`/`skip`); `hasNext`/`hasPrev` require an extra
-  fetched row or existence probe beyond `take`.
-- Reconciling live `Subscription` updates with an open cursor window (what
-  happens to `endCursor` on mid-stream inserts) is an open runtime-design
-  question.
+- Cursor queries compile to an **inclusive keyset over the total order**,
+  anchored by one scalar subquery per key that reads the anchor row's value
+  (`compile.ts#buildKeyset`). Over keys that hold no NULLs (NOT NULL columns of
+  the row itself: not through a to-one, not translated, not CustomSql) in one
+  direction it is a row comparison, `(created_at, id) <= (<anchor>, <anchor>)`,
+  which a btree index on those columns serves as an index condition. Mixed
+  directions or a nullable key take the expanded form — "equal on every prior
+  key, strictly beyond on this one", null-aware where the key can be NULL — led
+  by a sargable `a >= <anchor a>` when the first key holds no NULLs. Before B234
+  every page was the null-aware disjunction alone, which no index can use: a
+  page 500,000 rows deep filtered out every row before it (223 ms against 0.5 ms
+  over 1M rows). `skip` offsets after the keyset (above); `hasNext` / `hasPrev`
+  on the live surface peek one row beyond `take` and probe for rows before the
+  anchor.
+- Live updates against an open cursor window are `subscriptions.md`'s: the
+  window re-runs from its anchor, and `next()`/`prev()` re-anchor at its edge.

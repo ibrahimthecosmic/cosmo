@@ -346,21 +346,26 @@ there's no consumer otherwise).
 
 ## Decisions
 
-| Decision             | Choice                                 | Why                                                                                      |
-| -------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------- |
-| Relation strategy    | LATERAL + jsonb, always                | Per-parent limits/ordering work naturally; no N+1 cliff; one strategy to test and cache. |
-| Contract scope       | Statement count, enumerated exceptions | "Whenever possible" rots; a closed list keeps the promise checkable.                     |
-| Top-level scalars    | Native columns, JSON only when nested  | Full driver parser fidelity where it's free; decode plan covers the JSON-flattened rest. |
-| Nested mutations     | Data-modifying CTEs                    | Single-statement atomicity without wrapping every create in a transaction.               |
-| Total count (offset) | `count(*) OVER ()`                     | One statement beats a second COUNT query; acceptable cost at page sizes.                 |
-| Footprint            | Byproduct of compilation               | The compiler is the only component that authoritatively knows what SQL touches.          |
-| Prepared statements  | Deterministic SQL text                 | Same shape ⇒ cache hit; parameter values never change the text.                          |
+| Decision             | Choice                                 | Why                                                                                                                                             |
+| -------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Relation strategy    | LATERAL + jsonb, always                | Per-parent limits/ordering work naturally; no N+1 cliff; one strategy to test and cache.                                                        |
+| Contract scope       | Statement count, enumerated exceptions | "Whenever possible" rots; a closed list keeps the promise checkable.                                                                            |
+| Top-level scalars    | Native columns, JSON only when nested  | Full driver parser fidelity where it's free; decode plan covers the JSON-flattened rest.                                                        |
+| Nested mutations     | Data-modifying CTEs                    | Single-statement atomicity without wrapping every create in a transaction.                                                                      |
+| Total count (offset) | `count(*)` over the bare `where`       | One statement beats a second COUNT query; it never reads the projection (B233), and a live surface can opt out (`subscribe: { count: false }`). |
+| Footprint            | Byproduct of compilation               | The compiler is the only component that authoritatively knows what SQL touches.                                                                 |
+| Prepared statements  | Deterministic SQL text                 | Same shape ⇒ cache hit; parameter values never change the text.                                                                                 |
 
 ## Edge cases
 
-- **Deep nesting**: no fixed depth limit; statement size grows linearly with the
-  query object the user wrote. Pathological depth is the user's latency to own —
-  the contract is about round-trips, not statement size.
+- **Deep nesting**: capped at `MAX_INCLUDE_DEPTH` (16) relation levels, with
+  `MAX_RELATION_VALUES` (1,000) relation values per statement (B159); below the
+  caps statement size grows linearly with the query object the user wrote.
+- **`nulls` on a column that holds none**: a `NOT NULL` column of the row itself
+  (not through a to-one hop, not translated, not CustomSql) drops the NULLS
+  clause (B240). It changes no order there, but Postgres matches an index on it:
+  `desc nulls last` over 1M rows was a seq scan and a sort (316 ms) where `desc`
+  reads the index (0.06 ms).
 - **`take: 0`** embeds: compile to `'[]'::jsonb` without a lateral (skip the
   join entirely); footprint still records the table (the shape depends on it — a
   `patch` could raise `take`).

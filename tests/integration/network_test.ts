@@ -228,6 +228,7 @@ test('a bad network: half-open links, deadlines, round trips', async (t) => {
               `the class (${raised})`,
             );
             assertSame(raised.timeoutMs, 300, 'the deadline');
+            assertSame(raised.started, true, 'it reached the server (B238)');
             assert(took < 1500, `at the deadline (${took} ms)`);
             await recovered(client);
           },
