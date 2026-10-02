@@ -151,7 +151,7 @@ and leaves the rest to you:
 
 - **Refused by cosmo:** filters nested past 256 levels, `include`/`select`
   nested past 16 relation levels or building more than 1,000 relation values in
-  one statement, and a statement binding more than 65,534 values — each a
+  one statement, and a statement binding more than 65,533 values — each a
   `CosmoError` at compile time, before any SQL runs. `contains`, `startsWith`,
   `endsWith` and their `i` forms escape `%` and `_`.
 - **Bounded by cosmo:** the statement cache holds at most 512 shapes and 64 MiB

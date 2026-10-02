@@ -572,7 +572,10 @@ client.$transaction({ retry: true }); // …on the manual form too
 
 - Connection/pool mechanics, advisory locks and `LOCK TABLE` are not modeled
   here. Retry-on-serialization-failure is, as of the B19 revision above.
-- RLS/session context (`$withContext`) is a future spec building on these
-  transaction clients.
+- RLS/session context (`$withContext`) is not planned: it was brainstormed and
+  kept closed (2026-09-27) — policy tables are invisible to live footprints, a
+  per-request setting would split the statement cache, and it costs a
+  transaction per read. `SET LOCAL` through `$execute` inside a transaction
+  remains the spelling.
 - Dispatch (lazy `QueryPromise`, sequential batch execution, savepoint SQL) is
   implemented against our postgres.js fork's transaction events (see CLAUDE.md).

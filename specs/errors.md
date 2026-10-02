@@ -255,7 +255,7 @@ rejection of `BEGIN`/`COMMIT` too (a serialization failure is raised at `COMMIT`
 under `serializable`), so a `ConcurrencyError` reaches the caller of
 `$transaction` whichever statement raised it. `mapError` returns anything that
 is not a `PostgresError` of a listed class unchanged. One driver error maps too:
-`MAX_PARAMETERS_EXCEEDED`, raised binding a statement of more than 65,534 values
+`MAX_PARAMETERS_EXCEEDED`, raised binding a statement of more than 65,533 values
 (the protocol's limit), becomes a `CosmoError` pointing a long `OR` of
 equalities at `in`, which binds any number of values as one array (B136).
 

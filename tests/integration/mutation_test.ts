@@ -996,7 +996,7 @@ test('M3 mutations', async (t) => {
           );
           await assertThrows(
             () => client.comment.count({ where: { OR: ors(70_000) } }),
-            'cosmo: the statement binds more than 65,534 values',
+            'cosmo: the statement binds more than 65,533 values',
             '70,000 OR entries',
           );
           await client.comment.deleteMany({

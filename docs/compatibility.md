@@ -493,7 +493,7 @@ A window narrows only in a major release, and widens in any.
 
 - **Message text**: errors, warnings, CLI output. Read an error's class, its
   fields and `reason`, never its message.
-- **SQL text**, and so `toSQL()`'s output and the `onQuery` event's `text`: the
+- **SQL text**, and so `toSQL()`'s output and the `onQuery` event's `sql`: the
   statements cosmo compiles change as the compiler improves. What a query
   returns is covered; how it asks is not.
 - **`$metrics()` additions**: a new key may appear in any release. Existing keys

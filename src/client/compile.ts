@@ -1257,9 +1257,12 @@ function relationBudget(ctx: Ctx, parent: Scope, at: Path): void {
   const depth = at.filter((key) => key === 'include' || key === 'select')
     .length;
   if (depth > MAX_INCLUDE_DEPTH) {
+    // The path runs from the query's root, so the root model heads it, as
+    // every nested refusal's does (B224) — the model where the cap was hit
+    // read as the model the query was on (B242).
     throw new CosmoError({
       reason: 'invalid-query',
-      message: `cosmo: ${parent.model.key}: \`${
+      message: `cosmo: ${ctx.rootModel!}: \`${
         showPath(at)
       }\` nests relations ${depth} levels deep — ${MAX_INCLUDE_DEPTH} is the most one query includes; read deeper rows with a second query (specs/query-compilation.md)`,
     });

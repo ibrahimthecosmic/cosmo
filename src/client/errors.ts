@@ -769,14 +769,14 @@ export function mapError(
     error instanceof Error &&
     (error as { code?: unknown }).code === 'MAX_PARAMETERS_EXCEEDED'
   ) {
-    // The driver's, raised binding a statement of more than 65,534 values —
+    // The driver's, raised binding a statement of more than 65,533 values —
     // the protocol's limit, not a failure in the database. The usual source
     // is a long `OR` of equalities (a sync job's `ids.map((id) => ({ id }))`),
     // which one `in` binds as a single array parameter (B136).
     return new CosmoError({
       reason: 'limit',
       message:
-        `cosmo: the statement binds more than 65,534 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array`,
+        `cosmo: the statement binds more than 65,533 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array`,
       cause: error,
     });
   }

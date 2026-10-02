@@ -353,17 +353,17 @@ disagreed.
 
 **Contract:** a value for a `date` or naive `timestamp` column (a domain over
 one included) binds as zone-free text typed `text` and cast to the column's type
-(`intake.ts#wallClockParam`): a `Date` (or epoch milliseconds) as its UTC
-fields, `YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS.sss`; a string verbatim — the wall
-clock it spells, Postgres's own reading, host-independent (an offset in it is
-ignored, as Postgres ignores it). Every site: filters (`eq`/`neq`/ordering, the
-cursor anchor and relation filters through them), `in` lists and list literals
-(already text), range bounds and `containsElement`, writes, list
-`push`/`remove`, and `createMany`'s batch arrays. `timestamptz` is unchanged: a
-`Date` there is an instant. A date string's parse check (junk refused) runs in
-the parameter transform, so a statement-cache hit re-checks it. The live index
-keys a string on a `date` column by its leading `YYYY-MM-DD`
-(`footprint.ts#normalizeEq`), which is what Postgres stores.
+(`intake.ts#wallClockText`): a `Date` (or epoch milliseconds) as its UTC fields,
+`YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS.sss`; a string verbatim — the wall clock it
+spells, Postgres's own reading, host-independent (an offset in it is ignored, as
+Postgres ignores it). Every site: filters (`eq`/`neq`/ordering, the cursor
+anchor and relation filters through them), `in` lists and list literals (already
+text), range bounds and `containsElement`, writes, list `push`/`remove`, and
+`createMany`'s batch arrays. `timestamptz` is unchanged: a `Date` there is an
+instant. A date string's parse check (junk refused) runs in the parameter
+transform, so a statement-cache hit re-checks it. The live index keys a string
+on a `date` column by its leading `YYYY-MM-DD` (`footprint.ts#normalizeEq`),
+which is what Postgres stores.
 
 Pinned by `tests/integration/server_settings_test.ts` (a −03:30 and a +05:45
 server; CI also runs it on a `TZ=America/New_York` host) and

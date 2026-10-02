@@ -37,8 +37,10 @@ on.
   says how many rows still had it.
 - **No `createdAt` tag.** `Auto<Date>` over a `default now()` column is already
   the spelling; nothing cosmo-side is needed.
-- **No retry.** `VersionConflictError` tells the caller to reload; a retry
-  policy is `transactions.md`'s open item (backlog B19).
+- **No retry of its own.** `VersionConflictError` tells the caller to reload.
+  The transaction retry policy (`transactions.md` "Retry", B19) is for
+  serialization failures and deadlocks; `retry.on` can add this class for a
+  callback that reloads before it writes.
 - **No version on i18n shadow rows.** The parent row's version covers the model;
   translation writes bump it.
 

@@ -234,7 +234,7 @@ function countParam(ctx: Ctx): void {
   throw new CosmoError({
     reason: 'limit',
     message:
-      `cosmo: the statement binds more than 65,534 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array (refused while compiling)`,
+      `cosmo: the statement binds more than 65,533 values, the Postgres protocol's limit — a long \`OR\` of equalities is one \`{ in: [...] }\`, which binds any number of values as one array (refused while compiling)`,
   });
 }
 
