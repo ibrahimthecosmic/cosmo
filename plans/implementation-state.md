@@ -43,7 +43,11 @@ held by `tests/unit/surface_test.ts`.
 
 Nothing on a branch. Rounds ten to twelve are merged into the local `main` and
 **not pushed**: the user reviews them and pushes. B243 (found building round 12)
-is merged beside them; the backlog is empty. The round-12 probes stay in
+is merged beside them. The thirteenth assessment round (B244–B259: app patterns,
+porting from Drizzle, bulk data, Postgres beyond plain tables) is filed in
+`plans/backlog.md`, uncommitted on `main`, awaiting the user's decisions; its
+probes and databases are `probe/round13/` and
+`cosmo_probe_r13_{app,drz,drz2,bulk,pg}`. The round-12 probes stay in
 `probe/round12/` with databases `cosmo_probe_r12_{plans,ext,spec}` (the plans
 one took 6.5 min to load) until the push, as the repro for its measurements.
 
