@@ -48,6 +48,14 @@ test('cosmo/migrate: options are checked before anything connects', async () => 
     [{ url: 'postgres://x/y', dir: 3 }, '`dir` must be a string'],
     [{ url: 'postgres://x/y', table: 'no-dash' }, '`table` must be an'],
     [{ url: 'postgres://x/y', table: 7 }, '`table` must be an'],
+    [
+      { url: 'postgres://x/y', lockTimeout: -5 },
+      '`lockTimeout` must be a whole number of milliseconds',
+    ],
+    [
+      { url: 'postgres://x/y', lockTimeout: 1.5 },
+      '`lockTimeout` must be a whole number of milliseconds',
+    ],
   ];
   for (const [options, fragment] of cases) {
     // deno-lint-ignore no-explicit-any
@@ -120,7 +128,7 @@ test('cosmo/migrate: apply, status, failures, integrity', async (t) => {
       assertSame(result.missing, [], 'no missing files');
       assert(lines.at(-1) === 'cosmo migrate: 2 applied', lines.join(' | '));
 
-      const again = await migrate({ url, dir });
+      const again = await migrate({ url, dir, lockTimeout: 2000 });
       assertSame(again.applied, [], 'a second run applies nothing');
 
       const status = await migrationStatus({ url, dir });

@@ -292,6 +292,7 @@ export async function main(args: string[]): Promise<number> {
           dryRun: values['dry-run'] === true,
           repair: values.repair === true,
           allowOutOfOrder: values['allow-out-of-order'] === true,
+          lockTimeout: config.migrations?.lockTimeout,
           signals: true,
           afterRun: () => handOff.reconcile(),
           afterApply: values['no-pull'] === true

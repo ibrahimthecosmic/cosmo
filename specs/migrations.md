@@ -69,7 +69,8 @@ Decided by interview on 2026-09-04 (ledger: `plans/history/journal.md`).
   "url": "env:DATABASE_URL",
   "migrations": {
     "dir": "migrations", // relative to cosmo.json; default "migrations"
-    "table": "cosmo_migrations" // the ledger; default "cosmo_migrations"
+    "table": "cosmo_migrations", // the ledger; default "cosmo_migrations"
+    "lockTimeout": 5000 // ms each statement waits for a lock; 0 = forever
   }
 }
 ```
@@ -87,9 +88,10 @@ no config and no flags the defaults above apply against `$DATABASE_URL`.
   the pattern is an error naming the file. Other files in the directory (a
   README) are ignored.
 - **Directives** are `-- cosmo: <name>` comment lines in the leading comment
-  block, before the first statement. Two exist: `-- cosmo: no-transaction`, and
-  `-- cosmo: squashes <first> .. <last>` (B216). An unknown directive, or a
-  directive after the first statement, is an error.
+  block, before the first statement. Three exist: `-- cosmo: no-transaction`,
+  `-- cosmo: squashes <first> .. <last>` (B216), and
+  `-- cosmo: lock-timeout <ms>` (B236, "Lock waits" below). An unknown
+  directive, or a directive after the first statement, is an error.
 - **A squash file** stands for the files `first` through `last` (by name,
   inclusive, `.sql` optional), which were deleted when it was written. On a
   ledger holding both ends it is recorded as applied with no SQL run, and the
@@ -176,6 +178,32 @@ less privileged role never applies to it. After each file the session runs
 `SET` — which outlives its transaction — never reaches the next file. The
 migration SQL itself is untouched: a file that sets `search_path` still gets it
 for its own statements.
+
+### Lock waits (B236, decided 2026-10-02)
+
+A migration statement that needs a table lock waits behind every transaction
+holding a conflicting one, and while it waits its lock request queues every
+later query on that table behind it: a metadata-only `ALTER TABLE … ADD COLUMN`
+behind a 10 s report held every primary-key read of the table for up to 7 s, and
+filled the pool. `migrate` used to wait with no timeout and print nothing until
+the file finished.
+
+- **`lock_timeout`** bounds each statement's wait: `migrations.lockTimeout`
+  (default **5000** ms), over which a file's `-- cosmo: lock-timeout <ms>` wins;
+  `0` waits as long as it takes. A transactional file sets it with `SET LOCAL`
+  right after `BEGIN`; a no-transaction file with a session `SET`, which the
+  `RESET ALL` after the file undoes.
+- **Retry**: a transactional file whose statement trips it (`55P03`) rolled back
+  cleanly, so it runs again after a jittered backoff doubling from ~0.5 s, up to
+  **5 attempts** in all (`LOCK_ATTEMPTS`), each logged. A no-transaction file
+  may have applied statements already, so it fails at once.
+- **The blocker**: while a file runs, a second session asks `pg_blocking_pids`
+  every second (sooner under a short timeout) and prints the sessions holding
+  the lock whenever that set changes — pid, `application_name`, state, how long
+  its transaction has been open, and its statement. The final failure names the
+  last one seen and the three ways out: end it, raise `migrations.lockTimeout`,
+  or `-- cosmo: lock-timeout 0`.
+- The programmatic API takes `lockTimeout` beside `dryRun`.
 
 ### `cosmo migrate`
 

@@ -76,7 +76,8 @@ run `cosmo subscription-setup`, then `cosmo pull` and `cosmo generate`.
 {
   "migrations": {
     "dir": "migrations", // default; relative to cosmo.json
-    "table": "cosmo_migrations" // default
+    "table": "cosmo_migrations", // default
+    "lockTimeout": 5000 // default; ms a statement waits for a lock (0 = forever)
   }
 }
 ```
@@ -145,6 +146,37 @@ as a backstop against a runner that takes no lock. That runner's transaction
 rolls back, and it exits with
 `another runner applied <file>; re-run to
 continue`.
+
+## Waiting for a lock
+
+`ALTER TABLE` takes a lock that waits for every transaction already reading the
+table, and while it waits, every new query on that table waits behind it. Behind
+a ten-minute report, a column add that takes a millisecond is a ten-minute
+outage. So each migration statement waits at most `migrations.lockTimeout` (5 s
+by default) for its lock, and `migrate` says who it is waiting for:
+
+```
+cosmo migrate: 20261002090000_flag.sql statement 1 is waiting for a lock held by pid 4242 (reports, idle in transaction, transaction open 37 s): select … from posts …
+cosmo migrate: 20261002090000_flag.sql: a lock wait passed lock_timeout (5000 ms) — rolled back; retrying in 412 ms (attempt 2 of 5)
+```
+
+A file that trips the timeout rolled back, so it is retried, up to five attempts
+with a growing pause between them; the app's queries run in the gaps. If the
+lock never frees, the run fails naming the session that held it, and the file
+stays pending. A no-transaction file is not retried, since some of its
+statements may have applied.
+
+A migration that must wait however long it takes (a maintenance window, a table
+nothing else touches) says so in its leading comments:
+
+```sql
+-- cosmo: lock-timeout 0
+ALTER TABLE posts ALTER COLUMN body SET STORAGE external;
+```
+
+Any other number there is that file's timeout in milliseconds. Naming the app's
+sessions (`?application_name=api-web`, [observability](observability.md)) makes
+the blocker line say which service holds the lock.
 
 ## Stopping a migration
 
@@ -244,9 +276,10 @@ It is `cosmo migrate` without the command line around it. The same files, the
 same ledger and the same rules: one transaction per file with its ledger row,
 checksums, and out-of-order files refused unless `allowOutOfOrder: true`. Every
 input is an option, and no `cosmo.json` is read. `dir` defaults to `migrations`
-under the working directory, `table` to `cosmo_migrations`, and `dryRun: true`
-returns the files a run would apply in `pending`. The call is silent unless you
-pass `log`, which receives the lines the CLI would print.
+under the working directory, `table` to `cosmo_migrations`, `lockTimeout` to
+5000 ms, and `dryRun: true` returns the files a run would apply in `pending`.
+The call is silent unless you pass `log`, which receives the lines the CLI would
+print.
 
 A failure rejects with a `MigrationError`. When a statement failed, the error
 says where, and carries the database's error as `cause`:

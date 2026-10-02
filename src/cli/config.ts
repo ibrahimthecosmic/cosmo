@@ -47,6 +47,10 @@ export interface CosmoConfig {
     dir?: string;
     /** Ledger table name, an identifier (default `cosmo_migrations`). */
     table?: string;
+    /** Each statement's `lock_timeout`, milliseconds (default 5000; `0`
+     * waits as long as it takes). A transactional file that trips it is
+     * retried (B236). */
+    lockTimeout?: number;
   };
   /** `cosmo relay` (specs/relay.md "Step 2"). */
   relay?: {
@@ -87,6 +91,8 @@ export interface CosmoConfig {
 
 export const DEFAULT_MIGRATIONS_DIR = 'migrations';
 export const DEFAULT_MIGRATIONS_TABLE = 'cosmo_migrations';
+/** `migrations.lockTimeout`'s default (B236, decided 2026-10-02). */
+export const DEFAULT_LOCK_TIMEOUT = 5000;
 /** An unquoted SQL identifier: the ledger table name must be one. */
 export const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -111,7 +117,7 @@ const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
   ['models', ['base', 'entry']],
   ['pull', ['exclude']],
   ['subscription', ['tenantKey']],
-  ['migrations', ['dir', 'table']],
+  ['migrations', ['dir', 'table', 'lockTimeout']],
   ['relay', [
     'listen',
     'slot',
@@ -258,6 +264,12 @@ function parseConfig(text: string, path: string): CosmoConfig {
       (typeof m.table !== 'string' || !IDENTIFIER.test(m.table))
     ) {
       bad('migrations.table');
+    }
+    if (
+      m.lockTimeout !== undefined &&
+      (!Number.isSafeInteger(m.lockTimeout) || (m.lockTimeout as number) < 0)
+    ) {
+      bad('migrations.lockTimeout');
     }
   }
   if (config.relay !== undefined) {

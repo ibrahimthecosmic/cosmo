@@ -449,8 +449,9 @@ kind of value) stays refused.
 The commands, their flags and positionals, `cosmo --version`, the `cosmo.json`
 keys (`url`, `models.base`, `models.entry`, `metadata`, `classes`, `seed`,
 `publication`, `subscription.tenantKey`, `import`, `pull.exclude`,
-`migrations.dir`, `migrations.table`, the `relay` block), and the exit codes,
-which scripts branch on ([specs/cli.md "Exit codes"](../specs/cli.md)):
+`migrations.dir`, `migrations.table`, `migrations.lockTimeout`, the `relay`
+block), and the exit codes, which scripts branch on
+([specs/cli.md "Exit codes"](../specs/cli.md)):
 
 | Code | Meaning                                                          |
 | ---- | ---------------------------------------------------------------- |

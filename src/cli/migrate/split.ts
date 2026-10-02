@@ -31,10 +31,14 @@ export interface Directives {
    * the applied files from `first` to `last`, inclusive — names as the
    * ledger holds them, `.sql` and all. */
   squashes?: { first: string; last: string };
+  /** `-- cosmo: lock-timeout <ms>` (B236): this file's `lock_timeout`, over
+   * `migrations.lockTimeout`; `0` waits for a lock as long as it takes. */
+  lockTimeout?: number;
 }
 
 const DIRECTIVE = /^--\s*cosmo:\s*(\S.*?)\s*$/;
 const SQUASHES = /^squashes\s+(\S+)\s*\.\.\s*(\S+)$/;
+const LOCK_TIMEOUT = /^lock-timeout\s+(\S+)$/;
 const withSql = (name: string) => name.endsWith('.sql') ? name : `${name}.sql`;
 
 /** Read the `-- cosmo: <name>` directives from the leading comment block —
@@ -62,10 +66,23 @@ export function parseDirectives(source: string): Directives {
       directives.squashes = { first, last };
       continue;
     }
+    const lock = LOCK_TIMEOUT.exec(match[1]);
+    if (lock !== null) {
+      if (!/^\d+$/.test(lock[1]) || !Number.isSafeInteger(Number(lock[1]))) {
+        throw new SplitError(
+          `\`-- cosmo: lock-timeout\` takes milliseconds, a whole number (0 waits as long as it takes), got ${
+            lock[1]
+          }`,
+          index + 1,
+        );
+      }
+      directives.lockTimeout = Number(lock[1]);
+      continue;
+    }
     if (match[1] !== 'no-transaction') {
       throw new SplitError(
         `unknown directive \`-- cosmo: ${match[1]}\` (the directives are ` +
-          '`no-transaction` and `squashes <first> .. <last>`)',
+          '`no-transaction`, `squashes <first> .. <last>` and `lock-timeout <ms>`)',
         index + 1,
       );
     }

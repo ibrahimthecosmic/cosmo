@@ -17,7 +17,7 @@ import {
 import { join } from 'node:path';
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
-import { CliError } from '../config.ts';
+import { CliError, DEFAULT_LOCK_TIMEOUT } from '../config.ts';
 import {
   dropStatement,
   type InvalidIndex,
@@ -62,6 +62,8 @@ export interface MigrationFile {
   statements: Statement[];
   /** `-- cosmo: squashes <first> .. <last>` (B216). */
   squashes?: { first: string; last: string };
+  /** `-- cosmo: lock-timeout <ms>` (B236): over `migrations.lockTimeout`. */
+  lockTimeout?: number;
 }
 
 /** Whether `name` falls in a squash file's range. */
@@ -187,6 +189,9 @@ export function loadMigrationFiles(dir: string): MigrationFile[] {
         ...(directives.squashes === undefined
           ? {}
           : { squashes: directives.squashes }),
+        ...(directives.lockTimeout === undefined
+          ? {}
+          : { lockTimeout: directives.lockTimeout }),
       });
     } catch (error) {
       // parseDirectives/splitStatements throw SplitError only.
@@ -296,6 +301,11 @@ export interface MigrateOptions extends ConnectionOptions {
   dryRun: boolean;
   repair: boolean;
   allowOutOfOrder: boolean;
+  /** Each statement's `lock_timeout`, ms (B236; `0` waits as long as it
+   * takes). Default `DEFAULT_LOCK_TIMEOUT`; a file's directive wins. */
+  lockTimeout?: number;
+  /** The wait before attempt `n + 1` of a file that tripped it (tests). */
+  lockBackoff?: (attempt: number) => number;
   /** The CLI's session: SIGINT / SIGTERM cancel the statement in flight
    * (B179). The programmatic API leaves its host's signals alone. */
   signals?: boolean;
@@ -323,6 +333,14 @@ interface Session {
   guard: Interrupts;
   /** The ledger's schema-qualified name. */
   ledger: string;
+  /** The session's backend, whose blockers the lock watch asks about. */
+  pid?: number;
+  url?: string;
+  log?: (line: string) => void;
+  /** The second session the lock watch asks on, opened on first need. */
+  watcher?: Sql;
+  /** The last blocker the watch reported, for the failure message. */
+  blocker?: string;
 }
 
 /** The session of a run that writes the ledger (`migrate`, `--repair`,
@@ -349,7 +367,10 @@ async function openSession(
           `cosmo ${command}: waiting for another migrate run (pid ${pids})`,
         ),
     );
-    return { sql, guard, ledger };
+    const [{ pid }] = await guard.run(
+      sql.unsafe('SELECT pg_backend_pid() AS pid'),
+    );
+    return { sql, guard, ledger, pid, url: options.url, log: options.log };
   } catch (error) {
     await closeSession({ sql, guard, ledger: '' });
     throw stopped(guard, command, error);
@@ -358,6 +379,7 @@ async function openSession(
 
 async function closeSession(session: Session): Promise<void> {
   try {
+    await session.watcher?.end();
     await session.sql.end();
   } finally {
     session.guard.dispose();
@@ -504,7 +526,13 @@ export async function applyMigrations(
       );
     }
     for (const file of toApply) {
-      const ms = await applyFile(session, file);
+      const ms = await applyWithRetry(
+        session,
+        file,
+        file.lockTimeout ?? options.lockTimeout ?? DEFAULT_LOCK_TIMEOUT,
+        options.lockBackoff ?? lockBackoff,
+        1,
+      );
       result.applied.push({
         name: file.name,
         statements: file.statements.length,
@@ -617,6 +645,7 @@ export async function migrate(options: MigrateOptions): Promise<number> {
 async function applyFile(
   session: Session,
   file: MigrationFile,
+  lockTimeout: number,
 ): Promise<number> {
   const { sql, guard, ledger } = session;
   const started = Date.now();
@@ -642,6 +671,14 @@ async function applyFile(
   const leftBehind = async (): Promise<InvalidIndex[]> =>
     newIndexes(before, await invalidIndexes(sql));
   const run = async (tx: Queryable): Promise<void> => {
+    // A lock wait counts against it from the file's first statement on
+    // (B236); a failure here is reported as statement 1's, which it guards.
+    current = 0;
+    await guard.run(
+      tx.unsafe(
+        `${SET_LOCK_TIMEOUT[String(file.noTransaction)]}${lockTimeout}`,
+      ),
+    );
     for (let index = 0; index < file.statements.length; index++) {
       current = index;
       await guard.run(tx.unsafe(file.statements[index].text));
@@ -666,6 +703,7 @@ async function applyFile(
       durationMs: Date.now() - started,
     }));
   };
+  const unwatch = watchLocks(session, file, () => current, lockTimeout);
   try {
     if (file.noTransaction) await run(sql);
     else await sql.begin((tx) => run(tx));
@@ -742,9 +780,147 @@ async function applyFile(
         `cosmo migrate: ${where}: ${message}\n  ${firstLine}\n  ${outcome}`,
       ...detail,
     });
+  } finally {
+    unwatch();
   }
   return Date.now() - started;
 }
+
+/** `SET [LOCAL] lock_timeout = `, by `noTransaction`: a transactional
+ * file's ends with its transaction, a no-transaction file's with the
+ * `RESET ALL` after it. A lookup, as `MODE` is. */
+const SET_LOCK_TIMEOUT: Record<string, string> = {
+  true: 'SET lock_timeout = ',
+  false: 'SET LOCAL lock_timeout = ',
+};
+
+/** A transactional file that trips `lock_timeout` is tried this many times
+ * in all (B236, decided 2026-10-02). */
+export const LOCK_ATTEMPTS = 5;
+
+/** The wait before attempt `attempt + 1`: doubling from ~0.5 s, jittered,
+ * so two deploys behind one lock do not retry in step. */
+function lockBackoff(attempt: number): number {
+  return (0.5 + Math.random() / 2) * 500 * 2 ** (attempt - 1);
+}
+
+/** The statement waited past `lock_timeout` (55P03). */
+function lockTimedOut(error: unknown): boolean {
+  return error instanceof MigrationError &&
+    (error.cause as { code?: string } | undefined)?.code === '55P03';
+}
+
+/** `applyFile` under the lock policy (B236). `cosmo migrate` used to wait
+ * for a table lock with no timeout and no word: an `ALTER TABLE` queued
+ * behind a long transaction, and every app query on that table queued behind
+ * the ALTER's lock request — the deploy outage. Now each statement waits at
+ * most `lockTimeout`; a transactional file that trips it rolled back
+ * cleanly, so it is tried again after a jittered backoff, up to
+ * `LOCK_ATTEMPTS`. A no-transaction file may have applied some statements,
+ * so it fails at once. The last failure names the session holding the lock
+ * when the watch saw one. */
+async function applyWithRetry(
+  session: Session,
+  file: MigrationFile,
+  lockTimeout: number,
+  backoff: (attempt: number) => number,
+  attempt: number,
+): Promise<number> {
+  try {
+    return await applyFile(session, file, lockTimeout);
+  } catch (error) {
+    if (!lockTimedOut(error)) throw error;
+    const failed = error as MigrationError;
+    if (!file.noTransaction && attempt < LOCK_ATTEMPTS) {
+      const wait = Math.round(backoff(attempt));
+      session.log!(
+        `cosmo migrate: ${file.name}: a lock wait passed lock_timeout (${lockTimeout} ms) — rolled back; retrying in ${wait} ms (attempt ${
+          attempt + 1
+        } of ${LOCK_ATTEMPTS})`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      return await applyWithRetry(
+        session,
+        file,
+        lockTimeout,
+        backoff,
+        attempt + 1,
+      );
+    }
+    throw new MigrationError({
+      message: `${failed.message}\n  ${
+        file.noTransaction
+          ? 'tried once (a no-transaction file is not retried)'
+          : `tried ${attempt} times`
+      }, each waiting lock_timeout (${lockTimeout} ms)${
+        session.blocker === undefined
+          ? ''
+          : `; the lock was held by ${session.blocker}`
+      } — end that session, raise migrations.lockTimeout, or put \`-- cosmo: lock-timeout 0\` in the file to wait as long as it takes`,
+      file: failed.file,
+      statement: failed.statement,
+      line: failed.line,
+      cause: failed.cause,
+    });
+  }
+}
+
+/** Who holds the lock this session waits for, one line per blocker. All the
+ * formatting is the server's: a session with no name, no transaction or a
+ * hidden query still reads as a line. */
+const BLOCKERS = `SELECT a.pid, format('pid %s (%s, %s%s): %s', a.pid,
+         coalesce(nullif(a.application_name, ''), 'no application_name'),
+         coalesce(a.state, 'unknown state'),
+         coalesce(', transaction open ' ||
+           extract(epoch FROM now() - a.xact_start)::int || ' s', ''),
+         left(regexp_replace(coalesce(a.query, ''), '\\s+', ' ', 'g'), 120))
+         AS line
+  FROM pg_stat_activity a
+  WHERE a.pid = ANY(pg_blocking_pids($1))
+  ORDER BY a.pid`;
+
+/** While a file runs, ask a second session every so often (once a second,
+ * sooner under a short `lock_timeout`) whether this one is blocked, and
+ * print who holds the lock whenever the set of blocking sessions changes
+ * (B236): a deploy waiting on a lock said nothing until it finished.
+ * Returns the stop. */
+function watchLocks(
+  session: Session,
+  file: MigrationFile,
+  statement: () => number,
+  lockTimeout: number,
+): () => void {
+  let shown = '';
+  // A blocker an earlier attempt or file saw is not this one's.
+  session.blocker = undefined;
+  const report = async (): Promise<void> => {
+    session.watcher ??= connect(session.url!);
+    const rows = await session.watcher.unsafe(BLOCKERS, [session.pid!]);
+    const pids = rows.map((row) => row.pid).join();
+    if (pids === '' || pids === shown) return;
+    shown = pids;
+    const line = rows.map((row) => row.line as string).join('; ');
+    session.blocker = line;
+    session.log!(
+      `cosmo migrate: ${file.name} statement ${
+        statement() + 1
+      } is waiting for a lock held by ${line}`,
+    );
+  };
+  const every = lockTimeout === 0
+    ? WATCH_MS
+    : Math.min(WATCH_MS, Math.max(50, lockTimeout / 2));
+  const timer = setInterval(() => void report().catch(watchFailed), every);
+  return () => clearInterval(timer);
+}
+
+const WATCH_MS = 1000;
+
+// deno-coverage-ignore-start -- the watch is a report: a second session that
+// cannot connect or read pg_stat_activity costs the line, never the run. No
+// fixture breaks it without breaking the run's own session first.
+function watchFailed(): void {}
+// deno-coverage-ignore-stop
 
 /** The ledger against the files, read-only: a missing ledger table reads as
  * an empty ledger. */
