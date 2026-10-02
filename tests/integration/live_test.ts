@@ -1036,13 +1036,89 @@ test('M4 live queries', async (t) => {
       });
 
       await t.step(
+        'PaginatedResult with subscribe: { count: false } (B233)',
+        async () => {
+          // The labels `page-1`…`page-8` from the step above.
+          const w = watch(client.label.findMany({
+            orderBy: { name: 'asc' },
+            where: { name: { startsWith: 'page-' } },
+            pageSize: 3,
+            subscribe: { count: false },
+          }));
+          const first = await w.seen('data');
+          assert(!('count' in first.args[0]), 'no total in the payload');
+          assert(first.args[0].data.length === 3, 'the page alone');
+          assert(
+            w.sub.hasNext === true && w.sub.hasPrev === false,
+            'hasNext from the peek row',
+          );
+          w.sub.jump(3);
+          const third = await w.next('data');
+          assert(
+            third.args[0].data.map((row: Loose) => row.name).join() ===
+              'page-7,page-8',
+            'the peek row never reaches the page',
+          );
+          assert(w.sub.hasNext === false, 'nothing past the last page');
+          await admin`insert into labels (name) values ('page-9')`;
+          const full = await w.next('data');
+          assert(full.args[0].data.length === 3, 'the page filled');
+          assert(w.sub.hasNext === false, 'still nothing past it');
+          await admin`insert into labels (name) values ('page-99')`;
+          await w.next('data');
+          assert(w.sub.hasNext === true, 'a row past the page');
+          await assertThrows(
+            () => w.sub.last(),
+            'last() needs the total',
+            'last() refused',
+          );
+          w.sub.destroy();
+          await admin`delete from labels where name in ('page-9', 'page-99')`;
+
+          const all = watch(
+            client.label.findMany({ subscribe: { count: false } }),
+          );
+          await all.seen('data');
+          assert(all.sub.hasNext === false, 'one page without pageSize');
+          all.sub.destroy();
+
+          const loose = client as Loose;
+          await assertThrows(
+            () =>
+              loose.label.findOne({
+                where: { id: 1 },
+                subscribe: { count: false },
+              }),
+            'a live findOne has no total',
+            'findOne refuses the knob',
+          );
+          await assertThrows(
+            () =>
+              loose.label.findMany({
+                cursor: { id: 1 },
+                take: 2,
+                orderBy: { id: 'asc' },
+                subscribe: { count: false },
+              }),
+            'a live cursor findMany has no total',
+            'the cursor surface refuses it',
+          );
+          await assertThrows(
+            () => loose.label.findMany({ subscribe: { count: 'no' } }),
+            'subscribe.count must be true or false, got "no"',
+            'a non-boolean',
+          );
+        },
+      );
+
+      await t.step(
         'count reuse: count-neutral refreshes run the page slice alone',
         async () => {
           await syncStream();
           // friend_ships is REPLICA IDENTITY FULL, so the wire says which
           // columns an update changed. The query filters on user_id and
           // orders by friend_id; `note` is projection only.
-          const TOTAL = '(select count(*) from q)';
+          const TOTAL = ') as n, pg_current_snapshot()';
           const w = watch(
             client.friendShip.findMany({
               where: { userId: 1 },

@@ -351,22 +351,49 @@ group, which it may join instead of issuing its own (`subscription-index.md`
 ### Count reuse
 
 A `PaginatedResult` refresh normally re-runs the total with the page (one
-statement, `count(*)` over the unlimited CTE). It skips the count and carries
-the previous total forward when every mark behind the refresh is
-**count-neutral**: an update (complete old image, i.e. `REPLICA IDENTITY FULL`
-or a self-write pre-image) whose verifiably-changed columns miss every column
-that decides which root rows exist — or any change on a table the root row set
-never depends on (read only through an include, `_count`, or a relation
-ordering). The footprint records that column set per table (`count`) alongside
-the level-2 read set: the compiler marks the projection, the ordering, include
-laterals and aggregate arguments as **count-neutral regions**, and everything
-else (root `where`, relation predicates, `distinct`, soft-delete guards,
-groupBy's `by`/`having`) counts. Doubt — inserts, deletes, truncates, incomplete
-identities, an unknowable read set — re-counts. A shared refresh reuses the
-total only when the leader and every rider qualify; the count-less statement is
-a distinct cache operation. `groupBy` reuses its group total under the same rule
-(aggregate arguments are neutral; `by`, `where`, `having` are not). Reused
-counts show as `$metrics().live.countsReused`.
+statement: the page's window and a `count(*)` over the bare `where`). It skips
+the count and carries the previous total forward when every mark behind the
+refresh is **count-neutral**: an update (complete old image, i.e.
+`REPLICA IDENTITY FULL` or a self-write pre-image) whose verifiably-changed
+columns miss every column that decides which root rows exist — or any change on
+a table the root row set never depends on (read only through an include,
+`_count`, or a relation ordering). The footprint records that column set per
+table (`count`) alongside the level-2 read set: the compiler marks the
+projection, the ordering, include laterals and aggregate arguments as
+**count-neutral regions**, and everything else (root `where`, relation
+predicates, `distinct`, soft-delete guards, groupBy's `by`/`having`) counts.
+Doubt — inserts, deletes, truncates, incomplete identities, an unknowable read
+set — re-counts. A shared refresh reuses the total only when the leader and
+every rider qualify; the count-less statement is a distinct cache operation.
+`groupBy` reuses its group total under the same rule (aggregate arguments are
+neutral; `by`, `where`, `having` are not). Reused counts show as
+`$metrics().live.countsReused`.
+
+Reuse covers updates only, so a table that takes inserts re-counts on every
+refresh they cause, and over 1M rows that count is ~100 ms. A surface that can
+do without the total opts out: `subscribe: { count: false }` on an offset
+`findMany` (B233, decided 2026-10-02) opens a `PaginatedResult` with no `count`,
+`pages` or `last()` (typed away; `UncountedPaginatedResult`), whose `data`
+emission is `{ data }` and whose refreshes never count. `hasNext` reads one row
+the statement peeks past the page, which never reaches `data`, the delta or
+membership. `jump(n)`, `next()`, `prev()` and `first()` navigate as before. The
+key is the offset list's alone: the other live surfaces have no total, and
+refuse it.
+
+### The live statement (B233)
+
+A live row surface (the offset list, `findOne`, the cursor window) chooses its
+window over the bare rows and builds JSON for the window alone
+(`compile.ts#buildLiveWindow`): `select <root>.*, <order keys>` under the
+query's `where`, ordered and limited where the root's indexes serve it, then the
+projection — include laterals, CustomSql, translated columns — over that window
+under the root's own alias; the total (or the cursor's "any row" probe) reads
+the bare `where` and never touches the projection. The shape before it projected
+every matching row into a CTE that both the page slice and the count read, so
+Postgres materialized it: a feed of 20 over 1M posts took 9.2 s a refresh (0.06
+ms awaited), and a live KNN lost its HNSW order (1.7 s against 2.7 ms). Measured
+after: 112 ms with the count, 6.6 ms with `count: false`; the KNN 5 ms plus its
+count. `groupBy` keeps its CTE: a group total needs every group anyway.
 
 A refresh that reused its total also prunes **less**. "Redundant marks" drops a
 mark whose transaction the statement's snapshot saw, on the grounds that the

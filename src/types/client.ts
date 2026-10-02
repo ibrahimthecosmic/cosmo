@@ -36,6 +36,7 @@ import type {
   FindOneQuery,
   GroupByKey,
   GroupByQuery,
+  ListSubscribeKnob,
   Lockable,
   OffsetFindManyQuery,
   RawQuery,
@@ -69,6 +70,7 @@ import type {
   Result,
   RowStream,
   Subscription,
+  UncountedPaginatedResult,
 } from './results.ts';
 
 // A groupBy's `having` re-checked against the query's actual `by` columns
@@ -394,13 +396,21 @@ export type ModelClient<
           & NoInfer<FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>>
           & CursorlessPaging<Q>,
       ): Q['stream'] extends StreamKnob ? RowStream<R>
-        : Q['subscribe'] extends SubscribeKnob ? (
+        // The list knob: `{ count: false }` alone shares no key with the
+        // plain knob's weak `{ throttle? }`, so it would not match that.
+        : Q['subscribe'] extends ListSubscribeKnob ? (
             Q extends { cursor: UniqueWhere<Model> } ? CursorPaginatedResult<
                 Model,
                 CursorFindManyQuery<Model, Lang, HasI18n>,
                 R,
                 PrimaryKeyWhere<Model>
               >
+              : Q['subscribe'] extends { count: false }
+                ? UncountedPaginatedResult<
+                  OffsetFindManyQuery<Model, Lang, HasI18n>,
+                  R,
+                  PrimaryKeyWhere<Model>
+                >
               : PaginatedResult<
                 OffsetFindManyQuery<Model, Lang, HasI18n>,
                 R,

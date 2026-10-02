@@ -354,6 +354,31 @@ export interface PaginatedResult<Query, Result, Key = never>
   last(): void;
 }
 
+// The offset surface opened with `subscribe: { count: false }` (B233): page
+// navigation without the total. No `count`/`pages`/`last()`; `hasNext` comes
+// from one row the runtime peeks past the page.
+export interface UncountedPaginatedResult<Query, Result, Key = never>
+  extends
+    Subscription<
+      Query,
+      { data: Result[] },
+      DeltaEvents<Result, Key>
+    > {
+  readonly pageSize: number;
+  readonly page: number;
+
+  readonly hasNext: boolean;
+  readonly hasPrev: boolean;
+
+  jump(page: number): void;
+
+  next(): void;
+
+  prev(): void;
+
+  first(): void;
+}
+
 // The cursor-mode counterpart of PaginatedResult (specs/pagination.md).
 // Deliberately no `count`/`pages`/`jump`/`first`/`last`: cursor pagination
 // exists to avoid total counts and random access. `hasNext`/`hasPrev` oblige
@@ -388,6 +413,8 @@ export interface CursorPaginatedResult<Model, Query, Result, Key = never>
 export type SubscriptionData<S> = S extends { jump(page: number): void }
   // deno-lint-ignore no-explicit-any
   ? S extends PaginatedResult<any, infer R, any> ? { data: R[]; count: number }
+    // deno-lint-ignore no-explicit-any
+  : S extends UncountedPaginatedResult<any, infer R, any> ? { data: R[] }
   : never
   : S extends { startCursor: unknown }
   // deno-lint-ignore no-explicit-any

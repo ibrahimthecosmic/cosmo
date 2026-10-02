@@ -63,6 +63,12 @@ export type QueryCommon<
 /** @internal */
 export type SubscribeKnob = true | { throttle?: number };
 
+// The offset findMany's knob adds `count: false` (B233): the live surface
+// without its total — no refresh counts, and `count`/`pages`/`last()` are
+// typed away. Only the literal: the result type follows it.
+/** @internal */
+export type ListSubscribeKnob = true | { throttle?: number; count?: false };
+
 // The streaming knob (specs/streaming-reads.md): `true` walks the result
 // through a server-side cursor in chunks of the default size; the object form
 // sets the rows fetched per round trip.
@@ -175,6 +181,7 @@ type OffsetPaging<
   pageSize?: number;
   distinct?: DistinctKey<Model>[];
   cursor?: never;
+  subscribe?: ListSubscribeKnob;
 };
 
 export type CursorFindManyQuery<

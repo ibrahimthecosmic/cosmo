@@ -205,6 +205,7 @@ TstzRange
 TsVector
 TsVectorOperators
 TsWeight
+UncountedPaginatedResult
 Unique
 UniqueWhere
 Unwrap
@@ -301,6 +302,7 @@ JsonTag
 JsonUpdate
 KeyNotOfType
 KeyOfType
+ListSubscribeKnob
 ListUpdateRefs
 Lockable
 LockKnob

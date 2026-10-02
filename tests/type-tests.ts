@@ -606,6 +606,64 @@ const offsetPage = client.user.findMany({
 type _cp6 = Expect<Has<'pages', typeof offsetPage>>;
 type _cp7 = Expect<Eq<Has<'endCursor', typeof offsetPage>, false>>;
 
+// `subscribe: { count: false }` (B233): the offset surface without its
+// total — `count`, `pages` and `last()` typed away, `data` without `count`.
+const uncountedPage = client.user.findMany({
+  orderBy: { id: 'desc' },
+  pageSize: 10,
+  subscribe: { count: false, throttle: 50 },
+});
+type _uc1 = Expect<Has<'hasNext', typeof uncountedPage>>;
+type _uc2 = Expect<Eq<Has<'count', typeof uncountedPage>, false>>;
+type _uc3 = Expect<Eq<Has<'pages', typeof uncountedPage>, false>>;
+type _uc4 = Expect<Eq<Has<'last', typeof uncountedPage>, false>>;
+type _uc5 = Expect<
+  Eq<
+    keyof SubscriptionData<typeof uncountedPage>,
+    'data'
+  >
+>;
+type _uc6 = Expect<
+  Eq<keyof SubscriptionData<typeof offsetPage>, 'data' | 'count'>
+>;
+// The knob alone: `{ count: false }` shares no key with the plain knob's
+// weak `{ throttle? }` type, which once sent it to the awaitable branch.
+const bareUncounted = client.user.findMany({
+  pageSize: 10,
+  subscribe: { count: false },
+});
+type _uc8 = Expect<Eq<Has<'pages', typeof bareUncounted>, false>>;
+type _uc9 = Expect<Has<'jump', typeof bareUncounted>>;
+// The counted spelling keeps the counted surface.
+type _uc7 = Expect<
+  Has<
+    'pages',
+    ReturnType<
+      typeof client.user.findMany<
+        { pageSize: 10; subscribe: { throttle: 50 } }
+      >
+    >
+  >
+>;
+// Reported at the argument: the query matches neither mode.
+// @ts-expect-error a cursor surface has no total to leave out
+void client.user.findMany({
+  cursor: { id: 1 },
+  take: 10,
+  orderBy: { id: 'asc' },
+  subscribe: { count: false },
+});
+void client.user.findOne({
+  where: { id: 1 },
+  // @ts-expect-error nor does findOne
+  subscribe: { count: false },
+});
+void client.user.findMany({
+  pageSize: 10,
+  // @ts-expect-error only the literal `false`: the result type follows it
+  subscribe: { count: true },
+});
+
 // The two modes are mutually exclusive. Reported at the argument since the
 // Strict overload rework (audit B-9): the mix matches neither pagination
 // branch, so the whole call fails rather than the `page` property.

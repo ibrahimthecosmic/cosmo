@@ -1466,6 +1466,9 @@ export interface OrderItem {
   expr: Fragment;
   dir: 'asc' | 'desc';
   nulls?: 'first' | 'last';
+  /** The key is a column of the row itself that holds no NULLs: a keyset
+   * compares it with a plain operator (B234). */
+  total?: true;
 }
 
 /** Whether an orderBy (at any to-one depth) carries a `$sql` key — cursor
@@ -1599,6 +1602,9 @@ export function buildOrder(
   orderBy: Rec | undefined,
   at: Path,
   group?: GroupRefs,
+  /** The scope is a to-one hop's target: its leaves are scalar subqueries
+   * that are NULL when the relation has no row, whatever the column. */
+  hop = false,
 ): OrderItem[] {
   if (orderBy === undefined) return [];
   const { sql } = ctx;
@@ -1763,7 +1769,14 @@ export function buildOrder(
           ? joined
           : sql`${joined} and ${softDelete}`;
         for (
-          const leaf of buildOrder(ctx, target, value as Rec, [...at, prop])
+          const leaf of buildOrder(
+            ctx,
+            target,
+            value as Rec,
+            [...at, prop],
+            undefined,
+            true,
+          )
         ) {
           const i18n = i18nLateral(ctx, target);
           const source = i18n === undefined ? from : sql`${from} ${i18n}`;
@@ -1858,7 +1871,19 @@ export function buildOrder(
     } else {
       refuseUnorderable(scope, prop, column, [...at, prop], 'order');
       const { dir, nulls } = orderDirOf(value, [...at, prop]);
-      items.push({ expr: colRef(ctx, scope, prop), dir, nulls });
+      // A NULLS clause on a column that holds no NULLs changes no order,
+      // but Postgres matches an index on it: `desc nulls last` over a NOT
+      // NULL column read every row and sorted where `desc` reads the index
+      // (B240). Kept wherever the value can be NULL regardless of the
+      // column — through a to-one hop, a translated column's fallback
+      // lateral, a CustomSql expression.
+      const total = !hop && !column.nullable && column.custom === undefined &&
+        !scope.model.shadowProps.has(prop);
+      items.push(
+        total
+          ? { expr: colRef(ctx, scope, prop), dir, total }
+          : { expr: colRef(ctx, scope, prop), dir, nulls },
+      );
     }
   }
   return items;
@@ -1948,21 +1973,31 @@ function limitOffset(
   return pageLimits(ctx, query.page, query.pageSize, at);
 }
 
-/** Build one level's SELECT: projection + laterals + where + order +
- * distinct + limit/offset. Shared by the top level (native transport) and
- * to-many embeds (json transport, jsonb_agg applied by the caller).
- * `baseFrom`/`basePreds` carry a relation join when this level is an embed. */
-export function buildLevelCore(
+/** One level's compiled parts, before they are assembled into a SELECT:
+ * shared by the plain level (`buildLevelCore`) and the live window
+ * (`buildLiveWindow`). */
+interface LevelParts {
+  projection: Projection;
+  order: OrderItem[];
+  preds: Fragment[];
+  distinctExprs: Fragment[];
+  /** The rows' own FROM: the root (or an embed's join) and the i18n
+   * lateral — what `where` and the order read. */
+  base: Fragment;
+  /** The i18n lateral, when the level reads a translated column. */
+  i18n: Fragment | undefined;
+}
+
+function levelParts(
   ctx: Ctx,
   scope: Scope,
   query: LevelQuery,
   transport: Transport,
   at: Path,
-  baseFrom?: Fragment,
-  basePreds: Fragment[] = [],
-  extraPredicate?: Fragment,
-): LevelCore {
-  const { sql } = ctx;
+  baseFrom: Fragment | undefined,
+  basePreds: Fragment[],
+  extraPredicate: Fragment | undefined,
+): LevelParts {
   const selection = selectionOf(scope.model, query, at);
   // The projection (include laterals and nested levels included) shapes rows
   // without deciding which rows this level yields, nor where they sit: fully
@@ -1984,23 +2019,53 @@ export function buildLevelCore(
   if (where !== undefined) preds.push(where);
   if (extraPredicate !== undefined) preds.push(extraPredicate);
 
-  const distinct = query.distinct;
-  const distinctExprs = (distinct ?? []).map((prop) =>
+  const distinctExprs = (query.distinct ?? []).map((prop) =>
     colRef(ctx, scope, prop)
   );
 
   // Everything that can reference the i18n lateral has compiled; assemble
   // the FROM clause now.
   const i18n = i18nLateral(ctx, scope);
-  const from = joinFragments(
+  const root = baseFrom ?? scopeFrom(ctx, scope);
+  return {
+    projection,
+    order,
+    preds,
+    distinctExprs,
+    base: i18n === undefined ? root : ctx.sql`${root} ${i18n}`,
+    i18n,
+  };
+}
+
+/** Build one level's SELECT: projection + laterals + where + order +
+ * distinct + limit/offset. Shared by the top level (native transport) and
+ * to-many embeds (json transport, jsonb_agg applied by the caller).
+ * `baseFrom`/`basePreds` carry a relation join when this level is an embed. */
+export function buildLevelCore(
+  ctx: Ctx,
+  scope: Scope,
+  query: LevelQuery,
+  transport: Transport,
+  at: Path,
+  baseFrom?: Fragment,
+  basePreds: Fragment[] = [],
+  extraPredicate?: Fragment,
+): LevelCore {
+  const { sql } = ctx;
+  const { projection, order, preds, distinctExprs, base } = levelParts(
     ctx,
-    [
-      baseFrom ?? scopeFrom(ctx, scope),
-      ...(i18n === undefined ? [] : [i18n]),
-      ...projection.laterals,
-    ],
-    ' ',
+    scope,
+    query,
+    transport,
+    at,
+    baseFrom,
+    basePreds,
+    extraPredicate,
   );
+  const distinct = query.distinct;
+  const from = projection.laterals.length === 0
+    ? base
+    : sql`${base} ${joinFragments(ctx, projection.laterals, ' ')}`;
 
   const wherePart = allOf(ctx, preds);
   const limits = limitOffset(ctx, query, at);
@@ -2252,9 +2317,18 @@ function cursorAnchorExpr(
 }
 
 /** Keyset predicate anchored at the cursor row (inclusive; `skip` walks
- * past it): OR over "equal on every prior key, strictly beyond on this
- * one", plus the all-equal term for the anchor row itself. A missing
- * anchor row makes every comparison NULL ⇒ no rows, Prisma's semantics. */
+ * past it). The order ends in the primary key (`totalOrder`), so exactly
+ * one row is equal to the anchor on every key. A missing anchor row makes
+ * every comparison NULL ⇒ no rows, Prisma's semantics.
+ *
+ * Over keys that hold no NULLs and share one direction it is a row
+ * comparison, `(a, id) >= (<anchor a>, <anchor id>)`, which a btree index
+ * on those columns serves as an index condition. Otherwise it is the OR
+ * over "equal on every prior key, strictly beyond on this one" plus the
+ * anchor row itself, led by a sargable `a >= <anchor a>` when the first
+ * key holds no NULLs. The disjunction alone — the only form before B234 —
+ * no index condition can use: every page walked the order from the start
+ * and filtered out every row before the cursor. */
 function buildKeyset(
   ctx: Ctx,
   model: RuntimeModel,
@@ -2267,27 +2341,68 @@ function buildKeyset(
   const anchorExprs = items.map((_, index) =>
     cursorAnchorExpr(ctx, model, cursor, effectiveOrder, index)
   );
+  const [lead] = items;
+  const inclusive = sql.unsafe(lead.dir === 'asc' ? '>=' : '<=');
+  if (items.every((item) => item.total && item.dir === lead.dir)) {
+    if (items.length === 1) {
+      return sql`${lead.expr} ${inclusive} ${anchorExprs[0]}`;
+    }
+    return sql`(${
+      joinFragments(ctx, items.map((item) => item.expr), ', ')
+    }) ${inclusive} (${joinFragments(ctx, anchorExprs, ', ')})`;
+  }
+  const equal = (index: number) =>
+    items[index].total
+      ? sql`${items[index].expr} = ${anchorExprs[index]}`
+      : sql`${items[index].expr} is not distinct from ${anchorExprs[index]}`;
   const branches: Fragment[] = [];
   for (let index = 0; index < items.length; index++) {
     const parts: Fragment[] = [];
-    for (let prior = 0; prior < index; prior++) {
-      parts.push(
-        sql`${items[prior].expr} is not distinct from ${anchorExprs[prior]}`,
-      );
-    }
+    for (let prior = 0; prior < index; prior++) parts.push(equal(prior));
     parts.push(afterAnchor(ctx, items[index], anchorExprs[index]));
     branches.push(sql`(${joinFragments(ctx, parts, ' and ')})`);
   }
-  branches.push(sql`(${
-    joinFragments(
-      ctx,
-      items.map((item, index) =>
-        sql`${item.expr} is not distinct from ${anchorExprs[index]}`
-      ),
-      ' and ',
-    )
-  })`);
-  return sql`(${joinFragments(ctx, branches, ' or ')})`;
+  branches.push(
+    sql`(${
+      joinFragments(ctx, items.map((_, index) => equal(index)), ' and ')
+    })`,
+  );
+  const disjunction = sql`(${joinFragments(ctx, branches, ' or ')})`;
+  return lead.total
+    ? sql`(${lead.expr} ${inclusive} ${anchorExprs[0]} and ${disjunction})`
+    : disjunction;
+}
+
+/** The direction an order ends in: the tiebreaker the primary key joins it
+ * with (`totalOrder`). Sharing it keeps an all-column order one row
+ * comparison and one index scan direction. */
+function lastDirection(value: unknown): 'asc' | 'desc' {
+  if (value === 'desc') return 'desc';
+  if (typeof value !== 'object' || value === null) return 'asc';
+  const input = value as Rec;
+  if (input.dir === 'asc' || input.dir === 'desc') return input.dir;
+  const entries = Object.values(input).filter((entry) => entry !== undefined);
+  return entries.length === 0
+    ? 'asc'
+    : lastDirection(entries[entries.length - 1]);
+}
+
+/** A cursor walk's order: the caller's keys, then every primary-key column
+ * the caller did not order by, in the last key's direction (B234). The
+ * cursor names the anchor by its key, but the keyset compares on the
+ * order: over an order with ties the anchor's equals sorted in any order,
+ * and `cursor: endCursor, skip: 1` restarted inside them — a walk over 20
+ * rows in four values of `k` visited 90 rows in 30 pages and never ended. */
+function totalOrder(model: RuntimeModel, orderBy: Rec): Rec {
+  const order: Rec = {};
+  for (const [prop, value] of Object.entries(orderBy)) {
+    if (value !== undefined) order[prop] = value;
+  }
+  const dir = lastDirection(order);
+  for (const prop of model.meta.primaryKey) {
+    if (order[prop] === undefined) order[prop] = dir;
+  }
+  return order;
 }
 
 /** `offset` for a cursor page's `skip`. The keyset is inclusive, so a
@@ -2439,7 +2554,7 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
     take: take as number,
     skip,
     cursor: cursor as Rec,
-    orderBy: orderBy as Rec,
+    orderBy: totalOrder(model, orderBy as Rec),
   };
 }
 
@@ -2499,7 +2614,7 @@ const fetchOf = (take: unknown) => Math.abs(take as number) + 1;
 /** "sorts strictly after the anchor" for one order key, null-aware: a bare
  * `>` is NULL (false) whenever either side is NULL, which would strand the
  * walk at the first NULL sort key. Postgres defaults: NULLS LAST for asc,
- * NULLS FIRST for desc. */
+ * NULLS FIRST for desc. A key that holds no NULLs takes the bare operator. */
 function afterAnchor(
   ctx: Ctx,
   item: OrderItem,
@@ -2509,6 +2624,7 @@ function afterAnchor(
   const strict = item.dir === 'asc'
     ? sql`${item.expr} > ${anchor}`
     : sql`${item.expr} < ${anchor}`;
+  if (item.total) return strict;
   const nullsFirst = item.nulls === undefined
     ? item.dir === 'desc'
     : item.nulls === 'first';
@@ -2568,10 +2684,6 @@ export function compileCount(
 
 // ---------------------- live reads (specs/subscriptions.md) ----------------
 
-/** Wrap a jsonb page slice + its count into the single-statement live-list
- * shape: `q` is a JSON-transport level (row object `j` + projected order
- * keys), the page slice orders/limits inside a subquery, and jsonb_agg
- * re-asserts the order — one row out, always. */
 /** The page slice's bound parameters: `limit` always, `offset` only when
  * the caller decided the clause exists (a shape decision the callers make
  * from the numeric values). */
@@ -2580,6 +2692,11 @@ export interface LiveLimit {
   offset?: Fragment;
 }
 
+/** The live groupBy's statement: a page slice of the groups plus their
+ * count, both over the grouped CTE `q` (row object `j` + projected order
+ * keys; a group total needs every group anyway — the row surfaces window
+ * first, `buildLiveWindow`). jsonb_agg re-asserts the order — one row out,
+ * always. */
 export function liveListStatement(
   ctx: Ctx,
   core: Pick<LevelCore, 'query' | 'orderAliases'>,
@@ -2624,6 +2741,150 @@ export function liveListStatement(
   }`;
 }
 
+/** A live row level (B233): the window is chosen over the bare rows and
+ * JSON is built for the window alone. The shape before — every matching
+ * row projected into a CTE that the page slice and the count both read —
+ * made Postgres materialize the CTE, so a live feed over 1M posts built
+ * JSON (includes and all) for every post before taking 20: 9.2 s a
+ * refresh against 0.06 ms awaited, and a live KNN lost its HNSW order.
+ *
+ * The window reads `<root>.*` plus the order keys, ordered and limited
+ * where the root's indexes can serve it; the projection runs over the
+ * window under the root's own alias, so every column reference, lateral
+ * and CustomSql expression compiled against the scope reads the window's
+ * row. `count` and `any` read the bare `where`, never the projection. */
+interface LiveWindow {
+  /** The page as one jsonb array, in order (`'[]'` when empty). */
+  data: Fragment;
+  /** The total the page is out of: `count(*)` over the bare rows. */
+  count: Fragment;
+  /** Whether any row matches, page or not. */
+  any: Fragment;
+  plan: RowPlan;
+}
+
+function buildLiveWindow(
+  ctx: Ctx,
+  scope: Scope,
+  query: LevelQuery,
+  limit: LiveLimit | undefined,
+  extraPredicate?: Fragment,
+): LiveWindow {
+  const { sql } = ctx;
+  const { projection, order, preds, distinctExprs, base, i18n } = levelParts(
+    ctx,
+    scope,
+    query,
+    'json',
+    [],
+    undefined,
+    [],
+    extraPredicate,
+  );
+  const where = allOf(ctx, preds);
+  const rows = where === undefined ? base : sql`${base} where ${where}`;
+  const root = ident(sql, scope.alias);
+  const aliases = order.map((_, index) => ident(sql, `__o${index}`));
+  const keys = [
+    sql`${root}.*`,
+    ...order.map((item, index) => sql`${item.expr} as ${aliases[index]}`),
+  ];
+  const sorted = (items: Fragment[]) =>
+    joinFragments(
+      ctx,
+      items.map((expr, index) =>
+        sql`${expr} ${sql.unsafe(orderSuffix(order[index]))}`
+      ),
+      ', ',
+    );
+  const bounded = (select: Fragment) => {
+    if (limit === undefined) return select;
+    return limit.offset === undefined
+      ? sql`${select} limit ${limit.limit}`
+      : sql`${select} limit ${limit.limit} offset ${limit.offset}`;
+  };
+  let window: Fragment;
+  let count: Fragment;
+  if (distinctExprs.length > 0) {
+    // DISTINCT ON keeps one row per group by the order, and the window is
+    // then taken in the order alone (buildLevelCore's two layers).
+    const on = joinFragments(ctx, distinctExprs, ', ');
+    const inner = sql`select distinct on (${on}) ${
+      joinFragments(ctx, keys, ', ')
+    } from ${rows} order by ${
+      joinFragments(
+        ctx,
+        [on, ...(order.length === 0 ? [] : [sorted(order.map((i) => i.expr))])],
+        ', ',
+      )
+    }`;
+    const outer = order.length === 0
+      ? sql`select * from (${inner}) as d`
+      : sql`select * from (${inner}) as d order by ${
+        sorted(aliases.map((alias) => sql`d.${alias}`))
+      }`;
+    window = bounded(outer);
+    count =
+      sql`(select count(*) from (select distinct on (${on}) 1 from ${rows}) as c)`;
+  } else {
+    const select = sql`select ${joinFragments(ctx, keys, ', ')} from ${rows}`;
+    window = bounded(
+      order.length === 0
+        ? select
+        : sql`${select} order by ${sorted(order.map((item) => item.expr))}`,
+    );
+    count = sql`(select count(*) from ${rows})`;
+  }
+  const page = sql`select ${
+    joinFragments(
+      ctx,
+      [
+        sql`${jsonObject(ctx, projection.items)} as j`,
+        ...aliases.map((alias) => sql`${root}.${alias} as ${alias}`),
+      ],
+      ', ',
+    )
+  } from ${
+    joinFragments(
+      ctx,
+      [
+        sql`(${window}) as ${root}`,
+        ...(i18n === undefined ? [] : [i18n]),
+        ...projection.laterals,
+      ],
+      ' ',
+    )
+  }`;
+  const agg = order.length === 0
+    ? sql`jsonb_agg(p.j)`
+    : sql`jsonb_agg(p.j order by ${
+      sorted(aliases.map((alias) => sql`p.${alias}`))
+    })`;
+  return {
+    data: sql`coalesce((select ${agg} from (${page}) as p), '[]'::jsonb)`,
+    count,
+    any: sql`exists(select 1 from ${rows})`,
+    plan: projection.plan,
+  };
+}
+
+/** A live row statement: the window's page, the surface's extras, and the
+ * snapshot — one row out, always. */
+function liveWindowStatement(
+  ctx: Ctx,
+  window: LiveWindow,
+  extras: Fragment[],
+): Fragment {
+  const { sql } = ctx;
+  return sql`select ${
+    joinFragments(
+      ctx,
+      [sql`${window.data} as data`, ...extras, snapshotColumn(ctx)],
+      ', ',
+    )
+  }`;
+}
+
 /** The snapshot every live statement reports (specs/subscriptions.md
  * "Redundant marks"): the MVCC snapshot the statement ran under, so the
  * engine can tell which replicated transactions its result already
@@ -2633,6 +2894,8 @@ export function snapshotColumn(ctx: Ctx): Fragment {
 }
 
 const countDecoder: Decoder = (value) => Number(value);
+/** pageSize + 1: the page plus the row that says another page exists. */
+const peekOf = (pageSize: unknown) => (pageSize as number) + 1;
 
 /** The live-list page slice bounds for a top-level page/pageSize pair (the
  * live wrapper's counterpart of `pageLimits`). */
@@ -2640,9 +2903,13 @@ export function pageLimit(
   ctx: Ctx,
   page: number | undefined,
   pageSize: number | undefined,
+  peek = false,
 ): LiveLimit | undefined {
   if (pageSize === undefined) return undefined;
-  const limit = param(ctx, ['pageSize'], pageSize) as unknown as Fragment;
+  const limit =
+    (peek
+      ? param(ctx, ['pageSize'], pageSize, { transform: peekOf })
+      : param(ctx, ['pageSize'], pageSize)) as unknown as Fragment;
   if (offsetOf(page, pageSize) === 0) return { limit };
   return {
     limit,
@@ -2665,19 +2932,21 @@ export interface CompiledLiveList {
   level: RowPlan;
 }
 
-/** Live offset findMany (the reactive PaginatedResult): rows and the total
- * count ride ONE statement — the page slice and `count(*)` both read the
- * same unlimited CTE, so an out-of-range page still reports the count.
- * `count: false` is the count-reuse variant (specs/subscriptions.md "Count reuse"): the page
- * slice alone, when the marks behind the refresh prove the total unchanged;
- * its plan has no `count` prop. */
+/** Live offset findMany (the reactive PaginatedResult): the page and the
+ * total ride ONE statement — an out-of-range page still reports the count,
+ * which reads the bare `where` (`buildLiveWindow`). `count: false` is the
+ * count-reuse variant (specs/subscriptions.md "Count reuse"): the page
+ * alone, when the marks behind the refresh prove the total unchanged; its
+ * plan has no `count` prop. `peek` is the uncounted surface's
+ * (`subscribe: { count: false }`, B233): no total ever, and one row beyond
+ * the page so `hasNext` needs none. */
 export function compileLiveList(
   ctx: Ctx,
   model: RuntimeModel,
   query: Rec,
   count = true,
+  peek = false,
 ): CompiledLiveList {
-  const { sql } = ctx;
   const scope = newScope(ctx, model);
   const level: LevelQuery = { ...(query as LevelQuery) };
   const { page, pageSize } = level;
@@ -2695,22 +2964,22 @@ export function compileLiveList(
   // with the plan's internals after resolvers ran, exactly as the cursor
   // surface has always done.
   const injected = injectPk(model, level);
-  const core = buildLevelCore(ctx, scope, level, 'json', []);
-  core.plan.internals.push(...injected);
-  const statement = liveListStatement(
+  const limit = pageLimit(ctx, page, pageSize, peek);
+  const window = buildLiveWindow(ctx, scope, level, limit);
+  window.plan.internals.push(...injected);
+  const statement = liveWindowStatement(
     ctx,
-    core,
-    pageLimit(ctx, page, pageSize),
-    count ? [sql`(select count(*) from q) as n`] : [],
+    window,
+    count ? [ctx.sql`${window.count} as n`] : [],
   );
   const props: RowPlan['props'] = {
-    data: { kind: 'row', alias: 'data', row: core.plan, many: true },
+    data: { kind: 'row', alias: 'data', row: window.plan, many: true },
   };
   if (count) props.count = { kind: 'value', alias: 'n', decode: countDecoder };
   return {
     statement,
     plan: { props, customs: [], internals: [] },
-    level: core.plan,
+    level: window.plan,
   };
 }
 
@@ -2728,19 +2997,18 @@ export function compileLiveOne(
   // a keyed refresh addresses the row by it (specs/subscriptions.md "Keyed
   // refresh").
   const injected = injectPk(model, level);
-  const core = buildLevelCore(ctx, scope, level, 'json', []);
-  core.plan.internals.push(...injected);
-  const statement = liveListStatement(ctx, core, { limit: ctx.sql`1` });
+  const window = buildLiveWindow(ctx, scope, level, { limit: ctx.sql`1` });
+  window.plan.internals.push(...injected);
   return {
-    statement,
+    statement: liveWindowStatement(ctx, window, []),
     plan: {
       props: {
-        data: { kind: 'row', alias: 'data', row: core.plan, many: true },
+        data: { kind: 'row', alias: 'data', row: window.plan, many: true },
       },
       customs: [],
       internals: [],
     },
-    level: core.plan,
+    level: window.plan,
   };
 }
 
@@ -2826,17 +3094,17 @@ export function compileLiveCursor(
     onlyDeleted: query.onlyDeleted,
   };
   const injected = injectPk(model, level);
-  const core = buildLevelCore(
-    ctx,
-    scope,
-    level,
-    'json',
-    [],
-    undefined,
-    [],
-    keyset,
-  );
-  core.plan.internals.push(...injected);
+  const fetch = Math.abs(take);
+  const limit: LiveLimit = {
+    limit: param(ctx, ['take'], take, {
+      transform: fetchOf,
+    }) as unknown as Fragment,
+  };
+  if (skip !== 0) {
+    limit.offset = cursorOffset(ctx, model, query, cursor, skip);
+  }
+  const window = buildLiveWindow(ctx, scope, level, limit, keyset);
+  window.plan.internals.push(...injected);
 
   // "Rows strictly before the anchor": everything the (inclusive) forward
   // keyset excludes. With a missing anchor row every keyset comparison is
@@ -2864,33 +3132,22 @@ export function compileLiveCursor(
     joinFragments(ctx, probePreds, ' and ')
   })`;
 
-  const fetch = Math.abs(take);
-  const limit: LiveLimit = {
-    limit: param(ctx, ['take'], take, {
-      transform: fetchOf,
-    }) as unknown as Fragment,
-  };
-  if (skip !== 0) {
-    limit.offset = cursorOffset(ctx, model, query, cursor, skip);
-  }
-  const statement = liveListStatement(
-    ctx,
-    core,
-    limit,
-    [sql`exists(select 1 from q) as qne`, sql`${probe} as outside`],
-  );
+  const statement = liveWindowStatement(ctx, window, [
+    sql`${window.any} as qne`,
+    sql`${probe} as outside`,
+  ]);
   return {
     statement,
     plan: {
       props: {
-        data: { kind: 'row', alias: 'data', row: core.plan, many: true },
+        data: { kind: 'row', alias: 'data', row: window.plan, many: true },
         qne: { kind: 'value', alias: 'qne', decode: undefined },
         outside: { kind: 'value', alias: 'outside', decode: undefined },
       },
       customs: [],
       internals: [],
     },
-    level: core.plan,
+    level: window.plan,
     reversed,
     fetch,
   };
