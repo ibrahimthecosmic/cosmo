@@ -44,6 +44,7 @@ import { validateClientOptions } from './options.ts';
 import { newCounters, poolMetrics, snapshot } from './metrics.ts';
 import { type ReplicaOptions, ReplicaRouter } from './replicas.ts';
 import { settingsCheck, STARTUP_PARAMETERS } from './settings.ts';
+import { getEnv } from '../runtime/env.ts';
 import {
   DirectTransport,
   isPublicationName,
@@ -429,6 +430,13 @@ export function createClient<
   const onnotice = (options.onNotice ?? printNotice) as (
     notice: postgres.Notice,
   ) => void;
+  // A session cosmo opens names itself `cosmo` in `pg_stat_activity` (B239),
+  // where every client read `postgres.js`: below the URL's own
+  // `?application_name=`, which the driver ranks above this, and below
+  // `PGAPPNAME`, which the driver reads when no name is passed.
+  const startup = getEnv('PGAPPNAME') === undefined
+    ? { application_name: 'cosmo', ...STARTUP_PARAMETERS }
+    : { ...STARTUP_PARAMETERS };
   const open = (target: string | Sql, primary: boolean): Sql => {
     if (typeof target !== 'string') return target;
     // Only the primary ever subscribes — and in relay mode not even it: the
@@ -439,7 +447,7 @@ export function createClient<
       target,
       primary && relay === undefined
         ? {
-          connection: { ...STARTUP_PARAMETERS },
+          connection: startup,
           publications: publication,
           // The transport decodes only what the trie watches
           // (specs/subscriptions.md "Transport filtering"): exactly the
@@ -455,7 +463,7 @@ export function createClient<
           subscribe_raw: true,
           onnotice,
         }
-        : { connection: { ...STARTUP_PARAMETERS }, onnotice },
+        : { connection: startup, onnotice },
     );
     owned.push(built);
     return built;

@@ -21,7 +21,7 @@ import {
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import type { Check, CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
-import { describe, type EnvOf, type StatementCache } from './cache.ts';
+import { describe, type EnvOf, labelOf, type StatementCache } from './cache.ts';
 import type { ReadCache } from './read-cache.ts';
 import type { Counters } from './metrics.ts';
 import type { ReplicaRouter } from './replicas.ts';
@@ -175,6 +175,7 @@ export async function runStatement<T extends unknown[]>(
     core.onQuery({
       model: op.model,
       verb: op.verb,
+      label: labelOf(statement),
       live: op.live ?? false,
       sql: text,
       params,
@@ -457,6 +458,7 @@ export async function* runCursor(
       core.onQuery({
         model: op.model,
         verb: op.verb,
+        label: labelOf(statement),
         live: false,
         sql: text,
         params,

@@ -141,6 +141,7 @@ type Kind =
   | 'boolean'
   | 'lang'
   | 'signal'
+  | 'label'
   | 'page'
   | 'pageSize'
   | 'skip'
@@ -156,7 +157,7 @@ const PROJECTION = {
   omit: 'object',
   include: 'object',
 } as const;
-const COMMON = { lang: 'lang', signal: 'signal' } as const;
+const COMMON = { lang: 'lang', signal: 'signal', label: 'label' } as const;
 const VISIBLE = {
   withDeleted: 'boolean',
   onlyDeleted: 'boolean',
@@ -337,13 +338,17 @@ const INTAKE: ReadonlyMap<string, VerbIntake> = new Map([
       where: 'object',
     }, ['where']),
   ],
-  ['$translations', verb({ where: 'object', signal: 'signal' }, ['where'])],
+  [
+    '$translations',
+    verb({ where: 'object', signal: 'signal', label: 'label' }, ['where']),
+  ],
   [
     '$deleteTranslation',
     verb({
       where: 'object',
       lang: 'lang',
       signal: 'signal',
+      label: 'label',
     }, ['where', 'lang']),
   ],
 ]);
@@ -364,6 +369,9 @@ function isRecord(value: unknown): boolean {
   return typeof value === 'object' && value !== null && !Array.isArray(value) &&
     !(value instanceof Date) && !(value instanceof Uint8Array);
 }
+
+/** A query `label`: printable ASCII, no `*`. */
+const LABEL = /^[\x20-\x29\x2b-\x7e]{1,128}$/;
 
 /** One member's container. Returns the expectation it failed, or undefined. */
 function kindMiss(kind: Kind, value: unknown): string | undefined {
@@ -388,6 +396,11 @@ function kindMiss(kind: Kind, value: unknown): string | undefined {
           typeof (value as AbortSignal).throwIfAborted === 'function'
         ? undefined
         : 'must be an AbortSignal';
+    case 'label':
+      // It rides in a SQL comment (B239): no `*`, so nothing can end it.
+      return typeof value === 'string' && LABEL.test(value)
+        ? undefined
+        : 'must be 1–128 printable ASCII characters without `*` — it rides in a /* comment */';
     case 'page':
       return Number.isInteger(value) && (value as number) > 0
         ? undefined

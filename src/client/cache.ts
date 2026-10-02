@@ -194,6 +194,9 @@ function walk(
       // would find functions there and leave the query with no canonical
       // form at all.
       if (top && key === 'signal') continue;
+      // `label` is the call site's, added at dispatch as a comment (B239):
+      // labelled and unlabelled queries of one shape share the entry.
+      if (top && key === 'label') continue;
       const part = walk(
         entry,
         values?.children.get(key),
@@ -623,7 +626,7 @@ export class StatementCache {
           if (this.shadow) {
             this.shadowCheck(op, query, entry, values, makeCtx, compile, envOf);
           }
-          return this.dispatch(connection, entry, values) as B;
+          return this.dispatch(connection, entry, values, labelIn(query)) as B;
         }
       }
     }
@@ -667,10 +670,16 @@ export class StatementCache {
       this.stats.bypasses++;
       // Never stored, so never seen again as itself: as a tagged fragment
       // would run (the driver prepares by default).
-      return this.dispatch(connection, entry, values, true) as B;
+      return this.dispatch(
+        connection,
+        entry,
+        values,
+        labelIn(query),
+        true,
+      ) as B;
     }
     this.store(entry);
-    return this.dispatch(connection, entry, values) as B;
+    return this.dispatch(connection, entry, values, labelIn(query)) as B;
   }
 
   private compileFresh<B extends Compiled>(
@@ -703,6 +712,7 @@ export class StatementCache {
     connection: Sql,
     entry: Entry,
     values: unknown[],
+    label: string | undefined,
     bypassed = false,
   ): Compiled {
     let prepare = bypassed || entry.prepared;
@@ -713,14 +723,13 @@ export class StatementCache {
       this.stats.prepared++;
     }
     entry.uses++;
-    return {
-      ...entry.byproducts,
-      statement: connection.unsafe(
-        entry.text,
-        values as never[],
-        prepare ? PREPARED : UNPREPARED,
-      ),
-    };
+    const statement = connection.unsafe(
+      label === undefined ? entry.text : `/* ${label} */ ${entry.text}`,
+      values as never[],
+      prepare ? PREPARED : UNPREPARED,
+    );
+    if (label !== undefined) LABELS.set(statement, label);
+    return { ...entry.byproducts, statement };
   }
 
   /** Differential mode (specs/statement-cache.md "Differential mode"): the
@@ -816,8 +825,34 @@ export function compileThrough<B extends Compiled>(
   compile: (ctx: Ctx) => B,
   envOf?: EnvOf<B>,
 ): B {
-  if (cache === undefined) return compile(makeCtx());
-  return cache.run(op, query, connection, makeCtx, compile, envOf);
+  if (cache !== undefined) {
+    return cache.run(op, query, connection, makeCtx, compile, envOf);
+  }
+  const compiled = compile(makeCtx());
+  const label = labelIn(query);
+  if (label === undefined) return compiled;
+  const statement = connection`${
+    connection.unsafe(`/* ${label} */ `)
+  }${compiled.statement}`;
+  LABELS.set(statement, label);
+  return { ...compiled, statement };
+}
+
+// ---------------------- labels (B239) ----------------------
+
+/** The `label` each labelled statement was dispatched under, for the
+ * `onQuery` event: the statement object is what reaches the runner. */
+const LABELS = new WeakMap<object, string>();
+
+/** A query's `label`, checked at intake (model-client.ts: printable ASCII,
+ * no `*`, so the comment cannot end early). */
+function labelIn(query: Rec): string | undefined {
+  return typeof query.label === 'string' ? query.label : undefined;
+}
+
+/** The label a statement was dispatched under, if any. */
+export function labelOf(statement: object): string | undefined {
+  return LABELS.get(statement);
 }
 
 // ---------------------- debug access ----------------------

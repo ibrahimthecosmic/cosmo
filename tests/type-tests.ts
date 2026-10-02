@@ -664,6 +664,17 @@ void client.user.findMany({
   subscribe: { count: true },
 });
 
+// `label` (B239): every verb takes the call site's name for its statement.
+void client.user.findMany({ label: 'users.list' });
+void client.user.findOne({ where: { id: 1 }, label: 'users.byId' });
+void client.user.count({ label: 'users.count' });
+void client.user.aggregate({ _count: true, label: 'users.agg' });
+void client.user.create({ data: { name: 'n' } as never, label: 'users.new' });
+void client.user.updateMany({ where: {}, data: {}, label: 'users.touch' });
+void client.user.deleteMany({ where: { id: 1 }, label: 'users.purge' });
+// @ts-expect-error a label is a string
+void client.user.findMany({ label: 1 });
+
 // The two modes are mutually exclusive. Reported at the argument since the
 // Strict overload rework (audit B-9): the mix matches neither pagination
 // branch, so the whole call fails rather than the `page` property.

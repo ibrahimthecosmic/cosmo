@@ -1360,6 +1360,9 @@ export type QueryEvent = {
   /** The model-client method the statement served (`findMany`, `create`,
    * `updateMany`, `$translations`, …). */
   verb: string;
+  /** The query's `label` (B239), which the statement also carries as its
+   * leading `/* label *\/` comment; `undefined` on an unlabelled query. */
+  label: string | undefined;
   /** The statement ran on behalf of a live query (initial run, window
    * refresh, reload, navigation). */
   live: boolean;

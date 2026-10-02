@@ -328,6 +328,7 @@ PKeyTag
 PrimaryKeyWhere
 PrunedWhere
 QueryCommon
+QueryLabel
 RangeElement
 RangeFilterElement
 RangeFlavor
