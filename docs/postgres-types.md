@@ -413,6 +413,26 @@ shape and `keys` (`ScalarListOperators<string>`) against its own key set; an
 array accepts `eq`/`neq`/`contains`/`length` and a `filter` keyed by numeric
 `index` instead of a property name.
 
+A leaf compares only the JSON type it reads as: `condition: { eq: 5 }` matches
+the number `5` (and `5.0`), never the string `"5"`; `true` never matches
+`"true"` or `1`. A row whose key holds another type is simply not a match — it
+does not make the query fail, as a cast would. A missing key reads as SQL
+`NULL`, so a `NOT` around a leaf leaves out rows without the key, as it leaves
+out a `NULL` column.
+
+**Which spelling an index serves.** A GIN index on the column
+(`using gin (settings jsonb_path_ops)`, or the default `jsonb_ops`) serves
+containment, `@>`: `where: { contains: { theme: 'dark' } }`, and an equality on
+a key directly under the column —
+`filter: { key: 'theme', condition: { eq:
+'dark' } }` also compiles to
+`settings @> '{"theme":"dark"}'` beside the typed comparison, outside a `NOT`. A
+range (`gt`, `lte`), a string operator (`startsWith`) or a key two levels down
+reads every row unless an expression index covers it
+(`create index on accounts (((settings ->> 'theme')))` for a text key, matched
+only by a hand-written `$sql` predicate). Over 1M rows a rare value through the
+containment index is 0.03 ms; a sequential scan, 415 ms.
+
 Updates take the whole shape (replacement) or `{ patch: […] }` — an ordered list
 of `{ path, value }` pairs compiled to chained `jsonb_set` calls, where `path`
 is a dotted string **computed from `Shape`** (an array element is a numeric

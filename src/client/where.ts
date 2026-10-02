@@ -25,6 +25,7 @@ import {
   nearestName,
   negateTerm,
   param,
+  params,
   type Path,
   recordReads,
   refuseNotArray,
@@ -36,6 +37,7 @@ import {
   type Term,
   termClause,
   undefinedFilter,
+  underNot,
   unorderable,
   userFragment,
 } from './context.ts';
@@ -1147,62 +1149,108 @@ export function jsonParam(
   };
 }
 
+/** A JSON scalar's text, or NULL unless it is a JSON `type` (B235): the
+ * leaf modes compare only the type they name. A cast without the check
+ * threw on one row holding another type (`"maybe"` under a boolean key was
+ * `22P02` for every query on the table) and matched across types (`true`
+ * matched `"true"` and `1`, `5` matched `"5"`). */
+function typedLeaf(
+  env: OpEnv,
+  jsonExpr: Fragment,
+  type: 'string' | 'number' | 'boolean',
+): Fragment {
+  const { sql } = env.ctx;
+  const text = sql`${jsonExpr} #>> '{}'`;
+  return sql`case when jsonb_typeof(${jsonExpr}) = ${
+    sql.unsafe(`'${type}'`)
+  } then ${
+    type === 'string'
+      ? text
+      : sql`(${text})::${sql.unsafe(type === 'number' ? 'numeric' : 'boolean')}`
+  } end`;
+}
+
+/** Where a filter's key sits directly under the column: the document and
+ * the key's own path, which an equality also compiles against as `@>`. */
+interface KeyOfColumn {
+  doc: Fragment;
+  key: unknown;
+  keyAt: Path;
+}
+
 function jsonPredicate(
   env: OpEnv,
   jsonExpr: Fragment,
   condition: unknown,
   mode: JsonMode | undefined,
   at: Path,
+  root = false,
+  under?: KeyOfColumn,
 ): Fragment {
   const { sql } = env.ctx;
   // A document filter nests through here, not through `jsonOpsTerm`.
   filterDepth(env.model, at);
   if (condition === undefined) undefinedFilter(env.ctx, env.model, at);
+  /** `doc @> {key: value}` beside an equality on a key directly under the
+   * column (B235): under type-exact leaves the two agree on every row
+   * where the leaf is not NULL, and only the containment is what a GIN
+   * index serves (a rare value was a 415 ms seq scan over 1M rows, against
+   * 0.03 ms through `jsonb_path_ops`). The leaf is NULL where the key is
+   * missing or holds another type, and the containment FALSE, so it is
+   * added outside every `NOT` alone. */
+  const contained = (value: unknown, valueAt: Path, type: string) => {
+    // A column reference is an object, never the mode's type.
+    if (
+      under === undefined || (env.ctx.negated ?? 0) > 0 ||
+      typeof value !== type
+    ) {
+      return undefined;
+    }
+    // `{ key: value }` as a JSON parameter (the value is the mode's own JS
+    // type, so it always serializes), bound as `jsonParam` binds one.
+    return sql`${under.doc} @> ${
+      params(
+        env.ctx,
+        [under.keyAt, valueAt],
+        [under.key, value],
+        (key, of) => sql.json({ [String(key)]: of } as never),
+      )
+    }::jsonb`;
+  };
+  const withContainment = (leaf: Fragment, containment?: Fragment) =>
+    containment === undefined ? leaf : sql`${containment} and ${leaf}`;
   if (typeof condition === 'boolean') {
     // A boolean leaf's condition IS the expected value (JsonFilter<'boolean'>).
-    return sql`(${jsonExpr} #>> '{}')::boolean = ${
-      param(env.ctx, at, condition)
-    }`;
+    return withContainment(
+      sql`${typedLeaf(env, jsonExpr, 'boolean')} = ${
+        param(env.ctx, at, condition)
+      }`,
+      contained(condition, at, 'boolean'),
+    );
   }
   const cond = condition as Record<string, unknown>;
   const resolved = mode ?? inferJsonMode(cond);
-  if (resolved === 'string') {
-    return compileOps(
+  if (
+    resolved === 'string' || resolved === 'number' || resolved === 'boolean'
+  ) {
+    const leaf = compileOps(
       {
         ctx: env.ctx,
-        expr: sql`${jsonExpr} #>> '{}'`,
-        column: env.column,
+        expr: typedLeaf(env, jsonExpr, resolved),
+        column: resolved === 'number' ? NUMBER_COLUMN : env.column,
         at,
         model: env.model,
       },
-      stringOps,
+      resolved === 'string'
+        ? stringOps
+        : resolved === 'number'
+        ? compareOps
+        : booleanOps,
       cond,
     );
-  }
-  if (resolved === 'number') {
-    return compileOps(
-      {
-        ctx: env.ctx,
-        expr: sql`(${jsonExpr} #>> '{}')::numeric`,
-        column: NUMBER_COLUMN,
-        at,
-        model: env.model,
-      },
-      compareOps,
-      cond,
-    );
-  }
-  if (resolved === 'boolean') {
-    return compileOps(
-      {
-        ctx: env.ctx,
-        expr: sql`(${jsonExpr} #>> '{}')::boolean`,
-        column: env.column,
-        at,
-        model: env.model,
-      },
-      booleanOps,
-      cond,
+    return withContainment(
+      leaf,
+      contained(cond.eq, [...at, 'eq'], resolved),
     );
   }
   // The scalar modes above refuse an undefined operator in `opsTerm`; the
@@ -1295,6 +1343,10 @@ function jsonPredicate(
         filter.condition,
         undefined,
         [...at, 'filter', 'condition'],
+        false,
+        root
+          ? { doc: jsonExpr, key: filter.key, keyAt: [...at, 'filter', 'key'] }
+          : undefined,
       ));
     }
   }
@@ -1340,7 +1392,9 @@ function jsonOpsTerm(
     }
     if (key === 'as') continue;
     if (key === 'where') {
-      terms.push(jsonPredicate(env, jsonExpr, value, as, [...env.at, 'where']));
+      terms.push(
+        jsonPredicate(env, jsonExpr, value, as, [...env.at, 'where'], true),
+      );
     } else if (key === 'isNull' || key === 'isJsonNull') {
       if (typeof value !== 'boolean') {
         refuse(env, [...env.at, key], 'true or false', value);
@@ -1360,11 +1414,12 @@ function jsonOpsTerm(
       refuseNotArray(env.model, [...env.at, key], value);
       terms.push(negateTerm(
         env.ctx,
-        jsonOpsTerm(
-          { ...env, at: [...env.at, key] },
-          value as Record<string, unknown>,
-          as,
-        ),
+        underNot(env.ctx, () =>
+          jsonOpsTerm(
+            { ...env, at: [...env.at, key] },
+            value as Record<string, unknown>,
+            as,
+          )),
       ));
     } else if (key === 'AND' || key === 'OR') {
       terms.push(foldLogic(
@@ -1871,7 +1926,9 @@ function existsRelation(
   const preds: Fragment[] = [joined];
   const softDelete = softDeletePredicate(ctx, target, {});
   if (softDelete !== undefined) preds.push(softDelete);
-  const inner = compileWhere(ctx, target, innerWhere, at);
+  const inner = options.negateInner === true
+    ? underNot(ctx, () => compileWhere(ctx, target, innerWhere, at))
+    : compileWhere(ctx, target, innerWhere, at);
   if (options.negateInner === true) {
     // `every P` ≡ no related row violating P.
     preds.push(inner === undefined ? sql`false` : sql`not (${inner})`);
@@ -2250,7 +2307,14 @@ function whereTerm(
       refuseNotArray(scope.model.key, [...at, key], value);
       terms.push(negateTerm(
         ctx,
-        whereTerm(ctx, scope, value as Record<string, unknown>, [...at, key]),
+        underNot(
+          ctx,
+          () =>
+            whereTerm(ctx, scope, value as Record<string, unknown>, [
+              ...at,
+              key,
+            ]),
+        ),
       ));
     } else if (key === '$sql') {
       terms.push(...rawFragments(ctx, scope, value));

@@ -5,7 +5,8 @@
 // the anchor (B234); a cursor walk over an order with ties visits every row
 // once (B234); a live window runs its include lateral once per page row, not
 // once per matching row (B233); a NULLS clause on a NOT NULL column does not
-// turn an index read into a sort (B240).
+// turn an index read into a sort (B240); a JSON key filter compares the type
+// it names and reaches a GIN index (B235).
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
@@ -39,6 +40,17 @@ insert into posts (author_id, k, n, created_at, meta)
          '2026-01-01'::timestamptz + (i / 3) * interval '1 minute',
          jsonb_build_object('lang', case when i % 1000 = 0 then 'xx' else 'en' end)
   from generate_series(1, 5000) i;
+create index posts_meta on posts using gin (meta jsonb_path_ops);
+-- B235: one key holding every JSON type, in rows of their own.
+insert into posts (author_id, k, created_at, meta) values
+  (50, 0, '2025-01-01', '{"flag": true}'),
+  (50, 0, '2025-01-01', '{"flag": "true"}'),
+  (50, 0, '2025-01-01', '{"flag": 1}'),
+  (50, 0, '2025-01-01', '{"flag": "maybe"}'),
+  (50, 0, '2025-01-01', '{"flag": false}'),
+  (50, 0, '2025-01-01', '{"num": 5}'),
+  (50, 0, '2025-01-01', '{"num": "5"}'),
+  (50, 0, '2025-01-01', '{"num": "five"}');
 analyze;
 `;
 
@@ -65,7 +77,7 @@ function nodes(plan: PlanNode, out: PlanNode[] = []): PlanNode[] {
   return out;
 }
 
-test('query plans at volume, by shape (B233, B234, B240)', async (t) => {
+test('query plans at volume, by shape (B233, B234, B235, B240)', async (t) => {
   await withDatabase('plans', SCHEMA, async (url) => {
     const { dir, metadata, metadataPath } = await generateFixtureArtifacts(
       url,
@@ -206,6 +218,60 @@ test('query plans at volume, by shape (B233, B234, B240)', async (t) => {
           assert(
             !plan.some((node) => node['Node Type'].includes('Sort')),
             `sorted: ${JSON.stringify(plan.map((node) => node['Node Type']))}`,
+          );
+        },
+      );
+
+      await t.step(
+        'B235: a JSON key filter compares one type, never throws, and uses the index',
+        async () => {
+          const ids = async (where: Loose) =>
+            (await client.post.findMany({
+              where: { authorId: 50, meta: where },
+              select: { meta: true },
+              orderBy: { id: 'asc' },
+            })).map((row: Loose) => JSON.stringify(row.meta));
+          const key = (k: string, condition: unknown) => ({
+            where: { filter: { key: k, condition } },
+          });
+          // `"maybe"` and `"five"` were `22P02` for every such query.
+          assert(
+            (await ids(key('flag', true))).join() === '{"flag":true}',
+            'true matches the boolean alone, not "true" or 1',
+          );
+          assert(
+            (await ids(key('num', { eq: 5 }))).join() === '{"num":5}',
+            '5 matches the number alone, not "5"',
+          );
+          assert(
+            (await ids(key('num', { gt: 1 }))).join() === '{"num":5}',
+            'a bound reads the numbers alone, and "five" does not throw',
+          );
+          assert(
+            (await ids(key('num', { eq: '5' }))).join() === '{"num":"5"}',
+            "'5' matches the string alone",
+          );
+          // Three-valued, as before: the leaf is NULL where the key is
+          // missing or holds another type, and a NOT excludes those rows.
+          assert(
+            (await ids({ NOT: key('flag', true) })).join() ===
+              '{"flag":false}',
+            'NOT keeps the rows the leaf is false for',
+          );
+          const plan = await planOf(() =>
+            client.post.findMany({
+              where: { meta: key('lang', { eq: 'xx' }) },
+              select: { id: true },
+            })
+          );
+          assert(
+            plan.some((node) =>
+              node['Node Type'] === 'Bitmap Index Scan' &&
+              (node as Loose)['Index Name'] === 'posts_meta'
+            ),
+            `no GIN scan: ${
+              JSON.stringify(plan.map((node) => node['Node Type']))
+            }`,
           );
         },
       );

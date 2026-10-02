@@ -473,14 +473,18 @@ test('where: scalar-list operators ride as array literals with casts', () => {
 });
 
 test('where: json object filter drills with -> and compares as text', () => {
+  // The key's equality also compiles to containment on the column, which a
+  // GIN index serves (B235).
   assertSql(
     whereSql('user', {
       profile: {
         where: { filter: { key: 'theme', condition: { eq: 'dark' } } },
       },
     }),
-    '("t0"."profile")::jsonb -> $1::text #>> \'{}\' = $2',
-    ['theme', 'dark'],
+    '("t0"."profile")::jsonb @> $1::jsonb and ' +
+      'case when jsonb_typeof(("t0"."profile")::jsonb -> $2::text) = \'string\' ' +
+      'then ("t0"."profile")::jsonb -> $3::text #>> \'{}\' end = $4',
+    [{ theme: 'dark' }, 'theme', 'theme', 'dark'],
     'json key filter',
   );
 });
@@ -488,10 +492,74 @@ test('where: json object filter drills with -> and compares as text', () => {
 test('where: json numeric leaf casts through ::numeric', () => {
   assertSql(
     whereSql('user', { profile: { where: { gt: 5 } } }),
-    '(("t0"."profile")::jsonb #>> \'{}\')::numeric > $1',
+    'case when jsonb_typeof(("t0"."profile")::jsonb) = \'number\' ' +
+      'then (("t0"."profile")::jsonb #>> \'{}\')::numeric end > $1',
     [5],
     'json number',
   );
+});
+
+test('where: a json leaf compares only the type it names (B235)', () => {
+  const key = (condition: unknown, as?: string) =>
+    render(
+      whereSql('user', {
+        profile: {
+          where: { filter: { key: 'k', condition, ...(as ? { as } : {}) } },
+        },
+      }),
+    );
+  // The boolean shorthand: containment, then the type-checked leaf.
+  const flag = key(true);
+  assertEq(
+    flag.text,
+    '("t0"."profile")::jsonb @> $1::jsonb and ' +
+      'case when jsonb_typeof(("t0"."profile")::jsonb -> $2::text) = \'boolean\' ' +
+      'then (("t0"."profile")::jsonb -> $3::text #>> \'{}\')::boolean end = $4',
+    'boolean shorthand',
+  );
+  assertEq(flag.params[0], { k: true }, 'the key document');
+  // A number equality with a bound beside it: containment of the equality.
+  const n = key({ eq: 5, lt: 9 });
+  assert(
+    n.text.startsWith('("t0"."profile")::jsonb @> $1::jsonb and ') &&
+      n.text.includes("= 'number'"),
+    `number: ${n.text}`,
+  );
+  assertEq(n.params[0], { k: 5 }, 'number document');
+  // No equality, no containment.
+  assert(!key({ gt: 1 }).text.includes('@>'), 'a range has none');
+  // Under a NOT the leaf is NULL where the key is missing and containment
+  // FALSE, so negating them disagrees: there is none.
+  const negated = render(
+    whereSql('user', {
+      NOT: {
+        profile: { where: { filter: { key: 'k', condition: true } } },
+      },
+    }),
+  ).text;
+  assert(!negated.includes('@>'), `negated: ${negated}`);
+  const jsonNot = render(
+    whereSql('user', {
+      profile: {
+        NOT: { where: { filter: { key: 'k', condition: true } } },
+      },
+    }),
+  ).text;
+  assert(!jsonNot.includes('@>'), `json NOT: ${jsonNot}`);
+  // A key below the first level has no column document to contain it.
+  const deep = render(
+    whereSql('user', {
+      profile: {
+        where: {
+          filter: {
+            key: 'a',
+            condition: { filter: { key: 'b', condition: { eq: 1 } } },
+          },
+        },
+      },
+    }),
+  ).text;
+  assert(!deep.includes('@>'), `nested: ${deep}`);
 });
 
 test('where: json array mode via length and containment', () => {
