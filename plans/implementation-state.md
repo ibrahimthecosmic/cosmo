@@ -44,19 +44,17 @@ plain tables; B244–B259) are built and merged, unreleased.
 
 ## In flight
 
-Branch **`round13`** (B244–B259, built; head commits `faf5549` → `da1d4fc` →
-`cf447d1`), not yet merged into `main`. Gate so far: `test:coverage` green (843
-tests, 76 files 100%), `pnpm test` 1649/1651 (one load-sensitive read-cache
-step, widened in `cf447d1`, passes alone 5/5), `check`, `build`, `check:docs`
-(298 snippets), upstream-Deno lint + fmt clean; the new e2e files also pass on
-PG 13 (`cosmo-pg13`, port 5443). `bench:types`, Bun (720/720) and
-`deno task check` green too. Still to run before the `--no-ff` merge:
-`deno task test:workers`, the consumer compilers (`tests/consumer/`) and a rerun
-of `pnpm test` (at least `read_cache_test.ts`). Then merge into the local
-`main`, which also holds rounds ten to twelve **not pushed** — the user reviews
-and pushes. Open: B260 (tenant scopes, spec first), B261 (the blog's partial
-slug index, at the re-pin) and B262 (filters on a domain over an enum). The
-round probes stay until the push: `probe/round12/`
+Round 13 (B244–B259) is **merged into the local `main`** (`3df9e03`), which
+also holds rounds ten to twelve — **not pushed**; the user reviews and pushes.
+Gate at the merge: `test:coverage` (843 tests, 76 files 100%), `pnpm test`
+1651/1651, `check`, `build`, `check:docs` (298 snippets), `bench:types`, Bun
+720/720, `test:workers`, the consumer compilers (TypeScript 5.9 + 7; `028dadd`
+fixed three 5.9 pins and tracks `tests/consumer/pnpm-lock.yaml`, which the CI
+job's `--frozen-lockfile` needs), upstream-Deno lint + fmt clean; the new e2e
+files also pass on PG 13. Open: B260 (tenant scopes, spec first), B261 (the
+blog's partial slug index, at the v0.15.0 re-pin) and B262 (filters on a
+domain over an enum). After the push: pg-matrix, then v0.15.0. The round probes
+stay until the push: `probe/round10/`, `probe/round12/`
 (`cosmo_probe_r12_{plans,ext,spec}`) and `probe/round13/`
 (`cosmo_probe_r13_{app,drz,drz2,bulk,pg}`).
 
