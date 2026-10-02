@@ -385,10 +385,36 @@ await client.$transaction(async (tx) => {
 }, { signal: AbortSignal.timeout(30_000) });
 ```
 
-An abort cancels the statement in flight and the callback form rolls back. The
-control statements — `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` — are never
-cancelled: an interrupted `COMMIT` would leave you unable to say whether the
-transaction committed.
+An abort cancels the statement in flight, and the callback form rejects with the
+signal's reason and rolls back at once — even when the callback is not running a
+statement but waiting on something else, an HTTP call or a lock in your app. So
+`AbortSignal.timeout(ms)` is a deadline for the whole callback: past it the
+connection is back in the pool. The callback itself cannot be stopped and runs
+on; every statement it issues after the abort is refused before it reaches a
+connection. The control statements — `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`
+— are never cancelled: an interrupted `COMMIT` would leave you unable to say
+whether the transaction committed.
+
+## A transaction that never ends
+
+A callback that awaits something which never settles holds its connection for as
+long as it waits. Two of them on a pool of two, and every other query waits for
+a connection — with `queryTimeout` set, each fails with a `QueryTimeoutError`
+whose `started` is `false` and whose message prints the pool
+(`busy 2, idle 0, waiting 1`): the query never ran, so raising the timeout only
+lengthens the wait. Three guards, from the nearest:
+
+- **A `signal` on the transaction** (above): the deadline the callback cannot
+  outlive.
+- **`$metrics().pool`**: `busy` at `max` with `waiting` callers is a starved
+  pool, whatever the queries are.
+- **`idle_in_transaction_session_timeout`** on the server: Postgres ends a
+  session that has sat inside a transaction, idle, for longer than it — the
+  guard for a process that hung or a callback without a signal. Set it for the
+  role the app connects as
+  (`alter role app set
+  idle_in_transaction_session_timeout = '60s'`); the
+  transaction's next statement then fails and the connection is replaced.
 
 ## What a transaction does not change
 

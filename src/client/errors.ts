@@ -6,7 +6,7 @@
 // model vocabulary, with the driver's error as `cause`; every other driver
 // error passes through untouched.
 import type { ValidationIssue } from '../types/validators.ts';
-import type { SchemaDifference } from '../types/client.ts';
+import type { PoolMetrics, SchemaDifference } from '../types/client.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 
 /** Why cosmo refused, on an error it raised as the base `CosmoError`
@@ -100,26 +100,54 @@ export function rawSourceError(
  * the server did not stop it — cosmo gave up waiting, and the driver's
  * CancelRequest went out behind it. A read rejects at the deadline; a write
  * waits a short grace for its real outcome first, so one that committed
- * resolves instead. */
+ * resolves instead.
+ *
+ * `started` says which wait it was (B238): a statement that never started
+ * spent the whole deadline waiting for a connection — a starved pool, not a
+ * slow query — and its message says so, with the pool's numbers at that
+ * moment. The advice to raise the timeout was wrong there: it lengthens the
+ * wait behind whatever holds the connections. */
 export class QueryTimeoutError extends CosmoError {
   override name = 'QueryTimeoutError';
   readonly model: string;
   readonly verb: string;
   /** The deadline that expired, in milliseconds. */
   readonly timeoutMs: number;
+  /** The statement was running on the server when the deadline expired;
+   * `false` when it was still waiting for a connection (or, inside a
+   * transaction, behind an earlier statement on the transaction's own). */
+  readonly started: boolean;
+  /** The pool's gauges when a statement that never started timed out:
+   * `busy` at `max` with `waiting` callers is a starved pool. Absent when
+   * it started, and inside a transaction (one connection, no pool). */
+  readonly pool: PoolMetrics | undefined;
   constructor(options: {
     model: string;
     verb: string;
     timeoutMs: number;
+    started?: boolean;
+    pool?: PoolMetrics;
     message?: string;
   }) {
+    const started = options.started ?? true;
+    const { pool } = options;
     super({
       message: options.message ??
-        `cosmo: ${options.model}.${options.verb} did not settle within queryTimeout (${options.timeoutMs} ms) and was cancelled — raise the option, or give this query a signal of its own (specs/cancellation.md)`,
+        (started
+          ? `cosmo: ${options.model}.${options.verb} did not settle within queryTimeout (${options.timeoutMs} ms) and was cancelled — raise the option, or give this query a signal of its own (specs/cancellation.md)`
+          : `cosmo: ${options.model}.${options.verb} never started: it waited queryTimeout (${options.timeoutMs} ms) for ${
+            pool === undefined
+              ? 'an earlier statement of its transaction to finish'
+              : `a connection (pool: max ${pool.max}, busy ${pool.busy}, idle ${pool.idle}, waiting ${pool.waiting})`
+          } — something is holding ${
+            pool === undefined ? 'the transaction' : 'the connections'
+          }: a transaction or a reservation left open, or long statements; raising the timeout only lengthens the wait (docs/transactions.md "A transaction that never ends")`),
     });
     this.model = options.model;
     this.verb = options.verb;
     this.timeoutMs = options.timeoutMs;
+    this.started = started;
+    this.pool = pool;
   }
 }
 

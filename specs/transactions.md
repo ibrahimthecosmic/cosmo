@@ -73,10 +73,14 @@ Row locks inside a transaction (`lock` on `findOne` / `findMany`) are
 - **No `maxWait`, no whole-transaction `timeout`** (Prisma has both). `maxWait`
   is pool-acquire tuning, which belongs to the driver's own pool settings; a
   total-elapsed budget is `signal: AbortSignal.timeout(ms)`, which the platform
-  already spells and which cosmo honors. What cosmo emits instead is Postgres's
-  own pair — `statement_timeout` and `lock_timeout` — because those are server
-  side: they bound a statement that has stopped answering, which no client-side
-  timer can.
+  already spells and which cosmo honors: on abort the callback form rejects with
+  the reason and rolls back at once, whatever the callback is awaiting (B237 —
+  it used to reach only a statement in flight, so a callback awaiting an HTTP
+  call held its transaction and connection past the deadline), and a statement
+  the abandoned callback issues later is refused before dispatch. What cosmo
+  emits instead is Postgres's own pair — `statement_timeout` and `lock_timeout`
+  — because those are server side: they bound a statement that has stopped
+  answering, which no client-side timer can.
 - **No retry on the batch or manual form.** A batch's `QueryPromise`s dispatch
   once by contract (re-adoption is already an error), and a manual transaction's
   statements have left the caller's hands one at a time — there is no callback

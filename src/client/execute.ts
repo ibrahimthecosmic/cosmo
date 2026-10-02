@@ -23,7 +23,7 @@ import type { Check, CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
 import { describe, type EnvOf, labelOf, type StatementCache } from './cache.ts';
 import type { ReadCache } from './read-cache.ts';
-import type { Counters } from './metrics.ts';
+import { type Counters, poolMetrics } from './metrics.ts';
 import type { ReplicaRouter } from './replicas.ts';
 import type { Verification } from './verify.ts';
 
@@ -142,7 +142,9 @@ export async function runStatement<T extends unknown[]>(
   let rows: T | undefined;
   let failed = false;
   let error: unknown;
-  const timeout = signal === undefined ? deadline(core, op) : undefined;
+  const timeout = signal === undefined
+    ? deadline(core, op, statement)
+    : undefined;
   try {
     rows = await awaitStatement<T>(
       statement,
@@ -320,21 +322,28 @@ export const WRITE_GRACE_MS = 2000;
 function deadline(
   core: ClientCore,
   op: Op,
+  statement: Fragment,
 ): { signal: AbortSignal; clear(): void } | undefined {
   const ms = core.queryTimeout;
   if (ms === undefined || op.untimed === true) return undefined;
   const controller = new AbortController();
-  const timer = setTimeout(
-    () =>
-      controller.abort(
-        new QueryTimeoutError({
-          model: op.model,
-          verb: op.verb,
-          timeoutMs: ms,
-        }),
-      ),
-    ms,
-  );
+  const timer = setTimeout(() => {
+    // Which wait it was (B238): `startedAt` is set once the statement is
+    // the one its connection's backend works on (timing, above).
+    const started =
+      (statement as unknown as { startedAt?: number }).startedAt! > 0;
+    controller.abort(
+      new QueryTimeoutError({
+        model: op.model,
+        verb: op.verb,
+        timeoutMs: ms,
+        started,
+        pool: started || core.transaction === true
+          ? undefined
+          : poolMetrics(core.sql),
+      }),
+    );
+  }, ms);
   (timer as { unref?: () => void }).unref?.();
   return { signal: controller.signal, clear: () => clearTimeout(timer) };
 }

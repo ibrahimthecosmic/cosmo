@@ -7,7 +7,7 @@
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
-import { createClient } from '../../src/mod.ts';
+import { createClient, QueryTimeoutError } from '../../src/mod.ts';
 import { cacheOf } from '../../src/client/cache.ts';
 import {
   assert,
@@ -508,6 +508,132 @@ test('cancellation: signal on every query', async (t) => {
             raised = error;
           }
           assertSame(raised, reason, 'the query’s own signal fired first');
+        },
+      );
+
+      await t.step(
+        'a transaction’s signal is a deadline for the whole callback (B237)',
+        async () => {
+          // One connection, and a callback that waits on something that is
+          // not a statement: the abort used to reach nothing, and the
+          // transaction held the pool's only connection for good.
+          const one = postgres(url, { max: 1 });
+          const lone: Loose = createClient({
+            cache: CACHE_OPTIONS,
+            connection: one,
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM,
+          });
+          let abandoned: Loose;
+          let raised: Loose;
+          const started = performance.now();
+          try {
+            await lone.$transaction(async (tx: Loose) => {
+              abandoned = tx;
+              await tx.label.create({ data: { name: 'b237' } });
+              await new Promise(() => {}); // an HTTP call that never answers
+            }, { signal: AbortSignal.timeout(200) });
+          } catch (error) {
+            raised = error;
+          }
+          assertSame(raised?.name, 'TimeoutError', 'the signal’s reason');
+          assert(
+            performance.now() - started < 2000,
+            'rejected at the deadline',
+          );
+          assertSame(
+            await lone.label.count({
+              where: { name: { eq: 'b237' } },
+              signal: AbortSignal.timeout(3000),
+            }),
+            0,
+            'rolled back, and the connection is free for the next read',
+          );
+          // Refused before dispatch, with the reason every statement of the
+          // scope gets once its signal fired.
+          await assertThrows(
+            () => abandoned.label.count({}),
+            'aborted due to timeout',
+            'the abandoned callback’s next statement is refused',
+          );
+          await lone.$disconnect();
+          await one.end();
+        },
+      );
+
+      await t.step(
+        'a timeout that never started says what it waited for (B238)',
+        async () => {
+          // Two transactions hang (B237's shape) on a pool of two: the next
+          // read never reaches the server, and its timeout used to blame the
+          // query.
+          const two = postgres(url, { max: 2 });
+          const starved: Loose = createClient({
+            cache: CACHE_OPTIONS,
+            connection: two,
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM,
+            queryTimeout: 400,
+          });
+          await starved.user.count({});
+          const release = new AbortController();
+          const hung = [1, 2].map(() =>
+            starved.$transaction(async (tx: Loose) => {
+              await tx.label.count({});
+              await new Promise(() => {});
+            }, { signal: release.signal }).catch(() => {})
+          );
+          await sleep(200);
+          let raised: Loose;
+          try {
+            await starved.user.findOne({ where: { id: 2 } });
+          } catch (error) {
+            raised = error;
+          }
+          assert(raised instanceof QueryTimeoutError, `the class (${raised})`);
+          assertSame(raised.started, false, 'it never started');
+          assertSame(
+            [raised.pool?.max, raised.pool?.busy, raised.pool?.idle],
+            [2, 2, 0],
+            'the pool at that moment',
+          );
+          assert(
+            raised.message.includes('never started: it waited queryTimeout') &&
+              raised.message.includes('busy 2, idle 0'),
+            raised.message,
+          );
+          release.abort();
+          await Promise.all(hung);
+
+          // Inside a transaction there is one connection and no pool: the
+          // wait is behind the transaction's own earlier statement.
+          // (The driver fails the transaction over the dequeued statement,
+          // with a raw 57014: backlog B243.)
+          let behind: Loose;
+          await starved.$transaction(async (tx: Loose) => {
+            // A signal of its own: no queryTimeout on the long one.
+            const long = slow(tx, 1, { signal: new AbortController().signal });
+            const first = Promise.resolve(long).catch(() => {});
+            await sleep(50);
+            try {
+              await tx.label.count({});
+            } catch (error) {
+              behind = error;
+            }
+            await first;
+          }).catch(() => {});
+          assert(behind instanceof QueryTimeoutError, `the class (${behind})`);
+          assert(
+            behind.started === false && behind.pool === undefined &&
+              behind.message.includes(
+                'for an earlier statement of its transaction to finish',
+              ),
+            behind.message,
+          );
+          await starved.$disconnect();
+          await two.end();
         },
       );
 

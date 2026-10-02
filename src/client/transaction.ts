@@ -380,6 +380,41 @@ function untilEntered<R>(
   });
 }
 
+/** The callback's promise, or the signal's reason the moment it aborts
+ * (B237): the abort used to reach only a statement in flight, so a callback
+ * awaiting anything else — an HTTP call, a lock in the app, a promise that
+ * never settles — held its transaction open and its connection busy past
+ * the deadline `transactions.md` says the signal is. Rejecting here throws
+ * out of the driver's `begin` body, which rolls back and releases the
+ * connection at once. A statement the abandoned callback issues afterwards
+ * is refused before dispatch with the same reason, as every statement of
+ * the scope is once its signal fired; the scope is marked ended too, for
+ * a query built in it and awaited later (`invalid-state`). */
+function deadline<R>(
+  body: Promise<R>,
+  signal: AbortSignal | undefined,
+  ended: Ended,
+): Promise<R> {
+  if (signal === undefined) return body;
+  return new Promise<R>((resolve, reject) => {
+    const onAbort = () => {
+      ended.reason = 'rolled back';
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    body.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** Wait `ms`, or reject with the signal's reason if it aborts first
  * (specs/transactions.md edge cases: the timer is cleared). */
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -506,7 +541,12 @@ export function makeTransaction(
         (tx) =>
           insideCallback(
             counters,
-            () => fn(buildBase(tx, scope.context, options?.signal, ended)),
+            () =>
+              deadline(
+                fn(buildBase(tx, scope.context, options?.signal, ended)),
+                options?.signal,
+                ended,
+              ),
           ),
       );
     } catch (error) {

@@ -170,9 +170,13 @@ and leaves the rest to you:
   deadline on every request-driven read (`signal: AbortSignal.timeout(…)`, or
   `queryTimeout` on the client for every statement without one — see
   [Cancelling queries](cancellation.md); without either, a statement on a
-  connection that stopped answering waits until TCP gives up), and live
-  subscriptions per caller. Never pass request text to `like`, `iLike`,
-  `similarTo` or a `$sql` builder's template: those take patterns and SQL.
+  connection that stopped answering waits until TCP gives up), a `signal` on
+  every request-driven `$transaction` (the deadline its callback cannot outlive,
+  [Transactions](transactions.md#a-transaction-that-never-ends)), and live
+  subscriptions per caller. On the server, `idle_in_transaction_session_timeout`
+  for the app's role ends a session a hung process left inside a transaction.
+  Never pass request text to `like`, `iLike`, `similarTo` or a `$sql` builder's
+  template: those take patterns and SQL.
 
 ## Server settings
 
