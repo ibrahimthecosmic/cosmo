@@ -7,9 +7,11 @@
 // #introspectCasts, #introspectExtensions); an artifact from before it has
 // none, and every helper here then spells what the compiler always spelled.
 import type { ColumnMeta } from '../types/metadata.ts';
+import type { Fragment } from 'postgres';
 import type { Ctx } from './context.ts';
 import { typesOf } from './footprint.ts';
 import { quoteIdent } from './names.ts';
+import type { RuntimeSchema } from './schema.ts';
 
 /** The type a value for `column` is cast to. `pgType` comes from
  * `format_type()` via the artifact — generated text, not user input (the
@@ -53,12 +55,56 @@ export function paramCast(column: ColumnMeta): string {
  * domain (or its array) runs its `CHECK` on the value, so one malformed
  * value in a request's `in` list failed the whole lookup as a constraint
  * violation, where an uncast `eq` with it matches nothing. Writes keep the
- * domain's cast. (A domain over an enum compares with nothing, B262.) */
+ * domain's cast. A domain over an enum takes the enum, qualified, which
+ * the column is compared as (`comparable`). */
 export function filterCast(ctx: Ctx, column: ColumnMeta): string {
   const base = typesOf(ctx.schema)(column);
-  return base === column.pgType
-    ? paramCast(column)
-    : paramCast({ ...column, pgType: base, cast: undefined });
+  if (base === column.pgType) return paramCast(column);
+  return enumBehind(ctx.schema, base) ??
+    paramCast({ ...column, pgType: base, cast: undefined });
+}
+
+const enumSpellings = new WeakMap<RuntimeSchema, Map<string, string>>();
+
+/** The qualified spelling of the enum `type` (a domain's base, as
+ * format_type printed it) names, if it names one. */
+function enumBehind(schema: RuntimeSchema, type: string): string | undefined {
+  let spellings = enumSpellings.get(schema);
+  if (spellings === undefined) {
+    spellings = new Map();
+    for (const meta of Object.values(schema.metadata.enums)) {
+      if (meta.kind !== 'enum') continue;
+      const qualified = `${quoteIdent(meta.schema)}.${quoteIdent(meta.pgName)}`;
+      // Bare and as format_type quotes it, as footprint.ts#typesOf reads.
+      const quoted = `"${meta.pgName.replaceAll('"', '""')}"`;
+      for (const name of [meta.pgName, quoted]) {
+        spellings.set(name, qualified);
+        spellings.set(`${meta.schema}.${name}`, qualified);
+      }
+    }
+    enumSpellings.set(schema, spellings);
+  }
+  return spellings.get(type);
+}
+
+/** `expr`, a value of `column`, as Postgres can compare it (B262). An
+ * enum's `=`, `<`, `min` and `max` are polymorphic over `anyenum`, which a
+ * domain over an enum does not resolve to: every filter on one, a cursor
+ * over it and its `_min` failed with `operator does not exist`. Cast to the
+ * enum it compares; the cast is a relabel, so an index on the column still
+ * serves the comparison. Every other column is compared as it is. */
+export function comparable(
+  ctx: Ctx,
+  column: ColumnMeta,
+  expr: Fragment,
+): Fragment {
+  const base = typesOf(ctx.schema)(column);
+  const type = base === column.pgType
+    ? undefined
+    : enumBehind(ctx.schema, base);
+  return type === undefined
+    ? expr
+    : ctx.sql`(${expr})::${ctx.sql.unsafe(type)}`;
 }
 
 /** The schema an extension cosmo calls into is installed in, if recorded. */
