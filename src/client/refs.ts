@@ -23,6 +23,7 @@ import {
   showValue,
   softDeletePredicate,
 } from './context.ts';
+import { comparable } from './qualify.ts';
 import { REF_KEYS, type RefKey, refKeyOf } from './ref-shape.ts';
 import type { RuntimeModel } from './schema.ts';
 
@@ -333,13 +334,15 @@ export function resolveRef(
       ? colRef(ctx, base, last)
       : hop(ctx, base, hops, last),
     cls,
+    column,
   };
 }
 
-/** A reference's fragment and the class it resolved in. */
+/** A reference's fragment, the class it resolved in and its column. */
 export interface Resolved {
   expr: Fragment;
   cls: string;
+  column: ColumnMeta;
 }
 
 /** `cls`, when it is the one — or one of those — the position takes. */
@@ -447,12 +450,15 @@ export function refOperand(
 ): RefOperand {
   if ('refused' in site) refusedRef(model, at, site);
   const ref = readRef(value as Rec, at, model, equality);
-  return {
-    expr: 'group' in site
-      ? resolveGroupRef(ctx, site.group, ref, at, want, model)
-      : resolveRef(ctx, site.scope, ref, at, want, model).expr,
-    nullsEqual: ref.nullsEqual,
-  };
+  if ('group' in site) {
+    return {
+      expr: resolveGroupRef(ctx, site.group, ref, at, want, model),
+      nullsEqual: ref.nullsEqual,
+    };
+  }
+  // An operand is compared: a domain over an enum as its enum (B262).
+  const { expr, column } = resolveRef(ctx, site.scope, ref, at, want, model);
+  return { expr: comparable(ctx, column, expr), nullsEqual: ref.nullsEqual };
 }
 
 /** A reference in a write's data (specs/column-refs.md "Writes"), resolved
@@ -594,7 +600,7 @@ function resolveGroupRef(
     if (why !== undefined) {
       refuse(model, at, `references '${ref.path}', ${why}`);
     }
-    expr = colRef(ctx, scope, head);
+    expr = comparable(ctx, column, colRef(ctx, scope, head));
   }
   // Every column reaching here has a class: a `by` column passed
   // `untargetable`, an aggregate's column the check above.

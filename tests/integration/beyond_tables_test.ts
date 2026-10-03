@@ -1,5 +1,6 @@
 // Postgres beyond plain tables (the thirteenth assessment round,
-// 2026-10-02): domain filters (B248), soft delete's partial uniques (B251),
+// 2026-10-02): domain filters (B248) and a domain over an enum (B262),
+// soft delete's partial uniques (B251),
 // inheritance children and the publication (B250), the messages a partition
 // or a trigger produced (B252), live queries through partition retention
 // (B247) and over plain views (B257).
@@ -43,6 +44,19 @@ insert into accounts (email, seats, plan) values
 create view active_accounts as
   select id, email, plan from accounts where plan <> 'free';
 create view active_pro as select * from active_accounts where plan = 'pro';
+create type tier as enum ('basic', 'pro', 'team');
+create domain account_tier as tier;
+create domain paid_tier as account_tier;
+create table members (
+  id int primary key,
+  tier account_tier not null,
+  wanted paid_tier
+);
+create index on members (tier);
+insert into members values
+  (1, 'basic', 'pro'), (2, 'pro', 'pro'), (3, 'team', null), (4, 'pro', 'team');
+create table badges (id int primary key, member_id int not null references members);
+insert into badges values (10, 3), (11, 1), (12, 4), (13, 2);
 create table plain_rows (n int);
 create view plain_view as select n from plain_rows;
 create view plain_view2 as select n * 2 as m from plain_rows;
@@ -90,10 +104,12 @@ import type { DeletedAt, ModelEntry, View } from '${importSource}';
 import type {
   AccountsBase,
   ActiveAccountsBase,
+  BadgesBase,
   ActiveProBase,
   DocsBase,
   EventsBase,
   KeyedViewBase,
+  MembersBase,
   NotesBase,
   PlainView2Base,
   PlainViewBase,
@@ -111,6 +127,8 @@ export interface Event extends EventsBase {}
 export interface Doc extends DocsBase {}
 export interface Vehicle extends VehiclesBase {}
 export interface Note extends NotesBase {}
+export interface Member extends MembersBase {}
+export interface Badge extends BadgesBase {}
 export type Models = {
   account: ModelEntry<Account>;
   activeAccount: ModelEntry<View<ActiveAccount>>;
@@ -122,6 +140,8 @@ export type Models = {
   doc: ModelEntry<Doc>;
   vehicle: ModelEntry<Vehicle>;
   note: ModelEntry<Note>;
+  member: ModelEntry<Member>;
+  badge: ModelEntry<Badge>;
 };
 `;
 
@@ -218,6 +238,95 @@ test('beyond plain tables: domains, partial uniques, inheritance, partitions, vi
             'email_addr_check',
             'writes keep the domain check',
           );
+        },
+      );
+
+      await t.step(
+        'B262: a domain over an enum compares as its enum',
+        async () => {
+          const ids = (rows: Loose[]) => rows.map((row: Loose) => row.id);
+          const find = async (where: Loose, extra: Loose = {}) =>
+            ids(
+              await client.member.findMany({
+                where,
+                orderBy: { id: 'asc' },
+                ...extra,
+              }),
+            );
+          assertSame(
+            metadata.models.member.columns.tier.decode,
+            'enum:tier',
+            'the column decodes as its enum',
+          );
+          assertSame(await find({ tier: 'pro' }), [2, 4], 'the shorthand');
+          assertSame(await find({ tier: { neq: 'pro' } }), [1, 3], 'neq');
+          assertSame(
+            await find({ tier: { in: ['basic', 'team'] } }),
+            [1, 3],
+            'in',
+          );
+          assertSame(
+            await find({ tier: { notIn: ['basic'] } }),
+            [2, 3, 4],
+            'notIn',
+          );
+          assertSame(
+            await find({ wanted: 'team' }),
+            [4],
+            'a domain over the domain',
+          );
+          assertSame(
+            await find({ tier: { $ref: 'wanted' } }),
+            [2],
+            'against a column of a domain over it',
+          );
+          assertSame(
+            await find({ wanted: { eq: { $ref: 'tier', nullsEqual: true } } }),
+            [2],
+            'null-safe',
+          );
+          assertSame(
+            await client.member.aggregate({
+              _min: { tier: true },
+              _max: { wanted: true },
+            }),
+            { _min: { tier: 'basic' }, _max: { wanted: 'team' } },
+            'its min and max order as the enum',
+          );
+          assertSame(
+            await find({}, {
+              orderBy: { tier: 'asc' },
+              cursor: { id: 2 },
+              take: 3,
+            }),
+            [2, 4, 3],
+            'a cursor walks it',
+          );
+          assertSame(
+            ids(
+              await client.badge.findMany({
+                orderBy: { Member: { tier: 'desc' } },
+                cursor: { id: 13 },
+                take: 3,
+              }),
+            ),
+            [13, 12, 11],
+            'and through a to-one relation',
+          );
+          const pro = live(
+            client.member.count({ where: { tier: 'pro' }, subscribe: true }),
+          );
+          await pro.until(2, 'the initial live count');
+          assertSame(
+            await client.member.updateMany({
+              where: { tier: 'basic' },
+              data: { tier: 'pro' },
+            }),
+            1,
+            'a write filters on it',
+          );
+          await pro.until(3, 'the change reaches the live count');
+          pro.sub.destroy();
         },
       );
 

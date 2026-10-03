@@ -209,6 +209,12 @@ base tables plain views read. See Breaking.
   (B248): one malformed value from a request failed the lookup as a
   `CheckViolationError`. Filter values are cast to the domain's base type;
   writes keep the domain.
+- **A column typed by a domain over an enum could not be filtered** (B262):
+  Postgres resolves an enum's `=`, `<`, `min` and `max` through `anyenum`, which
+  a domain does not reach, so every filter, column reference, cursor and `_min`
+  / `_max` on one failed with `operator does not exist`. cosmo compares the
+  column cast to its enum; the cast is a relabel, so an index on the column
+  still serves the filter.
 - **Connecting a many-to-many row that was already linked threw** (B249): a
   double click or a retried request failed on the join table's key. The join
   insert takes `ON CONFLICT (<the link's key>) DO NOTHING`, as `set` does, when

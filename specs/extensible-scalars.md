@@ -327,6 +327,13 @@ createClient<Models>({ connection, metadata }); // scalars.ltree is required
   satisfiable when the carriers agree — declare them alike.
 - **Domain over a mapped base** (`money_amount AS numeric`): still maps through
   the base (`Decimal`), not `Opaque` — unchanged.
+- **Domain over an enum** (`account_tier AS tier`, or a domain over that): maps
+  through the enum (`Enum<Tier>`, decode `enum:tier`). Postgres resolves an
+  enum's `=`, `<`, `min` and `max` through `anyenum`, which a domain does not
+  reach, so every comparison casts the column to its enum
+  (`("t0"."tier")::"public"."tier" = $1`) — a relabel an index on the column
+  still serves; `ORDER BY` stays on the bare column, which Postgres orders
+  natively (B262).
 - **`Vector` with no `Dims`** (bare `vector` column): no length check; pgvector
   rejects mismatched operands itself.
 - **`null` writes and filters**: `null` bypasses the codec and the dimension

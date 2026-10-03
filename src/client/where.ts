@@ -45,6 +45,7 @@ import { columnOf } from './schema.ts';
 import { recordAllColumns } from './footprint.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
+  comparable,
   equalityOperator,
   extensionOperator,
   filterCast,
@@ -1701,8 +1702,15 @@ function valueConditionTerm(
   model: string,
   refs: RefSite,
 ): Term {
-  const env: OpEnv = { ctx, expr, column, at, model, refs };
   if (condition === null) return ctx.sql`${expr} is null`;
+  const env: OpEnv = {
+    ctx,
+    expr: comparable(ctx, column, expr),
+    column,
+    at,
+    model,
+    refs,
+  };
   if (Array.isArray(condition) && column.decode !== 'json') {
     // Read as an operator object, `[1, 2]` was "unknown operator '0'" (B136).
     throw new CosmoError({
@@ -1886,7 +1894,7 @@ export function aggregateExpr(
   if (block === '_min' || block === '_max') {
     minMaxOnly(scope, block, column);
     const fn = block === '_min' ? sql`min` : sql`max`;
-    return { expr: sql`${fn}(${ref})`, column };
+    return { expr: sql`${fn}(${comparable(ctx, column, ref)})`, column };
   }
   numericOnly(scope, block, column);
   const fn = block === '_avg' ? sql`avg` : sql`sum`;

@@ -49,16 +49,3 @@ are archived in `plans/history/backlog-landed.md`.
   `drop constraint posts_slug_key; create unique index posts_slug_live on posts
   (slug) where deleted_at is null`,
   then `cosmo pull` + `cosmo generate`.
-
-### B262 — a filter on a domain over an enum fails: Postgres has no `=` for it
-
-- **Where from:** building B248 (2026-10-02), probed on PG 18.
-- **What a user hits:** a column typed `create domain account_tier as tier`
-  (`tier` an enum) cannot be filtered at all: `t = 'basic'`, `t = any(…)` with
-  the list cast to the domain or to the enum, and `t = 'basic'::account_tier`
-  all fail with `operator does not exist` — the enum's `=` is polymorphic
-  (`anyenum`), which a domain does not resolve. `order by t` works.
-  Pre-existing: cosmo's filters never compiled anything else for it.
-- **Candidate fix:** where a column's type resolves (`typesOf`) to an enum
-  through a domain, compare the column cast to the enum
-  (`t::"public"."tier" = …`) in `where.ts`; pin `eq`, `in` and an order.

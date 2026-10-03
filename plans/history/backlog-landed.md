@@ -9,6 +9,41 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Filed while building the thirteenth round (2026-10-02)
+
+Items found while building B244–B259; B260 and B261 stay open in
+`plans/backlog.md` until they land.
+
+### B262 — a filter on a domain over an enum fails: Postgres has no `=` for it (landed 2026-10-03)
+
+- **Where from:** building B248 (2026-10-02), probed on PG 18.
+- **What a user hits:** a column typed `create domain account_tier as tier`
+  (`tier` an enum) cannot be filtered at all: `t = 'basic'`, `t = any(…)` with
+  the list cast to the domain or to the enum, and `t = 'basic'::account_tier`
+  all fail with `operator does not exist` — the enum's `=` is polymorphic
+  (`anyenum`), which a domain does not resolve. `order by t` works.
+  Pre-existing: cosmo's filters never compiled anything else for it.
+- **Candidate fix:** where a column's type resolves (`typesOf`) to an enum
+  through a domain, compare the column cast to the enum
+  (`t::"public"."tier" = …`) in `where.ts`; pin `eq`, `in` and an order.
+- **Built (2026-10-03):** `qualify.ts#comparable` casts a domain-over-enum
+  column (a domain chain is followed, through `typesOf`) to its enum, qualified,
+  wherever cosmo compares it: a filter's operand (`valueConditionTerm`, so
+  `HAVING` too), a column reference's operand (`refOperand`, a grouped column in
+  `resolveGroupRef`), `_min` / `_max` (`aggregateExpr`), and a cursor's keyset
+  and anchor (an `OrderItem#compare`, through to-one hops). `filterCast` gives
+  an `in` list the qualified enum's array. `ORDER BY` stays on the bare column:
+  Postgres orders a domain over an enum natively, and `ORDER BY t::tier` loses
+  the index's order (probed: a seq scan and a sort where the bare column reads
+  the index); the comparison's cast keeps a `Bitmap Index Scan`. Not affected: a
+  foreign key between such columns cannot be created at all
+  (`cannot be implemented`), so no relation join compares one; `GROUP BY`,
+  `DISTINCT` and `count(distinct)` resolve natively; writes assign the base to
+  the domain implicitly. Pinned in `beyond_tables_test.ts` (eq, neq, in, notIn,
+  a domain over the domain, a reference with and without `nullsEqual`, min /
+  max, a cursor direct and through a to-one relation, `updateMany`'s filter, and
+  a live count).
+
 ## App patterns, porting from Drizzle, bulk data, Postgres beyond plain tables (assessment 2026-10-02, thirteenth round; landed 2026-10-02)
 
 Four lenses no round had used, run inline in one session, no agents, Postgres 18

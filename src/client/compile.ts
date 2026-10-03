@@ -61,7 +61,7 @@ import {
   typesOf,
 } from './footprint.ts';
 import { classOf, type GroupRefs, orderRef } from './refs.ts';
-import { extensionOperator, postgis } from './qualify.ts';
+import { comparable, extensionOperator, postgis } from './qualify.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
   type CustomExec,
@@ -1475,6 +1475,10 @@ export interface OrderItem {
   /** The key is a column of the row itself that holds no NULLs: a keyset
    * compares it with a plain operator (B234). */
   total?: true;
+  /** The key as a keyset compares it, where that differs from how it
+   * orders: a domain over an enum, cast to the enum (qualify.ts
+   * #comparable) — ordered bare, so an index on it still serves the sort. */
+  compare?: Fragment;
 }
 
 /** Whether an orderBy (at any to-one depth) carries a `$sql` key — cursor
@@ -1798,11 +1802,15 @@ export function buildOrder(
         ) {
           const i18n = i18nLateral(ctx, target);
           const source = i18n === undefined ? from : sql`${from} ${i18n}`;
+          const read = (expr: Fragment) =>
+            sql`(select ${expr} from ${source} where ${where} limit 1)`;
           items.push({
-            expr:
-              sql`(select ${leaf.expr} from ${source} where ${where} limit 1)`,
+            expr: read(leaf.expr),
             dir: leaf.dir,
             nulls: leaf.nulls,
+            ...(leaf.compare === undefined
+              ? {}
+              : { compare: read(leaf.compare) }),
           });
         }
       }
@@ -1897,11 +1905,14 @@ export function buildOrder(
       // lateral, a CustomSql expression.
       const total = !hop && !column.nullable && column.custom === undefined &&
         !scope.model.shadowProps.has(prop);
-      items.push(
-        total
-          ? { expr: colRef(ctx, scope, prop), dir, total }
-          : { expr: colRef(ctx, scope, prop), dir, nulls },
-      );
+      const expr = colRef(ctx, scope, prop);
+      const compare = comparable(ctx, column, expr);
+      items.push({
+        expr,
+        dir,
+        ...(total ? { total } : { nulls }),
+        ...(compare === expr ? {} : { compare }),
+      });
     }
   }
   return items;
@@ -2360,7 +2371,7 @@ function cursorAnchorExpr(
   const source = i18n === undefined
     ? scopeFrom(ctx, anchor)
     : sql`${scopeFrom(ctx, anchor)} ${i18n}`;
-  return sql`(select ${item.expr} from ${source} where ${
+  return sql`(select ${item.compare ?? item.expr} from ${source} where ${
     joinFragments(ctx, preds, ' and ')
   } limit 1)`;
 }
@@ -2386,7 +2397,10 @@ function buildKeyset(
   effectiveOrder: Rec,
 ): Fragment {
   const { sql } = ctx;
-  const items = buildOrder(ctx, scope, effectiveOrder, ['orderBy']);
+  // Compared, not ordered: each key as its comparison reads it.
+  const items = buildOrder(ctx, scope, effectiveOrder, ['orderBy']).map((
+    item,
+  ) => item.compare === undefined ? item : { ...item, expr: item.compare });
   const anchorExprs = items.map((_, index) =>
     cursorAnchorExpr(ctx, model, cursor, effectiveOrder, index)
   );
