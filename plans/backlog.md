@@ -36,8 +36,11 @@ are archived in `plans/history/backlog-landed.md`.
   bound (a scoped client, `db.$scope({ workspaceId })`), its interaction with
   relations into unscoped models, `$raw`, the read cache key, and the self-write
   images.
-- **Decision needed:** the whole shape — spec first, then the user's decisions
-  (`spec-first-then-compact`).
+- **Specified (2026-10-03):** `specs/tenant-scopes.md`, with the user's four
+  decisions: a `Tenant<…>` tag `pull` writes from `cosmo.json#tenantKey`; the
+  root client refuses tagged models (`$unscoped` is the escape); direct column
+  only (`generate` warns about a child without it); one value per scope. Next:
+  the four-stage build in the spec's "Build plan", in a fresh session.
 
 ### B261 — `examples/blog`'s slug index goes partial at the v0.15.0 re-pin
 

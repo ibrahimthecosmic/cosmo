@@ -44,17 +44,20 @@ plain tables; B244–B259) are built and merged, unreleased.
 
 ## In flight
 
-Round 13 (B244–B259) is **merged into the local `main`** (`3df9e03`), which
-also holds rounds ten to twelve — **not pushed**; the user reviews and pushes.
-Gate at the merge: `test:coverage` (843 tests, 76 files 100%), `pnpm test`
-1651/1651, `check`, `build`, `check:docs` (298 snippets), `bench:types`, Bun
-720/720, `test:workers`, the consumer compilers (TypeScript 5.9 + 7; `028dadd`
-fixed three 5.9 pins and tracks `tests/consumer/pnpm-lock.yaml`, which the CI
-job's `--frozen-lockfile` needs), upstream-Deno lint + fmt clean; the new e2e
-files also pass on PG 13. Open: B260 (tenant scopes, spec first), B261 (the
-blog's partial slug index, at the v0.15.0 re-pin) and B262 (filters on a
-domain over an enum). After the push: pg-matrix, then v0.15.0. The round probes
-stay until the push: `probe/round10/`, `probe/round12/`
+Round 13 (B244–B259) is **merged into the local `main`** (`3df9e03`), which also
+holds rounds ten to twelve — **not pushed**; the user reviews and pushes. Gate
+at the merge: `test:coverage` (843 tests, 76 files 100%), `pnpm test` 1651/1651,
+`check`, `build`, `check:docs` (298 snippets), `bench:types`, Bun 720/720,
+`test:workers`, the consumer compilers (TypeScript 5.9 + 7; `028dadd` fixed
+three 5.9 pins and tracks `tests/consumer/pnpm-lock.yaml`, which the CI job's
+`--frozen-lockfile` needs), upstream-Deno lint + fmt clean; the new e2e files
+also pass on PG 13. B262 (a domain over an enum compares as its enum) landed
+after it (`667dc84`; `test:coverage` 843 tests, 76 files 100%, `pnpm test`
+1652/1652, `build`, upstream-Deno lint + fmt), also unpushed. Open: B260 (tenant
+scopes — **specified**, `specs/tenant-scopes.md`, with the user's decisions;
+built in a fresh session) and B261 (the blog's partial slug index, at the
+v0.15.0 re-pin). After the push: pg-matrix, then v0.15.0. The round probes stay
+until the push: `probe/round10/`, `probe/round12/`
 (`cosmo_probe_r12_{plans,ext,spec}`) and `probe/round13/`
 (`cosmo_probe_r13_{app,drz,drz2,bulk,pg}`).
 
@@ -65,8 +68,10 @@ files ran on 13 and 18 locally). The re-pin commit after the tag carries B261.
 After the push, drop `probe/round10/`, `probe/round12/` and `probe/round13/`
 with their scratch databases (`cosmo_probe_r10_{evo,sq,prisma}`,
 `cosmo_probe_r12_{plans,ext,spec}`, `cosmo_probe_r13_{app,drz,drz2,bulk,pg}`).
-Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
-user's behalf (a support window narrows only in a major).
+Then B260's four-stage build (`specs/tenant-scopes.md` "Build plan"), toward
+v0.16.0 (it bumps the artifact to format 3). Before 1.0, confirm the policy
+lines `docs/compatibility.md` states on the user's behalf (a support window
+narrows only in a major).
 
 ## Cutting a release
 
