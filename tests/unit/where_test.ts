@@ -378,9 +378,25 @@ test('where: relation filters wrap a false or true inner block', () => {
   );
   assertSql(
     whereSql('user', { posts: { every: { NOT: {} } } }),
-    'not exists (select 1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and "t1"."deleted_at" is null and not (false))',
+    'not exists (select 1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and "t1"."deleted_at" is null and (false) is not true)',
     [],
     'every over NOT {}',
+  );
+});
+
+// A refusal inside a relation filter has a path from the query's root, so
+// the root model heads it and the related model stands beside (B278): it
+// read `post: where.posts.some.views…`, a path post does not have.
+test('where: a nested refusal names the root model', () => {
+  assertThrowsMessage(
+    () => whereSql('user', { posts: { some: { views: { notIn: [1.5] } } } }),
+    'cosmo: user: `where.posts.some.views.notIn[0]` (on post) expects',
+    'nested',
+  );
+  assertThrowsMessage(
+    () => whereSql('user', { posts: { some: { NOT: [{}] } } }),
+    'cosmo: user: `where.posts.some.NOT` (on post) takes one condition object',
+    'nested NOT',
   );
 });
 
@@ -429,11 +445,13 @@ test('where: hasMany some/none become EXISTS with soft-delete applied', () => {
   );
 });
 
+// A row whose condition is NULL violates it (B267): `is not true`, not
+// `not (…)`, which is NULL for that row and so let it satisfy `every`.
 test('where: every is NOT EXISTS over the violating rows', () => {
   assertSql(
     whereSql('user', { posts: { every: { published: true } } }),
     'not exists (select 1 from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and ' +
-      '"t1"."deleted_at" is null and not ("t1"."published" = $1))',
+      '"t1"."deleted_at" is null and ("t1"."published" = $1) is not true)',
     [true],
     'every',
   );
@@ -448,7 +466,7 @@ test('where: belongsTo condition and through-relation join geometry', () => {
     'exists (select 1 from "public"."users" as "t1" where "t0"."author_id" = "t1"."id" and ' +
       '"t1"."email" = $1) and ' +
       'not exists (select 1 from "public"."post_tags" as "t3" join "public"."tags" as "t2" on ' +
-      '"t3"."tag_id" = "t2"."id" where "t0"."id" = "t3"."post_id" and not ("t2"."label" = $2))',
+      '"t3"."tag_id" = "t2"."id" where "t0"."id" = "t3"."post_id" and ("t2"."label" = $2) is not true)',
     ['a@x.com', 't'],
     'belongsTo + through',
   );
@@ -567,10 +585,68 @@ test('where: json array mode via length and containment', () => {
     whereSql('user', {
       profile: { where: { contains: [1], length: { gte: 2 } } },
     }),
-    '("t0"."profile")::jsonb @> $1::jsonb and jsonb_array_length(("t0"."profile")::jsonb) >= $2',
+    '("t0"."profile")::jsonb @> $1::jsonb and case when jsonb_typeof(("t0"."profile")::jsonb) = \'array\' then jsonb_array_length(("t0"."profile")::jsonb) end >= $2',
     [[1], 2],
     'json array',
   );
+});
+
+// B265: a set or array function on another JSON type is `22023` for the
+// whole query, so each is guarded by the type; a `length` alone reads a
+// string's length too; `neq` compares only the mode's type; and `isNull`
+// tests the key — missing or JSON `null` — not the typed leaf.
+test('where: json conditions on a row holding another type (B265)', () => {
+  const doc = '("t0"."profile")::jsonb';
+  const key = (n = 1) => `${doc} -> $${n}::text`;
+  assertSql(
+    whereSql('user', {
+      profile: {
+        where: { filter: { key: 'title', condition: { length: { gt: 3 } } } },
+      },
+    }),
+    `case jsonb_typeof(${key()}) when 'array' then jsonb_array_length(${
+      key(2)
+    }) when 'string' then char_length(${key(3)} #>> '{}') end > $4`,
+    ['title', 'title', 'title', 3],
+    'length alone reads either',
+  );
+  assertSql(
+    whereSql('user', {
+      profile: { as: 'array', where: { length: { gt: 3 } } },
+    }),
+    `case when jsonb_typeof(${doc}) = 'array' then jsonb_array_length(${doc}) end > $1`,
+    [3],
+    'an explicit array length',
+  );
+  assertSql(
+    whereSql('user', { profile: { where: { keys: { contains: ['a'] } } } }),
+    `case when jsonb_typeof(${doc}) = 'object' then array(select jsonb_object_keys(${doc})) end @> $1::text[]`,
+    ['{"a"}'],
+    'keys',
+  );
+  assertSql(
+    whereSql('user', { profile: { as: 'object', where: { neq: { a: 1 } } } }),
+    `jsonb_typeof(${doc}) = 'object' and ${doc} <> $1::jsonb`,
+    [{ a: 1 }],
+    'neq',
+  );
+  for (
+    const [isNull, sql] of [
+      [true, `coalesce(jsonb_typeof(${key()}), 'null') = 'null'`],
+      [false, `jsonb_typeof(${key()}) <> 'null'`],
+    ] as const
+  ) {
+    assertSql(
+      whereSql('user', {
+        profile: {
+          where: { filter: { key: 'votes', condition: { isNull } } },
+        },
+      }),
+      sql,
+      ['votes'],
+      `isNull ${isNull}`,
+    );
+  }
 });
 
 test('where: json isNull tests the column itself', () => {

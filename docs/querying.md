@@ -238,6 +238,13 @@ await client.author.findMany({
 });
 ```
 
+`every` holds when the condition is **true** for every related row (and for a
+row with none). A related row whose condition is SQL `NULL` —
+`{ stars: { eq: 0
+} }` on a note whose `stars` is `NULL` — counts against
+`every`, as it counts against `some`; so no row is both `every: p` and `none: p`
+unless it has no related rows. Prisma reads that `NULL` as satisfying `every`.
+
 Beside those, a list relation takes `_count` — a plain number for "exactly this
 many", the number operators otherwise, and an inner `where`/soft-delete flags to
 count only some of the related rows — and `_avg`/`_sum`/`_min`/`_max`, which

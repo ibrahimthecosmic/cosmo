@@ -459,9 +459,18 @@ array accepts `eq`/`neq`/`contains`/`length` and a `filter` keyed by numeric
 A leaf compares only the JSON type it reads as: `condition: { eq: 5 }` matches
 the number `5` (and `5.0`), never the string `"5"`; `true` never matches
 `"true"` or `1`. A row whose key holds another type is simply not a match — it
-does not make the query fail, as a cast would. A missing key reads as SQL
-`NULL`, so a `NOT` around a leaf leaves out rows without the key, as it leaves
-out a `NULL` column.
+does not make the query fail, as a cast would. The same holds for the document
+operators: `keys` on a row that holds no object, an array's `length` on one that
+holds no array, and `neq` under `as: 'object'` against an array are no match. A
+`length` with nothing else beside it, on a key, is the length of a string or of
+an array, whichever the row holds. A missing key, and a key holding another
+type, reads as SQL `NULL`, so a `NOT` around a leaf leaves those rows out, as it
+leaves out a `NULL` column.
+
+`isNull` on a key tests the key itself: `isNull: true` matches a key holding
+JSON `null` and a missing key (a document that is not an object has none);
+`isNull: false`, a key holding any other value. The column's own `isNull` (and
+`isJsonNull`, for a document that is JSON `null` whole) sit beside `where`.
 
 **Which spelling an index serves.** A GIN index on the column
 (`using gin (settings jsonb_path_ops)`, or the default `jsonb_ops`) serves

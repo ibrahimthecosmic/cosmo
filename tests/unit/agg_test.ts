@@ -176,6 +176,18 @@ test('groupBy: having folds logical blocks by boolean algebra', () => {
     '`having.NOT` takes one condition object, got an array',
     'NOT array',
   );
+  // An operator straight under the block read as a column named `gt`, and
+  // the message blamed the artifact (B278).
+  assertThrowsMessage(
+    () => having({ _count: { gt: 9 } }),
+    'cosmo: post: `having._count.gt`: `_count` in `having` takes `_all` or a column, each with its own condition — write `_count: { _all: { gt: … } }`',
+    '_count with an operator',
+  );
+  assertThrowsMessage(
+    () => having({ _sum: { lte: 9 } }),
+    '`_sum` in `having` takes a column, each with its own condition — write `_sum: { <column>: { lte: … } }`',
+    '_sum with an operator',
+  );
 });
 
 test('groupBy: page requires pageSize', () => {

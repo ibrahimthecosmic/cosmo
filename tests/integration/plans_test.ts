@@ -51,6 +51,14 @@ insert into posts (author_id, k, created_at, meta) values
   (50, 0, '2025-01-01', '{"num": 5}'),
   (50, 0, '2025-01-01', '{"num": "5"}'),
   (50, 0, '2025-01-01', '{"num": "five"}');
+-- B265: keys holding another type than the condition reads, k = 9.
+insert into posts (author_id, k, created_at, meta) values
+  (50, 9, '2025-01-01', '{"votes": 3, "title": "abcd"}'),
+  (50, 9, '2025-01-01', '{"votes": null, "title": "ab"}'),
+  (50, 9, '2025-01-01', '{"votes": "x", "title": [1, 2, 3, 4]}'),
+  (50, 9, '2025-01-01', '{"title": 5}'),
+  (50, 9, '2025-01-01', '[1, 2, 3, 4]'),
+  (50, 9, '2025-01-01', '"text"');
 analyze;
 `;
 
@@ -272,6 +280,79 @@ test('query plans at volume, by shape (B233, B234, B235, B240)', async (t) => {
             `no GIN scan: ${
               JSON.stringify(plan.map((node) => node['Node Type']))
             }`,
+          );
+        },
+      );
+
+      await t.step(
+        'B265: a JSON condition on a row holding another type is no match',
+        async () => {
+          const metas = async (meta: Loose) =>
+            (await client.post.findMany({
+              where: { k: 9, meta },
+              select: { meta: true },
+              orderBy: { id: 'asc' },
+            })).map((row: Loose) => JSON.stringify(row.meta));
+          const key = (k: string, condition: unknown) => ({
+            where: { filter: { key: k, condition } },
+          });
+          const same = (actual: string[], expected: unknown[], what: string) =>
+            assert(
+              actual.join(' ') ===
+                expected.map((each) => JSON.stringify(each)).join(' '),
+              `${what}: ${actual.join(' ')}`,
+            );
+          const [a, b, c, d, array, text] = [
+            // jsonb's own key order.
+            { title: 'abcd', votes: 3 },
+            { title: 'ab', votes: null },
+            { title: [1, 2, 3, 4], votes: 'x' },
+            { title: 5 },
+            [1, 2, 3, 4],
+            'text',
+          ];
+          // `isNull` reads the key — missing (a document that is no object
+          // has none) or JSON null — not the typed leaf: it read as a string
+          // leaf, so `false` kept the string alone and `true` every number.
+          same(
+            await metas(key('votes', { isNull: true })),
+            [b, d, array, text],
+            'isNull true',
+          );
+          same(
+            await metas(key('votes', { isNull: false })),
+            [a, c],
+            'isNull false',
+          );
+          // A `length` alone is the length of a string or an array; it
+          // was `jsonb_array_length` on a string, 22023 for the query.
+          same(
+            await metas(key('title', { length: { gte: 4 } })),
+            [a, c],
+            'length',
+          );
+          // An array's length, and `keys`, on a row of another type are
+          // no match, never a 22023.
+          same(
+            await metas({ as: 'array', where: { length: { eq: 4 } } }),
+            [array],
+            'array length',
+          );
+          same(
+            await metas({ where: { keys: { contains: ['votes'] } } }),
+            [a, b, c],
+            'keys',
+          );
+          // `neq` compares the mode's type alone.
+          same(
+            await metas({ as: 'object', where: { neq: { title: 5 } } }),
+            [a, b, c],
+            'neq',
+          );
+          same(
+            await metas({ NOT: key('votes', { eq: 3 }) }),
+            [],
+            'NOT leaves out a key holding another type, as a missing one',
           );
         },
       );

@@ -270,7 +270,7 @@ function havingTerm(
   at: Path,
   by: ReadonlySet<string>,
 ): Term {
-  filterDepth(scope.model.key, at);
+  filterDepth(ctx, scope.model.key, at);
   // References name a `by` column or an aggregate (specs/column-refs.md
   // "Aggregates and counts").
   const refs: RefSite = { group: groupRefs(ctx, scope, by) };
@@ -293,7 +293,7 @@ function havingTerm(
         ),
       ));
     } else if (key === 'NOT') {
-      refuseNotArray(scope.model.key, [...at, key], value);
+      refuseNotArray(ctx, scope.model.key, [...at, key], value);
       terms.push(negateTerm(
         ctx,
         havingTerm(ctx, scope, value as Rec, [...at, key], by),
@@ -308,6 +308,7 @@ function havingTerm(
         if (condition === undefined) {
           undefinedFilter(ctx, scope.model.key, [...at, key, name]);
         }
+        misplacedOperator(scope, key, name, [...at, key, name]);
         const cell = aggValue(ctx, scope, key, name, 'native');
         terms.push(
           compileValueCondition(
@@ -329,6 +330,46 @@ function havingTerm(
     }
   }
   return conjunction(ctx, terms);
+}
+
+const CONDITION_KEYS = new Set([
+  'eq',
+  'neq',
+  'lt',
+  'lte',
+  'gt',
+  'gte',
+  'in',
+  'notIn',
+  'isNull',
+  'NOT',
+  'AND',
+  'OR',
+]);
+
+/** An operator straight under an aggregate block (`_count: { gt: 9 }`)
+ * read as a column named `gt`, and the message blamed the artifact (B278).
+ * A model's own column of that name is still one. */
+function misplacedOperator(
+  scope: Scope,
+  block: AggBlock,
+  name: string,
+  at: Path,
+): void {
+  if (
+    !CONDITION_KEYS.has(name) || Object.hasOwn(scope.model.meta.columns, name)
+  ) {
+    return;
+  }
+  const subject = block === '_count' ? '_all' : '<column>';
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${scope.model.key}: \`${
+      showPath(at)
+    }\`: \`${block}\` in \`having\` takes ${
+      block === '_count' ? '`_all` or a column' : 'a column'
+    }, each with its own condition — write \`${block}: { ${subject}: { ${name}: … } }\``,
+  });
 }
 
 /** OrderByGroupBy: scalar keys order by the grouped column; aggregate

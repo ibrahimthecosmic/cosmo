@@ -34,6 +34,7 @@ import {
   showPath,
   showValue,
   softDeletePredicate,
+  subjectAt,
   type Term,
   termClause,
   undefinedFilter,
@@ -42,7 +43,7 @@ import {
   userFragment,
 } from './context.ts';
 import { columnOf } from './schema.ts';
-import { recordAllColumns } from './footprint.ts';
+import { recordAllColumns, typesOf } from './footprint.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
   comparable,
@@ -80,6 +81,10 @@ interface OpEnv {
   /** What a column reference here resolves against (refs.ts#RefSite);
    * undefined inside JSON, where the keys are the document's own. */
   refs?: RefSite;
+  /** What `isNull` tests, when it is not `expr`: a JSON leaf's is the key
+   * itself, missing or JSON `null` (B265), never the typed leaf, which is
+   * NULL for every other JSON type too. */
+  nullTest?: (isNull: boolean) => Fragment;
 }
 
 /** `value` sits at `at` in the query. A builder may fold to TRUE
@@ -104,9 +109,9 @@ function refuse(
 ): never {
   throw new CosmoError({
     reason: 'invalid-query',
-    message: `cosmo: ${env.model}: \`${
-      showPath(at)
-    }\` expects ${expected}, got ${showValue(value)}`,
+    message: `cosmo: ${
+      subjectAt(env.ctx, env.model, at)
+    } expects ${expected}, got ${showValue(value)}`,
   });
 }
 
@@ -449,16 +454,31 @@ const compareOps: Roster = {
 
 /** A string operator whose value is text: against a column (`byRef`) or a
  * string value (`byValue`). The subject is a string column, so the operand
- * class is the subject's own. */
+ * class is the subject's own. A pattern operator reads a `character(n)`
+ * subject as `text` (B266): `bpchar`'s `=` and `char_length` ignore the
+ * trailing blanks, its LIKE keeps them, so `endsWith: 'a'` missed the `'a'`
+ * that `eq: 'a'` matches. */
 function textOp(
   byRef: (env: OpEnv, operand: Fragment) => Fragment,
   byValue: OpBuilder,
+  pattern = true,
 ): OpBuilder {
   const checked = textOf(byValue);
   return (env, value, at) => {
+    const subject = pattern ? padless(env) : env;
     const ref = refAt(env, value, at);
-    return ref === undefined ? checked(env, value, at) : byRef(env, ref.expr);
+    return ref === undefined
+      ? checked(subject, value, at)
+      : byRef(subject, ref.expr);
   };
+}
+
+/** `env` with a blank-padded subject read as `text`. */
+function padless(env: OpEnv): OpEnv {
+  const type = typesOf(env.ctx.schema)(env.column);
+  return /^(character(\(\d+\))?|bpchar)$/.test(type)
+    ? { ...env, expr: env.ctx.sql`(${env.expr})::text` }
+    : env;
 }
 
 // Against a column, `contains` / `startsWith` / `endsWith` take the other
@@ -470,7 +490,11 @@ function textOp(
 function textCompare(operator: string): OpBuilder {
   const op = (env: OpEnv, operand: Fragment) =>
     env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${operand}`;
-  return textOp(op, (env, value, at) => op(env, param(env.ctx, at, value)));
+  return textOp(
+    op,
+    (env, value, at) => op(env, param(env.ctx, at, value)),
+    false,
+  );
 }
 
 const stringOps: Roster = {
@@ -694,9 +718,9 @@ function opaqueList(negate: boolean): OpBuilder {
     if (env.column.pgType.endsWith('[]')) {
       throw new CosmoError({
         reason: 'invalid-query',
-        message: `cosmo: ${env.model}: \`${
-          showPath(at)
-        }\`: an array column (${env.column.pgType}) takes no \`in\` / \`notIn\` list — write an \`OR\` of equalities, one per array`,
+        message: `cosmo: ${
+          subjectAt(env.ctx, env.model, at)
+        }: an array column (${env.column.pgType}) takes no \`in\` / \`notIn\` list — write an \`OR\` of equalities, one per array`,
       });
     }
     return build(env, value, at);
@@ -1193,7 +1217,7 @@ function jsonPredicate(
 ): Fragment {
   const { sql } = env.ctx;
   // A document filter nests through here, not through `jsonOpsTerm`.
-  filterDepth(env.model, at);
+  filterDepth(env.ctx, env.model, at);
   if (condition === undefined) undefinedFilter(env.ctx, env.model, at);
   /** `doc @> {key: value}` beside an equality on a key directly under the
    * column (B235): under type-exact leaves the two agree on every row
@@ -1244,6 +1268,10 @@ function jsonPredicate(
         column: resolved === 'number' ? NUMBER_COLUMN : env.column,
         at,
         model: env.model,
+        nullTest: (isNull) =>
+          isNull
+            ? sql`coalesce(jsonb_typeof(${jsonExpr}), 'null') = 'null'`
+            : sql`jsonb_typeof(${jsonExpr}) <> 'null'`,
       },
       resolved === 'string'
         ? stringOps
@@ -1265,6 +1293,21 @@ function jsonPredicate(
   }
   const json = (op: string) => jsonParam(env.ctx, [...at, op]);
   const preds: Fragment[] = [];
+  /** The document's JSON type is `type` (B265): a document mode compares
+   * only the type it reads as, as a leaf does — `neq` matched every array
+   * and scalar under `as: 'object'`. */
+  const typed = (type: 'array' | 'object') =>
+    sql`jsonb_typeof(${jsonExpr}) = ${sql.unsafe(`'${type}'`)}`;
+  /** `fn(doc)` where the document is `type`, NULL elsewhere: a set or array
+   * function on another JSON type is `22023` for the whole query, where a
+   * row holding another type is simply not a match. */
+  const guarded = (type: 'array' | 'object', fn: Fragment) =>
+    sql`case when ${typed(type)} then ${fn} end`;
+  // A `length` alone reads as the array mode, but on a key the condition
+  // types against a string's too: unless `as` says which, it is the
+  // length of either (B265).
+  const lengthOnly = mode === undefined && resolved === 'array' &&
+    Object.keys(cond).every((key) => key === 'length');
   if (cond.eq !== undefined) {
     preds.push(
       sql`${jsonExpr} = ${
@@ -1275,8 +1318,9 @@ function jsonPredicate(
     );
   }
   if (cond.neq !== undefined) {
+    // `eq`, `contains` and `filter` hold only on their own type already.
     preds.push(
-      sql`${jsonExpr} <> ${
+      sql`${typed(resolved)} and ${jsonExpr} <> ${
         param(env.ctx, [...at, 'neq'], cond.neq, {
           transform: json('neq'),
         })
@@ -1297,7 +1341,9 @@ function jsonPredicate(
       preds.push(compileOps(
         {
           ctx: env.ctx,
-          expr: sql`jsonb_array_length(${jsonExpr})`,
+          expr: lengthOnly
+            ? sql`case jsonb_typeof(${jsonExpr}) when 'array' then jsonb_array_length(${jsonExpr}) when 'string' then char_length(${jsonExpr} #>> '{}') end`
+            : guarded('array', sql`jsonb_array_length(${jsonExpr})`),
           column: NUMBER_COLUMN,
           at: [...at, 'length'],
           model: env.model,
@@ -1326,7 +1372,10 @@ function jsonPredicate(
       preds.push(compileOps(
         {
           ctx: env.ctx,
-          expr: sql`array(select jsonb_object_keys(${jsonExpr}))`,
+          expr: guarded(
+            'object',
+            sql`array(select jsonb_object_keys(${jsonExpr}))`,
+          ),
           column: { ...NUMBER_COLUMN, pgType: 'text[]' },
           at: [...at, 'keys'],
           model: env.model,
@@ -1371,9 +1420,9 @@ function jsonEquality(env: OpEnv, at: Path): void {
   if (env.column.pgType.replace(/\[\]$/, '') !== 'json') return;
   throw new CosmoError({
     reason: 'invalid-query',
-    message: `cosmo: ${env.model}: \`${
-      showPath(at)
-    }\`: Postgres has no equality operator for json (make the column jsonb, or compare inside it with \`{ where: { eq } }\`)`,
+    message: `cosmo: ${
+      subjectAt(env.ctx, env.model, at)
+    }: Postgres has no equality operator for json (make the column jsonb, or compare inside it with \`{ where: { eq } }\`)`,
   });
 }
 
@@ -1383,7 +1432,7 @@ function jsonOpsTerm(
   inheritedAs?: JsonMode,
 ): Term {
   const { sql } = env.ctx;
-  filterDepth(env.model, env.at);
+  filterDepth(env.ctx, env.model, env.at);
   const jsonExpr = sql`(${env.expr})::jsonb`;
   // Logical closers restate operators for the same column, so the column's
   // `as` reaches them by inheritance (only the outermost object carries it).
@@ -1415,7 +1464,7 @@ function jsonOpsTerm(
           : sql`${jsonExpr} <> 'null'::jsonb`,
       );
     } else if (key === 'NOT') {
-      refuseNotArray(env.model, [...env.at, key], value);
+      refuseNotArray(env.ctx, env.model, [...env.at, key], value);
       terms.push(negateTerm(
         env.ctx,
         underNot(env.ctx, () =>
@@ -1591,7 +1640,7 @@ function opsTerm(
   cond: Record<string, unknown>,
 ): Term {
   const { sql } = env.ctx;
-  filterDepth(env.model, env.at);
+  filterDepth(env.ctx, env.model, env.at);
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(cond)) {
     // `args` is a CustomSql column's arguments, read by the caller.
@@ -1612,12 +1661,13 @@ function opsTerm(
         refuse(env, [...env.at, key], 'true or false', value);
       }
       terms.push(
-        value === true
-          ? sql`${env.expr} is null`
-          : sql`${env.expr} is not null`,
+        env.nullTest?.(value) ??
+          (value === true
+            ? sql`${env.expr} is null`
+            : sql`${env.expr} is not null`),
       );
     } else if (key === 'NOT') {
-      refuseNotArray(env.model, [...env.at, key], value);
+      refuseNotArray(env.ctx, env.model, [...env.at, key], value);
       terms.push(negateTerm(
         env.ctx,
         opsTerm(
@@ -1656,9 +1706,9 @@ function opsTerm(
         ]);
         throw new CosmoError({
           reason: 'invalid-query',
-          message: `cosmo: ${env.model}: \`${
-            showPath([...env.at, key])
-          }\`: unknown operator '${key}'${
+          message: `cosmo: ${
+            subjectAt(env.ctx, env.model, [...env.at, key])
+          }: unknown operator '${key}'${
             near === undefined ? '' : ` (did you mean '${near}'?)`
           }`,
         });
@@ -1715,9 +1765,9 @@ function valueConditionTerm(
     // Read as an operator object, `[1, 2]` was "unknown operator '0'" (B136).
     throw new CosmoError({
       reason: 'invalid-query',
-      message: `cosmo: ${model}: \`${
-        showPath(at)
-      }\` is an array — a condition is a value or an operator object; \`{ in: [...] }\` matches any of several values`,
+      message: `cosmo: ${
+        subjectAt(ctx, model, at)
+      } is an array — a condition is a value or an operator object; \`{ in: [...] }\` matches any of several values`,
     });
   }
   if (
@@ -1941,8 +1991,10 @@ function existsRelation(
     ? underNot(ctx, () => compileWhere(ctx, target, innerWhere, at))
     : compileWhere(ctx, target, innerWhere, at);
   if (options.negateInner === true) {
-    // `every P` ≡ no related row violating P.
-    preds.push(inner === undefined ? sql`false` : sql`not (${inner})`);
+    // `every P` ≡ no related row for which P is not true (B267): a row
+    // whose P is NULL counts against it, so no item satisfies both `every P`
+    // and `none P`.
+    preds.push(inner === undefined ? sql`false` : sql`(${inner}) is not true`);
   } else if (inner !== undefined) {
     preds.push(inner);
   }
@@ -2090,9 +2142,9 @@ function aggregateRelation(
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new CosmoError({
       reason: 'invalid-query',
-      message: `cosmo: ${scope.model.key}: \`${
-        showPath(at)
-      }\` takes { <column>: <condition> }, got ${showValue(value)}`,
+      message: `cosmo: ${
+        subjectAt(ctx, scope.model.key, at)
+      } takes { <column>: <condition> }, got ${showValue(value)}`,
     });
   }
   const preds: Term[] = [];
@@ -2130,9 +2182,9 @@ export function aggregateOf(
   if (columnOf(target.model, name).custom !== undefined) {
     throw new CosmoError({
       reason: 'invalid-query',
-      message: `cosmo: ${target.model.key}: \`${
-        showPath([...at, name])
-      }\` is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)`,
+      message: `cosmo: ${
+        subjectAt(ctx, target.model.key, [...at, name])
+      } is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)`,
     });
   }
   return aggregateExpr(ctx, target, block, name);
@@ -2149,6 +2201,7 @@ const RELATION_AGGREGATES: ReadonlySet<string> = new Set([
 /** A to-one filter naming `_count` or an aggregate: it has one row, whose
  * columns filter directly. */
 function refuseToOneAggregate(
+  ctx: Ctx,
   scope: Scope,
   prop: string,
   value: unknown,
@@ -2159,9 +2212,9 @@ function refuseToOneAggregate(
     if (entry === undefined || !RELATION_AGGREGATES.has(key)) continue;
     throw new CosmoError({
       reason: 'invalid-query',
-      message: `cosmo: ${scope.model.key}: \`${
-        showPath([...at, key])
-      }\` aggregates a list relation's rows — ${prop} is to-one: filter its columns directly, \`{ ${prop}: { col: … } }\` (specs/relation-aggregates.md)`,
+      message: `cosmo: ${
+        subjectAt(ctx, scope.model.key, [...at, key])
+      } aggregates a list relation's rows — ${prop} is to-one: filter its columns directly, \`{ ${prop}: { col: … } }\` (specs/relation-aggregates.md)`,
     });
   }
 }
@@ -2176,7 +2229,7 @@ function relationPredicate(
   const { sql } = ctx;
   const many = relation.kind === 'hasMany' ||
     relation.kind === 'hasManyThrough';
-  if (!many) refuseToOneAggregate(scope, String(at.at(-1)), value, at);
+  if (!many) refuseToOneAggregate(ctx, scope, String(at.at(-1)), value, at);
   if (relation.discriminator !== undefined) {
     // Polymorphic BelongsTo (specs/polymorphic-relations.md): the filter is
     // over the members' common keys, compiled per arm and gated on the
@@ -2289,7 +2342,7 @@ function whereTerm(
   at: Path,
 ): Term {
   if (where === undefined) return undefined;
-  filterDepth(scope.model.key, at);
+  filterDepth(ctx, scope.model.key, at);
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(where)) {
     if (value === undefined) {
@@ -2315,7 +2368,7 @@ function whereTerm(
         ),
       ));
     } else if (key === 'NOT') {
-      refuseNotArray(scope.model.key, [...at, key], value);
+      refuseNotArray(ctx, scope.model.key, [...at, key], value);
       terms.push(negateTerm(
         ctx,
         underNot(
@@ -2332,9 +2385,9 @@ function whereTerm(
     } else if (key === '$ref' || key === '$outer' || key === '$root') {
       throw new CosmoError({
         reason: 'invalid-query',
-        message: `cosmo: ${scope.model.key}: \`${
-          showPath([...at, key])
-        }\`: a column reference goes in an operator's value — { col: { gt: { $ref: 'other' } } } (specs/column-refs.md)`,
+        message: `cosmo: ${
+          subjectAt(ctx, scope.model.key, [...at, key])
+        }: a column reference goes in an operator's value — { col: { gt: { $ref: 'other' } } } (specs/column-refs.md)`,
       });
     } else if (scope.model.meta.relations[key] !== undefined) {
       terms.push(
