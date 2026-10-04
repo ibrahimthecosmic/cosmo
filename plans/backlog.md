@@ -102,6 +102,7 @@ Four lenses no round had used, run inline in one session, no agents, Postgres 18
   silence. (c) `docs/deployment.md`: two apps, one database (give each its own
   `publication`, or let one own it). Decision: which of (a)/(b) — (b) is cheap
   and also covers a hand `ALTER PUBLICATION`.
+- **Decided (2026-10-05):** all three — (a), (b) and (c).
 
 ### B264 — two apps on one database share the migrations ledger and refuse each other's history
 
@@ -176,6 +177,8 @@ Four lenses no round had used, run inline in one session, no agents, Postgres 18
 - **Decision:** keep it (document the three-valued reading next to `NOT` in
   `docs/querying.md`) or make `every` mean "p is true for every child"
   (`… where (p) is not true`). The reference in `diff/src/gen.ts` has both.
+- **Decided (2026-10-05):** strict — `p` must be true for every child (the live
+  matcher too); an upgrading note, and `from-prisma.md` names the difference.
 
 ### B268 — the read cache admits nothing until its stream is up, and the guide's first example says otherwise
 
@@ -285,6 +288,7 @@ Four lenses no round had used, run inline in one session, no agents, Postgres 18
 - **Candidate:** `cursor: { after: { createdAt, id } }` (values for every order
   key plus the primary key), compiled to the same keyset as a row cursor, with
   `endCursor` able to emit it. Decision: worth a new cursor form before 1.0?
+- **Decided (2026-10-05):** build it.
 
 ### B276 — `docs/from-kysely.md`
 
