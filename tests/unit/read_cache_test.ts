@@ -2,6 +2,7 @@
 // resolution, the key, and the store's own rules — hit, miss, admission,
 // eviction, LRU, single flight and clearing. Pure: the live engine is a
 // fake host here, and the e2e suite pins the real one against Postgres.
+import { warner } from '../../src/client/warnings.ts';
 import { test } from '../runtime.ts';
 import process from 'node:process';
 import { assert, assertEq, assertThrowsMessage } from './util.ts';
@@ -26,6 +27,7 @@ const TABLES: ReadonlyMap<string, TableReg> = new Map([[
 /** A stand-in for the live engine: it hands out ids, remembers the evictors
  * so a test can play a mark, and answers `admits` from a flag. */
 class FakeHost implements CacheHost {
+  warn = warner(undefined);
   next = 1;
   admitting = true;
   readonly evictors = new Map<number, () => void>();

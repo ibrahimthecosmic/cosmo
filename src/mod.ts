@@ -32,6 +32,8 @@ export type {
   ClientOptions,
   CosmoErrorOptions,
   CosmoErrorReason,
+  CosmoWarning,
+  CosmoWarningCode,
   DatabaseErrorOptions,
   SeedClientOptions,
   SeedModule,

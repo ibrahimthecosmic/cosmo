@@ -291,27 +291,29 @@ test('raw: groupBy takes $sql in having and orderBy (B94)', () => {
 });
 
 test('raw: a $sql query is uncanonical for the statement cache — bypassed', () => {
-  const cache = new StatementCache({ statements: 512, shadow: false });
-  const query = {
-    select: { id: true },
-    where: { $sql: (col: Col, sql_: Sql) => sql_`${col('age')} > 1` },
-  };
-  const run = () =>
-    compileThrough(
-      cache,
-      'user.findMany',
-      query,
-      sql,
-      () => ctx(),
-      (c) => compileFindMany(c, model('user'), query),
+  // One builder, and an array of them (B277: the array collapsed to a leaf
+  // list, got a bucket key and no shape key, and the compile threw).
+  const builder = (col: Col, sql_: Sql) => sql_`${col('age')} > 1`;
+  for (const $sql of [builder, [builder, builder]]) {
+    const cache = new StatementCache({ statements: 512, shadow: false });
+    const query = { select: { id: true }, where: { $sql } };
+    const run = () =>
+      compileThrough(
+        cache,
+        'user.findMany',
+        query,
+        sql,
+        () => ctx(),
+        (c) => compileFindMany(c, model('user'), query),
+      );
+    run();
+    run();
+    assertEq(
+      counters(cache.stats),
+      { hits: 0, compiles: 2, bypasses: 2, size: 0 },
+      `never stored, never hit (${Array.isArray($sql) ? 'array' : 'one'})`,
     );
-  run();
-  run();
-  assertEq(
-    counters(cache.stats),
-    { hits: 0, compiles: 2, bypasses: 2, size: 0 },
-    'never stored, never hit',
-  );
+  }
 });
 
 test('raw: $sql reaches bulk mutations through the same where compiler', () => {

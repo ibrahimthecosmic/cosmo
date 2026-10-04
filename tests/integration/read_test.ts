@@ -574,6 +574,20 @@ test('M2 read path', async (t) => {
               })
             );
             assertSame(everyByAlice.map((a: Loose) => a.id), [3], 'every');
+            // Article 3's one comment has no parent: its condition is NULL,
+            // which counts against `every` as it does against `some` (B267)
+            // — the article is `none`, not also `every`.
+            for (
+              const [key, expected] of [['every', []], ['none', [3]]] as const
+            ) {
+              const rows = await one(() =>
+                client.article.findMany({
+                  where: { Comments: { [key]: { parentId: { eq: 1 } } } },
+                  orderBy: { id: 'asc' },
+                })
+              );
+              assertSame(rows.map((a: Loose) => a.id), expected, `${key} NULL`);
+            }
             const byBob = await one(() =>
               client.article.findMany({
                 where: { User: { name: 'Alice' } },

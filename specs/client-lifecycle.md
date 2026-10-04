@@ -99,6 +99,19 @@ is about slots that exist; the edge cases below say when one does.
 Resolution: after step 3 completes. Idempotent — a second call resolves at once
 with no effect.
 
+### Ready
+
+`client.$ready()` (B268) resolves once the replication stream is live — the
+moment the read cache starts admitting and a live query's stream covers every
+commit after it. It opens the stream if nothing has yet (with `cache.reads` the
+stream opens with the client anyway). It rejects with the stream's own error
+when it cannot be opened (no publication, `wal_level` not `logical`, a missing
+grant), and with an `invalid-state` `CosmoError` on a disconnected client or
+when `$disconnect` runs before the stream came up. During an outage it waits for
+the stream to return. It is the read cache's start-up window made awaitable:
+admission waits for the stream at start-up exactly as it does after an outage
+(specs/read-cache.md "Admission").
+
 ### One error per outage
 
 The engine forwards replication-stream failures to every subscription as `error`

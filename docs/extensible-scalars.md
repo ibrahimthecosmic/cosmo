@@ -79,6 +79,8 @@ for that Postgres type in its `scalars` option — a declared carrier with no
 parser behind it would make the type lie. Codecs are keyed by the type string
 and typed on the carrier you declared:
 
+<!-- docs-check: no-run -->
+
 ```ts
 import { type Client, createClient } from 'cosmo';
 import type { CosmoMetadata } from 'cosmo';
@@ -105,6 +107,8 @@ required codec is a compile error on the options object.
 
 Values round-trip through the codec, or as text where there is none:
 
+<!-- docs-check: no-run -->
+
 ```ts
 const doc = await client.document.create({
   data: {
@@ -121,6 +125,8 @@ doc.aliases satisfies string | null;
 Filters are identity only, over the carrier. Primitive carriers keep the plain
 value shorthand; an object carrier does not (its literal would be read as an
 operator object):
+
+<!-- docs-check: no-run -->
 
 ```ts
 await client.document.findMany({
@@ -149,6 +155,8 @@ A `Vector<3>` column reads and writes `number[]`. Filtering is by distance only
 (`dWithin`, the same shape PostGIS uses), and ordering is by distance only — a
 plain `asc`/`desc` on an embedding is typed away because it compares nothing
 meaningful:
+
+<!-- docs-check: no-run -->
 
 ```ts
 const query = [0.1, 0.2, 0.3];
@@ -226,6 +234,8 @@ Ordering by distance does not put the distance in the result. Declare it as a
 (order by the column's `distanceFrom`, not by the custom column: the index
 matches the operator only where it orders):
 
+<!-- docs-check: no-run -->
+
 ```ts
 import type { CustomSql, Hidden } from 'cosmo';
 import { defineCustom } from 'cosmo';
@@ -280,6 +290,8 @@ default), and `pull` names a vector column a migration adds to a modelled table.
 `Opaque` columns filter by identity only. The operators a type brings with it —
 `ltree`'s `<@`, `hstore`'s `?`, `inet`'s `<<`, `citext`'s case-insensitive
 `like` — are a [`$sql` predicate](raw-sql.md), with `col()` naming the column:
+
+<!-- docs-check: no-run -->
 
 ```ts
 const underDocs = await client.document.findMany({

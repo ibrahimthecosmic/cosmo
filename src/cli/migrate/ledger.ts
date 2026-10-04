@@ -14,6 +14,9 @@ export interface LedgerRow {
   checksum: string;
   appliedAt: Date;
   durationMs: number;
+  /** The project that applied it (`cosmo.json#project`, B264); null for a
+   * row written without one, or before the column existed. */
+  project: string | null;
 }
 
 /** The ledger's schema-qualified name, resolved once at connect — before
@@ -33,7 +36,11 @@ export async function resolveLedger(sql: Sql, table: string): Promise<string> {
  * on the default schema. Two runners creating it at once race inside
  * Postgres: the loser gets a `23505` on the catalog (or `42P07`), and the
  * table now exists — which is all this asks for (B131). */
-export async function ensureLedger(sql: Sql, ledger: string): Promise<void> {
+export async function ensureLedger(
+  sql: Sql,
+  ledger: string,
+  project?: string,
+): Promise<void> {
   try {
     await sql.unsafe(`CREATE TABLE IF NOT EXISTS ${ledger} (
   name        text        PRIMARY KEY,
@@ -45,6 +52,40 @@ export async function ensureLedger(sql: Sql, ledger: string): Promise<void> {
     const code = (error as { code?: string }).code;
     if (code !== '23505' && code !== '42P07') throw error;
   }
+  // A project tags its rows (B264); a ledger from before has no column.
+  if (project !== undefined) {
+    await sql.unsafe(
+      `ALTER TABLE ${ledger} ADD COLUMN IF NOT EXISTS project text`,
+    );
+  }
+}
+
+/** The rows a project plans against (B264): its own and the untagged ones.
+ * Another project's rows are neither `missing` nor an ordering constraint —
+ * two apps on one database, each with the default ledger, read each other's
+ * history as their own, and the squash hint that followed would have
+ * retired the other's rows. Unset, a project sees only untagged rows. */
+export function ownRows(
+  rows: LedgerRow[],
+  project: string | undefined,
+): LedgerRow[] {
+  return rows.filter((row) =>
+    row.project === null || row.project === (project ?? null)
+  );
+}
+
+/** Tag the untagged rows whose files this project has: a ledger shared
+ * from before the column, or before the project was named. */
+export async function claimRows(
+  sql: Sql,
+  ledger: string,
+  project: string,
+  names: string[],
+): Promise<void> {
+  await sql.unsafe(
+    `UPDATE ${ledger} SET project = $1 WHERE project IS NULL AND name = ANY($2::text[])`,
+    [project, names],
+  );
 }
 
 /** Every row, by name. A missing table (`status` before the first `migrate`)
@@ -54,14 +95,18 @@ export async function readLedger(
   ledger: string,
 ): Promise<LedgerRow[]> {
   try {
+    // Through the row: `project` exists once a project tagged a row (B264).
     const rows = await sql.unsafe(
-      `SELECT name, checksum, applied_at, duration_ms FROM ${ledger} ORDER BY name`,
+      `SELECT name, checksum, applied_at, duration_ms,
+              to_jsonb(l) ->> 'project' AS project
+       FROM ${ledger} l ORDER BY name`,
     );
     return rows.map((row) => ({
       name: row.name as string,
       checksum: row.checksum as string,
       appliedAt: new Date(row.applied_at as string),
       durationMs: Number(row.duration_ms),
+      project: row.project as string | null,
     }));
   } catch (error) {
     if ((error as { code?: string }).code === '42P01') return [];
@@ -77,11 +122,17 @@ export function insertLedgerRow(
   sql: Queryable,
   ledger: string,
   row: { name: string; checksum: string; durationMs: number },
+  project: string | undefined,
 ): PendingQuery<Row[]> {
-  return sql.unsafe(
-    `INSERT INTO ${ledger} (name, checksum, duration_ms) VALUES ($1, $2, $3)`,
-    [row.name, row.checksum, row.durationMs],
-  );
+  return project === undefined
+    ? sql.unsafe(
+      `INSERT INTO ${ledger} (name, checksum, duration_ms) VALUES ($1, $2, $3)`,
+      [row.name, row.checksum, row.durationMs],
+    )
+    : sql.unsafe(
+      `INSERT INTO ${ledger} (name, checksum, duration_ms, project) VALUES ($1, $2, $3, $4)`,
+      [row.name, row.checksum, row.durationMs, project],
+    );
 }
 
 export async function updateChecksum(

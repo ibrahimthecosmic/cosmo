@@ -482,12 +482,22 @@ export class ShareGroup {
   }
 
   /** Whether the superset payload carries props this member must strip
-   * before emitting. */
+   * before emitting, or carries its own in another order. A select-mode
+   * superset projects the union sorted, so a member that selected
+   * `{ title, id }` got `{ id, title }` — the plain read's own order is the
+   * member's (B272): the same query must serialize to the same bytes on
+   * either surface. */
   needsProjection(member: ShareMember): boolean {
     if (member.scope.mode === 'exact') return false;
     this.supersetQuery();
     for (const prop of this.union!) {
       if (!member.scope.keep.has(prop)) return true;
+    }
+    if (!member.scope.select) return false;
+    let previous = '';
+    for (const prop of member.scope.keep) {
+      if (prop < previous) return true;
+      previous = prop;
     }
     return false;
   }
@@ -525,18 +535,18 @@ export class ShareRegistry {
 
 // ---------------------- payload projection ----------------------
 
-/** Narrow one emitted row to the member's keep-set. Shallow by design: the
- * kept values are the member's own decoded objects (shared rows decode with
- * copies of their object carriers), so nothing here can alias another
- * member's emit. */
+/** Narrow one emitted row to the member's keep-set, in the member's own
+ * order (B272). Shallow by design: the kept values are the member's own
+ * decoded objects (shared rows decode with copies of their object
+ * carriers), so nothing here can alias another member's emit. */
 export function projectRow(
   row: Rec | null,
   keep: ReadonlySet<string>,
 ): Rec | null {
   if (row === null) return null;
   const out: Rec = {};
-  for (const key of Object.keys(row)) {
-    if (keep.has(key)) out[key] = row[key];
+  for (const key of keep) {
+    if (Object.hasOwn(row, key)) out[key] = row[key];
   }
   return out;
 }

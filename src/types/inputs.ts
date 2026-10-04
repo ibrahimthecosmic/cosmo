@@ -846,6 +846,21 @@ export type PrimaryKeyWhere<Model> = [PKeyKey<Model>] extends [never] ? never
 // A model with no PKey and no Unique columns has no unique where at all —
 // `never` here disables those surfaces, instead of letting `{}` pass as a
 // "unique" anchor.
+/** A cursor anchored on values, not on a row (B275, specs/pagination.md
+ * "Value cursors"): the walk starts strictly after them, so a token an API
+ * handed out survives its row being deleted. One value per key of the
+ * walk's order — the caller's keys, then the primary key; the type holds
+ * the primary key and each value's type, the runtime the exact key set. */
+export type ValueCursor<Model, _ScalarPart = ScalarPart<Model>> = {
+  after:
+    & { [Key in PKeyKey<Model>]-?: NonNullable<Unwrap<Model[Key]>> }
+    & {
+      [Key in Exclude<keyof _ScalarPart, PKeyKey<Model>>]?: Unwrap<
+        _ScalarPart[Key]
+      >;
+    };
+};
+
 export type UniqueWhere<Model> =
   | PrimaryKeyWhere<Model>
   | (SingleUniqueKey<Model> extends infer Key

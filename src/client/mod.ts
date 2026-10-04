@@ -7,7 +7,7 @@ import type { Sql } from 'postgres';
 import type {
   Client,
   CosmoMetadata,
-  CustomConfig,
+  CustomOption,
   IfStrictNullChecks,
   LangConfig,
   Metrics,
@@ -63,6 +63,7 @@ import {
   verifySchema,
 } from './verify.ts';
 
+import { type CosmoWarning, prefixOf, type Warn, warner } from './warnings.ts';
 export {
   CheckViolationError,
   ConcurrencyError,
@@ -85,6 +86,7 @@ export {
   VersionConflictError,
   ViewNotPopulatedError,
 } from './errors.ts';
+export type { CosmoWarning, CosmoWarningCode } from './warnings.ts';
 export type {
   CosmoErrorOptions,
   CosmoErrorReason,
@@ -123,11 +125,14 @@ export interface CacheClientOptions {
 
 /** `createClient`'s options. `scalars` (specs/extensible-scalars.md) is
  * required exactly when a model narrows an `Opaque` column past `string` —
- * see `ScalarsOption`; every other member is optional or documented below. */
+ * see `ScalarsOption` — and `custom` (app resolvers and SQL expressions,
+ * specs/custom-columns.md) exactly when a model declares a Custom or
+ * CustomSql column — see `CustomOption`; every other member is optional or
+ * documented below. */
 export type ClientOptions<
   M extends ModelsCombined = ModelsCombined,
   L extends LangConfig = LangConfig,
-> = ClientOptionsBase<M, L> & ScalarsOption<M>;
+> = ClientOptionsBase<M, L> & ScalarsOption<M> & CustomOption<M>;
 
 export interface ClientOptionsBase<
   M extends ModelsCombined = ModelsCombined,
@@ -144,12 +149,9 @@ export interface ClientOptionsBase<
    * `replicas`, and a live refresh reads a standby only once that node is
    * proven to have replayed past the commit that marked it. */
   connection: string | Sql | ReplicaConnection;
-  /** The artifact `cosmo generate` emitted. */
-  metadata: CosmoMetadata;
-  /** App resolvers and SQL expressions for Custom / CustomSql columns —
-   * required exactly when the models declare such columns
-   * (specs/custom-columns.md). */
-  custom?: CustomConfig<M>;
+  /** The artifact `cosmo generate` emitted. Its module types it with the
+   * project's `Models`, which the call infers when no generic is given. */
+  metadata: CosmoMetadata<M>;
   /** What an omitted `lang` resolves to on translated models
    * (specs/i18n.md); the fallback chain's second step. */
   defaultLang?: L['defaultLang'];
@@ -177,7 +179,12 @@ export interface ClientOptionsBase<
    * from the statement's row images, independent of replication
    * (specs/subscription-selfwrite.md); `selfWriteCap` (default 256) is the
    * most images per written table a statement ships before that table is
-   * marked wholesale. `slot` names a durable replication slot
+   * marked wholesale. `publicationCheck` (default 30000 ms; `0` never) is
+   * how often the client reads the publication's coverage of the tables
+   * it watches again (B263): a table dropped from it since — another app's
+   * `subscription-setup` on a shared publication — is an outage on that
+   * table instead of silently frozen live queries and cached reads.
+   * `slot` names a durable replication slot
    * (specs/durable-slots.md): delivery becomes at-least-once and a
    * reconnect no longer resets every subscription; the slot survives the
    * process and is removed with `cosmo subscription-setup --drop-slot`.
@@ -197,6 +204,7 @@ export interface ClientOptionsBase<
     keyedRefreshCap?: number;
     selfWrite?: boolean;
     selfWriteCap?: number;
+    publicationCheck?: number;
   };
   /** The compiled-statement cache (specs/statement-cache.md): on by default
    * with 512 entries; `{ statements: false }` turns it off, `shadow: true`
@@ -243,6 +251,19 @@ export interface ClientOptionsBase<
    * every pool cosmo builds from a URL; an instance you construct carries
    * its own `onnotice`. */
   onNotice?: (notice: ServerNotice) => void;
+  /** The client's name (B269): it heads every line the client prints
+   * (`cosmo [orders]: read cache disabled — …`) and rides on every
+   * `QueryEvent` as `client`, so a process holding several clients — one
+   * per database, per tenant — can tell which one spoke. */
+  name?: string;
+  /** Where the client's own warnings go (specs/observability.md "Client
+   * warnings"): a read cache that switched itself off, a replica identity
+   * that drifted from the artifact, a membership cap, a live query's error
+   * with no listener, `$disconnect` waiting on a transaction, a relay
+   * declining registrations. Each has a stable `code`. By default each is
+   * one line on stderr; pass a function to route them (a logger) or
+   * `() => {}` to drop them. */
+  onWarning?: (warning: CosmoWarning) => void;
 }
 
 /** A server `NOTICE` / `WARNING` as the driver parses it: the message's
@@ -260,8 +281,12 @@ export interface ServerNotice {
 /** The default `onNotice`: one line on stderr, as `cosmo subscription-setup`
  * prints them (B187). The driver's own default printed the parsed object —
  * nine lines, on stdout, into an app's log stream. */
-function printNotice(notice: ServerNotice): void {
-  console.error(`cosmo: server ${notice.severity}: ${notice.message}`);
+function printNotice(
+  name: string | undefined,
+): (notice: ServerNotice) => void {
+  const prefix = prefixOf(name);
+  return (notice) =>
+    console.error(`${prefix}: server ${notice.severity}: ${notice.message}`);
 }
 
 /** How long `$disconnect` waits on an open manual transaction before it says
@@ -385,7 +410,7 @@ function buildCache(
 
 /** `$disconnect`'s report of the manual transactions holding the pool's end
  * (B188): how many, and where each was opened — the caller's frames. */
-function reportOpen(open: OpenTransactions): void {
+function reportOpen(open: OpenTransactions, warn: Warn): void {
   // A statement still running holds the end too; that is not this report.
   if (open.size === 0) return;
   const sites = [...open].map((opened) =>
@@ -393,8 +418,9 @@ function reportOpen(open: OpenTransactions): void {
       .filter((line) => /^\s+at /.test(line)).slice(0, 3)
       .map((line) => `  ${line.trim()}`).join('\n')
   );
-  console.error(
-    `cosmo: $disconnect is waiting for ${open.size} manual $transaction(s) not committed or rolled back — each needs $commit() or $rollback() (in a finally), and the pool ends once they are. Opened at:\n${
+  warn(
+    'open-transactions',
+    `$disconnect is waiting for ${open.size} manual $transaction(s) not committed or rolled back — each needs $commit() or $rollback() (in a finally), and the pool ends once they are. Opened at:\n${
       sites.join('\n  --\n')
     }`,
   );
@@ -428,7 +454,8 @@ export function createClient<
   const transport: { engine?: LiveEngine } = {};
   // The driver types a notice as a bag of strings; Postgres always sends
   // these three.
-  const onnotice = (options.onNotice ?? printNotice) as (
+  const warn = warner(options.name, options.onWarning);
+  const onnotice = (options.onNotice ?? printNotice(options.name)) as (
     notice: postgres.Notice,
   ) => void;
   // A session cosmo opens names itself `cosmo` in `pg_stat_activity` (B239),
@@ -513,9 +540,12 @@ export function createClient<
         publication,
         resolveSlot(options.subscribe?.slot, sql),
       )
-      : new RelayTransport(relay, sql, counters.live),
+      : new RelayTransport(relay, sql, counters.live, warn),
     concurrency: options.subscribe?.concurrency ?? LIVE_DEFAULTS.concurrency,
     counters,
+    warn,
+    publicationCheck: options.subscribe?.publicationCheck ??
+      LIVE_DEFAULTS.publicationCheck,
   });
   transport.engine = engine;
   // The read cache (specs/read-cache.md): registrations go into the same
@@ -529,13 +559,19 @@ export function createClient<
         registerCache: (tables, evict) => engine.registerCache(tables, evict),
         deregisterCache: (id) => engine.deregisterCache(id),
         admits: () => engine.admits(),
+        warn,
       },
     );
     engine.attachReadCache(readCache);
     // Entries are only admitted while the stream is live, so the stream
     // opens with the client rather than on the first miss
     // (specs/read-cache.md "Transport start").
-    engine.warm((error) => readCache!.fault(error));
+    // A stream that ends because `$disconnect` ended it is no fault, and no
+    // warning (B270): it read `read cache disabled — write
+    // CONNECTION_ENDED` after every graceful close soon after a read.
+    engine.warm((error) => {
+      if (!engine.closed) readCache!.fault(error);
+    });
   }
   // The client scope's self-write sink: images of a committed statement go
   // straight to the engine (specs/subscription-selfwrite.md).
@@ -560,6 +596,8 @@ export function createClient<
     readers,
     verify,
     settings,
+    name: options.name,
+    warn,
   };
   const live: LiveContext = {
     engine,
@@ -606,6 +644,8 @@ export function createClient<
         readCache,
         verify,
         settings,
+        name: options.name,
+        warn,
         ...(ended === undefined ? {} : { ended }),
       },
       live,
@@ -634,6 +674,8 @@ export function createClient<
   // is what a readiness probe calls, and the answer is a fact about the
   // database right now.
   client.$verify = (): Promise<void> => verifySchema(sql, schema);
+  // $ready (B268): the stream is live, so the read cache admits.
+  client.$ready = (): Promise<void> => engine.ready();
   // $metrics (specs/observability.md): a fresh snapshot of the shared
   // counters, the cache's stats and the live registration count.
   client.$metrics = (): Metrics =>
@@ -668,7 +710,7 @@ export function createClient<
       // test that failed before its `$rollback` hung here, silently (B188).
       const report = owned.includes(sql)
         ? setTimeout(
-          () => reportOpen(openTransactions),
+          () => reportOpen(openTransactions, warn),
           DISCONNECT_REPORT_MS,
         )
         : undefined;

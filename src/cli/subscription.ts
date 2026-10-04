@@ -55,6 +55,13 @@ export interface SubscriptionSetupOptions {
    * it published, the rename following the oid. Dropping is this command's
    * job, run against a current artifact. */
   addOnly?: boolean;
+  /** The project this artifact belongs to (`cosmo.json#project`, B263): the
+   * publication records which tables each project wants, and a reconcile
+   * keeps a table another project wants. Unset is the anonymous project. */
+  project?: string;
+  /** Drop every table no model of this artifact covers, whichever project
+   * wants it — the reconcile before B263. */
+  prune?: boolean;
 }
 
 /** One reserved connection holds the publication's advisory lock for the
@@ -240,6 +247,7 @@ async function reconcilePublication(
   const wanted = await modelTables(sql, guard, options);
   // What the line counts: the models' tables, not the marks beside them.
   const counted = wanted.filter((ref) => ref.table !== MARKS_TABLE).length;
+  const project = options.project ?? '';
   if (existing.length === 0 || existing[0].allTables) {
     await guard.run(
       sql`CREATE PUBLICATION ${ident(sql, publication)} FOR TABLE ${
@@ -252,8 +260,17 @@ async function reconcilePublication(
       }`,
     );
     await publishGenerated(sql, guard, publication, log);
+    await writeMembers(sql, guard, publication, {
+      [project]: wanted.map(refKey),
+    });
     return;
   }
+  const members = await readMembers(sql, publication, log);
+  /** Who else wants a table: the first other project that recorded it. */
+  const wantedElsewhere = (ref: TableRef): string | undefined =>
+    Object.entries(members).find(([other, tables]) =>
+      other !== project && tables.includes(refKey(ref))
+    )?.[0];
   // The explicit membership list — what ADD/DROP TABLE manipulates
   // (pg_publication_tables would expand partitions).
   const published = await sql<{ schema: string; table: string }[]>`
@@ -280,6 +297,15 @@ async function reconcilePublication(
   }
   for (const table of options.addOnly === true ? [] : published) {
     if (want.has(refKey(table))) continue;
+    const other = options.prune === true ? undefined : wantedElsewhere(table);
+    if (other !== undefined) {
+      log(
+        `cosmo subscription-setup: ${qualified(table)} → kept (${
+          other === '' ? 'a project with no name' : `project "${other}"`
+        } wants it; --prune drops it anyway)`,
+      );
+      continue;
+    }
     await guard.run(
       sql`ALTER PUBLICATION ${ident(sql, publication)} DROP TABLE ${
         tableName(sql, table)
@@ -288,9 +314,27 @@ async function reconcilePublication(
     log(
       `cosmo subscription-setup: ${
         qualified(table)
-      } → dropped (no model covers it)`,
+      } → dropped (no model covers it)${
+        project === ''
+          ? ' — if another app on this database needs it, give each app a `project` in cosmo.json'
+          : ''
+      }`,
     );
     changes++;
+  }
+  // This project's record: exactly what it wants, or — adding only, against
+  // an artifact from before a migration — at least what it wanted before.
+  // (One `??`, then a plain ternary: the coverage merge across test isolates
+  // drops an arm of a `??` nested in a ternary.)
+  const previous = members[project] ?? [];
+  const recorded = new Set(options.addOnly === true ? previous : []);
+  for (const ref of wanted) recorded.add(refKey(ref));
+  const mine = [...recorded].sort();
+  if (JSON.stringify(mine) !== JSON.stringify(previous)) {
+    await writeMembers(sql, guard, publication, {
+      ...members,
+      [project]: mine,
+    });
   }
   if (!existing[0].viaRoot) {
     await guard.run(
@@ -316,6 +360,51 @@ async function reconcilePublication(
 interface TableRef {
   schema: string;
   table: string;
+}
+
+/** Which tables each project wants (B263), as `refKey`s, keyed by
+ * `cosmo.json#project` — `''` for a project with no name. */
+type Members = Record<string, string[]>;
+
+/** The publication's comment holds the record: no table of cosmo's own in
+ * the database, nothing for `pull` to skip, and it goes wherever the
+ * publication goes (a dump, a restore). */
+const MEMBERS_KEY = 'cosmo.members';
+
+async function readMembers(
+  sql: Sql,
+  publication: string,
+  log: (line: string) => void,
+): Promise<Members> {
+  const [{ comment }] = await sql<{ comment: string | null }[]>`
+    SELECT obj_description(oid, 'pg_publication') AS comment
+    FROM pg_publication WHERE pubname = ${publication}
+  `;
+  if (comment === null) return {};
+  try {
+    const parsed = JSON.parse(comment)?.[MEMBERS_KEY];
+    if (typeof parsed === 'object' && parsed !== null) return parsed as Members;
+  } catch {
+    // Not cosmo's: said below, and replaced by the record.
+  }
+  log(
+    `cosmo subscription-setup: publication "${publication}" has a comment cosmo did not write — it is replaced by the record of which project wants which table`,
+  );
+  return {};
+}
+
+async function writeMembers(
+  sql: Sql,
+  guard: Interrupts,
+  publication: string,
+  members: Members,
+): Promise<void> {
+  // A utility statement takes no parameters: the server quotes both.
+  const [{ statement }] = await sql<{ statement: string }[]>`
+    SELECT format('COMMENT ON PUBLICATION %I IS %L', ${publication}::text,
+      ${JSON.stringify({ [MEMBERS_KEY]: members })}::text) AS statement
+  `;
+  await guard.run(sql.unsafe(statement));
 }
 
 function qualified(ref: TableRef): string {

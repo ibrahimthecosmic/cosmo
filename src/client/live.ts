@@ -37,6 +37,7 @@ import {
   visibleIn,
 } from './snapshot.ts';
 import { parseLsn } from './replicas.ts';
+import type { Warn } from './warnings.ts';
 
 /** What the engine needs from a live subscription. The surface object owns
  * compilation and emission; the engine owns pacing and invalidation. */
@@ -149,6 +150,11 @@ export interface LiveOptions {
   transport: Transport;
   /** The client's counters (specs/observability.md). */
   counters: Counters;
+  /** The client's warnings (warnings.ts). */
+  warn: Warn;
+  /** How often, in ms, the publication's coverage of the watched tables is
+   * read again (B263); `0` never. */
+  publicationCheck: number;
 }
 
 /** Registration ids. Subscriptions and read-cache entries share one space:
@@ -165,6 +171,7 @@ export const LIVE_DEFAULTS = {
   membershipCap: 256,
   selfWriteCap: 256,
   keyedRefreshCap: 1000,
+  publicationCheck: 30_000,
 };
 
 /** Turn one committed statement's images for one table into wire-shaped
@@ -253,6 +260,9 @@ export function setupError(error: Error): CosmoError | undefined {
 export class LiveEngine {
   private readonly sql: Sql;
   private readonly options: LiveOptions;
+  /** matcher.ts#matchChange's drift warning, once per table. */
+  private readonly drift = (text: string) =>
+    this.options.warn('replica-identity-drift', text);
   private readonly infos: Map<string, TableInfo>;
   private readonly byId = new Map<number, QueryState>();
   /** Per-table predicate tries (specs/subscription-index.md): routing
@@ -278,6 +288,15 @@ export class LiveEngine {
    * registration that asks while it runs (B173). */
   private readonly checking = new Map<string, Promise<Set<string>>>();
   private connected = false;
+  /** Watched tables the publication stopped covering (B263): an outage on
+   * them until it covers them again. */
+  private uncovered = new Set<string>();
+  private coverageTimer: ReturnType<typeof setInterval> | undefined;
+  /** `$ready()` calls waiting for the stream (B268). */
+  private waiting: {
+    resolve: () => void;
+    reject: (error: Error) => void;
+  }[] = [];
   /** Per table the transport is still acknowledging (specs/relay.md "Watch
    * acknowledgement"): a first read on it waits. Empty in direct mode. */
   private readonly acks = new Map<string, Promise<void>>();
@@ -302,7 +321,7 @@ export class LiveEngine {
    * these throws an entry away instead of scheduling a read. */
   private readonly cacheRegs = new Map<number, () => void>();
   /** The store to empty when the stream leaves doubt behind. */
-  private readCache: { clear(): void } | undefined;
+  private readCache: { clear(): void; fault(error: Error): void } | undefined;
   /** Set by stop(): no registrations, no consumer, no marks. */
   private stopped = false;
   /** Between a stream loss and the next successful onsubscribe
@@ -387,7 +406,7 @@ export class LiveEngine {
 
   /** The store this engine empties when it cannot vouch for what it has
    * seen (specs/read-cache.md "Doubt clears the store"). */
-  attachReadCache(cache: { clear(): void }): void {
+  attachReadCache(cache: { clear(): void; fault(error: Error): void }): void {
     this.readCache = cache;
   }
 
@@ -429,7 +448,8 @@ export class LiveEngine {
   /** Whether an entry read now can be vouched for: the stream is
    * established and no outage is open (specs/read-cache.md "Admission"). */
   admits(): boolean {
-    return this.connected && !this.outage && !this.stopped;
+    return this.connected && !this.outage && !this.stopped &&
+      this.uncovered.size === 0;
   }
 
   /** Publish the query's registration to a matching transport
@@ -912,7 +932,7 @@ export class LiveEngine {
           this.routed(key, trie, info, change),
           info,
           change,
-          console.warn,
+          this.drift,
           neutral,
           keyed,
         );
@@ -1123,6 +1143,98 @@ export class LiveEngine {
 
   // ---------------------- lifecycle ----------------------
 
+  /** Read the publication's coverage of the watched tables again, every
+   * `publicationCheck` ms (B263): the start-time check alone missed a table
+   * dropped from it afterwards — another app's `subscription-setup` on a
+   * shared publication, a hand `ALTER PUBLICATION` — and its writes simply
+   * stopped arriving: the read cache served stale rows and live queries
+   * stopped refreshing, with no error and no warning. Only a table list can
+   * lose a table. The timer holds no process open. */
+  private watchCoverage(): void {
+    const every = this.options.publicationCheck;
+    if (this.coverageTimer !== undefined || !this.tableList || every === 0) {
+      return;
+    }
+    this.coverageTimer = setInterval(() => {
+      // A failed read is no verdict: the next one answers.
+      this.checkCoverage().catch(() => {});
+    }, every);
+    (this.coverageTimer as { unref?: () => void }).unref?.();
+  }
+
+  /** One coverage read: a watched table gone from the publication is an
+   * outage on it — the read cache faults and admits nothing, and every live
+   * query reading it hears why — until the publication covers it again,
+   * when every live query refreshes (its writes in between were never
+   * streamed). */
+  async checkCoverage(): Promise<void> {
+    const watched = [...this.byTable.keys()].filter((key) =>
+      this.infos.get(key)?.publishable === true
+    );
+    const gone = watched.length === 0
+      ? new Set<string>()
+      : await this.unpublished(watched);
+    if (this.stopped) return;
+    const lost = [...gone].filter((key) => !this.uncovered.has(key));
+    const back = [...this.uncovered].filter((key) => !gone.has(key));
+    for (const key of back) this.uncovered.delete(key);
+    if (lost.length > 0) {
+      for (const key of lost) this.uncovered.add(key);
+      const { publication } = this.options;
+      const error = new CosmoError({
+        reason: 'server-setup',
+        message: `cosmo: publication "${publication}" no longer covers ${
+          lost.map((key) => `"${key}"`).join(', ')
+        } — writes to it stop reaching live queries and the read cache. Another app's \`cosmo subscription-setup\` on this database may have dropped it (give each app a \`project\` in cosmo.json, or its own publication), or an ALTER PUBLICATION did; run \`cosmo subscription-setup --publication ${publication}\``,
+      });
+      this.readCache?.fault(error);
+      for (const state of this.byId.values()) {
+        if (lost.some((key) => state.query.tables.has(key))) {
+          state.query.transportError(error);
+        }
+      }
+    }
+    if (back.length > 0 && this.uncovered.size === 0) this.markAllStale();
+  }
+
+  /** `$ready()` (B268): resolves once the stream is live — `admits()` —
+   * opening it if nothing has yet; rejects when it cannot be opened, or
+   * the engine is stopped. */
+  ready(): Promise<void> {
+    if (this.stopped) {
+      return Promise.reject(
+        new CosmoError({
+          reason: 'invalid-state',
+          message: 'cosmo: $ready on a disconnected client',
+        }),
+      );
+    }
+    if (this.admits()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      this.waiting.push({ resolve, reject });
+      this.ensureTransport(
+        { id: 0, tables: new Map() },
+        (error) => this.settleReady(error),
+      );
+    });
+  }
+
+  /** Answer every waiting `$ready()`: with `error`, or resolved. */
+  private settleReady(error?: Error): void {
+    const waiting = this.waiting;
+    this.waiting = [];
+    for (const each of waiting) {
+      if (error === undefined) each.resolve();
+      else each.reject(error);
+    }
+  }
+
+  /** `$disconnect` stopped the engine: what fails from here on is the
+   * close, not the stream. */
+  get closed(): boolean {
+    return this.stopped;
+  }
+
   /** A live query on a disconnected client is a programming error
    * (specs/client-lifecycle.md): loud and synchronous, at registration. */
   assertOpen(): void {
@@ -1140,6 +1252,13 @@ export class LiveEngine {
    * ended when cosmo constructed them, left alone when the caller did. */
   stop(): void {
     this.stopped = true;
+    clearInterval(this.coverageTimer);
+    this.settleReady(
+      new CosmoError({
+        reason: 'invalid-state',
+        message: 'cosmo: the client disconnected before its stream was ready',
+      }),
+    );
     this.options.transport.stop();
   }
 
@@ -1152,11 +1271,14 @@ export class LiveEngine {
       this.refused = undefined;
       this.transport = Promise.resolve();
       this.connected = true;
+      this.settleReady();
       this.markAllStale();
       return;
     }
     const first = !this.connected;
     this.connected = true;
+    this.settleReady();
+    this.watchCoverage();
     // A stream that resumed (a durable slot, a relay replaying from our
     // position) delivers the gap as ordinary transactions — nothing to do.
     // Any other starts history now (specs/durable-slots.md "Reconnect
@@ -1189,8 +1311,11 @@ export class LiveEngine {
       floor = parseSnapshot(row.snapshot);
       lsn = parseLsn(row.lsn);
     } catch {
-      // Nothing bounds the gap: every query is stale.
-      for (const id of this.byId.keys()) this.markStale(id, null, false);
+      // Nothing bounds the gap: every query is stale. (`forEach`, not a
+      // loop: whether any query is registered when this read fails is
+      // timing, and a loop's zero-iteration branch made the coverage gate
+      // depend on it.)
+      this.byId.forEach((_, id) => this.markStale(id, null, false));
       return;
     }
     for (const state of this.byId.values()) {
@@ -1217,6 +1342,7 @@ export class LiveEngine {
       if (this.refused === setup.message) return;
       this.refused = setup.message;
       this.options.counters.live.setupFailures++;
+      this.settleReady(setup);
       for (const state of this.byId.values()) state.query.transportError(setup);
       return;
     }
@@ -1324,7 +1450,7 @@ export class LiveEngine {
           this.routed(key, trie, info, change),
           info,
           change,
-          console.warn,
+          this.drift,
           neutral,
           keyed,
         );

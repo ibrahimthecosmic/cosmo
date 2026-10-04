@@ -315,6 +315,31 @@ test('share: projectRow strips to the keep set', () => {
   assertEq(projectRow(null, keep), null, 'null rows pass through');
 });
 
+// B272: the superset selects the union sorted, so a member's row came out
+// `{ id, name }` where its plain read is `{ name, id }`.
+test('share: a member gets its own key order', () => {
+  const registry = new ShareRegistry();
+  const user = model('user');
+  const unsorted = member(1, {
+    select: { name: true, id: true },
+    subscribe: true,
+  });
+  const group = registry.join(user, 'list', unsorted);
+  assertEq(
+    group.needsProjection(unsorted),
+    true,
+    'a lone member out of the sorted order projects',
+  );
+  const sorted = member(2, {
+    select: { id: true, name: true },
+    subscribe: true,
+  });
+  const alone = new ShareRegistry().join(user, 'list', sorted);
+  assertEq(alone.needsProjection(sorted), false, 'one in it does not');
+  const row = projectRow({ id: 1, name: 'x' }, new Set(['name', 'id']))!;
+  assertEq(Object.keys(row), ['name', 'id'], 'the keep set orders the row');
+});
+
 test('share: scope type narrows', () => {
   // Compile-time sanity that ShareScope discriminates on mode.
   const scope: ShareScope = { mode: 'exact' };

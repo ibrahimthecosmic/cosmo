@@ -42,13 +42,27 @@ export default defineSeed<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>({
                 body: 'Unpublished.',
                 tags: ['meta'],
               },
+              // Two more the guides read (docs/*.md, `check:docs --run`).
+              {
+                slug: 'hello',
+                title: 'Hello',
+                body: 'The short one.',
+                tags: ['meta'],
+                publishedAt: new Date('2026-01-02T00:00:00Z'),
+              },
+              {
+                slug: 'drafts-are-fine',
+                title: 'Drafts are fine',
+                body: 'Unpublished too.',
+                tags: [],
+              },
             ],
           },
         },
       },
       include: { Posts: true },
     });
-    assert.equal(ada.Posts.length, 2);
+    assert.equal(ada.Posts.length, 4);
 
     // A transaction is one line when a seed wants one — `cosmo seed` does not
     // impose it (specs/seeding.md "Decisions").

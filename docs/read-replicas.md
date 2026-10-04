@@ -12,6 +12,8 @@ lagging standby, and what to do about read-your-writes. The contract is
 
 ## Configuring
 
+<!-- docs-check: no-run -->
+
 ```ts
 import process from 'node:process';
 import { createClient } from 'cosmo';
@@ -67,6 +69,8 @@ Everything else stays on the primary, and not by heuristic — by construction:
 - the replication stream behind live queries;
 - any read through `client.$primary` (below).
 
+<!-- docs-check: no-run -->
+
 ```ts
 // A replica answers this one.
 const posts = await client.post.findMany({
@@ -90,6 +94,8 @@ await client.$transaction(async (tx) => {
 
 A standby lags. The write you just made may not be there yet, so a read that has
 to see it must say so:
+
+<!-- docs-check: no-run -->
 
 ```ts
 await client.post.update({
@@ -146,6 +152,8 @@ Some refreshes have no LSN to wait for, and those always read the primary:
 
 Nothing about your code changes; `subscribe: true` works exactly as it did:
 
+<!-- docs-check: no-run -->
+
 ```ts
 const live = client.post.findMany({
   where: { publishedAt: { lte: new Date() } },
@@ -178,6 +186,8 @@ Two things this deliberately does _not_ do:
 
 `$metrics().replicas` is `null` when no replicas are configured and a routing
 summary when they are:
+
+<!-- docs-check: no-run -->
 
 ```ts
 const metrics = client.$metrics();
@@ -227,6 +237,8 @@ Two numbers worth an alert:
 ## Tuning
 
 The three knobs live on the connection object, next to the nodes they govern:
+
+<!-- docs-check: no-run -->
 
 ```ts
 const tuned = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>({

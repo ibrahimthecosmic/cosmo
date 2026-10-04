@@ -6,11 +6,12 @@
 // declarations to cosmo's file layout. run.ts checks both.
 import { createClient } from 'cosmo';
 import { metadata, type Models } from './cosmo.metadata.ts';
+import { custom } from './custom.ts';
 
 export const client = createClient<
   Models,
   { langs: 'en' | 'bn'; defaultLang: 'en' }
->({ connection: '', metadata, defaultLang: 'en' });
+>({ connection: '', metadata, custom, defaultLang: 'en' });
 
 export const listPosts = () =>
   client.post.findMany({ select: { id: true, title: true } });

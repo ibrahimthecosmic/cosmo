@@ -30,6 +30,10 @@ export interface MigrationOptions {
   dir?: string;
   /** The ledger table, an identifier (default `cosmo_migrations`). */
   table?: string;
+  /** The project this one is (`cosmo.json#project`, B264): its ledger rows
+   * are tagged, and another project's rows in a shared ledger are not its
+   * history. */
+  project?: string;
 }
 
 export interface MigrateOptions extends MigrationOptions {
@@ -94,7 +98,7 @@ export interface MigrationStatus {
 function connection(
   options: MigrationOptions,
   verb: string,
-): { url: string; dir: string; table: string } {
+): { url: string; dir: string; table: string; project?: string } {
   if (options === null || typeof options !== 'object') {
     throw new MigrationError({
       message: `cosmo ${verb}: options must be an object`,
@@ -115,10 +119,19 @@ function connection(
         `cosmo ${verb}: \`table\` must be an identifier (letters, digits, _)`,
     });
   }
+  if (
+    options.project !== undefined &&
+    (typeof options.project !== 'string' || options.project === '')
+  ) {
+    throw new MigrationError({
+      message: `cosmo ${verb}: \`project\` must be a non-empty string`,
+    });
+  }
   return {
     url: options.url,
     dir: resolve(options.dir ?? DEFAULT_MIGRATIONS_DIR),
     table,
+    project: options.project,
   };
 }
 
@@ -199,6 +212,12 @@ export interface SubscriptionSetupOptions {
   replicaIdentityFull?: string[];
   /** The tenant column (`--tenant-key`, specs/subscription-index.md). */
   tenantKey?: string;
+  /** The project the artifact belongs to (`cosmo.json#project`, B263): a
+   * table another project recorded wanting is kept. */
+  project?: string;
+  /** Drop every table no model covers, whichever project wants it
+   * (`--prune`). */
+  prune?: boolean;
   /** The lines `cosmo subscription-setup` prints, one per call. Silent by
    * default. */
   log?: (line: string) => void;
@@ -232,7 +251,7 @@ export async function subscriptionSetup(
         `cosmo ${verb}: \`metadata\` must be the artifact \`cosmo generate\` emitted`,
     });
   }
-  for (const key of ['publication', 'tenantKey'] as const) {
+  for (const key of ['publication', 'tenantKey', 'project'] as const) {
     const value = options[key];
     if (value !== undefined && (typeof value !== 'string' || value === '')) {
       throw new MigrationError({
@@ -255,6 +274,8 @@ export async function subscriptionSetup(
       metadata: options.metadata,
       replicaIdentityFull: full,
       tenantKey: options.tenantKey,
+      project: options.project,
+      prune: options.prune === true,
       log: options.log ?? (() => {}),
     });
   } catch (error) {

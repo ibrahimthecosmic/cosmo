@@ -43,7 +43,7 @@ against, and `sql`, the driver's tag for building the fragment. Values you
 interpolate become bound parameters, as with any `postgres.js` fragment.
 
 ```ts
-const term = 'postgres';
+const term = 'helo cosmo'; // a typo still finds "Hello, cosmo"
 
 const fuzzy = await client.post.findMany({
   where: {
@@ -203,7 +203,7 @@ const regulars = await client.post.groupBy({
     },
   },
 });
-regulars[0]._count; // the typed blocks and `$sql` mix freely
+regulars[0]?._count; // the typed blocks and `$sql` mix freely
 ```
 
 Outside an aggregate, a column must be one of the `by` columns, as everywhere in

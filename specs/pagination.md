@@ -90,6 +90,31 @@ No unique-column tag beyond `PKeyTag` here — "unique" means "primary key".
 `UniqueWhere` is the single widening point; specs/unique.md widens it to cover
 `Unique` columns and compound uniques with no change to this query surface.
 
+### Value cursors (B275, decided 2026-10-05)
+
+`cursor: { after: { … } }` anchors on values rather than on a row (Kysely's
+`(created_at, id) < ($1, $2)`): an API's keyset token survives the row behind it
+being deleted, where a row cursor's walk ends ("Cursor row gone" below). The
+type is `ValueCursor<Model>` (`inputs.ts`): the primary key required, any other
+scalar column optional, each typed as the column. The runtime checks the rest:
+
+- exactly one value per key of the walk's order — the caller's keys, then the
+  primary key columns `totalOrder` appends — and nothing else;
+- every key a plain own column (`'asc'`, `'desc'` or `{ dir, nulls }`): a
+  relation order, a relation aggregate or a Custom column has no value the
+  caller could hold, and is refused, naming the row cursor;
+- `null` only where the column is nullable; no `skip` (there is no anchor row to
+  step past).
+
+It compiles to `buildKeyset`'s form with the values as typed parameters
+(`(<param>)::<column type>`, the filter cast) and **exclusive**: the row
+comparison is strict (`>` / `<`) and the "equal on every key" branch is left
+out. A negative `take` flips the walk as for a row cursor, so it reads the rows
+before the values. A live cursor surface opens on values too; its `next()` /
+`prev()` anchor on `endCursor` / `startCursor`, which are rows the live result
+holds. A token for a stateless API is built from the page's last row (its order
+keys selected), not from `endCursor`, which only the live surface has.
+
 ### Result surface (`results.ts`, `client.ts`)
 
 `findMany` picks its return type from the query: a query with `cursor` yields
@@ -183,9 +208,10 @@ client.user.upsert({ where: {}, update: {}, create: /* … */ }); // now rejecte
   carries the same message on its `take`. The cost: a cursor query with a `$sql`
   order is now refused at the argument rather than at `orderBy`.
 
-- **Cursor row gone** (hard-deleted, no such key): no rows.
-  `startCursor`/`endCursor` are `null` on an empty page. The keyset reads the
-  anchor's order values from the row itself, and there is none.
+- **Cursor row gone** (hard-deleted, no such key): no rows. A value cursor
+  ("Value cursors" above) has no row to lose. `startCursor`/`endCursor` are
+  `null` on an empty page. The keyset reads the anchor's order values from the
+  row itself, and there is none.
 - **Cursor row invisible** (soft-deleted, or filtered out by `where`; user
   decision 2026-09-27, B112): the page starts at the row's position, since the
   row still has order values. An empty page here would read as "no more rows"

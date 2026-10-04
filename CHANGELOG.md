@@ -56,6 +56,19 @@ child an earlier run published is dropped from the publication; it installs a
 `__cosmo_marks` table and triggers beside partitioned models, and publishes the
 base tables plain views read. See Breaking.
 
+The fourteenth assessment's findings (B263–B278) follow: random `where` trees
+checked against hand-written SQL, a port from Kysely, many databases and many
+apps in one process, and the guides executed rather than only type-checked.
+
+**Upgrading (B263–B278):** re-run `cosmo generate`: the artifact module now
+types `metadata` with your `Models`. A `createClient` call that leaves out
+`custom` while a model has a Custom or CustomSql column is now a compile error
+(it threw at run time). `every` holds only when its condition is true for every
+related row: a related row whose condition is `NULL` now counts against it. Two
+apps on one database each set a `project` in `cosmo.json` — with it,
+`subscription-setup` keeps the tables the other wants and `cosmo migrate` plans
+against each project's own ledger rows. See Breaking.
+
 ### Fixed
 
 - **A streamed claim wrote rows it had not locked** (B208). `updateMany` /
@@ -244,6 +257,63 @@ base tables plain views read. See Breaking.
 - **`examples/tasks`' tenant scope could be overwritten** (B258): it spread the
   scope first, so a caller's `workspaceId` won. It spreads it last.
 
+- **Another app's `subscription-setup` silently froze this app's read cache and
+  live queries** (B263). Two services on one database with the default
+  publication each dropped the other's tables from it ("no model covers it");
+  the first service's cached reads went stale and its live queries stopped
+  refreshing, with no error. A `project` in `cosmo.json` names each: the
+  publication records which project wants which table (in its comment), and the
+  reconcile keeps a table another project wants (`--prune` drops it anyway). The
+  client also re-reads the publication's coverage of what it watches every
+  `subscribe.publicationCheck` ms (30 s): a table gone from it is an outage on
+  that table — the read cache stops admitting and live queries on it get an
+  `error` — until it is back. `docs/deployment.md` gains "Two apps, one
+  database".
+- **Two apps on one database refused each other's migration history** (B264).
+  The shared `cosmo_migrations` ledger read app A's file as `missing` and app
+  B's first file as out-of-order, and the hint offered a squash that would have
+  retired A's rows. With `project` set, ledger rows carry it (a nullable
+  `project` column) and each project plans against its own; untagged rows whose
+  files a project has are claimed. Unnamed, the refusal says another project may
+  share the ledger before it offers the squash.
+- **JSON key conditions read `isNull` and `length` as the wrong type** (B265).
+  `filter: { key: 'votes', condition: { isNull: false } }` kept only rows whose
+  `votes` was a string; `isNull` now tests the key — JSON `null` or missing.
+  `length` alone on a string key failed with
+  `22023 cannot get array length of
+  a scalar`; it reads a string's length or
+  an array's. `keys` and an array's `length` on a row holding another JSON type
+  failed the whole query with `22023`; such a row is now no match. `neq` under
+  `as: 'object'` matched arrays and scalars.
+- **String operators disagreed about a `character(n)` value's padding** (B266).
+  On a `character(4)` holding `'a'`, `eq: 'a'` matched and `endsWith: 'a'`,
+  `iEq: 'a'` and `iEndsWith: 'a'` did not: `bpchar`'s `LIKE` keeps the trailing
+  blanks its `=` ignores. The pattern operators read such a column as `text`.
+- **A graceful `$disconnect` printed "read cache disabled"** (B270) when it came
+  soon after a read or a live query.
+- **Leaving `custom` out type-checked and threw at run time** (B271).
+  `createClient` requires `custom` when a model declares a Custom or CustomSql
+  column, and the artifact module `generate` writes types `metadata` with the
+  project's `Models` (`CosmoMetadata<Models>`), so the bare call
+  `createClient({ connection, metadata })` infers them — no generic needed. An
+  artifact module from before this still compiles, and infers nothing. Without
+  `strictNullChecks` it stays optional, so the setting's own error remains the
+  only one. `docs/observability.md`'s `onNotice` example lacked `custom`.
+- **A live query's rows had another key order than the same plain read** (B272).
+  A shareable live query selected the union of its group's props sorted, so
+  `select: { title, id }` emitted `{ id, title }`. Each member's rows now come
+  in its own order, so `JSON.stringify` gives the same bytes on either surface.
+- **Two misleading error texts** (B278). `having: { _count: { gt: 9 } }` said
+  `unknown column issue.gt` and blamed the artifact; it now names the spelling
+  (`_count: { _all: { gt: 9 } }`). A refusal inside a relation filter named the
+  related model beside a path from the root; the root model heads it, with the
+  related one beside (``user: `where.Posts.some.views…` (on post)``).
+- **`$sql` given an array of builders threw a `TypeError` in the statement
+  cache** (found by B277's docs run). The cache keyed the array of functions as
+  a list of plain values, stored the shape with no key to find it by, and the
+  compile failed (`Cannot read properties of undefined (reading 'length')`).
+  Such a query bypasses the cache, as a single builder always did.
+
 ### Added
 
 - `createMany({ onConflict: { target, update } })`, a bulk upsert on the batch
@@ -308,6 +378,39 @@ base tables plain views read. See Breaking.
 - `tests/unit/doc_refs_test.ts` (B242): every `file.ts#symbol` reference in the
   specs and guides resolves.
 
+- `client.$ready()` (B268): resolves once the replication stream is live, from
+  which point the read cache admits. For the first ~0.3–0.8 s after
+  `createClient` every read is a miss; a test asserting a hit, or a short-lived
+  process, awaits it. It rejects when the stream cannot be opened.
+- `createClient({ name, onWarning })` (B269): `name` heads every line the client
+  prints (`cosmo [orders]: …`) and rides on `QueryEvent` as `client`;
+  `onWarning` routes the client's own warnings, each with a stable `code`
+  (`CosmoWarningCode`), where every one was a hard-wired `console.warn`. The
+  types `CosmoWarning` and `CosmoWarningCode`.
+- `CustomOption` (B271), the `custom` key of the client options.
+- `sub.current` and `sub.latest()` on every live query (B273): the last `data`
+  payload, and a promise of it (or of the first one).
+- A `MutationStream` is also a promise of its rows and an async iterable of them
+  (B274): `await client.post.createMany({ data, stream: true, select })` is
+  `insert … returning`.
+- Value cursors (B275): `cursor: { after: { createdAt, id } }` — a value for
+  each key of the walk's order, and the primary key — starts strictly after
+  those values, so an API's keyset token survives its row being deleted (a row
+  cursor's walk ended there). The type `ValueCursor`.
+- `cosmo.json#project`, `subscription-setup --prune`, and `project` / `prune` on
+  the `cosmo/migrate` functions (B263, B264); `subscribe.publicationCheck`
+  (B263).
+- `deno task check:docs --run` (B277): every guide's snippets executed against a
+  fresh copy of the seeded `examples/blog` database, a failure reported by guide
+  line; in CI beside the e2e suite. `<!-- docs-check: no-run -->` marks a block
+  that only type-checks. The blog seed gains the two posts the guides read
+  (`hello`, `drafts-are-fine`). The run fixed snippets in `live-queries.md` (its
+  helper waited for an emission already made), `raw-sql.md`,
+  `timestamps-versions.md` and `from-prisma.md` that threw, and found the `$sql`
+  array bug above.
+- `docs/from-kysely.md` (B276): the reflex table for a Kysely port, from the
+  round's 38 cases.
+
 ### Breaking
 
 - `retry: true` is ten attempts with jittered backoff, and the object form's
@@ -371,6 +474,20 @@ base tables plain views read. See Breaking.
 - A singular write whose row a `BEFORE` trigger suppressed throws
   `NotFoundError` with a new message (B252), and a check or exclusion violation
   without a constraint name carries the server's message instead of `"?"`.
+
+- `every` holds only when its condition is true for every related row (B267). A
+  related row whose condition is `NULL` used to count as satisfying it, so an
+  item could match both `every: p` and `none: p`. Prisma keeps the old reading
+  (`docs/from-prisma.md`).
+- `createClient` requires `custom` when a model has a Custom or CustomSql column
+  (B271); leaving it out was accepted by the types and threw at run time. The
+  artifact module `generate` writes changes (`CosmoMetadata<Models>`, and it
+  re-exports `Models`).
+- A refusal inside a relation filter is headed by the root model (B278), and an
+  operator directly under a `having` aggregate block has its own message; a test
+  matching the old texts changes.
+- `subscription-setup` writes the publication's comment (B263): a comment set by
+  hand is replaced, and the run says so.
 
 ## v0.14.0 — 2026-10-01
 

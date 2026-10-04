@@ -99,6 +99,9 @@ and generate options its hand-off uses):
                          (pk…, column) (config: subscription.tenantKey).
   --drop-slot <name>     subscription-setup: drop a durable replication
                          slot (and do nothing else); errors while active.
+  --prune                subscription-setup: drop every table no model of
+                         this artifact covers, even one another project
+                         (cosmo.json project) recorded wanting.
   --dir <path>           migrate: migrations directory (config:
                          migrations.dir; default migrations).
   --dry-run              migrate: list what would run; apply nothing.
@@ -277,6 +280,7 @@ export async function main(args: string[]): Promise<number> {
           table,
           log: console.log,
           warn: console.error,
+          project: config.project,
         };
         if (sub === 'status') return await migrateStatus(connection);
         if (sub === 'baseline') {
@@ -377,11 +381,12 @@ export async function main(args: string[]): Promise<number> {
         // Two requests in one invocation where only one can be answered: the
         // other used to be dropped without a word.
         if (values['drop-slot'] !== undefined) {
-          const also = (['narrow', 'all-tables', 'tenant-key'] as const)
-            .find((flag) => values[flag] !== undefined) ??
-            (values['replica-identity-full'] === undefined
-              ? undefined
-              : 'replica-identity-full');
+          const also =
+            (['narrow', 'all-tables', 'tenant-key', 'prune'] as const)
+              .find((flag) => values[flag] !== undefined) ??
+              (values['replica-identity-full'] === undefined
+                ? undefined
+                : 'replica-identity-full');
           if (also !== undefined) {
             throw new UsageError(
               `cosmo subscription-setup: --drop-slot drops the slot and does nothing else, so --${also} would be ignored — run them separately`,
@@ -407,6 +412,8 @@ export async function main(args: string[]): Promise<number> {
           replicaIdentityFull: values['replica-identity-full'] ?? [],
           tenantKey: values['tenant-key'] ?? config.subscription?.tenantKey,
           dropSlot: values['drop-slot'],
+          project: config.project,
+          prune: values.prune === true,
           log: console.log,
           signals: true,
         });
@@ -531,6 +538,7 @@ const INVOCATIONS: ReadonlyMap<string, Invocation> = new Map([
       'replica-identity-full',
       'tenant-key',
       'drop-slot',
+      'prune',
     ],
   }],
   ['migrate', {
@@ -762,6 +770,7 @@ class HandOff {
         log: console.log,
         signals: true,
         addOnly: true,
+        project: this.config.project,
       });
     } catch (error) {
       console.log(
@@ -894,6 +903,7 @@ const OPTIONS = {
   'replica-identity-full': { type: 'string', multiple: true },
   'tenant-key': { type: 'string' },
   'drop-slot': { type: 'string' },
+  prune: { type: 'boolean' },
   dir: { type: 'string' },
   'dry-run': { type: 'boolean' },
   repair: { type: 'boolean' },

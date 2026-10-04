@@ -1084,6 +1084,33 @@ export type ScalarsOption<M extends ModelsCombined> = [
 ] extends [never] ? { scalars?: ScalarsConfig<M> }
   : { scalars: ScalarsConfig<M> };
 
+/** The `custom` member of `ClientOptions` (B271): required exactly when some
+ * model declares a Custom or CustomSql column, so a missing configuration is
+ * a compile error at `createClient` — it was optional, and the omission
+ * threw `invalid metadata — Custom column … has no resolver configured` at
+ * run time. Optional without `strictNullChecks`, where `createClient`'s one
+ * error is the setting's (`RequireStrictNullChecks`, B227). */
+export type CustomOption<M extends ModelsCombined> = undefined extends string
+  ? { custom?: CustomConfig<M> }
+  : [CustomModelKey<M>] extends [never] ? { custom?: CustomConfig<M> }
+  : { custom: CustomConfig<M> };
+
+/** The models with a Custom or CustomSql column: each model's value union,
+ * `Extract`ed for the tags' discriminants. `keyof CustomConfig<M>` ran both
+ * key selectors over every column of every model and doubled
+ * `createClient`'s cost; a mapped type over the columns cost more than this
+ * on every schema, though it meets an enum's labels once each here
+ * (bench/types.ts, B271). */
+type CustomModelKey<M extends ModelsCombined> = {
+  [K in keyof M]: [
+    Extract<
+      M[K]['withRelations'][keyof M[K]['withRelations']],
+      { __custom: true } | { __customSql: true }
+    >,
+  ] extends [never] ? never
+    : K;
+}[keyof M];
+
 // ---------------------- Class statics (specs/class-statics.md) ------------
 
 /** The per-model slice of `CustomConfig<M>`: what one model's `custom` entry
@@ -1350,6 +1377,15 @@ export type Client<
    * probe, to learn that this build is running against the wrong schema
    * before a query does. */
   $verify(): Promise<void>;
+  /** Resolves once the replication stream is live (B268,
+   * specs/client-lifecycle.md "Ready"): from then on the read cache admits
+   * results, and a write is seen by every live query registered after it.
+   * Until then every read is a miss — the first ~0.3–0.8 s after
+   * `createClient` — which a test asserting a hit, or a short-lived process,
+   * would otherwise meet. Opens the stream if nothing has yet; rejects when
+   * it cannot be opened (no publication, `wal_level` not `logical`), and on
+   * a disconnected client. */
+  $ready(): Promise<void>;
 };
 
 // ---------------------- Observability (specs/observability.md) -----------
@@ -1388,6 +1424,9 @@ export type QueryEvent = {
    * `connection.replicas`, or `null` for the primary — always `null` when
    * no replicas are configured. */
   replica: number | null;
+  /** The client's `name` (B269), `undefined` on an unnamed client: which
+   * client of several in one process sent it. */
+  client: string | undefined;
 };
 
 /** Read-replica routing (specs/read-replicas.md), `null` when no replicas

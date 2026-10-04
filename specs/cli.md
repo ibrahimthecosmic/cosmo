@@ -76,6 +76,7 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
   "metadata": "src/cosmo.metadata.ts", // generate's output
   "seed": "src/seed.ts", // what `cosmo seed` runs (seeding.md)
   "publication": "cosmo", // publication name; generate carries it to the client
+  "project": "orders", // this project's name in a database it shares (B263, B264)
   "relay": { // `cosmo relay` (relay.md)
     "listen": "127.0.0.1:7433",
     "slot": "cosmo_relay_cosmo",
@@ -122,6 +123,15 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
   (`from env:DATABASE_URL (cosmo.json url)`) and never the URL, which carries
   credentials; as a backstop, any other error the CLI prints has a URL's
   password masked.
+
+- **`project`** (B263, B264) names the project in a database other projects use
+  too. `subscription-setup` records, per project, which tables it wants (see
+  below) and keeps a table another project recorded; `migrate` tags its ledger
+  rows with it and plans against its own (`migrations.md` "Ledger"). Unset, one
+  app owns the database: nothing is told apart, as before. It has no default
+  from the directory or the package name — those differ between a CI checkout
+  and a deployment, and a ledger whose rows changed owner would re-apply every
+  file.
 
 ### The command line
 
@@ -527,13 +537,26 @@ kind table / partitioned table plus every i18n shadow table, and creates
 = true)`
 (truncate covered by default) when the publication is missing, or
 `ALTER PUBLICATION … ADD TABLE` / `DROP TABLE` it into agreement when it exists
-as a table list — re-run it after adding a model. Every change is logged; a
-table the database lacks is reported and skipped, and when it lacks every one
-the command stops with that (run `migrate` first) instead of sending an empty
-table list. An existing `FOR ALL TABLES` publication is reported and left alone;
-`--narrow` drops and recreates it as a table list (every consumer reconnects
-once), `--all-tables` creates the `FOR ALL TABLES` form without an artifact and
-skips reconciliation. It also applies replica identity changes the user requests
+as a table list — re-run it after adding a model. **Which project wants which
+table** (B263) is recorded in the publication's comment
+(`{"cosmo.members": {"<project>": [<table>, …]}}`, `''` for the unnamed
+project): no table of cosmo's own, nothing for `pull` to skip, and it moves with
+the publication. A published table no model of this artifact covers is dropped
+unless another project's record wants it — then it is kept, and the line says
+which project; `--prune` drops it anyway (the reconcile before B263). An unnamed
+project's drop line adds that another app on the database needs a `project`. The
+record is rewritten only when this project's set changed; `migrate`'s add-only
+reconcile (B221) only adds to it. A comment cosmo did not write is replaced, and
+said so. The client checks the coverage it relies on again every
+`subscribe.publicationCheck` ms (`subscriptions.md`), so a drop that happens
+anyway — another app without a `project`, a hand `ALTER PUBLICATION` — is an
+outage on that table, not silence. Every change is logged; a table the database
+lacks is reported and skipped, and when it lacks every one the command stops
+with that (run `migrate` first) instead of sending an empty table list. An
+existing `FOR ALL TABLES` publication is reported and left alone; `--narrow`
+drops and recreates it as a table list (every consumer reconnects once),
+`--all-tables` creates the `FOR ALL TABLES` form without an artifact and skips
+reconciliation. It also applies replica identity changes the user requests
 (`--replica-identity-full <table>`, once per table, and `--tenant-key <column>`
 / `cosmo.json#subscription.tenantKey`: for every table carrying that column and
 a primary key, create a unique index over `(pk…, <column>)` named

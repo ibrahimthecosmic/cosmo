@@ -138,8 +138,20 @@ export type MutationStreamEvents<R> = {
   finish: (count: number, committed: boolean) => void;
 };
 
-export type MutationStream<R> = IEventEmitter<MutationStreamEvents<R>>;
+export type MutationStream<R> =
+  & IEventEmitter<MutationStreamEvents<R>>
+  & PromiseLike<R[]>
+  & AsyncIterable<R>;
 ```
+
+- **Awaitable and iterable (B274)** — beside the events, the stream is a promise
+  of the rows `data` carried, settled by `finish`: a committed stream resolves
+  (with `continueOnError`, the survivors), a rolled-back one rejects with the
+  first `error`; and an async iterable of the same rows, which throws that error
+  at its end. Nothing is buffered until `then` or the iterator is first used, so
+  a stream consumed through its events alone holds no rows; either used after an
+  event went by rejects (`invalid-state`) rather than answer with only the rows
+  after it.
 
 - **`loading` dropped** — a mutation emitter starts working the moment it's
   created; there's no pre-query idle state to signal.

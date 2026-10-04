@@ -431,8 +431,11 @@ const GATES: {
       // 166.2K with B154's brand test and 174.4K with B155's enum guard.
       // B199 — 85.5K (2026-10-01): the registry is checked against the one
       // slot the client reads, and `OpaqueKey` asks the tag over every key
-      // instead of unwrapping every scalar.
-      'createClient': 94_000,
+      // instead of unwrapping every scalar. B271 — 93.3K (2026-10-05):
+      // `custom` is required when a model has a Custom column, which asks
+      // every model's value union for the tags (184K when it asked
+      // `keyof CustomConfig<M>`).
+      'createClient': 100_000,
       // B73 — 346K before the closure learned to skip an empty start;
       // B74 — 34K before the table index replaced the structural scan.
       // B99 — 10.6K before column references (2026-09-25): a where's
@@ -510,9 +513,12 @@ const GATES: {
     // B155 — a distinct 24-label enum on each of 100 tables: `ScalarsOption`
     // unwrapped every label through the whole `Unwrap` chain, 599K here
     // before `OpaqueKey` skipped enum columns; 96.9K after (2026-09-29);
-    // 44.7K once it asked the tag directly (B199, 2026-10-01).
+    // 44.7K once it asked the tag directly (B199, 2026-10-01); 53.3K with
+    // B271's custom test (2026-10-05), which `Extract`s over each model's
+    // value union and so meets every label once — a per-column mapped type
+    // avoids the labels but costs more on every schema.
     schema: { tables: 100, translated: 0, enums: 100 },
-    ceilings: { 'createClient': 49_000 },
+    ceilings: { 'createClient': 58_000 },
   },
 ];
 

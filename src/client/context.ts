@@ -851,16 +851,37 @@ export function termClause(ctx: Ctx, term: Term): Fragment | undefined {
   return term === FALSE ? ctx.sql`false` : term;
 }
 
+/** The head of a message about the condition at `at` on `model`. The path
+ * runs from the query's root, so the root model heads it; a nested
+ * condition names its own model beside it (B224, B278) —
+ * `user: where.Author.email` on a post query read as a relation user does
+ * not have. */
+export function subjectAt(
+  ctx: Ctx | undefined,
+  model: string,
+  at: Path,
+): string {
+  const root = ctx?.rootModel ?? model;
+  return `${root}: \`${showPath(at)}\`${
+    root === model ? '' : ` (on ${model})`
+  }`;
+}
+
 /** `NOT` takes one condition object. An array there used to compile as an
  * empty object, so `NOT: [a, b]` read as `NOT {}`; either reading the caller
  * meant has its own spelling. */
-export function refuseNotArray(model: string, at: Path, value: unknown): void {
+export function refuseNotArray(
+  ctx: Ctx,
+  model: string,
+  at: Path,
+  value: unknown,
+): void {
   if (!Array.isArray(value)) return;
   throw new CosmoError({
     reason: 'invalid-query',
-    message: `cosmo: ${model}: \`${
-      showPath(at)
-    }\` takes one condition object, got an array — for "none of these" write NOT: { OR: [a, b] }, for "not all of these" NOT: { AND: [a, b] } (specs/query-compilation.md "Logical blocks")`,
+    message: `cosmo: ${
+      subjectAt(ctx, model, at)
+    } takes one condition object, got an array — for "none of these" write NOT: { OR: [a, b] }, for "not all of these" NOT: { AND: [a, b] } (specs/query-compilation.md "Logical blocks")`,
   });
 }
 
@@ -960,15 +981,10 @@ export function undefinedFilter(
   model: string,
   at: Path,
 ): never {
-  // The path runs from the query's root, so the root model heads the
-  // message; a nested condition names its own model beside it (B224) —
-  // `user: where.Author.email` on a post query read as a relation user
-  // does not have.
-  const root = ctx?.rootModel ?? model;
   throw new CosmoError({
     reason: 'invalid-query',
-    message: `cosmo: ${root}: \`${showPath(at)}\`${
-      root === model ? '' : ` (on ${model})`
+    message: `cosmo: ${
+      subjectAt(ctx, model, at)
     } is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)`,
   });
 }
@@ -981,11 +997,13 @@ export function undefinedFilter(
  * either (B136). */
 export const MAX_FILTER_DEPTH = 256;
 
-export function filterDepth(model: string, at: Path): void {
+/** The refusal names the query's root model: a filter compiles inside a
+ * scope, and the first scope sets it. */
+export function filterDepth(ctx: Ctx, at: Path): void {
   if (at.length <= MAX_FILTER_DEPTH) return;
   throw new CosmoError({
     reason: 'invalid-query',
-    message: `cosmo: ${model}: \`${
+    message: `cosmo: ${ctx.rootModel!}: \`${
       showPath(at.slice(0, 6))
     }…\` nests deeper than ${MAX_FILTER_DEPTH} keys — flatten it: \`AND\` and \`OR\` take a list of any length, and \`in\` any number of values`,
   });

@@ -4,6 +4,7 @@
 // execution: run a compiled mutation statement, validate its connect
 // checks, and decode the read-back row / count. Used by the model-client
 // verbs, the MutationStream row loop and the live refreshes.
+import type { Warn } from './warnings.ts';
 import type { Fragment, Sql } from 'postgres';
 import { refuseOuterScope } from './callback-scope.ts';
 import type { QueryEvent } from '../types/client.ts';
@@ -92,6 +93,11 @@ export interface ClientCore {
    * after every statement. Unset in unit harnesses that build a core by
    * hand. */
   settings?: () => void;
+  /** `createClient({ name })` (B269): carried on every `QueryEvent`. */
+  name?: string;
+  /** The client's warnings (warnings.ts), prefixed with its name and routed
+   * to `onWarning`. */
+  warn: Warn;
 }
 
 /** What a statement is, for the hook: the model, the model-client verb,
@@ -186,6 +192,7 @@ export async function runStatement<T extends unknown[]>(
       rows: failed ? undefined : rows!.length,
       error: failed ? error as Error : undefined,
       replica: op.replica ?? null,
+      client: core.name,
     });
   }
   if (failed) throw error;
@@ -476,6 +483,7 @@ export async function* runCursor(
         rows: error === undefined ? delivered : undefined,
         error: error === undefined ? undefined : error as Error,
         replica: op.replica ?? null,
+        client: core.name,
       });
     }
   }

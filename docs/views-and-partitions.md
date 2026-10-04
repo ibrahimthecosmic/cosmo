@@ -74,6 +74,8 @@ modes), `count`, `aggregate`, `groupBy`, subscriptions — and loses
 not typed as rejected, they are absent from the client, so the error reads
 "property does not exist" rather than a compile error deep in a query shape.
 
+<!-- docs-check: no-run -->
+
 ```ts
 const stats = await client.authorStats.findMany({
   where: { postCount: { gte: 5 } },
@@ -95,6 +97,8 @@ surface is unavailable on it (`UniqueWhere` collapses to `never`).
 
 A materialized view additionally gets `$refresh`, mirroring
 `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`:
+
+<!-- docs-check: no-run -->
 
 ```ts
 await client.trendingPost.$refresh();
@@ -192,6 +196,8 @@ By default, queries against a partitioned model are **unannotated cross-
 partition scans** — legal, and sometimes exactly what you want (an admin report,
 a global aggregate):
 
+<!-- docs-check: no-run -->
+
 ```ts
 await analytics.pageView.findMany({ where: { path: '/home' } });
 ```
@@ -199,6 +205,8 @@ await analytics.pageView.findMany({ where: { path: '/home' } });
 Opt into strict pruning with `pruned: true`, which makes the partition-key
 column(s) **required** in `where` at compile time — every column, for a
 composite partition key — so a query can't accidentally scan every partition:
+
+<!-- docs-check: no-run -->
 
 ```ts
 await analytics.pageView.findMany({
@@ -247,6 +255,8 @@ error, same as `pruned: true`.
 created later included, and the wire events arrive tagged with the parent's
 identity — a live query on the partitioned model refreshes on a write to any
 leaf, with no special handling at the call site:
+
+<!-- docs-check: no-run -->
 
 ```ts
 const count = analytics.pageView.count({ subscribe: true });

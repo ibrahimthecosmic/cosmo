@@ -40,6 +40,10 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
   },
 );
 
+// The cache admits nothing until the replication stream is up — the first
+// few hundred milliseconds after `createClient`. `$ready()` waits for it.
+await client.$ready();
+
 // One statement.
 await client.post.findMany({
   where: { publishedAt: { isNull: false } },
@@ -51,6 +55,13 @@ await client.post.findMany({
   orderBy: { publishedAt: 'desc' },
 });
 ```
+
+Admission waits for the replication stream, at start-up as after an outage: a
+result read before the stream is live could miss a write the stream would have
+evicted it for. For the first ~0.3–0.8 s after `createClient` every read is a
+miss. `await client.$ready()` resolves once the stream is live — what a test
+that asserts a hit, or a short-lived process (a serverless handler) that wants
+hits at all, awaits first; it rejects when the stream cannot be opened.
 
 `cache` is the same option the compiled-statement cache uses (`statements`,
 `shadow`); `reads` is this one. They are independent, and a hit here skips both

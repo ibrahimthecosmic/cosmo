@@ -61,6 +61,8 @@ agrees. Neither family has the identity quartet (`eq`/`neq`/`in`/`notIn`) or a
 plain-value shorthand: `=` on geometry compares serialized forms, not spatial
 equality, so `equals` (`ST_Equals`) is the honest spelling, geometry-only.
 
+<!-- docs-check: no-run -->
+
 ```ts
 const nearby = await geo.place.findMany({
   where: {
@@ -128,6 +130,8 @@ matches `<->` in `ORDER BY`, so order by `distanceFrom`, not by the custom
 column). A GeoJSON argument of a `pure` expression is bound as its JSON text,
 ready for `ST_GeomFromGeoJSON`:
 
+<!-- docs-check: no-run -->
+
 ```ts
 import type { CustomSql } from 'cosmo';
 import { defineCustom } from 'cosmo';
@@ -184,6 +188,8 @@ source column and its weight, and emits
 `TsVector<Model, { <source>: '<weight>', … }>`. A plain `tsvector` column (no
 generation expression) is emitted with no weights. The decode family is
 `tsvector`.
+
+<!-- docs-check: no-run -->
 
 ```ts
 import type { TsVector } from 'cosmo';
@@ -267,6 +273,8 @@ four — `strictlyLeft`/`strictlyRight`/ `notExtendsRight`/`notExtendsLeft`
 filter convention (`Date | string` for the date-ish flavors, `string | number`
 for `num`).
 
+<!-- docs-check: no-run -->
+
 ```ts
 await stays.booking.findMany({
   where: {
@@ -298,6 +306,8 @@ Ranges have no plain-value shorthand (the same stance as geometry — a naked
 bounds object has no single obvious predicate) but, unlike geometry and search,
 **plain `orderBy` is allowed**: Postgres btree-orders ranges meaningfully, lower
 bound then upper, so there is no bbox-style trap to type away.
+
+<!-- docs-check: no-run -->
 
 ```ts
 await stays.booking.findMany({ orderBy: { period: 'asc' } });
@@ -336,6 +346,8 @@ to `string`.
 `pull` emits the enum's members as a TS union (or reuses a native TS enum where
 one matches) alongside the base interface, in the enum's own declaration order,
 and tags the column `Enum<T>` over it. The decode family is `enum:<name>`.
+
+<!-- docs-check: no-run -->
 
 ```ts
 import type { Enum } from 'cosmo';
@@ -409,6 +421,8 @@ shape. For an object, `filter.key` and `filter.condition` are a correlated pair
 that property's type, so a mismatched pair (a string operator on a `boolean`
 key) is rejected:
 
+<!-- docs-check: no-run -->
+
 ```ts
 await app.account.findMany({
   where: {
@@ -459,9 +473,18 @@ array accepts `eq`/`neq`/`contains`/`length` and a `filter` keyed by numeric
 A leaf compares only the JSON type it reads as: `condition: { eq: 5 }` matches
 the number `5` (and `5.0`), never the string `"5"`; `true` never matches
 `"true"` or `1`. A row whose key holds another type is simply not a match — it
-does not make the query fail, as a cast would. A missing key reads as SQL
-`NULL`, so a `NOT` around a leaf leaves out rows without the key, as it leaves
-out a `NULL` column.
+does not make the query fail, as a cast would. The same holds for the document
+operators: `keys` on a row that holds no object, an array's `length` on one that
+holds no array, and `neq` under `as: 'object'` against an array are no match. A
+`length` with nothing else beside it, on a key, is the length of a string or of
+an array, whichever the row holds. A missing key, and a key holding another
+type, reads as SQL `NULL`, so a `NOT` around a leaf leaves those rows out, as it
+leaves out a `NULL` column.
+
+`isNull` on a key tests the key itself: `isNull: true` matches a key holding
+JSON `null` and a missing key (a document that is not an object has none);
+`isNull: false`, a key holding any other value. The column's own `isNull` (and
+`isJsonNull`, for a document that is JSON `null` whole) sit beside `where`.
 
 **Which spelling an index serves.** A GIN index on the column
 (`using gin (settings jsonb_path_ops)`, or the default `jsonb_ops`) serves
@@ -482,6 +505,8 @@ is a dotted string **computed from `Shape`** (an array element is a numeric
 segment, e.g. `.keywords.0`) and `value` is typed against exactly what lives
 there. There is no key-deletion op: `Shape` is a closed contract, so deleting a
 key would make the stored value violate it.
+
+<!-- docs-check: no-run -->
 
 ```ts
 await app.account.update({

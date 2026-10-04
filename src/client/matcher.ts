@@ -389,7 +389,7 @@ export function matchChange(
     if (!info.warned) {
       info.warned = true;
       warn(
-        `cosmo: replica identity of ${relation.schema}.${relation.table} drifted from the metadata artifact (recorded full, the stream is not) — invalidation degrades to table level; re-run \`cosmo pull\` + \`cosmo generate\``,
+        `replica identity of ${relation.schema}.${relation.table} drifted from the metadata artifact (recorded full, the stream is not) — invalidation degrades to table level; re-run \`cosmo pull\` + \`cosmo generate\``,
       );
     }
     return [...regs.keys()];

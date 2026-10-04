@@ -221,6 +221,24 @@ navigation re-queries immediately and moves the registration to the new page.
 The paginated surface also exposes `page`, `pageSize`, `pages`, `count`,
 `hasNext` and `hasPrev` as properties, updated with every emission.
 
+Every surface keeps its last emission: `current` is the last `data` payload
+(`undefined` before the first), and `latest()` resolves with it at once — or,
+before the first, with the first one; it rejects on an `error` before that, and
+when the subscription is destroyed first. A backend fanning one live query out
+to late joiners (an SSE endpoint per request) starts each from `current`, and
+does not have to cache the emission itself.
+
+```ts
+const thread = client.comment.findMany({
+  where: { postId: 1 },
+  orderBy: { createdAt: 'desc' },
+  pageSize: 20,
+  subscribe: true,
+});
+const snapshot = await thread.latest(); // { data: …[]; count: number }
+const same = thread.current; // the same payload, or undefined before the first
+```
+
 ## Naming the payload type
 
 `SubscriptionData<S>` is the type of a subscription's `data` emission and
@@ -230,18 +248,20 @@ surface, which an ad-hoc `S extends Subscription<unknown, infer R>` does not.
 ```ts
 import type { Subscription, SubscriptionData } from 'cosmo';
 
-/** Resolve on the next `data` event. */
+/** Resolve on the next `data` event — after a write, say. (The current one
+ * is `sub.current`, or `await sub.latest()`.) */
 // deno-lint-ignore no-explicit-any
 function nextData<S extends Subscription<any, unknown>>(
   sub: S,
 ): Promise<SubscriptionData<S>> {
   return new Promise((resolve) =>
-    sub.on('data', (data) => resolve(data as SubscriptionData<S>))
+    sub.once('data', (data) => resolve(data as SubscriptionData<S>))
   );
 }
 
-const first = await nextData(recent); // { data: …[]; count: number }
+const first: SubscriptionData<typeof thread> = await thread.latest();
 console.log(first.count);
+const following = nextData(thread); // resolves on the next refresh
 ```
 
 ## What triggers a refresh

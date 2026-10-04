@@ -67,6 +67,7 @@ import type {
   CustomConfig,
   CustomFrom,
   CustomResolver,
+  CustomSql,
   CustomSqlResolver,
   CustomStatics,
   Decimal,
@@ -997,8 +998,17 @@ const updateStream = client.user.updateMany({
   stream: true,
   continueOnError: true,
 });
-type _mu12 = Expect<Eq<Has<'then', typeof updateStream>, false>>;
+// B274: awaitable (the rows it applied) and async-iterable, beside the events.
+type _mu12 = Expect<Eq<Has<'then', typeof updateStream>, true>>;
 type _mu13 = Expect<Eq<Has<'on', typeof updateStream>, true>>;
+const _muRows = await updateStream;
+type _mu12b = Expect<Eq<typeof _muRows[number]['name'], string>>;
+for await (const row of deleteStreamIterable()) {
+  type _mu12c = Expect<Eq<typeof row.id, number>>;
+}
+function deleteStreamIterable() {
+  return client.user.deleteMany({ where: {}, stream: true });
+}
 
 const deleteStream = client.user.deleteMany({ where: {}, stream: true });
 type _mu14 = Expect<Eq<Has<'on', typeof deleteStream>, true>>;
@@ -2404,9 +2414,11 @@ interface XsNone {
   v: Vector<2>;
 }
 type XsNoneModels = { none: ModelEntry<XsNone> };
+declare const xsCustom: CustomConfig<Models>;
 const _xsOptions3: ClientOptions<Models> = {
   connection: '',
   metadata: xsMetadata,
+  custom: xsCustom,
 };
 const _xsScalars6: ScalarsConfig<Models> = {};
 const _xsScalars6b: ScalarsConfig<Models> = {
@@ -5592,6 +5604,7 @@ import type {
   ClientOptions,
   CompiledSql,
   CosmoErrorReason,
+  CosmoWarningCode,
   Metrics,
   QueryEvent,
   SchemaDifference,
@@ -5620,17 +5633,86 @@ const _obsCache: number | undefined = _obsMetrics.cache?.hits;
 (await client.$transaction()).$metrics();
 
 declare const obsMetadata: CosmoMetadata;
+declare const obsCustom: CustomConfig<Models>;
 createClient<Models>({
   connection: 'postgres://x',
   metadata: obsMetadata,
+  custom: obsCustom,
   onQuery(event: QueryEvent) {
     const _model: string = event.model;
+    // The client's `name` (B269), undefined on an unnamed client.
+    const _client: string | undefined = event.client;
     const _live: boolean = event.live;
     const _rows: number | undefined = event.rows;
     const _error: Error | undefined = event.error;
     const _params: readonly unknown[] = event.params;
   },
 });
+
+// B271: `custom` is required exactly when the models declare a Custom or
+// CustomSql column — leaving it out type-checked and threw at run time.
+createClient<Models>(
+  // @ts-expect-error custom is required: Models declares Custom columns
+  { connection: 'postgres://x', metadata: obsMetadata },
+);
+createClient<XsNoneModels>({
+  connection: 'postgres://x',
+  metadata: obsMetadata,
+});
+// A nullable CustomSql column alone requires it too.
+interface XsSqlOnly {
+  id: PKey<Auto<Numeric<number>>>;
+  label: CustomSql<string> | null;
+}
+createClient<{ sqlOnly: ModelEntry<XsSqlOnly> }>(
+  // @ts-expect-error custom is required: a CustomSql column
+  { connection: 'postgres://x', metadata: obsMetadata },
+);
+// The artifact module types its value with the project's models, and the
+// bare call infers them from it: the same requirement, no generic.
+declare const typedMetadata: CosmoMetadata<Models>;
+// @ts-expect-error custom is required, inferred from the artifact
+createClient({ connection: 'postgres://x', metadata: typedMetadata });
+const _inferred = createClient({
+  connection: 'postgres://x',
+  metadata: typedMetadata,
+  custom: obsCustom,
+  name: 'orders',
+  onWarning(warning) {
+    type _Code = Expect<Eq<typeof warning.code, CosmoWarningCode>>;
+    const _line: string = warning.message;
+  },
+});
+type _InferredModels = Expect<Eq<typeof _inferred, Client<Models>>>;
+// An artifact typed with the default passes where a typed one is expected.
+const _untyped: CosmoMetadata<Models> = obsMetadata;
+const _ready: Promise<void> = client.$ready();
+// B275: a cursor anchored on values — the order's keys and the primary key.
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  cursor: { after: { name: 'a', id: 3 } },
+  take: 10,
+});
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  // @ts-expect-error a value is the column's type
+  cursor: { after: { name: 1, id: 3 } },
+  take: 10,
+});
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  // @ts-expect-error the primary key is always one of the values
+  cursor: { after: { name: 'a' } },
+  take: 10,
+});
+// B273: every live surface keeps its last emission.
+const _liveOne = client.user.findOne({ where: { id: 1 }, subscribe: true });
+type _liveCurrent = Expect<
+  Eq<typeof _liveOne.current, SubscriptionData<typeof _liveOne> | undefined>
+>;
+const _livePage = client.user.findMany({ subscribe: true, pageSize: 5 });
+const _liveLatest: Promise<SubscriptionData<typeof _livePage>> = _livePage
+  .latest();
 
 // ---------------- read replicas (specs/read-replicas.md) ------------------
 
@@ -5644,6 +5726,7 @@ createClient<Models>({
     lsnInterval: 20,
   },
   metadata: obsMetadata,
+  custom: obsCustom,
 });
 // `replicas` is required in that form — a lone `primary` is not the shape.
 createClient<Models>({
@@ -5670,6 +5753,7 @@ const _repNodes: readonly { parked: boolean }[] | undefined = _obsMetrics
 createClient<Models>({
   connection: 'postgres://x',
   metadata: obsMetadata,
+  custom: obsCustom,
   onQuery(event: QueryEvent) {
     // The node that served it: a replica index, or null for the primary.
     const _node: number | null = event.replica;

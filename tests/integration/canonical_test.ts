@@ -238,6 +238,43 @@ test('canonical equality keys: equal values keyed alike (B106)', async (t) => {
       });
 
       await t.step(
+        'string operators read a padded value without its blanks (B266)',
+        async () => {
+          const [{ id }] = await admin`
+            insert into probes (code, tag) values ('a', 'a') returning id`;
+          for (const prop of ['code', 'tag']) {
+            for (
+              const condition of [
+                { eq: 'a' },
+                { length: { eq: 1 } },
+                { iEq: 'A' },
+                { contains: 'a' },
+                { startsWith: 'a' },
+                { endsWith: 'a' },
+                { iContains: 'A' },
+                { iStartsWith: 'A' },
+                { iEndsWith: 'A' },
+                { like: '%a' },
+                { iLike: '%A' },
+                { similarTo: '%a' },
+              ]
+            ) {
+              const rows = await client.probe.findMany({
+                where: { id, [prop]: condition },
+                select: { id: true },
+              });
+              assertSame(
+                rows.length,
+                1,
+                `${prop} ${JSON.stringify(condition)}`,
+              );
+            }
+          }
+          await admin`delete from probes where id = ${id}`;
+        },
+      );
+
+      await t.step(
         '$verify() flags a collation the artifact misses',
         async () => {
           await client.$verify();

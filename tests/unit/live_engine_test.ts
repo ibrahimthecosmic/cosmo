@@ -3,6 +3,7 @@
 // while it queues for a concurrency slot never refreshes and hands its slot
 // on, and a refresh that breaks the never-throws contract reaches the query's
 // `error` path instead of escaping as an unhandled rejection.
+import { warner } from '../../src/client/warnings.ts';
 import { test } from '../runtime.ts';
 import type { Sql } from 'postgres';
 import { assert, assertEq, SCHEMA } from './util.ts';
@@ -36,6 +37,8 @@ function engine(concurrency: number): LiveEngine {
     publication: 'cosmo',
     transport: TRANSPORT,
     counters: newCounters(),
+    warn: warner(undefined),
+    publicationCheck: 0,
   });
 }
 
@@ -268,6 +271,8 @@ test('live engine: the first stream start re-reads only what may have missed a c
         },
       },
       counters: newCounters(),
+      warn: warner(undefined),
+      publicationCheck: 0,
     });
     const [covered, behind] = [fake(), fake()];
     for (const query of [covered, behind]) {
@@ -293,4 +298,41 @@ test('live engine: the first stream start re-reads only what may have missed a c
     for (const query of [covered, behind]) live.unregister(query);
     live.stop();
   }
+});
+
+test('live engine: a coverage read that lands after stop() decides nothing (B263)', async () => {
+  // The read finds `public.posts` gone from the publication — but the
+  // client disconnected while it was in flight: no outage is raised.
+  let answer: (rows: unknown[]) => void = () => {};
+  let coverageRead = false;
+  const sql = ((strings: TemplateStringsArray) => {
+    if (!strings.join('').includes('pg_publication_rel')) {
+      return Promise.resolve([{ allTables: true }]);
+    }
+    coverageRead = true;
+    return new Promise((resolve) => (answer = resolve));
+  }) as unknown as Sql;
+  const live = new LiveEngine(sql, SCHEMA, {
+    concurrency: 1,
+    publication: 'cosmo',
+    transport: TRANSPORT,
+    counters: newCounters(),
+    warn: warner(undefined),
+    publicationCheck: 0,
+  });
+  const query: Fake = {
+    ...fake(),
+    tables: new Map([['public.posts', REG]]),
+    transportError(error) {
+      query.errors.push(error);
+    },
+  };
+  live.register(query);
+  await tick();
+  const check = live.checkCoverage();
+  assert(coverageRead, 'the coverage read is in flight');
+  live.stop();
+  answer([]);
+  await check;
+  assertEq(query.errors, [], 'no outage after stop()');
 });

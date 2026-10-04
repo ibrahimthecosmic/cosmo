@@ -126,7 +126,7 @@ transactions with savepoints, and raw `$execute` round out the surface — see
 
 [`docs/`](docs/README.md) holds task-oriented guides whose snippets are
 type-checked against the example schema:
-[coming from Prisma](docs/from-prisma.md),
+[coming from Prisma](docs/from-prisma.md), [from Kysely](docs/from-kysely.md),
 [querying and writing](docs/querying.md), [live queries](docs/live-queries.md),
 [translated columns](docs/i18n.md), [soft delete](docs/soft-delete.md),
 [durable slots](docs/durable-slots.md), [the relay](docs/relay.md),

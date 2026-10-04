@@ -732,8 +732,8 @@ test('refs: $ref inside a relation filter is the related row', () => {
   assertSql(
     whereSql('person', { orders: { every: { note: { $ref: 'buyer.name' } } } }),
     'not exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
-      'not ("t1"."note" = (select "t2"."name" from "public"."people" as "t2" ' +
-      'where "t1"."buyer_id" = "t2"."id" limit 1)))',
+      '("t1"."note" = (select "t2"."name" from "public"."people" as "t2" ' +
+      'where "t1"."buyer_id" = "t2"."id" limit 1)) is not true)',
     [],
     'every',
   );
@@ -793,7 +793,7 @@ test('refs: $outer in some / none / every is the row the filter sits on', () => 
   assertSql(
     whereSql('person', { orders: { every: { note: { $outer: 'name' } } } }),
     'not exists (select 1 from "public"."orders" as "t1" where "t0"."id" = "t1"."buyer_id" and ' +
-      'not ("t1"."note" = "t0"."name"))',
+      '("t1"."note" = "t0"."name") is not true)',
     [],
     'every, the shorthand',
   );

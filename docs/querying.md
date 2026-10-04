@@ -238,6 +238,13 @@ await client.author.findMany({
 });
 ```
 
+`every` holds when the condition is **true** for every related row (and for a
+row with none). A related row whose condition is SQL `NULL` —
+`{ stars: { eq: 0
+} }` on a note whose `stars` is `NULL` — counts against
+`every`, as it counts against `some`; so no row is both `every: p` and `none: p`
+unless it has no related rows. Prisma reads that `NULL` as satisfying `every`.
+
 Beside those, a list relation takes `_count` — a plain number for "exactly this
 many", the number operators otherwise, and an inner `where`/soft-delete flags to
 count only some of the related rows — and `_avg`/`_sum`/`_min`/`_max`, which
@@ -433,6 +440,37 @@ const next = await client.post.findMany({
 A cursor page costs the same at any depth when an index covers the walk's order
 (`(created_at, id)` here): the keyset is a row comparison on the order's columns
 when they are `NOT NULL` and share one direction.
+
+A row cursor reads its anchor's order values from the row, so the row has to
+exist: when the end row of a page is hard-deleted before the next request, the
+next page is empty and the walk ends early. An API that hands out a token
+anchors on **values** instead — the order's keys and the primary key, as the
+last row held them — and the page starts strictly after them, whether or not
+that row is still there:
+
+```ts
+const listed = await client.post.findMany({
+  orderBy: { createdAt: 'desc', id: 'desc' },
+  pageSize: 20,
+  select: { id: true, createdAt: true, title: true },
+});
+const end = listed[listed.length - 1];
+// The token: { createdAt, id } — hand it out, take it back.
+const following = await client.post.findMany({
+  cursor: { after: { createdAt: end.createdAt, id: end.id } },
+  take: 20, // exclusive already: no `skip`
+  orderBy: { createdAt: 'desc' },
+  select: { id: true, createdAt: true, title: true },
+});
+```
+
+`after` takes a value for every key of the walk's order and the primary key —
+nothing more, nothing less — over the model's own columns (a relation order
+anchors on a row). It compiles to the same keyset as a row cursor, minus the
+anchor itself; a negative `take` walks back from the values. A value is the
+column's own: a `Date` holds milliseconds, so a timestamp key with microseconds
+that differ inside one millisecond is a poor token — order by a column whose
+precision the token keeps, or tie-break on the key.
 
 `distinct` (an array of scalar columns, `DISTINCT ON`-style) is available in
 both modes.
@@ -690,6 +728,8 @@ Numeric columns take a plain replacement or an ops object
 (`increment`/`decrement`/`multiply`/`divide`) so the database does the
 arithmetic — no read-modify-write race:
 
+<!-- docs-check: no-run -->
+
 ```ts
 import type { Client, Decimal, ModelEntry, Numeric, PKey } from 'cosmo';
 
@@ -748,7 +788,10 @@ await client.post.update({
 on any bulk verb switches its return from `Promise<number>` to a
 `MutationStream<Result>` emitter, unlocking `select`/`include` on it. The whole
 stream is one transaction; by default any row's failure rolls it back, and
-`continueOnError: true` commits the survivors instead.
+`continueOnError: true` commits the survivors instead. Await the stream for its
+rows, iterate it with `for await`, or listen to its events; await or iterate it
+before its first event (in the same tick you create it) — nothing is held until
+you do, so a stream read through its events alone keeps no rows.
 
 What a row costs depends on the verb. A `createMany` stream writes 1,000 rows
 per statement and reads them back in input order (10,000 rows: about 0.5 s); a
@@ -773,6 +816,24 @@ const stream = client.comment.createMany({
 stream.on('data', (row, index) => console.log(index, row.id));
 stream.on('error', (error, index) => console.error(index, error));
 stream.on('finish', (count, committed) => console.log(count, committed));
+
+// The same stream is a promise of its rows — `insert … returning` — and an
+// async iterable of them: resolved on a committed finish (with
+// `continueOnError`, the survivors), rejected with the first error otherwise.
+const created = await client.comment.createMany({
+  data: [{ body: 'third', postId: 1, authorId: 1 }],
+  stream: true,
+  select: { id: true },
+});
+console.log(created[0].id);
+for await (
+  const row of client.comment.updateMany({
+    where: { postId: 1 },
+    data: { body: 'edited' },
+    stream: true,
+    select: { id: true },
+  })
+) console.log(row.id);
 
 // @ts-expect-error a projection on a count is a dead knob — needs `stream: true`
 client.comment.createMany({ data: [], select: { id: true } });

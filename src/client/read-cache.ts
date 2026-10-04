@@ -10,6 +10,7 @@
 // result, and leaves resolver semantics exactly as they were.
 import type { TableReg } from './matcher.ts';
 import { CosmoError } from './errors.ts';
+import type { Warn } from './warnings.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -93,6 +94,8 @@ export interface CacheHost {
   deregisterCache(id: number): void;
   /** Whether the stream is live enough to vouch for an entry. */
   admits(): boolean;
+  /** The client's warnings (warnings.ts). */
+  warn: Warn;
 }
 
 interface Entry {
@@ -607,8 +610,10 @@ export class ReadCache {
     this.clear();
     if (this.faulted) return;
     this.faulted = true;
-    console.warn(
-      `cosmo: read cache disabled — ${error.message}. Reads run uncached until the replication stream is available.`,
+    this.host.warn(
+      'read-cache-disabled',
+      `read cache disabled — ${error.message}. Reads run uncached until the replication stream is available.`,
+      error,
     );
   }
 

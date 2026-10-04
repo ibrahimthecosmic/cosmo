@@ -492,11 +492,11 @@ test('relation aggregates: refusals, before any SQL', () => {
   }
   refusedWhere(
     { items: { _avg: { friends: 1 } } },
-    'cosmo: item: `where.items._avg.friends` is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
+    'cosmo: shop: `where.items._avg.friends` (on item) is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
   );
   refusedWhere(
     { items: { _max: { rank: 1 } } },
-    'cosmo: item: `where.items._max.rank` is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
+    'cosmo: shop: `where.items._max.rank` (on item) is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
   );
   refusedWhere(
     { items: { _sum: { qty: { $ref: 'rating', where: {} } } } },
@@ -819,7 +819,7 @@ test('aggregate projection: refusals, before any SQL', () => {
   );
   refusal(
     find({ _sum: { select: { items: { rank: true } } } }),
-    'cosmo: item: `select._sum.select.items.rank` is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
+    'cosmo: shop: `select._sum.select.items.rank` (on item) is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
     'a CustomSql column',
   );
   refusal(

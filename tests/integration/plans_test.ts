@@ -51,6 +51,15 @@ insert into posts (author_id, k, created_at, meta) values
   (50, 0, '2025-01-01', '{"num": 5}'),
   (50, 0, '2025-01-01', '{"num": "5"}'),
   (50, 0, '2025-01-01', '{"num": "five"}');
+-- B265: keys holding another type than the condition reads, k = 9.
+insert into posts (author_id, k, created_at, meta) values
+  (50, 9, '2025-01-01', '{"votes": 3, "title": "abcd"}'),
+  (50, 9, '2025-01-01', '{"votes": null, "title": "ab"}'),
+  (50, 9, '2025-01-01', '{"votes": "x", "title": [1, 2, 3, 4]}'),
+  (50, 9, '2025-01-01', '{"title": 5}'),
+  (50, 9, '2025-01-01', '[1, 2, 3, 4]'),
+  (50, 9, '2025-01-01', '"text"');
+create table posts_b275 as select * from posts where author_id = 11;
 analyze;
 `;
 
@@ -272,6 +281,187 @@ test('query plans at volume, by shape (B233, B234, B235, B240)', async (t) => {
             `no GIN scan: ${
               JSON.stringify(plan.map((node) => node['Node Type']))
             }`,
+          );
+        },
+      );
+
+      await t.step(
+        'B275: a value cursor walk survives its anchor rows being deleted',
+        async () => {
+          // Author 11's posts, a copy to delete from: the walk hands out a
+          // token of values and the row behind it is gone by the next page.
+          const where = { authorId: 11 };
+          for (
+            const orderBy of [
+              { k: 'asc' },
+              { n: 'asc' },
+              { n: { dir: 'desc', nulls: 'last' } },
+              { k: 'asc', n: 'desc' },
+              { createdAt: 'desc' },
+            ] as Loose[]
+          ) {
+            const keys = [...Object.keys(orderBy), 'id'];
+            const lastKey = Object.values(orderBy).at(-1) as Loose;
+            const dir = typeof lastKey === 'string' ? lastKey : lastKey.dir;
+            const full: number[] = (await client.post.findMany({
+              where,
+              orderBy: { ...orderBy, id: dir },
+              select: { id: true },
+            })).map((row: Loose) => row.id);
+            const select = Object.fromEntries(keys.map((key) => [key, true]));
+            let page: Loose[] = await client.post.findMany({
+              where,
+              orderBy: { ...orderBy, id: dir },
+              pageSize: 7,
+              select,
+            });
+            const seen: number[] = [];
+            const deleted: number[] = [];
+            for (let pages = 0; page.length > 0; pages++) {
+              assert(pages < 100, `${JSON.stringify(orderBy)}: never ended`);
+              seen.push(...page.map((row) => row.id));
+              const end = page[page.length - 1];
+              const after = Object.fromEntries(
+                keys.map((key) => [key, end[key]]),
+              );
+              await admin`delete from posts where id = ${end.id}`;
+              deleted.push(end.id);
+              page = await client.post.findMany({
+                where,
+                cursor: { after },
+                take: 7,
+                orderBy,
+                select,
+              });
+            }
+            assert(
+              JSON.stringify(seen) === JSON.stringify(full),
+              `${
+                JSON.stringify(orderBy)
+              }: walked ${seen.length} of ${full.length}`,
+            );
+            // Backward from the end: the same rows, the other way round.
+            const survivors = full.filter((id) => !deleted.includes(id));
+            const tail = await client.post.findOne({
+              where: { id: survivors.at(-1) },
+              select,
+            });
+            const before: Loose[] = await client.post.findMany({
+              where,
+              cursor: {
+                after: Object.fromEntries(keys.map((key) => [key, tail[key]])),
+              },
+              take: -3,
+              orderBy,
+              select: { id: true },
+            });
+            assert(
+              JSON.stringify(before.map((row) => row.id)) ===
+                JSON.stringify(survivors.slice(-4, -1)),
+              `${JSON.stringify(orderBy)}: backward ${JSON.stringify(before)}`,
+            );
+            // Put the author's posts back for the next order.
+            await admin`
+              insert into posts (id, author_id, k, n, created_at, meta)
+              select id, author_id, k, n, created_at, meta from posts_b275
+              where id = any(${deleted}) on conflict do nothing`;
+          }
+          // A live walk opens on values too: the first window is the
+          // plain read's.
+          const sub = client.post.findMany({
+            where,
+            cursor: { after: { k: 1, id: 0 } },
+            take: 5,
+            orderBy: { k: 'asc' },
+            select: { id: true },
+            subscribe: true,
+          });
+          const live = await sub.latest();
+          sub.destroy();
+          const plain = await client.post.findMany({
+            where,
+            cursor: { after: { k: 1, id: 0 } },
+            take: 5,
+            orderBy: { k: 'asc' },
+            select: { id: true },
+          });
+          assert(
+            JSON.stringify(live.data) === JSON.stringify(plain) &&
+              plain.length === 5,
+            `live ${JSON.stringify(live)} vs ${JSON.stringify(plain)}`,
+          );
+        },
+      );
+
+      await t.step(
+        'B265: a JSON condition on a row holding another type is no match',
+        async () => {
+          const metas = async (meta: Loose) =>
+            (await client.post.findMany({
+              where: { k: 9, meta },
+              select: { meta: true },
+              orderBy: { id: 'asc' },
+            })).map((row: Loose) => JSON.stringify(row.meta));
+          const key = (k: string, condition: unknown) => ({
+            where: { filter: { key: k, condition } },
+          });
+          const same = (actual: string[], expected: unknown[], what: string) =>
+            assert(
+              actual.join(' ') ===
+                expected.map((each) => JSON.stringify(each)).join(' '),
+              `${what}: ${actual.join(' ')}`,
+            );
+          const [a, b, c, d, array, text] = [
+            // jsonb's own key order.
+            { title: 'abcd', votes: 3 },
+            { title: 'ab', votes: null },
+            { title: [1, 2, 3, 4], votes: 'x' },
+            { title: 5 },
+            [1, 2, 3, 4],
+            'text',
+          ];
+          // `isNull` reads the key — missing (a document that is no object
+          // has none) or JSON null — not the typed leaf: it read as a string
+          // leaf, so `false` kept the string alone and `true` every number.
+          same(
+            await metas(key('votes', { isNull: true })),
+            [b, d, array, text],
+            'isNull true',
+          );
+          same(
+            await metas(key('votes', { isNull: false })),
+            [a, c],
+            'isNull false',
+          );
+          // A `length` alone is the length of a string or an array; it
+          // was `jsonb_array_length` on a string, 22023 for the query.
+          same(
+            await metas(key('title', { length: { gte: 4 } })),
+            [a, c],
+            'length',
+          );
+          // An array's length, and `keys`, on a row of another type are
+          // no match, never a 22023.
+          same(
+            await metas({ as: 'array', where: { length: { eq: 4 } } }),
+            [array],
+            'array length',
+          );
+          same(
+            await metas({ where: { keys: { contains: ['votes'] } } }),
+            [a, b, c],
+            'keys',
+          );
+          // `neq` compares the mode's type alone.
+          same(
+            await metas({ as: 'object', where: { neq: { title: 5 } } }),
+            [a, b, c],
+            'neq',
+          );
+          same(
+            await metas({ NOT: key('votes', { eq: 3 }) }),
+            [],
+            'NOT leaves out a key holding another type, as a missing one',
           );
         },
       );
